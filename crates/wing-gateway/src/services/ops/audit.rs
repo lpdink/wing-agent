@@ -28,14 +28,9 @@ const CAPACITY: usize = 4096;
 const BATCH: usize = 128;
 const BATCH_DELAY: Duration = Duration::from_millis(50);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-const WRITE_RETRY_LIMIT: Duration = Duration::from_secs(5);
-const WRITE_SLICE: Duration = Duration::from_millis(250);
-const WRITE_RETRY_DELAY: Duration = Duration::from_millis(25);
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(250);
 const VERIFY_RETRY_MIN: Duration = Duration::from_millis(100);
 const VERIFY_RETRY_MAX: Duration = Duration::from_secs(1);
-const WRITE_DEADLINE_ELAPSED: &str =
-    "audit batch write deadline elapsed before starting a transaction";
 
 /// Producers supply facts at their source boundary. Content and tool arguments stay out of audit.
 #[derive(Debug)]
@@ -344,7 +339,7 @@ struct Queue {
     progress: Progress,
     pending: VecDeque<Pending>,
     flush_to: u64,
-    warned_dropped: bool,
+    dropped: u64,
 }
 
 pub struct Audit {
@@ -400,7 +395,8 @@ impl Audit {
             None
         };
         if let Some(error) = error {
-            let first = !std::mem::replace(&mut queue.warned_dropped, true);
+            queue.dropped += 1;
+            let first = queue.dropped == 1;
             drop(queue);
             self.metrics.error(ErrorSignal::AuditDropped);
             if first {
@@ -555,17 +551,12 @@ impl Audit {
         let (facts, receipts): (Vec<_>, Vec<_>) =
             rows.into_iter().map(|row| (row.fact, row.receipt)).unzip();
         let facts: Arc<[AuditFact]> = facts.into();
-        let deadline = Instant::now() + WRITE_RETRY_LIMIT;
-        let result = self
-            .persist(facts.clone(), 0..facts.len(), deadline, stop)
-            .await;
+        let result = self.persist(facts.clone(), 0..facts.len(), stop).await;
         match result {
             Ok(Outcome::Split(error)) if facts.len() > 1 => {
                 self.count_write_failure(&error);
                 for (index, receipt) in receipts.into_iter().enumerate() {
-                    let outcome = self
-                        .persist(facts.clone(), index..index + 1, deadline, stop)
-                        .await;
+                    let outcome = self.persist(facts.clone(), index..index + 1, stop).await;
                     self.settle([receipt], outcome);
                 }
             }
@@ -577,11 +568,10 @@ impl Audit {
         &self,
         facts: Arc<[AuditFact]>,
         range: std::ops::Range<usize>,
-        deadline: Instant,
         stop: &CancellationToken,
     ) -> Result<Outcome> {
         let outcome = self
-            .attempt_with_retry(facts.clone(), range.clone(), false, deadline, stop)
+            .attempt(facts.clone(), range.clone(), false, stop)
             .await?;
         match outcome {
             Outcome::ProjectionFailed(error) => {
@@ -592,31 +582,7 @@ impl Audit {
             outcome => return Ok(outcome),
         }
         // A confirmed rollback permits a fact-only retry. Commit the fact and invalidate the rollup together.
-        self.attempt_with_retry(facts, range, true, deadline, stop)
-            .await
-    }
-
-    async fn attempt_with_retry(
-        &self,
-        facts: Arc<[AuditFact]>,
-        range: std::ops::Range<usize>,
-        invalidate: bool,
-        deadline: Instant,
-        stop: &CancellationToken,
-    ) -> Result<Outcome> {
-        loop {
-            let outcome = self
-                .attempt(facts.clone(), range.clone(), invalidate, deadline, stop)
-                .await;
-            let retry_at = Instant::now() + WRITE_RETRY_DELAY;
-            if !matches!(&outcome, Err(error) if error.kind != ErrorKind::WriteUncertain && super::sqlite_busy(error))
-                || retry_at + WRITE_SLICE > deadline
-            {
-                return outcome;
-            }
-            // Return the shared SQLite owner to Wake and cache work between busy attempts.
-            sleep_until(retry_at).await;
-        }
+        self.attempt(facts, range, true, stop).await
     }
 
     async fn attempt(
@@ -624,27 +590,13 @@ impl Audit {
         facts: Arc<[AuditFact]>,
         range: std::ops::Range<usize>,
         invalidate: bool,
-        deadline: Instant,
         stop: &CancellationToken,
     ) -> Result<Outcome> {
-        before_write_deadline(deadline)?;
         let (witness, mut prepared) = oneshot::channel();
         let outcome = super::query(
             self.database.as_ref(),
             &CancellationToken::new(),
-            move |conn| {
-                let previous: u64 = conn
-                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))
-                    .map_err(sql)?
-                    .into();
-                conn.busy_timeout(before_write_deadline(deadline)?.min(WRITE_SLICE))
-                    .map_err(sql)?;
-                let outcome = write_transaction(conn, &facts[range], invalidate, witness);
-                if let Err(error) = conn.busy_timeout(Duration::from_millis(previous)) {
-                    tracing::error!(%error, "audit could not restore SQLite busy timeout");
-                }
-                outcome
-            },
+            move |conn| write_transaction(conn, &facts[range], invalidate, witness),
         )
         .await;
         if let Err(error) = &outcome
@@ -714,8 +666,6 @@ impl Audit {
     fn count_write_failure(&self, error: &GatewayError) {
         self.metrics.error(if super::sqlite_busy(error) {
             ErrorSignal::DatabaseBusy
-        } else if error.detail == WRITE_DEADLINE_ELAPSED {
-            ErrorSignal::AuditUnavailable
         } else {
             ErrorSignal::AuditWriteFailed
         });
@@ -736,11 +686,9 @@ impl Audit {
         };
         if let Some(error) = &error {
             self.count_write_failure(error);
-            if error.detail != WRITE_DEADLINE_ELAPSED {
-                tracing::error!(?error, count, "audit write failed");
-            }
+            tracing::error!(?error, count, "audit write failed");
         }
-        {
+        let dropped = {
             let mut queue = self.queue.lock().unwrap();
             let first = queue.progress.finished + 1;
             queue.progress.verifying = None;
@@ -752,6 +700,14 @@ impl Audit {
             }
             queue.progress.finished += count;
             self.progress.send_replace(queue.progress);
+            if queue.progress.accepted - queue.progress.finished <= CAPACITY as u64 / 2 {
+                std::mem::take(&mut queue.dropped)
+            } else {
+                0
+            }
+        };
+        if dropped != 0 {
+            tracing::warn!(dropped, "audit queue recovered");
         }
         for receipt in receipts {
             let _ = receipt.send(match &error {
@@ -760,17 +716,6 @@ impl Audit {
             });
         }
     }
-}
-
-fn before_write_deadline(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(GatewayError::new(
-            ErrorKind::TimedOut,
-            WRITE_DEADLINE_ELAPSED,
-        ));
-    }
-    Ok(remaining)
 }
 
 enum Outcome {
@@ -986,56 +931,7 @@ impl Shutdown for Audit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::ops::tests::{FileDb, config, message};
-
-    struct DelayedDatabase {
-        start_at: Instant,
-        real: Arc<FileDb>,
-    }
-
-    #[async_trait]
-    impl Database for DelayedDatabase {
-        async fn execute(
-            &self,
-            job: crate::boundary::storage::SqliteJob,
-            cancel: &CancellationToken,
-        ) -> Result<()> {
-            sleep_until(self.start_at).await;
-            self.real.execute(job, cancel).await
-        }
-    }
-
-    #[tokio::test]
-    async fn shared_deadline_checks_queued_transactions_and_subsequent_attempts() {
-        let db = FileDb::fixture();
-        let deadline = Instant::now() + Duration::from_millis(30);
-        let audit = Audit::new(
-            Arc::new(DelayedDatabase {
-                start_at: deadline,
-                real: db.clone(),
-            }),
-            db.clone(),
-            Arc::new(Metrics::new(config(true))),
-        );
-        let facts: Arc<[AuditFact]> = vec![message("deadline", None)].into();
-        for _ in 0..2 {
-            let result = audit
-                .persist(facts.clone(), 0..1, deadline, &CancellationToken::new())
-                .await;
-            assert!(matches!(result, Err(error) if error.kind == ErrorKind::TimedOut));
-        }
-        let rows = super::super::query(db.as_ref(), &CancellationToken::new(), |conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM audit_user_message WHERE session_id = 'deadline'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(sql)
-        })
-        .await
-        .unwrap();
-        assert_eq!(rows, 0);
-    }
+    use crate::services::ops::tests::FileDb;
 
     #[tokio::test]
     async fn batch_witness_distinguishes_absent_partial_and_unreadable_rows() {

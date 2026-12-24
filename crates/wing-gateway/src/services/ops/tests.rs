@@ -549,6 +549,140 @@ async fn capacity_includes_in_flight_and_shutdown_waits_for_all_batches() {
 }
 
 #[tokio::test]
+async fn queued_audit_and_healthy_split_rows_survive_the_flush_timeout() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
+    db.open()
+        .execute_batch(
+            "CREATE TRIGGER reject_one BEFORE INSERT ON audit_user_message
+         WHEN NEW.session_id = 'bad' BEGIN SELECT RAISE(ABORT, 'audit row failure'); END;",
+        )
+        .unwrap();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let first = ops.audit.submit(message("first", None), &stop).unwrap();
+    let bad = ops.audit.submit(message("bad", None), &stop).unwrap();
+    let last = ops.audit.submit(message("last", None), &stop).unwrap();
+    let mut flush = std::pin::pin!(ops.audit.flush(&stop));
+    assert!(futures_util::poll!(&mut flush).is_pending());
+    gate.started.acquire().await.unwrap().forget();
+    assert_eq!(flush.await.unwrap_err().kind, ErrorKind::Unavailable);
+    assert_eq!(db.count("audit_user_message"), 4);
+
+    let mut shutdown = std::pin::pin!(ops.audit.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    gate.proceed.add_permits(5);
+    first.committed().await.unwrap();
+    assert_eq!(
+        bad.committed().await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    last.committed().await.unwrap();
+    assert!(shutdown.await.is_err());
+    worker.await.unwrap().unwrap();
+
+    let conn = db.open();
+    let rows = conn
+        .prepare("SELECT session_id FROM audit_user_message WHERE id > 4 ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows, ["first", "last"]);
+    assert!(
+        ops.metrics
+            .render(live().as_ref())
+            .contains("wing_errors_total{component=\"db\",kind=\"audit_unavailable\"} 1")
+    );
+}
+
+#[tokio::test]
+async fn audit_reports_each_saturation_and_recovers_at_half_capacity() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
+    let ops = new_ops(db.clone());
+    let output = LogBuffer::default();
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    async {
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn({
+            let audit = ops.audit.clone();
+            let stop = stop.clone();
+            async move { audit.run(stop).await }.with_current_subscriber()
+        });
+        ops.audit.wait_ready(&stop).await.unwrap();
+        let log = || String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        for (cycle, dropped) in [(1, 2), (2, 3)] {
+            let mut receipts = Vec::new();
+            for i in 0..4096 {
+                let id = format!("cycle-{cycle}-row-{i}");
+                receipts.push(ops.audit.submit(message(&id, None), &stop).unwrap());
+                if i == 127 {
+                    gate.started.acquire().await.unwrap().forget();
+                }
+            }
+            for _ in 0..dropped {
+                assert!(matches!(ops.audit.submit(message("rejected", None), &stop), Err(e) if e.kind == ErrorKind::Overloaded));
+            }
+            assert_eq!(log().matches("audit queue unavailable, dropping rows").count(), cycle);
+            gate.proceed.add_permits(15);
+            for receipt in receipts.drain(..15 * 128) {
+                receipt.committed().await.unwrap();
+            }
+            assert_eq!(log().matches("audit queue recovered").count(), cycle - 1);
+            gate.proceed.add_permits(1);
+            for receipt in receipts.drain(..128) {
+                receipt.committed().await.unwrap();
+            }
+            let log = log();
+            assert_eq!(log.matches("audit queue recovered").count(), cycle);
+            assert!(log.contains(&format!("audit queue recovered dropped={dropped}")), "{log}");
+
+            gate.proceed.add_permits(16);
+            for receipt in receipts {
+                receipt.committed().await.unwrap();
+            }
+            gate.started.acquire_many(31).await.unwrap().forget();
+        }
+        ops.audit.shutdown().await.unwrap();
+        worker.await.unwrap().unwrap();
+    }.with_subscriber(subscriber).await;
+    assert!(
+        ops.metrics
+            .render(live().as_ref())
+            .contains("wing_errors_total{component=\"db\",kind=\"audit_dropped\"} 5")
+    );
+    let conn = db.open();
+    let rows = conn
+        .prepare("SELECT session_id FROM audit_user_message WHERE id > 4 ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        (1..=2)
+            .flat_map(|cycle| (0..4096).map(move |i| format!("cycle-{cycle}-row-{i}")))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn audit_rollback_and_lost_acknowledgement_are_visible() {
     let db = FileDb::fixture();
     db.open()
@@ -2107,14 +2241,21 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
 }
 
 #[tokio::test]
-async fn audit_retries_known_busy_without_replaying_an_unconfirmed_commit() {
-    let db = FileDb::fixture();
+async fn audit_waits_for_a_real_sqlite_lock_in_one_database_job() {
+    let gate = Arc::new(Gate {
+        started: Semaphore::new(0),
+        proceed: Semaphore::new(0),
+    });
+    let db = FileDb::new(Some(gate.clone()));
+    db.open().execute_batch(BASE_DB).unwrap();
     let writer = db.open();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     let ops = new_ops(db.clone());
     let (cancel, worker) = start(&ops.audit).await;
     let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
+    gate.started.acquire().await.unwrap().forget();
+    gate.proceed.add_permits(1);
     let mut commit = std::pin::pin!(receipt.committed());
     assert!(
         tokio::time::timeout(Duration::from_millis(400), &mut commit)
@@ -2126,6 +2267,7 @@ async fn audit_retries_known_busy_without_replaying_an_unconfirmed_commit() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(gate.started.available_permits(), 0);
     assert_eq!(db.count("audit_user_message"), 5);
     ops.audit.shutdown().await.unwrap();
     worker.await.unwrap().unwrap();
