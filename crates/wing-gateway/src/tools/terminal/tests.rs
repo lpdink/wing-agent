@@ -983,6 +983,27 @@ async fn fifth_replay_attaches_and_owns_input_while_four_other_replays_are_block
     for _ in 0..4 {
         timeout(WAIT, started.recv()).await.unwrap().unwrap();
     }
+    blocked[0]
+        .send(Message::Text(
+            r#"{"type":"resize","cols":123,"rows":42}"#.into(),
+        ))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            let (_, data) = rig.request("/api/terminal/list", None).await;
+            if data["terminals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|term| term["cols"] == 123)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     *service.replay_gate.lock().unwrap() = None;
     let mut replacement = rig.open(tid, "101", "37", None, None).await.unwrap();
     let (info, replay) = attached(&mut replacement).await;
@@ -1002,8 +1023,13 @@ async fn fifth_replay_attaches_and_owns_input_while_four_other_replays_are_block
         .is_some()
     );
     drop(release);
-    for mut viewer in blocked {
+    for (index, mut viewer) in blocked.into_iter().enumerate() {
         assert_eq!(attached(&mut viewer).await.0["type"], "attached");
+        if index == 0 {
+            shell(&mut viewer, "stty size; printf 'pending-%s\\n' replay\r").await;
+            let output = read_until(&mut viewer, b"pending-replay\r\n").await;
+            assert!(memchr::memmem::find(&output, b"42 123\r\n").is_some());
+        }
     }
     rig.finish().await;
 }

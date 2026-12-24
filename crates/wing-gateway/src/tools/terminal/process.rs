@@ -172,7 +172,7 @@ mod unix {
             if redraw {
                 let foreground = unsafe { libc::tcgetpgrp(fd) };
                 if foreground > 0 {
-                    signal_group(foreground, libc::SIGWINCH)?;
+                    let _ = signal_group(foreground, libc::SIGWINCH);
                 }
             }
             Ok(())

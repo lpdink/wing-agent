@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{io, sync::Arc};
 
 use bytes::Bytes;
 use futures_util::{
@@ -12,6 +12,7 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         Error as WebSocketError, Message,
+        error::ProtocolError,
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
@@ -69,10 +70,12 @@ pub(super) async fn serve(
                 tracing::error!(%error, "terminal replay failed");
                 Close(1011, "terminal replay failed")
             })?;
-            let _ = initial_resize.await;
+            initial_resize.await
+                .map_err(|error| resize_failure(io::Error::new(io::ErrorKind::BrokenPipe, error)))?
+                .map_err(resize_failure)?;
             frame(&mut send, Message::Text(attached.to_string().into())).await?;
             frame(&mut send, Message::Binary(replay)).await?;
-            viewer.redraw().await;
+            viewer.redraw().await.map_err(resize_failure)?;
             viewer.sent();
             while let Some(item) = output.recv().await {
                 match item {
@@ -141,6 +144,10 @@ async fn next_input(
         Some(Err(error)) => {
             tracing::debug!(%error, "terminal websocket receive failed");
             return Err(match error {
+                WebSocketError::Io(_)
+                | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+                    return Ok(None);
+                }
                 WebSocketError::Capacity(_) => Close(1009, "terminal frame too large"),
                 WebSocketError::Protocol(_) => Close(1002, "invalid terminal frame"),
                 WebSocketError::Utf8(_) => Close(1007, "invalid terminal text"),
@@ -150,7 +157,11 @@ async fn next_input(
         None => return Ok(None),
     };
     match message {
-        Message::Close(_) => Ok(None),
+        Message::Close(_) => {
+            // Flush tungstenite's protocol reply before the application consumes this disconnect.
+            let _ = receiver.next().await;
+            Ok(None)
+        }
         Message::Binary(data) => Ok(Some(Incoming::Input(data))),
         Message::Text(text) => {
             let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -173,37 +184,45 @@ async fn next_input(
 async fn receive_frames(viewer: &Viewer, receiver: &mut SplitStream<Socket>) -> Option<Close> {
     let mut queued = None;
     loop {
-        let message = match queued.take() {
-            Some(message) => message,
-            None => match next_input(receiver).await {
-                Ok(Some(message)) => message,
-                Ok(None) => return None,
-                Err(reason) => return Some(reason),
-            },
+        let next = match queued.take() {
+            Some(next) => next,
+            None => next_input(receiver).await,
         };
-        match message {
-            Incoming::Resize(size) => viewer.resize(size).await,
-            Incoming::InvalidResize => return Some(Close(4008, "invalid terminal size")),
-            Incoming::Input(data) => {
+        match next {
+            Ok(Some(Incoming::Resize(size))) => {
+                if let Err(error) = viewer.resize(size).await {
+                    return Some(resize_failure(error));
+                }
+            }
+            Ok(Some(Incoming::InvalidResize)) => return Some(Close(4008, "invalid terminal size")),
+            Ok(Some(Incoming::Input(data))) => {
                 let write = viewer.input(data);
                 tokio::pin!(write);
-                loop {
+                let result = loop {
                     tokio::select! {
-                        () = &mut write => break,
+                        result = &mut write => break result,
                         next = next_input(receiver), if queued.is_none() => {
-                            match next {
-                                Ok(Some(Incoming::Ignore)) => {},
-                                Ok(Some(message)) => queued = Some(message),
-                                Ok(None) => return None,
-                                Err(reason) => return Some(reason),
+                            if !matches!(next, Ok(Some(Incoming::Ignore))) {
+                                queued = Some(next);
                             }
                         }
                     }
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, "terminal input failed");
+                    return Some(Close(1011, "terminal input failed"));
                 }
             }
-            Incoming::Ignore => {}
+            Ok(Some(Incoming::Ignore)) => {}
+            Ok(None) => return None,
+            Err(reason) => return Some(reason),
         }
     }
+}
+
+fn resize_failure(error: io::Error) -> Close {
+    tracing::warn!(%error, "terminal resize failed");
+    Close(1011, "terminal resize failed")
 }
 
 pub(super) fn dimension(value: Option<&Value>) -> Option<u16> {

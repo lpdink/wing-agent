@@ -150,7 +150,7 @@ pub(super) struct Attachment {
     pub info: Info,
     pub replay: tokio::task::JoinHandle<Bytes>,
     pub truncated: bool,
-    pub initial_resize: oneshot::Receiver<()>,
+    pub initial_resize: oneshot::Receiver<io::Result<()>>,
     pub output: mpsc::UnboundedReceiver<Output>,
 }
 
@@ -198,15 +198,14 @@ enum CloseProgress {
 }
 
 struct Resize {
-    size: Size,
-    redraw: bool,
-    ack: oneshot::Sender<()>,
+    size: Option<Size>,
+    ack: oneshot::Sender<io::Result<()>>,
 }
 
 struct Input {
     lease: ViewerLease,
     chunk: Bytes,
-    ack: oneshot::Sender<bool>,
+    ack: oneshot::Sender<io::Result<bool>>,
 }
 
 impl Terminals {
@@ -774,7 +773,10 @@ impl Terminal {
         }) {
             previous.lease.close(Close(4009, "superseded"));
         }
-        let initial_resize = self.set_size(&mut screen, size, false);
+        let initial_resize = self.set_size(&mut screen, Some(size));
+        let mut info = screen.info.clone();
+        info.cols = size.cols;
+        info.rows = size.rows;
         let history = screen.history.snapshot();
         let truncated = history.truncated;
         #[cfg(test)]
@@ -791,7 +793,7 @@ impl Terminal {
                 lease,
                 terminal: self.clone(),
             },
-            info: screen.info.clone(),
+            info,
             replay,
             truncated,
             initial_resize,
@@ -799,11 +801,18 @@ impl Terminal {
         })
     }
 
-    fn set_size(&self, screen: &mut Screen, size: Size, redraw: bool) -> oneshot::Receiver<()> {
-        screen.info.cols = size.cols;
-        screen.info.rows = size.rows;
+    fn set_size(
+        &self,
+        screen: &mut Screen,
+        size: Option<Size>,
+    ) -> oneshot::Receiver<io::Result<()>> {
         let (ack, done) = oneshot::channel();
-        let _ = self.resize.send(Resize { size, redraw, ack });
+        let resize = Resize { size, ack };
+        if screen.info.exit.is_some() {
+            screen.resize_completed(resize, Ok(()));
+        } else {
+            let _ = self.resize.send(resize);
+        }
         done
     }
 
@@ -870,10 +879,13 @@ impl Terminal {
         }
     }
 
-    fn record_exit(&self, exit: Exit) {
+    fn record_exit(&self, exit: Exit, pending_sizes: &mut mpsc::UnboundedReceiver<Resize>) {
         let mut screen = self.screen();
         screen.info.alive = false;
         screen.info.exit = Some(exit);
+        while let Ok(resize) = pending_sizes.try_recv() {
+            screen.resize_completed(resize, Ok(()));
+        }
     }
 
     fn finish_output(&self, exit: Exit) {
@@ -930,16 +942,19 @@ impl Terminal {
                 _ = status.tick(), if exit.is_none() => {
                     exit = pty.status()?;
                     if let Some(exit) = exit {
-                        self.record_exit(exit);
+                        self.record_exit(exit, &mut ports.resize);
+                        // No new chunk starts after exit, but the slave may still be draining the staged one.
                         ports.input.close();
-                        staged = None;
+                        while ports.input.try_recv().is_ok() {}
                     }
                 }
                 Some(resize) = ports.resize.recv() => {
-                    if exit.is_none() {
-                        pty.resize(resize.size, resize.redraw)?;
-                    }
-                    let _ = resize.ack.send(());
+                    let size = resize.size.unwrap_or_else(|| {
+                        let screen = self.screen();
+                        Size { cols: screen.info.cols, rows: screen.info.rows }
+                    });
+                    let result = pty.resize(size, resize.size.is_none());
+                    self.screen().resize_completed(resize, result);
                 }
                 result = async {
                     tokio::select! {
@@ -951,16 +966,17 @@ impl Terminal {
                         }
                         written = write_chunk(master, staged.as_ref()), if staged.is_some() => {
                             let input = staged.as_mut().unwrap();
-                            match written {
-                                Ok(n) if n != 0 => { let _ = input.chunk.split_to(n); }
-                                Ok(_) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
-                                    let _ = staged.take().unwrap().ack.send(false);
-                                    return Ok(());
+                            let result = match written {
+                                Ok(n) if n != 0 => {
+                                    let _ = input.chunk.split_to(n);
+                                    if !input.chunk.is_empty() { return Ok(()); }
+                                    Ok(true)
                                 }
-                                Err(error) => return Err(error),
-                            }
-                            if input.chunk.is_empty() { let _ = staged.take().unwrap().ack.send(true); }
+                                Ok(_) => Err(io::Error::from(io::ErrorKind::WriteZero)),
+                                Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(false),
+                                Err(error) => Err(error),
+                            };
+                            let _ = staged.take().unwrap().ack.send(result);
                         }
                         else => std::future::pending::<()>().await,
                     }
@@ -983,6 +999,16 @@ async fn write_chunk(
 }
 
 impl Screen {
+    fn resize_completed(&mut self, resize: Resize, result: io::Result<()>) {
+        if result.is_ok()
+            && let Some(size) = resize.size
+        {
+            self.info.cols = size.cols;
+            self.info.rows = size.rows;
+        }
+        let _ = resize.ack.send(result);
+    }
+
     fn close_viewer(&mut self, reason: Close) {
         self.closed = true;
         if let Some(viewer) = self.viewer.take() {
@@ -1020,15 +1046,15 @@ impl Viewer {
         }
     }
 
-    pub async fn redraw(&self) {
-        self.update_size(None).await;
+    pub async fn redraw(&self) -> io::Result<()> {
+        self.update_size(None).await
     }
 
-    pub async fn resize(&self, size: Size) {
-        self.update_size(Some(size)).await;
+    pub async fn resize(&self, size: Size) -> io::Result<()> {
+        self.update_size(Some(size)).await
     }
 
-    async fn update_size(&self, size: Option<Size>) {
+    async fn update_size(&self, size: Option<Size>) -> io::Result<()> {
         let ack = {
             let mut screen = self.terminal.screen();
             if !screen
@@ -1036,19 +1062,15 @@ impl Viewer {
                 .as_ref()
                 .is_some_and(|current| current.lease.identity == self.lease.identity)
             {
-                return;
+                return Ok(());
             }
-            let current = Size {
-                cols: screen.info.cols,
-                rows: screen.info.rows,
-            };
-            self.terminal
-                .set_size(&mut screen, size.unwrap_or(current), size.is_none())
+            self.terminal.set_size(&mut screen, size)
         };
-        let _ = ack.await;
+        ack.await
+            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?
     }
 
-    pub async fn input(&self, mut bytes: Bytes) {
+    pub async fn input(&self, mut bytes: Bytes) -> io::Result<()> {
         while !bytes.is_empty() {
             // A staged write outlives its caller, but must only retain the staged bytes.
             let chunk = Bytes::copy_from_slice(&bytes.split_to(bytes.len().min(INPUT_CHUNK)));
@@ -1060,15 +1082,20 @@ impl Viewer {
             };
             tokio::select! {
                 biased;
-                () = self.lease.stop.cancelled() => return,
-                result = self.terminal.input.send(input) => if result.is_err() { return; },
+                () = self.lease.stop.cancelled() => return Ok(()),
+                result = self.terminal.input.send(input) => if result.is_err() { return Ok(()); },
             }
             tokio::select! {
                 biased;
-                () = self.lease.stop.cancelled() => return,
-                result = settled => if !matches!(result, Ok(true)) { return; },
+                () = self.lease.stop.cancelled() => return Ok(()),
+                result = settled => match result {
+                    Ok(Ok(true)) => {},
+                    Ok(Err(error)) => return Err(error),
+                    _ => return Ok(()),
+                },
             }
         }
+        Ok(())
     }
 }
 

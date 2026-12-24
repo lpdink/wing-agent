@@ -122,7 +122,7 @@ async fn create(
 fn directory(cwd: Option<PathBuf>) -> std::io::Result<PathBuf> {
     let cwd = match cwd {
         Some(path) => expand_home(&path)?,
-        None => dirs::home_dir()
+        None => home_directory()
             .ok_or_else(|| std::io::Error::other("could not determine home directory"))?,
     };
     let cwd = std::path::absolute(cwd)?;
@@ -140,13 +140,15 @@ pub(super) fn expand_home(path: &Path) -> std::io::Result<PathBuf> {
         return Ok(path.to_owned());
     };
     if text.is_empty() || text.starts_with('/') {
-        return dirs::home_dir()
+        return home_directory()
             .map(|home| home.join(text.trim_start_matches('/')))
             .ok_or_else(|| std::io::Error::other("could not determine home directory"));
     }
     let (user, suffix) = text.split_once('/').unwrap_or((text, ""));
     #[cfg(unix)]
-    if let Some(home) = user_home(user) {
+    if let Ok(user) = std::ffi::CString::new(user)
+        && let Some(home) = account_home(Some(&user))
+    {
         return Ok(home.join(suffix.trim_start_matches('/')));
     }
     Err(std::io::Error::other(format!(
@@ -154,25 +156,50 @@ pub(super) fn expand_home(path: &Path) -> std::io::Result<PathBuf> {
     )))
 }
 
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .map(|home| {
+                if home.is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    home.into()
+                }
+            })
+            .or_else(|| account_home(None))
+    }
+    #[cfg(not(unix))]
+    dirs::home_dir()
+}
+
 #[cfg(unix)]
-fn user_home(user: &str) -> Option<PathBuf> {
+fn account_home(user: Option<&std::ffi::CStr>) -> Option<PathBuf> {
     use std::{
-        ffi::{CStr, CString, OsStr},
+        ffi::{CStr, OsStr},
         os::unix::ffi::OsStrExt,
     };
-    let user = CString::new(user).ok()?;
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut found = std::ptr::null_mut();
     let mut buffer = vec![0; 4096];
     loop {
         let code = unsafe {
-            libc::getpwnam_r(
-                user.as_ptr(),
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut found,
-            )
+            match user {
+                Some(user) => libc::getpwnam_r(
+                    user.as_ptr(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut found,
+                ),
+                None => libc::getpwuid_r(
+                    libc::getuid(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut found,
+                ),
+            }
         };
         match code {
             0 if !found.is_null() => {
