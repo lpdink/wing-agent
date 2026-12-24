@@ -11,6 +11,7 @@ mod stream;
 mod tool_schema;
 mod tools;
 
+pub(crate) use configuration::PreparedOwnerSettings;
 pub use configuration::{
     ConfigurationCommitted, ConfigurationReceipt, ConfigurationUpdate, InstalledConfiguration,
     InstalledResources, ToolChangeUncertain,
@@ -453,6 +454,7 @@ impl Agent for Runtime {
         cancel: CancellationToken,
     ) -> Result<Document> {
         let result = async {
+            self.take_configuration(true).await?;
             self.recover_tool_pair(&context, &cancel).await?;
             self.apply_prepared_resources(&cancel).await?;
             self.manual_compact(&context, instruction, &cancel).await
@@ -716,9 +718,6 @@ impl Runtime {
             }
             let used_tools = !calls.is_empty();
             if used_tools {
-                if !cancel.is_cancelled() {
-                    self.take_configuration(false).await?;
-                }
                 let reservation = self
                     .journal
                     .reserve_tools(Space {

@@ -21,7 +21,9 @@ use crate::{
     },
     boundary::{
         CancellationToken, Document, ErrorKind, GatewayError, Result,
-        agent::{Agent, AgentControl, AgentDependencies, AgentSession, FeedbackAnswer},
+        agent::{
+            Agent, AgentControl, AgentDependencies, AgentSession, AgentSettings, FeedbackAnswer,
+        },
         event::{Audience, Event, EventSink},
         services::WakeEvents,
         session::SessionDependencies,
@@ -216,7 +218,7 @@ impl ToolExecutor for SessionTools {
             }) {
                 return Ok(revoked_tool());
             }
-            request.yolo = yolo;
+            request.yolo = yolo && (request.yolo || state.apply_permission);
             (
                 active.tool_epoch.child_token(),
                 Sessions::issue_turn_permission(&live, &state, context)?,
@@ -263,8 +265,22 @@ pub(super) fn tool_key(reference: &str) -> (&str, &str) {
 #[error("session has no active tool policy to restrict")]
 pub(super) struct ActiveRestrictionEnded;
 
+fn removes_tool_permission(old: &AgentSettings, next: &AgentSettings) -> bool {
+    (old.yolo && !next.yolo)
+        || old.tool_refs.iter().any(|old| {
+            !next
+                .tool_refs
+                .iter()
+                .any(|new| tool_key(old) == tool_key(new))
+        })
+}
+
+fn rotate_tool_epoch(active: &mut super::live::Active) {
+    active.tool_epoch.cancel();
+    active.tool_epoch = active.cancel.child_token();
+}
+
 impl Live {
-    /// Applies only a tool/YOLO restriction. Call with the same SID gate used by settings updates.
     pub(super) async fn commit_active_restriction(
         &self,
         context: &crate::boundary::message::RequestContext,
@@ -275,22 +291,22 @@ impl Live {
         if cancel.is_cancelled() {
             return Err(error(ErrorKind::Cancelled, "tool restriction cancelled"));
         }
-        let native = self.control.lock().unwrap().native.clone().ok_or_else(|| {
+        self.gate.check_generation(self.stored.generation())?;
+        let control = self.control.lock().unwrap().native.clone().ok_or_else(|| {
             error(
                 ErrorKind::Conflict,
                 "an active tool restriction requires a native session",
             )
         })?;
-        self.gate.check_generation(self.stored.generation())?;
-        let (meta, settings) = {
-            let mut state = self.state.lock().unwrap();
+        let (before, previous) = {
+            let state = self.state.lock().unwrap();
             state.require_open()?;
-            let mut settings = state.settings.clone();
             if context.session_id != self.id()
                 || context.request_id.is_empty()
-                || yolo == Some(true) && !settings.yolo
+                || yolo == Some(true) && !state.settings.yolo
                 || refs.iter().flatten().any(|wanted| {
-                    !settings
+                    !state
+                        .settings
                         .tool_refs
                         .iter()
                         .any(|old| tool_key(wanted) == tool_key(old))
@@ -307,57 +323,106 @@ impl Live {
                     "session configuration cannot be restricted",
                 ));
             }
-            let active = state
+            if state
                 .active
-                .as_mut()
-                .filter(|active| !active.cancel.is_cancelled() && !active.finishing)
-                .ok_or_else(|| GatewayError {
+                .as_ref()
+                .is_none_or(|turn| turn.finishing || turn.cancel.is_cancelled())
+            {
+                return Err(GatewayError {
                     kind: ErrorKind::Conflict,
                     detail: ActiveRestrictionEnded.to_string(),
                     source: Some(ActiveRestrictionEnded.into()),
-                })?;
-            active.tool_epoch.cancel();
-            active.tool_epoch = active.cancel.child_token();
-            let mut meta = (*state.meta).clone();
-            if let Some(refs) = refs {
-                meta.insert("tools".into(), json!(refs));
-                settings.tool_refs = refs;
+                });
             }
-            if let Some(yolo) = yolo {
-                meta.insert("yolo".into(), json!(yolo));
-                settings.yolo = yolo;
-            }
-            state.tool_restriction = Some(ToolRestriction {
-                refs: settings.tool_refs.clone(),
-                yolo: settings.yolo,
-            });
-            (meta, settings)
+            (state.meta.clone(), state.settings.clone())
         };
-        let written = self.write_metadata(&meta).await;
-        {
-            let mut state = self.state.lock().unwrap();
-            if written.is_ok() {
-                state.meta = Arc::new(meta);
-                state.settings = settings.clone();
-                state.apply_permission = true;
-                state.dream_source = None;
-                state.revision = state.revision.wrapping_add(1);
-            }
-            state.tool_restriction = None;
+        let mut settings = previous.clone();
+        let mut meta = (*before).clone();
+        if let Some(refs) = refs {
+            meta.insert("tools".into(), json!(refs));
+            settings.tool_refs = refs;
         }
-        written?;
-        let update = crate::agent::ConfigurationUpdate::Settings {
-            settings: Box::new(settings),
-            rebind_tools: false,
-        };
-        // Effective authorization precedes the Agent updating its advertised tools at the next safe point.
-        if let Err(err) =
-            native.queue_configuration(context.clone(), update, self.stop.child_token())
-        {
-            tracing::warn!(session_id = self.id(), %err, "revoked tool advertisement will be reconciled on the next turn");
+        if let Some(yolo) = yolo {
+            meta.insert("yolo".into(), json!(yolo));
+            settings.yolo = yolo;
         }
+        let candidate = control
+            .prepare_restriction(&previous, settings.clone(), cancel)
+            .await?;
+        let _serial = control.lock_owner_settings(cancel).await?;
+        use super::operations::configuration::{ToolSettingsIntent, persist_owner_settings};
+        let intent =
+            ToolSettingsIntent::prepare(self, &before, &meta, &previous, &settings, cancel).await?;
+        let provisional = self.begin_settings_restriction(&settings, true);
+        let stored = persist_owner_settings(self, intent, &meta, cancel).await;
+        self.finish_active_settings(
+            provisional,
+            stored.is_ok().then_some((meta, settings)),
+            yolo.is_some(),
+        );
+        stored?;
+        control.commit_owner_settings(context.clone(), candidate);
         self.notify_list();
         Ok(())
+    }
+
+    pub(super) fn begin_settings_restriction(
+        &self,
+        settings: &AgentSettings,
+        provisional: bool,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !provisional || !removes_tool_permission(&state.settings, settings) {
+            return false;
+        }
+        let refs = state
+            .settings
+            .tool_refs
+            .iter()
+            .filter(|old| {
+                settings
+                    .tool_refs
+                    .iter()
+                    .any(|new| tool_key(old) == tool_key(new))
+            })
+            .cloned()
+            .collect();
+        state.tool_restriction = Some(ToolRestriction {
+            refs,
+            yolo: state.settings.yolo && settings.yolo,
+        });
+        if let Some(active) = &mut state.active {
+            rotate_tool_epoch(active);
+        }
+        true
+    }
+
+    pub(super) fn finish_active_settings(
+        &self,
+        provisional: bool,
+        installed: Option<(Document, AgentSettings)>,
+        yolo_changed: bool,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.tool_restriction = None;
+        if let Some((meta, settings)) = installed {
+            if !provisional
+                && removes_tool_permission(&state.settings, &settings)
+                && let Some(active) = &mut state.active
+            {
+                rotate_tool_epoch(active);
+            }
+            if yolo_changed {
+                state.apply_permission = false;
+            }
+            if let Some(dream) = self.dream_session_at(state.dream_generation) {
+                dream.leave_idle();
+            }
+            state.meta = Arc::new(meta);
+            state.settings = settings;
+            state.dream_source = None;
+            state.revision = state.revision.wrapping_add(1);
+        }
     }
 }
 

@@ -28,7 +28,7 @@ pub(in crate::session::owner) struct Change {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct ToolSettingsIntent {
+pub(in crate::session::owner) struct ToolSettingsIntent {
     old_tools: Vec<String>,
     new_tools: Vec<String>,
     change: Document,
@@ -58,7 +58,7 @@ pub(super) fn merge_metadata(current: &Document, before: &Document, after: &Docu
 }
 
 impl ToolSettingsIntent {
-    pub(super) async fn prepare(
+    pub(in crate::session::owner) async fn prepare(
         live: &Live,
         before: &Document,
         after: &Document,
@@ -118,6 +118,36 @@ pub(super) async fn clear_unstarted(live: &Live, intent: Option<ToolSettingsInte
             .await?;
     }
     Ok(())
+}
+
+pub(in crate::session::owner) async fn persist_owner_settings(
+    live: &Live,
+    intent: ToolSettingsIntent,
+    meta: &Document,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let result = if cancel.is_cancelled() {
+        Err(error(
+            ErrorKind::Cancelled,
+            "configuration update cancelled",
+        ))
+    } else {
+        live.stored
+            .store
+            .save_metadata(&live.stored.entry, meta.clone(), &CancellationToken::new())
+            .await
+    };
+    if let Err(cause) = &result
+        && cause.kind == ErrorKind::WriteUncertain
+    {
+        fence(live, cause, true);
+        return result;
+    }
+    if let Err(cause) = clear_unstarted(live, Some(intent)).await {
+        fence(live, &cause, true);
+        return Err(cause);
+    }
+    result
 }
 
 pub(super) async fn recover_before_release(live: &Live) -> Result<()> {
