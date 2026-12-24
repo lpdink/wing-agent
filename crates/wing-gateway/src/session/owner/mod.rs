@@ -1153,7 +1153,9 @@ impl Sessions {
         &self,
         mut message: InboundMessage,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+        confirm_done: bool,
+    ) -> Result<Option<live::WakeCommit>> {
+        let wake_write = crate::services::WakeService::done_write();
         validate_request_id(&message.context.request_id)?;
         static MULTILINE_ORIGIN: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
@@ -1171,7 +1173,7 @@ impl Sessions {
             move |core, cancel| async move {
                 core.normalize_message(&mut message).await?;
                 if message.tool_call_id.is_some() {
-                    return core.answer(message, &cancel).await;
+                    return core.answer(message, &cancel).await.map(|()| None);
                 }
                 let (live, _guard) = core
                     .load_locked(&message.context.session_id, &cancel)
@@ -1231,22 +1233,27 @@ impl Sessions {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue_prepared(message, view);
+                        let receipt = confirm_done.then(|| live.wake_commit_receipt(&mut state, &request_id, cancel.clone(), wake_write));
                         state.touched = std::time::Instant::now();
                         if let Some(queued) = queued {
                             live.bus.send_prepared(&Audience::Session, queued);
                         } else {
                             live.bus.unobserved("user_message_queued");
                         }
+                        receipt
                     })
                 };
-                if let Err(err) = admitted {
-                    if let Err(rollback) = live.save((*original).clone()).await {
-                        tracing::error!(session_id=live.id(), %rollback, "metadata rollback failed after admission was fenced");
+                let receipt = match admitted {
+                    Ok(receipt) => receipt,
+                    Err(err) => {
+                        if let Err(rollback) = live.save((*original).clone()).await {
+                            tracing::error!(session_id=live.id(), %rollback, "metadata rollback failed after admission was fenced");
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
+                };
                 live.ready.notify_one();
-                Ok(())
+                Ok(receipt)
             },
         )
         .await
@@ -1689,22 +1696,29 @@ impl Sessions {
     }
 
     async fn deliver_wake(&self, wake: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
-        self.post(
-            InboundMessage {
-                context: RequestContext {
-                    session_id: wake.session_id,
-                    request_id: wake.request_id,
-                    client_id: None,
+        use crate::services::WakeService;
+        let receipt = self
+            .post_message(
+                InboundMessage {
+                    context: RequestContext {
+                        session_id: wake.session_id,
+                        request_id: wake.request_id,
+                        client_id: None,
+                    },
+                    content: wake.content,
+                    media: Vec::new(),
+                    tool_call_id: None,
+                    origin_session_id: wake.origin_session_id,
+                    sender: Some(MessageSender::Wake),
                 },
-                content: wake.content,
-                media: Vec::new(),
-                tool_call_id: None,
-                origin_session_id: wake.origin_session_id,
-                sender: Some(MessageSender::Wake),
-            },
-            cancel,
-        )
-        .await
+                cancel,
+                WakeService::expects_done_receipt(),
+            )
+            .await?;
+        if let Some(receipt) = receipt {
+            WakeService::install_done_receipt(receipt);
+        }
+        Ok(())
     }
 }
 
@@ -1759,7 +1773,7 @@ impl Sessions {
 #[async_trait]
 impl SessionPort for Sessions {
     async fn post(&self, message: InboundMessage, cancel: &CancellationToken) -> Result<()> {
-        self.post_message(message, cancel).await
+        self.post_message(message, cancel, false).await.map(drop)
     }
     async fn interrupt(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
         self.interrupt_session(session_id, cancel).await

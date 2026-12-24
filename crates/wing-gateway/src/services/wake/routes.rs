@@ -20,7 +20,7 @@ use tokio_util::io::ReaderStream;
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
 
 use super::{
-    Control, WakeService, control_error, invalid,
+    Control, PORT_DEADLINE, WakeService, control_error, invalid,
     spec::{Spec, local_iso, now_ms},
     store::{Kind, Registration, Trigger},
     unavailable,
@@ -228,7 +228,6 @@ async fn list(
     State(service): State<Arc<WakeService>>,
     RawQuery(query): RawQuery,
 ) -> HttpResult<Response> {
-    let _slot = request_slot(&service)?;
     let all = query
         .as_deref()
         .and_then(|query| {
@@ -245,6 +244,10 @@ async fn list(
         .unwrap_or(false);
     let stop = CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
+    wait_for_listed_writes(&service, all, &stop)
+        .await
+        .map_err(db_error)?;
+    let _slot = request_slot(&service)?;
     let permit =
         Arc::new(service.listing.clone().try_acquire_owned().map_err(|_| {
             GatewayError::new(ErrorKind::Overloaded, "wake list capacity exceeded")
@@ -309,6 +312,49 @@ async fn list(
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     Ok(response)
+}
+
+async fn wait_for_listed_writes(
+    service: &WakeService,
+    all: bool,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    // Snapshot before SQLite reads so a completed write cannot hide a stale row.
+    let pending: Vec<_> = service
+        .local()
+        .in_flight
+        .iter()
+        .filter_map(|(&id, flight)| Some((id, flight.write.as_ref()?.pending()?)))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let ids = pending.iter().map(|(id, _)| *id).collect();
+    let listed = match service.store.listed_writes(ids, all, cancel).await {
+        Ok(listed) => listed,
+        Err(error) if error.kind == ErrorKind::Unavailable => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if listed.is_empty() {
+        return Ok(());
+    }
+    let _waiter = service.list_waiters.try_acquire().map_err(|_| {
+        GatewayError::new(
+            ErrorKind::Overloaded,
+            "wake list commit wait capacity exceeded",
+        )
+    })?;
+    let waiting = pending
+        .into_iter()
+        .filter(|(id, _)| listed.contains(id))
+        .map(|(_, done)| done.cancelled_owned());
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "wake list cancelled")),
+        () = service.delivery_stop.cancelled() => Err(unavailable("wake service is stopping")),
+        result = tokio::time::timeout(PORT_DEADLINE, futures_util::future::join_all(waiting)) =>
+            result.map(|_| ()).map_err(|_| GatewayError::new(ErrorKind::TimedOut, "wake input accounting is still settling")),
+    }
 }
 
 fn encode_page(page: Vec<Trigger>, mut comma: bool) -> Result<Vec<u8>> {

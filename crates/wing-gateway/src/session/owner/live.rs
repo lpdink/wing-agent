@@ -9,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -35,6 +35,7 @@ use super::{
 use crate::session::{
     api::SessionListChange,
     http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes, event_resident_bytes_bounded},
+    wake_write::{Attempt, WakeWrite},
 };
 
 const INBOX_ITEMS: usize = 64;
@@ -356,6 +357,7 @@ impl State {
             InputCharge {
                 bytes,
                 wire_bytes: 0,
+                wake: None,
                 _lease: lease,
             },
         );
@@ -388,12 +390,42 @@ impl State {
         view.event
     }
 
-    fn remove_pending(&mut self, id: &str) {
+    fn settle_pending(&mut self, id: &str, outcome: Result<()>) {
         self.pending.shift_remove(id);
         if let Some(charge) = self.pending_charges.shift_remove(id) {
             self.pending_bytes -= charge.bytes;
             self.pending_wire_bytes -= charge.wire_bytes;
+            if let Some(wake) = charge.wake {
+                let _ = wake.reply.send(outcome);
+            }
         }
+    }
+
+    fn cancel_queued_wake(&mut self, request: &str) -> bool {
+        if self
+            .pending_charges
+            .get(request)
+            .is_none_or(|charge| charge.wake.is_none())
+        {
+            return false;
+        }
+        let Some(index) = self
+            .queue
+            .iter()
+            .position(|item| item.context.request_id == request)
+        else {
+            return false;
+        };
+        self.queue.remove(index);
+        self.settle_pending(
+            request,
+            Err(error(
+                ErrorKind::Cancelled,
+                "Wake canceled before input preparation",
+            )),
+        );
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     fn take_batch(&mut self) -> Vec<InboundMessage> {
@@ -411,14 +443,28 @@ impl State {
     pub(super) fn commit_preparing(&mut self) {
         let ids = std::mem::take(&mut self.preparing);
         for id in &ids {
-            self.remove_pending(id);
+            self.settle_pending(id, Ok(()));
         }
         self.remember(ids);
     }
 
+    pub(super) fn begin_wake_writes(&self, ids: &[String]) -> Vec<Attempt> {
+        ids.iter()
+            .filter_map(|id| {
+                self.pending_charges
+                    .get(id)?
+                    .wake
+                    .as_ref()?
+                    .write
+                    .as_ref()?
+                    .begin()
+            })
+            .collect()
+    }
+
     pub(super) fn commit_confirmed_inputs(&mut self, ids: Vec<String>) {
         for id in &ids {
-            self.remove_pending(id);
+            self.settle_pending(id, Ok(()));
         }
         self.preparing.retain(|id| !ids.contains(id));
         self.remember(ids);
@@ -436,7 +482,13 @@ impl State {
     fn drop_preparing(&mut self) -> Vec<String> {
         let dropped = std::mem::take(&mut self.preparing);
         for id in &dropped {
-            self.remove_pending(id);
+            self.settle_pending(
+                id,
+                Err(error(
+                    ErrorKind::Conflict,
+                    "Wake input was dropped before committing",
+                )),
+            );
         }
         dropped
     }
@@ -448,7 +500,13 @@ impl State {
             .map(|input| input.context.request_id)
             .collect();
         for id in &dropped {
-            self.remove_pending(id);
+            self.settle_pending(
+                id,
+                Err(error(
+                    ErrorKind::Conflict,
+                    "Wake input was dropped before committing",
+                )),
+            );
         }
         dropped
     }
@@ -667,6 +725,13 @@ pub(super) struct InputCharge {
     bytes: usize,
     wire_bytes: usize,
     _lease: OwnedSemaphorePermit,
+    wake: Option<WakeInput>,
+}
+
+struct WakeInput {
+    write: Option<Arc<WakeWrite>>,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Result<()>>,
 }
 
 pub(super) struct PendingView {
@@ -849,8 +914,32 @@ impl Batch {
                     .as_ref()
                     .is_some_and(|active| active.interrupted) =>
             {
+                let mut canceled = Vec::new();
                 for item in self.messages.drain(..).rev() {
-                    state.queue.push_front(item);
+                    let id = &item.context.request_id;
+                    if state
+                        .pending_charges
+                        .get(id)
+                        .and_then(|charge| charge.wake.as_ref())
+                        .is_some_and(|wake| wake.cancel.is_cancelled())
+                    {
+                        state.settle_pending(
+                            id,
+                            Err(error(
+                                ErrorKind::Cancelled,
+                                "Wake canceled before steer retry",
+                            )),
+                        );
+                        canceled.push(item.context.request_id);
+                    } else {
+                        state.queue.push_front(item);
+                    }
+                }
+                if !canceled.is_empty()
+                    && let Some(active) = &mut state.active
+                {
+                    canceled.reverse();
+                    active.prepend_preparing(canceled);
                 }
                 state.preparing.clear();
             }
@@ -947,6 +1036,7 @@ pub(super) struct Refresh {
 }
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
+pub(super) type WakeCommit = futures_util::future::BoxFuture<'static, Result<()>>;
 
 pub(super) struct WakeHandoff {
     event: Arc<Event>,
@@ -1842,6 +1932,48 @@ impl Live {
         );
     }
 
+    pub(super) fn wake_commit_receipt(
+        self: &Arc<Self>,
+        state: &mut State,
+        request: &str,
+        cancel: CancellationToken,
+        write: Option<Arc<WakeWrite>>,
+    ) -> WakeCommit {
+        let (reply, mut receipt) = oneshot::channel();
+        state
+            .pending_charges
+            .get_mut(request)
+            .expect("Wake was queued before receipt installation")
+            .wake = Some(WakeInput {
+            write,
+            cancel: cancel.clone(),
+            reply,
+        });
+        let request = request.to_owned();
+        let owner = Arc::downgrade(self);
+        Box::pin(async move {
+            let result = tokio::select! {
+                biased;
+                result = &mut receipt => result,
+                () = cancel.cancelled() => {
+                    if let Some(owner) = owner.upgrade()
+                        && owner.state.lock().unwrap().cancel_queued_wake(&request)
+                    {
+                        owner.report_dropped(&request, vec![request.clone()]);
+                        owner.notify_list();
+                    }
+                    receipt.await
+                }
+            };
+            result.map_err(|_| {
+                error(
+                    ErrorKind::Unavailable,
+                    "Wake input owner closed before settlement",
+                )
+            })?
+        })
+    }
+
     pub(super) fn wake_state(&self) -> WakeSessionState {
         let state = self.state.lock().unwrap();
         let running = !state.closing
@@ -2321,7 +2453,13 @@ impl Live {
         if state.fenced {
             dropped.extend(state.drop_queue());
             for id in state.preparing.clone() {
-                state.remove_pending(&id);
+                state.settle_pending(
+                    &id,
+                    Err(error(
+                        ErrorKind::WriteUncertain,
+                        "Wake input commit could not be confirmed",
+                    )),
+                );
             }
         }
         state.asks.clear();

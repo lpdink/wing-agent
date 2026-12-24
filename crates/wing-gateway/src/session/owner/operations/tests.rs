@@ -2505,6 +2505,54 @@ async fn restore_notifies_list_with_final_activity_and_keeps_confirmed_move_on_w
 
 #[cfg(unix)]
 #[tokio::test]
+async fn session_list_reopens_changed_cuts_but_surfaces_persistent_failure() {
+    let cancel = CancellationToken::new();
+    for kind in [ErrorKind::Conflict, ErrorKind::HistoryChanged] {
+        let mut attempts = 0;
+        let status = read_list_cut(&cancel, || {
+            attempts += 1;
+            if attempts == 1 {
+                return std::future::ready(Err(error(
+                    kind,
+                    "the list read crossed a storage update",
+                )));
+            }
+            std::future::ready(Ok(SessionStatus::Working))
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, SessionStatus::Working);
+        assert_eq!(attempts, 2);
+    }
+
+    for (kind, expected_attempts) in [(ErrorKind::Conflict, 2), (ErrorKind::Unavailable, 1)] {
+        let mut attempts = 0;
+        let failure = read_list_cut(&cancel, || {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(error(kind, "persistent list read failure")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failure.kind, kind);
+        assert_eq!(attempts, expected_attempts);
+    }
+
+    let mut attempts = 0;
+    let interrupted = read_list_cut(&cancel, || {
+        attempts += 1;
+        cancel.cancel();
+        std::future::ready(Err::<(), _>(error(
+            ErrorKind::Conflict,
+            "metadata changed during cancellation",
+        )))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(interrupted.kind, ErrorKind::Cancelled);
+    assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
 async fn active_and_full_lists_keep_the_memory_owner_when_disk_is_unavailable() {
     let f = Fixture::open(json!({})).await;
     let sessions = f.sessions();

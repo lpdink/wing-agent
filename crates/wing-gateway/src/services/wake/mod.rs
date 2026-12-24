@@ -2,6 +2,7 @@ mod archive;
 mod dispatch;
 mod envelope;
 mod operations;
+mod receipt;
 mod routes;
 mod spec;
 mod store;
@@ -41,6 +42,7 @@ const EVENT_BYTES: usize = 512 * 1024;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const CONTROL_LIMIT: usize = 64;
 const CONTROL_WORKERS: usize = 8;
+const SETTLEMENT_WORKERS: usize = 16;
 const LOSS_LIMIT: usize = 256;
 const STALL_LIMIT: usize = 4096;
 const MAX_SESSION_ID_BYTES: usize = 128;
@@ -141,6 +143,7 @@ struct PendingCreate {
 }
 
 struct InFlight {
+    write: Option<Arc<crate::session::wake_write::WakeWrite>>,
     source: Option<String>,
     target: String,
     events: String,
@@ -309,10 +312,12 @@ pub struct WakeService {
     event_bytes: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     operations: Operations,
+    settlements: Semaphore,
     timers_changed: Notify,
     losses_changed: Notify,
     activity: Arc<Activity>,
     listing: Arc<Semaphore>,
+    list_waiters: Semaphore,
     metrics: Metrics,
 }
 
@@ -340,10 +345,12 @@ pub fn new_wake(_config: Arc<dyn ConfigSource>, db: Arc<dyn Database>) -> Result
         event_bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
         requests: Arc::new(Semaphore::new(CONTROL_LIMIT)),
         operations: Operations::default(),
+        settlements: Semaphore::new(SETTLEMENT_WORKERS),
         timers_changed: Notify::new(),
         losses_changed: Notify::new(),
         activity: Arc::default(),
         listing: Arc::new(Semaphore::new(4)),
+        list_waiters: Semaphore::new(32),
         metrics: Metrics::default(),
     }))
 }

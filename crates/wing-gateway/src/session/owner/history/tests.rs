@@ -28,7 +28,7 @@ async fn session_large_batches_use_one_confirmed_append_in_both_backends() {
                 })
                 .collect();
             history.verify_physical(&cancel).await.unwrap();
-            let (result, fenced) = history.append(records, &cancel).await;
+            let (result, fenced) = history.append(records, &cancel, || {}).await;
             result.unwrap();
             assert!(!fenced);
             history.confirm_physical(true).await.unwrap();
@@ -63,7 +63,7 @@ async fn session_physical_history_verification_rejects_inode_swap_and_truncation
         let history = StorageHistory::new(storage.clone(), SessionBackend::File, entry);
         history.capture(&cancel).await.unwrap();
         let first = object(json!({"uuid":"first","role":"user","content":"hello"}));
-        history.append(vec![first], &cancel).await.0.unwrap();
+        history.append(vec![first], &cancel, || {}).await.0.unwrap();
         history.confirm_physical(true).await.unwrap();
         history.verify_physical(&cancel).await.unwrap();
         let file = sessions.join(id).join("history.jsonl");
