@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io::{self, Write},
     sync::Arc,
     time::Duration,
@@ -10,7 +10,6 @@ use axum::{
     http::StatusCode,
 };
 use futures_util::StreamExt;
-use indexmap::IndexSet;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_util::sync::DropGuard;
@@ -275,7 +274,13 @@ pub(super) async fn unsubscribe(
 
 #[derive(Default)]
 struct Dirty {
-    ids: IndexSet<String>,
+    ids: VecDeque<String>,
+    seen: HashSet<String>,
+    archive: bool,
+}
+
+struct Batch {
+    ids: Vec<String>,
     archive: bool,
 }
 
@@ -283,7 +288,9 @@ impl Dirty {
     fn accept(&mut self, change: Option<crate::boundary::Result<SessionListChange>>) -> bool {
         match change {
             Some(Ok(SessionListChange::Changed(id))) => {
-                self.ids.insert(id);
+                if self.seen.insert(id.clone()) {
+                    self.ids.push_back(id);
+                }
                 true
             }
             Some(Ok(SessionListChange::ArchiveChanged)) => {
@@ -306,7 +313,7 @@ impl Dirty {
 async fn next_batch(
     changes: &mut ResultStream<SessionListChange>,
     pending: &mut Dirty,
-) -> Option<Dirty> {
+) -> Option<Batch> {
     if pending.ids.is_empty() && !pending.archive {
         if !pending.accept(changes.next().await) {
             return None;
@@ -321,11 +328,33 @@ async fn next_batch(
             }
         }
     }
-    let count = pending.ids.len().min(ROWS_PER_BATCH);
-    Some(Dirty {
-        ids: pending.ids.drain(..count).collect(),
+    let mut ids = Vec::new();
+    for _ in 0..ROWS_PER_BATCH {
+        let Some(id) = pending.ids.pop_front() else {
+            break;
+        };
+        pending.seen.remove(&id);
+        ids.push(id);
+    }
+    Some(Batch {
+        ids,
         archive: std::mem::take(&mut pending.archive),
     })
+}
+
+async fn collect_during<T>(
+    changes: &mut ResultStream<SessionListChange>,
+    pending: &mut Dirty,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return Some(result),
+            change = changes.next() => if !pending.accept(change) { return None; },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -338,14 +367,14 @@ struct Delta {
 async fn resolve(
     sessions: &dyn SessionHttp,
     visible: &mut HashSet<String>,
-    dirty: Dirty,
+    batch: Batch,
     cancel: &CancellationToken,
 ) -> crate::boundary::Result<Delta> {
     let mut delta = Delta {
-        archive: dirty.archive,
+        archive: batch.archive,
         ..Delta::default()
     };
-    for id in dirty.ids {
+    for id in batch.ids {
         match sessions.list_row(&id, cancel).await? {
             Some(row) => {
                 visible.insert(row.id.clone());
@@ -378,13 +407,14 @@ fn frames(
                 () = scan.reset.cancelled() => break,
                 batch = next_batch(&mut changes, &mut pending) => batch,
             };
-            let Some(dirty) = dirty else { break; };
+            let Some(batch) = dirty else { break; };
             let delta = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 () = scan.reset.cancelled() => break,
-                result = resolve(sessions.as_ref(), &mut visible, dirty, cancel) => result,
+                result = collect_during(&mut changes, &mut pending, resolve(sessions.as_ref(), &mut visible, batch, cancel)) => result,
             };
+            let Some(delta) = delta else { break; };
             let delta = match delta {
                 Ok(delta) => delta,
                 Err(error) => {
@@ -398,9 +428,9 @@ fn frames(
                 biased;
                 () = cancel.cancelled() => return,
                 () = scan.reset.cancelled() => break,
-                result = encoded => result,
+                result = collect_during(&mut changes, &mut pending, encoded) => result,
             };
-            let Ok((batch, complete)) = result else { break; };
+            let Some(Ok((batch, complete))) = result else { break; };
             for frame in batch {
                 if cancel.is_cancelled() { return; }
                 if scan.reset.is_cancelled() { break 'delivery; }

@@ -70,6 +70,7 @@ pub(super) struct Owner {
     pub(super) interrupt: Mutex<Vec<String>>,
     pub(super) subscribe_inputs: Mutex<Vec<(SessionSubscription, CancellationToken)>>,
     pub(super) subscribe_gate: Mutex<Option<Arc<Gate>>>,
+    pub(super) refresh_taken: Arc<Notify>,
     pub(super) resolve_gate: Mutex<Option<Arc<Gate>>>,
     pub(super) get_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) get_calls: AtomicUsize,
@@ -107,6 +108,7 @@ impl Default for Owner {
             interrupt: Mutex::default(),
             subscribe_inputs: Mutex::default(),
             subscribe_gate: Mutex::default(),
+            refresh_taken: Arc::default(),
             resolve_gate: Mutex::default(),
             get_gates: Mutex::default(),
             get_calls: AtomicUsize::new(0),
@@ -204,6 +206,13 @@ impl Owner {
         let _ = self.events_for(sid).send(event(sid, kind));
     }
 
+    pub(super) fn emit_with_fields(&self, sid: &str, kind: &str, request: &str, fields: Value) {
+        let mut event = event(sid, kind);
+        event.request_id = request.to_owned();
+        event.fields = doc(fields);
+        self.events_for(sid).send(event).unwrap();
+    }
+
     pub(super) fn emit_snapshot(&self, sid: &str, kind: &str) {
         self.events_for(sid)
             .send(large_snapshot(sid, kind))
@@ -284,6 +293,7 @@ impl SessionPort for Owner {
         if let Some(gate) = gate {
             gate.hold().await;
         }
+        let refresh_taken = self.refresh_taken.clone();
         let live = BroadcastStream::new(receiver).filter_map(move |item| {
             let selected = match item {
                 Ok(event)
@@ -291,6 +301,9 @@ impl SessionPort for Owner {
                         .as_ref()
                         .is_none_or(|kinds| kinds.contains(&event.kind)) =>
                 {
+                    if event.kind == "session_history_refreshed" {
+                        refresh_taken.notify_one();
+                    }
                     Some(Ok(event))
                 }
                 Ok(_) => None,

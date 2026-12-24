@@ -276,3 +276,6 @@ pub(super) fn parse_int_text(value: &str) -> Option<i64> {
     };
     value.parse().ok()
 }
+
+#[cfg(test)]
+mod tests;

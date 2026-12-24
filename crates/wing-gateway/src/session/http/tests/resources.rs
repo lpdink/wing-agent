@@ -307,17 +307,7 @@ async fn assert_large_socket_snapshot(peer: &mut Peer, kind: &str) {
 #[tokio::test]
 async fn session_http_large_replay_and_refresh_ack_and_keep_wire_order() {
     let owner = Arc::new(Owner::default());
-    let (ws, registry) = crate::platform::ws::new(crate::platform::ws::Dependencies {
-        authenticate: Arc::new(|_, _| Ok(false)),
-        sessions: Some(owner.clone()),
-        tool_hosts: None,
-    });
-    let live = LiveServer::start(routes(owner.clone(), registry).merge(ws)).await;
-    let (mut peer, _) =
-        tokio_tungstenite::connect_async(format!("ws://{}/ws?client_id=client", live.address))
-            .await
-            .unwrap();
-    assert_eq!(ws_frame(&mut peer).await["type"], "connected");
+    let (live, mut peer) = websocket_session(&owner).await;
     for replay in [true, false] {
         let body = json!({"session_id":"wire-replay", "replay":replay}).to_string();
         assert_eq!(
@@ -374,4 +364,221 @@ async fn session_http_passes_large_replay_and_refresh_to_the_registry() {
     assert_snapshot_content(&refresh.fields["messages"], LARGE_HISTORY_BYTES);
     assert_eq!(next(&mut events).await.kind, "text");
     live.close().await;
+}
+
+#[tokio::test]
+async fn session_http_large_chunked_body_requires_a_json_content_type() {
+    let harness = Harness::new();
+    let live = harness.serve().await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(LIMIT)
+        .build()
+        .unwrap();
+    let content = bytes::Bytes::from(vec![b'x'; 16 * 1024 * 1024 + 1]);
+    for (mime, expected) in [(None, 422), (Some("application/vnd.wing+json"), 200)] {
+        let chunks = [
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                b"{\"session_id\":\"wire-review\",\"request_id\":\"chunked\",\"content\":\"",
+            )),
+            Ok(content.clone()),
+            Ok(bytes::Bytes::from_static(b"\"}")),
+        ];
+        let mut request = http
+            .post(format!("http://{}/api/session/send", live.address))
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                chunks,
+            )));
+        if let Some(mime) = mime {
+            request = request.header("content-type", mime);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        let body: Value = response.json().await.unwrap();
+        let posts = harness.owner.posts.lock().unwrap();
+        if mime.is_none() {
+            assert!(posts.is_empty());
+            assert_eq!(
+                body,
+                json!({"error":"validation_error","detail":"Input should be a valid dictionary or object to extract fields from"})
+            );
+        } else {
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].content.as_bytes(), content.as_ref());
+            assert_eq!(body, json!({"ok":true,"request_id":"chunked"}));
+        }
+    }
+    live.close().await;
+}
+
+#[tokio::test]
+async fn session_http_large_invalid_tag_body_returns_every_validation_error() {
+    let harness = Harness::new();
+    let live = harness.serve().await;
+    let input = format!(
+        r#"{{"session_id":"wire-review","add":[{}0],"remove":false}}"#,
+        "0,".repeat(65_536)
+    );
+    let (status, body) = live.call(Method::POST, "tag", Some(&input), None).await;
+    assert_eq!(status, 422);
+    assert_eq!(body["error"], "validation_error");
+    let details = body["detail"].as_str().unwrap();
+    let (entries, tail) = details.rsplit_once("; ").unwrap();
+    assert_eq!(tail, "Input should be a valid list");
+    assert!(
+        entries
+            .split("; ")
+            .all(|entry| entry == "Input should be a valid string")
+    );
+    assert_eq!(entries.split("; ").count(), 65_537);
+    live.close().await;
+}
+
+#[tokio::test]
+async fn session_http_refresh_deduplicates_only_the_committed_tools_over_ws() {
+    let owner = Arc::new(Owner::default());
+    let (live, mut peer) = websocket_session(&owner).await;
+    let body = r#"{"session_id":"refresh","replay":true,"kinds":["session_history_refreshed","tool_result_turn"]}"#;
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(body), Some("client"))
+            .await
+            .0,
+        200
+    );
+    for kind in ["sync_session", "session_init", "context_stats"] {
+        assert_eq!(ws_frame(&mut peer).await["type"], kind);
+    }
+    let stamp = "2026-01-01T00:00:00.012345";
+    owner.emit_with_fields("refresh", "session_history_refreshed", "refresh", json!({"messages":[
+        {"role":"assistant","ts":stamp}, {"role":"tool","tool_call_id":"A"}, {"role":"tool","tool_call_id":"B"}
+    ]}));
+    assert_eq!(
+        ws_frame(&mut peer).await["type"],
+        "session_history_refreshed"
+    );
+    owner.emit_with_fields("refresh", "assistant_turn", "paired", json!({"ts":stamp}));
+    owner.emit_with_fields(
+        "refresh",
+        "tool_result_turn",
+        "paired",
+        json!({"tool_use_id":"A", "content":"already committed"}),
+    );
+    owner.emit_with_fields(
+        "refresh",
+        "tool_result_turn",
+        "other",
+        json!({"tool_use_id":"A", "content":"another request"}),
+    );
+    let unrelated = ws_frame(&mut peer).await;
+    assert_eq!(unrelated["type"], "tool_result_turn");
+    assert_eq!(unrelated["request_id"], "other");
+    owner.emit_with_fields(
+        "refresh",
+        "tool_result_turn",
+        "paired",
+        json!({"tool_use_id":"A", "content":"second occurrence"}),
+    );
+    let repeated_id = ws_frame(&mut peer).await;
+    assert_eq!(repeated_id["type"], "tool_result_turn");
+    assert_eq!(repeated_id["content"], "second occurrence");
+    owner.emit_with_fields(
+        "refresh",
+        "tool_result_turn",
+        "paired",
+        json!({"tool_use_id":"B", "content":"already committed"}),
+    );
+    owner.emit_with_fields(
+        "refresh",
+        "tool_result_turn",
+        "paired",
+        json!({"tool_use_id":"new", "content":"next event"}),
+    );
+    assert_eq!(ws_frame(&mut peer).await["tool_use_id"], "new");
+    peer.close(None).await.unwrap();
+    live.close().await;
+}
+
+async fn websocket_session(owner: &Arc<Owner>) -> (LiveServer, Peer) {
+    let (ws, registry) = crate::platform::ws::new(crate::platform::ws::Dependencies {
+        authenticate: Arc::new(|_, _| Ok(false)),
+        sessions: Some(owner.clone()),
+        tool_hosts: None,
+    });
+    let live = LiveServer::start(routes(owner.clone(), registry).merge(ws)).await;
+    let (mut peer, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws?client_id=client", live.address))
+            .await
+            .unwrap();
+    assert_eq!(ws_frame(&mut peer).await["type"], "connected");
+    (live, peer)
+}
+
+#[test]
+fn session_http_rebind_cancels_queued_refresh_before_old_stream_can_publish() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let owner = Arc::new(Owner::default());
+            let (live, mut peer) = websocket_session(&owner).await;
+            let live = Arc::new(live);
+            let first = r#"{"session_id":"refresh","replay":true}"#;
+            assert_eq!(
+                live.call(Method::POST, "subscribe", Some(first), Some("client"))
+                    .await
+                    .0,
+                200
+            );
+            for kind in ["sync_session", "session_init", "context_stats"] {
+                assert_eq!(ws_frame(&mut peer).await["type"], kind);
+            }
+            let gate = Arc::new(Gate::default());
+            *owner.subscribe_gate.lock().unwrap() = Some(gate.clone());
+            let replacement = r#"{"session_id":"refresh","replay":false,"kinds":["text"]}"#;
+            let server = live.clone();
+            let replacing = entered(&gate, async move {
+                server
+                    .call(Method::POST, "subscribe", Some(replacement), Some("client"))
+                    .await
+            })
+            .await;
+            let (parked, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                parked.send(()).unwrap();
+                held.recv_timeout(LIMIT).unwrap();
+            });
+            timeout(LIMIT, ready).await.unwrap().unwrap();
+            owner.emit_with_fields(
+                "refresh",
+                "session_history_refreshed",
+                "retired",
+                json!({"messages":[]}),
+            );
+            timeout(LIMIT, owner.refresh_taken.notified())
+                .await
+                .unwrap();
+            assert!(!blocker.is_finished());
+            gate.release.notify_one();
+            assert_eq!(
+                timeout(LIMIT, replacing).await.unwrap().unwrap(),
+                (200, json!({"ok":true}))
+            );
+            {
+                let inputs = owner.subscribe_inputs.lock().unwrap();
+                assert!(inputs[0].1.is_cancelled());
+                assert!(!inputs[1].1.is_cancelled());
+            }
+            assert!(!blocker.is_finished());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(ws_frame(&mut peer).await["type"], "session_init");
+            assert_eq!(ws_frame(&mut peer).await["type"], "context_stats");
+            owner.emit("refresh", "text");
+            assert_eq!(ws_frame(&mut peer).await["type"], "text");
+            peer.close(None).await.unwrap();
+            Arc::try_unwrap(live).ok().unwrap().close().await;
+        });
 }

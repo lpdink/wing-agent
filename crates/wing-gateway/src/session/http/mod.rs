@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 
@@ -84,7 +83,6 @@ fn router(state: HttpState) -> Router {
             "/api/session/archive",
             get(routes::archives).post(routes::archive),
         )
-        .layer(DefaultBodyLimit::disable())
         .method_not_allowed_fallback(wire::method_not_allowed)
         .with_state(state)
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -95,14 +95,21 @@ pub(super) struct ListScan {
 #[derive(Default)]
 struct Ordinary {
     order: u64,
-    pending: HashMap<u64, Pending>,
+    pending: BTreeMap<u64, Pending>,
     applied: HashMap<String, u64>,
-    active: HashMap<String, CancellationToken>,
+    fences: BTreeMap<u64, String>,
+    active: HashMap<String, Active>,
 }
 
 struct Pending {
     requested_sid: String,
     binding: bool,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+struct Active {
+    order: u64,
     cancel: CancellationToken,
 }
 
@@ -143,11 +150,44 @@ impl Bindings {
 }
 
 impl Ordinary {
-    fn prune(&mut self) {
-        self.active.retain(|_, stream| !stream.is_cancelled());
+    fn record_fence(&mut self, canonical: &str, order: u64) {
+        if let Some(previous) = self.applied.insert(canonical.to_owned(), order) {
+            self.fences.remove(&previous);
+        }
+        self.fences.insert(order, canonical.to_owned());
+    }
+
+    fn prune_fences(&mut self) {
         // An unresolved alias can still name any SID with a newer applied change.
-        let oldest_pending = self.pending.keys().copied().min().unwrap_or(u64::MAX);
-        self.applied.retain(|_, order| *order > oldest_pending);
+        let oldest = self
+            .pending
+            .first_key_value()
+            .map_or(u64::MAX, |(order, _)| *order);
+        while self
+            .fences
+            .first_key_value()
+            .is_some_and(|(order, _)| *order <= oldest)
+        {
+            let (_, canonical) = self.fences.pop_first().unwrap();
+            self.applied.remove(&canonical);
+        }
+    }
+}
+
+async fn retire_active(bindings: Weak<Bindings>, canonical: String, active: Active) {
+    active.cancel.cancelled().await;
+    if let Some(bindings) = bindings.upgrade() {
+        let mut state = bindings
+            .ordinary
+            .lock()
+            .expect("session bindings lock poisoned");
+        if state
+            .active
+            .get(&canonical)
+            .is_some_and(|current| current.order == active.order)
+        {
+            state.active.remove(&canonical);
+        }
     }
 }
 
@@ -172,25 +212,33 @@ impl Change {
                 .get(canonical)
                 .is_some_and(|order| *order > self.order)
         {
-            state.prune();
+            state.prune_fences();
             return Ok(false);
         }
         if let Err(error) = action() {
-            state.prune();
+            state.prune_fences();
             return Err(error);
         }
         let previous = if bind {
-            state.active.insert(canonical.to_owned(), operation.cancel)
+            let active = Active {
+                order: self.order,
+                cancel: operation.cancel,
+            };
+            tokio::spawn(retire_active(
+                Arc::downgrade(&self.bindings),
+                canonical.to_owned(),
+                active.clone(),
+            ));
+            state.active.insert(canonical.to_owned(), active)
         } else {
             state.active.remove(canonical)
         };
         if let Some(previous) = previous {
-            previous.cancel();
+            previous.cancel.cancel();
         }
         if !bind {
-            for (order, pending) in &state.pending {
-                if *order < self.order
-                    && pending.binding
+            for (_, pending) in state.pending.range(..self.order) {
+                if pending.binding
                     && (pending.requested_sid == operation.requested_sid
                         || pending.requested_sid == canonical)
                 {
@@ -198,8 +246,8 @@ impl Change {
                 }
             }
         }
-        state.applied.insert(canonical.to_owned(), self.order);
-        state.prune();
+        state.record_fence(canonical, self.order);
+        state.prune_fences();
         Ok(true)
     }
 }
@@ -213,7 +261,7 @@ impl Drop for Change {
             .expect("session bindings lock poisoned");
         if let Some(operation) = state.pending.remove(&self.order) {
             operation.cancel.cancel();
-            state.prune();
+            state.prune_fences();
         }
     }
 }

@@ -4,11 +4,11 @@ use axum::{
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use http_body_util::BodyExt;
 use serde::Serialize;
-use tokio_util::sync::DropGuard;
+use tokio_util::{sync::DropGuard, task::AbortOnDropHandle};
 
-use super::HttpState;
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError};
 
 pub(super) type HttpResult<T = Response> = Result<T, HttpError>;
@@ -229,7 +229,7 @@ impl<S: Sync> FromRequestParts<S> for ClientId {
 pub(super) struct Body<T>(pub(super) T);
 
 fn is_json(headers: &HeaderMap) -> bool {
-    headers.get(header::CONTENT_TYPE).is_none_or(|header| {
+    headers.get(header::CONTENT_TYPE).is_some_and(|header| {
         header
             .to_str()
             .ok()
@@ -242,36 +242,45 @@ fn is_json(headers: &HeaderMap) -> bool {
     })
 }
 
-impl<T: super::dto::Input + Send + 'static> FromRequest<HttpState> for Body<T> {
-    type Rejection = HttpError;
+impl<T: super::dto::Input + Send + 'static, S: Sync> FromRequest<S> for Body<T> {
+    type Rejection = Response;
 
-    async fn from_request(request: Request, state: &HttpState) -> HttpResult<Self> {
+    async fn from_request(request: Request, _: &S) -> Result<Self, Self::Rejection> {
         let json = is_json(request.headers());
-        let bytes = Bytes::from_request(request, state)
-            .await
-            .map_err(|_| HttpError::bad("There was an error parsing the body"))?;
-        if bytes.is_empty() || bytes.as_ref() == b"null" {
-            return Err(HttpError::validation("Field required"));
-        }
-        if !json {
-            return Err(HttpError::validation(
-                "Input should be a valid dictionary or object to extract fields from",
-            ));
-        }
-        if bytes.len() > 64 * 1024 {
-            return offload(move || super::dto::decode(&bytes)).await?.map(Self);
-        }
-        super::dto::decode(&bytes).map(Self)
+        let collected =
+            request.into_body().collect().await.map_err(|_| {
+                HttpError::bad("There was an error parsing the body").into_response()
+            })?;
+        offload(move || {
+            extract_json(collected.aggregate(), json).map_err(IntoResponse::into_response)
+        })
+        .await
+        .map_err(IntoResponse::into_response)?
     }
+}
+
+fn extract_json<T: super::dto::Input>(mut body: impl Buf, json: bool) -> HttpResult<Body<T>> {
+    let size = body.remaining();
+    if size == 0 {
+        return Err(HttpError::validation("Field required"));
+    }
+    if !json {
+        return Err(HttpError::validation(
+            "Input should be a valid dictionary or object to extract fields from",
+        ));
+    }
+    super::dto::decode(&body.copy_to_bytes(size)).map(Body)
 }
 
 pub(super) async fn offload<T: Send + 'static>(
     task: impl FnOnce() -> T + Send + 'static,
 ) -> HttpResult<T> {
-    tokio::task::spawn_blocking(task).await.map_err(|error| {
-        tracing::error!(%error, "Session encoding task failed");
-        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-    })
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(task))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Session encoding task failed");
+            HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+        })
 }
 
 pub(super) fn encode(value: &impl Serialize) -> HttpResult<Vec<u8>> {

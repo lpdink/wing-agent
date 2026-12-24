@@ -25,8 +25,8 @@ async fn session_http_connection_binding_state_removes_only_closed_instance() {
     assert!(table.lock().unwrap().contains_key(&current));
 }
 
-#[test]
-fn session_http_ordinary_binding_fences_follow_unresolved_changes() {
+#[tokio::test]
+async fn session_http_ordinary_binding_fences_follow_unresolved_changes() {
     let bindings = Arc::new(Bindings::default());
     let closed = CancellationToken::new();
     let pending: Vec<_> = (0..65)
@@ -56,5 +56,46 @@ fn session_http_ordinary_binding_fences_follow_unresolved_changes() {
             .apply("sid-0", true, || panic!("obsolete change applied"))
             .unwrap()
     );
-    assert!(bindings.ordinary.lock().unwrap().applied.is_empty());
+    let state = bindings.ordinary.lock().unwrap();
+    assert!(state.applied.is_empty());
+    assert!(state.fences.is_empty());
+}
+
+#[tokio::test]
+async fn session_http_retiring_old_stream_preserves_replacement() {
+    let bindings = Arc::new(Bindings::default());
+    let closed = CancellationToken::new();
+    let first = bindings.begin("held", true, &closed);
+    let old_cancel = first.cancel.clone();
+    let old_order = first.order;
+    assert!(first.apply("held", true, || Ok(())).unwrap());
+    let next = bindings.begin("alias", true, &closed);
+    let next_cancel = next.cancel.clone();
+    let next_order = next.order;
+    assert!(next.apply("held", true, || Ok(())).unwrap());
+    assert!(old_cancel.is_cancelled());
+    retire_active(
+        Arc::downgrade(&bindings),
+        "held".to_owned(),
+        Active {
+            order: old_order,
+            cancel: old_cancel,
+        },
+    )
+    .await;
+    assert_eq!(
+        bindings.ordinary.lock().unwrap().active["held"].order,
+        next_order
+    );
+    next_cancel.cancel();
+    retire_active(
+        Arc::downgrade(&bindings),
+        "held".to_owned(),
+        Active {
+            order: next_order,
+            cancel: next_cancel,
+        },
+    )
+    .await;
+    assert!(bindings.ordinary.lock().unwrap().active.is_empty());
 }

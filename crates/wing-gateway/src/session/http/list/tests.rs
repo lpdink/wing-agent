@@ -83,7 +83,7 @@ async fn session_http_list_coalesces_duplicate_notices_and_drains_spillover_in_o
     let mut pending = Dirty::default();
     let first = next_batch(&mut stream, &mut pending).await.unwrap();
     assert_eq!(
-        first.ids.into_iter().collect::<Vec<_>>(),
+        first.ids,
         (0..ROWS_PER_BATCH)
             .map(|i| format!("sid-{i}"))
             .collect::<Vec<_>>()
@@ -93,6 +93,35 @@ async fn session_http_list_coalesces_duplicate_notices_and_drains_spillover_in_o
         .now_or_never()
         .unwrap()
         .unwrap();
-    assert_eq!(second.ids.into_iter().collect::<Vec<_>>(), ["sid-8"]);
+    assert_eq!(second.ids, ["sid-8"]);
     assert!(!second.archive);
+}
+
+#[tokio::test]
+async fn session_http_list_collects_during_a_held_projection() {
+    use futures_util::FutureExt;
+    use tokio::sync::{mpsc, oneshot};
+
+    let (send, receive) = mpsc::unbounded_channel();
+    let mut changes: ResultStream<SessionListChange> = Box::pin(
+        tokio_stream::wrappers::UnboundedReceiverStream::new(receive),
+    );
+    let (finish, projection) = oneshot::channel();
+    let mut pending = Dirty::default();
+    {
+        let collect = collect_during(&mut changes, &mut pending, projection);
+        tokio::pin!(collect);
+        send.send(Ok(SessionListChange::Changed("new".to_owned())))
+            .unwrap();
+        send.send(Ok(SessionListChange::ArchiveChanged)).unwrap();
+        assert!((&mut collect).now_or_never().is_none());
+        finish.send(()).unwrap();
+        collect.await.unwrap().unwrap();
+    }
+    let next = next_batch(&mut changes, &mut pending)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.ids, ["new"]);
+    assert!(next.archive);
 }

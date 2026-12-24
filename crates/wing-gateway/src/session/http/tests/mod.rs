@@ -27,7 +27,7 @@ mod ports;
 mod resources;
 use ports::{Gate, Notice, Owner, Registry, TOKEN};
 
-const LIMIT: Duration = Duration::from_secs(5);
+pub(super) const LIMIT: Duration = Duration::from_secs(5);
 
 struct Harness {
     router: Router,
@@ -75,14 +75,14 @@ impl Harness {
     }
 }
 
-struct LiveServer {
-    address: SocketAddr,
+pub(super) struct LiveServer {
+    pub(super) address: SocketAddr,
     stop: CancellationToken,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 impl LiveServer {
-    async fn start(router: Router) -> Self {
+    pub(super) async fn start(router: Router) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -93,7 +93,7 @@ impl LiveServer {
             task: Some(task),
         }
     }
-    async fn close(mut self) {
+    pub(super) async fn close(mut self) {
         self.stop.cancel();
         timeout(LIMIT, self.task.as_mut().unwrap())
             .await
