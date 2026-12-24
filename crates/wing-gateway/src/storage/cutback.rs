@@ -11,6 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+#[expect(
+    clippy::duplicate_mod,
+    reason = "reuse the Memory owner's frozen SQL constants in offline storage inspection"
+)]
 #[path = "../services/memory/schema_sql.rs"]
 mod memory_schema;
 
