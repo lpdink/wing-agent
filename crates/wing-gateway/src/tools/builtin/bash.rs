@@ -99,11 +99,11 @@ pub(super) async fn execute(
                 rejected(format!("[exit code: -1]\nError executing command: {error}"))
             }
         })?;
-    let cut = cancel.child_token();
+    let drain_ended = CancellationToken::new();
     let drains = async {
         tokio::join!(
-            pump(stdout, limits, &*state.spills, &cut),
-            pump(stderr, limits, &*state.spills, &cut),
+            pump(stdout, limits, &*state.spills, cancel, &drain_ended),
+            pump(stderr, limits, &*state.spills, cancel, &drain_ended),
         )
     };
     let (finished, measured) = oneshot::channel();
@@ -127,7 +127,7 @@ pub(super) async fn execute(
                 let drained = match time::timeout(grace, &mut drains).await {
                     Ok(drained) => drained,
                     Err(_) => {
-                        cut.cancel();
+                        drain_ended.cancel();
                         drains.await
                     }
                 };
@@ -180,10 +180,10 @@ pub(super) async fn execute(
 pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> bool {
     patterns.and_then(Value::as_array).into_iter().flatten().any(|value| {
         let Some(pattern) = value.as_str() else { return false; };
-        if pattern.len() > 4096 { return false; }
         if !pattern.contains(['.', '^', '$', '*', '+', '?', '{', '}', '[', ']', '\\', '|', '(', ')']) {
             return command.contains(pattern);
         }
+        if pattern.len() > 4096 { return false; }
         if command.bytes().any(|byte| (0x1c..=0x1f).contains(&byte)) {
             return false;
         }
@@ -706,6 +706,7 @@ async fn pump(
     limits: Limits,
     spills: &dyn SpillStore,
     cancel: &CancellationToken,
+    drain_ended: &CancellationToken,
 ) -> Capture {
     let mut capture = Capture {
         limits,
@@ -726,12 +727,21 @@ async fn pump(
                 break;
             }
             read = stream.read(&mut bytes[carried..]) => read,
+            _ = drain_ended.cancelled() => {
+                capture.pipe_error = Some("pipe drain cancelled or timed out".into());
+                break;
+            }
         };
         match read {
             Ok(0) => break,
+            Ok(_) if drain_ended.is_cancelled() => {
+                capture.pipe_error = Some("pipe drain cancelled or timed out".into());
+                break;
+            }
             Ok(read) => {
                 let total = carried + read;
                 let end = complete_utf8(&bytes[..total]);
+                // The drain deadline can end further reads while these bytes are being persisted.
                 capture
                     .add(&String::from_utf8_lossy(&bytes[..end]), spills, cancel)
                     .await;

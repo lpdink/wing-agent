@@ -9,10 +9,10 @@ use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-use crate::boundary::{Shutdown, config::Paths, storage::SessionStore, tools::ToolHosts};
+use crate::boundary::{config::Paths, storage::SessionStore, tools::ToolHosts};
 use crate::storage::Storage;
 
-use super::super::tests::{Settings, channel, json_response, request, response, uri};
+use super::super::tests::{Fixture, Settings, channel, json_response, request, response, uri};
 use super::*;
 
 const FILES: &str = "/api/session/files?session_id=fixture&name=data.bin";
@@ -456,9 +456,11 @@ fn disk_media_probe_rejects_missing_directories_and_replaced_symlinks() {
 
 #[tokio::test]
 async fn shutdown_releases_a_tool_registration_still_receiving_its_body() {
-    let (_dir, storage, state) = setup().await;
+    use crate::boundary::Shutdown;
+
+    let (fixture, tools) = Fixture::integrated();
     let (writer, _queue) = channel(1);
-    state.host.attach("sdk", writer).unwrap();
+    tools.attach("sdk", writer).unwrap();
     let (ready, polled) = tokio::sync::oneshot::channel();
     let body = Body::from_stream(futures_util::stream::once(async {
         ready.send(()).unwrap();
@@ -468,19 +470,21 @@ async fn shutdown_releases_a_tool_registration_still_receiving_its_body() {
     registration
         .headers_mut()
         .insert("x-client-id", "sdk".parse().unwrap());
-    let task = tokio::spawn(router(state.clone()).oneshot(registration));
+    let task = tokio::spawn(fixture.router.clone().oneshot(registration));
     tokio::time::timeout(Duration::from_secs(2), polled)
         .await
         .unwrap()
         .unwrap();
     assert!(!task.is_finished());
-    state.host.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tools.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
     let response = tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(state.host.remote_definitions().is_empty());
-    storage.shutdown.shutdown().await.unwrap();
+    assert_eq!(tools.remote_tool_host_count(), 0);
 }

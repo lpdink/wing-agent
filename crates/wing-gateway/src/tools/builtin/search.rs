@@ -79,7 +79,7 @@ pub(super) async fn execute(
         command.args(["--files", "--glob", args.text("pattern")]);
     } else {
         mode = args.text("output_mode");
-        limit = Some(usize::try_from(args.integer("head_limit").max(0)).unwrap_or(usize::MAX));
+        limit = Some(args.head_limit());
         if args.flag("i") {
             command.arg("-i");
         }
@@ -106,7 +106,7 @@ pub(super) async fn execute(
     }
     let run = run(state, command, limit, cancel).await?;
     let RgResult {
-        mut lines,
+        lines,
         truncated,
         code,
         stderr,
@@ -151,24 +151,37 @@ pub(super) async fn execute(
     if code == Some(1) || (lines.is_empty() && !truncated) {
         return Ok(output("grep: no matches found", true));
     }
-    let basename = path.file_name().unwrap_or_default().to_string_lossy();
-    for line in &mut lines {
-        let relative = line.strip_prefix("./").unwrap_or(line);
-        *line = match (mode, single) {
-            ("count", true) => format!("{basename}: {line}"),
-            ("count", false) => relative.rsplit_once(':').map_or_else(
-                || relative.into(),
-                |(file, count)| format!("{file}: {count}"),
-            ),
-            ("files_with_matches", _) | (_, false) => relative.into(),
-            (_, true) => format!("{basename}:{line}"),
-        };
-    }
-    let mut result = lines.join("\n");
-    if truncated {
-        let kept = lines.len();
-        result.push_str(&format!("\n[... truncated at {kept} results]"));
-    }
+    let mode = mode.to_owned();
+    let active = cancel.clone();
+    let result = state
+        .blocking(cancel, move || {
+            use std::fmt::Write;
+
+            let basename = path.file_name().unwrap_or_default().to_string_lossy();
+            let mut result = String::new();
+            for (index, line) in lines.iter().enumerate() {
+                check_cancel(&active)?;
+                if index != 0 {
+                    result.push('\n');
+                }
+                let relative = line.strip_prefix("./").unwrap_or(line);
+                match (mode.as_str(), single) {
+                    ("count", true) => write!(result, "{basename}: {line}").unwrap(),
+                    ("count", false) => match relative.rsplit_once(':') {
+                        Some((file, count)) => write!(result, "{file}: {count}").unwrap(),
+                        None => result.push_str(relative),
+                    },
+                    ("files_with_matches", _) | (_, false) => result.push_str(relative),
+                    (_, true) => write!(result, "{basename}:{line}").unwrap(),
+                }
+            }
+            if truncated {
+                write!(result, "\n[... truncated at {} results]", lines.len()).unwrap();
+            }
+            Ok(result)
+        })
+        .await?;
+    check_cancel(cancel)?;
     Ok(output(result, true))
 }
 

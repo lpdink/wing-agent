@@ -878,6 +878,20 @@ async fn selected_search_preserves_ripgrep_errors_and_bounded_output() {
     assert!(output.success);
     assert_eq!(output.content.lines().count(), 50_002);
     assert!(output.content.ends_with("[... truncated at 50001 results]"));
+    std::fs::write(&file, "needle\n").unwrap();
+    for limit in [1u64 << 63, u64::MAX] {
+        let request = bound_request(
+            &tools,
+            "Grep",
+            json!({"path":file,"pattern":"needle","output_mode":"raw","head_limit":limit}),
+        );
+        let result = tools
+            .execute(request, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(result.content, "sample.txt:needle");
+    }
 }
 
 #[cfg(target_os = "linux")]

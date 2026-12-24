@@ -687,11 +687,20 @@ impl Arguments {
                 continue;
             }
             let value = arguments.get(name).unwrap_or(&parameter["default"]);
-            if definition.name == "Grep"
-                && name == "head_limit"
-                && let Some(flag) = value.as_bool()
-            {
-                normal.insert(name.into(), i64::from(flag).into());
+            if definition.name == "Grep" && name == "head_limit" {
+                let limit = match value {
+                    Value::Bool(flag) => u64::from(*flag),
+                    Value::Number(number) if number.is_i64() || number.is_u64() => {
+                        number.as_u64().unwrap_or_default()
+                    }
+                    _ => {
+                        return Err(rejected(format!(
+                            "grep: head_limit must be an integer, got {}",
+                            python_repr(value)
+                        )));
+                    }
+                };
+                normal.insert(name.into(), limit.into());
                 continue;
             }
             let kind = parameter["type"].as_str().unwrap();
@@ -703,12 +712,6 @@ impl Arguments {
                 _ => false,
             };
             if !valid {
-                if definition.name == "Grep" && name == "head_limit" {
-                    return Err(rejected(format!(
-                        "grep: head_limit must be an integer, got {}",
-                        python_repr(value)
-                    )));
-                }
                 return Err(rejected(format!(
                     "Error executing tool '{}': argument '{name}' must be {kind}",
                     definition.name
@@ -724,6 +727,9 @@ impl Arguments {
     }
     fn integer(&self, name: &str) -> i64 {
         self.0[name].as_i64().unwrap()
+    }
+    fn head_limit(&self) -> usize {
+        usize::try_from(self.0["head_limit"].as_u64().unwrap()).unwrap_or(usize::MAX)
     }
     fn flag(&self, name: &str) -> bool {
         self.0[name].as_bool().unwrap()

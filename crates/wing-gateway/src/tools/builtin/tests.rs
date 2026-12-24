@@ -76,6 +76,7 @@ struct Ports {
     facts: Mutex<Vec<(String, Document)>>,
     notices: Mutex<Vec<(String, Document)>>,
     entered: Notify,
+    process_settled: Notify,
     pending: AtomicUsize,
     reject_fact: usize,
     reject_notice: bool,
@@ -148,6 +149,9 @@ impl ToolEvents for Ports {
                     time::sleep(delay).await;
                 }
                 self.notices.lock().unwrap().push((kind, fields));
+                if timing_ends {
+                    self.process_settled.notify_one();
+                }
                 if timing_ends && self.reject_timing_end {
                     return Err(failure(ErrorKind::Lagged, "injected final timing failure"));
                 }
@@ -898,7 +902,9 @@ async fn shutdown_cancels_dropped_and_live_asks_above_old_cap() {
             )
             .await,
         );
-        rig.ports.entered.notified().await;
+        time::timeout(Duration::from_secs(2), rig.ports.entered.notified())
+            .await
+            .unwrap();
     }
     assert_eq!(rig.ports.pending.load(Ordering::SeqCst), COUNT);
     let dropped = tasks.pop().unwrap();
@@ -2041,7 +2047,7 @@ async fn bash_waits_for_spill_completion_and_reports_real_failures() {
         let cancel = CancellationToken::new();
         let _stop_on_drop = cancel.clone().drop_guard();
         let command = "printf 0123456789tail";
-        let task = rig
+        let mut task = rig
             .launch(
                 rig.request("Bash", json!({"command":command}), true),
                 cancel,
@@ -2050,7 +2056,14 @@ async fn bash_waits_for_spill_completion_and_reports_real_failures() {
         time::timeout(Duration::from_secs(2), rig.spills.stall.entered.notified())
             .await
             .unwrap();
-        assert!(!task.is_finished());
+        time::timeout(Duration::from_secs(2), rig.ports.process_settled.notified())
+            .await
+            .unwrap();
+        assert!(
+            time::timeout(Duration::from_millis(1250), &mut task)
+                .await
+                .is_err()
+        );
         rig.spills.stall.release.add_permits(1);
         let out = time::timeout(Duration::from_secs(2), task)
             .await
@@ -2058,7 +2071,7 @@ async fn bash_waits_for_spill_completion_and_reports_real_failures() {
             .unwrap()
             .unwrap();
         assert!(
-            out.success && out.content.ends_with("tail"),
+            out.success && out.content.ends_with("tail") && !out.content.contains("stream cut off"),
             "{}",
             out.content
         );
@@ -2562,7 +2575,7 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
         .unwrap();
     let text = "€".repeat(400_000);
     let cancel = CancellationToken::new();
-    let task = rig
+    let mut task = rig
         .launch(
             rig.request("Write", json!({"path":fifo,"content":text}), true),
             cancel.clone(),
@@ -2587,6 +2600,11 @@ async fn write_preserves_special_inodes_and_reports_actual_partial_fifo_bytes() 
     })
     .await
     .unwrap();
+    assert!(
+        time::timeout(Duration::from_millis(1250), &mut task)
+            .await
+            .is_err()
+    );
     cancel.cancel();
     let result = task.await.unwrap().unwrap();
     reader.read_to_end(&mut accepted).unwrap();
@@ -3204,6 +3222,13 @@ fn glob_metadata_failure_uses_original_order_and_exact_total() {
 #[test]
 fn literal_lookaround_matches_base_without_permitting_uncertain_rules() {
     use super::bash::allowed;
+    let long = "x".repeat(4097);
+    let literal = json!([long]);
+    assert!(allowed(&format!("printf {long}"), Some(&literal)));
+    assert!(!allowed(
+        &format!("printf {}y", &long[..4096]),
+        Some(&literal)
+    ));
     for (rule, yes, no) in [
         (r"^printf (?=yes$)yes$", "printf yes", "printf yes; :"),
         (r"^printf (?!no$)", "printf yes", "printf no"),

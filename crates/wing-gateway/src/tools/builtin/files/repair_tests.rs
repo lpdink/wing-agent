@@ -154,6 +154,43 @@ fn file_capacity_keeps_each_diff_window_in_dense_edits() {
 }
 
 #[test]
+fn replacing_in_a_small_revision_can_expand_the_file_past_the_old_result_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("text");
+    let original = "before\n.\n.\n.\n.\n.\n.\n.\n".repeat(4);
+    let replacement = "a".repeat(10 << 20);
+    fs::write(&file, &original).unwrap();
+    let args = Arguments(
+        serde_json::from_value(json!({
+            "old_string":"before", "new_string":replacement, "replace_all":true,
+        }))
+        .unwrap(),
+    );
+    let result = mutate_ok(mutate(
+        &file,
+        &file,
+        Tool::Edit,
+        &args,
+        "edit",
+        &CancellationToken::new(),
+    ));
+    assert!(result.success && result.content.contains("4 replacements"));
+    assert_eq!(result.facts.len(), 4);
+    for (index, fact) in result.facts.iter().enumerate() {
+        assert_eq!(
+            fact["old_start_line"],
+            (index * 8 + 1).saturating_sub(3).max(1)
+        );
+        assert_eq!(fact["old_start_line"], fact["new_start_line"]);
+        assert!(fact["new_text"].as_str().unwrap().contains(&replacement));
+    }
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        original.replace("before", &replacement)
+    );
+}
+
+#[test]
 fn file_capacity_reports_a_complete_empty_previous_revision() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("empty");
