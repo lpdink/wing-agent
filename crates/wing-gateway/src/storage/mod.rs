@@ -1,6 +1,7 @@
 //! File, memory, spill and SQLite storage for the gateway.
 
 mod archive;
+pub mod cutback;
 pub mod database;
 mod disk;
 mod executor;

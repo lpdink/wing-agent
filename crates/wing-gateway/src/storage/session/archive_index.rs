@@ -310,6 +310,51 @@ fn stamp(path: &Path) -> Result<Option<(String, bool)>> {
     Ok(Some((stamp.to_owned(), index.is_none())))
 }
 
+pub(in crate::storage) fn check_cutback_stamp(path: &Path) -> anyhow::Result<()> {
+    stamp(path)?;
+    Ok(())
+}
+
+pub(in crate::storage) fn check_cutback_index(
+    root: &Path,
+    archived: &HashSet<String>,
+    moves: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let index = read(root)?;
+    anyhow::ensure!(!index.dirty, "archive index contains invalid rows");
+    let index_path = root.join("index.json");
+    let mut ids = HashSet::new();
+    for row in index.entries {
+        anyhow::ensure!(
+            archived.contains(&row.id) && ids.insert(row.id.clone()),
+            "stale or duplicate archive index row for {:?}",
+            row.id
+        );
+        let path = root.join(&row.id);
+        let directory = fs::symlink_metadata(&path)?;
+        let indexed_at = fs::metadata(&index_path)?.modified()?;
+        let birth = directory.created().or_else(|_| directory.modified())?;
+        anyhow::ensure!(
+            birth <= indexed_at,
+            "archive directory was replaced after indexing: {path:?}"
+        );
+        let stamp = stamp(&path)?;
+        let native = moves
+            .get(&row.id)
+            .map(String::as_str)
+            .or(stamp.as_ref().map(|(time, _)| time.as_str()));
+        anyhow::ensure!(
+            archive_time(&path, native, &row)?.is_some(),
+            "archive index and confirmed timestamp disagree: {path:?}"
+        );
+    }
+    anyhow::ensure!(
+        &ids == archived,
+        "archive directory is missing from the BASE index"
+    );
+    Ok(())
+}
+
 fn archive_time(path: &Path, native: Option<&str>, row: &ArchiveEntry) -> Result<Option<String>> {
     let Some(indexed) = row.archived_at.as_deref() else {
         return Ok(None);

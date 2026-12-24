@@ -3,8 +3,13 @@ mod archive_index;
 mod fork;
 mod movement;
 mod publication;
+pub(super) use append::check_cutback_append;
+pub(super) use archive_index::{check_cutback_index, check_cutback_stamp};
+pub(super) use movement::check_cutback_moves;
 pub use movement::{MoveDirection, MoveDisposition, MoveReceipt, MoveSettlement};
+pub(super) use publication::check_cutback_publication;
 pub use publication::{PublicationKind, PublicationReceipt};
+
 mod version;
 pub use version::HistoryBoundary;
 
@@ -269,7 +274,7 @@ fn missing() -> GatewayError {
     GatewayError::new(ErrorKind::NotFound, "session not found")
 }
 
-fn write_uncertain(error: GatewayError) -> GatewayError {
+pub(super) fn write_uncertain(error: GatewayError) -> GatewayError {
     GatewayError {
         kind: ErrorKind::WriteUncertain,
         detail: "session directory installed but its durability is unconfirmed".into(),

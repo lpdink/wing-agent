@@ -416,3 +416,129 @@ async fn torn_successor_uses_only_a_physically_verified_predecessor() {
         cold.shutdown.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn prepared_archive_rejects_a_different_wake_operation_and_retains_its_rollback() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let live = storage.file.claim("wake-bound", &cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(&live, meta(), &cancel)
+        .await
+        .unwrap();
+    let operation = Uuid::new_v4();
+    let ticket = storage
+        .begin_move_with_operation(&live, MoveDirection::Archive, operation, false, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        storage
+            .begin_move_with_operation(&live, MoveDirection::Archive, operation, false, &cancel)
+            .await
+            .unwrap(),
+        Some(ticket.clone())
+    );
+    assert_eq!(
+        storage
+            .begin_move_with_operation(
+                &live,
+                MoveDirection::Archive,
+                Uuid::new_v4(),
+                false,
+                &cancel
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    storage
+        .retain_move_cancellation(&ticket, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.move_disposition(&ticket, &cancel).await.unwrap(),
+        MoveDisposition::Cancelling
+    );
+    storage.shutdown.shutdown().await.unwrap();
+    let cold = open(paths, CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        cold.pending_move("wake-bound", &cancel).await.unwrap(),
+        Some(ticket.clone())
+    );
+    cold.acknowledge_move_cancellation(&ticket, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        cold.pending_move("wake-bound", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let live = cold
+        .file
+        .resolve("wake-bound", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.area, StorageArea::Live);
+    assert!(cold.file.open_log(&live, &cancel).await.is_ok());
+    cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn trace_never_turns_a_move_receipt_with_missing_placement_into_absence() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let live = storage.file.claim("trace-pending", &cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(&live, meta(), &cancel)
+        .await
+        .unwrap();
+    let ticket = storage
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        storage
+            .trace_history()
+            .open_reader("trace-pending", &cancel)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    fs::rename(
+        paths.sessions.join("trace-pending"),
+        paths.sessions.join("displaced"),
+    )
+    .unwrap();
+    assert_eq!(
+        storage
+            .trace_history()
+            .open_reader("trace-pending", &cancel)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert!(
+        storage
+            .trace_history()
+            .open_reader("absent", &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fs::rename(
+        paths.sessions.join("displaced"),
+        paths.sessions.join("trace-pending"),
+    )
+    .unwrap();
+    storage.cancel_move(&ticket, &cancel).await.unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}

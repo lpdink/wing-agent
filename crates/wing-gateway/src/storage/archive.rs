@@ -27,6 +27,16 @@ fn remove(path: &Path) -> Result<()> {
 const UNPACK_SYNC: &str = ".wing-unpack-sync";
 const COMPRESS_SYNC: &str = ".wing-compress-sync";
 
+pub(super) fn check_cutback_replacement(path: &Path) -> anyhow::Result<()> {
+    for name in [UNPACK_SYNC, COMPRESS_SYNC] {
+        anyhow::ensure!(
+            !super::cutback::exists(&path.join(name))?,
+            "archive replacement requires settlement: {name}"
+        );
+    }
+    Ok(())
+}
+
 fn start_replacement(path: &Path, marker: &str) -> Result<()> {
     disk::atomic(&path.join(marker), b"1")?;
     disk::sync_directory(path)

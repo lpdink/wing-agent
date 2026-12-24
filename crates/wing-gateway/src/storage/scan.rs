@@ -769,14 +769,24 @@ impl Store {
         strict: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<Box<dyn HistoryReader>>> {
-        let Some(id) = self.canonical(session_id, cancel).await? else {
-            return Ok(None);
+        let id = match self.canonical(session_id, cancel).await {
+            Ok(Some(id)) => id,
+            Ok(None) if strict && disk::valid_id(session_id) => session_id.to_owned(),
+            Ok(None) => return Ok(None),
+            Err(error) if strict && self.pending_move(session_id, cancel).await?.is_some() => {
+                return Err(super::session::write_uncertain(error));
+            }
+            Err(error) => return Err(error),
         };
         let store = self.clone();
         let name = id.clone();
         let snapshot = self
             .at(&id, cancel, move |state| {
-                if strict && !store.check_move_read(state, &name)? {
+                if strict
+                    && !store
+                        .check_move_read(state, &name)
+                        .map_err(super::session::write_uncertain)?
+                {
                     return Err(GatewayError::new(
                         ErrorKind::WriteUncertain,
                         "history move is still settling",

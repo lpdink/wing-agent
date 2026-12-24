@@ -666,6 +666,18 @@ fn install_proof(path: &Path, proof: &Proof) -> Result<()> {
     disk::sync_directory(path).map_err(as_uncertain)
 }
 
+pub(in crate::storage) fn check_cutback_append(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        read_proof(path)?.is_none(),
+        "history append proof requires settlement"
+    );
+    anyhow::ensure!(
+        !first_marker(path)?,
+        "first history append requires settlement"
+    );
+    Ok(())
+}
+
 fn first_marker(path: &Path) -> Result<bool> {
     let Some(file) = disk::regular(&path.join(FIRST), false).map_err(as_uncertain)? else {
         return Ok(false);

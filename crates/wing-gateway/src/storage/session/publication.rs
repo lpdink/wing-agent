@@ -121,6 +121,29 @@ fn read_receipt(path: &Path, id: &str, name: &str) -> Result<Option<PublicationR
     read.map_err(write_uncertain)
 }
 
+pub(in crate::storage) fn check_cutback_publication(path: &Path, id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        read(path, id)?.is_none(),
+        "session publication requires settlement"
+    );
+    let settled = read_receipt(path, id, SETTLED)?;
+    let aborted = read_receipt(path, id, ABORTED)?;
+    let metadata = disk::regular(&path.join(disk::METADATA), false)?.is_some();
+    anyhow::ensure!(
+        settled.is_none() || (metadata && aborted.is_none()),
+        "publication outcome has conflicting or missing metadata"
+    );
+    if aborted.is_some() {
+        anyhow::ensure!(
+            !metadata
+                && !super::super::cutback::exists(&path.join(disk::HISTORY))?
+                && !super::super::cutback::exists(&path.join(disk::GZIP))?,
+            "aborted publication has visible session data"
+        );
+    }
+    Ok(())
+}
+
 pub(in crate::storage) fn incomplete(state: &State, path: &Path, id: &str) -> Result<bool> {
     Ok(state.publication.is_some() || read(path, id)?.is_some())
 }

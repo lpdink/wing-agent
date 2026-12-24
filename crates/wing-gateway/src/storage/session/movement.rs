@@ -158,14 +158,9 @@ impl Store {
             if disk::directory(&dir)?.is_none() {
                 return Ok(None);
             }
-            let Some(file) = disk::regular(&dir.join(id), false)? else {
+            let Some(record) = load_record(&dir.join(id), id)? else {
                 return Ok(None);
             };
-            let mut bytes = Vec::new();
-            file.take(MAX_RECEIPT + 1)
-                .read_to_end(&mut bytes)
-                .map_err(disk::io)?;
-            let record = decode_journal(&bytes, id)?;
             if record.torn_successor && !self.current_move_path(&record.receipt)?.2 {
                 return Err(append::fenced(
                     "torn move preparation has no verified predecessor",
@@ -348,7 +343,7 @@ impl Store {
         direction: MoveDirection,
         cancel: &CancellationToken,
     ) -> Result<Option<MoveReceipt>> {
-        self.begin_move_with_operation(session, direction, Uuid::new_v4(), false, cancel)
+        self.begin_move_request(session, direction, None, false, cancel)
             .await
     }
 
@@ -363,6 +358,18 @@ impl Store {
         if operation.is_nil() {
             return Err(disk::invalid("move operation must not be nil"));
         }
+        self.begin_move_request(session, direction, Some(operation), automatic, cancel)
+            .await
+    }
+
+    async fn begin_move_request(
+        &self,
+        session: &StoredSession,
+        direction: MoveDirection,
+        operation: Option<Uuid>,
+        automatic: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<MoveReceipt>> {
         if session.area != direction.from() {
             return Err(disk::changed("move must start in its source area"));
         }
@@ -370,13 +377,25 @@ impl Store {
         let owner = self.clone();
         let (id, generation, request) = (session.id.clone(), session.generation, cancel.clone());
         self.at(&session.id, cancel, move |state| {
-            owner.prepare_move(
+            let receipt = owner.prepare_move(
                 state,
                 &id,
                 direction,
-                Some((generation, operation, automatic)),
+                Some((
+                    generation,
+                    operation.unwrap_or_else(Uuid::new_v4),
+                    automatic,
+                )),
                 &request,
-            )
+            )?;
+            if let (Some(expected), Some(existing)) = (operation, receipt.as_ref())
+                && expected != existing.operation()
+            {
+                return Err(disk::changed(
+                    "a different archive operation already owns the session",
+                ));
+            }
+            Ok(receipt)
         })
         .await
     }
@@ -1046,6 +1065,67 @@ impl Store {
         }
         Ok(())
     }
+}
+
+pub(in crate::storage) fn check_cutback_moves(
+    root: &Path,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    use anyhow::{Context, ensure};
+
+    let journal = root.join(JOURNAL);
+    let mut timestamps = std::collections::HashMap::new();
+    if disk::directory(&journal)?.is_none() {
+        return Ok(timestamps);
+    }
+    for entry in fs::read_dir(&journal)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let id = name.to_str().context("invalid move journal name")?;
+        ensure!(
+            disk::valid_id(id) && entry.file_type()?.is_file(),
+            "invalid move journal entry at {:?}",
+            entry.path()
+        );
+        super::super::cutback::file(&entry.path())?.context("move receipt disappeared")?;
+        let record = load_record(&entry.path(), id)?.context("move receipt disappeared")?;
+        let receipt = &record.receipt;
+        ensure!(
+            record.committed && receipt.legacy && !record.torn_successor,
+            "session move requires settlement or acknowledgment for {id:?}"
+        );
+        let archived = disk::archive_root(root);
+        let (source, target) = if receipt.direction == MoveDirection::Archive {
+            (root, archived.as_path())
+        } else {
+            (archived.as_path(), root)
+        };
+        let info =
+            disk::directory(&target.join(id))?.context("confirmed move destination disappeared")?;
+        ensure!(
+            disk::physical_id(&info) == receipt.identity
+                && !super::super::cutback::exists(&source.join(id))?,
+            "confirmed move directory replaced for {id:?}"
+        );
+        if let Some(row) = &receipt.index {
+            let timestamp = row
+                .archived_at
+                .as_ref()
+                .context("confirmed move has no archive time")?;
+            timestamps.insert(id.to_owned(), timestamp.clone());
+        }
+    }
+    Ok(timestamps)
+}
+
+fn load_record(path: &Path, id: &str) -> Result<Option<Record>> {
+    let Some(file) = disk::regular(path, false)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_RECEIPT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(disk::io)?;
+    decode_journal(&bytes, id).map(Some)
 }
 
 fn decode_journal(bytes: &[u8], id: &str) -> Result<Record> {

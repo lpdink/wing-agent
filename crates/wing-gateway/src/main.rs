@@ -8,7 +8,45 @@ fn main() -> ExitCode {
 }
 
 fn entry(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> ExitCode {
-    start(BindAddress::parse_from(args))
+    let mut args = args.into_iter().map(Into::into).peekable();
+    let program = args.next();
+    if args.peek().is_some_and(|value| value == "--check-cutback") {
+        args.next();
+        if args.next().is_some() {
+            eprintln!("usage: wing-gateway --check-cutback");
+            return ExitCode::from(2);
+        }
+        return check_cutback();
+    }
+    start(BindAddress::parse_from(program.into_iter().chain(args)))
+}
+
+fn check_cutback() -> ExitCode {
+    use wing_gateway::{platform, storage::cutback};
+
+    let result = platform::resolve_paths()
+        .map_err(|error| cutback::CutbackError::Refused(error.into()))
+        .and_then(|paths| cutback::check(&paths));
+    match result {
+        Ok(paths) => {
+            println!(
+                "Cutback check passed for core {:?} and sessions {:?}.",
+                paths.core, paths.sessions
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "Cutback check refused: {error}\nKeep writers stopped. Recover this data using the Rust gateway and check again, or restore a complete, verified backup."
+            );
+            let code = if matches!(error, cutback::CutbackError::Locked(_)) {
+                platform::INSTANCE_LOCKED
+            } else {
+                1
+            };
+            ExitCode::from(code)
+        }
+    }
 }
 
 #[tokio::main]
@@ -36,6 +74,79 @@ mod tests {
 
     const CHILD: &str = "WING_BOOT_ENTRY_TEST_CASE";
     const MINIMAL: &str = include_str!("config/fixtures/minimal.yaml");
+
+    #[test]
+    fn storage_cutback_entry_checks_without_starting_a_gateway() {
+        const CHECK_CHILD: &str = "WING_CUTBACK_ENTRY_TEST_CASE";
+        if let Ok(case) = std::env::var(CHECK_CHILD) {
+            let mut argv = vec!["wing-gateway", "--check-cutback"];
+            if case == "usage" {
+                argv.push("--port");
+            }
+            let result = entry(argv);
+            let code = match case.as_str() {
+                "usage" => 2,
+                "occupied" => 75,
+                "missing" | "invalid-home" => 1,
+                _ => 0,
+            };
+            assert_eq!(result, ExitCode::from(code));
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let wing = root.path().join("wing");
+        let paths = wing_gateway::boundary::config::Paths {
+            core: wing.join("core"),
+            sessions: root.path().join("custom-sessions"),
+        };
+        let run = |case: &str, expected: &str| {
+            let (home, sessions) = match case {
+                "invalid-home" => (
+                    std::path::Path::new("~wing_cutback_missing_4f15"),
+                    &paths.sessions,
+                ),
+                _ => (wing.as_path(), &paths.sessions),
+            };
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::storage_cutback_entry_checks_without_starting_a_gateway",
+                    "--nocapture",
+                ])
+                .env(CHECK_CHILD, case)
+                .env("HOME", root.path())
+                .env("WING_HOME", home)
+                .env("WING_SESSIONS_PATH", sessions)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && text.contains(expected),
+                "{case}: {text}"
+            );
+            assert!(!text.contains("listening on"));
+        };
+        run("usage", "usage:");
+        run("missing", "refused");
+        run("invalid-home", "refused");
+        assert!(!wing.exists());
+        let lock = wing_gateway::platform::InstanceLock::acquire(&paths, "fixture", 0).unwrap();
+        std::fs::write(paths.core.join("config.yaml"), MINIMAL).unwrap();
+        let database = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
+        database
+            .execute_batch(
+                "PRAGMA user_version=1; CREATE TABLE audit_llm_call(id INTEGER PRIMARY KEY)",
+            )
+            .unwrap();
+        drop(database);
+        run("occupied", "另一个 wing-gateway");
+        drop(lock);
+        run("clean", "Cutback check passed");
+    }
 
     #[test]
     fn gateway_entry_uses_real_boot_and_releases_port() {
