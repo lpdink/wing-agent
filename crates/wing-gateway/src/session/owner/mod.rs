@@ -72,6 +72,7 @@ struct Core {
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
+    inbox_views: Arc<Semaphore>,
     projection_buffers: Arc<Semaphore>,
     read_projection: projection::ProjectionLimits,
     history_budget: Arc<Semaphore>,
@@ -206,6 +207,7 @@ fn build(
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
+            inbox_views: Arc::new(Semaphore::new(2)),
             projection_buffers: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             read_projection: projection::ProjectionLimits::default(),
             history_budget: Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
@@ -1124,10 +1126,18 @@ impl Core {
         cancel: &CancellationToken,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
+        Self::project_on(&self.projection, cancel, f).await
+    }
+
+    async fn project_on<T: Send + 'static>(
+        slots: &Arc<Semaphore>,
+        cancel: &CancellationToken,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
         let permit = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "projection cancelled")),
-            p = self.projection.clone().acquire_owned() => p.map_err(|_| error(ErrorKind::Unavailable, "projection closed"))?,
+            p = slots.clone().acquire_owned() => p.map_err(|_| error(ErrorKind::Unavailable, "projection closed"))?,
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1183,10 +1193,16 @@ impl Sessions {
                 };
                 let mut meta = (*original).clone();
                 validate_media(&live, &message, &cancel).await?;
-                let (message, view, _claim) = core.project(&cancel, move || {
+                let offload = message.content.len() >= 32 * 1024 || !message.media.is_empty();
+                let prepare = move || {
                     let view = live::pending_view(&message);
                     (message, view, claim)
-                }).await?;
+                };
+                let (message, view, _claim) = if offload {
+                    Core::project_on(&core.inbox_views, &cancel, prepare).await?
+                } else {
+                    prepare()
+                };
                 if cancel.is_cancelled() || core.stop.is_cancelled() {
                     return Err(error(
                         ErrorKind::Cancelled,
