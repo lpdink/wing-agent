@@ -17,7 +17,7 @@ use crate::{
     storage::database::DatabaseReadiness,
 };
 
-use super::{AuditFact, Ops};
+use super::{AuditFact, ErrorSignal, Ops};
 
 #[cfg(test)]
 struct ObservedFactory {
@@ -135,10 +135,6 @@ impl Ops {
                 })
             }
             "llm_call_metrics" => {
-                let reason = text("stop_reason");
-                if let Some(reason) = reason {
-                    self.metrics.llm_finished(reason);
-                }
                 if let Some(verdict) = text("cache_verdict").filter(|value| !value.is_empty()) {
                     self.metrics
                         .cache_observed(verdict, integer("cache_expected_tokens"));
@@ -146,20 +142,28 @@ impl Ops {
                 if !durable {
                     return None;
                 }
-                Some(AuditFact::Llm {
-                    at,
-                    session_id: event.session_id.clone(),
-                    request_id: Some(event.request_id.clone()),
-                    model: text("model")?.to_owned(),
-                    provider: text("provider").map(str::to_owned),
-                    prompt_tokens: integer("prompt_tokens")?,
-                    completion_tokens: integer("completion_tokens")?,
-                    cached_tokens: integer("cached_tokens")?,
-                    first_chunk_rt_ms: number("first_chunk_rt_ms")?,
-                    tokens_per_sec: number("tokens_per_sec")?,
-                    duration_ms: integer("duration_ms")?,
-                    stop_reason: reason.map(str::to_owned),
-                })
+                let sample = || {
+                    Some(AuditFact::Llm {
+                        at,
+                        session_id: event.session_id.clone(),
+                        request_id: Some(event.request_id.clone()),
+                        model: text("model")?.to_owned(),
+                        provider: text("provider").map(str::to_owned),
+                        prompt_tokens: integer("prompt_tokens")?,
+                        completion_tokens: integer("completion_tokens")?,
+                        cached_tokens: integer("cached_tokens")?,
+                        first_chunk_rt_ms: number("first_chunk_rt_ms")?,
+                        tokens_per_sec: number("tokens_per_sec")?,
+                        duration_ms: integer("duration_ms")?,
+                        stop_reason: text("stop_reason").map(str::to_owned),
+                    })
+                };
+                let fact = sample();
+                if fact.is_none() {
+                    self.metrics.error(ErrorSignal::AuditDropped);
+                    tracing::warn!("LLM usage sample cannot be represented in audit");
+                }
+                fact
             }
             _ => None,
         }

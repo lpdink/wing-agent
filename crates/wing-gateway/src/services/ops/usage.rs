@@ -247,11 +247,11 @@ const FULL: &str = "COUNT(DISTINCT NULLIF(f.session_id, '')) AS sessions,
     COALESCE(SUM(f.tool_errors), 0) AS tool_errors, COALESCE(SUM(f.prompt_tokens), 0) AS prompt_tokens,
     COALESCE(SUM(f.completion_tokens), 0) AS completion_tokens, COALESCE(SUM(f.cached_tokens), 0) AS cached_tokens,
     COALESCE(SUM(f.llm_time_ms), 0) AS llm_time_ms, COALESCE(SUM(f.tool_time_ms), 0) AS tool_time_ms";
-const SESSION_SUMS: &str = "SUM(f.sessions), SUM(CAST(f.user_messages AS INTEGER)),
-    SUM(CAST(f.human_messages AS INTEGER)), SUM(CAST(f.llm_calls AS INTEGER)), SUM(CAST(f.tool_calls AS INTEGER)),
-    SUM(CAST(f.tool_errors AS INTEGER)), SUM(CAST(f.prompt_tokens AS INTEGER)),
-    SUM(CAST(f.completion_tokens AS INTEGER)), SUM(CAST(f.cached_tokens AS INTEGER)),
-    SUM(CAST(f.llm_time_ms AS INTEGER)), SUM(CAST(f.tool_time_ms AS INTEGER))";
+const SESSION_SUMS: &str = "SUM(f.sessions), SUM(f.user_messages),
+    SUM(f.human_messages), SUM(f.llm_calls), SUM(f.tool_calls),
+    SUM(f.tool_errors), SUM(f.prompt_tokens),
+    SUM(f.completion_tokens), SUM(f.cached_tokens),
+    SUM(f.llm_time_ms), SUM(f.tool_time_ms)";
 const LLM: &str = "COUNT(DISTINCT NULLIF(f.session_id, '')), 0, 0, SUM(f.llm_calls), 0, 0,
     SUM(f.prompt_tokens), SUM(f.completion_tokens), SUM(f.cached_tokens), SUM(f.llm_time_ms), 0";
 const TOOL: &str =
@@ -635,13 +635,13 @@ fn buckets(
         Group::Origin => "",
         Group::Tool => "ORDER BY SUM(f.tool_calls) DESC, key LIMIT ?6",
         Group::Model => {
-            "ORDER BY CAST(SUM(f.prompt_tokens) AS INTEGER) + CAST(SUM(f.completion_tokens) AS INTEGER) DESC, (key || '/' || f.model) LIMIT ?6"
+            "ORDER BY SUM(f.prompt_tokens) + SUM(f.completion_tokens) DESC, (key || '/' || f.model) LIMIT ?6"
         }
         Group::Workspace | Group::Agent => {
-            "ORDER BY SUM(CAST(f.prompt_tokens AS INTEGER)) + SUM(CAST(f.completion_tokens AS INTEGER)) DESC, key LIMIT ?6"
+            "ORDER BY SUM(f.prompt_tokens) + SUM(f.completion_tokens) DESC, key LIMIT ?6"
         }
         Group::Session => {
-            "ORDER BY CAST(SUM(f.prompt_tokens) AS INTEGER) + CAST(SUM(f.completion_tokens) AS INTEGER) DESC, key LIMIT ?6"
+            "ORDER BY SUM(f.prompt_tokens) + SUM(f.completion_tokens) DESC, key LIMIT ?6"
         }
     };
     let row = |row: &Row<'_>| {

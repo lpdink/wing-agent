@@ -24,6 +24,7 @@ use tracing_subscriber::prelude::*;
 use crate::boundary::{
     BackgroundService, Document, ResultStream, Shutdown,
     config::{AgentTemplate, ConfigSnapshot, ModelBinding, ProviderConfig},
+    event::Event,
     message::MessageSender,
     provider::Usage,
     storage::{
@@ -1352,6 +1353,85 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     assert!(next.contains("wing_metrics_scrape_duration_seconds "));
     assert!(!scrape.contains("private-reason"));
     assert!(!scrape.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"cached\"}"));
+}
+
+#[tokio::test]
+async fn provisional_usage_audits_attempts_but_only_provider_completion_counts_a_stop() {
+    let db = FileDb::empty();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let mut sample = Event {
+        kind: "llm_call_metrics".into(),
+        created_at: at(),
+        session_id: Some("retry-session".into()),
+        request_id: "retry-request".into(),
+        uuid: None,
+        fields: json!({
+            "provider": "provider-one", "model": "model-one", "stop_reason": "length",
+            "prompt_tokens": 17, "completion_tokens": 1, "cached_tokens": 0,
+            "first_chunk_rt_ms": 1.0, "tokens_per_sec": 2.0, "duration_ms": 5,
+            "cache_verdict": "cold", "cache_expected_tokens": 0,
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    };
+    ops.observe_agent_event(&sample, true);
+    let early = ops.metrics.render(live().as_ref());
+    assert!(!early.contains("wing_llm_stop_reasons_total{reason="));
+
+    sample.fields.shift_remove("stop_reason");
+    sample.fields.insert("prompt_tokens".into(), json!(18));
+    sample.fields.insert("completion_tokens".into(), json!(2));
+    sample.fields.insert("cache_verdict".into(), json!(""));
+    sample.fields.shift_remove("cache_expected_tokens");
+    ops.observe_agent_event(&sample, true);
+    ops.metrics.llm_usage(
+        "provider-one",
+        "model-one",
+        &Usage {
+            prompt_tokens: 18,
+            completion_tokens: 2,
+            stop_reason: Some("stop".into()),
+            ..Usage::default()
+        },
+        Duration::from_millis(6),
+    );
+
+    sample.fields.insert("prompt_tokens".into(), json!(1e30));
+    ops.observe_agent_event(&sample, true);
+    sample
+        .fields
+        .insert("prompt_tokens".into(), json!(1_u64 << 63));
+    ops.observe_agent_event(&sample, true);
+    ops.metrics.cache_observed("hit", Some(1_u64 << 53));
+    ops.metrics.cache_observed("hit", Some((1_u64 << 53) + 1));
+    ops.audit.wait_for_usage(&stop).await.unwrap();
+    let conn = db.open();
+    let rows = conn
+        .prepare(
+            "SELECT prompt_tokens, completion_tokens, stop_reason FROM audit_llm_call ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<(i64, i64, Option<String>)>>>()
+        .unwrap();
+    assert_eq!(rows, [(17, 1, Some("length".into())), (18, 2, None)]);
+
+    let scrape = ops.metrics.render(live().as_ref());
+    for line in [
+        "wing_llm_stop_reasons_total{reason=\"stop\"} 1\n",
+        "wing_llm_cache_expected_tokens_total 9007199254740992\n",
+        "wing_cache_verdicts_total{verdict=\"cold\"} 1\n",
+        "wing_cache_verdicts_total{verdict=\"hit\"} 2\n",
+        "wing_errors_total{component=\"db\",kind=\"audit_dropped\"} 2\n",
+    ] {
+        assert!(scrape.contains(line), "missing {line}");
+    }
+    assert!(!scrape.contains("wing_llm_stop_reasons_total{reason=\"length\"}"));
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
 }
 
 #[tokio::test]
