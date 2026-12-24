@@ -20,7 +20,7 @@ use crate::{
         },
     },
     boundary::{
-        CancellationToken, Document, ErrorKind, Result,
+        CancellationToken, Document, ErrorKind, GatewayError, Result,
         agent::{Agent, AgentControl, AgentDependencies, AgentSession, FeedbackAnswer},
         event::{Audience, Event, EventSink},
         services::WakeEvents,
@@ -194,7 +194,7 @@ impl ToolExecutor for SessionTools {
             .live(&context.session_id)
             .ok_or_else(|| error(ErrorKind::Unavailable, "tool session is no longer live"))?;
         check_current_owner(&live)?;
-        let tool_cancel = {
+        let (tool_cancel, permission) = {
             let state = live.state.lock().unwrap();
             state.require_open()?;
             let active = state
@@ -217,9 +217,11 @@ impl ToolExecutor for SessionTools {
                 return Ok(revoked_tool());
             }
             request.yolo = yolo;
-            active.tool_epoch.child_token()
+            (
+                active.tool_epoch.child_token(),
+                Sessions::issue_turn_permission(&live, &state, context)?,
+            )
         };
-        let permission = sessions.turn_permission(context)?;
         let execution =
             self.tools
                 .execute_with_session_yolo(request, tool_cancel.clone(), permission);
@@ -253,24 +255,21 @@ fn revoked_tool() -> ToolOutput {
     }
 }
 
-fn tool_key(reference: &str) -> (&str, &str) {
+pub(super) fn tool_key(reference: &str) -> (&str, &str) {
     reference.rsplit_once('.').unwrap_or(("default", reference))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("session has no active tool policy to restrict")]
+pub(super) struct ActiveRestrictionEnded;
+
 impl Live {
     /// Applies only a tool/YOLO restriction. Call with the same SID gate used by settings updates.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the settings owner connects this fast path during merge"
-        )
-    )]
     pub(super) async fn commit_active_restriction(
         &self,
         context: &crate::boundary::message::RequestContext,
-        refs: Vec<String>,
-        yolo: bool,
+        refs: Option<Vec<String>>,
+        yolo: Option<bool>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         if cancel.is_cancelled() {
@@ -282,14 +281,15 @@ impl Live {
                 "an active tool restriction requires a native session",
             )
         })?;
+        self.gate.check_generation(self.stored.generation())?;
         let (meta, settings) = {
             let mut state = self.state.lock().unwrap();
             state.require_open()?;
             let mut settings = state.settings.clone();
             if context.session_id != self.id()
                 || context.request_id.is_empty()
-                || yolo && !settings.yolo
-                || refs.iter().any(|wanted| {
+                || yolo == Some(true) && !settings.yolo
+                || refs.iter().flatten().any(|wanted| {
                     !settings
                         .tool_refs
                         .iter()
@@ -311,20 +311,26 @@ impl Live {
                 .active
                 .as_mut()
                 .filter(|active| !active.cancel.is_cancelled() && !active.finishing)
-                .ok_or_else(|| {
-                    error(
-                        ErrorKind::Conflict,
-                        "session has no active tool policy to restrict",
-                    )
+                .ok_or_else(|| GatewayError {
+                    kind: ErrorKind::Conflict,
+                    detail: ActiveRestrictionEnded.to_string(),
+                    source: Some(ActiveRestrictionEnded.into()),
                 })?;
             active.tool_epoch.cancel();
             active.tool_epoch = active.cancel.child_token();
             let mut meta = (*state.meta).clone();
-            meta.insert("tools".into(), json!(refs));
-            meta.insert("yolo".into(), json!(yolo));
-            settings.tool_refs.clone_from(&refs);
-            settings.yolo = yolo;
-            state.tool_restriction = Some(ToolRestriction { refs, yolo });
+            if let Some(refs) = refs {
+                meta.insert("tools".into(), json!(refs));
+                settings.tool_refs = refs;
+            }
+            if let Some(yolo) = yolo {
+                meta.insert("yolo".into(), json!(yolo));
+                settings.yolo = yolo;
+            }
+            state.tool_restriction = Some(ToolRestriction {
+                refs: settings.tool_refs.clone(),
+                yolo: settings.yolo,
+            });
             (meta, settings)
         };
         let written = self.write_metadata(&meta).await;

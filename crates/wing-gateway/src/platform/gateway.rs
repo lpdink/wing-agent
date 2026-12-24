@@ -348,6 +348,10 @@ impl RuntimeAssembler for Assembler {
         sessions
             .install_wake_rejection(wake.clone())
             .map_err(|error| assembly_failure("wake", error))?;
+        sessions.install_done_loss_reporter({
+            let wake = wake.clone();
+            move |event| wake.report_rejected_done(event)
+        })?;
         sessions.install_archive_wake(wake.clone())?;
         let _ = metrics_source.sessions.set(Arc::downgrade(&sessions));
         let wake_worker = Arc::new(WakeWorker::default());

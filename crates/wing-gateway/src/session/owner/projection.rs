@@ -101,11 +101,25 @@ impl AgentView {
         if let Some(native) = &control.native {
             if let Ok(installed) = native.installed_configuration()
                 && same_resource_scope(settings, &installed.settings)
+                && settings.tool_refs.iter().all(|name| {
+                    installed
+                        .settings
+                        .tool_refs
+                        .iter()
+                        .any(|tool| super::native::tool_key(tool) == super::native::tool_key(name))
+                })
             {
                 return Self {
                     tools: installed
                         .executable_tools
                         .iter()
+                        .filter(|tool| {
+                            settings.tool_refs == installed.settings.tool_refs
+                                || settings.tool_refs.iter().any(|name| {
+                                    super::native::tool_key(name)
+                                        == (tool.namespace.as_str(), tool.name.as_str())
+                                })
+                        })
                         .map(|tool| tool.effective_llm_name().to_owned())
                         .collect(),
                     resources: Some(installed.resources),
@@ -180,7 +194,6 @@ fn same_resource_scope(cut: &AgentSettings, installed: &AgentSettings) -> bool {
         && cut.append_system_prompt == installed.append_system_prompt
         && cut.skill_patterns == installed.skill_patterns
         && cut.rule_patterns == installed.rule_patterns
-        && cut.tool_refs == installed.tool_refs
 }
 
 pub(super) fn tools(live: &Live, settings: &AgentSettings) -> AgentView {

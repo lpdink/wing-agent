@@ -978,6 +978,14 @@ impl Core {
                 Ok(())
             };
         }
+        let restriction_only = !tagged
+            && overrides.tools.is_some()
+            && overrides.model_id.is_none()
+            && overrides.effort.is_none()
+            && overrides.system_prompt.is_none()
+            && overrides.append_system_prompt.is_none()
+            && overrides.max_turns.is_none()
+            && overrides.yolo.is_none();
         if let Some(id) = overrides.model_id {
             settings.model = self.deps.config.snapshot()?.model(&id)?;
             metadata::record_model(&mut meta, &settings.model);
@@ -1005,6 +1013,7 @@ impl Core {
             meta,
             settings,
             replacing,
+            restriction_only,
             yolo_changed: false,
             changed_fields: None,
         };
@@ -1043,12 +1052,19 @@ impl Core {
         check_cancel(cancel)?;
         context.session_id = live.id().to_owned();
         if settings_changed {
+            let restriction_only = update.agent.is_none()
+                && update.model_id.is_none()
+                && update.title.is_none()
+                && update.workspace.is_none()
+                && update.thinking.is_none()
+                && update.reasoning_effort.is_none();
             let change = SettingsChange {
                 context,
                 before,
                 meta,
                 settings,
                 replacing,
+                restriction_only,
                 yolo_changed: update.yolo.is_some(),
                 changed_fields: Some(fields),
             };
@@ -1081,9 +1097,61 @@ impl Core {
             meta,
             mut settings,
             replacing,
+            restriction_only,
             yolo_changed,
             changed_fields,
         } = change;
+        if restriction_only && self.native.is_some() {
+            let restriction = {
+                let state = live.state.lock().unwrap();
+                let old = &state.settings;
+                let live_turn = state
+                    .active
+                    .as_ref()
+                    .is_some_and(|turn| !turn.finishing && !turn.cancel.is_cancelled());
+                if live_turn && !state.replacing && state.idle_interrupts == 0 {
+                    let new_tools: HashSet<_> = settings
+                        .tool_refs
+                        .iter()
+                        .map(|name| super::native::tool_key(name))
+                        .collect();
+                    let old_tools: HashSet<_> = old
+                        .tool_refs
+                        .iter()
+                        .map(|name| super::native::tool_key(name))
+                        .collect();
+                    let removing = new_tools.len() < old_tools.len();
+                    let restrict_yolo = yolo_changed && old.yolo && !settings.yolo;
+                    let allows_policy = !yolo_changed || !settings.yolo || old.yolo;
+                    (allows_policy
+                        && new_tools.is_subset(&old_tools)
+                        && (removing || restrict_yolo))
+                        .then(|| {
+                            let refs = (removing || before.get("tools") != meta.get("tools"))
+                                .then(|| settings.tool_refs.clone());
+                            (refs, yolo_changed.then_some(settings.yolo))
+                        })
+                } else {
+                    None
+                }
+            };
+            if let Some((refs, yolo)) = restriction {
+                match live
+                    .commit_active_restriction(&context, refs, yolo, cancel)
+                    .await
+                {
+                    Ok(()) => {
+                        publish_settings_change(live, &context, changed_fields);
+                        return Ok(());
+                    }
+                    Err(err)
+                        if err.source.as_ref().is_some_and(|cause| {
+                            cause.is::<super::native::ActiveRestrictionEnded>()
+                        }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         let (previous, active, compact, asides, _reservation) = {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
@@ -1318,18 +1386,7 @@ impl Core {
         if replacing {
             live.attach_dream(self.dream.get());
         }
-        if let Some(fields) = changed_fields {
-            live.bus.send(
-                &Audience::Session,
-                event(
-                    live.id(),
-                    &context.request_id,
-                    "session_state_changed",
-                    fields,
-                    false,
-                ),
-            );
-        }
+        publish_settings_change(live, &context, changed_fields);
         live.notify_list();
         resource_error.map_or(Ok(()), Err)
     }
@@ -2642,6 +2699,21 @@ async fn prepare_update(
         return Err(invalid("at least one update field is required"));
     }
     Ok((meta, settings, fields, settings_changed))
+}
+
+fn publish_settings_change(live: &Live, context: &RequestContext, fields: Option<Document>) {
+    if let Some(fields) = fields {
+        live.bus.send(
+            &Audience::Session,
+            event(
+                live.id(),
+                &context.request_id,
+                "session_state_changed",
+                fields,
+                false,
+            ),
+        );
+    }
 }
 
 fn check_evictable(live: &Live, state: &State) -> Result<()> {

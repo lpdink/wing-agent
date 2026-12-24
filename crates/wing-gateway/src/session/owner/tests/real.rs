@@ -1591,6 +1591,7 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
                 meta,
                 settings,
                 replacing: false,
+                restriction_only: false,
                 yolo_changed: false,
                 changed_fields: None,
             };
@@ -2094,14 +2095,14 @@ async fn native_active_tool_restriction(
         cancelled.cancel();
         let context = context(id, "idle");
         assert_eq!(
-            live.commit_active_restriction(&context, Vec::new(), false, &cancelled)
+            live.commit_active_restriction(&context, Some(Vec::new()), Some(false), &cancelled)
                 .await
                 .unwrap_err()
                 .kind,
             ErrorKind::Cancelled
         );
         assert_eq!(
-            live.commit_active_restriction(&context, Vec::new(), false, token)
+            live.commit_active_restriction(&context, Some(Vec::new()), Some(false), token)
                 .await
                 .unwrap_err()
                 .kind,
@@ -2148,8 +2149,8 @@ async fn native_active_tool_restriction(
         let escalation = live
             .commit_active_restriction(
                 &context(id, "escalation"),
-                vec!["Bash".into(), "Write".into()],
-                true,
+                Some(vec!["Bash".into(), "Write".into()]),
+                Some(true),
                 token,
             )
             .await
@@ -2161,7 +2162,12 @@ async fn native_active_tool_restriction(
         std::fs::rename(&metadata, &backup).unwrap();
         std::fs::create_dir(&metadata).unwrap();
         let rejected = live
-            .commit_active_restriction(&context(id, "unwritten"), Vec::new(), false, token)
+            .commit_active_restriction(
+                &context(id, "unwritten"),
+                Some(Vec::new()),
+                Some(false),
+                token,
+            )
             .await
             .unwrap_err();
         assert_eq!(rejected.kind, ErrorKind::Conflict);
@@ -2175,13 +2181,38 @@ async fn native_active_tool_restriction(
             assert_eq!(state.settings.tool_refs, ["Bash"]);
             assert!(state.settings.yolo);
         }
-        let result = tokio::time::timeout(
+        let old_turn = context(id, "held-bash");
+        let stale_permission = super::super::native::with_owner(&live, async {
+            owner.turn_permission(&old_turn).unwrap()
+        })
+        .await;
+        drop(gate);
+        tokio::time::timeout(
             Duration::from_secs(3),
-            live.commit_active_restriction(&context(id, "revoke"), Vec::new(), false, token),
+            owner.update(
+                context(id, "revoke"),
+                crate::session::api::SessionUpdate {
+                    tools: Some(Vec::new()),
+                    yolo: Some(false),
+                    ..Default::default()
+                },
+                token,
+            ),
         )
         .await
+        .unwrap()
         .unwrap();
-        result.unwrap();
+        let snapshot = owner.get(id, token).await.unwrap();
+        assert_eq!(snapshot["agent"]["tools"], json!([]));
+        assert_eq!(owner.info(id, token).await.unwrap()["yolo"], false);
+        assert_eq!(
+            stale_permission
+                .enable(&old_turn, token)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
         assert_eq!(
             live.state.lock().unwrap().active.as_ref().unwrap().request,
             "held-bash"
@@ -2196,7 +2227,6 @@ async fn native_active_tool_restriction(
         assert_eq!(meta["tools"], json!([]));
         assert_eq!(meta["yolo"], false);
         assert!(!workspace.path().join("revoke-effect").exists());
-        drop(gate);
     }
     release.notify_one();
     let result = take(&mut watch, "tool_call_result").await;
@@ -2346,18 +2376,17 @@ async fn native_revoke_running_bash(
         }
     })
     .await;
-    let live = owner.core.live(id).unwrap();
-    {
-        let _gate = live.gate.lock(token).await.unwrap();
-        bounded(live.commit_active_restriction(
-            &context(id, "revoke-running"),
-            Vec::new(),
-            false,
-            token,
-        ))
-        .await
-        .unwrap();
-    }
+    bounded(owner.update(
+        context(id, "revoke-running"),
+        crate::session::api::SessionUpdate {
+            tools: Some(Vec::new()),
+            yolo: Some(false),
+            ..Default::default()
+        },
+        token,
+    ))
+    .await
+    .unwrap();
     let result = take(&mut watch, "tool_call_result").await;
     assert_eq!(result.fields["tool_success"], false);
     assert!(

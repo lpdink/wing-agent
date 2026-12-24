@@ -87,6 +87,7 @@ impl Core {
 struct TurnPermission {
     live: std::sync::Weak<Live>,
     generation: u64,
+    tool_epoch: CancellationToken,
     context: RequestContext,
 }
 
@@ -99,10 +100,24 @@ impl Sessions {
         let live = self.core.live(&context.session_id).ok_or_else(missing)?;
         native::check_current_owner(&live)?;
         let state = live.state.lock().unwrap();
-        check_active_permission(&state, context, state.dream_generation)?;
+        Self::issue_turn_permission(&live, &state, context)
+    }
+
+    pub(super) fn issue_turn_permission(
+        live: &Arc<Live>,
+        state: &State,
+        context: &RequestContext,
+    ) -> Result<Arc<dyn crate::tools::SessionYolo>> {
+        check_active_permission(state, context, state.dream_generation)?;
         Ok(Arc::new(TurnPermission {
-            live: Arc::downgrade(&live),
+            live: Arc::downgrade(live),
             generation: state.dream_generation,
+            tool_epoch: state
+                .active
+                .as_ref()
+                .ok_or_else(missing)?
+                .tool_epoch
+                .clone(),
             context: context.clone(),
         }))
     }
@@ -113,7 +128,10 @@ impl Sessions {
         native::check_current_owner(&live)?;
         let state = live.state.lock().unwrap();
         check_active_permission(&state, context, state.dream_generation)?;
-        Ok(state.settings.yolo)
+        Ok(state
+            .tool_restriction
+            .as_ref()
+            .map_or(state.settings.yolo, |policy| policy.yolo))
     }
 }
 
@@ -129,6 +147,9 @@ impl TurnPermission {
         }
         let live = self.live.upgrade().ok_or_else(missing)?;
         let _gate = live.gate.lock(cancel).await?;
+        if self.tool_epoch.is_cancelled() {
+            return Err(error(ErrorKind::Cancelled, "tool permission was revoked"));
+        }
         apply_yolo(&live, context, self.generation)
     }
 }
