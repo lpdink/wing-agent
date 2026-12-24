@@ -176,7 +176,7 @@ fn home_directory() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn account_home(user: Option<&std::ffi::CStr>) -> Option<PathBuf> {
+pub(in crate::tools) fn account_home(user: Option<&std::ffi::CStr>) -> Option<PathBuf> {
     use std::{
         ffi::{CStr, OsStr},
         os::unix::ffi::OsStrExt,
