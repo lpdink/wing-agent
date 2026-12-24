@@ -231,7 +231,7 @@ impl SpillStore for Spills {
             .suffix(".txt")
             .tempfile_in(&self.path)
             .map_err(|io| {
-                let mut error = failure(ErrorKind::Unavailable, io.to_string());
+                let mut error = GatewayError::new(ErrorKind::Unavailable, io.to_string());
                 error.source = Some(io.into());
                 error
             })?
