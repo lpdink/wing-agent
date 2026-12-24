@@ -3,13 +3,13 @@ use std::{
     fmt::Write as _,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use axum::http::StatusCode;
 use subtle::ConstantTimeEq;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use uuid::Uuid;
 
@@ -25,8 +25,8 @@ use crate::boundary::{
 use super::{
     Limits,
     delivery::Deliveries,
-    queue::{Budget, Outbox, Pending, Pressure, ProcessOutput, QueuedPayload, Receipt},
-    wire::{Payload, opaque_id},
+    queue::{AdmissionError, Outbox, Receipt, Write},
+    wire::{Frames, Payload, direct_frame, event_frames, opaque_id},
 };
 
 #[derive(Clone, Copy)]
@@ -45,8 +45,8 @@ impl Close {
         }
     }
 
-    pub(super) fn backlog(self) -> bool {
-        matches!(self.recycle, Some(Recycle::Backlog))
+    pub(super) fn recycling(self) -> bool {
+        self.recycle.is_some()
     }
 
     const fn recycle(code: u16, reason: &'static str, recycle: Recycle) -> Self {
@@ -70,8 +70,8 @@ pub(super) const PEER_CLOSE: Close = Close::new(1000, "connection closed");
 pub(super) const SLOW: Close = Close::recycle(1013, "slow consumer", Recycle::Backlog);
 pub(super) const WRITE_TIMEOUT: Close =
     Close::recycle(1013, "slow consumer", Recycle::WriteTimeout);
-pub(super) const WRITE_FAILED: Close =
-    Close::recycle(1011, "WebSocket write failed", Recycle::SendFailed);
+pub(super) const WRITE_FAILED: Close = Close::new(1011, "WebSocket write failed");
+pub(super) const SEND_FAILED: Close = Close::recycle(1013, "slow consumer", Recycle::SendFailed);
 
 #[derive(Default)]
 struct Recycled {
@@ -102,9 +102,8 @@ pub struct Registry {
     jobs: TaskTracker,
     recycled: Arc<Recycled>,
     limits: Limits,
-    pub(super) output: Arc<ProcessOutput>,
     deliveries: Arc<Deliveries>,
-    pub(super) input: Arc<Budget>,
+    pub(super) input_bytes: Arc<AtomicUsize>,
 }
 
 impl Registry {
@@ -117,9 +116,8 @@ impl Registry {
             jobs: TaskTracker::new(),
             recycled: Arc::default(),
             limits,
-            output: ProcessOutput::new(limits.global_outbound_bytes, limits.connections),
             deliveries: Arc::default(),
-            input: Budget::new(0, limits.global_inbound_bytes),
+            input_bytes: Arc::default(),
         }
     }
 
@@ -134,18 +132,14 @@ impl Registry {
         let is_declared = declared.is_some();
         let client_id = declared.unwrap_or_else(opaque_id);
         let mut entries = self.entries.lock().unwrap();
-        if !entries.open || entries.clients.len() >= self.limits.connections {
+        if !entries.open {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         if entries.clients.contains_key(&client_id) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (outbox, writes) = Outbox::new(
-            self.limits.outbound_slots,
-            self.limits.outbound_bytes,
-            self.output.clone(),
-        );
-        let (subscriptions, streams) = mpsc::channel(self.limits.subscriptions * 2);
+        let (outbox, writes) = Outbox::new(self.limits.outbound_bytes);
+        let (subscriptions, streams) = mpsc::unbounded_channel();
         let client = Arc::new(Client {
             key: ConnectionKey {
                 client_id: client_id.clone(),
@@ -157,12 +151,11 @@ impl Registry {
             ready: AtomicBool::new(false),
             declared: is_declared,
             list_token: (!tool_only).then(opaque_id),
-            subscription_slots: Arc::new(Semaphore::new(self.limits.subscriptions * 2)),
             subscription_state: Mutex::default(),
             subscriptions,
             outbox,
             deliveries: self.deliveries.clone(),
-            outbound_bytes: self.limits.outbound_bytes,
+            frame_bytes: self.limits.frame_bytes,
         });
         entries.clients.insert(client_id, client.clone());
         Ok((
@@ -180,8 +173,8 @@ impl Registry {
         let _ = writeln!(
             output,
             "# TYPE wing_ws_queue_reserved_bytes gauge\nwing_ws_queue_reserved_bytes{{direction=\"in\"}} {}\nwing_ws_queue_reserved_bytes{{direction=\"out\"}} {}",
-            self.input.bytes(),
-            self.output.bytes()
+            self.input_bytes.load(Ordering::Relaxed),
+            self.metrics().pending_bytes
         );
     }
 
@@ -222,13 +215,12 @@ impl Registry {
     ) -> Result<()> {
         let client = self.current(key, ErrorKind::InvalidInput)?;
         let EventSubscription { session_id, events } = subscription;
-        let mut batch = Vec::with_capacity(initial.len().min(3));
+        let mut batch = Vec::with_capacity(initial.len());
         for mut event in initial {
-            if batch.len() == 3
-                || event
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|id| id != &session_id)
+            if event
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id != &session_id)
             {
                 return Err(GatewayError::new(
                     ErrorKind::InvalidInput,
@@ -236,18 +228,13 @@ impl Registry {
                 ));
             }
             event.session_id = Some(session_id.clone());
-            let payload = QueuedPayload::new(Payload::Event(event));
-            let bytes = payload
-                .payload
-                .queued_bytes(self.limits.outbound_bytes)
-                .map_err(|_| client.recycle_subscription())?;
-            batch.push((payload, bytes));
+            batch.push(event_frames(
+                &Payload::Event(event),
+                self.limits.frame_bytes,
+            )?);
         }
         let mut bindings = client.subscription_state.lock().unwrap();
         client.check_live(ErrorKind::InvalidInput)?;
-        if !bindings.sessions.contains_key(&session_id) {
-            bindings.check_capacity(self.limits.subscriptions)?;
-        }
         let cancel = client.subscribe(Feed::Session {
             session_id: session_id.clone(),
             events,
@@ -257,11 +244,10 @@ impl Registry {
         {
             cancel.cancel();
             return Err(match error {
-                Pressure::Connection => client.recycle_subscription(),
-                Pressure::Closed => {
+                AdmissionError::Backlog => client.recycle_subscription(),
+                AdmissionError::Closed => {
                     GatewayError::new(ErrorKind::InvalidInput, "client not connected")
                 }
-                Pressure::Process => error.gateway(),
             });
         }
         if let Some(old) = bindings.sessions.insert(session_id, cancel) {
@@ -347,19 +333,11 @@ impl EventSink for Registry {
         if recipients.is_empty() || event.kind == "llm_call_finished" {
             return Ok(());
         }
-        let payload = QueuedPayload::new(Payload::Event(event));
-        let bytes = match payload.payload.queued_bytes(self.limits.outbound_bytes) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                for client in recipients {
-                    client.stop(SLOW);
-                }
-                return Err(error);
-            }
-        };
+        let payload = Payload::Event(event);
+        let frames = event_frames(&payload, self.limits.frame_bytes)?;
         let mut result = Ok(());
         for client in recipients {
-            if let Err(error) = client.push(payload.clone(), bytes, None) {
+            if let Err(error) = client.push(frames.clone(), payload.delivery_id(), None) {
                 result = Err(error);
             }
         }
@@ -418,7 +396,7 @@ impl ConnectionRegistry for Registry {
         deadline: tokio::time::Instant,
     ) -> Result<DeliveryFence> {
         let entries = self.entries.lock().unwrap();
-        if !entries.open || recipients.len() > self.limits.connections {
+        if !entries.open {
             return Err(GatewayError::new(
                 ErrorKind::Unavailable,
                 "invalid WebSocket delivery recipients",
@@ -478,9 +456,6 @@ impl ConnectionRegistry for Registry {
                 "session list generation is obsolete",
             ));
         }
-        if bindings.list.is_none() {
-            bindings.check_capacity(self.limits.subscriptions)?;
-        }
         let cancel = client.subscribe(Feed::List {
             generation,
             frames,
@@ -512,10 +487,9 @@ pub(super) struct Lease {
     _token: TaskTrackerToken,
 }
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.client.stop(PEER_CLOSE);
-        if let Some(hosts) = &self.hosts {
+impl Lease {
+    pub(super) fn detach(&mut self) {
+        if let Some(hosts) = self.hosts.take() {
             hosts.detach(
                 &self.client.key.client_id,
                 self.client.close_reason().reason,
@@ -532,9 +506,16 @@ impl Drop for Lease {
     }
 }
 
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.client.stop(PEER_CLOSE);
+        self.detach();
+    }
+}
+
 pub(super) struct Channels {
-    pub(super) writes: mpsc::Receiver<Pending>,
-    pub(super) streams: mpsc::Receiver<Subscription>,
+    pub(super) writes: mpsc::UnboundedReceiver<Write>,
+    pub(super) streams: mpsc::UnboundedReceiver<Subscription>,
 }
 
 #[derive(Default)]
@@ -542,18 +523,6 @@ struct Bindings {
     sessions: HashMap<String, CancellationToken>,
     list_generation: u64,
     list: Option<CancellationToken>,
-}
-
-impl Bindings {
-    fn check_capacity(&self, limit: usize) -> Result<()> {
-        if self.sessions.len() + usize::from(self.list.is_some()) >= limit {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "WebSocket subscription limit exceeded",
-            ));
-        }
-        Ok(())
-    }
 }
 
 pub(super) enum Feed {
@@ -571,7 +540,6 @@ pub(super) enum Feed {
 pub(super) struct Subscription {
     pub(super) feed: Feed,
     pub(super) cancel: CancellationToken,
-    _slot: OwnedSemaphorePermit,
 }
 
 pub(super) struct Client {
@@ -582,12 +550,11 @@ pub(super) struct Client {
     ready: AtomicBool,
     pub(super) declared: bool,
     pub(super) list_token: Option<String>,
-    subscription_slots: Arc<Semaphore>,
     subscription_state: Mutex<Bindings>,
-    subscriptions: mpsc::Sender<Subscription>,
+    subscriptions: mpsc::UnboundedSender<Subscription>,
     outbox: Outbox,
     deliveries: Arc<Deliveries>,
-    outbound_bytes: usize,
+    frame_bytes: usize,
 }
 
 impl Client {
@@ -602,6 +569,7 @@ impl Client {
             };
             counter.fetch_add(1, Ordering::Relaxed);
         }
+        self.outbox.seal();
         self.closed.cancel();
     }
 
@@ -637,54 +605,44 @@ impl Client {
     }
 
     fn subscribe(&self, feed: Feed) -> Result<CancellationToken> {
-        let busy = || {
-            GatewayError::new(
-                ErrorKind::Overloaded,
-                "WebSocket subscription limit exceeded",
-            )
-        };
-        let slot = self
-            .subscription_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| busy())?;
         let cancel = self.closed.child_token();
         self.subscriptions
-            .try_send(Subscription {
+            .send(Subscription {
                 feed,
                 cancel: cancel.clone(),
-                _slot: slot,
             })
-            .map_err(|_| busy())?;
+            .map_err(|_| {
+                GatewayError::new(ErrorKind::Unavailable, "WebSocket subscription closed")
+            })?;
         Ok(cancel)
     }
 
-    pub(super) fn send(&self, payload: Payload) -> Result<()> {
-        self.send_with(payload, None)
+    pub(super) fn hello(&self, hello: Document) -> Result<()> {
+        let frames = Frames::new(vec![direct_frame(&hello)?]);
+        self.outbox
+            .push_unmetered(Write::Hello(frames))
+            .map_err(AdmissionError::gateway)
     }
 
-    fn send_with(&self, payload: Payload, receipt: Option<Receipt>) -> Result<()> {
-        let bytes = payload
-            .queued_bytes(self.outbound_bytes)
-            .inspect_err(|_| self.stop(SLOW))?;
-        self.push(QueuedPayload::new(payload), bytes, receipt)
+    pub(super) fn reply(&self, payload: Payload) -> Result<oneshot::Receiver<()>> {
+        let frames = event_frames(&payload, self.frame_bytes)?;
+        let (reply, settled) = oneshot::channel();
+        self.push(frames, payload.delivery_id(), Some(reply))?;
+        Ok(settled)
     }
 
     fn push(
         &self,
-        payload: Arc<QueuedPayload>,
-        bytes: usize,
-        receipt: Option<Receipt>,
+        frames: Arc<Frames>,
+        delivery: Option<&str>,
+        reply: Option<oneshot::Sender<()>>,
     ) -> Result<()> {
         self.check_live(ErrorKind::Unavailable)?;
-        let delivery = payload
-            .payload
-            .delivery_id()
-            .and_then(|id| self.deliveries.take(id, &self.key));
+        let delivery = delivery.and_then(|id| self.deliveries.take(id, &self.key));
         self.outbox
-            .push(payload, bytes, receipt, delivery)
+            .push_event(frames, delivery, reply)
             .map_err(|error| {
-                if matches!(error, Pressure::Connection) {
+                if matches!(error, AdmissionError::Backlog) {
                     self.stop(SLOW);
                 }
                 error.gateway()
@@ -692,40 +650,12 @@ impl Client {
     }
 
     pub(super) fn forward(&self, cancel: &CancellationToken, payload: Payload) -> Result<()> {
-        let bytes = payload.queued_bytes(self.outbound_bytes);
+        let frames = event_frames(&payload, self.frame_bytes)?;
         let _bindings = self.subscription_state.lock().unwrap();
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let bytes = bytes.inspect_err(|_| self.stop(SLOW))?;
-        self.push(QueuedPayload::new(payload), bytes, None)
-    }
-
-    pub(super) fn retire_session(
-        &self,
-        cancel: &CancellationToken,
-        session_id: &str,
-        request_id: String,
-    ) {
-        let mut bindings = self.subscription_state.lock().unwrap();
-        if !cancel.is_cancelled() {
-            let context = crate::boundary::message::RequestContext {
-                session_id: session_id.into(),
-                request_id,
-                client_id: None,
-            };
-            let notice = super::wire::error_frame(
-                Some(&context),
-                503,
-                "session subscription ended: gateway output capacity exhausted".into(),
-            );
-            if let Err(error) = self.send(notice) {
-                tracing::warn!(kind = ?error.kind, %session_id, "WebSocket subscription overflow notice was rejected");
-            }
-            if let Some(cancel) = bindings.sessions.remove(session_id) {
-                cancel.cancel();
-            }
-        }
+        self.push(frames, payload.delivery_id(), None)
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {
@@ -748,13 +678,15 @@ impl ToolHostWriter for Client {
         self.check_live(ErrorKind::Unavailable)?;
         write.check_active()?;
         let (receipt, completed) = Receipt::new(write.deadline, write.cancel);
-        let payload = Payload::Document(Document::from_iter([
+        let payload = Document::from_iter([
             ("type".into(), "tool_call_request".into()),
             ("call_id".into(), write.call.call_id.into()),
             ("name".into(), write.call.name.into()),
             ("arguments".into(), write.call.arguments.into()),
-        ]));
-        self.send_with(payload, Some(receipt))?;
+        ]);
+        self.outbox
+            .push_unmetered(Write::Tool(payload, receipt))
+            .map_err(AdmissionError::gateway)?;
         Ok(completed)
     }
 }

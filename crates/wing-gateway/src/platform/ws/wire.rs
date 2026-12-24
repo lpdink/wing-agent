@@ -1,6 +1,10 @@
 use std::{
     collections::HashMap,
     io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize, ser::SerializeMap};
@@ -11,14 +15,14 @@ use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field};
 
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
-    event::{DELIVERY_FENCE, Event, WS_EVENT_BYTES},
+    event::{DELIVERY_FENCE, Event},
     message::RequestContext,
     storage::MediaRef,
     tools::RemoteResult,
 };
 
+pub(super) const SOFT_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const HARD_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FIELDS: usize = 512 * 1024;
 
 pub(super) fn opaque_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -43,62 +47,6 @@ impl Payload {
             Self::Document(_) => None,
         }
     }
-
-    pub(super) fn is_counted_event(&self) -> bool {
-        !matches!(self.kind(), "connected" | "tool_call_request")
-    }
-
-    // Account for queued JSON before copying or serializing any strings.
-    pub(super) fn queued_bytes(&self, limit: usize) -> Result<usize> {
-        let (fields, mut bytes) = match self {
-            Self::Document(fields) => (fields, 128),
-            Self::Event(event) => (
-                &event.fields,
-                128 + event.kind.len()
-                    + event.request_id.len()
-                    + event.session_id.as_ref().map_or(0, String::len)
-                    + event.uuid.as_ref().map_or(0, String::len),
-            ),
-        };
-        let mut nodes = 0;
-        for (key, value) in fields {
-            bytes += key.len() + 32;
-            measure(value, &mut bytes, &mut nodes, limit, 0)?;
-        }
-        if bytes > limit {
-            return Err(oversize());
-        }
-        Ok(bytes)
-    }
-}
-
-fn measure(
-    value: &Value,
-    bytes: &mut usize,
-    nodes: &mut usize,
-    limit: usize,
-    depth: usize,
-) -> Result<()> {
-    *nodes += 1;
-    *bytes += 32 + value.as_str().map_or(0, str::len);
-    if *nodes > MAX_FIELDS || *bytes > limit || depth > 128 {
-        return Err(oversize());
-    }
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                measure(item, bytes, nodes, limit, depth + 1)?;
-            }
-        }
-        Value::Object(items) => {
-            for (key, item) in items {
-                *bytes += key.len() + 32;
-                measure(item, bytes, nodes, limit, depth + 1)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 impl Serialize for Payload {
@@ -189,30 +137,98 @@ pub(super) fn coded_error_frame(
     })
 }
 
-struct Capped {
-    bytes: Vec<u8>,
-    limit: usize,
-}
+struct EventJson;
 
-impl Write for Capped {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
-            return Err(io::Error::other("WebSocket payload exceeds byte limit"));
+impl serde_json::ser::Formatter for EventJson {
+    fn begin_array_value<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
         }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn begin_object_key<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.begin_array_value(writer, first)
+    }
+
+    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn write_string_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        if fragment.is_ascii() && !fragment.as_bytes().contains(&127) {
+            return writer.write_all(fragment.as_bytes());
+        }
+        let mut start = 0;
+        for (offset, ch) in fragment.char_indices().filter(|&(_, ch)| ch > '~') {
+            writer.write_all(&fragment.as_bytes()[start..offset])?;
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(writer, "\\u{unit:04x}")?;
+            }
+            start = offset + ch.len_utf8();
+        }
+        writer.write_all(&fragment.as_bytes()[start..])
     }
 }
 
-fn oversize() -> GatewayError {
-    GatewayError::new(
-        ErrorKind::Overloaded,
-        "WebSocket payload exceeds transport limits",
-    )
+fn serialization(error: serde_json::Error) -> GatewayError {
+    GatewayError {
+        kind: ErrorKind::Internal,
+        detail: "WebSocket JSON serialization failed".into(),
+        source: Some(error.into()),
+    }
+}
+
+pub(super) struct Frames {
+    pub(super) texts: Vec<Utf8Bytes>,
+    pub(super) bytes: usize,
+    chunked: AtomicBool,
+}
+
+impl Frames {
+    pub(super) fn new(texts: Vec<Utf8Bytes>) -> Arc<Self> {
+        let bytes = texts.iter().map(|frame| frame.len()).sum();
+        Arc::new(Self {
+            texts,
+            bytes,
+            chunked: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn first_split(&self) -> bool {
+        self.texts.len() > 1 && !self.chunked.swap(true, Ordering::Relaxed)
+    }
+}
+
+pub(super) fn event_frames(payload: &Payload, frame_bytes: usize) -> Result<Arc<Frames>> {
+    let encode = || encode(payload, frame_bytes).map(Frames::new);
+    // Publication and subscription ACKs are synchronous. Let Tokio hand off the worker during encoding.
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(encode)
+    } else {
+        encode()
+    }
+}
+
+pub(super) fn direct_frame(document: &Document) -> Result<Utf8Bytes> {
+    serde_json::to_string(document)
+        .map(Into::into)
+        .map_err(serialization)
 }
 
 #[derive(Serialize)]
@@ -226,24 +242,21 @@ struct Chunk<'a> {
     data: &'a str,
 }
 
-pub(super) fn encode(
-    payload: &Payload,
-    frame_bytes: usize,
-    total_bytes: usize,
-    single: bool,
-) -> Result<Vec<Utf8Bytes>> {
-    let limit = if single {
-        HARD_FRAME_BYTES
-    } else {
-        WS_EVENT_BYTES
+pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8Bytes>> {
+    let text = match payload {
+        Payload::Event(_) => {
+            let mut buffer = Vec::new();
+            payload
+                .serialize(&mut serde_json::Serializer::with_formatter(
+                    &mut buffer,
+                    EventJson,
+                ))
+                .map_err(serialization)?;
+            String::from_utf8(buffer).expect("JSON serializer emits UTF-8")
+        }
+        Payload::Document(fields) => serde_json::to_string(fields).map_err(serialization)?,
     };
-    let mut buffer = Capped {
-        bytes: Vec::new(),
-        limit: limit.min(total_bytes),
-    };
-    serde_json::to_writer(&mut buffer, payload).map_err(|_| oversize())?;
-    let text = String::from_utf8(buffer.bytes).expect("JSON serializer emits UTF-8");
-    if single || text.len() <= frame_bytes {
+    if text.len() <= frame_bytes {
         return Ok(vec![text.into()]);
     }
     let id = opaque_id();
@@ -255,34 +268,34 @@ pub(super) fn encode(
         of_type: payload.kind(),
         data: "",
     };
-    let overhead = serde_json::to_vec(&envelope).map_err(|_| oversize())?.len();
-    let budget = frame_bytes
+    let overhead = serde_json::to_vec(&envelope).map_err(serialization)?.len();
+    let Some(budget) = frame_bytes
         .checked_sub(overhead)
-        .filter(|bytes| *bytes >= 6)
-        .ok_or_else(oversize)?;
+        .filter(|&bytes| bytes >= 6)
+    else {
+        return Ok(vec![text.into()]);
+    };
     let mut pieces = Vec::new();
     let mut start = 0;
-    let mut size = 0;
-    for (offset, ch) in text.char_indices() {
-        let bytes = match ch {
-            '"' | '\\' | '\t' | '\r' | '\n' | '\u{08}' | '\u{0c}' => 2,
-            '\0'..='\u{1f}' => 6,
-            _ => ch.len_utf8(),
-        };
-        if size + bytes > budget {
-            pieces.push(&text[start..offset]);
-            if pieces.len() >= 1024 {
-                return Err(oversize());
+    while start < text.len() {
+        let mut end = (start + budget).min(text.len());
+        loop {
+            while !text.is_char_boundary(end) {
+                end -= 1;
             }
-            start = offset;
-            size = 0;
+            let span = end - start;
+            let escaped = memchr::memchr2_iter(b'"', b'\\', &text.as_bytes()[start..end]).count();
+            let used = span + escaped;
+            if used <= budget {
+                break;
+            }
+            end = start + ((span as u64 * budget as u64) / used as u64) as usize;
         }
-        size += bytes;
+        pieces.push(&text[start..end]);
+        start = end;
     }
-    pieces.push(&text[start..]);
     let count = pieces.len();
     let mut frames = Vec::with_capacity(count);
-    let mut remaining = total_bytes;
     for (index, data) in pieces.into_iter().enumerate() {
         let frame = serde_json::to_string(&Chunk {
             index,
@@ -290,8 +303,7 @@ pub(super) fn encode(
             data,
             ..envelope
         })
-        .map_err(|_| oversize())?;
-        remaining = remaining.checked_sub(frame.len()).ok_or_else(oversize)?;
+        .map_err(serialization)?;
         frames.push(frame.into());
     }
     Ok(frames)
@@ -414,15 +426,20 @@ pub(super) enum Inbound {
 }
 
 pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
-    let payload: Value = match serde_json::from_str(text) {
-        Ok(payload) => payload,
-        Err(_) => return decode_escaped_content(text, tool_only),
+    let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(text) else {
+        if serde_json::from_str::<&RawValue>(text).is_err() {
+            return Inbound::Malformed;
+        }
+        return if tool_only {
+            Inbound::ToolOnly
+        } else {
+            Inbound::Invalid("invalid client request frame".into())
+        };
     };
-    if payload
-        .as_object()
-        .is_some_and(|fields| fields.contains_key("call_id"))
-    {
-        return match serde_json::from_value::<ToolResult>(payload) {
+    if fields.contains_key("call_id") {
+        let result = decode_fields(&fields, &["type", "call_id", "result", "is_error"])
+            .and_then(|fields| serde_json::from_value::<ToolResult>(Value::Object(fields)));
+        return match result {
             Ok(ToolResult {
                 kind: ToolResultKind::Result,
                 call_id,
@@ -439,35 +456,75 @@ pub(super) fn decode(text: &str, tool_only: bool) -> Inbound {
     if tool_only {
         return Inbound::ToolOnly;
     }
-    client_request(payload, true)
+    // Raw values let the decoder skip unrelated fields without traversing them as Value trees.
+    const REQUEST_FIELDS: &[&str] = &[
+        "session_id",
+        "request_id",
+        "tool_call_id",
+        "origin_session_id",
+    ];
+    let Ok(mut request) = decode_fields(&fields, REQUEST_FIELDS) else {
+        return Inbound::Invalid("invalid client request frame".into());
+    };
+    if let Some(media) = fields.get("media") {
+        let media = serde_json::from_str::<Option<Vec<HashMap<String, &RawValue>>>>(media.get())
+            .and_then(|items| {
+                items
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|fields| {
+                                decode_fields(
+                                    fields,
+                                    &["id", "mime", "bytes", "width", "height", "name"],
+                                )
+                                .map(Value::Object)
+                            })
+                            .collect::<serde_json::Result<Vec<_>>>()
+                    })
+                    .transpose()
+            });
+        match media {
+            Ok(Some(items)) => {
+                request.insert("media".into(), Value::Array(items));
+            }
+            Ok(None) => {}
+            Err(_) => return Inbound::Invalid("invalid client request frame".into()),
+        }
+    }
+    let valid_content = match fields.get("content") {
+        Some(content) => match serde_json::from_str(content.get()) {
+            Ok(value) => {
+                request.insert("content".into(), value);
+                true
+            }
+            Err(_) if content.get().starts_with('"') => {
+                request.insert("content".into(), "".into());
+                false
+            }
+            Err(_) => {
+                return Inbound::Invalid(
+                    "invalid client request frame: content must be a string".into(),
+                );
+            }
+        },
+        None => true,
+    };
+    client_request(Value::Object(request), valid_content)
 }
 
-fn decode_escaped_content(text: &str, tool_only: bool) -> Inbound {
-    let Ok(mut raw) = serde_json::from_str::<HashMap<String, &RawValue>>(text) else {
-        return Inbound::Malformed;
-    };
-    if raw.contains_key("call_id") {
-        return Inbound::Invalid("invalid tool_call_result frame".into());
-    }
-    if tool_only {
-        return Inbound::ToolOnly;
-    }
-    let Some(content) = raw.remove("content") else {
-        return Inbound::Invalid("invalid client request frame".into());
-    };
-    if !content.get().starts_with('"') || serde_json::from_str::<String>(content.get()).is_ok() {
-        return Inbound::Invalid("invalid client request frame".into());
-    }
-    // Raw JSON validates the escapes without requiring a Unicode scalar for each code unit.
-    let mut fields = Document::new();
-    for (key, value) in raw {
-        let Ok(value) = serde_json::from_str(value.get()) else {
-            return Inbound::Invalid("invalid client request frame".into());
-        };
-        fields.insert(key, value);
-    }
-    fields.insert("content".into(), "".into());
-    client_request(Value::Object(fields), false)
+fn decode_fields(
+    fields: &HashMap<String, &RawValue>,
+    names: &[&str],
+) -> serde_json::Result<Document> {
+    names
+        .iter()
+        .filter_map(|&name| {
+            fields
+                .get(name)
+                .map(|value| serde_json::from_str(value.get()).map(|value| (name.into(), value)))
+        })
+        .collect()
 }
 
 fn client_request(payload: Value, valid_content: bool) -> Inbound {

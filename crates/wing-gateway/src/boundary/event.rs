@@ -43,9 +43,6 @@ pub struct EventSubscription {
 /// A bounded wait for the selected connection instances to flush an event to their sockets.
 pub type DeliveryFence = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
-/// Limit of one reassembled event in the BASE client, distinct from a WebSocket frame limit.
-pub const WS_EVENT_BYTES: usize = 64 * 1024 * 1024;
-
 /// Internal routing metadata excluded from the WebSocket projection.
 pub(crate) const DELIVERY_FENCE: &str = "_wing_delivery_fence";
 
