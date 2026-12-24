@@ -150,6 +150,33 @@ mod tests {
     }
 
     #[test]
+    fn full_witness_scan_crosses_the_old_directory_and_descriptor_caps() {
+        let proc = tempfile::tempdir().unwrap();
+        let session = 10_000;
+        std::fs::write(proc.path().join("stat"), "processes 12\n").unwrap();
+        for pid in 1..=3000 {
+            let dir = proc.path().join(pid.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("stat"), format!("{pid} (worker) S 1 2 2 0 0")).unwrap();
+        }
+        let open = || File::open(proc.path()).unwrap();
+        match empty_session(open(), session) {
+            Ok(empty) => assert!(empty),
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                eprintln!("process witness: OS descriptor limit reached while opening the fixture");
+            }
+            Err(error) => panic!("unexpected witness scan error: {error}"),
+        }
+        let dir = proc.path().join("4");
+        std::fs::write(
+            dir.join("stat"),
+            format!("4 (worker) S 1 2 {session} 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0"),
+        )
+        .unwrap();
+        assert!(!empty_session(open(), session).unwrap());
+    }
+
+    #[test]
     fn prepared_proc_handle_observes_zombie_until_real_reap() {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         let pid = child.id() as i32;

@@ -411,13 +411,18 @@ async fn registration_is_atomic_and_llm_names_conflict_only_in_selection() {
         f.host.attach("default", writer.clone()).unwrap_err().kind,
         ErrorKind::InvalidInput
     );
+    let long_id = "x".repeat(257);
+    let long_connection = f.host.attach_connection(&long_id, writer.clone()).unwrap();
+    add(&f.router, &long_id, "Echo").await;
     assert_eq!(
         f.host
-            .attach(&"x".repeat(257), writer.clone())
-            .unwrap_err()
-            .kind,
-        ErrorKind::InvalidInput
+            .resolve(&format!("{long_id}.Echo"))
+            .unwrap()
+            .namespace,
+        long_id
     );
+    drop(long_connection);
+    assert!(f.host.resolve(&format!("{long_id}.Echo")).is_err());
     let _connection = f
         .host
         .attach_connection("org.team", writer.clone())
