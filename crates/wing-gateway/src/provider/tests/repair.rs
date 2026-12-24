@@ -439,10 +439,11 @@ async fn sync_error_body_deadline_and_disconnect_retry_before_status_classificat
             );
             let mut req = request("sync-error", vec![]);
             req.stream = false;
-            let mut call = provider
-                .generate_observed(req, Some("slow-body".into()), CancellationToken::new())
-                .await
-                .unwrap();
+            let (call, evidence) = crate::provider::observe::observe_generation(
+                provider.generate_observed(req, Some("slow-body".into()), CancellationToken::new()),
+            )
+            .await;
+            let mut call = call.unwrap();
             let mut retries = Vec::new();
             let mut completed = false;
             while let Some(frame) = timeout(WAIT, call.frames.next()).await.unwrap() {
@@ -462,6 +463,9 @@ async fn sync_error_body_deadline_and_disconnect_retry_before_status_classificat
             }
             assert!(completed);
             assert_eq!(retries, [(1, class)]);
+            let evidence = evidence.get().unwrap();
+            assert!(!evidence.verified);
+            assert!(!evidence.tool_attempted);
             task.await.unwrap();
         }
     }
@@ -1073,10 +1077,7 @@ async fn sync_http_connection_reuses_then_expires_and_closes_on_shutdown() {
     ));
     for expected in ["first", "second", "after expiry"] {
         if expected == "after expiry" {
-            timeout(Duration::from_secs(12), &mut expiry)
-                .await
-                .unwrap()
-                .unwrap();
+            assert!(timeout(Duration::from_secs(6), &mut expiry).await.is_err());
         }
         let mut req = request(expected, vec![]);
         req.stream = false;
@@ -1085,6 +1086,9 @@ async fn sync_http_connection_reuses_then_expires_and_closes_on_shutdown() {
             matches!(completed(&mut call).await.0.as_slice(), [ContentBlock::Text(text)] if text == expected)
         );
     }
+    expiry
+        .try_recv()
+        .expect("checkout closes the expired socket");
     provider.shutdown.shutdown().await.unwrap();
     timeout(WAIT, upstream).await.unwrap().unwrap();
 }
