@@ -577,7 +577,7 @@ async fn readers_wait_for_a_placed_move_to_confirm_and_keep_the_old_snapshot() {
     let moving = tokio::spawn(async move {
         let owner = store.clone();
         store
-            .at_move(id, &command.clone(), move |state| {
+            .at(id, &command.clone(), move |state| {
                 let entered = Cell::new(Some(entered));
                 owner.settle_disk_with(&ticket, state, &command, |path| {
                     if let Some(entered) = entered.take() {

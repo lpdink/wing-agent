@@ -69,10 +69,11 @@ pub(super) struct Store {
 
 #[derive(Default)]
 struct NamespaceMoves {
-    catalog_cut: Arc<tokio::sync::RwLock<()>>,
     active: AtomicUsize,
     revision: AtomicU64,
     acknowledgments: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    archive_scan_ready: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl NamespaceMoves {
@@ -200,6 +201,7 @@ pub(super) struct State {
     publication: Option<PublicationReceipt>,
     move_sync: bool,
     move_read_checked: bool,
+    archive_revision: u64,
     prepared_move: Option<uuid::Uuid>,
     history_became_visible: bool,
     aborting_move: Option<MoveReceipt>,
