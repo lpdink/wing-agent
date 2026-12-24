@@ -315,7 +315,7 @@ pub(super) struct Pending {
     pub(super) payload: Arc<QueuedPayload>,
     pub(super) charge: Charge,
     pub(super) receipt: Option<Receipt>,
-    pub(super) delivery: Option<oneshot::Sender<Result<()>>>,
+    pub(super) delivery: Option<super::delivery::Sender>,
     pub(super) queued: Instant,
 }
 
@@ -381,7 +381,7 @@ impl Outbox {
         payload: Arc<QueuedPayload>,
         bytes: usize,
         receipt: Option<Receipt>,
-        delivery: Option<oneshot::Sender<Result<()>>>,
+        delivery: Option<super::delivery::Sender>,
     ) -> Admission<()> {
         let _order = self.order.lock().unwrap();
         let lane = if receipt.is_some() {
