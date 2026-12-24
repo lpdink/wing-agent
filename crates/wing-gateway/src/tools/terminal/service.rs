@@ -76,7 +76,12 @@ pub struct Terminals {
     io_panic: Mutex<Option<CancellationToken>>,
     #[cfg(test)]
     pub(super) replay_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(super) pty_started: Mutex<Option<Arc<PtyStarted>>>,
 }
+
+#[cfg(test)]
+type PtyStarted = dyn Fn(u32) + Send + Sync;
 
 #[derive(Default)]
 struct Registry {
@@ -223,6 +228,8 @@ impl Terminals {
             io_panic: Mutex::default(),
             #[cfg(test)]
             replay_gate: Mutex::default(),
+            #[cfg(test)]
+            pty_started: Mutex::default(),
         })
     }
 
@@ -350,6 +357,8 @@ impl Terminals {
             };
             slot
         };
+        #[cfg(test)]
+        let pty_started = self.pty_started.lock().unwrap().clone();
         let started = tokio::task::spawn_blocking(move || {
             let pty = process::Pty::spawn(
                 &create.shell,
@@ -357,6 +366,10 @@ impl Terminals {
                 create.session_id.as_deref(),
                 create.size,
             )?;
+            #[cfg(test)]
+            if let Some(pty_started) = pty_started {
+                pty_started(pty.pid());
+            }
             Ok::<_, io::Error>((create, pty))
         })
         .await;

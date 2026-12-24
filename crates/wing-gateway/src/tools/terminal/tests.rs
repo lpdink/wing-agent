@@ -1009,6 +1009,143 @@ async fn fifth_replay_attaches_and_owns_input_while_four_other_replays_are_block
 }
 
 #[tokio::test]
+async fn abandoning_or_stopping_serialized_startup_reaps_unpublished_children() {
+    use super::{process::Size, service::Create};
+
+    let work = tempfile::tempdir().unwrap();
+    let create = || Create {
+        cwd: work.path().to_owned(),
+        shell: "/bin/sh".into(),
+        session_id: None,
+        size: Size { cols: 80, rows: 24 },
+    };
+    for stop in [false, true] {
+        let service = super::Terminals::new();
+        let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        *service.pty_started.lock().unwrap() = Some(Arc::new(move |pid| {
+            started.send(pid).unwrap();
+            let _ = gate.lock().unwrap().recv();
+        }));
+        let active = {
+            let service = service.clone();
+            let create = create();
+            tokio::spawn(async move { service.create(create).await })
+        };
+        let pid = timeout(WAIT, entered.recv()).await.unwrap().unwrap() as i32;
+        assert!(live_pid(pid));
+        assert_eq!(service.count(), 0);
+        assert_eq!(service.slots_in_use(), 1);
+        *service.pty_started.lock().unwrap() = None;
+        let mut waiting = Box::pin(service.create(create()));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let stopped_start = if stop {
+            service.begin_shutdown();
+            assert_eq!(
+                service.create(create()).await.unwrap_err().kind,
+                ErrorKind::Unavailable
+            );
+            Some(active)
+        } else {
+            active.abort();
+            assert!(
+                timeout(WAIT, active)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            None
+        };
+        drop(release);
+        let waiting = timeout(WAIT, waiting).await.unwrap();
+        let visible_pid = if let Some(active) = stopped_start {
+            assert_eq!(
+                timeout(WAIT, active)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Unavailable
+            );
+            assert_eq!(waiting.unwrap_err().kind, ErrorKind::Unavailable);
+            None
+        } else {
+            assert_eq!(service.count(), 1);
+            Some(waiting.unwrap().pid as i32)
+        };
+        timeout(WAIT, service.shutdown()).await.unwrap().unwrap();
+        assert_eq!(service.slots_in_use(), 0);
+        assert!(!live_pid(pid));
+        if let Some(pid) = visible_pid {
+            assert!(!live_pid(pid));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replay_worker_failure_detaches_only_its_viewer_and_remains_visible() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    let service = rig.tools.terminals();
+    *service.replay_gate.lock().unwrap() = Some(Arc::new(|| panic!("injected replay panic")));
+    let mut broken = rig.open(tid, "80", "24", None, None).await.unwrap();
+    closed(&mut broken, 1011, "terminal replay failed").await;
+    *service.replay_gate.lock().unwrap() = None;
+    let mut recovered = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut recovered).await;
+    shell(&mut recovered, "printf 'replay-%s\\n' recovered\r").await;
+    read_until(&mut recovered, b"replay-recovered\r\n").await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn directory_worker_panics_are_reported_and_leave_other_probes_usable() {
+    let terminals = super::Terminals::new();
+    let error = terminals
+        .probe_directory(|| panic!("injected directory panic"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(error.detail, "terminal directory probe failed");
+    assert_eq!(
+        terminals
+            .probe_directory(std::env::current_dir)
+            .await
+            .unwrap(),
+        std::env::current_dir().unwrap()
+    );
+    terminals.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exit_frame_follows_output_even_when_a_background_job_holds_the_pty_open() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    let mut viewer = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut viewer).await;
+    shell(&mut viewer, "nohup sh -c 'printf \"job-%s\\n\" ready >&3; exec sleep 30' </dev/null 2>/dev/null 3>&1 & echo $! > held.pid\r").await;
+    read_until(&mut viewer, b"job-ready\r\n").await;
+    shell(&mut viewer, "printf 'final-%s\\n' output; exit 7\r").await;
+    read_until(&mut viewer, b"final-output\r\n").await;
+    expect_exit(&mut viewer).await;
+    let job = find_pid(rig.workspace.join("held.pid")).await;
+    assert!(live_pid(job));
+    let mut replacement = rig.open(tid, "80", "24", None, None).await.unwrap();
+    let (_, replay) = attached(&mut replacement).await;
+    assert!(memchr::memmem::find(&replay, b"final-output\r\n").is_some());
+    expect_exit(&mut replacement).await;
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    assert!(!live_pid(job));
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn shutdown_joins_started_directory_probe_after_http_owner_abandons_it() {
     let terminals = super::Terminals::new();
     let (started, entered) = tokio::sync::oneshot::channel();
@@ -1132,18 +1269,15 @@ async fn ninth_directory_probe_finishes_while_eight_are_blocked_and_shutdown_dra
     let terminals = super::Terminals::new();
     let mut calls = Vec::new();
     let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
-    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(std::sync::Mutex::new(gate));
     for _ in 0..8 {
         let (service, entered, gate) = (terminals.clone(), entered.clone(), gate.clone());
         calls.push(tokio::spawn(async move {
             service
                 .probe_directory(move || {
                     entered.send(()).unwrap();
-                    drop(
-                        gate.1
-                            .wait_while(gate.0.lock().unwrap(), |released| !*released)
-                            .unwrap(),
-                    );
+                    let _ = gate.lock().unwrap().recv();
                     std::env::current_dir()
                 })
                 .await
@@ -1155,8 +1289,7 @@ async fn ninth_directory_probe_finishes_while_eight_are_blocked_and_shutdown_dra
     let ninth = timeout(WAIT, terminals.probe_directory(std::env::current_dir)).await;
     let mut shutdown = Box::pin(terminals.shutdown());
     let pending = futures_util::poll!(&mut shutdown).is_pending();
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_all();
+    drop(release);
     for call in calls {
         timeout(WAIT, call).await.unwrap().unwrap().unwrap();
     }
@@ -1718,6 +1851,19 @@ raise SystemExit(7)
     }
     shell(&mut first, vec![b'A'; 2 * 65536]).await;
     read_until(&mut first, b"chunk-staged").await;
+    first
+        .send(Message::Ping(Bytes::from_static(b"stage")))
+        .await
+        .unwrap();
+    assert_eq!(
+        message(&mut first).await,
+        Message::Pong(Bytes::from_static(b"stage"))
+    );
+    shell(
+        &mut first,
+        Bytes::from_static(b"discard this queued message"),
+    )
+    .await;
 
     let mut next = rig.open(tid, "100", "36", None, None).await.unwrap();
     let (_, replay) = attached(&mut next).await;
