@@ -1,4 +1,8 @@
-use std::{collections::HashMap, io, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use serde_json::{json, value::RawValue};
@@ -9,7 +13,7 @@ use crate::boundary::CancellationToken;
 use super::{
     process::Size,
     service::{Attachment, Close, Output, Terminals, Viewer},
-    wire::{Socket, Wire},
+    wire::{ReadEvent, Socket, Wire},
 };
 
 pub(super) async fn serve(
@@ -20,8 +24,8 @@ pub(super) async fn serve(
     stop: CancellationToken,
 ) {
     let wire = Wire::new(socket);
-    let keepalive = wire.keepalive();
-    tokio::pin!(keepalive);
+    let maintenance = wire.maintain();
+    tokio::pin!(maintenance);
     let attachment = match size {
         Some(size) => terminals.attach(&id, size),
         None if terminals.contains(&id) => Err(Close(4008, "invalid terminal size")),
@@ -37,7 +41,7 @@ pub(super) async fn serve(
     } = match attachment {
         Ok(attachment) => attachment,
         Err(reason) => {
-            wire.close(reason, &stop, keepalive.as_mut()).await;
+            wire.close(reason, &stop, maintenance.as_mut()).await;
             return;
         }
     };
@@ -80,15 +84,17 @@ pub(super) async fn serve(
             }
             Ok(())
         } => result.err().unwrap_or(Close(1000, "")),
-        () = &mut keepalive => unreachable!("keepalive delivers its disconnect through the reader"),
+        () = &mut maintenance => unreachable!("transport maintenance reports disconnect through the reader"),
     };
     let reason = viewer.lease.close(reason);
     tracing::debug!(terminal_id = %id, code = reason.0, reason = reason.1, "terminal viewer closed");
     drop(viewer);
     if stop.is_cancelled() {
-        wire.stop();
-    } else if !peer_closed {
-        wire.close(reason, &stop, keepalive.as_mut()).await;
+        wire.stop().await;
+    } else if peer_closed {
+        wire.reply_to_peer().await;
+    } else {
+        wire.close(reason, &stop, maintenance.as_mut()).await;
     }
 }
 
@@ -106,10 +112,10 @@ enum Incoming {
     Ignore,
 }
 
-async fn next_input(wire: &Wire) -> std::result::Result<Option<Incoming>, Close> {
-    let message = match wire.receive().await {
-        Some(Ok(message)) => message,
-        Some(Err(error)) => {
+fn application_input(event: ReadEvent) -> std::result::Result<Option<Incoming>, Close> {
+    let message = match event {
+        Ok(Some(message)) => message,
+        Err(error) => {
             tracing::debug!(%error, "terminal websocket receive failed");
             return Err(match error {
                 WebSocketError::Io(_)
@@ -122,13 +128,10 @@ async fn next_input(wire: &Wire) -> std::result::Result<Option<Incoming>, Close>
                 _ => Close(1011, "terminal websocket receive failed"),
             });
         }
-        None => return Ok(None),
+        Ok(None) => return Ok(None),
     };
     match message {
-        Message::Close(_) => {
-            wire.reply_to_peer().await;
-            Ok(None)
-        }
+        Message::Close(_) => Ok(None),
         Message::Binary(data) => Ok(Some(Incoming::Input(data))),
         Message::Text(text) => {
             let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(&text) else {
@@ -153,12 +156,16 @@ async fn next_input(wire: &Wire) -> std::result::Result<Option<Incoming>, Close>
 }
 
 async fn receive_frames(viewer: &Viewer, wire: &Wire) -> Option<Close> {
-    let mut queued = None;
+    let mut queued = VecDeque::new();
     loop {
-        let next = match queued.take() {
-            Some(next) => next,
-            None => next_input(wire).await,
-        };
+        if queued.is_empty() {
+            wire.receive(&mut queued).await;
+        }
+        let next = application_input(
+            queued
+                .pop_front()
+                .expect("receive supplies a message or EOF"),
+        );
         match next {
             Ok(Some(Incoming::Resize(size))) => {
                 if let Err(error) = viewer.resize(size).await {
@@ -169,13 +176,9 @@ async fn receive_frames(viewer: &Viewer, wire: &Wire) -> Option<Close> {
             Ok(Some(Incoming::Input(data))) => {
                 let write = viewer.input(data);
                 tokio::pin!(write);
-                let result = loop {
-                    tokio::select! {
-                        result = &mut write => break result,
-                        next = next_input(wire), if queued.is_none() => {
-                            queued = Some(next);
-                        }
-                    }
+                let result = tokio::select! {
+                    result = &mut write => result,
+                    () = wire.receive(&mut queued), if queued.is_empty() => write.await,
                 };
                 if let Err(error) = result {
                     tracing::warn!(%error, "terminal input failed");
