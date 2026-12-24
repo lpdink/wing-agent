@@ -1,6 +1,5 @@
 use std::{future::Future, path::PathBuf, result, sync::Arc, time::Duration};
 
-use regex_automata::{meta::Regex, util::syntax};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -20,6 +19,8 @@ use super::{
     process::{self, End, Running},
     python_lines, python_space, rejected, warning,
 };
+
+mod regex;
 
 const HEADER: &str = "Dangerous command";
 const HARD_CAP: usize = 8 * 1024 * 1024;
@@ -221,8 +222,8 @@ pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> ToolResult<boo
                 continue;
             }
         };
-        let body = end_anchor(body);
-        if compile_pattern(&body, flags, depth)
+        let body = translate_pattern(body);
+        if regex::compile(&body, flags, depth, command.len())
             .map_err(|reason| invalid(&reason))?
             .is_match(command)
         {
@@ -230,31 +231,6 @@ pub(super) fn allowed(command: &str, patterns: Option<&Value>) -> ToolResult<boo
         }
     }
     Ok(false)
-}
-
-fn compile_pattern(body: &str, flags: &str, depth: usize) -> result::Result<Regex, String> {
-    let syntax = syntax::Config::new()
-        .case_insensitive(flags.contains('i'))
-        .multi_line(flags.contains('m'))
-        .dot_matches_new_line(flags.contains('s'))
-        // The pattern length bounds AST depth, so only the parser's representation can overflow.
-        .nest_limit(u32::try_from(body.len()).unwrap_or(u32::MAX));
-    // Thompson compilation recurses through groups, repetitions, concatenations and alternatives.
-    let stack_bytes = depth
-        .saturating_add(1)
-        .saturating_mul(16 * 1024)
-        .saturating_add(64 * 1024);
-    stacker::maybe_grow(stack_bytes, stack_bytes, || {
-        Regex::builder()
-            .configure(Regex::config().nfa_size_limit(None))
-            .syntax(syntax)
-            .build(body)
-            .map_err(|error| match error.syntax_error() {
-                Some(regex_syntax::Error::Parse(error)) => error.kind().to_string(),
-                Some(regex_syntax::Error::Translate(error)) => error.kind().to_string(),
-                _ => error.to_string(),
-            })
-    })
 }
 
 fn literal_lookaround(command: &str, rule: &str) -> Option<bool> {
@@ -336,8 +312,13 @@ fn global_flags(pattern: &str) -> (&str, &str) {
 }
 
 fn pattern_depth(pattern: &str, ascii: bool) -> result::Result<Option<usize>, &'static str> {
+    // The pinned CPython 3.12 gateway fits 490 groups on the Bash tool entry stack.
+    const PYTHON_BASH_GROUP_DEPTH: usize = 490;
+
     let mut chars = pattern.bytes().peekable();
+    let mut supported = true;
     let mut repeat = false;
+    let mut repeat_suffix = false;
     let mut assertion = false;
     let mut depth = 0usize;
     let mut max_depth = 0;
@@ -347,9 +328,7 @@ fn pattern_depth(pattern: &str, ascii: bool) -> result::Result<Option<usize>, &'
         match ch {
             b'\\' => {
                 let escape = chars.next();
-                if !valid_escape(escape, false, ascii) {
-                    return Ok(None);
-                }
+                supported &= valid_escape(escape, false, ascii)?;
                 assertion = matches!(escape, Some(b'A' | b'Z' | b'b' | b'B'));
             }
             b'[' if !valid_class(&mut chars, ascii)? => return Ok(None),
@@ -358,34 +337,64 @@ fn pattern_depth(pattern: &str, ascii: bool) -> result::Result<Option<usize>, &'
                     return Ok(None);
                 }
                 depth += 1;
+                if depth > PYTHON_BASH_GROUP_DEPTH {
+                    return Err("maximum recursion depth exceeded");
+                }
                 max_depth = max_depth.max(depth);
             }
             b')' => depth = depth.saturating_sub(1),
-            b'*' | b'+' | b'?' | b'{' if repeat => return Ok(None),
-            b'{' if !valid_count(&mut chars)? => return Ok(None),
-            b'*' | b'+' | b'?' | b'{' if previous_assertion => {
-                return Err("nothing to repeat after a zero-width assertion");
+            b'*' | b'+' | b'?' | b'{' => {
+                if ch == b'{' && !valid_count(&mut chars)? {
+                    return Ok(None);
+                }
+                if repeat {
+                    if repeat_suffix || !matches!(ch, b'?' | b'+') {
+                        return Err("multiple repeat");
+                    }
+                    repeat_suffix = true;
+                    supported = false;
+                } else if previous_assertion {
+                    return Err("nothing to repeat after a zero-width assertion");
+                }
+                repeat = true;
+                continue;
             }
             b']' | b'}' => return Ok(None),
             _ => {}
         }
-        repeat = matches!(ch, b'*' | b'+' | b'?' | b'{');
+        repeat = false;
+        repeat_suffix = false;
     }
-    Ok(Some(max_depth))
+    Ok(supported.then_some(max_depth))
 }
 
-fn end_anchor(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if !pattern.contains(r"\Z") {
+fn translate_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains(r"\Z") && !pattern.contains("(?") {
         return pattern.into();
     }
     let mut translated = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
     while let Some(ch) = chars.next() {
         translated.push(ch);
-        if ch == '\\'
-            && let Some(escape) = chars.next()
-        {
-            translated.push(if escape == 'Z' { 'z' } else { escape });
+        match ch {
+            '\\' => {
+                if let Some(escape) = chars.next() {
+                    translated.push(if escape == 'Z' { 'z' } else { escape });
+                }
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class && chars.next_if_eq(&'?').is_some() => {
+                translated.push('?');
+                let start = translated.len();
+                while let Some(flag) = chars.next_if(|ch| matches!(ch, 'i' | 'm' | 's')) {
+                    if !translated[start..].contains(flag) {
+                        translated.push(flag);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     translated.into()
@@ -400,17 +409,30 @@ fn valid_group(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>, ascii:
     chars.next() == Some(b':')
 }
 
-fn valid_escape(escaped: Option<u8>, in_class: bool, ascii: bool) -> bool {
-    match escaped {
-        Some(b'b' | b'B') => ascii && !in_class,
-        Some(b'A' | b'Z') => !in_class,
-        Some(b'd' | b'D' | b's' | b'S' | b'w' | b'W') => ascii,
-        Some(
-            b'n' | b'r' | b't' | b'f' | b'v' | b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?'
-            | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'|' | b'-',
-        ) => true,
-        _ => false,
+fn valid_escape(
+    escaped: Option<u8>,
+    in_class: bool,
+    ascii: bool,
+) -> result::Result<bool, &'static str> {
+    let Some(escaped) = escaped else {
+        return Err("bad escape at end of pattern");
+    };
+    let python_letters = if in_class {
+        &b"abfnrtvdDsSwWxuUN"[..]
+    } else {
+        &b"abfnrtvdDsSwWxuUNABZ"[..]
+    };
+    if escaped.is_ascii_alphabetic() && !python_letters.contains(&escaped) {
+        return Err("bad escape in Python regex");
     }
+    Ok(match escaped {
+        b'b' | b'B' => ascii && !in_class,
+        b'A' | b'Z' => !in_class,
+        b'd' | b'D' | b's' | b'S' | b'w' | b'W' => ascii,
+        b'n' | b'r' | b't' | b'f' | b'v' | b'\\' | b'.' | b'^' | b'$' | b'*' | b'+' | b'?'
+        | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'|' | b'-' => true,
+        _ => false,
+    })
 }
 
 fn valid_class(
@@ -418,16 +440,15 @@ fn valid_class(
     ascii: bool,
 ) -> result::Result<bool, &'static str> {
     chars.next_if_eq(&b'^');
-    let mut nonempty = false;
+    let leading_bracket = chars.next_if_eq(&b']').is_some();
     while let Some(ch) = chars.next() {
         match ch {
-            b']' => return Ok(nonempty),
+            b']' => return Ok(!leading_bracket),
             b'[' => return Ok(false),
-            b'\\' if !valid_escape(chars.next(), true, ascii) => return Ok(false),
+            b'\\' if !valid_escape(chars.next(), true, ascii)? => return Ok(false),
             b'&' | b'-' | b'~' if chars.peek() == Some(&ch) => return Ok(false),
             _ => {}
         }
-        nonempty = true;
     }
     Err("unterminated character set")
 }
@@ -435,27 +456,38 @@ fn valid_class(
 fn valid_count(
     chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
 ) -> result::Result<bool, &'static str> {
-    fn count_fits(chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>) -> Option<bool> {
+    fn read_count(
+        chars: &mut std::iter::Peekable<impl Iterator<Item = u8>>,
+    ) -> Option<result::Result<(), &'static str>> {
         let first = chars.next_if(u8::is_ascii_digit)?;
         let mut count = u32::from(first - b'0');
+        let mut digits = 1usize;
         while let Some(digit) = chars.next_if(u8::is_ascii_digit) {
+            digits += 1;
             count = count
                 .saturating_mul(10)
                 .saturating_add(u32::from(digit - b'0'));
         }
-        // CPython reserves MAXREPEAT (u32::MAX) for an unbounded upper end.
-        Some(count < u32::MAX)
+        // CPython converts the decimal with int() before checking its reserved MAXREPEAT.
+        Some(if digits > 4300 {
+            Err("repetition count exceeds Python's integer string conversion limit (4300 digits)")
+        } else if count == u32::MAX {
+            Err("repetition count exceeds Python's MAXREPEAT")
+        } else {
+            Ok(())
+        })
     }
 
-    let Some(min_fits) = count_fits(chars) else {
+    let Some(min) = read_count(chars) else {
         return Ok(false);
     };
-    let max_fits = chars.next_if_eq(&b',').is_none() || count_fits(chars).unwrap_or(true);
+    let max = chars.next_if_eq(&b',').and_then(|_| read_count(chars));
     if chars.next() != Some(b'}') {
         return Ok(false);
     }
-    if !min_fits || !max_fits {
-        return Err("repetition count exceeds Python's MAXREPEAT");
+    min?;
+    if let Some(max) = max {
+        max?;
     }
     Ok(true)
 }
