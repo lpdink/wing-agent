@@ -163,9 +163,14 @@ pub(super) struct Active {
     pub(super) request: String,
     pub(super) dropped: Vec<String>,
     pub(super) interrupted: bool,
-    pub(super) interrupt_reported: bool,
+    pub(super) published_interrupt_rid: Option<String>,
     steer_terminal_error: Option<(ErrorKind, String)>,
     pub(super) finishing: bool,
+}
+
+enum InterruptionReport {
+    New,
+    Published(String),
 }
 
 impl Active {
@@ -1779,7 +1784,7 @@ impl Live {
                         request: context.request_id.clone(),
                         dropped: Vec::new(),
                         interrupted: false,
-                        interrupt_reported: false,
+                        published_interrupt_rid: None,
                         steer_terminal_error: None,
                         finishing: false,
                     });
@@ -2159,8 +2164,12 @@ impl Live {
         if interrupted {
             let (late, interrupt) = self.complete_state(false);
             dropped.extend(late);
-            self.confirm_interruption(request, dropped, interrupt.unwrap_or(false))
-                .await;
+            self.confirm_interruption(
+                request,
+                dropped,
+                &interrupt.unwrap_or(InterruptionReport::New),
+            )
+            .await;
             self.refresh_fenced(request);
             return None;
         }
@@ -2304,8 +2313,8 @@ impl Live {
             self.bus.send(&Audience::Session, error);
         }
         self.bus.send(&Audience::Session, done);
-        if let Some(reported) = interrupted {
-            self.confirm_interruption(&result.request_id, late, reported)
+        if let Some(report) = interrupted.as_ref() {
+            self.confirm_interruption(&result.request_id, late, report)
                 .await;
         }
         self.refresh_fenced(&result.request_id);
@@ -2350,22 +2359,41 @@ impl Live {
         })
     }
 
-    pub(super) async fn confirm_interruption(
+    async fn confirm_interruption(
         &self,
-        request: &str,
+        work_rid: &str,
         ids: Vec<String>,
-        already_reported: bool,
+        report: &InterruptionReport,
     ) {
+        let request = match report {
+            InterruptionReport::New => "",
+            InterruptionReport::Published(request) => request,
+        };
         let mut notice = self.interruption_event(request, ids, true);
         if let Err(err) = self.persist_report(&mut notice).await {
-            self.publish_error(request, format!("could not commit interruption: {err}"));
+            self.publish_error(work_rid, format!("could not commit interruption: {err}"));
         }
-        if !already_reported {
+        if matches!(report, InterruptionReport::New) {
             self.bus.send(&Audience::Session, notice);
             if let Some(ops) = &self.ops {
                 ops.metrics.interrupted();
             }
         }
+    }
+
+    pub(super) fn stalled_interruption_event(&self, active: &mut Active) -> Event {
+        if let Some(ops) = &self.ops {
+            ops.metrics
+                .error(crate::services::ops::ErrorSignal::Worker("undead"));
+        }
+        tracing::warn!(
+            session_id = self.id(),
+            request_id = active.request,
+            "interrupted session worker still owns its turn"
+        );
+        let notice = self.interruption_event("", active.dropped.clone(), false);
+        active.published_interrupt_rid = Some(notice.request_id.clone());
+        notice
     }
 
     pub(super) fn interruption_event(
@@ -2374,18 +2402,6 @@ impl Live {
         ids: Vec<String>,
         persisted: bool,
     ) -> Event {
-        // A transient interruption with a RID is an exhausted active-worker wait.
-        if !persisted && !request.is_empty() {
-            if let Some(ops) = &self.ops {
-                ops.metrics
-                    .error(crate::services::ops::ErrorSignal::Worker("undead"));
-            }
-            tracing::warn!(
-                session_id = self.id(),
-                request_id = request,
-                "interrupted session worker still owns its turn"
-            );
-        }
         event(
             self.id(),
             request,
@@ -2431,13 +2447,13 @@ impl Live {
         }
     }
 
-    fn complete_state(&self, will_handoff: bool) -> (Vec<String>, Option<bool>) {
+    fn complete_state(&self, will_handoff: bool) -> (Vec<String>, Option<InterruptionReport>) {
         let mut state = self.state.lock().unwrap();
         state.wake_pending += usize::from(will_handoff);
         let (mut dropped, interrupted) = state.active.take().map_or_else(
             || (Vec::new(), None),
             |active| {
-                if active.interrupt_reported {
+                if active.published_interrupt_rid.is_some() {
                     tracing::info!(
                         session_id = self.id(),
                         request_id = active.request,
@@ -2446,7 +2462,11 @@ impl Live {
                 }
                 (
                     active.dropped,
-                    active.interrupted.then_some(active.interrupt_reported),
+                    active.interrupted.then(|| {
+                        active
+                            .published_interrupt_rid
+                            .map_or(InterruptionReport::New, InterruptionReport::Published)
+                    }),
                 )
             },
         );

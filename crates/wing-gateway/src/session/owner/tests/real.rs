@@ -374,10 +374,13 @@ async fn native_terminal_chain_error_interrupt_and_cold_retry() {
         .unwrap();
     assert_eq!(take(&mut watch, "text").await.fields["content"], "partial");
     owner.interrupt(id, &f.cancel).await.unwrap();
-    assert_eq!(
-        take(&mut watch, "interrupted").await.request_id,
-        "interrupted"
-    );
+    let interrupted = take(&mut watch, "interrupted").await;
+    assert_ne!(interrupted.request_id, "interrupted");
+    let rows = f.rows(id).await;
+    let persisted = rows.last().unwrap();
+    assert_eq!(persisted["type"], "interrupted");
+    assert_eq!(persisted["request_id"], interrupted.request_id);
+    assert_eq!(persisted["uuid"], json!(interrupted.uuid));
     assert_eq!(
         owner
             .status(id, &f.cancel)
@@ -2258,7 +2261,7 @@ async fn native_active_tool_restriction(
         .unwrap();
     bounded(interrupted.notified()).await;
     owner.interrupt(id, token).await.unwrap();
-    assert_eq!(
+    assert_ne!(
         take(&mut watch, "interrupted").await.request_id,
         "cancel-successor"
     );

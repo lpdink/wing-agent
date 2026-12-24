@@ -1323,12 +1323,10 @@ impl Sessions {
                             .active
                             .as_mut()
                             .filter(|active| {
-                                active.request == *request && !active.interrupt_reported
+                                active.request == *request
+                                    && active.published_interrupt_rid.is_none()
                             })
-                            .map(|active| {
-                                active.interrupt_reported = true;
-                                live.interruption_event(request, active.dropped.clone(), false)
-                            })
+                            .map(|active| live.stalled_interruption_event(active))
                     } else {
                         idle.map(|ids| live.interruption_event("", ids, false))
                     };
@@ -1342,13 +1340,7 @@ impl Sessions {
                 }
                 Ok(()) => {
                     if let Some(dropped) = idle {
-                        let mut event = event(
-                            live.id(),
-                            "",
-                            "interrupted",
-                            object(json!({"dropped_request_ids":dropped})),
-                            true,
-                        );
+                        let mut event = live.interruption_event("", dropped, true);
                         let _gate = live.gate.serial.lock().await;
                         let persistence = live.persist_report(&mut event).await;
                         live.bus.send(&Audience::Session, event);

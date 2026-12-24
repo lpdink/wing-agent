@@ -129,7 +129,8 @@ async fn interrupt_during_done_write_reports_late_dropped_request() {
     assert_eq!(dropped.fields["origin_request_ids"], json!(["queued"]));
     assert_eq!(take(&mut watch, "done").await.request_id, "running");
     let acknowledgement = take(&mut watch, "interrupted").await;
-    assert_eq!(acknowledgement.request_id, "running");
+    assert_ne!(acknowledgement.request_id, "running");
+    assert_ne!(acknowledgement.request_id, "queued");
     assert_eq!(
         acknowledgement.fields["dropped_request_ids"],
         json!(["queued"])
@@ -1036,7 +1037,7 @@ async fn interrupt_settles_the_claimed_turn_before_releasing_later_input() {
     f.store.faults.release.notify_one();
     assert_eq!(take(&mut watch, "ask_settled").await.request_id, "second");
     let interrupted = take(&mut watch, "interrupted").await;
-    assert_eq!(interrupted.request_id, "second");
+    assert_ne!(interrupted.request_id, "second");
     assert_eq!(interrupted.fields["dropped_request_ids"], json!([]));
     bounded(interrupt).await.unwrap().unwrap();
     assert!(running.is_cancelled());
@@ -1224,18 +1225,31 @@ async fn stalled_terminal_interrupt_acknowledges_dropped_input_and_keeps_later_t
     let id = "stalled-interrupt";
     f.create(&sessions, id).await;
     let mut watch = f.sub(&sessions, id, false).await;
+    let mut observer = f.sub(&sessions, id, false).await;
     *f.store.faults.slow_append.lock().unwrap() = Some("turn_result".into());
     f.send(&sessions, id, "running", "first").await.unwrap();
     bounded(f.store.faults.entered.notified()).await;
     f.send(&sessions, id, "drop", "queued").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(22), sessions.interrupt(id, &f.cancel))
-        .await
-        .unwrap()
-        .unwrap();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(22), async {
+        tokio::join!(
+            sessions.interrupt(id, &f.cancel),
+            sessions.interrupt(id, &f.cancel)
+        )
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    second.unwrap();
     assert_eq!(take(&mut watch, "notice").await.fields["level"], "error");
     let ack = take(&mut watch, "interrupted").await;
     assert_eq!(ack.fields["dropped_request_ids"], json!(["drop"]));
     assert_eq!(ack.uuid, None);
+    assert_ne!(ack.request_id, "running");
+    assert_ne!(ack.request_id, "drop");
+    let observed = take(&mut observer, "interrupted").await;
+    assert_eq!(observed.request_id, ack.request_id);
+    assert_eq!(observed.uuid, None);
+    assert_eq!(observed.fields, ack.fields);
     f.send(&sessions, id, "survives", "after timeout")
         .await
         .unwrap();
@@ -1247,13 +1261,20 @@ async fn stalled_terminal_interrupt_acknowledges_dropped_input_and_keeps_later_t
     }
     f.store.faults.release.notify_one();
     bounded(async {
+        let mut running_terminals = Vec::new();
         loop {
             let event = watch.events.next().await.unwrap().unwrap();
             assert_ne!(event.kind, "interrupted");
+            if event.request_id == "running"
+                && matches!(event.kind.as_str(), "turn_result" | "done")
+            {
+                running_terminals.push(event.kind.clone());
+            }
             if event.kind == "done" && event.request_id == "survives" {
                 break;
             }
         }
+        assert_eq!(running_terminals, ["turn_result", "done"]);
     })
     .await;
     let entry = f.store.resolve(id, &f.cancel).await.unwrap().unwrap();
@@ -1267,6 +1288,8 @@ async fn stalled_terminal_interrupt_acknowledges_dropped_input_and_keeps_later_t
         }
     }
     assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0]["request_id"], ack.request_id);
+    assert!(persisted[0]["uuid"].is_string());
     assert_eq!(persisted[0]["dropped_request_ids"], json!(["drop"]));
     sessions.shutdown().await.unwrap();
     assert!(
@@ -1416,5 +1439,67 @@ async fn canceled_queued_wake_reports_drop_and_keeps_peer_input() {
     let result = sessions.get(sid, &f.cancel).await.unwrap();
     assert_eq!(result["messages"].as_array().unwrap().len(), 2);
     assert_eq!(result["messages"][0]["content"], "peer remains queued");
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn initialization_and_idle_interrupts_allocate_a_request_id_per_fact() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "independent-request-ids";
+    f.create(&sessions, id).await;
+    let mut seen = std::collections::HashSet::new();
+    for replay in [true, false, true] {
+        let mut watch = f.sub(&sessions, id, replay).await;
+        let kinds = if replay {
+            &["sync_session", "session_init", "context_stats"][..]
+        } else {
+            &["session_init", "context_stats"][..]
+        };
+        for kind in kinds {
+            let frame = bounded(watch.events.next()).await.unwrap().unwrap();
+            assert_eq!(&frame.kind, kind);
+            assert_eq!(frame.session_id.as_deref(), Some(id));
+            assert!(seen.insert(frame.request_id));
+        }
+    }
+
+    let mut first = f.sub(&sessions, id, false).await;
+    let mut second = f.sub(&sessions, id, false).await;
+    let (one, two) = tokio::join!(
+        sessions.interrupt(id, &f.cancel),
+        sessions.interrupt(id, &f.cancel)
+    );
+    one.unwrap();
+    two.unwrap();
+    let entry = f.store.resolve(id, &f.cancel).await.unwrap().unwrap();
+    let log = f.store.open_log(&entry, &f.cancel).await.unwrap();
+    let mut records = log.records(f.cancel.child_token()).await.unwrap();
+    let mut persisted = std::collections::HashMap::new();
+    while let Some(row) = records.next().await {
+        let row = row.unwrap();
+        if str_field(&row, "type") == Some("interrupted") {
+            assert!(
+                persisted
+                    .insert(row["request_id"].as_str().unwrap().to_owned(), row)
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(persisted.len(), 2);
+    for _ in 0..2 {
+        let notification = take(&mut first, "interrupted").await;
+        let observed = take(&mut second, "interrupted").await;
+        assert!(seen.insert(notification.request_id.clone()));
+        assert_eq!(notification.request_id, observed.request_id);
+        assert_eq!(notification.fields["dropped_request_ids"], json!([]));
+        assert_eq!(observed.fields, notification.fields);
+        assert!(notification.uuid.is_some());
+        assert_eq!(observed.uuid, notification.uuid);
+        assert_eq!(
+            persisted[&notification.request_id]["uuid"],
+            json!(notification.uuid)
+        );
+    }
     sessions.shutdown().await.unwrap();
 }

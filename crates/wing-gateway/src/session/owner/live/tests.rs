@@ -158,7 +158,7 @@ fn bash_clock_snapshot_advances_and_removes_only_the_finishing_call() {
         request: "current".into(),
         dropped: Vec::new(),
         interrupted: false,
-        interrupt_reported: false,
+        published_interrupt_rid: None,
         steer_terminal_error: None,
         finishing: false,
     });
@@ -244,7 +244,7 @@ fn pressure_bus(id: &str, workers: Arc<EventWorkers>) -> (Arc<Bus>, mpsc::Receiv
         request: "running".into(),
         dropped: Vec::new(),
         interrupted: false,
-        interrupt_reported: false,
+        published_interrupt_rid: None,
         steer_terminal_error: None,
         finishing: false,
     });

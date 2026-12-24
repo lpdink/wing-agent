@@ -537,14 +537,13 @@ impl Snapshot {
         view: &AgentView,
         chain: Option<&[Arc<Document>]>,
     ) -> Vec<Event> {
-        let request = uuid::Uuid::new_v4().simple().to_string();
         let mut events = Vec::new();
         if let Some(chain) = chain {
-            events.push(self.sync(id, &request, view, chain, true, None));
+            events.push(self.sync(id, "", view, chain, true, None));
         }
         events.push(event(
             id,
-            &request,
+            "",
             "session_init",
             object(
                 json!({"tools":view.tools,"model":self.settings.model.model_name,
@@ -553,13 +552,7 @@ impl Snapshot {
             ),
             true,
         ));
-        events.push(event(
-            id,
-            &request,
-            "context_stats",
-            self.stats(chain),
-            false,
-        ));
+        events.push(event(id, "", "context_stats", self.stats(chain), false));
         events
     }
 
