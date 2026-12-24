@@ -184,60 +184,26 @@ pub(super) fn verify_membership(owner: Members) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn scan_members(owner: Members, signal: Option<i32>) -> io::Result<Scan> {
     verify_proc_view()?;
-    let proc = std::fs::File::open("/proc")?;
-    let mut entries = [0u8; 32 * 1024];
-    // A child born during enumeration can inherit membership after its parent was observed dead.
+    // Taking a second fork count prevents a parent exit from hiding a newly born child.
     let generation = fork_count()?;
     let mut live = 0;
-    loop {
-        let size = unsafe {
-            libc::syscall(
-                libc::SYS_getdents64,
-                proc.as_raw_fd(),
-                entries.as_mut_ptr(),
-                entries.len(),
-            )
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
         };
-        if size < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
+        if !linux_member(pid, owner)? {
+            continue;
         }
-        if size == 0 {
-            break;
+        if let Some(signal) = signal {
+            signal_member(pid, owner, signal)?;
         }
-        live += scan_entries(&entries[..size as usize], owner, signal)?;
+        live += 1;
     }
     confirm_empty(live, generation, fork_count)
-}
-
-#[cfg(target_os = "linux")]
-fn scan_entries(mut entries: &[u8], owner: Members, signal: Option<i32>) -> io::Result<usize> {
-    let mut live = 0;
-    // linux_dirent64 stores reclen at byte 16 and its NUL-terminated name at byte 19.
-    while let Some([lo, hi, _]) = entries.get(16..19) {
-        let size = u16::from_ne_bytes([*lo, *hi]) as usize;
-        if size <= 19 || size > entries.len() {
-            return Err(bad_stat());
-        }
-        let name = &entries[19..size];
-        let end = memchr::memchr(0, name).ok_or_else(bad_stat)?;
-        if let Ok(pid) = proc_number(Some(&name[..end]))
-            && linux_member(pid, owner)?
-        {
-            if let Some(signal) = signal {
-                signal_member(pid, owner, signal)?;
-            }
-            live += 1;
-        }
-        entries = &entries[size..];
-    }
-    if !entries.is_empty() {
-        return Err(bad_stat());
-    }
-    Ok(live)
 }
 
 #[cfg(target_os = "linux")]
@@ -376,15 +342,11 @@ impl Group {
             if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
                 return Ok(true);
             }
-            let owner = Members::Group(self.id);
-            let scan = tokio::task::spawn_blocking(move || scan_members(owner, None))
-                .await
-                .map_err(io::Error::other)?;
+            let census = live_members(Members::Group(self.id), None).await;
             if !signal_fd(handle, 0, PIDFD_SIGNAL_PROCESS_GROUP)? {
                 return Ok(true);
             }
-            // An invalidated census is still pending. The caller owns the overall cleanup deadline.
-            return scan.map(|scan| matches!(scan, Scan::Count(0)));
+            return census.map(|count| count == 0);
         }
         live_members(Members::Group(self.id), None)
             .await
