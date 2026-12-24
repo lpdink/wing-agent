@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+#[path = "../services/memory/schema_sql.rs"]
+mod memory_schema;
 
 use crate::{
     boundary::config::Paths,
@@ -416,11 +419,7 @@ fn table(db: &Connection, name: &str) -> Result<bool> {
 }
 
 fn inspect_wake(db: &Connection, archived: &HashSet<String>) -> Result<()> {
-    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(
-        (1..=8).contains(&version) && table(db, "audit_llm_call")?,
-        "unsupported or uninitialized BASE main schema ({version})"
-    );
+    super::database::inspect_cutback_schema(db)?;
     if table(db, "wake_archive_cancellation")? {
         ensure!(
             !db.prepare("SELECT 1 FROM wake_archive_cancellation LIMIT 1")?
@@ -429,7 +428,6 @@ fn inspect_wake(db: &Connection, archived: &HashSet<String>) -> Result<()> {
         );
     }
     let wake_table = table(db, "wake_trigger")?;
-    ensure!(version < 2 || wake_table, "unsupported BASE Wake schema");
     let newest: i64 = if wake_table {
         db.query_row("SELECT coalesce(max(id), 0) FROM wake_trigger", [], |row| {
             row.get(0)
@@ -489,6 +487,8 @@ fn inspect_wake(db: &Connection, archived: &HashSet<String>) -> Result<()> {
 }
 
 fn inspect_memory(db: &Connection) -> Result<()> {
+    use memory_schema::{FTS_SHADOWS, INDEX_VERSION, SCHEMA, TRACE_PROJECTION};
+
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 0
         && !db
@@ -498,27 +498,35 @@ fn inspect_memory(db: &Connection) -> Result<()> {
         return Ok(());
     }
     ensure!(
-        (0..=0x01ff_ffff).contains(&version),
+        (0..=(INDEX_VERSION | 0x00ff_ffff)).contains(&version),
         "unsupported BASE Memory analyzer version {version}"
     );
-    for name in [
-        "memory_documents",
-        "memory_fts",
-        "trace_cursors",
-        "memory_metadata",
-    ] {
+    ensure!(
+        !db.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND
+        (lower(tbl_name) IN ('memory_documents','memory_fts','memory_metadata','trace_cursors')
+         OR lower(tbl_name) GLOB 'memory_fts_*') LIMIT 1",
+        )?
+        .exists([])?,
+        "incompatible trigger on the BASE Memory schema"
+    );
+    let mut definition = db.prepare("SELECT type, sql FROM sqlite_schema WHERE name=?1")?;
+    for &(name, kind, expected) in SCHEMA.iter().chain(FTS_SHADOWS) {
+        let actual = definition
+            .query_row([name], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .optional()?;
         ensure!(
-            table(db, name)?,
-            "incompatible Memory schema: missing {name}"
+            actual.is_some_and(
+                |(actual_kind, sql)| actual_kind == kind && sql.as_deref() == Some(expected)
+            ),
+            "incompatible BASE Memory schema object {name}"
         );
     }
-    let projection: i64 = db.query_row(
-        "SELECT trace_projection FROM memory_metadata WHERE id=1",
-        [],
-        |row| row.get(0),
-    )?;
+    let projection: i64 = db.query_row("SELECT trace_projection FROM memory_metadata WHERE id=1 AND typeof(trace_projection)='integer'", [], |row| row.get(0))?;
     ensure!(
-        projection == 1,
+        projection == TRACE_PROJECTION,
         "unsupported BASE Trace projection {projection}"
     );
     Ok(())

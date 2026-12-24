@@ -263,9 +263,45 @@ async fn cutback_checks_wake_obligations_and_sqlite_without_recovery() {
     db.execute_batch("DELETE FROM wake_archive_completed; PRAGMA user_version=9")
         .unwrap();
     drop(db);
-    refused(&paths, "unsupported or uninitialized BASE main schema");
+    refused(&paths, "Unsupported wing.db schema version");
     let wal = main.with_file_name("wing.db-wal");
     fs::write(&wal, b"incomplete").unwrap();
     refused(&paths, "SQLite sidecar");
     assert_eq!(fs::read(&wal).unwrap(), b"incomplete");
+}
+
+#[tokio::test]
+async fn cutback_validates_full_base_database_layouts() {
+    let (_root, paths, storage, _) = fixture().await;
+    controls(&paths);
+    storage.shutdown.shutdown().await.unwrap();
+    let dir = paths.core.join("memory");
+    fs::create_dir(&dir).unwrap();
+    let memory = dir.join("memory.db");
+    let db = Connection::open(&memory).unwrap();
+    for &(_, _, sql) in memory_schema::SCHEMA {
+        db.execute(sql, []).unwrap();
+    }
+    db.execute("INSERT INTO memory_metadata VALUES(1,1)", [])
+        .unwrap();
+    db.pragma_update(None, "user_version", memory_schema::INDEX_VERSION)
+        .unwrap();
+    drop(db);
+    assert!(check(&paths).is_ok());
+    let db = Connection::open(&memory).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER sees_memory AFTER INSERT ON memory_documents BEGIN SELECT 1; END",
+    )
+    .unwrap();
+    drop(db);
+    refused(&paths, "incompatible trigger");
+    let db = Connection::open(&memory).unwrap();
+    db.execute_batch("DROP TRIGGER sees_memory; UPDATE memory_metadata SET trace_projection=2")
+        .unwrap();
+    drop(db);
+    refused(&paths, "unsupported BASE Trace projection");
+    let db = Connection::open(paths.core.join("wing.db")).unwrap();
+    db.execute_batch("DROP TABLE audit_tool_call").unwrap();
+    drop(db);
+    refused(&paths, "missing BASE SQLite table audit_tool_call");
 }

@@ -136,13 +136,19 @@ mod tests {
         assert!(!wing.exists());
         let lock = wing_gateway::platform::InstanceLock::acquire(&paths, "fixture", 0).unwrap();
         std::fs::write(paths.core.join("config.yaml"), MINIMAL).unwrap();
-        let database = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
-        database
-            .execute_batch(
-                "PRAGMA user_version=1; CREATE TABLE audit_llm_call(id INTEGER PRIMARY KEY)",
-            )
-            .unwrap();
-        drop(database);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let storage = wing_gateway::storage::open(
+                    paths.clone(),
+                    wing_gateway::boundary::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                storage.shutdown.shutdown().await.unwrap();
+            });
         run("occupied", "另一个 wing-gateway");
         drop(lock);
         run("clean", "Cutback check passed");

@@ -207,6 +207,64 @@ fn checked_version(conn: &Connection) -> Result<i64> {
     Ok(version)
 }
 
+pub(in crate::storage) fn inspect_cutback_schema(conn: &Connection) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+
+    let version = checked_version(conn)?;
+    ensure!(
+        (1..=8).contains(&version),
+        "unsupported or uninitialized BASE main schema ({version})"
+    );
+    // Compare the expected layout without ever preparing a migration on the inspected connection.
+    let reference = Connection::open_in_memory()?;
+    for migration in &MIGRATIONS[..version as usize] {
+        reference.execute_batch(migration)?;
+    }
+    let mut query = reference.prepare("SELECT name FROM sqlite_schema WHERE type='table'")?;
+    let mut tables = query.query([])?;
+    while let Some(row) = tables.next()? {
+        let name: String = row.get(0)?;
+        let kind: String = conn
+            .query_row(
+                "SELECT type FROM sqlite_schema WHERE name=?1",
+                [&name],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("missing BASE SQLite table {name}"))?;
+        ensure!(
+            kind == "table" && columns(conn, &name)? == columns(&reference, &name)?,
+            "incompatible BASE SQLite table {name}"
+        );
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct Column {
+    name: String,
+    kind: String,
+    required: bool,
+    default: Option<String>,
+    primary_key: i64,
+}
+
+fn columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Column>> {
+    let mut query = conn.prepare(
+        "SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info(?1) ORDER BY cid",
+    )?;
+    query
+        .query_map([table], |row| {
+            Ok(Column {
+                name: row.get(0)?,
+                kind: row.get(1)?,
+                required: row.get(2)?,
+                default: row.get(3)?,
+                primary_key: row.get(4)?,
+            })
+        })?
+        .collect()
+}
+
 fn migrate(conn: &mut Connection, current: i64, cancel: &CancellationToken) -> Result<()> {
     for (index, script) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         check_cancelled(cancel)?;

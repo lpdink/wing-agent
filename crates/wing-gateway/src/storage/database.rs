@@ -22,6 +22,7 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
+pub(super) use connection::inspect_cutback_schema;
 pub use reclaim::reclaim_main;
 pub use transaction::{Transaction, transaction};
 
