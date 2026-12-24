@@ -1,10 +1,10 @@
 #[cfg(test)]
 use std::sync::Mutex;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::poll_fn, pin::Pin, sync::Arc, time::Duration};
 
 use futures_util::{
-    FutureExt, SinkExt, StreamExt,
+    FutureExt, SinkExt, Stream, StreamExt,
     stream::{FuturesUnordered, SplitSink, SplitStream},
 };
 use hyper_util::rt::TokioIo;
@@ -28,6 +28,7 @@ use crate::{
         message::{InboundMessage, RequestContext},
         tools::ToolHostWriter,
     },
+    platform::blocking::{self, Worker},
     services::ops::{ErrorSignal, Metrics},
 };
 
@@ -86,21 +87,35 @@ struct Cpu<'a> {
 
 impl Cpu<'_> {
     async fn run<T: Send + 'static>(self, job: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+        self.run_on(None, job).await
+    }
+
+    async fn run_on<T: Send + 'static>(
+        self,
+        worker: Option<&mut Worker>,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
         let tokens = (self.registry.cpu_job(), self.upgrades.token());
-        #[cfg(not(test))]
-        let work = crate::platform::blocking::spawn(tokens, job);
         #[cfg(test)]
-        let work = crate::platform::blocking::spawn_paused(
-            tokens,
-            job,
-            self.registry
-                .connection_hooks
-                .before_cpu_start
-                .lock()
-                .unwrap()
-                .take(),
-        );
-        work.await.map_err(|error| GatewayError {
+        let before_start = self
+            .registry
+            .connection_hooks
+            .before_cpu_start
+            .lock()
+            .unwrap()
+            .take();
+        #[cfg(not(test))]
+        let before_start = None;
+        let result = if let Some(worker) = worker {
+            blocking::reuse(worker, tokens, job, before_start).await
+        } else {
+            #[cfg(not(test))]
+            let work = blocking::spawn(tokens, job);
+            #[cfg(test)]
+            let work = blocking::spawn_paused(tokens, job, before_start);
+            work.await
+        };
+        result.map_err(|error| GatewayError {
             kind: ErrorKind::Internal,
             detail: error.to_string(),
             source: Some(error.into()),
@@ -112,6 +127,7 @@ impl Cpu<'_> {
         payload: Payload,
         limit: usize,
         cancel: &CancellationToken,
+        worker: Option<&mut Worker>,
     ) -> Result<(Arc<Frames>, Option<String>)> {
         #[cfg(test)]
         let before_encode = self
@@ -124,7 +140,7 @@ impl Cpu<'_> {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(cancelled()),
-            prepared = self.run(move || {
+            prepared = self.run_on(worker, move || {
                 #[cfg(test)]
                 if let Some(before_encode) = before_encode { before_encode(); }
                 let delivery = payload.delivery_id().map(str::to_owned);
@@ -809,17 +825,19 @@ async fn application(
             }) => post(client, state, request, valid_content).await,
         };
         if let Some(reply) = reply {
-            let (frames, delivery) =
-                match cpu.event(reply, client.frame_bytes(), &client.closed).await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        if !client.closed.is_cancelled() {
-                            tracing::warn!(%error, "WebSocket request reply encoding failed");
-                            client.stop(WRITE_FAILED);
-                        }
-                        return;
+            let (frames, delivery) = match cpu
+                .event(reply, client.frame_bytes(), &client.closed, None)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if !client.closed.is_cancelled() {
+                        tracing::warn!(%error, "WebSocket request reply encoding failed");
+                        client.stop(WRITE_FAILED);
                     }
-                };
+                    return;
+                }
+            };
             let Ok(settled) = client.reply(frames, delivery.as_deref()) else {
                 return;
             };
@@ -934,13 +952,14 @@ async fn forward_subscription(
     ordered: &tokio::sync::Mutex<()>,
 ) {
     let cancel = &job.cancel;
+    let mut worker = Worker::default();
     loop {
         let result = match &mut job.feed {
             Feed::Session { session_id, events } => {
                 let next = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    next = events.next() => next,
+                    next = next_feed(events, &mut worker) => next,
                 };
                 match next {
                     Some(Ok(event)) if event.kind == "llm_call_finished" => continue,
@@ -952,7 +971,15 @@ async fn forward_subscription(
                         if event.session_id.is_none() {
                             event.session_id = Some(session_id.clone());
                         }
-                        forward(client, cancel, Payload::Event(event), cpu, ordered).await
+                        forward(
+                            client,
+                            cancel,
+                            Payload::Event(event),
+                            cpu,
+                            ordered,
+                            &mut worker,
+                        )
+                        .await
                     }
                     failed => {
                         if let Some(Err(error)) = failed {
@@ -975,15 +1002,22 @@ async fn forward_subscription(
                 let next = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    next = frames.next() => next,
+                    next = next_feed(frames, &mut worker) => next,
                 };
                 match next {
                     Some(Ok(frame))
                         if list_kind(&frame, *generation, next_seq)
                             == Some("session_list_changed") =>
                     {
-                        let result =
-                            forward(client, cancel, Payload::Document(frame), cpu, ordered).await;
+                        let result = forward(
+                            client,
+                            cancel,
+                            Payload::Document(frame),
+                            cpu,
+                            ordered,
+                            &mut worker,
+                        )
+                        .await;
                         *seq = next_seq;
                         result
                     }
@@ -1002,14 +1036,22 @@ async fn forward_subscription(
                                     list_reset(*generation, next_seq),
                                     cpu,
                                     ordered,
+                                    &mut worker,
                                 )
                                 .await;
                                 client.retire_list(*generation);
                                 return;
                             }
                         };
-                        let _ =
-                            forward(client, cancel, Payload::Document(frame), cpu, ordered).await;
+                        let _ = forward(
+                            client,
+                            cancel,
+                            Payload::Document(frame),
+                            cpu,
+                            ordered,
+                            &mut worker,
+                        )
+                        .await;
                         client.retire_list(*generation);
                         return;
                     }
@@ -1023,12 +1065,28 @@ async fn forward_subscription(
     }
 }
 
+async fn next_feed<T>(
+    stream: &mut (impl Stream<Item = T> + Unpin),
+    worker: &mut Worker,
+) -> Option<T> {
+    poll_fn(|cx| {
+        let next = Pin::new(&mut *stream).poll_next(cx);
+        if next.is_pending() {
+            // An idle feed retains no native worker while awaiting its producer.
+            *worker = Worker::default();
+        }
+        next
+    })
+    .await
+}
+
 async fn forward(
     client: &Client,
     cancel: &CancellationToken,
     payload: Payload,
     cpu: Cpu<'_>,
     ordered: &tokio::sync::Mutex<()>,
+    worker: &mut Worker,
 ) -> Result<()> {
     // Preserve the order chosen by this connection's feed multiplexer across async encoding.
     let _order = tokio::select! {
@@ -1036,7 +1094,10 @@ async fn forward(
         () = cancel.cancelled() => return Err(cancelled()),
         order = ordered.lock() => order,
     };
-    match cpu.event(payload, client.frame_bytes(), cancel).await {
+    match cpu
+        .event(payload, client.frame_bytes(), cancel, Some(worker))
+        .await
+    {
         Ok((frames, delivery)) => client.forward(cancel, frames, delivery.as_deref()),
         Err(error) => {
             if !cancel.is_cancelled() {

@@ -19,36 +19,75 @@ impl<T> Drop for Pending<T> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Worker(Option<oneshot::Sender<Continuation>>);
+
+struct Continuation(Box<dyn FnOnce() -> Option<oneshot::Receiver<Continuation>> + Send>);
+
 pub(crate) fn spawn<T: Send + 'static>(
     lifetime: impl Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = io::Result<T>> {
-    start(lifetime, job, || {})
+    start(lifetime, job, None, None)
+}
+
+pub(crate) fn reuse<T: Send + 'static>(
+    worker: &mut Worker,
+    lifetime: impl Send + 'static,
+    job: impl FnOnce() -> T + Send + 'static,
+    before_start: Option<Box<dyn FnOnce() + Send>>,
+) -> impl Future<Output = io::Result<T>> + '_ {
+    start(lifetime, job, before_start, Some(worker))
 }
 
 fn start<T: Send + 'static>(
     lifetime: impl Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
-    before_start: impl FnOnce() + Send + 'static,
-) -> impl Future<Output = io::Result<T>> {
+    before_start: Option<Box<dyn FnOnce() + Send>>,
+    mut reuse: Option<&mut Worker>,
+) -> impl Future<Output = io::Result<T>> + '_ {
     let pending = Pending(Arc::new(Mutex::new(Some((lifetime, job)))));
     let worker = pending.0.clone();
     let (send, receive) = oneshot::channel();
-    // Dispatch each job directly. There is no shared queue between independent requests.
-    let dispatched = thread::Builder::new()
-        .name("gateway wire".into())
-        .spawn(move || {
+    let reusable = reuse.is_some();
+    let work = move || {
+        if let Some(before_start) = before_start {
             before_start();
-            let job = worker.lock().unwrap().take();
-            if let Some((_lifetime, job)) = job {
-                let _ = send.send(job());
-            }
-        });
+        }
+        let (_lifetime, job) = worker.lock().unwrap().take()?;
+        let value = job();
+        if reusable {
+            let (next, receive) = oneshot::channel();
+            send.send((value, Some(next))).ok().map(|()| receive)
+        } else {
+            let _ = send.send((value, None));
+            None
+        }
+    };
+    // The next handoff is available only after this job finishes. Losing the waiter also loses the handoff.
+    let dispatched = match reuse.as_mut().and_then(|worker| worker.0.take()) {
+        Some(idle) => idle
+            .send(Continuation(Box::new(work)))
+            .map_err(|_| io::Error::other("native wire worker stopped")),
+        None => thread::Builder::new()
+            .name("gateway wire".into())
+            .spawn(move || {
+                let mut next = work();
+                while let Some(receiver) = next {
+                    next = receiver.blocking_recv().ok().and_then(|job| (job.0)());
+                }
+            })
+            .map(drop),
+    };
     async move {
         // Cancellation may reclaim inputs before the native worker takes ownership.
         let _pending = pending;
-        drop(dispatched?);
-        receive.await.map_err(io::Error::other)
+        dispatched?;
+        let (value, idle) = receive.await.map_err(io::Error::other)?;
+        if let Some(worker) = reuse {
+            worker.0 = idle;
+        }
+        Ok(value)
     }
 }
 
@@ -58,11 +97,7 @@ pub(crate) fn spawn_paused<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     before_start: Option<Box<dyn FnOnce() + Send>>,
 ) -> impl Future<Output = io::Result<T>> {
-    start(lifetime, job, move || {
-        if let Some(before_start) = before_start {
-            before_start();
-        }
-    })
+    start(lifetime, job, before_start, None)
 }
 
 #[cfg(test)]
@@ -113,6 +148,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feed_reuse_stops_at_cancelled_handoff() {
+        let mut worker = Worker::default();
+        let first = reuse(&mut worker, (), || thread::current().id(), None)
+            .await
+            .unwrap();
+        let second = reuse(&mut worker, (), || thread::current().id(), None)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+
+        let jobs = TaskTracker::new();
+        let (entered, running) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let work = reuse(
+            &mut worker,
+            jobs.token(),
+            || panic!("cancelled continuation started"),
+            Some(Box::new(move || {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+            })),
+        );
+        running.await.unwrap();
+        drop(work);
+        assert!(jobs.is_empty());
+        let replacement = reuse(&mut worker, (), || thread::current().id(), None)
+            .await
+            .unwrap();
+        assert_ne!(first, replacement);
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
     async fn dropping_work_before_native_start_reclaims_inputs() {
         struct Input(Option<oneshot::Sender<()>>);
         impl Drop for Input {
@@ -131,10 +199,11 @@ mod tests {
                 drop(input);
                 panic!("cancelled job started");
             },
-            move || {
+            Some(Box::new(move || {
                 entered.send(()).unwrap();
                 let _ = blocked.recv();
-            },
+            })),
+            None,
         );
         running.await.unwrap();
         drop(work);
