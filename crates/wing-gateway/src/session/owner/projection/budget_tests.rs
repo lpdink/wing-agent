@@ -79,7 +79,7 @@ async fn session_projection_charges_materialized_refresh_until_drop() {
         false,
     );
     let limits = ProjectionLimits {
-        retained: Arc::new(Semaphore::new(MAX_SNAPSHOT_BYTES)),
+        retained: Arc::new(Semaphore::new(MAX_RESIDENT_EVENT_BYTES)),
         ..ProjectionLimits::default()
     };
     let frame = replay
@@ -88,7 +88,7 @@ async fn session_projection_charges_materialized_refresh_until_drop() {
     assert_eq!(frame.event.request_id, "refresh-request");
     assert_eq!(frame.event.kind, "session_history_refreshed");
     assert_eq!(frame.event.fields, initial[0].fields);
-    let used = MAX_SNAPSHOT_BYTES - limits.retained.available_permits();
+    let used = MAX_RESIDENT_EVENT_BYTES - limits.retained.available_permits();
     assert!(
         used > frame.event.fields["messages"][0]["content"]
             .as_str()
@@ -99,7 +99,10 @@ async fn session_projection_charges_materialized_refresh_until_drop() {
     let result = replay.materialize_refresh(&cause, &agent, &limits, &cancel);
     assert_eq!(result.err().unwrap().kind, ErrorKind::Overloaded);
     drop(frame);
-    assert_eq!(limits.retained.available_permits(), MAX_SNAPSHOT_BYTES);
+    assert_eq!(
+        limits.retained.available_permits(),
+        MAX_RESIDENT_EVENT_BYTES
+    );
     cancel.cancel();
     assert_eq!(
         replay
@@ -112,21 +115,26 @@ async fn session_projection_charges_materialized_refresh_until_drop() {
 }
 
 #[tokio::test]
-async fn session_projection_bounds_source_before_materializing_escaped_history() {
+async fn session_projection_counts_escaped_output_separately_from_source() {
     let mut state = state(vec!["\0".repeat(1024 * 1024); 3]).await;
     let read = Snapshot::capture_read(&state);
     let view = AgentView::default();
     let cancel = CancellationToken::new();
-    for kind in [
-        read.checked_get("session", &view, &cancel)
-            .unwrap_err()
-            .kind,
-        read.checked_initial("session", &view, true, &cancel)
-            .unwrap_err()
-            .kind,
-    ] {
-        assert_eq!(kind, ErrorKind::Overloaded);
-    }
+    let get = read.checked_get("session", &view, &cancel).unwrap();
+    let initial = read
+        .checked_initial("session", &view, true, &cancel)
+        .unwrap();
+    assert_eq!(get["messages"], initial[0].fields["messages"]);
+    assert!(
+        JsonBudget::new(MAX_SNAPSHOT_BYTES)
+            .charge_event(&initial[0])
+            .is_err()
+    );
+    assert!(
+        read.checked_chain(&cancel, &mut JsonBudget::new(2 * 1024 * 1024))
+            .is_err()
+    );
+    let limits = ProjectionLimits::default();
     let cause = event(
         "session",
         "refresh",
@@ -134,10 +142,15 @@ async fn session_projection_bounds_source_before_materializing_escaped_history()
         Document::new(),
         false,
     );
-    let limits = ProjectionLimits::default();
-    let result = read.materialize_refresh(&cause, &view, &limits, &cancel);
-    assert_eq!(result.err().unwrap().kind, ErrorKind::Overloaded);
-    assert_eq!(limits.retained.available_permits(), 4 * MAX_SNAPSHOT_BYTES);
+    let refresh = read
+        .materialize_refresh(&cause, &view, &limits, &cancel)
+        .unwrap();
+    assert_eq!(refresh.event.fields, initial[0].fields);
+    drop(refresh);
+    assert_eq!(
+        limits.retained.available_permits(),
+        2 * MAX_RESIDENT_EVENT_BYTES
+    );
     state
         .pending
         .insert("no-room".into(), (Document::new(), MAX_SNAPSHOT_BYTES));
@@ -158,6 +171,28 @@ async fn session_projection_bounds_source_before_materializing_escaped_history()
             .map(|event| event.kind.as_str())
             .collect::<Vec<_>>(),
         ["session_init", "context_stats"]
+    );
+}
+
+#[tokio::test]
+async fn session_projection_excludes_completed_tool_timings_from_replay() {
+    let mut state = state(vec![]).await;
+    state.timings = object(json!({
+        "active": {"running": true, "timeout_secs": 120, "elapsed_ms": 75},
+        "completed": {"running": false, "timeout_secs": 120, "elapsed_ms": 25},
+    }));
+    let replay = Snapshot::capture(&state);
+    let initial = replay
+        .checked_initial(
+            "session",
+            &AgentView::default(),
+            true,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        initial[0].fields["tool_execution_timings"],
+        json!({"active": state.timings["active"]})
     );
 }
 
