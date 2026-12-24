@@ -34,7 +34,6 @@ use crate::session::api::{
     ActivateSubscription, CreateSession, SessionHttp, SessionIdentity, SessionListChange,
     SessionListFilter, SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
 };
-use crate::session::http::budget::{JsonBudget, MAX_SNAPSHOT_BYTES};
 
 use super::{
     Core, ForkOpening, Gate, Live, PendingMove, Resolved, Sessions, error,
@@ -122,14 +121,7 @@ impl SessionHttp for Sessions {
     ) -> Result<(String, Option<String>)> {
         let (source, target) = (source.to_owned(), target.to_owned());
         self.job(cancel, move |core, cancel| async move {
-            core.fork(&source, &target, &cancel)
-                .await
-                .map_err(|mut err| {
-                    if err.kind == ErrorKind::HistoryTooLarge {
-                        err.kind = ErrorKind::Overloaded;
-                    }
-                    err
-                })
+            core.fork(&source, &target, &cancel).await
         })
         .await
     }
@@ -365,69 +357,41 @@ impl Sessions {
     async fn session_history(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
         let SessionRead {
             id,
-            permit,
             snapshot,
             tools,
-            buffer,
-            history,
             ..
-        } = self.read_snapshot(id, true, cancel).await?;
-        permit
-            .run(cancel, move |token| {
-                let _buffer = buffer;
-                let _history = history;
-                snapshot.checked_get(&id, &tools, token)
-            })
-            .await
+        } = self.read_snapshot(id, cancel).await?;
+        projection::run(cancel, move |token| snapshot.get(&id, &tools, token)).await
     }
 
     async fn session_info(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
         let SessionRead {
-            permit,
             snapshot,
             tools,
-            buffer,
             provider,
             ..
-        } = self.read_snapshot(id, false, cancel).await?;
+        } = self.read_snapshot(id, cancel).await?;
         let provider = provider?;
         let (thinking, effort) = effective_options(&snapshot.settings, &provider);
-        permit
-            .run(cancel, move |_| {
-                let _buffer = buffer;
-                Ok(snapshot.info(&tools, &provider.base_url, thinking, effort.as_deref()))
-            })
-            .await
+        projection::run(cancel, move |_| {
+            Ok(snapshot.info(&tools, &provider.base_url, thinking, effort.as_deref()))
+        })
+        .await
     }
 
-    async fn read_snapshot(
-        &self,
-        id: &str,
-        replay: bool,
-        cancel: &CancellationToken,
-    ) -> Result<SessionRead> {
+    async fn read_snapshot(&self, id: &str, cancel: &CancellationToken) -> Result<SessionRead> {
         let live = self
             .core
             .require_live(id, cancel)
             .await
             .map_err(read_owner_error)?;
         let gate = live.gate.lock(cancel).await?;
-        let (mut snapshot, tools, buffer, history) = {
+        let (mut snapshot, tools) = {
             let state = live.state.lock().unwrap();
-            let tools = projection::tools(&live, &state.settings);
-            let bytes = tools.resident_bytes().saturating_add(if replay {
-                state.history.replay_bytes(state.tip.as_deref())
-            } else {
-                0
-            });
-            let buffer = super::live::reserve_snapshot(
-                &self.core.projection_buffers,
-                bytes.saturating_add(1024),
-            )?;
-            let history = replay
-                .then(|| state.history.pin(state.tip.as_deref()))
-                .flatten();
-            (Snapshot::capture_read(&state), tools, buffer, history)
+            (
+                Snapshot::capture_read(&state),
+                projection::tools(&live, &state.settings),
+            )
         };
         let provider = self
             .core
@@ -444,14 +408,10 @@ impl Sessions {
         }
         let id = live.id().to_owned();
         drop(gate);
-        let permit = self.core.read_projection.reserve(cancel)?;
         Ok(SessionRead {
             id,
-            permit,
             snapshot,
             tools,
-            buffer,
-            history,
             provider,
         })
     }
@@ -484,11 +444,7 @@ impl Sessions {
         let gate = live.gate.lock(cancel).await?;
         let snapshot = Snapshot::capture_read(&live.state.lock().unwrap());
         drop(gate);
-        self.core
-            .read_projection
-            .reserve(cancel)?
-            .run(cancel, move |token| snapshot.checked_branches(token))
-            .await
+        projection::run(cancel, move |token| snapshot.branches(token)).await
     }
 
     async fn cache_report(
@@ -570,10 +526,6 @@ impl Sessions {
 
     async fn archive_rows(&self, cancel: &CancellationToken) -> Result<Vec<Document>> {
         let config = self.core.deps.config.snapshot()?;
-        let buffer =
-            super::live::reserve_snapshot(&self.core.projection_buffers, MAX_SNAPSHOT_BYTES)?;
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        let mut rows = Vec::new();
         let mut entries = Vec::new();
         if let Some(native) = &self.core.native {
             entries = native.storage.archive_entries(cancel).await?;
@@ -604,7 +556,10 @@ impl Sessions {
                 });
             }
         }
+        projection::run(cancel, move |token| {
+            let mut rows = Vec::new();
         for entry in entries {
+            check_cancel(token)?;
             let meta = object(
                 json!({"model_id":entry.model_id,"model_name":entry.model_name,"provider_name":entry.provider_name}),
             );
@@ -618,17 +573,8 @@ impl Sessions {
                 "model_id":settings.model.model_id, "model_name":settings.model.model_name,
                 "provider_name":settings.model.provider_name, "model_display_name":settings.model.display_name,
             }));
-            budget
-                .charge(&row)
-                .and_then(|()| budget.spend(1))
-                .map_err(|_| list_projection_full())?;
             rows.push((metadata::sort_time(&entry.id, &archived_time), row));
         }
-        self.core
-            .read_projection
-            .reserve(cancel)?
-            .run(cancel, move |_| {
-                let _buffer = buffer;
                 rows.sort_by(|a, b| {
                     b.0.total_cmp(&a.0)
                         .then_with(|| str_field(&a.1, "id").cmp(&str_field(&b.1, "id")))
@@ -686,11 +632,8 @@ impl Sessions {
 
 struct SessionRead {
     id: String,
-    permit: projection::ProjectionPermit,
     snapshot: Snapshot,
     tools: projection::AgentView,
-    buffer: tokio::sync::OwnedSemaphorePermit,
-    history: Option<history::HistoryPin>,
     provider: Result<Arc<ProviderConfig>>,
 }
 
@@ -910,11 +853,9 @@ impl Core {
             .as_ref()
             .is_none_or(|statuses| statuses.contains(&SessionStatus::Inactive));
         let config = self.deps.config.snapshot()?;
-        let buffer = super::live::reserve_snapshot(&self.projection_buffers, MAX_SNAPSHOT_BYTES)?;
         let mut rows = Vec::new();
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        let mut keep = |row: Option<SessionListRow>| -> Result<()> {
-            let Some(row) = row else { return Ok(()) };
+        let mut keep = |row: Option<SessionListRow>| {
+            let Some(row) = row else { return };
             let matches = {
                 let status = str_field(&row.fields, "status");
                 filter.statuses.as_ref().is_none_or(|states| {
@@ -933,20 +874,14 @@ impl Core {
                     })
             };
             if matches {
-                budget
-                    .charge(&(&row.id, &row.fields))
-                    .and_then(|()| budget.spend(48))
-                    .map_err(|_| list_projection_full())?;
                 rows.push(row);
             }
-            Ok(())
         };
         let live: Vec<_> = self.live.lock().unwrap().values().cloned().collect();
         let live = live.into_iter().map(LiveRow::capture);
         if include_cold {
             let mut live: HashMap<_, _> = live.map(|row| (row.live.id().to_owned(), row)).collect();
             let mut seen = HashSet::new();
-            let mut scan_budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
             for (backend, store) in self.stores() {
                 let mut summaries = match store
                     .summaries(StorageArea::Live, cancel.child_token())
@@ -970,38 +905,32 @@ impl Core {
                     {
                         continue;
                     }
-                    scan_budget
-                        .spend(id.len().saturating_add(64))
-                        .map_err(|_| list_projection_full())?;
                     seen.insert(id.clone());
                     let row = if let Some(loaded) = live.remove(id) {
                         loaded.project(&*config, summary)?
                     } else {
                         cold_row(&*config, summary)?
                     };
-                    keep(row)?;
+                    keep(row);
                 }
             }
         } else {
             for live in live {
-                keep(live.read(self, &*config, cancel).await?)?;
+                keep(live.read(self, &*config, cancel).await?);
             }
         }
-        self.read_projection
-            .reserve(cancel)?
-            .run(cancel, move |_| {
-                let _buffer = buffer;
-                rows.sort_by(|a, b| {
-                    let inactive =
-                        |row: &SessionListRow| str_field(&row.fields, "status") == Some("inactive");
-                    inactive(a)
-                        .cmp(&inactive(b))
-                        .then_with(|| b.sort_time.total_cmp(&a.sort_time))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                Ok(rows)
-            })
-            .await
+        projection::run(cancel, move |_| {
+            rows.sort_by(|a, b| {
+                let inactive =
+                    |row: &SessionListRow| str_field(&row.fields, "status") == Some("inactive");
+                inactive(a)
+                    .cmp(&inactive(b))
+                    .then_with(|| b.sort_time.total_cmp(&a.sort_time))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(rows)
+        })
+        .await
     }
 
     async fn wait_for_settings_slot(
@@ -1966,26 +1895,24 @@ impl Core {
     ) -> Result<(String, Option<String>)> {
         let live = self.require_live(id, cancel).await?;
         let _gate = live.gate.lock(cancel).await?;
-        let slot = self
-            .fork_slots
-            .clone()
-            .try_acquire_many_owned(fork::PERMITS)
-            .map_err(|_| error(ErrorKind::Overloaded, "too many forks awaiting publication"))?;
         let (tip, parent, mut settings, visibility, guard, source, copying) = {
             let _writer = live.log.writer.lock().await;
-            let (tip, parent, settings, visibility) = {
-                let state = live.state.lock().unwrap();
-                state.require_open()?;
-                if state.compact_tool_update {
-                    return Err(error(ErrorKind::Conflict, "session settings are changing"));
-                }
-                (
-                    state.tip.clone(),
-                    state.meta.clone(),
-                    state.settings.clone(),
-                    state.history.fork_visibility(fork::MAX_SOURCE_ROWS)?,
-                )
-            };
+            let state = live.state.clone();
+            let (tip, parent, settings, visibility) = self
+                .project(cancel, move || {
+                    let state = state.lock().unwrap();
+                    state.require_open()?;
+                    if state.compact_tool_update {
+                        return Err(error(ErrorKind::Conflict, "session settings are changing"));
+                    }
+                    Ok((
+                        state.tip.clone(),
+                        state.meta.clone(),
+                        state.settings.clone(),
+                        state.history.fork_visibility(),
+                    ))
+                })
+                .await??;
             if let Some(tracked) = &live.log.tracked {
                 tracked.verify_physical(cancel).await?;
             }
@@ -1994,7 +1921,7 @@ impl Core {
             let copying = live.log.physical_records(cancel.child_token()).await?;
             (tip, parent, settings, visibility, guard, source, copying)
         };
-        let indexed = fork::index_source(source, target, Some(&visibility)).await?;
+        let indexed = fork::index_source(source, target, Some(&visibility), cancel).await?;
         let target = target.to_owned();
         let plan = self
             .project(cancel, move || {
@@ -2098,7 +2025,7 @@ impl Core {
                     Some(ForkOpening {
                         template,
                         settings,
-                        stage: Some((stage, slot)),
+                        stage: Some(stage),
                     }),
                     cancel,
                 )
@@ -2208,18 +2135,6 @@ impl Core {
                     ));
                 }
             }
-        }
-        if target != "current" {
-            live.log
-                .load_rewind_payloads(&target, cancel)
-                .await
-                .map_err(|err| {
-                    if err.kind == ErrorKind::NotFound {
-                        invalid(format!("uuid {target:?} not found"))
-                    } else {
-                        err
-                    }
-                })?;
         }
         let snapshot = Snapshot::capture_read(&live.state.lock().unwrap());
         let mut aux_failure = None;
@@ -2331,45 +2246,37 @@ impl Core {
         }
         for _ in 0..4 {
             let projected = async {
-                let permit = self.read_projection.reserve(cancel)?;
-                let (snapshot, revision, buffer, history) = {
+                let (snapshot, revision) = {
                     let state = live.state.lock().unwrap();
-                    let buffer = super::live::reserve_snapshot(
-                        &self.projection_buffers,
-                        state.snapshot_bytes(true),
-                    )?;
-                    let history = state.history.pin(state.tip.as_deref());
-                    (
-                        Snapshot::capture_replay(&state, cancel)?,
-                        state.revision,
-                        buffer,
-                        history,
-                    )
+                    (Snapshot::capture_replay(&state, cancel)?, state.revision)
                 };
                 let id = live.id().to_owned();
                 let request = context.request_id.clone();
                 let captured = draft.clone();
-                permit
-                    .run(cancel, move |token| {
-                        let _buffer = buffer;
-                        let _history = history;
-                        let mut snapshot = snapshot;
-                        let stats = captured.as_ref().map(|_| snapshot.recompute_stats());
-                        Ok((
-                            snapshot
-                                .rewind(&id, &request, captured, token)?
-                                .map(super::live::Publication::measure),
-                            stats,
-                            revision,
-                        ))
-                    })
-                    .await
+                #[cfg(test)]
+                let pending = self.rewind_projection.lock().unwrap().take();
+                projection::run(cancel, move |token| {
+                    #[cfg(test)]
+                    if let Some(pending) = pending {
+                        pending();
+                    }
+                    let mut snapshot = snapshot;
+                    let stats = captured.as_ref().map(|_| snapshot.recompute_stats());
+                    Ok((
+                        snapshot
+                            .rewind(&id, &request, captured, token)?
+                            .map(super::live::Publication::measure),
+                        stats,
+                        revision,
+                    ))
+                })
+                .await
             }
             .await;
             let (events, stats, revision) = match projected {
                 Ok(projected) => projected,
                 Err(err) if draft.is_some() => {
-                    tracing::warn!(session_id=live.id(), %err, "rewind committed but its refresh exceeded projection limits");
+                    tracing::warn!(session_id=live.id(), %err, "rewind committed but refresh preparation failed");
                     live.bus.subscribers.retire_lagged();
                     return aux_failure.map_or(Ok(draft), Err);
                 }
@@ -2553,9 +2460,6 @@ impl Core {
             if state.asides.contains_key(&context.request_id) {
                 return Err(invalid("aside request_id already in use"));
             }
-            if state.asides.len() >= 8 {
-                return Err(error(ErrorKind::Overloaded, "too many concurrent asides"));
-            }
             if state.idle_interrupts != 0 {
                 return Err(error(
                     ErrorKind::Conflict,
@@ -2678,13 +2582,6 @@ impl Resolved {
         }
         outcome
     }
-}
-
-fn list_projection_full() -> GatewayError {
-    error(
-        ErrorKind::Overloaded,
-        "session list exceeds its byte budget",
-    )
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {

@@ -5,20 +5,13 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::agent::InstalledResources;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, Result, agent::AgentSettings, event::Event,
     session::SessionStatus,
 };
-use crate::session::{
-    api::{SessionIdentity, SessionListRow},
-    http::budget::{
-        JsonBudget, MAX_HTTP_HISTORY_BYTES, MAX_PROJECTION_SOURCE_BYTES, MAX_RESIDENT_EVENT_BYTES,
-        MAX_SNAPSHOT_BYTES, check_replay_event, event_resident_bytes,
-    },
-};
+use crate::session::api::{SessionIdentity, SessionListRow};
 
 use super::{
     error,
@@ -170,19 +163,6 @@ impl AgentView {
         })
     }
 
-    fn charge(&self, budget: &mut JsonBudget) -> std::io::Result<()> {
-        budget.charge(&self.tools)?;
-        if let Some(resources) = &self.resources {
-            budget.charge(&(
-                resources.system_prompt.as_ref(),
-                resources.skills_info.as_ref(),
-                resources.skills.as_ref(),
-                resources.rules.as_ref(),
-            ))?;
-        }
-        Ok(())
-    }
-
     fn skills(&self) -> &[String] {
         self.resources
             .as_ref()
@@ -280,13 +260,11 @@ impl Snapshot {
     }
     pub(super) fn capture_replay(state: &State, cancel: &CancellationToken) -> Result<Self> {
         check_projection_cancel(cancel)?;
-        let pending = state
-            .pending
-            .values()
-            .fold(0usize, |total, (_, bytes)| total.saturating_add(*bytes));
-        let text = state.text.len().saturating_add(state.reasoning.len());
-        if state.snapshot_overflow || pending.saturating_add(text) > MAX_SNAPSHOT_BYTES {
-            return Err(projection_size());
+        if state.snapshot_overflow {
+            return Err(error(
+                ErrorKind::Overloaded,
+                "session live state snapshot is incomplete",
+            ));
         }
         Ok(Self::capture(state))
     }
@@ -414,8 +392,7 @@ impl Snapshot {
         )
     }
 
-    pub(super) fn checked_branches(&self, cancel: &CancellationToken) -> Result<Document> {
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+    pub(super) fn branches(&self, cancel: &CancellationToken) -> Result<Document> {
         let mut targets = Vec::new();
         for record in self.history.chain(self.tip.clone(), true) {
             check_projection_cancel(cancel)?;
@@ -423,10 +400,6 @@ impl Snapshot {
                 && let Some(content) = str_field(&record, "content").filter(|s| !s.is_empty())
             {
                 let target = json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()});
-                budget
-                    .spend(1)
-                    .and_then(|()| budget.charge(&target))
-                    .map_err(|_| projection_size())?;
                 targets.push(target);
             }
         }
@@ -556,14 +529,7 @@ impl Snapshot {
         events
     }
 
-    fn checked_chain(
-        &self,
-        cancel: &CancellationToken,
-        budget: &mut JsonBudget,
-    ) -> Result<Vec<Arc<Document>>> {
-        budget
-            .spend(self.history.replay_bytes(self.tip.as_deref()))
-            .map_err(|_| projection_size())?;
+    fn chain(&self, cancel: &CancellationToken) -> Result<Vec<Arc<Document>>> {
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         let mut cursor = self.tip.clone();
@@ -582,58 +548,17 @@ impl Snapshot {
         Ok(chain)
     }
 
-    fn capture_budget(&self, view: &AgentView) -> Result<JsonBudget> {
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        if view.resources.is_none() {
-            budget
-                .charge(&(
-                    &self.settings.system_prompt,
-                    &self.settings.append_system_prompt,
-                ))
-                .map_err(|_| projection_size())?;
-        }
-        view.charge(&mut budget)
-            .and_then(|()| {
-                for message in &self.pending {
-                    budget.charge(message.as_ref())?;
-                    budget.spend(1)?;
-                }
-                for (id, tool) in &self.uncommitted_tools {
-                    budget.spend(tool.fragment.wire_bytes().saturating_add(64))?;
-                    budget.charge(&(id.as_ref(), tool.name(), tool.arguments()))?;
-                }
-                budget.spend(self.reasoning.wire_bytes() + self.text.wire_bytes() + 4)?;
-                budget.charge(&(
-                    self.assistant
-                        .as_ref()
-                        .and_then(|draft| draft.event.fields.get("content_blocks")),
-                    &self.timings,
-                    &self.usage,
-                    self.stats.as_ref(),
-                ))
-            })
-            .map_err(|_| projection_size())?;
-        let mut source = JsonBudget::new(MAX_PROJECTION_SOURCE_BYTES);
-        source
-            .spend(MAX_SNAPSHOT_BYTES - budget.remaining())
-            .map_err(|_| projection_size())?;
-        Ok(source)
-    }
-    pub(super) fn checked_get(
+    pub(super) fn get(
         &self,
         id: &str,
         view: &AgentView,
         cancel: &CancellationToken,
     ) -> Result<Document> {
         check_projection_cancel(cancel)?;
-        let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
-        let result = self.get_with_chain(id, view, &chain);
-        JsonBudget::new(MAX_HTTP_HISTORY_BYTES)
-            .charge(&result)
-            .map_err(|_| projection_size())?;
-        Ok(result)
+        Ok(self.get_with_chain(id, view, &self.chain(cancel)?))
     }
-    pub(super) fn checked_initial(
+
+    pub(super) fn initial(
         &self,
         id: &str,
         view: &AgentView,
@@ -641,37 +566,18 @@ impl Snapshot {
         cancel: &CancellationToken,
     ) -> Result<Vec<Event>> {
         check_projection_cancel(cancel)?;
-        let chain = if replay {
-            Some(self.checked_chain(cancel, &mut self.capture_budget(view)?)?)
-        } else {
-            None
-        };
-        let initial = self.initial_with_chain(id, view, chain.as_deref());
-        initial
-            .iter()
-            .try_for_each(check_replay_event)
-            .map_err(|_| projection_size())?;
-        Ok(initial)
+        let chain = replay.then(|| self.chain(cancel)).transpose()?;
+        Ok(self.initial_with_chain(id, view, chain.as_deref()))
     }
+
     pub(super) fn materialize_refresh(
         &self,
         event: &Event,
         view: &AgentView,
-        limits: &ProjectionLimits,
         cancel: &CancellationToken,
-    ) -> Result<MaterializedRefresh> {
+    ) -> Result<Arc<Event>> {
         check_projection_cancel(cancel)?;
-        let mut permit = limits
-            .retained
-            .clone()
-            .try_acquire_many_owned(MAX_RESIDENT_EVENT_BYTES as u32)
-            .map_err(|_| {
-                error(
-                    ErrorKind::Overloaded,
-                    "session refresh memory budget is busy",
-                )
-            })?;
-        let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
+        let chain = self.chain(cancel)?;
         let mut frame = self.sync(
             event.session_id.as_deref().unwrap_or_default(),
             &event.request_id,
@@ -682,14 +588,7 @@ impl Snapshot {
         );
         frame.kind.clone_from(&event.kind);
         frame.created_at = event.created_at;
-        check_replay_event(&frame).map_err(|_| projection_size())?;
-        let bytes =
-            event_resident_bytes(&frame, MAX_RESIDENT_EVENT_BYTES).ok_or_else(projection_size)?;
-        drop(permit.split(MAX_RESIDENT_EVENT_BYTES - bytes));
-        Ok(MaterializedRefresh {
-            event: frame,
-            _permit: permit,
-        })
+        Ok(Arc::new(frame))
     }
 
     pub(super) fn recompute_stats(&mut self) -> Document {
@@ -706,10 +605,8 @@ impl Snapshot {
         cancel: &CancellationToken,
     ) -> Result<[Event; 3]> {
         let agent = AgentView::default();
-        let mut budget = self.capture_budget(&agent)?;
-        budget.charge(&draft).map_err(|_| projection_size())?;
-        let chain = self.checked_chain(cancel, &mut budget)?;
-        let events = [
+        let chain = self.chain(cancel)?;
+        Ok([
             event(
                 id,
                 request,
@@ -718,27 +615,9 @@ impl Snapshot {
                 false,
             ),
             self.sync(id, request, &agent, &chain, false, draft),
-            event(
-                id,
-                request,
-                "branch_targets",
-                self.checked_branches(cancel)?,
-                false,
-            ),
-        ];
-        events
-            .iter()
-            .try_for_each(check_replay_event)
-            .map_err(|_| projection_size())?;
-        Ok(events)
+            event(id, request, "branch_targets", self.branches(cancel)?, false),
+        ])
     }
-}
-
-fn projection_size() -> crate::boundary::GatewayError {
-    error(
-        ErrorKind::Overloaded,
-        "session snapshot exceeds its byte budget",
-    )
 }
 
 fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
@@ -747,55 +626,24 @@ fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
     }
     Ok(())
 }
-pub(super) struct ProjectionLimits {
-    workers: Arc<Semaphore>,
-    retained: Arc<Semaphore>,
-}
-
-impl Default for ProjectionLimits {
-    fn default() -> Self {
-        Self {
-            workers: Arc::new(Semaphore::new(2)),
-            retained: Arc::new(Semaphore::new(2 * MAX_RESIDENT_EVENT_BYTES)),
+pub(super) async fn run<T: Send + 'static>(
+    cancel: &CancellationToken,
+    work: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    check_projection_cancel(cancel)?;
+    let token = cancel.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        check_projection_cancel(&token)?;
+        work(&token)
+    });
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            worker.abort();
+            Err(error(ErrorKind::Cancelled, "projection cancelled"))
         }
+        result = &mut worker => result.map_err(|err| error(ErrorKind::Internal, format!("projection failed: {err}")))?,
     }
-}
-
-impl ProjectionLimits {
-    pub(super) fn reserve(&self, cancel: &CancellationToken) -> Result<ProjectionPermit> {
-        check_projection_cancel(cancel)?;
-        self.workers
-            .clone()
-            .try_acquire_owned()
-            .map(ProjectionPermit)
-            .map_err(|_| error(ErrorKind::Overloaded, "session read projection is busy"))
-    }
-}
-pub(super) struct ProjectionPermit(OwnedSemaphorePermit);
-
-impl ProjectionPermit {
-    pub(super) async fn run<T: Send + 'static>(
-        self,
-        cancel: &CancellationToken,
-        work: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        check_projection_cancel(cancel)?;
-        let token = cancel.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            let _permit = self.0;
-            check_projection_cancel(&token)?;
-            work(&token)
-        });
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "projection cancelled")),
-            result = worker => result.map_err(|error| super::error(ErrorKind::Internal, format!("read projection failed: {error}")))?,
-        }
-    }
-}
-pub(super) struct MaterializedRefresh {
-    pub(super) event: Event,
-    _permit: OwnedSemaphorePermit,
 }
 
 fn document_array(documents: Vec<Document>) -> Value {

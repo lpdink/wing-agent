@@ -1107,16 +1107,11 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
                 .contains("request_id must be")
         );
     }
+    let live = owner.core.live(id).unwrap();
+    let writer = live.log.writer.lock().await;
     let history = sessions.join(id).join("history.jsonl");
     std::fs::hard_link(&history, "append-hold-target").unwrap();
     std::fs::write("append-sync-hold", []).unwrap();
-    let workers = owner
-        .core
-        .projection
-        .clone()
-        .acquire_many_owned(2)
-        .await
-        .unwrap();
     assert!(
         gateway
             .post("send", send(&first), "sender")
@@ -1150,7 +1145,6 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
     };
     assert_duplicate_http(&first).await;
     assert_duplicate_ws(&mut peer, &first).await;
-    let live = owner.core.live(id).unwrap();
     assert_eq!(live.state.lock().unwrap().preparing, [first.as_str()]);
     peer.send(Message::text(send("queued").to_string()))
         .await
@@ -1170,7 +1164,7 @@ async fn native_request_ids_share_http_and_ws_admission_during_fsync(
         assert_eq!(state.preparing, [first.as_str()]);
         assert_eq!(state.queue[0].context.request_id, "queued");
     }
-    drop(workers);
+    drop(writer);
     tokio::time::timeout(Duration::from_secs(3), async {
         while !Path::new("append-sync-entered").is_file() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2067,7 +2061,9 @@ async fn integrated_tracked_owner_case(
     #[cfg(target_os = "linux")]
     native_release_waits_for_terminal_append(&owner, &provider, &paths.sessions, &token).await;
     native_compaction_visibility(&owner, &storage, &provider, &token).await;
-    native_steer_refuses_a_definitely_unwritten_batch(&owner, &provider, &token).await;
+    #[cfg(target_os = "linux")]
+    native_steer_refuses_a_definitely_unwritten_batch(&owner, &provider, &paths.sessions, &token)
+        .await;
     #[cfg(target_os = "linux")]
     native_done_sync_failure_never_enters_wake(&owner, &provider, &paths.sessions, &wake, &token)
         .await;
@@ -2743,15 +2739,9 @@ async fn native_compaction_visibility(
                 .kind,
             ErrorKind::NotFound
         );
-        assert_eq!(
-            live.log
-                .load_rewind_payloads(candidate, token)
-                .await
-                .unwrap_err()
-                .kind,
-            ErrorKind::NotFound
-        );
-        live.log.load_rewind_payloads("good", token).await.unwrap();
+        let history = live.state.lock().unwrap().history.clone();
+        assert!(history.get(candidate).is_none());
+        assert_eq!(history.get("good").unwrap()["content"], "confirmed");
         let snapshot = owner.get(&sid, token).await.unwrap();
         assert_eq!(snapshot["template_name"], "default");
         assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
@@ -2801,20 +2791,17 @@ async fn native_compaction_visibility(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn native_steer_refuses_a_definitely_unwritten_batch(
     owner: &Sessions,
     provider: &Provider,
+    sessions: &Path,
     token: &CancellationToken,
 ) {
     let id = "tracked-steer-budget";
     owner.create(create(id), token).await.unwrap();
     let live = owner.core.live(id).unwrap();
     let generation = live.state.lock().unwrap().dream_generation;
-    live.state.lock().unwrap().history =
-        Arc::new(crate::session::owner::history::History::with_limits(
-            owner.core.history_budget.clone(),
-            32 * 1024,
-        ));
     let mut watch = owner
         .subscribe(
             SessionSubscription {
@@ -2837,6 +2824,11 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
         .post(input(id, "heavy", &"x".repeat(48 * 1024)), token)
         .await
         .unwrap();
+    if Path::new("append-target").exists() {
+        std::fs::remove_file("append-target").unwrap();
+    }
+    std::fs::hard_link(sessions.join(id).join("history.jsonl"), "append-target").unwrap();
+    std::fs::write("append-steer-error", []).unwrap();
     let mut answer = input(id, "reply", "yes");
     answer.tool_call_id = Some("ask-real".into());
     owner.post(answer, token).await.unwrap();
@@ -2846,12 +2838,9 @@ async fn native_steer_refuses_a_definitely_unwritten_batch(
     );
     let failed = take(&mut watch, "turn_result").await;
     assert_eq!(failed.fields["is_error"], true);
-    assert!(
-        failed.fields["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("working set limit")
-    );
+    assert!(Path::new("append-steer-hit").is_file());
+    std::fs::remove_file("append-steer-hit").unwrap();
+    std::fs::remove_file("append-target").unwrap();
     take(&mut watch, "done").await;
     assert!(live.state.lock().unwrap().require_open().is_ok());
     assert!(

@@ -5,26 +5,21 @@ use std::{
 
 use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::provider::token_count::valid_receipt;
 use crate::{
     agent::compact::TailUpdate,
-    boundary::{Document, ErrorKind, Result, ResultStream, storage::MediaRef},
+    boundary::{CancellationToken, Document, ErrorKind, Result, ResultStream, storage::MediaRef},
 };
 
 use super::{error, str_field};
 use crate::session::owner::{live::document_size, projection};
 
-pub(in crate::session::owner) const HISTORY_WORKING_SET: usize = 768 * 1024 * 1024;
-const MAX_TOPOLOGY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 const TAIL_ROWS: usize = 17;
 
+#[derive(Default)]
 pub(in crate::session::owner) struct History {
     index: Mutex<Index>,
-    budget: Arc<Semaphore>,
-    payload_limit: usize,
 }
 
 #[derive(Default)]
@@ -32,12 +27,8 @@ struct Index {
     by_id: HashMap<String, Node>,
     tip: Option<String>,
     rejected: HashSet<usize>,
-    pins: HashMap<String, usize>,
     rows: usize,
     tail: VecDeque<Option<String>>,
-    topology: Option<OwnedSemaphorePermit>,
-    payload: Option<OwnedSemaphorePermit>,
-    sparse: bool,
 }
 
 struct Node {
@@ -46,9 +37,7 @@ struct Node {
     readable: bool,
     parent: Option<String>,
     unzip: Option<String>,
-    view: Arc<Document>,
     document: Option<Arc<Document>>,
-    bytes: usize,
     replay_bytes: usize,
     last_message: Option<usize>,
     terminal: Option<Terminal>,
@@ -63,77 +52,53 @@ struct Terminal {
     at: chrono::NaiveDateTime,
 }
 
-pub(super) struct AppendBudget {
-    topology: OwnedSemaphorePermit,
-    payload: OwnedSemaphorePermit,
+pub(super) struct PreparedRow {
+    document: Arc<Document>,
+    readable: bool,
+    replay_bytes: usize,
 }
 
-pub(in crate::session::owner) struct HistoryPin {
-    history: Arc<History>,
-    tip: String,
-}
-
-impl Drop for HistoryPin {
-    fn drop(&mut self) {
-        let mut index = self.history.index.lock().unwrap();
-        if let Some(count) = index.pins.get_mut(&self.tip) {
-            *count -= 1;
-            if *count == 0 {
-                index.pins.remove(&self.tip);
-            }
-        }
+impl PreparedRow {
+    pub(super) fn document(&self) -> &Document {
+        &self.document
     }
-}
 
-impl Default for History {
-    fn default() -> Self {
-        Self::with_limits(
-            Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
-            MAX_PAYLOAD_BYTES,
-        )
+    pub(super) fn new(record: Document) -> Self {
+        let readable = readable(&record);
+        let replay_bytes = payload_size(&record).saturating_mul(2);
+        Self {
+            document: Arc::new(record),
+            readable,
+            replay_bytes,
+        }
     }
 }
 
 impl History {
-    pub(in crate::session::owner) fn with_limits(
-        budget: Arc<Semaphore>,
-        payload_limit: usize,
-    ) -> Self {
-        Self {
-            index: Mutex::default(),
-            budget,
-            payload_limit,
-        }
-    }
-
-    #[cfg(test)]
     pub(in crate::session::owner) async fn load(
-        records: ResultStream<Document>,
-    ) -> Result<(Arc<Self>, Option<String>)> {
-        Self::load_bounded(records, Arc::new(Semaphore::new(HISTORY_WORKING_SET))).await
-    }
-
-    pub(in crate::session::owner) async fn load_bounded(
         mut records: ResultStream<Document>,
-        budget: Arc<Semaphore>,
+        cancel: &CancellationToken,
     ) -> Result<(Arc<Self>, Option<String>)> {
-        let history = Arc::new(Self::with_limits(budget, MAX_PAYLOAD_BYTES));
+        let history = Arc::new(Self::default());
         loop {
-            let Some(first) = records.next().await.transpose()? else {
-                break;
-            };
-            let mut batch = vec![first];
-            while batch.len() < 8 {
-                let Some(record) = records.next().await.transpose()? else {
-                    break;
+            let mut batch = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let next = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "history loading cancelled")),
+                    next = records.next() => next.transpose()?,
                 };
+                let Some(record) = next else { break };
                 batch.push(record);
+            }
+            if batch.is_empty() {
+                break;
             }
             let index = history.clone();
             tokio::task::spawn_blocking(move || {
                 batch
                     .into_iter()
-                    .try_for_each(|record| index.scan_record(record))
+                    .for_each(|record| index.add_record(PreparedRow::new(record)))
             })
             .await
             .map_err(|err| {
@@ -141,104 +106,26 @@ impl History {
                     ErrorKind::Internal,
                     format!("history indexing failed: {err}"),
                 )
-            })??;
+            })?;
         }
         let tip = history.index.lock().unwrap().tip.clone();
         Ok((history, tip))
     }
 
-    pub(super) fn scan_record(&self, record: Document) -> Result<()> {
-        let record = Arc::new(record);
-        let mut index = self.index.lock().unwrap();
-        let id = valid_id(&record, &index);
-        let mut payload = None;
-        let readable = readable(&record);
-        if id.is_some() {
-            let size = topology_size(&record);
-            let reserved = self.reserve(&index.topology, size, MAX_TOPOLOGY_BYTES)?;
-            merge(&mut index.topology, reserved);
-            if readable && !index.sparse {
-                match self.reserve(&index.payload, payload_size(&record), self.payload_limit) {
-                    Ok(reserved) => {
-                        merge(&mut index.payload, reserved);
-                        payload = Some(record.clone());
-                    }
-                    Err(_) => {
-                        index.sparse = true;
-                        for node in index.by_id.values_mut() {
-                            node.document = None;
-                        }
-                        index.payload = None;
-                    }
-                }
-            }
-        }
-        index.push(&record, id, readable, payload);
-        Ok(())
+    #[cfg(test)]
+    pub(super) fn scan_record(&self, record: Document) {
+        self.add_record(PreparedRow::new(record));
     }
 
-    fn reserve(
-        &self,
-        held: &Option<OwnedSemaphorePermit>,
-        bytes: usize,
-        limit: usize,
-    ) -> Result<OwnedSemaphorePermit> {
-        if held
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits)
-            .saturating_add(bytes)
-            > limit
-        {
-            return Err(error(
-                ErrorKind::HistoryTooLarge,
-                "session history exceeds its working set limit",
-            ));
-        }
-        self.budget
-            .clone()
-            .try_acquire_many_owned(bytes as u32)
-            .map_err(|_| error(ErrorKind::Overloaded, "session history working set is full"))
+    fn add_record(&self, row: PreparedRow) {
+        self.index.lock().unwrap().push(row);
     }
 
-    pub(super) fn reserve_append(
-        &self,
-        records: &[Document],
-        current: Option<&str>,
-    ) -> Result<AppendBudget> {
-        let topology = records.iter().map(topology_size).sum::<usize>();
-        let payload = records.iter().map(payload_size).sum::<usize>();
+    pub(super) fn commit_append(&self, records: Vec<PreparedRow>) -> Option<String> {
         let mut index = self.index.lock().unwrap();
-        let topology = self.reserve(&index.topology, topology, MAX_TOPOLOGY_BYTES)?;
-        let payload = match self.reserve(&index.payload, payload, self.payload_limit) {
-            Ok(permit) => permit,
-            Err(_) => {
-                index.retain_chain(current);
-                self.reserve(&index.payload, payload, self.payload_limit)?
-            }
-        };
-        Ok(AppendBudget { topology, payload })
-    }
-
-    pub(super) fn commit_append(
-        &self,
-        records: Vec<Document>,
-        reserved: AppendBudget,
-    ) -> Option<String> {
-        let mut index = self.index.lock().unwrap();
-        merge(&mut index.topology, reserved.topology);
-        merge(&mut index.payload, reserved.payload);
         let mut tip = None;
-        for record in records {
-            let id = valid_id(&record, &index);
-            let document = Arc::new(record);
-            let readable = readable(&document);
-            index.push(
-                &document,
-                id.clone(),
-                readable,
-                readable.then(|| document.clone()),
-            );
-            if let Some(id) = id
+        for row in records {
+            if let Some(id) = index.push(row)
                 && index.visible(&id).is_some()
             {
                 tip = Some(id);
@@ -288,11 +175,7 @@ impl History {
         let mut chain = index
             .chain(tip.as_deref(), across_compaction)
             .into_iter()
-            .filter_map(|node| {
-                node.document
-                    .clone()
-                    .or_else(|| across_compaction.then(|| node.view.clone()))
-            })
+            .filter_map(|node| node.document.clone())
             .collect::<Vec<_>>();
         chain.reverse();
         chain
@@ -324,24 +207,6 @@ impl History {
             })
     }
 
-    pub(in crate::session::owner) fn pin(
-        self: &Arc<Self>,
-        tip: Option<&str>,
-    ) -> Option<HistoryPin> {
-        let tip = tip?.to_owned();
-        *self
-            .index
-            .lock()
-            .unwrap()
-            .pins
-            .entry(tip.clone())
-            .or_default() += 1;
-        Some(HistoryPin {
-            history: self.clone(),
-            tip,
-        })
-    }
-
     pub(in crate::session::owner) fn replay_bytes(&self, tip: Option<&str>) -> usize {
         let index = self.index.lock().unwrap();
         tip.and_then(|id| index.visible(id))
@@ -369,79 +234,8 @@ impl History {
         }
     }
 
-    pub(in crate::session::owner) fn needs_payloads(&self, tip: Option<&str>) -> bool {
+    pub(in crate::session::owner) fn fork_visibility(&self) -> Vec<Option<bool>> {
         let index = self.index.lock().unwrap();
-        index.sparse
-            && index
-                .chain(tip, false)
-                .iter()
-                .any(|node| node.document.is_none())
-    }
-
-    pub(in crate::session::owner) async fn restore_payloads(
-        &self,
-        tip: Option<&str>,
-        mut records: ResultStream<Document>,
-    ) -> Result<()> {
-        let (mut need, bytes, total_rows, reservation) = {
-            let index = self.index.lock().unwrap();
-            let need = index
-                .chain(tip, false)
-                .into_iter()
-                .filter(|node| node.document.is_none())
-                .map(|node| {
-                    (
-                        node.row,
-                        str_field(&node.view, "uuid").unwrap().to_owned(),
-                        node.bytes,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let bytes = need.iter().map(|(_, _, bytes)| bytes).sum::<usize>();
-            let reservation = self.reserve(&index.payload, bytes, self.payload_limit)?;
-            (need, bytes, index.rows, reservation)
-        };
-        let mut restored = Vec::new();
-        let mut row = 0;
-        let mut read_bytes = 0;
-        while let Some((wanted, id, size)) = need.last() {
-            let record = records
-                .next()
-                .await
-                .transpose()?
-                .ok_or_else(history_changed)?;
-            row += 1;
-            if row != *wanted {
-                continue;
-            }
-            if str_field(&record, "uuid") != Some(id) || payload_size(&record) != *size {
-                return Err(history_changed());
-            }
-            read_bytes += size;
-            restored.push((need.pop().unwrap().1, Arc::new(record)));
-        }
-        let mut index = self.index.lock().unwrap();
-        if index.rows != total_rows || read_bytes != bytes {
-            return Err(history_changed());
-        }
-        for (id, record) in restored {
-            index.by_id.get_mut(&id).unwrap().document = Some(record);
-        }
-        merge(&mut index.payload, reservation);
-        Ok(())
-    }
-
-    pub(in crate::session::owner) fn fork_visibility(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<Option<bool>>> {
-        let index = self.index.lock().unwrap();
-        if index.rows > limit {
-            return Err(error(
-                ErrorKind::HistoryTooLarge,
-                "fork source topology exceeds its row budget",
-            ));
-        }
         let mut rows = vec![None; index.rows];
         for node in index.by_id.values() {
             rows[node.row - 1] = if index.rejected.contains(&node.root) {
@@ -450,7 +244,7 @@ impl History {
                 node.readable.then_some(true)
             };
         }
-        Ok(rows)
+        rows
     }
 
     pub(super) fn visibility_at(&self, row: usize, id: &str) -> Option<bool> {
@@ -461,16 +255,6 @@ impl History {
         } else {
             node.readable.then_some(true)
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn reserve_fork(
-        &self,
-        held: &Option<OwnedSemaphorePermit>,
-        record: &Document,
-    ) -> Result<OwnedSemaphorePermit> {
-        const MAX_FORK_BYTES: usize = 128 * 1024 * 1024;
-        self.reserve(held, payload_size(record).saturating_mul(2), MAX_FORK_BYTES)
     }
 
     pub(in crate::session::owner) fn confirmed_tail(
@@ -526,21 +310,20 @@ impl History {
 }
 
 impl Index {
-    fn push(
-        &mut self,
-        record: &Document,
-        id: Option<String>,
-        readable: bool,
-        document: Option<Arc<Document>>,
-    ) {
+    fn push(&mut self, row: PreparedRow) -> Option<String> {
+        let PreparedRow {
+            document,
+            readable,
+            replay_bytes,
+        } = row;
+        let record = document.as_ref();
+        let id = valid_id(record, self);
         self.rows += 1;
         if self.tail.len() == TAIL_ROWS {
             self.tail.pop_front();
         }
         self.tail.push_back(id.clone().filter(|_| readable));
-        let Some(id) = id else {
-            return;
-        };
+        let id = id?;
         let parent = str_field(record, "parent_uuid").map(str::to_owned);
         let unzip = str_field(record, "unzip_last_uuid").map(str::to_owned);
         let ancestor = parent.as_deref().and_then(|id| self.by_id.get(id));
@@ -551,23 +334,9 @@ impl Index {
                 .filter(|node| node.readable)
                 .and_then(|node| node.last_message)
         };
-        let bytes = payload_size(record);
         let replay_bytes = ancestor
             .map_or(0, |node| node.replay_bytes)
-            .saturating_add(bytes.saturating_mul(2));
-        let mut view = Document::new();
-        view.insert("uuid".into(), id.clone().into());
-        if let Some(role) = record.get("role") {
-            view.insert("role".into(), role.clone());
-        }
-        if str_field(record, "role") == Some("user")
-            && let Some(content) = str_field(record, "content")
-        {
-            view.insert(
-                "content".into(),
-                content.chars().take(100).collect::<String>().into(),
-            );
-        }
+            .saturating_add(replay_bytes);
         let event = (readable && str_field(record, "role") == Some("event"))
             .then(|| str_field(record, "type"))
             .flatten();
@@ -617,22 +386,21 @@ impl Index {
             self.tip = Some(id.clone());
         }
         self.by_id.insert(
-            id,
+            id.clone(),
             Node {
                 row: self.rows,
                 root,
                 readable,
                 parent,
                 unzip,
-                view: Arc::new(view),
-                document,
-                bytes,
+                document: readable.then_some(document),
                 replay_bytes,
                 last_message,
                 terminal,
                 terminal_parent,
             },
         );
+        Some(id)
     }
 
     fn visible(&self, id: &str) -> Option<&Node> {
@@ -659,40 +427,6 @@ impl Index {
         }
         chain
     }
-
-    fn retain_chain(&mut self, tip: Option<&str>) {
-        let active = tip
-            .into_iter()
-            .chain(self.pins.keys().map(String::as_str))
-            .flat_map(|tip| self.chain(Some(tip), false))
-            .map(|node| node.row)
-            .collect::<HashSet<_>>();
-        let freed = self
-            .by_id
-            .values_mut()
-            .filter(|node| !active.contains(&node.row))
-            .filter_map(|node| node.document.take().map(|_| node.bytes))
-            .sum::<usize>();
-        if let Some(permit) = &mut self.payload {
-            drop(permit.split(freed));
-        }
-        self.sparse = true;
-    }
-}
-
-pub(super) fn merge(total: &mut Option<OwnedSemaphorePermit>, reserve: OwnedSemaphorePermit) {
-    if let Some(total) = total {
-        total.merge(reserve);
-    } else {
-        *total = Some(reserve);
-    }
-}
-
-fn history_changed() -> crate::boundary::GatewayError {
-    error(
-        ErrorKind::HistoryChanged,
-        "session history changed while reading its active records",
-    )
 }
 
 fn payload_size(record: &Document) -> usize {
@@ -713,24 +447,6 @@ fn payload_size(record: &Document) -> usize {
     document_size(record)
         .max(object_heap(record))
         .saturating_add(256)
-}
-
-fn topology_size(record: &Document) -> usize {
-    [
-        "uuid",
-        "parent_uuid",
-        "unzip_last_uuid",
-        "session_id",
-        "request_id",
-        "subtype",
-    ]
-    .into_iter()
-    .filter_map(|key| str_field(record, key))
-    .map(str::len)
-    .sum::<usize>()
-        * 3
-        + 512
-        + str_field(record, "content").map_or(0, |text| text.len().min(400))
 }
 
 fn valid_id(record: &Document, index: &Index) -> Option<String> {
@@ -837,140 +553,6 @@ fn event_fields(record: &Document, kind: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn row(id: &str, parent: Option<&str>, body: &str) -> Document {
-        json!({"uuid":id,"role":"user","parent_uuid":parent,"content":body})
-            .as_object()
-            .unwrap()
-            .clone()
-    }
-
-    #[tokio::test]
-    async fn large_physical_history_retains_small_active_chain_and_reloads_legal_old_nodes() {
-        let budget = Arc::new(Semaphore::new(32_768));
-        let history = Arc::new(History::with_limits(budget.clone(), 2_600));
-        let mut active = row("active", None, "small active branch");
-        active.insert("unzip_last_uuid".into(), "old-tail".into());
-        let rows = vec![
-            row("old", None, &"旧".repeat(320)),
-            row("old-tail", Some("old"), &"x".repeat(512)),
-            active,
-            row("tip", Some("active"), "new user"),
-        ];
-        for row in &rows {
-            history.scan_record(row.clone()).unwrap();
-        }
-        assert!(history.needs_payloads(Some("tip")));
-        assert!(history.get("old").is_none());
-        let stream =
-            |rows: Vec<Document>| Box::pin(futures_util::stream::iter(rows.into_iter().map(Ok)));
-        history
-            .restore_payloads(Some("tip"), stream(rows.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            history
-                .chain(Some("tip".into()), false)
-                .iter()
-                .map(|row| str_field(row, "uuid").unwrap())
-                .collect::<Vec<_>>(),
-            ["active", "tip"]
-        );
-        let branch = history.chain(Some("tip".into()), true);
-        assert_eq!(
-            branch
-                .iter()
-                .map(|row| str_field(row, "uuid").unwrap())
-                .collect::<Vec<_>>(),
-            ["old", "old-tail", "active", "tip"]
-        );
-        assert_eq!(
-            str_field(&branch[0], "content").unwrap().chars().count(),
-            100
-        );
-        let pin = history.pin(Some("tip")).unwrap();
-        assert_eq!(
-            history
-                .restore_payloads(Some("old-tail"), stream(rows.clone()))
-                .await
-                .unwrap_err()
-                .kind,
-            ErrorKind::HistoryTooLarge
-        );
-        let append = vec![row("next", None, &"q".repeat(560))];
-        let reserved = history.reserve_append(&append, None).unwrap();
-        assert_eq!(
-            history.commit_append(append, reserved).as_deref(),
-            Some("next")
-        );
-        assert_eq!(history.chain(Some("tip".into()), false).len(), 2);
-        drop(pin);
-        let append = vec![row("later", None, &"q".repeat(800))];
-        let reserved = history.reserve_append(&append, None).unwrap();
-        assert_eq!(
-            history.commit_append(append, reserved).as_deref(),
-            Some("later")
-        );
-        assert!(history.get("tip").is_none());
-        assert_eq!(history.visibility_at(1, "old"), Some(true));
-        drop(history);
-        assert_eq!(budget.available_permits(), 32_768);
-    }
-
-    #[tokio::test]
-    async fn reread_rejects_a_changed_row_and_keeps_the_authoritative_view() {
-        let history = History::with_limits(Arc::new(Semaphore::new(16_384)), 950);
-        let rows = vec![
-            row("old", None, &"q".repeat(768)),
-            row("tip", None, "confirmed"),
-        ];
-        for row in &rows {
-            history.scan_record(row.clone()).unwrap();
-        }
-        let changed = vec![rows[0].clone(), row("foreign", None, "confirmed")];
-        let stream =
-            |rows: Vec<Document>| Box::pin(futures_util::stream::iter(rows.into_iter().map(Ok)));
-        assert_eq!(
-            history
-                .restore_payloads(Some("tip"), stream(changed))
-                .await
-                .unwrap_err()
-                .kind,
-            ErrorKind::HistoryChanged
-        );
-        assert!(history.get("tip").is_none());
-        assert_eq!(history.visibility_at(2, "tip"), Some(true));
-        history
-            .restore_payloads(Some("tip"), stream(rows))
-            .await
-            .unwrap();
-        assert_eq!(history.get("tip").unwrap()["content"], "confirmed");
-    }
-
-    #[test]
-    fn aggregate_budget_refuses_another_owner_and_releases_on_drop() {
-        let budget = Arc::new(Semaphore::new(2_600));
-        let first = History::with_limits(budget.clone(), 1_500);
-        let next = History::with_limits(budget.clone(), 1_500);
-        first
-            .scan_record(row("resident", None, &"q".repeat(850)))
-            .unwrap();
-        assert_eq!(
-            next.scan_record(row("other", None, "text"))
-                .unwrap_err()
-                .kind,
-            ErrorKind::Overloaded
-        );
-        drop(first);
-        next.scan_record(row("other", None, "text")).unwrap();
-        assert_eq!(next.get("other").unwrap()["content"], "text");
-    }
-}
-
-#[cfg(test)]
 #[test]
 fn session_completion_requires_its_own_done_even_when_request_ids_repeat() {
     let history = History::default();
@@ -1003,32 +585,28 @@ fn session_completion_requires_its_own_done_even_when_request_ids_repeat() {
         ),
         terminal("older-done", Some("older"), "source", "rid", "done", at),
     ] {
-        history.scan_record(row).unwrap();
+        history.scan_record(row);
     }
     assert_eq!(
         history.last_result("source").unwrap(),
         ("error_during_execution".into(), later.parse().unwrap())
     );
-    history
-        .scan_record(terminal(
-            "notice",
-            Some("newer"),
-            "source",
-            "rid",
-            "error",
-            later,
-        ))
-        .unwrap();
-    history
-        .scan_record(terminal(
-            "newer-done",
-            Some("notice"),
-            "source",
-            "rid",
-            "done",
-            later,
-        ))
-        .unwrap();
+    history.scan_record(terminal(
+        "notice",
+        Some("newer"),
+        "source",
+        "rid",
+        "error",
+        later,
+    ));
+    history.scan_record(terminal(
+        "newer-done",
+        Some("notice"),
+        "source",
+        "rid",
+        "done",
+        later,
+    ));
     assert_eq!(
         history.last_result("source").unwrap(),
         ("success".into(), later.parse().unwrap())

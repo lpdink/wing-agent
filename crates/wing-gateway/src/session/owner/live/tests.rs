@@ -261,7 +261,6 @@ fn pressure_bus(id: &str, workers: Arc<EventWorkers>) -> (Arc<Bus>, mpsc::Receiv
             control: OnceLock::new(),
             wake_rejection: Arc::default(),
             done_loss: None,
-            projection_buffers: Arc::new(Semaphore::new(16 * 1024 * 1024)),
             ask_epoch: Mutex::default(),
             event_workers: workers,
         }),
@@ -373,7 +372,7 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
         let state = bus.state.lock().unwrap();
         let snapshot = Snapshot::capture_replay(&state, &CancellationToken::new()).unwrap();
         let events = snapshot
-            .checked_initial(
+            .initial(
                 "third",
                 &AgentView::default(),
                 true,

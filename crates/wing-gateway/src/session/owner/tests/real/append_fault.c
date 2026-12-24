@@ -29,8 +29,8 @@ static void hold_sync(int fd) {
         usleep(2000);
 }
 
-static int refuse_done_sync(int fd) {
-    if (!target(fd, "append-target") || access("append-done-error", F_OK) != 0) return 0;
+static int refuse_event_sync(int fd, const char *event, const char *flag, const char *marker) {
+    if (!target(fd, "append-target") || access(flag, F_OK) != 0) return 0;
     struct stat info;
     if (fstat(fd, &info) != 0) return 0;
     char tail[1024];
@@ -39,15 +39,16 @@ static int refuse_done_sync(int fd) {
     if (count < 2) return 0;
     char *previous = memrchr(tail, '\n', count - 1);
     char *line = previous ? previous + 1 : tail;
-    static const char done[] = "\"type\":\"done\"";
-    if (memmem(line, tail + count - line, done, sizeof(done) - 1) == NULL) return 0;
-    return fail(fd, "append-done-error", "append-done-hit", 1);
+    if (memmem(line, tail + count - line, event, strlen(event)) == NULL) return 0;
+    return fail(fd, flag, marker, 1);
 }
 
 #define INTERPOSE_SYNC(name) \
     int name(int fd) { \
         hold_sync(fd); \
-        if (refuse_done_sync(fd) || fail(fd, "append-sync-error", "append-sync-hit", 1)) return -1; \
+        if (refuse_event_sync(fd, "\"type\":\"done\"", "append-done-error", "append-done-hit") || \
+            refuse_event_sync(fd, "\"type\":\"user_message_accepted\"", "append-steer-error", "append-steer-hit") || \
+            fail(fd, "append-sync-error", "append-sync-hit", 1)) return -1; \
         int (*next)(int) = dlsym(RTLD_NEXT, #name); \
         return next(fd); \
     }

@@ -9,15 +9,8 @@ use crate::boundary::{
 
 use super::{canonical_record, error, fork_readable, history, missing, put, str_field};
 
-pub(super) const PERMITS: u32 = 4;
-pub(super) const MAX_SOURCE_ROWS: usize = 262_144;
-const MAX_TOPOLOGY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
-const MAX_DRAFT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MEDIA: usize = 16_384;
 const COPY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const COPY_BATCH_ROWS: usize = 512;
-const MAX_FALLBACK_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct ForkSource {
     rows: Vec<SourceRow>,
@@ -82,22 +75,15 @@ pub(super) async fn index_source(
     mut stream: ResultStream<Document>,
     target: &str,
     visibility: Option<&[Option<bool>]>,
+    cancel: &CancellationToken,
 ) -> Result<ForkSource> {
     let mut rows = Vec::new();
     let mut target_row = None;
-    let mut bytes = 0_usize;
     let mut bad_calls = HashSet::new();
     while let Some(row) = stream.next().await {
         let row = row?;
-        let row_bytes = retained_bytes(&row);
-        if row_bytes > MAX_RECORD_BYTES {
-            return Err(error(
-                ErrorKind::HistoryTooLarge,
-                "fork source record exceeds its byte budget",
-            ));
-        }
+        super::check_cancel(cancel)?;
         let id = str_field(&row, "uuid");
-        let count = bad_calls.len();
         let readable = readable_record(&row, &mut bad_calls);
         let visible = if let Some(visibility) = visibility {
             *visibility.get(rows.len()).ok_or_else(|| {
@@ -110,20 +96,11 @@ pub(super) async fn index_source(
             Some(true)
         };
         let readable = readable && visible == Some(true);
-        if bad_calls.len() != count {
-            bytes = bytes.saturating_add(row_bytes);
-        }
         if target != "current" && target_row.is_none() && id == Some(target) {
             if visible == Some(false) || str_field(&row, "role") == Some("event") {
                 return Err(missing());
             }
             let draft = if readable {
-                if row_bytes > MAX_DRAFT_BYTES {
-                    return Err(error(
-                        ErrorKind::HistoryTooLarge,
-                        "fork draft exceeds its byte budget",
-                    ));
-                }
                 str_field(&history::message(&row), "content")
                     .unwrap_or_default()
                     .to_owned()
@@ -140,18 +117,6 @@ pub(super) async fn index_source(
                 uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 5)
             }))
         .then(|| str_field(&row, "usage_boundary_uuid"));
-        bytes = bytes.saturating_add(
-            size_of::<SourceRow>()
-                + id.map_or(0, str::len)
-                + parent.map_or(0, str::len)
-                + boundary.flatten().map_or(0, str::len),
-        );
-        if bytes > MAX_TOPOLOGY_BYTES || rows.len() == MAX_SOURCE_ROWS {
-            return Err(error(
-                ErrorKind::HistoryTooLarge,
-                "fork source topology exceeds its budget",
-            ));
-        }
         rows.push(SourceRow {
             id: id.map(str::to_owned),
             parent: parent.map(str::to_owned),
@@ -335,6 +300,7 @@ pub(super) async fn copy(
     let mut media = HashSet::new();
     let mut size = 0;
     for expected in &plan.selected {
+        super::check_cancel(cancel)?;
         let mut row = stream
             .next()
             .await
@@ -349,28 +315,17 @@ pub(super) async fn copy(
             continue;
         }
         remap_row(&mut row, &plan.ids, plan.head.as_ref(), &mut media);
-        if media.len() > MAX_MEDIA {
-            return Err(error(
-                ErrorKind::HistoryTooLarge,
-                "fork media references exceed their budget",
-            ));
-        }
-        let bytes = retained_bytes(&row);
         if let Some(log) = stage {
+            let bytes = retained_bytes(&row);
             if !batch.is_empty()
                 && (size + bytes > COPY_BATCH_BYTES || batch.len() == COPY_BATCH_ROWS)
             {
                 log.append(std::mem::take(&mut batch), cancel).await?;
                 size = 0;
             }
-        } else if size + bytes > MAX_FALLBACK_BYTES {
-            return Err(error(
-                ErrorKind::HistoryTooLarge,
-                "fork history exceeds its copy budget",
-            ));
+            size += bytes;
         }
         batch.push(row);
-        size += bytes;
     }
     if let Some(log) = stage
         && !batch.is_empty()

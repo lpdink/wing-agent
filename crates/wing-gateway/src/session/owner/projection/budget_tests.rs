@@ -17,9 +17,12 @@ async fn state(contents: Vec<String>) -> State {
             Ok(row)
         })
         .collect::<Vec<_>>();
-    let (history, tip) = History::load(Box::pin(futures_util::stream::iter(records)))
-        .await
-        .unwrap();
+    let (history, tip) = History::load(
+        Box::pin(futures_util::stream::iter(records)),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     State::new(
         object(json!({"template_name":"removed-template"})),
         AgentSettings {
@@ -49,8 +52,9 @@ async fn state(contents: Vec<String>) -> State {
 }
 
 #[tokio::test]
-async fn session_projection_charges_materialized_refresh_until_drop() {
-    let mut state = state(vec!["ordinary text\\\"\n\0雪".repeat(128)]).await;
+async fn session_projection_keeps_three_large_refreshes_complete() {
+    let body = "x".repeat(18 * 1024 * 1024);
+    let mut state = state(vec![body.clone()]).await;
     state.pending.insert(
         "pending".into(),
         (Arc::new(object(json!({"content":"unsent"}))), 6),
@@ -61,12 +65,10 @@ async fn session_projection_charges_materialized_refresh_until_drop() {
     let agent = AgentView::default();
     let cancel = CancellationToken::new();
     let replay = Snapshot::capture_replay(&state, &cancel).unwrap();
-    let result = read.checked_get("sid", &agent, &cancel).unwrap();
+    let result = read.get("sid", &agent, &cancel).unwrap();
     assert_eq!(result["template_name"], "default");
     assert_eq!(state.meta["template_name"], "removed-template");
-    let initial = replay
-        .checked_initial("sid", &agent, true, &cancel)
-        .unwrap();
+    let initial = replay.initial("sid", &agent, true, &cancel).unwrap();
     assert_eq!(
         initial[0].fields["pending_user_messages"][0]["content"],
         "unsent"
@@ -79,105 +81,47 @@ async fn session_projection_charges_materialized_refresh_until_drop() {
         Document::new(),
         false,
     );
-    let limits = ProjectionLimits {
-        retained: Arc::new(Semaphore::new(MAX_RESIDENT_EVENT_BYTES)),
-        ..ProjectionLimits::default()
-    };
-    let frame = replay
-        .materialize_refresh(&cause, &agent, &limits, &cancel)
-        .unwrap();
-    assert_eq!(frame.event.request_id, "refresh-request");
-    assert_eq!(frame.event.kind, "session_history_refreshed");
-    assert_eq!(frame.event.fields, initial[0].fields);
-    let used = MAX_RESIDENT_EVENT_BYTES - limits.retained.available_permits();
-    assert!(
-        used > frame.event.fields["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .len()
-    );
-    assert!(used < MAX_SNAPSHOT_BYTES);
-    let result = replay.materialize_refresh(&cause, &agent, &limits, &cancel);
-    assert_eq!(result.err().unwrap().kind, ErrorKind::Overloaded);
-    drop(frame);
-    assert_eq!(
-        limits.retained.available_permits(),
-        MAX_RESIDENT_EVENT_BYTES
-    );
+    let frames = (0..3)
+        .map(|_| replay.materialize_refresh(&cause, &agent, &cancel).unwrap())
+        .collect::<Vec<_>>();
+    for frame in frames {
+        assert_eq!(frame.request_id, "refresh-request");
+        assert_eq!(frame.kind, "session_history_refreshed");
+        assert_eq!(frame.fields, initial[0].fields);
+        assert_eq!(
+            frame.fields["messages"][0]["content"].as_str(),
+            Some(body.as_str())
+        );
+    }
     cancel.cancel();
     assert_eq!(
         replay
-            .materialize_refresh(&cause, &agent, &limits, &cancel)
-            .err()
-            .unwrap()
+            .materialize_refresh(&cause, &agent, &cancel)
+            .unwrap_err()
             .kind,
         ErrorKind::Cancelled
     );
 }
 
 #[tokio::test]
-async fn session_projection_counts_escaped_output_separately_from_source() {
-    let mut state = state(vec!["\0".repeat(1024 * 1024); 3]).await;
+async fn session_projection_preserves_escaped_history_larger_than_sixty_four_mebibytes() {
+    let chunks = vec!["\0".repeat(1024 * 1024); 14];
+    let state = state(chunks.clone()).await;
     let read = Snapshot::capture_read(&state);
     let view = AgentView::default();
     let cancel = CancellationToken::new();
-    let get = read.checked_get("session", &view, &cancel).unwrap();
-    let initial = read
-        .checked_initial("session", &view, true, &cancel)
-        .unwrap();
+    let get = read.get("session", &view, &cancel).unwrap();
+    let initial = read.initial("session", &view, true, &cancel).unwrap();
     assert_eq!(get["messages"], initial[0].fields["messages"]);
-    assert!(
-        JsonBudget::new(MAX_SNAPSHOT_BYTES)
-            .charge_event(&initial[0])
-            .is_err()
-    );
-    assert!(
-        read.checked_chain(&cancel, &mut JsonBudget::new(2 * 1024 * 1024))
-            .is_err()
-    );
-    let limits = ProjectionLimits::default();
-    let cause = event(
-        "session",
-        "refresh",
-        "session_history_refreshed",
-        Document::new(),
-        false,
-    );
-    let refresh = read
-        .materialize_refresh(&cause, &view, &limits, &cancel)
-        .unwrap();
-    assert_eq!(refresh.event.fields, initial[0].fields);
-    drop(refresh);
+    assert!(serde_json::to_vec(&get).unwrap().len() > 64 * 1024 * 1024);
+    let messages = get["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), chunks.len());
+    for (message, content) in messages.iter().zip(chunks) {
+        assert_eq!(message["content"].as_str(), Some(content.as_str()));
+    }
+    let initial = read.initial("session", &view, false, &cancel).unwrap();
     assert_eq!(
-        limits.retained.available_permits(),
-        2 * MAX_RESIDENT_EVENT_BYTES
-    );
-    state.pending.insert(
-        "no-room".into(),
-        (Arc::new(Document::new()), MAX_SNAPSHOT_BYTES),
-    );
-    state.text.append_event(
-        &Arc::new(event(
-            "sid",
-            "request",
-            "text",
-            object(json!({"content":"x"})),
-            false,
-        )),
-        "content",
-    );
-    assert_eq!(
-        Snapshot::capture_replay(&state, &cancel)
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    let limited = read
-        .checked_initial("session", &view, false, &cancel)
-        .unwrap();
-    assert_eq!(
-        limited
+        initial
             .iter()
             .map(|event| event.kind.as_str())
             .collect::<Vec<_>>(),
@@ -194,7 +138,7 @@ async fn session_projection_excludes_completed_tool_timings_from_replay() {
     }));
     let replay = Snapshot::capture(&state);
     let initial = replay
-        .checked_initial(
+        .initial(
             "session",
             &AgentView::default(),
             true,
@@ -208,57 +152,57 @@ async fn session_projection_excludes_completed_tool_timings_from_replay() {
 }
 
 #[tokio::test]
-async fn session_projection_cancellation_does_not_release_running_worker_early() {
-    let limits = ProjectionLimits::default();
-    let token = CancellationToken::new();
-    let held = limits.reserve(&token).unwrap();
-    let running = limits.reserve(&token).unwrap();
-    let (entered, start) = tokio::sync::oneshot::channel();
-    let (release, wait) = std::sync::mpsc::channel();
-    let job = tokio::spawn({
+async fn projection_runs_a_third_job_before_two_held_workers_complete() {
+    let first = CancellationToken::new();
+    let second = CancellationToken::new();
+    let mut jobs = Vec::new();
+    for token in [&first, &second] {
+        let (entered, start) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, settled) = tokio::sync::oneshot::channel();
         let token = token.clone();
-        async move {
-            running
-                .run(&token, move |token| {
-                    entered.send(()).unwrap();
-                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                    check_projection_cancel(token)
-                })
-                .await
-        }
-    });
-    start.await.unwrap();
+        let job = tokio::spawn(async move {
+            run(&token, move |token| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                let outcome = check_projection_cancel(token);
+                finished
+                    .send(outcome.as_ref().err().map(|err| err.kind))
+                    .unwrap();
+                outcome
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .unwrap()
+            .unwrap();
+        jobs.push((job, release, settled));
+    }
     let healthy = CancellationToken::new();
-    assert_eq!(
-        limits.reserve(&healthy).err().unwrap().kind,
-        ErrorKind::Overloaded
-    );
-    token.cancel();
-    assert_eq!(job.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
-    assert_eq!(
-        limits.reserve(&token).err().unwrap().kind,
-        ErrorKind::Cancelled
-    );
-    assert_eq!(
-        limits.reserve(&healthy).err().unwrap().kind,
-        ErrorKind::Overloaded
-    );
-    release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while limits.workers.available_permits() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(&healthy, |_| Ok("next session")),
+    )
     .await
+    .unwrap()
     .unwrap();
-    drop(held);
-    let result = limits
-        .reserve(&healthy)
-        .unwrap()
-        .run(&healthy, |_| Ok("next session"))
-        .await
-        .unwrap();
     assert_eq!(result, "next session");
+    assert!(jobs.iter().all(|(job, _, _)| !job.is_finished()));
+    first.cancel();
+    let (job, release, settled) = jobs.remove(0);
+    assert_eq!(job.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+    release.send(()).unwrap();
+    assert_eq!(settled.await.unwrap(), Some(ErrorKind::Cancelled));
+    let (job, release, settled) = jobs.remove(0);
+    release.send(()).unwrap();
+    assert_eq!(settled.await.unwrap(), None);
+    job.await.unwrap().unwrap();
+    let failed = run::<()>(&healthy, |_| panic!("injected projection failure"))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.kind, ErrorKind::Internal);
+    assert!(failed.detail.contains("injected projection failure"));
 }
 
 #[tokio::test]
@@ -269,17 +213,20 @@ async fn session_media_projection_preserves_names_and_supplies_the_public_null()
     let row = object(json!({
         "uuid":"media-message", "role":"user", "content":"two pictures", "media":[unnamed, named]
     }));
-    let (history, tip) = History::load(Box::pin(futures_util::stream::iter([Ok(row)])))
-        .await
-        .unwrap();
+    let (history, tip) = History::load(
+        Box::pin(futures_util::stream::iter([Ok(row)])),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     state.history = history;
     state.tip = tip;
     let read = Snapshot::capture_read(&state);
     let replay = Snapshot::capture(&state);
     let view = AgentView::default();
     let cancel = CancellationToken::new();
-    let get = read.checked_get("sid", &view, &cancel).unwrap();
-    let initial = replay.checked_initial("sid", &view, true, &cancel).unwrap();
+    let get = read.get("sid", &view, &cancel).unwrap();
+    let initial = replay.initial("sid", &view, true, &cancel).unwrap();
     let event = event(
         "sid",
         "refresh",
@@ -287,14 +234,12 @@ async fn session_media_projection_preserves_names_and_supplies_the_public_null()
         Document::new(),
         false,
     );
-    let refresh = replay
-        .materialize_refresh(&event, &view, &ProjectionLimits::default(), &cancel)
-        .unwrap();
+    let refresh = replay.materialize_refresh(&event, &view, &cancel).unwrap();
     let stored = state.history.get("media-message").unwrap();
     let mut public_unnamed = unnamed;
     public_unnamed["name"] = Value::Null;
     assert_eq!(get["messages"][0]["media"], json!([public_unnamed, named]));
     assert_eq!(get["messages"], initial[0].fields["messages"]);
-    assert_eq!(get["messages"], refresh.event.fields["messages"]);
+    assert_eq!(get["messages"], refresh.fields["messages"]);
     assert!(!stored["media"][0].as_object().unwrap().contains_key("name"));
 }

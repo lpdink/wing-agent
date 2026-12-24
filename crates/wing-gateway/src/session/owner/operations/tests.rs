@@ -1069,9 +1069,10 @@ async fn rewind_rejects_missing_or_cyclic_parents_and_event_targets() {
         object(json!({"uuid":"cycle","role":"event","type":"done","parent_uuid":"cycle"})),
         object(json!({"uuid":"cyclic-target","role":"user","content":"cycle","parent_uuid":"cycle"})),
     ], &f.stop).await.unwrap();
-    let (history, _) = history::History::load(log.records(f.stop.child_token()).await.unwrap())
-        .await
-        .unwrap();
+    let (history, _) =
+        history::History::load(log.records(f.stop.child_token()).await.unwrap(), &f.stop)
+            .await
+            .unwrap();
     for target in ["no-target", "missing-parent", "cyclic-target", "cycle"] {
         assert_eq!(
             rewind_node(&history, target).unwrap_err().kind,
@@ -3981,64 +3982,46 @@ async fn native_fork_ignores_torn_compaction_branches(
 }
 
 #[tokio::test]
-async fn session_reads_fail_before_snapshot_when_projection_pool_is_full() {
+async fn owner_lists_return_complete_live_and_archived_snapshots_over_sixteen_mebibytes() {
     let f = Fixture::open(json!({})).await;
     let sessions = f.sessions();
-    f.create(&sessions, "read-budget", Some("Read budget"), None)
-        .await;
-    let first = sessions.core.read_projection.reserve(&f.stop).unwrap();
-    let second = sessions.core.read_projection.reserve(&f.stop).unwrap();
-    for result in [
-        sessions.get("read-budget", &f.stop).await,
-        sessions.info("read-budget", &f.stop).await,
-        sessions.branches("read-budget", &f.stop).await,
-    ] {
-        assert_eq!(result.unwrap_err().kind, ErrorKind::Overloaded);
+    let names = (0..72)
+        .map(|i| format!("row-{i}-{}", "x".repeat(256 * 1024)))
+        .collect::<Vec<_>>();
+    for (i, name) in names.iter().enumerate() {
+        f.claim(&format!("large-list-{i:02}"), json!({"session_name": name}))
+            .await;
     }
-    assert_eq!(
+    let rows = sessions.list(Default::default(), &f.stop).await.unwrap();
+    assert_eq!(rows.len(), names.len());
+    for (i, name) in names.iter().enumerate() {
+        let id = format!("large-list-{i:02}");
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.fields["name"].as_str(), Some(name.as_str()));
+        assert_eq!(
+            sessions.set_archived(&id, true, &f.stop).await.unwrap()["changed"],
+            true
+        );
+    }
+    assert!(
         sessions
-            .status("read-budget", &f.stop)
+            .list(Default::default(), &f.stop)
             .await
             .unwrap()
-            .status,
-        SessionStatus::Idle
+            .is_empty()
     );
-    assert_eq!(
-        sessions
-            .watch_list(f.stop.child_token())
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    assert_eq!(
-        sessions
-            .subscribe(
-                SessionSubscription {
-                    session_id: "read-budget".into(),
-                    client_id: "saturated".into(),
-                    replay: true,
-                    kinds: None,
-                },
-                f.stop.child_token()
-            )
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    drop((first, second));
-    assert_eq!(
-        sessions.info("read-budget", &f.stop).await.unwrap()["session_name"],
-        "Read budget"
-    );
+    let archived = sessions.list_archived(&f.stop).await.unwrap();
+    assert_eq!(archived.len(), names.len());
+    for (i, name) in names.iter().enumerate() {
+        let id = format!("large-list-{i:02}");
+        let row = archived.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["name"].as_str(), Some(name.as_str()));
+    }
     f.finish(sessions).await;
 }
 
 #[tokio::test]
-async fn fork_rejects_an_over_budget_physical_prefix_without_hiding_the_active_chain() {
+async fn fork_copies_a_large_physical_prefix_and_preserves_the_active_chain() {
     let f = Fixture::open(json!({})).await;
     let sessions = f.sessions();
     let id = "long-physical-fork";
@@ -4063,12 +4046,36 @@ async fn fork_rejects_an_over_budget_physical_prefix_without_hiding_the_active_c
         .len();
     let source = sessions.get(id, &f.stop).await.unwrap();
     assert_eq!(source["messages"].as_array().unwrap().len(), 1);
-    let issue = sessions.fork(id, "current", &f.stop).await.unwrap_err();
-    assert_eq!(issue.kind, ErrorKind::Overloaded);
-    assert!(
-        issue
-            .detail
-            .contains("fork history exceeds its copy budget")
+    let (child, _) = sessions.fork(id, "current", &f.stop).await.unwrap();
+    let child_entry = f
+        .storage
+        .file
+        .resolve(&child, &f.stop)
+        .await
+        .unwrap()
+        .unwrap();
+    let log = f
+        .storage
+        .file
+        .open_log(&child_entry, &f.stop)
+        .await
+        .unwrap();
+    let mut copied = log.records(f.stop.child_token()).await.unwrap();
+    for _ in 0..9 {
+        let row = copied.next().await.unwrap().unwrap();
+        let content = str_field(&row, "content").unwrap();
+        assert_eq!(content.len(), 8 * 1024 * 1024);
+        assert!(content.bytes().all(|byte| byte == b'x'));
+    }
+    let active = copied.next().await.unwrap().unwrap();
+    assert_eq!(active["content"], "short active chain");
+    assert_ne!(active["uuid"], "active");
+    assert!(copied.next().await.is_none());
+    assert!(sessions.release(&child, &f.stop).await.unwrap().0);
+    sessions.resume(&child, None, &f.stop).await.unwrap();
+    assert_eq!(
+        sessions.get(&child, &f.stop).await.unwrap()["messages"][0]["uuid"],
+        active["uuid"]
     );
     assert_eq!(
         std::fs::metadata(f.dir(id).join("history.jsonl"))
@@ -4076,7 +4083,6 @@ async fn fork_rejects_an_over_budget_physical_prefix_without_hiding_the_active_c
             .len(),
         physical
     );
-    assert_eq!(sessions.core.fork_slots.available_permits(), 16);
     assert_eq!(
         sessions.get(id, &f.stop).await.unwrap()["messages"],
         source["messages"]
@@ -4227,7 +4233,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
     ];
     let receive = object(json!({"candidate_uuid":root,"final_uuid":"final"}));
     for guard in [Some(&receive), None] {
-        let indexed = fork::index_source(rows(source.clone()), "current", None)
+        let indexed = fork::index_source(rows(source.clone()), "current", None, &stop)
             .await
             .unwrap();
         let plan = fork::plan(
@@ -4258,7 +4264,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
             ErrorKind::HistoryChanged
         );
     }
-    let indexed = fork::index_source(rows(source.clone()), "current", None)
+    let indexed = fork::index_source(rows(source.clone()), "current", None, &stop)
         .await
         .unwrap();
     let rejected = HashSet::from([root.to_owned()]);
@@ -4266,7 +4272,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
         matches!(fork::plan(indexed, Some("known-event"), "current", None, &rejected), Err(err) if err.kind == ErrorKind::HistoryChanged)
     );
     let broken = object(json!({"candidate_uuid":root,"final_uuid":"previous"}));
-    let indexed = fork::index_source(rows(source.clone()), "current", None)
+    let indexed = fork::index_source(rows(source.clone()), "current", None, &stop)
         .await
         .unwrap();
     let plan = fork::plan(
@@ -4286,41 +4292,31 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
         1
     );
     assert!(
-        matches!(fork::index_source(rows(source), "known-event", None).await, Err(err) if err.kind == ErrorKind::NotFound)
+        matches!(fork::index_source(rows(source), "known-event", None, &stop).await, Err(err) if err.kind == ErrorKind::NotFound)
     );
 }
 
 #[tokio::test]
-async fn fork_budgets_identify_an_oversize_draft_record_and_topology() {
-    fn repeat_values(value: Document, count: usize) -> crate::boundary::ResultStream<Document> {
-        Box::pin(futures_util::stream::iter(
-            (0..count).map(move |_| Ok(value.clone())),
-        ))
-    }
-    let long =
-        |size| object(json!({"uuid":"large-target","role":"user","content":"L".repeat(size)}));
-    for (size, detail) in [
-        (17, "fork draft exceeds its byte budget"),
-        (33, "fork source record exceeds its byte budget"),
-    ] {
-        let result = fork::index_source(
-            repeat_values(long(size * 1024 * 1024), 1),
-            "large-target",
-            None,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail == detail)
-        );
-    }
-    let pair = object(
-        json!({"role":"assistant","uuid":"malformed","content":"old","tool_calls":[{"id":"old-tool"}]}),
-    );
-    let stream = Box::pin(
-        futures_util::stream::iter([Ok(pair)]).chain(repeat_values(Document::new(), 262_145)),
-    );
+async fn fork_indexes_all_rows_and_preserves_large_drafts() {
+    let stop = CancellationToken::new();
+    let size = 33 * 1024 * 1024;
+    let target = object(json!({"uuid":"large-target","role":"user","content":"L".repeat(size)}));
+    let stream = Box::pin(futures_util::stream::iter(
+        (0..262_145)
+            .map(|_| Ok(Document::new()))
+            .chain([Ok(target)]),
+    ));
+    let indexed = fork::index_source(stream, "large-target", None, &stop)
+        .await
+        .unwrap();
+    let plan = fork::plan(indexed, None, "large-target", None, &HashSet::new()).unwrap();
+    let draft = plan.draft.unwrap();
+    assert_eq!(draft.len(), size);
+    assert!(draft.bytes().all(|byte| byte == b'L'));
+    stop.cancel();
+    let source = Box::pin(futures_util::stream::iter([Ok(Document::new())]));
     assert!(
-        matches!(fork::index_source(stream, "current", None).await, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("topology"))
+        matches!(fork::index_source(source, "current", None, &stop).await, Err(err) if err.kind == ErrorKind::Cancelled)
     );
 }
 
@@ -4562,15 +4558,20 @@ async fn tool_intent_settlement_preserves_a_lost_metadata_receipt_and_a_committe
 }
 
 #[tokio::test]
-async fn fork_copy_rejects_an_unbounded_media_index_before_any_child_publication() {
+async fn fork_copy_preserves_all_media_references() {
     use futures_util::stream::iter;
     let row = object(
         json!({"role":"user","uuid":"media-heavy","content":"bounded reference index",
         "media": (0..16_385).map(|i| json!({"id":format!("media-{i}"),"mime":"image/png","bytes":1,"width":1,"height":1})).collect::<Vec<_>>() }),
     );
-    let cut = fork::index_source(Box::pin(iter([Ok(row.clone())])), "current", None)
-        .await
-        .unwrap();
+    let cut = fork::index_source(
+        Box::pin(iter([Ok(row.clone())])),
+        "current",
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let plan = fork::plan(cut, Some("media-heavy"), "current", None, &HashSet::new()).unwrap();
     let copy = fork::copy(
         Box::pin(iter([Ok(row)])),
@@ -4578,10 +4579,12 @@ async fn fork_copy_rejects_an_unbounded_media_index_before_any_child_publication
         None,
         &CancellationToken::new(),
     )
-    .await;
-    assert!(
-        matches!(copy, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("media"))
-    );
+    .await
+    .unwrap();
+    assert_eq!(copy.0.len(), 1);
+    assert_eq!(copy.0[0]["media"].as_array().unwrap().len(), 16_385);
+    assert_eq!(copy.1.len(), 16_385);
+    assert!(copy.1.contains("media-16384"));
 }
 
 async fn archive_fixture_session(
@@ -4920,7 +4923,7 @@ async fn native_revocation_supersedes_interrupted_mailbox(
 }
 
 #[tokio::test]
-async fn session_reads_wait_for_their_sid_before_reserving_projection_workers() {
+async fn session_reads_wait_for_their_sid_without_blocking_other_reads() {
     let f = Fixture::open(json!({})).await;
     let sessions = f.sessions();
     f.create(&sessions, "slow-read-owner", Some("Slow A"), None)

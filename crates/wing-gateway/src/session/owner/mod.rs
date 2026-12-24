@@ -38,7 +38,7 @@ use crate::boundary::{
 use crate::session::api::CreateSession;
 
 use self::{
-    history::{HISTORY_WORKING_SET, History, ObservedLog, StorageHistory},
+    history::{History, ObservedLog, StorageHistory},
     live::{CONTROL_TIMEOUT, Delivery, Filter, InputClaim, ListHub, Live, State, event},
     metadata::{
         new_id, now, object, put, str_field, template_settings, title_line, valid_id,
@@ -71,13 +71,8 @@ struct Core {
     shutdown: tokio::sync::Mutex<Option<String>>,
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
-    projection: Arc<Semaphore>,
-    inbox_views: Arc<Semaphore>,
-    projection_buffers: Arc<Semaphore>,
-    read_projection: projection::ProjectionLimits,
-    history_budget: Arc<Semaphore>,
-    history_open_slots: Semaphore,
-    fork_slots: Arc<Semaphore>,
+    #[cfg(test)]
+    rewind_projection: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Gate {
@@ -163,13 +158,12 @@ struct Resolved {
 struct ForkOpening {
     template: String,
     settings: AgentSettings,
-    stage: Option<(crate::storage::ForkStage, tokio::sync::OwnedSemaphorePermit)>,
+    stage: Option<crate::storage::ForkStage>,
 }
 
 struct PendingFork {
     ticket: crate::storage::ForkPublishTicket,
     meta: Document,
-    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 pub fn new(deps: SessionDependencies) -> Result<Arc<Sessions>> {
@@ -206,13 +200,8 @@ fn build(
             shutdown: Default::default(),
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
-            projection: Arc::new(Semaphore::new(2)),
-            inbox_views: Arc::new(Semaphore::new(2)),
-            projection_buffers: Arc::new(Semaphore::new(128 * 1024 * 1024)),
-            read_projection: projection::ProjectionLimits::default(),
-            history_budget: Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
-            history_open_slots: Semaphore::new(4),
-            fork_slots: Arc::new(Semaphore::new(16)),
+            #[cfg(test)]
+            rewind_projection: Mutex::default(),
         }),
     })
 }
@@ -568,14 +557,6 @@ impl Core {
             }) => (Some((template, settings)), stage),
             None => (None, None),
         };
-        let _history_open =
-            if !creating || stage.is_some() {
-                Some(self.history_open_slots.try_acquire().map_err(|_| {
-                    error(ErrorKind::Overloaded, "too many histories are being opened")
-                })?)
-            } else {
-                None
-            };
         let tracked = self.native.as_ref().map(|native| {
             StorageHistory::new(
                 native.storage.clone(),
@@ -594,7 +575,7 @@ impl Core {
         } else {
             false
         };
-        let (raw_log, files) = if let Some((stage, _)) = &stage {
+        let (raw_log, files) = if let Some(stage) = &stage {
             (stage.history.clone(), stage.files.clone())
         } else {
             (
@@ -673,7 +654,7 @@ impl Core {
         }
         let records =
             history::records_through(&*raw_log, cut.clone(), cancel.child_token()).await?;
-        let (history, tip) = History::load_bounded(records, self.history_budget.clone()).await?;
+        let (history, tip) = History::load(records, cancel).await?;
         if let Some(tracked) = &tracked
             && stage.is_none()
         {
@@ -695,7 +676,6 @@ impl Core {
             storage: raw_log,
             state: Arc::downgrade(&state),
             writer: Default::default(),
-            cpu: self.projection.clone(),
             generation: resolved.generation(),
             gate: gate.clone(),
             tracked,
@@ -743,15 +723,6 @@ impl Core {
                 state.stats.is_empty(),
             )
         };
-        if history.needs_payloads(tip.as_deref()) {
-            let records = log.physical_records(cancel.child_token()).await?;
-            history.restore_payloads(tip.as_deref(), records).await?;
-            if let Some(tracked) = &log.tracked
-                && stage.is_none()
-            {
-                tracked.verify_physical(cancel).await?;
-            }
-        }
         let cold_stats = needs_stats && tip.is_some();
         if !creating || cold_stats {
             let sid = id.clone();
@@ -805,7 +776,7 @@ impl Core {
                 return Err(error(ErrorKind::Cancelled, "session creation cancelled"));
             }
             let saved = match stage {
-                Some((stage, slot)) => Self::publish_fork(stage, slot, &live, &meta, cancel).await,
+                Some(stage) => Self::publish_fork(stage, &live, &meta, cancel).await,
                 None => live.save(meta.clone()).await,
             };
             if let Err(err) = saved {
@@ -873,7 +844,6 @@ impl Core {
 
     async fn publish_fork(
         stage: crate::storage::ForkStage,
-        slot: tokio::sync::OwnedSemaphorePermit,
         live: &Live,
         meta: &Document,
         cancel: &CancellationToken,
@@ -889,7 +859,6 @@ impl Core {
         *live.gate.fork_pending.lock().unwrap() = Some(PendingFork {
             ticket: ticket.clone(),
             meta: meta.clone(),
-            _slot: slot,
         });
         let published = match stage.publish(cancel).await {
             Ok(stored) => stored,
@@ -1126,25 +1095,12 @@ impl Core {
         cancel: &CancellationToken,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
-        Self::project_on(&self.projection, cancel, f).await
-    }
-
-    async fn project_on<T: Send + 'static>(
-        slots: &Arc<Semaphore>,
-        cancel: &CancellationToken,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T> {
-        let permit = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "projection cancelled")),
-            p = slots.clone().acquire_owned() => p.map_err(|_| error(ErrorKind::Unavailable, "projection closed"))?,
-        };
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f()
-        })
-        .await
-        .map_err(|e| error(ErrorKind::Internal, format!("projection failed: {e}")))
+        if cancel.is_cancelled() {
+            return Err(error(ErrorKind::Cancelled, "projection cancelled"));
+        }
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|err| error(ErrorKind::Internal, format!("projection failed: {err}")))
     }
 }
 
@@ -1202,7 +1158,7 @@ impl Sessions {
                     (message, view, claim)
                 };
                 let (message, view, _claim) = if offload {
-                    Core::project_on(&core.inbox_views, &cancel, prepare).await?
+                    core.project(&cancel, prepare).await?
                 } else {
                     prepare()
                 };
@@ -1377,16 +1333,12 @@ impl Sessions {
                     }
                 })
             };
-            let (cut, agent, stream, buffer, history) = {
+            let (cut, agent, stream) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
                 }
                 let agent = projection::tools(&live, &state.settings);
-                let bytes = state
-                    .snapshot_bytes(request.replay)
-                    .saturating_add(agent.resident_bytes());
-                let buffer = live::reserve_snapshot(&core.projection_buffers, bytes)?;
                 let stream = live.bus.subscribers.subscribe(
                     Filter {
                         client_id: request.client_id,
@@ -1395,104 +1347,96 @@ impl Sessions {
                     },
                     cancel.clone(),
                 )?;
-                let history = if request.replay {
-                    state.history.pin(state.tip.as_deref())
-                } else {
-                    None
-                };
                 let cut = if request.replay {
                     projection::Snapshot::capture_replay(&state, &cancel)?
                 } else {
                     projection::Snapshot::capture_read(&state)
                 };
-                (cut, agent, stream, buffer, history)
+                (cut, agent, stream)
             };
             drop(_gate);
             let session_id = live.id().to_owned();
             let id = session_id.clone();
             let replay = request.replay;
-            let (events, buffer) = core
-                .read_projection
-                .reserve(&cancel)?
-                .run(&cancel, move |token| {
-                    let _history = history;
-                    let events = cut.checked_initial(&id, &agent, replay, token)?;
-                    Ok((events, buffer))
-                })
-                .await?;
+            let (events, mut replayed) = projection::run(&cancel, move |token| {
+                let events = cut.initial(&id, &agent, replay, token)?;
+                let replayed = events
+                    .iter()
+                    .find(|event| event.kind == "sync_session")
+                    .map(projection::replayed_facts)
+                    .unwrap_or_default();
+                Ok((events, replayed))
+            })
+            .await?;
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));
             }
-            let projection_core = core.clone();
-            let projection_cancel = cancel.clone();
             use futures_util::{StreamExt, future::ready};
             let stream = stream.then(move |item| {
-                let core = projection_core.clone();
-                let cancel = projection_cancel.clone();
+                let cancel = cancel.clone();
                 async move {
                     match item? {
-                        Delivery::Event(event) => Ok(event),
+                        Delivery::Event(event) => {
+                            if matches!(
+                                event.kind.as_str(),
+                                "sync_session" | "session_history_refreshed"
+                            ) {
+                                projection::run(&cancel, move |_| {
+                                    let facts = projection::replayed_facts(&event);
+                                    Ok((event, Some(facts)))
+                                })
+                                .await
+                            } else {
+                                Ok((event, None))
+                            }
+                        }
                         Delivery::Refresh(refresh) => {
                             let captured = refresh.clone();
-                            let projection = core.clone();
                             let frame = refresh
                                 .frame
                                 .get_or_try_init(|| async {
-                                    let permit = core.read_projection.reserve(&cancel)?;
-                                    permit
-                                        .run(&cancel, move |token| {
-                                            captured
-                                                .snapshot
-                                                .materialize_refresh(
-                                                    &captured.event,
-                                                    &captured.agent,
-                                                    &projection.read_projection,
-                                                    token,
-                                                )
-                                                .map(Arc::new)
-                                        })
-                                        .await
+                                    projection::run(&cancel, move |token| {
+                                        captured.snapshot.materialize_refresh(
+                                            &captured.event,
+                                            &captured.agent,
+                                            token,
+                                        )
+                                    })
+                                    .await
                                 })
                                 .await?
                                 .clone();
-                            core.project(&cancel, move || frame.event.clone()).await
+                            projection::run(&cancel, move |_| {
+                                Ok(((*frame).clone(), Some(projection::replayed_facts(&frame))))
+                            })
+                            .await
                         }
                     }
                 }
             });
-            let mut replayed = events
-                .iter()
-                .find(|event| event.kind == "sync_session")
-                .map(projection::replayed_facts)
-                .unwrap_or_default();
             let stream = stream.filter_map(move |item| {
-                if let Ok(event) = &item {
-                    if matches!(
-                        event.kind.as_str(),
-                        "sync_session" | "session_history_refreshed"
-                    ) {
-                        replayed = projection::replayed_facts(event);
-                    } else if event
+                if let Ok((event, facts)) = &item
+                    && facts.is_none()
+                    && event
                         .uuid
                         .as_ref()
                         .is_some_and(|uuid| replayed.contains(uuid))
-                    {
-                        return ready(None);
-                    }
+                {
+                    return ready(None);
                 }
-                ready(Some(item))
+                ready(Some(item.map(|(event, facts)| {
+                    if let Some(facts) = facts {
+                        replayed = facts;
+                    }
+                    event
+                })))
             });
+
             Ok((
                 EventSubscription {
                     session_id,
                     events: Box::pin(
-                        async_stream::stream! {
-                            let _buffer = buffer;
-                            for event in events {
-                                yield Ok(event);
-                            }
-                        }
-                        .chain(stream),
+                        futures_util::stream::iter(events.into_iter().map(Ok)).chain(stream),
                     ),
                 },
                 activate,

@@ -289,20 +289,12 @@ async fn refresh_keeps_streaming_delta_and_subscribe_deduplicates_persisted_fact
     f.create(&sessions, "watermark").await;
     let mut watch = f.sub(&sessions, "watermark", false).await;
     let live = sessions.core.live("watermark").unwrap();
-    let waiting = sessions
-        .core
-        .projection
-        .clone()
-        .acquire_many_owned(
-            sessions
-                .core
-                .projection
-                .available_permits()
-                .try_into()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let (entered, captured) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *sessions.core.rewind_projection.lock().unwrap() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
     let refreshing = {
         let sessions = sessions.clone();
         tokio::spawn(async move {
@@ -315,12 +307,7 @@ async fn refresh_keeps_streaming_delta_and_subscribe_deduplicates_persisted_fact
                 .await
         })
     };
-    bounded(async {
-        while live.gate.serial.try_lock().is_ok() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    bounded(captured).await.unwrap();
     live.bus
         .publish(
             Audience::Session,
@@ -337,7 +324,7 @@ async fn refresh_keeps_streaming_delta_and_subscribe_deduplicates_persisted_fact
         take(&mut watch, "text").await.fields["content"],
         "arrived during projection"
     );
-    drop(waiting);
+    release.send(()).unwrap();
     bounded(refreshing).await.unwrap().unwrap();
     let sync = take(&mut watch, "sync_session").await;
     assert_eq!(

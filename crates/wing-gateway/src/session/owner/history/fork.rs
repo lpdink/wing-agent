@@ -1,24 +1,17 @@
-#[cfg(test)]
 use futures_util::StreamExt;
-#[cfg(test)]
-use tokio::sync::OwnedSemaphorePermit;
 
 use crate::boundary::{CancellationToken, ErrorKind, Result};
 
-#[cfg(test)]
-use super::{Document, message, str_field, topology::merge};
+use super::{Document, message, str_field};
 use super::{ObservedLog, error};
 
-#[cfg(test)]
 pub(in crate::session::owner) struct ForkHistory {
     pub(in crate::session::owner) records: Vec<Document>,
     pub(in crate::session::owner) draft: String,
-    pub(in crate::session::owner) _budget: Option<OwnedSemaphorePermit>,
 }
 
 impl ObservedLog {
-    /// Called with the SID gate and a fork slot. The returned lease covers remapping and staging.
-    #[cfg(test)]
+    /// Reads a confirmed physical prefix for the fork cut tests.
     pub(in crate::session::owner) async fn read_fork_history(
         &self,
         target: &str,
@@ -38,7 +31,6 @@ impl ObservedLog {
         let mut result = ForkHistory {
             records: Vec::new(),
             draft: String::new(),
-            _budget: None,
         };
         let mut row = 0;
         while let Some(record) = source.next().await {
@@ -59,8 +51,6 @@ impl ObservedLog {
                     break;
                 }
                 if visible == Some(true) {
-                    let budget = history.reserve_fork(&result._budget, &record)?;
-                    merge(&mut result._budget, budget);
                     result.draft = str_field(&message(&record), "content")
                         .unwrap_or_default()
                         .to_owned();
@@ -71,8 +61,6 @@ impl ObservedLog {
                 return Ok(result);
             }
             if visible == Some(true) {
-                let budget = history.reserve_fork(&result._budget, &record)?;
-                merge(&mut result._budget, budget);
                 result.records.push(record);
             }
         }
@@ -86,34 +74,5 @@ impl ObservedLog {
             ErrorKind::NotFound,
             "fork target is not a visible message",
         ))
-    }
-
-    /// Called before C derives a rewind node. A rejected or absent target cannot be materialized.
-    pub(in crate::session::owner) async fn load_rewind_payloads(
-        &self,
-        target: &str,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let _writer = self.writer.lock().await;
-        let history = {
-            let state = self.state()?;
-            let state = state.lock().unwrap();
-            state.require_open()?;
-            state.history.clone()
-        };
-        if history.needs_payloads(Some(target)) {
-            if let Some(tracked) = &self.tracked {
-                tracked.verify_physical(cancel).await?;
-            }
-            let records = self.physical_records(cancel.child_token()).await?;
-            history.restore_payloads(Some(target), records).await?;
-            if let Some(tracked) = &self.tracked {
-                tracked.verify_physical(cancel).await?;
-            }
-        }
-        if history.get(target).is_none() {
-            return Err(error(ErrorKind::NotFound, "rewind target is not visible"));
-        }
-        Ok(())
     }
 }

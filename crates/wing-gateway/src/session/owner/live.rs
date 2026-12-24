@@ -27,9 +27,9 @@ use crate::boundary::{
 
 use super::{
     Gate, Resolved, error,
-    history::{History, HistoryPin, ObservedLog},
+    history::{History, ObservedLog},
     metadata::{default_usage, object, str_field},
-    projection::{AgentView, MaterializedRefresh, Snapshot},
+    projection::{AgentView, Snapshot},
     stream::Hub,
 };
 use crate::session::{
@@ -672,10 +672,6 @@ pub(super) struct StreamText {
 }
 
 impl StreamText {
-    pub(super) fn len(&self) -> usize {
-        self.bytes
-    }
-
     pub(super) fn is_empty(&self) -> bool {
         self.bytes == 0
     }
@@ -687,6 +683,7 @@ impl StreamText {
             .chain(std::iter::once(self.tail.as_str()))
     }
 
+    #[cfg(test)]
     pub(super) fn wire_bytes(&self) -> usize {
         2 + self
             .parts()
@@ -1034,10 +1031,8 @@ pub(super) struct Refresh {
     pub(super) event: Event,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) agent: AgentView,
-    pub(super) frame: OnceCell<Arc<MaterializedRefresh>>,
+    pub(super) frame: OnceCell<Arc<Event>>,
     bytes: usize,
-    _buffer: OwnedSemaphorePermit,
-    _history: Option<HistoryPin>,
 }
 
 type Control = Arc<Mutex<super::native::InstalledControl>>;
@@ -1060,7 +1055,6 @@ pub(super) struct Bus {
     control: OnceLock<Control>,
     wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
     done_loss: Option<Arc<OnceLock<super::native::DoneLossReporter>>>,
-    projection_buffers: Arc<Semaphore>,
     ask_epoch: Mutex<CancellationToken>,
     event_workers: Arc<EventWorkers>,
 }
@@ -1139,18 +1133,12 @@ impl Bus {
         let bytes = state
             .snapshot_bytes(true)
             .saturating_add(agent.resident_bytes());
-        let Ok(buffer) = reserve_snapshot(&self.projection_buffers, bytes) else {
-            self.subscribers.retire_lagged();
-            return;
-        };
         let refresh = Arc::new(Refresh {
             event,
             snapshot: Arc::new(Snapshot::capture(state)),
             agent,
             frame: OnceCell::new(),
             bytes,
-            _buffer: buffer,
-            _history: state.history.pin(state.tip.as_deref()),
         });
         self.send_prepared(audience, Publication::Refresh(refresh));
     }
@@ -1220,23 +1208,6 @@ impl EventWorkers {
             }
         }
     }
-}
-
-pub(super) fn reserve_snapshot(
-    budget: &Arc<Semaphore>,
-    bytes: usize,
-) -> Result<OwnedSemaphorePermit> {
-    let unavailable = || {
-        error(
-            ErrorKind::Overloaded,
-            "session projection capacity is exhausted",
-        )
-    };
-    let bytes = u32::try_from(bytes).map_err(|_| unavailable())?;
-    budget
-        .clone()
-        .try_acquire_many_owned(bytes)
-        .map_err(|_| unavailable())
 }
 
 pub(super) fn json_string_bytes(text: &str) -> usize {
@@ -1646,7 +1617,6 @@ impl Live {
             control: OnceLock::new(),
             wake_rejection: core.wake_rejection.clone(),
             done_loss: core.native.as_ref().map(|native| native.done_loss.clone()),
-            projection_buffers: core.projection_buffers.clone(),
             ask_epoch: Mutex::default(),
             event_workers: EVENT_WORKERS.clone(),
         })

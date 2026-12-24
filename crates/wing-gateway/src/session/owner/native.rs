@@ -651,10 +651,6 @@ impl Owner {
         }
         let live = self.live(id)?;
         let history = live.state.lock().unwrap().history.clone();
-        if history.needs_payloads(tip) {
-            let records = live.log.physical_records(live.stop.child_token()).await?;
-            history.restore_payloads(tip, records).await?;
-        }
         let mut state = live.state.lock().unwrap();
         history.reject_roots(rejected_roots);
         if tip.is_some_and(|tip| history.is_rejected(tip)) {
