@@ -373,8 +373,14 @@ impl Sessions {
         } = self.read_snapshot(id, cancel).await?;
         let provider = provider?;
         let (thinking, effort) = effective_options(&snapshot.settings, &provider);
-        projection::run(cancel, move |_| {
-            Ok(snapshot.info(&tools, &provider.base_url, thinking, effort.as_deref()))
+        projection::run(cancel, move |token| {
+            snapshot.info(
+                &tools,
+                &provider.base_url,
+                thinking,
+                effort.as_deref(),
+                token,
+            )
         })
         .await
     }
@@ -1888,25 +1894,22 @@ impl Core {
         cancel: &CancellationToken,
     ) -> Result<(String, Option<String>)> {
         let live = self.require_live(id, cancel).await?;
-        let _gate = live.gate.lock(cancel).await?;
         let (tip, parent, mut settings, visibility, guard, source, copying) = {
+            let _gate = live.gate.lock(cancel).await?;
             let _writer = live.log.lock_writer(cancel).await?;
-            let state = live.state.clone();
-            let (tip, parent, settings, visibility) = self
-                .project(cancel, move || {
-                    let state = state.lock().unwrap();
-                    state.require_open()?;
-                    if state.compact_tool_update {
-                        return Err(error(ErrorKind::Conflict, "session settings are changing"));
-                    }
-                    Ok((
-                        state.tip.clone(),
-                        state.meta.clone(),
-                        state.settings.clone(),
-                        state.history.fork_visibility(),
-                    ))
-                })
-                .await??;
+            let (tip, parent, settings, visibility) = {
+                let state = live.state.lock().unwrap();
+                state.require_open()?;
+                if state.compact_tool_update {
+                    return Err(error(ErrorKind::Conflict, "session settings are changing"));
+                }
+                (
+                    state.tip.clone(),
+                    state.meta.clone(),
+                    state.settings.clone(),
+                    (state.history.clone(), state.history.cut()),
+                )
+            };
             if let Some(tracked) = &live.log.tracked {
                 tracked.verify_physical(cancel).await?;
             }
@@ -1923,9 +1926,9 @@ impl Core {
                 release.await.unwrap();
             }
         }
-        let indexed = fork::index_source(source, target, Some(&visibility), cancel).await?;
+        let indexed = fork::index_source(source, target, Some(visibility), cancel).await?;
         let target = target.to_owned();
-        let plan = self
+        let mut plan = self
             .project(cancel, move || {
                 fork::plan(
                     indexed,
@@ -1936,6 +1939,8 @@ impl Core {
                 )
             })
             .await??;
+        let draft = plan.draft.take();
+        let plan = Arc::new(plan);
         if let Some(native) = &self.native {
             settings.tool_refs =
                 metadata::recovered_tool_refs(native.tools.as_ref(), None, &settings.tool_refs)?;
@@ -1969,8 +1974,10 @@ impl Core {
                 .storage
                 .begin_fork(live.stored.backend(), &child, cancel)
                 .await?;
+            drop(_child);
             let staged = async {
-                let (_, media) = fork::copy(copying, &plan, Some(&*stage.history), cancel).await?;
+                let (_, media) =
+                    fork::copy(copying, plan, Some(stage.history.clone()), cancel).await?;
                 for id in media {
                     check_cancel(cancel)?;
                     let copied = async {
@@ -1995,19 +2002,26 @@ impl Core {
                         tracing::warn!(media_id = id, %err, "fork could not copy media object");
                     }
                 }
-                if let Some(tracked) = &live.log.tracked {
-                    let _writer = live.log.lock_writer(cancel).await?;
-                    tracked.verify_physical(cancel).await?;
+                let source = self.confirm_fork_source(&live, cancel).await?;
+                let child_guard = gate.lock(cancel).await?;
+                if self.resolve(&child, cancel).await?.is_some() {
+                    return Err(error(
+                        ErrorKind::Conflict,
+                        "fork session id is already in use",
+                    ));
                 }
-                live.state.lock().unwrap().require_open()
+                Ok((source, child_guard))
             }
             .await;
-            if let Err(err) = staged {
-                if let Err(cleanup) = stage.discard().await {
-                    tracing::warn!(session_id = %child, %cleanup, "fork staging cleanup failed");
+            let (_source, _child) = match staged {
+                Ok(guards) => guards,
+                Err(err) => {
+                    if let Err(cleanup) = stage.discard().await {
+                        tracing::warn!(session_id = %child, %cleanup, "fork staging cleanup failed");
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            };
             let entry = crate::boundary::storage::StoredSession {
                 id: child,
                 area: StorageArea::Live,
@@ -2032,9 +2046,12 @@ impl Core {
                     cancel,
                 )
                 .await?;
-            return Ok((live.id().into(), plan.draft));
+            return Ok((live.id().into(), draft));
         }
-        let (records, media) = fork::copy(copying, &plan, None, cancel).await?;
+        drop(_child);
+        let (records, media) = fork::copy(copying, plan, None, cancel).await?;
+        let _source = self.confirm_fork_source(&live, cancel).await?;
+        let _child = gate.lock(cancel).await?;
         let entry = live.stored.store.claim(&child, cancel).await?;
         if entry.id != child || self.resolve(&child, cancel).await?.is_some() {
             return Err(error(
@@ -2095,7 +2112,34 @@ impl Core {
                 &commit,
             )
             .await?;
-        Ok((live.id().into(), plan.draft))
+        Ok((live.id().into(), draft))
+    }
+
+    async fn confirm_fork_source(
+        &self,
+        live: &Arc<Live>,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = live.gate.lock(cancel).await?;
+        if !self
+            .live(live.id())
+            .is_some_and(|current| Arc::ptr_eq(&current, live))
+        {
+            return Err(error(
+                ErrorKind::HistoryChanged,
+                "fork source owner changed before publication",
+            ));
+        }
+        if let Some(tracked) = &live.log.tracked {
+            let _writer = live.log.lock_writer(cancel).await?;
+            tracked.verify_physical(cancel).await?;
+        }
+        let state = live.state.lock().unwrap();
+        state.require_open()?;
+        if state.compact_tool_update {
+            return Err(error(ErrorKind::Conflict, "session settings are changing"));
+        }
+        Ok(gate)
     }
 
     async fn rewind(
@@ -2238,9 +2282,10 @@ impl Core {
                 let state = live.state.lock().unwrap();
                 (state.history.clone(), state.tip.clone())
             };
-            if let Ok(stats) = self
-                .project(cancel, move || projection::cold_stats(&history, tip))
-                .await
+            if let Ok(stats) = projection::run(cancel, move |token| {
+                projection::cold_stats(&history, tip, token)
+            })
+            .await
             {
                 live.state.lock().unwrap().stats = Arc::new(stats);
             }
@@ -2252,7 +2297,7 @@ impl Core {
             let request = context.request_id;
             let draft = draft.clone();
             projection::run(cancel, move |token| {
-                let stats = snapshot.recompute_stats();
+                let stats = snapshot.recompute_stats(token)?;
                 let events = snapshot
                     .rewind(&id, &request, Some(draft), token)?
                     .map(super::live::Publication::measure);
@@ -2364,11 +2409,10 @@ impl Core {
                 let state = live.state.lock().unwrap();
                 (state.history.clone(), state.tip.clone())
             };
-            let stats = self
-                .project(&CancellationToken::new(), move || {
-                    projection::cold_stats(&stats.0, stats.1)
-                })
-                .await;
+            let stats = projection::run(&CancellationToken::new(), move |token| {
+                projection::cold_stats(&stats.0, stats.1, token)
+            })
+            .await;
             live.bus.send(&Audience::Session, notice);
             if let Ok(mut stats) = stats {
                 let window = live

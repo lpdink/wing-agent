@@ -346,17 +346,22 @@ impl Snapshot {
         url: &str,
         thinking: bool,
         effort: Option<&str>,
-    ) -> Document {
+        cancel: &CancellationToken,
+    ) -> Result<Document> {
         let chain = self
             .stats
             .get("message_count")
             .and_then(Value::as_u64)
             .is_none()
-            .then(|| self.history.chain_at(self.tip.as_deref(), false, self.cut));
+            .then(|| {
+                self.history
+                    .chain_at(self.tip.as_deref(), false, self.cut, cancel)
+            })
+            .transpose()?;
         let stats = self.stats(chain.as_deref());
         let model = &self.settings.model;
         let tags = tags(&self.meta);
-        object(
+        Ok(object(
             json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name,
             "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":agent.tools,
             "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(agent),
@@ -364,12 +369,15 @@ impl Snapshot {
             "template_name":self.template_name,"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
             "parent_session_id":self.meta.get("parent_session_id"),"status":status_name(self.status),"last_turn_end":self.meta.get("last_turn_end"),
             "last_turn_subtype":self.meta.get("last_turn_subtype"),"tags":tags,"tag_meta":tag_meta(&self.meta,&tags),"usage":self.usage}),
-        )
+        ))
     }
 
     pub(super) fn branches(&self, cancel: &CancellationToken) -> Result<Document> {
         let mut targets = Vec::new();
-        for record in self.history.chain_at(self.tip.as_deref(), true, self.cut) {
+        for record in self
+            .history
+            .chain_at(self.tip.as_deref(), true, self.cut, cancel)?
+        {
             check_projection_cancel(cancel)?;
             if str_field(&record, "role") == Some("user")
                 && let Some(content) = str_field(&record, "content").filter(|s| !s.is_empty())
@@ -592,10 +600,13 @@ impl Snapshot {
         Ok(Arc::new(event))
     }
 
-    pub(super) fn recompute_stats(&mut self) -> Document {
-        let stats = cold_stats(&self.history, self.tip.clone());
+    pub(super) fn recompute_stats(&mut self, cancel: &CancellationToken) -> Result<Document> {
+        let chain = self
+            .history
+            .chain_at(self.tip.as_deref(), false, self.cut, cancel)?;
+        let stats = stats_for_chain(&chain);
         self.stats = Arc::new(stats.clone());
-        stats
+        Ok(stats)
     }
 
     pub(super) fn rewind(
@@ -627,23 +638,68 @@ pub(super) fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> 
     }
     Ok(())
 }
+fn start<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<tokio::sync::oneshot::Receiver<Result<T>>> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let span = tracing::Span::current();
+    std::thread::Builder::new()
+        .name("wing-session-history".into())
+        .spawn(move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| span.in_scope(work)))
+                    .unwrap_or_else(|panic| {
+                        let detail = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic");
+                        Err(error(
+                            ErrorKind::Internal,
+                            format!("session history worker failed: {detail}"),
+                        ))
+                    });
+            let _ = reply.send(result);
+        })
+        .map_err(|source| crate::boundary::GatewayError {
+            kind: ErrorKind::Unavailable,
+            detail: "could not start session history worker".into(),
+            source: Some(source.into()),
+        })?;
+    Ok(result)
+}
+
+async fn finish<T>(result: tokio::sync::oneshot::Receiver<Result<T>>) -> Result<T> {
+    result
+        .await
+        .map_err(|source| crate::boundary::GatewayError {
+            kind: ErrorKind::Internal,
+            detail: "session history worker failed".into(),
+            source: Some(source.into()),
+        })?
+}
+
+pub(super) async fn settle<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    finish(start(work)?).await
+}
+
 pub(super) async fn run<T: Send + 'static>(
     cancel: &CancellationToken,
     work: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     check_projection_cancel(cancel)?;
-    let token = cancel.clone();
-    let mut worker = tokio::task::spawn_blocking(move || {
-        check_projection_cancel(&token)?;
-        work(&token)
-    });
+    let worker_cancel = cancel.child_token();
+    let _abandoned = worker_cancel.clone().drop_guard();
+    let result = start(move || {
+        check_projection_cancel(&worker_cancel)?;
+        work(&worker_cancel)
+    })?;
     tokio::select! {
         biased;
-        () = cancel.cancelled() => {
-            worker.abort();
-            Err(error(ErrorKind::Cancelled, "projection cancelled"))
-        }
-        result = &mut worker => result.map_err(|err| error(ErrorKind::Internal, format!("projection failed: {err}")))?,
+        () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "projection cancelled")),
+        result = finish(result) => result,
     }
 }
 
@@ -717,8 +773,16 @@ pub(super) fn row(
     })
 }
 
-pub(super) fn cold_stats(history: &History, tip: Option<String>) -> Document {
-    let chain = history.chain(tip, false);
+pub(super) fn cold_stats(
+    history: &History,
+    tip: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Document> {
+    let chain = history.chain_at(tip.as_deref(), false, history.cut(), cancel)?;
+    Ok(stats_for_chain(&chain))
+}
+
+fn stats_for_chain(chain: &[Arc<Document>]) -> Document {
     let boundary = chain
         .iter()
         .rev()
@@ -728,7 +792,7 @@ pub(super) fn cold_stats(history: &History, tip: Option<String>) -> Document {
             .iter()
             .position(|record| str_field(record, "uuid") == Some(uuid))
             .map(|index| &chain[index + 1..]),
-        None => Some(chain.as_slice()),
+        None => Some(chain),
     };
     let server = trusted.into_iter().flatten().rev().find_map(|record| {
         record

@@ -27,6 +27,7 @@ impl ObservedLog {
         if let Some(tracked) = &self.tracked {
             tracked.verify_physical(cancel).await?;
         }
+        let cut = history.cut();
         let mut source = self.physical_records(cancel.child_token()).await?;
         let mut result = ForkHistory {
             records: Vec::new(),
@@ -45,7 +46,7 @@ impl ObservedLog {
             let Some(id) = str_field(&record, "uuid") else {
                 continue;
             };
-            let visible = history.visibility_at(row, id);
+            let visible = history.visibility_at(cut, row, id);
             if id == target && target != "current" {
                 if visible == Some(false) || str_field(&record, "role") == Some("event") {
                     break;

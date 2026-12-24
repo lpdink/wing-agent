@@ -155,12 +155,19 @@ async fn owner_indexes_a_complete_history_beyond_the_old_topology_budget() {
     let (history, tip) = History::load(Box::pin(futures_util::stream::iter(rows)), &cancel)
         .await
         .unwrap();
-    let chain = history.chain(tip, false);
+    let chain = history
+        .chain_at(tip.as_deref(), false, history.cut(), &cancel)
+        .unwrap();
     assert_eq!(chain.len(), COUNT);
     for (index, row) in chain.iter().enumerate() {
         assert_eq!(row["content"], format!("message-{index}"));
     }
-    assert_eq!(history.fork_visibility(), vec![Some(true); COUNT]);
+    let cut = history.cut();
+    assert_eq!(cut.rows, COUNT);
+    assert_eq!(
+        history.visibility_at(cut, COUNT, &format!("row-{}", COUNT - 1)),
+        Some(true)
+    );
 }
 
 #[tokio::test]
@@ -185,7 +192,14 @@ async fn resident_histories_keep_full_payloads_past_the_previous_byte_budgets() 
         .await
         .unwrap();
     for (session, (history, tip)) in histories.into_iter().enumerate() {
-        let messages = history.chain(tip, false);
+        let messages = history
+            .chain_at(
+                tip.as_deref(),
+                false,
+                history.cut(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
         assert_eq!(messages.len(), ROWS);
         for (index, row) in messages.iter().enumerate() {
             assert_eq!(row["uuid"], format!("{session}-{index}"));
@@ -208,12 +222,20 @@ fn captured_history_cut_preserves_old_visibility_and_excludes_later_rows() {
     assert!(history.get("root").is_none());
     assert!(history.get_at("late", cut).is_none());
     assert_eq!(
-        history.chain_at(Some("root"), false, cut)[0]["content"],
+        history
+            .chain_at(Some("root"), false, cut, &CancellationToken::new())
+            .unwrap()[0]["content"],
         "at capture"
     );
     assert!(
         history
-            .chain_at(Some("root"), false, history.cut())
+            .chain_at(
+                Some("root"),
+                false,
+                history.cut(),
+                &CancellationToken::new()
+            )
+            .unwrap()
             .is_empty()
     );
 }

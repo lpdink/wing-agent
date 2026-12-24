@@ -20,6 +20,10 @@ pub(in crate::session::owner) struct History {
     index: Mutex<Index>,
     #[cfg(test)]
     pub(in crate::session::owner) tail_gate: Mutex<Option<super::super::tests::BlockingGate>>,
+    #[cfg(test)]
+    pub(in crate::session::owner) chain_gate: Mutex<Option<super::super::tests::BlockingGate>>,
+    #[cfg(test)]
+    pub(in crate::session::owner) fork_draft_gate: Mutex<Option<super::super::tests::BlockingGate>>,
 }
 
 #[derive(Default)]
@@ -41,7 +45,6 @@ struct Node {
     root: usize,
     readable: bool,
     parent: Option<String>,
-    unzip: Option<String>,
     document: Option<Arc<Document>>,
     last_message: Option<usize>,
     terminal: Option<Terminal>,
@@ -80,37 +83,22 @@ impl History {
         mut records: ResultStream<Document>,
         cancel: &CancellationToken,
     ) -> Result<(Arc<Self>, Option<String>)> {
-        let history = Arc::new(Self::default());
-        loop {
-            let mut batch = Vec::with_capacity(8);
-            for _ in 0..8 {
+        let runtime = tokio::runtime::Handle::current();
+        let cancel = cancel.clone();
+        projection::settle(move || runtime.block_on(async move {
+            let history = Arc::new(Self::default());
+            loop {
                 let next = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "history loading cancelled")),
                     next = records.next() => next.transpose()?,
                 };
                 let Some(record) = next else { break };
-                batch.push(record);
+                history.add_record(PreparedRow::new(record));
             }
-            if batch.is_empty() {
-                break;
-            }
-            let index = history.clone();
-            tokio::task::spawn_blocking(move || {
-                batch
-                    .into_iter()
-                    .for_each(|record| index.add_record(PreparedRow::new(record)))
-            })
-            .await
-            .map_err(|err| {
-                error(
-                    ErrorKind::Internal,
-                    format!("history indexing failed: {err}"),
-                )
-            })?;
-        }
-        let tip = history.index.lock().unwrap().tip.clone();
-        Ok((history, tip))
+            let tip = history.index.lock().unwrap().tip.clone();
+            Ok((history, tip))
+        })).await
     }
 
     #[cfg(test)]
@@ -185,25 +173,44 @@ impl History {
             .clone()
     }
 
-    pub(in crate::session::owner) fn chain(
-        &self,
-        tip: Option<String>,
-        across_compaction: bool,
-    ) -> Vec<Arc<Document>> {
-        let index = self.index.lock().unwrap();
-        index.chain(tip.as_deref(), across_compaction, index.cut())
-    }
-
     pub(in crate::session::owner) fn chain_at(
         &self,
         tip: Option<&str>,
         across_compaction: bool,
         cut: HistoryCut,
-    ) -> Vec<Arc<Document>> {
-        self.index
-            .lock()
-            .unwrap()
-            .chain(tip, across_compaction, cut)
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Arc<Document>>> {
+        let mut chain = Vec::new();
+        let mut last = cut.rows.saturating_add(1);
+        let mut next = tip;
+        loop {
+            projection::check_projection_cancel(cancel)?;
+            let Some((ordinal, document)) = next
+                .and_then(|id| {
+                    let index = self.index.lock().unwrap();
+                    let node = index.visible_at(id, cut)?;
+                    Some((node.row, node.document.as_ref()?.clone()))
+                })
+                .filter(|(ordinal, _)| *ordinal < last)
+            else {
+                break;
+            };
+            #[cfg(test)]
+            {
+                let gate = self.chain_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+            }
+            last = ordinal;
+            chain.push(document);
+            let document = chain.last().unwrap();
+            next = str_field(document, "unzip_last_uuid")
+                .filter(|_| across_compaction)
+                .or_else(|| str_field(document, "parent_uuid"));
+        }
+        chain.reverse();
+        Ok(chain)
     }
 
     pub(in crate::session::owner) fn last_result(
@@ -253,27 +260,18 @@ impl History {
         }
     }
 
-    pub(in crate::session::owner) fn fork_visibility(&self) -> Vec<Option<bool>> {
-        let index = self.index.lock().unwrap();
-        let mut rows = vec![None; index.rows];
-        for node in index.by_id.values() {
-            rows[node.row - 1] = if index.rejected.contains_key(&node.root) {
-                Some(false)
-            } else {
-                node.readable.then_some(true)
-            };
-        }
-        rows
+    pub(in crate::session::owner) fn visibility_at(
+        &self,
+        cut: HistoryCut,
+        row: usize,
+        id: &str,
+    ) -> Option<bool> {
+        self.index.lock().unwrap().visibility_at(cut, row, id)
     }
 
-    pub(super) fn visibility_at(&self, row: usize, id: &str) -> Option<bool> {
+    pub(super) fn is_hidden_row(&self, row: usize, id: &str) -> bool {
         let index = self.index.lock().unwrap();
-        let node = index.by_id.get(id).filter(|node| node.row == row)?;
-        if index.rejected.contains_key(&node.root) {
-            Some(false)
-        } else {
-            node.readable.then_some(true)
-        }
+        index.visibility_at(index.cut(), row, id) == Some(false)
     }
 
     pub(in crate::session::owner) fn confirmed_tail(
@@ -357,7 +355,6 @@ impl Index {
         self.rows += 1;
         let id = id?;
         let parent = str_field(record, "parent_uuid").map(str::to_owned);
-        let unzip = str_field(record, "unzip_last_uuid").map(str::to_owned);
         let ancestor = parent.as_deref().and_then(|id| self.by_id.get(id));
         let last_message = if readable && str_field(record, "role") != Some("event") {
             Some(self.rows)
@@ -421,7 +418,6 @@ impl Index {
                 root,
                 readable,
                 parent,
-                unzip,
                 document: readable.then_some(document),
                 last_message,
                 terminal,
@@ -442,6 +438,22 @@ impl Index {
         self.visible_at(id, self.cut())
     }
 
+    fn visibility_at(&self, cut: HistoryCut, row: usize, id: &str) -> Option<bool> {
+        let node = self
+            .by_id
+            .get(id)
+            .filter(|node| node.row == row && row <= cut.rows)?;
+        if self
+            .rejected
+            .get(&node.root)
+            .is_some_and(|at| *at <= cut.rejected)
+        {
+            Some(false)
+        } else {
+            node.readable.then_some(true)
+        }
+    }
+
     fn visible_at(&self, id: &str, cut: HistoryCut) -> Option<&Node> {
         self.by_id.get(id).filter(|node| {
             node.readable
@@ -451,28 +463,6 @@ impl Index {
                     .get(&node.root)
                     .is_none_or(|at| *at > cut.rejected)
         })
-    }
-
-    fn chain(&self, tip: Option<&str>, across: bool, cut: HistoryCut) -> Vec<Arc<Document>> {
-        let mut chain = Vec::new();
-        let mut cursor = tip;
-        let mut last = cut.rows.saturating_add(1);
-        while let Some(node) = cursor
-            .and_then(|id| self.visible_at(id, cut))
-            .filter(|node| node.row < last)
-        {
-            if let Some(document) = &node.document {
-                chain.push(document.clone());
-            }
-            last = node.row;
-            cursor = node
-                .unzip
-                .as_deref()
-                .filter(|_| across)
-                .or(node.parent.as_deref());
-        }
-        chain.reverse();
-        chain
     }
 }
 

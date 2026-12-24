@@ -480,21 +480,15 @@ impl ObservedLog {
                 }
             }
         };
-        let (storage, prepared) = tokio::task::spawn_blocking(move || {
+        let (storage, prepared) = super::projection::settle(move || {
             let prepared = records
                 .iter()
                 .cloned()
                 .map(PreparedRow::new)
                 .collect::<Vec<_>>();
-            (records, prepared)
+            Ok((records, prepared))
         })
-        .await
-        .map_err(|err| {
-            error(
-                ErrorKind::Internal,
-                format!("history batch preparation failed: {err}"),
-            )
-        })?;
+        .await?;
         let mirror = prepared
             .iter()
             .map(PreparedRow::document)
@@ -674,7 +668,7 @@ impl ObservedLog {
                         .as_ref()
                         .ok()
                         .and_then(|record| str_field(record, "uuid"))
-                        .is_some_and(|id| history.visibility_at(row + 1, id) == Some(false));
+                        .is_some_and(|id| history.is_hidden_row(row + 1, id));
                     std::future::ready(!hidden)
                 })
                 .map(|(_, record)| record),

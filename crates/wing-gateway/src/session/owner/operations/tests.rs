@@ -4254,6 +4254,113 @@ async fn native_fork_preserves_the_confirmed_cut_while_source_advances(
     let first = rows[0].as_ref().unwrap();
     assert_eq!(first["content"], "before");
     assert_ne!(first["uuid"], "before");
+
+    let large = "d".repeat(17 * 1024 * 1024);
+    let patch = |id: &str, parent: &str, content: &str| {
+        object(json!({"uuid":id,"parent_uuid":parent,"role":"user","content":content}))
+    };
+    live.log
+        .append(vec![patch("large-draft", "after", &large)], cancel)
+        .await
+        .unwrap();
+    let peer = "fork-cut-peer";
+    sessions
+        .create(
+            CreateSession {
+                session_id: Some(peer.into()),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    let history = live.state.lock().unwrap().history.clone();
+    let (work, entered, release) = super::super::tests::BlockingGate::new();
+    *history.fork_draft_gate.lock().unwrap() = Some(work);
+    let during_conversion = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = cancel.clone();
+        async move { sessions.fork(id, "large-draft", &cancel).await }
+    });
+    super::super::tests::bounded(entered).await.unwrap();
+    live.log
+        .append(
+            vec![patch(
+                "new-tip",
+                "large-draft",
+                "confirmed during conversion",
+            )],
+            cancel,
+        )
+        .await
+        .unwrap();
+    let branches = super::super::tests::bounded(sessions.branches(id, cancel))
+        .await
+        .unwrap();
+    assert_eq!(branches["targets"][3]["uuid"], "new-tip");
+    assert_eq!(
+        sessions.info(peer, cancel).await.unwrap()["template_name"],
+        "default"
+    );
+    assert!(!during_conversion.is_finished());
+    release.send(()).unwrap();
+    let (child, draft) = super::super::tests::bounded(during_conversion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.as_deref(), Some(large.as_str()));
+    let forked = sessions.get(&child, cancel).await.unwrap();
+    let messages = forked["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["content"], "before");
+    assert_eq!(messages[1]["content"], "after");
+
+    let (work, entered, release) = super::super::tests::BlockingGate::new();
+    *history.fork_draft_gate.lock().unwrap() = Some(work);
+    let cancelled = cancel.child_token();
+    let fork = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancelled = cancelled.clone();
+        async move { sessions.fork(id, "large-draft", &cancelled).await }
+    });
+    super::super::tests::bounded(entered).await.unwrap();
+    cancelled.cancel();
+    assert_eq!(
+        super::super::tests::bounded(fork)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        sessions.branches(id, cancel).await.unwrap()["targets"][3]["uuid"],
+        "new-tip"
+    );
+
+    let (work, entered, release) = super::super::tests::BlockingGate::new();
+    *history.fork_draft_gate.lock().unwrap() = Some(work);
+    let fork = tokio::spawn({
+        let sessions = sessions.clone();
+        let cancel = cancel.clone();
+        async move { sessions.fork(id, "large-draft", &cancel).await }
+    });
+    super::super::tests::bounded(entered).await.unwrap();
+    assert!(sessions.release(id, cancel).await.unwrap().0);
+    sessions.resume(id, None, cancel).await.unwrap();
+    assert!(!Arc::ptr_eq(&live, &sessions.core.live(id).unwrap()));
+    release.send(()).unwrap();
+    let err = super::super::tests::bounded(fork)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::HistoryChanged);
+    assert!(err.detail.contains("source owner changed"));
+    assert_eq!(
+        sessions.branches(id, cancel).await.unwrap()["targets"][3]["uuid"],
+        "new-tip"
+    );
 }
 
 async fn native_fork_streams_long_physical_history(
@@ -4341,20 +4448,21 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
             &HashSet::new(),
         )
         .unwrap();
-        let (copied, _) = fork::copy(rows(source.clone()), &plan, None, &stop)
+        let plan = Arc::new(plan);
+        let (copied, _) = fork::copy(rows(source.clone()), plan.clone(), None, &stop)
             .await
             .unwrap();
         assert_eq!(copied.len(), 4);
         assert_eq!(copied[1]["usage_boundary_uuid"], copied[2]["uuid"]);
         assert_eq!(copied[2]["parent_uuid"], copied[1]["uuid"]);
-        let issue = fork::copy(rows(source[..2].to_vec()), &plan, None, &stop)
+        let issue = fork::copy(rows(source[..2].to_vec()), plan.clone(), None, &stop)
             .await
             .unwrap_err();
         assert_eq!(issue.kind, ErrorKind::HistoryChanged);
         let mut altered = source.clone();
         altered[2]["parent_uuid"] = json!("changed source parent");
         assert_eq!(
-            fork::copy(rows(altered), &plan, None, &stop)
+            fork::copy(rows(altered), plan.clone(), None, &stop)
                 .await
                 .unwrap_err()
                 .kind,
@@ -4380,8 +4488,9 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
         &HashSet::new(),
     )
     .unwrap();
+    let plan = Arc::new(plan);
     assert_eq!(
-        fork::copy(rows(source.clone()), &plan, None, &stop)
+        fork::copy(rows(source.clone()), plan.clone(), None, &stop)
             .await
             .unwrap()
             .0
@@ -4691,7 +4800,7 @@ async fn fork_copy_preserves_all_media_references() {
     let plan = fork::plan(cut, Some("media-heavy"), "current", None, &HashSet::new()).unwrap();
     let copy = fork::copy(
         Box::pin(iter([Ok(row)])),
-        &plan,
+        Arc::new(plan),
         None,
         &CancellationToken::new(),
     )
@@ -5113,4 +5222,110 @@ async fn settings_waiters_release_the_gate_through_cancel_and_generation_change(
     }
     assert_eq!(live.settings_changed.receiver_count(), 0);
     owner.shutdown().await.unwrap();
+}
+
+#[test]
+fn a_parked_history_walk_and_default_pool_leave_real_owner_io_available() {
+    use super::super::stream::{Hub, Queued};
+    use super::super::tests::{BlockingGate, bounded};
+
+    #[derive(Clone)]
+    struct HeldCopy(Arc<Mutex<Option<BlockingGate>>>);
+
+    impl Queued for HeldCopy {
+        type Output = ();
+
+        fn needs_offload(&self, _: bool) -> bool {
+            true
+        }
+
+        fn into_output(self) {
+            let gate = self.0.lock().unwrap().take().unwrap();
+            gate.wait();
+        }
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let f = Fixture::open(json!({})).await;
+            let sessions = f.sessions();
+            let id = "s1-long-walk";
+            let peer = "s1-peer";
+            f.create(&sessions, id, Some("Long walk"), None).await;
+            f.create(&sessions, peer, Some("Peer"), None).await;
+            let live = sessions.core.live(id).unwrap();
+            let row = |i: usize| {
+                object(json!({
+                    "uuid": format!("row-{i}"),"role":"user","content":format!("message-{i}"),
+                    "parent_uuid": i.checked_sub(1).map(|previous| format!("row-{previous}"))
+                }))
+            };
+            live.log
+                .append((0..512).map(row).collect(), &f.stop)
+                .await
+                .unwrap();
+            let history = live.state.lock().unwrap().history.clone();
+            let (gate, entered, pool_release) = BlockingGate::new();
+            let hub = Hub::default();
+            let mut stream = hub.subscribe((), f.stop.child_token()).unwrap();
+            hub.publish(HeldCopy(Arc::new(Mutex::new(Some(gate)))), |_| true);
+            let pool = tokio::spawn(async move { stream.next().await.unwrap().unwrap() });
+            bounded(entered).await.unwrap();
+            let (gate, entered, release) = BlockingGate::new();
+            *history.chain_gate.lock().unwrap() = Some(gate);
+            let old = tokio::spawn({
+                let sessions = sessions.clone();
+                let cancel = f.stop.clone();
+                async move { sessions.branches(id, &cancel).await }
+            });
+            bounded(entered).await.unwrap();
+            assert!(!old.is_finished());
+            bounded(live.log.append(vec![row(512)], &f.stop))
+                .await
+                .unwrap();
+            let newest = bounded(sessions.branches(id, &f.stop)).await.unwrap();
+            let targets = newest["targets"].as_array().unwrap();
+            assert_eq!(targets.len(), 514);
+            assert_eq!(targets[512]["uuid"], "row-512");
+            assert_eq!(
+                bounded(sessions.info(peer, &f.stop)).await.unwrap()["session_name"],
+                "Peer"
+            );
+            assert!(!old.is_finished());
+            assert!(!pool.is_finished());
+            release.send(()).unwrap();
+            let frozen = bounded(old).await.unwrap().unwrap();
+            let targets = frozen["targets"].as_array().unwrap();
+            assert_eq!(targets.len(), 513);
+            for (i, target) in targets[..512].iter().enumerate() {
+                assert_eq!(target["uuid"], format!("row-{i}"));
+            }
+            assert_eq!(targets[512]["uuid"], "current");
+            let (gate, entered, release) = BlockingGate::new();
+            *history.chain_gate.lock().unwrap() = Some(gate);
+            let cancel = f.stop.child_token();
+            let read = tokio::spawn({
+                let sessions = sessions.clone();
+                let cancel = cancel.clone();
+                async move { sessions.branches(id, &cancel).await }
+            });
+            bounded(entered).await.unwrap();
+            cancel.cancel();
+            assert_eq!(
+                bounded(read).await.unwrap().unwrap_err().kind,
+                ErrorKind::Cancelled
+            );
+            assert_eq!(
+                bounded(sessions.branches(id, &f.stop)).await.unwrap(),
+                newest
+            );
+            release.send(()).unwrap();
+            pool_release.send(()).unwrap();
+            bounded(pool).await.unwrap();
+            f.finish(sessions).await;
+        });
 }

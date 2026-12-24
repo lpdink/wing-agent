@@ -706,10 +706,12 @@ impl Core {
             let (result, stats) = self
                 .project(cancel, move || {
                     let result = (!creating).then(|| history.last_result(&sid)).flatten();
-                    let stats = cold_stats.then(|| projection::cold_stats(&history, tip));
-                    (result, stats)
+                    let stats = cold_stats
+                        .then(|| projection::cold_stats(&history, tip, &CancellationToken::new()))
+                        .transpose()?;
+                    Ok::<_, crate::boundary::GatewayError>((result, stats))
                 })
-                .await?;
+                .await??;
             if let Some((subtype, at)) = result {
                 let mut state = state.lock().unwrap();
                 let previous = str_field(&state.meta, "last_turn_end")
@@ -1072,9 +1074,7 @@ impl Core {
         if cancel.is_cancelled() {
             return Err(error(ErrorKind::Cancelled, "projection cancelled"));
         }
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|err| error(ErrorKind::Internal, format!("projection failed: {err}")))
+        projection::settle(move || Ok(f())).await
     }
 }
 

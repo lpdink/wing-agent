@@ -2052,6 +2052,14 @@ async fn integrated_tracked_owner_case(
             .is_none()
     );
     #[cfg(target_os = "linux")]
+    history_walk_preserves_confirmed_cut_after_fsync_eio(
+        &owner,
+        &provider,
+        &paths.sessions,
+        &token,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
     integrated_append_faults(&owner, &provider, &paths.sessions, id, &token).await;
     #[cfg(target_os = "linux")]
     integrated_uncertain_rewind_retires_dream(&owner, &dream, id, &token).await;
@@ -2922,6 +2930,104 @@ async fn native_steer_requeues_a_definitely_rolled_back_batch(
         messages.last().unwrap()["content"],
         "recovered without release"
     );
+}
+
+#[cfg(target_os = "linux")]
+async fn history_walk_preserves_confirmed_cut_after_fsync_eio(
+    owner: &Arc<Sessions>,
+    provider: &Provider,
+    sessions: &Path,
+    token: &CancellationToken,
+) {
+    use super::BlockingGate;
+    let id = "history-cut-eio";
+    owner.create(create(id), token).await.unwrap();
+    let live = owner.core.live(id).unwrap();
+    let row = |uuid: &str, parent: Option<&str>| {
+        object(json!({"uuid":uuid,"parent_uuid":parent,"role":"user","content":uuid}))
+    };
+    live.log
+        .append(vec![row("seed", None)], token)
+        .await
+        .unwrap();
+    let history = live.state.lock().unwrap().history.clone();
+    let (gate, entered, release) = BlockingGate::new();
+    *history.chain_gate.lock().unwrap() = Some(gate);
+    let old = tokio::spawn({
+        let owner = owner.clone();
+        let token = token.clone();
+        async move { owner.branches(id, &token).await }
+    });
+    bounded(entered).await.unwrap();
+    let path = sessions.join(id).join("history.jsonl");
+    std::fs::hard_link(&path, "append-target").unwrap();
+    std::fs::write("append-sync-error", []).unwrap();
+    let err = bounded(
+        live.log
+            .append(vec![row("lost-at-eio", Some("seed"))], token),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(err.kind, ErrorKind::WriteUncertain);
+    assert!(err.detail.contains("Input/output error"), "{err:?}");
+    assert!(Path::new("append-sync-hit").is_file());
+    std::fs::remove_file("append-sync-hit").unwrap();
+    std::fs::remove_file("append-target").unwrap();
+    assert_eq!(
+        bounded(owner.branches(id, token)).await.unwrap()["targets"][1]["uuid"],
+        "current"
+    );
+    bounded(live.log.append(vec![row("confirmed", Some("seed"))], token))
+        .await
+        .unwrap();
+    let published = bounded(owner.branches(id, token)).await.unwrap();
+    assert_eq!(published["targets"].as_array().unwrap().len(), 3);
+    assert_eq!(published["targets"][1]["uuid"], "confirmed");
+    let peer = "history-cut-peer-tool";
+    owner.create(create(peer), token).await.unwrap();
+    let mut watch = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: peer.into(),
+                client_id: "s1-peer-tool".into(),
+                replay: false,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .extend([Script::Ask, Script::Text("peer tool completed")]);
+    owner
+        .post(
+            input(peer, "peer-tool", "show that the ask tool can complete"),
+            token,
+        )
+        .await
+        .unwrap();
+    let ask = take(&mut watch, "ask").await;
+    assert_eq!(ask.fields["tool_call_id"], "ask-real");
+    let mut answer = input(peer, "peer-answer", "yes");
+    answer.tool_call_id = Some("ask-real".into());
+    owner.post(answer, token).await.unwrap();
+    assert_eq!(
+        take(&mut watch, "turn_result").await.fields["result"],
+        "peer tool completed"
+    );
+    assert_eq!(take(&mut watch, "done").await.request_id, "peer-tool");
+    assert!(!old.is_finished());
+    release.send(()).unwrap();
+    let frozen = bounded(old).await.unwrap().unwrap();
+    assert_eq!(frozen["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(frozen["targets"][0]["uuid"], "seed");
+    assert_eq!(frozen["targets"][1]["uuid"], "current");
+    let persisted = std::fs::read_to_string(path).unwrap();
+    assert!(persisted.contains("confirmed"));
+    assert!(!persisted.contains("lost-at-eio"));
 }
 
 #[cfg(target_os = "linux")]
