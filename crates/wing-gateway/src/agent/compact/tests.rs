@@ -411,8 +411,12 @@ impl Db {
 enum Reply {
     Complete(&'static str, u64),
     Overflow,
-    StreamOverflow { draft: bool },
+    AnthropicOverflow,
     Raw(String),
+    Truncated {
+        prefix: String,
+        disconnect: Arc<Gate>,
+    },
     Stalled(Arc<Gate>, &'static str),
     ToolAfterGate(Arc<Gate>),
     Fail,
@@ -476,21 +480,11 @@ async fn upstream(
             StatusCode::BAD_REQUEST,
             Json(json!({"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}})),
         ).into_response(),
-        Some(Reply::StreamOverflow { draft }) => {
-            let mut frames = Vec::new();
-            if draft {
-                frames.push(if anthropic {
-                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"draft from old attempt"}})
-                } else {
-                    json!({"choices":[{"index":0,"delta":{"content":"draft from old attempt"}}]})
-                });
-            }
-            frames.push(if anthropic {
-                json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: upstream private context details"}})
-            } else {
-                json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}})
-            });
-            let events = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
+        Some(Reply::AnthropicOverflow) => {
+            assert!(anthropic && stream);
+            let draft_frame = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"draft from old attempt"}});
+            let error = json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: upstream private context details"}});
+            let events = format!("data: {draft_frame}\n\nevent: error\ndata: {error}\n\n");
             return Response::builder().header("content-type", "text/event-stream").body(Body::from(events)).unwrap();
         }
         Some(Reply::ToolAfterGate(gate)) => {
@@ -502,6 +496,19 @@ async fn upstream(
         }
         Some(Reply::Raw(body)) => return Response::builder().header("content-type", "text/event-stream")
             .body(Body::from(body)).unwrap(),
+        Some(Reply::Truncated { prefix, disconnect }) => {
+            let advertised = prefix.len() + 200;
+            let chunks = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from(prefix));
+                disconnect.block().await;
+                yield Err(std::io::Error::other("fixture closed an incomplete HTTP body"));
+            };
+            return Response::builder()
+                .header("content-type", "text/event-stream")
+                .header("content-length", advertised)
+                .header("connection", "close")
+                .body(Body::from_stream(chunks)).unwrap();
+        }
         Some(Reply::Stalled(gate, first)) => {
             let chunks = async_stream::stream! {
                 yield Ok::<_, std::io::Error>(Bytes::from_static(first.as_bytes()));
@@ -647,13 +654,8 @@ providers:
   - name: overflow
   - name: bad
   - name: sse-clear
-  - name: sse-draft
-  - name: sse-draft-no-owner
   - name: revoked
   - name: revoked-followup
-  - name: terminal-failure
-  - name: terminal-cancel
-  - name: terminal-overflow-cancel
   - name: final-clipped-text
   - name: double-overflow-openai
   - name: reload-aside
@@ -667,6 +669,8 @@ providers:
   models:
   - name: truncated-tools
   - name: transport
+  - name: openai-error-eof
+  - name: openai-error-done
   - name: interrupted-stream
 - name: anthropic
   protocol: anthropic
@@ -676,6 +680,16 @@ providers:
   max_retry_delay: 0
   models:
   - name: anthropic
+- name: anthropic-terminal
+  protocol: anthropic
+  base_url: http://{addr}
+  api_key: compact-test-key
+  max_retries: 0
+  timeout_total: 10
+  models:
+  - name: terminal-failure
+  - name: terminal-cancel
+  - name: terminal-overflow-cancel
 - name: anthropic-retries
   protocol: anthropic
   base_url: http://{addr}
@@ -686,10 +700,13 @@ providers:
   models:
   - name: incomplete
   - name: interrupted-retry
+  - name: sse-draft
+  - name: sse-draft-no-owner
   - name: anthropic-sse-overflow
   - name: terminal-incomplete-cancel
   - name: final-incomplete-anthropic
   - name: double-overflow-anthropic
+  - name: double-overflow-anthropic-draft
 - name: backed-off
   protocol: openai
   base_url: http://{addr}/v1
@@ -1060,19 +1077,6 @@ agents:
     tokio::fs::copy(&fixture.log.path, root.join("real-compaction.jsonl"))
         .await
         .unwrap();
-    let requests = upstream_state
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(_, request)| request.clone())
-        .collect::<Vec<_>>();
-    tokio::fs::write(
-        root.join("real-requests.json"),
-        serde_json::to_vec_pretty(&requests).unwrap(),
-    )
-    .await
-    .unwrap();
     let events = fixture
         .bus
         .events
@@ -1111,9 +1115,86 @@ agents:
     real_structured_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state)
         .await;
     real_cancel_with_full_retry_queue(&root, &boot.service, &upstream_state).await;
+    real_openai_error_termination(&root, &boot.service, &provider.port, &upstream_state).await;
+    assert!(
+        upstream_state
+            .scripts
+            .lock()
+            .unwrap()
+            .values()
+            .all(VecDeque::is_empty)
+    );
+    let requests = upstream_state
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, request)| request.clone())
+        .collect::<Vec<_>>();
+    tokio::fs::write(
+        root.join("real-requests.json"),
+        serde_json::to_vec_pretty(&requests).unwrap(),
+    )
+    .await
+    .unwrap();
     provider.shutdown.shutdown().await.unwrap();
     stop.cancel();
     server.await.unwrap().unwrap();
+}
+
+async fn real_openai_error_termination(
+    root: &Path,
+    config: &Arc<crate::config::ConfigService>,
+    provider: &Arc<dyn ModelProvider>,
+    upstream: &Upstream,
+) {
+    for (model, ends_with_done) in [("openai-error-eof", false), ("openai-error-done", true)] {
+        let fixture = Fixture::new(Vec::new());
+        let factory = integrated_fixture(&fixture, root, config, provider.clone());
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        let cancel = CancellationToken::new();
+        let mut agent = factory
+            .open_controlled(session(&fixture, fixture.log.clone(), opts), &cancel)
+            .await
+            .unwrap();
+        let text = json!({"choices":[{"index":0,"delta":{"content":"ordinary answer"},"finish_reason":"length"}],"usage":{"prompt_tokens":17,"completion_tokens":1}});
+        let error =
+            json!({"error":{"code":"context_length_exceeded","message":"context length exceeded"}});
+        let mut frames = format!("data: {text}\n\nevent: error\ndata: {error}\n\n");
+        if ends_with_done {
+            frames.push_str("data: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"after done\"}}]}\n\n");
+        }
+        upstream.script(model, true, vec![Reply::Raw(frames)]);
+        let result = settled(agent.run_turn(fixture.input(model), cancel).await);
+        assert_eq!(result["result"], "ordinary answer");
+        assert_eq!(result["num_turns"], 1);
+        assert_eq!(
+            result["usage"],
+            json!({"input_tokens":17,"output_tokens":1,"cached_tokens":0})
+        );
+        let requests = upstream.requests_for(model);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
+        assert!(!fixture.bus.kinds().contains(&"notice".into()));
+        let rows = fixture.log.all().await;
+        let assistant = rows
+            .iter()
+            .filter(|row| row["role"] == "assistant")
+            .collect::<Vec<_>>();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(
+            assistant[0]["content_blocks"],
+            json!([{"type":"text","text":"ordinary answer"}])
+        );
+        assert_eq!(assistant[0]["stop_reason"], "length");
+        assert!(!rows.iter().any(|row| {
+            row.get("sender")
+                .is_some_and(|sender| sender == "compaction")
+        }));
+        Box::new(agent).close().await.unwrap();
+    }
 }
 
 fn aux_for(rows: &[Document], summary: &str) -> Document {
@@ -2440,7 +2521,11 @@ async fn sse_overflow(
         ],
     )
     .await;
-    let mut streaming = vec![Reply::StreamOverflow { draft }];
+    let mut streaming = vec![if model == "sse-clear" {
+        Reply::Overflow
+    } else {
+        Reply::AnthropicOverflow
+    }];
     if !draft || bridge {
         upstream.script(
             model,
@@ -2467,6 +2552,24 @@ async fn sse_overflow(
     } else {
         assert_eq!(result["result"], "new complete answer", "{result:?}");
         assert_eq!(upstream.requests_for(model).len(), 3);
+    }
+    let requests = upstream.requests_for(model);
+    if !draft || bridge {
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request["stream"].as_bool().unwrap())
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(
+            requests[2]["messages"]
+                .to_string()
+                .contains("recovered SSE")
+        );
+    }
+    if draft {
+        assert!(f.bus.kinds().contains(&"text".into()));
     }
     if bridge {
         let cuts = owner.cuts.lock().unwrap();
@@ -2555,10 +2658,12 @@ async fn real_retry_and_cancel(
     let control = agent.session_control();
     let refresh = Arc::new(Gate::default());
     let stalled = Arc::new(Gate::default());
+    let disconnect = Arc::new(Gate::default());
     let mut replies = vec![match scenario {
-        "transport" | "transport-backoff-cancel" => Reply::Raw(format!(
-            "{PARTIAL}data: {{\"error\":{{\"message\":\"temporary failure\"}}}}\n\n"
-        )),
+        "transport" | "transport-backoff-cancel" => Reply::Truncated {
+            prefix: PARTIAL.into(),
+            disconnect: disconnect.clone(),
+        },
         "truncated-tools" => Reply::Raw(format!("{PARTIAL}data: [DONE]\n\n")),
         "interrupted-stream" => Reply::Stalled(stalled.clone(), PARTIAL),
         _ => Reply::Raw(INCOMPLETE_ANTHROPIC.to_owned()),
@@ -2577,6 +2682,11 @@ async fn real_retry_and_cancel(
         let outcome = agent.run_turn(input, token).await;
         (agent, outcome)
     });
+    if matches!(scenario, "transport" | "transport-backoff-cancel") {
+        disconnect.wait().await;
+        fixture.bus.wait_for("tool_call_stream").await;
+        disconnect.allow();
+    }
     if scenario == "interrupted-stream" {
         stalled.wait().await;
         fixture.bus.wait_for("tool_call_stream").await;
@@ -3439,9 +3549,10 @@ async fn real_error_during_cancel(
             });
         }
         let content = "partial ".repeat(70_000);
-        let delta = json!({"choices":[{"index":0,"delta":{"content": content}}]});
-        let body =
-            format!("data: {delta}\n\ndata: {{\"error\":{{\"message\":\"overloaded\"}}}}\n\n");
+        let block = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":content}});
+        let error =
+            json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}});
+        let body = format!("data: {block}\n\nevent: error\ndata: {error}\n\n");
         let mut agent = factory.open_controlled(opening, &cancel).await.unwrap();
         upstream.script(model, true, vec![Reply::Raw(body)]);
         let result = settled(agent.run_turn(fixture.input(model), cancel).await);
@@ -3494,7 +3605,7 @@ async fn real_structured_error_during_cancel(
             .await
             .unwrap();
         let reply = if overflow {
-            Reply::StreamOverflow { draft: true }
+            Reply::AnthropicOverflow
         } else {
             let block = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"discarded draft"}});
             Reply::Raw(format!("data: {block}\n\n"))
@@ -3632,17 +3743,27 @@ async fn real_cancel_with_full_retry_queue(
         .await
         .unwrap();
     // After the consumer takes AttemptStarted and one text frame, eight deltas fill the Provider queue.
-    let mut sse = (0..9)
+    let sse = (0..9)
         .map(|index| {
             let delta = json!({"choices":[{"delta":{"content":format!("discarded {index}")}}]});
             format!("data: {delta}\n\n")
         })
         .collect::<String>();
-    sse.push_str("data: {\"error\":{\"type\":\"overloaded_error\"}}\n\n");
-    upstream.script(model, true, vec![Reply::Raw(sse)]);
+    let disconnect = Arc::new(Gate::default());
+    upstream.script(
+        model,
+        true,
+        vec![Reply::Truncated {
+            prefix: sse,
+            disconnect: disconnect.clone(),
+        }],
+    );
     let input = fixture.input(model);
     let turn_cancel = cancel.clone();
     let task = tokio::spawn(async move { agent.run_turn(input, turn_cancel).await });
+    disconnect.wait().await;
+    fixture.bus.wait_for("text").await;
+    disconnect.allow();
     pause.wait().await;
     assert_eq!(provider.inflight()["backed-off"], 1);
     assert_eq!(upstream.requests_for(model).len(), 1);
@@ -3702,6 +3823,7 @@ async fn real_terminal_draft_refresh(
         "final-incomplete-anthropic",
         "double-overflow-openai",
         "double-overflow-anthropic",
+        "double-overflow-anthropic-draft",
     ] {
         let fixture = Fixture::new(Vec::new());
         let owner = Arc::new(RefreshOwner::new(&fixture));
@@ -3741,13 +3863,11 @@ async fn real_terminal_draft_refresh(
                     23,
                 )],
             );
-            (
-                vec![
-                    Reply::StreamOverflow { draft: true },
-                    Reply::StreamOverflow { draft: true },
-                ],
-                3,
-            )
+            if model == "double-overflow-openai" {
+                (vec![Reply::Overflow, Reply::Overflow], 1)
+            } else {
+                (vec![Reply::AnthropicOverflow, Reply::AnthropicOverflow], 3)
+            }
         } else if clipped {
             let frame = json!({"choices":[{"delta":{"content":"saved clipped text", "tool_calls":[{"index":0,"id":"partial","function":{"name":"Write","arguments":"{"}}]}}]});
             (vec![Reply::Raw(format!("data: {frame}\n\n"))], 1)
@@ -3807,7 +3927,28 @@ async fn real_terminal_draft_refresh(
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!rows.contains("discarded"));
+        assert!(!rows.contains("draft from old attempt"));
         assert_eq!(rows.contains("saved clipped text"), clipped);
+        if overflow {
+            let requests = upstream.requests_for(model);
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| request["stream"].as_bool().unwrap())
+                    .collect::<Vec<_>>(),
+                [true, false, true]
+            );
+            assert!(
+                requests[2]["messages"]
+                    .to_string()
+                    .contains("one confirmed compact")
+            );
+            assert!(
+                !requests[2]["messages"]
+                    .to_string()
+                    .contains("draft from old attempt")
+            );
+        }
         assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
         assert!(control.live_snapshot().blocks.is_empty());
         let refreshes = owner.cuts.lock().unwrap();
@@ -3818,12 +3959,17 @@ async fn real_terminal_draft_refresh(
                 .all(|(cut, pending)| cut.committed_input_ids.is_empty()
                     && pending == &["another-input"])
         );
-        assert!(matches!(
-            refreshes.last().unwrap().0.cause,
-            RefreshCause::ProviderRetry {
-                attempt: Some(1),
-                ..
-            }
-        ));
+        let final_cause = &refreshes.last().unwrap().0.cause;
+        if model == "double-overflow-openai" {
+            assert!(matches!(final_cause, RefreshCause::Compaction));
+        } else {
+            assert!(matches!(
+                final_cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    ..
+                }
+            ));
+        }
     }
 }
