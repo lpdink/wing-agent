@@ -46,7 +46,8 @@ use crate::{
 };
 
 use super::{
-    BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, gateway_error,
+    BindAddress, PlatformBoot, PlatformContext, PlatformRoutes, ShutdownReason, StartupError,
+    gateway_error,
     health::{build_commit, build_version},
     logging,
     startup::{dispatch_runtime, identify_http_route, report_nofile, run_gateway_with_config},
@@ -56,6 +57,13 @@ use super::{
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> {
+    run_with_shutdown_reason(address).await.map(drop)
+}
+
+/// Run the production gateway and report its shutdown origin after resource cleanup.
+pub async fn run_with_shutdown_reason(
+    address: BindAddress,
+) -> std::result::Result<ShutdownReason, StartupError> {
     let result = run_native(address).await;
     if let Err(error) = &result {
         logging::report(format_args!("{error}"));
@@ -64,7 +72,7 @@ pub async fn run(address: BindAddress) -> std::result::Result<(), StartupError> 
     result
 }
 
-async fn run_native(address: BindAddress) -> std::result::Result<(), StartupError> {
+async fn run_native(address: BindAddress) -> std::result::Result<ShutdownReason, StartupError> {
     let boot = config::boot().await.map_err(StartupError::Configuration)?;
     let platform = PlatformBoot::from_config(&boot, address)?;
     run_gateway_with_config(
@@ -202,21 +210,11 @@ impl crate::boundary::config::ConfigSource for SessionConfig {
     }
 
     fn runtime_provider(&self, name: &str) -> Result<Arc<crate::boundary::config::ProviderConfig>> {
-        use crate::boundary::config::ProviderConfig;
-
-        let provider = self.provider.runtime_config(name)?;
-        let public_url = config::public_url(&provider.base_url);
-        if public_url == provider.base_url {
-            return Ok(provider);
-        }
-        // Session and Agent read resident metadata here. The ModelProvider owns the actual URL.
-        Ok(Arc::new(ProviderConfig {
-            name: provider.name.clone(),
-            protocol: provider.protocol,
-            base_url: public_url,
-            api_key: provider.api_key.clone(),
-            options: provider.options.clone(),
-        }))
+        super::provider_metadata::pinned_provider(name).unwrap_or_else(|| {
+            self.provider
+                .runtime_config(name)
+                .map(super::provider_metadata::public_config)
+        })
     }
 }
 
@@ -403,7 +401,13 @@ impl RuntimeAssembler for Assembler {
                 ready.clone(),
                 wait_for_workers,
             ));
+        let metadata = super::provider_metadata::Publications::new(candidate.snapshot.clone());
+        let router = router.layer(middleware::from_fn_with_state(
+            metadata.clone(),
+            super::provider_metadata::pin_info,
+        ));
         let runtime = Arc::new(Runtime {
+            metadata,
             provider,
             generation: Arc::new(AtomicU64::new(generation)),
             sessions,
@@ -514,6 +518,7 @@ async fn await_preflight<T>(
 }
 
 struct Runtime {
+    metadata: super::provider_metadata::Published,
     provider: Arc<Provider>,
     generation: Arc<AtomicU64>,
     sessions: Arc<session::Sessions>,
@@ -530,7 +535,13 @@ impl OperationalReload for Runtime {
     }
 
     fn publish_configuration(&self, publish: Box<dyn FnOnce() -> Result<()> + '_>) -> Result<()> {
-        self.sessions.publish_list_reload(publish)
+        self.sessions.publish_list_reload(|| {
+            // The request can already hold the new S7 snapshot when it reaches the read view.
+            let mut metadata = self.metadata.lock().unwrap();
+            publish()?;
+            metadata.publish(self.generation.load(Ordering::Relaxed), &self.provider);
+            Ok(())
+        })
     }
 
     async fn configuration_changed(&self, _: &Snapshot, _: &CancellationToken) -> Result<()> {
@@ -543,6 +554,7 @@ impl OperationalReload for Runtime {
         stop: &CancellationToken,
     ) -> Result<ProviderCommit> {
         let generation = snapshot.generation();
+        self.metadata.lock().unwrap().stage(snapshot.clone());
         let expected = self.generation.load(Ordering::Relaxed);
         let ticket = self
             .provider

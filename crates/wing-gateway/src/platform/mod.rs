@@ -10,7 +10,7 @@ pub mod ws;
 
 pub use health::health_router;
 pub use http::serve;
-pub use signal::ShutdownSignal;
+pub use signal::{ShutdownReason, ShutdownSignal};
 pub use ws::UpgradeOwner;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -48,10 +48,11 @@ mod gzip;
 mod instance;
 mod logging;
 mod policy;
+mod provider_metadata;
 mod startup;
 
 pub use error::{error_response, gateway_error};
-pub use gateway::run;
+pub use gateway::{run, run_with_shutdown_reason};
 pub use instance::{INSTANCE_LOCKED, InstanceLock, LockError};
 pub use policy::{AccessMode, AuthPolicy, PolicySource, RequestPolicy, SetupProblem, WsAuthorizer};
 pub use startup::{

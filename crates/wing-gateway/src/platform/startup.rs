@@ -3,7 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -32,7 +32,7 @@ use crate::{
 };
 
 use super::{
-    BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownSignal, cors, error, gzip,
+    BindAddress, DEFAULT_HOST, DEFAULT_PORT, ShutdownReason, ShutdownSignal, cors, error, gzip,
     health::health_router_since,
     instance::{INSTANCE_LOCKED, InstanceLock, LockError},
     logging::report,
@@ -487,7 +487,11 @@ fn read_endpoint(path: &Path) -> Option<Endpoint> {
 pub fn app_router(policy: RequestPolicy, stop: CancellationToken, routers: Vec<Router>) -> Router {
     app_router_at(
         policy,
-        ShutdownIntent { stop, config: None },
+        ShutdownIntent {
+            stop,
+            config: None,
+            reason: Arc::default(),
+        },
         routers,
         Instant::now(),
     )
@@ -566,10 +570,12 @@ struct ShutdownResponse {
 struct ShutdownIntent {
     stop: CancellationToken,
     config: Option<Arc<ConfigService>>,
+    reason: Arc<OnceLock<ShutdownReason>>,
 }
 
 impl ShutdownIntent {
-    fn begin(&self) {
+    fn begin(&self, reason: ShutdownReason) {
+        let _ = self.reason.set(reason);
         if let Some(config) = &self.config
             && let Err(error) = config.begin_shutdown()
         {
@@ -580,7 +586,7 @@ impl ShutdownIntent {
 }
 
 async fn shutdown(State(intent): State<ShutdownIntent>) -> Json<ShutdownResponse> {
-    intent.begin();
+    intent.begin(ShutdownReason::Http);
     Json(ShutdownResponse {
         status: "shutting_down",
     })
@@ -595,7 +601,9 @@ where
     F: FnOnce(PlatformContext) -> Fut,
     Fut: Future<Output = boundary::Result<PlatformRoutes>>,
 {
-    run_gateway_with_config(address, boot, None, assemble).await
+    run_gateway_with_config(address, boot, None, assemble)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn run_gateway_with_config<F, Fut>(
@@ -603,7 +611,7 @@ pub(super) async fn run_gateway_with_config<F, Fut>(
     boot: PlatformBoot,
     config: Option<Arc<ConfigService>>,
     assemble: F,
-) -> Result<(), StartupError>
+) -> Result<ShutdownReason, StartupError>
 where
     F: FnOnce(PlatformContext) -> Fut,
     Fut: Future<Output = boundary::Result<PlatformRoutes>>,
@@ -614,7 +622,7 @@ where
         address,
         boot,
         assemble,
-        signals.wait(),
+        signals.wait_reason(),
         Duration::from_secs(5),
         config,
     )
@@ -628,26 +636,34 @@ async fn run_with_signal<F, Fut, S>(
     signal: S,
     startup_grace: Duration,
     config: Option<Arc<ConfigService>>,
-) -> Result<(), StartupError>
+) -> Result<ShutdownReason, StartupError>
 where
     F: FnOnce(PlatformContext) -> Fut,
     Fut: Future<Output = boundary::Result<PlatformRoutes>>,
-    S: Future<Output = io::Result<()>>,
+    S: Future<Output = io::Result<ShutdownReason>>,
 {
     let intent = ShutdownIntent {
         stop: CancellationToken::new(),
         config,
+        reason: Arc::default(),
     };
     let running = run_until_stopped(address, boot, assemble, intent.clone(), startup_grace);
     tokio::pin!(running);
-    tokio::select! {
+    let result = tokio::select! {
         result = &mut running => result,
         signal = signal => {
-            intent.begin();
+            intent.begin(signal.as_ref().copied().unwrap_or(ShutdownReason::StartupOrTransport));
             let settled = running.await;
             signal.map_err(StartupError::from).and(settled)
         }
-    }
+    };
+    result.map(|()| {
+        intent
+            .reason
+            .get()
+            .copied()
+            .unwrap_or(ShutdownReason::StartupOrTransport)
+    })
 }
 
 async fn run_until_stopped<F, Fut>(
@@ -779,13 +795,13 @@ where
                     router,
                     stop.clone(),
                     transport_counts,
-                    move || on_stop.begin(),
+                    move || on_stop.begin(ShutdownReason::Listener),
                 );
                 tokio::pin!(serving);
                 tokio::select! {
                     biased;
                     () = background_failed.cancelled() => {
-                        intent.begin();
+                        intent.begin(ShutdownReason::BackgroundFailure);
                         if let Err(error) = serving.await {
                             tracing::error!(%error, "HTTP shutdown after background failure");
                         }
@@ -810,7 +826,7 @@ where
             }
         }
     };
-    intent.begin();
+    intent.begin(ShutdownReason::StartupOrTransport);
     let result = if let Some(config) = &intent.config {
         result.and(drain_config(config).await)
     } else {
@@ -818,7 +834,13 @@ where
     };
     let result = close_services(shutdown, result).await;
     drop(lock);
-    close_services(log_cleanup.take(), result).await
+    let result = close_services(log_cleanup.take(), result).await;
+    let reason = intent.reason.get().expect("shutdown has begun").label();
+    report(format_args!(
+        "shutdown finished (reason={reason}, settled={})",
+        result.is_ok()
+    ));
+    result
 }
 
 async fn drain_config(config: &ConfigService) -> Result<(), StartupError> {
@@ -1071,7 +1093,7 @@ mod tests {
                 },
                 async {
                     let _ = received.await;
-                    Ok(())
+                    Ok(ShutdownReason::Terminate)
                 },
                 if stalled {
                     Duration::ZERO
