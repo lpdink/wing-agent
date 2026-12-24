@@ -27,7 +27,12 @@ struct HttpState {
     connections: Arc<dyn ConnectionRegistry>,
     bindings: binding::Connections,
     list_reset: Arc<Mutex<CancellationToken>>,
+    #[cfg(test)]
+    before_refresh: RefreshHook,
 }
+
+#[cfg(test)]
+type RefreshHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// Registers the session business endpoints for a shared owner and connection registry.
 pub fn routes(sessions: Arc<dyn SessionHttp>, connections: Arc<dyn ConnectionRegistry>) -> Router {
@@ -53,6 +58,8 @@ fn routes_with_list_reset(
         connections,
         bindings: binding::Connections::default(),
         list_reset,
+        #[cfg(test)]
+        before_refresh: Arc::default(),
     })
 }
 

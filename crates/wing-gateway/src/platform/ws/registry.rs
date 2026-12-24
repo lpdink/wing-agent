@@ -325,6 +325,14 @@ impl Registry {
             .cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn termination(&self, key: &ConnectionKey) -> Result<CancellationToken> {
+        Ok(self
+            .current(key, ErrorKind::InvalidInput)?
+            .terminated
+            .clone())
+    }
+
     fn current(&self, key: &ConnectionKey, kind: ErrorKind) -> Result<Arc<Client>> {
         self.client(&key.client_id)
             .filter(|client| client.key == *key && client.list_token.is_some())

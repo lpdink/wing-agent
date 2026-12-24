@@ -201,6 +201,8 @@ pub(super) async fn subscribe(
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
         result = prepare => result??,
     };
+    #[cfg(test)]
+    let before_refresh = state.before_refresh;
     let events = Box::pin(async_stream::stream! {
         let failure = loop {
             let next = tokio::select! {
@@ -211,7 +213,13 @@ pub(super) async fn subscribe(
             match next {
                 Some(Ok(event)) => {
                     let (event, repeated) = if replay && matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
+                        #[cfg(test)]
+                        let before_capture = before_refresh.lock().unwrap().take();
                         let snapshot = wire::offload(move || {
+                            #[cfg(test)]
+                            if let Some(before_capture) = before_capture {
+                                before_capture();
+                            }
                             let cut = super::replay::Cut::capture(&event);
                             (event, cut)
                         });

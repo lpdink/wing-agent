@@ -70,7 +70,6 @@ pub(super) struct Owner {
     pub(super) interrupt: Mutex<Vec<String>>,
     pub(super) subscribe_inputs: Mutex<Vec<(SessionSubscription, CancellationToken)>>,
     pub(super) subscribe_gate: Mutex<Option<Arc<Gate>>>,
-    pub(super) refresh_taken: Arc<Notify>,
     pub(super) resolve_gate: Mutex<Option<Arc<Gate>>>,
     pub(super) get_gates: Mutex<VecDeque<Arc<Gate>>>,
     pub(super) get_calls: AtomicUsize,
@@ -108,7 +107,6 @@ impl Default for Owner {
             interrupt: Mutex::default(),
             subscribe_inputs: Mutex::default(),
             subscribe_gate: Mutex::default(),
-            refresh_taken: Arc::default(),
             resolve_gate: Mutex::default(),
             get_gates: Mutex::default(),
             get_calls: AtomicUsize::new(0),
@@ -295,7 +293,6 @@ impl SessionPort for Owner {
         if let Some(gate) = gate {
             gate.hold().await;
         }
-        let refresh_taken = self.refresh_taken.clone();
         let live = BroadcastStream::new(receiver).filter_map(move |item| {
             let selected = match item {
                 Ok(event)
@@ -303,9 +300,6 @@ impl SessionPort for Owner {
                         .as_ref()
                         .is_none_or(|kinds| kinds.contains(&event.kind)) =>
                 {
-                    if event.kind == "session_history_refreshed" {
-                        refresh_taken.notify_one();
-                    }
                     Some(Ok(event))
                 }
                 Ok(_) => None,

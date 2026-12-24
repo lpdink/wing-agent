@@ -77,6 +77,7 @@ pub trait ConnectionRegistry: EventSink + 'static {
     }
 
     /// Prepare initial events outside subscription locks, without changing the connection.
+    /// Registries that encode initial events override this. The default inserts existing events.
     fn prepare_session_binding(
         self: Arc<Self>,
         key: ConnectionKey,
