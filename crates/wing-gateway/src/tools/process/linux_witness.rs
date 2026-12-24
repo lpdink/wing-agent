@@ -9,48 +9,70 @@ use super::{bad_stat, parse_fork_count, proc_number, proc_stat_fields, proc_stat
 
 pub(super) fn empty_session(mut proc_root: File, session: i32) -> io::Result<bool> {
     let proc_path = format!("/proc/self/fd/{}", proc_root.as_raw_fd());
-    let mut witnesses = HashMap::new();
+    let mut witnesses = HashMap::<i32, File>::new();
     let mut stat = Vec::new();
-    for entry in std::fs::read_dir(&proc_path)? {
-        let entry = entry?;
-        let Ok(pid) = proc_number(Some(entry.file_name().as_encoded_bytes())) else {
-            continue;
-        };
-        let handle = File::open(entry.path().join("stat")).and_then(|mut file| {
-            stat.clear();
-            file.read_to_end(&mut stat)?;
-            Ok(file)
-        });
-        match handle {
-            Ok(file) if negative(&stat, pid, session)? => {
-                witnesses.insert(pid, file);
-            }
-            Ok(_) => {}
-            Err(error) if vanished(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-
     let mut counter = File::open(format!("{proc_path}/stat"))?;
     let mut counts = String::new();
     let mut entries = vec![0; 64 * 1024];
-    proc_root.rewind()?;
-    let before = generation(&mut counter, &mut counts)?;
-    publication_barrier()?;
-    let Some(size) = directory_snapshot(&proc_root, &mut entries)? else {
-        return Ok(false);
-    };
-    publication_barrier()?;
-    if before != generation(&mut counter, &mut counts)? {
-        return Ok(false);
-    }
+    let mut pids = Vec::new();
+    let limit = witness_limit()?;
+    for _ in 0..12 {
+        proc_root.rewind()?;
+        let before = generation(&mut counter, &mut counts)?;
+        publication_barrier()?;
+        let Some(size) = directory_snapshot(&proc_root, &mut entries)? else {
+            return Ok(false);
+        };
+        publication_barrier()?;
+        let stable = before == generation(&mut counter, &mut counts)?;
+        snapshot_pids(&entries[..size], &mut pids)?;
 
-    all_snapshot_pids(&entries[..size], |pid| {
-        // A fresh read uses the original proc inode's PID, even after numeric reuse.
-        witnesses
-            .get(&pid)
-            .is_some_and(|file| matches!(file.read_at(&mut [0], 0), Ok(1)))
-    })
+        if stable && pids.iter().all(|pid| witnesses.contains_key(pid)) {
+            let invalid = pids.iter().rev().find(|&pid| {
+                // A fresh read uses the original proc inode's PID, even after numeric reuse.
+                !matches!(witnesses[pid].read_at(&mut [0], 0), Ok(1))
+            });
+            let Some(invalid) = invalid else {
+                return Ok(true);
+            };
+            witnesses.remove(invalid);
+        }
+
+        // Refresh only unknown generations. A changed window can supply hints, never an absence proof.
+        for &pid in &pids {
+            if witnesses.contains_key(&pid) {
+                continue;
+            }
+            if witnesses.len() >= limit {
+                return Ok(false);
+            }
+            match read_candidate(&proc_path, pid, &mut stat) {
+                Ok(file) if negative(&stat, pid, session)? => {
+                    witnesses.insert(pid, file);
+                }
+                Ok(_) => return Ok(false),
+                Err(error) if vanished(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn witness_limit() -> io::Result<usize> {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let limit = unsafe { limit.assume_init() }.rlim_cur;
+    Ok((limit / 8).min(1024) as usize)
+}
+
+fn read_candidate(proc_path: &str, pid: i32, stat: &mut Vec<u8>) -> io::Result<File> {
+    let mut file = File::open(format!("{proc_path}/{pid}/stat"))?;
+    stat.clear();
+    file.read_to_end(stat)?;
+    Ok(file)
 }
 
 fn negative(stat: &[u8], pid: i32, session: i32) -> io::Result<bool> {
@@ -105,23 +127,20 @@ fn directory_snapshot(dir: &File, mut space: &mut [u8]) -> io::Result<Option<usi
     Ok(None)
 }
 
-fn all_snapshot_pids(mut entries: &[u8], mut known: impl FnMut(i32) -> bool) -> io::Result<bool> {
+fn snapshot_pids(mut entries: &[u8], pids: &mut Vec<i32>) -> io::Result<()> {
     // linux_dirent64 gives record length at offset 16 and the name at offset 19.
+    pids.clear();
     while !entries.is_empty() {
-        let [low, high] = entries.get(16..18).ok_or_else(bad_stat)? else {
-            return Err(bad_stat());
-        };
-        let length = u16::from_ne_bytes([*low, *high]) as usize;
+        let length = entries.get(16..18).ok_or_else(bad_stat)?;
+        let length = u16::from_ne_bytes([length[0], length[1]]) as usize;
         let bytes = entries.get(19..length).ok_or_else(bad_stat)?;
         let name = &bytes[..memchr::memchr(0, bytes).ok_or_else(bad_stat)?];
-        if let Ok(pid) = proc_number(Some(name))
-            && !known(pid)
-        {
-            return Ok(false);
+        if let Ok(pid) = proc_number(Some(name)) {
+            pids.push(pid);
         }
         entries = &entries[length..];
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
