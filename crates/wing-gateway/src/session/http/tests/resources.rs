@@ -1,5 +1,6 @@
 use std::future::Future;
 
+use futures_util::SinkExt;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpSocket,
@@ -7,7 +8,7 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::*;
-use ports::{LARGE_HISTORY_BYTES, LARGE_LIST_BYTES, WIRE_HISTORY_BYTES};
+use ports::{LARGE_HISTORY_BYTES, LARGE_LIST_BYTES};
 
 async fn entered(
     gate: &Gate,
@@ -301,7 +302,7 @@ async fn assert_large_socket_snapshot(peer: &mut Peer, kind: &str) {
     let snapshot: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(snapshot["type"], kind);
     assert_eq!(snapshot["session_id"], "wire-replay");
-    assert_snapshot_content(&snapshot["messages"], WIRE_HISTORY_BYTES);
+    assert_snapshot_content(&snapshot["messages"], LARGE_HISTORY_BYTES);
 }
 
 #[tokio::test]
@@ -499,22 +500,32 @@ async fn session_http_refresh_deduplicates_only_the_committed_tools_over_ws() {
 }
 
 async fn websocket_session(owner: &Arc<Owner>) -> (LiveServer, Peer) {
+    let (live, _) = websocket_app(owner).await;
+    let peer = websocket_peer(&live, "client").await;
+    (live, peer)
+}
+
+async fn websocket_app(owner: &Arc<Owner>) -> (LiveServer, Arc<crate::platform::ws::Registry>) {
     let (ws, registry) = crate::platform::ws::new(crate::platform::ws::Dependencies {
         authenticate: Arc::new(|_, _| Ok(false)),
         sessions: Some(owner.clone()),
         tool_hosts: None,
     });
-    let live = LiveServer::start(routes(owner.clone(), registry).merge(ws)).await;
+    let live = LiveServer::start_app(routes(owner.clone(), registry.clone()).merge(ws)).await;
+    (live, registry)
+}
+
+async fn websocket_peer(live: &LiveServer, client_id: &str) -> Peer {
     let (mut peer, _) =
-        tokio_tungstenite::connect_async(format!("ws://{}/ws?client_id=client", live.address))
+        tokio_tungstenite::connect_async(format!("ws://{}/ws?client_id={client_id}", live.address))
             .await
             .unwrap();
     assert_eq!(ws_frame(&mut peer).await["type"], "connected");
-    (live, peer)
+    peer
 }
 
 #[test]
-fn session_http_rebind_cancels_queued_refresh_before_old_stream_can_publish() {
+fn session_http_unsubscribe_cancels_queued_refresh_before_old_stream_can_publish() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -544,6 +555,15 @@ fn session_http_rebind_cancels_queued_refresh_before_old_stream_can_publish() {
                     .await
             })
             .await;
+            let resolve = Arc::new(Gate::default());
+            *owner.resolve_gate.lock().unwrap() = Some(resolve.clone());
+            let server = live.clone();
+            let removing = entered(&resolve, async move {
+                server
+                    .call(Method::POST, "unsubscribe", Some(first), Some("client"))
+                    .await
+            })
+            .await;
             let (parked, ready) = tokio::sync::oneshot::channel();
             let (release, held) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -561,19 +581,28 @@ fn session_http_rebind_cancels_queued_refresh_before_old_stream_can_publish() {
                 .await
                 .unwrap();
             assert!(!blocker.is_finished());
-            gate.release.notify_one();
+            resolve.release.notify_one();
             assert_eq!(
-                timeout(LIMIT, replacing).await.unwrap().unwrap(),
+                timeout(LIMIT, removing).await.unwrap().unwrap(),
                 (200, json!({"ok":true}))
             );
-            {
-                let inputs = owner.subscribe_inputs.lock().unwrap();
-                assert!(inputs[0].1.is_cancelled());
-                assert!(!inputs[1].1.is_cancelled());
-            }
+            assert!(owner.subscribe_inputs.lock().unwrap()[0].1.is_cancelled());
             assert!(!blocker.is_finished());
             release.send(()).unwrap();
             blocker.await.unwrap();
+            gate.release.notify_one();
+            assert_eq!(
+                timeout(LIMIT, replacing).await.unwrap().unwrap(),
+                (
+                    409,
+                    json!({"error":"error","detail":"session subscription superseded"})
+                )
+            );
+            assert_eq!(
+                live.call(Method::POST, "subscribe", Some(replacement), Some("client"))
+                    .await,
+                (200, json!({"ok":true}))
+            );
             assert_eq!(ws_frame(&mut peer).await["type"], "session_init");
             assert_eq!(ws_frame(&mut peer).await["type"], "context_stats");
             owner.emit("refresh", "text");
@@ -581,4 +610,152 @@ fn session_http_rebind_cancels_queued_refresh_before_old_stream_can_publish() {
             peer.close(None).await.unwrap();
             Arc::try_unwrap(live).ok().unwrap().close().await;
         });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preparing_initial_frames_allows_rebind_and_rejects_disconnected_instances() {
+    use crate::boundary::event::ConnectionRegistry;
+
+    let owner = Arc::new(Owner::default());
+    let (live, registry) = websocket_app(&owner).await;
+    let live = Arc::new(live);
+    let mut peer = websocket_peer(&live, "client").await;
+    let mut healthy = websocket_peer(&live, "healthy").await;
+    let replay = r#"{"session_id":"refresh","replay":true}"#;
+    let no_replay = r#"{"session_id":"refresh","replay":false}"#;
+
+    for disconnect in [false, true] {
+        let (entered, parked) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        *registry.before_initial_encoding.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            let _ = held.recv_timeout(LIMIT * 2);
+        }));
+        let old_instance = registry.lookup("client").unwrap();
+        let mut pending = tokio::spawn({
+            let live = live.clone();
+            async move {
+                live.call(Method::POST, "subscribe", Some(replay), Some("client"))
+                    .await
+            }
+        });
+        timeout(LIMIT, parked).await.unwrap().unwrap();
+        assert_eq!(
+            live.call(Method::POST, "subscribe", Some(no_replay), Some("healthy"))
+                .await,
+            (200, json!({"ok":true}))
+        );
+        assert_eq!(ws_frame(&mut healthy).await["type"], "session_init");
+        assert_eq!(ws_frame(&mut healthy).await["type"], "context_stats");
+        assert!(!pending.is_finished());
+
+        if disconnect {
+            peer.close(None).await.unwrap();
+            timeout(LIMIT, old_instance.closed.cancelled())
+                .await
+                .unwrap();
+            assert_eq!(timeout(LIMIT, &mut pending).await.unwrap().unwrap().0, 400);
+            peer = websocket_peer(&live, "client").await;
+            assert_ne!(registry.lookup("client").unwrap().key, old_instance.key);
+        }
+        assert_eq!(
+            live.call(Method::POST, "subscribe", Some(no_replay), Some("client"))
+                .await,
+            (200, json!({"ok":true}))
+        );
+        assert_eq!(ws_frame(&mut peer).await["type"], "session_init");
+        assert_eq!(ws_frame(&mut peer).await["type"], "context_stats");
+        release.send(()).unwrap();
+        if !disconnect {
+            assert_eq!(timeout(LIMIT, pending).await.unwrap().unwrap().0, 409);
+        }
+        owner.emit("refresh", "text");
+        assert_eq!(ws_frame(&mut peer).await["type"], "text");
+        assert_eq!(ws_frame(&mut healthy).await["type"], "text");
+    }
+    peer.close(None).await.unwrap();
+    healthy.close(None).await.unwrap();
+    Arc::try_unwrap(live).ok().unwrap().close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_replay_above_pending_limit_acks_http_and_recycles_only_its_socket() {
+    use crate::boundary::event::ConnectionRegistry;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let owner = Arc::new(Owner::default());
+    let (live, registry) = websocket_app(&owner).await;
+    let mut slow = websocket_peer(&live, "slow").await;
+    let mut healthy = websocket_peer(&live, "healthy").await;
+    let sid = r#"{"session_id":"oversized-replay","replay":false}"#;
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(sid), Some("healthy"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(ws_frame(&mut healthy).await["type"], "session_init");
+    assert_eq!(ws_frame(&mut healthy).await["type"], "context_stats");
+    let instance = registry.lookup("slow").unwrap();
+    assert_eq!(registry.metrics().pending_bytes, 0);
+    let oversized = r#"{"session_id":"oversized-replay","replay":true}"#;
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(oversized), Some("slow"))
+            .await,
+        (200, json!({"ok":true}))
+    );
+    assert!(instance.closed.is_cancelled());
+    assert_eq!(registry.metrics().backlog_exceeded, 1);
+    let Some(Ok(Message::Close(Some(close)))) = timeout(LIMIT, slow.next()).await.unwrap() else {
+        panic!("the slow socket must receive a Close before any initial chunk");
+    };
+    assert_eq!(u16::from(close.code), 1013);
+    assert_eq!(close.reason, "slow consumer");
+    let _ = slow.flush().await;
+    owner.emit("oversized-replay", "text");
+    assert_eq!(ws_frame(&mut healthy).await["type"], "text");
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(sid), Some("slow"))
+            .await
+            .0,
+        400
+    );
+    let mut replacement = websocket_peer(&live, "slow").await;
+    assert_ne!(registry.lookup("slow").unwrap().key, instance.key);
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(sid), Some("slow"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(ws_frame(&mut replacement).await["type"], "session_init");
+    assert_eq!(ws_frame(&mut replacement).await["type"], "context_stats");
+    replacement.close(None).await.unwrap();
+    healthy.close(None).await.unwrap();
+    live.close().await;
+}
+
+#[tokio::test]
+async fn more_than_256_websockets_bind_sessions_through_the_http_gateway() {
+    let owner = Arc::new(Owner::default());
+    let (live, registry) = websocket_app(&owner).await;
+    let mut peers = Vec::new();
+    for index in 0..257 {
+        peers.push(websocket_peer(&live, &format!("peer-{index}")).await);
+    }
+    assert_eq!(registry.metrics().visible_clients, 257);
+    let body = r#"{"session_id":"refresh","replay":false}"#;
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(body), Some("peer-256"))
+            .await
+            .0,
+        200
+    );
+    let last = peers.last_mut().unwrap();
+    assert_eq!(ws_frame(last).await["type"], "session_init");
+    assert_eq!(ws_frame(last).await["type"], "context_stats");
+    owner.emit("refresh", "text");
+    assert_eq!(ws_frame(last).await["type"], "text");
+    drop(peers);
+    live.close().await;
 }

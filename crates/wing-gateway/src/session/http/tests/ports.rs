@@ -166,12 +166,11 @@ fn row(id: String, sort_time: f64) -> SessionListRow {
 }
 
 pub(super) const LARGE_HISTORY_BYTES: usize = 65 * 1024 * 1024;
-pub(super) const WIRE_HISTORY_BYTES: usize = 17 * 1024 * 1024;
 
 fn large_snapshot(sid: &str, kind: &str) -> Event {
     let mut snapshot = event(sid, kind);
-    let size = if sid == "wire-replay" {
-        WIRE_HISTORY_BYTES
+    let size = if sid == "oversized-replay" {
+        128 * 1024 * 1024
     } else {
         LARGE_HISTORY_BYTES
     };
@@ -276,7 +275,10 @@ impl SessionPort for Owner {
             Ok(event(&sid, "context_stats")),
         ];
         if request.replay {
-            let sync = if matches!(sid.as_str(), "large-replay" | "wire-replay") {
+            let sync = if matches!(
+                sid.as_str(),
+                "large-replay" | "wire-replay" | "oversized-replay"
+            ) {
                 large_snapshot(&sid, "sync_session")
             } else {
                 event(&sid, "sync_session")

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::boundary::{
     Document, ErrorKind, GatewayError,
-    event::EventSubscription,
+    event::{EventSubscription, SessionBinding},
     message::InboundMessage,
     session::{SessionStatus, SessionSubscription},
 };
@@ -179,18 +179,27 @@ pub(super) async fn subscribe(
             })?;
         initial.push(first);
     }
-    let (initial, mut cut) = if replay {
-        tokio::select! {
-            biased;
-            () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
-            () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-            result = wire::offload(move || {
-                let cut = super::replay::Cut::capture(&initial[0]);
-                (initial, cut)
-            }) => result?,
+    let prepare = wire::offload({
+        let registry = state.connections.clone();
+        let key = connection.key.clone();
+        let session_id = session_id.clone();
+        move || {
+            let cut = if replay {
+                super::replay::Cut::capture(&initial[0])
+            } else {
+                super::replay::Cut::default()
+            };
+            let prepared = registry
+                .prepare_session_binding(key, session_id, initial)
+                .map_err(HttpError::connection)?;
+            Ok::<_, HttpError>((prepared, cut))
         }
-    } else {
-        (initial, super::replay::Cut::default())
+    });
+    let (prepared, mut cut) = tokio::select! {
+        biased;
+        () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
+        () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
+        result = prepare => result??,
     };
     let events = Box::pin(async_stream::stream! {
         let failure = loop {
@@ -233,23 +242,17 @@ pub(super) async fn subscribe(
         drop(guard);
         if let Some(error) = failure { yield Err(error); }
     });
-    if request.token.is_cancelled() {
-        return Err(HttpError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "request cancelled",
-        ));
-    }
-    let canonical = session_id.clone();
-    if !change.apply(&canonical, true, || {
-        state
-            .connections
-            .bind_session_with_initial(
-                &connection.key,
-                EventSubscription { session_id, events },
-                initial,
-            )
-            .map_err(HttpError::connection)?;
-        activate();
+    if !change.apply(&session_id, true, || {
+        if request.token.is_cancelled() {
+            return Err(HttpError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request cancelled",
+            ));
+        }
+        let binding = prepared(events).map_err(HttpError::connection)?;
+        if matches!(binding, SessionBinding::Bound) {
+            activate();
+        }
         Ok(())
     })? {
         return Err(subscription_cancelled(&connection.closed));

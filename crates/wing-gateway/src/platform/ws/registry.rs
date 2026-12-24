@@ -17,7 +17,7 @@ use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream, Shutdown,
     event::{
         Audience, Connection, ConnectionKey, ConnectionRegistry, DELIVERY_FENCE, DeliveryFence,
-        Event, EventSink, EventSubscription,
+        Event, EventSink, EventSubscription, PreparedSessionBinding, SessionBinding,
     },
     tools::{RemoteWrite, ToolHostWriter, ToolHosts},
 };
@@ -107,6 +107,8 @@ struct Entries {
 }
 
 pub struct Registry {
+    #[cfg(test)]
+    pub(crate) before_initial_encoding: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     entries: Mutex<Entries>,
     jobs: TaskTracker,
     recycled: Arc<Recycled>,
@@ -118,6 +120,8 @@ pub struct Registry {
 impl Registry {
     pub(super) fn new(limits: Limits) -> Self {
         Self {
+            #[cfg(test)]
+            before_initial_encoding: Mutex::default(),
             entries: Mutex::new(Entries {
                 open: true,
                 clients: HashMap::new(),
@@ -219,34 +223,52 @@ impl Registry {
         snapshot
     }
 
-    /// Queue the complete initial prefix before acknowledging a session subscription.
-    /// The stream starts immediately after that prefix, at the same S3 snapshot cut.
+    /// Queue the complete initial prefix before starting the matching live stream.
+    /// A live peer that exceeds its pending-byte limit is recycled.
     pub fn bind_session_with_initial(
         &self,
         key: &ConnectionKey,
         subscription: EventSubscription,
         initial: Vec<Event>,
     ) -> Result<()> {
-        let client = self.current(key, ErrorKind::InvalidInput)?;
-        let EventSubscription { session_id, events } = subscription;
+        let batch = self.encode_initial(&subscription.session_id, initial)?;
+        self.commit_session_binding(key, subscription, batch)
+            .map(drop)
+    }
+
+    fn encode_initial(&self, session_id: &str, initial: Vec<Event>) -> Result<Vec<Arc<Frames>>> {
+        #[cfg(test)]
+        if !initial.is_empty() {
+            let before_encode = self.before_initial_encoding.lock().unwrap().take();
+            if let Some(before_encode) = before_encode {
+                before_encode();
+            }
+        }
         let mut batch = Vec::with_capacity(initial.len());
         for mut event in initial {
-            if event
-                .session_id
-                .as_ref()
-                .is_some_and(|id| id != &session_id)
-            {
+            if event.session_id.as_ref().is_some_and(|id| id != session_id) {
                 return Err(GatewayError::new(
                     ErrorKind::InvalidInput,
                     "invalid initial session subscription events",
                 ));
             }
-            event.session_id = Some(session_id.clone());
+            event.session_id = Some(session_id.to_owned());
             batch.push(event_frames(
                 &Payload::Event(event),
                 self.limits.frame_bytes,
             )?);
         }
+        Ok(batch)
+    }
+
+    fn commit_session_binding(
+        &self,
+        key: &ConnectionKey,
+        subscription: EventSubscription,
+        batch: Vec<Arc<Frames>>,
+    ) -> Result<SessionBinding> {
+        let client = self.current(key, ErrorKind::InvalidInput)?;
+        let EventSubscription { session_id, events } = subscription;
         let mut bindings = client.subscription_state.lock().unwrap();
         client.check_live(ErrorKind::InvalidInput)?;
         let cancel = client.subscribe(Feed::Session {
@@ -257,20 +279,22 @@ impl Registry {
             && let Err(error) = client.outbox.push_initial(batch)
         {
             cancel.cancel();
-            return Err(match error {
+            return match error {
                 AdmissionError::Backlog => {
+                    // The live subscription request was accepted. The writer closes the slow peer.
                     client.stop_locked(&bindings, SLOW);
-                    GatewayError::new(ErrorKind::Conflict, "client not connected")
+                    Ok(SessionBinding::Recycled)
                 }
-                AdmissionError::Closed => {
-                    GatewayError::new(ErrorKind::InvalidInput, "client not connected")
-                }
-            });
+                AdmissionError::Closed => Err(GatewayError::new(
+                    ErrorKind::InvalidInput,
+                    "client not connected",
+                )),
+            };
         }
         if let Some(old) = bindings.sessions.insert(session_id, cancel) {
             old.cancel();
         }
-        Ok(())
+        Ok(SessionBinding::Bound)
     }
 
     /// Public list unsubscribe semantics. Exact unbind is reserved for internal cleanup.
@@ -400,6 +424,18 @@ impl ConnectionRegistry for Registry {
         initial: Vec<Event>,
     ) -> Result<()> {
         Registry::bind_session_with_initial(self, key, subscription, initial)
+    }
+
+    fn prepare_session_binding(
+        self: Arc<Self>,
+        key: ConnectionKey,
+        session_id: String,
+        initial: Vec<Event>,
+    ) -> Result<PreparedSessionBinding> {
+        let batch = self.encode_initial(&session_id, initial)?;
+        Ok(Box::new(move |events| {
+            self.commit_session_binding(&key, EventSubscription { session_id, events }, batch)
+        }))
     }
 
     fn unbind_list_through(&self, key: &ConnectionKey, generation: u64) -> Result<()> {
