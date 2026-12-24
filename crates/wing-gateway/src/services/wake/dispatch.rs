@@ -89,8 +89,8 @@ impl WakeService {
                 }
             }
             let revision = self.activity.revision.load(Ordering::Acquire);
-            while !closing {
-                let Some(position) = pending.iter().position(|(signal, deferred)| {
+            if !closing {
+                while let Some(position) = pending.iter().position(|(signal, deferred)| {
                     !active.contains(&signal.scope.source)
                         && *deferred != Some(revision)
                         && self.can_resume_signal(signal)
@@ -102,17 +102,16 @@ impl WakeService {
                                     .as_ref()
                                     .is_some_and(|page| !page.parked.is_empty())
                         })
-                }) else {
-                    break;
-                };
-                let (signal, _) = pending.remove(position).unwrap();
-                let source = signal.scope.source.clone();
-                active.insert(source.clone());
-                let workers = &workers;
-                processing.push(Box::pin(async move {
-                    let deferred = self.dispatch_signal(signal, stop, workers).await;
-                    (source, revision, deferred)
-                }));
+                }) {
+                    let (signal, _) = pending.remove(position).unwrap();
+                    let source = signal.scope.source.clone();
+                    active.insert(source.clone());
+                    let workers = &workers;
+                    processing.push(Box::pin(async move {
+                        let deferred = self.dispatch_signal(signal, stop, workers).await;
+                        (source, revision, deferred)
+                    }));
+                }
             }
             if processing.is_empty() && received_all {
                 return;
@@ -657,6 +656,12 @@ impl WakeService {
         {
             return false;
         }
+        // Confirmed inputs still need accounting after the delivery token is canceled.
+        let _settlement = self
+            .settlements
+            .acquire()
+            .await
+            .expect("Wake settlement lane is never closed");
         match result {
             Ok(()) => {
                 self.metrics.count(trigger.kind, true);
