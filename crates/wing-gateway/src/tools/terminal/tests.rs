@@ -261,8 +261,9 @@ async fn read_until(ws: &mut Socket, needle: &[u8]) -> Vec<u8> {
                     output.len()
                 )
             };
+            let start = output.len().saturating_sub(needle.len().saturating_sub(1));
             output.extend_from_slice(&bytes);
-            if memchr::memmem::find(&output, needle).is_some() {
+            if memchr::memmem::find(&output[start..], needle).is_some() {
                 return output;
             }
         }
@@ -402,6 +403,37 @@ async fn authenticates_before_managed_upgrade_and_validates_http_and_viewer_cont
     );
     assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
     assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":false}));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_json_checks_known_types_without_building_deep_unknown_values() {
+    let rig = Rig::start(false).await;
+    let deep = format!("{}0{}", "[".repeat(4096), "]".repeat(4096));
+    let payload = format!(r#"{{"cols":80,"rows":24,"shell":"/bin/sh","extra":{deep}}}"#);
+    let result = rig
+        .http
+        .post(rig.url("/api/terminal/create"))
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status().as_u16(), 200);
+    let value: Value = result.json().await.unwrap();
+    let tid = id(&value["terminal"]);
+    let mut ws = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut ws).await;
+    let resize = format!(r#"{{"type":"resize","cols":101,"rows":37,"extra":{deep}}}"#);
+    ws.send(Message::Text(resize.into())).await.unwrap();
+    shell(&mut ws, "stty size; printf 'resize-%s\\n' complete\r").await;
+    let screen = read_until(&mut ws, b"resize-complete\r\n").await;
+    assert!(memchr::memmem::find(&screen, b"37 101\r\n").is_some());
+    let invalid = format!(r#"{{"type":"resize","cols":{deep},"rows":37}}"#);
+    ws.send(Message::Text(invalid.into())).await.unwrap();
+    closed(&mut ws, 4008, "invalid terminal size").await;
+    let _ = ws.flush().await;
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
     rig.finish().await;
 }
 
@@ -825,7 +857,7 @@ async fn live_storage_cold_media_files_and_workspace_headers() {
 }
 
 #[tokio::test]
-async fn paused_socket_never_backpressures_the_pty_or_another_terminal() {
+async fn paused_viewer_keeps_full_ordered_output_and_other_terminal_progresses() {
     let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let mut slow = rig
@@ -833,31 +865,39 @@ async fn paused_socket_never_backpressures_the_pty_or_another_terminal() {
         .await
         .unwrap();
     attached(&mut slow).await;
+    shell(&mut slow, "stty -echo; printf 'stream-%s\\n' start\r").await;
+    read_until(&mut slow, b"stream-start\r\n").await;
     shell(
         &mut slow,
-        "head -c 12582912 /dev/zero; printf '\\nstream-drained\\n'; echo ok > drained.txt\r",
+        "head -c 12582912 /dev/zero; printf '\\nstream-%s\\n' done; printf ok > drained.txt; exit 7\r",
     )
     .await;
+
     let other = rig.create().await;
     let mut healthy = rig.open(id(&other), "80", "24", None, None).await.unwrap();
     attached(&mut healthy).await;
     shell(&mut healthy, "printf 'other-%s\\n' verified\r").await;
     read_until(&mut healthy, b"other-verified\r\n").await;
-    timeout(WAIT, async {
-        while !rig.workspace.join("drained.txt").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the PTY drains without its old socket consuming bytes");
+    assert!(!rig.workspace.join("drained.txt").exists());
+
+    let seen = read_until(&mut slow, b"stream-done\r\n").await;
+    assert_eq!(
+        seen.iter().filter(|&&byte| byte == 0).count(),
+        12 * 1024 * 1024
+    );
+    expect_exit(&mut slow).await;
+    assert_eq!(
+        std::fs::read(rig.workspace.join("drained.txt")).unwrap(),
+        b"ok"
+    );
     let mut replacement = rig
         .open(id(&terminal), "80", "24", None, None)
         .await
         .unwrap();
     let (info, replay) = attached(&mut replacement).await;
     assert_eq!(info["replayed"], true);
-    assert!(memchr::memmem::find(&replay, b"stream-drained\r\n").is_some());
-    closed(&mut slow, 1013, "slow consumer").await;
+    assert!(memchr::memmem::find(&replay, b"stream-done\r\n").is_some());
+    expect_exit(&mut replacement).await;
     rig.finish().await;
 }
 
@@ -949,41 +989,216 @@ async fn terminal_formats_match_observed_python_base() {
 }
 
 #[tokio::test]
-async fn exhausted_replay_budget_keeps_current_viewer_size_and_input_rights() {
+async fn fifth_replay_attaches_and_owns_input_while_four_other_replays_are_blocked() {
     let rig = Rig::start(false).await;
     let terminal = rig.create().await;
     let tid = id(&terminal);
     let mut original = rig.open(tid, "80", "24", None, None).await.unwrap();
     attached(&mut original).await;
+    shell(&mut original, "printf 'old-%s\\n' history\r").await;
+    read_until(&mut original, b"old-history\r\n").await;
+
     let service = rig.tools.terminals();
-    let permits: Vec<_> = (0..4).map(|_| service.replay_slot().unwrap()).collect();
-    let mut over_budget = rig.open(tid, "101", "37", None, None).await.unwrap();
-    let _ = over_budget
-        .send(Message::Binary(Bytes::from_static(
-            b"touch unauthorized-input\r",
-        )))
-        .await;
-    let Message::Close(Some(close)) = message(&mut over_budget).await else {
-        panic!("over-budget viewer was admitted");
-    };
-    assert_eq!(close.code, CloseCode::from(1013));
-    assert_eq!(close.reason.as_str(), "terminal replay capacity exhausted");
-    let (_, listed) = rig.request("/api/terminal/list", None).await;
-    assert_eq!(
-        (
-            listed["terminals"][0]["cols"].as_u64(),
-            listed["terminals"][0]["rows"].as_u64()
-        ),
-        (Some(80), Some(24))
-    );
-    shell(&mut original, "stty size; printf 'viewer-%s\\n' retained\r").await;
-    let seen = read_until(&mut original, b"viewer-retained\r\n").await;
-    assert!(memchr::memmem::find(&seen, b"24 80\r\n").is_some());
-    assert!(!rig.workspace.join("unauthorized-input").exists());
-    drop(permits);
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    *service.replay_gate.lock().unwrap() = Some(Arc::new(move || {
+        entered.send(()).unwrap();
+        let _ = gate.lock().unwrap().recv();
+    }));
+    let mut blocked = Vec::new();
+    for _ in 0..4 {
+        let term = rig.create().await;
+        blocked.push(rig.open(id(&term), "80", "24", None, None).await.unwrap());
+    }
+    for _ in 0..4 {
+        timeout(WAIT, started.recv()).await.unwrap().unwrap();
+    }
+    blocked[0]
+        .send(Message::Text(
+            r#"{"type":"resize","cols":123,"rows":42}"#.into(),
+        ))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            let (_, data) = rig.request("/api/terminal/list", None).await;
+            if data["terminals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|term| term["cols"] == 123)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    *service.replay_gate.lock().unwrap() = None;
     let mut replacement = rig.open(tid, "101", "37", None, None).await.unwrap();
-    assert_eq!(attached(&mut replacement).await.0["cols"], 101);
+    let (info, replay) = attached(&mut replacement).await;
+    assert_eq!(info["cols"], 101);
+    assert!(memchr::memmem::find(&replay, b"old-history\r\n").is_some());
     closed(&mut original, 4009, "superseded").await;
+    shell(
+        &mut replacement,
+        "stty size; printf 'viewer-%s\\n' current\r",
+    )
+    .await;
+    assert!(
+        memchr::memmem::find(
+            &read_until(&mut replacement, b"viewer-current\r\n").await,
+            b"37 101\r\n"
+        )
+        .is_some()
+    );
+    drop(release);
+    for (index, mut viewer) in blocked.into_iter().enumerate() {
+        assert_eq!(attached(&mut viewer).await.0["type"], "attached");
+        if index == 0 {
+            shell(&mut viewer, "stty size; printf 'pending-%s\\n' replay\r").await;
+            let output = read_until(&mut viewer, b"pending-replay\r\n").await;
+            assert!(memchr::memmem::find(&output, b"42 123\r\n").is_some());
+        }
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn abandoning_or_stopping_serialized_startup_reaps_unpublished_children() {
+    use super::{process::Size, service::Create};
+
+    let work = tempfile::tempdir().unwrap();
+    let create = || Create {
+        cwd: work.path().to_owned(),
+        shell: "/bin/sh".into(),
+        session_id: None,
+        size: Size { cols: 80, rows: 24 },
+    };
+    for stop in [false, true] {
+        let service = super::Terminals::new();
+        let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        *service.pty_started.lock().unwrap() = Some(Arc::new(move |pid| {
+            started.send(pid).unwrap();
+            let _ = gate.lock().unwrap().recv();
+        }));
+        let active = {
+            let service = service.clone();
+            let create = create();
+            tokio::spawn(async move { service.create(create).await })
+        };
+        let pid = timeout(WAIT, entered.recv()).await.unwrap().unwrap() as i32;
+        assert!(live_pid(pid));
+        assert_eq!(service.count(), 0);
+        assert_eq!(service.slots_in_use(), 1);
+        *service.pty_started.lock().unwrap() = None;
+        let mut waiting = Box::pin(service.create(create()));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let stopped_start = if stop {
+            service.begin_shutdown();
+            assert_eq!(
+                service.create(create()).await.unwrap_err().kind,
+                ErrorKind::Unavailable
+            );
+            Some(active)
+        } else {
+            active.abort();
+            assert!(
+                timeout(WAIT, active)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            None
+        };
+        drop(release);
+        let waiting = timeout(WAIT, waiting).await.unwrap();
+        let visible_pid = if let Some(active) = stopped_start {
+            assert_eq!(
+                timeout(WAIT, active)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Unavailable
+            );
+            assert_eq!(waiting.unwrap_err().kind, ErrorKind::Unavailable);
+            None
+        } else {
+            assert_eq!(service.count(), 1);
+            Some(waiting.unwrap().pid as i32)
+        };
+        timeout(WAIT, service.shutdown()).await.unwrap().unwrap();
+        assert_eq!(service.slots_in_use(), 0);
+        assert!(!live_pid(pid));
+        if let Some(pid) = visible_pid {
+            assert!(!live_pid(pid));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replay_worker_failure_detaches_only_its_viewer_and_remains_visible() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    let service = rig.tools.terminals();
+    *service.replay_gate.lock().unwrap() = Some(Arc::new(|| panic!("injected replay panic")));
+    let mut broken = rig.open(tid, "80", "24", None, None).await.unwrap();
+    closed(&mut broken, 1011, "terminal replay failed").await;
+    *service.replay_gate.lock().unwrap() = None;
+    let mut recovered = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut recovered).await;
+    shell(&mut recovered, "printf 'replay-%s\\n' recovered\r").await;
+    read_until(&mut recovered, b"replay-recovered\r\n").await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn directory_worker_panics_are_reported_and_leave_other_probes_usable() {
+    let terminals = super::Terminals::new();
+    let error = terminals
+        .probe_directory(|| panic!("injected directory panic"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(error.detail, "terminal directory probe failed");
+    assert_eq!(
+        terminals
+            .probe_directory(std::env::current_dir)
+            .await
+            .unwrap(),
+        std::env::current_dir().unwrap()
+    );
+    terminals.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exit_frame_follows_output_even_when_a_background_job_holds_the_pty_open() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let tid = id(&terminal);
+    let mut viewer = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut viewer).await;
+    shell(&mut viewer, "nohup sh -c 'printf \"job-%s\\n\" ready >&3; exec sleep 30' </dev/null 2>/dev/null 3>&1 & echo $! > held.pid\r").await;
+    read_until(&mut viewer, b"job-ready\r\n").await;
+    shell(&mut viewer, "printf 'final-%s\\n' output; exit 7\r").await;
+    read_until(&mut viewer, b"final-output\r\n").await;
+    expect_exit(&mut viewer).await;
+    let job = find_pid(rig.workspace.join("held.pid")).await;
+    assert!(live_pid(job));
+    let mut replacement = rig.open(tid, "80", "24", None, None).await.unwrap();
+    let (_, replay) = attached(&mut replacement).await;
+    assert!(memchr::memmem::find(&replay, b"final-output\r\n").is_some());
+    expect_exit(&mut replacement).await;
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    assert!(!live_pid(job));
     rig.finish().await;
 }
 
@@ -1107,22 +1322,19 @@ fn terminal_expands_home_without_following_a_named_users_workspace() {
 }
 
 #[tokio::test]
-async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
+async fn ninth_directory_probe_finishes_while_eight_are_blocked_and_shutdown_drains() {
     let terminals = super::Terminals::new();
     let mut calls = Vec::new();
     let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
-    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(std::sync::Mutex::new(gate));
     for _ in 0..8 {
         let (service, entered, gate) = (terminals.clone(), entered.clone(), gate.clone());
         calls.push(tokio::spawn(async move {
             service
                 .probe_directory(move || {
                     entered.send(()).unwrap();
-                    drop(
-                        gate.1
-                            .wait_while(gate.0.lock().unwrap(), |released| !*released)
-                            .unwrap(),
-                    );
+                    let _ = gate.lock().unwrap().recv();
                     std::env::current_dir()
                 })
                 .await
@@ -1131,16 +1343,16 @@ async fn directory_probe_admission_is_bounded_and_drains_after_stop() {
     for _ in 0..8 {
         timeout(WAIT, started.recv()).await.unwrap().unwrap();
     }
-    let full = terminals
-        .probe_directory(|| panic!("overloaded directory runner executed"))
-        .await;
-    assert_eq!(full.unwrap_err().kind, ErrorKind::Overloaded);
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_all();
+    let ninth = timeout(WAIT, terminals.probe_directory(std::env::current_dir)).await;
+    let mut shutdown = Box::pin(terminals.shutdown());
+    let pending = futures_util::poll!(&mut shutdown).is_pending();
+    drop(release);
     for call in calls {
         timeout(WAIT, call).await.unwrap().unwrap().unwrap();
     }
-    terminals.shutdown().await.unwrap();
+    assert_eq!(ninth.unwrap().unwrap(), std::env::current_dir().unwrap());
+    assert!(pending);
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
     let stopped = terminals
         .attach("unused", super::process::Size { cols: 80, rows: 24 })
         .err()
@@ -1646,29 +1858,93 @@ async fn supervised_reaper_joins_the_cycle_already_started_by_create() {
     rig.finish().await;
 }
 
-#[test]
-fn pty_input_slices_hold_byte_credit_across_viewer_replacement() {
-    let terminals = super::Terminals::new();
-    let mut held = Vec::new();
-    let max_message = 16 * 1024 * 1024;
-    let reserve = super::service::INTERACTIVE_BYTES;
-    for size in [max_message, max_message, max_message, max_message - reserve] {
-        let mut message = terminals
-            .charge_input(Bytes::from(vec![7; size]))
-            .ok()
-            .unwrap();
-        held.push(message.split_to(64));
-        drop(message);
+#[tokio::test]
+async fn replacement_input_follows_the_staged_chunk_and_discards_unstaged_old_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::start(false).await;
+    let reader = rig.workspace.join("ordered-input");
+    std::fs::write(
+        &reader,
+        br#"#!/usr/bin/python3
+import os, termios, tty
+from pathlib import Path
+
+tty.setraw(0)
+os.write(1, b'raw-ready')
+first = os.read(0, 1)
+os.write(1, b'chunk-staged')
+with open('release', 'rb') as gate:
+    assert gate.read(1) == b'!'
+data = bytearray(first)
+while len(data) < 65536 + 4:
+    data.extend(os.read(0, 65536 + 4 - len(data)))
+assert data == b'A' * 65536 + b'next', (len(data), data[-16:])
+assert termios.tcgetwinsize(0) == (37, 101)
+Path('record').write_bytes(data)
+os.write(1, b'ordered-complete')
+raise SystemExit(7)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gate = rig.workspace.join("release");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (status, body) = rig
+        .request(
+            "/api/terminal/create",
+            Some(json!({
+                "cols":80, "rows":24, "cwd":rig.workspace, "shell": reader,
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let terminal = &body["terminal"];
+    let tid = id(terminal);
+    let mut first = rig.open(tid, "80", "24", None, None).await.unwrap();
+    let (_, replay) = attached(&mut first).await;
+    if !replay.ends_with(b"raw-ready") {
+        read_until(&mut first, b"raw-ready").await;
     }
-    let paste = Bytes::from(vec![8; super::service::INPUT_CHUNK + 1]);
-    assert!(terminals.charge_input(paste.clone()).is_err());
-    let command = Bytes::from_static(b"next viewer");
+    shell(&mut first, vec![b'A'; 2 * 65536]).await;
+    read_until(&mut first, b"chunk-staged").await;
+    first
+        .send(Message::Ping(Bytes::from_static(b"stage")))
+        .await
+        .unwrap();
     assert_eq!(
-        terminals.charge_input(command.clone()).ok().unwrap(),
-        command
+        message(&mut first).await,
+        Message::Pong(Bytes::from_static(b"stage"))
     );
-    drop(held.pop().unwrap());
-    assert_eq!(terminals.charge_input(paste.clone()).ok().unwrap(), paste);
+    shell(
+        &mut first,
+        Bytes::from_static(b"discard this queued message"),
+    )
+    .await;
+
+    let mut next = rig.open(tid, "100", "36", None, None).await.unwrap();
+    let (_, replay) = attached(&mut next).await;
+    assert!(replay.ends_with(b"chunk-staged"));
+    closed(&mut first, 4009, "superseded").await;
+    next.send(Message::Text(
+        json!({"type":"resize","cols":101,"rows":37})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    shell(&mut next, Bytes::from_static(b"next")).await;
+    let file = std::fs::OpenOptions::new().write(true).open(gate).unwrap();
+    std::io::Write::write_all(&mut &file, b"!").unwrap();
+    read_until(&mut next, b"ordered-complete").await;
+    expect_exit(&mut next).await;
+    assert_eq!(
+        std::fs::read(rig.workspace.join("record")).unwrap(),
+        [vec![b'A'; 65536], b"next".to_vec()].concat()
+    );
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    assert!(!live_pid(terminal["pid"].as_i64().unwrap() as i32));
+    rig.finish().await;
 }
 
 #[cfg(target_os = "linux")]

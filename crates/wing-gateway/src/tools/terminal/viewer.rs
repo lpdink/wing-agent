@@ -1,36 +1,16 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, io, sync::Arc};
 
-use bytes::{Bytes, BytesMut};
-use futures_util::{
-    SinkExt, StreamExt,
-    stream::{SplitSink, SplitStream},
-};
-use hyper::upgrade::Upgraded;
-use hyper_util::rt::TokioIo;
-use serde_json::{Value, json};
-use tokio::time::{Instant, timeout, timeout_at};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Error as WebSocketError, Message,
-        protocol::{CloseFrame, frame::coding::CloseCode},
-    },
-};
+use bytes::Bytes;
+use serde_json::{json, value::RawValue};
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message, error::ProtocolError};
 
 use crate::boundary::CancellationToken;
 
 use super::{
-    output::{Output, ViewerOutput},
     process::Size,
-    service::{Attachment, Close, Terminals, Viewer},
+    service::{Attachment, Close, Output, Terminals, Viewer},
+    wire::{Socket, Wire},
 };
-
-type Socket = WebSocketStream<TokioIo<Upgraded>>;
-type Writer = SplitSink<Socket, Message>;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const OUTPUT_WINDOW: Duration = Duration::from_millis(4);
-const OUTPUT_CHUNK: usize = 64 * 1024;
 
 pub(super) async fn serve(
     socket: Socket,
@@ -39,7 +19,9 @@ pub(super) async fn serve(
     size: Option<Size>,
     stop: CancellationToken,
 ) {
-    let (mut send, mut receive) = socket.split();
+    let wire = Wire::new(socket);
+    let keepalive = wire.keepalive();
+    tokio::pin!(keepalive);
     let attachment = match size {
         Some(size) => terminals.attach(&id, size),
         None if terminals.contains(&id) => Err(Close(4008, "invalid terminal size")),
@@ -50,122 +32,90 @@ pub(super) async fn serve(
         info,
         replay,
         truncated,
-        output,
+        initial_resize,
+        mut output,
     } = match attachment {
         Ok(attachment) => attachment,
         Err(reason) => {
-            close(&mut send, reason).await;
+            wire.close(reason, &stop, keepalive.as_mut()).await;
             return;
         }
     };
     let attached = json!({"type":"attached", "id":info.id, "cols":info.cols, "rows":info.rows,
         "pid":info.pid, "replayed":truncated});
-    let prepared = tokio::select! {
+    let mut peer_closed = false;
+    let reason = tokio::select! {
         biased;
-        reason = viewer.lease.closed() => Err(reason),
-        () = stop.cancelled() => Err(Close(1001, "gateway shutting down")),
-        result = timeout(WRITE_TIMEOUT, async {
+        () = stop.cancelled() => Close(1012, ""),
+        reason = viewer.lease.closed() => reason,
+        result = receive_frames(&viewer, &wire) => match result {
+            Some(reason) => reason,
+            None => { peer_closed = true; Close(1000, "") }
+        },
+        result = async {
             let replay = replay.await.map_err(|error| {
                 tracing::error!(%error, "terminal replay failed");
                 Close(1011, "terminal replay failed")
             })?;
-            if !frame(&mut send, Message::Text(attached.to_string().into())).await
-                || !frame(&mut send, Message::Binary(replay)).await
-            {
-                return Err(Close(1013, "slow consumer"));
-            }
-            Ok(())
-        }) => result.unwrap_or(Err(Close(1013, "slow consumer"))),
-    };
-    if let Err(reason) = prepared {
-        let reason = viewer.lease.close(reason);
-        drop(viewer);
-        close(&mut send, reason).await;
-        return;
-    }
-    let mut peer_closed = false;
-    let reason = tokio::select! {
-        biased;
-        reason = viewer.lease.closed() => reason,
-        () = stop.cancelled() => Close(1001, "gateway shutting down"),
-        result = receive_frames(&terminals, &viewer, &mut receive) => match result {
-            Some(reason) => reason,
-            None => { peer_closed = true; Close(1000, "") }
-        },
-        reason = async {
-            let mut next = info.exit.map(Output::Exit);
-            loop {
-                let item = match next.take() { Some(item) => item, None => output.recv().await };
-                let sent = match item {
+            initial_resize.await
+                .map_err(|error| resize_failure(io::Error::new(io::ErrorKind::BrokenPipe, error)))?
+                .map_err(resize_failure)?;
+            frame(&wire, Message::Text(attached.to_string().into())).await?;
+            frame(&wire, Message::Binary(replay)).await?;
+            viewer.redraw().await.map_err(resize_failure)?;
+            viewer.sent();
+            while let Some(item) = output.recv().await {
+                match item {
                     Output::Data(data) => {
-                        let (data, following) = coalesce(data, &output).await;
-                        next = following;
-                        frame(&mut send, Message::Binary(data)).await
+                        frame(&wire, Message::Binary(data)).await?;
+                        viewer.sent();
                     },
                     Output::Exit(exit) => {
-                        let sent = frame(&mut send, Message::Text(json!({"type":"exit", "code":exit.code, "signal":exit.signal}).to_string().into())).await;
-                        tracing::debug!(terminal_id = %id, ?exit, sent, "terminal viewer exit frame");
-                        return if sent { Close(1000, "") } else { Close(1013, "slow consumer") };
+                        let message = json!({"type":"exit", "code":exit.code, "signal":exit.signal});
+                        frame(&wire, Message::Text(message.to_string().into())).await?;
+                        tracing::debug!(terminal_id = %id, ?exit, "terminal viewer exit frame");
+                        break;
                     }
-                };
-                if !sent { return Close(1013, "slow consumer"); }
+                }
             }
-        } => reason,
+            Ok(())
+        } => result.err().unwrap_or(Close(1000, "")),
+        () = &mut keepalive => unreachable!("keepalive delivers its disconnect through the reader"),
     };
     let reason = viewer.lease.close(reason);
     tracing::debug!(terminal_id = %id, code = reason.0, reason = reason.1, "terminal viewer closed");
     drop(viewer);
-    if peer_closed {
-        let _ = timeout(CLOSE_TIMEOUT, send.flush()).await;
-    } else {
-        close(&mut send, reason).await;
+    if stop.is_cancelled() {
+        wire.stop();
+    } else if !peer_closed {
+        wire.close(reason, &stop, keepalive.as_mut()).await;
     }
 }
 
-async fn coalesce(first: Bytes, output: &ViewerOutput) -> (Bytes, Option<Output>) {
-    if first.len() >= OUTPUT_CHUNK {
-        return (first, None);
-    }
-    let deadline = Instant::now() + OUTPUT_WINDOW;
-    let mut combined = BytesMut::from(first.as_ref());
-    while combined.len() < OUTPUT_CHUNK {
-        match timeout_at(deadline, output.recv()).await {
-            Ok(Output::Data(more)) => combined.extend_from_slice(&more),
-            Ok(exit @ Output::Exit(_)) => return (combined.freeze(), Some(exit)),
-            _ => break,
-        }
-    }
-    // A short burst is one WS message, so prompt fragments cannot strand a peer's close behind its receive queue.
-    (combined.freeze(), None)
-}
-
-async fn frame(writer: &mut Writer, frame: Message) -> bool {
-    matches!(timeout(WRITE_TIMEOUT, writer.send(frame)).await, Ok(Ok(())))
-}
-
-async fn close(writer: &mut Writer, Close(code, reason): Close) {
-    let close = CloseFrame {
-        code: CloseCode::from(code),
-        reason: reason.into(),
-    };
-    let _ = timeout(CLOSE_TIMEOUT, writer.send(Message::Close(Some(close)))).await;
+async fn frame(wire: &Wire, frame: Message) -> std::result::Result<(), Close> {
+    wire.send(frame).await.map_err(|error| {
+        tracing::debug!(%error, "terminal websocket send failed");
+        Close(1011, "terminal websocket send failed")
+    })
 }
 
 enum Incoming {
     Input(Bytes),
     Resize(Size),
+    InvalidResize,
     Ignore,
 }
 
-async fn next_input(
-    terminals: &Terminals,
-    receiver: &mut SplitStream<Socket>,
-) -> std::result::Result<Option<Incoming>, Close> {
-    let message = match receiver.next().await {
+async fn next_input(wire: &Wire) -> std::result::Result<Option<Incoming>, Close> {
+    let message = match wire.receive().await {
         Some(Ok(message)) => message,
         Some(Err(error)) => {
             tracing::debug!(%error, "terminal websocket receive failed");
             return Err(match error {
+                WebSocketError::Io(_)
+                | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+                    return Ok(None);
+                }
                 WebSocketError::Capacity(_) => Close(1009, "terminal frame too large"),
                 WebSocketError::Protocol(_) => Close(1002, "invalid terminal frame"),
                 WebSocketError::Utf8(_) => Close(1007, "invalid terminal text"),
@@ -175,19 +125,26 @@ async fn next_input(
         None => return Ok(None),
     };
     match message {
-        Message::Close(_) => Ok(None),
-        Message::Binary(data) => Ok(Some(Incoming::Input(terminals.charge_input(data)?))),
+        Message::Close(_) => {
+            wire.reply_to_peer().await;
+            Ok(None)
+        }
+        Message::Binary(data) => Ok(Some(Incoming::Input(data))),
         Message::Text(text) => {
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(&text) else {
                 return Ok(Some(Incoming::Ignore));
             };
-            if value.get("type").and_then(Value::as_str) != Some("resize") {
+            let kind = fields
+                .get("type")
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+            if kind.as_deref() != Some("resize") {
                 return Ok(Some(Incoming::Ignore));
             }
-            let (Some(cols), Some(rows)) =
-                (dimension(value.get("cols")), dimension(value.get("rows")))
-            else {
-                return Err(Close(4008, "invalid terminal size"));
+            let (Some(cols), Some(rows)) = (
+                dimension(fields.get("cols").copied()),
+                dimension(fields.get("rows").copied()),
+            ) else {
+                return Ok(Some(Incoming::InvalidResize));
             };
             Ok(Some(Incoming::Resize(Size { cols, rows })))
         }
@@ -195,51 +152,50 @@ async fn next_input(
     }
 }
 
-async fn receive_frames(
-    terminals: &Terminals,
-    viewer: &Viewer,
-    receiver: &mut SplitStream<Socket>,
-) -> Option<Close> {
+async fn receive_frames(viewer: &Viewer, wire: &Wire) -> Option<Close> {
     let mut queued = None;
     loop {
-        let message = match queued.take() {
-            Some(message) => message,
-            None => match next_input(terminals, receiver).await {
-                Ok(Some(message)) => message,
-                Ok(None) => return None,
-                Err(reason) => return Some(reason),
-            },
+        let next = match queued.take() {
+            Some(next) => next,
+            None => next_input(wire).await,
         };
-        match message {
-            Incoming::Resize(size) => viewer.resize(size),
-            Incoming::Input(data) => {
-                let write = timeout(WRITE_TIMEOUT, viewer.input(data));
-                tokio::pin!(write);
-                loop {
-                    tokio::select! {
-                        result = &mut write => {
-                            if result.is_err() { return Some(Close(1013, "terminal input stalled")); }
-                            break;
-                        }
-                        next = next_input(terminals, receiver), if queued.is_none() => {
-                            match next {
-                                Ok(Some(Incoming::Ignore)) => {},
-                                Ok(Some(message)) => queued = Some(message),
-                                Ok(None) => return None,
-                                Err(reason) => return Some(reason),
-                            }
-                        }
-                    }
+        match next {
+            Ok(Some(Incoming::Resize(size))) => {
+                if let Err(error) = viewer.resize(size).await {
+                    return Some(resize_failure(error));
                 }
             }
-            Incoming::Ignore => {}
+            Ok(Some(Incoming::InvalidResize)) => return Some(Close(4008, "invalid terminal size")),
+            Ok(Some(Incoming::Input(data))) => {
+                let write = viewer.input(data);
+                tokio::pin!(write);
+                let result = loop {
+                    tokio::select! {
+                        result = &mut write => break result,
+                        next = next_input(wire), if queued.is_none() => {
+                            queued = Some(next);
+                        }
+                    }
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, "terminal input failed");
+                    return Some(Close(1011, "terminal input failed"));
+                }
+            }
+            Ok(Some(Incoming::Ignore)) => {}
+            Ok(None) => return None,
+            Err(reason) => return Some(reason),
         }
     }
 }
 
-pub(super) fn dimension(value: Option<&Value>) -> Option<u16> {
-    value?
-        .as_u64()
+fn resize_failure(error: io::Error) -> Close {
+    tracing::warn!(%error, "terminal resize failed");
+    Close(1011, "terminal resize failed")
+}
+
+pub(super) fn dimension(value: Option<&RawValue>) -> Option<u16> {
+    serde_json::from_str::<u16>(value?.get())
+        .ok()
         .filter(|size| (1..=500).contains(size))
-        .map(|size| size as u16)
 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use hyper_util::rt::TokioIo;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -46,7 +47,7 @@ pub(in crate::tools) fn routes(
         .route("/api/terminal/create", post(create))
         .route("/api/terminal/list", get(list))
         .route("/api/terminal/close", post(close))
-        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(DefaultBodyLimit::disable())
         .with_state(HttpState {
             terminals: terminals.clone(),
             sessions,
@@ -65,8 +66,8 @@ async fn create(
 ) -> HttpResult<Json<Value>> {
     let body = document(&headers, &bytes, true)?;
     let (Some(cols), Some(rows)) = (
-        viewer::dimension(body.get("cols")),
-        viewer::dimension(body.get("rows")),
+        viewer::dimension(body.get("cols").copied()),
+        viewer::dimension(body.get("rows").copied()),
     ) else {
         return Err(bad("cols and rows must be integers in 1..500"));
     };
@@ -122,7 +123,7 @@ async fn create(
 fn directory(cwd: Option<PathBuf>) -> std::io::Result<PathBuf> {
     let cwd = match cwd {
         Some(path) => expand_home(&path)?,
-        None => dirs::home_dir()
+        None => home_directory()
             .ok_or_else(|| std::io::Error::other("could not determine home directory"))?,
     };
     let cwd = std::path::absolute(cwd)?;
@@ -140,13 +141,15 @@ pub(super) fn expand_home(path: &Path) -> std::io::Result<PathBuf> {
         return Ok(path.to_owned());
     };
     if text.is_empty() || text.starts_with('/') {
-        return dirs::home_dir()
+        return home_directory()
             .map(|home| home.join(text.trim_start_matches('/')))
             .ok_or_else(|| std::io::Error::other("could not determine home directory"));
     }
     let (user, suffix) = text.split_once('/').unwrap_or((text, ""));
     #[cfg(unix)]
-    if let Some(home) = user_home(user) {
+    if let Ok(user) = std::ffi::CString::new(user)
+        && let Some(home) = account_home(Some(&user))
+    {
         return Ok(home.join(suffix.trim_start_matches('/')));
     }
     Err(std::io::Error::other(format!(
@@ -154,32 +157,61 @@ pub(super) fn expand_home(path: &Path) -> std::io::Result<PathBuf> {
     )))
 }
 
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .map(|home| {
+                if home.is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    home.into()
+                }
+            })
+            .or_else(|| account_home(None))
+    }
+    #[cfg(not(unix))]
+    dirs::home_dir()
+}
+
 #[cfg(unix)]
-fn user_home(user: &str) -> Option<PathBuf> {
+fn account_home(user: Option<&std::ffi::CStr>) -> Option<PathBuf> {
     use std::{
-        ffi::{CStr, CString, OsStr},
+        ffi::{CStr, OsStr},
         os::unix::ffi::OsStrExt,
     };
-    let user = CString::new(user).ok()?;
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut found = std::ptr::null_mut();
     let mut buffer = vec![0; 4096];
     loop {
         let code = unsafe {
-            libc::getpwnam_r(
-                user.as_ptr(),
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut found,
-            )
+            match user {
+                Some(user) => libc::getpwnam_r(
+                    user.as_ptr(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut found,
+                ),
+                None => libc::getpwuid_r(
+                    libc::getuid(),
+                    entry.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut found,
+                ),
+            }
         };
         match code {
             0 if !found.is_null() => {
                 let dir = unsafe { CStr::from_ptr((*found).pw_dir) };
                 return Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())));
             }
-            libc::ERANGE if buffer.len() < 1024 * 1024 => buffer.resize(buffer.len() * 2, 0),
+            libc::ERANGE => {
+                let additional = buffer.len();
+                buffer.try_reserve_exact(additional).ok()?;
+                buffer.resize(buffer.len() + additional, 0);
+            }
             _ => return None,
         }
     }
@@ -210,10 +242,7 @@ async fn upgrade(
     let Ok(response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(slot) = terminals.viewers.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let query: std::collections::HashMap<_, _> =
+    let query: HashMap<_, _> =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
@@ -226,10 +255,8 @@ async fn upgrade(
         .zip(query_dimension(query.get("rows")))
         .map(|(cols, rows)| Size { cols, rows });
     let registered = owner.register(&mut request, move |io, stop| async move {
-        let _slot = slot;
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
-            .max_write_buffer_size(9 * 1024 * 1024)
             .max_frame_size(Some(16 * 1024 * 1024))
             .max_message_size(Some(16 * 1024 * 1024));
         let socket =
@@ -265,7 +292,9 @@ fn session_id_valid(id: &str) -> bool {
         && !id.bytes().any(|b| b.is_ascii_control())
 }
 
-fn document(headers: &HeaderMap, input: &[u8], create: bool) -> HttpResult<Value> {
+type Fields<'a> = HashMap<String, &'a RawValue>;
+
+fn document<'a>(headers: &HeaderMap, input: &'a [u8], create: bool) -> HttpResult<Fields<'a>> {
     if input.is_empty() {
         return Err(if create {
             bad("cols and rows must be integers in 1..500")
@@ -290,22 +319,21 @@ fn document(headers: &HeaderMap, input: &[u8], create: bool) -> HttpResult<Value
     if !is_json {
         return Err(invalid_object());
     }
-    let value: Value =
+    let raw: &RawValue =
         serde_json::from_slice(input).map_err(|_| validation("JSON decode error"))?;
-    if !value.is_object() {
+    if !raw.get().starts_with('{') {
         return Err(invalid_object());
     }
-    Ok(value)
+    serde_json::from_str(raw.get()).map_err(|_| validation("JSON decode error"))
 }
 
-fn text(body: &Value, name: &str) -> HttpResult<Option<String>> {
+fn text(body: &Fields<'_>, name: &str) -> HttpResult<Option<String>> {
     match body.get(name) {
-        None | Some(Value::Null) if name != "id" => Ok(None),
         None => Ok(None),
-        Some(value) => value
-            .as_str()
-            .map(|text| Some(text.to_owned()))
-            .ok_or_else(|| validation("Input should be a valid string")),
+        Some(value) if value.get() == "null" && name != "id" => Ok(None),
+        Some(value) => serde_json::from_str(value.get())
+            .map(Some)
+            .map_err(|_| validation("Input should be a valid string")),
     }
 }
 
