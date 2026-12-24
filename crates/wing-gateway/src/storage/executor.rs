@@ -1,142 +1,111 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    thread,
+};
 
 use async_trait::async_trait;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_util::task::TaskTracker;
+use tokio::sync::oneshot;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, Shutdown};
 
-const RUNNING: u32 = 8;
-const BACKGROUND: u32 = 2;
-const ADMITTED: usize = 64;
-
-const BYTE_UNIT: usize = 64 * 1024;
-const HISTORY_UNITS: usize = 4096;
-const READER_LIMIT: usize = 64;
-
-pub(super) struct ByteLease {
-    pool: Option<Arc<Semaphore>>,
-    permits: Vec<OwnedSemaphorePermit>,
-    units: usize,
-}
-
-impl ByteLease {
-    pub fn new(pool: Option<Arc<Semaphore>>) -> Self {
-        Self {
-            pool,
-            permits: Vec::new(),
-            units: 0,
-        }
-    }
-
-    pub fn reserve(&mut self, bytes: usize) -> Result<()> {
-        let units = bytes.div_ceil(BYTE_UNIT);
-        if units > self.units
-            && let Some(pool) = &self.pool
-        {
-            let count = u32::try_from(units - self.units).map_err(|_| overloaded())?;
-            self.permits.push(
-                pool.clone()
-                    .try_acquire_many_owned(count)
-                    .map_err(|_| overloaded())?,
-            );
-            self.units = units;
-        }
-        Ok(())
-    }
-
-    pub fn release(&mut self) {
-        self.permits.clear();
-        self.units = 0;
-    }
-}
-
 pub(super) struct Jobs {
     pub stop: CancellationToken,
-    foreground: Arc<Semaphore>,
-    background: Arc<Semaphore>,
-    pub readers: Arc<Semaphore>,
-    pub read_bytes: Arc<Semaphore>,
-    pub append_bytes: Arc<Semaphore>,
-    append_requests: Arc<Semaphore>,
-    pub memory_bytes: Arc<Semaphore>,
-    admitted: Arc<Semaphore>,
     actors: TaskTracker,
     registration: Mutex<()>,
+    blocking: Blocking,
 }
 
 pub(super) fn cancelled() -> GatewayError {
     GatewayError::new(ErrorKind::Cancelled, "storage operation cancelled")
 }
 
-pub(super) fn overloaded() -> GatewayError {
-    GatewayError::new(ErrorKind::Overloaded, "storage queue is full")
+type Work = Box<dyn FnOnce() + Send>;
+type Idle = Arc<Mutex<Option<Vec<mpsc::Sender<Work>>>>>;
+
+struct Blocking {
+    idle: Idle,
+    workers: TaskTracker,
+}
+
+impl Blocking {
+    fn new() -> Self {
+        Self {
+            idle: Arc::new(Mutex::new(Some(Vec::new()))),
+            workers: TaskTracker::new(),
+        }
+    }
+
+    fn start<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T> + Send + 'static,
+        tracked: Option<TaskTrackerToken>,
+    ) -> Result<oneshot::Receiver<Result<T>>> {
+        let (reply, result) = oneshot::channel();
+        let work: Work = Box::new(move || {
+            let _tracked = tracked;
+            if let Err(Err(error)) = reply.send(job())
+                && error.kind != ErrorKind::Cancelled
+            {
+                tracing::warn!(%error, "storage operation failed after the waiter dropped");
+            }
+        });
+        let mut state = self.idle.lock().map_err(|_| registration_error())?;
+        let idle = state.as_mut().ok_or_else(cancelled)?;
+        if let Some(worker) = idle.pop() {
+            worker.send(work).map_err(|_| registration_error())?;
+        } else {
+            // Blocked filesystem work must leave other SIDs and shared Tokio workers available.
+            let owner = Arc::downgrade(&self.idle);
+            let worker = self.workers.token();
+            thread::Builder::new()
+                .name("wing-storage".into())
+                .spawn(move || {
+                    let _worker = worker;
+                    let mut work = work;
+                    loop {
+                        work();
+                        let (sender, receiver) = mpsc::channel();
+                        let Some(owner) = owner.upgrade() else { return };
+                        {
+                            let Ok(mut state) = owner.lock() else { return };
+                            let Some(idle) = state.as_mut() else { return };
+                            idle.push(sender);
+                        }
+                        drop(owner);
+                        let Ok(next) = receiver.recv() else { return };
+                        work = next;
+                    }
+                })
+                .map_err(super::disk::io)?;
+        }
+        Ok(result)
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        self.idle.lock().map_err(|_| registration_error())?.take();
+        self.workers.close();
+        self.workers.wait().await;
+        Ok(())
+    }
+}
+
+async fn settle<T>(result: oneshot::Receiver<Result<T>>) -> Result<T> {
+    result.await.map_err(|error| GatewayError {
+        kind: ErrorKind::Internal,
+        detail: "storage worker failed".into(),
+        source: Some(error.into()),
+    })?
 }
 
 impl Jobs {
     pub fn new(stop: CancellationToken) -> Self {
         Self {
             stop,
-            foreground: Arc::new(Semaphore::new(RUNNING as usize)),
-            background: Arc::new(Semaphore::new(BACKGROUND as usize)),
-            readers: Arc::new(Semaphore::new(READER_LIMIT)),
-            read_bytes: Arc::new(Semaphore::new(HISTORY_UNITS)),
-            append_bytes: Arc::new(Semaphore::new(HISTORY_UNITS)),
-            append_requests: Arc::new(Semaphore::new(HISTORY_UNITS)),
-            memory_bytes: Arc::new(Semaphore::new(HISTORY_UNITS)),
-            admitted: Arc::new(Semaphore::new(ADMITTED)),
             actors: TaskTracker::new(),
             registration: Mutex::new(()),
+            blocking: Blocking::new(),
         }
-    }
-
-    pub async fn charge_history(
-        &self,
-        records: &[crate::boundary::Document],
-        cancel: &CancellationToken,
-    ) -> Result<ByteLease> {
-        use serde_json::Value;
-        let mut charge = ByteLease::new(Some(self.append_requests.clone()));
-        let mut bytes = 0usize;
-        let mut countdown = 1024;
-        for record in records {
-            bytes =
-                bytes.saturating_add(record.keys().map(|key| key.capacity() + 64).sum::<usize>());
-            let mut levels: Vec<Box<dyn Iterator<Item = &Value> + Send>> =
-                vec![Box::new(record.values())];
-            while let Some(level) = levels.last_mut() {
-                match level.next() {
-                    Some(value) => {
-                        let extra = match value {
-                            Value::String(text) => text.capacity(),
-                            Value::Object(object) => {
-                                levels.push(Box::new(object.values()));
-                                object.keys().map(|key| key.capacity() + 64).sum::<usize>()
-                            }
-                            Value::Array(values) => {
-                                levels.push(Box::new(values.iter()));
-                                0
-                            }
-                            _ => 0,
-                        };
-                        bytes = bytes.saturating_add(std::mem::size_of::<Value>() + extra);
-                        charge.reserve(bytes)?;
-                        countdown -= 1;
-                        if countdown == 0 {
-                            self.check(cancel)?;
-                            tokio::task::coop::consume_budget().await;
-                            countdown = 1024;
-                        }
-                    }
-                    None => {
-                        levels.pop();
-                    }
-                }
-            }
-        }
-        self.check(cancel)?;
-        charge.reserve(bytes)?;
-        Ok(charge)
     }
 
     pub fn check(&self, cancel: &CancellationToken) -> Result<()> {
@@ -144,14 +113,6 @@ impl Jobs {
             return Err(cancelled());
         }
         Ok(())
-    }
-
-    pub fn admit(&self, cancel: &CancellationToken) -> Result<OwnedSemaphorePermit> {
-        self.check(cancel)?;
-        self.admitted
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| overloaded())
     }
 
     pub fn register<T>(
@@ -169,54 +130,27 @@ impl Jobs {
         cancel: &CancellationToken,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admission = self.admit(cancel)?;
-        self.accepted(cancel, admission, false, job).await
-    }
-
-    pub async fn background<T: Send + 'static>(
-        &self,
-        cancel: &CancellationToken,
-        job: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let admission = self.admit(cancel)?;
-        self.accepted(cancel, admission, true, job).await
-    }
-
-    pub async fn accepted<T: Send + 'static>(
-        &self,
-        cancel: &CancellationToken,
-        admission: OwnedSemaphorePermit,
-        background: bool,
-        job: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let slots = if background {
-            &self.background
-        } else {
-            &self.foreground
-        };
-        let slot = tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => return Err(cancelled()),
-            _ = cancel.cancelled() => return Err(cancelled()),
-            slot = slots.clone().acquire_owned() => slot.map_err(|_| cancelled())?,
-        };
         let stop = self.stop.clone();
         let request = cancel.clone();
-        // Permits and the caller's session guard follow the closure even if its waiter is dropped.
-        let work = self.register(cancel, |actors| {
-            actors.spawn_blocking(move || {
-                let (_slot, _admission) = (slot, admission);
+        let tracked = self.register(cancel, TaskTracker::token)?;
+        let result = self.blocking.start(
+            move || {
                 if stop.is_cancelled() || request.is_cancelled() {
                     return Err(cancelled());
                 }
                 job()
-            })
-        })?;
-        work.await.map_err(|error| {
-            let mut failure = GatewayError::new(ErrorKind::Internal, "storage worker failed");
-            failure.source = Some(error.into());
-            failure
-        })?
+            },
+            Some(tracked),
+        )?;
+        settle(result).await
+    }
+
+    // Tracked actors still need to clean up after cancellation and before their join.
+    pub async fn cleanup<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        settle(self.blocking.start(job, None)?).await
     }
 }
 
@@ -229,7 +163,7 @@ impl Shutdown for Jobs {
             self.actors.close();
         }
         self.actors.wait().await;
-        Ok(())
+        self.blocking.shutdown().await
     }
 }
 

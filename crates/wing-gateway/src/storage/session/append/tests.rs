@@ -174,7 +174,7 @@ async fn physical_faults_recover_with_exact_candidate_or_explicit_tail_rollback(
             .log
             .cap
             .run(&token, true, move |state, _| {
-                let payload = disk::history_payload(&[record("a"), record("b")])?;
+                let payload = disk::encode_history(&[record("a"), record("b")])?;
                 let history = path.join(disk::HISTORY);
                 let mut file = disk::regular(&history, true)?.unwrap();
                 let proof = Proof::new(scope, &mut file, &payload)?;
@@ -307,7 +307,7 @@ async fn persisted_intent_fences_cold_reopen_and_malformed_evidence_stays_fenced
         .unwrap();
     let attempt = writer.prepare(vec![record("unit")]).unwrap();
     let ticket = attempt.ticket();
-    let payload = disk::history_payload(&[record("unit")]).unwrap();
+    let payload = disk::encode_history(&[record("unit")]).unwrap();
     let path = paths.sessions.join(sid);
     let mut file = disk::regular(&path.join(disk::HISTORY), true)
         .unwrap()
@@ -598,7 +598,7 @@ async fn cold_short_foreign_tail_and_legacy_writer_remain_fenced() {
     log.log
         .cap
         .run(&token, true, move |state, _| {
-            let bytes = disk::history_payload(&candidate)?;
+            let bytes = disk::encode_history(&candidate)?;
             let path = scope.join(disk::HISTORY);
             let mut file = disk::regular(&path, true)?.unwrap();
             write_live_with(
@@ -625,7 +625,7 @@ async fn cold_short_foreign_tail_and_legacy_writer_remain_fenced() {
     assert_eq!(pending.uuids(), ["x".repeat(120)]);
     let mut file = disk::regular(&history, true).unwrap().unwrap();
     file.set_len(base + 8).unwrap();
-    file.write_all(&disk::history_payload(&[record("foreign")]).unwrap())
+    file.write_all(&disk::encode_history(&[record("foreign")]).unwrap())
         .unwrap();
     file.sync_all().unwrap();
     assert_eq!(
@@ -760,4 +760,88 @@ async fn first_inode_without_intent_is_hidden_until_a_cold_retry_publishes_histo
             .is_some()
     );
     storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_append_proof_reopens_and_confirms_every_uuid() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let backend = SessionBackend::File;
+    let session = storage.file.claim("many-uuids", &cancel).await.unwrap();
+    let tracked = storage
+        .tracked_history(backend, &session, &cancel)
+        .await
+        .unwrap();
+    tracked
+        .history
+        .append(vec![record("baseline")], &cancel)
+        .await
+        .unwrap();
+    let batch: Vec<_> = (0..8300)
+        .map(|index| {
+            let mut row = record("payload");
+            row.insert("uuid".into(), format!("{index:0128}").into());
+            row
+        })
+        .collect();
+    let attempt = tracked.prepare(batch.clone()).unwrap();
+    let result = attempt
+        .commit_with(&cancel, |state, path, file, proof, payload| {
+            install_proof(path, &proof)?;
+            disk::append(file, payload, &mut state.confirmed)?;
+            state.intent = Some(proof);
+            Err(fenced("interrupted before append confirmation"))
+        })
+        .await;
+    assert_eq!(result.unwrap_err().kind, ErrorKind::WriteUncertain);
+    assert!(
+        std::fs::metadata(paths.sessions.join("many-uuids").join(INTENT))
+            .unwrap()
+            .len()
+            > 1024 * 1024
+    );
+    storage.shutdown.shutdown().await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let cold = crate::storage::open(paths, cancel.clone()).await.unwrap();
+    let session = cold
+        .file
+        .resolve("many-uuids", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let candidate = cold
+        .pending_append(backend, &session, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.uuids.len(), batch.len());
+    assert_eq!(
+        cold.recover_append(
+            backend,
+            &session,
+            &candidate,
+            AppendRecovery::Confirm,
+            &cancel
+        )
+        .await
+        .unwrap(),
+        AppendOutcome::Committed
+    );
+    let log = cold.file.open_log(&session, &cancel).await.unwrap();
+    let rows = log
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows[0], record("baseline"));
+    assert_eq!(rows[1..], batch);
+    assert!(
+        cold.pending_append(backend, &session, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cold.shutdown.shutdown().await.unwrap();
 }

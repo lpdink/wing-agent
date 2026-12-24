@@ -15,7 +15,7 @@ fn document(value: serde_json::Value) -> Document {
 async fn full_and_filtered_summaries_share_only_the_authoritative_cut() {
     let (_root, paths, storage, cancel) = fixture().await;
     let a = storage.file.claim("a", &cancel).await.unwrap();
-    let old = document(json!({"tags":["old"]}));
+    let old = document(json!({"tags":["old"], "padding": "x".repeat(256 * 1024)}));
     storage
         .file
         .save_metadata(&a, old.clone(), &cancel)
@@ -55,7 +55,7 @@ async fn full_and_filtered_summaries_share_only_the_authoritative_cut() {
                 entered.send(()).unwrap();
                 start.recv_timeout(Duration::from_secs(10)).unwrap();
                 let target = held_path.join(disk::METADATA);
-                let (image, bytes) = stable_bytes(&target, u64::MAX)?.unwrap();
+                let (image, bytes) = stable_bytes(&target)?.unwrap();
                 let cut = publish_cut(
                     &cap,
                     state,
@@ -189,7 +189,7 @@ async fn cold_recovery_verifies_both_images_and_preserves_bad_proof() {
         let target = path.join(disk::METADATA);
         let new = br#"{"session_name":"new"}"#;
         let temp = disk::stage_atomic(&target, new, true).unwrap();
-        let (old, _) = stable_bytes(&target, u64::MAX).unwrap().unwrap();
+        let (old, _) = stable_bytes(&target).unwrap().unwrap();
         let intent = Intent {
             version: 1,
             directory: directory(&path).unwrap(),

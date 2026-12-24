@@ -331,17 +331,25 @@ async fn usage_queue_cancels_waiters_and_hot_shutdown_joins_the_reader() {
     assert!(poll!(&mut active).is_pending());
     timeout(DEADLINE, entered).await.unwrap().unwrap();
     let mut queued = Vec::new();
-    for _ in 0..QUEUE_CAPACITY {
+    for _ in 0..QUEUED_JOBS {
         let mut pending = db
             .usage_reads
             .execute(Box::new(|_| panic!("cancelled queued read ran")), &stale);
         assert!(poll!(&mut pending).is_pending());
         queued.push(pending);
     }
-    assert_eq!(
-        sql(&*db.usage_reads, "SELECT 1").await.unwrap_err().kind,
-        ErrorKind::Overloaded
+    let mut healthy = db.usage_reads.execute(
+        Box::new(|conn| {
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                    .map_err(sqlite_error)?,
+                8
+            );
+            Ok(())
+        }),
+        &cancel,
     );
+    assert!(poll!(&mut healthy).is_pending());
     stale.cancel();
     drop(active);
     for pending in queued {
@@ -350,6 +358,7 @@ async fn usage_queue_cancels_waiters_and_hot_shutdown_joins_the_reader() {
             ErrorKind::Cancelled
         );
     }
+    timeout(DEADLINE, healthy).await.unwrap().unwrap();
     assert_eq!(integer(&*db.usage_reads, "PRAGMA user_version").await, 8);
     let (signal, entered) = oneshot::channel();
     let mut hot = db.usage_reads.execute(Box::new(long_read(signal)), &cancel);

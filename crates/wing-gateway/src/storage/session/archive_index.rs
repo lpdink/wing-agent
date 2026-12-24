@@ -46,8 +46,6 @@ pub struct SessionSummary {
     pub archived_at: Option<String>,
 }
 
-const LIMIT: u64 = 64 * 1024 * 1024;
-
 struct Index {
     entries: Vec<ArchiveEntry>,
     bytes: Option<Vec<u8>>,
@@ -63,23 +61,15 @@ fn read(root: &Path) -> Result<Index> {
             dirty: false,
         });
     }
-    let Some(file) = disk::regular(&root.join("index.json"), false)? else {
+    let Some(mut file) = disk::regular(&root.join("index.json"), false)? else {
         return Ok(Index {
             entries: Vec::new(),
             bytes: None,
             dirty: false,
         });
     };
-    if file.metadata().map_err(disk::io)?.len() > LIMIT {
-        return Err(index_too_large());
-    }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(disk::io)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(index_too_large());
-    }
+    file.read_to_end(&mut bytes).map_err(disk::io)?;
     let mut entries = Vec::new();
     let (dirty, malformed) = match serde_json::from_slice::<Document>(&bytes)
         .ok()
@@ -167,13 +157,6 @@ fn read_for_listing(root: &Path) -> Option<Index> {
     }
 }
 
-fn index_too_large() -> crate::boundary::GatewayError {
-    crate::boundary::GatewayError::new(
-        ErrorKind::Overloaded,
-        "archive index exceeds its size budget",
-    )
-}
-
 fn write(root: &Path, rows: &[ArchiveEntry]) -> Result<()> {
     #[derive(Serialize)]
     struct Catalog<'a> {
@@ -181,12 +164,6 @@ fn write(root: &Path, rows: &[ArchiveEntry]) -> Result<()> {
     }
     let data = serde_json::to_vec(&Catalog { sessions: rows })
         .map_err(|_| disk::invalid("archive index cannot be encoded"))?;
-    if data.len() as u64 > LIMIT {
-        return Err(crate::boundary::GatewayError::new(
-            ErrorKind::Overloaded,
-            "archive index exceeds write budget",
-        ));
-    }
     disk::atomic_visible(&root.join("index.json"), &data)
 }
 
@@ -436,23 +413,14 @@ impl Store {
     async fn index_guard(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<(
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedMutexGuard<()>,
-    )> {
-        let slot = self
-            .index_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| super::overloaded())?;
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let index = self.archive_index.clone();
-        let guard = tokio::select! {
+        tokio::select! {
             biased;
-            _ = self.jobs.stop.cancelled() => return Err(super::cancelled()),
-            _ = cancel.cancelled() => return Err(super::cancelled()),
-            guard = index.lock_owned() => guard,
-        };
-        Ok((slot, guard))
+            _ = self.jobs.stop.cancelled() => Err(super::cancelled()),
+            _ = cancel.cancelled() => Err(super::cancelled()),
+            guard = index.lock_owned() => Ok(guard),
+        }
     }
 
     pub(super) async fn update_archive_index(
@@ -470,7 +438,7 @@ impl Store {
         let updated = async {
             let guard = self.index_guard(cancel).await?;
             self.jobs
-                .background(cancel, move || {
+                .run(cancel, move || {
                     let _guard = guard;
                     if !owner.index_move_matches(&ticket)? {
                         return Ok(false);
@@ -539,12 +507,10 @@ impl Store {
         };
         for _ in 0..4 {
             let started = self.moves.revision.load(super::Ordering::SeqCst);
-            let guard = self.index_guard(cancel).await?;
             let directory = root.clone();
             let (ids, mut indexed, mut dirty, bytes) = self
                 .jobs
-                .background(cancel, move || {
-                    let _guard = guard;
+                .run(cancel, move || {
                     let current = read_for_listing(&directory);
                     let mut ids: HashSet<_> = names(&directory)?.into_iter().collect();
                     let mut dirty = current.as_ref().is_some_and(|index| index.dirty);
@@ -635,45 +601,48 @@ impl Store {
                     Ok(None) => {
                         dirty |= row.is_some();
                     }
-                    Err(error)
-                        if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::Overloaded) =>
-                    {
-                        return Err(error);
-                    }
+                    Err(error) if error.kind == ErrorKind::Cancelled => return Err(error),
                     Err(error) => {
                         tracing::warn!(session_id = %id, %error, "unreadable archive omitted from listing");
                         hidden.extend(row);
                     }
                 }
             }
+            if !dirty {
+                if self.moves.unchanged(started) {
+                    return Ok((entries, started));
+                }
+                continue;
+            }
             let store = self.clone();
             let directory = root.clone();
             let guard = self.index_guard(cancel).await?;
             let (entries, settled) = self
                 .jobs
-                .background(cancel, move || {
+                .run(cancel, move || {
                     let _guard = guard;
                     if !store.moves.unchanged(started) {
                         return Ok((entries, false));
                     }
-                    if dirty {
-                        let current = read_for_listing(&directory).and_then(|index| index.bytes);
-                        let unchanged = match (bytes.as_ref().and_then(Option::as_ref), current) {
-                            (Some(bytes), Some(current)) => &current == bytes,
-                            (None, None) => disk::optional(fs::symlink_metadata(directory.join("index.json")))?.is_none(),
-                            _ => false,
-                        };
-                        if unchanged {
-                            let mut persisted = entries.clone();
-                            persisted.extend(hidden);
-                            if let Err(error) = write(&directory, &persisted)
-                                .and_then(|()| disk::sync_directory(&directory))
-                            {
-                                tracing::warn!(%error, "archive index healing could not be persisted");
-                            }
-                        } else if bytes.as_ref().is_some_and(Option::is_some) {
-                            return Ok((entries, false));
+                    let current = read_for_listing(&directory).and_then(|index| index.bytes);
+                    let unchanged = match (bytes.as_ref().and_then(Option::as_ref), current) {
+                        (Some(bytes), Some(current)) => &current == bytes,
+                        (None, None) => {
+                            disk::optional(fs::symlink_metadata(directory.join("index.json")))?
+                                .is_none()
                         }
+                        _ => false,
+                    };
+                    if unchanged {
+                        let mut persisted = entries.clone();
+                        persisted.extend(hidden);
+                        if let Err(error) = write(&directory, &persisted)
+                            .and_then(|()| disk::sync_directory(&directory))
+                        {
+                            tracing::warn!(%error, "archive index healing could not be persisted");
+                        }
+                    } else if bytes.as_ref().is_some_and(Option::is_some) {
+                        return Ok((entries, false));
                     }
                     Ok((entries, store.moves.unchanged(started)))
                 })
@@ -682,7 +651,7 @@ impl Store {
                 return Ok((entries, started));
             }
         }
-        Err(super::overloaded())
+        Err(disk::changed("archive changed during listing"))
     }
 
     pub(super) async fn archived_summaries(
@@ -692,7 +661,7 @@ impl Store {
         let root = self.area(StorageArea::Archived).expect("file archive");
         let blocked = self
             .jobs
-            .background(&cancel, move || {
+            .run(&cancel, move || {
                 Ok(disk::optional(fs::symlink_metadata(root))?.is_some_and(|info| info.is_file()))
             })
             .await?;
@@ -736,7 +705,7 @@ impl Store {
                 )));
             }
         }
-        Err(super::overloaded())
+        Err(disk::changed("archive changed during listing"))
     }
 
     pub async fn presence(&self, id: &str, cancel: &CancellationToken) -> Result<SessionPresence> {
@@ -911,7 +880,7 @@ impl Store {
             let stop = self.jobs.stop.clone();
             stored.first_user_message = archive_title(
                 self.jobs
-                    .background(cancel, move || {
+                    .run(cancel, move || {
                         scan::snapshot_title(snapshot, &token, &stop)
                     })
                     .await,
@@ -923,10 +892,8 @@ impl Store {
             let owner = self.clone();
             let root = self.area(area).expect("file archive");
             let name = stored.session.id.clone();
-            let guard = self.index_guard(cancel).await?;
             self.jobs
-                .background(cancel, move || {
-                    let _guard = guard;
+                .run(cancel, move || {
                     let path = root.join(&name);
                     if disk::directory(&path)?.is_none_or(|info| disk::entry_id(&info) != identity)
                     {

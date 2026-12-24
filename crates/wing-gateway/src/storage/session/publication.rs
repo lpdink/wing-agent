@@ -99,10 +99,7 @@ fn read_receipt(path: &Path, id: &str, name: &str) -> Result<Option<PublicationR
             return Ok(None);
         };
         let mut bytes = Vec::new();
-        file.by_ref()
-            .take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(disk::io)?;
+        file.read_to_end(&mut bytes).map_err(disk::io)?;
         let evidence: PublicationEvidence = serde_json::from_slice(&bytes)
             .map_err(|_| disk::invalid("invalid storage publication evidence"))?;
         if evidence.version != 1
@@ -112,7 +109,7 @@ fn read_receipt(path: &Path, id: &str, name: &str) -> Result<Option<PublicationR
         }
         let receipt: PublicationReceipt = serde_json::from_str(evidence.receipt.get())
             .map_err(|_| disk::invalid("invalid storage publication receipt"))?;
-        if receipt.id != id || bytes.len() > 4096 {
+        if receipt.id != id {
             return Err(disk::invalid("invalid storage publication identity"));
         }
         receipt.check_directory(path)?;

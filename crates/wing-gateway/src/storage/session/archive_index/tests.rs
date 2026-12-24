@@ -56,3 +56,108 @@ async fn stalled_index_serialization_does_not_consume_session_execution_slots() 
     assert_eq!(storage.archive_entries(&token).await.unwrap().len(), 8);
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn index_projections_complete_past_the_old_waiter_limit() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let owner = &storage.file_backend;
+    let mut receipts = Vec::new();
+    for i in 0..10 {
+        let id = format!("project-{i}");
+        let entry = storage.file.claim(&id, &cancel).await.unwrap();
+        storage
+            .file
+            .save_metadata(
+                &entry,
+                serde_json::from_value(serde_json::json!({"session_name": id})).unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let receipt = storage
+            .begin_move(&entry, crate::storage::MoveDirection::Archive, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            storage
+                .settle_move(&receipt, &cancel)
+                .await
+                .unwrap()
+                .index_updated
+        );
+        receipts.push(receipt);
+    }
+    fs::remove_file(paths.sessions.join(".archive/index.json")).unwrap();
+    let guard = owner.archive_index.lock().await;
+    let mut projections = Vec::new();
+    for receipt in &receipts {
+        let mut projection = Box::pin(owner.update_archive_index(receipt, &cancel));
+        assert!(futures_util::poll!(&mut projection).is_pending());
+        projections.push(projection);
+    }
+    drop(guard);
+    for projection in projections {
+        assert!(projection.await);
+    }
+    assert_eq!(
+        read(&paths.sessions.join(".archive"))
+            .unwrap()
+            .entries
+            .len(),
+        receipts.len()
+    );
+    for receipt in receipts {
+        assert!(storage.acknowledge_move(&receipt, &cancel).await.unwrap());
+    }
+    assert_eq!(storage.archive_entries(&cancel).await.unwrap().len(), 10);
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_catalog_is_written_and_reopened() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let root = paths.sessions.join(".archive");
+    fs::create_dir(&root).unwrap();
+    let rows = [ArchiveEntry {
+        id: "large-index".into(),
+        name: Some("p".repeat(64 * 1024 * 1024)),
+        ..Default::default()
+    }];
+    let jobs = &storage.file_backend.jobs;
+    jobs.run(&cancel, move || {
+        write(&root, &rows)?;
+        assert!(fs::metadata(root.join("index.json")).unwrap().len() > 64 * 1024 * 1024);
+        assert_eq!(read(&root)?.entries, rows);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retaining_many_session_lanes_does_not_reject_an_independent_claim() {
+    let (_root, _paths, storage, cancel) = fixture().await;
+    let owner = &storage.file_backend;
+    let held: Vec<_> = (0..65_536)
+        .map(|index| owner.lane(&format!("held-{index}")).unwrap())
+        .collect();
+    let entry = storage.file.claim("new-entry", &cancel).await.unwrap();
+    let log = storage.file.open_log(&entry, &cancel).await.unwrap();
+    let row = serde_json::from_value(serde_json::json!({"role":"user","content":"new"})).unwrap();
+    log.append(vec![row], &cancel).await.unwrap();
+    assert_eq!(owner.lane_count(), 65_537);
+    assert_eq!(
+        log.records(cancel.clone())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()[0]["content"],
+        "new"
+    );
+    drop(held);
+    assert_eq!(owner.lane_count(), 1);
+    storage.shutdown.shutdown().await.unwrap();
+}

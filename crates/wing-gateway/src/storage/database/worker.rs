@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -29,8 +29,6 @@ use crate::boundary::{
     storage::{Database, SqliteJob},
 };
 
-pub(super) const QUEUE_CAPACITY: usize = 64;
-const MAIN_QUEUE_WAIT: Duration = Duration::from_secs(1);
 const READ_INTERRUPT_INTERVAL: Duration = Duration::from_millis(10);
 
 type Thread = JoinHandle<Result<()>>;
@@ -38,12 +36,11 @@ type Thread = JoinHandle<Result<()>>;
 struct Work {
     job: SqliteJob,
     reply: oneshot::Sender<Result<()>>,
-    submitted: Instant,
     read_cancel: Option<CancellationToken>,
 }
 
 pub(super) struct Port {
-    tx: mpsc::Sender<Work>,
+    tx: mpsc::UnboundedSender<Work>,
     stop: CancellationToken,
     kind: Kind,
     readiness: DatabaseReadiness,
@@ -70,18 +67,12 @@ impl Database for Port {
         let read_cancel = (self.kind == Kind::UsageReads).then(|| cancel.child_token());
         let _cancel_on_drop = read_cancel.clone().map(CancellationToken::drop_guard);
         self.tx
-            .try_send(Work {
+            .send(Work {
                 job,
                 reply,
-                submitted: Instant::now(),
                 read_cancel,
             })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    GatewayError::new(ErrorKind::Overloaded, "SQLite queue is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => closed(),
-            })?;
+            .map_err(|_| closed())?;
         result.await.map_err(|_| {
             GatewayError::new(
                 ErrorKind::WriteUncertain,
@@ -126,7 +117,7 @@ pub(super) fn start(
     stop: CancellationToken,
     close_order: CloseOrder,
 ) -> Result<(Arc<Port>, Thread, oneshot::Receiver<()>)> {
-    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (tx, rx) = mpsc::unbounded_channel();
     let (ready, started) = oneshot::channel();
     let readiness = DatabaseReadiness {
         ready: Arc::new(AtomicBool::new(false)),
@@ -251,7 +242,7 @@ impl Worker {
 
     fn run(
         &self,
-        mut rx: mpsc::Receiver<Work>,
+        mut rx: mpsc::UnboundedReceiver<Work>,
         ready: oneshot::Sender<()>,
         close_order: CloseOrder,
     ) -> Result<()> {
@@ -276,7 +267,7 @@ impl Worker {
             }
             rx.recv().await
         }) {
-            let result = self.execute(&mut state, work.job, work.submitted, work.read_cancel);
+            let result = self.execute(&mut state, work.job, work.read_cancel);
             if let Err(Err(error)) = work.reply.send(result)
                 && error.kind != ErrorKind::Cancelled
             {
@@ -315,7 +306,6 @@ impl Worker {
         &self,
         state: &mut State,
         job: SqliteJob,
-        submitted: Instant,
         read_cancel: Option<CancellationToken>,
     ) -> Result<()> {
         if self.stop.is_cancelled() {
@@ -327,12 +317,6 @@ impl Worker {
         }
         if let Some(cancel) = &read_cancel {
             check_cancelled(cancel)?;
-        }
-        if self.kind != Kind::Memory && submitted.elapsed() >= MAIN_QUEUE_WAIT {
-            return Err(GatewayError::new(
-                ErrorKind::TimedOut,
-                "SQLite job expired in the queue before it started",
-            ));
         }
         state.execute(self, job, read_cancel)
     }

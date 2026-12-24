@@ -260,13 +260,13 @@ async fn startup_never_enters_linked_archive_and_reaps_spill_orphans_through_con
 }
 
 #[tokio::test]
-async fn history_fd_budget_releases_paused_readers() {
+async fn paused_readers_do_not_reject_other_readers() {
     let (_temp, _paths, storage, cancel) = fixture().await;
     let session = storage.file.claim("many", &cancel).await.unwrap();
     let log = storage.file.open_log(&session, &cancel).await.unwrap();
     log.append(vec![row("first")], &cancel).await.unwrap();
     let mut paused = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..65 {
         paused.push(
             storage
                 .history
@@ -276,16 +276,16 @@ async fn history_fd_budget_releases_paused_readers() {
                 .unwrap(),
         );
     }
-    assert_eq!(
-        log.records(cancel.clone()).await.err().unwrap().kind,
-        ErrorKind::Overloaded
-    );
-    paused.pop();
     let stream = log.records(cancel.clone()).await.unwrap();
     assert_eq!(
         stream.try_collect::<Vec<_>>().await.unwrap(),
         [row("first")]
     );
+    for cursor in &mut paused {
+        let batch = cursor.read(128, 1, &cancel).await.unwrap();
+        assert!(batch.eof);
+        assert_eq!(batch.lines[0].record, Some(row("first")));
+    }
     drop(paused);
     assert!(
         storage

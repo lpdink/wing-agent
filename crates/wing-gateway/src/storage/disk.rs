@@ -430,73 +430,32 @@ pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
     image.then(|| "[image message]".into())
 }
 
-#[cfg(test)]
-pub fn history_payload(records: &[Document]) -> Result<Vec<u8>> {
-    Ok(encode_history(records, None)?.bytes)
-}
+pub(super) fn encode_history(records: &[Document]) -> Result<Vec<u8>> {
+    struct Encoder(Vec<u8>);
 
-pub(super) struct EncodedHistory {
-    bytes: Vec<u8>,
-    pub(super) budget: super::executor::ByteLease,
-}
-
-impl std::ops::Deref for EncodedHistory {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl EncodedHistory {
-    #[cfg(test)]
-    pub fn for_test(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            budget: super::executor::ByteLease::new(None),
-        }
-    }
-}
-
-pub(super) fn encode_history(
-    records: &[Document],
-    pool: Option<std::sync::Arc<tokio::sync::Semaphore>>,
-) -> Result<EncodedHistory> {
-    struct Encoder(EncodedHistory);
     impl Write for Encoder {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let size = self.0.bytes.len().saturating_add(bytes.len());
-            self.0.budget.reserve(size).map_err(io::Error::other)?;
-            if size > self.0.bytes.capacity() {
-                let capacity = size.div_ceil(64 * 1024) * (64 * 1024);
-                self.0
-                    .bytes
-                    .try_reserve_exact(capacity - self.0.bytes.len())
-                    .map_err(io::Error::other)?;
-            }
-            self.0.bytes.extend_from_slice(bytes);
+            self.0.try_reserve(bytes.len()).map_err(io::Error::other)?;
+            self.0.extend_from_slice(bytes);
             Ok(bytes.len())
         }
+
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let mut encoder = Encoder(EncodedHistory {
-        bytes: Vec::new(),
-        budget: super::executor::ByteLease::new(pool),
-    });
+
+    let mut encoder = Encoder(Vec::new());
     for record in records {
         serde_json::to_writer(&mut encoder, &crate::provider::token_count::Report(record))
             .map_err(|error| {
                 if error.is_io() {
-                    super::executor::overloaded()
+                    io(error.into())
                 } else {
                     invalid("cannot encode history batch")
                 }
             })?;
-        encoder
-            .write_all(b"\n")
-            .map_err(|_| super::executor::overloaded())?;
+        encoder.write_all(b"\n").map_err(io)?;
     }
     Ok(encoder.0)
 }

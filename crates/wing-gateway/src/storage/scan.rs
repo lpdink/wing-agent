@@ -39,8 +39,6 @@ pub(super) fn version_key(compressed: bool, frozen: bool, info: &Metadata) -> St
 pub(super) struct Snapshot {
     input: Input,
     pub version: HistoryVersion,
-    _descriptor: Option<tokio::sync::OwnedSemaphorePermit>,
-    line_budget: super::executor::ByteLease,
     frozen: bool,
     plain_snapshot: Option<(u64, Option<std::time::SystemTime>)>,
 }
@@ -86,8 +84,6 @@ impl Snapshot {
             }
             return Ok(Some(Self {
                 input: Input::Plain(BufReader::new(file)),
-                _descriptor: None,
-                line_budget: super::executor::ByteLease::new(None),
                 frozen,
                 plain_snapshot: Some((info.len(), info.modified().ok())),
                 version: HistoryVersion {
@@ -112,8 +108,6 @@ impl Snapshot {
         }
         Ok(Some(Self {
             input: Input::Gzip(BufReader::new(MultiGzDecoder::new(file))),
-            _descriptor: None,
-            line_budget: super::executor::ByteLease::new(None),
             frozen: true,
             plain_snapshot: None,
             version: HistoryVersion {
@@ -123,17 +117,6 @@ impl Snapshot {
                 compressed: true,
             },
         }))
-    }
-
-    pub fn admit(mut self, jobs: &Jobs) -> Result<Self> {
-        self._descriptor = Some(
-            jobs.readers
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| super::executor::overloaded())?,
-        );
-        self.line_budget = super::executor::ByteLease::new(Some(jobs.read_bytes.clone()));
-        Ok(self)
     }
 
     fn check_plain(&self) -> Result<()> {
@@ -214,7 +197,6 @@ fn take_piece(
     remaining: usize,
     line: &mut Vec<u8>,
     prefix: Option<&mut Prefix>,
-    budget: &mut super::executor::ByteLease,
 ) -> Result<(usize, bool)> {
     let chunk = reader.fill_buf().map_err(disk::io)?;
     let end = chunk.len().min(remaining);
@@ -226,12 +208,8 @@ fn take_piece(
             "JSONL record exceeds history reader limit",
         ));
     }
-    budget.reserve(line.len().saturating_add(count))?;
-    let size = line.len() + count;
-    if size > line.capacity() {
-        line.try_reserve_exact(size.div_ceil(STEP) * STEP - line.len())
-            .map_err(|_| super::executor::overloaded())?;
-    }
+    line.try_reserve(count)
+        .map_err(|error| disk::io(io::Error::other(error)))?;
     line.extend_from_slice(&chunk[..count]);
     if let Some(prefix) = prefix {
         prefix.update(&chunk[..count]);
@@ -273,7 +251,6 @@ impl RecordCursor {
                     available,
                     &mut self.line,
                     None,
-                    &mut self.snapshot.line_budget,
                 )?
             };
             if count == 0
@@ -313,7 +290,7 @@ pub(super) fn records(
     Box::pin(async_stream::try_stream! {
         loop {
             let mut state = cursor.clone().lock_owned().await;
-            let (items, eof) = jobs.background(&cancel, move || {
+            let (items, eof) = jobs.run(&cancel, move || {
                 let items = state.step(STEP)?;
                 Ok((items, state.eof))
             }).await?;
@@ -368,13 +345,13 @@ async fn entry_names(
     only_dirs: bool,
 ) -> Result<ResultStream<String>> {
     let entries = jobs
-        .background(&cancel, move || disk::directory_entries(&path))
+        .run(&cancel, move || disk::directory_entries(&path))
         .await?;
     let entries = Arc::new(Mutex::new(entries));
     Ok(Box::pin(async_stream::stream! {
         loop {
             let mut entries = entries.clone().lock_owned().await;
-            let batch = jobs.background(&cancel, move || {
+            let batch = jobs.run(&cancel, move || {
                 let mut names = Vec::new();
                 if let Some(iter) = entries.as_mut() {
                     for _ in 0..128 {
@@ -448,7 +425,6 @@ impl Cursor {
 
     fn begin(&mut self, checkpoint: HistoryCheckpoint) -> Result<()> {
         self.line = Vec::new();
-        self.snapshot.line_budget.release();
         self.prefix = Prefix::default();
         self.position = 0;
         self.verified = false;
@@ -482,23 +458,28 @@ impl Cursor {
         Ok(())
     }
 
-    fn verify_gzip(&mut self, budget: usize) -> Result<()> {
-        if budget == 0 {
-            return Ok(());
-        }
-        let mut buffer = vec![0; budget];
-        let size = self
-            .snapshot
-            .input
-            .reader()
-            .read(&mut buffer)
-            .map_err(disk::io)?;
-        if size > 0 {
+    fn verify_gzip(&mut self, mut budget: usize) -> Result<()> {
+        let mut buffer = vec![0; budget.min(STEP)];
+        while budget > 0 {
+            let limit = budget.min(buffer.len());
+            let size = self
+                .snapshot
+                .input
+                .reader()
+                .read(&mut buffer[..limit])
+                .map_err(disk::io)?;
+            if size == 0 {
+                return self.finish_gzip_verification();
+            }
             let needed = self.checkpoint.offset.saturating_sub(self.checked_gzip);
             self.prefix.update(&buffer[..size.min(needed as usize)]);
             self.checked_gzip += size as u64;
-            return Ok(());
+            budget -= size;
         }
+        Ok(())
+    }
+
+    fn finish_gzip_verification(&mut self) -> Result<()> {
         self.snapshot.check_gzip()?;
         if self.checked_gzip < self.checkpoint.offset {
             return Err(shrank());
@@ -515,7 +496,7 @@ impl Cursor {
     }
 
     fn read(&mut self, max_bytes: usize, max_lines: usize) -> Result<HistoryBatch> {
-        let mut budget = max_bytes.min(STEP);
+        let mut budget = max_bytes;
         let mut batch = HistoryBatch {
             lines: Vec::new(),
             eof: false,
@@ -531,8 +512,9 @@ impl Cursor {
             return Err(shrank());
         }
         if !self.verified {
-            let limit = (self.checkpoint.offset - self.position).min(budget as u64) as usize;
-            if limit > 0 {
+            while self.position < self.checkpoint.offset && budget > 0 {
+                let limit =
+                    (self.checkpoint.offset - self.position).min(budget.min(STEP) as u64) as usize;
                 let mut buffer = vec![0; limit];
                 let size = self
                     .snapshot
@@ -555,14 +537,13 @@ impl Cursor {
             self.check_prefix()?;
             self.verified = true;
         }
-        while budget > 0 && batch.lines.len() < max_lines.min(128) && self.position < upper {
+        while budget > 0 && batch.lines.len() < max_lines && self.position < upper {
             let remaining = (upper - self.position).min(budget as u64) as usize;
             let (size, end) = take_piece(
                 self.snapshot.input.reader(),
                 remaining,
                 &mut self.line,
                 Some(&mut self.prefix),
-                &mut self.snapshot.line_budget,
             )?;
             if size == 0 {
                 return Err(shrank());
@@ -682,7 +663,7 @@ impl HistoryReader for Reader {
             lineage: value.lineage.clone(),
         });
         // The cursor retains completed work until the polling caller actually receives it.
-        state = self.jobs.background(cancel, move || {
+        state = self.jobs.run(cancel, move || {
             if state.epoch != epoch {
                 state.epoch = epoch;
                 state.ready = None;

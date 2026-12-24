@@ -384,7 +384,7 @@ async fn compress_owned(
             let command = cancel.clone();
             let prepared = store
                 .jobs
-                .background(cancel, move || prepare(candidate, stop, command))
+                .run(cancel, move || prepare(candidate, stop, command))
                 .await?;
             let Some(prepared) = prepared else {
                 return Ok((0, 0));
@@ -399,8 +399,8 @@ async fn compress_owned(
                 })
                 .await;
             if let Some(path) = temporary {
-                match tokio::task::spawn_blocking(move || remove(&path)).await {
-                    Ok(Ok(())) => {}
+                match store.jobs.cleanup(move || remove(&path)).await {
+                    Ok(()) => {}
                     error => tracing::warn!(?error, "could not clean archive compression staging"),
                 }
             }

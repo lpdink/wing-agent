@@ -562,7 +562,7 @@ async fn rollback_and_uncertain_prefix_are_shared_by_separate_handles() {
                 let mut file = SyncFile::open(failing_path, actions);
                 disk::append(
                     &mut file,
-                    &disk::history_payload(&[row("failed")])?,
+                    &disk::encode_history(&[row("failed")])?,
                     &mut state.confirmed,
                 )
             })
@@ -578,7 +578,7 @@ async fn rollback_and_uncertain_prefix_are_shared_by_separate_handles() {
             let mut file = disk::regular(&recovery_path, true)?.unwrap();
             disk::append(
                 &mut file,
-                &disk::history_payload(&[row("after sync recovery")])?,
+                &disk::encode_history(&[row("after sync recovery")])?,
                 &mut state.confirmed,
             )
         })
@@ -592,7 +592,7 @@ async fn rollback_and_uncertain_prefix_are_shared_by_separate_handles() {
             file.fail_truncate = true;
             disk::append(
                 &mut file,
-                &disk::history_payload(&[row("physical but unconfirmed")])?,
+                &disk::encode_history(&[row("physical but unconfirmed")])?,
                 &mut state.confirmed,
             )
         })
@@ -619,7 +619,7 @@ async fn rollback_and_uncertain_prefix_are_shared_by_separate_handles() {
             let mut file = disk::regular(&path, true)?.unwrap();
             disk::append(
                 &mut file,
-                &disk::history_payload(&[row("fixed")])?,
+                &disk::encode_history(&[row("fixed")])?,
                 &mut state.confirmed,
             )
         })
@@ -659,7 +659,7 @@ async fn hung_fsync_does_not_hold_another_session_or_tokio_and_shutdown_drains()
                 );
                 disk::append(
                     &mut file,
-                    &disk::history_payload(&[row("persist despite cancelled waiter")])?,
+                    &disk::encode_history(&[row("persist despite cancelled waiter")])?,
                     &mut state.confirmed,
                 )
             })
@@ -673,7 +673,7 @@ async fn hung_fsync_does_not_hold_another_session_or_tokio_and_shutdown_drains()
     assert!(!blocker.is_finished());
     let stopped = CancellationToken::new();
     let mut pending = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..12 {
         let token = stopped.clone();
         let log = slow_log.clone();
         let mut future = Box::pin(async move {
@@ -683,26 +683,12 @@ async fn hung_fsync_does_not_hold_another_session_or_tokio_and_shutdown_drains()
         assert!(futures_util::poll!(future.as_mut()).is_pending());
         pending.push(future);
     }
-    assert_eq!(
-        slow_log
-            .append(vec![row("overflow")], &cancel)
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    let measured = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(2), async {
         fast_log.append(vec![row("fast")], &cancel).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(2)).await;
         assert_eq!(records(&*fast_log, &cancel).await, [row("fast")]);
     })
     .await
     .unwrap();
-    eprintln!(
-        "unrelated fsync, history read and Tokio timer completed in {:?} with target sync held",
-        measured.elapsed()
-    );
     let mut shutdown = Box::pin(crate::boundary::Shutdown::shutdown(&*jobs));
     assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
     release.send(()).unwrap();
@@ -1424,10 +1410,7 @@ async fn rejected_sid_capabilities_do_not_accumulate_lanes() {
     }
     let attempts = (0..32).map(|_| store.metadata(&active, &cancel));
     for result in futures_util::future::join_all(attempts).await {
-        match result {
-            Ok(value) => assert_eq!(value, Some(metadata("active"))),
-            Err(error) => assert_eq!(error.kind, ErrorKind::Overloaded),
-        }
+        assert_eq!(result.unwrap(), Some(metadata("active")));
     }
     assert_eq!(store.lane_count(), 1);
     storage.shutdown.shutdown().await.unwrap();
@@ -1717,3 +1700,6 @@ async fn timed_out_startup_cancels_and_waits_before_releasing_the_gate() {
 mod remaining;
 
 mod group;
+
+#[path = "tests/parity.rs"]
+mod parity;
