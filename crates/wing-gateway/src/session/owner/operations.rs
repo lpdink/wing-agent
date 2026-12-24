@@ -943,12 +943,6 @@ impl Core {
         if !live.state.lock().unwrap().compact_tool_update {
             return Ok(gate);
         }
-        let _waiter = live.gate.requests.try_acquire().map_err(|_| {
-            error(
-                ErrorKind::Overloaded,
-                "too many settings updates for this session",
-            )
-        })?;
         while live.state.lock().unwrap().compact_tool_update {
             drop(gate);
             tokio::select! {
@@ -1884,7 +1878,7 @@ impl Core {
     pub(super) fn notify_archive(&self, id: &str) {
         changed(&self.list, id);
         self.list
-            .publish(SessionListChange::ArchiveChanged, |_| 16, |_| true);
+            .publish(SessionListChange::ArchiveChanged, |_| true);
     }
 
     pub(super) async fn fork(

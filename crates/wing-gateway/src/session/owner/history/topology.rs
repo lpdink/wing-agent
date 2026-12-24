@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{error, str_field};
-use crate::session::owner::{live::document_size, projection};
+use crate::session::owner::projection;
 
 const TAIL_ROWS: usize = 17;
 
@@ -44,7 +44,6 @@ struct Node {
     parent: Option<String>,
     unzip: Option<String>,
     document: Option<Arc<Document>>,
-    replay_bytes: usize,
     last_message: Option<usize>,
     terminal: Option<Terminal>,
     terminal_parent: Option<String>,
@@ -61,7 +60,6 @@ struct Terminal {
 pub(super) struct PreparedRow {
     document: Arc<Document>,
     readable: bool,
-    replay_bytes: usize,
 }
 
 impl PreparedRow {
@@ -71,11 +69,9 @@ impl PreparedRow {
 
     pub(super) fn new(record: Document) -> Self {
         let readable = readable(&record);
-        let replay_bytes = payload_size(&record).saturating_mul(2);
         Self {
             document: Arc::new(record),
             readable,
-            replay_bytes,
         }
     }
 }
@@ -237,12 +233,6 @@ impl History {
             })
     }
 
-    pub(in crate::session::owner) fn replay_bytes(&self, tip: Option<&str>) -> usize {
-        let index = self.index.lock().unwrap();
-        tip.and_then(|id| index.visible(id))
-            .map_or(0, |node| node.replay_bytes)
-    }
-
     pub(in crate::session::owner) fn resolve_tip(
         &self,
         tip: Option<&str>,
@@ -341,11 +331,7 @@ impl History {
 
 impl Index {
     fn push(&mut self, row: PreparedRow) -> Option<String> {
-        let PreparedRow {
-            document,
-            readable,
-            replay_bytes,
-        } = row;
+        let PreparedRow { document, readable } = row;
         let record = document.as_ref();
         let id = valid_id(record, self);
         self.rows += 1;
@@ -364,9 +350,6 @@ impl Index {
                 .filter(|node| node.readable)
                 .and_then(|node| node.last_message)
         };
-        let replay_bytes = ancestor
-            .map_or(0, |node| node.replay_bytes)
-            .saturating_add(replay_bytes);
         let event = (readable && str_field(record, "role") == Some("event"))
             .then(|| str_field(record, "type"))
             .flatten();
@@ -424,7 +407,6 @@ impl Index {
                 parent,
                 unzip,
                 document: readable.then_some(document),
-                replay_bytes,
                 last_message,
                 terminal,
                 terminal_parent,
@@ -476,26 +458,6 @@ impl Index {
         chain.reverse();
         chain
     }
-}
-
-fn payload_size(record: &Document) -> usize {
-    fn heap(value: &Value) -> usize {
-        match value {
-            Value::Object(fields) => object_heap(fields),
-            Value::Array(items) => items.iter().map(|item| 32 + heap(item)).sum(),
-            Value::String(text) => text.capacity(),
-            _ => 0,
-        }
-    }
-    fn object_heap(fields: &Document) -> usize {
-        fields
-            .iter()
-            .map(|(key, value)| 80 + key.capacity() + heap(value))
-            .sum()
-    }
-    document_size(record)
-        .max(object_heap(record))
-        .saturating_add(256)
 }
 
 fn valid_id(record: &Document, index: &Index) -> Option<String> {

@@ -305,7 +305,7 @@ async fn composed_create_send_replay_and_cold_resume() {
 }
 
 #[tokio::test]
-async fn composed_failure_and_backpressure_remain_visible() {
+async fn composed_send_failure_and_slow_subscription_remain_visible() {
     let fixture = Fixture::new();
     let owner = fixture.sessions();
     let registry = Registry::new();
@@ -377,8 +377,20 @@ async fn composed_failure_and_backpressure_remain_visible() {
         assert_eq!(done.kind, "done");
         assert_eq!(done.request_id, request_id);
     }
-    assert_eq!(next(&mut slow).await.unwrap_err().kind, ErrorKind::Lagged);
-    assert!(slow.events.next().await.is_none());
+    for index in 0..18 {
+        let expected = if index == 0 {
+            "retry-this".to_owned()
+        } else {
+            format!("accepted-{index}")
+        };
+        assert_eq!(take(&mut slow, "delivered").await.request_id, expected);
+        assert_eq!(
+            take(&mut slow, "user_message_queued").await.request_id,
+            expected
+        );
+        assert_eq!(take(&mut slow, "done").await.request_id, expected);
+    }
+    drop(slow);
     assert_eq!(
         post(&good_app, "unsubscribe", json!({"session_id":sid}))
             .await
@@ -515,18 +527,11 @@ async fn composed_wake_retains_terminal_under_pressure_and_past_five_seconds() {
     };
     live.bus.publish(Audience::Session, ask(0)).unwrap();
     wake.started.notified().await;
-    for index in 1..=32 {
+    for index in 1..=40 {
         live.bus.publish(Audience::Session, ask(index)).unwrap();
     }
-    assert_eq!(
-        live.bus
-            .publish(Audience::Session, ask(33))
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    assert!(!live.state.lock().unwrap().asks.contains("ask-33"));
-    assert_eq!(wake.rejected.load(Ordering::Relaxed), 1);
+    assert!(live.state.lock().unwrap().asks.contains("ask-40"));
+    assert_eq!(wake.rejected.load(Ordering::Relaxed), 0);
     assert_eq!(
         post(
             &app,
@@ -575,13 +580,15 @@ async fn composed_wake_retains_terminal_under_pressure_and_past_five_seconds() {
         .unwrap()
         .unwrap();
     let signals = wake.completed.lock().unwrap();
-    assert_eq!(signals.len(), 2);
-    let WakeSignal::Ask(first) = &signals[0] else {
-        panic!("first wake was not the original Ask");
-    };
-    assert_eq!(first.fields["tool_call_id"], "ask-0");
-    assert_eq!(first.fields["questions"][0]["text"], "original");
-    let WakeSignal::TurnResult(last) = &signals[1] else {
+    assert_eq!(signals.len(), 42);
+    for (index, signal) in signals[..41].iter().enumerate() {
+        let WakeSignal::Ask(ask) = signal else {
+            panic!("expected Ask {index}")
+        };
+        assert_eq!(ask.fields["tool_call_id"], format!("ask-{index}"));
+        assert_eq!(ask.fields["questions"][0]["text"], "original");
+    }
+    let WakeSignal::TurnResult(last) = &signals[41] else {
         panic!("terminal wake was not handed off");
     };
     assert_eq!(last.request_id, "retained");
@@ -608,7 +615,7 @@ async fn composed_shutdown_cancels_stalled_wake_admission_and_drains_original_qu
         );
     }
     let live = owner.core.live("stalled").unwrap();
-    for i in 0..=32 {
+    for i in 0..=40 {
         live.bus
             .publish(
                 Audience::Session,

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -9,7 +9,7 @@ use chrono::{Local, Timelike};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, OnceCell, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -30,28 +30,18 @@ use super::{
     history::{History, ObservedLog},
     metadata::{default_usage, object, str_field},
     projection::{AgentView, Snapshot},
-    stream::Hub,
+    stream::{Hub, inline_clone},
 };
 use crate::session::{
     api::SessionListChange,
-    http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes, event_resident_bytes_bounded},
+    http::budget::event_resident_bytes_bounded,
     wake_write::{Attempt, WakeWrite},
 };
 
-const INBOX_ITEMS: usize = 64;
-// A valid 16 MiB HTTP envelope can contain nearly that much ordinary input.
-const INBOX_BYTES: usize = 16 * 1024 * 1024;
-const INBOX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
-static INBOX_BUDGET: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(INBOX_TOTAL_BYTES)));
 const RECENT_IDS: usize = 1024;
-const SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
-const TOOL_TIMING_ITEMS: usize = 256;
 const INLINE_EVENT_VISITS: usize = 128;
 const INLINE_SNAPSHOT_BYTES: usize = 16 * 1024;
-const EVENT_WORK_TIMEOUT: Duration = Duration::from_secs(2);
-static EVENT_WORKERS: LazyLock<Arc<EventWorkers>> = LazyLock::new(|| Arc::new(EventWorkers::new()));
 pub(super) const UNCONFIRMED_TURN: &str = "error_during_execution";
 
 pub(super) type ListHub = Hub<SessionListChange, ()>;
@@ -85,16 +75,12 @@ pub(super) struct State {
     pub(super) history: Arc<History>,
     pub(super) tip: Option<String>,
     pub(super) queue: VecDeque<InboundMessage>,
-    pub(super) pending: IndexMap<String, (Arc<Document>, usize)>,
-    pending_charges: IndexMap<String, InputCharge>,
-    pending_bytes: usize,
-    pending_wire_bytes: usize,
+    pub(super) pending: IndexMap<String, Arc<Document>>,
+    pending_inputs: IndexMap<String, PendingInput>,
     pub(super) preparing: Vec<String>,
     pub(super) steering: bool,
     pub(super) steer_rejection: Option<(ErrorKind, String)>,
     admitting: IndexSet<String>,
-    input_reservations: IndexMap<String, InputCharge>,
-    inbox_budget: Arc<Semaphore>,
     pub(super) history_cut: Option<Option<String>>,
     pub(super) sanitize_history: bool,
     pub(super) idle_interrupts: usize,
@@ -106,8 +92,6 @@ pub(super) struct State {
     pub(super) text: StreamText,
     pub(super) reasoning: StreamText,
     pub(super) assistant: Option<Arc<AssistantDraft>>,
-    live_bytes: usize,
-    pub(super) snapshot_overflow: bool,
     pub(super) tools: IndexMap<Arc<str>, ToolDraft>,
     pub(super) timings: Document,
     timing_started: IndexMap<String, TimingClock>,
@@ -197,15 +181,11 @@ impl State {
             tip,
             queue: VecDeque::new(),
             pending: IndexMap::new(),
-            pending_charges: IndexMap::new(),
-            pending_bytes: 0,
-            pending_wire_bytes: 0,
+            pending_inputs: IndexMap::new(),
             preparing: Vec::new(),
             steering: false,
             steer_rejection: None,
             admitting: IndexSet::new(),
-            input_reservations: IndexMap::new(),
-            inbox_budget: INBOX_BUDGET.clone(),
             history_cut: None,
             sanitize_history: false,
             idle_interrupts: 0,
@@ -217,8 +197,6 @@ impl State {
             text: StreamText::default(),
             reasoning: StreamText::default(),
             assistant: None,
-            live_bytes: 0,
-            snapshot_overflow: false,
             tools: IndexMap::new(),
             timings: Document::new(),
             timing_started: IndexMap::new(),
@@ -244,12 +222,11 @@ impl State {
         }
     }
 
-    fn observe_tool(&mut self, event: &Arc<Event>, id: Arc<str>, bytes: usize) {
+    fn observe_tool(&mut self, event: &Arc<Event>, id: Arc<str>) {
         if self
             .assistant
             .as_ref()
             .is_some_and(|draft| draft.tools.contains(&id))
-            || !self.reserve_snapshot(bytes)
         {
             return;
         }
@@ -265,18 +242,6 @@ impl State {
             draft.args = Some(event.clone());
             draft.is_final = true;
         }
-    }
-
-    pub(super) fn snapshot_bytes(&self, replay: bool) -> usize {
-        let replay_bytes = if replay {
-            self.history.replay_bytes(self.tip.as_deref())
-        } else {
-            0
-        };
-        self.pending_wire_bytes
-            .saturating_add(self.live_bytes)
-            .saturating_add(replay_bytes)
-            .saturating_add(1024)
     }
 
     pub(super) fn status(&self) -> SessionStatus {
@@ -325,7 +290,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn preflight(&mut self, message: &InboundMessage) -> Result<()> {
+    pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
         if self.replacing {
             return Err(error(
@@ -333,38 +298,7 @@ impl State {
                 "session agent is being replaced",
             ));
         }
-        self.check_request_id(&message.context.request_id)?;
-        let bytes = input_size(message);
-        if self.pending.len() >= INBOX_ITEMS
-            || self.pending_bytes.saturating_add(bytes) > INBOX_BYTES
-        {
-            return Err(error(ErrorKind::Overloaded, "session inbox is full"));
-        }
-        let reserve = bytes
-            .saturating_mul(2)
-            .saturating_add(message.media.len().saturating_mul(512))
-            .saturating_add(1024);
-        let exhausted = || {
-            error(
-                ErrorKind::Overloaded,
-                "gateway session inbox capacity is exhausted",
-            )
-        };
-        let lease = self
-            .inbox_budget
-            .clone()
-            .try_acquire_many_owned(u32::try_from(reserve).map_err(|_| exhausted())?)
-            .map_err(|_| exhausted())?;
-        self.input_reservations.insert(
-            message.context.request_id.clone(),
-            InputCharge {
-                bytes,
-                wire_bytes: 0,
-                wake: None,
-                _lease: lease,
-            },
-        );
-        Ok(())
+        self.check_request_id(&message.context.request_id)
     }
 
     #[cfg(test)]
@@ -379,36 +313,28 @@ impl State {
         view: PendingView,
     ) -> Option<Publication> {
         let id = message.context.request_id.clone();
-        let mut charge = self
-            .input_reservations
-            .shift_remove(&id)
-            .expect("session input admission must hold an inbox reservation");
-        charge.wire_bytes = view.wire_bytes;
-        self.pending_bytes += charge.bytes;
-        self.pending_wire_bytes += view.wire_bytes;
-        self.pending
-            .insert(id.clone(), (view.snapshot, charge.bytes));
-        self.pending_charges.insert(id, charge);
+        self.pending.insert(id.clone(), view.snapshot);
+        self.pending_inputs.insert(id, PendingInput { wake: None });
         self.queue.push_back(message);
         view.event
     }
 
     fn settle_pending(&mut self, id: &str, outcome: Result<()>) {
         self.pending.shift_remove(id);
-        if let Some(charge) = self.pending_charges.shift_remove(id) {
-            self.pending_bytes -= charge.bytes;
-            self.pending_wire_bytes -= charge.wire_bytes;
-            if let Some(wake) = charge.wake {
-                let _ = wake.reply.send(outcome);
-            }
+        if let Some(wake) = self
+            .pending_inputs
+            .shift_remove(id)
+            .and_then(|input| input.wake)
+        {
+            let _ = wake.reply.send(outcome);
         }
     }
 
     fn cancel_queued_wake(&mut self, request: &str) -> bool {
         if self
-            .pending_charges
+            .pending_inputs
             .get(request)
-            .is_none_or(|charge| charge.wake.is_none())
+            .is_none_or(|input| input.wake.is_none())
         {
             return false;
         }
@@ -453,7 +379,7 @@ impl State {
     pub(super) fn begin_wake_writes(&self, ids: &[String]) -> Vec<Attempt> {
         ids.iter()
             .filter_map(|id| {
-                self.pending_charges
+                self.pending_inputs
                     .get(id)?
                     .wake
                     .as_ref()?
@@ -543,12 +469,6 @@ impl State {
         {
             return;
         }
-        if !self.timings.contains_key(id)
-            && (self.timings.len() >= TOOL_TIMING_ITEMS
-                || !self.reserve_snapshot(id.len().saturating_add(128)))
-        {
-            return;
-        }
         let elapsed_ms = timing
             .get("elapsed_ms")
             .and_then(Value::as_u64)
@@ -596,14 +516,6 @@ impl State {
         self.tools.clear();
         self.timings.clear();
         self.timing_started.clear();
-        self.live_bytes = 0;
-        self.snapshot_overflow = false;
-    }
-
-    fn reserve_snapshot(&mut self, bytes: usize) -> bool {
-        self.live_bytes = self.live_bytes.saturating_add(bytes);
-        self.snapshot_overflow |= self.live_bytes > SNAPSHOT_BYTES;
-        !self.snapshot_overflow
     }
 
     fn count(&mut self, key: &str, count: u64) {
@@ -720,10 +632,7 @@ impl StreamText {
     }
 }
 
-pub(super) struct InputCharge {
-    bytes: usize,
-    wire_bytes: usize,
-    _lease: OwnedSemaphorePermit,
+struct PendingInput {
     wake: Option<WakeInput>,
 }
 
@@ -736,7 +645,6 @@ struct WakeInput {
 pub(super) struct PendingView {
     snapshot: Arc<Document>,
     event: Option<Publication>,
-    wire_bytes: usize,
 }
 
 pub(super) fn pending_view(message: &InboundMessage, observed: bool) -> PendingView {
@@ -762,7 +670,6 @@ pub(super) fn pending_view(message: &InboundMessage, observed: bool) -> PendingV
         ))
     });
     PendingView {
-        wire_bytes: document_size(&view),
         snapshot: Arc::new(view),
         event,
     }
@@ -779,20 +686,6 @@ impl TimingClock {
             u64::try_from(now.duration_since(self.received).as_millis()).unwrap_or(u64::MAX),
         )
     }
-}
-
-fn input_size(message: &InboundMessage) -> usize {
-    message.content.len()
-        + message
-            .media
-            .iter()
-            .map(|media| {
-                std::mem::size_of_val(media)
-                    + media.id.len()
-                    + media.mime.len()
-                    + media.name.as_deref().map_or(0, str::len)
-            })
-            .sum::<usize>()
 }
 
 pub(super) struct InputClaim {
@@ -814,7 +707,6 @@ impl Drop for InputClaim {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
         state.admitting.shift_remove(&self.id);
-        state.input_reservations.shift_remove(&self.id);
     }
 }
 
@@ -917,9 +809,9 @@ impl Batch {
                 for item in self.messages.drain(..).rev() {
                     let id = &item.context.request_id;
                     if state
-                        .pending_charges
+                        .pending_inputs
                         .get(id)
-                        .and_then(|charge| charge.wake.as_ref())
+                        .and_then(|input| input.wake.as_ref())
                         .is_some_and(|wake| wake.cancel.is_cancelled())
                     {
                         state.settle_pending(
@@ -997,23 +889,19 @@ pub(super) enum Delivery {
 
 #[derive(Clone)]
 pub(super) enum Publication {
-    Event(Arc<Event>, usize),
-    Fenced(Arc<Event>, usize, Arc<str>),
+    Event(Arc<Event>, bool),
+    Fenced(Arc<Event>, bool, Arc<str>),
     Refresh(Arc<Refresh>),
 }
 
 impl Publication {
     pub(super) fn measure(event: Event) -> Self {
-        let bytes = event_resident_bytes(&event, MAX_RESIDENT_EVENT_BYTES)
-            .unwrap_or(MAX_RESIDENT_EVENT_BYTES + 1);
-        Self::Event(Arc::new(event), bytes)
+        Self::shared(Arc::new(event))
     }
 
-    pub(super) fn size(&self) -> usize {
-        match self {
-            Self::Event(_, bytes) | Self::Fenced(_, bytes, _) => *bytes,
-            Self::Refresh(refresh) => refresh.bytes,
-        }
+    fn shared(event: Arc<Event>) -> Self {
+        let inline = inline_clone(&event);
+        Self::Event(event, inline)
     }
 
     fn kind(&self) -> &str {
@@ -1029,7 +917,6 @@ pub(super) struct Refresh {
     snapshot: Arc<Snapshot>,
     agent: Option<AgentView>,
     pub(super) frame: OnceCell<Arc<Event>>,
-    bytes: usize,
 }
 
 impl Refresh {
@@ -1056,7 +943,7 @@ pub(super) struct Bus {
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
-    wake: mpsc::Sender<WakeHandoff>,
+    wake: mpsc::UnboundedSender<WakeHandoff>,
     wake_events: Arc<dyn WakeEvents>,
     ops: Option<Arc<crate::services::ops::Ops>>,
     database: Option<crate::storage::database::DatabaseReadiness>,
@@ -1064,15 +951,10 @@ pub(super) struct Bus {
     wake_rejection: Arc<OnceLock<Arc<dyn super::WakeRejection>>>,
     done_loss: Option<Arc<OnceLock<super::native::DoneLossReporter>>>,
     ask_epoch: Mutex<CancellationToken>,
-    event_workers: Arc<EventWorkers>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
-    hub.publish(
-        SessionListChange::Changed(id.into()),
-        |_| id.len() + 32,
-        |_| true,
-    );
+    hub.publish(SessionListChange::Changed(id.into()), |_| true);
 }
 
 impl Bus {
@@ -1085,14 +967,7 @@ impl Bus {
             self.unobserved(&event.kind);
             return;
         }
-        match self.measure_delivery(&event) {
-            Ok(bytes) => self.send_prepared(audience, Publication::Event(event, bytes)),
-            Err(err) => {
-                tracing::warn!(session_id = self.id, kind = event.kind, %err, "event preparation is overloaded");
-                self.subscribers
-                    .retire_matching(|filter| Self::accepts(filter, audience, &event.kind));
-            }
-        }
+        self.send_prepared(audience, Publication::shared(event));
     }
 
     pub(super) fn has_recipient(&self, audience: &Audience, kind: &str) -> bool {
@@ -1111,20 +986,6 @@ impl Bus {
         }
     }
 
-    fn measure_delivery(&self, event: &Event) -> Result<usize> {
-        let bytes = match event_resident_bytes_bounded(
-            event,
-            MAX_RESIDENT_EVENT_BYTES,
-            INLINE_EVENT_VISITS,
-        ) {
-            Ok(bytes) => bytes,
-            Err(()) => self
-                .event_workers
-                .run(|| event_resident_bytes(event, MAX_RESIDENT_EVENT_BYTES))?,
-        };
-        Ok(bytes.unwrap_or(MAX_RESIDENT_EVENT_BYTES + 1))
-    }
-
     pub(super) fn install_control(&self, control: super::native::InstalledControl) -> Control {
         let control = Arc::new(Mutex::new(control));
         self.control.get_or_init(|| control.clone()).clone()
@@ -1138,15 +999,11 @@ impl Bus {
             || AgentView::from(state.settings.tool_refs.clone()),
             |control| AgentView::capture(&control.lock().unwrap(), &state.settings),
         );
-        let bytes = state
-            .snapshot_bytes(true)
-            .saturating_add(agent.resident_bytes());
         let refresh = Arc::new(Refresh {
             event,
             snapshot: Arc::new(Snapshot::capture(state)),
             agent: Some(agent),
             frame: OnceCell::new(),
-            bytes,
         });
         self.send_prepared(audience, Publication::Refresh(refresh));
     }
@@ -1166,14 +1023,11 @@ impl Bus {
         // Queue the cut while State serializes stream updates; each subscriber offloads materialization.
         for kind in KINDS {
             let event = event(&self.id, request, kind, Document::new(), false);
-            let bytes = event_resident_bytes(&event, MAX_RESIDENT_EVENT_BYTES)
-                .unwrap_or(MAX_RESIDENT_EVENT_BYTES + 1);
             let refresh = Refresh {
                 event,
                 snapshot: snapshot.clone(),
                 agent: None,
                 frame: OnceCell::new(),
-                bytes,
             };
             self.send_prepared(&audience, Publication::Refresh(Arc::new(refresh)));
         }
@@ -1183,71 +1037,36 @@ impl Bus {
     pub(super) fn send_prepared(&self, audience: &Audience, publication: Publication) {
         let kind = publication.kind().to_owned();
         let started = Instant::now();
-        let rejected = self
-            .subscribers
-            .publish(publication, Publication::size, |filter| {
-                Self::accepts(filter, audience, &kind)
-            });
-        self.observe_publication(&kind, started, rejected);
+        self.subscribers
+            .publish(publication, |filter| Self::accepts(filter, audience, &kind));
+        self.observe_publication(&kind, started);
     }
 
     pub(super) fn unobserved(&self, kind: &str) {
-        self.observe_publication(kind, Instant::now(), 0);
+        self.observe_publication(kind, Instant::now());
     }
 
-    fn observe_publication(&self, kind: &str, started: Instant, rejected: u64) {
+    fn observe_publication(&self, kind: &str, started: Instant) {
         if let Some(ops) = &self.ops {
             ops.metrics.event_published(kind);
-            ops.metrics.event_fanout(started.elapsed(), rejected);
+            ops.metrics.event_fanout(started.elapsed(), 0);
         }
     }
 }
 
-struct EventWorkers {
-    slots: Semaphore,
-    waiters: Semaphore,
-}
-
-impl EventWorkers {
-    fn new() -> Self {
-        Self {
-            slots: Semaphore::new(2),
-            waiters: Semaphore::new(16),
+fn prepare_event<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(work))
         }
-    }
-
-    fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> Result<T> {
-        let overloaded = || error(ErrorKind::Overloaded, "session event preparation is busy");
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                if let Ok(_slot) = self.slots.try_acquire() {
-                    return Ok(tokio::task::block_in_place(work));
-                }
-                let _waiting = self.waiters.try_acquire().map_err(|_| overloaded())?;
-                tokio::task::block_in_place(|| {
-                    let _slot = handle
-                        .block_on(async {
-                            tokio::time::timeout(EVENT_WORK_TIMEOUT, self.slots.acquire()).await
-                        })
-                        .map_err(|_| overloaded())?
-                        .map_err(|_| overloaded())?;
-                    Ok(work())
-                })
-            }
-            Ok(_) => {
-                let _slot = self.slots.try_acquire().map_err(|_| overloaded())?;
-                std::thread::scope(|scope| scope.spawn(work).join())
-                    .map_err(|_| error(ErrorKind::Internal, "session event preparation failed"))
-            }
-            Err(_) => {
-                let _slot = self.slots.try_acquire().map_err(|_| overloaded())?;
-                Ok(work())
-            }
-        }
+        Ok(_) => std::thread::scope(|scope| scope.spawn(work).join())
+            .map_err(|_| error(ErrorKind::Internal, "session event preparation failed")),
+        Err(_) => Ok(work()),
     }
 }
 
-pub(super) fn json_string_bytes(text: &str) -> usize {
+#[cfg(test)]
+fn json_string_bytes(text: &str) -> usize {
     text.bytes().fold(2, |size, byte| {
         size + match byte {
             b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
@@ -1257,33 +1076,10 @@ pub(super) fn json_string_bytes(text: &str) -> usize {
     })
 }
 
-pub(super) fn document_size(doc: &Document) -> usize {
-    fn estimate(value: &Value) -> usize {
-        match value {
-            Value::String(text) => json_string_bytes(text),
-            Value::Object(doc) => document_size(doc),
-            Value::Array(values) => {
-                values
-                    .iter()
-                    .map(|value| estimate(value) + 1)
-                    .sum::<usize>()
-                    + 2
-            }
-            Value::Number(_) => 32,
-            Value::Bool(_) => 5,
-            Value::Null => 4,
-        }
-    }
-    doc.iter()
-        .map(|(key, value)| json_string_bytes(key) + 2 + estimate(value))
-        .sum::<usize>()
-        + 2
-}
-
 enum SnapshotChange {
     None,
-    Tool(Arc<str>, usize),
-    Assistant(Option<(Arc<AssistantDraft>, usize)>),
+    Tool(Arc<str>),
+    Assistant(Option<Arc<AssistantDraft>>),
     Stats(Arc<Document>),
 }
 
@@ -1291,7 +1087,7 @@ impl Bus {
     fn prepare_snapshot(&self, event: &Arc<Event>) -> Result<SnapshotChange> {
         let prepare = || match event.kind.as_str() {
             "tool_call" | "tool_call_stream" => str_field(&event.fields, "tool_call_id")
-                .map(|id| SnapshotChange::Tool(Arc::from(id), document_size(&event.fields)))
+                .map(|id| SnapshotChange::Tool(Arc::from(id)))
                 .unwrap_or(SnapshotChange::None),
             "assistant_turn" => {
                 let tools: BTreeSet<Arc<str>> = event
@@ -1304,14 +1100,10 @@ impl Bus {
                     .filter_map(|block| block.get("id").and_then(Value::as_str).map(Arc::from))
                     .collect();
                 SnapshotChange::Assistant((!tools.is_empty()).then(|| {
-                    let bytes = document_size(&event.fields);
-                    (
-                        Arc::new(AssistantDraft {
-                            event: event.clone(),
-                            tools,
-                        }),
-                        bytes,
-                    )
+                    Arc::new(AssistantDraft {
+                        event: event.clone(),
+                        tools,
+                    })
                 }))
             }
             "context_stats" => SnapshotChange::Stats(Arc::new(event.fields.clone())),
@@ -1343,7 +1135,7 @@ impl Bus {
         ) {
             Ok(prepare())
         } else {
-            self.event_workers.run(prepare)
+            prepare_event(prepare)
         }
     }
 }
@@ -1370,15 +1162,32 @@ impl AsideEvents {
 
 impl EventSink for AsideEvents {
     fn publish(&self, audience: Audience, event: Event) -> Result<()> {
-        if event.kind == "aside_done" {
-            let fence = self
-                .bus
-                .publish_event(audience, event, Some(&*self.connections))?;
-            *self.fence.lock().unwrap() = fence;
-            Ok(())
-        } else {
-            self.bus.publish(audience, event)
+        if event.kind != "aside_done" {
+            return self.bus.publish(audience, event);
         }
+        let request_id = event.request_id.clone();
+        let fence = match self
+            .bus
+            .publish_event(audience, event, Some(&*self.connections))
+        {
+            Ok(Some(fence)) => {
+                let session_id = self.bus.id.clone();
+                let receipt: DeliveryFence = Box::pin(async move {
+                    if let Err(err) = fence.await {
+                        tracing::warn!(%session_id, %request_id, %err, "Aside terminal delivery failed");
+                    }
+                    Ok(())
+                });
+                Some(receipt)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(session_id = %self.bus.id, %request_id, %err, "Aside terminal receipt unavailable");
+                None
+            }
+        };
+        *self.fence.lock().unwrap() = fence;
+        Ok(())
     }
 }
 
@@ -1398,20 +1207,8 @@ impl Bus {
         event.session_id = Some(self.id.clone());
         let event = Arc::new(event);
         let snapshot = self.prepare_snapshot(&event)?;
-        let mut bytes = None;
-        let (mut state, mut ask_epoch) = loop {
-            let epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
-            let state = self.state.lock().unwrap();
-            if bytes.is_some()
-                || event.kind == "llm_call_finished"
-                || !self.has_recipient(&audience, &event.kind)
-            {
-                break (state, epoch);
-            }
-            drop(state);
-            drop(epoch);
-            bytes = Some(self.measure_delivery(&event)?);
-        };
+        let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
+        let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
         if event.kind == "session_history_refreshed" && event.fields.is_empty() {
             state.clear_stream();
@@ -1419,53 +1216,45 @@ impl Bus {
             return Ok(None);
         }
         let status = state.status();
-        let ask = if let Some(epoch) = ask_epoch.as_mut() {
+        if let Some(epoch) = ask_epoch.as_mut() {
             let id = str_field(&event.fields, "tool_call_id")
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| error(ErrorKind::Internal, "Ask event missing tool_call_id"))?;
-            let slot = match self.wake.try_reserve() {
-                Ok(slot) => slot,
-                Err(err) => {
-                    let kind = match err {
-                        mpsc::error::TrySendError::Full(()) => ErrorKind::Overloaded,
-                        mpsc::error::TrySendError::Closed(()) => ErrorKind::Unavailable,
-                    };
-                    tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
-                    drop(state);
-                    epoch.cancel();
-                    **epoch = CancellationToken::new();
-                    let receipt = match self.wake_rejection.get() {
-                        Some(port) => port.rejected_ask(&event, kind),
-                        None => self.wake_events.report_rejected_ask(&self.id),
-                    };
-                    if let Err(err) = receipt {
-                        tracing::error!(session_id=self.id,%err,"could not settle rejected Ask with Wake");
-                    }
-                    return Err(error(kind, "Ask wake handoff unavailable"));
-                }
-            };
-            state.asks.insert(id.into());
-            Some((
-                slot,
-                WakeHandoff {
+            // Handoff cannot enter Wake while this publication holds the Ask epoch lock.
+            if self
+                .wake
+                .send(WakeHandoff {
                     event: event.clone(),
                     ask_epoch: Some((**epoch).clone()),
-                },
-            ))
-        } else {
-            None
-        };
+                })
+                .is_err()
+            {
+                let kind = ErrorKind::Unavailable;
+                tracing::error!(session_id = self.id, request_id = %event.request_id, tool_call_id = id, ?kind, "Ask rejected before publication: wake handoff unavailable");
+                drop(state);
+                epoch.cancel();
+                **epoch = CancellationToken::new();
+                let receipt = match self.wake_rejection.get() {
+                    Some(port) => port.rejected_ask(&event, kind),
+                    None => self.wake_events.report_rejected_ask(&self.id),
+                };
+                if let Err(err) = receipt {
+                    tracing::error!(session_id=self.id,%err,"could not settle rejected Ask with Wake");
+                }
+                return Err(error(kind, "Ask wake handoff unavailable"));
+            }
+            state.asks.insert(id.into());
+        }
         match snapshot {
             SnapshotChange::None => {}
-            SnapshotChange::Tool(id, bytes) => state.observe_tool(&event, id, bytes),
+            SnapshotChange::Tool(id) => state.observe_tool(&event, id),
             SnapshotChange::Assistant(draft) => {
                 state.clear_stream();
-                if let Some((draft, bytes)) = draft
+                if let Some(draft) = draft
                     && state
                         .active
                         .as_ref()
                         .is_some_and(|active| active.request == event.request_id)
-                    && state.reserve_snapshot(bytes)
                 {
                     state.assistant = Some(draft);
                 }
@@ -1484,16 +1273,12 @@ impl Bus {
                 }
             }
             "text" | "reasoning" => {
-                if let Some(delta) = str_field(&event.fields, "content")
-                    && state.reserve_snapshot(delta.len())
-                {
-                    let text = if event.kind == "text" {
-                        &mut state.text
-                    } else {
-                        &mut state.reasoning
-                    };
-                    text.append_event(&event, "content");
-                }
+                let text = if event.kind == "text" {
+                    &mut state.text
+                } else {
+                    &mut state.reasoning
+                };
+                text.append_event(&event, "content");
             }
             "tool_execution_timing" => state.observe_timing(&event),
             "user_message_accepted" => {
@@ -1557,32 +1342,29 @@ impl Bus {
                 .is_none_or(|database| database.is_ready());
             ops.observe_agent_event(&event, durable);
         }
-        let fence = if let Some(bytes) = bytes {
-            if let Some(connections) = connections {
-                let event = Arc::unwrap_or_clone(event);
-                let kind = event.kind.clone();
-                let started = Instant::now();
-                let (rejected, fence) =
-                    self.subscribers
-                        .publish_aside(event, bytes, connections, |filter| {
-                            Self::accepts(filter, &audience, &kind)
-                        });
-                self.observe_publication(&kind, started, rejected);
-                fence
-            } else {
-                self.send_prepared(&audience, Publication::Event(event, bytes));
-                Ok(None)
-            }
-        } else {
-            if event.kind != "llm_call_finished" {
-                self.unobserved(&event.kind);
-            }
-            Ok(None)
-        };
-        if let Some((slot, signal)) = ask {
-            slot.send(signal);
+        if event.kind == "llm_call_finished" {
+            return Ok(None);
         }
-        fence
+        if !self.has_recipient(&audience, &event.kind) {
+            self.unobserved(&event.kind);
+            return Ok(None);
+        }
+        if let Some(connections) = connections {
+            let inline = inline_clone(&event);
+            let event = Arc::unwrap_or_clone(event);
+            let kind = event.kind.clone();
+            let started = Instant::now();
+            let fence = self
+                .subscribers
+                .publish_aside(event, inline, connections, |filter| {
+                    Self::accepts(filter, &audience, &kind)
+                });
+            self.observe_publication(&kind, started);
+            fence
+        } else {
+            self.send_prepared(&audience, Publication::shared(event));
+            Ok(None)
+        }
     }
 }
 
@@ -1636,7 +1418,7 @@ impl Live {
         core: &super::Core,
         state: Arc<Mutex<State>>,
         id: String,
-        wake: mpsc::Sender<WakeHandoff>,
+        wake: mpsc::UnboundedSender<WakeHandoff>,
     ) -> Arc<Bus> {
         Arc::new(Bus {
             subscribers: Hub::default(),
@@ -1654,7 +1436,6 @@ impl Live {
             wake_rejection: core.wake_rejection.clone(),
             done_loss: core.native.as_ref().map(|native| native.done_loss.clone()),
             ask_epoch: Mutex::default(),
-            event_workers: EVENT_WORKERS.clone(),
         })
     }
 
@@ -1864,7 +1645,7 @@ impl Live {
                 .await;
             finished.cancel();
             if let Some(handoff) = signal
-                && let Err(rejected) = self.bus.wake.send(handoff).await
+                && let Err(rejected) = self.bus.wake.send(handoff)
             {
                 let result = rejected.0.event;
                 if let Some(report) = self.bus.done_loss.as_ref().and_then(|slot| slot.get())
@@ -1882,7 +1663,7 @@ impl Live {
     pub(super) async fn run_wake(
         self: Arc<Self>,
         wake: Arc<dyn WakeEvents>,
-        mut signals: mpsc::Receiver<WakeHandoff>,
+        mut signals: mpsc::UnboundedReceiver<WakeHandoff>,
     ) -> Result<()> {
         let mut closing_result = Ok(());
         loop {
@@ -1951,7 +1732,7 @@ impl Live {
     ) -> WakeCommit {
         let (reply, mut receipt) = oneshot::channel();
         state
-            .pending_charges
+            .pending_inputs
             .get_mut(request)
             .expect("Wake was queued before receipt installation")
             .wake = Some(WakeInput {
@@ -2570,7 +2351,7 @@ impl Live {
         } else {
             Ok(())
         };
-        self.bus.subscribers.close();
+        self.bus.subscribers.finish();
         let flush = if flush_usage {
             super::operations::flush(self).await
         } else {

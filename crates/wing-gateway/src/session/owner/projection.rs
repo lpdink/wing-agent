@@ -146,23 +146,6 @@ impl AgentView {
         Self::from(tools)
     }
 
-    pub(super) fn resident_bytes(&self) -> usize {
-        let tools = self.tools.iter().map(|tool| 32 + tool.len()).sum::<usize>();
-        self.resources.as_ref().map_or(tools, |resources| {
-            tools
-                .saturating_add(resources.system_prompt.len())
-                .saturating_add(resources.skills_info.len())
-                .saturating_add(
-                    resources
-                        .skills
-                        .iter()
-                        .chain(resources.rules.iter())
-                        .map(|entry| 32 + entry.len())
-                        .sum::<usize>(),
-                )
-        })
-    }
-
     fn skills(&self) -> &[String] {
         self.resources
             .as_ref()
@@ -261,12 +244,6 @@ impl Snapshot {
     }
     pub(super) fn capture_replay(state: &State, cancel: &CancellationToken) -> Result<Self> {
         check_projection_cancel(cancel)?;
-        if state.snapshot_overflow {
-            return Err(error(
-                ErrorKind::Overloaded,
-                "session live state snapshot is incomplete",
-            ));
-        }
         Ok(Self::capture(state))
     }
 
@@ -302,11 +279,7 @@ impl Snapshot {
                 .map(|(id, draft)| (id.clone(), draft.clone()))
                 .collect();
             cut.timings = state.timing_snapshot();
-            cut.pending = state
-                .pending
-                .values()
-                .map(|(value, _)| value.clone())
-                .collect();
+            cut.pending = state.pending.values().cloned().collect();
         }
         cut
     }

@@ -5,11 +5,11 @@ use super::*;
 use crate::session::owner::{live::event, metadata::object};
 
 #[tokio::test]
-async fn session_stream_allows_one_frameable_large_event_but_limits_backlog() {
+async fn session_stream_keeps_large_events_and_more_than_256_subscriptions() {
     let hub = Hub::<Publication, ()>::default();
-    let mut quick = hub.subscribe((), CancellationToken::new()).unwrap();
+    let mut last = hub.subscribe((), CancellationToken::new()).unwrap();
     let mut paused = hub.subscribe((), CancellationToken::new()).unwrap();
-    let publish = |kind, text: String| {
+    let publish = |kind, text: &str| {
         let value = event(
             "sid",
             "request",
@@ -17,71 +17,124 @@ async fn session_stream_allows_one_frameable_large_event_but_limits_backlog() {
             object(json!({"content":text})),
             false,
         );
-        hub.publish(Publication::measure(value), Publication::size, |_| true);
+        hub.publish(Publication::measure(value), |_| true);
     };
-    publish("delivered", String::new());
-    publish("text", "x".repeat(QUEUE_BYTES));
-    for expected in ["delivered", "text"] {
-        let Delivery::Event(event) = quick.next().await.unwrap().unwrap() else {
-            panic!("expected live event");
-        };
-        assert_eq!(event.kind, expected);
+    let body = "x".repeat(16 * 1024 * 1024);
+    publish("delivered", "");
+    publish("text", &body);
+    assert_eq!(next_event(&mut last).await.kind, "delivered");
+    assert!(next_event(&mut last).await.fields["content"].as_str() == Some(&body));
+    publish("text", &body);
+    publish("done", "tail");
+    assert!(next_event(&mut last).await.fields["content"].as_str() == Some(&body));
+    assert_eq!(next_event(&mut last).await.fields["content"], "tail");
+    assert_eq!(next_event(&mut paused).await.kind, "delivered");
+    for _ in 0..2 {
+        assert!(next_event(&mut paused).await.fields["content"].as_str() == Some(&body));
     }
-    publish("text", "x".repeat(QUEUE_BYTES));
+    assert_eq!(next_event(&mut paused).await.fields["content"], "tail");
+    let mut watchers: Vec<_> = (0..257)
+        .map(|_| hub.subscribe((), CancellationToken::new()).unwrap())
+        .collect();
+    publish("done", "all");
+    for watcher in &mut watchers {
+        assert_eq!(next_event(watcher).await.fields["content"], "all");
+    }
+    hub.close();
+    for watcher in &mut watchers {
+        assert!(watcher.next().await.is_none());
+    }
     assert_eq!(
-        paused.next().await.unwrap().err().unwrap().kind,
-        ErrorKind::Lagged
+        hub.subscribe((), CancellationToken::new())
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Unavailable
     );
-    assert!(paused.next().await.is_none());
-    assert!(quick.next().await.unwrap().is_ok());
-    let budget = Budget::default();
-    assert!(budget.reserve(LARGE_EVENT_BYTES + 1).is_none());
-    assert!(matches!(
-        budget.reserve(QUEUE_BYTES),
-        Some(Charge::Queued(_))
-    ));
-    assert!(budget.reserve(1).is_none());
-    assert!(matches!(
-        budget.reserve(LARGE_EVENT_BYTES),
-        Some(Charge::Large)
-    ));
 }
 
 #[tokio::test]
-async fn session_stream_skips_unobserved_work_and_keeps_order_across_shared_copies() {
+async fn internal_stream_finishes_after_delivering_an_event_above_the_old_resident_cap() {
+    let hub = Hub::<Publication, ()>::default();
+    let mut watch = hub.subscribe((), CancellationToken::new()).unwrap();
+    let len = 97 * 1024 * 1024;
+    let content = "x".repeat(len) + "tail";
+    let fields = [("content".into(), serde_json::Value::String(content))]
+        .into_iter()
+        .collect();
+    hub.publish(
+        Publication::measure(event("sid", "request", "text", fields, false)),
+        |_| true,
+    );
+    hub.finish();
+    let last = next_event(&mut watch).await;
+    let body = last.fields["content"].as_str().unwrap();
+    assert_eq!(body.len(), len + 4);
+    assert!(body.as_bytes()[..len].iter().all(|byte| *byte == b'x'));
+    assert_eq!(&body[len..], "tail");
+    assert!(watch.next().await.is_none());
+    assert_eq!(
+        hub.subscribe((), CancellationToken::new())
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn list_stream_keeps_order_per_filter_and_reports_explicit_retirement() {
     let hub = Hub::<SessionListChange, bool>::default();
     let mut quick = hub.subscribe(true, CancellationToken::new()).unwrap();
     let mut second = hub.subscribe(true, CancellationToken::new()).unwrap();
-    let _uninterested = hub.subscribe(false, CancellationToken::new()).unwrap();
-    assert_eq!(
-        hub.publish(
-            SessionListChange::Reset,
-            |_| panic!("no recipient"),
-            |_| false
-        ),
-        0
-    );
-    let id = "x".repeat(INLINE_CLONE_BYTES * 2);
-    assert_eq!(
-        hub.publish(
-            SessionListChange::Changed(id.clone()),
-            |_| id.len(),
-            |filter| *filter
-        ),
-        0
-    );
-    assert_eq!(
-        hub.publish(SessionListChange::Reset, |_| 0, |filter| *filter),
-        0
-    );
+    let mut uninterested = hub.subscribe(false, CancellationToken::new()).unwrap();
+    hub.publish(SessionListChange::Changed("one".into()), |filter| *filter);
+    hub.publish(SessionListChange::Reset, |filter| *filter);
     for stream in [&mut quick, &mut second] {
         assert!(
-            matches!(stream.next().await.unwrap().unwrap(), SessionListChange::Changed(received) if received == id)
+            matches!(stream.next().await.unwrap().unwrap(), SessionListChange::Changed(id) if id == "one")
         );
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
             SessionListChange::Reset
         ));
+    }
+    assert!(futures_util::poll!(uninterested.next()).is_pending());
+    hub.retire_matching(|filter| *filter);
+    for stream in [&mut quick, &mut second] {
+        assert_eq!(
+            stream.next().await.unwrap().err().unwrap().kind,
+            ErrorKind::Lagged
+        );
+        assert!(stream.next().await.is_none());
+    }
+    hub.publish(SessionListChange::Reset, |_| true);
+    assert!(matches!(
+        uninterested.next().await.unwrap().unwrap(),
+        SessionListChange::Reset
+    ));
+}
+
+#[tokio::test]
+async fn blocking_copy_enters_while_two_previous_copies_are_held() {
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let job = tokio::spawn(copy(move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap()
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        held.push((release, job));
+    }
+    for (n, (release, job)) in held.into_iter().enumerate() {
+        release.send(n).unwrap();
+        assert_eq!(job.await.unwrap().unwrap(), n);
     }
 }
 
@@ -166,7 +219,7 @@ fn watch(
     .unwrap()
 }
 
-fn terminal(hub: &Hub<Publication, Filter>, registry: &Receipts) -> (u64, Option<DeliveryFence>) {
+fn terminal(hub: &Hub<Publication, Filter>, registry: &Receipts) -> Option<DeliveryFence> {
     let one = event(
         "sid",
         "same-rid",
@@ -174,13 +227,13 @@ fn terminal(hub: &Hub<Publication, Filter>, registry: &Receipts) -> (u64, Option
         object(json!({"content":"answer"})),
         false,
     );
-    let (rejected, fence) = hub.publish_aside(one, 1024, registry, |filter| {
+    hub.publish_aside(one, true, registry, |filter| {
         filter
             .kinds
             .as_ref()
             .is_none_or(|kinds| kinds.contains("aside_done"))
-    });
-    (rejected, fence.unwrap())
+    })
+    .unwrap()
 }
 
 async fn next_event(stream: &mut ResultStream<Delivery>) -> Event {
@@ -205,7 +258,7 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
         Some("text"),
     );
     hub.activate_socket(&observer);
-    assert!(terminal(&hub, &registry).1.is_none());
+    assert!(terminal(&hub, &registry).is_none());
     assert!(registry.0.lock().unwrap().is_empty());
     assert!(
         !next_event(&mut staged)
@@ -225,25 +278,29 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
     let cancel = CancellationToken::new();
     let mut active = watch(&hub, Some(replacement.clone()), cancel.clone(), None);
     let full = socket("full");
-    let mut lagged = watch(&hub, Some(full.clone()), CancellationToken::new(), None);
+    let mut delayed = watch(&hub, Some(full.clone()), CancellationToken::new(), None);
     hub.activate_socket(&key);
     hub.activate_socket(&replacement);
     hub.activate_socket(&full);
-    for _ in 0..QUEUE_ITEMS {
+    for index in 0..130 {
         hub.publish(
-            Publication::measure(event("sid", "same-rid", "text", Default::default(), false)),
-            Publication::size,
+            Publication::measure(event(
+                "sid",
+                "same-rid",
+                "text",
+                object(json!({"index": index})),
+                false,
+            )),
             |filter| filter.client_id == "full",
         );
     }
-    let (rejected, first) = terminal(&hub, &registry);
-    assert_eq!(rejected, 1);
-    let mut first = first.unwrap();
-    let mut second = terminal(&hub, &registry).1.unwrap();
-    assert_eq!(
-        lagged.next().await.unwrap().err().unwrap().kind,
-        ErrorKind::Lagged
-    );
+    let mut first = terminal(&hub, &registry).unwrap();
+    let mut second = terminal(&hub, &registry).unwrap();
+    for index in 0..130 {
+        assert_eq!(next_event(&mut delayed).await.fields["index"], index);
+    }
+    assert_eq!(next_event(&mut delayed).await.fields[DELIVERY_FENCE], "0");
+    assert_eq!(next_event(&mut delayed).await.fields[DELIVERY_FENCE], "1");
     assert_eq!(next_event(&mut active).await.fields[DELIVERY_FENCE], "0");
     assert_eq!(next_event(&mut active).await.fields[DELIVERY_FENCE], "1");
     assert!(
@@ -261,13 +318,63 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
     assert!(futures_util::poll!(&mut first).is_pending());
     let receipts = std::mem::take(&mut *registry.0.lock().unwrap());
     let [(keys1, sent1), (keys2, sent2)] = <[_; 2]>::try_from(receipts).unwrap();
-    assert_eq!(keys1.as_slice(), std::slice::from_ref(&key.key));
-    assert_eq!(keys2, [key.key]);
+    for keys in [keys1, keys2] {
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&key.key));
+        assert!(keys.contains(&full.key));
+    }
     sent2.send(Ok(())).unwrap();
     assert!(futures_util::poll!(&mut first).is_pending());
     (&mut second).await.unwrap();
     cancel.cancel();
     assert_eq!(first.await.unwrap_err().kind, ErrorKind::Unavailable);
     assert!(sent1.is_closed());
-    assert!(terminal(&hub, &registry).1.is_none());
+    drop(delayed);
+    assert!(terminal(&hub, &registry).is_none());
+}
+
+#[tokio::test]
+async fn aside_transport_receipt_failure_preserves_the_completed_answer() {
+    use crate::boundary::Shutdown;
+
+    let f = super::super::tests::Fixture::new();
+    let owner = f.sessions();
+    f.create(&owner, "aside-receipt").await;
+    let bus = &owner.core.live("aside-receipt").unwrap().bus;
+    let registry = Arc::new(Receipts::default());
+    let binding = socket("watch");
+    let mut stream = watch(
+        &bus.subscribers,
+        Some(binding.clone()),
+        CancellationToken::new(),
+        None,
+    );
+    bus.subscribers.activate_socket(&binding);
+    let events = crate::session::owner::live::AsideEvents::new(bus.clone(), registry.clone());
+    for (id, kind) in [
+        ("disconnected", ErrorKind::Unavailable),
+        ("timeout", ErrorKind::TimedOut),
+    ] {
+        events
+            .publish(
+                Audience::Session,
+                event(
+                    "aside-receipt",
+                    id,
+                    "aside_done",
+                    object(json!({"content":"complete answer"})),
+                    false,
+                ),
+            )
+            .unwrap();
+        let terminal = next_event(&mut stream).await;
+        assert_eq!(terminal.request_id, id);
+        assert_eq!(terminal.fields["content"], "complete answer");
+        let (keys, sent) = registry.0.lock().unwrap().pop().unwrap();
+        assert_eq!(keys.as_slice(), std::slice::from_ref(&binding.key));
+        sent.send(Err(error(kind, "test observer transport failed")))
+            .unwrap();
+        events.take_fence().unwrap().await.unwrap();
+    }
+    owner.shutdown().await.unwrap();
 }

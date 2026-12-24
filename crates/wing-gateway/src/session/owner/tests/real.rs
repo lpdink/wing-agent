@@ -1256,6 +1256,7 @@ struct DreamObserver {
     calls: Arc<Mutex<Vec<&'static str>>>,
     idle: Arc<Notify>,
     interrupt_block: Arc<Mutex<Option<InterruptBlock>>>,
+    interrupt_entered: Arc<Notify>,
     snapshot: Mutex<Option<crate::session::DreamSnapshotSource>>,
     drain: Arc<Mutex<Option<Arc<Notify>>>>,
     draining: Arc<Notify>,
@@ -1275,6 +1276,7 @@ impl crate::session::DreamBridge for DreamObserver {
             calls: self.calls.clone(),
             idle: self.idle.clone(),
             interrupt_block: self.interrupt_block.clone(),
+            interrupt_entered: self.interrupt_entered.clone(),
             drain: self.drain.clone(),
             draining: self.draining.clone(),
             release_block: self.release_block.clone(),
@@ -1287,6 +1289,7 @@ struct DreamWatch {
     calls: Arc<Mutex<Vec<&'static str>>>,
     idle: Arc<Notify>,
     interrupt_block: Arc<Mutex<Option<InterruptBlock>>>,
+    interrupt_entered: Arc<Notify>,
     drain: Arc<Mutex<Option<Arc<Notify>>>>,
     draining: Arc<Notify>,
     release_block: Arc<Mutex<Option<InterruptBlock>>>,
@@ -1363,6 +1366,7 @@ impl crate::session::SessionDream for DreamWatch {
     }
     fn interrupting(&self) -> Box<dyn Send + '_> {
         self.calls.lock().unwrap().push("interrupting");
+        self.interrupt_entered.notify_one();
         Box::new(DreamInterrupt {
             calls: self.calls.clone(),
             block: self.interrupt_block.lock().unwrap().take(),
@@ -1436,24 +1440,28 @@ async fn installed_dream_uses_real_confirmed_tool_prefix_and_interrupt_lifetime(
             .kind,
         ErrorKind::HistoryChanged
     );
-    let requests = owner
-        .core
-        .requests
-        .clone()
-        .acquire_many_owned(256)
-        .await
-        .unwrap();
-    assert!(owner.install_dream(hook.clone()).is_err());
-    drop(requests);
-    let controls = owner
-        .core
-        .controls
-        .clone()
-        .acquire_many_owned(64)
-        .await
-        .unwrap();
-    assert!(owner.install_dream(hook.clone()).is_err());
-    drop(controls);
+    let (started, entered) = oneshot::channel();
+    let (release, waiting) = oneshot::channel();
+    let request = tokio::spawn({
+        let owner = owner.clone();
+        let cancel = f.cancel.clone();
+        async move {
+            owner
+                .job(&cancel, |_, _| async move {
+                    started.send(()).unwrap();
+                    waiting.await.unwrap();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    entered.await.unwrap();
+    assert_eq!(
+        owner.install_dream(hook.clone()).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    release.send(()).unwrap();
+    request.await.unwrap().unwrap();
     owner.install_dream(hook.clone()).unwrap();
     assert!(owner.install_dream(hook.clone()).is_err());
     let id = "dream-prefix";
@@ -3339,4 +3347,42 @@ async fn native_release_waits_for_terminal_append(
     assert!(owner.core.live(id).is_none());
     std::fs::remove_file("append-hold-target").unwrap();
     std::fs::remove_file("append-sync-entered").unwrap();
+}
+
+#[tokio::test]
+async fn independent_interrupt_jobs_enter_past_old_control_quota() {
+    let f = Fixture::new();
+    let owner = f.sessions();
+    let observer = Arc::new(DreamObserver::default());
+    owner.install_dream(observer.clone()).unwrap();
+    f.create(&owner, "controls").await;
+    let mut watch = f.sub(&owner, "controls", false).await;
+    let live = owner.core.live("controls").unwrap();
+    let held = live.gate.lock(&f.cancel).await.unwrap();
+    let mut inflight = tokio::task::JoinSet::new();
+    for _ in 0..65 {
+        let session = owner.clone();
+        let cancel = f.cancel.clone();
+        inflight.spawn(async move { session.interrupt("controls", &cancel).await });
+        super::repair::bounded(async {
+            tokio::select! {
+                () = observer.interrupt_entered.notified() => {},
+                early = inflight.join_next() => panic!("interrupt completed before release: {early:?}"),
+            }
+        }).await;
+    }
+    assert_eq!(live.state.lock().unwrap().idle_interrupts, 65);
+    drop(held);
+    while let Some(result) = inflight.join_next().await {
+        result.unwrap().unwrap();
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..65 {
+        let interrupted = take(&mut watch, "interrupted").await;
+        assert_eq!(interrupted.fields["dropped_request_ids"], json!([]));
+        assert!(interrupted.uuid.is_some());
+        assert!(seen.insert(interrupted.request_id));
+    }
+    assert_eq!(live.state.lock().unwrap().idle_interrupts, 0);
+    owner.shutdown().await.unwrap();
 }

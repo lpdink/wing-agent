@@ -527,6 +527,21 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
     let f = Fixture::new();
     let sessions = f.sessions();
     let id = "admission";
+    let unknown = format!("{}ท้าย", "x".repeat(128));
+    let rejected = sessions
+        .create(
+            CreateSession {
+                session_id: Some("unsupported-backend".into()),
+                backend: Some(unknown.clone()),
+                ..Default::default()
+            },
+            &f.cancel,
+        )
+        .await
+        .err()
+        .expect("unsupported backend must return an error");
+    assert_eq!(rejected.kind, ErrorKind::InvalidInput);
+    assert!(rejected.to_string().contains(&unknown));
     for request in [
         CreateSession {
             session_id: Some("/invalid".into()),
@@ -688,13 +703,6 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
             .unwrap(),
         WakeSessionState::Archived
     );
-    let gate = sessions.core.gate(id);
-    let held = gate.requests.acquire_many(16).await.unwrap();
-    assert_eq!(
-        gate.lock(&f.cancel).await.unwrap_err().kind,
-        ErrorKind::Overloaded
-    );
-    drop(held);
     let agent_owned = input("agent", "source", "from peer");
     f.create(&sessions, "agent").await;
     let mut watch = f.sub(&sessions, "agent", false).await;
@@ -713,21 +721,6 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
         "agent"
     );
     take(&mut watch, "done").await;
-    let permits = sessions
-        .core
-        .requests
-        .clone()
-        .acquire_many_owned(256)
-        .await
-        .unwrap();
-    assert_eq!(
-        f.send(&sessions, "another", "blocked", "saturation")
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    drop(permits);
     sessions.shutdown().await.unwrap();
     assert_eq!(
         f.send(&sessions, "another", "blocked", "shutdown")
@@ -1067,7 +1060,7 @@ struct BlockingAskWake {
     entered: Notify,
     done_entered: Notify,
     release: Notify,
-    accepted: Notify,
+    release_ask: Notify,
     order: Mutex<Vec<(String, Option<ErrorKind>)>>,
 }
 
@@ -1079,10 +1072,12 @@ impl WakeEvents for BlockingAskWake {
                 let call = event.fields["tool_call_id"].as_str().unwrap();
                 if call == "first" {
                     self.entered.notify_one();
-                    cancel.cancelled().await;
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "Ask cancelled")),
+                        () = self.release_ask.notified() => {},
+                    }
                 }
                 self.order.lock().unwrap().push((call.into(), None));
-                self.accepted.notify_one();
             }
             WakeSignal::TurnResult(_) => {
                 self.done_entered.notify_one();
@@ -1109,7 +1104,7 @@ impl crate::session::WakeRejection for BlockingAskWake {
 }
 
 #[tokio::test]
-async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
+async fn wake_handoff_drains_ordered_asks_past_old_capacity_and_reports_closed_receiver() {
     let f = Fixture::new();
     let wake = Arc::new(BlockingAskWake::default());
     let owner = f.sessions_with_wake(wake.clone());
@@ -1135,17 +1130,13 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
     };
     ask("first").unwrap();
     bounded(wake.entered.notified()).await;
-    for n in 0..32 {
+    for n in 0..40 {
         ask(&n.to_string()).unwrap();
     }
-    assert_eq!(ask("rejected").unwrap_err().kind, ErrorKind::Overloaded);
-    assert_eq!(
-        *wake.order.lock().unwrap(),
-        [("rejected".into(), Some(ErrorKind::Overloaded))]
-    );
+    assert!(wake.order.lock().unwrap().is_empty());
     let mut watch = f.sub(&owner, id, false).await;
     f.send(&owner, id, "ordinary", "ok").await.unwrap();
-    take(&mut watch, "done").await;
+    assert_eq!(take(&mut watch, "done").await.request_id, "ordinary");
     assert_eq!(
         owner.status(id, &f.cancel).await.unwrap().status,
         SessionStatus::Idle
@@ -1158,45 +1149,28 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
             will_run_again: true
         }
     );
+    wake.release_ask.notify_one();
     bounded(wake.done_entered.notified()).await;
-    ask("after-loss").unwrap();
-    wake.release.notify_one();
-    bounded(wake.accepted.notified()).await;
     assert_eq!(
         *wake.order.lock().unwrap(),
-        [
-            ("rejected".into(), Some(ErrorKind::Overloaded)),
-            ("after-loss".into(), None)
-        ]
+        std::iter::once("first".into())
+            .chain((0..40).map(|n| n.to_string()))
+            .map(|call| (call, None))
+            .collect::<Vec<_>>()
     );
-    live.bus
-        .publish(
-            Audience::Session,
-            event(
-                id,
-                "ask",
-                "ask_settled",
-                object(json!({"tool_call_id":"after-loss"})),
-                false,
-            ),
-        )
-        .unwrap();
-    assert_eq!(
-        WakeSessions::state(owner.as_ref(), id, &f.cancel)
-            .await
-            .unwrap(),
-        WakeSessionState::Live {
-            will_run_again: false
-        }
-    );
+    ask("after-loss").unwrap();
+    wake.release.notify_one();
     live.wake_stop.cancel();
     let worker = live.wake_worker.lock().unwrap().take().unwrap();
     bounded(worker).await.unwrap().unwrap();
     assert_eq!(ask("closed").unwrap_err().kind, ErrorKind::Unavailable);
-    assert_eq!(
-        wake.order.lock().unwrap().last(),
-        Some(&("closed".into(), Some(ErrorKind::Unavailable)))
-    );
+    {
+        let order = wake.order.lock().unwrap();
+        assert_eq!(order.len(), 43);
+        assert_eq!(order[41], ("after-loss".into(), None));
+        assert_eq!(order[42], ("closed".into(), Some(ErrorKind::Unavailable)));
+    }
+    assert!(!live.state.lock().unwrap().asks.contains("closed"));
     owner.shutdown().await.unwrap();
 }
 
@@ -1553,4 +1527,96 @@ async fn shared_refresh_deduplicates_confirmed_facts_in_each_subscription() {
     assert_eq!(next.kind, "text");
     assert_eq!(next.fields["content"], "live tail");
     sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_jobs_pass_old_request_and_control_counts_and_shutdown_drains_them() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    f.create(&sessions, "peer").await;
+    let (entered, mut admissions) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let mut jobs = tokio::task::JoinSet::new();
+    for index in 0..321 {
+        let owner = sessions.clone();
+        let cancel = f.cancel.clone();
+        let release = release.clone();
+        let entered = entered.clone();
+        jobs.spawn(async move {
+            owner
+                .job(&cancel, move |_, _| async move {
+                    entered.send(index).unwrap();
+                    release.cancelled().await;
+                    Ok(index)
+                })
+                .await
+        });
+    }
+    let mut started = Vec::new();
+    bounded(async {
+        for _ in 0..321 {
+            tokio::select! {
+                entry = admissions.recv() => started.push(entry.unwrap()),
+                early = jobs.join_next() => panic!("job completed before release: {early:?}"),
+            }
+        }
+    })
+    .await;
+    started.sort_unstable();
+    assert_eq!(started, (0..321).collect::<Vec<_>>());
+    let mut peer = f.sub(&sessions, "peer", false).await;
+    f.send(&sessions, "peer", "new-input", "still admitted")
+        .await
+        .unwrap();
+    assert_eq!(take(&mut peer, "done").await.request_id, "new-input");
+    sessions.interrupt("peer", &f.cancel).await.unwrap();
+    assert_eq!(
+        take(&mut peer, "interrupted").await.fields["dropped_request_ids"],
+        json!([])
+    );
+    let shutdown = sessions.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    assert_eq!(
+        f.send(&sessions, "peer", "too-late", "closed")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    release.cancel();
+    let mut completed = Vec::new();
+    while let Some(result) = jobs.join_next().await {
+        completed.push(result.unwrap().unwrap());
+    }
+    completed.sort_unstable();
+    assert_eq!(completed, started);
+    bounded(shutdown).await.unwrap();
+}
+
+#[tokio::test]
+async fn gate_serializes_past_old_waiter_count_and_unlinks_cancelled_requests() {
+    let f = Fixture::new();
+    let owner = f.sessions();
+    let gate = owner.core.gate("same-id");
+    let held = gate.lock(&f.cancel).await.unwrap();
+    let cancelled = f.cancel.child_token();
+    let removed = gate.lock(&cancelled);
+    tokio::pin!(removed);
+    assert!(futures_util::poll!(&mut removed).is_pending());
+    let mut waiters = Vec::new();
+    for _ in 0..20 {
+        let mut waiter = Box::pin(gate.lock(&f.cancel));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        waiters.push(waiter);
+    }
+    cancelled.cancel();
+    assert_eq!(removed.await.unwrap_err().kind, ErrorKind::Cancelled);
+    drop(held);
+    for mut waiter in waiters {
+        let guard = futures_util::poll!(&mut waiter);
+        assert!(matches!(guard, std::task::Poll::Ready(Ok(_))));
+        drop(guard);
+    }
+    owner.shutdown().await.unwrap();
 }

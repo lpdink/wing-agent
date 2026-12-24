@@ -21,7 +21,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc, watch};
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
@@ -69,15 +69,12 @@ struct Core {
     archives: TaskTracker,
     admission: Mutex<()>,
     shutdown: tokio::sync::Mutex<Option<String>>,
-    requests: Arc<Semaphore>,
-    controls: Arc<Semaphore>,
     #[cfg(test)]
     fork_cut: Mutex<Option<ForkCutGate>>,
 }
 
 struct Gate {
     serial: Arc<tokio::sync::Mutex<()>>,
-    requests: Semaphore,
     volatile_fence: Mutex<Option<StorageGeneration>>,
     fork_pending: Mutex<Option<PendingFork>>,
     move_uncertain: Mutex<Option<PendingMove>>,
@@ -137,10 +134,6 @@ impl Gate {
     }
 
     async fn lock(&self, cancel: &CancellationToken) -> Result<OwnedMutexGuard<()>> {
-        let _permit = self
-            .requests
-            .try_acquire()
-            .map_err(|_| error(ErrorKind::Overloaded, "too many requests for this session"))?;
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "session request cancelled")),
@@ -204,8 +197,6 @@ fn build(
             archives: TaskTracker::new(),
             admission: Mutex::new(()),
             shutdown: Default::default(),
-            requests: Arc::new(Semaphore::new(256)),
-            controls: Arc::new(Semaphore::new(64)),
             #[cfg(test)]
             fork_cut: Mutex::default(),
         }),
@@ -297,15 +288,6 @@ impl Sessions {
         cancel: &CancellationToken,
         operation: impl FnOnce(Arc<Core>, CancellationToken) -> F + Send + 'static,
     ) -> Result<T> {
-        self.admit(cancel, false, operation).await
-    }
-
-    async fn admit<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(
-        &self,
-        cancel: &CancellationToken,
-        control: bool,
-        operation: impl FnOnce(Arc<Core>, CancellationToken) -> F + Send + 'static,
-    ) -> Result<T> {
         let core = self.core.clone();
         let cancel = cancel.clone();
         let task = {
@@ -316,18 +298,8 @@ impl Sessions {
                     "session service is shutting down",
                 ));
             }
-            let permits = if control {
-                &core.controls
-            } else {
-                &core.requests
-            };
-            let permit = permits
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| error(ErrorKind::Overloaded, "session requests are saturated"))?;
             let worker = core.clone();
             core.jobs.spawn(crate::config::inherit_request(async move {
-                let _permit = permit;
                 operation(worker, cancel).await
             }))
         };
@@ -380,7 +352,6 @@ impl Core {
         }
         let gate = Arc::new(Gate {
             serial: Arc::default(),
-            requests: Semaphore::new(16),
             volatile_fence: Mutex::default(),
             fork_pending: Mutex::default(),
             move_uncertain: Default::default(),
@@ -686,7 +657,7 @@ impl Core {
             gate: gate.clone(),
             tracked,
         });
-        let (wake_tx, wake_rx) = mpsc::channel(32);
+        let (wake_tx, wake_rx) = mpsc::unbounded_channel();
         let bus = Live::bus(self, state.clone(), id.clone(), wake_tx);
         let session = || AgentSession {
             session_id: id.clone(),
@@ -932,10 +903,7 @@ impl Core {
             .stores()
             .into_iter()
             .find(|(name, _)| *name == backend)
-            .ok_or_else(|| {
-                let backend: String = backend.chars().take(128).collect();
-                invalid(format!("Unknown storage backend '{backend}'"))
-            })?;
+            .ok_or_else(|| invalid(format!("Unknown storage backend '{backend}'")))?;
         let template = config.template(request.template_name.as_deref())?;
         let tool_override = request
             .agent
@@ -1129,10 +1097,7 @@ impl Sessions {
         {
             return Err(invalid("invalid origin_session_id"));
         }
-        self.admit(
-            cancel,
-            message.tool_call_id.is_some(),
-            move |core, cancel| async move {
+        self.job(cancel, move |core, cancel| async move {
                 core.normalize_message(&mut message).await?;
                 if message.tool_call_id.is_some() {
                     return core.answer(message, &cancel).await.map(|()| None);
@@ -1216,14 +1181,13 @@ impl Sessions {
                 };
                 live.ready.notify_one();
                 Ok(receipt)
-            },
-        )
+        })
         .await
     }
 
     async fn interrupt_session(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
         let id = session_id.to_owned();
-        self.admit(cancel, true, move |core, cancel| async move {
+        self.job(cancel, move |core, cancel| async move {
             let live = core.require_live(&id, &cancel).await?;
             let dream;
             let (idle, controls, turn, dream_interrupt) = {
@@ -1667,7 +1631,7 @@ impl Sessions {
 
 impl Sessions {
     pub(crate) async fn stop_sessions(&self) -> Result<Option<crate::boundary::GatewayError>> {
-        use futures_util::{FutureExt, StreamExt};
+        use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
         let mut incomplete = self.core.shutdown.lock().await;
         if let Some(detail) = incomplete.as_ref() {
             return Err(error(ErrorKind::Internal, detail.clone()));
@@ -1680,13 +1644,15 @@ impl Sessions {
         self.core.list.close();
         self.core.jobs.wait().await;
         let sessions: Vec<_> = self.core.live.lock().unwrap().values().cloned().collect();
-        let mut closing = futures_util::stream::iter(sessions.into_iter().map(|live| async move {
-            let closed = std::panic::AssertUnwindSafe(live.close(true))
-                .catch_unwind()
-                .await;
-            (live, closed)
-        }))
-        .buffer_unordered(16);
+        let mut closing: FuturesUnordered<_> = sessions
+            .into_iter()
+            .map(|live| async move {
+                let closed = std::panic::AssertUnwindSafe(live.close(true))
+                    .catch_unwind()
+                    .await;
+                (live, closed)
+            })
+            .collect();
         let mut warning = None;
         while let Some((live, closed)) = closing.next().await {
             match closed {

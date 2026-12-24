@@ -3691,24 +3691,11 @@ async fn native_active_settings_and_template_switch(
     })
     .await
     .unwrap();
-    let available = live.gate.requests.available_permits();
-    let tagging = tokio::spawn({
-        let sessions = sessions.clone();
-        let cancel = cancel.child_token();
-        async move {
-            sessions
-                .tag(id, vec!["concurrent-tag".into()], Vec::new(), &cancel)
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while live.gate.requests.available_permits() == available {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!tagging.is_finished());
+    let held = live.gate.serial.lock().await;
+    let tagging = sessions.tag(id, vec!["concurrent-tag".into()], Vec::new(), cancel);
+    tokio::pin!(tagging);
+    assert!(futures_util::poll!(&mut tagging).is_pending());
+    drop(held);
     provider.1.store(false, Ordering::Release);
     finish_adopt.send(()).unwrap();
     let adopted = tokio::time::timeout(Duration::from_secs(5), adopting)
@@ -3717,7 +3704,7 @@ async fn native_active_settings_and_template_switch(
         .unwrap()
         .unwrap();
     assert_eq!(adopted, id);
-    tagging.await.unwrap().unwrap();
+    tagging.await.unwrap();
     event_of(&mut sub, "done").await;
     let info = sessions.info(id, cancel).await.unwrap();
     assert_eq!(info["model_id"], "two");
@@ -5055,4 +5042,39 @@ async fn session_reads_wait_for_their_sid_without_blocking_other_reads() {
         "Slow A"
     );
     f.finish(sessions).await;
+}
+
+#[tokio::test]
+async fn settings_waiters_release_the_gate_through_cancel_and_generation_change() {
+    let f = super::super::tests::Fixture::new();
+    let owner = f.sessions();
+    f.create(&owner, "settings-waiters").await;
+    let live = owner.core.live("settings-waiters").unwrap();
+    live.state.lock().unwrap().compact_tool_update = true;
+    let cancel = CancellationToken::new();
+    let mut waiters = Vec::new();
+    for _ in 0..20 {
+        let gate = live.gate.lock(&cancel).await.unwrap();
+        let mut waiter = Box::pin(owner.core.wait_for_settings_slot(&live, gate, &cancel));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        waiters.push(waiter);
+    }
+    assert_eq!(live.settings_changed.receiver_count(), 20);
+    let abandoned = cancel.child_token();
+    let gate = live.gate.lock(&abandoned).await.unwrap();
+    let abandoned_wait = owner.core.wait_for_settings_slot(&live, gate, &abandoned);
+    tokio::pin!(abandoned_wait);
+    assert!(futures_util::poll!(&mut abandoned_wait).is_pending());
+    abandoned.cancel();
+    assert_eq!(abandoned_wait.await.unwrap_err().kind, ErrorKind::Cancelled);
+    {
+        let _gate = live.gate.lock(&cancel).await.unwrap();
+        live.state.lock().unwrap().compact_tool_update = false;
+        live.settings_changed.send_replace(());
+    }
+    for waiter in waiters {
+        drop(waiter.await.unwrap());
+    }
+    assert_eq!(live.settings_changed.receiver_count(), 0);
+    owner.shutdown().await.unwrap();
 }

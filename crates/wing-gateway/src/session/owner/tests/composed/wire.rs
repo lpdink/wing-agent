@@ -583,7 +583,7 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
         .await;
     frame(&mut slow, "session_init").await;
     frame(&mut slow, "context_stats").await;
-    for _ in 0..150 {
+    for index in 0..150 {
         live.bus
             .publish(
                 Audience::Session,
@@ -591,14 +591,18 @@ async fn composed_real_registry_replay_pending_cut_and_slow_feed() {
                     "wire-turn",
                     "burst",
                     "text",
-                    object(json!({"content":"burst"})),
+                    object(json!({"content":format!("burst-{index}")})),
                     false,
                 ),
             )
             .unwrap();
     }
-    let close = timeout(WAIT, slow.next()).await.unwrap().unwrap().unwrap();
-    assert!(matches!(close, Message::Close(Some(frame)) if u16::from(frame.code) == 1011));
+    for index in 0..150 {
+        let text = frame(&mut slow, "text").await;
+        assert_eq!(text["request_id"], "burst");
+        assert_eq!(text["content"], format!("burst-{index}"));
+    }
+    slow.close(None).await.unwrap();
     assert_eq!(
         gateway
             .post(
@@ -1021,6 +1025,7 @@ async fn composed_session_long_json_events_preserve_live_order_and_other_session
         frame(peer, "session_init").await;
         frame(peer, "context_stats").await;
     }
+    let disconnect = fixture.cancel.child_token();
     let mut slow = owner
         .subscribe(
             SessionSubscription {
@@ -1029,7 +1034,7 @@ async fn composed_session_long_json_events_preserve_live_order_and_other_session
                 replay: false,
                 kinds: Some(["user_message_queued".into()].into_iter().collect()),
             },
-            fixture.cancel.child_token(),
+            disconnect.clone(),
         )
         .await
         .unwrap();
@@ -1070,7 +1075,18 @@ async fn composed_session_long_json_events_preserve_live_order_and_other_session
             assert_eq!(frame(&mut other, "done").await["request_id"], "unrelated");
         }
     }
-    assert_eq!(next(&mut slow).await.unwrap_err().kind, ErrorKind::Lagged);
+    for (index, content) in [
+        &ordinary, &escaped, &ordinary, &ordinary, &ordinary, &ordinary,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let queued = next(&mut slow).await.unwrap();
+        assert_eq!(queued.kind, "user_message_queued");
+        assert_eq!(queued.request_id, format!("send-{index}"));
+        assert!(queued.fields["content"].as_str() == Some(content));
+    }
+    disconnect.cancel();
     assert!(slow.events.next().await.is_none());
     gateway.bind("active", "long-input", false, whitelist).await;
     frame(&mut active, "session_init").await;
@@ -1208,6 +1224,161 @@ async fn missing_rewind_target_preserves_the_public_error_detail() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["detail"], "uuid \"absent\" not found");
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_inbox_accepts_past_64_and_commits_all_inputs_in_ack_order() {
+    let f = Fixture::new();
+    let owner = f.sessions();
+    let gateway = Gateway::start(&owner).await;
+    let id = "wire-deep-inbox";
+    assert_eq!(
+        gateway
+            .post("create", json!({"session_id":id}), "writer")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut peer = gateway.connect("watch", ADMIN).await.unwrap();
+    frame(&mut peer, "connected").await;
+    gateway
+        .bind(
+            "watch",
+            id,
+            false,
+            json!([
+                "delivered",
+                "user_message_queued",
+                "ask",
+                "ask_settled",
+                "turn_result",
+                "done"
+            ]),
+        )
+        .await;
+    frame(&mut peer, "session_init").await;
+    frame(&mut peer, "context_stats").await;
+    let send = |rid: String, text: String| {
+        gateway.post(
+            "send",
+            json!({"session_id":id,"request_id":rid,"content":text}),
+            "writer",
+        )
+    };
+    assert_eq!(send("hold".into(), "ask".into()).await.0, StatusCode::OK);
+    assert_eq!(frame(&mut peer, "delivered").await["request_id"], "hold");
+    assert_eq!(
+        frame(&mut peer, "user_message_queued").await["request_id"],
+        "hold"
+    );
+    assert_eq!(frame(&mut peer, "ask").await["tool_call_id"], "ask-1");
+    let (left, right) = tokio::join!(
+        send("same".into(), "shared".into()),
+        send("same".into(), "shared".into())
+    );
+    assert!(matches!(
+        (left.0, right.0),
+        (StatusCode::OK, StatusCode::BAD_REQUEST) | (StatusCode::BAD_REQUEST, StatusCode::OK)
+    ));
+    let mut inputs = vec![("same".into(), "shared".into())];
+    for n in 0..65 {
+        let rid = format!("queued-{n}");
+        let content = format!("input-{n} ✓");
+        let (status, ack) = send(rid.clone(), content.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(ack["request_id"], rid);
+        inputs.push((rid, content));
+    }
+    for (rid, content) in &inputs {
+        assert_eq!(&frame(&mut peer, "delivered").await["request_id"], rid);
+        let queued = frame(&mut peer, "user_message_queued").await;
+        assert_eq!(&queued["request_id"], rid);
+        assert_eq!(&queued["content"], content);
+    }
+    assert_eq!(gateway.post("send", json!({"session_id":id,"request_id":"answer","content":"continue","tool_call_id":"ask-1"}), "writer").await.0, StatusCode::OK);
+    assert_eq!(frame(&mut peer, "delivered").await["request_id"], "answer");
+    assert_eq!(frame(&mut peer, "ask_settled").await["answer"], "continue");
+    for rid in ["hold", "same"] {
+        let result = frame(&mut peer, "turn_result").await;
+        assert_eq!(result["request_id"], rid);
+        assert_eq!(result["result"], "reply ✓");
+        assert_eq!(frame(&mut peer, "done").await["request_id"], rid);
+    }
+    let history = owner.get(id, &f.cancel).await.unwrap();
+    let messages = history["messages"].as_array().unwrap();
+    let users: Vec<_> = messages
+        .iter()
+        .filter(|row| row["role"] == "user")
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0]["content"], "ask");
+    let expected = inputs
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(users[1]["content"], expected);
+    assert_eq!(
+        send("same".into(), "already committed".into()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    peer.close(None).await.unwrap();
+    gateway.end().await;
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_aside_keeps_its_answer_when_one_observer_generation_disappears() {
+    use crate::boundary::event::ConnectionRegistry;
+    let f = Fixture::new();
+    f.factory.emit_aside_done.store(true, Ordering::Relaxed);
+    let owner = f.sessions();
+    let gateway = Gateway::start(&owner).await;
+    let id = "aside-disconnect";
+    f.create(&owner, id).await;
+    let mut healthy = gateway.connect("healthy", ADMIN).await.unwrap();
+    let mut leaving = gateway.connect("leaving", ADMIN).await.unwrap();
+    for (client, peer) in [("healthy", &mut healthy), ("leaving", &mut leaving)] {
+        frame(peer, "connected").await;
+        gateway.bind(client, id, false, json!(["aside_done"])).await;
+        frame(peer, "session_init").await;
+        frame(peer, "context_stats").await;
+    }
+    let departing = gateway.registry.lookup("leaving").unwrap();
+    // Stage the stale cut that publication can see before transport detaches the old generation.
+    let (_cut, activate) = owner
+        .subscribe_session(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "leaving".into(),
+                replay: false,
+                kinds: Some(["aside_done".into()].into_iter().collect()),
+            },
+            Some(departing.key),
+            f.cancel.child_token(),
+        )
+        .await
+        .unwrap();
+    activate();
+    leaving.close(None).await.unwrap();
+    timeout(WAIT, departing.closed.cancelled()).await.unwrap();
+    let content = "complete answer ✓";
+    let (status, response) = gateway
+        .post(
+            "aside",
+            json!({"session_id":id,"request_id":"answer","content":content}),
+            "writer",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["request_id"], "answer");
+    assert_eq!(response["content"], content);
+    let terminal = frame(&mut healthy, "aside_done").await;
+    assert_eq!(terminal["request_id"], "answer");
+    assert_eq!(terminal["content"], content);
+    healthy.close(None).await.unwrap();
     gateway.end().await;
     owner.shutdown().await.unwrap();
 }
