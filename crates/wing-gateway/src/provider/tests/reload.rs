@@ -1117,10 +1117,19 @@ async fn ordered_retry_waits_for_ack_and_cancellation_settles_without_retrying()
         assert!(
             matches!(next_observed(&mut call).await.unwrap().unwrap(), ProviderFrame::Model(ModelFrame::Text(text)) if text == index.to_string())
         );
+        if index == 0 {
+            assert_eq!(call.progress.discarded_attempt(), None);
+            let snapshot = call.progress.snapshot();
+            assert!(
+                matches!(snapshot.blocks.as_slice(), [ContentBlock::Text(text)] if text == "0")
+            );
+        }
     }
     let ProviderFrame::Retry(delivery) = next_observed(&mut call).await.unwrap().unwrap() else {
         panic!("missing retry delivery");
     };
+    assert_eq!(call.progress.discarded_attempt(), Some(1));
+    assert_eq!(delivery.notice.attempt, 1);
     assert_eq!(provider.inflight()["test-provider"], 1);
     let mut independent = observed(&provider, "independent", CancellationToken::new()).await;
     assert_eq!(server.seen().await.body["model"], "independent");

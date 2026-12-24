@@ -337,7 +337,7 @@ impl Provider {
                     let streaming = request.stream;
                     let build_transport = transport.clone();
                     let (request, plan) = tracker.spawn_blocking(move || {
-                        let plan = MediaPlan::new(&request, &build_transport.config, policy);
+                        let plan = MediaPlan::new(&request, &build_transport, policy);
                         (request, plan)
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preflight task failed"))?;
                     let slots = media::load(&request, plan, &call_stop).await;

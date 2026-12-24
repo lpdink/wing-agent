@@ -182,11 +182,8 @@ async fn provider_base_loopback_and_sqlite_interop() {
         let admin = new_with_admin(snap.clone(), 1, None);
         let provider = admin.managed();
         let req = fixture_request(&model, media.clone());
-        let plan = MediaPlan::new(
-            &req,
-            &snap.config,
-            ImagePolicy::from_config(&snap.effective),
-        );
+        let transport = Transport::new(snap.config.clone(), "qwen-code", None).unwrap();
+        let plan = MediaPlan::new(&req, &transport, ImagePolicy::from_config(&snap.effective));
         let slots = media::load(&req, plan, &stop).await;
         let built = wire::build(req, &snap.config, slots).unwrap();
         assert_eq!(body(&built), fixture["protocols"][name]["body"]);

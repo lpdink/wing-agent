@@ -1235,3 +1235,156 @@ async fn superseded_automatic_build_follows_latest_before_leasing() {
         matches!(completed(&mut call).await.0.as_slice(), [ContentBlock::Text(text)] if text == "current snapshot")
     );
 }
+
+#[tokio::test]
+async fn image_max_bytes_preserves_wide_values_and_controls_real_request_media() {
+    let cases = [
+        (json!({}), None, true),
+        (json!({"image_max_bytes":null}), None, true),
+        (json!({"image_max_bytes":2}), Some(2), false),
+        (json!({"image_max_bytes":3}), Some(3), true),
+        (
+            json!({"image_max_bytes":1u64 << 63}),
+            Some(1u64 << 63),
+            true,
+        ),
+        (json!({"image_max_bytes":u64::MAX}), Some(u64::MAX), true),
+    ];
+    let mut server = Server::start(cases.iter().map(|_| final_text("image projection"))).await;
+    let reader = Arc::new(CountingMedia(AtomicUsize::new(0)));
+    let mut expected_reads = 0;
+    for (mut options, cap, sent_image) in cases {
+        options["image_delivery"] = json!("inline");
+        let config = config(&server.url(""), Protocol::OpenAi, options);
+        let transport = Transport::new(config.config.clone(), "qwen-code", None).unwrap();
+        assert_eq!(transport.image_max_bytes, cap);
+        let provider = managed(config);
+        let mut req = request(
+            "vision",
+            vec![user(
+                "image",
+                "probe",
+                vec![MediaRef {
+                    id: "picture".into(),
+                    mime: "image/png".into(),
+                    bytes: 3,
+                    width: 1,
+                    height: 1,
+                    name: None,
+                }],
+            )],
+        );
+        req.media = Some(reader.clone());
+        let mut call = start(&provider, req, CancellationToken::new()).await;
+        assert!(
+            matches!(completed(&mut call).await.0.as_slice(), [ContentBlock::Text(text)] if text == "image projection")
+        );
+        let body = server.seen().await.body;
+        let parts = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap()["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts[0]["text"], "probe");
+        if sent_image {
+            expected_reads += 1;
+            assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,cG5n");
+        } else {
+            assert!(
+                parts[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("per-image size limit")
+            );
+        }
+        assert_eq!(reader.0.load(Ordering::SeqCst), expected_reads);
+    }
+    for invalid in [json!(-1), json!(0), json!("3"), json!(1.5)] {
+        let cfg = config(
+            &server.url(""),
+            Protocol::OpenAi,
+            json!({"image_max_bytes":invalid}),
+        );
+        let error = validate_transport(cfg.config.clone(), "qwen-code")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.detail.contains("image_max_bytes"));
+    }
+    assert!(server.seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn deep_unknown_response_metadata_does_not_hide_consumed_fields_or_accept_bad_json() {
+    let depth = 512;
+    let deep = "[".repeat(depth) + "0" + &"]".repeat(depth);
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let sync = if protocol == Protocol::Anthropic {
+            format!(
+                r#"{{"metadata":{deep},"content":[{{"type":"text","text":"sync"}}],"usage":{{"input_tokens":19}}}}"#
+            )
+        } else {
+            format!(
+                r#"{{"metadata":{deep},"choices":[{{"message":{{"content":"sync"}}}}],"usage":{{"prompt_tokens":19}}}}"#
+            )
+        };
+        let stream = if protocol == Protocol::Anthropic {
+            vec![
+                format!(
+                    "data: {{\"type\":\"message_start\",\"message\":{{\"metadata\":{deep},\"usage\":{{\"input_tokens\":19}}}}}}\n\n"
+                ),
+                format!(
+                    "data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"stream\"}},\"metadata\":{deep}}}\n\n"
+                ),
+                event(json!({"type":"message_stop"})),
+            ]
+        } else {
+            vec![
+                format!(
+                    "data: {{\"metadata\":{deep},\"choices\":[{{\"delta\":{{\"content\":\"stream\"}}}}],\"usage\":{{\"prompt_tokens\":19}}}}\n\n"
+                ),
+                "data: [DONE]\n\n".into(),
+            ]
+        };
+        let invalid = sync.replacen(&deep, &deep.replacen('0', "invalid", 1), 1);
+        let wide_int = sync.replacen(&deep, &"9".repeat(4300), 1);
+        let excessive_int = wide_int.replacen(&"9".repeat(4300), &"9".repeat(4301), 1);
+        let as_sync = |text: String| Reply {
+            chunks: vec![text.into()],
+            ..Reply::json(Value::Null, 200)
+        };
+        let mut server = Server::start([
+            as_sync(sync),
+            Reply::sse(stream),
+            as_sync(wide_int),
+            as_sync(invalid),
+            as_sync(excessive_int),
+        ])
+        .await;
+        let provider = managed(config(&server.url(""), protocol, json!({"max_retries":0})));
+        for (stream, expected) in [(false, "sync"), (true, "stream"), (false, "sync")] {
+            let mut req = request(expected, vec![]);
+            req.stream = stream;
+            let mut call = start(&provider, req, CancellationToken::new()).await;
+            let (blocks, usage, _, _) = completed(&mut call).await;
+            assert!(matches!(blocks.as_slice(), [ContentBlock::Text(text)] if text == expected));
+            assert_eq!(usage.prompt_tokens, 19);
+            assert_eq!(server.seen().await.body["model"], expected);
+        }
+        for model in ["invalid", "oversized integer"] {
+            let mut req = request(model, vec![]);
+            req.stream = false;
+            let mut call = start(&provider, req, CancellationToken::new()).await;
+            assert!(
+                failure(&mut call)
+                    .await
+                    .detail
+                    .contains("invalid upstream JSON")
+            );
+            assert_eq!(server.seen().await.body["model"], model);
+        }
+    }
+}

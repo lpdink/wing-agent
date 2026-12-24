@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use serde::de::Error as _;
 use serde_json::{Value, value::RawValue};
 
-use super::token_count::TokenCount;
+use super::token_count::{MAX_DIGITS, TokenCount};
 
 use crate::boundary::{
     Document,
@@ -276,10 +276,16 @@ pub(super) fn parse_response(
     if result.is_ok() {
         return result;
     }
-    // Raw maps retain last-key selection when a protocol field needs its own decoder.
+    // Raw values validate skipped metadata without constructing its tree.
     let fields: RawObject<'_> = serde_json::from_str(raw)?;
+    if integer_literals(raw).any(|number| number.trim_start_matches('-').len() > MAX_DIGITS) {
+        return Err(serde_json::Error::custom(
+            "upstream JSON integer exceeds Python's decimal conversion limit",
+        ));
+    }
     fields
         .into_iter()
+        .filter(|(key, _)| response_field(key, anthropic, streaming))
         .map(|(key, value)| {
             let parsed = match key.as_str() {
                 "usage" if value.get().starts_with('{') => Ok(Value::Object(Document::new())),
@@ -287,6 +293,7 @@ pub(super) fn parse_response(
                     let message: RawObject<'_> = serde_json::from_str(value.get())?;
                     message
                         .into_iter()
+                        .filter(|(key, _)| matches!(key.as_str(), "usage" | "content"))
                         .map(|(key, raw)| {
                             let value = if key == "usage" && raw.get().starts_with('{') {
                                 Value::Object(Document::new())
@@ -313,6 +320,16 @@ pub(super) fn parse_response(
         })
         .collect::<serde_json::Result<Document>>()
         .map(Value::Object)
+}
+
+fn response_field(key: &str, anthropic: bool, streaming: bool) -> bool {
+    matches!(key, "usage" | "error" | "type" | "choices")
+        || (anthropic
+            && if streaming {
+                matches!(key, "message" | "index" | "content_block" | "delta")
+            } else {
+                matches!(key, "content" | "stop_reason")
+            })
 }
 
 #[derive(Default)]
@@ -412,40 +429,46 @@ fn parse_anthropic_block(block: &RawValue) -> serde_json::Result<Value> {
         .map(Value::Object)
 }
 
-fn oversized_integer(raw: &str) -> bool {
+fn integer_literals(raw: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut bytes = raw.bytes().enumerate().peekable();
-    while let Some((start, byte)) = bytes.next() {
-        match byte {
-            b'"' => quoted = !quoted,
-            b'\\' if quoted => {
-                bytes.next();
-            }
-            b'-' | b'0'..=b'9' if !quoted => {
-                let mut end = start + 1;
-                while let Some(&(offset, part)) = bytes.peek() {
-                    if !matches!(part, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-                        break;
-                    }
+    std::iter::from_fn(move || {
+        while let Some((start, byte)) = bytes.next() {
+            match byte {
+                b'"' => quoted = !quoted,
+                b'\\' if quoted => {
                     bytes.next();
-                    end = offset + 1;
                 }
-                let number = &raw[start..end];
-                if number.len() >= 19 && !number.contains(['e', 'E', '.']) {
-                    let fits = if byte == b'-' {
-                        number.parse::<i64>().is_ok()
-                    } else {
-                        number.parse::<u64>().is_ok()
-                    };
-                    if !fits {
-                        return true;
+                b'-' | b'0'..=b'9' if !quoted => {
+                    let mut end = start + 1;
+                    while let Some(&(offset, part)) = bytes.peek() {
+                        if !matches!(part, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                            break;
+                        }
+                        bytes.next();
+                        end = offset + 1;
+                    }
+                    let number = &raw[start..end];
+                    if !number.contains(['e', 'E', '.']) {
+                        return Some(number);
                     }
                 }
+                _ => (),
             }
-            _ => (),
         }
-    }
-    false
+        None
+    })
+}
+
+fn oversized_integer(raw: &str) -> bool {
+    integer_literals(raw).any(|number| {
+        number.len() >= 19
+            && if number.starts_with('-') {
+                number.parse::<i64>().is_err()
+            } else {
+                number.parse::<u64>().is_err()
+            }
+    })
 }
 
 fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {

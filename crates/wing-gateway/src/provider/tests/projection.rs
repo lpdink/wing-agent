@@ -60,11 +60,8 @@ fn tool(id: &str, text: &str, media: Vec<MediaRef>) -> ModelMessage {
 }
 
 async fn payload(req: ModelRequest, snap: &Snap) -> Payload {
-    let plan = MediaPlan::new(
-        &req,
-        &snap.config,
-        ImagePolicy::from_config(&snap.effective),
-    );
+    let transport = Transport::new(snap.config.clone(), "qwen-code", None).unwrap();
+    let plan = MediaPlan::new(&req, &transport, ImagePolicy::from_config(&snap.effective));
     let slots = media::load(&req, plan, &CancellationToken::new()).await;
     wire::build(req, &snap.config, slots).unwrap()
 }

@@ -4,9 +4,10 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::boundary::{
-    CancellationToken, Document, config::ProviderConfig, model::ModelContent,
-    provider::ModelRequest, storage::MediaRef,
+    CancellationToken, Document, model::ModelContent, provider::ModelRequest, storage::MediaRef,
 };
+
+use super::transport::Transport;
 
 pub(super) const FOLLOWUP_GUIDE: &str =
     "Images read by the preceding tool results are attached below.";
@@ -51,14 +52,18 @@ fn plan(
     sizes: &[i64],
     policy: ImagePolicy,
     vision: bool,
-    cap: Option<i64>,
+    cap: Option<u64>,
 ) -> Vec<Option<Omission>> {
     if !vision {
         return vec![Some(Omission::NoVision); sizes.len()];
     }
     let mut plans: Vec<_> = sizes
         .iter()
-        .map(|size| cap.filter(|cap| size > cap).map(|_| Omission::TooLarge))
+        .map(|&size| {
+            cap.zip(u64::try_from(size).ok())
+                .filter(|&(cap, size)| size > cap)
+                .map(|_| Omission::TooLarge)
+        })
         .collect();
     let eligible: Vec<_> = plans
         .iter()
@@ -70,29 +75,30 @@ fn plan(
         .collect();
     let count_drops = if policy.count > 0 {
         round_up(
-            (eligible.len() as u64).saturating_sub(policy.count),
-            policy.count_quantum,
+            (eligible.len() as u128).saturating_sub(policy.count.into()),
+            policy.count_quantum.into(),
         )
     } else {
         0
     };
-    let total = eligible
-        .iter()
-        .fold(0u64, |sum, &(_, size)| sum.saturating_add(size));
-    let target = round_up(total.saturating_sub(policy.bytes), policy.byte_quantum);
-    let mut freed = 0u64;
+    let total: u128 = eligible.iter().map(|&(_, size)| size).sum();
+    let target = round_up(
+        total.saturating_sub(policy.bytes.into()),
+        policy.byte_quantum.into(),
+    );
+    let mut freed = 0;
     for (position, (index, bytes)) in eligible.into_iter().enumerate() {
-        if position as u64 >= count_drops && freed >= target {
+        if position as u128 >= count_drops && freed >= target {
             break;
         }
         plans[index] = Some(Omission::Budget);
-        freed = freed.saturating_add(bytes);
+        freed += bytes;
     }
     plans
 }
 
-fn round_up(value: u64, quantum: u64) -> u64 {
-    value.div_ceil(quantum).saturating_mul(quantum)
+fn round_up(value: u128, quantum: u128) -> u128 {
+    value.div_ceil(quantum) * quantum
 }
 
 pub(super) fn attachments(content: &ModelContent) -> (&[MediaRef], bool) {
@@ -108,11 +114,7 @@ pub(super) struct MediaPlan {
 }
 
 impl MediaPlan {
-    pub(super) fn new(
-        request: &ModelRequest,
-        provider: &ProviderConfig,
-        policy: ImagePolicy,
-    ) -> Self {
+    pub(super) fn new(request: &ModelRequest, transport: &Transport, policy: ImagePolicy) -> Self {
         let sizes: Vec<_> = request
             .snapshot
             .messages
@@ -125,7 +127,8 @@ impl MediaPlan {
                     .map(|media| media.bytes)
             })
             .collect();
-        let vision = provider
+        let vision = transport
+            .config
             .options
             .get("models")
             .and_then(Value::as_array)
@@ -135,21 +138,13 @@ impl MediaPlan {
                     .find(|model| model["name"].as_str() == Some(&request.model.model_name))
                     .is_some_and(|model| model["capabilities"]["vision"].as_bool() == Some(true))
             });
-        let omissions = plan(
-            &sizes,
-            policy,
-            vision,
-            provider
-                .options
-                .get("image_max_bytes")
-                .and_then(Value::as_i64),
-        );
+        let omissions = plan(&sizes, policy, vision, transport.image_max_bytes);
         Self { omissions }
     }
 }
 
-fn encoded_size(size: i64) -> u64 {
-    (size.max(0) as u64).div_ceil(3) * 4
+fn encoded_size(size: i64) -> u128 {
+    (size.max(0) as u128).div_ceil(3) * 4
 }
 
 pub(super) async fn load(
@@ -159,14 +154,17 @@ pub(super) async fn load(
 ) -> Vec<Vec<MediaSlot>> {
     let messages = || request.snapshot.messages.iter().chain(request.tail.iter());
     let plans = plan.omissions;
-    let mut accepted_lengths = HashMap::<&str, i64>::new();
+    let mut accepted_lengths = HashMap::<&str, usize>::new();
     for (reference, plan) in messages()
         .flat_map(|message| attachments(&message.content).0)
         .zip(&plans)
     {
-        if plan.is_none() && reference.bytes > 0 {
+        if plan.is_none()
+            && let Ok(bytes) = usize::try_from(reference.bytes)
+            && bytes != 0
+        {
             let length = accepted_lengths.entry(&reference.id).or_default();
-            *length = (*length).max(reference.bytes);
+            *length = (*length).max(bytes);
         }
     }
     let mut plans = plans.into_iter();
@@ -208,9 +206,8 @@ pub(super) async fn load(
                         if !cache.contains_key(reference.id.as_str()) {
                             let bytes = match &request.media {
                                 Some(reader) => match reader.read(&reference.id, stop).await {
-                                    Ok(bytes) => bytes.filter(|bytes| {
-                                        !bytes.is_empty() && bytes.len() <= max as usize
-                                    }),
+                                    Ok(bytes) => bytes
+                                        .filter(|bytes| !bytes.is_empty() && bytes.len() <= max),
                                     Err(error) => {
                                         tracing::warn!(kind = ?error.kind, "could not read session image");
                                         None
@@ -222,7 +219,7 @@ pub(super) async fn load(
                         }
                         cache[reference.id.as_str()]
                             .as_ref()
-                            .filter(|bytes| bytes.len() as i64 == reference.bytes)
+                            .filter(|bytes| Ok(bytes.len()) == usize::try_from(reference.bytes))
                     } else {
                         None
                     };
@@ -250,5 +247,34 @@ pub(super) fn image_block(anthropic: bool, mime: &str, encoded: &str) -> Value {
         json!({"type":"image", "source":{"type":"base64", "media_type":mime, "data":encoded}})
     } else {
         json!({"type":"image_url", "image_url":{"url":format!("data:{mime};base64,{encoded}")}})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_sizes_and_wide_caps_keep_the_exact_image_and_budget_comparisons() {
+        let policy = ImagePolicy {
+            count: 0,
+            count_quantum: 8,
+            bytes: u64::MAX,
+            byte_quantum: 1,
+        };
+        assert!(matches!(
+            plan(&[i64::MAX, -1], policy, true, Some(i64::MAX as u64 - 1)).as_slice(),
+            [Some(Omission::TooLarge), None]
+        ));
+        for cap in [i64::MAX as u64, 1 << 63, u64::MAX] {
+            assert!(matches!(
+                plan(&[i64::MAX, -1], policy, true, Some(cap)).as_slice(),
+                [None, None]
+            ));
+        }
+        assert!(matches!(
+            plan(&[i64::MAX, i64::MAX], policy, true, Some(u64::MAX)).as_slice(),
+            [Some(Omission::Budget), None]
+        ));
     }
 }

@@ -13,7 +13,7 @@ use crate::boundary::Document;
 
 pub(crate) const USAGE_KEYS: [&str; 3] = ["prompt_tokens", "completion_tokens", "cached_tokens"];
 pub(crate) const RECEIPT_KEYS: [&str; 2] = ["original_tokens", "compressed_tokens"];
-const MAX_DIGITS: usize = 4300;
+pub(super) const MAX_DIGITS: usize = 4300;
 const EXCESS: &str = "$wing::compact_token_count";
 
 type Members<'a> = IndexMap<String, &'a RawValue>;

@@ -45,6 +45,7 @@ pub(super) struct Transport {
     client: OnceLock<Option<Client>>,
     connections: Connections,
     keepalive: usize,
+    pub(super) image_max_bytes: Option<u64>,
     first_chunk: Duration,
     total: Duration,
     pub(super) retry_policy: RetryPolicy,
@@ -169,6 +170,15 @@ impl Transport {
                 .ok_or_else(|| config_error("max_connections"))?,
             None => 2000,
         };
+        let image_max_bytes = match options.get("image_max_bytes") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|&value| value > 0)
+                    .ok_or_else(|| config_error("image_max_bytes"))?,
+            ),
+        };
         Ok(Self {
             generation,
             endpoint,
@@ -176,6 +186,7 @@ impl Transport {
             client: OnceLock::new(),
             connections: Connections::new(connections),
             keepalive: connections.min(20) as usize,
+            image_max_bytes,
             first_chunk: seconds(&config, "timeout_first_chunk", 300.0)?,
             total: seconds(&config, "timeout_total", 600.0)?,
             retry_policy: RetryPolicy::from_config(&config)?,
