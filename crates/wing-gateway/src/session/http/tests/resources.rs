@@ -687,6 +687,8 @@ async fn first_replay_above_pending_limit_acks_http_and_recycles_only_its_socket
     let (live, registry) = websocket_app(&owner).await;
     let mut slow = websocket_peer(&live, "slow").await;
     let mut healthy = websocket_peer(&live, "healthy").await;
+    let instance = registry.lookup("slow").unwrap();
+    assert_eq!(registry.metrics().pending_bytes, 0);
     let sid = r#"{"session_id":"oversized-replay","replay":false}"#;
     assert_eq!(
         live.call(Method::POST, "subscribe", Some(sid), Some("healthy"))
@@ -696,8 +698,6 @@ async fn first_replay_above_pending_limit_acks_http_and_recycles_only_its_socket
     );
     assert_eq!(ws_frame(&mut healthy).await["type"], "session_init");
     assert_eq!(ws_frame(&mut healthy).await["type"], "context_stats");
-    let instance = registry.lookup("slow").unwrap();
-    assert_eq!(registry.metrics().pending_bytes, 0);
     let oversized = r#"{"session_id":"oversized-replay","replay":true}"#;
     assert_eq!(
         live.call(Method::POST, "subscribe", Some(oversized), Some("slow"))
