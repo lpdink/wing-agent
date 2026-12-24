@@ -998,10 +998,10 @@ impl HistoryLog for Log {
             if records.is_empty() {
                 return Ok(());
             }
-            for record in &records {
-                super::json::check_depth(record)?;
-            }
             if let Some(path) = path {
+                for record in &records {
+                    super::json::check_depth(record)?;
+                }
                 append::check_writable(state, Some(path))?;
                 let bytes = disk::encode_history(&records)?;
                 let session_path = path;

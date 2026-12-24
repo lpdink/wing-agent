@@ -362,15 +362,67 @@ impl Worker {
 
 type Joined = Shared<BoxFuture<'static, std::result::Result<(), Arc<GatewayError>>>>;
 
+pub(super) struct MemoryReads {
+    path: PathBuf,
+    jobs: super::super::executor::Jobs,
+}
+
+#[async_trait]
+impl Database for MemoryReads {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        if self.jobs.stop.is_cancelled() {
+            return Err(closed());
+        }
+        let path = self.path.clone();
+        let request = cancel.child_token();
+        let _cancel_on_drop = request.clone().drop_guard();
+        let in_sql = request.clone();
+        let stop = self.jobs.stop.clone();
+        self.jobs
+            .run(&request, move || {
+                let mut conn = connection::connect_memory_read(&path)?;
+                let request = in_sql.clone();
+                let shutdown = stop.clone();
+                conn.progress_handler(
+                    1024,
+                    Some(move || request.is_cancelled() || shutdown.is_cancelled()),
+                )
+                .map_err(sqlite_error)?;
+                check_cancelled(&stop)?;
+                check_cancelled(&in_sql)?;
+                let result = run_job(&mut conn, job);
+                if !conn.is_autocommit() {
+                    conn.progress_handler(0, None::<fn() -> bool>)
+                        .map_err(sqlite_error)?;
+                    rollback(&conn)?;
+                    result?;
+                    return Err(GatewayError::new(
+                        ErrorKind::Internal,
+                        "Memory read left an open transaction",
+                    ));
+                }
+                check_cancelled(&stop)?;
+                check_cancelled(&in_sql)?;
+                result
+            })
+            .await
+    }
+}
+
 pub(super) struct Memory {
     path: PathBuf,
     stop: CancellationToken,
     worker: Mutex<Option<(Arc<Port>, Thread)>>,
+    pub(super) reads: Arc<MemoryReads>,
 }
 
 impl Memory {
     pub(super) fn new(path: PathBuf, stop: CancellationToken) -> Self {
         Self {
+            reads: Arc::new(MemoryReads {
+                path: path.clone(),
+                jobs: super::super::executor::Jobs::new(stop.child_token()),
+            }),
             path,
             stop,
             worker: Mutex::new(None),
@@ -423,11 +475,12 @@ impl Owners {
         memory: Arc<Memory>,
     ) -> Self {
         let joined = async move {
+            let memory_reads = memory.reads.jobs.shutdown().await;
             tokio::task::spawn_blocking(move || {
                 let reader = reader.map_or(Ok(()), join);
                 let main = join(main);
                 let memory = memory.take_thread().map_or(Ok(()), join);
-                main.and(reader).and(memory)
+                main.and(reader).and(memory).and(memory_reads)
             })
             .await
             .map_err(|error| unavailable("SQLite join task failed", error))?

@@ -174,10 +174,10 @@ impl Store {
                     "compare-and-append requires a nonempty batch",
                 ));
             }
-            for record in &records {
-                super::super::json::check_depth(record)?;
-            }
             if let Some(path) = path {
+                for record in &records {
+                    super::super::json::check_depth(record)?;
+                }
                 let bytes = disk::encode_history(&records)?;
                 let mut file = expected.open_checked(path)?;
                 append::write_live(state, path, &records, bytes, &mut file)?;

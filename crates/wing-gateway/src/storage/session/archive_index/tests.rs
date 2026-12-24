@@ -161,3 +161,70 @@ async fn retaining_many_session_lanes_does_not_reject_an_independent_claim() {
     assert_eq!(owner.lane_count(), 1);
     storage.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn unrelated_live_publications_leave_archive_read_cuts_valid() {
+    let (_root, _paths, storage, cancel) = fixture().await;
+    let entry = storage.file.claim("fixed-archive", &cancel).await.unwrap();
+    let metadata =
+        |name| serde_json::from_value(serde_json::json!({"session_name": name})).unwrap();
+    storage
+        .file
+        .save_metadata(&entry, metadata("archive"), &cancel)
+        .await
+        .unwrap();
+    storage
+        .file
+        .archive("fixed-archive", &cancel)
+        .await
+        .unwrap();
+    let owner = &storage.file_backend;
+    let (before, old_rev) = owner.archive_snapshot(&cancel).await.unwrap();
+    for index in 0..4 {
+        let id = format!("unrelated-{index}");
+        let live = storage.file.claim(&id, &cancel).await.unwrap();
+        storage
+            .file
+            .save_metadata(&live, metadata("unrelated"), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .file
+                .metadata(&live, &cancel)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            owner.archive_snapshot(&cancel).await.unwrap(),
+            (before.clone(), old_rev)
+        );
+    }
+    let stage = storage
+        .begin_fork(
+            crate::storage::SessionBackend::File,
+            "fork-unrelated",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    stage
+        .save_metadata(metadata("fork"), &cancel)
+        .await
+        .unwrap();
+    stage.publish(&cancel).await.unwrap();
+    assert_eq!(
+        owner.archive_snapshot(&cancel).await.unwrap(),
+        (before, old_rev)
+    );
+    storage
+        .file
+        .restore("fixed-archive", &cancel)
+        .await
+        .unwrap();
+    let (after, revision) = owner.archive_snapshot(&cancel).await.unwrap();
+    assert!(after.is_empty());
+    assert_ne!(old_rev, revision);
+    storage.shutdown.shutdown().await.unwrap();
+}

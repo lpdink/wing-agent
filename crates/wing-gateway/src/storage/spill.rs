@@ -3,7 +3,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex},
     time::{Duration, SystemTime},
 };
 
@@ -269,7 +269,7 @@ impl State {
         file.as_file().sync_all().map_err(disk::io)?;
         let mut path = file.path().with_extension("txt");
         let mut pending = self.file.take().expect("file is present");
-        for _ in 0..8 {
+        loop {
             match pending.persist_noclobber(&path) {
                 Ok(_) => {
                     return Ok(SpillReport {
@@ -290,10 +290,6 @@ impl State {
                 }
             }
         }
-        self.file = Some(pending);
-        Err(disk::io(std::io::Error::from(
-            std::io::ErrorKind::AlreadyExists,
-        )))
     }
 
     fn discard(&mut self) -> Result<()> {
@@ -310,8 +306,21 @@ fn closed() -> GatewayError {
 
 enum Request {
     Write(String, CancellationToken, oneshot::Sender<Result<()>>),
-    Finish(oneshot::Sender<Result<SpillReport>>),
+    Finish(oneshot::Sender<Result<Delivery>>),
     Discard(oneshot::Sender<Result<()>>),
+}
+
+struct Delivery {
+    report: Arc<SyncMutex<Option<SpillReport>>>,
+    received: oneshot::Sender<()>,
+}
+
+impl Delivery {
+    fn receive(self) -> Result<SpillReport> {
+        let report = self.report.lock().unwrap().take().ok_or_else(closed)?;
+        let _ = self.received.send(());
+        Ok(report)
+    }
 }
 
 struct Writer(mpsc::UnboundedSender<Request>);
@@ -377,8 +386,11 @@ async fn own_spill(
                 let result = jobs
                     .run(&CancellationToken::new(), move || guard.finish())
                     .await;
-                if let Err(Ok(report)) = ack.send(result) {
-                    cleanup_path(&jobs, report.path).await;
+                match result {
+                    Ok(report) => deliver(&jobs, ack, report).await,
+                    Err(error) => {
+                        let _ = ack.send(Err(error));
+                    }
                 }
                 break;
             }
@@ -391,6 +403,27 @@ async fn own_spill(
     }
     if let Err(error) = cleanup(&jobs, state).await {
         tracing::warn!(%error, "failed to discard incomplete spill");
+    }
+}
+
+async fn deliver(jobs: &Jobs, reply: oneshot::Sender<Result<Delivery>>, report: SpillReport) {
+    let shared = Arc::new(SyncMutex::new(Some(report)));
+    let (received, receipt) = oneshot::channel();
+    if reply
+        .send(Ok(Delivery {
+            report: shared.clone(),
+            received,
+        }))
+        .is_ok()
+    {
+        tokio::select! {
+            _ = receipt => (),
+            _ = jobs.stop.cancelled() => (),
+        }
+    }
+    let abandoned = shared.lock().unwrap().take();
+    if let Some(report) = abandoned {
+        cleanup_path(jobs, report.path).await;
     }
 }
 
@@ -425,7 +458,7 @@ impl SpillWriter for Writer {
     async fn finish(self: Box<Self>) -> Result<SpillReport> {
         let (tx, rx) = oneshot::channel();
         self.0.send(Request::Finish(tx)).map_err(|_| closed())?;
-        rx.await.map_err(|_| closed())?
+        rx.await.map_err(|_| closed())??.receive()
     }
 
     async fn discard(self: Box<Self>) -> Result<()> {

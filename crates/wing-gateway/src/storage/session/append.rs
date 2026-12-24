@@ -214,10 +214,10 @@ impl AppendAttempt {
         } = self;
         log.write(cancel, move |state, path| {
             version::check_available(state, path)?;
-            for record in &records {
-                crate::storage::json::check_depth(record)?;
-            }
             if let Some(path) = path {
+                for record in &records {
+                    crate::storage::json::check_depth(record)?;
+                }
                 let payload = Arc::new(disk::encode_history(&records)?);
                 let mut file = match &expected {
                     Some(boundary) => boundary.open_checked(path)?,

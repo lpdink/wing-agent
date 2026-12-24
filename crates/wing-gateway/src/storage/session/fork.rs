@@ -85,7 +85,9 @@ impl Store {
                         _ = request.cancelled() => None,
                     }
                 };
-                let cleaned = store.discard_stage(entry).await;
+                let cleaned = store
+                    .jobs
+                    .remember_cleanup(store.discard_stage(entry).await);
                 if let Some(ack) = published_or_discarded {
                     let _ = ack.send(cleaned);
                 } else if let Err(error) = cleaned {
@@ -349,7 +351,7 @@ impl ForkStage {
                         }
                         owner.jobs.check(&lifetime)?;
                         owner.jobs.check(&request)?;
-                        owner.moves.rename_locked(path, &root.join(&id))?;
+                        disk::rename_new(path, &root.join(&id))?;
                         if let Err(error) = release_reservation(&owner, &id) {
                             tracing::warn!(%error, session_id = %id, "could not release published fork reservation");
                         }

@@ -224,3 +224,118 @@ async fn installed_fork_stays_hidden_from_storage_consumers_until_cold_settlemen
     );
     cold.shutdown.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fork_discard_is_settled_when_the_os_refuses_new_workers() {
+    const CHILD: &str = "WING_STORAGE_FORK_EAGAIN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap();
+        let initial_root =
+            unsafe { libc::getuid() == 0 } && uid_map.split_whitespace().take(2).eq(["0", "0"]);
+        if initial_root {
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("storage::session::fork::tests::fork_discard_is_settled_when_the_os_refuses_new_workers")
+            .env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_root, paths, storage, cancel) = fixture().await;
+        let stage = storage
+            .begin_fork(SessionBackend::File, "reserved", &cancel)
+            .await
+            .unwrap();
+        let owner = &storage.file_backend;
+        let jobs = &owner.jobs;
+        let mut occupied = Vec::new();
+        while occupied.len() < jobs.blocking_workers() {
+            let (inside, entered) = oneshot::channel();
+            let (release, hold) = mpsc::channel();
+            let jobs = jobs.clone();
+            let cancel = cancel.clone();
+            let worker = tokio::spawn(async move {
+                jobs.run(&cancel, move || {
+                    inside.send(()).unwrap();
+                    hold.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                })
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            occupied.push((release, worker));
+        }
+        assert!(!occupied.is_empty());
+        let mut previous = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut previous) },
+            0
+        );
+        let blocked = libc::rlimit {
+            rlim_cur: 0,
+            ..previous
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &blocked) }, 0);
+        let ordinary = jobs.run(&cancel, || Ok(())).await.unwrap_err();
+        assert_eq!(
+            ordinary
+                .source
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+        let mut discard = Box::pin(stage.discard());
+        assert!(futures_util::poll!(&mut discard).is_pending());
+        let queued = tokio::time::timeout(Duration::from_secs(3), jobs.cleanup_queued()).await;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &previous) }, 0);
+        queued.unwrap();
+        let different = storage.file.claim("other", &cancel).await.unwrap();
+        let log = storage.file.open_log(&different, &cancel).await.unwrap();
+        log.append(
+            vec![
+                serde_json::from_value(serde_json::json!({"role":"user","content":"independent"}))
+                    .unwrap(),
+            ],
+            &cancel,
+        )
+        .await
+        .unwrap();
+        for (release, worker) in occupied {
+            release.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+        }
+        discard.await.unwrap();
+        assert!(!paths.sessions.join(".fork-staging/names/reserved").exists());
+        assert!(
+            storage
+                .file
+                .resolve("reserved", &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage
+            .begin_fork(SessionBackend::File, "reserved", &cancel)
+            .await
+            .unwrap()
+            .discard()
+            .await
+            .unwrap();
+        storage.shutdown.shutdown().await.unwrap();
+    });
+}

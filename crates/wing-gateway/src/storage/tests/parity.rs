@@ -144,12 +144,14 @@ async fn same_session_writes_drain_in_order_before_archive() {
         assert!(futures_util::poll!(&mut append).is_pending());
         queued.push(append);
     }
+    let mut archive = Box::pin(storage.file.archive("ordered", &cancel));
+    assert!(futures_util::poll!(&mut archive).is_pending());
     release.0.release();
     blocked.await.unwrap().unwrap();
     for append in queued {
         append.await.unwrap();
     }
-    storage.file.archive("ordered", &cancel).await.unwrap();
+    archive.await.unwrap();
     assert_eq!(
         log.append(vec![row("late")], &cancel)
             .await
@@ -320,6 +322,62 @@ async fn paused_trace_records_cross_the_old_aggregate_read_budget() {
         assert_eq!(batch.lines.len(), 1);
         let row = batch.lines[0].record.as_ref().unwrap();
         assert_eq!(row["content"].as_str().unwrap().len(), bytes);
+    }
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_history_preserves_deep_values_in_plain_tracked_and_fork_writes() {
+    let (_root, _paths, storage, cancel) = fixture().await;
+    let entry = storage.memory.claim("deep-parent", &cancel).await.unwrap();
+    let history = storage
+        .tracked_history(SessionBackend::Memory, &entry, &cancel)
+        .await
+        .unwrap();
+    let make_row = |uuid: &str| {
+        let mut value = json!("leaf");
+        for _ in 0..1100 {
+            value = serde_json::Value::Array(vec![value]);
+        }
+        let mut row = row("deep");
+        row.insert("uuid".into(), uuid.into());
+        row.insert("deep".into(), value);
+        row
+    };
+    history
+        .history
+        .append(vec![make_row("plain")], &cancel)
+        .await
+        .unwrap();
+    history
+        .prepare(vec![make_row("tracked")])
+        .unwrap()
+        .commit(&cancel)
+        .await
+        .unwrap();
+    let prefix = records(&*history.history, &cancel).await;
+    let child = storage
+        .begin_fork(SessionBackend::Memory, "deep-child", &cancel)
+        .await
+        .unwrap();
+    child
+        .save_metadata(metadata("fork"), &cancel)
+        .await
+        .unwrap();
+    child.history.append(prefix, &cancel).await.unwrap();
+    let child = child.publish(&cancel).await.unwrap();
+    let forked = storage.memory.open_log(&child, &cancel).await.unwrap();
+    let rows = records(&*forked, &cancel).await;
+    assert_eq!(rows.len(), 2);
+    for (record, uuid) in rows.iter().zip(["plain", "tracked"]) {
+        assert_eq!(record["uuid"], uuid);
+        let mut value = &record["deep"];
+        for _ in 0..1100 {
+            let children = value.as_array().unwrap();
+            assert_eq!(children.len(), 1);
+            value = &children[0];
+        }
+        assert_eq!(value, "leaf");
     }
     storage.shutdown.shutdown().await.unwrap();
 }

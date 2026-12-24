@@ -30,6 +30,7 @@ pub struct Databases {
     pub main: Arc<dyn Database>,
     pub usage_reads: Arc<dyn Database>,
     pub memory: Arc<dyn Database>,
+    pub memory_reads: Arc<dyn Database>,
     pub shutdown: Arc<dyn Shutdown>,
     readiness: DatabaseReadiness,
 }
@@ -136,6 +137,7 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     Ok(Databases {
         main,
         usage_reads,
+        memory_reads: memory.reads.clone(),
         memory,
         shutdown,
         readiness,

@@ -97,7 +97,7 @@ fn read(root: &Path) -> Result<Index> {
 }
 
 pub(super) struct CreationHints {
-    entries: HashMap<String, ArchiveEntry>,
+    entries: HashMap<String, (ArchiveEntry, String)>,
     modified: Option<std::time::SystemTime>,
 }
 
@@ -118,14 +118,18 @@ pub(super) fn creation_hints(root: &Path) -> Result<CreationHints> {
     } else {
         None
     };
-    Ok(CreationHints {
-        entries: index
-            .entries
-            .into_iter()
-            .map(|entry| (entry.id.clone(), entry))
-            .collect(),
-        modified,
-    })
+    let mut entries = HashMap::new();
+    if modified.is_some() {
+        for entry in index.entries {
+            let path = root.join(&entry.id);
+            if let Some(info) =
+                disk::optional(fs::symlink_metadata(path))?.filter(fs::Metadata::is_dir)
+            {
+                entries.insert(entry.id.clone(), (entry, disk::physical_id(&info)));
+            }
+        }
+    }
+    Ok(CreationHints { entries, modified })
 }
 
 impl CreationHints {
@@ -143,7 +147,8 @@ impl CreationHints {
         {
             return None;
         }
-        self.entries.get(id).cloned()
+        let (entry, identity) = self.entries.get(id)?;
+        (disk::physical_id(directory) == *identity).then(|| entry.clone())
     }
 }
 
@@ -855,12 +860,7 @@ impl Store {
                     None
                 };
                 let archived_identity = (area == StorageArea::Archived && generation.is_some())
-                    .then(|| {
-                        (
-                            disk::entry_id(&info),
-                            owner.moves.revision.load(super::Ordering::SeqCst),
-                        )
-                    });
+                    .then(|| disk::physical_id(&info));
                 Ok(Some((
                     StoredSummary {
                         session,
@@ -888,35 +888,41 @@ impl Store {
                 id,
             )?;
         }
-        let archived_at = if let Some((identity, revision)) = archived_identity {
+        let archived_at = if let Some(identity) = archived_identity {
             let owner = self.clone();
             let root = self.area(area).expect("file archive");
             let name = stored.session.id.clone();
-            self.jobs
-                .run(cancel, move || {
-                    let path = root.join(&name);
-                    if disk::directory(&path)?.is_none_or(|info| disk::entry_id(&info) != identity)
-                    {
-                        return Err(disk::changed("archive changed during summary"));
-                    }
-                    let proof = owner.archived_time_proof(&path, &name)?;
-                    let mut time = archive_time_with_proof(&path, proof.as_ref(), None)?;
-                    if let Some(index) = read_for_listing(&root) {
-                        for row in &index.entries {
-                            if row.id == name
-                                || canonical(&root, &row.id)?.as_deref() == Some(name.as_str())
-                            {
-                                time = archive_time_with_proof(&path, proof.as_ref(), Some(row))?;
-                                break;
-                            }
+            let generation = stored.session.generation;
+            self.at(id, cancel, move |state| {
+                let path = root.join(&name);
+                let Some(info) = disk::directory(&path)? else {
+                    return Err(disk::changed("archive changed during summary"));
+                };
+                if disk::physical_id(&info) != identity
+                    || !owner.move_catalog_visible(state, &name)?
+                {
+                    return Err(disk::changed("archive changed during summary"));
+                }
+                let current = owner.stamp(state, &name, area, disk::entry_id(&info));
+                check_generation(Some(generation), &current)?;
+                let proof = owner.archived_time_proof(&path, &name)?;
+                let mut time = archive_time_with_proof(&path, proof.as_ref(), None)?;
+                if let Some(index) = read_for_listing(&root) {
+                    for row in &index.entries {
+                        if row.id == name
+                            || canonical(&root, &row.id)?.as_deref() == Some(name.as_str())
+                        {
+                            time = archive_time_with_proof(&path, proof.as_ref(), Some(row))?;
+                            break;
                         }
                     }
-                    if !owner.moves.unchanged(revision) {
-                        return Err(disk::changed("archive changed during summary"));
-                    }
-                    Ok(time)
-                })
-                .await?
+                }
+                if disk::directory(&path)?.is_none_or(|info| disk::physical_id(&info) != identity) {
+                    return Err(disk::changed("archive changed during summary"));
+                }
+                Ok(time)
+            })
+            .await?
         } else {
             None
         };

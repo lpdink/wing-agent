@@ -117,3 +117,38 @@ fn finished_spill_retries_a_destination_collision_without_touching_other_files()
     assert_eq!(fs::read_to_string(neighbor).unwrap(), "other writer");
     assert!(!pending.exists());
 }
+
+#[tokio::test]
+async fn unreceived_spill_is_removed_during_shutdown() {
+    use crate::boundary::Shutdown;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wing_truncated_unreceived.txt");
+    fs::write(&path, "complete").unwrap();
+    let cancel = CancellationToken::new();
+    let jobs = Arc::new(Jobs::new(cancel.clone()));
+    let owner = jobs.clone();
+    let sent = path.clone();
+    let (reply, receipt) = oneshot::channel();
+    jobs.register(&cancel, |actors| {
+        actors.spawn(async move {
+            deliver(
+                &owner,
+                reply,
+                SpillReport {
+                    path: sent,
+                    capped: false,
+                },
+            )
+            .await;
+        })
+    })
+    .unwrap();
+    let delivery = receipt.await.unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "complete");
+    jobs.shutdown().await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        delivery.receive().err().unwrap().kind,
+        ErrorKind::Unavailable
+    );
+}

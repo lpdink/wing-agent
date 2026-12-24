@@ -1018,3 +1018,73 @@ async fn reclaim_shrinks_main_at_non_utf8_path() {
     );
     db.shutdown.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn memory_reads_take_separate_snapshots_while_the_writer_waits() {
+    let (dir, db) = test_db().await;
+    sql(
+        &*db.memory,
+        "PRAGMA journal_mode=WAL; CREATE TABLE notes(value INTEGER); INSERT INTO notes VALUES (1)",
+    )
+    .await
+    .unwrap();
+    let other = Connection::open(dir.path().join("memory/memory.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (entered, started) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let mut writing = db.memory.execute(
+        Box::new(|conn| {
+            entered.send(()).unwrap();
+            conn.execute_batch("INSERT INTO notes VALUES (2)")
+                .map_err(sqlite_error)
+        }),
+        &cancel,
+    );
+    assert!(poll!(&mut writing).is_pending());
+    timeout(DEADLINE, started).await.unwrap().unwrap();
+    let readers: Vec<_> = (0..34)
+        .map(|_| {
+            read(&*db.memory_reads, |conn| {
+                conn.query_row("SELECT sum(value) FROM notes", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+        })
+        .collect();
+    for observed in timeout(
+        Duration::from_secs(3),
+        futures_util::future::join_all(readers),
+    )
+    .await
+    .unwrap()
+    {
+        assert_eq!(observed.unwrap(), 1);
+    }
+    assert!(poll!(&mut writing).is_pending());
+    assert!(
+        sql(&*db.memory_reads, "INSERT INTO notes VALUES (99)")
+            .await
+            .is_err()
+    );
+    let interrupted = CancellationToken::new();
+    interrupted.cancel();
+    assert_eq!(
+        db.memory_reads
+            .execute(Box::new(|_| panic!("cancelled read ran")), &interrupted)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    other.execute_batch("COMMIT").unwrap();
+    timeout(DEADLINE, writing).await.unwrap().unwrap();
+    assert_eq!(
+        integer(&*db.memory_reads, "SELECT sum(value) FROM notes").await,
+        3
+    );
+    db.shutdown.shutdown().await.unwrap();
+    assert_eq!(
+        sql(&*db.memory_reads, "SELECT 1").await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+}
