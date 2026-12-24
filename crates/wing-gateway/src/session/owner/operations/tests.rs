@@ -2707,6 +2707,27 @@ sessions:
             assert!(String::from_utf8_lossy(&result.stdout).contains(marker));
         };
         check(&child.output().unwrap(), "native lifecycle confirmed");
+        let recovery = tempfile::tempdir().unwrap();
+        let recovery_core = recovery.path().join("wing/core");
+        std::fs::create_dir_all(&recovery_core).unwrap();
+        std::fs::create_dir(recovery.path().join("home")).unwrap();
+        std::fs::copy(core.join("config.yaml"), recovery_core.join("config.yaml")).unwrap();
+        child
+            .env(CHILD, "archive-recovery")
+            .env("HOME", recovery.path().join("home"))
+            .env("WING_HOME", recovery.path().join("wing"))
+            .env("WING_SESSIONS_PATH", recovery.path().join("sessions"))
+            .env("TMPDIR", recovery.path());
+        check(
+            &child.output().unwrap(),
+            "native archive recovery confirmed",
+        );
+        child
+            .env(CHILD, "1")
+            .env("HOME", root.path().join("home"))
+            .env("WING_HOME", root.path().join("wing"))
+            .env("WING_SESSIONS_PATH", root.path().join("sessions"))
+            .env("TMPDIR", root.path());
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
@@ -2770,6 +2791,21 @@ sessions:
     let source = crate::config::RuntimeConfigSource::published_for_test(&boot.service);
     let sessions =
         crate::session::new_integrated(storage.clone(), source, agent, services).unwrap();
+    if std::env::var(CHILD).as_deref() == Ok("archive-recovery") {
+        native_archive_recovery(
+            &sessions,
+            &storage,
+            &boot.paths,
+            boot.source.clone(),
+            &cancel,
+        )
+        .await;
+        sessions.shutdown().await.unwrap();
+        memory.shutdown().await.unwrap();
+        storage.shutdown.shutdown().await.unwrap();
+        println!("native archive recovery confirmed");
+        return;
+    }
     #[cfg(unix)]
     match std::env::var(CHILD).as_deref() {
         Ok("stop-after-reminder") => {
@@ -4560,4 +4596,268 @@ async fn fork_copy_rejects_an_unbounded_media_index_before_any_child_publication
     assert!(
         matches!(copy, Err(err) if err.kind == ErrorKind::HistoryTooLarge && err.detail.contains("media"))
     );
+}
+
+async fn archive_fixture_session(
+    storage: &storage::Storage,
+    id: &str,
+    cancel: &CancellationToken,
+) -> StoredSession {
+    let session = storage.file.claim(id, cancel).await.unwrap();
+    storage
+        .file
+        .save_metadata(
+            &session,
+            object(json!({"session_name": id, "last_interaction": "2020-01-01T00:00:00"})),
+            cancel,
+        )
+        .await
+        .unwrap();
+    session
+}
+
+fn reopen_creation_receipt(paths: &Paths, id: &str) {
+    let session = paths.sessions.join(id);
+    std::fs::rename(
+        session.join(".wing-publication-settled.json"),
+        session.join(".wing-publication.json"),
+    )
+    .unwrap();
+}
+
+async fn native_archive_recovery(
+    sessions: &Arc<Sessions>,
+    storage: &storage::Storage,
+    paths: &Paths,
+    config: Arc<dyn ConfigSource>,
+    cancel: &CancellationToken,
+) {
+    let wake = crate::services::new_wake(config, storage.db.clone()).unwrap();
+    sessions.install_archive_wake(wake.clone()).unwrap();
+    assert_eq!(
+        sessions
+            .install_archive_wake(wake.clone())
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    wake.attach_sessions(sessions.clone()).unwrap();
+    wake.prepare_start(cancel).await.unwrap();
+
+    let cold = "r6-cold-publication";
+    archive_fixture_session(storage, cold, cancel).await;
+    reopen_creation_receipt(paths, cold);
+    let legacy = "r6-legacy-complete";
+    archive_fixture_session(storage, legacy, cancel).await;
+    storage.file.archive(legacy, cancel).await.unwrap();
+    let unknown = "r6-unknown-cutoff";
+    let session = archive_fixture_session(storage, unknown, cancel).await;
+    let unknown_receipt = storage
+        .begin_move(&session, MoveDirection::Archive, cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        storage
+            .settle_move(&unknown_receipt, cancel)
+            .await
+            .unwrap()
+            .index_updated
+    );
+    sessions.recover_storage(cancel).await.unwrap();
+    assert!(
+        storage
+            .pending_publication(cold, cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .pending_move(legacy, cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        sessions.set_archived(legacy, false, cancel).await.unwrap()["changed"],
+        true
+    );
+    assert_eq!(
+        sessions
+            .set_archived(unknown, false, cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    assert_eq!(
+        storage.pending_move(unknown, cancel).await.unwrap(),
+        Some(unknown_receipt)
+    );
+
+    let hot = "r6-hot-publication";
+    archive_fixture_session(storage, hot, cancel).await;
+    reopen_creation_receipt(paths, hot);
+    let archived = sessions.set_archived(hot, true, cancel).await.unwrap();
+    assert_eq!(archived["changed"], true);
+    assert_eq!(
+        sessions.set_archived(hot, true, cancel).await.unwrap()["changed"],
+        false
+    );
+    assert_eq!(
+        sessions.set_archived(hot, false, cancel).await.unwrap()["changed"],
+        true
+    );
+    let lookup = "r6-direct-publication";
+    archive_fixture_session(storage, lookup, cancel).await;
+    reopen_creation_receipt(paths, lookup);
+    assert_eq!(
+        sessions
+            .resume(lookup, None, cancel)
+            .await
+            .unwrap()
+            .session_id,
+        lookup
+    );
+    assert!(sessions.release(lookup, cancel).await.unwrap().0);
+
+    let auto = "r6-automatic-retry";
+    let session = archive_fixture_session(storage, auto, cancel).await;
+    let auto_receipt = storage
+        .begin_move_with_operation(
+            &session,
+            MoveDirection::Archive,
+            uuid::Uuid::new_v4(),
+            true,
+            cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sessions
+            .resume(auto, None, cancel)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    let gate = sessions.core.gate(auto);
+    let held = gate.lock(cancel).await.unwrap();
+    sessions
+        .core
+        .recover_pending_moves(storage, false, cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.pending_move(auto, cancel).await.unwrap(),
+        Some(auto_receipt)
+    );
+    drop(held);
+    sessions.archive_stale(cancel).await.unwrap();
+    assert!(storage.pending_move(auto, cancel).await.unwrap().is_none());
+    assert_eq!(
+        storage
+            .file
+            .resolve(auto, cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Archived
+    );
+
+    let reversed = "r6-reverse-pending";
+    let session = archive_fixture_session(storage, reversed, cancel).await;
+    let ticket = storage
+        .begin_move(&session, MoveDirection::Archive, cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    wake.prepare_archive_move(&ticket, cancel).await.unwrap();
+    storage.settle_move(&ticket, cancel).await.unwrap();
+    assert_eq!(
+        sessions
+            .set_archived(reversed, false, cancel)
+            .await
+            .unwrap()["changed"],
+        true
+    );
+    assert_eq!(
+        storage
+            .file
+            .resolve(reversed, cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Live
+    );
+
+    let failed_wake = "r6-failed-wake";
+    archive_fixture_session(storage, failed_wake, cancel).await;
+    let db = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
+    db.execute(
+        "INSERT INTO wake_trigger (kind,target_session_id,created_at_ms) VALUES ('timer',?1,0)",
+        [failed_wake],
+    )
+    .unwrap();
+    db.execute_batch("CREATE TRIGGER r6_abort_wake BEFORE UPDATE OF state ON wake_trigger
+         WHEN NEW.state='canceled' BEGIN SELECT RAISE(ROLLBACK, 'controlled archive rollback'); END;").unwrap();
+    let failure = sessions
+        .set_archived(failed_wake, true, cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert!(failure.detail.contains("Wake cleanup failed"));
+    assert!(
+        storage
+            .pending_move(failed_wake, cancel)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db.execute_batch("DROP TRIGGER r6_abort_wake").unwrap();
+    assert_eq!(
+        sessions
+            .set_archived(failed_wake, true, cancel)
+            .await
+            .unwrap()["changed"],
+        true
+    );
+    let state: (String, i64) = db
+        .query_row(
+            "SELECT state,fire_count FROM wake_trigger WHERE target_session_id=?1",
+            [failed_wake],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("canceled".into(), 0));
+    drop(db);
+
+    let fault = "r6-index-fault";
+    archive_fixture_session(storage, fault, cancel).await;
+    let index = paths.sessions.join(".archive/index.json");
+    let saved = index.with_extension("backup");
+    std::fs::rename(&index, &saved).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    assert_eq!(
+        sessions
+            .set_archived(fault, true, cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    let receipt = storage.pending_move(fault, cancel).await.unwrap().unwrap();
+    assert_eq!(receipt.direction(), MoveDirection::Archive);
+    std::fs::remove_dir(&index).unwrap();
+    std::fs::rename(saved, index).unwrap();
+    assert_eq!(
+        sessions.set_archived(fault, true, cancel).await.unwrap()["changed"],
+        true
+    );
+    assert!(storage.pending_move(fault, cancel).await.unwrap().is_none());
 }
