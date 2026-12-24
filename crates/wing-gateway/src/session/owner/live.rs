@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -37,8 +37,14 @@ use crate::session::api::SessionListChange;
 const INBOX_ITEMS: usize = 64;
 // A valid 16 MiB HTTP envelope can contain nearly that much ordinary input.
 const INBOX_BYTES: usize = 16 * 1024 * 1024;
+const INBOX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+static INBOX_BUDGET: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(INBOX_TOTAL_BYTES)));
 const RECENT_IDS: usize = 1024;
 const SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const TOOL_TIMING_ITEMS: usize = 256;
+static TOOL_SNAPSHOT_WORKERS: Semaphore = Semaphore::const_new(2);
+pub(super) const UNCONFIRMED_TURN: &str = "error_during_execution";
 
 pub(super) type ListHub = Hub<SessionListChange, ()>;
 
@@ -54,12 +60,15 @@ pub(super) struct State {
     pub(super) tip: Option<String>,
     pub(super) queue: VecDeque<InboundMessage>,
     pub(super) pending: IndexMap<String, (Document, usize)>,
+    pending_charges: IndexMap<String, InputCharge>,
     pending_bytes: usize,
     pending_wire_bytes: usize,
     pub(super) preparing: Vec<String>,
     pub(super) steering: bool,
     pub(super) steer_rejection: Option<(ErrorKind, String)>,
     admitting: IndexSet<String>,
+    input_reservations: IndexMap<String, InputCharge>,
+    inbox_budget: Arc<Semaphore>,
     pub(super) history_cut: Option<Option<String>>,
     pub(super) sanitize_history: bool,
     pub(super) idle_interrupts: usize,
@@ -76,6 +85,7 @@ pub(super) struct State {
     pub(super) snapshot_overflow: bool,
     pub(super) tools: IndexMap<String, Document>,
     pub(super) timings: Document,
+    timing_started: IndexMap<String, TimingClock>,
     pub(super) stats: Document,
     pub(super) draft_reset: u64,
     pub(super) usage: Document,
@@ -157,12 +167,15 @@ impl State {
             tip,
             queue: VecDeque::new(),
             pending: IndexMap::new(),
+            pending_charges: IndexMap::new(),
             pending_bytes: 0,
             pending_wire_bytes: 0,
             preparing: Vec::new(),
             steering: false,
             steer_rejection: None,
             admitting: IndexSet::new(),
+            input_reservations: IndexMap::new(),
+            inbox_budget: INBOX_BUDGET.clone(),
             history_cut: None,
             sanitize_history: false,
             idle_interrupts: 0,
@@ -179,6 +192,7 @@ impl State {
             snapshot_overflow: false,
             tools: IndexMap::new(),
             timings: Document::new(),
+            timing_started: IndexMap::new(),
             stats: Document::new(),
             draft_reset: 0,
             usage,
@@ -201,11 +215,11 @@ impl State {
         }
     }
 
-    fn observe_tool(&mut self, event: &Event) {
+    fn observe_tool(&mut self, event: &Event, bytes: usize, args: Option<Value>) {
         let Some(id) = str_field(&event.fields, "tool_call_id") else {
             return;
         };
-        if !self.reserve_snapshot(document_size(&event.fields)) {
+        if !self.reserve_snapshot(bytes) {
             return;
         }
         let tool = self.tools.entry(id.into()).or_insert_with(|| {
@@ -224,12 +238,8 @@ impl State {
         if event.fields.get("is_final") == Some(&Value::Bool(true)) {
             tool.insert("is_final".into(), true.into());
         }
-        if let Some(args) = event
-            .fields
-            .get("tool_args")
-            .filter(|args| args.is_object())
-        {
-            tool.insert("tool_args".into(), args.clone());
+        if let Some(args) = args {
+            tool.insert("tool_args".into(), args);
             tool.insert("is_final".into(), true.into());
         }
     }
@@ -249,7 +259,7 @@ impl State {
     pub(super) fn status(&self) -> SessionStatus {
         if !self.asks.is_empty() {
             SessionStatus::Waiting
-        } else if self.active.is_some() {
+        } else if self.active.is_some() || !self.queue.is_empty() {
             SessionStatus::Working
         } else {
             SessionStatus::Idle
@@ -259,6 +269,7 @@ impl State {
     fn can_start_turn(&self) -> bool {
         !self.fenced
             && !self.closing
+            && !self.replacing
             && self.idle_interrupts == 0
             && !self.queue.is_empty()
             && self.compact.is_none()
@@ -291,7 +302,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
+    pub(super) fn preflight(&mut self, message: &InboundMessage) -> Result<()> {
         self.require_open()?;
         if self.replacing {
             return Err(error(
@@ -300,40 +311,68 @@ impl State {
             ));
         }
         self.check_request_id(&message.context.request_id)?;
+        let bytes = input_size(message);
         if self.pending.len() >= INBOX_ITEMS
-            || self.pending_bytes.saturating_add(input_size(message)) > INBOX_BYTES
+            || self.pending_bytes.saturating_add(bytes) > INBOX_BYTES
         {
             return Err(error(ErrorKind::Overloaded, "session inbox is full"));
         }
+        let reserve = bytes
+            .saturating_mul(2)
+            .saturating_add(message.media.len().saturating_mul(512))
+            .saturating_add(1024);
+        let exhausted = || {
+            error(
+                ErrorKind::Overloaded,
+                "gateway session inbox capacity is exhausted",
+            )
+        };
+        let lease = self
+            .inbox_budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(reserve).map_err(|_| exhausted())?)
+            .map_err(|_| exhausted())?;
+        self.input_reservations.insert(
+            message.context.request_id.clone(),
+            InputCharge {
+                bytes,
+                wire_bytes: 0,
+                _lease: lease,
+            },
+        );
         Ok(())
     }
 
     pub(super) fn enqueue(&mut self, message: InboundMessage) -> Document {
-        let sender = match message.sender.unwrap_or(MessageSender::User) {
-            MessageSender::User => "user",
-            MessageSender::Agent => "agent",
-            MessageSender::Wake => "wake",
-            MessageSender::System => "system",
-            MessageSender::Compaction => "compaction",
-            MessageSender::Mixed => "mixed",
-        };
-        let view = object(
-            json!({"origin_request_id":message.context.request_id,"content":message.content,
-            "media":message.media,"origin_session_id":message.origin_session_id,"sender":sender}),
-        );
-        let bytes = input_size(&message);
-        self.pending_bytes += bytes;
-        self.pending_wire_bytes += document_size(&view);
+        let view = pending_view(&message);
+        self.enqueue_prepared(message, view)
+    }
+
+    pub(super) fn enqueue_prepared(
+        &mut self,
+        message: InboundMessage,
+        view: PendingView,
+    ) -> Document {
+        let id = message.context.request_id.clone();
+        let mut charge = self
+            .input_reservations
+            .shift_remove(&id)
+            .expect("session input admission must hold an inbox reservation");
+        charge.wire_bytes = view.wire_bytes;
+        self.pending_bytes += charge.bytes;
+        self.pending_wire_bytes += view.wire_bytes;
         self.pending
-            .insert(message.context.request_id.clone(), (view.clone(), bytes));
+            .insert(id.clone(), (view.snapshot, charge.bytes));
+        self.pending_charges.insert(id, charge);
         self.queue.push_back(message);
-        view
+        view.event
     }
 
     fn remove_pending(&mut self, id: &str) {
-        if let Some((view, bytes)) = self.pending.shift_remove(id) {
-            self.pending_bytes -= bytes;
-            self.pending_wire_bytes -= document_size(&view);
+        self.pending.shift_remove(id);
+        if let Some(charge) = self.pending_charges.shift_remove(id) {
+            self.pending_bytes -= charge.bytes;
+            self.pending_wire_bytes -= charge.wire_bytes;
         }
     }
 
@@ -394,12 +433,116 @@ impl State {
         dropped
     }
 
+    fn needs_tool_draft(&self, request: &str) -> bool {
+        self.assistant.is_none()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request == request)
+    }
+
+    fn install_tool_draft(&mut self, draft: Document) {
+        if let Some(blocks) = draft.get("content_blocks").and_then(Value::as_array) {
+            for id in blocks
+                .iter()
+                .filter_map(|block| block.get("id").and_then(Value::as_str))
+            {
+                self.tools.shift_remove(id);
+            }
+        }
+        self.assistant = Some(Arc::new(draft));
+    }
+
+    fn remove_timing(&mut self, id: &str) {
+        self.timings.shift_remove(id);
+        self.timing_started.shift_remove(id);
+    }
+
+    fn observe_timing(&mut self, event: &Event) {
+        let Some(id) = str_field(&event.fields, "tool_call_id") else {
+            return;
+        };
+        let Some(timing) = event.fields.get("timing").and_then(Value::as_object) else {
+            return;
+        };
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.request != event.request_id)
+        {
+            return;
+        }
+        if timing.get("running").and_then(Value::as_bool) != Some(true) {
+            self.remove_timing(id);
+            return;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.cancel.is_cancelled())
+        {
+            return;
+        }
+        if !self.timings.contains_key(id)
+            && (self.timings.len() >= TOOL_TIMING_ITEMS
+                || !self.reserve_snapshot(id.len().saturating_add(128)))
+        {
+            return;
+        }
+        let elapsed_ms = timing
+            .get("elapsed_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let now = Instant::now();
+        let clock = self.timing_started.entry(id.into()).or_insert(TimingClock {
+            received: now,
+            elapsed_ms,
+        });
+        if elapsed_ms > clock.elapsed(now) {
+            *clock = TimingClock {
+                received: now,
+                elapsed_ms,
+            };
+        }
+        let mut timing = object(json!({"running":true,"elapsed_ms":clock.elapsed(now)}));
+        if let Some(timeout) = event.fields["timing"]
+            .get("timeout_secs")
+            .and_then(Value::as_number)
+        {
+            timing.insert("timeout_secs".into(), Value::Number(timeout.clone()));
+        }
+        self.timings.insert(id.into(), Value::Object(timing));
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "projection consumes this clock snapshot at integration"
+        )
+    )]
+    pub(super) fn timing_snapshot(&self) -> Document {
+        let now = Instant::now();
+        let mut timings = self.timings.clone();
+        for (id, clock) in &self.timing_started {
+            if let Some(Value::Object(timing)) = timings.get_mut(id) {
+                let sample = timing
+                    .get("elapsed_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                timing.insert("elapsed_ms".into(), sample.max(clock.elapsed(now)).into());
+            }
+        }
+        timings
+    }
+
     pub(super) fn clear_stream(&mut self) {
         self.text.clear();
         self.reasoning.clear();
         self.assistant = None;
         self.tools.clear();
         self.timings.clear();
+        self.timing_started.clear();
         self.live_bytes = 0;
         self.snapshot_overflow = false;
     }
@@ -420,6 +563,51 @@ impl State {
             .insert(key.into(), previous.saturating_add(count).into());
         self.dirty = true;
         self.usage_revision = self.usage_revision.wrapping_add(1);
+    }
+}
+
+pub(super) struct InputCharge {
+    bytes: usize,
+    wire_bytes: usize,
+    _lease: OwnedSemaphorePermit,
+}
+
+pub(super) struct PendingView {
+    snapshot: Document,
+    event: Document,
+    wire_bytes: usize,
+}
+
+pub(super) fn pending_view(message: &InboundMessage) -> PendingView {
+    let sender = match message.sender.unwrap_or(MessageSender::User) {
+        MessageSender::User => "user",
+        MessageSender::Agent => "agent",
+        MessageSender::Wake => "wake",
+        MessageSender::System => "system",
+        MessageSender::Compaction => "compaction",
+        MessageSender::Mixed => "mixed",
+    };
+    let view = object(
+        json!({"origin_request_id":message.context.request_id,"content":message.content,
+        "media":message.media,"origin_session_id":message.origin_session_id,"sender":sender}),
+    );
+    PendingView {
+        wire_bytes: document_size(&view),
+        snapshot: view.clone(),
+        event: view,
+    }
+}
+
+struct TimingClock {
+    received: Instant,
+    elapsed_ms: u64,
+}
+
+impl TimingClock {
+    fn elapsed(&self, now: Instant) -> u64 {
+        self.elapsed_ms.saturating_add(
+            u64::try_from(now.duration_since(self.received).as_millis()).unwrap_or(u64::MAX),
+        )
     }
 }
 
@@ -454,7 +642,9 @@ impl InputClaim {
 
 impl Drop for InputClaim {
     fn drop(&mut self) {
-        self.state.lock().unwrap().admitting.shift_remove(&self.id);
+        let mut state = self.state.lock().unwrap();
+        state.admitting.shift_remove(&self.id);
+        state.input_reservations.shift_remove(&self.id);
     }
 }
 
@@ -704,6 +894,49 @@ impl Bus {
         );
     }
 
+    fn prepare_tool_snapshot(&self, event: &Event) -> Option<ToolSnapshot> {
+        let control = {
+            let state = self.state.lock().unwrap();
+            if state.snapshot_overflow {
+                return None;
+            }
+            (matches!(event.kind.as_str(), "tool_call" | "ask")
+                && state.needs_tool_draft(&event.request_id))
+            .then(|| {
+                self.control
+                    .get()
+                    .map(|control| control.lock().unwrap().port.clone())
+            })
+            .flatten()
+        };
+        let heavy = control.is_some()
+            || event.fields.contains_key("tool_args")
+            || str_field(&event.fields, "args_fragment")
+                .is_some_and(|fragment| fragment.len() >= 64 * 1024);
+        let prepare = || {
+            let bytes = document_size(&event.fields);
+            let args = event
+                .fields
+                .get("tool_args")
+                .filter(|value| bytes <= SNAPSHOT_BYTES && value.is_object())
+                .cloned();
+            let draft = control
+                .and_then(|port| terminals::tool_draft(port.live_snapshot().blocks))
+                .map(|draft| (document_size(&draft), draft));
+            Some(ToolSnapshot { bytes, args, draft })
+        };
+        if heavy
+            && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            })
+        {
+            let _worker = TOOL_SNAPSHOT_WORKERS.try_acquire().ok()?;
+            tokio::task::block_in_place(prepare)
+        } else {
+            prepare()
+        }
+    }
+
     fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
         let started = Instant::now();
         if let Some(ops) = &self.ops {
@@ -775,9 +1008,22 @@ pub(super) fn document_size(doc: &Document) -> usize {
         + 2
 }
 
+struct ToolSnapshot {
+    bytes: usize,
+    args: Option<Value>,
+    draft: Option<(usize, Document)>,
+}
+
 impl EventSink for Bus {
     fn publish(&self, audience: Audience, mut event: Event) -> Result<()> {
         event.session_id = Some(self.id.clone());
+        let tool_event = matches!(
+            event.kind.as_str(),
+            "tool_call" | "tool_call_stream" | "ask"
+        );
+        let mut tool = tool_event
+            .then(|| self.prepare_tool_snapshot(&event))
+            .flatten();
         let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
@@ -824,28 +1070,14 @@ impl EventSink for Bus {
         } else {
             None
         };
-        if matches!(event.kind.as_str(), "tool_call" | "ask")
-            && state.assistant.is_none()
-            && state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.request == event.request_id)
-            && let Some(control) = self.control.get()
+        if tool_event && tool.is_none() {
+            state.snapshot_overflow = true;
+        }
+        if let Some((bytes, draft)) = tool.as_mut().and_then(|tool| tool.draft.take())
+            && state.needs_tool_draft(&event.request_id)
+            && state.reserve_snapshot(bytes)
         {
-            let control = control.lock().unwrap().clone();
-            if let Some(draft) = terminals::tool_draft(control.port.live_snapshot().blocks)
-                && state.reserve_snapshot(document_size(&draft))
-            {
-                if let Some(blocks) = draft.get("content_blocks").and_then(Value::as_array) {
-                    for id in blocks
-                        .iter()
-                        .filter_map(|block| block.get("id").and_then(Value::as_str))
-                    {
-                        state.tools.shift_remove(id);
-                    }
-                }
-                state.assistant = Some(Arc::new(draft));
-            }
+            state.install_tool_draft(draft);
         }
         match event.kind.as_str() {
             "ask_settled" => {
@@ -871,15 +1103,12 @@ impl EventSink for Bus {
                 }
             }
             "assistant_turn" => state.clear_stream(),
-            "tool_call_stream" | "tool_call" => state.observe_tool(&event),
-            "tool_execution_timing" if state.reserve_snapshot(document_size(&event.fields)) => {
-                if let (Some(id), Some(timing)) = (
-                    str_field(&event.fields, "tool_call_id"),
-                    event.fields.get("timing"),
-                ) {
-                    state.timings.insert(id.into(), timing.clone());
+            "tool_call_stream" | "tool_call" => {
+                if let Some(ToolSnapshot { bytes, args, .. }) = tool {
+                    state.observe_tool(&event, bytes, args);
                 }
             }
+            "tool_execution_timing" => state.observe_timing(&event),
             "context_stats" => state.stats = event.fields.clone(),
             "user_message_accepted" => {
                 state.count("user_messages", 1);
@@ -908,21 +1137,14 @@ impl EventSink for Bus {
                         .unwrap_or_default(),
                 );
             }
-            "tool_call_result"
-                if event
-                    .fields
-                    .get("duration_ms")
-                    .is_some_and(|v| !v.is_null()) =>
-            {
-                state.count("tool_calls", 1);
-                state.count(
-                    "tool_time_ms",
-                    event
-                        .fields
-                        .get("duration_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default(),
-                );
+            "tool_call_result" => {
+                if let Some(id) = str_field(&event.fields, "tool_call_id") {
+                    state.remove_timing(id);
+                }
+                if let Some(duration) = event.fields.get("duration_ms").and_then(Value::as_u64) {
+                    state.count("tool_calls", 1);
+                    state.count("tool_time_ms", duration);
+                }
             }
             "turn_result" | "done" | "interrupted" => {
                 return Err(error(
@@ -1128,6 +1350,20 @@ impl Live {
             {
                 self.install_prepared_resources(agent.as_mut()).await;
             }
+            let settings_gate = if agent_guard.is_some() {
+                match self.gate.serial.try_lock() {
+                    Ok(gate) => Some(gate),
+                    Err(_) => {
+                        drop(agent_guard);
+                        tokio::select! {
+                            () = self.stop.cancelled() => break,
+                            _ = self.gate.serial.lock() => continue,
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let batch = {
                 let mut state = self.state.lock().unwrap();
                 if agent_guard.is_none() || self.stop.is_cancelled() || !state.can_start_turn() {
@@ -1166,6 +1402,7 @@ impl Live {
             };
             let Some((input, cancel, finished)) = batch else {
                 drop(agent_guard);
+                drop(settings_gate);
                 tokio::select! {
                     () = self.stop.cancelled() => break,
                     () = notified => {},
@@ -1192,6 +1429,7 @@ impl Live {
                         }
                         self.control.lock().unwrap().port = agent.control();
                     }
+                    drop(settings_gate);
                     agent.run_turn(input, cancel).await
                 }))
                 .catch_unwind()
@@ -1566,44 +1804,54 @@ impl Live {
             diagnostic.uuid = None;
             settlement_error = Some(diagnostic);
         }
-        let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
         let confirmed = result.uuid.is_some();
         let wake_eligible = confirmed && done.uuid.is_some();
-        if confirmed {
-            let (metadata, usage_revision) = {
-                let mut state = self.state.lock().unwrap();
+        let result = if wake_eligible {
+            result
+        } else {
+            let detail = settlement_error
+                .as_ref()
+                .or(report.as_ref())
+                .and_then(|err| str_field(&err.fields, "message"))
+                .unwrap_or("could not confirm session turn_result");
+            terminals::unconfirmed(result, detail)
+        };
+        let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
+        let (metadata, usage_revision) = {
+            let mut state = self.state.lock().unwrap();
+            if confirmed {
                 state.count("turns", 1);
-                let mut metadata = (*state.meta).clone();
-                metadata.insert(
-                    "last_turn_end".into(),
-                    result
-                        .created_at
-                        .format("%Y-%m-%dT%H:%M:%S%.6f")
-                        .to_string()
-                        .into(),
-                );
-                metadata.insert("last_turn_subtype".into(), subtype.into());
-                metadata.insert("usage".into(), Value::Object(state.usage.clone()));
-                state.meta = Arc::new(metadata.clone());
-                (metadata, state.usage_revision)
-            };
-            if let Err(err) = self.save(metadata).await {
-                tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
-                self.bus.send(
-                    &Audience::Session,
-                    event(
-                        self.id(),
-                        &result.request_id,
-                        "notice",
-                        object(json!({"message":format!("could not commit turn metadata: {err}")})),
-                        false,
-                    ),
-                );
-            } else {
-                let mut state = self.state.lock().unwrap();
-                if state.usage_revision == usage_revision {
-                    state.dirty = false;
-                }
+            }
+            let mut metadata = (*state.meta).clone();
+            metadata.insert(
+                "last_turn_end".into(),
+                result
+                    .created_at
+                    .format("%Y-%m-%dT%H:%M:%S%.6f")
+                    .to_string()
+                    .into(),
+            );
+            metadata.insert("last_turn_subtype".into(), subtype.into());
+            metadata.insert("usage".into(), Value::Object(state.usage.clone()));
+            state.meta = Arc::new(metadata.clone());
+            (metadata, state.usage_revision)
+        };
+        if let Err(err) = self.save(metadata).await {
+            tracing::error!(session_id = self.id(), %err, "turn metadata persistence failed");
+            self.bus.send(
+                &Audience::Session,
+                event(
+                    self.id(),
+                    &result.request_id,
+                    "notice",
+                    object(json!({"message":format!("could not commit turn metadata: {err}")})),
+                    false,
+                ),
+            );
+        } else {
+            let mut state = self.state.lock().unwrap();
+            if state.usage_revision == usage_revision {
+                state.dirty = false;
             }
         }
         let (late, interrupted) = self.complete_state(wake_eligible);

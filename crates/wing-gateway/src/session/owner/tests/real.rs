@@ -2448,15 +2448,43 @@ async fn native_done_sync_failure_never_enters_wake(
         .lock()
         .unwrap()
         .push_back(Script::Text("confirmed successor"));
+    let mut second = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "second-done-fault".into(),
+                replay: false,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
     owner
         .post(input(id, "partial", "done sync will fail"), token)
         .await
         .unwrap();
-    let result = take(&mut watch, "turn_result").await;
-    assert!(result.uuid.is_some());
-    assert_eq!(result.fields["result"], "fully confirmed result");
-    take(&mut watch, "error").await;
-    assert!(take(&mut watch, "done").await.uuid.is_none());
+    for subscriber in [&mut watch, &mut second] {
+        let result = take(subscriber, "turn_result").await;
+        assert!(result.uuid.is_none());
+        assert_eq!(result.fields["subtype"], "error_during_execution");
+        assert_eq!(result.fields["is_error"], true);
+        assert_eq!(
+            result.fields["result"],
+            take(subscriber, "error").await.fields["message"]
+        );
+        assert!(take(subscriber, "done").await.uuid.is_none());
+    }
+    let status = owner.status(id, token).await.unwrap();
+    assert_eq!(
+        status.last_turn_subtype.as_deref(),
+        Some("error_during_execution")
+    );
+    let hot = owner.get(id, token).await.unwrap();
+    assert_eq!(
+        hot["messages"].as_array().unwrap().last().unwrap()["content"],
+        "fully confirmed result"
+    );
     assert!(Path::new("append-done-hit").is_file());
     let rows = std::fs::read_to_string(&history).unwrap();
     let event_kinds = rows
@@ -2469,6 +2497,29 @@ async fn native_done_sync_failure_never_enters_wake(
         .map(|row| row["type"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(event_kinds, ["turn_result"]);
+    drop(second);
+    drop(watch);
+    assert!(owner.release(id, token).await.unwrap().0);
+    owner.resume(id, None, token).await.unwrap();
+    let mut watch = owner
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "cold-done-fault".into(),
+                replay: true,
+                kinds: None,
+            },
+            token.child_token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        take(&mut watch, "sync_session").await.fields["messages"],
+        hot["messages"]
+    );
+    let cold = owner.status(id, token).await.unwrap();
+    assert_eq!(cold.last_turn_subtype, status.last_turn_subtype);
+    assert_eq!(cold.last_turn_end, status.last_turn_end);
     owner
         .post(input(id, "successor", "resume normally"), token)
         .await
