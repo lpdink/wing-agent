@@ -191,12 +191,7 @@ impl Maintenance {
             cancelled(cancel)?;
             match self.ops.rollup.advance(16, cancel).await {
                 Ok(true) => return Ok(()),
-                Ok(false) => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return cancelled(cancel),
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {},
-                    }
-                }
+                Ok(false) => tokio::task::yield_now().await,
                 Err(error) => {
                     if !cancel.is_cancelled() {
                         self.ops.metrics.error(ErrorSignal::UsageRollupFailed);
@@ -332,7 +327,6 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
     let minimum = MIN_TICK.as_secs_f64();
     let mut scheduled = Instant::now();
     let mut delay = initial.max(minimum);
-    let mut request_after = scheduled;
     let mut failed_attempts = 0;
     loop {
         tokio::select! {
@@ -341,7 +335,6 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
             _ = wait_delay(scheduled, delay) => {},
             _ = async {
                 if let FollowUp::Requested(request) = follow_up {
-                    sleep_until(request_after).await;
                     request.notified().await;
                 } else {
                     std::future::pending::<()>().await;
@@ -361,7 +354,6 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
             }
         }
         scheduled = Instant::now();
-        request_after = scheduled + SECOND;
         if !succeeded
             && matches!(follow_up, FollowUp::CatalogRetry)
             && failed_attempts < CATALOG_RETRIES

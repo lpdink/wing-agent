@@ -20,7 +20,6 @@ use super::{cancelled, query, sql, stamp};
 
 const BATCH: usize = 128;
 const HISTORY_PAGE_BYTES: usize = 128 * 1024;
-const HISTORY_PAGES: usize = 256;
 const INSERT: &str = "INSERT INTO session_catalog (session_id, created_at_ms, created_ts,
     created_source, parent_session_id, forked_from, workspace, template_name, model_id)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING";
@@ -468,7 +467,7 @@ async fn log_time(
     let Some(mut reader) = history.open_reader(id, cancel).await? else {
         return Ok(None);
     };
-    for _ in 0..HISTORY_PAGES {
+    loop {
         cancelled(cancel)?;
         let batch = reader.read(HISTORY_PAGE_BYTES, BATCH, cancel).await?;
         if let Some(record) = batch.lines.into_iter().find_map(|line| line.record) {
@@ -480,8 +479,33 @@ async fn log_time(
             return Ok(None);
         }
     }
-    Err(GatewayError::new(
-        ErrorKind::Unavailable,
-        format!("catalog history scan limit exceeded for {id}"),
-    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boundary::config::Paths;
+
+    #[tokio::test]
+    async fn catalog_timestamp_follows_more_than_256_pages_of_empty_history_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            core: temp.path().join("core"),
+            sessions: temp.path().join("sessions"),
+        };
+        let stop = CancellationToken::new();
+        let session = paths.sessions.join("undated-legacy");
+        let storage = crate::storage::open(paths, stop.clone()).await.unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("metadata.json"), "{}").unwrap();
+        let mut history = "\n".repeat(256 * BATCH + 1);
+        history.push_str("{\"ts\":\"2026-01-02T03:04:05\"}\n");
+        std::fs::write(session.join("history.jsonl"), history).unwrap();
+        let found = log_time(storage.history.as_ref(), "undated-legacy", &stop)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.local().to_string(), "2026-01-02 03:04:05");
+        storage.shutdown.shutdown().await.unwrap();
+    }
 }

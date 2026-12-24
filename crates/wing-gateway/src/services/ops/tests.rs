@@ -469,6 +469,46 @@ async fn audit_batches_include_only_real_tool_and_message_contributions_and_drai
 }
 
 #[tokio::test]
+async fn complete_audit_fact_and_metric_label_cross_previous_byte_caps() {
+    let db = FileDb::fixture();
+    let ops = new_ops(db.clone());
+    let (cancel, worker) = start(&ops.audit).await;
+    let name = "雪".repeat(6_000);
+    let receipt = ops
+        .audit
+        .submit(
+            AuditFact::Tool {
+                at: at(),
+                session_id: Some("root".into()),
+                request_id: None,
+                name: name.clone(),
+                call_id: Some("long-tool".into()),
+                success: true,
+                duration_ms: 1,
+            },
+            &cancel,
+        )
+        .unwrap();
+    receipt.committed().await.unwrap();
+    let stored: String = db
+        .open()
+        .query_row(
+            "SELECT tool_name FROM audit_tool_call WHERE tool_call_id = 'long-tool'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, name);
+    ops.metrics.event_published(&name);
+    let scrape = ops.metrics.render(live().as_ref());
+    assert!(scrape.contains(&format!(
+        "wing_event_bus_events_total{{type=\"{name}\"}} 1\n"
+    )));
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn capacity_includes_in_flight_and_shutdown_waits_for_all_batches() {
     let gate = Arc::new(Gate {
         started: Semaphore::new(0),
@@ -1424,7 +1464,7 @@ async fn provisional_usage_audits_attempts_but_only_provider_completion_counts_a
     let scrape = ops.metrics.render(live().as_ref());
     for line in [
         "wing_llm_stop_reasons_total{reason=\"stop\"} 1\n",
-        "wing_llm_cache_expected_tokens_total 9007199254740992\n",
+        "wing_llm_cache_expected_tokens_total 18014398509481985\n",
         "wing_cache_verdicts_total{verdict=\"cold\"} 1\n",
         "wing_cache_verdicts_total{verdict=\"hit\"} 2\n",
         "wing_errors_total{component=\"db\",kind=\"audit_dropped\"} 2\n",
@@ -1491,7 +1531,7 @@ async fn audit_cancels_waiters_without_dropping_accepted_writes() {
 }
 
 #[tokio::test]
-async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
+async fn usage_admits_parallel_reads_and_reports_unconfirmed_writes() {
     let gate = Arc::new(Gate {
         started: Semaphore::new(0),
         proceed: Semaphore::new(0),
@@ -1514,13 +1554,8 @@ async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
     for request in &mut requests {
         assert!(futures_util::poll!(request).is_pending());
     }
-    let overflow = get(&router, "/api/usage?since=all").await;
-    assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        String::from_utf8(body(overflow).await.into())
-            .unwrap()
-            .contains("at capacity")
-    );
+    let mut extra = Box::pin(get(&router, "/api/usage?since=all"));
+    assert!(futures_util::poll!(&mut extra).is_pending());
     drop(requests);
     gate.started.acquire().await.unwrap().forget();
     db.fail_after_job.store(true, Ordering::SeqCst);
@@ -1529,7 +1564,7 @@ async fn usage_rejects_parallel_overflow_and_reports_unconfirmed_writes() {
         uncommitted.committed().await.unwrap_err().kind,
         ErrorKind::WriteUncertain
     );
-    let failure = get(&router, "/api/usage?since=all").await;
+    let failure = extra.await;
     assert_eq!(failure.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         String::from_utf8(body(failure).await.into())
@@ -1982,7 +2017,7 @@ async fn audit_retries_known_busy_without_replaying_an_unconfirmed_commit() {
 }
 
 #[tokio::test]
-async fn long_day_window_matches_base_and_idle_bodies_release_admission() {
+async fn long_day_window_matches_base_with_unconsumed_and_cancelled_responses() {
     let db = FileDb::fixture();
     db.open()
         .pragma_update(None, "journal_mode", "WAL")
@@ -2000,29 +2035,17 @@ async fn long_day_window_matches_base_and_idle_bodies_release_admission() {
         assert_eq!(response.status(), StatusCode::OK);
         parked.push(response);
     }
-    assert_eq!(
-        get(&router, &url).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    let response = get(&router, &url).await;
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         get(&router, "/api/usage?since=all").await.status(),
         StatusCode::OK
     );
-    let response = tokio::time::timeout(Duration::from_secs(7), async {
-        loop {
-            let response = get(&router, &url).await;
-            if response.status() != StatusCode::SERVICE_UNAVAILABLE {
-                break response;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let idle = parked.pop().unwrap();
-    assert!(idle.into_body().collect().await.is_err());
-    drop(parked);
+    drop(parked.pop());
+    assert_eq!(
+        body(parked.pop().unwrap()).await,
+        body(get(&router, &url).await).await
+    );
     let mut current: Value = serde_json::from_slice(&body(response).await).unwrap();
     let rows = current.as_object_mut().unwrap().remove("rows").unwrap();
     let rows = rows.as_array().unwrap();
@@ -2444,7 +2467,7 @@ async fn database_queue_timeout_does_not_increment_sqlite_busy() {
 }
 
 #[tokio::test]
-async fn scrape_workers_are_bounded_and_panic_is_visible() {
+async fn independent_scrapes_enter_collector_and_worker_panic_is_visible() {
     struct ScrapeGate {
         started: Semaphore,
         release: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -2480,13 +2503,24 @@ async fn scrape_workers_are_bounded_and_panic_is_visible() {
         async move { get(&router, "/metrics").await }
     });
     source.started.acquire_many(2).await.unwrap().forget();
-    let over = get(&router, "/metrics").await;
+    let c = tokio::spawn({
+        let router = router.clone();
+        async move { get(&router, "/metrics").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), source.started.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
     let (done, signal) = &*source.release;
     *done.lock().unwrap() = true;
     signal.notify_all();
-    assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(a.await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(b.await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    for request in [a, b, c] {
+        assert_eq!(
+            request.await.unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
     let head = router
         .oneshot(
             Request::builder()

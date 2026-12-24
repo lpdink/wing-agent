@@ -15,11 +15,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures_util::{
-    FutureExt, StreamExt,
-    future::BoxFuture,
-    stream::{self, FuturesUnordered},
-};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use indexmap::IndexMap;
 use tokio::sync::Semaphore;
 
@@ -35,9 +31,7 @@ use worker::{Issue, Outcome, Work, Worker};
 const PERIOD: Duration = Duration::from_secs(5);
 const PAGE: usize = 16;
 const SLOTS: usize = 4;
-const QUEUE: usize = 8 * PAGE;
-const VISITS: usize = 3 * SLOTS;
-const ISSUE_LIMIT: usize = 16 * PAGE;
+const WAITING_PER_TICK: usize = 4 * PAGE;
 const PAUSED_SAMPLE: usize = 5;
 const LAGGING: &str = "轨迹索引尚未追平";
 const SCAN_FAILED: &str = "轨迹索引暂时无法扫描历史，将重试";
@@ -146,7 +140,7 @@ impl Status {
         }
     }
 
-    fn publish(&self, metrics: TraceMetrics, paused: &Paused, truncated: bool) {
+    fn publish(&self, metrics: TraceMetrics, paused: &Paused) {
         let mut warnings = Vec::new();
         if metrics.lagging {
             warnings.push(LAGGING.to_owned());
@@ -172,26 +166,17 @@ impl Status {
                 metrics.oversized_sources
             ));
         }
-        if truncated {
-            warnings.push(
-                "本次运行的轨迹索引诊断已达容量，部分来源仅按历史和游标分页复查。".to_owned(),
-            );
-        }
-        if paused.total > 0 {
+        if !paused.ids.is_empty() {
             let ids = paused
-                .sample
+                .ids
                 .iter()
+                .take(PAUSED_SAMPLE)
                 .map(AsRef::as_ref)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sample = if ids.is_empty() {
-                String::new()
-            } else {
-                format!("（{ids}）")
-            };
             warnings.push(format!(
-                "当前历史根的轨迹索引已暂停 {} 个历史来源{sample}，请恢复原日志前缀或重建轨迹索引",
-                paused.total
+                "当前历史根的轨迹索引已暂停 {} 个历史来源（{ids}），请恢复原日志前缀或重建轨迹索引",
+                paused.ids.len()
             ));
         }
         if metrics.bad_records > 0 || metrics.unmatched_tools > 0 {
@@ -476,88 +461,64 @@ enum Completion {
 
 #[derive(Default)]
 struct Paused {
-    total: usize,
-    sample: BTreeSet<Arc<str>>,
+    ids: BTreeSet<Arc<str>>,
 }
 
 impl Paused {
-    fn update(&mut self, id: Arc<str>, before: bool, after: bool) {
-        self.total = self.total.saturating_sub(usize::from(before)) + usize::from(after);
-        if after {
-            self.sample.insert(id);
-            if self.sample.len() > PAUSED_SAMPLE {
-                self.sample.pop_last();
-            }
+    fn update(&mut self, id: Arc<str>, paused: bool) {
+        if paused {
+            self.ids.insert(id);
         } else {
-            self.sample.remove(&id);
+            self.ids.remove(&id);
         }
     }
 }
 
 #[derive(Default)]
 struct Issues {
-    missing: BTreeSet<Arc<str>>,
-    sampled: BTreeMap<Arc<str>, Issue>,
+    by_id: BTreeMap<Arc<str>, Issue>,
     after: Arc<str>,
     retrying: usize,
     oversized: usize,
     damaged: usize,
     unfinished: usize,
-    truncated: bool,
 }
 
 impl Issues {
     fn get(&self, id: &str) -> Option<Issue> {
-        if self.missing.contains(id) {
-            Some(Issue::Missing)
-        } else {
-            self.sampled.get(id).cloned()
-        }
+        self.by_id.get(id).cloned()
     }
 
     fn tracked_count(&mut self, issue: &Issue) -> &mut usize {
         match issue {
-            Issue::Retry(_) => &mut self.retrying,
+            Issue::Retry(_) | Issue::Missing => &mut self.retrying,
             Issue::Oversized(_) => &mut self.oversized,
             Issue::Tail { damaged: true, .. } => &mut self.damaged,
             Issue::Tail { damaged: false, .. } => &mut self.unfinished,
-            Issue::Missing => unreachable!("missing has its own retry queue"),
         }
     }
 
     fn update(&mut self, id: Arc<str>, issue: Option<Issue>) {
-        if let Some(previous) = self.sampled.remove(&id) {
+        if let Some(previous) = self.by_id.remove(&id) {
             *self.tracked_count(&previous) -= 1;
         }
-        self.missing.remove(&id);
-        match issue {
-            None => {}
-            Some(Issue::Missing) if self.missing.len() < ISSUE_LIMIT => {
-                self.missing.insert(id);
-            }
-            Some(issue) if issue != Issue::Missing && self.sampled.len() < ISSUE_LIMIT => {
-                *self.tracked_count(&issue) += 1;
-                self.sampled.insert(id, issue);
-            }
-            Some(_) => self.truncated = true,
+        if let Some(issue) = issue {
+            *self.tracked_count(&issue) += 1;
+            self.by_id.insert(id, issue);
         }
     }
 
     fn retry_page(&mut self) -> Vec<Arc<str>> {
-        let mut ids: Vec<_> = self.missing.iter().take(PAGE / 2).cloned().collect();
-        let remaining = PAGE - ids.len();
-        let first_sample = ids.len();
-        ids.extend(
-            self.sampled
-                .range((Excluded(self.after.clone()), Unbounded))
-                .take(remaining)
-                .map(|(id, _)| id.clone()),
-        );
-        self.after = if ids.len() - first_sample == remaining {
-            ids.last().expect("nonempty issue page").clone()
-        } else {
-            Arc::from("")
-        };
+        let ids: Vec<_> = self
+            .by_id
+            .range((Excluded(self.after.clone()), Unbounded))
+            .chain(self.by_id.range(..=self.after.clone()))
+            .take(PAGE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Some(last) = ids.last() {
+            self.after = last.clone();
+        }
         ids
     }
 }
@@ -575,6 +536,7 @@ struct State {
     reload_diagnostics: bool,
     counts: Counts,
     budget: Arc<store::SaveBudget>,
+    waiting_left: usize,
     ready: bool,
     failed: bool,
 }
@@ -605,6 +567,7 @@ impl Default for State {
             reload_diagnostics: false,
             counts: Counts::default(),
             budget: Arc::new(store::SaveBudget::new()),
+            waiting_left: 0,
             ready: false,
             failed: false,
         }
@@ -646,27 +609,25 @@ impl State {
         }
         self.seen.clear();
         self.budget = Arc::new(store::SaveBudget::new());
-        // Reserve enough queue space for the two discovery pages, cursor page, and issue retries.
-        if self.waiting.len() <= QUEUE - 4 * PAGE {
-            for (index, area) in [StorageArea::Live, StorageArea::Archived]
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(mut scan) = self.scans[index].take() {
-                    submit(jobs, sample, async move {
-                        let (ids, changed) = scan.page(worker.source.as_ref(), area, stop).await;
-                        Completion::Directory(index, scan, ids, changed)
-                    });
-                }
-            }
-            if let Some(after) = self.cursor_after.take() {
+        self.waiting_left = WAITING_PER_TICK;
+        for (index, area) in [StorageArea::Live, StorageArea::Archived]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(mut scan) = self.scans[index].take() {
                 submit(jobs, sample, async move {
-                    let ids = worker.store.ids(after.clone(), stop).await;
-                    Completion::Cursors(ids, after)
+                    let (ids, changed) = scan.page(worker.source.as_ref(), area, stop).await;
+                    Completion::Directory(index, scan, ids, changed)
                 });
             }
-            self.fill_issues();
         }
+        if let Some(after) = self.cursor_after.take() {
+            submit(jobs, sample, async move {
+                let ids = worker.store.ids(after.clone(), stop).await;
+                Completion::Cursors(ids, after)
+            });
+        }
+        self.fill_issues();
         self.dispatch(worker, stop, jobs, sample);
         Ok(())
     }
@@ -727,13 +688,16 @@ impl State {
         jobs: &mut Jobs<'a>,
         sample: &Option<Arc<JobSample>>,
     ) {
-        while !stop.is_cancelled() && self.running.len() < VISITS {
+        while !stop.is_cancelled() {
             let parked = self.active.keys().position(|id| !self.seen.contains(id));
             let (id, work, lagging) = if let Some((id, work)) =
                 parked.and_then(|i| self.active.shift_remove_index(i))
             {
                 (id, Some(work), true)
             } else {
+                if self.waiting_left == 0 {
+                    break;
+                }
                 let Some(index) = self.waiting.keys().position(|id| !self.seen.contains(id)) else {
                     break;
                 };
@@ -741,6 +705,7 @@ impl State {
                     .waiting
                     .shift_remove_index(index)
                     .expect("queued trace source");
+                self.waiting_left -= 1;
                 (id, None, lagging)
             };
             self.seen.insert(id.clone());
@@ -769,7 +734,7 @@ impl State {
             after = last.clone();
             for (id, is_paused, values) in rows {
                 if is_paused {
-                    paused.update(id.into(), false, true);
+                    paused.update(id.into(), true);
                 }
                 counts.add(values);
             }
@@ -790,13 +755,11 @@ impl State {
 
     async fn drain(&mut self, worker: &Worker) -> Result<()> {
         let active = std::mem::take(&mut self.active);
-        let responses = stream::iter(
-            active
-                .into_iter()
-                .filter(|(_, work)| work.accepted())
-                .map(|(id, work)| async move { worker.settle(id, work).await }),
-        )
-        .buffer_unordered(SLOTS);
+        let responses = active
+            .into_iter()
+            .filter(|(_, work)| work.accepted())
+            .map(|(id, work)| async move { worker.settle(id, work).await })
+            .collect::<FuturesUnordered<_>>();
         tokio::pin!(responses);
         let mut result = Ok(());
         while let Some(settled) = responses.next().await {
@@ -814,8 +777,8 @@ impl State {
 
     fn apply(&mut self, outcome: Outcome, stop: &CancellationToken) {
         self.counts.add(outcome.counts);
-        if let Some((before, after)) = outcome.paused {
-            self.paused.update(outcome.id.clone(), before, after);
+        if let Some((_, after)) = outcome.paused {
+            self.paused.update(outcome.id.clone(), after);
         }
         self.reload_diagnostics |= outcome.reload_diagnostics;
         if let Some(issue) = &outcome.issue
@@ -840,8 +803,8 @@ impl State {
             model_total: counts.model_total,
             workspace_known: counts.workspace_known,
             workspace_total: counts.workspace_total,
-            paused_sources: self.paused.total,
-            retrying_sources: self.issues.missing.len() + self.issues.retrying,
+            paused_sources: self.paused.ids.len(),
+            retrying_sources: self.issues.retrying,
             oversized_sources: self.issues.oversized,
             damaged_archives: self.issues.damaged,
             lagging: !self.ready
@@ -855,7 +818,7 @@ impl State {
                 || self.reload_diagnostics
                 || self.scanning.iter().any(|scan| scan.failed),
         };
-        status.publish(metrics, &self.paused, self.issues.truncated);
+        status.publish(metrics, &self.paused);
     }
 }
 

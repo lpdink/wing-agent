@@ -28,7 +28,7 @@ use std::{
 use async_trait::async_trait;
 use rusqlite::Connection;
 use serde_json::Value;
-use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{
@@ -38,7 +38,6 @@ use crate::boundary::{
     storage::{Database, HistorySource},
 };
 
-const CAPACITY: usize = 32;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CHECK_BEFORE_RETRY: &str =
@@ -164,7 +163,6 @@ struct Memory {
     assembled: AtomicBool,
     ready: Mutex<bool>,
     admission: Mutex<()>,
-    slots: Arc<Semaphore>,
     jobs: TaskTracker,
     stopping: CancellationToken,
 }
@@ -292,7 +290,6 @@ pub async fn open_memory_with_handle(
         assembled: AtomicBool::new(false),
         ready: Mutex::new(false),
         admission: Mutex::new(()),
-        slots: Arc::new(Semaphore::new(CAPACITY)),
         jobs: TaskTracker::new(),
         stopping: CancellationToken::new(),
     });
@@ -403,12 +400,8 @@ impl Memory {
         if self.stopping.is_cancelled() {
             return Err(unavailable());
         }
-        let slot = Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .map_err(|_| GatewayError::new(ErrorKind::Overloaded, "Memory capacity reached."))?;
         let owner = Arc::clone(self);
         Ok(self.jobs.spawn(async move {
-            let _slot = slot;
             owner.ensure_ready(&cancel).await.map_err(|error| {
                 report_failure(operation, "schema", &error);
                 if error.kind == ErrorKind::WriteUncertain {

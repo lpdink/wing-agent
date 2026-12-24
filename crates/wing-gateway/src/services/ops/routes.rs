@@ -1,5 +1,4 @@
 use std::{
-    io::{self, BufWriter, Write},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -7,31 +6,18 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
     extract::{RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
-use bytes::Bytes;
-use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, config::ConfigSource};
 
 use crate::services::Services;
 
 use super::{Metrics, MetricsSource, Ops, RuntimeMetrics, query, usage};
-
-#[derive(Clone)]
-struct Routes {
-    binding: Binding,
-    usage_slots: Arc<Semaphore>,
-    scrape_slots: Arc<Semaphore>,
-    stream_slots: Arc<Semaphore>,
-}
 
 #[derive(Clone)]
 enum Binding {
@@ -83,11 +69,10 @@ impl MetricsSource for SetupMetrics {
 pub(crate) fn setup_routes(config: Arc<dyn ConfigSource>, core: PathBuf) -> Router {
     let metrics = Arc::new(Metrics::new(config));
     let source = Arc::new(SetupMetrics(core));
-    let slots = Arc::new(Semaphore::new(2));
     Router::new().route(
         "/metrics",
         get(move || async move {
-            scrape(slots, move || metrics.render_gateway(source.as_ref(), None)).await
+            scrape(move || metrics.render_gateway(source.as_ref(), None)).await
         })
         .head(method_not_allowed)
         .fallback(method_not_allowed),
@@ -108,16 +93,11 @@ fn register_routes(binding: Binding) -> Router<()> {
                 .head(method_not_allowed)
                 .fallback(method_not_allowed),
         )
-        .with_state(Routes {
-            binding,
-            usage_slots: Arc::new(Semaphore::new(4)),
-            scrape_slots: Arc::new(Semaphore::new(2)),
-            stream_slots: Arc::new(Semaphore::new(2)),
-        })
+        .with_state(binding)
 }
 
-async fn metrics(State(state): State<Routes>) -> Response {
-    let (ops, source) = match state.binding.resolve() {
+async fn metrics(State(binding): State<Binding>) -> Response {
+    let (ops, source) = match binding.resolve() {
         Ok(binding) => binding,
         Err(err) => return gateway_error(err),
     };
@@ -140,25 +120,15 @@ async fn metrics(State(state): State<Routes>) -> Response {
     }
     let metrics = ops.metrics.clone();
     let source = source.clone();
-    scrape(state.scrape_slots, move || match &state.binding {
+    scrape(move || match &binding {
         Binding::Gateway(services) => metrics.render_gateway(source.as_ref(), Some(services)),
         Binding::Standalone(_, _) => metrics.render(source.as_ref()),
     })
     .await
 }
 
-async fn scrape(
-    slots: Arc<Semaphore>,
-    render: impl FnOnce() -> String + Send + 'static,
-) -> Response {
-    let Ok(slot) = slots.try_acquire_owned() else {
-        return overloaded();
-    };
-    let body = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        render()
-    })
-    .await;
+async fn scrape(render: impl FnOnce() -> String + Send + 'static) -> Response {
+    let body = tokio::task::spawn_blocking(render).await;
     match body {
         Ok(body) => (
             [(
@@ -179,8 +149,8 @@ async fn scrape(
     }
 }
 
-async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response {
-    let (ops, source) = match state.binding.resolve() {
+async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Response {
+    let (ops, source) = match binding.resolve() {
         Ok(binding) => binding,
         Err(err) => return gateway_error(err),
     };
@@ -202,17 +172,14 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
             );
         }
     };
-    let Ok(slot) = state.usage_slots.try_acquire_owned() else {
-        return overloaded();
-    };
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let config = match ops.config.snapshot() {
         Ok(config) => config,
         Err(err) => return gateway_error(err),
     };
-    let (report, slot) = if source.database_ready() == Some(false) {
-        let empty = tokio::task::spawn_blocking(move || (usage::empty(request), slot)).await;
+    let report = if source.database_ready() == Some(false) {
+        let empty = tokio::task::spawn_blocking(move || usage::empty(request)).await;
         match empty {
             Ok(report) => report,
             Err(err) => return gateway_error(encoding_task_error(err)),
@@ -224,10 +191,9 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
         let deadline = Instant::now() + Duration::from_secs(5);
         let reader_cancel = cancel.clone();
         let read = query(ops.usage_reads.as_ref(), &cancel, move |conn| {
-            let report = usage::read_until(conn, reader_cancel, deadline, |conn| {
+            usage::read_until(conn, reader_cancel, deadline, |conn| {
                 usage::report(conn, request, config.effective())
-            })?;
-            Ok((report, slot))
+            })
         });
         let result = tokio::time::timeout_at(deadline.into(), read)
             .await
@@ -240,68 +206,12 @@ async fn usage(State(state): State<Routes>, RawQuery(raw): RawQuery) -> Response
     if report.cold {
         ops.rollup.requested.notify_one();
     }
-    if report.needs_streaming() {
-        let Ok(stream_slot) = state.stream_slots.try_acquire_owned() else {
-            return overloaded();
-        };
-        drop(slot);
-        return stream_usage(report, stream_slot);
-    }
-    let encoded = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        encode(&report)
-    })
-    .await
-    .unwrap_or_else(|err| Err(encoding_task_error(err)));
+    let encoded = tokio::task::spawn_blocking(move || encode(&report))
+        .await
+        .unwrap_or_else(|err| Err(encoding_task_error(err)));
     match encoded {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(err) => gateway_error(err),
-    }
-}
-
-fn stream_usage(report: usage::Report, slot: OwnedSemaphorePermit) -> Response {
-    let (send, chunks) = mpsc::channel(2);
-    let worker = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        let mut buffer = BufWriter::with_capacity(32 * 1024, UsageChunks(send));
-        let result = serde_json::to_writer(&mut buffer, &report)
-            .map_err(io::Error::other)
-            .and_then(|()| buffer.flush());
-        let _ = buffer.into_parts();
-        result
-    });
-    let settled = futures_util::stream::once(async move {
-        match worker.await {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(error),
-            Err(error) => Some(io::Error::other(encoding_task_error(error))),
-        }
-        .map(|error| {
-            tracing::warn!(%error, "streaming usage response failed");
-            Err(error)
-        })
-    })
-    .filter_map(std::future::ready);
-    let body = Body::from_stream(ReceiverStream::new(chunks).map(Ok).chain(settled));
-    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
-}
-
-struct UsageChunks(mpsc::Sender<Bytes>);
-
-impl Write for UsageChunks {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let chunk = Bytes::copy_from_slice(bytes);
-        tokio::runtime::Handle::current()
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), self.0.send(chunk)).await
-            })
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -331,14 +241,6 @@ async fn method_not_allowed() -> Response {
         ),
     )
         .into_response()
-}
-
-fn overloaded() -> Response {
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "service_unavailable",
-        "operational route is at capacity",
-    )
 }
 
 fn gateway_error(err: GatewayError) -> Response {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    boundary::{Document, config::ConfigSource, provider::Usage},
+    boundary::{config::ConfigSource, provider::Usage},
     services::{MemoryMetrics, Services},
 };
 
@@ -17,7 +17,6 @@ use super::{
 };
 
 const SERIES_LIMIT: usize = 512;
-const LABEL_LIMIT: usize = 256;
 const MAX_EXACT_TOKEN_SAMPLE: u64 = 1 << 53;
 const DEFAULT_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60.,
@@ -290,11 +289,6 @@ impl Metrics {
         let spec = &SPECS[family as usize];
         debug_assert_eq!(labels.len(), spec.labels.len());
         let mut series = self.series[family as usize].lock().unwrap();
-        if labels.iter().any(|label| label.len() > LABEL_LIMIT) {
-            drop(series);
-            self.series_dropped(family, 1);
-            return;
-        }
         let labels = labels
             .iter()
             .map(|label| (*label).to_owned())
@@ -532,11 +526,7 @@ impl Metrics {
             self.increment(Family::CacheVerdicts, &[verdict], 1);
         }
         if let Some(tokens) = expected_tokens {
-            if tokens <= MAX_EXACT_TOKEN_SAMPLE {
-                self.increment(Family::CacheExpected, &[], tokens);
-            } else {
-                tracing::warn!("expected cache token count outside [0, 2^53]");
-            }
+            self.increment(Family::CacheExpected, &[], tokens);
         }
     }
 
@@ -813,9 +803,7 @@ impl Metrics {
                 gauge(Family::Asks, &[], count as f64);
             }
         }
-        let config = self.config.snapshot().ok();
-        let config = config.as_ref().map(|config| config.effective());
-        let (providers, dropped) = provider_counts(now.provider_inflight, config);
+        let (providers, dropped) = provider_counts(now.provider_inflight);
         self.series_dropped(Family::Inflight, dropped);
         for (provider, count) in providers {
             gauge(Family::Inflight, &[&provider], count as f64);
@@ -981,20 +969,11 @@ fn add_memory_samples(index: usize, memory: &MemoryMetrics, series: &mut Series)
     }
 }
 
-fn provider_counts(
-    counts: Vec<(String, u64)>,
-    config: Option<&Document>,
-) -> (BTreeMap<String, u64>, u64) {
+fn provider_counts(counts: Vec<(String, u64)>) -> (BTreeMap<String, u64>, u64) {
     let mut result = BTreeMap::<String, u64>::new();
     let mut dropped = 0;
     for (name, count) in counts {
-        let name = if config.is_some_and(|config| provider_spec(config, &name).is_some()) {
-            name
-        } else {
-            "other".into()
-        };
-        if name.len() > LABEL_LIMIT || (result.len() >= SERIES_LIMIT && !result.contains_key(&name))
-        {
+        if result.len() >= SERIES_LIMIT && !result.contains_key(&name) {
             dropped += 1;
             continue;
         }

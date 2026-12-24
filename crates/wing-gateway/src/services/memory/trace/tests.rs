@@ -726,6 +726,90 @@ async fn truncated_first_snapshot_is_retried_without_creating_a_cursor() {
 }
 
 #[tokio::test]
+async fn independent_trace_source_opens_cross_previous_visit_cap() {
+    struct HeldOpens {
+        source: Arc<dyn HistorySource>,
+        entered: Semaphore,
+        release: Semaphore,
+    }
+
+    #[async_trait]
+    impl HistorySource for HeldOpens {
+        async fn directory_version(
+            &self,
+            area: StorageArea,
+            cancel: &CancellationToken,
+        ) -> Result<Option<String>> {
+            self.source.directory_version(area, cancel).await
+        }
+
+        async fn sessions(
+            &self,
+            area: StorageArea,
+            cancel: CancellationToken,
+        ) -> Result<ResultStream<String>> {
+            self.source.sessions(area, cancel).await
+        }
+
+        async fn open_reader(
+            &self,
+            id: &str,
+            cancel: &CancellationToken,
+        ) -> Result<Option<Box<dyn HistoryReader>>> {
+            self.entered.add_permits(1);
+            let permit = tokio::select! {
+                () = cancel.cancelled() => return Err(cancelled()),
+                permit = self.release.acquire() => permit.unwrap(),
+            };
+            permit.forget();
+            self.source.open_reader(id, cancel).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    for index in 0..13 {
+        let id = format!("independent-{index}");
+        fixture.write(
+            &id,
+            StorageArea::Live,
+            &wire([user(&id, "independent zoisite")]),
+        );
+    }
+    let source = Arc::new(HeldOpens {
+        source: fixture.storage.history.clone(),
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let index = fixture
+        .handle
+        .history_index(source.clone(), fixture.paths.sessions.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let scan = tokio::spawn({
+        let index = index.clone();
+        async move {
+            let mut state = State::default();
+            round(&index, &mut state).await;
+            state
+        }
+    });
+    let reached = timeout(Duration::from_secs(3), source.entered.acquire_many(13)).await;
+    assert!(!scan.is_finished());
+    source.release.add_permits(13);
+    reached.unwrap().unwrap().forget();
+    let _ = scan.await.unwrap();
+    let mut state = State::default();
+    let index = fixture.index().await;
+    rounds(&index, &mut state, 8).await;
+    let page = fixture.search("zoisite").await;
+    assert_eq!(items(&page).len(), 13);
+    assert_eq!(index.metrics().workspace_total, 13);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn slow_read_isolation_capacity_fairness_scan_errors_and_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
@@ -909,7 +993,7 @@ async fn cancellation_waits_for_admitted_real_sqlite_commit_and_recovers_uncerta
             "admitted",
             &"admitted-garnet
 "
-            .repeat(13_000),
+            .repeat(27_000),
         )]),
     );
     let join = tokio::spawn({
@@ -1014,11 +1098,11 @@ async fn paged_discovery_backfills_and_detects_growth_among_saturated_gzip_reade
     let page = fixture.search("lazulite").await;
     assert!(warning(&page, LAGGING));
     assert!(items(&page).len() < 35);
-    rounds(&index, &mut state, 4).await;
+    rounds(&index, &mut state, 12).await;
     assert_eq!(items(&fixture.search("lazulite").await).len(), 35);
     assert!(!index.metrics().lagging);
 
-    // A short archive still advances when all long-lived gzip slots are held.
+    // Both archives wait for the Python per-format reader slots.
     let held = index
         .worker
         .gzip
@@ -1032,11 +1116,12 @@ async fn paged_discovery_backfills_and_detects_growth_among_saturated_gzip_reade
     let large = fixture.write("large", StorageArea::Archived, &long);
     gzip(&large, &long);
     round(&index, &mut state).await;
-    assert_eq!(items(&fixture.search("citrine").await).len(), 1);
+    assert!(items(&fixture.search("citrine").await).is_empty());
     assert!(items(&fixture.search("sodalite").await).is_empty());
     assert!(index.metrics().lagging);
     drop(held);
     rounds(&index, &mut state, 190).await;
+    assert_eq!(items(&fixture.search("citrine").await).len(), 1);
     assert!(!items(&fixture.search("sodalite").await).is_empty());
     assert!(!index.metrics().lagging);
     assert_eq!(index.metrics().workspace_total, 37);
@@ -1351,7 +1436,7 @@ async fn closing_finishes_only_batches_already_partially_committed() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
     let index = fixture.index().await;
-    let body = "drain-smokyquartz\n".repeat(11_000);
+    let body = "drain-smokyquartz\n".repeat(22_000);
     let bytes = wire([user("draining", &body)]);
     fixture.write("parked-batch", StorageArea::Live, &bytes);
     let mut state = State::default();
@@ -1587,7 +1672,7 @@ async fn partially_committed_batch_retries_or_reports_real_drain_failure() {
 }
 
 #[tokio::test]
-async fn large_unicode_attribution_slices_transactions_and_reports_an_oversized_binding() {
+async fn unicode_attribution_is_saved_across_old_binding_limit() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
     let mut normal = user("large-binding", &"covellite 雪\n".repeat(8_000));
@@ -1599,7 +1684,7 @@ async fn large_unicode_attribution_slices_transactions_and_reports_an_oversized_
     let index = fixture.index().await;
     let mut state = State::default();
     round(&index, &mut state).await;
-    assert_eq!(items(&fixture.search("covellite").await).len(), 1);
+    assert!(items(&fixture.search("covellite").await).len() > 1);
     let manual = fixture
         .memory
         .port
@@ -1617,9 +1702,10 @@ async fn large_unicode_attribution_slices_transactions_and_reports_an_oversized_
     rounds(&index, &mut state, 24).await;
     let page = fixture.search("covellite").await;
     assert!(items(&page).len() > 5);
-    assert_eq!(index.metrics().oversized_sources, 1);
-    assert!(warning(&page, "超出读取容量"));
-    assert!(items(&fixture.search("proustite").await).is_empty());
+    assert_eq!(index.metrics().oversized_sources, 0);
+    let page = fixture.search("proustite").await;
+    assert_eq!(items(&page).len(), 1);
+    assert_eq!(items(&page)[0]["workspace"], "积".repeat(550_000));
     fixture.stop().await;
 }
 
@@ -1667,7 +1753,7 @@ async fn verified_pending_reader_reopen_distinguishes_replacement_removal_and_s2
     for action in ["replace", "remove", "append"] {
         let dir = tempfile::tempdir().unwrap();
         let fixture = Fixture::open(dir.path(), true).await;
-        let body = "before-reopen-azurite\n".repeat(8_000);
+        let body = "before-reopen-azurite\n".repeat(18_000);
         let bytes = wire([user("old", &body)]);
         let path = fixture.write("reopen", StorageArea::Live, &bytes);
         let index = fixture.index().await;
@@ -1769,177 +1855,65 @@ fn oversized_after_prefix() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn four_partially_saved_oversized_sources_release_readers_and_revalidate_on_change() {
+async fn accepted_partial_batches_drain_and_remain_idempotent_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
-    let history = oversized_after_prefix();
-    let sources = ["s6-one", "s6-two", "s6-three", "s6-four"];
-    for id in sources {
-        fixture.write(id, StorageArea::Live, &history);
-    }
-    let index = fixture.index().await;
-    let mut state = State::default();
-    rounds(&index, &mut state, 14).await;
-    assert_eq!(index.metrics().oversized_sources, 4);
-    assert_eq!(index.worker.plain.available_permits(), SLOTS);
-    assert!(state.active.is_empty());
-    let page = fixture.search("kassiterite").await;
-    let mut ids = items(&page)
-        .iter()
-        .map(|item| item["id"].as_i64().unwrap())
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    assert_eq!(ids.len(), 4);
-    assert!(warning(&page, "有 4 个来源的单条记录或工具组超出读取容量"));
-    assert!(!warning(&page, LAGGING));
-    let cursor = index
-        .worker
-        .store
-        .load(Arc::from(sources[0]), &fixture.token)
-        .await
-        .unwrap();
-    assert_eq!(
-        cursor.point.offset,
-        (history.iter().position(|&byte| byte == b'\n').unwrap() + 1) as u64
-    );
-    assert_eq!(cursor.pending.offset, history.len() as u64);
-    assert!(cursor.pending.prefix.is_some() && !cursor.settled);
-    assert_eq!(cursor.counts.workspace_total, 1);
-    assert_eq!(index.metrics().workspace_total, 4);
-
-    fixture.write(
-        "s6-unrelated",
-        StorageArea::Live,
-        &wire((0..80).map(|i| user(&format!("row-{i}"), "later aquamarine"))),
-    );
-    rounds(&index, &mut state, 6).await;
-    assert_eq!(items(&fixture.search("aquamarine").await).len(), 80);
-    assert_eq!(index.metrics().workspace_total, 84);
-    state.drain(&index.worker).await.unwrap();
-    drop(state);
-    fixture.stop().await;
-
-    let fixture = Fixture::open(dir.path(), true).await;
-    let index = fixture.index().await;
-    let mut state = State::default();
-    rounds(&index, &mut state, 14).await;
-    assert_eq!(index.metrics().oversized_sources, 4);
-    assert_eq!(index.metrics().workspace_total, 84);
-    assert_eq!(index.worker.plain.available_permits(), SLOTS);
-    let mut reopened = items(&fixture.search("kassiterite").await)
-        .iter()
-        .map(|item| item["id"].as_i64().unwrap())
-        .collect::<Vec<_>>();
-    reopened.sort_unstable();
-    assert_eq!(reopened, ids);
-    assert_eq!(
-        index
-            .worker
-            .store
-            .load(Arc::from(sources[0]), &fixture.token)
-            .await
-            .unwrap(),
-        cursor
-    );
-
-    let source = sources[0];
-    let path = fixture.history(source, StorageArea::Live);
-    let replacement = path.with_extension("replacement");
-    let mut changed = history.clone();
-    let position = changed
-        .windows(b"stannite".len())
-        .position(|part| part == b"stannite")
-        .unwrap();
-    changed[position..position + b"stannite".len()].copy_from_slice(b"galenite");
-    fs::write(&replacement, changed).unwrap();
-    fs::rename(&replacement, &path).unwrap();
-    rounds(&index, &mut state, 8).await;
-    let paused = index
-        .worker
-        .store
-        .load(Arc::from(source), &fixture.token)
-        .await
-        .unwrap();
-    assert!(paused.paused);
-    assert_eq!(paused.pending, cursor.pending);
-    assert_eq!(paused.point, cursor.point);
-    assert_eq!(paused.counts, cursor.counts);
-    assert_eq!(items(&fixture.search("kassiterite").await).len(), 3);
-    assert_eq!(index.metrics().oversized_sources, 3);
-    assert!(items(&fixture.search("galenite").await).is_empty());
-
-    fs::write(&replacement, &history).unwrap();
-    fs::rename(&replacement, &path).unwrap();
-    rounds(&index, &mut state, 14).await;
-    let reader = fixture
-        .storage
-        .history
-        .open_reader(source, &fixture.token)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        state.issues.get(source),
-        Some(Issue::Oversized(reader.version().key.clone()))
-    );
-    assert_eq!(index.metrics().oversized_sources, 4);
-    assert_eq!(index.metrics().workspace_total, 84);
-    assert_eq!(index.worker.plain.available_permits(), SLOTS);
-    state.drain(&index.worker).await.unwrap();
-    fixture.stop().await;
-}
-
-#[tokio::test]
-async fn draining_a_confirmed_prefix_can_stop_at_a_permanent_capacity_limit() {
-    let evidence = std::env::var_os("TRACE_S6_ROUNDTRIP_DIR").map(PathBuf::from);
-    let dir = match &evidence {
-        Some(output) => tempfile::tempdir_in(output).unwrap(),
-        None => tempfile::tempdir().unwrap(),
-    };
-    let fixture = Fixture::open(dir.path(), true).await;
-    let history = oversized_after_prefix();
-    let id: Arc<str> = "s6-drain".into();
+    let mut history = oversized_after_prefix();
+    history.extend(wire([user(
+        "next-large",
+        &"aquamarine long line\n".repeat(20_000),
+    )]));
+    let id: Arc<str> = "drain".into();
     fixture.write(&id, StorageArea::Live, &history);
     let index = fixture.index().await;
     let mut state = State::default();
-    let mut cursor = Cursor::default();
     for _ in 0..14 {
         round(&index, &mut state).await;
-        cursor = index
-            .worker
-            .store
-            .load(id.clone(), &fixture.token)
-            .await
-            .unwrap();
-        if cursor.pending.offset > 0 {
+        if state.active.get(&id).is_some_and(worker::Work::accepted) {
             break;
         }
     }
-    assert_eq!(cursor.pending.offset, history.len() as u64);
+    let cursor = index
+        .worker
+        .store
+        .load(id.clone(), &fixture.token)
+        .await
+        .unwrap();
+    assert!(cursor.pending.offset > cursor.point.offset);
     assert!(state.active.get(&id).is_some_and(worker::Work::accepted));
-    let before = fixture.search("kassiterite").await;
-    assert_eq!(items(&before).len(), 1);
+    let before = fixture.search("aquamarine").await;
+    assert!(!items(&before).is_empty());
     state.drain(&index.worker).await.unwrap();
-    state.publish(&index.worker.store.memory.trace_status);
-    let after = fixture.search("kassiterite").await;
-    assert_eq!(items(&after), items(&before));
-    assert!(warning(&after, "超出读取容量"));
+    let drained = index
+        .worker
+        .store
+        .load(id.clone(), &fixture.token)
+        .await
+        .unwrap();
+    assert_eq!(drained.pending.offset, 0);
+    assert_eq!(drained.point.offset, cursor.pending.offset);
     assert_eq!(index.worker.plain.available_permits(), SLOTS);
+    let after = fixture.search("aquamarine").await;
+    assert!(items(&after).len() > items(&before).len());
+    assert_eq!(items(&fixture.search("kassiterite").await).len(), 1);
+    fixture.stop().await;
+
+    let fixture = Fixture::open(dir.path(), true).await;
+    let index = fixture.index().await;
+    let mut state = State::default();
+    rounds(&index, &mut state, 8).await;
+    let restarted = fixture.search("aquamarine").await;
+    assert_eq!(items(&restarted), items(&after));
+    assert_eq!(index.metrics().oversized_sources, 0);
     assert_eq!(
         index.worker.store.load(id, &fixture.token).await.unwrap(),
-        cursor
+        drained
     );
-    let db_path = fixture.db_path();
     fixture.stop().await;
-    if let Some(output) = evidence {
-        let sessions = dir.keep().join("sessions");
-        fs::copy(db_path, output.join("memory.db")).unwrap();
-        fs::write(output.join("root.txt"), sessions.display().to_string()).unwrap();
-    }
 }
 
 #[tokio::test]
-async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
+async fn cold_paused_census_and_issue_retries_keep_every_source() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
     fixture.handle.0.ensure_ready(&fixture.token).await.unwrap();
@@ -1947,7 +1921,7 @@ async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
     let root = &index.worker.store.root;
     let mut connection = Connection::open(fixture.db_path()).unwrap();
     let tx = connection.transaction().unwrap();
-    let count = ISSUE_LIMIT * 12;
+    let count = 16 * PAGE * 12;
     for index in 0..count {
         tx.execute(
             "INSERT INTO trace_cursors
@@ -1965,9 +1939,20 @@ async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
         .load_diagnostics(&index.worker.store, &fixture.token)
         .await
         .unwrap();
-    assert_eq!(state.paused.total, count);
-    assert_eq!(state.paused.sample.len(), PAUSED_SAMPLE);
-    assert!(state.paused.sample.contains("paused-00000"));
+    assert_eq!(state.paused.ids.len(), count);
+    assert!(state.paused.ids.contains("paused-00000"));
+    state.publish(&index.worker.store.memory.trace_status);
+    let warnings = index.worker.store.memory.trace_status.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("paused-00004"))
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|message| message.contains("paused-00005"))
+    );
     for index in 0..count {
         state.issues.update(
             Arc::from(format!("bad-{index:05}")),
@@ -1977,10 +1962,14 @@ async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
     state
         .issues
         .update(Arc::from("missing"), Some(Issue::Missing));
-    assert_eq!(state.issues.sampled.len(), ISSUE_LIMIT);
-    assert_eq!(state.issues.retry_page()[0].as_ref(), "missing");
+    assert_eq!(state.issues.by_id.len(), count + 1);
+    let visited: HashSet<_> = (0..count / PAGE + 1)
+        .flat_map(|_| state.issues.retry_page())
+        .collect();
+    assert_eq!(visited.len(), count + 1);
+    assert!(visited.contains("missing"));
     state.publish(&index.worker.store.memory.trace_status);
-    assert_eq!(index.metrics().oversized_sources, ISSUE_LIMIT);
+    assert_eq!(index.metrics().oversized_sources, count);
     assert_eq!(index.metrics().paused_sources, count);
     fixture.write(
         "new-healthy",
@@ -1990,7 +1979,11 @@ async fn cold_paused_census_and_transient_issues_use_bounded_samples() {
     rounds(&index, &mut state, 2).await;
     let page = fixture.search("xenotime").await;
     assert_eq!(items(&page).len(), 1);
-    assert!(warning(&page, "诊断已达容量"));
+    assert!(index.metrics().oversized_sources > 16 * PAGE);
+    assert!(warning(
+        &page,
+        &format!("有 {} 个来源的单条记录", index.metrics().oversized_sources)
+    ));
     fixture.stop().await;
 }
 

@@ -1437,7 +1437,7 @@ async fn write_outcomes_account_for_partial_failure_and_unconfirmed_durability()
 }
 
 #[tokio::test]
-async fn bounded_admission_disabled_config_and_snapshot_failures_are_visible() {
+async fn unbounded_candidates_disabled_config_and_snapshot_failures_are_visible() {
     let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
     let (send, mut calls) = mpsc::unbounded_channel();
     let script = Arc::new(Script(send));
@@ -1470,17 +1470,17 @@ async fn bounded_admission_disabled_config_and_snapshot_failures_are_visible() {
     assert_eq!(invalid.err().unwrap().kind, ErrorKind::InvalidInput);
     invalid_mem.shutdown.shutdown().await.unwrap();
 
-    let (overload_mem, capability) = env.memory(env.store.memory_db.clone()).await;
-    let overload = DreamService::new(
-        config(json!(1e100), String::new()).as_ref(),
+    let (queued_memory, capability) = env.memory(env.store.memory_db.clone()).await;
+    let queued = DreamService::new(
+        env.config.as_ref(),
         capability,
         script.clone(),
         ledger.clone(),
     )
     .unwrap();
-    let sessions: Vec<_> = (0..CAPACITY)
+    let sessions: Vec<_> = (0..256)
         .map(|index| {
-            let session = overload
+            let session = queued
                 .session(
                     format!("session-{index}"),
                     true,
@@ -1492,13 +1492,15 @@ async fn bounded_admission_disabled_config_and_snapshot_failures_are_visible() {
             session
         })
         .collect();
-    let extra = overload
-        .session(SID.into(), true, log.clone(), || unreachable!())
+    let extra = queued
+        .session("extra-candidate".into(), true, log.clone(), || {
+            Err(GatewayError::new(ErrorKind::Unavailable, "snapshot failed"))
+        })
         .unwrap();
     turn(&extra, 6);
-    log.notice("记忆整理队列已满，本次未开始。").await;
     assert!(sessions.iter().all(|session| !session.has_active()));
-    let worker = Worker::start(overload).await;
+    drop(sessions);
+    let worker = Worker::start(queued).await;
     assert_eq!(
         worker
             .service
@@ -1508,7 +1510,10 @@ async fn bounded_admission_disabled_config_and_snapshot_failures_are_visible() {
             .kind,
         ErrorKind::Conflict
     );
-    drop(sessions);
+    let failure = log.notice("记忆整理失败，未保存记录。").await;
+    assert_eq!(failure.session_id.as_deref(), Some("extra-candidate"));
+    extra.close().await;
+    assert!(metrics(&worker.service).contains("wing_dream_started_total 1\n"));
     worker.stop.cancel();
     worker.service.stop.cancelled().await;
     assert_eq!(
@@ -1527,7 +1532,7 @@ async fn bounded_admission_disabled_config_and_snapshot_failures_are_visible() {
             .is_none()
     );
     worker.finish().await;
-    overload_mem.shutdown.shutdown().await.unwrap();
+    queued_memory.shutdown.shutdown().await.unwrap();
 
     let (memory2, capability) = env.memory(env.store.memory_db.clone()).await;
     let service = DreamService::new(env.config.as_ref(), capability, script, ledger).unwrap();
@@ -2142,6 +2147,117 @@ async fn cancellation_and_deadline_keep_answers_acquired_before_slow_cache_ack()
         memory.shutdown.shutdown().await.unwrap();
         env.store.shutdown.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn detached_cache_observations_do_not_discard_later_dream_cache_evidence() {
+    use tokio::sync::Semaphore;
+
+    struct HeldLedger {
+        entered: mpsc::UnboundedSender<String>,
+        release: Semaphore,
+        real: Arc<dyn CacheLedger>,
+    }
+
+    #[async_trait]
+    impl CacheLedger for HeldLedger {
+        async fn record(
+            &self,
+            observation: CacheObservation,
+            cancel: &CancellationToken,
+        ) -> Result<Option<Document>> {
+            self.entered.send(observation.session_id.clone()).unwrap();
+            self.release.acquire().await.unwrap().forget();
+            self.real.record(observation, cancel).await
+        }
+
+        async fn report(
+            &self,
+            id: &str,
+            limit: usize,
+            cancel: &CancellationToken,
+        ) -> Result<Document> {
+            self.real.report(id, limit, cancel).await
+        }
+
+        async fn clear(&self, id: &str, cancel: &CancellationToken) -> Result<()> {
+            self.real.clear(id, cancel).await
+        }
+    }
+
+    let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+    let (entered, mut received) = mpsc::unbounded_channel();
+    let ledger = Arc::new(HeldLedger {
+        entered,
+        release: Semaphore::new(0),
+        real: provider::cache_ledger(env.store.db.clone()),
+    });
+    let (memory, worker, mut calls) = script_worker_with(
+        &env,
+        env.store.memory_db.clone(),
+        ledger.clone(),
+        WAIT,
+        WRITE_OBSERVE,
+    )
+    .await;
+    let (files, _) = env.file(SID).await;
+    for index in 0..9 {
+        let id = format!("cache-{index}");
+        let events = Arc::new(EventLog::default());
+        let session = worker.session(&id, &files, &events);
+        let part = CachePart {
+            label: "system:wire".into(),
+            sha: "anchor".into(),
+            chars: 5,
+            source: None,
+        };
+        if index == 8 {
+            ledger
+                .real
+                .record(
+                    CacheObservation {
+                        session_id: id.clone(),
+                        parts: vec![part.clone()],
+                        purpose: "main".into(),
+                        model: MODEL.into(),
+                        provider: "dream-test".into(),
+                        prompt_tokens: 18,
+                        cached_tokens: 0,
+                        advance_head: true,
+                    },
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        turn(&session, 6);
+        let mut reply = frames("[]", "stop");
+        let Ok(ModelFrame::Completed { cache_parts, .. }) = &mut reply[1] else {
+            unreachable!()
+        };
+        cache_parts.push(part);
+        next_call(&mut calls).await.reply.send(reply).ok().unwrap();
+        assert_eq!(timeout(WAIT, received.recv()).await.unwrap().unwrap(), id);
+        if index < 8 {
+            let _interrupt = session.interrupting();
+            assert_eq!(events.kind("aside_done").await.fields["cache_verdict"], "");
+        } else {
+            ledger.release.add_permits(9);
+            let event = events.kind("aside_done").await;
+            assert_eq!(event.fields["cache_verdict"], "block_granularity");
+            assert_eq!(event.fields["cache_expected_tokens"], 18);
+            let report = ledger
+                .report(&id, 10, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(report["summary"]["calls"], 2);
+        }
+        session.close().await;
+    }
+    worker.finish().await;
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
 }
 
 #[tokio::test]

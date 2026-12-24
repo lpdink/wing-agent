@@ -7,7 +7,7 @@ use std::{
 use chrono::{Local, Utc};
 use serde_json::json;
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit},
+    sync::Notify,
     time::{Instant, sleep_until},
 };
 
@@ -198,37 +198,32 @@ impl DreamSession {
         let Some(service) = self.service.upgrade() else {
             return;
         };
-        let queued = self.inner.with_state(|state| {
+        let job = self.inner.with_state(|state| {
             if !state.eligible() || state.pending.is_some() || service.stop.is_cancelled() {
-                return Ok(None);
+                return None;
             }
-            let slot = service.admit.clone().try_acquire_owned().map_err(|_| ())?;
-            let mailbox = service.send.try_reserve().map_err(|_| ())?;
             let cancel = service.stop.child_token();
             state.next += 1;
             state.pending = Some(Ticket {
                 id: state.next,
                 cancel: cancel.clone(),
             });
-            let job = Job {
+            Some(Job {
                 inner: self.inner.clone(),
                 id: state.next,
                 deadline: state
                     .idle_since
                     .and_then(|start| start.checked_add(self.idle)),
                 cancel,
-                _admission: slot,
-            };
-            Ok(Some((mailbox, job)))
+            })
         });
-        match queued {
-            Ok(Some((mailbox, job))) => mailbox.send(job),
-            Err(()) if !service.stop.is_cancelled() => {
-                tracing::warn!(session = %self.inner.id, "Dream capacity reached");
-                self.inner
-                    .background_notice("warning", "记忆整理队列已满，本次未开始。");
-            }
-            _ => (),
+        if let Some(job) = job
+            && service.send.send(job).is_err()
+            && !service.stop.is_cancelled()
+        {
+            tracing::warn!(session = %self.inner.id, "Dream worker is unavailable");
+            self.inner
+                .background_notice("warning", "记忆整理服务不可用，本次未开始。");
         }
     }
 }
@@ -380,7 +375,6 @@ pub(super) struct Job {
     id: u64,
     deadline: Option<Instant>,
     cancel: CancellationToken,
-    _admission: OwnedSemaphorePermit,
 }
 
 impl Job {

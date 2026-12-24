@@ -94,7 +94,7 @@ impl Visit for Correlation {
 
 fn display_id(value: &str) -> String {
     let mut display = String::new();
-    for ch in value.chars().take(256) {
+    for ch in value.chars() {
         if ch.is_control() {
             display.extend(ch.escape_default());
         } else {

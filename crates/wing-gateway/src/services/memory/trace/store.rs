@@ -22,26 +22,20 @@ const PAGE: i64 = 16;
 const SAVE_LINES: usize = 32;
 const SAVE_BYTES: usize = 256 * 1024;
 
-const VISIT_BYTES: usize = SAVE_BYTES / 4;
-const MAX_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
-
-pub(super) struct SaveBudget(Mutex<(usize, bool)>);
+pub(super) struct SaveBudget(Mutex<usize>);
 
 impl SaveBudget {
     pub fn new() -> Self {
-        Self(Mutex::new((SAVE_BYTES, true)))
+        Self(Mutex::new(SAVE_BYTES))
     }
 
     pub fn take(&self, bytes: usize) -> bool {
         let mut left = self.0.lock().expect("trace budget lock");
-        if bytes <= VISIT_BYTES {
-            if let Some(remaining) = left.0.checked_sub(bytes) {
-                left.0 = remaining;
-                return true;
-            }
+        let Some(remaining) = left.checked_sub(bytes) else {
             return false;
-        }
-        std::mem::replace(&mut left.1, false)
+        };
+        *left = remaining;
+        true
     }
 }
 
@@ -298,9 +292,7 @@ pub(super) fn prepare(
     output: &mut Output,
     cancel: &CancellationToken,
     budget: Option<&SaveBudget>,
-    scope_bytes: usize,
 ) -> Result<Vec<Segment>> {
-    let mut written = 0;
     let mut segments = Vec::new();
     while segments.len() < SAVE_LINES {
         if cancel.is_cancelled() {
@@ -310,35 +302,11 @@ pub(super) fn prepare(
             break;
         };
         let (number, content, end) = evidence.segment();
-        let terms = index_text(None, &content);
-        // Allow for index keys as well as the document bindings and analyzed terms.
-        let bytes = 256
-            + scope_bytes * 3
-            + evidence.uuid.len() * 2
-            + evidence.timestamp.as_ref().map_or(0, |ts| ts.len())
-            + evidence.attribution.model.as_ref().map_or(0, String::len)
-            + evidence
-                .attribution
-                .workspace
-                .as_ref()
-                .map_or(0, |workspace| 3 * workspace.len())
-            + content.len()
-            + terms.0.len()
-            + terms.1.len();
-        if bytes > MAX_SEGMENT_BYTES {
-            if !segments.is_empty() {
-                break;
-            }
-            return Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "Trace segment exceeds the SQLite write capacity.",
-            ));
-        }
-        if written > 0 && written + bytes > VISIT_BYTES
-            || budget.is_some_and(|budget| !budget.take(bytes))
-        {
+        let bytes = content.len();
+        if budget.is_some_and(|budget| !budget.take(bytes)) {
             break;
         }
+        let terms = index_text(None, &content);
         segments.push(Segment {
             uuid: evidence.uuid.clone(),
             timestamp: evidence.timestamp.clone(),
@@ -349,7 +317,6 @@ pub(super) fn prepare(
             content,
             bytes,
         });
-        written += bytes;
         if evidence.advance(end) {
             output.evidence.pop_front();
         }

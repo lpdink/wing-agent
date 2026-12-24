@@ -14,8 +14,8 @@ use super::{
 };
 use crate::services::memory::{cancelled, request};
 
-const READ_BYTES: usize = 128 * 1024;
-const READ_STEPS: usize = 4;
+const READ_CHUNK_BYTES: usize = 128 * 1024;
+const READ_CHUNKS: usize = 4;
 const READ_LINES: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,7 +52,7 @@ pub(super) struct Work {
     projection: Option<Projection>,
     batch: Option<Batch>,
     verify_pending: bool,
-    slot: Option<OwnedSemaphorePermit>,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Work {
@@ -247,7 +247,10 @@ impl Worker {
             } else {
                 &self.plain
             };
-            let slot = slots.clone().try_acquire_owned().ok();
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                outcome.deferred = true;
+                return Ok(());
+            };
             let verify_pending = cursor.pending.offset > 0;
             let checkpoint = if verify_pending {
                 checkpoint(&cursor.pending, None, None)
@@ -265,7 +268,7 @@ impl Worker {
                 cursor,
                 batch: None,
                 verify_pending,
-                slot,
+                _slot: slot,
             });
         }
         let work = active.as_mut().expect("active work installed");
@@ -339,8 +342,8 @@ impl Worker {
     }
 
     async fn verify(&self, id: &str, work: &mut Work, cancel: &CancellationToken) -> Result<bool> {
-        for _ in 0..READ_STEPS {
-            work.reader.read(READ_BYTES, 0, cancel).await?;
+        for _ in 0..READ_CHUNKS {
+            work.reader.read(READ_CHUNK_BYTES, 0, cancel).await?;
             if work.reader.at_offset(work.cursor.pending.offset) {
                 break;
             }
@@ -385,13 +388,8 @@ impl Worker {
         };
         let cancel = CancellationToken::new();
         while work.accepted() {
-            if let Err(error) = self.save(&id, &mut work, &mut outcome, None, &cancel).await {
-                if error.kind != ErrorKind::HistoryTooLarge || work.uncertain() {
-                    return Err(error);
-                }
-                outcome.issue = Some(Issue::Oversized(work.reader.version().key.clone()));
-                break;
-            }
+            self.save(&id, &mut work, &mut outcome, None, &cancel)
+                .await?;
         }
         Ok(outcome)
     }
@@ -414,11 +412,9 @@ impl Worker {
         if batch.prepared.is_none() && !batch.output.evidence.is_empty() {
             let mut batch = work.batch.take().expect("unprepared trace batch");
             let token = token.clone();
-            let scope_bytes = id.len() + self.store.root.len();
             let budget = budget.clone();
             let (batch, result) = blocking(move || {
-                let result =
-                    store::prepare(&mut batch.output, &token, budget.as_deref(), scope_bytes);
+                let result = store::prepare(&mut batch.output, &token, budget.as_deref());
                 Ok((batch, result))
             })
             .await?;
@@ -431,9 +427,6 @@ impl Worker {
         }
         let batch = work.batch.as_mut().expect("prepared trace batch");
         let complete = batch.output.evidence.is_empty();
-        if !complete && work.slot.is_none() {
-            return Ok(());
-        }
         let segments = batch.prepared.clone().unwrap_or_else(|| Arc::from([]));
         if already_prepared
             && !batch.uncertain
@@ -565,20 +558,21 @@ fn retain_accepted(active: &mut Option<Work>, outcome: &mut Outcome) {
 }
 
 fn retain(active: &mut Option<Work>, outcome: &mut Outcome) {
-    if active.as_ref().is_some_and(|work| work.slot.is_some()) {
-        outcome.work = active.take();
-    } else {
-        outcome.deferred = true;
-    }
+    outcome.work = active.take();
 }
 
 async fn read(reader: &mut dyn HistoryReader, cancel: &CancellationToken) -> Result<HistoryBatch> {
-    let mut batch = reader.read(READ_BYTES, READ_LINES, cancel).await?;
-    for _ in 1..READ_STEPS {
-        if batch.eof || batch.partial || batch.damaged_tail || !batch.lines.is_empty() {
+    let mut batch = reader.read(READ_CHUNK_BYTES, READ_LINES, cancel).await?;
+    for _ in 1..READ_CHUNKS {
+        if batch.eof || batch.partial || batch.damaged_tail || batch.lines.len() == READ_LINES {
             break;
         }
-        batch = reader.read(READ_BYTES, READ_LINES, cancel).await?;
+        let mut next = reader
+            .read(READ_CHUNK_BYTES, READ_LINES - batch.lines.len(), cancel)
+            .await?;
+        batch.lines.append(&mut next.lines);
+        next.lines = batch.lines;
+        batch = next;
     }
     Ok(batch)
 }

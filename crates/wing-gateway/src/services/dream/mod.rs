@@ -33,10 +33,8 @@ use tokio_util::task::TaskTracker;
 use super::memory::DreamMemory;
 use schedule::Job;
 
-const CAPACITY: usize = 256;
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_OBSERVE: Duration = Duration::from_secs(30);
-const CACHE_CAPACITY: usize = 8;
 
 /// Consistent, immutable request and origin read from the same live agent generation.
 pub struct DreamSnapshot {
@@ -50,9 +48,8 @@ pub struct DreamSnapshot {
 
 pub struct DreamService {
     idle: Option<Duration>,
-    admit: Arc<Semaphore>,
-    send: mpsc::Sender<Job>,
-    receive: Mutex<Option<mpsc::Receiver<Job>>>,
+    send: mpsc::UnboundedSender<Job>,
+    receive: Mutex<Option<mpsc::UnboundedReceiver<Job>>>,
     started: CancellationToken,
     stop: CancellationToken,
     execution: Arc<Execution>,
@@ -66,7 +63,6 @@ struct Execution {
     write_observe: Duration,
     slot: Semaphore,
     blocked: watch::Sender<Option<QueueBlock>>,
-    cache_slots: Arc<Semaphore>,
     cache_jobs: TaskTracker,
     metrics: metrics::Counters,
 }
@@ -106,10 +102,9 @@ impl DreamService {
                 Some(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
             }
         };
-        let (send, receive) = mpsc::channel(CAPACITY);
+        let (send, receive) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
             idle,
-            admit: Arc::new(Semaphore::new(CAPACITY)),
             send,
             receive: Mutex::new(Some(receive)),
             started: CancellationToken::new(),
@@ -122,7 +117,6 @@ impl DreamService {
                 write_observe: WRITE_OBSERVE,
                 slot: Semaphore::new(1),
                 blocked: watch::Sender::new(None),
-                cache_slots: Arc::new(Semaphore::new(CACHE_CAPACITY)),
                 cache_jobs: TaskTracker::new(),
                 metrics: metrics::Counters::default(),
             }),

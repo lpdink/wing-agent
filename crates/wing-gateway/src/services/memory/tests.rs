@@ -583,7 +583,7 @@ async fn cancellation_before_start_and_after_commit_drains_in_flight_database_wo
 }
 
 #[tokio::test]
-async fn capacity_is_bounded_and_confirmation_failure_is_uncertain() {
+async fn concurrent_memory_calls_enter_storage_and_confirmation_failure_is_uncertain() {
     let tmp = tempfile::tempdir().unwrap();
     let db = FileDb::open(&tmp.path().join("memory.db"));
     let managed = open(Arc::clone(&db), false).await;
@@ -592,18 +592,23 @@ async fn capacity_is_bounded_and_confirmation_failure_is_uncertain() {
     let before = Gate::new();
     db.before.lock().unwrap().replace(Arc::clone(&before));
     let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..CAPACITY {
+    const PREVIOUS_CAPACITY: u32 = 32;
+    for _ in 0..PREVIOUS_CAPACITY {
         let port = Arc::clone(&managed.port);
         tasks.spawn(async move { port.query(Document::new(), &CancellationToken::new()).await });
     }
-    before.arrived(CAPACITY as u32).await;
+    before.arrived(PREVIOUS_CAPACITY).await;
     let router = routes(Arc::clone(&managed.port));
-    let (status, response) = send(&router, "POST", "/api/memory/list", Some(json!({}))).await;
-    assert_eq!(status, 503);
-    assert_eq!(response["error"], "service_unavailable");
-    assert!(response["detail"].as_str().unwrap().contains("overloaded"));
+    let extra = tokio::spawn({
+        let router = router.clone();
+        async move { send(&router, "POST", "/api/memory/list", Some(json!({}))).await }
+    });
+    before.arrived(1).await;
     db.before.lock().unwrap().take();
-    before.release.add_permits(CAPACITY);
+    before.release.add_permits(PREVIOUS_CAPACITY as usize + 1);
+    let (status, response) = extra.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(response["items"], json!([]));
     while let Some(outcome) = tasks.join_next().await {
         outcome.unwrap().unwrap();
     }
@@ -846,7 +851,7 @@ async fn oversized_page_integers_follow_base_validation_without_touching_sqlite(
 }
 
 #[tokio::test]
-async fn body_slots_reject_before_polling_and_return_on_disconnect() {
+async fn independent_bodies_are_polled_while_other_clients_stall_or_disconnect() {
     let temp = tempfile::tempdir().unwrap();
     let managed = open(FileDb::open(&temp.path().join("memory.db")), false).await;
     let router = routes(managed.port.clone());
@@ -858,7 +863,7 @@ async fn body_slots_reject_before_polling_and_return_on_disconnect() {
             .unwrap()
     };
     let mut requests = Vec::new();
-    for _ in 0..super::routes::BODY_CAPACITY {
+    for _ in 0..8 {
         let polled = polled.clone();
         let body = Body::from_stream(futures_util::stream::once(async move {
             polled.add_permits(1);
@@ -866,24 +871,25 @@ async fn body_slots_reject_before_polling_and_return_on_disconnect() {
         }));
         requests.push(tokio::spawn(router.clone().oneshot(request(body))));
     }
-    for _ in 0..super::routes::BODY_CAPACITY {
+    for _ in 0..8 {
         tokio::time::timeout(Duration::from_secs(3), polled.acquire())
             .await
             .unwrap()
             .unwrap()
             .forget();
     }
-    let forbidden = futures_util::stream::poll_fn(
-        |_| -> std::task::Poll<Option<std::result::Result<bytes::Bytes, std::io::Error>>> {
-            panic!("overloaded route polled the new body")
-        },
-    );
+    let large_body = format!("{}{{}}", " ".repeat(2 * 1024 * 1024));
     let reply = router
         .clone()
-        .oneshot(request(Body::from_stream(forbidden)))
+        .oneshot(request(Body::from(large_body)))
         .await
         .unwrap();
-    assert_eq!(reply.status(), 503);
+    assert_eq!(reply.status(), 200);
+    let bytes = to_bytes(reply.into_body(), 8192).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["items"],
+        json!([])
+    );
     for task in requests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());

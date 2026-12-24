@@ -26,7 +26,6 @@ use super::{
 
 const CAPACITY: usize = 4096;
 const BATCH: usize = 128;
-const MAX_FACT_BYTES: usize = 16 * 1024;
 const BATCH_DELAY: Duration = Duration::from_millis(50);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_RETRY_LIMIT: Duration = Duration::from_secs(5);
@@ -81,44 +80,6 @@ pub enum AuditFact {
 }
 
 impl AuditFact {
-    fn size(&self) -> usize {
-        fn len(value: &Option<String>) -> usize {
-            value.as_ref().map_or(0, String::capacity)
-        }
-        match self {
-            Self::Llm {
-                session_id,
-                request_id,
-                model,
-                provider,
-                stop_reason,
-                ..
-            } => {
-                len(session_id)
-                    + len(request_id)
-                    + model.capacity()
-                    + len(provider)
-                    + len(stop_reason)
-            }
-            Self::Tool {
-                session_id,
-                request_id,
-                name,
-                call_id,
-                ..
-            } => len(session_id) + len(request_id) + name.capacity() + len(call_id),
-            Self::UserMessage {
-                session_id,
-                origin_session_id,
-                tool_call_id,
-                ..
-            } => session_id.capacity() + len(origin_session_id) + len(tool_call_id),
-            Self::Compaction {
-                session_id, model, ..
-            } => session_id.capacity() + len(model),
-        }
-    }
-
     fn validate(&self) -> Result<()> {
         let valid = match self {
             Self::Llm {
@@ -149,10 +110,10 @@ impl AuditFact {
                     && compressed_tokens.as_i64().is_some()
             }
         };
-        if !valid || self.size() > MAX_FACT_BYTES {
+        if !valid {
             return Err(GatewayError::new(
                 ErrorKind::InvalidInput,
-                "invalid or oversized audit fact",
+                "invalid audit fact",
             ));
         }
         Ok(())
