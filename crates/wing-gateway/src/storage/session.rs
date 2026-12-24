@@ -97,16 +97,15 @@ struct Namespace {
 
 impl Namespace {
     fn order(&self, id: &str) -> Result<Arc<AsyncMutex<()>>> {
-        let key = id.to_lowercase();
         let mut orders = lock(&self.orders)?;
-        if let Some(order) = orders.get(&key).and_then(std::sync::Weak::upgrade) {
+        if let Some(order) = orders.get(id).and_then(std::sync::Weak::upgrade) {
             return Ok(order);
         }
         if orders.len() >= 1024 && orders.len().is_multiple_of(256) {
             orders.retain(|_, order| order.strong_count() > 0);
         }
         let order = Arc::new(AsyncMutex::new(()));
-        orders.insert(key, Arc::downgrade(&order));
+        orders.insert(id.to_owned(), Arc::downgrade(&order));
         Ok(order)
     }
 
@@ -328,19 +327,21 @@ impl Store {
 
     fn lane(&self, id: &str) -> Result<LaneLease> {
         let mut lanes = lock(&self.lanes)?;
-        let order = self.namespace.order(id)?;
-        let entry = lanes.entry(id.into()).or_insert_with(|| {
-            let state = State::default();
-            LaneEntry {
-                lane: Arc::new(Lane {
-                    order,
-                    metadata_cut: state.metadata_cut.clone(),
-                    data: Mutex::new(state),
-                    retained: AtomicBool::default(),
-                }),
-                leases: 0,
+        let entry = match lanes.entry(id.into()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let state = State::default();
+                entry.insert(LaneEntry {
+                    lane: Arc::new(Lane {
+                        order: self.namespace.order(id)?,
+                        metadata_cut: state.metadata_cut.clone(),
+                        data: Mutex::new(state),
+                        retained: AtomicBool::default(),
+                    }),
+                    leases: 0,
+                })
             }
-        });
+        };
         entry.leases += 1;
         Ok(LaneLease {
             lanes: self.lanes.clone(),
@@ -396,8 +397,43 @@ impl Store {
         };
         let name = id.to_owned();
         let root = root.clone();
-        self.at(id, cancel, move |_| canonical_on_disk(&root, &name))
-            .await
+        self.at(id, cancel, move |state| {
+            canonical_on_disk(&root, &name, state)
+        })
+        .await
+    }
+
+    pub(super) async fn at_lookup<T: Send + 'static>(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        operation: impl FnOnce(&mut State, &str, bool) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        enum Lookup<T, F> {
+            Done(T),
+            Alias(String, F),
+        }
+        let store = self.clone();
+        let name = id.to_owned();
+        let lookup = self
+            .at(id, cancel, move |state| {
+                let Some(root) = &store.root else {
+                    return operation(state, &name, true).map(Lookup::Done);
+                };
+                match canonical_on_disk(root, &name, state)? {
+                    Some(actual) if actual != name => Ok(Lookup::Alias(actual, operation)),
+                    found => operation(state, &name, found.is_some()).map(Lookup::Done),
+                }
+            })
+            .await?;
+        match lookup {
+            Lookup::Done(result) => Ok(result),
+            Lookup::Alias(id, operation) => {
+                let name = id.clone();
+                self.at(&id, cancel, move |state| operation(state, &name, true))
+                    .await
+            }
+        }
     }
 
     fn stamp(
@@ -647,20 +683,40 @@ async fn save_metadata(
     .await
 }
 
-fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
-    for parent in [root.to_owned(), disk::archive_root(root)] {
+fn canonical_on_disk(root: &Path, id: &str, state: &State) -> Result<Option<String>> {
+    for (slot, parent) in [root.to_owned(), disk::archive_root(root)]
+        .into_iter()
+        .enumerate()
+    {
         if !disk::optional(fs::symlink_metadata(&parent))?.is_some_and(|info| info.is_dir()) {
             continue;
         }
         let path = parent.join(id);
         if let Some(metadata) = disk::optional(fs::symlink_metadata(&path))? {
             if metadata.is_dir() {
+                if state.entries[slot]
+                    .as_ref()
+                    .is_some_and(|entry| entry.identity == disk::entry_id(&metadata))
+                {
+                    return Ok(Some(id.to_owned()));
+                }
                 return disk::actual_name(&path, &metadata).map(Some);
             }
             if metadata.is_symlink() {
                 return Err(disk::changed(
                     "storage directory is occupied by a symbolic link",
                 ));
+            }
+        }
+    }
+    // A native alias can miss both parents during restore. The journal precedes the rename.
+    let journal = root.join(movement::JOURNAL);
+    if disk::optional(fs::symlink_metadata(&journal))?.is_some_and(|info| info.is_dir()) {
+        let path = journal.join(id);
+        if let Some(info) = disk::optional(fs::symlink_metadata(&path))?.filter(Metadata::is_file) {
+            let actual = disk::actual_name(&path, &info)?;
+            if actual != id {
+                return Ok(Some(actual));
             }
         }
     }
@@ -737,13 +793,18 @@ fn content_on_disk(path: &Path, metadata: Option<&Document>) -> Result<bool> {
 #[async_trait]
 impl SessionStore for Store {
     async fn resolve(&self, id: &str, cancel: &CancellationToken) -> Result<Option<StoredSession>> {
-        let Some(id) = self.canonical(id, cancel).await? else {
+        if !disk::valid_id(id) {
             return Ok(None);
-        };
+        }
         let store = self.clone();
-        let name = id.clone();
-        self.at(&id, cancel, move |state| store.resolved_at(state, &name))
-            .await
+        self.at_lookup(id, cancel, move |state, name, found| {
+            if found {
+                store.resolved_at(state, name)
+            } else {
+                Ok(None)
+            }
+        })
+        .await
     }
 
     async fn claim(&self, id: &str, cancel: &CancellationToken) -> Result<StoredSession> {
@@ -804,19 +865,21 @@ impl SessionStore for Store {
                         return Err(disk::changed("session is owned by memory storage"));
                     }
                     let path = root.join(&name);
-                    store.check_incomplete_publication(state, &name, &path)?;
-                    let mut created = false;
-                    if disk::directory(&path)?.is_none() {
+                    let existing = disk::directory(&path)?;
+                    let created = existing.is_none();
+                    let metadata = if let Some(existing) = existing {
+                        existing
+                    } else {
                         disk::mkdir(&path)?;
-                        created = true;
-                    }
-                    if created || state.entries[0].is_none() {
-                        disk::sync_directory(root).map_err(write_uncertain)?;
-                    }
-                    let metadata = fs::symlink_metadata(&path).map_err(disk::io)?;
+                        disk::directory(&path)?.ok_or_else(missing)?
+                    };
                     let actual = disk::actual_name(&path, &metadata)?;
                     if actual != name {
                         return Ok(Claimed::Alias(actual));
+                    }
+                    store.check_incomplete_publication(state, &name, &path)?;
+                    if created || state.entries[0].is_none() {
+                        disk::sync_directory(root).map_err(write_uncertain)?;
                     }
                     store.clean_private_writes(state, &path, StorageArea::Live);
                     Ok(Claimed::Session(store.stamp(

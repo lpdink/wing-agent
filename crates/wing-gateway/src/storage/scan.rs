@@ -757,22 +757,18 @@ impl Store {
         strict: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<Box<dyn HistoryReader>>> {
-        let id = match self.canonical(session_id, cancel).await {
-            Ok(Some(id)) => id,
-            Ok(None) if strict && disk::valid_id(session_id) => session_id.to_owned(),
-            Ok(None) => return Ok(None),
-            Err(error) if strict && self.pending_move(session_id, cancel).await?.is_some() => {
-                return Err(super::session::write_uncertain(error));
-            }
-            Err(error) => return Err(error),
-        };
+        if !disk::valid_id(session_id) {
+            return Ok(None);
+        }
         let store = self.clone();
-        let name = id.clone();
         let snapshot = self
-            .at(&id, cancel, move |state| {
+            .at_lookup(session_id, cancel, move |state, name, found| {
+                if !found && !strict {
+                    return Ok(None);
+                }
                 if strict
                     && !store
-                        .check_move_read(state, &name)
+                        .check_move_read(state, name)
                         .map_err(super::session::write_uncertain)?
                 {
                     return Err(GatewayError::new(
@@ -784,15 +780,21 @@ impl Store {
                     &store
                         .area(StorageArea::Live)
                         .expect("file source")
-                        .join(&name),
+                        .join(name),
                 )?
                 .is_some()
                 {
-                    return store.history_snapshot(state, &name, StorageArea::Live);
+                    return store.history_snapshot(state, name, StorageArea::Live);
                 }
-                store.history_snapshot(state, &name, StorageArea::Archived)
+                store.history_snapshot(state, name, StorageArea::Archived)
             })
-            .await?;
+            .await;
+        let snapshot = match snapshot {
+            Err(error) if strict && self.pending_move(session_id, cancel).await?.is_some() => {
+                return Err(super::session::write_uncertain(error));
+            }
+            result => result?,
+        };
         Ok(snapshot.map(|snapshot| {
             Box::new(Reader::new(snapshot, self.jobs.clone())) as Box<dyn HistoryReader>
         }))

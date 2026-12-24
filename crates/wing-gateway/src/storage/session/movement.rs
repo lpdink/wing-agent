@@ -20,7 +20,7 @@ use super::{
     content_on_disk, disk, missing, scan, write_uncertain,
 };
 
-const JOURNAL: &str = ".wing-moves";
+pub(super) const JOURNAL: &str = ".wing-moves";
 const FORMAT: &str = "wing-move-v1:";
 const NEXT: &[u8] = b"next:";
 const FRAME_HEADER: usize = NEXT.len() + 18;
