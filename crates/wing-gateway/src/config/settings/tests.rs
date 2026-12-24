@@ -610,6 +610,61 @@ async fn a_disconnected_writer_finishes_and_shutdown_drains_before_returning() {
 }
 
 #[tokio::test]
+async fn tcp_disconnect_during_activation_preserves_commit_and_single_notification() {
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
+
+    let sandbox = Sandbox::new(MINIMAL);
+    let recorder = Arc::new(Recorder::default());
+    let trace = install(&sandbox, recorder.clone()).await;
+    let config = sandbox.config.clone();
+    let router = settings_routes(config.clone());
+    let current = get(&router, "get").await;
+    let mut document = current["values"].clone();
+    document["yolo"] = json!(true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(crate::platform::serve(listener, router, stop.clone()));
+    let body = json!({"base":current["fingerprint"], "document":document}).to_string();
+    let (entered, release) = trace.pause_at("provider");
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(format!("POST /api/settings/set HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed(&sandbox.path)["yolo"], true);
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), MINIMAL.as_bytes());
+    assert!(recorder.events.lock().unwrap().is_empty());
+    drop(socket);
+    release.send(()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("http://{addr}/api/settings/set"))
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(recorder.events.lock().unwrap().len(), 1);
+    assert_eq!(
+        recorder.events.lock().unwrap()[0].fields["fingerprint"],
+        super::super::input::fingerprint(&fs::read(&sandbox.path).unwrap())
+    );
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    config.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn large_bodies_and_preview_decoding_keep_existing_route_shapes() {
     let sandbox = Sandbox::new(MINIMAL);
     let router = super::super::routes(sandbox.config.clone(), Arc::new(NoTools));

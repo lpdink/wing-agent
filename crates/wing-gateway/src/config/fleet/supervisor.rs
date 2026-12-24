@@ -28,6 +28,7 @@ const FAILURE_STREAK: u32 = 6;
 const MAX_FAILURES: u32 = 16;
 
 type HostMap = Arc<RwLock<BTreeMap<String, Arc<Host>>>>;
+type PublishedSettings = Box<dyn Fn() -> boundary::Result<Option<Arc<Settings>>> + Send + Sync>;
 
 /// Owns Fleet discovery, host workers and upgraded WebSocket connections.
 /// Register it with the platform before the first reconciliation.
@@ -55,13 +56,47 @@ impl Fleet {
     /// Use the default OpenSSH configuration, or an explicit user SSH config path.
     /// `stop` should be the platform ingress cancellation token.
     pub fn new(ssh_config: Option<PathBuf>, stop: CancellationToken) -> Arc<Self> {
-        Self::with_ssh(ssh_config, stop, PathBuf::from("ssh"))
+        Self::assemble(ssh_config, stop, PathBuf::from("ssh"), None)
     }
 
+    pub(in crate::config) fn with_config(
+        ssh_config: Option<PathBuf>,
+        stop: CancellationToken,
+        service: std::sync::Weak<super::super::ConfigService>,
+    ) -> Arc<Self> {
+        let published = move || {
+            let Some(service) = service.upgrade() else {
+                return Err(closing());
+            };
+            let snapshot = service
+                .state
+                .read()
+                .map_err(|_| super::super::state_error())?
+                .effective_snapshot();
+            settings_from(snapshot.as_ref().map(|snapshot| &snapshot.effective))
+        };
+        Self::assemble(
+            ssh_config,
+            stop,
+            PathBuf::from("ssh"),
+            Some(Box::new(published)),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn with_ssh(
         ssh_config: Option<PathBuf>,
         stop: CancellationToken,
         ssh: PathBuf,
+    ) -> Arc<Self> {
+        Self::assemble(ssh_config, stop, ssh, None)
+    }
+
+    fn assemble(
+        ssh_config: Option<PathBuf>,
+        stop: CancellationToken,
+        ssh: PathBuf,
+        published: Option<PublishedSettings>,
     ) -> Arc<Self> {
         let stop = stop.child_token();
         let hosts = HostMap::default();
@@ -72,6 +107,7 @@ impl Fleet {
             ssh,
             stop: stop.clone(),
             settings: None,
+            published,
             workers: BTreeMap::new(),
         };
         Arc::new(Self {
@@ -90,11 +126,7 @@ impl Fleet {
     /// Pass `None` in repair mode. Discovery failure keeps the last applied host set,
     /// and a manual refresh retries the requested configuration.
     pub async fn reconcile(&self, effective: Option<&Document>) -> boundary::Result<()> {
-        let settings = effective
-            .map(Settings::parse)
-            .transpose()?
-            .filter(|settings| settings.enabled)
-            .map(Arc::new);
+        let settings = settings_from(effective)?;
         self.submit(|reply| Work::Configure(Reconcile { settings, reply }))
             .await
     }
@@ -182,6 +214,14 @@ impl Shutdown for Fleet {
     }
 }
 
+fn settings_from(effective: Option<&Document>) -> boundary::Result<Option<Arc<Settings>>> {
+    Ok(effective
+        .map(Settings::parse)
+        .transpose()?
+        .filter(|value| value.enabled)
+        .map(Arc::new))
+}
+
 fn closing() -> GatewayError {
     GatewayError::new(ErrorKind::Unavailable, "Fleet is shutting down")
 }
@@ -197,6 +237,7 @@ struct Actor {
     ssh: PathBuf,
     stop: CancellationToken,
     settings: Option<Arc<Settings>>,
+    published: Option<PublishedSettings>,
     workers: BTreeMap<String, Worker>,
 }
 
@@ -212,10 +253,21 @@ impl Actor {
             () = self.stop.cancelled() => None,
             command = pending.recv() => command,
         } {
-            if let Work::Configure(request) = &work {
-                self.settings.clone_from(&request.settings);
-            }
-            let result = self.reconcile().await;
+            let settings = match &work {
+                Work::Configure(request) => {
+                    self.settings.clone_from(&request.settings);
+                    Ok(request.settings.clone())
+                }
+                Work::Refresh(reply) if reply.is_closed() => continue,
+                Work::Refresh(_) => self
+                    .published
+                    .as_ref()
+                    .map_or_else(|| Ok(self.settings.clone()), |snapshot| snapshot()),
+            };
+            let result = match settings {
+                Ok(settings) => self.reconcile(settings).await,
+                Err(error) => Err(error),
+            };
             match work {
                 Work::Configure(request) => {
                     let _ = request.reply.send(result);
@@ -236,10 +288,10 @@ impl Actor {
         join_workers(std::mem::take(&mut self.workers).into_values().collect()).await;
     }
 
-    async fn reconcile(&mut self) -> boundary::Result<()> {
+    async fn reconcile(&mut self, settings: Option<Arc<Settings>>) -> boundary::Result<()> {
         let mut desired = Vec::new();
         let mut interval = Duration::ZERO;
-        if let Some(settings) = self.settings.clone() {
+        if let Some(settings) = settings {
             interval = settings.interval();
             let config = self.ssh_config.clone();
             let cancel = self.stop.child_token();
@@ -378,6 +430,13 @@ pub(super) struct Target {
     pub http: http::ProxyClient,
 }
 
+impl Target {
+    fn close(&self) {
+        self.stop.cancel();
+        self.http.close();
+    }
+}
+
 impl Host {
     fn new(spec: HostSpec, interval: Duration, stop: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
@@ -456,7 +515,7 @@ impl Host {
             .is_some_and(|active| std::ptr::eq(active, target))
         {
             state.offline("Could not reach the remote Gateway through SSH".into());
-            target.stop.cancel();
+            target.close();
         }
     }
 
@@ -505,7 +564,7 @@ async fn supervise_worker<F: Future<Output = ()>>(host: &Host, mut run: impl FnM
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(target) = state.target.as_ref() {
-                target.stop.cancel();
+                target.close();
             }
             state.offline(error.into());
             host.state.clear_poison();
@@ -540,7 +599,7 @@ async fn watch_host(host: &Host, ssh: &std::path::Path) {
                     timeout: host.spec.timeout,
                     authorization: host.spec.authorization.clone(),
                     stop: host.stop.child_token(),
-                    http: http::ProxyClient::new(host.spec.timeout),
+                    http: http::ProxyClient::new(),
                 });
                 let outcome = AssertUnwindSafe(watch_tunnel(
                     host,
@@ -557,7 +616,7 @@ async fn watch_host(host: &Host, ssh: &std::path::Path) {
                     tracing::error!(alias = %host.spec.alias, "{message}");
                     (*requested.borrow(), message.into())
                 });
-                target.stop.cancel();
+                target.close();
                 {
                     let mut state = host
                         .state

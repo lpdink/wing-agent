@@ -632,72 +632,94 @@ impl ResourceReader {
             };
             segments.push(segment);
         }
-        let mut scan = Scan {
-            cwd,
-            found: Vec::new(),
-            ancestors: Vec::new(),
-        };
+        let mut found = Vec::new();
         if !segments.is_empty() {
-            self.walk(start, &segments, &mut scan)?;
+            self.walk(start, &segments, cwd, &mut found)?;
         }
-        scan.found.sort_unstable();
-        Ok(scan.found)
+        found.sort_unstable();
+        Ok(found)
     }
 
-    fn walk(&self, prefix: &Path, rest: &[Segment<'_>], scan: &mut Scan<'_>) -> Result<()> {
-        let Some((segment, tail)) = rest.split_first() else {
-            match fs::symlink_metadata(scan.cwd.join(prefix)) {
-                Ok(_) => scan.found.push(prefix.to_owned()),
-                Err(error) if absent(&error) => {}
-                Err(error) => self.warning(
-                    prefix,
-                    &format!("resource search failed ({:?})", error.kind()),
-                ),
-            }
-            return Ok(());
-        };
-        match segment {
-            Segment::Literal(part) => self.walk(&prefix.join(part), tail, scan),
-            Segment::Glob(pattern) => self.scan_dir(prefix, rest, scan, Some(pattern)),
-            Segment::Recursive => {
-                let real_path = match fs::canonicalize(scan.cwd.join(prefix)) {
-                    Ok(path) => path,
-                    Err(error) if absent(&error) => return Ok(()),
-                    Err(error) => {
-                        self.warning(
-                            prefix,
-                            &format!(
-                                "recursive resource path could not be resolved ({:?})",
-                                error.kind()
-                            ),
-                        );
-                        return Ok(());
-                    }
-                };
-                if scan.ancestors.contains(&real_path) {
-                    self.warning(
-                        prefix,
-                        "recursive resource discovery skipped a directory link cycle",
-                    );
-                    return Ok(());
+    fn walk(
+        &self,
+        start: &Path,
+        segments: &[Segment<'_>],
+        cwd: &Path,
+        found: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let mut pending = vec![Walk::Visit(start.to_owned(), segments)];
+        let mut ancestors = HashSet::new();
+        while let Some(step) = pending.pop() {
+            let (mut prefix, mut rest) = match step {
+                Walk::Visit(prefix, rest) => (prefix, rest),
+                Walk::Descend(prefix, rest, real_path) => {
+                    ancestors.insert(real_path.clone());
+                    pending.push(Walk::Leave(real_path));
+                    self.scan_dir(&prefix, rest, cwd, None, found, &mut pending)?;
+                    continue;
                 }
-                self.walk(prefix, tail, scan)?;
-                scan.ancestors.push(real_path);
-                let result = self.scan_dir(prefix, rest, scan, None);
-                scan.ancestors.pop();
-                result
+                Walk::Leave(path) => {
+                    ancestors.remove(&path);
+                    continue;
+                }
+            };
+            while let Some((Segment::Literal(part), tail)) = rest.split_first() {
+                prefix.push(part);
+                rest = tail;
+            }
+            match rest.split_first() {
+                None => match fs::symlink_metadata(cwd.join(&prefix)) {
+                    Ok(_) => found.push(prefix),
+                    Err(error) if absent(&error) => (),
+                    Err(error) => self.warning(
+                        &prefix,
+                        &format!("resource search failed ({:?})", error.kind()),
+                    ),
+                },
+                Some((Segment::Glob(pattern), _)) => {
+                    self.scan_dir(&prefix, rest, cwd, Some(pattern), found, &mut pending)?;
+                }
+                Some((Segment::Recursive, tail)) => {
+                    let real_path = match fs::canonicalize(cwd.join(&prefix)) {
+                        Ok(path) => path,
+                        Err(error) if absent(&error) => continue,
+                        Err(error) => {
+                            self.warning(
+                                &prefix,
+                                &format!(
+                                    "recursive resource path could not be resolved ({:?})",
+                                    error.kind()
+                                ),
+                            );
+                            continue;
+                        }
+                    };
+                    if ancestors.contains(&real_path) {
+                        self.warning(
+                            &prefix,
+                            "recursive resource discovery skipped a directory link cycle",
+                        );
+                        continue;
+                    }
+                    pending.push(Walk::Descend(prefix.clone(), rest, real_path));
+                    pending.push(Walk::Visit(prefix, tail));
+                }
+                Some((Segment::Literal(_), _)) => unreachable!("literal prefix already consumed"),
             }
         }
+        Ok(())
     }
 
-    fn scan_dir(
+    fn scan_dir<'a, 'p>(
         &self,
         prefix: &Path,
-        rest: &[Segment<'_>],
-        scan: &mut Scan<'_>,
+        rest: &'a [Segment<'p>],
+        cwd: &Path,
         pattern: Option<&Pattern>,
+        found: &mut Vec<PathBuf>,
+        pending: &mut Vec<Walk<'a, 'p>>,
     ) -> Result<()> {
-        let entries = match fs::read_dir(scan.cwd.join(prefix)) {
+        let entries = match fs::read_dir(cwd.join(prefix)) {
             Ok(entries) => entries,
             Err(error) if absent(&error) => return Ok(()),
             Err(error) => {
@@ -732,14 +754,14 @@ impl ResourceReader {
                         ..MatchOptions::new()
                     },
                 ) {
-                    self.walk(&path, tail, scan)?;
+                    pending.push(Walk::Visit(path, tail));
                 }
             } else if !name.starts_with('.') {
                 match fs::metadata(entry.path()) {
                     Ok(metadata) if metadata.is_dir() => {
-                        self.walk(&path, rest, scan)?;
+                        pending.push(Walk::Visit(path, rest));
                     }
-                    Ok(_) if tail.is_empty() => scan.found.push(path),
+                    Ok(_) if tail.is_empty() => found.push(path),
                     Ok(_) => {}
                     Err(error) => self.warning(
                         &path,
@@ -759,10 +781,10 @@ fn absent(error: &io::Error) -> bool {
     )
 }
 
-struct Scan<'a> {
-    cwd: &'a Path,
-    found: Vec<PathBuf>,
-    ancestors: Vec<PathBuf>,
+enum Walk<'a, 'p> {
+    Visit(PathBuf, &'a [Segment<'p>]),
+    Descend(PathBuf, &'a [Segment<'p>], PathBuf),
+    Leave(PathBuf),
 }
 
 enum Segment<'a> {

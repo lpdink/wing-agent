@@ -1,6 +1,7 @@
 //! Fleet discovery and loopback proxying. Mount routes under the platform request policy.
 
 mod discovery;
+mod headers;
 mod http;
 mod ssh;
 mod supervisor;

@@ -18,7 +18,7 @@ async fn upstream_cannot_return_duplicate_accept_or_select_an_unoffered_protocol
             timeout: Duration::from_secs(2),
             authorization: None,
             stop: CancellationToken::new(),
-            http: transport::ProxyClient::new(Duration::from_secs(2)),
+            http: transport::ProxyClient::new(),
         };
         let fixed_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let peer = tokio::spawn(async move {
@@ -126,4 +126,53 @@ async fn websocket_resume_delivers_backpressured_payload_in_both_directions() {
         assert!(local.unwrap().unwrap().is_close());
         assert!(remote.unwrap().unwrap().is_close());
     }
+}
+
+#[tokio::test]
+async fn fragmented_client_message_over_16_mib_closes_with_1009() {
+    use tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let (local, gateway_local) = duplex(16 * 1024);
+    let (gateway_remote, remote) = duplex(4096);
+    let mut local = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+    let mut remote = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+    let gateway_local = WebSocketStream::from_raw_socket(
+        gateway_local,
+        Role::Server,
+        Some(configuration(Some(MAX_MESSAGE))),
+    )
+    .await;
+    let gateway_remote =
+        WebSocketStream::from_raw_socket(gateway_remote, Role::Client, Some(configuration(None)))
+            .await;
+    let stop = CancellationToken::new();
+    let clients = async {
+        for (opcode, size, last) in [
+            (Data::Binary, MAX_MESSAGE / 2, false),
+            (Data::Continue, MAX_MESSAGE / 2, false),
+            (Data::Continue, 1, true),
+        ] {
+            local
+                .send(Message::Frame(Frame::message(
+                    vec![b'x'; size],
+                    OpCode::Data(opcode),
+                    last,
+                )))
+                .await
+                .unwrap();
+        }
+        let (local_msg, remote_msg) = tokio::join!(local.next(), remote.next());
+        assert_eq!(
+            local_msg.unwrap().unwrap(),
+            close(CloseCode::Size, "Message exceeds 16 MiB")
+        );
+        assert_eq!(remote_msg.unwrap().unwrap(), close(CloseCode::Normal, ""));
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(bridge(gateway_local, gateway_remote, &stop, &stop), clients);
+    })
+    .await
+    .unwrap();
 }

@@ -4,6 +4,7 @@ use axum::{body::Body, extract::Request, response::Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Authority};
+use http_body_util::BodyExt;
 use hyper::{
     client::conn::http1,
     upgrade::{OnUpgrade, Upgraded},
@@ -17,6 +18,7 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         self, Message,
+        error::CapacityError,
         handshake::{client::generate_key, derive_accept_key},
         protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
     },
@@ -25,10 +27,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::platform::error_response;
 
-use super::{Fleet, Host, Target, http as transport, offline};
+use super::{Fleet, Host, Target, headers, http as transport, offline};
 
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+const WS_REJECTION_BYTES: usize = 1024 * 1024;
 
 pub(super) fn requested(headers: &HeaderMap) -> bool {
     tokens(headers, header::UPGRADE).any(|value| value.eq_ignore_ascii_case("websocket"))
@@ -237,11 +240,26 @@ async fn open(request: Request, target: &Target) -> anyhow::Result<Join> {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let socket = transport::dial(target.port, target.timeout).await?;
-    let (mut sender, driver) = http1::handshake(TokioIo::new(socket)).await?;
+    let (socket, _) = headers::TunnelStream::new(socket, headers::Rules::WebSocket);
+    let (mut sender, driver) = http1::Builder::new()
+        .max_headers(headers::WS_HEADER_COUNT)
+        .max_buf_size(headers::WS_HEADER_BYTES)
+        .handshake(TokioIo::new(socket))
+        .await?;
     let mut driver = std::pin::pin!(driver.with_upgrades());
     let mut handshake = std::pin::pin!(async {
         let mut response = sender.send_request(request).await?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let mut bytes = 0;
+            while let Some(frame) = response.body_mut().frame().await {
+                if let Ok(chunk) = frame?.into_data() {
+                    bytes += chunk.len();
+                    anyhow::ensure!(
+                        bytes <= WS_REJECTION_BYTES,
+                        "Fleet WebSocket rejection body exceeds 1 MiB"
+                    );
+                }
+            }
             return Ok(Join::Rejected(response.status()));
         }
         let headers = response.headers();
@@ -284,6 +302,7 @@ enum End {
     Close(Option<CloseFrame>),
     Lost,
     WriteFailed,
+    TooLarge,
 }
 
 async fn relay(
@@ -300,6 +319,9 @@ async fn relay(
             }
             Ok(Message::Close(frame)) => return End::Close(frame),
             Ok(_) => (),
+            Err(tungstenite::Error::Capacity(CapacityError::MessageTooLong { .. })) => {
+                return End::TooLarge;
+            }
             Err(error) => {
                 tracing::debug!(%error, "Fleet WebSocket stream ended");
                 break;
@@ -354,12 +376,25 @@ async fn bridge<L, R>(
     let end = {
         let (local_write, local_read) = (&mut local).split();
         let (remote_write, remote_read) = (&mut remote).split();
-        tokio::select! {
+        let mut to_local = std::pin::pin!(relay(remote_read, local_write));
+        let mut to_remote = std::pin::pin!(relay(local_read, remote_write));
+        let first = tokio::select! {
             biased;
             () = stop.cancelled() => Side::ShuttingDown,
             () = lost.cancelled() => Side::TunnelLost,
-            end = relay(remote_read, local_write) => Side::Remote(end),
-            end = relay(local_read, remote_write) => Side::Local(end),
+            end = &mut to_local => Side::Remote(end),
+            end = &mut to_remote => Side::Local(end),
+        };
+        if matches!(first, Side::Local(End::WriteFailed)) {
+            // The remote sender can fail after the reader has already received a Close.
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => Side::ShuttingDown,
+                () = lost.cancelled() => Side::TunnelLost,
+                end = &mut to_local => Side::Remote(end),
+            }
+        } else {
+            first
         }
     };
     let _ = timeout(CLOSE_WAIT, async {
@@ -376,12 +411,20 @@ async fn bridge<L, R>(
                     close_peer(&mut remote, forwarded_close(frame))
                 );
             }
-            Side::TunnelLost | Side::Remote(End::Lost) | Side::Local(End::WriteFailed) => {
+            Side::TunnelLost
+            | Side::Remote(End::Lost | End::TooLarge)
+            | Side::Local(End::WriteFailed) => {
                 close_peer(
                     &mut local,
                     close(CloseCode::Error, "Upstream connection lost"),
                 )
                 .await;
+            }
+            Side::Local(End::TooLarge) => {
+                let _ = tokio::join!(
+                    close_peer(&mut local, close(CloseCode::Size, "Message exceeds 16 MiB")),
+                    close_peer(&mut remote, close(CloseCode::Normal, "")),
+                );
             }
             Side::Local(End::Lost) => close_peer(&mut remote, close(CloseCode::Normal, "")).await,
             Side::Remote(End::WriteFailed) => {

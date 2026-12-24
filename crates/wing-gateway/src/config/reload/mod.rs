@@ -268,6 +268,13 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn effective_snapshot(&self) -> Option<Arc<Snapshot>> {
+        match self.mode {
+            BootMode::Normal => self.snapshot.clone(),
+            BootMode::Setup { .. } => None,
+        }
+    }
+
     pub(super) fn new(snapshot: Option<Arc<Snapshot>>, mode: BootMode) -> Self {
         let last_generation = snapshot
             .as_ref()
@@ -502,7 +509,11 @@ impl ConfigService {
                     ssh_config,
                     local_health,
                 }) => {
-                    let owner = Fleet::new(ssh_config, service.control.stop.clone());
+                    let owner = Fleet::with_config(
+                        ssh_config,
+                        service.control.stop.clone(),
+                        Arc::downgrade(&service),
+                    );
                     let router = fleet::routes(owner.clone(), move || local_health());
                     (Some((owner, router)), Some(events))
                 }
@@ -568,7 +579,7 @@ impl ConfigService {
             .await
     }
 
-    /// Publish the committed settings event before releasing the activation permit.
+    /// Publish the committed settings event before releasing the configuration transaction.
     /// The publication callback runs even if activation failed or the HTTP waiter disappeared.
     pub async fn save_and_activate_with<T, F, P>(
         self: &Arc<Self>,
@@ -1252,4 +1263,33 @@ fn load_commands(effective: &Document, cwd: &Path, home: &Path) -> Result<Comman
             .and_then(|section| section.get("paths")),
     );
     Commands::load(&paths, cwd, home)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    struct Owner(usize, Arc<std::sync::Mutex<Vec<usize>>>);
+
+    #[async_trait]
+    impl Shutdown for Owner {
+        async fn shutdown(&self) -> Result<()> {
+            self.1.lock().unwrap().push(self.0);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_drains_more_than_64_registered_owners_in_reverse_order() {
+        let mut scope = RuntimeScope::new(CancellationToken::new());
+        let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for index in 0..68 {
+            scope
+                .register(Arc::new(Owner(index, closed.clone())))
+                .unwrap();
+        }
+        assert!(scope.close().await.unwrap().is_none());
+        assert!(scope.stop().is_cancelled());
+        assert_eq!(*closed.lock().unwrap(), (0..68).rev().collect::<Vec<_>>());
+    }
 }

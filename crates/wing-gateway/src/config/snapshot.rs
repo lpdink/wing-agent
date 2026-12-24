@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::{
-    catalog::{Problem, Problems, clamp},
+    catalog::{Problem, Problems},
     resources::Commands,
 };
 use crate::boundary::{
@@ -179,7 +179,7 @@ impl Snapshot {
             let warning = id.map(|id| {
                 format!(
                     "recorded model id '{}' is not in config; restoring recorded model",
-                    clamp(id, 128)
+                    id
                 )
             });
             return RestoredModel {
@@ -459,7 +459,7 @@ fn validate_provider<'a>(
             problems.push(Problem::field(
                 &format!("{path}.name"),
                 "duplicate",
-                format!("duplicate model name: '{}'", clamp(call_name, 128)),
+                format!("duplicate model name: '{}'", call_name),
             ));
         }
         let explicit = spec["id"].as_str();
@@ -474,9 +474,9 @@ fn validate_provider<'a>(
             problems.push(Problem::field(&id_path, "invalid_value", "model id must be non-empty, at most 128 characters, and contain no control characters or surrounding whitespace"));
         }
         if let Some((_, owner)) = models.get(id) {
-            let shown_id = clamp(id, 128);
-            let shown_name = clamp(name, 128);
-            let shown_owner = clamp(owner, 128);
+            let shown_id = id;
+            let shown_name = name;
+            let shown_owner = owner;
             let message = if *owner == name {
                 format!(
                     "duplicate model id '{shown_id}' declared twice by provider '{shown_name}'."
@@ -486,7 +486,7 @@ fn validate_provider<'a>(
                     "duplicate model id '{shown_id}': declared by provider '{shown_owner}' and provider '{shown_name}'."
                 )
             };
-            let shown_call = clamp(call_name, 128);
+            let shown_call = call_name;
             let mut problem = Problem::field(
                 &id_path,
                 "duplicate",
@@ -516,7 +516,7 @@ fn validate_provider<'a>(
         if let (Some(window), Some(keep)) = (window, keep)
             && keep >= window
         {
-            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})", clamp(call_name, 128))));
+            problems.push(Problem::field(&format!("{path}.keep_recent_tokens"), "invalid_value", format!("model '{}': keep_recent_tokens ({keep}) must be less than context_window_tokens ({window})", call_name)));
         }
     }
 }

@@ -89,13 +89,6 @@ impl Problems {
     }
 }
 
-pub(super) fn clamp(text: &str, chars: usize) -> std::borrow::Cow<'_, str> {
-    match text.char_indices().nth(chars) {
-        Some((end, _)) => format!("{}…", &text[..end]).into(),
-        None => text.into(),
-    }
-}
-
 pub(super) fn project_yaml(
     value: YamlValue,
     schema: Option<&Node>,
@@ -127,7 +120,7 @@ pub(super) fn project_yaml(
                             value,
                             element,
                             &if schema.is_some() {
-                                format!("{}[{i}]", clamp(path, 512))
+                                format!("{path}[{i}]")
                             } else {
                                 path.to_owned()
                             },
@@ -168,10 +161,9 @@ pub(super) fn project_yaml(
                             let child = schema.children.iter().find(|child| child.key == key)?;
                             (Some(child), child_path(path, &key))
                         }
-                        Some(schema) if schema.kind == Kind::Map && schema.element.is_some() => (
-                            schema.element.as_deref(),
-                            map_path(&clamp(path, 512), &clamp(&key, 128)),
-                        ),
+                        Some(schema) if schema.kind == Kind::Map && schema.element.is_some() => {
+                            (schema.element.as_deref(), map_path(path, &key))
+                        }
                         _ => (None, path.to_owned()),
                     };
                     Some((key, project_yaml(value, node, &child, problems)))

@@ -2900,3 +2900,46 @@ fn shared_tool_selection_and_yolo_keep_base_precedence() {
     assert!(!snapshot.effective_yolo(Some(true), Some(false)));
     assert!(snapshot.effective_yolo(Some(false), Some(true)));
 }
+
+#[tokio::test]
+async fn rules_with_extremely_long_literal_paths_reach_the_os_without_stack_recursion() {
+    let sandbox = Sandbox::new();
+    sandbox.config(MINIMAL);
+    let service = sandbox.boot().await.service;
+    let path = "dir/".repeat(30_000) + "rule.md";
+    assert!(
+        service
+            .load_resources(None, Vec::new(), vec![path])
+            .await
+            .unwrap()
+            .rules
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn settings_preserve_diagnostics_for_long_keys_with_common_prefixes() {
+    let sandbox = Sandbox::new();
+    let prefix = "same".repeat(150);
+    let first = format!("{prefix}a");
+    let second = format!("{prefix}b");
+    sandbox.config(format!(
+        "{MINIMAL}fleet:\n  hosts:\n    {first}: {{port: []}}\n    {second}: {{port: []}}\n"
+    ));
+    let router = routes(sandbox.boot().await.service, Arc::new(Registry));
+    let (_, status) = http(&router, "GET", "/api/settings/status", Value::Null).await;
+    let paths = status["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|problem| problem["path"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        paths.contains(&format!("fleet.hosts.{first}.port").as_str()),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&format!("fleet.hosts.{second}.port").as_str()),
+        "{paths:?}"
+    );
+}
