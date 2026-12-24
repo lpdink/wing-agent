@@ -1610,14 +1610,18 @@ async fn request_body_crosses_128_mib_with_another_call_waiting_on_headers() {
         .unwrap()
         .unwrap();
     assert_eq!(received.body["model"], "large");
-    let content = received.body["messages"]
+    let user = received.body["messages"]
         .as_array()
         .unwrap()
         .iter()
         .find(|message| message["role"] == "user")
-        .unwrap()["content"]
-        .as_str()
         .unwrap();
+    let parts = user["content"]
+        .as_array()
+        .expect("explicit cache text blocks");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["type"], "text");
+    let content = parts[0]["text"].as_str().unwrap();
     assert_eq!(content.len(), size);
     assert!(content.bytes().all(|byte| byte == b'x'));
     assert!(
@@ -1626,4 +1630,59 @@ async fn request_body_crosses_128_mib_with_another_call_waiting_on_headers() {
     assert!(first.progress.snapshot().blocks.is_empty());
     interrupt_snapshot(&mut first, &cancel).await.unwrap();
     provider.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_pool_queues_the_2001st_real_request_until_one_connection_is_cancelled() {
+    let held = (0..2000).map(|_| {
+        let mut reply = final_text("held at the upstream");
+        reply.before_headers = Some(Arc::new(Notify::new()));
+        reply
+    });
+    let mut server = Server::start(held.chain([final_text("after pool wait")])).await;
+    let provider = managed(config(
+        &server.url(""),
+        Protocol::OpenAi,
+        json!({"max_retries":0}),
+    ));
+    let stop = CancellationToken::new();
+    let mut calls = Vec::new();
+    for index in 0..2000 {
+        let cancel = stop.child_token();
+        let mut req = request(&format!("held-{index}"), vec![]);
+        req.cache_probe = false;
+        calls.push((cancel.clone(), start(&provider, req, cancel).await));
+    }
+    let mut arrivals = std::collections::HashSet::new();
+    timeout(Duration::from_secs(40), async {
+        for _ in 0..2000 {
+            let seen = server.seen.recv().await.unwrap();
+            assert!(arrivals.insert(seen.body["model"].as_str().unwrap().to_owned()));
+        }
+    })
+    .await
+    .unwrap();
+    assert!(arrivals.contains("held-0"));
+    let mut queued = start(
+        &provider,
+        request("queued", vec![]),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        next(&mut queued).await.unwrap().unwrap(),
+        ModelFrame::AttemptStarted(1)
+    ));
+    assert!(server.seen.try_recv().is_err());
+    calls[0].0.cancel();
+    assert_eq!(failure(&mut calls[0].1).await.kind, ErrorKind::Cancelled);
+    assert_eq!(server.seen().await.body["model"], "queued");
+    assert!(
+        matches!(completed(&mut queued).await.0.as_slice(), [ContentBlock::Text(text)] if text == "after pool wait")
+    );
+    stop.cancel();
+    timeout(WAIT, provider.shutdown.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }

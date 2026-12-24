@@ -604,6 +604,8 @@ async fn independent_cache_observation_commits_with_four_records_between_prepare
     for _ in 0..4 {
         timeout(WAIT, blocked.recv()).await.unwrap().unwrap();
     }
+    let mut same_session_clear = std::pin::pin!(ledger.clear("held-0", &cancel));
+    assert!(futures_util::poll!(&mut same_session_clear).is_pending());
     assert_eq!(
         timeout(WAIT, record("independent".into()))
             .await
@@ -622,5 +624,14 @@ async fn independent_cache_observation_commits_with_four_records_between_prepare
     for job in held {
         assert_eq!(job.await.unwrap().unwrap().unwrap()["verdict"], "cold");
     }
+    timeout(WAIT, same_session_clear).await.unwrap().unwrap();
+    assert_eq!(
+        ledger.report("held-0", 1, &cancel).await.unwrap()["summary"]["calls"],
+        0
+    );
+    assert_eq!(
+        ledger.report("held-1", 1, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
     stores.shutdown.shutdown().await.unwrap();
 }

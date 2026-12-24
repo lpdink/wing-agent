@@ -394,7 +394,7 @@ impl Transport {
                 if parsed["usage"].is_object() {
                     let usage = usage_patch(raw, anthropic, false)
                         .map_err(|_| Failure::protocol("invalid upstream token count"))?;
-                    state.record_usage(usage, anthropic)?;
+                    state.record_usage(usage, anthropic);
                 }
                 state.sync(&parsed, raw, anthropic);
                 let error = event_failure("", &parsed);
@@ -1022,6 +1022,7 @@ async fn stream_response(
     let mut prefix_verified = true;
     let mut lines = Lines::new(response);
     let mut event = Event::default();
+    let mut terminal_at = None;
     while let Some(line) = timeout(STREAM_IDLE, lines.line())
         .await
         .map_err(|_| Failure::timeout("stream idle"))??
@@ -1070,12 +1071,46 @@ async fn stream_response(
         };
         prefix_verified &= tool_facts_verifiable(anthropic, &kind, &data);
         if anthropic && kind == "message_stop" {
-            *verified = prefix_verified;
-            return Ok(Instant::now());
+            let count = call
+                .progress
+                .0
+                .lock()
+                .expect("model progress lock")
+                .usage
+                .token_count(0);
+            if !count.fits_python_decimal() {
+                return Err(Failure::classified(
+                    ErrorKind::Unavailable,
+                    "invalid upstream token total for decimal conversion",
+                    FailureClass::Other,
+                    true,
+                ));
+            }
+            terminal_at = Some(Instant::now());
+            continue;
         }
+        if terminal_at.is_some() {
+            continue;
+        }
+        let staged = call
+            .progress
+            .0
+            .lock()
+            .expect("model progress lock")
+            .stage_finals(anthropic, &kind, &data);
+        // Publish all effects of the event together after its tool arguments have decoded.
+        let (data, finals) = if let Some(staged) = staged {
+            call.offload(move || {
+                let finals = staged.parse(&data);
+                (data, Some(finals))
+            })
+            .await?
+        } else {
+            (data, None)
+        };
         let mut sample = (!anthropic && usage.has_counts()).then(|| usage.openai_sample());
         let mut frames = Vec::new();
-        let finals = {
+        {
             let mut state = call.progress.0.lock().expect("model progress lock");
             let report_usage = if anthropic {
                 kind == "message_delta" && data["usage"].is_object()
@@ -1083,13 +1118,13 @@ async fn stream_response(
                 usage.has_counts()
             };
             if usage.has_counts() {
-                state.record_usage(usage, anthropic)?;
+                state.record_usage(usage, anthropic);
             }
-            let finals = if anthropic {
-                state.anthropic(&kind, &data, initial, &mut frames)
+            if anthropic {
+                state.anthropic(&kind, &data, initial, finals, &mut frames);
             } else {
-                state.openai(&data, &mut frames)
-            };
+                state.openai(&data, finals, &mut frames);
+            }
             if report_usage {
                 let sampled = Instant::now();
                 if !anthropic && has_usage(&state.usage) {
@@ -1112,33 +1147,6 @@ async fn stream_response(
                 }
                 frames.push(ModelFrame::Usage(state.usage.clone()));
             }
-            finals
-        };
-        if !finals.is_empty() {
-            let finals: Vec<_> = call
-                .offload(move || {
-                    finals
-                        .into_iter()
-                        .map(super::decode::ToolFinal::parse)
-                        .collect()
-                })
-                .await?;
-            let rejected: std::collections::HashSet<_> = finals
-                .iter()
-                .filter_map(|tool| tool.rejected_id())
-                .collect();
-            for frame in &mut frames {
-                if let ModelFrame::ToolDelta(delta) = frame
-                    && rejected.contains(delta.id.as_str())
-                {
-                    delta.is_final = false;
-                }
-            }
-            call.progress
-                .0
-                .lock()
-                .expect("model progress lock")
-                .install_finals(finals, anthropic);
         }
         if frames
             .iter()
@@ -1157,10 +1165,10 @@ async fn stream_response(
         }
         call.send_event(frames).await?;
     }
+    *verified = prefix_verified && event.lines == 0 && lines.partial.is_empty();
     if anthropic {
-        Err(Failure::incomplete())
+        terminal_at.ok_or_else(Failure::incomplete)
     } else {
-        *verified = prefix_verified && event.lines == 0 && lines.partial.is_empty();
         Ok(Instant::now())
     }
 }

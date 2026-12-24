@@ -304,49 +304,53 @@ impl Provider {
         let Some(source) = &self.source else {
             return Ok(());
         };
-        let build_cancel = cancel.child_token();
-        let _abandoned = build_cancel.clone().drop_guard();
-        let (target, job) = {
+        loop {
+            let build_cancel = cancel.child_token();
+            let _abandoned = build_cancel.clone().drop_guard();
+            let (target, job) = {
+                let mut registry = self.registry.lock().expect("provider pool lock");
+                self.check_open()?;
+                let target = source.snapshot()?;
+                if registry.current.is_none() {
+                    registry.current = Some(target);
+                    return Ok(());
+                }
+                if same(registry.current.as_ref(), &target)
+                    || same(registry.rejected.as_ref(), &target)
+                {
+                    return Ok(());
+                }
+                let job = self.build_job(target.clone(), build_cancel, None);
+                (target, job)
+            };
+            let prepared = self.await_build(job, cancel).await;
             let mut registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
-            let target = source.snapshot()?;
-            if registry.current.is_none() {
-                registry.current = Some(target);
-                return Ok(());
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if !Arc::ptr_eq(&source.snapshot()?, &target) {
+                continue;
             }
             if same(registry.current.as_ref(), &target) || same(registry.rejected.as_ref(), &target)
             {
                 return Ok(());
             }
-            let job = self.build_job(target.clone(), build_cancel, None);
-            (target, job)
-        };
-        let prepared = self.await_build(job, cancel).await;
-        let mut registry = self.registry.lock().expect("provider pool lock");
-        self.check_open()?;
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        if !Arc::ptr_eq(&source.snapshot()?, &target)
-            || same(registry.current.as_ref(), &target)
-            || same(registry.rejected.as_ref(), &target)
-        {
+            match prepared {
+                Ok(replacements) => {
+                    let rebuilt = replacements.len();
+                    let retired = registry.replace(target, replacements);
+                    drop(registry);
+                    tracing::info!(rebuilt, retired = retired.len(), "provider pool reset");
+                }
+                Err(error) => {
+                    registry.rejected = Some(target);
+                    drop(registry);
+                    tracing::warn!(kind = ?error.kind, "provider reload failed; resident pool retained");
+                }
+            }
             return Ok(());
         }
-        match prepared {
-            Ok(replacements) => {
-                let rebuilt = replacements.len();
-                let retired = registry.replace(target, replacements);
-                drop(registry);
-                tracing::info!(rebuilt, retired = retired.len(), "provider pool reset");
-            }
-            Err(error) => {
-                registry.rejected = Some(target);
-                drop(registry);
-                tracing::warn!(kind = ?error.kind, "provider reload failed; resident pool retained");
-            }
-        }
-        Ok(())
     }
 
     fn build_job(

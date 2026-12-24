@@ -11,7 +11,7 @@ use serde_json::{Value, value::RawValue};
 use super::token_count::TokenCount;
 
 use crate::boundary::{
-    Document, Result,
+    Document,
     model::{CachePart, ContentBlock, ToolCall},
     provider::{ModelFrame, ModelProgress, StreamSnapshot, ToolDelta, Usage},
 };
@@ -46,8 +46,8 @@ const TOOL_NUMBER_RANGE: &str = "Tool call contains an integer outside the suppo
 
 #[derive(Clone, Default)]
 pub(super) struct Pending {
-    id: String,
-    name: String,
+    id: Arc<str>,
+    name: Arc<str>,
     args: Arc<String>,
     emitted: usize,
     initial: Option<Arc<Document>>,
@@ -97,8 +97,8 @@ impl Pending {
         }
         self.emitted = self.args.len();
         Some(ModelFrame::ToolDelta(ToolDelta {
-            id: self.id.clone(),
-            name: self.name.clone(),
+            id: self.id.to_string(),
+            name: self.name.to_string(),
             args_fragment: fragment.into(),
             is_final,
         }))
@@ -116,42 +116,83 @@ impl Pending {
             parse_tool_arguments(&self.args)
         };
         ContentBlock::ToolUse(ToolCall {
-            id: self.id,
-            name: self.name,
+            id: self.id.to_string(),
+            name: self.name.to_string(),
             arguments,
             arguments_error,
         })
     }
 }
 
-pub(super) struct ToolFinal(u64, Pending);
-
-pub(super) struct FinalTool {
-    index: u64,
-    block: Option<ContentBlock>,
+pub(super) enum ToolFinalization {
+    OpenAi(IndexMap<u64, Pending>),
+    Anthropic(u64, Pending),
 }
 
-impl FinalTool {
-    pub(super) fn rejected_id(&self) -> Option<&str> {
-        match &self.block {
-            Some(ContentBlock::ToolUse(tool)) if tool.arguments_error.is_some() => Some(&tool.id),
-            _ => None,
+pub(super) struct FinalizedTools {
+    frames: Vec<ModelFrame>,
+    blocks: Vec<(u64, Option<ContentBlock>)>,
+}
+
+impl ToolFinalization {
+    pub(super) fn parse(self, data: &Value) -> FinalizedTools {
+        let mut frames = Vec::new();
+        let mut finish = |index, mut call: Pending| {
+            frames.extend(call.delta(true));
+            let block = if call.id.is_empty() {
+                tracing::warn!("upstream returned a tool call without a pairing ID");
+                None
+            } else {
+                Some(call.finish())
+            };
+            (index, block)
+        };
+        let blocks: Vec<_> = match self {
+            Self::OpenAi(mut pending) => {
+                update_openai_pending(
+                    &mut pending,
+                    array(&data["choices"][0]["delta"]["tool_calls"]),
+                );
+                pending
+                    .into_iter()
+                    .map(|(index, call)| finish(index, call))
+                    .collect()
+            }
+            Self::Anthropic(index, call) => vec![finish(index, call)],
+        };
+        let rejected: std::collections::HashSet<_> = blocks
+            .iter()
+            .filter_map(|(_, block)| match block {
+                Some(ContentBlock::ToolUse(tool)) if tool.arguments_error.is_some() => {
+                    Some(tool.id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for frame in &mut frames {
+            if let ModelFrame::ToolDelta(delta) = frame
+                && rejected.contains(delta.id.as_str())
+            {
+                delta.is_final = false;
+            }
         }
+        FinalizedTools { frames, blocks }
     }
 }
 
-impl ToolFinal {
-    pub(super) fn parse(self) -> FinalTool {
-        let block = if self.1.id.is_empty() {
-            tracing::warn!("upstream returned a tool call without a pairing ID");
-            None
-        } else {
-            Some(self.1.finish())
-        };
-        FinalTool {
-            index: self.0,
-            block,
+fn update_openai_pending(pending: &mut IndexMap<u64, Pending>, tools: &[Value]) {
+    for tool in tools {
+        let call = pending
+            .entry(tool["index"].as_u64().unwrap_or_default())
+            .or_default();
+        if let Some(id) = nonempty(str_field(tool, "id")) {
+            call.id = id.into();
         }
+        let function = &tool["function"];
+        if let Some(name) = nonempty(str_field(function, "name")) {
+            call.name = name.into();
+        }
+        call.append(&function["arguments"]);
     }
 }
 
@@ -525,8 +566,8 @@ impl Attempt {
                 .into_iter()
                 .filter(|(_, call)| !call.id.is_empty())
                 .map(|(_, call)| ToolDelta {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
+                    id: call.id.to_string(),
+                    name: call.name.to_string(),
                     args_fragment: call.args.as_str().into(),
                     is_final: false,
                 })
@@ -534,8 +575,34 @@ impl Attempt {
         }
     }
 
-    pub(super) fn install_finals(&mut self, finals: Vec<FinalTool>, anthropic: bool) {
-        for FinalTool { index, block, .. } in finals {
+    pub(super) fn stage_finals(
+        &self,
+        anthropic: bool,
+        kind: &str,
+        data: &Value,
+    ) -> Option<ToolFinalization> {
+        if anthropic {
+            if kind == "content_block_stop" {
+                let index = data["index"].as_u64().unwrap_or_default();
+                return self
+                    .pending
+                    .get(&index)
+                    .map(|call| ToolFinalization::Anthropic(index, call.clone()));
+            }
+        } else if data["choices"][0]["finish_reason"] == "tool_calls" {
+            return Some(ToolFinalization::OpenAi(self.pending.clone()));
+        }
+        None
+    }
+
+    fn install_finals(
+        &mut self,
+        finals: FinalizedTools,
+        anthropic: bool,
+        frames: &mut Vec<ModelFrame>,
+    ) {
+        frames.extend(finals.frames);
+        for (index, block) in finals.blocks {
             self.pending.swap_remove(&index);
             if let Some(block) = block {
                 if anthropic {
@@ -569,7 +636,7 @@ impl Attempt {
         blocks
     }
 
-    pub(super) fn record_usage(&mut self, patch: UsagePatch, anthropic: bool) -> Result<()> {
+    pub(super) fn record_usage(&mut self, patch: UsagePatch, anthropic: bool) {
         let UsagePatch {
             prompt,
             completion,
@@ -591,13 +658,7 @@ impl Attempt {
             }
             Some(
                 self.anthropic_input
-                    .add(&self.cache_creation, &self.usage.token_count(2))
-                    .ok_or_else(|| {
-                        crate::boundary::GatewayError::new(
-                            crate::boundary::ErrorKind::Overloaded,
-                            "upstream token total exceeds the precision limit",
-                        )
-                    })?,
+                    .add(&self.cache_creation, &self.usage.token_count(2)),
             )
         } else {
             prompt
@@ -605,7 +666,6 @@ impl Attempt {
         if let Some(count) = prompt {
             self.usage.set_token_count(0, count);
         }
-        Ok(())
     }
 
     pub(super) fn sync(&mut self, data: &Value, raw: &str, anthropic: bool) {
@@ -645,7 +705,12 @@ impl Attempt {
         }
     }
 
-    pub(super) fn openai(&mut self, data: &Value, frames: &mut Vec<ModelFrame>) -> Vec<ToolFinal> {
+    pub(super) fn openai(
+        &mut self,
+        data: &Value,
+        finals: Option<FinalizedTools>,
+        frames: &mut Vec<ModelFrame>,
+    ) {
         let choice = &data["choices"][0];
         let delta = &choice["delta"];
         let reason = nonempty(str_field(choice, "finish_reason"));
@@ -662,38 +727,18 @@ impl Attempt {
         }
         let tools = array(&delta["tool_calls"]);
         self.tool_attempted |= !tools.is_empty() || !delta["function_call"].is_null();
-        for tool in tools {
-            let call = self
-                .pending
-                .entry(tool["index"].as_u64().unwrap_or_default())
-                .or_default();
-            if let Some(id) = nonempty(str_field(tool, "id")) {
-                call.id = id.into();
-            }
-            let function = &tool["function"];
-            if let Some(name) = nonempty(str_field(function, "name")) {
-                call.name = name.into();
-            }
-            call.append(&function["arguments"]);
-        }
-        let finish_tools = reason == Some("tool_calls");
         if !frames.is_empty() || !tools.is_empty() {
             self.first.get_or_insert_with(Instant::now);
         }
-        if !tools.is_empty() || finish_tools {
+        if let Some(finals) = finals {
+            self.install_finals(finals, false, frames);
+        } else if !tools.is_empty() {
+            update_openai_pending(&mut self.pending, tools);
             frames.extend(
                 self.pending
                     .values_mut()
-                    .filter_map(|call| call.delta(finish_tools)),
+                    .filter_map(|call| call.delta(false)),
             );
-        }
-        if finish_tools {
-            self.pending
-                .iter()
-                .map(|(&index, call)| ToolFinal(index, call.clone()))
-                .collect()
-        } else {
-            Vec::new()
         }
     }
 
@@ -702,8 +747,9 @@ impl Attempt {
         kind: &str,
         data: &Value,
         block_input: Option<Pending>,
+        finals: Option<FinalizedTools>,
         frames: &mut Vec<ModelFrame>,
-    ) -> Vec<ToolFinal> {
+    ) {
         let index = data["index"].as_u64().unwrap_or_default();
         match kind {
             "message_delta" => {
@@ -716,14 +762,12 @@ impl Attempt {
             }
             "content_block_delta" => self.anthropic_delta(index, &data["delta"], frames),
             "content_block_stop" => {
-                if let Some(call) = self.pending.get_mut(&index) {
-                    frames.extend(call.delta(true));
-                    return vec![ToolFinal(index, call.clone())];
+                if let Some(finals) = finals {
+                    self.install_finals(finals, true, frames);
                 }
             }
             _ => (),
         }
-        Vec::new()
     }
 
     fn anthropic_start(
@@ -813,5 +857,52 @@ impl Attempt {
             }
             _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn finishing_event_publishes_text_and_paired_tool_at_one_snapshot_cut() {
+        let progress = Progress::default();
+        let initial = json!({"choices":[{"delta":{"content":"before","tool_calls":[{"id":"tool","function":{"name":"Demo","arguments":"{"}}]}}]});
+        let final_event = json!({"choices":[{"finish_reason":"tool_calls","delta":{"content":" after","tool_calls":[{"function":{"arguments":format!("\"value\":\"{}\"}}", "x".repeat(1 << 20))}}]}}]});
+        let mut frames = Vec::new();
+        progress
+            .0
+            .lock()
+            .unwrap()
+            .openai(&initial, None, &mut frames);
+        let staged = progress
+            .0
+            .lock()
+            .unwrap()
+            .stage_finals(false, "", &final_event)
+            .unwrap();
+        let unpublished = progress.snapshot();
+        assert_eq!(unpublished.unfinished_tool_calls, 1);
+        assert!(
+            matches!(unpublished.blocks.as_slice(), [ContentBlock::Text(text)] if text == "before")
+        );
+        let finalized = staged.parse(&final_event);
+        assert_eq!(progress.snapshot().pending_tools[0].args_fragment, "{");
+        frames.clear();
+        progress
+            .0
+            .lock()
+            .unwrap()
+            .openai(&final_event, Some(finalized), &mut frames);
+        let published = progress.snapshot();
+        assert_eq!(published.unfinished_tool_calls, 0);
+        assert!(
+            matches!(published.blocks.as_slice(), [ContentBlock::Text(text), ContentBlock::ToolUse(call)]
+            if text == "before after" && call.id == "tool" && call.arguments["value"].as_str().unwrap().len() == 1 << 20)
+        );
+        assert!(
+            matches!(frames.last(), Some(ModelFrame::ToolDelta(delta)) if delta.is_final && delta.id == "tool")
+        );
     }
 }
