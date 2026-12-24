@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     model::{ContentBlock, ModelContent, ModelMessage},
-    provider::{CacheObservation, ModelFrame, ModelRequest, Usage},
+    provider::{CacheObservation, FailureClass, ModelFrame, ModelRequest, ProviderFrame, Usage},
 };
 use crate::services::memory::{DreamNote, DreamOrigin, NoteText};
 
@@ -40,6 +40,7 @@ struct Reply {
     fields: Document,
     usage: Usage,
     tool_attempted: bool,
+    retry_unverified: bool,
 }
 
 impl Batch<'_> {
@@ -48,7 +49,7 @@ impl Batch<'_> {
         let (snapshot, origin) = match snapshot.and_then(|snapshot| {
             let origin = self.job.origin(&snapshot, self.started)?;
             origin.validate()?;
-            Ok((snapshot, Arc::new(origin)))
+            Ok((snapshot, origin))
         }) {
             Ok(pair) => pair,
             Err(error) => {
@@ -64,7 +65,7 @@ impl Batch<'_> {
         self.execution.metrics.aside_started.fetch_add(1, Relaxed);
         self.aside("aside_started", Document::new());
         let transport = self.job.cancel().child_token();
-        let generation = self.generate(snapshot, count, &transport);
+        let generation = self.generate(snapshot, origin, count, &transport);
         tokio::pin!(generation);
         let result = tokio::select! {
             biased;
@@ -85,7 +86,7 @@ impl Batch<'_> {
             self.failed_aside(AsideOutcome::Cancelled, "interrupted");
             return;
         }
-        let (mut reply, observation) =
+        let (mut reply, observation, origin) =
             match result.expect("generation responded before the deadline") {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -146,7 +147,7 @@ impl Batch<'_> {
                     BatchOutcome::Cancelled
                 }
             }
-            Ok(notes) => self.save(through, origin, notes).await,
+            Ok(notes) => self.save(through, Arc::new(origin), notes).await,
         };
         self.finish(outcome);
     }
@@ -154,12 +155,23 @@ impl Batch<'_> {
     async fn generate(
         &self,
         snapshot: DreamSnapshot,
+        mut origin: DreamOrigin,
         count: u64,
         cancel: &CancellationToken,
-    ) -> Result<(Reply, Option<CacheObservation>)> {
-        let model = snapshot.request.model;
+    ) -> Result<(Reply, Option<CacheObservation>, DreamOrigin)> {
+        let started = Instant::now();
+        let lease = self
+            .execution
+            .provider
+            .clone()
+            .prepare_model(&snapshot.request.model, cancel)
+            .await
+            .map_err(safe_provider_error)?;
+        let model = lease.model().clone();
         let model_name = model.model_name.clone();
         let provider = model.provider_name.clone();
+        origin.model_name.clone_from(&model_name);
+        origin.validate()?;
         let request = ModelRequest {
             snapshot: snapshot.request.prefix,
             tail: Some(ModelMessage {
@@ -178,36 +190,51 @@ impl Batch<'_> {
             stream: snapshot.stream,
             cache_probe: snapshot.cache_probe,
         };
-        let started = Instant::now();
-        let mut call = self
-            .execution
-            .provider
-            .generate_for_request(request, Some(&self.request), cancel.clone())
+        let mut call = lease
+            .generate_observed(request, Some(self.request.clone()), cancel.clone())
             .await
             .map_err(safe_provider_error)?;
         let mut completed = None;
         let mut saw_tool = false;
+        let mut retry_unverified = false;
         let mut failure = None;
         // EOF includes the Provider owner's settlement. Keep consuming even after a terminal frame.
         while let Some(frame) = call.frames.next().await {
+            let frame = match frame {
+                Ok(ProviderFrame::Model(frame)) => frame,
+                Ok(ProviderFrame::Retry(delivery)) => {
+                    // The leased stream omits opaque tool attempts from discarded responses.
+                    // Only retry classes rejected before generation establish an empty attempt.
+                    retry_unverified |= !matches!(
+                        delivery.notice.class,
+                        FailureClass::HeaderTimeout
+                            | FailureClass::Http429
+                            | FailureClass::Http4xx
+                            | FailureClass::Http5xx
+                    );
+                    delivery.acknowledge();
+                    continue;
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
             match frame {
-                Ok(ModelFrame::AttemptStarted(_)) => completed = None,
-                Ok(ModelFrame::Text(text)) => self.delta(cancel, "text", text),
-                Ok(ModelFrame::Reasoning(text)) => self.delta(cancel, "reasoning", text),
-                Ok(ModelFrame::ToolDelta(_)) => saw_tool = true,
-                Ok(ModelFrame::Completed {
+                ModelFrame::AttemptStarted(_) => completed = None,
+                ModelFrame::Text(text) => self.delta(cancel, "text", text),
+                ModelFrame::Reasoning(text) => self.delta(cancel, "reasoning", text),
+                ModelFrame::ToolDelta(_) => saw_tool = true,
+                ModelFrame::Completed {
                     blocks,
                     usage,
                     tool_attempted,
                     cache_parts,
-                }) => {
+                } => {
                     saw_tool |= tool_attempted;
                     completed = Some((blocks, usage, cache_parts));
                 }
-                Ok(ModelFrame::Usage(_)) => (),
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
+                ModelFrame::Usage(_) => (),
             }
         }
         if cancel.is_cancelled() {
@@ -224,7 +251,14 @@ impl Batch<'_> {
         })?;
         let duration = started.elapsed().as_millis() as u64;
         let reply = tokio::task::spawn_blocking(move || {
-            Reply::from_blocks(blocks, usage, saw_tool, duration, model_name)
+            Reply::from_blocks(
+                blocks,
+                usage,
+                saw_tool,
+                retry_unverified,
+                duration,
+                model_name,
+            )
         })
         .await
         .map_err(|_| {
@@ -243,7 +277,7 @@ impl Batch<'_> {
             cached_tokens: reply.usage.cached_tokens,
             advance_head: false,
         });
-        Ok((reply, observation))
+        Ok((reply, observation, origin))
     }
 
     async fn observe_cache(&self, reply: &mut Reply, observation: CacheObservation) {
@@ -457,6 +491,7 @@ impl Reply {
         blocks: Vec<ContentBlock>,
         usage: Usage,
         tool_attempted: bool,
+        retry_unverified: bool,
         duration_ms: u64,
         model: String,
     ) -> Result<Self> {
@@ -506,10 +541,16 @@ impl Reply {
             fields,
             usage,
             tool_attempted,
+            retry_unverified,
         })
     }
 
     fn notes(&self) -> Result<Vec<DreamNote>> {
+        if self.retry_unverified {
+            return Err(invalid(
+                "Dream could not verify tool use in a failed attempt.",
+            ));
+        }
         if self.tool_attempted
             || self.fields["tools_ignored"]
                 .as_array()

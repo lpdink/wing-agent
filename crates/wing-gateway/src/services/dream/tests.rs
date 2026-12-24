@@ -3,7 +3,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use axum::{Json, Router, extract::State, http::header, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, header},
+    routing::post,
+};
 use futures_util::StreamExt;
 use serde_json::json;
 use tempfile::TempDir;
@@ -75,8 +80,17 @@ impl ConfigSnapshot for Config {
     fn effective(&self) -> &Document {
         &self.effective
     }
-    fn model(&self, _: &str) -> Result<ModelBinding> {
-        unreachable!()
+    fn model(&self, id: &str) -> Result<ModelBinding> {
+        assert_eq!(id, "dream-alias");
+        Ok(ModelBinding {
+            model_id: Some(id.into()),
+            model_name: "accepted/dream".into(),
+            provider_name: self.provider.name.clone(),
+            display_name: None,
+            vision: false,
+            context_window_tokens: 100_000,
+            keep_recent_tokens: 5_000,
+        })
     }
     fn template(&self, _: Option<&str>) -> Result<AgentTemplate> {
         unreachable!()
@@ -458,7 +472,7 @@ async fn script_worker_with(
 
 async fn start_endpoints(
     response: String,
-    first_body: Option<String>,
+    first_body: Option<(StatusCode, String)>,
 ) -> (
     String,
     mpsc::UnboundedReceiver<Value>,
@@ -469,16 +483,16 @@ async fn start_endpoints(
     struct Replies {
         requests: mpsc::UnboundedSender<Value>,
         response: String,
-        first: Arc<Mutex<Option<String>>>,
+        first: Arc<Mutex<Option<(StatusCode, String)>>>,
     }
     async fn chat(
         State(state): State<Replies>,
         Json(request): Json<Value>,
-    ) -> ([(header::HeaderName, &'static str); 1], String) {
+    ) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
         let is_dream = request["messages"].as_array().unwrap().len() == 4;
         state.requests.send(request).unwrap();
-        if let Some(body) = state.first.lock().unwrap().take() {
-            return ([(header::CONTENT_TYPE, "text/event-stream")], body);
+        if let Some((status, body)) = state.first.lock().unwrap().take() {
+            return (status, [(header::CONTENT_TYPE, "text/event-stream")], body);
         }
         let content = if is_dream { &state.response } else { "main 6" };
         let events = [
@@ -492,7 +506,11 @@ async fn start_endpoints(
             body.push_str(&format!("data: {event}\n\n"));
         }
         body.push_str("data: [DONE]\n\n");
-        ([(header::CONTENT_TYPE, "text/event-stream")], body)
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            body,
+        )
     }
     let (requests, received) = mpsc::unbounded_channel();
     let router = Router::new()
@@ -1547,14 +1565,74 @@ async fn queue_freezes_origin_and_model_at_admission_and_worker_surfaces_a_panic
 }
 
 #[tokio::test]
+async fn leased_dream_saves_actual_model_after_pre_generation_http_retry() {
+    let (url, mut requests, http_stop, server) = start_endpoints(
+        fixture()["response"].as_str().unwrap().into(),
+        Some((StatusCode::SERVICE_UNAVAILABLE, String::new())),
+    )
+    .await;
+    let env = Env::new(config_options(
+        json!(IDLE.as_secs_f64()),
+        url,
+        json!({"max_retries": 1, "max_retry_delay": 0, "timeout_first_chunk": 2}),
+    ))
+    .await;
+    let provider = provider::new(env.config.clone()).unwrap();
+    let (memory, dream) = env.memory(env.store.memory_db.clone()).await;
+    let ledger = provider::cache_ledger(env.store.db.clone());
+    let worker = Worker::start(
+        DreamService::new(env.config.as_ref(), dream, provider.port.clone(), ledger).unwrap(),
+    )
+    .await;
+    let (files, _) = env.file(SID).await;
+    let events = Arc::new(EventLog::default());
+    let session = worker
+        .service
+        .session(SID.into(), true, events.clone(), move || {
+            let mut captured = snapshot(files.clone());
+            captured.request.model.model_id = Some("dream-alias".into());
+            Ok(captured)
+        })
+        .unwrap();
+    turn(&session, 6);
+    let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(second["model"], "accepted/dream");
+    let done = events.kind("aside_done").await;
+    assert_eq!(done.fields["model"], "accepted/dream");
+    assert_eq!(done.fields["stop_reason"], "stop");
+    events.notice("记忆整理已保存 2 条。").await;
+    let found = memory
+        .port
+        .query(
+            doc(json!({"text":"zeolite policy"})),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found["items"][0]["model_name"], "accepted/dream");
+    assert_eq!(found["items"][0]["message_uuid"], "final-assistant");
+    worker.finish().await;
+    provider.shutdown.shutdown().await.unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    env.store.shutdown.shutdown().await.unwrap();
+    http_stop.cancel();
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn real_sse_retry_keeps_tool_attempt_even_when_final_answer_is_plain_text() {
     let attempted = json!({"id":"first","model":MODEL,"choices":[{"index":0,"delta":{"tool_calls":[
         {"index":0,"id":"call-1","type":"function","function":{"name":"Read","arguments":"{"}}
     ]}}]});
     let retry = json!({"error":{"type":"overloaded_error"}});
     let first = format!("data: {attempted}\n\ndata: {retry}\n\n");
-    let (url, mut requests, http_stop, server) =
-        start_endpoints(fixture()["response"].as_str().unwrap().into(), Some(first)).await;
+    let (url, mut requests, http_stop, server) = start_endpoints(
+        fixture()["response"].as_str().unwrap().into(),
+        Some((StatusCode::OK, first)),
+    )
+    .await;
     let env = Env::new(config_options(
         json!(IDLE.as_secs_f64()),
         url,
