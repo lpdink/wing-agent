@@ -2494,7 +2494,7 @@ async fn staged_background_can_do_real_work_only_after_publication() {
 }
 
 #[tokio::test]
-async fn settings_event_completes_after_disconnect_and_before_a_later_commit() {
+async fn settings_event_completes_after_disconnect_in_publish_order() {
     let sandbox = Sandbox::new();
     sandbox.config(MINIMAL);
     let service = sandbox.boot().await.service;
@@ -2529,32 +2529,46 @@ async fn settings_event_completes_after_disconnect_and_before_a_later_commit() {
     });
     observed.await.unwrap();
     let first_fingerprint = Disk::read(service.config_path()).fingerprint;
-    let mut queued = Box::pin(service.save_and_activate_with(
-        |_| -> Result<SettingsWrite<()>> { panic!("cancelled write entered") },
-        |_, _, _| Box::pin(async { panic!("cancelled publication entered") }),
-    ));
-    assert!(futures_util::poll!(&mut queued).is_pending());
-    drop(queued);
     first.abort();
     assert!(matches!(first.await, Err(error) if error.is_cancelled()));
-    release.send(()).unwrap();
-    service.control.tasks.close();
-    service.control.tasks.wait().await;
     trace.configure_failures(&[]);
     let approval = events.clone();
-    let second = service
-        .save_and_activate_with(
-            |path| commit_test_config(path, &(MINIMAL.to_owned() + "steer: false\n")),
-            move |_, fingerprint, activation| {
-                Box::pin(async move {
-                    assert!(activation.reload.ok);
-                    approval.lock().unwrap().push(fingerprint.to_owned());
-                    Ok(())
-                })
-            },
-        )
-        .await
-        .unwrap();
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .save_and_activate_with(
+                    move |path| {
+                        let saved =
+                            commit_test_config(path, &(MINIMAL.to_owned() + "steer: false\n"))?;
+                        wrote.send(()).unwrap();
+                        Ok(saved)
+                    },
+                    move |_, fingerprint, activation| {
+                        Box::pin(async move {
+                            assert!(activation.reload.ok);
+                            approval.lock().unwrap().push(fingerprint.to_owned());
+                            Ok(())
+                        })
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    });
+    written.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while service.current().unwrap().effective()["steer"] != false {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(events.lock().unwrap().is_empty());
+    assert!(!second.is_finished());
+    release.send(()).unwrap();
+    let second = second.await.unwrap();
     assert!(second.publication_error.is_none());
     let second_fingerprint = Disk::read(service.config_path()).fingerprint;
     assert_eq!(

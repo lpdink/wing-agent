@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use axum::Router;
 use futures_util::{FutureExt, future::BoxFuture};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::task::TaskTracker;
 
 use super::{
@@ -259,6 +259,7 @@ pub(super) struct State {
     pub(super) snapshot: Option<Arc<Snapshot>>,
     pub(super) mode: BootMode,
     pub(super) settings_failure: Option<SettingsFailure>,
+    pub(super) settings_revision: u64,
     auth: Option<Arc<AuthPolicy>>,
     providers: Option<Arc<Snapshot>>,
     runtime: Option<PreparedRuntime>,
@@ -283,6 +284,7 @@ impl State {
             snapshot,
             mode,
             settings_failure: None,
+            settings_revision: 0,
             runtime: None,
             auth: None,
             providers: None,
@@ -295,6 +297,7 @@ impl State {
 
 pub(super) struct Control {
     transaction: Arc<Mutex<()>>,
+    settlement: Arc<Mutex<()>>,
     pub(super) stop: CancellationToken,
     pub(super) tasks: TaskTracker,
 }
@@ -303,9 +306,31 @@ impl Control {
     pub(super) fn new() -> Self {
         Self {
             transaction: Arc::new(Mutex::new(())),
+            settlement: Arc::new(Mutex::new(())),
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
+    }
+}
+
+pub(super) struct Transaction {
+    write: Option<OwnedMutexGuard<()>>,
+    settlement: Option<OwnedMutexGuard<()>>,
+}
+
+impl Transaction {
+    pub(super) async fn settle(&mut self, config: &ConfigService) {
+        if self.write.is_none() {
+            return;
+        }
+        // Enroll in publication order before another transaction can write or publish.
+        let mut next = std::pin::pin!(config.control.settlement.clone().lock_owned());
+        let ready = futures_util::poll!(&mut next);
+        self.write.take();
+        self.settlement = Some(match ready {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => next.await,
+        });
     }
 }
 
@@ -496,7 +521,7 @@ impl ConfigService {
         assembler: Arc<dyn RuntimeAssembler>,
         services: Option<RuntimeServices>,
     ) -> Result<ActivationReport> {
-        self.serial(move |service| async move {
+        self.serial(move |service, mut transaction| async move {
             if service.installed()?.is_some() {
                 return Err(GatewayError::new(
                     ErrorKind::Conflict,
@@ -540,28 +565,38 @@ impl ConfigService {
                 let mut report = ReloadReport::new();
                 report.step(CONFIG, Ok(None));
                 let setup_mode_exited = service
-                    .enter_setup(SetupCandidate::Boot(snapshot), None, &mut report)
+                    .enter_setup(
+                        SetupCandidate::Boot(snapshot),
+                        None,
+                        &mut report,
+                        &mut transaction,
+                    )
                     .await?;
                 return Ok(ActivationReport {
                     reload: report,
                     setup_mode_exited,
                 });
             }
-            service.activate_inner(None, false).await
+            service.activate_inner(None, false, &mut transaction).await
         })
         .await
     }
 
     /// Runs the same activation steps used after a successful settings commit.
     pub async fn activate(self: &Arc<Self>) -> Result<ActivationReport> {
-        self.serial(|service| async move { service.activate_inner(None, true).await })
-            .await
+        self.serial(|service, mut transaction| async move {
+            service.activate_inner(None, true, &mut transaction).await
+        })
+        .await
     }
 
     pub(super) async fn hot_reload(self: &Arc<Self>) -> Result<ReloadReport> {
-        self.serial(|service| async move {
+        self.serial(|service, mut transaction| async move {
             service.current()?;
-            Ok(service.activate_inner(None, true).await?.reload)
+            Ok(service
+                .activate_inner(None, true, &mut transaction)
+                .await?
+                .reload)
         })
         .await
     }
@@ -579,7 +614,7 @@ impl ConfigService {
             .await
     }
 
-    /// Publish the committed settings event before releasing the configuration transaction.
+    /// Settle committed settings events in order after releasing the write transaction.
     /// The publication callback runs even if activation failed or the HTTP waiter disappeared.
     pub async fn save_and_activate_with<T, F, P>(
         self: &Arc<Self>,
@@ -593,7 +628,7 @@ impl ConfigService {
             + Send
             + 'static,
     {
-        self.serial(move |service| async move {
+        self.serial(move |service, mut transaction| async move {
             let path = service.config_path.clone();
             check_stop(&service.control.stop)?;
             let (value, fingerprint, publish_commit) = match blocking(move || write(&path)).await? {
@@ -608,12 +643,13 @@ impl ConfigService {
                 SettingsWrite::Committed { value, fingerprint } => (value, fingerprint, true),
             };
             let activation = service
-                .activate_inner(Some(fingerprint.clone()), true)
+                .activate_inner(Some(fingerprint.clone()), true, &mut transaction)
                 .await
                 .unwrap_or_else(|error| ActivationReport {
                     reload: ReloadReport::failed(CONFIG, error.detail),
                     setup_mode_exited: false,
                 });
+            transaction.settle(&service).await;
             let publication_error = if publish_commit {
                 invoke(publish(&value, &fingerprint, &activation))
                     .await
@@ -633,7 +669,7 @@ impl ConfigService {
     pub(super) async fn serial<T, F, Fut>(self: &Arc<Self>, job: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        F: FnOnce(Arc<Self>, Transaction) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         let transaction = tokio::select! {
@@ -646,8 +682,14 @@ impl ConfigService {
             check_stop(&self.control.stop)?;
             let service = self.clone();
             self.control.tasks.spawn(async move {
-                let _transaction = transaction;
-                job(service).await
+                job(
+                    service,
+                    Transaction {
+                        write: Some(transaction),
+                        settlement: None,
+                    },
+                )
+                .await
             })
         };
         task.await.map_err(|_| state_error())?
@@ -657,18 +699,24 @@ impl ConfigService {
         self: &Arc<Self>,
         expected: Option<String>,
         report_setup_failure: bool,
+        transaction: &mut Transaction,
     ) -> Result<ActivationReport> {
         check_stop(&self.control.stop)?;
         let path = self.config_path.clone();
         let revision = expected.clone();
+        let settings_revision = self
+            .state
+            .read()
+            .map_err(|_| state_error())?
+            .settings_revision;
         let read = blocking(move || Ok(read_effective(&path, revision.as_deref()))).await?;
         match read {
             Ok((effective, fingerprint)) => {
                 let activation = self
-                    .activate_document(effective, expected.as_deref())
+                    .activate_document(effective, expected.as_deref(), transaction)
                     .await?;
                 if activation.reload.ok {
-                    self.clear_activation_failure(&fingerprint)?;
+                    self.clear_activation_failure(&fingerprint, settings_revision)?;
                 }
                 Ok(activation)
             }
@@ -692,6 +740,7 @@ impl ConfigService {
         self: &Arc<Self>,
         effective: Document,
         expected: Option<&str>,
+        transaction: &mut Transaction,
     ) -> Result<ActivationReport> {
         check_stop(&self.control.stop)?;
         let mut report = ReloadReport::new();
@@ -721,10 +770,11 @@ impl ConfigService {
                 },
                 expected,
                 &mut report,
+                transaction,
             )
             .await?
         } else {
-            self.update_runtime(effective, generation, expected, &mut report)
+            self.update_runtime(effective, generation, expected, &mut report, transaction)
                 .await?;
             false
         };
@@ -759,6 +809,7 @@ impl ConfigService {
         generation: u64,
         expected: Option<&str>,
         report: &mut ReloadReport,
+        transaction: &mut Transaction,
     ) -> Result<()> {
         let auth = Arc::new(AuthPolicy::from_effective(&effective)?);
         let (cwd, home) = (self.cwd.clone(), self.home.clone());
@@ -820,6 +871,7 @@ impl ConfigService {
         let (old, old_providers, provider_result) =
             publication.expect("configuration publication must be synchronous");
         drop((old, old_providers));
+        transaction.settle(self).await;
         auth_warning(&snapshot);
         self.reconcile_fleet(Some(&snapshot), report).await?;
         if let Some(runtime) = &runtime
@@ -864,6 +916,7 @@ impl ConfigService {
         candidate: SetupCandidate,
         expected: Option<&str>,
         report: &mut ReloadReport,
+        transaction: &mut Transaction,
     ) -> Result<bool> {
         let Some(installed) = self.installed()? else {
             report.step(LOG, Err(no_owner()));
@@ -912,6 +965,7 @@ impl ConfigService {
             self.finish_failed_setup(scope, report).await?;
             return Ok(false);
         }
+        transaction.settle(self).await;
         report.step(AUTH, Ok(auth_warning(&snapshot)));
         self.reconcile_fleet(Some(&snapshot), report).await?;
         if let Err(error) = effect(
@@ -1076,7 +1130,7 @@ impl ConfigService {
         if let Some(installed) = self.installed()?
             && let Some((fleet, _)) = &installed.fleet
             && let Err(error) = fleet
-                .reconcile(snapshot.map(|snapshot| &snapshot.effective))
+                .reconcile_generation(snapshot.map(|snapshot| snapshot.generation()))
                 .await
         {
             let detail = format!("Fleet reconciliation failed: {}", error.detail);

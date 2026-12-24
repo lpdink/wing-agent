@@ -28,7 +28,12 @@ const FAILURE_STREAK: u32 = 6;
 const MAX_FAILURES: u32 = 16;
 
 type HostMap = Arc<RwLock<BTreeMap<String, Arc<Host>>>>;
-type PublishedSettings = Box<dyn Fn() -> boundary::Result<Option<Arc<Settings>>> + Send + Sync>;
+type PublishedSettings = Box<dyn Fn() -> boundary::Result<Publication> + Send + Sync>;
+
+struct Publication {
+    generation: Option<u64>,
+    settings: Option<Arc<Settings>>,
+}
 
 /// Owns Fleet discovery, host workers and upgraded WebSocket connections.
 /// Register it with the platform before the first reconciliation.
@@ -45,8 +50,13 @@ struct Admission {
     closed: bool,
 }
 
+enum ReconcileSource {
+    Explicit(Option<Arc<Settings>>),
+    Published(Option<u64>),
+}
+
 struct Reconcile {
-    settings: Option<Arc<Settings>>,
+    source: ReconcileSource,
     reply: oneshot::Sender<boundary::Result<()>>,
 }
 
@@ -73,7 +83,10 @@ impl Fleet {
                 .read()
                 .map_err(|_| super::super::state_error())?
                 .effective_snapshot();
-            settings_from(snapshot.as_ref().map(|snapshot| &snapshot.effective))
+            Ok(Publication {
+                generation: snapshot.as_ref().map(|snapshot| snapshot.generation),
+                settings: settings_from(snapshot.as_ref().map(|snapshot| &snapshot.effective))?,
+            })
         };
         Self::assemble(
             ssh_config,
@@ -126,8 +139,17 @@ impl Fleet {
     /// Pass `None` in repair mode. Discovery failure keeps the last applied host set,
     /// and a manual refresh retries the requested configuration.
     pub async fn reconcile(&self, effective: Option<&Document>) -> boundary::Result<()> {
-        let settings = settings_from(effective)?;
-        self.submit(|reply| Work::Configure(Reconcile { settings, reply }))
+        let source = ReconcileSource::Explicit(settings_from(effective)?);
+        self.submit(|reply| Work::Configure(Reconcile { source, reply }))
+            .await
+    }
+
+    pub(in crate::config) async fn reconcile_generation(
+        &self,
+        generation: Option<u64>,
+    ) -> boundary::Result<()> {
+        let source = ReconcileSource::Published(generation);
+        self.submit(|reply| Work::Configure(Reconcile { source, reply }))
             .await
     }
 
@@ -253,26 +275,39 @@ impl Actor {
             () = self.stop.cancelled() => None,
             command = pending.recv() => command,
         } {
-            let settings = match &work {
-                Work::Configure(request) => {
-                    self.settings.clone_from(&request.settings);
-                    Ok(request.settings.clone())
-                }
-                Work::Refresh(reply) if reply.is_closed() => continue,
-                Work::Refresh(_) => self
-                    .published
-                    .as_ref()
-                    .map_or_else(|| Ok(self.settings.clone()), |snapshot| snapshot()),
-            };
-            let result = match settings {
-                Ok(settings) => self.reconcile(settings).await,
-                Err(error) => Err(error),
-            };
             match work {
                 Work::Configure(request) => {
+                    let result = match request.source {
+                        ReconcileSource::Explicit(settings) => {
+                            self.settings.clone_from(&settings);
+                            self.reconcile(settings).await
+                        }
+                        ReconcileSource::Published(generation) => {
+                            match self
+                                .published
+                                .as_ref()
+                                .ok_or_else(closing)
+                                .and_then(|published| published())
+                            {
+                                Ok(current) if generation == current.generation => {
+                                    self.reconcile(current.settings).await
+                                }
+                                Ok(_) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    };
                     let _ = request.reply.send(result);
                 }
-                Work::Refresh(reply) => {
+                Work::Refresh(reply) if !reply.is_closed() => {
+                    let settings = self.published.as_ref().map_or_else(
+                        || Ok(self.settings.clone()),
+                        |published| published().map(|current| current.settings),
+                    );
+                    let result = match settings {
+                        Ok(settings) => self.reconcile(settings).await,
+                        Err(error) => Err(error),
+                    };
                     let result = result.map(|()| {
                         self.workers
                             .values()
@@ -281,6 +316,7 @@ impl Actor {
                     });
                     let _ = reply.send(result);
                 }
+                Work::Refresh(_) => (),
             }
         }
         drop(pending);

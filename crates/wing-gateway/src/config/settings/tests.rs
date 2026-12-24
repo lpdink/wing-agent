@@ -654,14 +654,14 @@ async fn tcp_disconnect_during_activation_preserves_commit_and_single_notificati
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    config.shutdown().await.unwrap();
     assert_eq!(recorder.events.lock().unwrap().len(), 1);
     assert_eq!(
         recorder.events.lock().unwrap()[0].fields["fingerprint"],
         super::super::input::fingerprint(&fs::read(&sandbox.path).unwrap())
     );
-    stop.cancel();
-    server.await.unwrap().unwrap();
-    config.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1427,6 +1427,7 @@ async fn provider_wide_integers_round_trip_through_settings_and_runtime_reload()
         let mut document = view["values"].clone();
         document["providers"][0]["max_connections"] = value.clone();
         document["providers"][0]["max_tokens"] = json!(u64::MAX);
+        document["providers"][0]["image_max_bytes"] = json!(u64::MAX);
         let before = fs::read(&sandbox.path).unwrap();
         let saved = set(&router, &view["fingerprint"], &document).await;
         assert_eq!(saved["ok"], true, "{saved}");
@@ -1442,6 +1443,10 @@ async fn provider_wide_integers_round_trip_through_settings_and_runtime_reload()
         );
         assert_eq!(options().options["max_connections"], expected);
         assert_eq!(options().options["max_tokens"].as_u64(), Some(u64::MAX));
+        assert_eq!(
+            options().options["image_max_bytes"].as_u64(),
+            Some(u64::MAX)
+        );
         let (status, report) = post(&router, "/api/system/reload", json!({})).await;
         assert_eq!(status, 200);
         assert_eq!(report["ok"], true, "{report}");
@@ -1501,4 +1506,125 @@ async fn provider_wide_integers_round_trip_through_settings_and_runtime_reload()
     assert_eq!(fs::read(sandbox.backup()).unwrap(), backup);
     assert_eq!(options().options["max_connections"], json!(u64::MAX));
     sandbox.config.drain_runtime().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_accept_deep_unknown_fields_after_full_json_validation() {
+    let sandbox = Sandbox::new(MINIMAL);
+    let router = settings_routes(sandbox.config.clone());
+    let fingerprint = get(&router, "get").await["fingerprint"].clone();
+    let mut document = minimal();
+    document["unknown_root"] = json!("deep-example");
+    document["providers"][0]["unknown_provider"] = json!("deep-example");
+    let body = json!({"base": fingerprint, "document": document}).to_string();
+    let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+    let syntax = body.replace("\"deep-example\"", &format!("{deep}oops"));
+    let (status, _) = request(
+        &router,
+        "POST",
+        "/api/settings/set",
+        Some("application/json"),
+        syntax,
+    )
+    .await;
+    assert_eq!(status, 422);
+    assert_eq!(fs::read(&sandbox.path).unwrap(), MINIMAL.as_bytes());
+    let valid = body.replace("\"deep-example\"", &deep);
+    let (status, response) = request(
+        &router,
+        "POST",
+        "/api/settings/set",
+        Some("application/json"),
+        valid,
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["ok"], true, "{response}");
+    let actual = parsed(&sandbox.path);
+    assert!(actual.get("unknown_root").is_none());
+    assert!(actual["providers"][0].get("unknown_provider").is_none());
+}
+
+#[tokio::test]
+async fn tcp_save_publishes_the_next_generation_while_previous_fleet_work_is_pending() {
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
+
+    let sandbox = Sandbox::new(MINIMAL);
+    let recorder = Arc::new(Recorder::default());
+    let trace = install(&sandbox, recorder.clone()).await;
+    let config = sandbox.config.clone();
+    let router = settings_routes(config.clone());
+    let current = get(&router, "get").await;
+    let mut document = current["values"].clone();
+    document["yolo"] = json!(true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(crate::platform::serve(listener, router, stop.clone()));
+    let (entered, release) = trace.pause_at("fleet");
+    let body = json!({"base": current["fingerprint"], "document": document}).to_string();
+    let mut first = TcpStream::connect(address).await.unwrap();
+    first.write_all(format!("POST /api/settings/set HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.current().unwrap().generation(), 2);
+    let first_revision = super::super::input::fingerprint(&fs::read(&sandbox.path).unwrap());
+    document["steer"] = json!(false);
+    let second_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let second = tokio::spawn(async move {
+        second_client
+            .post(format!("http://{address}/api/settings/set"))
+            .json(&json!({"base":first_revision,"document":document}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while config.current().unwrap().generation() != 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(parsed(&sandbox.path)["steer"], false);
+    assert_eq!(parsed(&sandbox.backup())["yolo"], true);
+    assert!(recorder.events.lock().unwrap().is_empty());
+    assert!(!second.is_finished());
+
+    drop(first);
+    release.send(()).unwrap();
+    let receipt = second.await.unwrap();
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_eq!(receipt["reload"]["ok"], true, "{receipt}");
+    let fingerprints = recorder
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| event.fields["fingerprint"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fingerprints,
+        [
+            json!(super::super::input::fingerprint(
+                &fs::read(sandbox.backup()).unwrap()
+            )),
+            receipt["fingerprint"].clone()
+        ]
+    );
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    config.shutdown().await.unwrap();
 }

@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::{Context, Poll},
 };
@@ -18,20 +18,80 @@ pub(super) const HTTP_READ_BYTES: usize = 64 * 1024;
 const HTTP_INCOMPLETE_BYTES: usize = 100 * 1024;
 // http::HeaderMap cannot represent more entries, including duplicate header names.
 pub(super) const HTTP_HEADER_MAP_ENTRIES: usize = 1 << 15;
-pub(super) const WS_HEADER_COUNT: usize = 128;
-const WS_LINE_BYTES: usize = 8192;
-pub(super) const WS_HEADER_BYTES: usize = WS_LINE_BYTES * (WS_HEADER_COUNT + 1) + 2;
+#[derive(Clone, Copy)]
+pub(super) struct WsLimits {
+    pub count: usize,
+    pub line: usize,
+    pub body: usize,
+}
+
+impl WsLimits {
+    pub fn configured() -> io::Result<Self> {
+        fn read(key: &str, default: usize) -> io::Result<usize> {
+            match std::env::var(key) {
+                Ok(value) => value.trim().parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {key}"))
+                }),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+            }
+        }
+        Ok(Self {
+            count: read("WEBSOCKETS_MAX_NUM_HEADERS", 128)?,
+            line: read("WEBSOCKETS_MAX_LINE_LENGTH", 8192)?,
+            body: read("WEBSOCKETS_MAX_BODY_SIZE", 1_048_576)?,
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Rules {
     Http,
-    WebSocket,
+    WebSocket(WsLimits),
+}
+
+#[derive(Default)]
+pub(super) struct UploadOrder {
+    phase: AtomicU8,
+    readable: futures_util::task::AtomicWaker,
+}
+
+impl UploadOrder {
+    pub fn begin(&self) {
+        self.phase.store(1, Ordering::Relaxed);
+    }
+    pub fn end_body(&self) {
+        let _ = self
+            .phase
+            .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    fn flushed(&self) {
+        if self
+            .phase
+            .compare_exchange(2, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.readable.wake();
+        }
+    }
+    fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.phase.load(Ordering::Relaxed) == 0 {
+            return Poll::Ready(());
+        }
+        self.readable.register(cx.waker());
+        if self.phase.load(Ordering::Relaxed) == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 pub(super) struct TunnelStream {
     socket: TcpStream,
     arm: Arc<AtomicBool>,
     head: Head,
+    pub upload: Arc<UploadOrder>,
 }
 
 impl TunnelStream {
@@ -42,6 +102,7 @@ impl TunnelStream {
                 socket,
                 arm: arm.clone(),
                 head: Head::new(rules),
+                upload: Arc::default(),
             },
             arm,
         )
@@ -85,10 +146,12 @@ impl Head {
             }
             self.bytes += 1;
             self.line_bytes += 1;
-            if matches!(self.rules, Rules::WebSocket) && self.line_bytes > WS_LINE_BYTES {
+            if let Rules::WebSocket(limits) = self.rules
+                && self.line_bytes > limits.line
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Fleet WebSocket handshake line exceeds 8192 bytes",
+                    "Fleet WebSocket handshake line exceeds the websockets limit",
                 ));
             }
             if byte == b'\n' {
@@ -125,6 +188,7 @@ impl AsyncRead for TunnelStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        std::task::ready!(self.upload.poll_readable(cx));
         if self.arm.swap(false, Ordering::Relaxed) {
             self.head = Head::new(self.head.rules);
         }
@@ -156,7 +220,9 @@ impl AsyncWrite for TunnelStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket).poll_flush(cx)
+        std::task::ready!(Pin::new(&mut self.socket).poll_flush(cx))?;
+        self.upload.flushed();
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

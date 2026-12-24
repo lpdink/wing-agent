@@ -48,10 +48,15 @@ impl ConfigService {
     }
 
     pub(super) async fn set(self: &Arc<Self>, request: SetRequest) -> Result<SetResponse> {
-        self.serial(|service| service.apply_settings(request)).await
+        self.serial(|service, transaction| service.apply_settings(request, transaction))
+            .await
     }
 
-    async fn apply_settings(self: Arc<Self>, request: SetRequest) -> Result<SetResponse> {
+    async fn apply_settings(
+        self: Arc<Self>,
+        request: SetRequest,
+        mut transaction: reload::Transaction,
+    ) -> Result<SetResponse> {
         let path = self.config_path.clone();
         let outcome = blocking(move || save::save(&path, request)).await?;
         let (effective, change, backup_path, mut warnings) = match outcome {
@@ -63,13 +68,22 @@ impl ConfigService {
                 warnings,
             } => (effective, change, backup_path, warnings),
         };
+        let revision = {
+            let mut state = self.state.write().map_err(|_| state_error())?;
+            state.settings_revision = state
+                .settings_revision
+                .checked_add(1)
+                .ok_or_else(state_error)?;
+            state.settings_revision
+        };
         let activation = self
-            .activate_document(effective, Some(&change.fingerprint))
+            .activate_document(effective, Some(&change.fingerprint), &mut transaction)
             .await
             .unwrap_or_else(|error| reload::ActivationReport {
                 reload: ReloadReport::failed("runtime", error.detail),
                 setup_mode_exited: false,
             });
+        transaction.settle(&self).await;
         let mut report = activation.reload;
         warnings.append(&mut report.warnings);
         let notification = match self.event_sink() {
@@ -82,7 +96,13 @@ impl ConfigService {
         if let Some(kind) = notification {
             warnings.push(format!("settings_changed event failed ({kind:?})"));
         }
-        self.record_settings_failure(&change.fingerprint, &report, notification, &mut warnings);
+        self.record_settings_failure(
+            &change.fingerprint,
+            revision,
+            &report,
+            notification,
+            &mut warnings,
+        );
         Ok(SetResponse {
             ok: true,
             fingerprint: change.fingerprint,
@@ -99,6 +119,7 @@ impl ConfigService {
     fn record_settings_failure(
         &self,
         fingerprint: &str,
+        revision: u64,
         report: &ReloadReport,
         notification: Option<ErrorKind>,
         warnings: &mut Vec<String>,
@@ -106,7 +127,7 @@ impl ConfigService {
         let activation = activation_problems(report);
         let failed = !activation.is_empty() || notification.is_some();
         match self.state.write() {
-            Ok(mut state) => {
+            Ok(mut state) if state.settings_revision == revision => {
                 state.settings_failure = failed.then(|| SettingsFailure {
                     fingerprint: fingerprint.to_owned(),
                     activation,
@@ -114,12 +135,16 @@ impl ConfigService {
                     revision_unconfirmed: report.revision_unconfirmed,
                 });
             }
+            Ok(_) => (),
             Err(_) => warnings.push("could not retain settings activation diagnostics".into()),
         }
     }
 
-    pub(super) fn clear_activation_failure(&self, fingerprint: &str) -> Result<()> {
+    pub(super) fn clear_activation_failure(&self, fingerprint: &str, revision: u64) -> Result<()> {
         let mut state = self.state.write().map_err(|_| state_error())?;
+        if state.settings_revision != revision {
+            return Ok(());
+        }
         if let Some(failure) = state
             .settings_failure
             .as_mut()
