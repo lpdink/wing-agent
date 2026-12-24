@@ -474,14 +474,14 @@ impl SessionHttp for Owner {
         context: RequestContext,
         _: Option<String>,
         _: &CancellationToken,
-    ) -> Result<(i64, i64)> {
+    ) -> Result<Document> {
         match context.session_id.as_str() {
             "timeout" => Err(error(ErrorKind::TimedOut, "deadline")),
             "cancelled" => Err(error(ErrorKind::Cancelled, "interrupted")),
             "hold" => std::future::pending().await,
             sid => {
                 known(sid)?;
-                Ok((100, 25))
+                Ok(doc(json!({"original_tokens":100,"compressed_tokens":25})))
             }
         }
     }

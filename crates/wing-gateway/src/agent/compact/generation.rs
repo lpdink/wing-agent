@@ -3,6 +3,8 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use serde_json::json;
 
+use crate::provider::token_count::USAGE_KEYS;
+
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::AgentRequestSnapshot,
@@ -213,7 +215,14 @@ impl Compactor {
         self.observe(CompactionSignal::Output(format));
         let compact_content = compact_content
             .ok_or_else(|| GatewayError::new(ErrorKind::InvalidInput, "can't extract summary"))?;
+        let cache_counts = [usage.token_count(0), usage.token_count(2)];
+        let cache_counts =
+            cache_counts.map(|count| count.as_u64().filter(|&n| i64::try_from(n).is_ok()));
+        if !parts.is_empty() && cache_counts.iter().any(Option::is_none) {
+            tracing::warn!("compaction token counts exceed the cache ledger range");
+        }
         if !parts.is_empty()
+            && let [Some(prompt_tokens), Some(cached_tokens)] = cache_counts
             && let Err(error) = self
                 .factory
                 .deps
@@ -225,8 +234,8 @@ impl Compactor {
                         purpose: "compact".into(),
                         model: model_name,
                         provider: provider_name,
-                        prompt_tokens: usage.prompt_tokens,
-                        cached_tokens: usage.cached_tokens,
+                        prompt_tokens,
+                        cached_tokens,
                         advance_head: true,
                     },
                     cancel,
@@ -240,11 +249,15 @@ impl Compactor {
             }))));
         }
         check_cancel(cancel)?;
+        let mut usage_fields = history::usage_document(&usage);
+        for (index, field) in USAGE_KEYS.into_iter().enumerate() {
+            usage_fields.insert(field.into(), usage.token_count(index).into_value());
+        }
         let mut candidate = Candidate {
             compact_content,
             start_uuid: start,
             end_uuid: end,
-            usage: Some(history::usage_document(&usage)),
+            usage: Some(usage_fields),
             timestamp: history::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
             cut: Some(count),
             memory: None,

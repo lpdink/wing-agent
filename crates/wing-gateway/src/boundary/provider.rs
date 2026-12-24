@@ -4,6 +4,8 @@ use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use tokio::sync::oneshot;
 
+use crate::provider::token_count::TokenCount;
+
 use super::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream,
     config::{ModelBinding, ProviderConfig},
@@ -33,6 +35,30 @@ pub struct Usage {
     pub model: String,
     pub request_id: String,
     pub stop_reason: Option<String>,
+    pub(crate) exact_counts: [Option<TokenCount>; 3],
+}
+
+impl Usage {
+    pub(crate) fn token_count(&self, index: usize) -> TokenCount {
+        self.exact_counts[index].clone().unwrap_or_else(|| {
+            TokenCount::from_unsigned(
+                [
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                    self.cached_tokens,
+                ][index],
+            )
+        })
+    }
+    pub(crate) fn set_token_count(&mut self, index: usize, count: TokenCount) {
+        let narrow = count.as_u64();
+        *[
+            &mut self.prompt_tokens,
+            &mut self.completion_tokens,
+            &mut self.cached_tokens,
+        ][index] = narrow.unwrap_or_default();
+        self.exact_counts[index] = narrow.is_none().then_some(count);
+    }
 }
 
 #[derive(Clone, Debug)]

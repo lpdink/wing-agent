@@ -1424,7 +1424,7 @@ async fn compact_and_aside_hold_their_slots_until_actual_cancellation_settles() 
             .compact(context("control", "good"), None, &f.stop)
             .await
             .unwrap(),
-        (31, 12)
+        object(json!({"original_tokens":31,"compressed_tokens":12}))
     );
     assert!(event_of(&mut sub, "compact_done").await.uuid.is_some());
     assert_eq!(
@@ -1978,7 +1978,7 @@ async fn compact_report_failure_is_visible_without_claiming_a_durable_event() {
             .compact(context("report", "report"), None, &f.stop)
             .await
             .unwrap(),
-        (31, 12)
+        object(json!({"original_tokens":31,"compressed_tokens":12}))
     );
     assert!(
         event_of(&mut sub, "notice").await.fields["message"]

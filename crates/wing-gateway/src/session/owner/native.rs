@@ -759,8 +759,8 @@ impl HistoryOwner for Owner {
                     at: chrono::Local::now().naive_local(),
                     session_id: id.into(),
                     model: Some(model.into()),
-                    original_tokens,
-                    compressed_tokens,
+                    original_tokens: original_tokens.clone(),
+                    compressed_tokens: compressed_tokens.clone(),
                 };
                 if let Err(error) = self.ops.audit.submit(fact, &CancellationToken::new()) {
                     tracing::warn!(session_id = id, %error, "committed compaction audit was not accepted");

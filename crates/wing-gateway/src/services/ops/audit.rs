@@ -16,6 +16,7 @@ use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
     message::MessageSender, storage::Database,
 };
+use crate::provider::token_count::TokenCount;
 
 use super::{
     cancelled,
@@ -74,8 +75,8 @@ pub enum AuditFact {
         at: NaiveDateTime,
         session_id: String,
         model: Option<String>,
-        original_tokens: u64,
-        compressed_tokens: u64,
+        original_tokens: TokenCount,
+        compressed_tokens: TokenCount,
     },
 }
 
@@ -144,8 +145,8 @@ impl AuditFact {
                 ..
             } => {
                 !session_id.is_empty()
-                    && i64::try_from(*original_tokens).is_ok()
-                    && i64::try_from(*compressed_tokens).is_ok()
+                    && original_tokens.as_i64().is_some()
+                    && compressed_tokens.as_i64().is_some()
             }
         };
         if !valid || self.size() > MAX_FACT_BYTES {
@@ -252,8 +253,12 @@ impl AuditFact {
                         time,
                         session_id,
                         model,
-                        *original_tokens as i64,
-                        *compressed_tokens as i64
+                        original_tokens
+                            .as_i64()
+                            .expect("validated compaction audit count"),
+                        compressed_tokens
+                            .as_i64()
+                            .expect("validated compaction audit count")
                     ],
                 )?
             }

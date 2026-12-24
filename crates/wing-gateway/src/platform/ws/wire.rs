@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize, ser::SerializeMap};
 use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
+use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field};
+
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result, event::Event, message::RequestContext,
     storage::MediaRef, tools::RemoteResult,
@@ -130,7 +132,16 @@ impl Serialize for Payload {
                         | "unzip_last_uuid"
                 )
             {
-                map.serialize_entry(name, value)?;
+                if event.kind == "compact_done" && RECEIPT_KEYS.contains(&name.as_str()) {
+                    serialize_field(&mut map, name, value)?;
+                } else if event.kind == "sync_session"
+                    && name == "events"
+                    && let Some(events) = value.as_array()
+                {
+                    map.serialize_entry(name, &Reports(events))?;
+                } else {
+                    map.serialize_entry(name, value)?;
+                }
             }
         }
         map.end()

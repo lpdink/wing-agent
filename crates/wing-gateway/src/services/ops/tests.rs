@@ -416,8 +416,8 @@ async fn audit_batches_include_only_real_tool_and_message_contributions_and_drai
             at: at(),
             session_id: "root".into(),
             model: None,
-            original_tokens: 300,
-            compressed_tokens: 50,
+            original_tokens: 300u64.into(),
+            compressed_tokens: 50u64.into(),
         },
         message("root", Some("ask-rust")),
         message("root", None),
@@ -1386,8 +1386,8 @@ async fn audit_cancels_waiters_without_dropping_accepted_writes() {
         at: at(),
         session_id: String::new(),
         model: None,
-        original_tokens: 1,
-        compressed_tokens: 1,
+        original_tokens: 1u64.into(),
+        compressed_tokens: 1u64.into(),
     };
     assert!(
         matches!(ops.audit.submit(bad, &cancel), Err(err) if err.kind == ErrorKind::InvalidInput)
@@ -3245,12 +3245,12 @@ async fn out_of_range_compaction_keeps_representable_metrics_without_fabricating
             ..Usage::default()
         }),
     );
-    let fact = |original_tokens| AuditFact::Compaction {
+    let fact = |original_tokens: u64| AuditFact::Compaction {
         at: at(),
         session_id: "compaction".into(),
         model: Some("model-one".into()),
-        original_tokens,
-        compressed_tokens: 7,
+        original_tokens: original_tokens.into(),
+        compressed_tokens: 7u64.into(),
     };
     assert!(
         matches!(ops.audit.submit(fact(outlier), &stop), Err(error) if error.kind == ErrorKind::InvalidInput)

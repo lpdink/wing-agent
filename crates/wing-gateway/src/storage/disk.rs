@@ -254,7 +254,14 @@ pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    let decoded = super::json::decode(&bytes);
+    let decoded = if path
+        .file_name()
+        .is_some_and(|name| name == "pending_compact.json")
+    {
+        Ok(crate::provider::token_count::decode_pending(&bytes).ok())
+    } else {
+        super::json::decode(&bytes)
+    };
     if strict && !matches!(&decoded, Ok(Some(_))) {
         return Err(uncertain(io::Error::other(
             "invalid durable history recovery marker",
@@ -330,8 +337,15 @@ pub(super) fn clean_atomic_temps(path: &Path) -> Result<()> {
 
 pub fn write_object(path: &Path, data: &Document) -> Result<()> {
     super::json::check_depth(data)?;
-    let bytes =
-        serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?;
+    let bytes = if path
+        .file_name()
+        .is_some_and(|name| name == "pending_compact.json")
+    {
+        serde_json::to_vec(&crate::provider::token_count::Pending(data))
+    } else {
+        serde_json::to_vec(data)
+    }
+    .map_err(|_| invalid("cannot encode storage JSON object"))?;
     atomic_visible(path, &bytes)
 }
 
@@ -459,13 +473,14 @@ pub(super) fn encode_history(
         budget: super::executor::ByteLease::new(pool),
     });
     for record in records {
-        serde_json::to_writer(&mut encoder, record).map_err(|error| {
-            if error.is_io() {
-                super::executor::overloaded()
-            } else {
-                invalid("cannot encode history batch")
-            }
-        })?;
+        serde_json::to_writer(&mut encoder, &crate::provider::token_count::Report(record))
+            .map_err(|error| {
+                if error.is_io() {
+                    super::executor::overloaded()
+                } else {
+                    invalid("cannot encode history batch")
+                }
+            })?;
         encoder
             .write_all(b"\n")
             .map_err(|_| super::executor::overloaded())?;

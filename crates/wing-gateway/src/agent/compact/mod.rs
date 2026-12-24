@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use tokio::{sync::Semaphore, task::JoinHandle};
 use uuid::Uuid;
 
+use crate::provider::token_count::{RECEIPT_KEYS, TokenCount, USAGE_KEYS};
+
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::AgentControl,
@@ -87,8 +89,8 @@ pub enum CompactionSignal<'a> {
     Finished(&'static str),
     Applied {
         model: &'a str,
-        original_tokens: Option<u64>,
-        compressed_tokens: Option<u64>,
+        original_tokens: Option<&'a TokenCount>,
+        compressed_tokens: Option<&'a TokenCount>,
     },
 }
 
@@ -185,7 +187,17 @@ impl Candidate {
 
     fn reserve_memory(&mut self) -> Result<()> {
         if self.memory.is_none() {
-            let bytes = self.compact_content.capacity().saturating_add(1024);
+            let count_bytes = self.usage.as_ref().map_or(0, |usage| {
+                USAGE_KEYS
+                    .iter()
+                    .filter_map(|key| usage.get(*key))
+                    .map(TokenCount::storage_bytes)
+                    .sum::<usize>()
+            });
+            let bytes = self
+                .compact_content
+                .capacity()
+                .saturating_add(1024 + count_bytes);
             self.memory = Some(Arc::new(history::hold_pending(bytes.saturating_mul(2))?));
         }
         Ok(())
@@ -199,18 +211,16 @@ impl Candidate {
                 .all(|value| value.len() <= MAX_AUX_FIELD_BYTES)
             && self.compact_content.len() <= MAX_COMPACT_BYTES
             && self.usage.as_ref().is_none_or(|usage| {
-                ["prompt_tokens", "completion_tokens", "cached_tokens"]
-                    .iter()
-                    .all(|field| {
-                        usage
-                            .get(*field)
-                            .is_none_or(|value| value.as_u64().is_some())
-                    })
+                USAGE_KEYS.iter().all(|field| {
+                    usage
+                        .get(*field)
+                        .is_none_or(|value| TokenCount::from_value(value).is_some())
+                })
             })
     }
 
-    fn usage(&self, field: &str) -> Option<u64> {
-        self.usage.as_ref()?.get(field)?.as_u64()
+    fn usage(&self, field: &str) -> Option<TokenCount> {
+        TokenCount::from_value(self.usage.as_ref()?.get(field)?)
     }
 }
 
@@ -993,10 +1003,12 @@ impl Runtime {
             .filter(|model| !model.is_empty())
             .unwrap_or(&self.settings.model.model_name)
             .to_owned();
+        let original_tokens = candidate.usage("prompt_tokens");
+        let compressed_tokens = candidate.usage("completion_tokens");
         let applied = CompactionSignal::Applied {
             model: &model,
-            original_tokens: candidate.usage("prompt_tokens"),
-            compressed_tokens: candidate.usage("completion_tokens"),
+            original_tokens: original_tokens.as_ref(),
+            compressed_tokens: compressed_tokens.as_ref(),
         };
         let id = candidate.id().to_string();
         let system = self.prompt.message();
@@ -1353,10 +1365,13 @@ impl Runtime {
                 "session chain changed during compaction; retry",
             ));
         }
-        let fields = object(json!({
-            "original_tokens": candidate.usage("prompt_tokens").unwrap_or_default(),
-            "compressed_tokens": candidate.usage("completion_tokens").unwrap_or_default(),
-        }));
+        let fields =
+            Document::from_iter(RECEIPT_KEYS.iter().zip(USAGE_KEYS).map(|(&key, usage)| {
+                (
+                    key.into(),
+                    candidate.usage(usage).unwrap_or_default().into_value(),
+                )
+            }));
         self.apply_compaction(context, candidate, cut, Vec::new(), "manual", cancel)
             .await?;
         self.reload = true;

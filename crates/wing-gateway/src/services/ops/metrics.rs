@@ -619,7 +619,15 @@ impl Metrics {
         self.increment(Family::CompactGeneration, &[mode, outcome], 1);
         self.observe(Family::CompactDuration, &[mode], elapsed.as_secs_f64());
         if let Some(usage) = usage {
-            self.tokens(Family::CompactTokens, &[mode], usage);
+            for (index, kind) in ["prompt", "completion"].into_iter().enumerate() {
+                match usage.token_count(index).as_u64() {
+                    Some(0) => (),
+                    Some(value @ 1..=9_007_199_254_740_992) => {
+                        self.increment(Family::CompactTokens, &[mode, kind], value);
+                    }
+                    _ => tracing::warn!(kind, "provider token count outside (0, 2^53]"),
+                }
+            }
         }
     }
 

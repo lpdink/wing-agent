@@ -7,6 +7,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::provider::token_count::valid_receipt;
 use crate::{
     agent::compact::TailUpdate,
     boundary::{Document, ErrorKind, Result, ResultStream, storage::MediaRef},
@@ -774,9 +775,7 @@ fn event_fields(record: &Document, kind: &str) -> bool {
             .get("dropped_request_ids")
             .and_then(Value::as_array)
             .is_some_and(|ids| ids.iter().all(Value::is_string)),
-        "compact_done" => ["original_tokens", "compressed_tokens"]
-            .into_iter()
-            .all(|key| record.get(key).is_some_and(Value::is_number)),
+        "compact_done" => valid_receipt(record),
         "turn_result" => {
             typed("subtype", Value::is_string)
                 && typed("is_error", Value::is_boolean)

@@ -19,6 +19,7 @@ use crate::boundary::{
     message::InboundMessage,
     session::{SessionStatus, SessionSubscription},
 };
+use crate::provider::token_count::{CountFields, RECEIPT_KEYS};
 
 pub(super) async fn create(
     State(state): State<HttpState>,
@@ -521,10 +522,9 @@ pub(super) async fn compact(
             ));
         }
     };
-    Ok(
-        Json(json!({"ok": true, "original_tokens": result.0, "compressed_tokens": result.1}))
-            .into_response(),
-    )
+    let mut result = result;
+    result.insert("ok".into(), true.into());
+    Ok(Json(CountFields(&result, &RECEIPT_KEYS)).into_response())
 }
 
 pub(super) async fn aside(

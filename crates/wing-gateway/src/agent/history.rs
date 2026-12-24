@@ -1333,7 +1333,7 @@ pub(super) fn valid_event(record: &Document) -> bool {
                 .as_array()
                 .is_some_and(|items| items.iter().all(Value::is_string))
         }),
-        Some("compact_done") => ints(&["original_tokens", "compressed_tokens"]),
+        Some("compact_done") => crate::provider::token_count::valid_receipt(record),
         Some("text" | "reasoning" | "user_message_accepted") => strings(&["content"]),
         Some("user_message_queued") => strings(&["origin_request_id", "content"]) && array("media"),
         Some("user_message_committed") => {
