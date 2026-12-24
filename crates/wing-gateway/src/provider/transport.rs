@@ -1064,7 +1064,13 @@ async fn stream_response(
         } else {
             parse()
         }?;
-        let Some((data, kind, initial, usage)) = parsed else {
+        let Some(ParsedEvent {
+            data,
+            kind,
+            initial,
+            usage,
+        }) = parsed
+        else {
             continue;
         };
         if anthropic && kind == "message_stop" {
@@ -1175,10 +1181,14 @@ fn safe_model_label(model: &str) -> String {
     model.chars().flat_map(char::escape_debug).collect()
 }
 
-fn parse_event(
-    event: Event,
-    anthropic: bool,
-) -> AttemptResult<Option<(Value, String, Option<Pending>, UsagePatch)>> {
+struct ParsedEvent {
+    data: Value,
+    kind: String,
+    initial: Option<Pending>,
+    usage: UsagePatch,
+}
+
+fn parse_event(event: Event, anthropic: bool) -> AttemptResult<Option<ParsedEvent>> {
     let Ok(data) = parse_response(&event.data, anthropic, true) else {
         if event.kind == "error" {
             return Err(Failure::protocol("upstream model error event"));
@@ -1214,7 +1224,12 @@ fn parse_event(
     } else {
         UsagePatch::default()
     };
-    Ok(Some((data, kind, initial, usage)))
+    Ok(Some(ParsedEvent {
+        data,
+        kind,
+        initial,
+        usage,
+    }))
 }
 
 fn add_user_agent(headers: &mut HeaderMap, preset: &str) -> Result<()> {
