@@ -429,8 +429,15 @@ fn user_home(user: &[u8]) -> io::Result<PathBuf> {
                 &mut entry,
             )
         };
-        if result == libc::ERANGE && scratch.len() < 1024 * 1024 {
-            scratch.resize(scratch.len() * 2, 0);
+        if result == libc::ERANGE {
+            let size = scratch
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            scratch
+                .try_reserve_exact(size - scratch.len())
+                .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+            scratch.resize(size, 0);
             continue;
         }
         if result != 0 {

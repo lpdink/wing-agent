@@ -82,6 +82,8 @@ mod startup;
 pub use error::{error_response, gateway_error};
 pub use gateway::{run, run_with_shutdown_reason};
 pub use instance::{INSTANCE_LOCKED, InstanceLock, LockError};
+#[doc(hidden)]
+pub use logging::report_startup_error_if_console_unavailable;
 pub use policy::{AccessMode, AuthPolicy, PolicySource, RequestPolicy, SetupProblem, WsAuthorizer};
 pub use startup::{
     Endpoint, PlatformBoot, PlatformContext, PlatformRoutes, StartupError, WebSocketServices,
