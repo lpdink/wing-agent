@@ -1,6 +1,9 @@
 #[path = "aside/tests.rs"]
 mod aside_tests;
 
+#[path = "parity_tests.rs"]
+mod parity;
+
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
@@ -411,6 +414,8 @@ struct TestTools {
     hold: Notify,
     exited: Notify,
     release: Notify,
+    entered: Notify,
+    batch_gate: CancellationToken,
 }
 
 #[async_trait]
@@ -461,11 +466,11 @@ impl ToolExecutor for TestTools {
                     media: Vec::new(),
                 });
             }
-            "ask" | "ask_expire" => {
-                let time = if request.call.arguments["mode"] == "ask" {
-                    Duration::from_secs(10)
-                } else {
-                    Duration::ZERO
+            "ask" | "ask_expire" | "ask_long" => {
+                let time = match request.call.arguments["mode"].as_str() {
+                    Some("ask_long") => Duration::from_secs(86_401),
+                    Some("ask") => Duration::from_secs(10),
+                    _ => Duration::ZERO,
                 };
                 match request.feedback.ask(Ask {
                     tool_call_id: request.call.id.clone(), questions: vec![object(json!({"id":"answer", "header":"Answer", "question":"Continue?", "multiSelect":false, "options":[]}))], timeout: time,
@@ -492,6 +497,44 @@ impl ToolExecutor for TestTools {
                     _ = self.release.notified() => {},
                 }
                 "tool abandoned its own feedback wait".into()
+            }
+            "callback_fanout" => {
+                let callbacks = futures_util::future::join_all((0..17).map(|index| {
+                    request.events.emit(ToolEvent::Fact {
+                        kind: "diff_content".into(),
+                        fields: object(json!({
+                            "path": format!("file-{index}"), "new_text": index.to_string(),
+                            "old_start_line": 1, "new_start_line": 1,
+                        })),
+                    })
+                }))
+                .await;
+                for result in callbacks {
+                    result?;
+                }
+                "all callbacks confirmed".into()
+            }
+            "large_media" => {
+                let media = (0..17)
+                    .map(|index| MediaRef {
+                        id: format!("{index}-{}", "i".repeat(256)),
+                        mime: "m".repeat(257),
+                        bytes: 1,
+                        width: 1,
+                        height: 1,
+                        name: Some("n".repeat(1025)),
+                    })
+                    .collect();
+                return Ok(ToolOutput {
+                    content: "all media".into(),
+                    success: true,
+                    media,
+                });
+            }
+            "batch_gate" => {
+                self.entered.notify_one();
+                self.batch_gate.cancelled().await;
+                request.call.id.clone()
             }
             "wait_cancel" => {
                 cancel.cancelled().await;
@@ -2342,20 +2385,22 @@ async fn hydration_uses_last_leaf_and_ignores_non_history_events() {
 }
 
 #[tokio::test]
-async fn uncertain_fact_fences_tools_that_have_not_started() {
+async fn uncertain_fact_fences_the_next_turn_after_inflight_tools_settle() {
     let mut calls = vec![tool("write-first", "write")];
-    calls.extend((0..15).map(|n| tool(&format!("wait-{n}"), "wait_cancel")));
-    calls.push(tool("must-not-start", "failed"));
+    calls.extend((0..17).map(|n| tool(&format!("wait-{n}"), "wait_cancel")));
     let fixture = Fixture::new(vec![call_script(calls)]);
     *fixture.log.fault.lock().unwrap() = Some(("diff_content", Fault::Uncertain));
     let mut agent = fixture.open(settings()).await;
     let input = fixture.input("fence");
     let cancel = CancellationToken::new();
     let child = cancel.clone();
-    let task = tokio::spawn(async move { agent.run_turn(input, child).await });
+    let task = tokio::spawn(async move {
+        let outcome = agent.run_turn(input, child).await;
+        (agent, outcome)
+    });
     fixture.bus.wait_for("tool_call_result").await;
     cancel.cancel();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+    let (mut agent, outcome) = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
@@ -2363,13 +2408,13 @@ async fn uncertain_fact_fences_tools_that_have_not_started() {
         matches!(outcome, Err(error) if error.kind == ErrorKind::WriteUncertain && error.detail.contains("write-first"))
     );
     assert!(fixture.temp.path().join("written.txt").is_file());
-    assert!(fixture.tools.invocations.load(Ordering::SeqCst) <= 16);
-    assert!(!fixture.bus.events.lock().unwrap().iter().any(|event| {
-        event
-            .fields
-            .get("tool_call_id")
-            .is_some_and(|id| id == "must-not-start")
-    }));
+    let started = fixture.tools.invocations.load(Ordering::SeqCst);
+    let next = agent
+        .run_turn(fixture.input("after-fence"), CancellationToken::new())
+        .await;
+    assert!(matches!(next, Err(error) if error.kind == ErrorKind::WriteUncertain));
+    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), started);
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2616,100 +2661,7 @@ async fn rolled_back_tool_pair_retries_storage_without_reexecuting_tool() {
 }
 
 #[tokio::test]
-async fn oversized_completion_without_deltas_cannot_start_tools() {
-    let fixture = Fixture::new(vec![call_script(vec![
-        ContentBlock::Text("x".repeat(16 * 1024 * 1024 + 1)),
-        tool("no-execute", "write"),
-    ])]);
-    let mut agent = fixture.open(settings()).await;
-    let result = settled(
-        agent
-            .run_turn(fixture.input("big"), CancellationToken::new())
-            .await,
-    );
-    assert_eq!(result["subtype"], "error_during_execution");
-    assert_eq!(fixture.tools.invocations.load(Ordering::SeqCst), 0);
-    assert!(
-        result["errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("content blocks exceeded")
-    );
-}
-
-#[tokio::test]
-async fn history_budget_preserves_space_for_pairs_and_owner_terminal_records() {
-    for quota in [
-        Space {
-            bytes: history::MAX_HISTORY_BYTES - 70 * 1024,
-            rows: 0,
-        },
-        Space {
-            bytes: 0,
-            rows: history::MAX_HISTORY_RECORDS - 4,
-        },
-    ] {
-        let fixture = Fixture::new(vec![]);
-        let journal = Journal::new(
-            fixture.log.clone(),
-            fixture.bus.clone(),
-            Arc::new(Semaphore::new(1)),
-            &Hydrated {
-                space: quota,
-                ..Hydrated::default()
-            },
-        );
-        let cancel = CancellationToken::new();
-        let rejected = journal
-            .reserve_tools(Space {
-                bytes: 8 * 1024,
-                rows: 2,
-            })
-            .await;
-        assert!(matches!(rejected, Err(error) if error.kind == ErrorKind::HistoryTooLarge));
-        let capacity = journal
-            .append(
-                vec![
-                    message_record("user", object(json!({"content": "x".repeat(8 * 1024)}))),
-                    message_record("user", object(json!({"content": "second"}))),
-                ],
-                Append::Regular,
-                &cancel,
-            )
-            .await;
-        assert!(matches!(capacity, Err(error) if error.kind == ErrorKind::HistoryTooLarge));
-        let result = identified(event(
-            &context("budget"),
-            "turn_result",
-            object(json!({
-                "subtype": "error_during_execution", "is_error": true, "errors": ["history full"]
-            })),
-        ));
-        journal
-            .append(vec![event_record(&result)], Append::Result, &cancel)
-            .await
-            .unwrap();
-        let payload = event_payload(&result);
-        fixture.owner_done(&payload).await;
-        let reopened = fixture.open(settings()).await;
-        assert_eq!(
-            reopened
-                .control()
-                .request_snapshot()
-                .unwrap()
-                .prefix
-                .messages
-                .len(),
-            1
-        );
-        let rows = fixture.log.all().await;
-        assert_eq!(rows.len(), 2);
-        assert_chain(&rows);
-    }
-}
-
-#[tokio::test]
-async fn interrupt_discards_provider_snapshot_that_exceeds_the_stream_budget() {
+async fn interrupt_persists_the_complete_authoritative_large_snapshot() {
     let mut step = Step::frame(ModelFrame::Text("small chunk".into()));
     step.blocks = vec![ContentBlock::Text("x".repeat(16 * 1024 * 1024 + 1))];
     let mut hold = Step::frame(ModelFrame::Text("unreachable".into()));
@@ -2724,21 +2676,12 @@ async fn interrupt_discards_provider_snapshot_that_exceeds_the_stream_budget() {
     cancel.cancel();
     let outcome = task.await.unwrap();
     assert!(matches!(outcome.unwrap(), TurnOutcome::Interrupted));
-    assert!(fixture.bus.events.lock().unwrap().iter().any(|event| {
-        event.kind == "notice"
-            && event.fields["message"]
-                .as_str()
-                .unwrap()
-                .contains("content blocks exceeded")
-    }));
+    let rows = fixture.log.all().await;
+    let assistant = rows.iter().find(|row| row["role"] == "assistant").unwrap();
     assert!(
-        !fixture
-            .log
-            .all()
-            .await
-            .iter()
-            .any(|record| record["role"] == "assistant")
+        assistant["content_blocks"][0]["text"].as_str() == Some(&"x".repeat(16 * 1024 * 1024 + 1))
     );
+    assert_chain(&rows);
 }
 
 #[tokio::test]
@@ -2759,14 +2702,17 @@ async fn prompt_resource_errors_do_not_replace_a_running_snapshot() {
     assert!(
         matches!(agent.configure(settings.clone(), &token).await, Err(error) if error.kind == ErrorKind::Unavailable)
     );
-    settings.rule_patterns.clear();
-    settings.system_prompt = "x".repeat(4 * 1024 * 1024 + 1);
-    assert!(
-        matches!(agent.configure(settings, &token).await, Err(error) if error.kind == ErrorKind::Overloaded)
-    );
     let snapshot = agent.control().request_snapshot().unwrap();
     assert!(
         matches!(&snapshot.prefix.messages[0].content, ModelContent::System(text) if text == "system\n\nappend")
+    );
+    settings.rule_patterns.clear();
+    let system = "x".repeat(4 * 1024 * 1024 + 1);
+    settings.system_prompt.clone_from(&system);
+    agent.configure(settings, &token).await.unwrap();
+    let installed = agent.control().request_snapshot().unwrap();
+    assert!(
+        matches!(&installed.prefix.messages[0].content, ModelContent::System(text) if text.strip_suffix("\n\nappend") == Some(&system))
     );
 }
 
@@ -3185,7 +3131,7 @@ async fn signed_thinking_and_compact_usage_boundary_survive_reopen() {
 }
 
 #[tokio::test]
-async fn tool_output_beyond_live_budget_uses_same_spill_preview() {
+async fn large_tool_output_keeps_full_live_events_and_python_spill_preview() {
     let fixture = Fixture::new(vec![
         call_script(vec![tool("huge-file", "huge")]),
         text("done"),
@@ -3206,7 +3152,13 @@ async fn tool_output_beyond_live_budget_uses_same_spill_preview() {
         .iter()
         .find(|event| event.kind == "tool_call_result")
         .unwrap();
-    assert_eq!(receipt.fields["tool_result"], record);
+    assert!(receipt.fields["tool_result"].as_str() == Some(&"λ-body".repeat(320_000)));
+    assert_eq!(
+        std::fs::metadata(fixture.temp.path().join("spill.txt"))
+            .unwrap()
+            .len(),
+        2_240_000
+    );
     assert!(record.contains("... [truncated"));
 }
 

@@ -10,7 +10,7 @@ use chrono::{Local, NaiveDateTime};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::boundary::{
@@ -27,23 +27,7 @@ use super::{
     compact::{AUX_APPLY_GUARD, AuxOwner, HistoryOwner, TailUpdate},
 };
 
-#[path = "history_budget.rs"]
-mod budget;
-
-pub(super) use budget::Lease;
-
-use budget::{CONFIRMATIONS, HYDRATIONS, LIVE, REPLAY, RESIDENT, capacity_error};
-
-pub(super) const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
-pub(super) const MAX_HISTORY_RECORDS: usize = 131_072;
-const MAX_INDEX_RECORDS: usize = 2_000_000;
-const MAX_ACTIVE_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 const SCAN_BATCH: usize = 64;
-const INGEST_SLICE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_OWNER_TAIL: usize = 16;
-const MAX_OWNER_TAIL_BYTES: usize = 256 * 1024;
-const MAX_FALLBACK_ROWS: usize = 8192;
-const MAX_FALLBACK_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn now() -> NaiveDateTime {
     let now = Local::now();
@@ -143,19 +127,13 @@ pub(super) fn usage_document(usage: &Usage) -> Document {
 }
 
 pub(super) async fn compute<T: Send + 'static>(
-    workers: &Arc<Semaphore>,
     cancel: &CancellationToken,
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let slot = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(cancelled()),
-        slot = workers.clone().acquire_owned() => slot.map_err(|_| {
-            GatewayError::new(ErrorKind::Unavailable, "agent history workers closed")
-        })?,
-    };
+    check_cancel(cancel)?;
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+        check_cancel(&cancel)?;
         job()
     })
     .await
@@ -167,90 +145,11 @@ pub(super) async fn compute<T: Send + 'static>(
     })?
 }
 
-pub(super) async fn compute_bulk<T: Send + 'static>(
-    cancel: &CancellationToken,
-    job: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    compute(&budget::BULK, cancel, job).await
-}
-
-pub(super) async fn compute_projection<T: Send + 'static>(
-    workers: &Arc<Semaphore>,
-    kind: Append,
-    cancel: &CancellationToken,
-    job: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let lane = if matches!(kind, Append::Pair) {
-        &*budget::PAIRS
-    } else {
-        workers
-    };
-    compute(lane, cancel, job).await
-}
-
-pub(super) fn hold_pending(bytes: usize) -> Result<Lease> {
-    budget::PENDING.reserve(bytes)
-}
-
-pub(super) fn admit_rewrite() -> Result<SemaphorePermit<'static>> {
-    budget::REWRITES
-        .try_acquire()
-        .map_err(|_| capacity_error("rewrite"))
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Space {
-    pub(super) bytes: usize,
-    pub(super) rows: usize,
-}
-
-impl Space {
-    const LIMIT: Self = Self {
-        bytes: MAX_HISTORY_BYTES,
-        rows: MAX_HISTORY_RECORDS,
-    };
-    const CLOSURE: Self = Self {
-        bytes: 64 * 1024,
-        rows: 3,
-    };
-    const OWNER_CLOSURE: Self = Self {
-        bytes: 32 * 1024,
-        rows: 2,
-    };
-
-    fn plus(self, other: Self) -> Self {
-        Self {
-            bytes: self.bytes.saturating_add(other.bytes),
-            rows: self.rows.saturating_add(other.rows),
-        }
-    }
-
-    fn charged(self) -> usize {
-        self.bytes.saturating_add(self.rows.saturating_mul(256))
-    }
-
-    fn fits(self) -> Result<()> {
-        if self.bytes > Self::LIMIT.bytes || self.rows > Self::LIMIT.rows {
-            Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "agent history exceeds its recoverable space budget",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-}
-
 struct Tip {
     uuid: Option<String>,
     uncertain: Option<String>,
-    used: Space,
-    tool_batch: Space,
-    resident: Lease,
-    live: Option<SemaphorePermit<'static>>,
     rows: usize,
     last_row: Option<String>,
-    physical_bytes: usize,
 }
 
 impl Tip {
@@ -266,7 +165,6 @@ pub(super) struct Journal {
     pub(super) aux_owner: Arc<AuxOwner>,
     log: Arc<dyn HistoryLog>,
     sink: Arc<dyn EventSink>,
-    workers: Arc<Semaphore>,
     tip: Mutex<Tip>,
     draft_published: AtomicBool,
 }
@@ -274,9 +172,7 @@ pub(super) struct Journal {
 #[derive(Clone, Copy)]
 pub(super) enum Append {
     Regular,
-    ToolFact,
     Pair,
-    Result,
     Compact,
 }
 
@@ -284,24 +180,17 @@ impl Journal {
     pub(super) fn new(
         log: Arc<dyn HistoryLog>,
         sink: Arc<dyn EventSink>,
-        workers: Arc<Semaphore>,
         history: &Hydrated,
     ) -> Self {
         Self {
             aux_owner: AuxOwner::for_log(&log),
             log,
             sink,
-            workers,
             tip: Mutex::new(Tip {
                 uuid: history.tip.clone(),
                 uncertain: None,
-                used: history.space,
-                tool_batch: Space::default(),
-                resident: RESIDENT.reserve(0).expect("empty lease"),
-                live: None,
                 rows: history.rows,
                 last_row: history.last_row.clone(),
-                physical_bytes: history.physical_bytes,
             }),
             draft_published: AtomicBool::new(false),
         }
@@ -324,29 +213,21 @@ impl Journal {
                 TailUpdate::Events(tail) => tail,
                 TailUpdate::Reopen => return Err(tail_changed()),
             },
-            None if tip.rows <= MAX_FALLBACK_ROWS && tip.physical_bytes <= MAX_FALLBACK_BYTES => {
+            None => {
                 self.read_tail(tip.rows, tip.last_row.as_deref(), cancel)
                     .await?
-            }
-            None => {
-                return Err(GatewayError::new(
-                    ErrorKind::Unavailable,
-                    "long history requires an owner-confirmed tail; reopen from the current history",
-                ));
             }
         };
         if tail.is_empty() {
             return Ok(tip.uuid.clone());
         }
-        if tail.len() > MAX_OWNER_TAIL {
-            return Err(tail_changed());
-        }
         let previous = tip.uuid.clone();
         let session_id = session_id.to_owned();
-        let (next, bytes, rows) = compute(&CONFIRMATIONS, cancel, move || {
+        let stop = cancel.clone();
+        let (next, rows) = compute(cancel, move || {
             let mut next = previous;
-            let mut bytes = 0;
             for row in &tail {
+                check_cancel(&stop)?;
                 if string(row, "parent_uuid") != next.as_deref()
                     || string(row, "role") != Some("event")
                     || !matches!(
@@ -364,20 +245,11 @@ impl Journal {
                         .ok_or_else(tail_changed)?
                         .to_owned(),
                 );
-                bytes += document_bytes(row)?;
-                if bytes > MAX_OWNER_TAIL_BYTES {
-                    return Err(GatewayError::new(
-                        ErrorKind::Overloaded,
-                        "confirmed owner tail exceeds its byte limit",
-                    ));
-                }
             }
-            Ok((next, bytes, tail.len()))
+            Ok((next, tail.len()))
         })
         .await?;
         tip.rows += rows;
-        tip.physical_bytes = tip.physical_bytes.saturating_add(bytes);
-        tip.used = tip.used.plus(Space { bytes, rows });
         tip.last_row.clone_from(&next);
         tip.uuid = next.clone();
         Ok(next)
@@ -386,23 +258,14 @@ impl Journal {
     pub(super) async fn reload(&self, cancel: &CancellationToken) -> Result<Hydrated> {
         let tip = self.tip.lock().await;
         tip.check()?;
-        hydrate_inner(self.log.as_ref(), cancel).await
+        hydrate(self.log.as_ref(), cancel).await
     }
 
-    pub(super) async fn install_recovered(&self, history: &mut Hydrated) {
+    pub(super) async fn install_recovered(&self, history: &Hydrated) {
         let mut tip = self.tip.lock().await;
         tip.uuid.clone_from(&history.tip);
         tip.last_row.clone_from(&history.last_row);
         tip.rows = history.rows;
-        tip.physical_bytes = history.physical_bytes;
-        tip.used = history.space;
-        tip.tool_batch = Space::default();
-        if let Some(resident) = history.resident.take() {
-            tip.resident = resident;
-        }
-        if let Some(live) = history.live.take() {
-            tip.live = Some(live);
-        }
     }
 
     pub(super) fn reset_draft(&self) {
@@ -426,13 +289,7 @@ impl Journal {
             if sequence + 1 == rows && string(&row, "uuid") != last_row {
                 return Err(tail_changed());
             }
-            if sequence >= MAX_FALLBACK_ROWS + MAX_OWNER_TAIL {
-                return Err(tail_changed());
-            }
             if sequence >= rows {
-                if tail.len() == MAX_OWNER_TAIL {
-                    return Err(tail_changed());
-                }
                 tail.push(row);
             }
             sequence += 1;
@@ -452,38 +309,6 @@ impl Journal {
 
     pub(super) fn log(&self) -> &dyn HistoryLog {
         self.log.as_ref()
-    }
-
-    pub(super) async fn reserve_tools(&self, space: Space) -> Result<()> {
-        let mut tip = self.tip.lock().await;
-        tip.check()?;
-        let reserved = tip.used.plus(space).plus(Space::CLOSURE);
-        reserved.fits()?;
-        if tip
-            .rows
-            .saturating_add(space.rows)
-            .saturating_add(Space::CLOSURE.rows)
-            > MAX_INDEX_RECORDS
-        {
-            return Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "agent history topology exceeds its index limit",
-            ));
-        }
-        tip.resident.resize(reserved.charged())?;
-        tip.tool_batch = space;
-        Ok(())
-    }
-
-    pub(super) async fn release_tools(&self) {
-        let mut tip = self.tip.lock().await;
-        tip.tool_batch = Space::default();
-        let retained = tip
-            .used
-            .plus(Space::CLOSURE)
-            .charged()
-            .min(tip.resident.size());
-        tip.resident.release_to(retained);
     }
 
     pub(super) async fn admit_tool(&self, cancel: &CancellationToken) -> Result<()> {
@@ -523,31 +348,15 @@ impl Journal {
     ) -> Result<()> {
         state.check()?;
         check_cancel(cancel)?;
-        let reserved = match kind {
-            Append::Regular | Append::ToolFact => Space::CLOSURE.plus(state.tool_batch),
-            Append::Pair | Append::Compact => Space::CLOSURE,
-            Append::Result => Space::OWNER_CLOSURE.plus(state.tool_batch),
-        };
-        let detached = matches!(kind, Append::Compact);
-        let used = if detached {
-            Space::default()
+        let parent = if matches!(kind, Append::Compact) {
+            None
         } else {
-            state.used
+            state.uuid.clone()
         };
-        let parent = if detached { None } else { state.uuid.clone() };
-        let workers = match kind {
-            Append::Result => &*CONFIRMATIONS,
-            Append::Compact => &*budget::BULK,
-            Append::Pair | Append::ToolFact => &*budget::PAIRS,
-            Append::Regular => &self.workers,
-        };
-        let (records, retry, tip, space) = compute(workers, cancel, move || {
+        let rows = records.len();
+        let (records, retry, tip) = compute(cancel, move || {
             let mut records = records;
             let mut next = parent;
-            let mut space = Space {
-                rows: records.len(),
-                ..Space::default()
-            };
             for record in &mut records {
                 if let Some(parent) = next {
                     record.insert("parent_uuid".into(), json!(parent));
@@ -557,35 +366,14 @@ impl Journal {
                     .or_insert_with(|| json!(Uuid::new_v4().to_string()));
                 next = id.as_str().map(str::to_owned);
                 record.entry("ts").or_insert_with(|| json!(now()));
-                space.bytes = space.bytes.saturating_add(document_bytes(record)?);
             }
             let retry = matches!(kind, Append::Pair).then(|| records.clone());
-            Ok((records, retry, next, space))
+            Ok((records, retry, next))
         })
         .await?;
-        let next = used.plus(space);
-        let charge = next.plus(reserved);
-        charge.fits()?;
-        if state
-            .rows
-            .saturating_add(space.rows)
-            .saturating_add(reserved.rows)
-            > MAX_INDEX_RECORDS
-        {
-            return Err(GatewayError::new(
-                ErrorKind::HistoryTooLarge,
-                "agent history topology exceeds its index limit",
-            ));
-        }
         check_cancel(cancel)?;
-        let previous_charge = state.resident.size();
-        state
-            .resident
-            .resize(previous_charge.max(charge.charged()))?;
-        if let Err(error) = precommit().and_then(|()| check_cancel(cancel)) {
-            state.resident.release_to(previous_charge);
-            return Err(error);
-        }
+        precommit()?;
+        check_cancel(cancel)?;
         let mut result = self.log.append(records, cancel).await;
         if let Some(retry) = retry
             && result.as_ref().is_err_and(retryable_write)
@@ -595,19 +383,12 @@ impl Journal {
         }
         match result {
             Ok(()) => {
-                state.resident.release_to(charge.charged());
                 state.last_row.clone_from(&tip);
                 state.uuid = tip;
-                state.used = next;
-                state.rows += space.rows;
-                state.physical_bytes = state.physical_bytes.saturating_add(space.bytes);
-                if matches!(kind, Append::Pair | Append::Compact) {
-                    state.tool_batch = Space::default();
-                }
+                state.rows += rows;
                 Ok(())
             }
             Err(error) => {
-                state.resident.release_to(previous_charge);
                 if error.kind == ErrorKind::WriteUncertain {
                     state.uncertain = Some(error.detail.clone());
                 }
@@ -647,7 +428,7 @@ impl Journal {
                 "invalid persisted event payload",
             ));
         }
-        self.append_locked(&mut tip, vec![record], Append::ToolFact, cancel, || Ok(()))
+        self.append_locked(&mut tip, vec![record], Append::Regular, cancel, || Ok(()))
             .await?;
         Ok((on_commit(), self.publish(event)))
     }
@@ -672,67 +453,36 @@ pub(super) struct Hydrated {
     pub(super) tip: Option<String>,
     pub(super) messages: Vec<Arc<Document>>,
     pub(super) usage_anchor: Option<(usize, u64)>,
-    pub(super) space: Space,
     pub(super) rows: usize,
     pub(super) compactions: HashSet<Uuid>,
     pub(super) last_row: Option<String>,
-    pub(super) physical_bytes: usize,
     pub(super) incomplete_compactions: Vec<String>,
-    pub(super) resident: Option<Lease>,
-    pub(super) live: Option<SemaphorePermit<'static>>,
 }
 
 struct Record {
     parent: Option<String>,
     boundary: Option<String>,
-    is_message: bool,
+    payload: Option<Document>,
     prompt_tokens: Option<u64>,
-    bytes: usize,
     ordinal: usize,
     compact_candidate: Option<Uuid>,
 }
 
+#[derive(Default)]
 struct History {
     order: Vec<String>,
     parents: HashSet<String>,
     records: HashMap<String, Record>,
-    payloads: Option<HashMap<String, Document>>,
-    payload_bytes: usize,
-    payload_charge: usize,
-    replay: Lease,
     rows: usize,
-    physical_bytes: usize,
     last_row: Option<String>,
 }
 
 impl History {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            order: Vec::new(),
-            parents: HashSet::new(),
-            records: HashMap::new(),
-            payloads: Some(HashMap::new()),
-            payload_bytes: 0,
-            payload_charge: 0,
-            replay: REPLAY.reserve(0)?,
-            rows: 0,
-            physical_bytes: 0,
-            last_row: None,
-        })
-    }
-
-    fn ingest(&mut self, documents: Vec<(Document, usize)>) -> Result<()> {
-        for (record, weight) in documents {
+    fn ingest(&mut self, documents: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        for record in documents {
+            check_cancel(cancel)?;
             self.rows += 1;
             self.last_row = string(&record, "uuid").map(str::to_owned);
-            let bytes = document_bytes(&record)?;
-            self.physical_bytes = self.physical_bytes.saturating_add(bytes);
-            if self.rows > MAX_INDEX_RECORDS {
-                return Err(GatewayError::new(
-                    ErrorKind::HistoryTooLarge,
-                    "agent history topology exceeds its index limit",
-                ));
-            }
             let Some(id) = string(&record, "uuid").filter(|uuid| !uuid.is_empty()) else {
                 continue;
             };
@@ -764,16 +514,6 @@ impl History {
             .then(|| Uuid::parse_str(id).ok())
             .flatten()
             .filter(|uuid| uuid.get_version_num() == 5);
-            let index_charge = 512usize
-                .saturating_add(id.len().saturating_mul(3))
-                .saturating_add(
-                    parent
-                        .as_ref()
-                        .map_or(0, |value| value.len().saturating_mul(2)),
-                )
-                .saturating_add(string(&record, "usage_boundary_uuid").map_or(0, str::len));
-            self.replay
-                .resize(self.replay.size().saturating_add(index_charge))?;
             self.parents.extend(parent.iter().cloned());
             self.order.push(id.to_owned());
             let prompt_tokens = (role == Some("assistant"))
@@ -784,31 +524,13 @@ impl History {
                 id.to_owned(),
                 Record {
                     parent,
-                    is_message,
                     prompt_tokens,
-                    bytes,
                     ordinal: self.rows,
                     compact_candidate,
                     boundary: string(&record, "usage_boundary_uuid").map(str::to_owned),
+                    payload: is_message.then_some(record),
                 },
             );
-            if is_message && let Some(payloads) = &mut self.payloads {
-                self.payload_bytes = self.payload_bytes.saturating_add(bytes);
-                if self.payload_bytes <= MAX_HISTORY_BYTES
-                    && self
-                        .replay
-                        .resize(self.replay.size().saturating_add(weight))
-                        .is_ok()
-                {
-                    self.payload_charge = self.payload_charge.saturating_add(weight);
-                    payloads.insert(id.to_owned(), record);
-                } else {
-                    self.payloads = None;
-                    self.replay
-                        .resize(self.replay.size() - self.payload_charge)?;
-                    self.payload_charge = 0;
-                }
-            }
         }
         Ok(())
     }
@@ -845,7 +567,7 @@ impl History {
         mut self,
         apply_guard: Option<Document>,
         cancel: &CancellationToken,
-    ) -> Result<(Hydrated, Vec<(usize, String)>)> {
+    ) -> Result<Hydrated> {
         let mut compactions = HashSet::new();
         let mut incomplete = HashSet::new();
         for (id, record) in &self.records {
@@ -941,53 +663,26 @@ impl History {
             rows: self.rows,
             compactions,
             incomplete_compactions: incomplete.into_iter().collect(),
-            physical_bytes: self.physical_bytes,
             last_row: self.last_row,
             ..Hydrated::default()
         };
-        let mut missing = Vec::new();
-        let mut message_index = 0;
-        let mut active_bytes: usize = 0;
-        for (i, (id, record)) in chain.into_iter().enumerate() {
+        for (i, (_, record)) in chain.into_iter().enumerate() {
             check_cancel(cancel)?;
-            hydrated.space = hydrated.space.plus(Space {
-                bytes: record.bytes,
-                rows: 1,
-            });
             if start.is_some_and(|start| i >= start)
                 && let Some(tokens) = record.prompt_tokens
             {
-                hydrated.usage_anchor = Some((message_index, tokens));
+                hydrated.usage_anchor = Some((hydrated.messages.len(), tokens));
             }
-            if record.is_message {
-                active_bytes = active_bytes.saturating_add(record.bytes);
-                if active_bytes > MAX_ACTIVE_REPLAY_BYTES {
-                    return Err(GatewayError::new(
-                        ErrorKind::HistoryTooLarge,
-                        "active agent context exceeds its replay byte budget",
-                    ));
-                }
-                if let Some(payloads) = &mut self.payloads {
-                    hydrated
-                        .messages
-                        .push(Arc::new(payloads.remove(&id).ok_or_else(tail_changed)?));
-                } else {
-                    missing.push((record.ordinal, id));
-                }
-                message_index += 1;
+            if let Some(payload) = record.payload {
+                hydrated.messages.push(Arc::new(payload));
             }
         }
-        let resident = Space {
-            bytes: active_bytes,
-            rows: message_index,
-        };
-        hydrated.resident = Some(RESIDENT.reserve(resident.plus(Space::CLOSURE).charged())?);
-        Ok((hydrated, missing))
+        Ok(hydrated)
     }
 }
 
 async fn next_record(
-    stream: &mut crate::boundary::ResultStream<Document>,
+    stream: &mut (impl futures_util::Stream<Item = Result<Document>> + Unpin),
     cancel: &CancellationToken,
 ) -> Result<Option<Document>> {
     tokio::select! {
@@ -997,176 +692,31 @@ async fn next_record(
     }
 }
 
-pub(super) async fn hydrate(
-    log: &dyn HistoryLog,
-    _workers: &Arc<Semaphore>,
-    cancel: &CancellationToken,
-) -> Result<Hydrated> {
-    let live = LIVE
-        .try_acquire()
-        .map_err(|_| capacity_error("live window"))?;
-    let mut loaded = hydrate_inner(log, cancel).await?;
-    loaded.live = Some(live);
-    Ok(loaded)
-}
-
-async fn hydrate_inner(log: &dyn HistoryLog, cancel: &CancellationToken) -> Result<Hydrated> {
+pub(super) async fn hydrate(log: &dyn HistoryLog, cancel: &CancellationToken) -> Result<Hydrated> {
     check_cancel(cancel)?;
-    let _admission = HYDRATIONS
-        .try_acquire()
-        .map_err(|_| capacity_error("hydration"))?;
     let apply_guard = log.read_aux(AUX_APPLY_GUARD, cancel).await?;
-    let mut stream = log.records(cancel.clone()).await?;
-    let mut history = History::new()?;
-    let mut slices = IngestSlices::default();
+    let mut stream = log.records(cancel.clone()).await?.fuse();
+    let mut history = History::default();
     loop {
-        let batch = slices.next(&mut stream, cancel).await?;
+        let mut batch = Vec::with_capacity(SCAN_BATCH);
+        for _ in 0..SCAN_BATCH {
+            let Some(row) = next_record(&mut stream, cancel).await? else {
+                break;
+            };
+            batch.push(row);
+        }
         if batch.is_empty() {
             break;
         }
-        history = compute_bulk(cancel, move || {
-            history.ingest(batch)?;
+        let stop = cancel.clone();
+        history = compute(cancel, move || {
+            history.ingest(batch, &stop)?;
             Ok(history)
         })
         .await?;
     }
     let stop = cancel.clone();
-    let (mut hydrated, missing) =
-        compute_bulk(cancel, move || history.active(apply_guard, &stop)).await?;
-    if !missing.is_empty() {
-        let (mut index, mut ordered) = compute_bulk(cancel, move || {
-            let index: HashMap<_, _> = missing
-                .into_iter()
-                .enumerate()
-                .map(|(i, (ordinal, id))| (ordinal, (i, id)))
-                .collect();
-            let ordered = vec![None; index.len()];
-            Ok((index, ordered))
-        })
-        .await?;
-        let mut stream = log.records(cancel.clone()).await?;
-        let mut rows = 0;
-        while let Some(row) = next_record(&mut stream, cancel).await? {
-            rows += 1;
-            if let Some((i, id)) = index.remove(&rows) {
-                if string(&row, "uuid") != Some(&id) {
-                    return Err(tail_changed());
-                }
-                ordered[i] = Some(Arc::new(row));
-            }
-            if rows.is_multiple_of(SCAN_BATCH) {
-                tokio::task::yield_now().await;
-            }
-        }
-        if rows != hydrated.rows || !index.is_empty() {
-            return Err(tail_changed());
-        }
-        hydrated.messages = ordered.into_iter().flatten().collect();
-    }
-    Ok(hydrated)
-}
-
-#[derive(Default)]
-struct IngestSlices {
-    carry: Option<(Document, usize)>,
-}
-
-impl IngestSlices {
-    async fn next(
-        &mut self,
-        stream: &mut crate::boundary::ResultStream<Document>,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<(Document, usize)>> {
-        let mut batch = Vec::new();
-        let mut bytes: usize = 0;
-        for _ in 0..SCAN_BATCH {
-            let (row, weight) = match self.carry.take() {
-                Some(record) => record,
-                None => match next_record(stream, cancel).await? {
-                    Some(row) => {
-                        let weight = ingest_weight(&row, cancel).await?;
-                        (row, weight)
-                    }
-                    None => break,
-                },
-            };
-            let estimated = bytes.saturating_add(weight);
-            if !batch.is_empty() && estimated > INGEST_SLICE_BYTES {
-                self.carry = Some((row, weight));
-                break;
-            }
-            batch.push((row, weight));
-            bytes = estimated;
-            if bytes >= INGEST_SLICE_BYTES {
-                break;
-            }
-        }
-        Ok(batch)
-    }
-}
-
-async fn ingest_weight(document: &Document, cancel: &CancellationToken) -> Result<usize> {
-    use std::mem::size_of;
-
-    enum Children<'a> {
-        Object(serde_json::map::Iter<'a>),
-        Array(std::slice::Iter<'a, Value>),
-    }
-    let mut stack = vec![Children::Object(document.iter())];
-    let mut bytes = size_of::<Document>();
-    let mut steps = 0;
-    while let Some(children) = stack.last_mut() {
-        let next = match children {
-            Children::Object(entries) => entries
-                .next()
-                .map(|(key, value)| (key.capacity() + 64, value)),
-            Children::Array(entries) => entries.next().map(|value| (0, value)),
-        };
-        if let Some((key, value)) = next {
-            bytes = bytes.saturating_add(size_of::<Value>() + key);
-            match value {
-                Value::String(value) => bytes = bytes.saturating_add(value.capacity()),
-                Value::Array(values) => {
-                    bytes = bytes
-                        .saturating_add((values.capacity() - values.len()) * size_of::<Value>());
-                    stack.push(Children::Array(values.iter()));
-                }
-                Value::Object(values) => stack.push(Children::Object(values.iter())),
-                _ => {}
-            }
-        } else {
-            stack.pop();
-        }
-        steps += 1;
-        if steps == 1024 {
-            check_cancel(cancel)?;
-            tokio::task::yield_now().await;
-            steps = 0;
-        }
-    }
-    Ok(bytes)
-}
-
-pub(super) fn document_bytes(record: &Document) -> Result<usize> {
-    #[derive(Default)]
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count::default();
-    serde_json::to_writer(&mut count, record).map_err(|error| {
-        GatewayError::new(
-            ErrorKind::Internal,
-            format!("history record encoding: {error}"),
-        )
-    })?;
-    Ok(count.0)
+    compute(cancel, move || history.active(apply_guard, &stop)).await
 }
 
 fn string<'a>(record: &'a Document, key: &str) -> Option<&'a str> {

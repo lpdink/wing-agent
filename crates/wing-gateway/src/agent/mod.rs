@@ -25,7 +25,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::time::Instant;
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
@@ -43,17 +43,12 @@ use crate::boundary::{
 
 use self::{
     history::{
-        Append, Hydrated, Journal, Space, blocks_value, compute, decode_message, document_bytes,
-        event, event_payload, event_record, hydrate, identified, media_value, message_record,
-        object, usage_document,
+        Append, Hydrated, Journal, blocks_value, compute, decode_message, event, event_payload,
+        event_record, hydrate, identified, media_value, message_record, object, usage_document,
     },
     stream::{Generated, Generation},
     tools::Execution,
 };
-
-const MAX_TOOL_DEFINITIONS: usize = 512;
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_INPUTS: usize = 1024;
 
 type PromptResources = Arc<dyn ResourceSource<Resources = crate::config::Resources>>;
 
@@ -96,7 +91,6 @@ fn with_resources(deps: AgentDependencies, resources: PromptResources) -> Arc<dy
 #[derive(Clone)]
 pub struct Factory {
     deps: Arc<AgentDependencies>,
-    workers: Arc<Semaphore>,
     resources: Option<PromptResources>,
     reload_resources_explicitly: bool,
     config_service: Option<Weak<crate::config::ConfigService>>,
@@ -186,7 +180,6 @@ impl Factory {
     ) -> Self {
         Self {
             deps: Arc::new(deps),
-            workers: Arc::new(Semaphore::new(2)),
             resources: None,
             reload_resources_explicitly: false,
             config_service: config_service.as_ref().map(Arc::downgrade),
@@ -264,7 +257,7 @@ impl Factory {
             .await?;
         self.check_generation(generation)?;
         check_cancel(cancel)?;
-        let history = hydrate(session.history.as_ref(), &self.workers, cancel).await?;
+        let history = hydrate(session.history.as_ref(), cancel).await?;
         let mut runtime = Runtime {
             factory: self.clone(),
             control: Arc::new(SessionControl {
@@ -272,12 +265,7 @@ impl Factory {
                 resources: Some(ResourceRefresh::new(self.clone(), session.settings.clone())),
                 ..SessionControl::default()
             }),
-            journal: Arc::new(Journal::new(
-                session.history,
-                session.events,
-                self.workers.clone(),
-                &history,
-            )),
+            journal: Arc::new(Journal::new(session.history, session.events, &history)),
             settings: Arc::new(session.settings),
             files: session.files,
             memory: session.memory,
@@ -302,12 +290,6 @@ impl Factory {
     }
 
     fn resolve_tools(&self, settings: &AgentSettings) -> Result<Arc<[ToolDefinition]>> {
-        if settings.tool_refs.len() > MAX_TOOL_DEFINITIONS {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "agent tool selection exceeds its limit",
-            ));
-        }
         let mut tools =
             crate::config::resolve_tools(self.deps.tools.as_ref(), &settings.tool_refs)?;
         tools.sort_by(|a, b| a.effective_llm_name().cmp(b.effective_llm_name()));
@@ -607,18 +589,28 @@ impl Runtime {
             self.report_unwritten_input(input, &error, cancel);
             return Err(error);
         }
-        let initial = match self
-            .commit_input(&input.context, &input.messages, true, cancel)
-            .await
-        {
+        let messages = Arc::new(std::mem::take(&mut input.messages));
+        let preparing = messages.clone();
+        let workspace = self.settings.workspace.clone();
+        let context = input.context.clone();
+        let prepared = compute(cancel, move || {
+            prepare_input(&context, &preparing, workspace.as_deref(), true)
+        })
+        .await;
+        let initial = match prepared {
+            Ok(prepared) => self.commit_input(&input.context, prepared, cancel).await,
+            Err(error) => Err(error),
+        };
+        let initial = match initial {
             Ok(initial) => initial,
             Err(error) => {
+                input.messages = Arc::into_inner(messages).expect("input preparation completed");
                 self.report_unwritten_input(input, &error, cancel);
                 return Err(error);
             }
         };
+        drop(messages);
         let mut just_compacted = self.publish_input(&input.context, initial).await?;
-        input.messages.clear();
         let context = input.context.clone();
         let mut overflow_recovered = false;
         loop {
@@ -688,7 +680,7 @@ impl Runtime {
                         let mut assistant = self
                             .prepare_assistant(&context, partial, &generation_settings)
                             .await?;
-                        let calls = std::mem::take(&mut assistant.calls);
+                        let calls: Arc<[_]> = std::mem::take(&mut assistant.calls).into();
                         let executions =
                             calls.iter().map(|_| Execution::interrupted(None)).collect();
                         self.commit_assistant(
@@ -712,7 +704,7 @@ impl Runtime {
             let mut assistant = self
                 .prepare_assistant(&context, generated, &generation_settings)
                 .await?;
-            let calls = std::mem::take(&mut assistant.calls);
+            let calls: Arc<[_]> = std::mem::take(&mut assistant.calls).into();
             if !assistant.text.is_empty() {
                 turn.result = std::mem::take(&mut assistant.text);
             }
@@ -721,30 +713,14 @@ impl Runtime {
                 if !cancel.is_cancelled() {
                     self.take_configuration_before_tools().await?;
                 }
-                let reservation = self
-                    .journal
-                    .reserve_tools(Space {
-                        bytes: assistant
-                            .record_bytes
-                            .saturating_add(64 * 1024 + 8192)
-                            .saturating_add(calls.len() * 1024 * 1024),
-                        rows: 1 + calls.len() + 3,
-                    })
-                    .await;
-                if let Err(error) = reservation {
-                    self.discard_terminal_draft(&context, self.provider_attempt)
-                        .await;
-                    return Err(error);
-                }
                 if let Err(error) = self.publish_delta(assistant.event.take().unwrap()) {
-                    self.journal.release_tools().await;
                     self.discard_terminal_draft(&context, self.provider_attempt)
                         .await;
                     return Err(error);
                 }
             }
             let executions = self
-                .execute_batch(&context, &calls, &generation_settings, cancel)
+                .execute_batch(&context, calls.clone(), &generation_settings, cancel)
                 .await;
             let stopped = cancel.is_cancelled();
             if stopped {
@@ -802,9 +778,26 @@ impl Runtime {
         else {
             return Ok(false);
         };
-        let result = self
-            .commit_input(&input.context, batch.messages(), false, cancel)
-            .await;
+        let context = input.context.clone();
+        let workspace = self.settings.workspace.clone();
+        let stop = cancel.clone();
+        let (batch, prepared) = compute(&CancellationToken::new(), move || {
+            let prepared = check_cancel(&stop).and_then(|()| {
+                prepare_input(&context, batch.messages(), workspace.as_deref(), false)
+            });
+            Ok((batch, prepared))
+        })
+        .await
+        .map_err(|error| {
+            GatewayError::new(
+                ErrorKind::WriteUncertain,
+                format!("steer reservation could not be recovered: {error}"),
+            )
+        })?;
+        let result = match prepared {
+            Ok(prepared) => self.commit_input(&input.context, prepared, cancel).await,
+            Err(error) => Err(error),
+        };
         let disposition = match &result {
             Ok(_) => SteerDisposition::Committed,
             Err(error) if error.kind == ErrorKind::WriteUncertain => SteerDisposition::Uncertain,
@@ -832,57 +825,15 @@ impl Runtime {
     async fn commit_input(
         &mut self,
         context: &RequestContext,
-        messages: &[InboundMessage],
-        initial: bool,
+        prepared: PreparedInput,
         cancel: &CancellationToken,
     ) -> Result<InputEvents> {
         check_cancel(cancel)?;
-        if messages.is_empty() || messages.len() > MAX_INPUTS {
-            return Err(GatewayError::new(
-                ErrorKind::InvalidInput,
-                "invalid turn input batch size",
-            ));
-        }
-        let mut bytes = 0_usize;
-        for message in messages {
-            bytes = bytes.saturating_add(message.content.len());
-            if message.context.session_id != context.session_id
-                || message.context.request_id.is_empty()
-                || message.tool_call_id.is_some()
-            {
-                return Err(GatewayError::new(
-                    ErrorKind::InvalidInput,
-                    "invalid ordinary input in turn batch",
-                ));
-            }
-        }
-        if bytes > MAX_INPUT_BYTES {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "turn input exceeds its byte budget",
-            ));
-        }
-        let owned = messages
-            .iter()
-            .map(|message| InboundMessage {
-                context: message.context.clone(),
-                content: message.content.clone(),
-                media: message.media.clone(),
-                tool_call_id: None,
-                origin_session_id: message.origin_session_id.clone(),
-                sender: message.sender,
-            })
-            .collect::<Vec<_>>();
-        let workspace = self.settings.workspace.clone();
-        let context_for_input = context.clone();
-        let (mut events, mut records, input_tokens) =
-            compute(&self.factory.workers, cancel, move || {
-                let (events, records) =
-                    prepare_input(&context_for_input, &owned, workspace.as_deref(), initial)?;
-                let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
-                Ok((events, records, tokens))
-            })
-            .await?;
+        let PreparedInput {
+            mut events,
+            mut records,
+            tokens: input_tokens,
+        } = prepared;
         let cut = if self.can_call(0) {
             self.pending_cut(context, input_tokens, false, cancel)
                 .await?
@@ -1011,23 +962,22 @@ impl Runtime {
         cancel: &CancellationToken,
         precommit: impl FnOnce() -> Result<()> + Send,
     ) -> Result<Arc<[ModelMessage]>> {
-        let (records, raw, messages, estimate) =
-            history::compute_projection(&self.factory.workers, kind, cancel, move || {
-                let raw = records
-                    .iter()
-                    .filter(|row| row["role"] != "event")
-                    .cloned()
-                    .map(Arc::new)
-                    .collect::<Vec<_>>();
-                let (projected, estimate) = compact::project(&raw, None)?;
-                Ok((
-                    records,
-                    raw,
-                    current.iter().cloned().chain(projected).collect(),
-                    estimate,
-                ))
-            })
-            .await?;
+        let (records, raw, messages, estimate) = compute(cancel, move || {
+            let raw = records
+                .iter()
+                .filter(|row| row["role"] != "event")
+                .cloned()
+                .map(Arc::new)
+                .collect::<Vec<_>>();
+            let (projected, estimate) = compact::project(&raw, None)?;
+            Ok((
+                records,
+                raw,
+                current.iter().cloned().chain(projected).collect(),
+                estimate,
+            ))
+        })
+        .await?;
         self.journal
             .append_checked(records, kind, cancel, precommit)
             .await?;
@@ -1045,7 +995,7 @@ impl Runtime {
             .model_name
             .clone();
         let workspace = self.settings.workspace.clone();
-        let (record, tokens) = compute(&self.factory.workers, &token, move || {
+        let (record, tokens) = compute(&token, move || {
             Ok((
                 assistant_record(&generated, &model, workspace.as_deref()),
                 prompt_tokens(&generated),
@@ -1069,9 +1019,8 @@ impl Runtime {
         let model = generation_settings.model.model_name.clone();
         let workspace = generation_settings.workspace.clone();
         let context = context.clone();
-        history::compute_projection(&self.factory.workers, Append::Pair, &CancellationToken::new(), move || {
+        compute(&CancellationToken::new(), move || {
             let record = assistant_record(&generated, &model, workspace.as_deref());
-            let record_bytes = document_bytes(&record)?;
             let event = identified(event(&context, "assistant_turn", object(json!({
                 "content_blocks": generated.wire_blocks(), "ts": record.get("ts"),
                 "model": model, "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
@@ -1079,7 +1028,7 @@ impl Runtime {
             let calls = generated.calls();
             let dream_confirmed = generated.dream_call_confirmed(&calls);
             Ok(AssistantOutput { record, event: Some(event), prompt_tokens: prompt_tokens(&generated),
-                calls, text: generated.text(), record_bytes, dream_confirmed })
+                calls, text: generated.text(), dream_confirmed })
         }).await
     }
 
@@ -1087,7 +1036,7 @@ impl Runtime {
         &mut self,
         context: &RequestContext,
         assistant: AssistantOutput,
-        calls: Vec<ToolCall>,
+        calls: Arc<[ToolCall]>,
         executions: Vec<Execution>,
         model: &ModelBinding,
         turn_cancel: &CancellationToken,
@@ -1096,30 +1045,29 @@ impl Runtime {
         let model_name = model.model_name.clone();
         let event_context = context.clone();
         let cancel = CancellationToken::new();
-        let (records, events, executions, ids) =
-            history::compute_projection(&self.factory.workers, Append::Pair, &cancel, move || {
-                let mut events: Vec<_> = assistant.event.into_iter().collect();
-                let mut ids = Vec::new();
-                for (call, execution) in calls.iter().zip(&executions) {
-                    if execution.executed {
-                        ids.push(call.id.clone());
-                    }
-                    if !execution.notified {
-                        events.push(execution.result_event(&event_context, &model_name, call));
-                        events.push(execution.turn_event(&event_context, call));
-                    }
+        let (records, events, executions, ids) = compute(&cancel, move || {
+            let mut events: Vec<_> = assistant.event.into_iter().collect();
+            let mut ids = Vec::new();
+            for (call, execution) in calls.iter().zip(&executions) {
+                if execution.executed {
+                    ids.push(call.id.clone());
                 }
-                let records: Arc<[Document]> = std::iter::once(assistant.record)
-                    .chain(
-                        calls
-                            .iter()
-                            .zip(&executions)
-                            .map(|(call, execution)| execution.record(call)),
-                    )
-                    .collect();
-                Ok((records, events, executions, ids))
-            })
-            .await?;
+                if !execution.notified {
+                    events.push(execution.result_event(&event_context, &model_name, call));
+                    events.push(execution.turn_event(&event_context, call));
+                }
+            }
+            let records: Arc<[Document]> = std::iter::once(assistant.record)
+                .chain(
+                    calls
+                        .iter()
+                        .zip(&executions)
+                        .map(|(call, execution)| execution.record(call)),
+                )
+                .collect();
+            Ok((records, events, executions, ids))
+        })
+        .await?;
         let dream_confirmed = assistant.dream_confirmed
             && calls_count == executions.len()
             && executions.iter().all(|execution| !execution.interrupted);
@@ -1154,7 +1102,6 @@ impl Runtime {
                 }
                 self.publish_failure(&context, &error);
             } else {
-                self.journal.release_tools().await;
                 self.discard_terminal_draft(&pair.context, self.provider_attempt)
                     .await;
             }
@@ -1167,11 +1114,7 @@ impl Runtime {
     async fn append_tool_pair(&mut self, pair: &PendingToolPair) -> Result<()> {
         let cancel = CancellationToken::new();
         let retained = pair.records.clone();
-        let records =
-            history::compute_projection(&self.factory.workers, Append::Pair, &cancel, move || {
-                Ok(retained.to_vec())
-            })
-            .await?;
+        let records = compute(&cancel, move || Ok(retained.to_vec())).await?;
         self.commit_messages(records, Append::Pair, &cancel).await?;
         self.control.confirm_model(&pair.model);
         self.control.set_progress(None);
@@ -1258,10 +1201,6 @@ impl Runtime {
         subtype: &str,
         detail: Option<String>,
     ) -> Result<TurnOutcome> {
-        let detail = detail.map(|mut detail| {
-            detail.truncate(detail.floor_char_boundary(2048));
-            detail
-        });
         let error = detail
             .as_ref()
             .filter(|_| subtype == "error_during_execution")
@@ -1287,7 +1226,7 @@ impl Runtime {
             .journal
             .append(
                 vec![event_record(&result)],
-                Append::Result,
+                Append::Regular,
                 &CancellationToken::new(),
             )
             .await
@@ -1330,8 +1269,7 @@ impl PendingToolPair {
         let ids = self
             .ids
             .iter()
-            .map(|id| &id[..id.floor_char_boundary(192)])
-            .take(8)
+            .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ");
         format!(
@@ -1353,7 +1291,6 @@ struct AssistantOutput {
     prompt_tokens: Option<u64>,
     calls: Vec<ToolCall>,
     text: String,
-    record_bytes: usize,
     dream_confirmed: bool,
 }
 
@@ -1385,12 +1322,34 @@ struct InputEvents {
     compacted: bool,
 }
 
+struct PreparedInput {
+    events: InputEvents,
+    records: Vec<Document>,
+    tokens: u64,
+}
+
 fn prepare_input(
     context: &RequestContext,
     messages: &[InboundMessage],
     workspace: Option<&Path>,
     initial: bool,
-) -> Result<(InputEvents, Vec<Document>)> {
+) -> Result<PreparedInput> {
+    if messages.is_empty() {
+        return Err(GatewayError::new(
+            ErrorKind::InvalidInput,
+            "invalid turn input batch size",
+        ));
+    }
+    if messages.iter().any(|message| {
+        message.context.session_id != context.session_id
+            || message.context.request_id.is_empty()
+            || message.tool_call_id.is_some()
+    }) {
+        return Err(GatewayError::new(
+            ErrorKind::InvalidInput,
+            "invalid ordinary input in turn batch",
+        ));
+    }
     let content = messages
         .iter()
         .map(|message| message.content.as_str())
@@ -1455,18 +1414,20 @@ fn prepare_input(
         })
         .collect();
     let started = initial.then(|| identified(event(context, "turn_started", Document::new())));
-    let records = std::iter::once(user)
+    let records: Vec<_> = std::iter::once(user)
         .chain(facts.iter().map(event_record))
         .collect();
-    Ok((
-        InputEvents {
+    let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
+    Ok(PreparedInput {
+        events: InputEvents {
             committed,
             facts,
             started,
             compacted: false,
         },
         records,
-    ))
+        tokens,
+    })
 }
 
 fn sender(input: &InboundMessage) -> &'static str {
