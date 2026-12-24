@@ -33,6 +33,7 @@ use crate::{
 
 use super::{
     Transport,
+    ingress::InputError,
     io::{GuardedIo, QueuedRead, WriteGate},
     queue::{EventWrite, PendingCount, Receipt, ToolWrite, Write, disconnected},
     registry::{
@@ -306,19 +307,32 @@ async fn reader(
             | Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed))
             | None => PEER_CLOSE,
             Some(Ok(Message::Binary(_))) => Close::new(1003, "WebSocket text required"),
-            Some(Err(WsError::Capacity(_))) => {
-                if let Some(metrics) = metrics {
-                    metrics.error(ErrorSignal::OversizedWsFrame);
+            Some(Err(WsError::Io(error))) => match error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<InputError>())
+            {
+                Some(InputError::Size) => oversized(metrics),
+                Some(InputError::Protocol) => PEER_MESSAGE,
+                Some(InputError::Worker(cause)) => {
+                    tracing::warn!(%cause, "WebSocket decompression failed");
+                    Close::new(1011, "WebSocket input processing failed")
                 }
-                INPUT_LIMIT
-            }
+                None => PEER_CLOSE,
+            },
+            Some(Err(WsError::Capacity(_))) => oversized(metrics),
             Some(Err(WsError::Utf8(_))) => Close::new(1007, "invalid UTF-8"),
-            Some(Err(WsError::Io(_))) => PEER_CLOSE,
             _ => PEER_MESSAGE,
         };
         client.stop(close);
         return;
     }
+}
+
+fn oversized(metrics: Option<&Metrics>) -> Close {
+    if let Some(metrics) = metrics {
+        metrics.error(ErrorSignal::OversizedWsFrame);
+    }
+    INPUT_LIMIT
 }
 
 async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close) -> bool {

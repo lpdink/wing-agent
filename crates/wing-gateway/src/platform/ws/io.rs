@@ -262,6 +262,7 @@ impl Drop for Probe {
 pub(super) struct GuardedIo<T> {
     pub(super) io: T,
     pub(super) gate: Arc<WriteGate>,
+    pub(super) ingress: Option<super::ingress::Ingress>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for GuardedIo<T> {
@@ -274,7 +275,11 @@ impl<T: AsyncRead + Unpin> AsyncRead for GuardedIo<T> {
         if !self.gate.read_flow.ready(cx) {
             return Poll::Pending;
         }
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let this = self.as_mut().get_mut();
+        match &mut this.ingress {
+            Some(ingress) => ingress.poll_read(cx, &mut this.io, buf),
+            None => Pin::new(&mut this.io).poll_read(cx, buf),
+        }
     }
 }
 
@@ -320,6 +325,7 @@ mod tests {
             GuardedIo {
                 io,
                 gate: gate.clone(),
+                ingress: None,
             },
             Role::Server,
             None,
@@ -385,6 +391,7 @@ async fn closing_socket_reads_can_resume_while_a_queue_pause_is_still_held() {
     let mut io = GuardedIo {
         io: transport,
         gate: gate.clone(),
+        ingress: None,
     };
     peer.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
     let mut echo = [0; 6];
