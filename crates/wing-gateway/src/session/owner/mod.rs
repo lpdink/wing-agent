@@ -1122,7 +1122,9 @@ impl Core {
                 }
             }
         }
-        if message.tool_call_id.is_none() && message.content.is_empty() && message.media.is_empty()
+        if message.tool_call_id.is_none()
+            && message.content.trim().is_empty()
+            && message.media.is_empty()
         {
             return Err(invalid("message content or media is required"));
         }
