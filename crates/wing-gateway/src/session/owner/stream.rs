@@ -9,14 +9,17 @@ use std::{
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    boundary::{CancellationToken, ErrorKind, Result, ResultStream},
+    boundary::{CancellationToken, ErrorKind, Result, ResultStream, event::Event},
     session::{
         api::SessionListChange,
-        http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes},
+        http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes_bounded},
     },
 };
 
-use super::{error, live::Delivery};
+use super::{
+    error,
+    live::{Delivery, Publication},
+};
 
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const LARGE_EVENT_BYTES: usize = MAX_RESIDENT_EVENT_BYTES;
@@ -25,25 +28,68 @@ static CLONE_WORKERS: Semaphore = Semaphore::const_new(2);
 const QUEUE_ITEMS: usize = 128;
 const SUBSCRIBERS: usize = 256;
 
-pub(super) trait QueueCharge {
-    fn event_bytes(&self) -> Option<usize>;
+pub(super) trait Queued: Clone + Send + Sync + 'static {
+    type Output: Send;
+
+    fn owns_payload(&self) -> bool {
+        true
+    }
+
+    fn into_output(self) -> Self::Output;
 }
 
-impl QueueCharge for Delivery {
-    fn event_bytes(&self) -> Option<usize> {
+impl Queued for Publication {
+    type Output = Delivery;
+
+    fn owns_payload(&self) -> bool {
         match self {
-            Self::Event(event) => Some(
-                event_resident_bytes(event, LARGE_EVENT_BYTES).unwrap_or(LARGE_EVENT_BYTES + 1),
-            ),
-            Self::Refresh(_) => None,
+            Self::Event(event, _) => Arc::strong_count(event) == 1,
+            Self::Refresh(_) => true,
+        }
+    }
+
+    fn into_output(self) -> Delivery {
+        match self {
+            Self::Event(event, _) => Delivery::Event(Arc::unwrap_or_clone(event)),
+            Self::Refresh(refresh) => Delivery::Refresh(refresh),
         }
     }
 }
 
-impl QueueCharge for SessionListChange {
-    fn event_bytes(&self) -> Option<usize> {
-        None
+impl Queued for SessionListChange {
+    type Output = Self;
+
+    fn into_output(self) -> Self {
+        self
     }
+}
+
+pub(super) async fn clone_event(event: Arc<Event>) -> Result<Event> {
+    match Arc::try_unwrap(event) {
+        Ok(event) => Ok(event),
+        Err(event)
+            if matches!(
+                event_resident_bytes_bounded(&event, INLINE_CLONE_BYTES, 128),
+                Ok(Some(_))
+            ) =>
+        {
+            Ok(Arc::unwrap_or_clone(event))
+        }
+        Err(event) => copy(move || Arc::unwrap_or_clone(event)).await,
+    }
+}
+
+async fn copy<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    let permit = CLONE_WORKERS
+        .acquire()
+        .await
+        .expect("session clone pool stays open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| error(ErrorKind::Internal, "session event copy failed"))
 }
 
 #[derive(Default)]
@@ -98,28 +144,22 @@ impl Drop for QueueReservation {
     }
 }
 
-async fn take_item<T: Clone + Send + Sync + 'static>(item: Item<T>) -> Result<T> {
+async fn take_item<T: Queued>(item: Item<T>) -> Result<T::Output> {
     let Item {
         value,
         resident_bytes,
         _charge,
     } = item;
-    match Arc::try_unwrap(value) {
-        Ok(value) => Ok(value),
-        Err(value) if resident_bytes <= INLINE_CLONE_BYTES => Ok(Arc::unwrap_or_clone(value)),
-        Err(value) => {
-            let permit = CLONE_WORKERS
-                .acquire()
-                .await
-                .expect("session clone pool stays open");
-            tokio::task::spawn_blocking(move || {
-                let (_permit, _charge) = (permit, _charge);
-                Arc::unwrap_or_clone(value)
-            })
-            .await
-            .map_err(|_| error(ErrorKind::Internal, "session event copy failed"))
-        }
+    if resident_bytes <= INLINE_CLONE_BYTES
+        || (Arc::strong_count(&value) == 1 && value.owns_payload())
+    {
+        return Ok(Arc::unwrap_or_clone(value).into_output());
     }
+    copy(move || {
+        let _charge = _charge;
+        Arc::unwrap_or_clone(value).into_output()
+    })
+    .await
 }
 
 struct Subscriber<T, F> {
@@ -160,12 +200,12 @@ impl<T, F> Drop for Registration<T, F> {
     }
 }
 
-impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
+impl<T: Queued, F: Send + 'static> Hub<T, F> {
     pub(super) fn subscribe(
         &self,
         filter: F,
         cancel: CancellationToken,
-    ) -> Result<ResultStream<T>> {
+    ) -> Result<ResultStream<T::Output>> {
         let mut members = self.members.lock().unwrap();
         members.retain(|_, member| !member.cancel.is_cancelled());
         if members.len() == SUBSCRIBERS {
@@ -214,11 +254,15 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
     }
 
     pub(super) fn has_subscribers(&self) -> bool {
+        self.has_recipient(|_| true)
+    }
+
+    pub(super) fn has_recipient(&self, accepts: impl Fn(&F) -> bool) -> bool {
         self.members
             .lock()
             .unwrap()
             .values()
-            .any(|member| !member.cancel.is_cancelled())
+            .any(|member| !member.cancel.is_cancelled() && accepts(&member.filter))
     }
 
     pub(super) fn publish(
@@ -226,10 +270,7 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         value: T,
         size: impl FnOnce(&T) -> usize,
         accepts: impl Fn(&F) -> bool,
-    ) -> u64
-    where
-        T: QueueCharge,
-    {
+    ) -> u64 {
         let _publication = self.publishing.lock().unwrap();
         let recipients: Vec<_> = self
             .members
@@ -243,7 +284,7 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         if recipients.is_empty() {
             return 0;
         }
-        let size = value.event_bytes().unwrap_or_else(|| size(&value));
+        let size = size(&value);
         let value = Arc::new(value);
         let mut members = self.members.lock().unwrap();
         let mut rejected = 0;
@@ -277,10 +318,19 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         rejected
     }
 
+    pub(super) fn retire_matching(&self, accepts: impl Fn(&F) -> bool) {
+        self.members.lock().unwrap().retain(|_, member| {
+            if accepts(&member.filter) {
+                member.budget.lagged.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(super) fn retire_lagged(&self) {
-        for (_, member) in self.members.lock().unwrap().drain() {
-            member.budget.lagged.store(true, Ordering::Release);
-        }
+        self.retire_matching(|_| true);
     }
 
     pub(super) fn close(&self) {

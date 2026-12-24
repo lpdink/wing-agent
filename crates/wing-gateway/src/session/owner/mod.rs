@@ -777,7 +777,7 @@ impl Core {
                 }
             }
             if let Some(stats) = stats {
-                state.lock().unwrap().stats = stats;
+                state.lock().unwrap().stats = Arc::new(stats);
             }
         }
         let live = Arc::new(Live {
@@ -1194,8 +1194,9 @@ impl Sessions {
                 let mut meta = (*original).clone();
                 validate_media(&live, &message, &cancel).await?;
                 let offload = message.content.len() >= 32 * 1024 || !message.media.is_empty();
+                let observed = live.bus.has_recipient(&Audience::Session, "user_message_queued");
                 let prepare = move || {
-                    let view = live::pending_view(&message);
+                    let view = live::pending_view(&message, observed);
                     (message, view, claim)
                 };
                 let (message, view, _claim) = if offload {
@@ -1231,10 +1232,11 @@ impl Sessions {
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue_prepared(message, view);
                         state.touched = std::time::Instant::now();
-                        live.bus.send(
-                            &Audience::Session,
-                            event(live.id(), &request_id, "user_message_queued", queued, false),
-                        );
+                        if let Some(queued) = queued {
+                            live.bus.send_prepared(&Audience::Session, queued);
+                        } else {
+                            live.bus.unobserved("user_message_queued");
+                        }
                     })
                 };
                 if let Err(err) = admitted {
@@ -1373,7 +1375,7 @@ impl Sessions {
                 let agent = projection::tools(&live, &state.settings);
                 let bytes = state
                     .snapshot_bytes(request.replay)
-                    .saturating_add(agent.wire_bytes());
+                    .saturating_add(agent.resident_bytes());
                 let buffer = live::reserve_snapshot(&core.projection_buffers, bytes)?;
                 let stream = live.bus.subscribers.subscribe(
                     Filter {

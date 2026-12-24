@@ -153,12 +153,21 @@ impl AgentView {
         Self::from(tools)
     }
 
-    pub(super) fn wire_bytes(&self) -> usize {
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        match self.charge(&mut budget) {
-            Ok(()) => MAX_SNAPSHOT_BYTES - budget.remaining(),
-            Err(_) => MAX_SNAPSHOT_BYTES + 1,
-        }
+    pub(super) fn resident_bytes(&self) -> usize {
+        let tools = self.tools.iter().map(|tool| 32 + tool.len()).sum::<usize>();
+        self.resources.as_ref().map_or(tools, |resources| {
+            tools
+                .saturating_add(resources.system_prompt.len())
+                .saturating_add(resources.skills_info.len())
+                .saturating_add(
+                    resources
+                        .skills
+                        .iter()
+                        .chain(resources.rules.iter())
+                        .map(|entry| 32 + entry.len())
+                        .sum::<usize>(),
+                )
+        })
     }
 
     fn charge(&self, budget: &mut JsonBudget) -> std::io::Result<()> {
@@ -252,13 +261,13 @@ pub(super) struct Snapshot {
     status: SessionStatus,
     started: Option<String>,
     asks: Vec<String>,
-    assistant: Option<Arc<Document>>,
+    assistant: Option<Arc<super::live::AssistantDraft>>,
     reasoning: super::live::StreamText,
     text: super::live::StreamText,
-    uncommitted_tools: Vec<Arc<Document>>,
+    uncommitted_tools: Vec<(Arc<str>, super::live::ToolDraft)>,
     timings: Document,
     pending: Vec<Arc<Document>>,
-    stats: Document,
+    stats: Arc<Document>,
     pub(super) usage: Document,
 }
 
@@ -307,7 +316,11 @@ impl Snapshot {
             cut.assistant = state.assistant.clone();
             cut.reasoning.clone_from(&state.reasoning);
             cut.text.clone_from(&state.text);
-            cut.uncommitted_tools = state.tools.values().cloned().collect();
+            cut.uncommitted_tools = state
+                .tools
+                .iter()
+                .map(|(id, draft)| (id.clone(), draft.clone()))
+                .collect();
             cut.timings = state.timing_snapshot();
             cut.pending = state
                 .pending
@@ -467,11 +480,15 @@ impl Snapshot {
     }
 
     fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
-        let assistant = self
-            .assistant
-            .as_deref()
-            .filter(|draft| !represented_in_history(draft, chain));
-        let mut message = assistant.map(history::message).or_else(|| {
+        let assistant = self.assistant.as_ref().map(|draft| {
+            object(json!({"role":"assistant", "content_blocks":draft.event.fields.get("content_blocks"),
+                "ts":draft.event.fields.get("ts")}))
+        }).filter(|draft| !represented_in_history(draft, chain));
+        let mut message = assistant.as_ref().map(|draft| {
+            let mut message = history::message(draft);
+            message.shift_remove("ts");
+            message
+        }).or_else(|| {
             (!self.text.is_empty() || !self.reasoning.is_empty()).then(|| {
                 history::message(&object(json!({
                     "role":"assistant", "content":self.text.materialize(), "reasoning_content":self.reasoning.materialize(),
@@ -479,10 +496,7 @@ impl Snapshot {
             })
         });
         let mut pending = Vec::new();
-        for tool in &self.uncommitted_tools {
-            let Some(call) = str_field(tool, "tool_call_id") else {
-                continue;
-            };
+        for (call, tool) in &self.uncommitted_tools {
             if message
                 .as_ref()
                 .and_then(|draft| draft.get("tool_calls"))
@@ -495,21 +509,13 @@ impl Snapshot {
             {
                 continue;
             }
-            let arguments = tool
-                .get("tool_args")
-                .and_then(Value::as_object)
-                .cloned()
-                .or_else(|| {
-                    if tool.get("is_final").and_then(Value::as_bool) != Some(true)
-                        && !self.timings.contains_key(call)
-                    {
-                        return None;
-                    }
-                    str_field(tool, "args_fragment")
-                        .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
-                });
+            let arguments = tool.arguments().cloned().or_else(|| {
+                (tool.is_final || self.timings.contains_key(call.as_ref()))
+                    .then(|| serde_json::from_str::<Document>(&tool.fragment.materialize()).ok())
+                    .flatten()
+            });
             let Some(arguments) = arguments else {
-                pending.push(object(json!({"tool_call_id":call,"tool_name":tool.get("tool_name"),"args_fragment":tool.get("args_fragment")})));
+                pending.push(object(json!({"tool_call_id":call.as_ref(),"tool_name":tool.name(),"args_fragment":tool.fragment.materialize()})));
                 continue;
             };
             let draft = message.get_or_insert_with(|| {
@@ -519,7 +525,7 @@ impl Snapshot {
                 .entry("tool_calls")
                 .or_insert_with(|| Value::Array(Vec::new()));
             if let Some(calls) = calls.as_array_mut() {
-                calls.push(json!({"id":call,"name":tool.get("tool_name"),"arguments":arguments}));
+                calls.push(json!({"id":call.as_ref(),"name":tool.name(),"arguments":arguments}));
             }
         }
         (message, pending)
@@ -599,16 +605,18 @@ impl Snapshot {
                     budget.charge(message.as_ref())?;
                     budget.spend(1)?;
                 }
-                for tool in &self.uncommitted_tools {
-                    budget.charge(tool.as_ref())?;
-                    budget.spend(1)?;
+                for (id, tool) in &self.uncommitted_tools {
+                    budget.spend(tool.fragment.wire_bytes().saturating_add(64))?;
+                    budget.charge(&(id.as_ref(), tool.name(), tool.arguments()))?;
                 }
                 budget.spend(self.reasoning.wire_bytes() + self.text.wire_bytes() + 4)?;
                 budget.charge(&(
-                    self.assistant.as_deref(),
+                    self.assistant
+                        .as_ref()
+                        .and_then(|draft| draft.event.fields.get("content_blocks")),
                     &self.timings,
                     &self.usage,
-                    &self.stats,
+                    self.stats.as_ref(),
                 ))
             })
             .map_err(|_| projection_size())?;
@@ -692,8 +700,9 @@ impl Snapshot {
     }
 
     pub(super) fn recompute_stats(&mut self) -> Document {
-        self.stats = cold_stats(&self.history, self.tip.clone());
-        self.stats.clone()
+        let stats = cold_stats(&self.history, self.tip.clone());
+        self.stats = Arc::new(stats.clone());
+        stats
     }
 
     pub(super) fn rewind(

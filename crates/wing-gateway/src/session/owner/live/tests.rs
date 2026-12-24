@@ -193,14 +193,19 @@ fn stream_snapshots_keep_large_chunks_and_the_original_byte_count() {
     let small = "start\"\n";
     let large = "雪\r".repeat(STREAM_CHUNK_BYTES);
     let mut draft = StreamText::default();
-    draft.append(small, None, json_string_bytes(small));
-    draft.append(
-        &large,
-        Some(Arc::from(large.as_str())),
-        json_string_bytes(&large),
-    );
+    let text = |value| {
+        Arc::new(event(
+            "sid",
+            "request",
+            "text",
+            object(json!({"content":value})),
+            false,
+        ))
+    };
+    draft.append_event(&text(small), "content");
+    draft.append_event(&text(large.as_str()), "content");
     let snapshot = draft.clone();
-    draft.append("later", None, json_string_bytes("later"));
+    draft.append_event(&text("later"), "content");
     let prior = format!("{small}{large}");
     assert_eq!(snapshot.materialize(), prior);
     assert_eq!(
@@ -208,4 +213,238 @@ fn stream_snapshots_keep_large_chunks_and_the_original_byte_count() {
         serde_json::to_vec(&prior).unwrap().len()
     );
     assert_eq!(draft.materialize(), format!("{prior}later"));
+}
+
+struct NoWake;
+
+#[async_trait]
+impl WakeEvents for NoWake {
+    async fn accept(
+        &self,
+        _: crate::boundary::services::WakeSignal,
+        _: &CancellationToken,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn cancel_for_session(&self, _: &str, _: &CancellationToken) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+fn pressure_bus(id: &str, workers: Arc<EventWorkers>) -> (Arc<Bus>, mpsc::Receiver<WakeHandoff>) {
+    let (wake, receiver) = mpsc::channel(4);
+    let state = state();
+    let cancel = CancellationToken::new();
+    state.lock().unwrap().active = Some(Active {
+        tool_epoch: cancel.child_token(),
+        cancel,
+        finished: CancellationToken::new(),
+        started: String::new(),
+        request: "running".into(),
+        dropped: Vec::new(),
+        interrupted: false,
+        interrupt_reported: false,
+        steer_terminal_error: None,
+        finishing: false,
+    });
+    (
+        Arc::new(Bus {
+            subscribers: Hub::default(),
+            state,
+            list: Arc::default(),
+            id: id.into(),
+            wake,
+            wake_events: Arc::new(NoWake),
+            ops: None,
+            database: None,
+            control: OnceLock::new(),
+            wake_rejection: Arc::default(),
+            done_loss: None,
+            projection_buffers: Arc::new(Semaphore::new(16 * 1024 * 1024)),
+            ask_epoch: Mutex::default(),
+            event_workers: workers,
+        }),
+        receiver,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
+    use futures_util::StreamExt;
+    let workers = Arc::new(EventWorkers::new());
+    let mut jobs = Vec::new();
+    let mut releases = Vec::new();
+    for _ in 0..2 {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, finish) = std::sync::mpsc::channel();
+        let workers = workers.clone();
+        jobs.push(tokio::spawn(async move {
+            workers.run(move || {
+                started.send(()).unwrap();
+                finish.recv_timeout(Duration::from_secs(4)).unwrap();
+            })
+        }));
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        releases.push(release);
+    }
+    let (large_tool, _) = pressure_bus("large-tool", workers.clone());
+    let waiting = tokio::spawn(async move {
+        let args = json!({"tree":vec![json!({"key":[1, 2, 3]}); 4096]});
+        large_tool
+            .publish(
+                Audience::Session,
+                event(
+                    "large-tool",
+                    "running",
+                    "tool_call",
+                    object(json!({"tool_call_id":"busy", "tool_name":"Remote", "tool_args":args})),
+                    false,
+                ),
+            )
+            .unwrap();
+        let state = large_tool.state.lock().unwrap();
+        assert_eq!(
+            state.tools.get("busy").unwrap().arguments(),
+            args.as_object()
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while workers.waiters.available_permits() == 16 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (bus, mut wake) = pressure_bus("third", workers.clone());
+    let cancel = CancellationToken::new();
+    let mut existing = bus
+        .subscribers
+        .subscribe(
+            Filter {
+                client_id: "existing".into(),
+                kinds: None,
+            },
+            cancel.child_token(),
+        )
+        .unwrap();
+    let (one, _) = pressure_bus("large-text", workers.clone());
+    let producer = tokio::spawn(async move {
+        let emit = |kind, data| {
+            bus.publish(
+                Audience::Session,
+                event("third", "running", kind, object(data), false),
+            )
+        };
+        let args = json!({"color":"blue", "count":3});
+        emit(
+            "assistant_turn",
+            json!({"content_blocks":[{"type":"text","text":"Choose"},
+            {"type":"tool_use","name":"AskUserQuestion","id":"choice","input":args}]}),
+        )
+        .unwrap();
+        emit(
+            "tool_call",
+            json!({"tool_call_id":"choice","tool_name":"AskUserQuestion","tool_args":args}),
+        )
+        .unwrap();
+        emit(
+            "ask",
+            json!({"tool_call_id":"choice","questions":[{"question":"Choose?"}]}),
+        )
+        .unwrap();
+        let reply = "abc\"雪".repeat(100_000);
+        one.publish(
+            Audience::Session,
+            event(
+                "large-text",
+                "running",
+                "text",
+                object(json!({"content":reply})),
+                false,
+            ),
+        )
+        .unwrap();
+        assert_eq!(one.state.lock().unwrap().text.materialize(), reply);
+        let state = bus.state.lock().unwrap();
+        let snapshot = Snapshot::capture_replay(&state, &CancellationToken::new()).unwrap();
+        let events = snapshot
+            .checked_initial(
+                "third",
+                &AgentView::default(),
+                true,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(events[0].fields["status"], "waiting");
+        assert_eq!(
+            events[0].fields["uncommitted"]["tool_calls"][0]["arguments"],
+            args
+        );
+        assert_eq!(events[0].fields["uncommitted"]["content"], "Choose");
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), producer).await;
+    for release in releases {
+        release.send(()).unwrap();
+    }
+    result.unwrap().unwrap();
+    for job in jobs {
+        job.await.unwrap().unwrap();
+    }
+    waiting.await.unwrap();
+    for kind in ["assistant_turn", "tool_call", "ask"] {
+        let Delivery::Event(event) = existing.next().await.unwrap().unwrap() else {
+            panic!("expected live event");
+        };
+        assert_eq!(event.kind, kind);
+    }
+    assert_eq!(
+        wake.try_recv().unwrap().event.fields["tool_call_id"],
+        "choice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_event_work_admission_failure_does_not_poison_the_cut() {
+    let workers = Arc::new(EventWorkers::new());
+    let (bus, _) = pressure_bus("busy", workers.clone());
+    let _running = workers.slots.try_acquire_many(2).unwrap();
+    let _waiting = workers.waiters.try_acquire_many(16).unwrap();
+    let bulk = || object(json!({"tree":vec![json!({"key": [1, 2, 3]}); 512]}));
+    bus.publish(
+        Audience::Session,
+        event("busy", "running", "notice", bulk(), false),
+    )
+    .unwrap();
+    let _sink = bus
+        .subscribers
+        .subscribe(
+            Filter {
+                client_id: "observing".into(),
+                kinds: None,
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let failure = bus
+        .publish(
+            Audience::Session,
+            event(
+                "busy",
+                "running",
+                "tool_call",
+                object(json!({
+                    "tool_call_id":"large", "tool_name":"test", "tool_args":bulk(),
+                })),
+                false,
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Overloaded);
+    assert!(
+        Snapshot::capture_replay(&bus.state.lock().unwrap(), &CancellationToken::new()).is_ok()
+    );
 }

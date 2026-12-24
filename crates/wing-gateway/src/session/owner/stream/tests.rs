@@ -6,7 +6,7 @@ use crate::session::owner::{live::event, metadata::object};
 
 #[tokio::test]
 async fn session_stream_allows_one_frameable_large_event_but_limits_backlog() {
-    let hub = Hub::<Delivery, ()>::default();
+    let hub = Hub::<Publication, ()>::default();
     let mut quick = hub.subscribe((), CancellationToken::new()).unwrap();
     let mut paused = hub.subscribe((), CancellationToken::new()).unwrap();
     let publish = |kind, text: String| {
@@ -17,11 +17,7 @@ async fn session_stream_allows_one_frameable_large_event_but_limits_backlog() {
             object(json!({"content":text})),
             false,
         );
-        hub.publish(
-            Delivery::Event(value),
-            |_| panic!("live events have measured charge"),
-            |_| true,
-        );
+        hub.publish(Publication::measure(value), Publication::size, |_| true);
     };
     publish("delivered", String::new());
     publish("text", "x".repeat(QUEUE_BYTES));

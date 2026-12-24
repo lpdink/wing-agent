@@ -20,7 +20,7 @@ use crate::boundary::{
     },
     event::{Audience, Event, EventSink},
     message::{InboundMessage, MessageSender},
-    services::{WakeEvents, WakeSessionState, WakeSignal},
+    services::{WakeEvents, WakeSessionState},
     session::SessionStatus,
     storage::{HistoryLog, SessionFiles},
 };
@@ -32,7 +32,10 @@ use super::{
     projection::{AgentView, MaterializedRefresh, Snapshot},
     stream::Hub,
 };
-use crate::session::api::SessionListChange;
+use crate::session::{
+    api::SessionListChange,
+    http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes, event_resident_bytes_bounded},
+};
 
 const INBOX_ITEMS: usize = 64;
 // A valid 16 MiB HTTP envelope can contain nearly that much ordinary input.
@@ -44,7 +47,10 @@ const RECENT_IDS: usize = 1024;
 const SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 const TOOL_TIMING_ITEMS: usize = 256;
-static TOOL_SNAPSHOT_WORKERS: Semaphore = Semaphore::const_new(2);
+const INLINE_EVENT_VISITS: usize = 128;
+const INLINE_SNAPSHOT_BYTES: usize = 16 * 1024;
+const EVENT_WORK_TIMEOUT: Duration = Duration::from_secs(2);
+static EVENT_WORKERS: LazyLock<Arc<EventWorkers>> = LazyLock::new(|| Arc::new(EventWorkers::new()));
 pub(super) const UNCONFIRMED_TURN: &str = "error_during_execution";
 
 pub(super) type ListHub = Hub<SessionListChange, ()>;
@@ -81,13 +87,13 @@ pub(super) struct State {
     pub(super) asks: IndexSet<String>,
     pub(super) text: StreamText,
     pub(super) reasoning: StreamText,
-    pub(super) assistant: Option<Arc<Document>>,
+    pub(super) assistant: Option<Arc<AssistantDraft>>,
     live_bytes: usize,
     pub(super) snapshot_overflow: bool,
-    pub(super) tools: IndexMap<String, Arc<Document>>,
+    pub(super) tools: IndexMap<Arc<str>, ToolDraft>,
     pub(super) timings: Document,
     timing_started: IndexMap<String, TimingClock>,
-    pub(super) stats: Document,
+    pub(super) stats: Arc<Document>,
     pub(super) draft_reset: u64,
     pub(super) usage: Document,
     pub(super) dirty: bool,
@@ -194,7 +200,7 @@ impl State {
             tools: IndexMap::new(),
             timings: Document::new(),
             timing_started: IndexMap::new(),
-            stats: Document::new(),
+            stats: Arc::default(),
             draft_reset: 0,
             usage,
             dirty: false,
@@ -216,32 +222,26 @@ impl State {
         }
     }
 
-    fn observe_tool(&mut self, event: &Event, bytes: usize, args: Option<Value>) {
-        let Some(id) = str_field(&event.fields, "tool_call_id") else {
-            return;
-        };
-        if !self.reserve_snapshot(bytes) {
-            return;
-        }
-        let tool = self
-            .tools
-            .entry(id.into())
-            .or_insert_with(|| Arc::new(object(json!({"tool_call_id":id, "args_fragment":""}))));
-        let tool = Arc::make_mut(tool);
-        if let Some(name) = str_field(&event.fields, "tool_name") {
-            tool.insert("tool_name".into(), name.into());
-        }
-        if let Some(chunk) = str_field(&event.fields, "args_fragment")
-            && let Some(Value::String(fragment)) = tool.get_mut("args_fragment")
+    fn observe_tool(&mut self, event: &Arc<Event>, id: Arc<str>, bytes: usize) {
+        if self
+            .assistant
+            .as_ref()
+            .is_some_and(|draft| draft.tools.contains(&id))
+            || !self.reserve_snapshot(bytes)
         {
-            fragment.push_str(chunk);
+            return;
         }
+        let draft = self.tools.entry(id).or_default();
+        if str_field(&event.fields, "tool_name").is_some() {
+            draft.name = Some(event.clone());
+        }
+        draft.fragment.append_event(event, "args_fragment");
         if event.fields.get("is_final") == Some(&Value::Bool(true)) {
-            tool.insert("is_final".into(), true.into());
+            draft.is_final = true;
         }
-        if let Some(args) = args {
-            tool.insert("tool_args".into(), args);
-            tool.insert("is_final".into(), true.into());
+        if event.fields.get("tool_args").is_some_and(Value::is_object) {
+            draft.args = Some(event.clone());
+            draft.is_final = true;
         }
     }
 
@@ -345,16 +345,16 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn enqueue(&mut self, message: InboundMessage) -> Document {
-        let view = pending_view(&message);
-        self.enqueue_prepared(message, view)
+    pub(super) fn enqueue(&mut self, message: InboundMessage) {
+        let view = pending_view(&message, false);
+        self.enqueue_prepared(message, view);
     }
 
     pub(super) fn enqueue_prepared(
         &mut self,
         message: InboundMessage,
         view: PendingView,
-    ) -> Document {
+    ) -> Option<Publication> {
         let id = message.context.request_id.clone();
         let mut charge = self
             .input_reservations
@@ -433,26 +433,6 @@ impl State {
             self.remove_pending(id);
         }
         dropped
-    }
-
-    fn needs_tool_draft(&self, request: &str) -> bool {
-        self.assistant.is_none()
-            && self
-                .active
-                .as_ref()
-                .is_some_and(|active| active.request == request)
-    }
-
-    fn install_tool_draft(&mut self, draft: Document) {
-        if let Some(blocks) = draft.get("content_blocks").and_then(Value::as_array) {
-            for id in blocks
-                .iter()
-                .filter_map(|block| block.get("id").and_then(Value::as_str))
-            {
-                self.tools.shift_remove(id);
-            }
-        }
-        self.assistant = Some(Arc::new(draft));
     }
 
     fn remove_timing(&mut self, id: &str) {
@@ -561,12 +541,53 @@ impl State {
     }
 }
 
+pub(super) struct AssistantDraft {
+    pub(super) event: Arc<Event>,
+    tools: BTreeSet<Arc<str>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ToolDraft {
+    name: Option<Arc<Event>>,
+    pub(super) fragment: StreamText,
+    args: Option<Arc<Event>>,
+    pub(super) is_final: bool,
+}
+
+impl ToolDraft {
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name
+            .as_ref()
+            .and_then(|event| str_field(&event.fields, "tool_name"))
+    }
+
+    pub(super) fn arguments(&self) -> Option<&Document> {
+        self.args
+            .as_ref()
+            .and_then(|event| event.fields.get("tool_args")?.as_object())
+    }
+}
+
+#[derive(Clone)]
+enum TextChunk {
+    Text(Arc<str>),
+    Event(Arc<Event>, &'static str),
+}
+
+impl TextChunk {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Event(event, field) => str_field(&event.fields, field).unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct StreamText {
-    chunks: Vec<Arc<str>>,
+    chunks: Vec<TextChunk>,
     tail: String,
     bytes: usize,
-    escaped_bytes: usize,
 }
 
 impl StreamText {
@@ -578,31 +599,47 @@ impl StreamText {
         self.bytes == 0
     }
 
+    fn parts(&self) -> impl Iterator<Item = &str> {
+        self.chunks
+            .iter()
+            .map(TextChunk::as_str)
+            .chain(std::iter::once(self.tail.as_str()))
+    }
+
     pub(super) fn wire_bytes(&self) -> usize {
-        self.escaped_bytes + 2
+        2 + self
+            .parts()
+            .map(|text| json_string_bytes(text) - 2)
+            .sum::<usize>()
     }
 
     pub(super) fn materialize(&self) -> String {
         let mut value = String::with_capacity(self.bytes);
-        for chunk in &self.chunks {
-            value.push_str(chunk);
+        for part in self.parts() {
+            value.push_str(part);
         }
-        value.push_str(&self.tail);
         value
     }
 
-    pub(super) fn append(&mut self, delta: &str, shared: Option<Arc<str>>, wire_bytes: usize) {
-        self.bytes += delta.len();
-        self.escaped_bytes += wire_bytes - 2;
-        if let Some(shared) = shared {
-            if !self.tail.is_empty() {
-                self.chunks.push(Arc::from(std::mem::take(&mut self.tail)));
-            }
-            self.chunks.push(shared);
+    fn seal_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks
+                .push(TextChunk::Text(Arc::from(std::mem::take(&mut self.tail))));
+        }
+    }
+
+    pub(super) fn append_event(&mut self, event: &Arc<Event>, field: &'static str) {
+        let Some(text) = str_field(&event.fields, field) else {
+            return;
+        };
+        self.bytes += text.len();
+        if text.len() >= STREAM_CHUNK_BYTES {
+            self.seal_tail();
+            self.chunks.push(TextChunk::Event(event.clone(), field));
         } else {
-            self.tail.push_str(delta);
+            self.tail.push_str(text);
             if self.tail.len() >= STREAM_CHUNK_BYTES {
-                self.chunks.push(Arc::from(std::mem::take(&mut self.tail)));
+                self.seal_tail();
             }
         }
     }
@@ -616,11 +653,11 @@ pub(super) struct InputCharge {
 
 pub(super) struct PendingView {
     snapshot: Arc<Document>,
-    event: Document,
+    event: Option<Publication>,
     wire_bytes: usize,
 }
 
-pub(super) fn pending_view(message: &InboundMessage) -> PendingView {
+pub(super) fn pending_view(message: &InboundMessage, observed: bool) -> PendingView {
     let sender = match message.sender.unwrap_or(MessageSender::User) {
         MessageSender::User => "user",
         MessageSender::Agent => "agent",
@@ -633,10 +670,19 @@ pub(super) fn pending_view(message: &InboundMessage) -> PendingView {
         json!({"origin_request_id":message.context.request_id,"content":message.content,
         "media":message.media,"origin_session_id":message.origin_session_id,"sender":sender}),
     );
+    let event = observed.then(|| {
+        Publication::measure(event(
+            &message.context.session_id,
+            &message.context.request_id,
+            "user_message_queued",
+            view.clone(),
+            false,
+        ))
+    });
     PendingView {
         wire_bytes: document_size(&view),
-        snapshot: Arc::new(view.clone()),
-        event: view,
+        snapshot: Arc::new(view),
+        event,
     }
 }
 
@@ -838,17 +884,35 @@ impl Drop for Batch {
     }
 }
 
-#[derive(Clone)]
 pub(super) enum Delivery {
     Event(Event),
     Refresh(Arc<Refresh>),
 }
 
-impl Delivery {
-    fn size(&self) -> usize {
+#[derive(Clone)]
+pub(super) enum Publication {
+    Event(Arc<Event>, usize),
+    Refresh(Arc<Refresh>),
+}
+
+impl Publication {
+    pub(super) fn measure(event: Event) -> Self {
+        let bytes = event_resident_bytes(&event, MAX_RESIDENT_EVENT_BYTES)
+            .unwrap_or(MAX_RESIDENT_EVENT_BYTES + 1);
+        Self::Event(Arc::new(event), bytes)
+    }
+
+    pub(super) fn size(&self) -> usize {
         match self {
-            Self::Event(_) => 0,
+            Self::Event(_, bytes) => *bytes,
             Self::Refresh(refresh) => refresh.bytes,
+        }
+    }
+
+    fn kind(&self) -> &str {
+        match self {
+            Self::Event(event, _) => &event.kind,
+            Self::Refresh(refresh) => &refresh.event.kind,
         }
     }
 }
@@ -866,12 +930,12 @@ pub(super) struct Refresh {
 type Control = Arc<Mutex<super::native::InstalledControl>>;
 
 pub(super) struct WakeHandoff {
-    signal: WakeSignal,
+    event: Arc<Event>,
     ask_epoch: Option<CancellationToken>,
 }
 
 pub(super) struct Bus {
-    pub(super) subscribers: Hub<Delivery, Filter>,
+    pub(super) subscribers: Hub<Publication, Filter>,
     state: Arc<Mutex<State>>,
     list: Arc<ListHub>,
     id: String,
@@ -884,6 +948,7 @@ pub(super) struct Bus {
     done_loss: Option<Arc<OnceLock<super::native::DoneLossReporter>>>,
     projection_buffers: Arc<Semaphore>,
     ask_epoch: Mutex<CancellationToken>,
+    event_workers: Arc<EventWorkers>,
 }
 
 pub(super) fn changed(hub: &ListHub, id: &str) {
@@ -896,8 +961,52 @@ pub(super) fn changed(hub: &ListHub, id: &str) {
 
 impl Bus {
     pub(super) fn send(&self, audience: &Audience, event: Event) {
-        let kind = event.kind.clone();
-        self.send_delivery(audience, &kind, Delivery::Event(event));
+        self.send_shared(audience, Arc::new(event));
+    }
+
+    fn send_shared(&self, audience: &Audience, event: Arc<Event>) {
+        if !self.has_recipient(audience, &event.kind) {
+            self.unobserved(&event.kind);
+            return;
+        }
+        match self.measure_delivery(&event) {
+            Ok(bytes) => self.send_prepared(audience, Publication::Event(event, bytes)),
+            Err(err) => {
+                tracing::warn!(session_id = self.id, kind = event.kind, %err, "event preparation is overloaded");
+                self.subscribers
+                    .retire_matching(|filter| Self::accepts(filter, audience, &event.kind));
+            }
+        }
+    }
+
+    pub(super) fn has_recipient(&self, audience: &Audience, kind: &str) -> bool {
+        self.subscribers
+            .has_recipient(|filter| Self::accepts(filter, audience, kind))
+    }
+
+    fn accepts(filter: &Filter, audience: &Audience, kind: &str) -> bool {
+        match audience {
+            Audience::Session => filter
+                .kinds
+                .as_ref()
+                .is_none_or(|kinds| kinds.contains(kind)),
+            Audience::Client(id) => filter.client_id == *id,
+            Audience::Global => true,
+        }
+    }
+
+    fn measure_delivery(&self, event: &Event) -> Result<usize> {
+        let bytes = match event_resident_bytes_bounded(
+            event,
+            MAX_RESIDENT_EVENT_BYTES,
+            INLINE_EVENT_VISITS,
+        ) {
+            Ok(bytes) => bytes,
+            Err(()) => self
+                .event_workers
+                .run(|| event_resident_bytes(event, MAX_RESIDENT_EVENT_BYTES))?,
+        };
+        Ok(bytes.unwrap_or(MAX_RESIDENT_EVENT_BYTES + 1))
     }
 
     pub(super) fn install_control(&self, control: super::native::InstalledControl) -> Control {
@@ -906,7 +1015,7 @@ impl Bus {
     }
 
     pub(super) fn refresh(&self, audience: &Audience, state: &State, event: Event) {
-        if !self.subscribers.has_subscribers() {
+        if !self.has_recipient(audience, &event.kind) {
             return;
         }
         let agent = self.control.get().map_or_else(
@@ -915,7 +1024,7 @@ impl Bus {
         );
         let bytes = state
             .snapshot_bytes(true)
-            .saturating_add(agent.wire_bytes());
+            .saturating_add(agent.resident_bytes());
         let Ok(buffer) = reserve_snapshot(&self.projection_buffers, bytes) else {
             self.subscribers.retire_lagged();
             return;
@@ -929,73 +1038,72 @@ impl Bus {
             _buffer: buffer,
             _history: state.history.pin(state.tip.as_deref()),
         });
-        self.send_delivery(
-            audience,
-            "session_history_refreshed",
-            Delivery::Refresh(refresh),
-        );
+        self.send_prepared(audience, Publication::Refresh(refresh));
     }
 
-    fn prepare_tool_snapshot(&self, event: &Event) -> Option<ToolSnapshot> {
-        let control = {
-            let state = self.state.lock().unwrap();
-            if state.snapshot_overflow {
-                return None;
-            }
-            (matches!(event.kind.as_str(), "tool_call" | "ask")
-                && state.needs_tool_draft(&event.request_id))
-            .then(|| {
-                self.control
-                    .get()
-                    .map(|control| control.lock().unwrap().port.clone())
-            })
-            .flatten()
-        };
-        let heavy = control.is_some()
-            || event.fields.contains_key("tool_args")
-            || str_field(&event.fields, "args_fragment")
-                .is_some_and(|fragment| fragment.len() >= 64 * 1024);
-        let prepare = || {
-            let bytes = document_size(&event.fields);
-            let args = event
-                .fields
-                .get("tool_args")
-                .filter(|value| bytes <= SNAPSHOT_BYTES && value.is_object())
-                .cloned();
-            let draft = control
-                .and_then(|port| terminals::tool_draft(port.live_snapshot().blocks))
-                .map(|draft| (document_size(&draft), draft));
-            Some(ToolSnapshot { bytes, args, draft })
-        };
-        if heavy
-            && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-            })
-        {
-            let _worker = TOOL_SNAPSHOT_WORKERS.try_acquire().ok()?;
-            tokio::task::block_in_place(prepare)
-        } else {
-            prepare()
-        }
-    }
-
-    fn send_delivery(&self, audience: &Audience, kind: &str, delivery: Delivery) {
+    pub(super) fn send_prepared(&self, audience: &Audience, publication: Publication) {
+        let kind = publication.kind().to_owned();
         let started = Instant::now();
+        let rejected = self
+            .subscribers
+            .publish(publication, Publication::size, |filter| {
+                Self::accepts(filter, audience, &kind)
+            });
+        self.observe_publication(&kind, started, rejected);
+    }
+
+    pub(super) fn unobserved(&self, kind: &str) {
+        self.observe_publication(kind, Instant::now(), 0);
+    }
+
+    fn observe_publication(&self, kind: &str, started: Instant, rejected: u64) {
         if let Some(ops) = &self.ops {
             ops.metrics.event_published(kind);
-        }
-        let rejected =
-            self.subscribers
-                .publish(delivery, Delivery::size, |filter| match audience {
-                    Audience::Session => filter
-                        .kinds
-                        .as_ref()
-                        .is_none_or(|kinds| kinds.contains(kind)),
-                    Audience::Client(id) => filter.client_id == *id,
-                    Audience::Global => true,
-                });
-        if let Some(ops) = &self.ops {
             ops.metrics.event_fanout(started.elapsed(), rejected);
+        }
+    }
+}
+
+struct EventWorkers {
+    slots: Semaphore,
+    waiters: Semaphore,
+}
+
+impl EventWorkers {
+    fn new() -> Self {
+        Self {
+            slots: Semaphore::new(2),
+            waiters: Semaphore::new(16),
+        }
+    }
+
+    fn run<T: Send>(&self, work: impl FnOnce() -> T + Send) -> Result<T> {
+        let overloaded = || error(ErrorKind::Overloaded, "session event preparation is busy");
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                if let Ok(_slot) = self.slots.try_acquire() {
+                    return Ok(tokio::task::block_in_place(work));
+                }
+                let _waiting = self.waiters.try_acquire().map_err(|_| overloaded())?;
+                tokio::task::block_in_place(|| {
+                    let _slot = handle
+                        .block_on(async {
+                            tokio::time::timeout(EVENT_WORK_TIMEOUT, self.slots.acquire()).await
+                        })
+                        .map_err(|_| overloaded())?
+                        .map_err(|_| overloaded())?;
+                    Ok(work())
+                })
+            }
+            Ok(_) => {
+                let _slot = self.slots.try_acquire().map_err(|_| overloaded())?;
+                std::thread::scope(|scope| scope.spawn(work).join())
+                    .map_err(|_| error(ErrorKind::Internal, "session event preparation failed"))
+            }
+            Err(_) => {
+                let _slot = self.slots.try_acquire().map_err(|_| overloaded())?;
+                Ok(work())
+            }
         }
     }
 }
@@ -1050,51 +1158,98 @@ pub(super) fn document_size(doc: &Document) -> usize {
         + 2
 }
 
-struct ToolSnapshot {
-    bytes: usize,
-    args: Option<Value>,
-    draft: Option<(usize, Document)>,
+enum SnapshotChange {
+    None,
+    Tool(Arc<str>, usize),
+    Assistant(Option<(Arc<AssistantDraft>, usize)>),
+    Stats(Arc<Document>),
+}
+
+impl Bus {
+    fn prepare_snapshot(&self, event: &Arc<Event>) -> Result<SnapshotChange> {
+        let prepare = || match event.kind.as_str() {
+            "tool_call" | "tool_call_stream" => str_field(&event.fields, "tool_call_id")
+                .map(|id| SnapshotChange::Tool(Arc::from(id), document_size(&event.fields)))
+                .unwrap_or(SnapshotChange::None),
+            "assistant_turn" => {
+                let tools: BTreeSet<Arc<str>> = event
+                    .fields
+                    .get("content_blocks")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .filter_map(|block| block.get("id").and_then(Value::as_str).map(Arc::from))
+                    .collect();
+                SnapshotChange::Assistant((!tools.is_empty()).then(|| {
+                    let bytes = document_size(&event.fields);
+                    (
+                        Arc::new(AssistantDraft {
+                            event: event.clone(),
+                            tools,
+                        }),
+                        bytes,
+                    )
+                }))
+            }
+            "context_stats" => SnapshotChange::Stats(Arc::new(event.fields.clone())),
+            _ => SnapshotChange::None,
+        };
+        if !matches!(
+            event.kind.as_str(),
+            "tool_call" | "tool_call_stream" | "assistant_turn" | "context_stats"
+        ) {
+            return Ok(SnapshotChange::None);
+        }
+        if event.kind == "assistant_turn"
+            && event
+                .fields
+                .get("content_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks.len() <= INLINE_EVENT_VISITS
+                        && !blocks.iter().any(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("tool_use")
+                        })
+                })
+        {
+            return Ok(SnapshotChange::Assistant(None));
+        }
+        if matches!(
+            event_resident_bytes_bounded(event, INLINE_SNAPSHOT_BYTES, INLINE_EVENT_VISITS),
+            Ok(Some(_))
+        ) {
+            Ok(prepare())
+        } else {
+            self.event_workers.run(prepare)
+        }
+    }
 }
 
 impl EventSink for Bus {
     fn publish(&self, audience: Audience, mut event: Event) -> Result<()> {
         event.session_id = Some(self.id.clone());
-        let tool_event = matches!(
-            event.kind.as_str(),
-            "tool_call" | "tool_call_stream" | "ask"
-        );
-        let mut tool = tool_event
-            .then(|| self.prepare_tool_snapshot(&event))
-            .flatten();
-        let delta = matches!(event.kind.as_str(), "text" | "reasoning")
-            .then(|| str_field(&event.fields, "content"))
-            .flatten()
-            .filter(|text| text.len() <= SNAPSHOT_BYTES)
-            .map(|text| {
-                let prepare = || {
-                    let shared = (text.len() >= STREAM_CHUNK_BYTES).then(|| Arc::<str>::from(text));
-                    (shared, json_string_bytes(text))
-                };
-                let parallel = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-                    handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                });
-                let prepared = if parallel && text.len() >= STREAM_CHUNK_BYTES {
-                    TOOL_SNAPSHOT_WORKERS.try_acquire().map_or_else(
-                        |_| prepare(),
-                        |_worker| tokio::task::block_in_place(prepare),
-                    )
-                } else {
-                    prepare()
-                };
-                (text, prepared)
-            });
-        let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
-        let mut state = self.state.lock().unwrap();
+        let event = Arc::new(event);
+        let snapshot = self.prepare_snapshot(&event)?;
+        let mut bytes = None;
+        let (mut state, mut ask_epoch) = loop {
+            let epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
+            let state = self.state.lock().unwrap();
+            if bytes.is_some()
+                || event.kind == "llm_call_finished"
+                || !self.has_recipient(&audience, &event.kind)
+            {
+                break (state, epoch);
+            }
+            drop(state);
+            drop(epoch);
+            bytes = Some(self.measure_delivery(&event)?);
+        };
         state.touched = Instant::now();
         state.revision = state.revision.wrapping_add(1);
         if event.kind == "session_history_refreshed" && event.fields.is_empty() {
             state.clear_stream();
-            self.refresh(&audience, &state, event);
+            self.refresh(&audience, &state, Arc::unwrap_or_clone(event));
             return Ok(());
         }
         let status = state.status();
@@ -1127,21 +1282,29 @@ impl EventSink for Bus {
             Some((
                 slot,
                 WakeHandoff {
-                    signal: WakeSignal::Ask(event.clone()),
+                    event: event.clone(),
                     ask_epoch: Some((**epoch).clone()),
                 },
             ))
         } else {
             None
         };
-        if tool_event && tool.is_none() {
-            state.snapshot_overflow = true;
-        }
-        if let Some((bytes, draft)) = tool.as_mut().and_then(|tool| tool.draft.take())
-            && state.needs_tool_draft(&event.request_id)
-            && state.reserve_snapshot(bytes)
-        {
-            state.install_tool_draft(draft);
+        match snapshot {
+            SnapshotChange::None => {}
+            SnapshotChange::Tool(id, bytes) => state.observe_tool(&event, id, bytes),
+            SnapshotChange::Assistant(draft) => {
+                state.clear_stream();
+                if let Some((draft, bytes)) = draft
+                    && state
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.request == event.request_id)
+                    && state.reserve_snapshot(bytes)
+                {
+                    state.assistant = Some(draft);
+                }
+            }
+            SnapshotChange::Stats(stats) => state.stats = stats,
         }
         match event.kind.as_str() {
             "ask_settled" => {
@@ -1154,28 +1317,19 @@ impl EventSink for Bus {
                     state.asks.shift_remove(id);
                 }
             }
-            "text" | "reasoning" => match delta {
-                Some((delta, (shared, wire_bytes))) if state.reserve_snapshot(delta.len()) => {
+            "text" | "reasoning" => {
+                if let Some(delta) = str_field(&event.fields, "content")
+                    && state.reserve_snapshot(delta.len())
+                {
                     let text = if event.kind == "text" {
                         &mut state.text
                     } else {
                         &mut state.reasoning
                     };
-                    text.append(delta, shared, wire_bytes);
-                }
-                _ => {
-                    state.snapshot_overflow |=
-                        event.fields.get("content").is_some_and(Value::is_string)
-                }
-            },
-            "assistant_turn" => state.clear_stream(),
-            "tool_call_stream" | "tool_call" => {
-                if let Some(ToolSnapshot { bytes, args, .. }) = tool {
-                    state.observe_tool(&event, bytes, args);
+                    text.append_event(&event, "content");
                 }
             }
             "tool_execution_timing" => state.observe_timing(&event),
-            "context_stats" => state.stats = event.fields.clone(),
             "user_message_accepted" => {
                 state.count("user_messages", 1);
                 if str_field(&event.fields, "sender") == Some("user") {
@@ -1237,8 +1391,10 @@ impl EventSink for Bus {
                 .is_none_or(|database| database.is_ready());
             ops.observe_agent_event(&event, durable);
         }
-        if event.kind != "llm_call_finished" {
-            self.send(&audience, event);
+        if let Some(bytes) = bytes {
+            self.send_prepared(&audience, Publication::Event(event, bytes));
+        } else if event.kind != "llm_call_finished" {
+            self.unobserved(&event.kind);
         }
         if let Some((slot, signal)) = ask {
             slot.send(signal);
@@ -1316,6 +1472,7 @@ impl Live {
             done_loss: core.native.as_ref().map(|native| native.done_loss.clone()),
             projection_buffers: core.projection_buffers.clone(),
             ask_epoch: Mutex::default(),
+            event_workers: EVENT_WORKERS.clone(),
         })
     }
 
@@ -1528,8 +1685,8 @@ impl Live {
             if let Some(handoff) = signal
                 && let Err(rejected) = self.bus.wake.send(handoff).await
             {
-                if let WakeSignal::TurnResult(result) = rejected.0.signal
-                    && let Some(report) = self.bus.done_loss.as_ref().and_then(|slot| slot.get())
+                let result = rejected.0.event;
+                if let Some(report) = self.bus.done_loss.as_ref().and_then(|slot| slot.get())
                     && let Err(err) = report(&result)
                 {
                     tracing::error!(session_id = self.id(), request_id = result.request_id, %err,
@@ -1618,10 +1775,7 @@ impl Live {
     }
 
     async fn handoff(&self, wake: &dyn WakeEvents, handoff: WakeHandoff) -> Result<()> {
-        let WakeHandoff { signal, ask_epoch } = handoff;
-        let event = match &signal {
-            WakeSignal::Ask(event) | WakeSignal::TurnResult(event) => event,
-        };
+        let WakeHandoff { event, ask_epoch } = handoff;
         let (request_id, kind, uuid) = (
             event.request_id.clone(),
             event.kind.clone(),
@@ -1631,10 +1785,12 @@ impl Live {
         let handoff = async {
             if let Some(epoch) = ask_epoch {
                 let current = || !epoch.is_cancelled();
-                let accept = match signal {
-                    WakeSignal::Ask(event) => wake.accept_ask(event, &self.wake_abort, &current),
-                    WakeSignal::TurnResult(_) => unreachable!(),
+                let event = tokio::select! {
+                    biased;
+                    () = epoch.cancelled() => return Ok(()),
+                    event = super::stream::clone_event(event) => event?,
                 };
+                let accept = wake.accept_ask(event, &self.wake_abort, &current);
                 tokio::pin!(accept);
                 let can_revoke_inflight = self.bus.wake_rejection.get().is_some();
                 let mut started = false;
@@ -1655,8 +1811,12 @@ impl Live {
                     result = admitted => result,
                 };
             }
-            let WakeSignal::TurnResult(event) = signal else {
-                unreachable!()
+            let event = match super::stream::clone_event(event).await {
+                Ok(event) => event,
+                Err(err) => {
+                    self.state.lock().unwrap().wake_pending -= 1;
+                    return Err(err);
+                }
             };
             let mut pending = true;
             let mut transferred = || {
@@ -1882,6 +2042,7 @@ impl Live {
                 .unwrap_or("could not confirm session turn_result");
             terminals::unconfirmed(result, detail)
         };
+        let result = Arc::new(result);
         let subtype = str_field(&result.fields, "subtype").unwrap_or("success");
         let (metadata, usage_revision) = {
             let mut state = self.state.lock().unwrap();
@@ -1922,7 +2083,7 @@ impl Live {
         }
         let (late, interrupted) = self.complete_state(wake_eligible);
         self.report_dropped(&result.request_id, late.clone());
-        self.bus.send(&Audience::Session, result.clone());
+        self.bus.send_shared(&Audience::Session, result.clone());
         if let Some(report) = report {
             self.bus.send(&Audience::Session, report);
         }
@@ -1971,7 +2132,7 @@ impl Live {
             }
         }
         wake_eligible.then_some(WakeHandoff {
-            signal: WakeSignal::TurnResult(result),
+            event: result,
             ask_epoch: None,
         })
     }

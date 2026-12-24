@@ -156,7 +156,16 @@ async fn session_projection_counts_escaped_output_separately_from_source() {
         "no-room".into(),
         (Arc::new(Document::new()), MAX_SNAPSHOT_BYTES),
     );
-    state.text.append("x", None, 3);
+    state.text.append_event(
+        &Arc::new(event(
+            "sid",
+            "request",
+            "text",
+            object(json!({"content":"x"})),
+            false,
+        )),
+        "content",
+    );
     assert_eq!(
         Snapshot::capture_replay(&state, &cancel)
             .err()

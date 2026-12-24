@@ -391,7 +391,7 @@ impl Sessions {
         let (mut snapshot, tools, buffer, history) = {
             let state = live.state.lock().unwrap();
             let tools = projection::tools(&live, &state.settings);
-            let bytes = tools.wire_bytes().saturating_add(if replay {
+            let bytes = tools.resident_bytes().saturating_add(if replay {
                 state.history.replay_bytes(state.tip.as_deref())
             } else {
                 0
@@ -2270,6 +2270,22 @@ impl Core {
         };
         let durable = CancellationToken::new();
         let cancel = if draft.is_some() { &durable } else { cancel };
+        // The caller holds the SID gate, so a new subscriber will take its own cut later.
+        if !live.bus.subscribers.has_subscribers() {
+            if draft.is_some() {
+                let (history, tip) = {
+                    let state = live.state.lock().unwrap();
+                    (state.history.clone(), state.tip.clone())
+                };
+                if let Ok(stats) = self
+                    .project(cancel, move || projection::cold_stats(&history, tip))
+                    .await
+                {
+                    live.state.lock().unwrap().stats = Arc::new(stats);
+                }
+            }
+            return aux_failure.map_or(Ok(draft), Err);
+        }
         for _ in 0..4 {
             let projected = async {
                 let permit = self.read_projection.reserve(cancel)?;
@@ -2297,7 +2313,9 @@ impl Core {
                         let mut snapshot = snapshot;
                         let stats = captured.as_ref().map(|_| snapshot.recompute_stats());
                         Ok((
-                            snapshot.rewind(&id, &request, captured, token)?,
+                            snapshot
+                                .rewind(&id, &request, captured, token)?
+                                .map(super::live::Publication::measure),
                             stats,
                             revision,
                         ))
@@ -2319,10 +2337,10 @@ impl Core {
                 continue;
             }
             if let Some(stats) = stats {
-                state.stats = stats;
+                state.stats = Arc::new(stats);
             }
             for event in events {
-                live.bus.send(&Audience::Session, event);
+                live.bus.send_prepared(&Audience::Session, event);
             }
             return aux_failure.map_or(Ok(draft), Err);
         }
@@ -2433,22 +2451,24 @@ impl Core {
                 .await;
             live.bus.send(&Audience::Session, notice);
             if let Ok(mut stats) = stats {
+                let window = live
+                    .state
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .model
+                    .context_window_tokens;
+                stats.insert("context_window_tokens".into(), window.into());
+                let outbound = super::live::Publication::measure(event(
+                    live.id(),
+                    &context.request_id,
+                    "context_stats",
+                    stats.clone(),
+                    false,
+                ));
                 let mut state = live.state.lock().unwrap();
-                stats.insert(
-                    "context_window_tokens".into(),
-                    state.settings.model.context_window_tokens.into(),
-                );
-                state.stats = stats.clone();
-                live.bus.send(
-                    &Audience::Session,
-                    event(
-                        live.id(),
-                        &context.request_id,
-                        "context_stats",
-                        stats,
-                        false,
-                    ),
-                );
+                state.stats = Arc::new(stats);
+                live.bus.send_prepared(&Audience::Session, outbound);
             }
         }
         {
