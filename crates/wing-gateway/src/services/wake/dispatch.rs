@@ -33,9 +33,18 @@ enum Quiescence {
     WaitingForWake,
 }
 
-pub(super) struct SignalDelivery {
-    parked: Vec<(i64, String)>,
-    content: Arc<str>,
+// A source plans in sequence. Only deliveries from that source to the same target share a receipt dependency.
+type TargetKey = (String, String);
+
+struct TargetTail {
+    sequence: u64,
+    settled: CancellationToken,
+}
+
+enum Preparation {
+    Deferred(Signal),
+    Ready(Signal, String, Vec<(i64, String)>),
+    Finished,
 }
 
 enum ClaimUnavailable {
@@ -67,8 +76,9 @@ impl WakeService {
     ) {
         let mut pending = VecDeque::<(Signal, Option<u64>)>::new();
         let mut active = HashSet::new();
-        let mut processing =
-            FuturesUnordered::<BoxFuture<'_, (String, u64, Option<Signal>)>>::new();
+        let mut preparing = FuturesUnordered::<BoxFuture<'_, (String, u64, Preparation)>>::new();
+        let mut deliveries = FuturesUnordered::new();
+        let mut targets = HashMap::<TargetKey, TargetTail>::new();
         let mut closing = false;
         let mut received_all = false;
         loop {
@@ -83,43 +93,48 @@ impl WakeService {
                     );
                 }
             }
+            let changed = self.activity.changed.notified();
             let revision = self.activity.revision.load(Ordering::Acquire);
             if !closing {
                 while let Some(position) = pending.iter().position(|(signal, deferred)| {
                     !active.contains(&signal.scope.source)
                         && *deferred != Some(revision)
-                        && self.can_resume_signal(signal)
-                        && !pending.iter().any(|(older, _)| {
-                            older.scope.source == signal.scope.source
-                                && older.sequence.number < signal.sequence.number
-                                && older
-                                    .delivery
-                                    .as_ref()
-                                    .is_some_and(|page| !page.parked.is_empty())
-                        })
+                        && (signal.revoked.load(Ordering::Acquire)
+                            || !self.local().archive_preparing(&signal.scope.source))
                 }) {
                     let (signal, _) = pending.remove(position).unwrap();
                     let source = signal.scope.source.clone();
                     active.insert(source.clone());
-                    processing.push(Box::pin(async move {
-                        let deferred = self.dispatch_signal(signal, stop).await;
-                        (source, revision, deferred)
+                    preparing.push(Box::pin(async move {
+                        let preparation = self.prepare_signal(signal, stop).await;
+                        (source, revision, preparation)
                     }));
                 }
             }
-            if processing.is_empty() && received_all {
+            if preparing.is_empty() && deliveries.is_empty() && received_all {
                 return;
             }
             tokio::select! {
                 biased;
                 () = stop.cancelled(), if !closing => {},
-                Some((source, revision, deferred)) = processing.next() => {
+                Some((source, revision, preparation)) = preparing.next() => {
                     active.remove(&source);
-                    if let Some(signal) = deferred {
-                        if closing {
+                    match preparation {
+                        Preparation::Deferred(signal) if !closing => pending.push_back((signal, Some(revision))),
+                        Preparation::Deferred(signal) | Preparation::Ready(signal, ..) if closing => {
                             self.mark_loss_through(signal.scope.clone(), STOPPED_SIGNAL, signal.sequence.number);
-                        } else {
-                            pending.push_back((signal, Some(revision)));
+                        }
+                        Preparation::Ready(signal, content, subscribers) => {
+                            let jobs = order_targets(&signal, subscribers, &mut targets);
+                            deliveries.push(self.deliver_signal(signal, content, jobs, stop));
+                        }
+                        Preparation::Finished | Preparation::Deferred(_) => {},
+                    }
+                }
+                Some((sequence, finished)) = deliveries.next() => {
+                    for key in finished {
+                        if targets.get(&key).is_some_and(|tail| tail.sequence == sequence) {
+                            targets.remove(&key);
                         }
                     }
                 }
@@ -128,235 +143,220 @@ impl WakeService {
                     Some(signal) => pending.push_back((signal, None)),
                     None => received_all = true,
                 },
-                () = self.activity.changed.notified(), if !closing => {},
+                () = changed, if !closing => {},
             }
         }
     }
 
-    fn can_resume_signal(&self, signal: &Signal) -> bool {
-        let local = self.local();
-        if signal.revoked.load(Ordering::Acquire) || local.disabled {
-            return true;
-        }
-        !local.archive_preparing(&signal.scope.source)
-            && signal.delivery.as_ref().is_none_or(|page| {
-                page.parked.is_empty()
-                    || page
-                        .parked
-                        .iter()
-                        .any(|(_, target)| !local.archive_preparing(target))
-            })
-    }
-
-    async fn dispatch_signal(
-        &self,
-        mut signal: Signal,
-        stop: &CancellationToken,
-    ) -> Option<Signal> {
+    async fn prepare_signal(&self, mut signal: Signal, stop: &CancellationToken) -> Preparation {
         let scope = &signal.scope;
         let number = signal.sequence.number;
         if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number, signal.held)
         {
-            return None;
+            return Preparation::Finished;
         }
         if stop.is_cancelled() {
             self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-            return None;
+            return Preparation::Finished;
         }
-        if !self.can_resume_signal(&signal) {
-            return Some(signal);
+        if self.local().archive_preparing(&scope.source) {
+            return Preparation::Deferred(signal);
         }
-        if signal.delivery.is_none() {
-            let Some(read_scope) = self.try_operation(&[Resource::ReadSession(&scope.source)])
-            else {
-                return Some(signal);
-            };
-            let superseded = self.local().superseded_done(scope, number);
-            let through = match self
-                .store
-                .fence(scope.source.clone(), scope.kind, superseded, stop)
-                .await
-            {
-                Ok(Some(through)) => through,
-                Ok(None) => return None,
-                Err(error) => {
-                    tracing::error!(session_id = scope.source, error = ?error, "wake: failed to load trigger IDs");
-                    self.mark_loss_through(
-                        scope.clone(),
-                        if stop.is_cancelled() {
-                            STOPPED_SIGNAL
-                        } else {
-                            "wake could not load subscribers from wing.db"
-                        },
-                        number,
-                    );
-                    return None;
-                }
-            };
-            drop(read_scope);
-            if scope.kind == SignalKind::Done {
-                match self.quiescence(scope, signal.sequence.number, stop).await {
-                    Ok(quiescence @ (Quiescence::Running | Quiescence::WaitingForWake)) => {
-                        let pending = matches!(quiescence, Quiescence::WaitingForWake);
-                        if !signal.held {
-                            self.metrics.held.fetch_add(1, Ordering::Relaxed);
-                            signal.held = true;
-                        }
-                        tracing::info!(
-                            session_id = scope.source,
-                            pending,
-                            "wake: held done while its wake graph can still run"
-                        );
-                        return pending.then_some(signal);
-                    }
-                    Ok(Quiescence::Quiet) => {}
-                    Err(error) if stop.is_cancelled() => {
-                        self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-                        tracing::debug!(?error, "wake: quiescence canceled");
-                        return None;
-                    }
-                    Err(error) => tracing::warn!(session_id = scope.source, error = ?error,
-                        "wake: failed to judge quiescence; delivering anyway"),
-                }
-            }
-            let event = signal
-                .event
-                .take()
-                .expect("new Wake signal contains its event");
-            let content = match tokio::task::spawn_blocking(move || envelope::session(event)).await
-            {
-                Ok(Ok(rendered)) => Arc::<str>::from(rendered),
-                Ok(Err(error)) => {
-                    tracing::error!(session_id = scope.source, ?error, "wake: incomplete event");
-                    self.mark_loss_through(
-                        scope.clone(),
-                        "wake signal has incomplete envelope fields",
-                        number,
-                    );
-                    return None;
-                }
-                Err(error) => {
-                    tracing::error!(
-                        session_id = scope.source,
-                        ?error,
-                        "wake: envelope renderer failed"
-                    );
-                    self.mark_loss_through(scope.clone(), "wake envelope renderer failed", number);
-                    return None;
-                }
-            };
-            let subscribers = match self
-                .store
-                .subscribers(scope.source.clone(), scope.kind, through, stop)
-                .await
-            {
-                Ok(subscribers) => subscribers,
-                Err(error) => {
-                    tracing::error!(
-                        session_id = scope.source,
-                        ?error,
-                        "wake: failed to read subscribers"
-                    );
-                    let reason = if stop.is_cancelled() {
+        let Some(read_scope) = self.try_operation(&[Resource::ReadSession(&scope.source)]) else {
+            return Preparation::Deferred(signal);
+        };
+        let superseded = self.local().superseded_done(scope, number);
+        let through = match self
+            .store
+            .fence(scope.source.clone(), scope.kind, superseded, stop)
+            .await
+        {
+            Ok(Some(through)) => through,
+            Ok(None) => return Preparation::Finished,
+            Err(error) => {
+                tracing::error!(session_id = scope.source, error = ?error, "wake: failed to load trigger IDs");
+                self.mark_loss_through(
+                    scope.clone(),
+                    if stop.is_cancelled() {
                         STOPPED_SIGNAL
                     } else {
-                        "wake could not read subscribers from wing.db"
+                        "wake could not load subscribers from wing.db"
+                    },
+                    number,
+                );
+                return Preparation::Finished;
+            }
+        };
+        drop(read_scope);
+        if scope.kind == SignalKind::Done {
+            match self.quiescence(scope, signal.sequence.number, stop).await {
+                Ok(quiescence @ (Quiescence::Running | Quiescence::WaitingForWake)) => {
+                    let pending = matches!(quiescence, Quiescence::WaitingForWake);
+                    if !signal.held {
+                        self.metrics.held.fetch_add(1, Ordering::Relaxed);
+                        signal.held = true;
+                    }
+                    tracing::info!(
+                        session_id = scope.source,
+                        pending,
+                        "wake: held done while its wake graph can still run"
+                    );
+                    return if pending {
+                        Preparation::Deferred(signal)
+                    } else {
+                        Preparation::Finished
                     };
-                    self.mark_loss_through(scope.clone(), reason, number);
-                    return None;
+                }
+                Ok(Quiescence::Quiet) => {}
+                Err(error) if stop.is_cancelled() => {
+                    self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
+                    tracing::debug!(?error, "wake: quiescence canceled");
+                    return Preparation::Finished;
+                }
+                Err(error) => tracing::warn!(session_id = scope.source, error = ?error,
+                    "wake: failed to judge quiescence; delivering anyway"),
+            }
+        }
+        let event = signal
+            .event
+            .take()
+            .expect("new Wake signal contains its event");
+        let content = match tokio::task::spawn_blocking(move || envelope::session(event)).await {
+            Ok(Ok(rendered)) => rendered,
+            Ok(Err(error)) => {
+                tracing::error!(session_id = scope.source, ?error, "wake: incomplete event");
+                self.mark_loss_through(
+                    scope.clone(),
+                    "wake signal has incomplete envelope fields",
+                    number,
+                );
+                return Preparation::Finished;
+            }
+            Err(error) => {
+                tracing::error!(
+                    session_id = scope.source,
+                    ?error,
+                    "wake: envelope renderer failed"
+                );
+                self.mark_loss_through(scope.clone(), "wake envelope renderer failed", number);
+                return Preparation::Finished;
+            }
+        };
+        let subscribers = match self
+            .store
+            .subscribers(scope.source.clone(), scope.kind, through, stop)
+            .await
+        {
+            Ok(subscribers) => subscribers,
+            Err(error) => {
+                tracing::error!(
+                    session_id = scope.source,
+                    ?error,
+                    "wake: failed to read subscribers"
+                );
+                let reason = if stop.is_cancelled() {
+                    STOPPED_SIGNAL
+                } else {
+                    "wake could not read subscribers from wing.db"
+                };
+                self.mark_loss_through(scope.clone(), reason, number);
+                return Preparation::Finished;
+            }
+        };
+        Preparation::Ready(signal, content, subscribers)
+    }
+
+    async fn deliver_signal(
+        &self,
+        signal: Signal,
+        content: String,
+        jobs: Vec<TargetJob>,
+        stop: &CancellationToken,
+    ) -> (u64, Vec<TargetKey>) {
+        let mut work: FuturesUnordered<_> = jobs
+            .into_iter()
+            .map(|job| self.deliver_target(&signal, &content, job, stop))
+            .collect();
+        let mut finished = Vec::new();
+        let mut interrupted = false;
+        while let Some((key, settled)) = work.next().await {
+            finished.push(key);
+            interrupted |= !settled;
+        }
+        if interrupted {
+            self.mark_loss_through(signal.scope.clone(), STOPPED_SIGNAL, signal.sequence.number);
+        }
+        (signal.sequence.number, finished)
+    }
+
+    async fn deliver_target(
+        &self,
+        signal: &Signal,
+        content: &str,
+        job: TargetJob,
+        stop: &CancellationToken,
+    ) -> (TargetKey, bool) {
+        let TargetJob {
+            key,
+            ids,
+            previous,
+            settled,
+        } = job;
+        let _settled = settled.drop_guard();
+        if let Some(previous) = previous {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return (key, false),
+                () = previous.cancelled() => {},
+            }
+        }
+        let scope = &signal.scope;
+        let number = signal.sequence.number;
+        let held = signal.held;
+        for id in ids {
+            let claim = loop {
+                let changed = self.activity.changed.notified();
+                if stop.is_cancelled() {
+                    return (key, false);
+                }
+                if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number, held)
+                {
+                    return (key, true);
+                }
+                match self
+                    .claim(id, &key.1, Some((scope, number, held)), stop)
+                    .await
+                {
+                    Ok(claim) => break Some(claim),
+                    Err(ClaimUnavailable::Skipped) => break None,
+                    Err(ClaimUnavailable::Frozen) => tokio::select! {
+                        () = stop.cancelled() => return (key, false),
+                        () = changed => {},
+                    },
                 }
             };
-            signal.delivery = Some(SignalDelivery {
-                parked: subscribers,
-                content,
-            });
-        }
-        if signal.revoked.load(Ordering::Acquire) || self.scope_blocked(scope, number, signal.held)
-        {
-            return None;
-        }
-        if stop.is_cancelled() {
-            self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-            return None;
-        }
-        if !self.can_resume_signal(&signal) {
-            return Some(signal);
-        }
-        let progress = signal
-            .delivery
-            .as_mut()
-            .expect("delivery progress is initialized");
-        let subscribers = std::mem::take(&mut progress.parked);
-        let mut targets = HashMap::<String, Vec<i64>>::new();
-        for (id, target) in subscribers {
-            targets.entry(target).or_default().push(id);
-        }
-        let content = &progress.content;
-        let held = signal.held;
-        let revoked = &signal.revoked;
-        let work = targets.into_iter().map(|(target, ids)| {
-            async move {
-                let mut ids = ids.into_iter();
-                while let Some(id) = ids.next() {
-                    if revoked.load(Ordering::Acquire) {
-                        return (true, Vec::new());
-                    }
-                    match self
-                        .claim(id, &target, Some((scope, number, held)), stop)
-                        .await
-                    {
-                        Ok(claim) => {
-                            let message = claim
-                                .trigger
-                                .prompt
-                                .clone()
-                                .unwrap_or_else(|| content.to_string());
-                            let done = scope.kind == SignalKind::Done;
-                            let admission = self.admit_delivery(&claim, message).await;
-                            if !self
-                                .settle_delivery(&claim, admission, i64::from(done), None)
-                                .await
-                                && stop.is_cancelled()
-                            {
-                                return (false, Vec::new());
-                            }
-                        }
-                        Err(ClaimUnavailable::Frozen) => {
-                            // Keep only the undelivered suffix of this target.
-                            let parked = std::iter::once(id)
-                                .chain(ids)
-                                .map(|id| (id, target.clone()))
-                                .collect();
-                            return (true, parked);
-                        }
-                        Err(ClaimUnavailable::Skipped) if stop.is_cancelled() => {
-                            return (false, Vec::new());
-                        }
-                        Err(ClaimUnavailable::Skipped) => {}
-                    }
+            let Some(claim) = claim else {
+                if stop.is_cancelled() {
+                    return (key, false);
                 }
-                (true, Vec::new())
+                continue;
+            };
+            let message = claim
+                .trigger
+                .prompt
+                .clone()
+                .unwrap_or_else(|| content.to_owned());
+            let admission = self.admit_delivery(&claim, message).await;
+            let done = scope.kind == SignalKind::Done;
+            if !self
+                .settle_delivery(&claim, admission, i64::from(done), None)
+                .await
+                && stop.is_cancelled()
+            {
+                return (key, false);
             }
-        });
-        let (settled, parked) = {
-            let mut work: FuturesUnordered<_> = work.collect();
-            let mut parked = Vec::new();
-            let mut settled = true;
-            while let Some((complete, waiting)) = work.next().await {
-                settled &= complete;
-                parked.extend(waiting);
-            }
-            (settled, parked)
-        };
-        if !settled {
-            self.mark_loss_through(scope.clone(), STOPPED_SIGNAL, number);
-            return None;
         }
-        if !parked.is_empty() {
-            progress.parked = parked;
-            return Some(signal);
-        }
-        None
+        (key, true)
     }
 
     fn scope_blocked(&self, scope: &Scope, number: u64, held: bool) -> bool {
@@ -840,6 +840,46 @@ impl WakeService {
             }
         }
     }
+}
+
+struct TargetJob {
+    key: TargetKey,
+    ids: Vec<i64>,
+    previous: Option<CancellationToken>,
+    settled: CancellationToken,
+}
+
+fn order_targets(
+    signal: &Signal,
+    subscribers: Vec<(i64, String)>,
+    tails: &mut HashMap<TargetKey, TargetTail>,
+) -> Vec<TargetJob> {
+    let mut targets = HashMap::<String, Vec<i64>>::new();
+    for (id, target) in subscribers {
+        targets.entry(target).or_default().push(id);
+    }
+    targets
+        .into_iter()
+        .map(|(target, ids)| {
+            let key = (signal.scope.source.clone(), target);
+            let settled = CancellationToken::new();
+            let previous = tails
+                .insert(
+                    key.clone(),
+                    TargetTail {
+                        sequence: signal.sequence.number,
+                        settled: settled.clone(),
+                    },
+                )
+                .map(|tail| tail.settled);
+            TargetJob {
+                key,
+                ids,
+                previous,
+                settled,
+            }
+        })
+        .collect()
 }
 
 async fn wait(stop: &CancellationToken, duration: Duration) {

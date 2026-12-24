@@ -70,7 +70,6 @@ struct Scope {
 struct Signal {
     scope: Scope,
     event: Option<WakeSignal>,
-    delivery: Option<dispatch::SignalDelivery>,
     revoked: Arc<AtomicBool>,
     sequence: SignalSequence,
     held: bool,
@@ -85,7 +84,7 @@ struct Activity {
 impl Activity {
     fn advance(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
-        self.changed.notify_one();
+        self.changed.notify_waiters();
     }
 }
 
@@ -978,7 +977,6 @@ impl WakeService {
         let sent = self.signals.send(Signal {
             scope,
             event: Some(signal),
-            delivery: None,
             revoked,
             sequence,
             held: false,

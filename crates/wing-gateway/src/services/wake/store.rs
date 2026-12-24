@@ -187,13 +187,16 @@ impl Store {
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
         cancel: &CancellationToken,
     ) -> Result<T> {
-        let reader = self.reader.get().unwrap_or(&self.writer);
         Self::execute(
-            reader.as_ref(),
+            self.read_port(),
             move |conn| job(conn).map_err(read_error),
             cancel,
         )
         .await
+    }
+
+    fn read_port(&self) -> &dyn Database {
+        self.reader.get().unwrap_or(&self.writer).as_ref()
     }
 
     async fn owner_read<T: Send + 'static>(
@@ -310,13 +313,21 @@ impl Store {
     }
 
     pub(super) async fn list(&self, all: bool, cancel: &CancellationToken) -> Result<Vec<Trigger>> {
-        self.read(
+        Self::execute(
+            self.read_port(),
             move |conn| {
-                let filter = if all { "" } else { "WHERE state='active'" };
-                let mut statement = conn.prepare(&format!(
-                    "SELECT * FROM wake_trigger {filter} ORDER BY id DESC",
-                ))?;
-                statement.query_map([], Trigger::read)?.collect()
+                let list = || -> rusqlite::Result<Vec<Trigger>> {
+                    let filter = if all { "" } else { "WHERE state='active'" };
+                    let mut statement = conn.prepare(&format!(
+                        "SELECT * FROM wake_trigger {filter} ORDER BY id DESC",
+                    ))?;
+                    statement.query_map([], Trigger::read)?.collect()
+                };
+                list().map_err(|error: rusqlite::Error| GatewayError {
+                    kind: ErrorKind::Internal,
+                    detail: "Wake list query failed".into(),
+                    source: Some(error.into()),
+                })
             },
             cancel,
         )

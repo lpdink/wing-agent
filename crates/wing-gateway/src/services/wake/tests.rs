@@ -42,6 +42,7 @@ pub(in crate::services) struct FileDb {
     pub(in crate::services) offline: AtomicBool,
     drop_receipt: AtomicBool,
     drop_write_receipt: AtomicBool,
+    written: Notify,
 }
 
 impl FileDb {
@@ -65,6 +66,7 @@ impl FileDb {
             offline: AtomicBool::new(false),
             drop_receipt: AtomicBool::new(false),
             drop_write_receipt: AtomicBool::new(false),
+            written: Notify::new(),
         })
     }
 
@@ -114,6 +116,9 @@ impl Database for FileDb {
         })
         .await
         .unwrap()?;
+        if written {
+            self.written.notify_waiters();
+        }
         if self.drop_receipt.swap(false, Ordering::AcqRel)
             || (written && self.drop_write_receipt.swap(false, Ordering::AcqRel))
         {
@@ -1090,7 +1095,12 @@ async fn concentrated_asks_cross_handoff_count_bytes_and_depth_in_order() {
     assert_eq!(row(&run.service, 1).await["fire_count"], 0);
     assert_eq!(sessions.delivered.lock().unwrap().len(), 1);
     gate.release.add_permits(questions.len());
-    wait_for(|| run.service.local().pending_sequences.is_empty()).await;
+    committed_writes(
+        &db,
+        "SELECT fire_count FROM wake_trigger WHERE id=1",
+        questions.len() as i64,
+    )
+    .await;
     assert_eq!(row(&run.service, 1).await["fire_count"], questions.len());
     assert_eq!(
         db.number("SELECT remaining_done FROM wake_trigger WHERE id=1")
@@ -1416,10 +1426,15 @@ async fn latest_same_source_done_wins_before_first_dispatch_and_respects_activat
     tokio::time::timeout(TIMEOUT, gate.entered.notified())
         .await
         .unwrap();
+    let first_claim = run
+        .service
+        .try_operation(&[Resource::Trigger(id(&first))])
+        .unwrap();
     result_text(&run.service, "source", "obsolete done").await;
     let middle = create(&run.service, json!({"kind":"session","source_session_id":"source","target_session_id":"middle","on_events":"done"})).await;
     result_text(&run.service, "source", "latest done").await;
     let late = create(&run.service, json!({"kind":"session","source_session_id":"source","target_session_id":"cold","on_events":"done"})).await;
+    drop(first_claim);
     gate.release.add_permits(1);
     for wake in [first, middle] {
         let row = until_row(&run.service, id(&wake), |row| row["state"] == "done").await;
@@ -1889,15 +1904,12 @@ async fn missing_fields_and_non_json_media_match_base_errors() {
 async fn queued_downstream_done_holds_its_parent_before_any_claim() {
     let (_dir, db) = empty_db().await;
     let sessions = Sessions::standard();
-    let gate = Gate::new("other", false);
-    *sessions.gate.lock().unwrap() = Some(gate.clone());
     let run = Running::launch(db, &sessions).await;
     let parent = create(&run.service, session("middle", "target")).await;
     let child = create(&run.service, json!({"kind":"session","source_session_id":"leaf","target_session_id":"middle","on_events":"done"})).await;
-    create(&run.service, json!({"kind":"session","source_session_id":"leaf","target_session_id":"other","on_events":"ask"})).await;
-    emit(&run.service, "ask", "leaf").await;
-    tokio::time::timeout(TIMEOUT, gate.entered.notified())
-        .await
+    let child_claim = run
+        .service
+        .try_operation(&[Resource::Trigger(id(&child))])
         .unwrap();
     emit(&run.service, "done", "leaf").await;
     result_text(&run.service, "middle", "premature result").await;
@@ -1910,7 +1922,7 @@ async fn queued_downstream_done_holds_its_parent_before_any_claim() {
             will_run_again: true,
         },
     );
-    gate.release.add_permits(1);
+    drop(child_claim);
     until_row(&run.service, id(&child), |row| row["state"] == "done").await;
     sessions.set(
         "middle",
@@ -4166,7 +4178,15 @@ async fn matching_list_readers_all_wait_for_accounting_without_blocking_unrelate
     let mut reading = tokio::task::JoinSet::new();
     for _ in 0..40 {
         let service = service.clone();
-        reading.spawn(async move { request(&service, "/api/wake/list?all=true", None).await });
+        reading.spawn(async move {
+            let request = Request::get("/api/wake/list?all=true")
+                .body(Body::empty())
+                .unwrap();
+            let response = service.routes().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        });
     }
     for _ in 0..40 {
         tokio::time::timeout(TIMEOUT, queries.recv())
@@ -4179,6 +4199,12 @@ async fn matching_list_readers_all_wait_for_accounting_without_blocking_unrelate
     assert_eq!(status, StatusCode::OK);
     assert_eq!(active["wakes"].as_array().unwrap().len(), 1);
     assert_eq!(active["wakes"][0]["id"], 2);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(11), reading.join_next())
+            .await
+            .is_err(),
+        "a matching list finished while its history receipt was still held"
+    );
     service
         .store
         .fired(1, spec::now_ms(), 1, None)
@@ -4225,20 +4251,110 @@ async fn rejected_signal_ledger_settles_independent_sources_while_a_conflicting_
     }
     assert_eq!(run.service.local().losses.len(), 270);
     emit(&run.service, "done", "leaf").await;
-    assert_eq!(
-        until_row(&run.service, 271, |row| row["fire_count"] == 1).await["state"],
-        "done"
-    );
-    wait_for(|| run.service.local().losses.len() == 1).await;
-    assert_eq!(
-        db.number("SELECT count(*) FROM wake_trigger WHERE state='failed' AND fire_count=0")
-            .await,
-        269
-    );
+    committed_writes(&db, "SELECT fire_count FROM wake_trigger WHERE id=271", 1).await;
+    assert_eq!(row(&run.service, 271).await["state"], "done");
+    committed_writes(
+        &db,
+        "SELECT count(*) FROM wake_trigger WHERE state='failed' AND fire_count=0",
+        269,
+    )
+    .await;
     assert_eq!(row(&run.service, 1).await["state"], "active");
     writer.release.add_permits(1);
-    let failed = until_row(&run.service, 1, |row| row["state"] == "failed").await;
-    assert_eq!(failed["last_error"], "Ask rejected before Wake handoff");
+    committed_writes(
+        &db,
+        "SELECT count(*) FROM wake_trigger WHERE state='failed' AND fire_count=0",
+        270,
+    )
+    .await;
+    assert_eq!(
+        row(&run.service, 1).await["last_error"],
+        "Ask rejected before Wake handoff"
+    );
     assert_eq!(sessions.contents().len(), 1);
     run.stop().await;
+}
+
+async fn committed_writes(db: &FileDb, query: &'static str, expected: i64) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let changed = db.written.notified();
+            if db.number(query).await == expected {
+                return;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("SQLite did not reach {expected} for {query}"));
+}
+
+#[tokio::test]
+async fn same_source_only_waits_for_the_target_with_an_older_delivery() {
+    let (_dir, db) = empty_db().await;
+    let sessions = Sessions::standard();
+    let gate = Gate::new("target", true);
+    *sessions.gate.lock().unwrap() = Some(gate.clone());
+    let run = Running::launch(db, &sessions).await;
+    let mut registration = session("source", "target");
+    registration["on_events"] = json!("done");
+    let done = id(&create(&run.service, registration).await);
+    let mut registration = session("source", "target");
+    registration["on_events"] = json!("ask");
+    let ordered = id(&create(&run.service, registration.clone()).await);
+    registration["target_session_id"] = json!("other");
+    let peer = id(&create(&run.service, registration).await);
+    emit(&run.service, "done", "source").await;
+    tokio::time::timeout(TIMEOUT, gate.entered.notified())
+        .await
+        .unwrap();
+    emit(&run.service, "ask", "source").await;
+    assert_eq!(
+        until_row(&run.service, peer, |row| row["fire_count"] == 1).await["state"],
+        "active"
+    );
+    assert_eq!(row(&run.service, done).await["fire_count"], 0);
+    assert_eq!(row(&run.service, ordered).await["fire_count"], 0);
+    assert_eq!(sessions.delivered.lock().unwrap().len(), 2);
+    gate.release.add_permits(2);
+    assert_eq!(
+        until_row(&run.service, done, |row| row["fire_count"] == 1).await["state"],
+        "done"
+    );
+    assert_eq!(
+        until_row(&run.service, ordered, |row| row["fire_count"] == 1).await["state"],
+        "active"
+    );
+    let content = sessions.contents();
+    assert_eq!(content.len(), 3);
+    assert!(content[0].contains("finished"));
+    assert!(content[1].contains("waiting for your answer"));
+    assert_eq!(content[2], content[1]);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn wake_list_distinguishes_a_bad_historical_row_from_an_unavailable_database() {
+    let (_dir, db) = empty_db().await;
+    db.sql(
+        "INSERT INTO wake_trigger(kind,target_session_id,state,prompt,created_at_ms)
+        VALUES('timer','target','canceled',X'FF',0);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35)
+        INSERT INTO wake_trigger(kind,target_session_id,state,prompt,created_at_ms)
+        SELECT 'timer','target','canceled','old',0 FROM n",
+    )
+    .await;
+    let service = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
+    assert_eq!(
+        request(&service, "/api/wake/list", None).await,
+        (StatusCode::OK, json!({"wakes":[]}))
+    );
+    let failure = request(&service, "/api/wake/list?all=true", None).await;
+    assert_eq!(failure.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failure.1["error"], "service_unavailable");
+    db.offline.store(true, Ordering::Release);
+    assert_eq!(
+        request(&service, "/api/wake/list?all=true", None).await,
+        (StatusCode::OK, json!({"wakes":[]}))
+    );
 }

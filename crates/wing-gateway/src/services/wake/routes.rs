@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
 
 use super::{
-    Control, PORT_DEADLINE, WakeService, control_error, invalid,
+    Control, WakeService, control_error, invalid,
     spec::{Spec, local_iso, now_ms},
     store::{Kind, Registration, Trigger},
     unavailable,
@@ -304,8 +304,7 @@ async fn wait_for_listed_writes(
         biased;
         () = cancel.cancelled() => Err(GatewayError::new(ErrorKind::Cancelled, "wake list cancelled")),
         () = service.delivery_stop.cancelled() => Err(unavailable("wake service is stopping")),
-        result = tokio::time::timeout(PORT_DEADLINE, futures_util::future::join_all(waiting)) =>
-            result.map(|_| ()).map_err(|_| GatewayError::new(ErrorKind::TimedOut, "wake input accounting is still settling")),
+        _ = futures_util::future::join_all(waiting) => Ok(()),
     }
 }
 
