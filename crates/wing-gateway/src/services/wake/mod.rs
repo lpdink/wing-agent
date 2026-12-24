@@ -72,7 +72,8 @@ struct Scope {
 
 struct Signal {
     scope: Scope,
-    event: WakeSignal,
+    event: Option<WakeSignal>,
+    delivery: Option<dispatch::SignalDelivery>,
     revoked: Arc<AtomicBool>,
     sequence: SignalSequence,
     held: bool,
@@ -165,6 +166,8 @@ struct Local {
     checking: HashMap<Uuid, PendingCreate>,
     archives: HashMap<String, ArchiveFence>,
     archive_registrations: HashMap<String, (Uuid, i64)>,
+    archive_freezing: HashMap<String, Uuid>,
+    archive_quarantine: HashSet<String>,
     in_flight: HashMap<i64, InFlight>,
     stalled: HashSet<i64>,
     activated_after: HashMap<i64, u64>,
@@ -432,28 +435,51 @@ impl WakeService {
     /// `Ok` confirms that the loss owner took responsibility for settlement, including revocation.
     /// The caller still returns the original publication failure to the Ask owner.
     pub fn report_rejected_ask(&self, session_id: &str) -> Result<()> {
+        self.report_rejected_signal(
+            session_id,
+            SignalKind::Ask,
+            "Ask rejected before Wake handoff",
+        )
+    }
+
+    /// Records a committed terminal that the session owner could not enqueue to Wake.
+    /// Call when a committed event cannot be handed off, before attempting `accept_done`.
+    pub fn report_rejected_done(&self, event: &Event) -> Result<()> {
+        require_done_identity(event)?;
+        let sid = event
+            .session_id
+            .as_deref()
+            .ok_or_else(|| invalid("wake signal requires a valid source session ID"))?;
+        self.report_rejected_signal(
+            sid,
+            SignalKind::Done,
+            "committed Done rejected before Wake handoff",
+        )
+    }
+
+    fn report_rejected_signal(
+        &self,
+        session_id: &str,
+        kind: SignalKind,
+        reason: &'static str,
+    ) -> Result<()> {
         if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES {
             return Err(invalid("wake signal requires a valid source session ID"));
         }
         let mut local = self.local();
-        if local.startup_disabled {
+        if local.startup_disabled && kind == SignalKind::Ask {
             return Ok(());
         }
         if !self.running.load(Ordering::Acquire) || local.losses_closed || local.disabled {
-            return Err(unavailable("dispatcher cannot settle a rejected Ask"));
+            return Err(unavailable("dispatcher cannot settle a rejected signal"));
         }
         local.last_sequence += 1;
         let through = local.last_sequence;
         let scope = Scope {
             source: session_id.to_owned(),
-            kind: SignalKind::Ask,
+            kind,
         };
-        self.record_loss(
-            &mut local,
-            scope,
-            "Ask rejected before Wake handoff",
-            through,
-        )
+        self.record_loss(&mut local, scope, reason, through)
     }
 
     fn local(&self) -> MutexGuard<'_, Local> {
@@ -694,10 +720,13 @@ impl WakeService {
         if local.archives.get(sid) == Some(&fence) {
             local.archives.remove(sid);
         }
-        if let ArchiveFence::Verified { operation, through } = fence
-            && local.archive_registrations.get(sid) == Some(&(operation, through))
-        {
-            local.archive_registrations.remove(sid);
+        if let ArchiveFence::Verified { operation, through } = fence {
+            if local.archive_registrations.get(sid) == Some(&(operation, through)) {
+                local.archive_registrations.remove(sid);
+            }
+            if local.archive_freezing.get(sid) == Some(&operation) {
+                local.archive_freezing.remove(sid);
+            }
         }
         self.timers_changed.notify_one();
         self.activity.advance();
@@ -878,6 +907,9 @@ impl WakeService {
         current: impl Fn() -> bool,
     ) -> Result<()> {
         let (kind, event) = SignalKind::split(&signal);
+        if kind == SignalKind::Done {
+            require_done_identity(event)?;
+        }
         let source = event
             .session_id
             .as_deref()
@@ -903,7 +935,7 @@ impl WakeService {
                 "Ask wake handoff was revoked",
             ));
         }
-        if local.startup_disabled {
+        if local.startup_disabled && kind == SignalKind::Ask {
             return Ok(());
         }
         if local.losses_closed {
@@ -964,7 +996,8 @@ impl WakeService {
                     drop(local);
                     permit.send(Signal {
                         scope,
-                        event: signal,
+                        event: Some(signal),
+                        delivery: None,
                         revoked,
                         sequence,
                         held: false,
@@ -999,7 +1032,7 @@ impl WakeService {
     async fn cancel_session_wakes(&self, sid: &str) -> Result<usize> {
         let generation = {
             let mut local = self.local();
-            if local.archive_registrations.contains_key(sid) {
+            if local.archive_preparing(sid) {
                 return Err(unavailable(
                     "archive cleanup requires the operation's verified move receipt",
                 ));
@@ -1106,9 +1139,15 @@ impl WakeService {
             ));
         }
         match pending_archives {
-            Ok(pending) => {
+            Ok(receipts) => {
                 let mut local = self.local();
-                for sid in pending {
+                for (sid, (operation, through)) in receipts.frozen {
+                    tracing::warn!(session_id = sid, %operation, through, "Wake restored a pending archive freeze");
+                    local
+                        .archive_registrations
+                        .insert(sid, (operation, through));
+                }
+                for sid in receipts.pending {
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         local.archives.entry(sid)
                     {
@@ -1198,6 +1237,16 @@ impl BackgroundService for WakeService {
         }
         self.run_prepared(stop, startup?).await
     }
+}
+
+fn require_done_identity(event: &Event) -> Result<()> {
+    if event.kind != "turn_result" || event.uuid.as_deref().is_none_or(str::is_empty) {
+        return Err(GatewayError::new(
+            ErrorKind::WriteUncertain,
+            "Wake Done has no confirmed terminal identity",
+        ));
+    }
+    Ok(())
 }
 
 fn includes_event(events: &str, kind: SignalKind) -> bool {

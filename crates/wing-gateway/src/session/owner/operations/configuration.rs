@@ -22,6 +22,7 @@ pub(in crate::session::owner) struct Change {
     pub meta: Document,
     pub settings: AgentSettings,
     pub replacing: bool,
+    pub restriction_only: bool,
     pub yolo_changed: bool,
     pub changed_fields: Option<Document>,
 }

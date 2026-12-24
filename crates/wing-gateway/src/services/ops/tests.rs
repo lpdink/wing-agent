@@ -374,7 +374,7 @@ async fn usage_query_errors_and_confirmed_degraded_database() {
     }
     assert!(
         !ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("wing_errors_total{component=\"db\",kind=\"degraded\"}")
     );
     ops.audit.shutdown().await.unwrap();
@@ -1300,7 +1300,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     m.heartbeat(Duration::from_millis(4));
     m.job_finished("job-test", Duration::from_millis(103), true);
     m.job_finished("job-test", Duration::from_millis(51), false);
-    let scrape = m.render(live().as_ref(), None);
+    let scrape = m.render(live().as_ref());
     for expected in [
         "wing_interrupts_total 1",
         "wing_user_messages_total 1",
@@ -1347,7 +1347,7 @@ async fn metrics_records_domain_signals_and_keeps_failed_job_timestamp() {
     ] {
         assert!(scrape.contains(expected), "missing {expected}");
     }
-    let next = m.render(live().as_ref(), None);
+    let next = m.render(live().as_ref());
     assert!(next.contains("wing_event_loop_lag_max_seconds 0\n"));
     assert!(next.contains("wing_metrics_scrape_duration_seconds "));
     assert!(!scrape.contains("private-reason"));
@@ -1588,7 +1588,7 @@ async fn maintenance_runs_storage_and_session_callbacks_only_under_supervision()
         .await
         .unwrap();
     assert!(sessions.flushed.load(Ordering::SeqCst));
-    let text = ops.metrics.render(live().as_ref(), None);
+    let text = ops.metrics.render(live().as_ref());
     assert!(text.contains("wing_background_job_failures_total{job=\"session-archive\"} 1"));
     assert!(
         text.contains(
@@ -1649,7 +1649,7 @@ async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     let failure = "wing_errors_total{component=\"db\",kind=\"write_failed\"}";
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains(&format!("{failure} 1\n"))
     );
     assert_eq!(db.count("audit_user_message"), 5);
@@ -1657,7 +1657,7 @@ async fn usage_reads_confirmed_facts_after_a_definite_rollback() {
     late.committed().await.unwrap_err();
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains(&format!("{failure} 2\n"))
     );
     assert!(rollup::built(&db.open()).unwrap());
@@ -1863,7 +1863,7 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
     assert_eq!(error.kind, ErrorKind::TimedOut);
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
     );
     assert!(began.elapsed() >= Duration::from_secs(4));
@@ -1987,7 +1987,7 @@ async fn wait_for_metric(ops: &Ops, sample: &str, budget: Duration) {
     tokio::time::timeout(budget, async {
         while !ops
             .metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .lines()
             .any(|line| line.starts_with(sample))
         {
@@ -2077,7 +2077,7 @@ async fn maintenance_uses_s2_spill_retention_and_reclaim_on_base_database() {
     assert!(tmp.join("wing_truncated_link.txt").is_symlink());
     assert!(
         !ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("last_success_timestamp_seconds{job=\"db-reclaim\"}")
     );
 
@@ -2166,7 +2166,7 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
     .await;
     assert!(
         !ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("last_success_timestamp_seconds{job=\"spill-retention\"}")
     );
 
@@ -2205,7 +2205,7 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
     );
     assert!(
         ops.metrics
-            .render(live().as_ref(), None)
+            .render(live().as_ref())
             .contains("wing_errors_total{component=\"db\",kind=\"busy\"} 1")
     );
     writer.execute_batch("ROLLBACK").unwrap();
@@ -2354,7 +2354,7 @@ async fn database_queue_timeout_does_not_increment_sqlite_busy() {
             .kind,
         ErrorKind::TimedOut
     );
-    let scrape = ops.metrics.render(live().as_ref(), None);
+    let scrape = ops.metrics.render(live().as_ref());
     assert!(scrape.contains("wing_errors_total{component=\"db\",kind=\"write_failed\"} 1"));
     assert!(!scrape.contains("wing_errors_total{component=\"db\",kind=\"busy\"}"));
     assert!(ops.audit.shutdown().await.is_err());
@@ -2699,9 +2699,11 @@ async fn catalog_replays_only_confirmed_creations_and_preserves_initial_attribut
 #[test]
 fn log_loss_and_compaction_counters_keep_their_labels() {
     let metrics = Metrics::new(config(true));
+    let before = LogSink::drops();
     LogSink::ConfigWarnings.record_drop();
     LogSink::DailyFile.record_drop();
     LogSink::DailyFile.record_drop();
+    LogSink::Stderr.record_drop();
     for prompt_tokens in [45, u64::MAX, 1 << 63] {
         let usage = Usage {
             prompt_tokens,
@@ -2710,14 +2712,33 @@ fn log_loss_and_compaction_counters_keep_their_labels() {
         };
         metrics.compaction_generation(false, "generated", Duration::from_secs(1), Some(&usage));
     }
-    let scrape = metrics.render(live().as_ref(), None);
+    let gateway = metrics.render_gateway(live().as_ref(), None);
+    assert_eq!(gateway.matches("# TYPE wing_log_dropped_total ").count(), 1);
+    let scrape = metrics.render(live().as_ref());
+    for (index, (label, added)) in [("config_warnings", 1), ("daily_file", 2), ("stderr", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let key = format!("wing_log_dropped_total{{sink=\"{label}\"}} ");
+        for output in [&gateway, &scrape] {
+            let mut values = output.lines().filter_map(|line| line.strip_prefix(&key));
+            let observed: u64 = values.next().unwrap().parse().unwrap();
+            assert!(
+                observed >= before[index] + added,
+                "missing drops from {label}"
+            );
+            assert!(values.next().is_none(), "duplicate {label} sample");
+        }
+    }
     for sample in [
-        "wing_log_dropped_total{sink=\"config_warnings\"} 1\n",
-        "wing_log_dropped_total{sink=\"daily_file\"} 2\n",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"} 45\n",
         "wing_compaction_tokens_total{mode=\"manual\",kind=\"completion\"} 21\n",
     ] {
         assert!(scrape.contains(sample), "missing {sample}");
+        assert!(
+            gateway.contains(sample),
+            "missing from gateway scrape {sample}"
+        );
     }
 }
 
@@ -3073,4 +3094,187 @@ async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
     assert_eq!(ops.catalog.backfill(&[], &History, &stop).await.unwrap(), 0);
     stop.cancel();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_storage_source_covers_all_areas_and_ignores_unpublished_forks() {
+    use crate::{boundary::config::Paths, storage::SessionBackend};
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        core: root.path().join("core"),
+        sessions: root.path().join("sessions"),
+    };
+    let stop = CancellationToken::new();
+    let storage = Arc::new(
+        crate::storage::open(paths.clone(), stop.clone())
+            .await
+            .unwrap(),
+    );
+    let ops = Ops::new(
+        config(true),
+        storage.db.clone(),
+        storage.usage_reads.clone(),
+    )
+    .unwrap();
+    ops.catalog.bind_source(storage.clone()).unwrap();
+    let metadata = initial_fork();
+    for (sid, port) in [
+        ("file-empty", &storage.file),
+        ("memory-empty", &storage.memory),
+        ("archive-entry", &storage.file),
+    ] {
+        let session = port.claim(sid, &stop).await.unwrap();
+        port.save_metadata(&session, metadata.clone(), &stop)
+            .await
+            .unwrap();
+    }
+    storage.file.archive("archive-entry", &stop).await.unwrap();
+    let staged = storage
+        .begin_fork(SessionBackend::File, "abandoned-fork", &stop)
+        .await
+        .unwrap();
+    staged.save_metadata(metadata.clone(), &stop).await.unwrap();
+    let published = storage
+        .begin_fork(SessionBackend::File, "published-fork", &stop)
+        .await
+        .unwrap();
+    published
+        .save_metadata(metadata.clone(), &stop)
+        .await
+        .unwrap();
+    let legacy_path = paths.sessions.join("legacy-log-time");
+    std::fs::create_dir(&legacy_path).unwrap();
+    let content = json!({"ts":"2024-04-03T02:01:00", "text":"x".repeat(256 * 1024)});
+    std::fs::write(legacy_path.join("history.jsonl"), format!("{content}\n")).unwrap();
+    assert_eq!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .unwrap(),
+        4
+    );
+    staged.discard().await.unwrap();
+    let child = published.publish(&stop).await.unwrap();
+    let mut changed = metadata.clone();
+    changed.insert("workspace".into(), json!("/new-workspace"));
+    changed.insert("model_id".into(), json!("new-model"));
+    storage
+        .file
+        .save_metadata(&child, changed, &stop)
+        .await
+        .unwrap();
+    assert_eq!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .unwrap(),
+        0
+    );
+    let conn = Connection::open(paths.core.join("wing.db")).unwrap();
+    let creations = conn.prepare("SELECT session_id, workspace, model_id FROM session_catalog WHERE created_source='create' ORDER BY session_id").unwrap()
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+        .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(
+        creations,
+        [
+            "archive-entry",
+            "file-empty",
+            "memory-empty",
+            "published-fork"
+        ]
+        .map(|sid| (
+            sid.to_owned(),
+            "/initial".to_owned(),
+            "initial-model".to_owned()
+        ))
+    );
+    assert_eq!(conn.query_row("SELECT created_ts,created_source FROM session_catalog WHERE session_id='legacy-log-time'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap(), ("2024-04-03T02:01:00".into(), "log".into()));
+    drop(conn);
+    let neighbor = storage
+        .memory
+        .claim("memory-neighbor", &stop)
+        .await
+        .unwrap();
+    storage
+        .memory
+        .save_metadata(&neighbor, metadata, &stop)
+        .await
+        .unwrap();
+    std::fs::rename(&paths.sessions, root.path().join("held-sessions")).unwrap();
+    std::fs::write(&paths.sessions, "file area cannot be scanned").unwrap();
+    assert!(
+        ops.catalog
+            .backfill(&[], storage.history.as_ref(), &stop)
+            .await
+            .is_err()
+    );
+    let conn = Connection::open(paths.core.join("wing.db")).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM session_catalog WHERE session_id='memory-neighbor'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    storage.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn out_of_range_compaction_keeps_representable_metrics_without_fabricating_audit() {
+    let db = FileDb::empty();
+    let ops = new_ops(db.clone());
+    let (stop, worker) = start(&ops.audit).await;
+    let outlier = 1_u64 << 63;
+    ops.metrics.compaction_generation(
+        false,
+        "generated",
+        Duration::from_secs(1),
+        Some(&Usage {
+            prompt_tokens: outlier,
+            completion_tokens: 7,
+            ..Usage::default()
+        }),
+    );
+    let fact = |original_tokens| AuditFact::Compaction {
+        at: at(),
+        session_id: "compaction".into(),
+        model: Some("model-one".into()),
+        original_tokens,
+        compressed_tokens: 7,
+    };
+    assert!(
+        matches!(ops.audit.submit(fact(outlier), &stop), Err(error) if error.kind == ErrorKind::InvalidInput)
+    );
+    ops.audit
+        .submit(fact(outlier - 1), &stop)
+        .unwrap()
+        .committed()
+        .await
+        .unwrap();
+    let metrics = ops.metrics.render(live().as_ref());
+    assert!(
+        metrics.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"completion\"} 7\n")
+    );
+    assert!(!metrics.contains("wing_compaction_tokens_total{mode=\"manual\",kind=\"prompt\"}"));
+    let conn = db.open();
+    let rows: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),MAX(original_tokens),MAX(compressed_tokens) FROM audit_compaction",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (1, i64::MAX, 7));
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
 }

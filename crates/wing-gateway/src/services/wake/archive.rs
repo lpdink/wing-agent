@@ -2,16 +2,26 @@ use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
+use crate::{
+    boundary::{CancellationToken, ErrorKind, GatewayError, Result},
+    storage::{MoveDirection, MoveReceipt},
+};
 
 use super::{
     ArchiveCancellation, ArchiveFence, LOSS_LIMIT, Local, MAX_SESSION_ID_BYTES, WakeService,
-    invalid, not_found, store::VerifiedArchive,
+    invalid, not_found,
+    store::{ArchiveFreeze, VerifiedArchive},
 };
 
 impl Local {
     pub(super) fn archive_blocks_registration(&self, sid: &str) -> bool {
-        self.archives.contains_key(sid) || self.archive_registrations.contains_key(sid)
+        self.archives.contains_key(sid) || self.archive_preparing(sid)
+    }
+
+    pub(super) fn archive_preparing(&self, sid: &str) -> bool {
+        self.archive_registrations.contains_key(sid)
+            || self.archive_freezing.contains_key(sid)
+            || self.archive_quarantine.contains(sid)
     }
 
     fn revoke_archive_registrations(&mut self, sid: &str) {
@@ -40,7 +50,107 @@ impl Local {
     }
 }
 
+pub(crate) struct ArchivePreparation<'a> {
+    service: &'a WakeService,
+    sid: &'a str,
+    operation: Uuid,
+    retained: bool,
+}
+
+impl ArchivePreparation<'_> {
+    pub(crate) fn operation(&self) -> Uuid {
+        self.operation
+    }
+
+    pub(crate) fn retain(mut self) {
+        self.retained = true;
+    }
+}
+
+impl Drop for ArchivePreparation<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.service
+                .clear_archive_preparation(self.sid, self.operation);
+        }
+    }
+}
+
 impl WakeService {
+    pub(crate) async fn reserve_archive_preparation<'a>(
+        &'a self,
+        sid: &'a str,
+        cancel: &CancellationToken,
+    ) -> Result<ArchivePreparation<'a>> {
+        let operation = Uuid::new_v4();
+        let _serial = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(GatewayError::new(ErrorKind::Cancelled, "archive preparation cancelled")),
+            serial = self.mutation.lock() => serial,
+        };
+        let mut local = self.local();
+        if local.archives.contains_key(sid) || local.archive_preparing(sid) {
+            return Err(archive_conflict());
+        }
+        reserve_preparation(&mut local, sid, operation)?;
+        Ok(ArchivePreparation {
+            service: self,
+            sid,
+            operation,
+            retained: false,
+        })
+    }
+
+    pub(crate) fn clear_archive_preparation(&self, sid: &str, operation: Uuid) {
+        let mut local = self.local();
+        if local.archive_freezing.get(sid) == Some(&operation) {
+            local.archive_freezing.remove(sid);
+            self.timers_changed.notify_one();
+            self.activity.advance();
+        }
+    }
+
+    pub(crate) async fn quarantine_archive(&self, sid: &str) -> Result<()> {
+        let _serial = self.mutation.lock().await;
+        let mut local = self.local();
+        if local.archive_quarantine.len() >= LOSS_LIMIT && !local.archive_quarantine.contains(sid) {
+            return Err(freeze_capacity());
+        }
+        local.archive_quarantine.insert(sid.to_owned());
+        local.revoke_archive_registrations(sid);
+        self.timers_changed.notify_one();
+        self.activity.advance();
+        Ok(())
+    }
+
+    pub(crate) fn release_archive_quarantine(&self, sid: &str) {
+        if self.local().archive_quarantine.remove(sid) {
+            self.timers_changed.notify_one();
+            self.activity.advance();
+        }
+    }
+
+    pub(crate) async fn verify_legacy_archive_idle(
+        &self,
+        sid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let _serial = self.mutation.lock().await;
+        if self
+            .local()
+            .in_flight
+            .values()
+            .any(|claim| claim.target == sid || claim.source.as_deref() == Some(sid))
+            || !self.store.legacy_archive_idle(sid, cancel).await?
+        {
+            return Err(GatewayError::new(
+                ErrorKind::WriteUncertain,
+                "legacy archive retains unverified Wake obligations",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns a boundary over committed Wake registration IDs.
     /// The move owner retains it with the operation and guards later admission for that SID.
     pub async fn archive_wake_cutoff(&self, cancel: &CancellationToken) -> Result<i64> {
@@ -52,8 +162,34 @@ impl WakeService {
         self.store.archive_wake_cutoff(cancel).await
     }
 
-    /// Freezes registration for both ends of this SID's move. The owner persists the returned
-    /// cutoff with S2's operation before moving, and retains the fence until settlement or rollback.
+    /// Freezes Wake admission before S3 settles an S2 archive ticket.
+    pub async fn prepare_archive_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<i64> {
+        require_archive_direction(receipt)?;
+        self.freeze_archive_registrations(receipt.id(), receipt.operation(), cancel)
+            .await
+    }
+
+    /// Replays Wake cleanup after S3 confirms the physical move with S2.
+    pub async fn replay_archive_move(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<usize> {
+        require_archive_direction(receipt)?;
+        let through = self
+            .archive_operation_cutoff(receipt.id(), receipt.operation(), cancel)
+            .await?
+            .ok_or_else(|| not_found("verified archive lacks its original Wake freeze"))?;
+        self.replay_verified_archive(receipt.id(), receipt.operation(), through)
+            .await
+    }
+
+    /// Binds this cutoff durably to S2's prepared operation before S3 may move the directory.
+    /// An already-admitted delivery must settle before either endpoint can be frozen.
     pub async fn freeze_archive_registrations(
         &self,
         sid: &str,
@@ -66,8 +202,8 @@ impl WakeService {
             () = cancel.cancelled() => return Err(GatewayError::new(ErrorKind::Cancelled, "archive Wake freeze cancelled")),
             serial = self.mutation.lock() => serial,
         };
-        {
-            let local = self.local();
+        let reserved = {
+            let mut local = self.local();
             if let Some(&(owner, through)) = local.archive_registrations.get(sid) {
                 return if owner == operation {
                     Ok(through)
@@ -80,43 +216,129 @@ impl WakeService {
                     .archive_registrations
                     .values()
                     .any(|&(owner, _)| owner == operation)
+                || local.archive_freezing.iter().any(|(other, &owner)| {
+                    (other == sid || owner == operation) && (other != sid || owner != operation)
+                })
             {
                 return Err(archive_conflict());
             }
-            if local.archive_registrations.len() >= LOSS_LIMIT {
-                return Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "archive registration freeze capacity exceeded",
-                ));
+            let reserved = local.archive_freezing.get(sid) == Some(&operation);
+            reserve_preparation(&mut local, sid, operation)?;
+            reserved
+        };
+        let archive = ArchiveCancellation::new(sid, operation);
+        let result = match self.store.freeze_archive(&archive).await {
+            Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                self.metrics.write_lost();
+                match self
+                    .store
+                    .lookup_archive_freeze(&archive, &CancellationToken::new())
+                    .await
+                {
+                    Ok(ArchiveFreeze::Missing) => Err(error),
+                    Ok(state) => Ok(state),
+                    Err(check) => {
+                        tracing::warn!(session_id = sid, %operation, ?check, "wake archive freeze remains isolated after unknown write");
+                        return Err(error);
+                    }
+                }
             }
-        }
-        let through = self.store.archive_wake_cutoff(cancel).await?;
+            result => result.inspect_err(|_| self.metrics.write_lost()),
+        };
         let mut local = self.local();
-        if local.archives.contains_key(sid) {
-            return Err(archive_conflict());
+        if let Ok(ArchiveFreeze::Prepared(through)) = result {
+            local.archive_freezing.remove(sid);
+            local
+                .archive_registrations
+                .insert(sid.to_owned(), (operation, through));
+        } else if !reserved {
+            local.archive_freezing.remove(sid);
         }
-        local
-            .archive_registrations
-            .insert(sid.to_owned(), (operation, through));
-        local.revoke_archive_registrations(sid);
-        Ok(through)
+        drop(local);
+        self.timers_changed.notify_one();
+        self.activity.advance();
+        match result? {
+            ArchiveFreeze::Prepared(through) => Ok(through),
+            ArchiveFreeze::Full => Err(freeze_capacity()),
+            _ => Err(archive_conflict()),
+        }
     }
 
-    /// Releases a prepared registration freeze after the move owner verifies that S2 rolled back.
+    /// Reads the exact durable freeze or completed cutoff, including after a lost move ACK.
+    pub async fn archive_operation_cutoff(
+        &self,
+        sid: &str,
+        operation: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<Option<i64>> {
+        validate_archive_identity(sid, operation, 0)?;
+        let archive = ArchiveCancellation::new(sid, operation);
+        match self.store.archive_replay_cutoff(&archive, cancel).await? {
+            ArchiveFreeze::Prepared(through) | ArchiveFreeze::Completed(through) => {
+                Ok(Some(through))
+            }
+            ArchiveFreeze::Missing => Ok(None),
+            _ => Err(archive_conflict()),
+        }
+    }
+
+    pub(crate) async fn rollback_archive_cutoff(
+        &self,
+        receipt: &MoveReceipt,
+        cancel: &CancellationToken,
+    ) -> Result<Option<i64>> {
+        require_archive_direction(receipt)?;
+        let archive = ArchiveCancellation::new(receipt.id(), receipt.operation());
+        match self.store.archive_replay_cutoff(&archive, cancel).await? {
+            ArchiveFreeze::Prepared(through) | ArchiveFreeze::Released(through) => {
+                Ok(Some(through))
+            }
+            ArchiveFreeze::Missing => Ok(None),
+            _ => Err(archive_conflict()),
+        }
+    }
+
+    /// Releases this exact freeze only after the move owner verifies S2 canceled the move.
     pub async fn release_rolled_back_archive(
         &self,
         sid: &str,
         operation: Uuid,
         through: i64,
     ) -> Result<()> {
+        validate_archive_identity(sid, operation, through)?;
         let _serial = self.mutation.lock().await;
-        let mut local = self.local();
-        if local.archive_registrations.get(sid) != Some(&(operation, through))
-            || local.archives.contains_key(sid)
-        {
+        if self.local().archives.contains_key(sid) {
             return Err(archive_conflict());
         }
-        local.archive_registrations.remove(sid);
+        let archive = ArchiveCancellation::new(sid, operation);
+        let released = match self.store.release_archive_freeze(&archive, through).await {
+            Err(error) if error.kind == ErrorKind::WriteUncertain => {
+                self.metrics.write_lost();
+                if self
+                    .store
+                    .lookup_archive_freeze(&archive, &CancellationToken::new())
+                    .await?
+                    != ArchiveFreeze::Released(through)
+                {
+                    return Err(error);
+                }
+                true
+            }
+            result => result.inspect_err(|_| self.metrics.write_lost())?,
+        };
+        if !released {
+            return Err(archive_conflict());
+        }
+        let mut local = self.local();
+        if local.archive_registrations.get(sid) == Some(&(operation, through)) {
+            local.archive_registrations.remove(sid);
+        }
+        if local.archive_freezing.get(sid) == Some(&operation) {
+            local.archive_freezing.remove(sid);
+        }
+        drop(local);
+        self.timers_changed.notify_one();
+        self.activity.advance();
         Ok(())
     }
 
@@ -155,17 +377,6 @@ impl WakeService {
     ) -> Result<usize> {
         validate_archive_identity(sid, operation, through)?;
         let _serial = self.mutation.lock().await;
-        if self
-            .local()
-            .archive_registrations
-            .iter()
-            .any(|(owner, &(op, cutoff))| {
-                (owner == sid || op == operation)
-                    && (owner != sid || op != operation || cutoff != through)
-            })
-        {
-            return Err(archive_conflict());
-        }
         let archive = ArchiveCancellation::new(sid, operation);
         let fence = ArchiveFence::Verified { operation, through };
         let existing = self.store.verified_archive(&archive, through).await?;
@@ -182,8 +393,34 @@ impl WakeService {
             }
             _ => {}
         }
+        if self
+            .local()
+            .archive_registrations
+            .iter()
+            .any(|(owner, &(op, cutoff))| {
+                (owner == sid || op == operation)
+                    && (owner != sid || op != operation || cutoff != through)
+            })
+        {
+            return Err(archive_conflict());
+        }
         {
             let mut local = self.local();
+            let confirming_freeze = local.archive_freezing.get(sid) == Some(&operation)
+                && matches!(
+                    existing,
+                    VerifiedArchive::Prepared | VerifiedArchive::Pending
+                );
+            if !confirming_freeze
+                && local
+                    .archive_freezing
+                    .iter()
+                    .any(|(owner, &op)| owner == sid || op == operation)
+            {
+                return Err(super::unavailable(
+                    "archive Wake freeze write still requires confirmation",
+                ));
+            }
             if local.archives.iter().any(|(owner, fence)| {
                 owner != sid && matches!(fence, ArchiveFence::Verified { operation: existing, .. } if *existing == operation)
             }) {
@@ -200,6 +437,12 @@ impl WakeService {
                     ));
                 }
                 None => {}
+            }
+            if confirming_freeze {
+                local.archive_freezing.remove(sid);
+                local
+                    .archive_registrations
+                    .insert(sid.to_owned(), (operation, through));
             }
             local.archives.insert(sid.to_owned(), fence);
             local.revoke_archive_work(sid, through);
@@ -226,12 +469,15 @@ impl WakeService {
         through: i64,
         existing: VerifiedArchive,
     ) -> Result<usize> {
-        if matches!(existing, VerifiedArchive::Missing) {
+        if matches!(
+            existing,
+            VerifiedArchive::Missing | VerifiedArchive::Prepared
+        ) {
             let stored = match self.store.remember_verified_archive(archive, through).await {
                 Err(error) if error.kind == ErrorKind::WriteUncertain => {
                     self.metrics.write_lost();
                     match self.store.verified_archive(archive, through).await? {
-                        VerifiedArchive::Missing => return Err(error),
+                        VerifiedArchive::Missing | VerifiedArchive::Prepared => return Err(error),
                         state => state,
                     }
                 }
@@ -258,6 +504,39 @@ impl WakeService {
     }
 }
 
+fn reserve_preparation(local: &mut super::Local, sid: &str, operation: Uuid) -> Result<()> {
+    let reserved = local.archive_freezing.get(sid) == Some(&operation);
+    if local.disabled || (local.dispatch_quiescing && !reserved) {
+        return Err(super::unavailable(
+            "cannot prepare archive during Wake shutdown or degradation",
+        ));
+    }
+    if !reserved && local.archive_registrations.len() + local.archive_freezing.len() >= LOSS_LIMIT {
+        return Err(freeze_capacity());
+    }
+    if local
+        .in_flight
+        .values()
+        .any(|claim| claim.target == sid || claim.source.as_deref() == Some(sid))
+    {
+        return Err(super::unavailable(
+            "archive wake delivery is still settling",
+        ));
+    }
+    local.archive_freezing.insert(sid.to_owned(), operation);
+    local.revoke_archive_registrations(sid);
+    Ok(())
+}
+
+fn require_archive_direction(receipt: &MoveReceipt) -> Result<()> {
+    if receipt.direction() != MoveDirection::Archive {
+        return Err(invalid(
+            "Wake archive operation requires an archive move ticket",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_archive_identity(sid: &str, operation: Uuid, through: i64) -> Result<()> {
     if sid.is_empty()
         || sid.trim() != sid
@@ -270,6 +549,13 @@ fn validate_archive_identity(sid: &str, operation: Uuid, through: i64) -> Result
         ));
     }
     Ok(())
+}
+
+fn freeze_capacity() -> GatewayError {
+    GatewayError::new(
+        ErrorKind::Overloaded,
+        "archive registration freeze capacity exceeded",
+    )
 }
 
 fn archive_conflict() -> GatewayError {

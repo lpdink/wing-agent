@@ -24,6 +24,7 @@ const INDEX_VM_TICKS: usize = 32768;
 const LIST_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 500;
 const ARCHIVE_TABLE: &str = "wake_archive_cancellation";
+const FROZEN_ARCHIVE_TABLE: &str = "wake_archive_freezes";
 const COMPLETED_ARCHIVE_TABLE: &str = "wake_archive_completed";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -120,9 +121,26 @@ impl ArchiveCancellation {
 
 pub(super) enum VerifiedArchive {
     Missing,
+    Prepared,
     Pending,
     Completed(usize),
     Conflict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArchiveFreeze {
+    Missing,
+    Prepared(i64),
+    Completed(i64),
+    Released(i64),
+    Conflict,
+    Full,
+}
+
+#[derive(Default)]
+pub(super) struct ArchiveStartup {
+    pub(super) pending: HashSet<String>,
+    pub(super) frozen: HashMap<String, (Uuid, i64)>,
 }
 
 pub(super) struct Store(pub(super) Arc<dyn Database>);
@@ -302,7 +320,7 @@ impl Store {
     pub(super) async fn startup_archives(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<ArchiveStartup> {
         let index_cancel = cancel.clone();
         self.execute(
             move |conn| {
@@ -316,34 +334,126 @@ impl Store {
                         Ok(Some(()))
                     })?;
                 }
-                if !archive_table_exists(conn, ARCHIVE_TABLE)? {
-                    return Ok(HashSet::new());
-                }
-                let newest = newest_trigger(conn)?;
-                let mut query = conn.prepare(
-                    "SELECT session_id, generation, through_id FROM wake_archive_cancellation
-                 ORDER BY session_id, generation LIMIT ?1",
-                )?;
-                let mut rows = query.query([LOSS_LIMIT as i64 + 1])?;
-                let mut pending = HashSet::new();
-                let mut receipts = 0;
-                while let Some(row) = rows.next()? {
-                    let sid: String = row.get(0)?;
-                    let generation: String = row.get(1)?;
-                    check_cutoff(row.get(2)?, newest)?;
-                    if sid.is_empty() || Uuid::parse_str(&generation).is_err() {
-                        return Err(rusqlite::Error::InvalidQuery);
-                    }
-                    receipts += 1;
-                    if receipts > LOSS_LIMIT {
-                        return Err(rusqlite::Error::StatementChangedRows(receipts));
-                    }
-                    pending.insert(sid);
-                }
-                Ok(pending)
+                load_archive_startup(conn)
             },
             cancel,
         )
+        .await
+    }
+
+    pub(super) async fn legacy_archive_idle(
+        &self,
+        sid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let sid = sid.to_owned();
+        self.execute(move |conn| {
+            let active = conn.prepare("SELECT 1 FROM wake_trigger WHERE state='active' AND (target_session_id=?1 OR source_session_id=?1) LIMIT 1")?.exists([&sid])?;
+            let pending = archive_table_exists(conn, "wake_archive_cancellation")?
+                && conn.prepare("SELECT 1 FROM wake_archive_cancellation WHERE session_id=?1 LIMIT 1")?.exists([&sid])?;
+            let frozen = archive_table_exists(conn, FROZEN_ARCHIVE_TABLE)?
+                && conn.prepare("SELECT 1 FROM wake_archive_freezes WHERE session_id=?1 AND released=0 LIMIT 1")?.exists([&sid])?;
+            Ok(!active && !pending && !frozen)
+        }, cancel).await
+    }
+
+    pub(super) async fn lookup_archive_freeze(
+        &self,
+        archive: &ArchiveCancellation,
+        cancel: &CancellationToken,
+    ) -> Result<ArchiveFreeze> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.execute(move |conn| archive_freeze(conn, &sid, &generation), cancel)
+            .await
+    }
+
+    pub(super) async fn archive_replay_cutoff(
+        &self,
+        archive: &ArchiveCancellation,
+        cancel: &CancellationToken,
+    ) -> Result<ArchiveFreeze> {
+        let sid = archive.sid.clone();
+        let operation = archive.generation.clone();
+        self.execute(
+            move |conn| {
+                if let Some((owner, through, _)) = archive_completion(conn, &operation)? {
+                    return Ok(if owner == sid {
+                        ArchiveFreeze::Completed(through)
+                    } else {
+                        ArchiveFreeze::Conflict
+                    });
+                }
+                archive_freeze(conn, &sid, &operation)
+            },
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn freeze_archive(
+        &self,
+        archive: &ArchiveCancellation,
+    ) -> Result<ArchiveFreeze> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.write(move |tx| {
+            let state = archive_freeze(tx, &sid, &generation)?;
+            if state != ArchiveFreeze::Missing {
+                return Ok(state);
+            }
+            let through = newest_trigger(tx)?;
+            if !matches!(verified_archive(tx, &sid, &generation, through)?, VerifiedArchive::Missing) {
+                return Ok(ArchiveFreeze::Conflict);
+            }
+            ensure_freeze_table(tx)?;
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM (SELECT 1 FROM wake_archive_freezes WHERE released=0 LIMIT ?1)",
+                [LOSS_LIMIT as i64], |row| row.get(0),
+            )?;
+            if count >= LOSS_LIMIT as i64 {
+                return Ok(ArchiveFreeze::Full);
+            }
+            one_row(tx.execute(
+                "INSERT INTO wake_archive_freezes (session_id, operation, through_id) VALUES (?1,?2,?3)",
+                params![sid, generation, through],
+            )?)?;
+            if archive_freeze(tx, &sid, &generation)? != ArchiveFreeze::Prepared(through) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(ArchiveFreeze::Prepared(through))
+        }).await
+    }
+
+    pub(super) async fn release_archive_freeze(
+        &self,
+        archive: &ArchiveCancellation,
+        through: i64,
+    ) -> Result<bool> {
+        let sid = archive.sid.clone();
+        let generation = archive.generation.clone();
+        self.write(move |tx| {
+            match archive_freeze(tx, &sid, &generation)? {
+                ArchiveFreeze::Released(previous) => return Ok(previous == through),
+                ArchiveFreeze::Prepared(previous) if previous == through => {}
+                _ => return Ok(false),
+            }
+            if !matches!(
+                verified_archive(tx, &sid, &generation, through)?,
+                VerifiedArchive::Prepared
+            ) {
+                return Ok(false);
+            }
+            one_row(tx.execute(
+                "UPDATE wake_archive_freezes SET released=1
+                 WHERE session_id=?1 AND operation=?2 AND through_id=?3 AND released=0",
+                params![sid, generation, through],
+            )?)?;
+            if archive_freeze(tx, &sid, &generation)? != ArchiveFreeze::Released(through) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(true)
+        })
         .await
     }
 
@@ -424,7 +534,7 @@ impl Store {
         let generation = archive.generation.clone();
         self.write(
             move |tx| match verified_archive(tx, &sid, &generation, through)? {
-                VerifiedArchive::Missing => {
+                VerifiedArchive::Missing | VerifiedArchive::Prepared => {
                     ensure_archive_table(tx)?;
                     if tx.execute(
                         "INSERT INTO wake_archive_cancellation (session_id, generation, through_id)
@@ -473,6 +583,19 @@ impl Store {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             if keep_completion {
+                match archive_freeze(tx, &sid, &generation)? {
+                    ArchiveFreeze::Prepared(previous) if previous == through => {
+                        one_row(tx.execute(
+                            "DELETE FROM wake_archive_freezes WHERE session_id=?1 AND operation=?2 AND through_id=?3 AND released=0",
+                            params![sid, generation, through],
+                        )?)?;
+                        if archive_freeze(tx, &sid, &generation)? != ArchiveFreeze::Missing {
+                            return Err(rusqlite::Error::InvalidQuery);
+                        }
+                    }
+                    ArchiveFreeze::Missing => {},
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                }
                 save_archive_completion(tx, &sid, &generation, through, changed)?;
             }
             if !archive_settled(tx, &sid, &generation, through)? {
@@ -762,32 +885,129 @@ fn ensure_archive_table(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+fn ensure_freeze_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wake_archive_freezes (
+            operation TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            through_id INTEGER NOT NULL CHECK (through_id >= 0),
+            released INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0,1))
+         ) WITHOUT ROWID;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_wake_archive_frozen_sid
+            ON wake_archive_freezes(session_id) WHERE released=0",
+    )
+}
+
+fn archive_freeze(
+    conn: &Connection,
+    sid: &str,
+    generation: &str,
+) -> rusqlite::Result<ArchiveFreeze> {
+    if !archive_table_exists(conn, FROZEN_ARCHIVE_TABLE)? {
+        return Ok(ArchiveFreeze::Missing);
+    }
+    let exact = conn
+        .query_row(
+            "SELECT session_id, through_id, released FROM wake_archive_freezes WHERE operation=?1",
+            [generation],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((owner, through, released)) = exact {
+        if owner != sid {
+            return Ok(ArchiveFreeze::Conflict);
+        }
+        check_cutoff(through, newest_trigger(conn)?)?;
+        return Ok(if released {
+            ArchiveFreeze::Released(through)
+        } else {
+            ArchiveFreeze::Prepared(through)
+        });
+    }
+    let occupied = conn
+        .prepare("SELECT 1 FROM wake_archive_freezes WHERE session_id=?1 AND released=0")?
+        .exists([sid])?;
+    Ok(if occupied {
+        ArchiveFreeze::Conflict
+    } else {
+        ArchiveFreeze::Missing
+    })
+}
+
+fn load_archive_startup(conn: &Connection) -> rusqlite::Result<ArchiveStartup> {
+    let mut result = ArchiveStartup::default();
+    let newest = newest_trigger(conn)?;
+    if archive_table_exists(conn, ARCHIVE_TABLE)? {
+        let mut query = conn.prepare(
+            "SELECT session_id, generation, through_id FROM wake_archive_cancellation
+             ORDER BY session_id, generation LIMIT ?1",
+        )?;
+        let mut rows = query.query([LOSS_LIMIT as i64 + 1])?;
+        let mut receipts = 0;
+        while let Some(row) = rows.next()? {
+            let sid: String = row.get(0)?;
+            let generation: String = row.get(1)?;
+            check_cutoff(row.get(2)?, newest)?;
+            if sid.is_empty() || Uuid::parse_str(&generation).is_err() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            receipts += 1;
+            if receipts > LOSS_LIMIT {
+                return Err(rusqlite::Error::StatementChangedRows(receipts));
+            }
+            result.pending.insert(sid);
+        }
+    }
+    if archive_table_exists(conn, FROZEN_ARCHIVE_TABLE)? {
+        let mut query = conn.prepare(
+            "SELECT session_id, operation, through_id FROM wake_archive_freezes WHERE released=0 LIMIT ?1",
+        )?;
+        let mut rows = query.query([LOSS_LIMIT as i64 + 1])?;
+        while let Some(row) = rows.next()? {
+            let sid: String = row.get(0)?;
+            let operation = Uuid::parse_str(&row.get::<_, String>(1)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let through = check_cutoff(row.get(2)?, newest)?;
+            if sid.is_empty() || result.frozen.insert(sid, (operation, through)).is_some() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if result.frozen.len() > LOSS_LIMIT {
+                return Err(rusqlite::Error::StatementChangedRows(result.frozen.len()));
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn verified_archive(
     conn: &Connection,
     sid: &str,
     generation: &str,
     through: i64,
 ) -> rusqlite::Result<VerifiedArchive> {
-    if archive_table_exists(conn, COMPLETED_ARCHIVE_TABLE)? {
-        let completed = conn.query_row(
-            "SELECT session_id, through_id, canceled FROM wake_archive_completed WHERE operation=?1",
-            [generation],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-        ).optional()?;
-        if let Some((owner, cutoff, count)) = completed {
-            return Ok(if owner == sid && cutoff == through {
-                VerifiedArchive::Completed(usize::try_from(count).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Integer,
-                        Box::new(error),
-                    )
-                })?)
-            } else {
-                VerifiedArchive::Conflict
-            });
-        }
+    if let Some((owner, cutoff, count)) = archive_completion(conn, generation)? {
+        return Ok(if owner == sid && cutoff == through {
+            VerifiedArchive::Completed(usize::try_from(count).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Integer,
+                    Box::new(error),
+                )
+            })?)
+        } else {
+            VerifiedArchive::Conflict
+        });
     }
+    let prepared = match archive_freeze(conn, sid, generation)? {
+        ArchiveFreeze::Prepared(previous) if previous == through => true,
+        ArchiveFreeze::Missing => false,
+        _ => return Ok(VerifiedArchive::Conflict),
+    };
     if archive_table_exists(conn, ARCHIVE_TABLE)? {
         let conflict = conn
             .prepare(
@@ -805,7 +1025,26 @@ fn verified_archive(
         }
     }
     check_cutoff(through, newest_trigger(conn)?)?;
-    Ok(VerifiedArchive::Missing)
+    Ok(if prepared {
+        VerifiedArchive::Prepared
+    } else {
+        VerifiedArchive::Missing
+    })
+}
+
+fn archive_completion(
+    conn: &Connection,
+    operation: &str,
+) -> rusqlite::Result<Option<(String, i64, i64)>> {
+    if !archive_table_exists(conn, COMPLETED_ARCHIVE_TABLE)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT session_id, through_id, canceled FROM wake_archive_completed WHERE operation=?1",
+        [operation],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
 }
 
 fn save_archive_completion(

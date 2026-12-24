@@ -195,7 +195,7 @@ async fn unconfirmed_physical_tail_is_excluded_after_reopen() {
 }
 
 #[tokio::test]
-async fn terminal_append_failure_preserves_confirmed_turn_on_both_subscribers_wake_and_cold_replay()
+async fn terminal_append_failure_keeps_confirmed_turn_and_suppresses_wake_in_both_failure_classes()
 {
     for uncertain in [false, true] {
         let f = Fixture::new();
@@ -254,8 +254,7 @@ async fn terminal_append_failure_preserves_confirmed_turn_on_both_subscribers_wa
         assert_eq!(disk.join("owner_history_uncertain").exists(), uncertain);
         {
             let wake = f.wake.0.lock().unwrap();
-            assert_eq!(wake.len(), 1);
-            assert_eq!(wake[0].1["subtype"], "success");
+            assert!(wake.is_empty(), "unconfirmed done entered Wake: {wake:?}");
         }
         let metadata = disk.join("metadata.json");
         let mut record: Document =

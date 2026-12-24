@@ -1,5 +1,6 @@
 //! Session coordination over the gateway's storage, agent, and service ports.
 
+mod archive;
 mod bridges;
 mod dream;
 mod history;
@@ -58,6 +59,7 @@ struct Core {
     bridges: SessionBridges,
     native: Option<native::Native>,
     dream: std::sync::OnceLock<Arc<dyn DreamBridge>>,
+    archive_wake: std::sync::OnceLock<Arc<crate::services::WakeService>>,
     wake_rejection: Arc<std::sync::OnceLock<Arc<dyn WakeRejection>>>,
     live: Mutex<HashMap<String, Arc<Live>>>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
@@ -191,6 +193,7 @@ fn build(
             bridges,
             native,
             dream: Default::default(),
+            archive_wake: Default::default(),
             wake_rejection: Arc::default(),
             live: Mutex::default(),
             gates: Mutex::default(),
@@ -443,6 +446,46 @@ impl Core {
         if !valid_id(id) {
             return Ok(None);
         }
+        if let Some(native) = &self.native
+            && let Some(receipt) = native.storage.pending_publication(id, cancel).await?
+        {
+            let gate = self.gate(receipt.id());
+            let _guard = gate.serial.try_lock().map_err(|_| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    "session publication is still settling",
+                )
+            })?;
+            self.confirm_publication(&native.storage, &receipt, cancel)
+                .await?;
+        }
+        let found = self.resolve_entries(id, cancel).await?;
+        if let Some(native) = &self.native
+            && self.archive_wake.get().is_some()
+        {
+            let canonical = found
+                .as_ref()
+                .map_or(id, |resolved| resolved.entry.id.as_str());
+            if native
+                .storage
+                .pending_move(canonical, cancel)
+                .await?
+                .is_some()
+            {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session archive move is still settling",
+                ));
+            }
+        }
+        Ok(found)
+    }
+
+    async fn resolve_entries(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Resolved>> {
         let mut archived = None;
         for (backend, store) in self.stores() {
             if let Some(entry) = store.resolve(id, cancel).await? {

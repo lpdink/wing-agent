@@ -3,7 +3,7 @@ mod archive_index;
 mod fork;
 mod movement;
 mod publication;
-pub use movement::{MoveDirection, MoveReceipt, MoveSettlement};
+pub use movement::{MoveDirection, MoveDisposition, MoveReceipt, MoveSettlement};
 pub use publication::{PublicationKind, PublicationReceipt};
 mod version;
 pub use version::HistoryBoundary;
@@ -68,6 +68,7 @@ pub(super) struct Store {
 struct NamespaceMoves {
     active: AtomicUsize,
     revision: AtomicU64,
+    acknowledgments: Mutex<HashSet<String>>,
 }
 
 impl NamespaceMoves {
@@ -198,12 +199,14 @@ pub(super) struct State {
     prepared_move: Option<uuid::Uuid>,
     history_became_visible: bool,
     aborting_move: Option<MoveReceipt>,
+    acknowledging_move: Option<MoveReceipt>,
     intent: Option<append::Proof>,
 }
 
 impl State {
     fn retained(&self) -> bool {
         self.move_sync
+            || self.acknowledging_move.is_some()
             || self.publication.is_some()
             || self.stage.is_some()
             || self.entries.iter().any(Option::is_some)

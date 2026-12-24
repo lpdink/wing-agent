@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <string.h>
 #include <unistd.h>
 
 static int target(int fd, const char *path) {
@@ -28,10 +29,25 @@ static void hold_sync(int fd) {
         usleep(2000);
 }
 
+static int refuse_done_sync(int fd) {
+    if (!target(fd, "append-target") || access("append-done-error", F_OK) != 0) return 0;
+    struct stat info;
+    if (fstat(fd, &info) != 0) return 0;
+    char tail[1024];
+    off_t start = info.st_size > (off_t)sizeof(tail) ? info.st_size - (off_t)sizeof(tail) : 0;
+    ssize_t count = pread(fd, tail, sizeof(tail), start);
+    if (count < 2) return 0;
+    char *previous = memrchr(tail, '\n', count - 1);
+    char *line = previous ? previous + 1 : tail;
+    static const char done[] = "\"type\":\"done\"";
+    if (memmem(line, tail + count - line, done, sizeof(done) - 1) == NULL) return 0;
+    return fail(fd, "append-done-error", "append-done-hit", 1);
+}
+
 #define INTERPOSE_SYNC(name) \
     int name(int fd) { \
         hold_sync(fd); \
-        if (fail(fd, "append-sync-error", "append-sync-hit", 1)) return -1; \
+        if (refuse_done_sync(fd) || fail(fd, "append-sync-error", "append-sync-hit", 1)) return -1; \
         int (*next)(int) = dlsym(RTLD_NEXT, #name); \
         return next(fd); \
     }

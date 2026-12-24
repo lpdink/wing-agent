@@ -285,22 +285,29 @@ pub(super) fn entry(
 
 const STAMP: &str = ".archive-index-time";
 
-pub(super) fn put_stamp(path: &Path, timestamp: &str) -> Result<()> {
-    disk::atomic(&path.join(STAMP), timestamp.as_bytes())?;
+pub(super) fn put_stamp(path: &Path, timestamp: &str, recoverable: bool) -> Result<()> {
+    let marker = if recoverable {
+        timestamp.to_owned()
+    } else {
+        format!("index:{timestamp}")
+    };
+    disk::atomic(&path.join(STAMP), marker.as_bytes())?;
     disk::sync_directory(path)
 }
 
-fn stamp(path: &Path) -> Result<Option<String>> {
+fn stamp(path: &Path) -> Result<Option<(String, bool)>> {
     use std::io::Read;
     let Some(file) = disk::regular(&path.join(STAMP), false)? else {
         return Ok(None);
     };
     let mut value = String::new();
-    file.take(27).read_to_string(&mut value).map_err(disk::io)?;
-    if chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M:%S%.6f").is_err() {
+    file.take(33).read_to_string(&mut value).map_err(disk::io)?;
+    let index = value.strip_prefix("index:");
+    let stamp = index.unwrap_or(&value);
+    if chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S%.6f").is_err() {
         return Err(disk::changed("invalid archive directory timestamp"));
     }
-    Ok(Some(value))
+    Ok(Some((stamp.to_owned(), index.is_none())))
 }
 
 fn archive_time(path: &Path, native: Option<&str>, row: &ArchiveEntry) -> Result<Option<String>> {
@@ -474,7 +481,7 @@ impl Store {
     fn archived_time_proof(&self, path: &Path, id: &str) -> Result<Option<(String, bool)>> {
         match self.move_archive_time(id, path)? {
             Some(proof) => Ok(Some(proof)),
-            None => Ok(stamp(path)?.map(|time| (time, true))),
+            None => stamp(path),
         }
     }
 
@@ -604,20 +611,23 @@ impl Store {
                     if !store.moves.unchanged(started) {
                         return Ok((entries, false));
                     }
-                    if let Some(bytes) = bytes
-                        && dirty
-                        && (!entries.is_empty() || !hidden.is_empty() || bytes.is_some())
-                        && let Some(current) = read_for_listing(&directory)
-                    {
-                        if current.bytes != bytes {
+                    if dirty {
+                        let current = read_for_listing(&directory).and_then(|index| index.bytes);
+                        let unchanged = match (bytes.as_ref().and_then(Option::as_ref), current) {
+                            (Some(bytes), Some(current)) => &current == bytes,
+                            (None, None) => disk::optional(fs::symlink_metadata(directory.join("index.json")))?.is_none(),
+                            _ => false,
+                        };
+                        if unchanged {
+                            let mut persisted = entries.clone();
+                            persisted.extend(hidden);
+                            if let Err(error) = write(&directory, &persisted)
+                                .and_then(|()| disk::sync_directory(&directory))
+                            {
+                                tracing::warn!(%error, "archive index healing could not be persisted");
+                            }
+                        } else if bytes.as_ref().is_some_and(Option::is_some) {
                             return Ok((entries, false));
-                        }
-                        let mut persisted = entries.clone();
-                        persisted.extend(hidden);
-                        if let Err(error) = write(&directory, &persisted)
-                            .and_then(|()| disk::sync_directory(&directory))
-                        {
-                            tracing::warn!(%error, "archive index healing could not be persisted");
                         }
                     }
                     Ok((entries, store.moves.unchanged(started)))
@@ -752,7 +762,7 @@ impl Store {
         let name = id.to_owned();
         let scoped = self
             .at(id, cancel, move |state| {
-                if state.stage.is_some() || !owner.move_catalog_visible(state, &name)? {
+                if state.stage.is_some() {
                     return Ok(None);
                 }
                 if owner.root.is_none() {
@@ -786,7 +796,9 @@ impl Store {
                 let Some((path, info)) = owner.owned_dir(&name, area)? else {
                     return Ok(None);
                 };
-                if super::publication::incomplete(state, &path, &name)? {
+                if !owner.move_catalog_visible(state, &name)?
+                    || super::publication::incomplete(state, &path, &name)?
+                {
                     return Ok(None);
                 }
                 let session = owner.stamp(state, &name, area, disk::entry_id(&info));

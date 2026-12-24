@@ -174,6 +174,18 @@ impl Maintenance {
         self.sessions.flush_usage(cancel).await
     }
 
+    async fn backfill_catalog(&self, stop: &CancellationToken) -> Result<usize> {
+        let catalog = &self.ops.catalog;
+        if let Some(storage) = self.storage.get() {
+            return catalog
+                .backfill_from(Some(storage.as_ref()), &[], self.history.as_ref(), stop)
+                .await;
+        }
+        catalog
+            .backfill(&self.stores, self.history.as_ref(), stop)
+            .await
+    }
+
     async fn advance_rollup(&self, cancel: &CancellationToken) -> Result<()> {
         loop {
             cancelled(cancel)?;
@@ -245,10 +257,7 @@ impl Maintenance {
                 "session-catalog",
                 0.,
                 DAY.as_secs_f64(),
-                || self
-                    .ops
-                    .catalog
-                    .backfill(&self.stores, self.history.as_ref(), &stop),
+                || self.backfill_catalog(&stop),
                 FollowUp::CatalogRetry,
             ),
             periodic_job(

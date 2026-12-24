@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::storage::MoveDirection;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -605,13 +606,24 @@ impl Sessions {
         };
         self.job(cancel, move |core, cancel| async move {
             let _accepted = accepted;
-            let found = core
-                .lifecycle_resolve(&id, &cancel)
-                .await?
-                .ok_or_else(missing)?;
-            let gate = core.gate(&found.entry.id);
+            if !super::valid_id(&id) {
+                return Err(missing());
+            }
+            let canonical = if core.live(&id).is_some() {
+                id
+            } else if let Some(entry) = core.resolve_entries(&id, &cancel).await? {
+                entry.entry.id
+            } else if let Some(native) = &core.native
+                && let Some(receipt) = native.storage.pending_publication(&id, &cancel).await?
+            {
+                receipt.id().to_owned()
+            } else {
+                id
+            };
+            let gate = core.gate(&canonical);
             let _guard = gate.lock(&cancel).await?;
-            core.archive(&found.entry.id, desired, None, &cancel).await
+            core.confirm_publication_locked(&canonical, &cancel).await?;
+            core.archive(&canonical, desired, None, &cancel).await
         })
         .await
     }
@@ -966,6 +978,14 @@ impl Core {
                 Ok(())
             };
         }
+        let restriction_only = !tagged
+            && overrides.tools.is_some()
+            && overrides.model_id.is_none()
+            && overrides.effort.is_none()
+            && overrides.system_prompt.is_none()
+            && overrides.append_system_prompt.is_none()
+            && overrides.max_turns.is_none()
+            && overrides.yolo.is_none();
         if let Some(id) = overrides.model_id {
             settings.model = self.deps.config.snapshot()?.model(&id)?;
             metadata::record_model(&mut meta, &settings.model);
@@ -993,6 +1013,7 @@ impl Core {
             meta,
             settings,
             replacing,
+            restriction_only,
             yolo_changed: false,
             changed_fields: None,
         };
@@ -1031,12 +1052,19 @@ impl Core {
         check_cancel(cancel)?;
         context.session_id = live.id().to_owned();
         if settings_changed {
+            let restriction_only = update.agent.is_none()
+                && update.model_id.is_none()
+                && update.title.is_none()
+                && update.workspace.is_none()
+                && update.thinking.is_none()
+                && update.reasoning_effort.is_none();
             let change = SettingsChange {
                 context,
                 before,
                 meta,
                 settings,
                 replacing,
+                restriction_only,
                 yolo_changed: update.yolo.is_some(),
                 changed_fields: Some(fields),
             };
@@ -1069,9 +1097,61 @@ impl Core {
             meta,
             mut settings,
             replacing,
+            restriction_only,
             yolo_changed,
             changed_fields,
         } = change;
+        if restriction_only && self.native.is_some() {
+            let restriction = {
+                let state = live.state.lock().unwrap();
+                let old = &state.settings;
+                let live_turn = state
+                    .active
+                    .as_ref()
+                    .is_some_and(|turn| !turn.finishing && !turn.cancel.is_cancelled());
+                if live_turn && !state.replacing && state.idle_interrupts == 0 {
+                    let new_tools: HashSet<_> = settings
+                        .tool_refs
+                        .iter()
+                        .map(|name| super::native::tool_key(name))
+                        .collect();
+                    let old_tools: HashSet<_> = old
+                        .tool_refs
+                        .iter()
+                        .map(|name| super::native::tool_key(name))
+                        .collect();
+                    let removing = new_tools.len() < old_tools.len();
+                    let restrict_yolo = yolo_changed && old.yolo && !settings.yolo;
+                    let allows_policy = !yolo_changed || !settings.yolo || old.yolo;
+                    (allows_policy
+                        && new_tools.is_subset(&old_tools)
+                        && (removing || restrict_yolo))
+                        .then(|| {
+                            let refs = (removing || before.get("tools") != meta.get("tools"))
+                                .then(|| settings.tool_refs.clone());
+                            (refs, yolo_changed.then_some(settings.yolo))
+                        })
+                } else {
+                    None
+                }
+            };
+            if let Some((refs, yolo)) = restriction {
+                match live
+                    .commit_active_restriction(&context, refs, yolo, cancel)
+                    .await
+                {
+                    Ok(()) => {
+                        publish_settings_change(live, &context, changed_fields);
+                        return Ok(());
+                    }
+                    Err(err)
+                        if err.source.as_ref().is_some_and(|cause| {
+                            cause.is::<super::native::ActiveRestrictionEnded>()
+                        }) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         let (previous, active, compact, asides, _reservation) = {
             let mut state = live.state.lock().unwrap();
             state.require_open()?;
@@ -1306,18 +1386,7 @@ impl Core {
         if replacing {
             live.attach_dream(self.dream.get());
         }
-        if let Some(fields) = changed_fields {
-            live.bus.send(
-                &Audience::Session,
-                event(
-                    live.id(),
-                    &context.request_id,
-                    "session_state_changed",
-                    fields,
-                    false,
-                ),
-            );
-        }
+        publish_settings_change(live, &context, changed_fields);
         live.notify_list();
         resource_error.map_or(Ok(()), Err)
     }
@@ -1480,6 +1549,26 @@ impl Core {
         auto_cutoff: Option<f64>,
         cancel: &CancellationToken,
     ) -> Result<Document> {
+        let direction = if desired {
+            MoveDirection::Archive
+        } else {
+            MoveDirection::Restore
+        };
+        if let Some(native) = &self.native
+            && self.archive_wake.get().is_some()
+            && let Some(receipt) = native.storage.pending_move(id, cancel).await?
+        {
+            let commit = CancellationToken::new();
+            let applied = self
+                .recover_move(&native.storage, &receipt, Some(direction), &commit)
+                .await?;
+            if applied && receipt.direction() == direction {
+                return Ok(object(
+                    json!({"session_id":id,"archived":desired,"changed":true,
+                    "detail":if desired { "archived" } else { "restored" }}),
+                ));
+            }
+        }
         let found = self
             .lifecycle_resolve(id, cancel)
             .await?
@@ -1581,6 +1670,7 @@ impl Core {
         }
         found.writable_log(&gate, cancel).await?;
         let commit = CancellationToken::new();
+        let mut wake_reservation = None;
         if desired {
             let meta = found
                 .store
@@ -1616,17 +1706,68 @@ impl Core {
                 }
             }
             check_cancel(cancel)?;
+            if let Some(wake) = self.archive_wake.get() {
+                wake_reservation = Some(wake.reserve_archive_preparation(id, cancel).await?);
+            }
             if let Some(live) = self.live(id) {
                 self.evict(live, "archived").await?;
             }
         } else {
             check_cancel(cancel)?;
         }
-        self.move_archive(&found, &gate, desired, &commit).await?;
-        if desired && let Some(ops) = &self.bridges.ops {
-            ops.metrics.session_archived(auto_cutoff.is_some());
+        if let Some(native) = &self.native
+            && self.archive_wake.get().is_some()
+        {
+            let receipt = match wake_reservation {
+                Some(reservation) => {
+                    let result = native
+                        .storage
+                        .begin_move_with_operation(
+                            &found.entry,
+                            direction,
+                            reservation.operation(),
+                            auto_cutoff.is_some(),
+                            &commit,
+                        )
+                        .await;
+                    if result.as_ref().is_ok_and(Option::is_some)
+                        || (result
+                            .as_ref()
+                            .is_err_and(|err| err.kind == ErrorKind::WriteUncertain)
+                            && !native
+                                .storage
+                                .pending_move(id, &commit)
+                                .await
+                                .is_ok_and(|ticket| ticket.is_none()))
+                    {
+                        reservation.retain();
+                    }
+                    result
+                }
+                None => {
+                    native
+                        .storage
+                        .begin_move(&found.entry, direction, &commit)
+                        .await
+                }
+            }
+            .map_err(archive_move_error)?
+            .ok_or_else(|| {
+                error(
+                    ErrorKind::WriteUncertain,
+                    "session move produced no receipt",
+                )
+            })?;
+            self.recover_move(&native.storage, &receipt, Some(direction), &commit)
+                .await
+                .map_err(archive_move_error)?;
+        } else {
+            self.move_archive(&found, &gate, desired, &commit).await?;
+            self.finish_archive(id, &gate, desired, &commit).await?;
+            if desired && let Some(ops) = &self.bridges.ops {
+                ops.metrics.session_archived(auto_cutoff.is_some());
+            }
         }
-        self.finish_archive(id, &gate, desired, &commit).await?;
         outcome(desired, true, if desired { "archived" } else { "restored" })
     }
 
@@ -1724,7 +1865,7 @@ impl Core {
         Err(archive_move_error(failure))
     }
 
-    fn notify_archive(&self, id: &str) {
+    pub(super) fn notify_archive(&self, id: &str) {
         changed(&self.list, id);
         self.list
             .publish(SessionListChange::ArchiveChanged, |_| 16, |_| true);
@@ -2560,6 +2701,21 @@ async fn prepare_update(
     Ok((meta, settings, fields, settings_changed))
 }
 
+fn publish_settings_change(live: &Live, context: &RequestContext, fields: Option<Document>) {
+    if let Some(fields) = fields {
+        live.bus.send(
+            &Audience::Session,
+            event(
+                live.id(),
+                &context.request_id,
+                "session_state_changed",
+                fields,
+                false,
+            ),
+        );
+    }
+}
+
 fn check_evictable(live: &Live, state: &State) -> Result<()> {
     if state.metadata_fenced {
         return Err(error(
@@ -2585,11 +2741,16 @@ fn check_evictable(live: &Live, state: &State) -> Result<()> {
             "session cannot be released while subscribed",
         ));
     }
-    if live.stored.backend != "file"
-        || state.active.is_some()
-        || !state.queue.is_empty()
-        || state.idle_interrupts != 0
-    {
+    if live.stored.backend != "file" {
+        return Err(error(
+            ErrorKind::Conflict,
+            format!(
+                "session cannot be released: non-durable store '{}'",
+                live.stored.backend
+            ),
+        ));
+    }
+    if state.active.is_some() || !state.queue.is_empty() || state.idle_interrupts != 0 {
         return Err(error(
             ErrorKind::Conflict,
             "session cannot be released while pinned",
@@ -2940,6 +3101,10 @@ impl SessionMaintenance for Sessions {
                 return Ok(Vec::new());
             }
             let cutoff = chrono::Local::now().timestamp() as f64 - days * 86_400.0;
+            if let Some(native) = &core.native {
+                core.recover_pending_moves(&native.storage, false, &cancel)
+                    .await?;
+            }
             let mut source = core
                 .deps
                 .file_store
