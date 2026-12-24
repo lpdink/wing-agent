@@ -29,7 +29,7 @@ use super::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-struct NoConfig;
+pub(super) struct NoConfig;
 
 impl ConfigSource for NoConfig {
     fn snapshot(&self) -> Result<Arc<dyn ConfigSnapshot>> {
@@ -331,7 +331,7 @@ fn file_fixture() -> (TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
-async fn empty_db() -> (TempDir, Arc<FileDb>) {
+pub(super) async fn empty_db() -> (TempDir, Arc<FileDb>) {
     let (dir, path) = file_fixture();
     let db = FileDb::open(&path);
     db.sql("DELETE FROM wake_trigger").await;
@@ -1905,8 +1905,9 @@ async fn queued_downstream_done_holds_its_parent_before_any_claim() {
     let (_dir, db) = empty_db().await;
     let sessions = Sessions::standard();
     let run = Running::launch(db, &sessions).await;
-    let parent = create(&run.service, session("middle", "target")).await;
+    let parent = create(&run.service, json!({"kind":"session","source_session_id":"middle","target_session_id":"target","on_events":"done"})).await;
     let child = create(&run.service, json!({"kind":"session","source_session_id":"leaf","target_session_id":"middle","on_events":"done"})).await;
+    let ask = create(&run.service, json!({"kind":"session","source_session_id":"middle","target_session_id":"cold","on_events":"ask"})).await;
     let child_claim = run
         .service
         .try_operation(&[Resource::Trigger(id(&child))])
@@ -1914,6 +1915,10 @@ async fn queued_downstream_done_holds_its_parent_before_any_claim() {
     emit(&run.service, "done", "leaf").await;
     result_text(&run.service, "middle", "premature result").await;
     wait_for(|| run.service.metrics.held.load(Ordering::Acquire) == 1).await;
+    emit(&run.service, "ask", "middle").await;
+    let notified = until_row(&run.service, id(&ask), |row| row["fire_count"] == 1).await;
+    assert_eq!(notified["state"], "active");
+    assert!(sessions.contents()[0].contains("waiting for your answer"));
     assert!(!run.service.local().in_flight.contains_key(&id(&child)));
     assert_eq!(row(&run.service, id(&parent)).await["fire_count"], 0);
     sessions.set(

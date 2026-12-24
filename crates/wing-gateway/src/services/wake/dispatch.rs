@@ -41,8 +41,36 @@ struct TargetTail {
     settled: CancellationToken,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitFor {
+    Source,
+    Quiescence,
+}
+
+struct PendingSignal {
+    signal: Signal,
+    deferred: Option<(u64, WaitFor)>,
+}
+
+fn defer_signal(
+    pending: &mut VecDeque<PendingSignal>,
+    signal: Signal,
+    revision: u64,
+    wait: WaitFor,
+) {
+    let position =
+        pending.partition_point(|entry| entry.signal.sequence.number < signal.sequence.number);
+    pending.insert(
+        position,
+        PendingSignal {
+            signal,
+            deferred: Some((revision, wait)),
+        },
+    );
+}
+
 enum Preparation {
-    Deferred(Signal),
+    Deferred(Signal, WaitFor),
     Ready(Signal, String, Vec<(i64, String)>),
     Finished,
 }
@@ -74,7 +102,7 @@ impl WakeService {
         mut recv: mpsc::UnboundedReceiver<Signal>,
         stop: &CancellationToken,
     ) {
-        let mut pending = VecDeque::<(Signal, Option<u64>)>::new();
+        let mut pending = VecDeque::new();
         let mut active = HashSet::new();
         let mut preparing = FuturesUnordered::<BoxFuture<'_, (String, u64, Preparation)>>::new();
         let mut deliveries = FuturesUnordered::new();
@@ -85,7 +113,7 @@ impl WakeService {
             if stop.is_cancelled() && !closing {
                 recv.close();
                 closing = true;
-                for (signal, _) in pending.drain(..) {
+                for PendingSignal { signal, .. } in pending.drain(..) {
                     self.mark_loss_through(
                         signal.scope.clone(),
                         STOPPED_SIGNAL,
@@ -96,13 +124,7 @@ impl WakeService {
             let changed = self.activity.changed.notified();
             let revision = self.activity.revision.load(Ordering::Acquire);
             if !closing {
-                while let Some(position) = pending.iter().position(|(signal, deferred)| {
-                    !active.contains(&signal.scope.source)
-                        && *deferred != Some(revision)
-                        && (signal.revoked.load(Ordering::Acquire)
-                            || !self.local().archive_preparing(&signal.scope.source))
-                }) {
-                    let (signal, _) = pending.remove(position).unwrap();
+                while let Some(signal) = self.take_preparation(&mut pending, &active, revision) {
                     let source = signal.scope.source.clone();
                     active.insert(source.clone());
                     preparing.push(Box::pin(async move {
@@ -120,15 +142,15 @@ impl WakeService {
                 Some((source, revision, preparation)) = preparing.next() => {
                     active.remove(&source);
                     match preparation {
-                        Preparation::Deferred(signal) if !closing => pending.push_back((signal, Some(revision))),
-                        Preparation::Deferred(signal) | Preparation::Ready(signal, ..) if closing => {
+                        Preparation::Deferred(signal, wait) if !closing => defer_signal(&mut pending, signal, revision, wait),
+                        Preparation::Deferred(signal, _) | Preparation::Ready(signal, ..) if closing => {
                             self.mark_loss_through(signal.scope.clone(), STOPPED_SIGNAL, signal.sequence.number);
                         }
                         Preparation::Ready(signal, content, subscribers) => {
                             let jobs = order_targets(&signal, subscribers, &mut targets);
                             deliveries.push(self.deliver_signal(signal, content, jobs, stop));
                         }
-                        Preparation::Finished | Preparation::Deferred(_) => {},
+                        Preparation::Finished | Preparation::Deferred(..) => {},
                     }
                 }
                 Some((sequence, finished)) = deliveries.next() => {
@@ -140,12 +162,45 @@ impl WakeService {
                 }
                 signal = recv.recv(), if !received_all => match signal {
                     Some(signal) if closing => self.mark_loss_through(signal.scope.clone(), STOPPED_SIGNAL, signal.sequence.number),
-                    Some(signal) => pending.push_back((signal, None)),
+                    Some(signal) => pending.push_back(PendingSignal { signal, deferred: None }),
                     None => received_all = true,
                 },
                 () = changed, if !closing => {},
             }
         }
+    }
+
+    fn take_preparation(
+        &self,
+        pending: &mut VecDeque<PendingSignal>,
+        active: &HashSet<String>,
+        revision: u64,
+    ) -> Option<Signal> {
+        let mut waiting_sources = HashSet::new();
+        let position = pending
+            .iter()
+            .position(|PendingSignal { signal, deferred }| {
+                let source = signal.scope.source.as_str();
+                if active.contains(source) || waiting_sources.contains(source) {
+                    return false;
+                }
+                if let Some((previous, wait)) = *deferred
+                    && previous == revision
+                {
+                    // Source leases affect every signal from the source. An Ask can pass a Done waiting for quiescence.
+                    if wait == WaitFor::Source {
+                        waiting_sources.insert(source);
+                    }
+                    return false;
+                }
+                let frozen = !signal.revoked.load(Ordering::Acquire)
+                    && self.local().archive_preparing(source);
+                if frozen {
+                    waiting_sources.insert(source);
+                }
+                !frozen
+            })?;
+        pending.remove(position).map(|entry| entry.signal)
     }
 
     async fn prepare_signal(&self, mut signal: Signal, stop: &CancellationToken) -> Preparation {
@@ -160,10 +215,10 @@ impl WakeService {
             return Preparation::Finished;
         }
         if self.local().archive_preparing(&scope.source) {
-            return Preparation::Deferred(signal);
+            return Preparation::Deferred(signal, WaitFor::Source);
         }
         let Some(read_scope) = self.try_operation(&[Resource::ReadSession(&scope.source)]) else {
-            return Preparation::Deferred(signal);
+            return Preparation::Deferred(signal, WaitFor::Source);
         };
         let superseded = self.local().superseded_done(scope, number);
         let through = match self
@@ -202,7 +257,7 @@ impl WakeService {
                         "wake: held done while its wake graph can still run"
                     );
                     return if pending {
-                        Preparation::Deferred(signal)
+                        Preparation::Deferred(signal, WaitFor::Quiescence)
                     } else {
                         Preparation::Finished
                     };
@@ -888,3 +943,7 @@ async fn wait(stop: &CancellationToken, duration: Duration) {
         () = tokio::time::sleep(duration) => {},
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod tests;
