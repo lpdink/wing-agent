@@ -10,6 +10,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::SystemTime,
 };
 
 use async_trait::async_trait;
@@ -203,7 +204,7 @@ fn console_level(level: Option<&str>) -> Option<Level> {
 
 struct LogRecord {
     level: Level,
-    day: NaiveDate,
+    created: SystemTime,
     bytes: Vec<u8>,
 }
 
@@ -225,7 +226,17 @@ impl LogWriter {
         path: PathBuf,
         counts: Arc<DailyCounts>,
         level: Arc<RwLock<Option<Level>>>,
+        console_output: impl Write + Send + 'static,
+    ) -> io::Result<Arc<Self>> {
+        Self::start_with_console_status(path, counts, level, console_output, console)
+    }
+
+    fn start_with_console_status(
+        path: PathBuf,
+        counts: Arc<DailyCounts>,
+        level: Arc<RwLock<Option<Level>>>,
         mut console_output: impl Write + Send + 'static,
+        console_status: fn() -> &'static io::Result<Console>,
     ) -> io::Result<Arc<Self>> {
         let queue = Arc::new((Mutex::new(LogQueue::default()), Condvar::new()));
         let worker_queue = queue.clone();
@@ -239,7 +250,17 @@ impl LogWriter {
                     dir: path,
                     open: None,
                 };
-                daily.prune(Local::now().date_naive());
+                let day = Local::now().date_naive();
+                daily.prune(day);
+                let console_status = console_status().as_ref();
+                if let Err(error) = console_status {
+                    let _ = daily.append(
+                        day,
+                        format!("wing-gateway: cannot start console log writer: {error}\n")
+                            .as_bytes(),
+                    );
+                }
+                let console = console_status.ok();
                 let mut file_failed = false;
                 let mut console_failures = 0;
                 let mut write = |level: Level, day: NaiveDate, bytes: &[u8]| {
@@ -259,7 +280,7 @@ impl LogWriter {
                             format!("wing-gateway: console log write failed: {error}\n").as_bytes(),
                         );
                     }
-                    daily.report_console_failures(&mut console_failures);
+                    daily.report_console_failures(&mut console_failures, console);
                     if let Err(error) = daily.append(day, bytes) {
                         counts.errors.fetch_add(1, Ordering::Relaxed);
                         LogSink::DailyFile.record_drop();
@@ -278,7 +299,11 @@ impl LogWriter {
                         .pending
                         .pop_front();
                     let Some(record) = record else { break };
-                    write(record.level, record.day, &record.bytes);
+                    write(
+                        record.level,
+                        chrono::DateTime::<Local>::from(record.created).date_naive(),
+                        &record.bytes,
+                    );
                     let dropped = {
                         let mut queue = queue.lock().unwrap();
                         if queue.pending.len() <= LOG_QUEUE / 2 {
@@ -298,7 +323,7 @@ impl LogWriter {
                         );
                     }
                 }
-                daily.report_console_failures(&mut console_failures);
+                daily.report_console_failures(&mut console_failures, console);
                 let _ = finished.send(());
             })?;
         Ok(Arc::new(Self {
@@ -336,6 +361,11 @@ impl<'a> MakeWriter<'a> for RecordFactory {
 
 impl Write for RecordWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let record = LogRecord {
+            level: self.level,
+            created: SystemTime::now(),
+            bytes: bytes.to_vec(),
+        };
         let (queue, changed) = &*self.worker.queue;
         let mut queue = queue.lock().unwrap();
         if !queue.closed {
@@ -345,14 +375,11 @@ impl Write for RecordWriter<'_> {
                 LOG_QUEUE - WARNING_RESERVE
             };
             if queue.pending.len() < capacity {
-                queue.pending.push_back(LogRecord {
-                    level: self.level,
-                    day: Local::now().date_naive(),
-                    bytes: bytes.to_vec(),
-                });
+                queue.pending.push_back(record);
                 changed.notify_one();
             } else {
                 queue.dropped += 1;
+                drop(queue);
                 LogSink::DailyFile.record_drop();
                 if self
                     .worker
@@ -395,8 +422,8 @@ struct DailyLog {
 }
 
 impl DailyLog {
-    fn report_console_failures(&mut self, reported: &mut u64) {
-        if let Ok(console) = console() {
+    fn report_console_failures(&mut self, reported: &mut u64, console: Option<&Console>) {
+        if let Some(console) = console {
             self.report_failures(reported, console.failures.load(Ordering::Relaxed));
         }
     }
@@ -538,6 +565,41 @@ mod tests {
             fs::read_to_string(entry.path()).unwrap(),
             "wing-gateway: console log writes or flushes failed 1 times\n"
         );
+    }
+
+    #[tokio::test]
+    async fn console_thread_start_failure_has_a_daily_diagnostic() {
+        fn failed_console() -> &'static io::Result<Console> {
+            static FAILED: OnceLock<io::Result<Console>> = OnceLock::new();
+            FAILED.get_or_init(|| Err(io::Error::other("console thread creation failed")))
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let worker = LogWriter::start_with_console_status(
+            temp.path().into(),
+            Arc::default(),
+            Arc::default(),
+            io::sink(),
+            failed_console,
+        )
+        .unwrap();
+        let factory = RecordFactory(worker.clone());
+        factory.make_writer().write_all(b"startup\n").unwrap();
+        factory.make_writer().write_all(b"shutdown\n").unwrap();
+        worker.shutdown().await.unwrap();
+        let path = fs::read_dir(temp.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let contents = fs::read_to_string(path).unwrap();
+        assert_eq!(
+            contents
+                .matches("cannot start console log writer: console thread creation failed")
+                .count(),
+            1
+        );
+        assert!(contents.ends_with("startup\nshutdown\n"));
     }
 
     #[tokio::test]

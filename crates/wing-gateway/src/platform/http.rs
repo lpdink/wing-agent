@@ -30,12 +30,9 @@ use tokio::{
     task::JoinSet,
     time::{Sleep, sleep},
 };
-use tokio_util::{
-    sync::{CancellationToken, WaitForCancellationFutureOwned},
-    task::TaskTracker,
-};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use super::ws::UpgradeOwner;
+use super::{gzip::GzipJobs, ws::UpgradeOwner};
 
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(5);
 
@@ -72,12 +69,13 @@ pub(super) async fn serve_with_shutdown(
     counts: Arc<TransportCounts>,
     begin_shutdown: impl FnOnce(),
 ) -> io::Result<()> {
+    let background = TaskTracker::new();
     let router = router
         .layer(DefaultBodyLimit::disable())
+        .layer(Extension(GzipJobs(background.clone())))
         .layer(Extension(ListenerAddress(listener.local_addr()?)))
         .layer(middleware::from_fn_with_state(stop.clone(), dispatch));
     let mut connections = JoinSet::new();
-    let upgrades = TaskTracker::new();
     let mut result = loop {
         tokio::select! {
             biased;
@@ -96,7 +94,7 @@ pub(super) async fn serve_with_shutdown(
                         state: Arc::default(),
                         keep_alive: None,
                     };
-                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), upgrades.clone()));
+                    connections.spawn(serve_connection(socket, peer, router.clone(), stop.clone(), background.clone()));
                 }
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => {},
                 Err(error) => break Err(error),
@@ -109,8 +107,8 @@ pub(super) async fn serve_with_shutdown(
     while let Some(connection) = connections.join_next().await {
         result = result.and(connection.map_err(io::Error::other));
     }
-    upgrades.close();
-    upgrades.wait().await;
+    background.close();
+    background.wait().await;
     result
 }
 
@@ -185,12 +183,6 @@ async fn dispatch(
     if request.method() == Method::POST && request.uri().path() == "/api/session/send" {
         request.extensions_mut().insert(stop.clone());
     }
-    let request = request.map(|body| {
-        Body::new(ReadingBody {
-            body,
-            stopped: Box::pin(stop.cancelled_owned()),
-        })
-    });
     let response = next.run(request).await;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         return response;
@@ -328,38 +320,6 @@ impl<F: FnOnce()> Drop for ObservedBody<F> {
     }
 }
 
-struct ReadingBody {
-    body: Body,
-    stopped: Pin<Box<WaitForCancellationFutureOwned>>,
-}
-
-impl HttpBody for ReadingBody {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if !self.body.is_end_stream() && self.stopped.as_mut().poll(cx).is_ready() {
-            self.body = Body::empty();
-            return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "gateway is shutting down",
-            )))));
-        }
-        Pin::new(&mut self.body).poll_frame(cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::routing::{get, post};
@@ -492,47 +452,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_cuts_an_incomplete_body_before_its_handler_can_commit() {
+    async fn shutdown_drains_an_active_upload_or_releases_it_on_peer_disconnect() {
         use http_body_util::BodyExt;
-        let (entered, reading) = oneshot::channel();
-        let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
-        let router = Router::new().route(
-            "/work",
-            post(move |request: Request| async move {
-                let mut body = request.into_body();
-                assert_eq!(
-                    body.frame()
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .into_data()
-                        .unwrap()
-                        .as_ref(),
-                    b"x"
-                );
-                entered.lock().unwrap().take().unwrap().send(()).unwrap();
-                assert!(body.collect().await.is_err());
-                StatusCode::SERVICE_UNAVAILABLE
-            }),
-        );
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = CancellationToken::new();
-        let server = tokio::spawn(serve(listener, router, stop.clone()));
-        let mut upload = TcpStream::connect(address).await.unwrap();
-        upload
-            .write_all(b"POST /work HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx")
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), reading)
-            .await
-            .unwrap()
-            .unwrap();
-        stop.cancel();
-        let mut response = String::new();
-        upload.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-        server.await.unwrap().unwrap();
+        use tokio::time::timeout;
+
+        let wait = Duration::from_secs(5);
+        for finish_upload in [true, false] {
+            let (entered, reading) = oneshot::channel();
+            let (finished, committed) = oneshot::channel();
+            let (dropped, released) = oneshot::channel();
+            let controls = Arc::new(std::sync::Mutex::new(Some((entered, finished, dropped))));
+            let router = Router::new().route(
+                "/work",
+                post(move |request: Request| async move {
+                    let (entered, finished, dropped) = controls.lock().unwrap().take().unwrap();
+                    let _guard = RequestDrop(Some(dropped));
+                    let mut body = request.into_body();
+                    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                    assert_eq!(first, "x");
+                    entered.send(()).unwrap();
+                    match body.collect().await {
+                        Ok(rest) => {
+                            let bytes = rest.to_bytes();
+                            finished.send(bytes.clone()).unwrap();
+                            (StatusCode::OK, bytes)
+                        }
+                        Err(_) => (StatusCode::BAD_REQUEST, axum::body::Bytes::new()),
+                    }
+                }),
+            );
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = CancellationToken::new();
+            let (closing, shutdown_started) = oneshot::channel();
+            let server = tokio::spawn(serve_with_shutdown(
+                listener,
+                router,
+                stop.clone(),
+                Arc::default(),
+                || {
+                    closing.send(()).unwrap();
+                },
+            ));
+            let mut upload = TcpStream::connect(address).await.unwrap();
+            upload
+                .write_all(b"POST /work HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx")
+                .await
+                .unwrap();
+            timeout(wait, reading).await.unwrap().unwrap();
+            stop.cancel();
+            timeout(wait, shutdown_started).await.unwrap().unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), upload.read_u8())
+                    .await
+                    .is_err()
+            );
+            if finish_upload {
+                upload.write_all(b"y").await.unwrap();
+                assert_eq!(timeout(wait, committed).await.unwrap().unwrap(), "y");
+                let mut response = String::new();
+                timeout(wait, upload.read_to_string(&mut response))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(response.starts_with("HTTP/1.1 200") && response.ends_with('y'));
+            } else {
+                drop(upload);
+                assert!(timeout(wait, committed).await.unwrap().is_err());
+            }
+            timeout(wait, released).await.unwrap().unwrap();
+            timeout(wait, server).await.unwrap().unwrap().unwrap();
+        }
     }
 
     #[cfg(unix)]
