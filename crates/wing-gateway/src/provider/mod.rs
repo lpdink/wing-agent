@@ -1,6 +1,5 @@
 //! Upstream model transport and session cache accounting.
 
-mod budget;
 mod decode;
 mod fingerprint;
 mod ledger;
@@ -18,7 +17,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, instrument::WithSubscriber};
 
@@ -36,13 +35,6 @@ use self::{
     pool::Registry,
     transport::{Call, Transport},
 };
-
-const MAX_REQUEST_BYTES: usize = 128 << 20;
-const MAX_ACTIVE_CALLS: usize = 4096;
-const MAX_PREPARATIONS: usize = 4;
-const MAX_MEDIA_LOADS: usize = 4;
-const REQUEST_BUDGET: usize = (512 << 20) / budget::UNIT;
-const FRAME_CAPACITY: usize = 8;
 
 pub use crate::boundary::provider::{
     FailureClass, ProviderCall, ProviderFrame, RetryDelivery, RetryNotice, RetryPolicy,
@@ -181,15 +173,9 @@ fn provider_view(transport: &Transport) -> ProviderView {
 pub struct Provider {
     source: Option<Arc<dyn ConfigSource>>,
     registry: Arc<Mutex<Registry>>,
-    reload: Arc<Semaphore>,
     observer: Option<Arc<dyn ProviderObserver>>,
     stopping: CancellationToken,
     workers: TaskTracker,
-    admission: Arc<Semaphore>,
-    preparation: Arc<Semaphore>,
-    media_load: Arc<Semaphore>,
-    outgoing_bytes: Arc<Semaphore>,
-    incoming_bytes: Arc<Semaphore>,
 }
 
 impl Provider {
@@ -201,15 +187,9 @@ impl Provider {
         Self {
             source,
             registry: Arc::new(Mutex::new(registry)),
-            reload: Arc::new(Semaphore::new(1)),
             observer,
             stopping: CancellationToken::new(),
             workers: TaskTracker::new(),
-            admission: Arc::new(Semaphore::new(MAX_ACTIVE_CALLS)),
-            preparation: Arc::new(Semaphore::new(MAX_PREPARATIONS)),
-            media_load: Arc::new(Semaphore::new(MAX_MEDIA_LOADS)),
-            outgoing_bytes: Arc::new(Semaphore::new(REQUEST_BUDGET)),
-            incoming_bytes: Arc::new(Semaphore::new(budget::RESPONSE_UNITS)),
         }
     }
 
@@ -305,14 +285,10 @@ impl Provider {
             identity: &identity,
             started,
         };
-        let admission = self.admit(&cancel, selected.is_none()).await;
-        let slot = match admission {
-            Ok(slot) => slot,
-            Err(error) => {
-                observation.failed(&error);
-                return Err(error);
-            }
-        };
+        if let Err(error) = self.prepare_call(&cancel, selected.is_none()).await {
+            observation.failed(&error);
+            return Err(error);
+        }
         let mut registry = self.registry.lock().expect("provider pool lock");
         let resolved = self.check_open().and_then(|()| {
             if cancel.is_cancelled() {
@@ -338,15 +314,11 @@ impl Provider {
         };
         let progress = Arc::new(Progress::default());
         let worker_progress = progress.clone();
-        let (sender, mut receiver) = mpsc::channel(FRAME_CAPACITY);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let (settle, settled) = oneshot::channel();
         let service_stop = self.stopping.clone();
         let call_stop = cancel.child_token();
         let stream_stop = call_stop.clone().drop_guard();
-        let preparation = self.preparation.clone();
-        let media_load = self.media_load.clone();
-        let outgoing_bytes = self.outgoing_bytes.clone();
-        let incoming_bytes = self.incoming_bytes.clone();
         let tracker = self.workers.clone();
         let parent = tracing::Span::current();
         let span = if let Some(session) = &identity.session_id {
@@ -363,46 +335,24 @@ impl Provider {
                 () = sender.closed() => Err(cancelled()),
                 result = async {
                     let streaming = request.stream;
-                    let prep_slot = preparation.clone().acquire_owned().await.expect("preparation remains open");
                     let build_transport = transport.clone();
-                    let (request, plan, projected) = tracker.spawn_blocking(move || {
-                        let _prep_slot = prep_slot;
-                        if outgoing_bytes.available_permits() == 0 {
-                            return Err(GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full"));
-                        }
+                    let (request, plan) = tracker.spawn_blocking(move || {
                         let plan = MediaPlan::new(&request, &build_transport.config, policy);
-                        let bytes = wire::projection_bytes(&request, &build_transport.config, plan.encoded_bytes)?;
-                        let projected = u32::try_from(bytes.div_ceil(budget::UNIT)).ok()
-                            .and_then(|units| outgoing_bytes.try_acquire_many_owned(units).ok())
-                            .ok_or_else(|| GatewayError::new(ErrorKind::Overloaded, "model provider request byte budget is full"))?;
-                        Ok::<_, GatewayError>((request, plan, projected))
-                    }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preflight task failed"))??;
-                    let media_slot = if !plan.is_empty() {
-                        Some(media_load.acquire_owned().await.expect("media loading remains open"))
-                    } else { None };
+                        (request, plan)
+                    }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preflight task failed"))?;
                     let slots = media::load(&request, plan, &call_stop).await;
-                    let prep_slot = preparation.clone().acquire_owned().await.expect("preparation remains open");
                     let build_transport = transport.clone();
-                    let (payload, _body_slot) = tracker.spawn_blocking(move || {
-                        let _prep_slot = prep_slot;
-                        let _media_slot = media_slot;
-                        let mut projected = projected;
+                    let payload = tracker.spawn_blocking(move || {
                         build_transport.prepare()?;
-                        let payload = wire::build(request, &build_transport.config, slots, projected.num_permits() * budget::UNIT)?;
-                        let units = (payload.body.len() + wire::cache_parts_bytes(&payload.parts)).div_ceil(budget::UNIT);
-                        let slot = projected.split(units).ok_or_else(|| {
-                            GatewayError::new(ErrorKind::Internal, "model request exceeded its projection reservation")
-                        })?;
-                        Ok::<_, GatewayError>((payload, slot))
+                        wire::build(request, &build_transport.config, slots)
                     }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
                     worker_progress.1.get_or_init(|| payload.parts.clone());
-                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, preparation: &preparation, incoming_bytes: &incoming_bytes, observation: &observation, acknowledge_retry }).await
+                    transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, observation: &observation, acknowledge_retry }).await
                 } => result,
             };
             call_stop.cancel();
             worker_progress.seal();
             drop(inflight);
-            drop(slot);
             let terminal = match result {
                 Ok((completed, facts)) => {
                     if let Some(evidence) = evidence {
@@ -423,9 +373,12 @@ impl Provider {
             let _stream_stop = stream_stop;
             while let Some(frame) = receiver.recv().await {
                 yield Ok(frame.frame);
+                if let Some(resume) = frame.resume {
+                    let _ = resume.send(());
+                }
             }
             match settled.await {
-                Ok(Ok(completed)) => yield Ok(completed.frame),
+                Ok(Ok(completed)) => yield Ok(completed),
                 Ok(Err(error)) => yield Err(error),
                 Err(_) => yield Err(GatewayError::new(ErrorKind::Internal, "model provider task stopped before settling the call")),
             }
@@ -436,22 +389,15 @@ impl Provider {
         })
     }
 
-    async fn admit(
-        &self,
-        cancel: &CancellationToken,
-        follow: bool,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    async fn prepare_call(&self, cancel: &CancellationToken, follow: bool) -> Result<()> {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
         self.check_open()?;
-        let slot = self.admission.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(ErrorKind::Overloaded, "model provider admission is full")
-        })?;
         if follow {
             self.follow_source(cancel).await?;
         }
-        Ok(slot)
+        Ok(())
     }
 }
 

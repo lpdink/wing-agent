@@ -422,7 +422,7 @@ async fn cache_report_degrades_only_when_database_is_known_unavailable() {
 }
 
 #[tokio::test]
-async fn long_cache_record_serializes_clear_and_rejects_an_oversized_stored_blob() {
+async fn large_cache_record_serializes_clear_and_recovers_a_corrupt_stored_blob() {
     use crate::storage::database;
 
     let temp = tempfile::tempdir().unwrap();
@@ -431,9 +431,10 @@ async fn long_cache_record_serializes_clear_and_rejects_an_oversized_stored_blob
         .await
         .unwrap();
     let ledger = cache_ledger(stores.main.clone());
-    let parts: Vec<_> = (0..13_000)
+    let mut parts: Vec<_> = (0..17_000)
         .map(|n| cache_part(&format!("history:{n}:user"), "context for projection"))
         .collect();
+    parts[1].label.push_str(&"x".repeat(32 << 20));
     let large = observation("long", "main", parts.clone(), 50_000, 0);
     ledger.record(large, &cancel).await.unwrap().unwrap();
     let changed = {
@@ -549,4 +550,88 @@ async fn cache_optimistic_revision_does_not_commit_stale_attribution() {
         .unwrap();
     assert_eq!(report["summary"]["calls"], 1);
     assert_eq!(report["calls"][0]["fp"], "other");
+}
+
+#[tokio::test]
+async fn independent_cache_observation_commits_with_four_records_between_prepare_and_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct GateDb {
+        db: Arc<dyn Database>,
+        calls: AtomicUsize,
+        entered: mpsc::UnboundedSender<()>,
+        release: CancellationToken,
+    }
+
+    #[async_trait]
+    impl Database for GateDb {
+        async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) < 4 {
+                self.entered.send(()).unwrap();
+                self.release.cancelled().await;
+            }
+            self.db.execute(job, cancel).await
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let stores = crate::storage::database::open(temp.path().into(), cancel.child_token())
+        .await
+        .unwrap();
+    let (entered, mut blocked) = mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let ledger = cache_ledger(Arc::new(GateDb {
+        db: stores.main.clone(),
+        calls: AtomicUsize::new(0),
+        entered,
+        release: release.clone(),
+    }));
+    let record = |sid: String| {
+        let (ledger, cancel) = (ledger.clone(), cancel.clone());
+        tokio::spawn(async move {
+            ledger
+                .record(
+                    observation(&sid, "main", vec![cache_part("system", &sid)], 100, 0),
+                    &cancel,
+                )
+                .await
+        })
+    };
+    let held: Vec<_> = (0..4)
+        .map(|index| record(format!("held-{index}")))
+        .collect();
+    for _ in 0..4 {
+        timeout(WAIT, blocked.recv()).await.unwrap().unwrap();
+    }
+    let mut same_session_clear = std::pin::pin!(ledger.clear("held-0", &cancel));
+    assert!(futures_util::poll!(&mut same_session_clear).is_pending());
+    assert_eq!(
+        timeout(WAIT, record("independent".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap()["verdict"],
+        "cold"
+    );
+    assert_eq!(
+        ledger.report("independent", 1, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
+    assert!(held.iter().all(|job| !job.is_finished()));
+    release.cancel();
+    for job in held {
+        assert_eq!(job.await.unwrap().unwrap().unwrap()["verdict"], "cold");
+    }
+    timeout(WAIT, same_session_clear).await.unwrap().unwrap();
+    assert_eq!(
+        ledger.report("held-0", 1, &cancel).await.unwrap()["summary"]["calls"],
+        0
+    );
+    assert_eq!(
+        ledger.report("held-1", 1, &cancel).await.unwrap()["summary"]["calls"],
+        1
+    );
+    stores.shutdown.shutdown().await.unwrap();
 }

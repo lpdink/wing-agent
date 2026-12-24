@@ -66,7 +66,7 @@ async fn payload(req: ModelRequest, snap: &Snap) -> Payload {
         ImagePolicy::from_config(&snap.effective),
     );
     let slots = media::load(&req, plan, &CancellationToken::new()).await;
-    wire::build(req, &snap.config, slots, MAX_REQUEST_BYTES).unwrap()
+    wire::build(req, &snap.config, slots).unwrap()
 }
 
 #[tokio::test]

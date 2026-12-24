@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Read, Write},
+    io::Read,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -11,7 +11,7 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
@@ -25,9 +25,6 @@ use crate::storage::database::{Transaction, transaction as sqlite_transaction};
 use super::fingerprint::{keys, prefixes};
 
 const WINDOW: i64 = 200;
-const MAX_HEAD_BYTES: usize = 32 << 20;
-const MAX_HEAD_BLOB: usize = MAX_HEAD_BYTES + (64 << 10);
-const MAX_HEAD_PARTS: usize = 16_384;
 const COLUMNS: &str = "ts,ts_ms,fp,purpose,model,prompt,cached,expected,ref_fp,verdict,segment_count,\
     fork_kind,fork_index,fork_label,fork_segments_affected,fork_tokens_lost,\
     fork_sha_before,fork_sha_after,fork_ref_ts,fork_src_path,fork_src_mtime,fork_src_size";
@@ -35,7 +32,6 @@ const COLUMNS: &str = "ts,ts_ms,fp,purpose,model,prompt,cached,expected,ref_fp,v
 pub(super) struct Ledger {
     db: Arc<dyn Database>,
     writers: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    work: Arc<Semaphore>,
 }
 
 struct Writer<'a> {
@@ -69,8 +65,7 @@ impl CacheLedger for Ledger {
         }
         let writer = self.writer(&observation.session_id);
         let _gate = writer.lock(cancel).await?;
-        let permit = self.work_slot()?;
-        let (prepared, permit) = blocking(move || Ok((prepare(observation)?, permit))).await?;
+        let prepared = blocking(move || prepare(observation)).await?;
         let sid = prepared.data.session_id.clone();
         let hashes = prepared.prefixes.clone();
         let advance = prepared.data.advance_head;
@@ -91,13 +86,11 @@ impl CacheLedger for Ledger {
                 Ok((head, calls, blob, revision))
             })
             .await?;
-        let (update, permit) =
-            blocking(move || Ok((plan_record(prepared, snapshot), permit))).await?;
+        let update = blocking(move || Ok(plan_record(prepared, snapshot))).await?;
         let Some(update) = update else {
             return Ok(None);
         };
         self.job(cancel, move |conn| {
-            let _permit = permit;
             transaction(conn, |tx| commit_record(tx, update))
         })
         .await
@@ -124,14 +117,7 @@ impl CacheLedger for Ledger {
             Err(error) if self.db.readiness() == Some(false) && disabled_read(&error) => {
                 Ok(report(session_id, limit, &[]))
             }
-            Ok((sid, calls)) => {
-                let permit = self.work_slot()?;
-                blocking(move || {
-                    let _permit = permit;
-                    Ok(report(&sid, limit, &calls))
-                })
-                .await
-            }
+            Ok((sid, calls)) => blocking(move || Ok(report(&sid, limit, &calls))).await,
             Err(error) => Err(error),
         }
     }
@@ -174,7 +160,6 @@ impl Ledger {
         Self {
             db,
             writers: Mutex::new(HashMap::new()),
-            work: Arc::new(Semaphore::new(4)),
         }
     }
 
@@ -191,12 +176,6 @@ impl Ledger {
             sid: sid.into(),
             mutex,
         }
-    }
-
-    fn work_slot(&self) -> Result<OwnedSemaphorePermit> {
-        self.work.clone().try_acquire_owned().map_err(|_| {
-            GatewayError::new(ErrorKind::Overloaded, "cache ledger preparation is busy")
-        })
     }
 
     async fn job<T: Send + 'static>(
@@ -404,14 +383,7 @@ fn decode_head(blob: &[u8], fingerprint: &str) -> Option<Head> {
         return None;
     }
     let mut bytes = Vec::new();
-    ZlibDecoder::new(compressed)
-        .take(MAX_HEAD_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_HEAD_BYTES {
-        return None;
-    }
-    super::budget::json_nodes(std::str::from_utf8(&bytes).ok()?)?;
+    ZlibDecoder::new(compressed).read_to_end(&mut bytes).ok()?;
     let head: Head = serde_json::from_slice(&bytes).ok()?;
     if head.0.is_empty()
         || head.1.keys().any(|&index| index >= head.0.len())
@@ -428,30 +400,16 @@ fn decode_head(blob: &[u8], fingerprint: &str) -> Option<Head> {
 
 fn load_head(conn: &Connection, sid: &str, fp: &str) -> Result<Option<Vec<u8>>> {
     conn.query_row(
-        "SELECT CASE WHEN length(segments)<=?3 THEN segments END FROM cache_head WHERE session_id=?1 AND fp=?2",
-        params![sid, fp, MAX_HEAD_BLOB as i64],
+        "SELECT segments FROM cache_head WHERE session_id=?1 AND fp=?2",
+        params![sid, fp],
         |row| Ok(row.get::<_, Vec<u8>>(0).ok()),
-    ).optional().map(Option::flatten).map_err(sql_error)
+    )
+    .optional()
+    .map(Option::flatten)
+    .map_err(sql_error)
 }
 
 fn encode_head(parts: &[CachePart]) -> Result<Vec<u8>> {
-    struct Limited {
-        encoder: ZlibEncoder<Vec<u8>>,
-        remaining: usize,
-    }
-    impl Write for Limited {
-        fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
-            if chunk.len() > self.remaining {
-                return Err(std::io::ErrorKind::FileTooLarge.into());
-            }
-            let written = self.encoder.write(chunk)?;
-            self.remaining -= written;
-            Ok(written)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.encoder.flush()
-        }
-    }
     let pairs: Vec<_> = parts.iter().map(|part| (&part.label, &part.sha)).collect();
     let sources: BTreeMap<_, _> = parts
         .iter()
@@ -462,31 +420,15 @@ fn encode_head(parts: &[CachePart]) -> Result<Vec<u8>> {
                 .map(|source| (index, Source::from(source)))
         })
         .collect();
-    let mut output = Limited {
-        encoder: ZlibEncoder::new(vec![1], Compression::fast()),
-        remaining: MAX_HEAD_BYTES,
-    };
-    serde_json::to_writer(&mut output, &(pairs, sources)).map_err(|error| {
-        if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
-            head_limit()
-        } else {
-            compression_failed()
-        }
-    })?;
-    output.encoder.finish().map_err(|_| compression_failed())
+    let mut output = ZlibEncoder::new(vec![1], Compression::fast());
+    serde_json::to_writer(&mut output, &(pairs, sources)).map_err(|_| compression_failed())?;
+    output.finish().map_err(|_| compression_failed())
 }
 
 fn compression_failed() -> GatewayError {
     GatewayError::new(
         ErrorKind::Internal,
         "could not compress cache ledger snapshot",
-    )
-}
-
-fn head_limit() -> GatewayError {
-    GatewayError::new(
-        ErrorKind::InvalidInput,
-        "cache ledger snapshot exceeds its size limit",
     )
 }
 
@@ -636,27 +578,6 @@ struct PreparedRecord {
 }
 
 fn prepare(data: CacheObservation) -> Result<PreparedRecord> {
-    // Include source-map keys and fields in the node ceiling used when the snapshot is read back.
-    let sources = data
-        .parts
-        .iter()
-        .filter(|part| part.source.is_some())
-        .count();
-    if data.parts.len() > MAX_HEAD_PARTS || data.parts.len() * 3 + sources * 8 + 3 > 65_536 {
-        return Err(head_limit());
-    }
-    let bytes = data.parts.iter().fold(0usize, |total, part| {
-        let source = part.source.as_ref().map_or(0, |src| {
-            src.path.len() + src.mtime.as_ref().map_or(0, String::len)
-        });
-        total
-            .saturating_add(part.label.len())
-            .saturating_add(part.sha.len())
-            .saturating_add(source)
-    });
-    if bytes > MAX_HEAD_BYTES {
-        return Err(head_limit());
-    }
     let blob = data
         .advance_head
         .then(|| encode_head(&data.parts))

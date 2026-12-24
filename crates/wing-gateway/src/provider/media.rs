@@ -8,8 +8,6 @@ use crate::boundary::{
     provider::ModelRequest, storage::MediaRef,
 };
 
-use super::MAX_REQUEST_BYTES;
-
 pub(super) const FOLLOWUP_GUIDE: &str =
     "Images read by the preceding tool results are attached below.";
 const UNAVAILABLE: &str = "(image unavailable: stored image bytes could not be read; re-read the file to attach it again)";
@@ -28,10 +26,7 @@ impl ImagePolicy {
         Self {
             count: images["max_images"].as_u64().unwrap_or(0),
             count_quantum: images["count_quantum"].as_u64().unwrap_or(8).max(1),
-            bytes: images["request_budget_bytes"]
-                .as_u64()
-                .unwrap_or(36 << 20)
-                .min(MAX_REQUEST_BYTES as u64),
+            bytes: images["request_budget_bytes"].as_u64().unwrap_or(36 << 20),
             byte_quantum: images["evict_quantum_bytes"]
                 .as_u64()
                 .unwrap_or(18 << 20)
@@ -110,7 +105,6 @@ pub(super) fn attachments(content: &ModelContent) -> (&[MediaRef], bool) {
 
 pub(super) struct MediaPlan {
     omissions: Vec<Option<Omission>>,
-    pub(super) encoded_bytes: usize,
 }
 
 impl MediaPlan {
@@ -150,21 +144,7 @@ impl MediaPlan {
                 .get("image_max_bytes")
                 .and_then(Value::as_i64),
         );
-        let encoded = sizes
-            .into_iter()
-            .zip(&omissions)
-            .filter(|(_, omission)| omission.is_none())
-            .fold(0u64, |sum, (size, _)| {
-                sum.saturating_add(encoded_size(size))
-            });
-        Self {
-            omissions,
-            encoded_bytes: usize::try_from(encoded).unwrap_or(usize::MAX),
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.omissions.is_empty()
+        Self { omissions }
     }
 }
 

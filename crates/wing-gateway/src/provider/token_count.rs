@@ -23,15 +23,26 @@ pub struct TokenCount(BigInt);
 
 impl TokenCount {
     fn integer(raw: &str) -> Option<Self> {
+        (raw.strip_prefix('-').unwrap_or(raw).len() <= MAX_DIGITS)
+            .then(|| Self::decimal(raw))
+            .flatten()
+    }
+
+    fn decimal(raw: &str) -> Option<Self> {
         let digits = raw.strip_prefix('-').unwrap_or(raw);
         if digits.is_empty()
-            || digits.len() > MAX_DIGITS
             || !digits.bytes().all(|byte| byte.is_ascii_digit())
             || (digits.len() > 1 && digits.starts_with('0'))
         {
             return None;
         }
         raw.parse().ok().map(Self)
+    }
+
+    pub(super) fn fits_python_decimal(&self) -> bool {
+        self.as_i64().is_some()
+            || self.as_u64().is_some()
+            || self.0.to_string().trim_start_matches('-').len() <= MAX_DIGITS
     }
 
     pub(super) fn from_provider(raw: &RawValue) -> Option<Self> {
@@ -48,7 +59,7 @@ impl TokenCount {
         if let Some(count) = Self::integer(text) {
             return Some(count);
         }
-        if !text.contains(['.', 'e', 'E']) || text.len() > MAX_DIGITS {
+        if !text.contains(['.', 'e', 'E']) {
             return None;
         }
         let value: f64 = text.parse().ok()?;
@@ -68,12 +79,8 @@ impl TokenCount {
         i64::try_from(&self.0).ok()
     }
 
-    pub(super) fn add(&self, other: &Self, cached: &Self) -> Option<Self> {
-        let count = Self(&self.0 + &other.0 + &cached.0);
-        if count.as_i64().is_some() || count.as_u64().is_some() {
-            return Some(count);
-        }
-        Self::integer(&count.0.to_string())
+    pub(super) fn add(&self, other: &Self, cached: &Self) -> Self {
+        Self(&self.0 + &other.0 + &cached.0)
     }
 
     pub(crate) fn into_value(self) -> Value {
@@ -107,7 +114,7 @@ impl TokenCount {
         if object.len() != 1 {
             return None;
         }
-        Self::integer(object.get(EXCESS)?.as_str()?)
+        Self::decimal(object.get(EXCESS)?.as_str()?)
     }
 }
 
@@ -143,8 +150,13 @@ pub(crate) fn serialize_field<S: SerializeMap>(
 ) -> Result<(), S::Error> {
     if let Some(fields) = value.as_object().filter(|fields| fields.len() == 1)
         && let Some(text) = fields.get(EXCESS).and_then(Value::as_str)
-        && TokenCount::integer(text).is_some()
+        && let Some(count) = TokenCount::decimal(text)
     {
+        if !count.fits_python_decimal() {
+            return Err(serde::ser::Error::custom(
+                "token count exceeds Python's decimal conversion limit",
+            ));
+        }
         let raw = RawValue::from_string(text.to_owned()).map_err(serde::ser::Error::custom)?;
         return map.serialize_entry(key, &raw);
     }
@@ -317,15 +329,22 @@ mod tests {
             let raw = RawValue::from_string(raw.into()).unwrap();
             assert!(TokenCount::from_provider(&raw).is_none(), "{raw}");
         }
+        let long_float = RawValue::from_string(format!("1.{}", "0".repeat(MAX_DIGITS))).unwrap();
+        assert_eq!(
+            TokenCount::from_provider(&long_float).unwrap().as_u64(),
+            Some(1)
+        );
         assert!(TokenCount::integer("-").is_none());
         assert!(TokenCount::integer(&"9".repeat(MAX_DIGITS + 1)).is_none());
         let largest = TokenCount::integer(&"9".repeat(MAX_DIGITS)).unwrap();
-        assert!(largest.add(&1.into(), &TokenCount::default()).is_none());
+        let sum = largest.add(&1.into(), &TokenCount::default());
+        assert!(!sum.fits_python_decimal());
+        let field = sum.clone().into_value();
+        assert_eq!(TokenCount::from_value(&field), Some(sum));
+        let document = Document::from_iter([("prompt_tokens".into(), field)]);
+        assert!(serde_json::to_string(&CountFields(&document, &USAGE_KEYS)).is_err());
         let negative = TokenCount::integer("-18446744073709551616").unwrap();
-        assert_eq!(
-            negative.add(&u64::MAX.into(), &6.into()).unwrap().as_u64(),
-            Some(5)
-        );
+        assert_eq!(negative.add(&u64::MAX.into(), &6.into()).as_u64(), Some(5));
         assert_eq!(format!("{largest:?}"), "<wide token count>");
     }
 

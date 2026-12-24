@@ -4,7 +4,7 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
+use tokio::task::JoinHandle;
 use tokio_util::sync::DropGuard;
 
 use crate::boundary::{
@@ -18,14 +18,14 @@ use super::{
 };
 
 type Transports = HashMap<String, SelectedTransport>;
-type Build = Result<(OwnedSemaphorePermit, Transports)>;
+type Build = Result<Transports>;
 
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) current: Option<Arc<dyn ConfigSnapshot>>,
     pub(super) generation: Option<u64>,
     rejected: Option<Arc<dyn ConfigSnapshot>>,
-    prepared: Option<PendingReload>,
+    prepared: Vec<PendingReload>,
     transports: Transports,
     active: HashMap<String, u64>,
 }
@@ -86,22 +86,21 @@ impl Registry {
             .collect()
     }
 
-    pub(super) fn stop(&mut self) -> (Transports, Option<PendingReload>) {
+    pub(super) fn stop(&mut self) -> (Transports, Vec<PendingReload>) {
         self.current = None;
         self.rejected = None;
-        (std::mem::take(&mut self.transports), self.prepared.take())
+        (
+            std::mem::take(&mut self.transports),
+            std::mem::take(&mut self.prepared),
+        )
     }
 
     fn take_ticket(&mut self, id: &Arc<()>) -> Option<PendingReload> {
-        if self
+        let index = self
             .prepared
-            .as_ref()
-            .is_some_and(|ticket| Arc::ptr_eq(&ticket.id, id))
-        {
-            self.prepared.take()
-        } else {
-            None
-        }
+            .iter()
+            .position(|ticket| Arc::ptr_eq(&ticket.id, id))?;
+        Some(self.prepared.swap_remove(index))
     }
 
     pub(super) fn admit(&mut self, registry: Arc<Mutex<Self>>, name: String) -> Inflight {
@@ -135,7 +134,6 @@ pub(super) struct PendingReload {
     generation: u64,
     snapshot: Arc<dyn ConfigSnapshot>,
     replacements: Transports,
-    cancel: CancellationToken,
     _published_or_revoked: DropGuard,
 }
 
@@ -153,7 +151,7 @@ impl PreparedReload {
             return Err(cancelled());
         }
         let owner = self.owner.upgrade().ok_or_else(closed)?;
-        let (rebuilt, retired) = {
+        let (rebuilt, retired, superseded) = {
             let mut registry = owner.registry.lock().expect("provider pool lock");
             owner.check_open()?;
             if self.cancel.is_cancelled() {
@@ -166,9 +164,9 @@ impl PreparedReload {
             let rebuilt = ticket.replacements.len();
             let retired = registry.replace(ticket.snapshot, ticket.replacements);
             registry.generation = Some(ticket.generation);
-            (rebuilt, retired)
+            (rebuilt, retired, std::mem::take(&mut registry.prepared))
         };
-        drop(retired);
+        drop((retired, superseded));
         Ok(rebuilt)
     }
 }
@@ -201,8 +199,8 @@ impl Provider {
     ) -> Result<PreparedReload> {
         let build_cancel = cancel.child_token();
         let _abandoned = build_cancel.clone().drop_guard();
-        let (job, revoked) = {
-            let mut registry = self.registry.lock().expect("provider pool lock");
+        let job = {
+            let registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
             if cancel.is_cancelled() {
                 return Err(cancelled());
@@ -210,26 +208,9 @@ impl Provider {
             if generation <= expected || registry.generation != Some(expected) {
                 return Err(stale());
             }
-            let revoked = if let Some(ticket) = &registry.prepared {
-                if !ticket.cancel.is_cancelled() {
-                    return Err(reloading());
-                }
-                registry.prepared.take()
-            } else {
-                None
-            };
-            let permit = self
-                .reload
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| reloading())?;
-            (
-                self.build_job(permit, snapshot.clone(), build_cancel, Some(generation)),
-                revoked,
-            )
+            self.build_job(snapshot.clone(), build_cancel, Some(generation))
         };
-        drop(revoked);
-        let (_permit, replacements) = self.await_build(job, cancel).await?;
+        let replacements = self.await_build(job, cancel).await?;
         let closed = CancellationToken::new();
         let id = Arc::new(());
         let mut registry = self.registry.lock().expect("provider pool lock");
@@ -240,13 +221,12 @@ impl Provider {
         if registry.generation != Some(expected) {
             return Err(stale());
         }
-        registry.prepared = Some(PendingReload {
+        registry.prepared.push(PendingReload {
             id: id.clone(),
             expected,
             generation,
             snapshot,
             replacements,
-            cancel: cancel.clone(),
             _published_or_revoked: closed.clone().drop_guard(),
         });
         let owner = Arc::downgrade(self);
@@ -324,54 +304,57 @@ impl Provider {
         let Some(source) = &self.source else {
             return Ok(());
         };
-        let target = source.snapshot()?;
-        let build_cancel = cancel.child_token();
-        let _abandoned = build_cancel.clone().drop_guard();
-        let job = {
+        loop {
+            let build_cancel = cancel.child_token();
+            let _abandoned = build_cancel.clone().drop_guard();
+            let (target, job) = {
+                let mut registry = self.registry.lock().expect("provider pool lock");
+                self.check_open()?;
+                let target = source.snapshot()?;
+                if registry.current.is_none() {
+                    registry.current = Some(target);
+                    return Ok(());
+                }
+                if same(registry.current.as_ref(), &target)
+                    || same(registry.rejected.as_ref(), &target)
+                {
+                    return Ok(());
+                }
+                let job = self.build_job(target.clone(), build_cancel, None);
+                (target, job)
+            };
+            let prepared = self.await_build(job, cancel).await;
             let mut registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
-            if registry.current.is_none() {
-                registry.current = Some(target);
-                return Ok(());
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if !Arc::ptr_eq(&source.snapshot()?, &target) {
+                continue;
             }
             if same(registry.current.as_ref(), &target) || same(registry.rejected.as_ref(), &target)
             {
                 return Ok(());
             }
-            let Ok(permit) = self.reload.clone().try_acquire_owned() else {
-                return Ok(());
-            };
-            self.build_job(permit, target.clone(), build_cancel, None)
-        };
-        let prepared = self.await_build(job, cancel).await;
-        let latest = source.snapshot()?;
-        let mut registry = self.registry.lock().expect("provider pool lock");
-        self.check_open()?;
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        if !Arc::ptr_eq(&latest, &target) {
+            match prepared {
+                Ok(replacements) => {
+                    let rebuilt = replacements.len();
+                    let retired = registry.replace(target, replacements);
+                    drop(registry);
+                    tracing::info!(rebuilt, retired = retired.len(), "provider pool reset");
+                }
+                Err(error) => {
+                    registry.rejected = Some(target);
+                    drop(registry);
+                    tracing::warn!(kind = ?error.kind, "provider reload failed; resident pool retained");
+                }
+            }
             return Ok(());
         }
-        match prepared {
-            Ok((_permit, replacements)) => {
-                let rebuilt = replacements.len();
-                let retired = registry.replace(target, replacements);
-                drop(registry);
-                tracing::info!(rebuilt, retired = retired.len(), "provider pool reset");
-            }
-            Err(error) => {
-                registry.rejected = Some(target);
-                drop(registry);
-                tracing::warn!(kind = ?error.kind, "provider reload failed; resident pool retained");
-            }
-        }
-        Ok(())
     }
 
     fn build_job(
         &self,
-        permit: OwnedSemaphorePermit,
         snapshot: Arc<dyn ConfigSnapshot>,
         cancel: CancellationToken,
         generation: Option<u64>,
@@ -416,7 +399,7 @@ impl Provider {
                     },
                 );
             }
-            Ok((permit, prepared))
+            Ok(prepared)
         })
     }
 
@@ -452,11 +435,4 @@ fn closed() -> GatewayError {
 
 fn stale() -> GatewayError {
     GatewayError::new(ErrorKind::Conflict, "provider reload generation is stale")
-}
-
-fn reloading() -> GatewayError {
-    GatewayError::new(
-        ErrorKind::Overloaded,
-        "provider reload is already in progress",
-    )
 }
