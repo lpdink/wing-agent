@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     future::Future,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
@@ -54,43 +53,6 @@ pub struct IntegratedServices {
     pub tools: Arc<crate::tools::Tools>,
     pub dream: Arc<DreamService>,
     pub aside_metrics: Arc<agent::aside::Metrics>,
-}
-
-impl Native {
-    pub(super) fn recover_tool_references(
-        &self,
-        sid: &str,
-        references: &[String],
-    ) -> Result<Option<Vec<String>>> {
-        let mut names = HashSet::new();
-        let mut collision = false;
-        let mut usable = Vec::with_capacity(references.len());
-        for reference in references {
-            match self.tools.resolve(reference) {
-                Ok(tool) => {
-                    if !names.insert(tool.effective_llm_name().to_owned()) {
-                        tracing::warn!(
-                            session_id = sid,
-                            tool_reference = reference,
-                            llm_name = tool.effective_llm_name(),
-                            "recorded tools have conflicting LLM bindings"
-                        );
-                        collision = true;
-                    }
-                    usable.push(reference.clone());
-                }
-                Err(err) if matches!(err.kind, ErrorKind::NotFound | ErrorKind::InvalidInput) => {
-                    tracing::warn!(
-                        session_id = sid,
-                        tool_reference = reference,
-                        "recorded tool reference is unavailable during recovery"
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok((!collision).then_some(usable))
-    }
 }
 
 pub fn new_integrated(

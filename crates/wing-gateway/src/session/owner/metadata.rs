@@ -447,20 +447,18 @@ pub(super) fn refresh_resident_model(
     let Some(models) = provider.options.get("models").and_then(Value::as_array) else {
         return;
     };
-    let spec = binding
+    if let Some(model) = binding
         .model_id
         .as_deref()
-        .and_then(|id| {
-            models
-                .iter()
-                .find(|model| model.get("id").and_then(Value::as_str) == Some(id))
-        })
-        .or_else(|| {
-            models.iter().find(|model| {
-                model.as_str() == Some(&binding.model_name)
-                    || model.get("name").and_then(Value::as_str) == Some(&binding.model_name)
-            })
-        });
+        .and_then(|id| crate::config::provider_model(provider, id))
+    {
+        *binding = model;
+        return;
+    }
+    let spec = models.iter().find(|model| {
+        model.as_str() == Some(&binding.model_name)
+            || model.get("name").and_then(Value::as_str) == Some(&binding.model_name)
+    });
     if let Some(spec) = spec {
         if let Some(name) = spec.get("name").and_then(Value::as_str) {
             binding.model_name = name.to_owned();

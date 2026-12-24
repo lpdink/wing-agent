@@ -187,3 +187,25 @@ fn bash_clock_snapshot_advances_and_removes_only_the_finishing_call() {
     state.clear_stream();
     assert!(state.timing_snapshot().is_empty());
 }
+
+#[test]
+fn stream_snapshots_keep_large_chunks_and_the_original_byte_count() {
+    let small = "start\"\n";
+    let large = "雪\r".repeat(STREAM_CHUNK_BYTES);
+    let mut draft = StreamText::default();
+    draft.append(small, None, json_string_bytes(small));
+    draft.append(
+        &large,
+        Some(Arc::from(large.as_str())),
+        json_string_bytes(&large),
+    );
+    let snapshot = draft.clone();
+    draft.append("later", None, json_string_bytes("later"));
+    let prior = format!("{small}{large}");
+    assert_eq!(snapshot.materialize(), prior);
+    assert_eq!(
+        snapshot.wire_bytes(),
+        serde_json::to_vec(&prior).unwrap().len()
+    );
+    assert_eq!(draft.materialize(), format!("{prior}later"));
+}

@@ -102,6 +102,15 @@ impl From<Vec<String>> for AgentView {
 impl AgentView {
     pub(super) fn capture(control: &InstalledControl, settings: &AgentSettings) -> Self {
         if let Some(native) = &control.native {
+            if let Some((tools, resources)) = native.owner_settings_view() {
+                return Self {
+                    tools: tools
+                        .iter()
+                        .map(|tool| tool.effective_llm_name().to_owned())
+                        .collect(),
+                    resources: Some(resources),
+                };
+            }
             if let Ok(installed) = native.installed_configuration()
                 && same_resource_scope(settings, &installed.settings)
                 && settings.tool_refs.iter().all(|name| {
@@ -244,11 +253,11 @@ pub(super) struct Snapshot {
     started: Option<String>,
     asks: Vec<String>,
     assistant: Option<Arc<Document>>,
-    reasoning: String,
-    text: String,
-    uncommitted_tools: Vec<Document>,
+    reasoning: super::live::StreamText,
+    text: super::live::StreamText,
+    uncommitted_tools: Vec<Arc<Document>>,
     timings: Document,
-    pending: Vec<Document>,
+    pending: Vec<Arc<Document>>,
     stats: Document,
     pub(super) usage: Document,
 }
@@ -284,8 +293,8 @@ impl Snapshot {
             started: None,
             asks: Vec::new(),
             assistant: None,
-            reasoning: String::new(),
-            text: String::new(),
+            reasoning: super::live::StreamText::default(),
+            text: super::live::StreamText::default(),
             uncommitted_tools: Vec::new(),
             timings: Document::new(),
             pending: Vec::new(),
@@ -299,7 +308,7 @@ impl Snapshot {
             cut.reasoning.clone_from(&state.reasoning);
             cut.text.clone_from(&state.text);
             cut.uncommitted_tools = state.tools.values().cloned().collect();
-            cut.timings.clone_from(&state.timings);
+            cut.timings = state.timing_snapshot();
             cut.pending = state
                 .pending
                 .values()
@@ -430,8 +439,17 @@ impl Snapshot {
             .collect();
         let mut fields = object(
             json!({"uncommitted":uncommitted,"uncommitted_tools":tools_in_progress,
-            "tool_execution_timings":timings,"pending_user_messages":self.pending,
+            "tool_execution_timings":timings,
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
+        );
+        fields.insert(
+            "pending_user_messages".into(),
+            document_array(
+                self.pending
+                    .iter()
+                    .map(|message| (**message).clone())
+                    .collect(),
+            ),
         );
         fields.insert("messages".into(), document_array(projected_messages(chain)));
         fields.insert(
@@ -456,7 +474,7 @@ impl Snapshot {
         let mut message = assistant.map(history::message).or_else(|| {
             (!self.text.is_empty() || !self.reasoning.is_empty()).then(|| {
                 history::message(&object(json!({
-                    "role":"assistant", "content":self.text, "reasoning_content":self.reasoning,
+                    "role":"assistant", "content":self.text.materialize(), "reasoning_content":self.reasoning.materialize(),
                 })))
             })
         });
@@ -577,12 +595,17 @@ impl Snapshot {
         }
         view.charge(&mut budget)
             .and_then(|()| {
+                for message in &self.pending {
+                    budget.charge(message.as_ref())?;
+                    budget.spend(1)?;
+                }
+                for tool in &self.uncommitted_tools {
+                    budget.charge(tool.as_ref())?;
+                    budget.spend(1)?;
+                }
+                budget.spend(self.reasoning.wire_bytes() + self.text.wire_bytes() + 4)?;
                 budget.charge(&(
-                    &self.pending,
                     self.assistant.as_deref(),
-                    &self.reasoning,
-                    &self.text,
-                    &self.uncommitted_tools,
                     &self.timings,
                     &self.usage,
                     &self.stats,

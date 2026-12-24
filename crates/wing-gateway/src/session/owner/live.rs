@@ -42,6 +42,7 @@ static INBOX_BUDGET: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(INBOX_TOTAL_BYTES)));
 const RECENT_IDS: usize = 1024;
 const SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 const TOOL_TIMING_ITEMS: usize = 256;
 static TOOL_SNAPSHOT_WORKERS: Semaphore = Semaphore::const_new(2);
 pub(super) const UNCONFIRMED_TURN: &str = "error_during_execution";
@@ -59,7 +60,7 @@ pub(super) struct State {
     pub(super) history: Arc<History>,
     pub(super) tip: Option<String>,
     pub(super) queue: VecDeque<InboundMessage>,
-    pub(super) pending: IndexMap<String, (Document, usize)>,
+    pub(super) pending: IndexMap<String, (Arc<Document>, usize)>,
     pending_charges: IndexMap<String, InputCharge>,
     pending_bytes: usize,
     pending_wire_bytes: usize,
@@ -78,12 +79,12 @@ pub(super) struct State {
     pub(super) dream_source: Option<super::dream::DreamSource>,
     pub(super) dream_generation: u64,
     pub(super) asks: IndexSet<String>,
-    pub(super) text: String,
-    pub(super) reasoning: String,
+    pub(super) text: StreamText,
+    pub(super) reasoning: StreamText,
     pub(super) assistant: Option<Arc<Document>>,
     live_bytes: usize,
     pub(super) snapshot_overflow: bool,
-    pub(super) tools: IndexMap<String, Document>,
+    pub(super) tools: IndexMap<String, Arc<Document>>,
     pub(super) timings: Document,
     timing_started: IndexMap<String, TimingClock>,
     pub(super) stats: Document,
@@ -185,8 +186,8 @@ impl State {
             dream_source: None,
             dream_generation: 0,
             asks: IndexSet::new(),
-            text: String::new(),
-            reasoning: String::new(),
+            text: StreamText::default(),
+            reasoning: StreamText::default(),
             assistant: None,
             live_bytes: 0,
             snapshot_overflow: false,
@@ -222,11 +223,11 @@ impl State {
         if !self.reserve_snapshot(bytes) {
             return;
         }
-        let tool = self.tools.entry(id.into()).or_insert_with(|| {
-            object(json!({
-                "tool_call_id":id, "args_fragment":"",
-            }))
-        });
+        let tool = self
+            .tools
+            .entry(id.into())
+            .or_insert_with(|| Arc::new(object(json!({"tool_call_id":id, "args_fragment":""}))));
+        let tool = Arc::make_mut(tool);
         if let Some(name) = str_field(&event.fields, "tool_name") {
             tool.insert("tool_name".into(), name.into());
         }
@@ -343,6 +344,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn enqueue(&mut self, message: InboundMessage) -> Document {
         let view = pending_view(&message);
         self.enqueue_prepared(message, view)
@@ -514,13 +516,6 @@ impl State {
         self.timings.insert(id.into(), Value::Object(timing));
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projection consumes this clock snapshot at integration"
-        )
-    )]
     pub(super) fn timing_snapshot(&self) -> Document {
         let now = Instant::now();
         let mut timings = self.timings.clone();
@@ -537,8 +532,8 @@ impl State {
     }
 
     pub(super) fn clear_stream(&mut self) {
-        self.text.clear();
-        self.reasoning.clear();
+        self.text = StreamText::default();
+        self.reasoning = StreamText::default();
         self.assistant = None;
         self.tools.clear();
         self.timings.clear();
@@ -566,6 +561,53 @@ impl State {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct StreamText {
+    chunks: Vec<Arc<str>>,
+    tail: String,
+    bytes: usize,
+    escaped_bytes: usize,
+}
+
+impl StreamText {
+    pub(super) fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    pub(super) fn wire_bytes(&self) -> usize {
+        self.escaped_bytes + 2
+    }
+
+    pub(super) fn materialize(&self) -> String {
+        let mut value = String::with_capacity(self.bytes);
+        for chunk in &self.chunks {
+            value.push_str(chunk);
+        }
+        value.push_str(&self.tail);
+        value
+    }
+
+    pub(super) fn append(&mut self, delta: &str, shared: Option<Arc<str>>, wire_bytes: usize) {
+        self.bytes += delta.len();
+        self.escaped_bytes += wire_bytes - 2;
+        if let Some(shared) = shared {
+            if !self.tail.is_empty() {
+                self.chunks.push(Arc::from(std::mem::take(&mut self.tail)));
+            }
+            self.chunks.push(shared);
+        } else {
+            self.tail.push_str(delta);
+            if self.tail.len() >= STREAM_CHUNK_BYTES {
+                self.chunks.push(Arc::from(std::mem::take(&mut self.tail)));
+            }
+        }
+    }
+}
+
 pub(super) struct InputCharge {
     bytes: usize,
     wire_bytes: usize,
@@ -573,7 +615,7 @@ pub(super) struct InputCharge {
 }
 
 pub(super) struct PendingView {
-    snapshot: Document,
+    snapshot: Arc<Document>,
     event: Document,
     wire_bytes: usize,
 }
@@ -593,7 +635,7 @@ pub(super) fn pending_view(message: &InboundMessage) -> PendingView {
     );
     PendingView {
         wire_bytes: document_size(&view),
-        snapshot: view.clone(),
+        snapshot: Arc::new(view.clone()),
         event: view,
     }
 }
@@ -815,7 +857,7 @@ pub(super) struct Refresh {
     pub(super) event: Event,
     pub(super) snapshot: Arc<Snapshot>,
     pub(super) agent: AgentView,
-    pub(super) frame: OnceCell<MaterializedRefresh>,
+    pub(super) frame: OnceCell<Arc<MaterializedRefresh>>,
     bytes: usize,
     _buffer: OwnedSemaphorePermit,
     _history: Option<HistoryPin>,
@@ -1024,6 +1066,28 @@ impl EventSink for Bus {
         let mut tool = tool_event
             .then(|| self.prepare_tool_snapshot(&event))
             .flatten();
+        let delta = matches!(event.kind.as_str(), "text" | "reasoning")
+            .then(|| str_field(&event.fields, "content"))
+            .flatten()
+            .filter(|text| text.len() <= SNAPSHOT_BYTES)
+            .map(|text| {
+                let prepare = || {
+                    let shared = (text.len() >= STREAM_CHUNK_BYTES).then(|| Arc::<str>::from(text));
+                    (shared, json_string_bytes(text))
+                };
+                let parallel = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                    handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                });
+                let prepared = if parallel && text.len() >= STREAM_CHUNK_BYTES {
+                    TOOL_SNAPSHOT_WORKERS.try_acquire().map_or_else(
+                        |_| prepare(),
+                        |_worker| tokio::task::block_in_place(prepare),
+                    )
+                } else {
+                    prepare()
+                };
+                (text, prepared)
+            });
         let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
         let mut state = self.state.lock().unwrap();
         state.touched = Instant::now();
@@ -1090,18 +1154,20 @@ impl EventSink for Bus {
                     state.asks.shift_remove(id);
                 }
             }
-            "text" | "reasoning" => {
-                if let Some(delta) = str_field(&event.fields, "content")
-                    && state.reserve_snapshot(delta.len())
-                {
+            "text" | "reasoning" => match delta {
+                Some((delta, (shared, wire_bytes))) if state.reserve_snapshot(delta.len()) => {
                     let text = if event.kind == "text" {
                         &mut state.text
                     } else {
                         &mut state.reasoning
                     };
-                    text.push_str(delta);
+                    text.append(delta, shared, wire_bytes);
                 }
-            }
+                _ => {
+                    state.snapshot_overflow |=
+                        event.fields.get("content").is_some_and(Value::is_string)
+                }
+            },
             "assistant_turn" => state.clear_stream(),
             "tool_call_stream" | "tool_call" => {
                 if let Some(ToolSnapshot { bytes, args, .. }) = tool {

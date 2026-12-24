@@ -51,9 +51,10 @@ async fn state(contents: Vec<String>) -> State {
 #[tokio::test]
 async fn session_projection_charges_materialized_refresh_until_drop() {
     let mut state = state(vec!["ordinary text\\\"\n\0雪".repeat(128)]).await;
-    state
-        .pending
-        .insert("pending".into(), (object(json!({"content":"unsent"})), 6));
+    state.pending.insert(
+        "pending".into(),
+        (Arc::new(object(json!({"content":"unsent"}))), 6),
+    );
     let mut read = Snapshot::capture_read(&state);
     assert!(read.pending.is_empty());
     read.template_name = Some("default".into());
@@ -151,10 +152,11 @@ async fn session_projection_counts_escaped_output_separately_from_source() {
         limits.retained.available_permits(),
         2 * MAX_RESIDENT_EVENT_BYTES
     );
-    state
-        .pending
-        .insert("no-room".into(), (Document::new(), MAX_SNAPSHOT_BYTES));
-    state.text.push('x');
+    state.pending.insert(
+        "no-room".into(),
+        (Arc::new(Document::new()), MAX_SNAPSHOT_BYTES),
+    );
+    state.text.append("x", None, 3);
     assert_eq!(
         Snapshot::capture_replay(&state, &cancel)
             .err()

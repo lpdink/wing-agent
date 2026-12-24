@@ -629,29 +629,22 @@ impl Core {
                 !creating,
             )?;
             if !creating && let Some(native) = &self.native {
-                if let Some(model_id) = settings.model.model_id.as_deref() {
-                    let provider = self
-                        .deps
-                        .config
-                        .runtime_provider(&settings.model.provider_name)?;
-                    if let Some(installed) = crate::config::provider_model(&provider, model_id) {
-                        settings.model = installed;
-                    }
-                }
-                let selected = native.recover_tool_references(&id, &settings.tool_refs)?;
+                let provider = self
+                    .deps
+                    .config
+                    .runtime_provider(&settings.model.provider_name)?;
+                metadata::refresh_resident_model(&provider, &mut settings.model);
                 let recorded = meta.get("tools").is_some_and(Value::is_array);
-                let fallback = recorded
-                    && selected
-                        .as_ref()
-                        .is_none_or(|refs| refs.is_empty() && !settings.tool_refs.is_empty());
-                let selected = if fallback {
-                    let template = config.template(Some(&template))?;
-                    native.recover_tool_references(&id, &template.tool_refs)?
+                let template_refs = if recorded {
+                    config.template(Some(&template))?.tool_refs
                 } else {
-                    selected
+                    settings.tool_refs.clone()
                 };
-                settings.tool_refs =
-                    selected.ok_or_else(|| invalid("conflicting template tool bindings"))?;
+                settings.tool_refs = metadata::recovered_tool_refs(
+                    native.tools.as_ref(),
+                    recorded.then_some(settings.tool_refs.as_slice()),
+                    &template_refs,
+                )?;
             }
             let aligned = if !creating
                 && settings.model.model_id.is_some()
@@ -976,7 +969,7 @@ impl Core {
             .native
             .as_ref()
             .map(|native| {
-                crate::config::select_agent_tools(
+                metadata::select_template_tool_refs(
                     native.tools.as_ref(),
                     &template.tool_refs,
                     tool_override,
@@ -998,16 +991,7 @@ impl Core {
         let (template, mut settings) =
             template_settings(&*config, Some(&template.name), &meta, false)?;
         if let Some(selected) = selected {
-            settings.tool_refs = selected
-                .into_iter()
-                .map(|tool| {
-                    if tool.namespace == "default" {
-                        tool.name
-                    } else {
-                        format!("{}.{}", tool.namespace, tool.name)
-                    }
-                })
-                .collect();
+            settings.tool_refs = selected;
             if explicit_tools {
                 put(&mut meta, "tools", json!(settings.tool_refs));
             }
@@ -1069,6 +1053,10 @@ impl Core {
                 != crate::config::public_url(&installed.base_url)
             || declared.api_key != installed.api_key
             || declared.options != installed.options
+            || settings.model.model_id.as_deref().is_some_and(|id| {
+                crate::config::provider_model(&installed, id)
+                    .is_none_or(|model| model.model_name != settings.model.model_name)
+            })
         {
             return Err(error(
                 ErrorKind::Conflict,
@@ -1187,7 +1175,7 @@ impl Sessions {
                         MessageSender::User
                     });
                 }
-                let (original, _claim) = {
+                let (original, claim) = {
                     let mut state = live.state.lock().unwrap();
                     state.preflight(&message)?;
                     let claim = InputClaim::register(&live.state,&mut state,&message.context.request_id);
@@ -1195,6 +1183,10 @@ impl Sessions {
                 };
                 let mut meta = (*original).clone();
                 validate_media(&live, &message, &cancel).await?;
+                let (message, view, _claim) = core.project(&cancel, move || {
+                    let view = live::pending_view(&message);
+                    (message, view, claim)
+                }).await?;
                 if cancel.is_cancelled() || core.stop.is_cancelled() {
                     return Err(error(
                         ErrorKind::Cancelled,
@@ -1221,7 +1213,7 @@ impl Sessions {
                     state.require_open().map(|()| {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
-                        let queued = state.enqueue(message);
+                        let queued = state.enqueue_prepared(message, view);
                         state.touched = std::time::Instant::now();
                         live.bus.send(
                             &Audience::Session,
@@ -1357,7 +1349,6 @@ impl Sessions {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let permit = core.read_projection.reserve(&cancel)?;
             let (cut, agent, stream, buffer, history) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
@@ -1391,11 +1382,13 @@ impl Sessions {
             let session_id = live.id().to_owned();
             let id = session_id.clone();
             let replay = request.replay;
-            let events = permit
+            let (events, buffer) = core
+                .read_projection
+                .reserve(&cancel)?
                 .run(&cancel, move |token| {
-                    let _buffer = buffer;
                     let _history = history;
-                    cut.checked_initial(&id, &agent, replay, token)
+                    let events = cut.checked_initial(&id, &agent, replay, token)?;
+                    Ok((events, buffer))
                 })
                 .await?;
             if cancel.is_cancelled() {
@@ -1412,23 +1405,28 @@ impl Sessions {
                         Delivery::Event(event) => Ok(event),
                         Delivery::Refresh(refresh) => {
                             let captured = refresh.clone();
-                            refresh
+                            let projection = core.clone();
+                            let frame = refresh
                                 .frame
                                 .get_or_try_init(|| async {
                                     let permit = core.read_projection.reserve(&cancel)?;
                                     permit
                                         .run(&cancel, move |token| {
-                                            captured.snapshot.materialize_refresh(
-                                                &captured.event,
-                                                &captured.agent,
-                                                &core.read_projection,
-                                                token,
-                                            )
+                                            captured
+                                                .snapshot
+                                                .materialize_refresh(
+                                                    &captured.event,
+                                                    &captured.agent,
+                                                    &projection.read_projection,
+                                                    token,
+                                                )
+                                                .map(Arc::new)
                                         })
                                         .await
                                 })
-                                .await
-                                .map(|frame| frame.event.clone())
+                                .await?
+                                .clone();
+                            core.project(&cancel, move || frame.event.clone()).await
                         }
                     }
                 }
@@ -1458,7 +1456,13 @@ impl Sessions {
             Ok(EventSubscription {
                 session_id,
                 events: Box::pin(
-                    futures_util::stream::iter(events.into_iter().map(Ok)).chain(stream),
+                    async_stream::stream! {
+                        let _buffer = buffer;
+                        for event in events {
+                            yield Ok(event);
+                        }
+                    }
+                    .chain(stream),
                 ),
             })
         })

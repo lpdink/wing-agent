@@ -388,26 +388,9 @@ impl Sessions {
             .await
             .map_err(read_owner_error)?;
         let gate = live.gate.lock(cancel).await?;
-        let permit = self.core.read_projection.reserve(cancel)?;
         let (mut snapshot, tools, buffer, history) = {
             let state = live.state.lock().unwrap();
-            let pending = live
-                .control
-                .lock()
-                .unwrap()
-                .native
-                .as_ref()
-                .and_then(|control| control.owner_settings_view());
-            let tools = pending.map_or_else(
-                || projection::tools(&live, &state.settings),
-                |(tools, resources)| projection::AgentView {
-                    tools: tools
-                        .iter()
-                        .map(|tool| tool.effective_llm_name().to_owned())
-                        .collect(),
-                    resources: Some(resources),
-                },
-            );
+            let tools = projection::tools(&live, &state.settings);
             let bytes = tools.wire_bytes().saturating_add(if replay {
                 state.history.replay_bytes(state.tip.as_deref())
             } else {
@@ -437,6 +420,7 @@ impl Sessions {
         }
         let id = live.id().to_owned();
         drop(gate);
+        let permit = self.core.read_projection.reserve(cancel)?;
         Ok(SessionRead {
             id,
             permit,
@@ -473,9 +457,12 @@ impl Sessions {
             .require_live(id, cancel)
             .await
             .map_err(read_owner_error)?;
-        let permit = self.core.read_projection.reserve(cancel)?;
+        let gate = live.gate.lock(cancel).await?;
         let snapshot = Snapshot::capture_read(&live.state.lock().unwrap());
-        permit
+        drop(gate);
+        self.core
+            .read_projection
+            .reserve(cancel)?
             .run(cancel, move |token| snapshot.checked_branches(token))
             .await
     }
@@ -1764,6 +1751,7 @@ impl Core {
             check_cancel(cancel)?;
             if let Some(wake) = self.archive_wake.get() {
                 wake_reservation = Some(wake.reserve_archive_preparation(id, cancel).await?);
+                wake.archive_wake_cutoff(cancel).await?;
             }
             if let Some(live) = self.live(id) {
                 self.evict(live, "archived").await?;
