@@ -38,7 +38,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::boundary::storage::{
     ArchiveBudget, FileRef, HistoryLog, MediaReader, SessionFiles, SessionStore, StorageArea,
@@ -49,11 +49,9 @@ use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Resu
 use super::{
     archive,
     disk::{self, GZIP, HISTORY, METADATA},
-    executor::{Jobs, cancelled, overloaded},
+    executor::{Jobs, cancelled},
     scan,
 };
-
-const SESSION_ADMITTED: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct Store {
@@ -65,9 +63,7 @@ pub(super) struct Store {
     history_visibility: Arc<AtomicU64>,
     moves: Arc<NamespaceMoves>,
     move_journal_ready: Arc<AtomicBool>,
-    forks: Arc<Semaphore>,
     archive_index: Arc<AsyncMutex<()>>,
-    index_slots: Arc<Semaphore>,
     namespace: Arc<Namespace>,
 }
 
@@ -161,7 +157,6 @@ impl Namespace {
 }
 
 struct Lane {
-    queue: Arc<Semaphore>,
     order: Arc<AsyncMutex<()>>,
     data: Mutex<State>,
     metadata_cut: metadata::Slot,
@@ -231,23 +226,14 @@ struct Generation {
 struct Memory {
     metadata: Option<Document>,
     log: Vec<Arc<Document>>,
-    log_budget: Option<super::executor::ByteLease>,
-    log_bytes: usize,
     aux: HashMap<String, Document>,
     media: HashMap<String, Bytes>,
     files: HashMap<String, Bytes>,
 }
 
 impl Memory {
-    fn append(&mut self, records: Vec<Document>, jobs: &Jobs) -> Result<()> {
-        let encoded = disk::encode_history(&records, Some(jobs.append_bytes.clone()))?;
-        let bytes = self.log_bytes.saturating_add(encoded.len());
-        self.log_budget
-            .get_or_insert_with(|| super::executor::ByteLease::new(Some(jobs.memory_bytes.clone())))
-            .reserve(bytes)?;
-        self.log_bytes = bytes;
+    fn append(&mut self, records: Vec<Document>) {
         self.log.extend(records.into_iter().map(Arc::new));
-        Ok(())
     }
 }
 
@@ -312,16 +298,13 @@ impl Store {
             history_visibility: Arc::default(),
             moves: Arc::default(),
             move_journal_ready: Arc::default(),
-            forks: Arc::new(Semaphore::new(16)),
             archive_index: Arc::default(),
-            index_slots: Arc::new(Semaphore::new(8)),
         }
     }
 
     pub(super) fn memory_peer(&self) -> Self {
         let mut memory = Self::new(None, self.jobs.clone());
         memory.namespace = self.namespace.clone();
-        memory.forks = self.forks.clone();
         memory
     }
 
@@ -344,15 +327,11 @@ impl Store {
 
     fn lane(&self, id: &str) -> Result<LaneLease> {
         let mut lanes = lock(&self.lanes)?;
-        if !lanes.contains_key(id) && lanes.len() >= 65_536 {
-            return Err(overloaded());
-        }
         let order = self.namespace.order(id)?;
         let entry = lanes.entry(id.into()).or_insert_with(|| {
             let state = State::default();
             LaneEntry {
                 lane: Arc::new(Lane {
-                    queue: Arc::new(Semaphore::new(SESSION_ADMITTED)),
                     order,
                     metadata_cut: state.metadata_cut.clone(),
                     data: Mutex::new(state),
@@ -375,14 +354,8 @@ impl Store {
         cancel: &CancellationToken,
         operation: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admission = self.jobs.admit(cancel)?;
+        self.jobs.check(cancel)?;
         let lease = self.lane(id)?;
-        let queued = lease
-            .lane
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| overloaded())?;
         let order = tokio::select! {
             biased;
             _ = self.jobs.stop.cancelled() => return Err(cancelled()),
@@ -391,8 +364,8 @@ impl Store {
         };
         let history_visibility = self.history_visibility.clone();
         self.jobs
-            .accepted(cancel, admission, false, move || {
-                let (_order, _queued) = (order, queued);
+            .run(cancel, move || {
+                let _order = order;
                 let mut state = lock(&lease.lane.data)?;
                 let result = operation(&mut state);
                 if std::mem::take(&mut state.history_became_visible) {
@@ -560,9 +533,7 @@ impl Store {
         } else {
             None
         };
-        let mut snapshot = scan::Snapshot::open(&path, boundary, area)?
-            .map(|snapshot| snapshot.admit(&self.jobs))
-            .transpose()?;
+        let mut snapshot = scan::Snapshot::open(&path, boundary, area)?;
         if let Some(snapshot) = snapshot.as_mut()
             && area == StorageArea::Live
             && !snapshot.version.compressed
@@ -1000,8 +971,6 @@ impl HistoryLog for Log {
                     path.map(|path| scan::Snapshot::open(path, state.confirmed, cap.area))
                         .transpose()?
                         .flatten()
-                        .map(|snapshot| snapshot.admit(&cap.store.jobs))
-                        .transpose()?
                 } else {
                     cap.store.history_snapshot(state, &cap.id, cap.area)?
                 };
@@ -1025,19 +994,16 @@ impl HistoryLog for Log {
 
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
         let staging = self.cap.staging;
-        let jobs = self.cap.store.jobs.clone();
-        let admission = jobs.charge_history(&records, cancel).await?;
         self.write(cancel, move |state, path| {
-            let _bytes = admission;
             if records.is_empty() {
                 return Ok(());
             }
-            for record in &records {
-                super::json::check_depth(record)?;
-            }
             if let Some(path) = path {
+                for record in &records {
+                    super::json::check_depth(record)?;
+                }
                 append::check_writable(state, Some(path))?;
-                let bytes = disk::encode_history(&records, Some(jobs.append_bytes.clone()))?;
+                let bytes = disk::encode_history(&records)?;
                 let session_path = path;
                 let path = path.join(HISTORY);
                 if !staging || state.stage.is_none() {
@@ -1052,7 +1018,7 @@ impl HistoryLog for Log {
                     disk::append(&mut file, &bytes, &mut state.confirmed)?;
                 }
             } else {
-                state.memory.append(records, &jobs)?;
+                state.memory.append(records);
             }
             Ok(())
         })

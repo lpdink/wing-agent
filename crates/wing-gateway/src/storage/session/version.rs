@@ -167,26 +167,23 @@ impl Store {
         let cap = self.cap(entry)?;
         expected.check_scope(&cap)?;
         let expected = expected.clone();
-        let jobs = self.jobs.clone();
-        let admission = jobs.charge_history(&records, cancel).await?;
         cap.run(cancel, true, move |state, path| {
-            let _bytes = admission;
             check_available(state, path)?;
             if records.is_empty() {
                 return Err(disk::invalid(
                     "compare-and-append requires a nonempty batch",
                 ));
             }
-            for record in &records {
-                super::super::json::check_depth(record)?;
-            }
             if let Some(path) = path {
-                let bytes = disk::encode_history(&records, Some(jobs.append_bytes.clone()))?;
+                for record in &records {
+                    super::super::json::check_depth(record)?;
+                }
+                let bytes = disk::encode_history(&records)?;
                 let mut file = expected.open_checked(path)?;
                 append::write_live(state, path, &records, bytes, &mut file)?;
             } else {
                 expected.check_memory(state)?;
-                state.memory.append(records, &jobs)?;
+                state.memory.append(records);
             }
             Ok(())
         })

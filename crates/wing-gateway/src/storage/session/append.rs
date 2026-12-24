@@ -32,9 +32,6 @@ struct PersistedProof {
     proof: Box<serde_json::value::RawValue>,
 }
 
-const MAX_PROOF: u64 = 1024 * 1024;
-const MAX_RECORDS: usize = 4096;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum AppendOutcome {
@@ -93,7 +90,7 @@ pub(super) struct Proof {
     digest: [u8; 32],
     first: bool,
     #[serde(skip)]
-    prefix: Option<(Arc<disk::EncodedHistory>, bool)>,
+    prefix: Option<(Arc<Vec<u8>>, bool)>,
     #[serde(skip)]
     ticket: Option<Arc<AtomicU8>>,
 }
@@ -154,7 +151,7 @@ impl TrackedHistory {
             .collect::<Vec<_>>();
         if uuids.len() != records.len() || !valid_uuids(&uuids) {
             return Err(disk::invalid(
-                "tracked history needs a bounded batch of unique record UUIDs",
+                "tracked history needs a nonempty batch of unique record UUIDs",
             ));
         }
         let outcome = Arc::new(AtomicU8::new(AppendOutcome::Uncertain as u8));
@@ -215,19 +212,13 @@ impl AppendAttempt {
             log,
             mut guard,
         } = self;
-        let jobs = log.cap.store.jobs.clone();
-        let admission = jobs.charge_history(&records, cancel).await?;
         log.write(cancel, move |state, path| {
-            let _bytes = admission;
             version::check_available(state, path)?;
-            for record in &records {
-                crate::storage::json::check_depth(record)?;
-            }
             if let Some(path) = path {
-                let payload = Arc::new(disk::encode_history(
-                    &records,
-                    Some(jobs.append_bytes.clone()),
-                )?);
+                for record in &records {
+                    crate::storage::json::check_depth(record)?;
+                }
+                let payload = Arc::new(disk::encode_history(&records)?);
                 let mut file = match &expected {
                     Some(boundary) => boundary.open_checked(path)?,
                     None => open_history(path)?,
@@ -255,7 +246,7 @@ impl AppendAttempt {
                 if let Some(boundary) = expected {
                     boundary.check_memory(state)?;
                 }
-                state.memory.append(records, &jobs)?;
+                state.memory.append(records);
                 guard.io_started = true;
                 guard
                     .outcome
@@ -307,7 +298,7 @@ pub(super) fn write_live(
     state: &mut State,
     path: &Path,
     records: &[Document],
-    bytes: disk::EncodedHistory,
+    bytes: Vec<u8>,
     file: &mut File,
 ) -> Result<()> {
     write_live_inner(state, path, records, Arc::new(bytes), file, write_marked)
@@ -322,21 +313,14 @@ fn write_live_with(
     file: &mut File,
     write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    write_live_inner(
-        state,
-        path,
-        records,
-        Arc::new(disk::EncodedHistory::for_test(bytes.to_vec())),
-        file,
-        write,
-    )
+    write_live_inner(state, path, records, Arc::new(bytes.to_vec()), file, write)
 }
 
 fn write_live_inner(
     state: &mut State,
     path: &Path,
     records: &[Document],
-    bytes: Arc<disk::EncodedHistory>,
+    bytes: Arc<Vec<u8>>,
     file: &mut File,
     write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -375,14 +359,13 @@ pub(super) fn advance_lineage(
 }
 
 fn valid_uuids<T: AsRef<str>>(uuids: &[T]) -> bool {
-    if uuids.is_empty() || uuids.len() > MAX_RECORDS {
+    if uuids.is_empty() {
         return false;
     }
     let mut seen = HashSet::new();
     uuids.iter().all(|value| {
         let id = value.as_ref();
         !id.is_empty()
-            && id.len() <= 128
             && id
                 .bytes()
                 .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))
@@ -544,18 +527,13 @@ fn recover(
 impl Proof {
     #[cfg(test)]
     fn new(candidate: PendingAppend, file: &mut File, bytes: &[u8]) -> Result<Self> {
-        Self::with_payload(
-            candidate,
-            file,
-            Arc::new(disk::EncodedHistory::for_test(bytes.to_vec())),
-            false,
-        )
+        Self::with_payload(candidate, file, Arc::new(bytes.to_vec()), false)
     }
 
     fn with_payload(
         candidate: PendingAppend,
         file: &mut File,
-        bytes: Arc<disk::EncodedHistory>,
+        bytes: Arc<Vec<u8>>,
         first: bool,
     ) -> Result<Self> {
         let meta = file.metadata().map_err(disk::io)?;
@@ -618,16 +596,11 @@ impl Proof {
 }
 
 fn read_proof(path: &Path) -> Result<Option<Proof>> {
-    let Some(file) = disk::regular(&path.join(INTENT), false).map_err(as_uncertain)? else {
+    let Some(mut file) = disk::regular(&path.join(INTENT), false).map_err(as_uncertain)? else {
         return Ok(None);
     };
     let mut raw = Vec::new();
-    file.take(MAX_PROOF + 1)
-        .read_to_end(&mut raw)
-        .map_err(disk::uncertain)?;
-    if raw.len() as u64 > MAX_PROOF {
-        return Err(fenced("history append intent is oversized"));
-    }
+    file.read_to_end(&mut raw).map_err(disk::uncertain)?;
     let envelope: PersistedProof = serde_json::from_slice(&raw).map_err(|error| GatewayError {
         kind: ErrorKind::WriteUncertain,
         detail: "history append intent has no verifiable versioned evidence".into(),

@@ -388,7 +388,7 @@ async fn archive_index_io_error_preserves_move_and_can_be_rebuilt() {
 }
 
 #[tokio::test]
-async fn fork_reservation_capacity_and_stale_point_summaries() {
+async fn simultaneous_fork_reservations_and_stale_point_summaries() {
     let (_root, _paths, storage, token) = fixture().await;
     let memory = SessionBackend::Memory;
     let invalid = storage
@@ -398,30 +398,32 @@ async fn fork_reservation_capacity_and_stale_point_summaries() {
         .unwrap();
     assert_eq!(invalid.kind, ErrorKind::InvalidInput);
     let mut stages = Vec::new();
-    for index in 0..16 {
+    for index in 0..18 {
         stages.push(
             storage
-                .begin_fork(memory, &format!("prepared-{index}"), &token)
+                .begin_fork(SessionBackend::File, &format!("prepared-{index}"), &token)
                 .await
                 .unwrap(),
         );
     }
-    assert_eq!(
-        storage
-            .begin_fork(memory, "overflow", &token)
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
-    );
     let missing = stages.pop().unwrap();
     assert_eq!(
         missing.publish(&token).await.err().unwrap().kind,
         ErrorKind::InvalidInput
     );
-    for stage in stages {
-        stage.discard().await.unwrap();
+    for (index, stage) in stages.into_iter().enumerate() {
+        let title = format!("prepared-{index}");
+        stage.save_metadata(metadata(&title), &token).await.unwrap();
+        stage
+            .history
+            .append(vec![row(&title)], &token)
+            .await
+            .unwrap();
+        let published = stage.publish(&token).await.unwrap();
+        let visible = storage.file.resolve(&title, &token).await.unwrap().unwrap();
+        assert_eq!(visible.generation, published.generation);
+        let log = storage.file.open_log(&visible, &token).await.unwrap();
+        assert_eq!(records(&*log, &token).await, [row(&title)]);
     }
 
     let memory_child = storage.memory.claim("point", &token).await.unwrap();
@@ -483,7 +485,7 @@ async fn fork_reservation_capacity_and_stale_point_summaries() {
 }
 
 #[tokio::test]
-async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
+async fn large_archive_index_is_read_without_losing_its_timestamp() {
     let (_root, paths, storage, token) = fixture().await;
     let backend = SessionBackend::File;
     let id = "archived-title";
@@ -498,23 +500,22 @@ async fn archived_point_fallback_and_size_limit_leave_other_state_untouched() {
         .unwrap();
     storage.file.archive(id, &token).await.unwrap();
     let index = paths.sessions.join(".archive/index.json");
-    fs::File::options()
-        .write(true)
-        .open(&index)
-        .unwrap()
-        .set_len(64 * 1024 * 1024 + 1)
-        .unwrap();
-    let fallback = storage.archive_entries(&token).await.unwrap();
-    assert_eq!(fallback[0].name.as_deref(), Some("from history"));
-    assert!(fallback[0].archived_at.is_none());
+    use std::io::Write;
+    let before = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(before[0].name.as_deref(), Some("from history"));
+    assert!(before[0].archived_at.is_some());
+    let mut file = fs::File::options().append(true).open(&index).unwrap();
+    let padding = [b' '; 64 * 1024];
+    for _ in 0..1024 {
+        file.write_all(&padding).unwrap();
+    }
+    drop(file);
     assert!(fs::metadata(&index).unwrap().len() > 64 * 1024 * 1024);
+    assert_eq!(storage.archive_entries(&token).await.unwrap(), before);
     fs::remove_file(&index).unwrap();
-    assert_eq!(
-        storage.archive_entries(&token).await.unwrap()[0]
-            .name
-            .as_deref(),
-        Some("from history")
-    );
+    let rebuilt = storage.archive_entries(&token).await.unwrap();
+    assert_eq!(rebuilt[0].name.as_deref(), Some("from history"));
+    assert!(rebuilt[0].archived_at.is_none());
     let archived = storage.file.resolve(id, &token).await.unwrap().unwrap();
     assert_eq!(
         storage
