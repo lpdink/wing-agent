@@ -228,6 +228,17 @@ impl PreparedServices {
                 ),
             ));
         }
+        if !wake.uses_database(&stores.db) {
+            return Err((
+                "services",
+                GatewayError::new(
+                    ErrorKind::InvalidInput,
+                    "Wake must share the main database port",
+                ),
+            ));
+        }
+        wake.bind_reads(stores.usage_reads.clone())
+            .map_err(|error| ("services", error))?;
         let operations = |error| ("operations", error);
         let operational = OperationalServices::new(&deps, ops, stores.file.clone(), metrics_source)
             .map_err(operations)?;
