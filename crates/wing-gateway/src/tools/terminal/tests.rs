@@ -407,6 +407,37 @@ async fn authenticates_before_managed_upgrade_and_validates_http_and_viewer_cont
 }
 
 #[tokio::test]
+async fn terminal_json_checks_known_types_without_building_deep_unknown_values() {
+    let rig = Rig::start(false).await;
+    let deep = format!("{}0{}", "[".repeat(4096), "]".repeat(4096));
+    let payload = format!(r#"{{"cols":80,"rows":24,"shell":"/bin/sh","extra":{deep}}}"#);
+    let result = rig
+        .http
+        .post(rig.url("/api/terminal/create"))
+        .header("content-type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status().as_u16(), 200);
+    let value: Value = result.json().await.unwrap();
+    let tid = id(&value["terminal"]);
+    let mut ws = rig.open(tid, "80", "24", None, None).await.unwrap();
+    attached(&mut ws).await;
+    let resize = format!(r#"{{"type":"resize","cols":101,"rows":37,"extra":{deep}}}"#);
+    ws.send(Message::Text(resize.into())).await.unwrap();
+    shell(&mut ws, "stty size; printf 'resize-%s\\n' complete\r").await;
+    let screen = read_until(&mut ws, b"resize-complete\r\n").await;
+    assert!(memchr::memmem::find(&screen, b"37 101\r\n").is_some());
+    let invalid = format!(r#"{{"type":"resize","cols":{deep},"rows":37}}"#);
+    ws.send(Message::Text(invalid.into())).await.unwrap();
+    closed(&mut ws, 4008, "invalid terminal size").await;
+    let _ = ws.flush().await;
+    assert_eq!(rig.close(tid).await, json!({"ok":true,"closed":true}));
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn replacement_and_exit_replay_are_repeatable_on_real_sockets() {
     let rig = Rig::start(false).await;
     std::fs::write(rig.workspace.join("emit.sh"), "printf 'old-history\\n'\ni=0\nwhile [ \"$i\" -lt 5100 ]; do printf 'history-line-%04d\\n' \"$i\"; i=$((i+1)); done\nprintf 'session=%s\\n' \"$WING_SESSION_ID\"\n").unwrap();

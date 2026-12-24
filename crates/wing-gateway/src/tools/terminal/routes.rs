@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use hyper_util::rt::TokioIo;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -65,8 +66,8 @@ async fn create(
 ) -> HttpResult<Json<Value>> {
     let body = document(&headers, &bytes, true)?;
     let (Some(cols), Some(rows)) = (
-        viewer::dimension(body.get("cols")),
-        viewer::dimension(body.get("rows")),
+        viewer::dimension(body.get("cols").copied()),
+        viewer::dimension(body.get("rows").copied()),
     ) else {
         return Err(bad("cols and rows must be integers in 1..500"));
     };
@@ -241,7 +242,7 @@ async fn upgrade(
     let Ok(response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let query: std::collections::HashMap<_, _> =
+    let query: HashMap<_, _> =
         url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
@@ -291,7 +292,9 @@ fn session_id_valid(id: &str) -> bool {
         && !id.bytes().any(|b| b.is_ascii_control())
 }
 
-fn document(headers: &HeaderMap, input: &[u8], create: bool) -> HttpResult<Value> {
+type Fields<'a> = HashMap<String, &'a RawValue>;
+
+fn document<'a>(headers: &HeaderMap, input: &'a [u8], create: bool) -> HttpResult<Fields<'a>> {
     if input.is_empty() {
         return Err(if create {
             bad("cols and rows must be integers in 1..500")
@@ -316,22 +319,21 @@ fn document(headers: &HeaderMap, input: &[u8], create: bool) -> HttpResult<Value
     if !is_json {
         return Err(invalid_object());
     }
-    let value: Value =
+    let raw: &RawValue =
         serde_json::from_slice(input).map_err(|_| validation("JSON decode error"))?;
-    if !value.is_object() {
+    if !raw.get().starts_with('{') {
         return Err(invalid_object());
     }
-    Ok(value)
+    serde_json::from_str(raw.get()).map_err(|_| validation("JSON decode error"))
 }
 
-fn text(body: &Value, name: &str) -> HttpResult<Option<String>> {
+fn text(body: &Fields<'_>, name: &str) -> HttpResult<Option<String>> {
     match body.get(name) {
-        None | Some(Value::Null) if name != "id" => Ok(None),
         None => Ok(None),
-        Some(value) => value
-            .as_str()
-            .map(|text| Some(text.to_owned()))
-            .ok_or_else(|| validation("Input should be a valid string")),
+        Some(value) if value.get() == "null" && name != "id" => Ok(None),
+        Some(value) => serde_json::from_str(value.get())
+            .map(Some)
+            .map_err(|_| validation("Input should be a valid string")),
     }
 }
 

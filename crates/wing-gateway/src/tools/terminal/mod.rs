@@ -5,6 +5,7 @@ mod process;
 mod routes;
 mod service;
 mod viewer;
+mod wire;
 
 pub(super) use routes::routes;
 pub use service::{ReapCounts, Terminals};
