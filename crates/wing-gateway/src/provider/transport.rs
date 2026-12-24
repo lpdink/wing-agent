@@ -28,6 +28,8 @@ use super::{
     wire::Payload,
 };
 
+mod connector;
+mod encoding;
 mod http1;
 mod http_client;
 
@@ -292,16 +294,20 @@ impl Transport {
                 HeaderValue::from_static("interleaved-thinking-2025-05-14"),
             );
         }
-        let response = timeout_at(deadline, client.post(&headers, &call.payload.body))
-            .await
-            .map_err(|_| Failure::timeout(stage))?
-            .map_err(|error| {
-                *verified = error.before_request();
-                Failure::transport(error)
-            })?;
+        let response = timeout_at(
+            deadline,
+            client.post(&headers, &call.payload.body, call.tracker),
+        )
+        .await
+        .map_err(|_| Failure::timeout(stage))?
+        .map_err(|error| {
+            *verified = error.before_request();
+            Failure::transport(error)
+        })?;
         let headers_arrived = Instant::now();
         if response.head.status.is_client_error() || response.head.status.is_server_error() {
             let status = response.head.status.as_u16();
+            *verified = false;
             let body = if call.streaming {
                 response.bytes().await.map_err(Failure::transport)?
             } else {
@@ -310,9 +316,11 @@ impl Transport {
                     .map_err(|_| Failure::timeout(stage))?
                     .map_err(Failure::transport)?
             };
+            *verified = true;
             let config = self.config.clone();
+            let proxy_secrets = client.proxy_secrets.clone();
             return Err(call
-                .offload(move || status_failure(status, &model, &body, &config))
+                .offload(move || status_failure(status, &model, &body, &config, &proxy_secrets))
                 .await?);
         }
         let anthropic = self.config.protocol == ProviderProtocol::Anthropic;
@@ -330,7 +338,11 @@ impl Transport {
                 .as_ref()
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| {
-                    self.config.api_key.is_empty() || !value.contains(&self.config.api_key)
+                    (self.config.api_key.is_empty() || !value.contains(&self.config.api_key))
+                        && !client
+                            .proxy_secrets
+                            .iter()
+                            .any(|secret| value.contains(secret))
                 })
                 .unwrap_or_default()
                 .into();
@@ -676,6 +688,12 @@ impl Failure {
         if let Some(stage) = error.timeout_stage() {
             return Self::timeout(stage);
         }
+        if let http_client::Error::Protocol(detail) = &error {
+            return Self::protocol(detail);
+        }
+        if matches!(error, http_client::Error::Decode(_)) {
+            return Self::protocol("invalid upstream content encoding");
+        }
         let detail = if error.before_request() {
             "could not connect to upstream provider"
         } else {
@@ -758,7 +776,11 @@ fn context_overflow_body(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|body| context_overflow(&body["error"]))
 }
 
-fn client_error_message(body: &[u8], config: &ProviderConfig) -> Option<String> {
+fn client_error_message(
+    body: &[u8],
+    config: &ProviderConfig,
+    proxy_secrets: &[String],
+) -> Option<String> {
     let raw_url = Url::parse(&config.base_url).ok()?;
     // A server may echo routing data with arbitrary decoding or normalization.
     if raw_url.query().is_some() || raw_url.fragment().is_some() {
@@ -779,13 +801,22 @@ fn client_error_message(body: &[u8], config: &ProviderConfig) -> Option<String> 
             && message
                 .to_lowercase()
                 .contains(&config.api_key.to_lowercase()))
+        || proxy_secrets
+            .iter()
+            .any(|secret| message.to_lowercase().contains(&secret.to_lowercase()))
     {
         return None;
     }
     Some(message.to_owned())
 }
 
-fn status_failure(status: u16, model: &str, body: &[u8], config: &ProviderConfig) -> Failure {
+fn status_failure(
+    status: u16,
+    model: &str,
+    body: &[u8],
+    config: &ProviderConfig,
+    proxy_secrets: &[String],
+) -> Failure {
     if matches!(status, 400 | 413 | 422) && context_overflow_body(body) {
         return Failure::overflow(
             format!("LLM API error {status} for model {model}: context length exceeded"),
@@ -796,7 +827,7 @@ fn status_failure(status: u16, model: &str, body: &[u8], config: &ProviderConfig
         .map(str::to_owned)
         .or_else(|| {
             matches!(status, 400 | 404 | 413 | 422)
-                .then(|| client_error_message(body, config))
+                .then(|| client_error_message(body, config, proxy_secrets))
                 .flatten()
         });
     let detail = match problem {

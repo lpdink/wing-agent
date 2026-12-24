@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
@@ -20,7 +19,7 @@ bytes = "1"
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 futures-util.workspace = true
 glob = "0.3"
 http = "1"
@@ -38,6 +37,7 @@ regex = "1"
 reqwest = { workspace = true, features = ["rustls", "stream", "http2", "multipart"] }
 rusqlite = { version = "0.38", features = ["bundled", "hooks", "modern_sqlite"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 rustls-platform-verifier = "0.7"
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }

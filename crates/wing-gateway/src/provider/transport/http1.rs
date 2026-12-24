@@ -7,7 +7,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::http_client::Error;
+use super::{encoding::Coding, http_client::Error};
 
 // HTTPcore reads in 64 KiB batches. h11 bounds only an event that still needs data.
 const READ_BYTES: usize = 64 * 1024;
@@ -47,7 +47,9 @@ impl Input {
             }
             scanned = self.0.len().saturating_sub(2);
             if !self.read(io, clock).await? {
-                return Err(Error::Protocol("upstream closed an incomplete HTTP event"));
+                return Err(Error::Incomplete(
+                    "upstream closed an incomplete HTTP event",
+                ));
             }
         }
     }
@@ -71,13 +73,25 @@ impl Input {
                     }
                 })
                 .await?;
+            let (bytes, http11_or_later) = match bytes.get(..8) {
+                Some([b'H', b'T', b'T', b'P', b'/', major, b'.', minor])
+                    if major.is_ascii_digit() && minor.is_ascii_digit() =>
+                {
+                    let keep = (*major, *minor) >= (b'1', b'1');
+                    if *major != b'1' || *minor > b'1' {
+                        let mut normalized = BytesMut::from(bytes.as_ref());
+                        normalized[5..8].copy_from_slice(b"1.1");
+                        (normalized.freeze(), keep)
+                    } else {
+                        (bytes, keep)
+                    }
+                }
+                _ => (bytes, false),
+            };
             let mut headers =
                 vec![httparse::EMPTY_HEADER; memchr::memchr_iter(b'\n', &bytes).count()];
             let mut head = httparse::Response::new(&mut headers);
-            let parsed = httparse::ParserConfig::default()
-                .allow_obsolete_multiline_headers_in_responses(true)
-                .parse_response(&mut head, &bytes);
-            if !matches!(parsed, Ok(httparse::Status::Complete(n)) if n == bytes.len()) {
+            if !complete_head(&mut head, &bytes) {
                 return Err(Error::Protocol("invalid upstream HTTP headers"));
             }
             let status = head
@@ -96,10 +110,9 @@ impl Input {
                 framing,
                 request_id: None,
                 x_request_id: None,
-                keep_alive: head.version == Some(1),
-                gzip: false,
+                keep_alive: http11_or_later,
+                codings: Vec::new(),
             };
-            let mut encoding_present = false;
             for header in head.headers {
                 let name = header.name;
                 let value = header.value;
@@ -107,9 +120,12 @@ impl Input {
                     result.keep_alive &= !value
                         .split(|byte| *byte == b',')
                         .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"));
-                } else if name.eq_ignore_ascii_case("content-encoding") && !encoding_present {
-                    encoding_present = true;
-                    result.gzip = value == b"gzip";
+                } else if name.eq_ignore_ascii_case("content-encoding") {
+                    result.codings.extend(
+                        value
+                            .split(|byte| *byte == b',')
+                            .filter_map(|token| Coding::parse(token.trim_ascii())),
+                    );
                 } else if name.eq_ignore_ascii_case("request-id") && result.request_id.is_none() {
                     result.request_id = header_value(value);
                 } else if name.eq_ignore_ascii_case("x-request-id") && result.x_request_id.is_none()
@@ -132,7 +148,7 @@ impl Input {
                 Body::Length(0) => return Ok(None),
                 Body::Length(ref mut remaining) | Body::ChunkData(ref mut remaining) => {
                     if self.0.is_empty() && !self.read(io, clock).await? {
-                        return Err(Error::Protocol("incomplete upstream HTTP body"));
+                        return Err(Error::Incomplete("incomplete upstream HTTP body"));
                     }
                     let count = (*remaining).min(self.0.len() as u128) as usize;
                     *remaining -= count as u128;
@@ -142,17 +158,31 @@ impl Input {
                     return Ok(Some(self.0.split_to(count).freeze()));
                 }
                 Body::Close => {
-                    return if self.0.is_empty() && !self.read(io, clock).await? {
-                        Ok(None)
-                    } else {
-                        Ok(Some(self.0.split().freeze()))
-                    };
+                    if self.0.is_empty() {
+                        match self.read(io, clock).await {
+                            // An abrupt TLS EOF still delimits a close-delimited HTTP response.
+                            Err(Error::Io(error))
+                                if error.kind() == io::ErrorKind::UnexpectedEof =>
+                            {
+                                return Ok(None);
+                            }
+                            result => {
+                                if !result? {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(self.0.split().freeze()));
                 }
                 Body::ChunkEnd => {
                     for &expected in b"\r\n" {
-                        if (self.0.is_empty() && !self.read(io, clock).await?)
-                            || self.0[0] != expected
-                        {
+                        if self.0.is_empty() && !self.read(io, clock).await? {
+                            return Err(Error::Incomplete(
+                                "incomplete upstream HTTP chunk terminator",
+                            ));
+                        }
+                        if self.0[0] != expected {
                             return Err(Error::Protocol("invalid upstream HTTP chunk terminator"));
                         }
                         self.0.advance(1);
@@ -165,11 +195,11 @@ impl Input {
                             memchr::memmem::find(&input[start..], b"\r\n").map(|i| start + i + 2)
                         })
                         .await?;
-                    let size = line[..line.len() - 2]
-                        .split(|byte| *byte == b';')
-                        .next()
-                        .unwrap_or_default();
-                    let size = size.trim_ascii_end();
+                    let line = &line[..line.len() - 2];
+                    let size = match memchr::memchr(b';', line) {
+                        Some(index) if !line[index..].contains(&b'\n') => &line[..index],
+                        _ => line.trim_ascii_end(),
+                    };
                     if size.len() > 20 || !size.iter().all(u8::is_ascii_hexdigit) {
                         return Err(Error::Protocol("invalid upstream HTTP chunk size"));
                     }
@@ -180,22 +210,27 @@ impl Input {
                         continue;
                     }
                     let trailers = self.sections(io, clock, block_end).await?;
+                    let wire = [b"HTTP/1.1 200 OK\r\n".as_slice(), &trailers].concat();
                     let mut headers =
-                        vec![httparse::EMPTY_HEADER; memchr::memchr_iter(b'\n', &trailers).count()];
-                    let parsed = httparse::parse_headers(&trailers, &mut headers);
-                    let Ok(httparse::Status::Complete((length, fields))) = parsed else {
-                        return Err(Error::Protocol("invalid upstream HTTP trailers"));
-                    };
-                    if length != trailers.len() {
+                        vec![httparse::EMPTY_HEADER; memchr::memchr_iter(b'\n', &wire).count()];
+                    let mut parsed = httparse::Response::new(&mut headers);
+                    if !complete_head(&mut parsed, &wire) {
                         return Err(Error::Protocol("invalid upstream HTTP trailers"));
                     }
-                    Framing::from_headers(fields)?;
+                    Framing::from_headers(parsed.headers)?;
                     *body = Body::Length(0);
                     return Ok(None);
                 }
             }
         }
     }
+}
+
+fn complete_head<'a>(head: &mut httparse::Response<'_, 'a>, bytes: &'a [u8]) -> bool {
+    let parsed = httparse::ParserConfig::default()
+        .allow_obsolete_multiline_headers_in_responses(true)
+        .parse_response(head, bytes);
+    matches!(parsed, Ok(httparse::Status::Complete(n)) if n == bytes.len())
 }
 
 fn block_end(input: &[u8], start: usize) -> Option<usize> {
@@ -237,7 +272,7 @@ pub(super) struct Head {
     pub(super) request_id: Option<HeaderValue>,
     pub(super) x_request_id: Option<HeaderValue>,
     pub(super) keep_alive: bool,
-    pub(super) gzip: bool,
+    pub(super) codings: Vec<Coding>,
 }
 
 impl Head {
@@ -301,7 +336,29 @@ pub(super) enum Body {
     Close,
 }
 
-pub(super) async fn write(
+pub(super) async fn upload(
+    io: &mut (impl AsyncWrite + Unpin),
+    clock: Duration,
+    head: &[u8],
+    body: &[u8],
+) -> Result<bool, Error> {
+    let written = async {
+        write(io, clock, head).await?;
+        if !body.is_empty() {
+            write(io, clock, body).await?;
+        }
+        Ok(())
+    }
+    .await;
+    match written {
+        Ok(()) => Ok(true),
+        // An upstream may stop accepting a request while still returning an HTTP response.
+        Err(Error::Io(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+async fn write(
     io: &mut (impl AsyncWrite + Unpin),
     clock: Duration,
     data: &[u8],

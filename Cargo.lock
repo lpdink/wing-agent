@@ -5205,7 +5205,6 @@ name = "wing-gateway"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "async-compression",
  "async-stream",
  "async-trait",
  "axum",
@@ -5234,6 +5233,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "rustls-platform-verifier",
  "serde",
  "serde_json",

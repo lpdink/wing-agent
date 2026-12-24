@@ -439,10 +439,11 @@ async fn sync_error_body_deadline_and_disconnect_retry_before_status_classificat
             );
             let mut req = request("sync-error", vec![]);
             req.stream = false;
-            let mut call = provider
-                .generate_observed(req, Some("slow-body".into()), CancellationToken::new())
-                .await
-                .unwrap();
+            let (call, evidence) = crate::provider::observe::observe_generation(
+                provider.generate_observed(req, Some("slow-body".into()), CancellationToken::new()),
+            )
+            .await;
+            let mut call = call.unwrap();
             let mut retries = Vec::new();
             let mut completed = false;
             while let Some(frame) = timeout(WAIT, call.frames.next()).await.unwrap() {
@@ -462,6 +463,9 @@ async fn sync_error_body_deadline_and_disconnect_retry_before_status_classificat
             }
             assert!(completed);
             assert_eq!(retries, [(1, class)]);
+            let evidence = evidence.get().unwrap();
+            assert!(!evidence.verified);
+            assert!(!evidence.tool_attempted);
             task.await.unwrap();
         }
     }
