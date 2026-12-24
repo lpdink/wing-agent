@@ -760,7 +760,7 @@ impl Store {
                 return Ok(presence);
             }
             if let Some((path, info)) = owner.owned_dir(&name, StorageArea::Live)? {
-                let metadata = disk::json_object(&path.join(disk::METADATA))?;
+                let metadata = super::metadata::read(&path)?;
                 presence.archivable = !super::publication::incomplete(state, &path, &name)?
                     && content_on_disk(&path, metadata.as_ref())?;
                 presence.live =
@@ -797,6 +797,30 @@ impl Store {
     }
 
     pub(super) async fn summary_id(
+        &self,
+        id: &str,
+        area: StorageArea,
+        generation: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SessionSummary>> {
+        self.with_metadata_cut(
+            super::metadata::Query {
+                id,
+                area,
+                generation,
+                view: super::metadata::View::Summary,
+                cancel,
+            },
+            self.summary_on_lane(id, area, generation, cancel),
+            |stored| SessionSummary {
+                stored,
+                archived_at: None,
+            },
+        )
+        .await
+    }
+
+    async fn summary_on_lane(
         &self,
         id: &str,
         area: StorageArea,
@@ -848,7 +872,7 @@ impl Store {
                 }
                 let session = owner.stamp(state, &name, area, disk::entry_id(&info));
                 check_generation(generation, &session)?;
-                let metadata = disk::json_object(&path.join(disk::METADATA))?.unwrap_or_default();
+                let metadata = super::metadata::read(&path)?.unwrap_or_default();
                 if !content_on_disk(&path, Some(&metadata))? {
                     return Ok(None);
                 }
@@ -936,7 +960,7 @@ impl Store {
     }
 }
 
-fn check_generation(expected: Option<u64>, session: &StoredSession) -> Result<()> {
+pub(super) fn check_generation(expected: Option<u64>, session: &StoredSession) -> Result<()> {
     if expected.is_some_and(|generation| session.generation != generation) {
         return Err(disk::changed("stale summary generation"));
     }

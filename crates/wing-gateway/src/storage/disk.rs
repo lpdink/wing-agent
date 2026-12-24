@@ -288,6 +288,17 @@ pub(super) fn atomic_visible(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], visible: bool) -> Result<()> {
+    stage_atomic(path, bytes, visible)?
+        .persist(path)
+        .map_err(|error| io(error.error))?;
+    Ok(())
+}
+
+pub(super) fn stage_atomic(
+    path: &Path,
+    bytes: &[u8],
+    visible: bool,
+) -> Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".wing-write-");
     #[cfg(unix)]
@@ -310,8 +321,7 @@ fn atomic_write(path: &Path, bytes: &[u8], visible: bool) -> Result<()> {
             .map_err(io)?;
     }
     tmp.as_file().sync_all().map_err(io)?;
-    tmp.persist(path).map_err(|error| io(error.error))?;
-    Ok(())
+    Ok(tmp)
 }
 
 pub(super) fn clean_atomic_temps(path: &Path) -> Result<()> {
@@ -336,8 +346,12 @@ pub(super) fn clean_atomic_temps(path: &Path) -> Result<()> {
 }
 
 pub fn write_object(path: &Path, data: &Document) -> Result<()> {
+    atomic_visible(path, &encode_object(path, data)?)
+}
+
+pub(super) fn encode_object(path: &Path, data: &Document) -> Result<Vec<u8>> {
     super::json::check_depth(data)?;
-    let bytes = if path
+    if path
         .file_name()
         .is_some_and(|name| name == "pending_compact.json")
     {
@@ -345,8 +359,7 @@ pub fn write_object(path: &Path, data: &Document) -> Result<()> {
     } else {
         serde_json::to_vec(data)
     }
-    .map_err(|_| invalid("cannot encode storage JSON object"))?;
-    atomic_visible(path, &bytes)
+    .map_err(|_| invalid("cannot encode storage JSON object"))
 }
 
 /// Persists directory entries after an atomic write or a move.

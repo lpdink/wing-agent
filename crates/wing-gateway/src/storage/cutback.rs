@@ -253,6 +253,10 @@ fn ensure_empty(path: &Path) -> Result<()> {
 fn inspect_session(path: &Path, id: &str, archived: bool) -> Result<()> {
     session::check_cutback_publication(path, id)?;
     session::check_cutback_append(path)?;
+    ensure!(
+        !exists(&path.join(session::METADATA_INTENT))?,
+        "session metadata update requires settlement"
+    );
     archive::check_cutback_replacement(path)?;
     for child in fs::read_dir(path)? {
         let child = child?;
