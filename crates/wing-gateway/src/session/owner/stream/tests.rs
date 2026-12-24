@@ -261,7 +261,7 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
     assert!(futures_util::poll!(&mut first).is_pending());
     let receipts = std::mem::take(&mut *registry.0.lock().unwrap());
     let [(keys1, sent1), (keys2, sent2)] = <[_; 2]>::try_from(receipts).unwrap();
-    assert_eq!(keys1, [key.key.clone()]);
+    assert_eq!(keys1.as_slice(), std::slice::from_ref(&key.key));
     assert_eq!(keys2, [key.key]);
     sent2.send(Ok(())).unwrap();
     assert!(futures_util::poll!(&mut first).is_pending());
