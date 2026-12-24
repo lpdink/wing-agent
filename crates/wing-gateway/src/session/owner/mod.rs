@@ -72,6 +72,7 @@ struct Core {
     requests: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     projection: Arc<Semaphore>,
+    inbox_views: Arc<Semaphore>,
     projection_buffers: Arc<Semaphore>,
     read_projection: projection::ProjectionLimits,
     history_budget: Arc<Semaphore>,
@@ -206,6 +207,7 @@ fn build(
             requests: Arc::new(Semaphore::new(256)),
             controls: Arc::new(Semaphore::new(64)),
             projection: Arc::new(Semaphore::new(2)),
+            inbox_views: Arc::new(Semaphore::new(2)),
             projection_buffers: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             read_projection: projection::ProjectionLimits::default(),
             history_budget: Arc::new(Semaphore::new(HISTORY_WORKING_SET)),
@@ -629,20 +631,22 @@ impl Core {
                 !creating,
             )?;
             if !creating && let Some(native) = &self.native {
-                let selected = native.recover_tool_references(&id, &settings.tool_refs)?;
+                let provider = self
+                    .deps
+                    .config
+                    .runtime_provider(&settings.model.provider_name)?;
+                metadata::refresh_resident_model(&provider, &mut settings.model);
                 let recorded = meta.get("tools").is_some_and(Value::is_array);
-                let fallback = recorded
-                    && selected
-                        .as_ref()
-                        .is_none_or(|refs| refs.is_empty() && !settings.tool_refs.is_empty());
-                let selected = if fallback {
-                    let template = config.template(Some(&template))?;
-                    native.recover_tool_references(&id, &template.tool_refs)?
+                let template_refs = if recorded {
+                    config.template(Some(&template))?.tool_refs
                 } else {
-                    selected
+                    settings.tool_refs.clone()
                 };
-                settings.tool_refs =
-                    selected.ok_or_else(|| invalid("conflicting template tool bindings"))?;
+                settings.tool_refs = metadata::recovered_tool_refs(
+                    native.tools.as_ref(),
+                    recorded.then_some(settings.tool_refs.as_slice()),
+                    &template_refs,
+                )?;
             }
             let aligned = if !creating
                 && settings.model.model_id.is_some()
@@ -773,7 +777,7 @@ impl Core {
                 }
             }
             if let Some(stats) = stats {
-                state.lock().unwrap().stats = stats;
+                state.lock().unwrap().stats = Arc::new(stats);
             }
         }
         let live = Arc::new(Live {
@@ -957,7 +961,23 @@ impl Core {
                 let backend: String = backend.chars().take(128).collect();
                 invalid(format!("Unknown storage backend '{backend}'"))
             })?;
-        config.template(request.template_name.as_deref())?;
+        let template = config.template(request.template_name.as_deref())?;
+        let tool_override = request
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.tools.as_deref());
+        let explicit_tools = tool_override.is_some();
+        let selected = self
+            .native
+            .as_ref()
+            .map(|native| {
+                metadata::select_template_tool_refs(
+                    native.tools.as_ref(),
+                    &template.tool_refs,
+                    tool_override,
+                )
+            })
+            .transpose()?;
         if let Some(agent) = request.agent.clone() {
             overrides(&*config, &mut meta, agent, true)?;
         }
@@ -969,6 +989,15 @@ impl Core {
             ("thinking", json!(request.thinking)),
         ] {
             put(&mut meta, key, value);
+        }
+        let (template, mut settings) =
+            template_settings(&*config, Some(&template.name), &meta, false)?;
+        if let Some(selected) = selected {
+            settings.tool_refs = selected;
+            if explicit_tools {
+                put(&mut meta, "tools", json!(settings.tool_refs));
+            }
+            self.check_new_model(&*config, &settings)?;
         }
         let entry = store.claim(&id, cancel).await?;
         let gate = self.gate(&entry.id);
@@ -994,10 +1023,49 @@ impl Core {
             meta,
             gate,
             true,
-            None,
+            Some(ForkOpening {
+                template,
+                settings,
+                stage: None,
+            }),
             cancel,
         )
         .await
+    }
+
+    fn check_new_model(
+        &self,
+        config: &dyn crate::boundary::config::ConfigSnapshot,
+        settings: &AgentSettings,
+    ) -> Result<()> {
+        let name = &settings.model.provider_name;
+        let declared = config.provider(name)?;
+        let installed = self.deps.config.runtime_provider(name).map_err(|err| {
+            if matches!(err.kind, ErrorKind::InvalidInput | ErrorKind::NotFound) {
+                error(
+                    ErrorKind::Conflict,
+                    "model binding is not installed in the Provider pool",
+                )
+            } else {
+                err
+            }
+        })?;
+        if declared.protocol != installed.protocol
+            || crate::config::public_url(&declared.base_url)
+                != crate::config::public_url(&installed.base_url)
+            || declared.api_key != installed.api_key
+            || declared.options != installed.options
+            || settings.model.model_id.as_deref().is_some_and(|id| {
+                crate::config::provider_model(&installed, id)
+                    .is_none_or(|model| model.model_name != settings.model.model_name)
+            })
+        {
+            return Err(error(
+                ErrorKind::Conflict,
+                "model binding is not installed in the Provider pool",
+            ));
+        }
+        Ok(())
     }
 
     async fn adopt(
@@ -1048,7 +1116,7 @@ impl Core {
             && message.content.trim().is_empty()
             && message.media.is_empty()
         {
-            return Err(invalid("message must provide content or media"));
+            return Err(invalid("message content or media is required"));
         }
         Ok(())
     }
@@ -1058,10 +1126,18 @@ impl Core {
         cancel: &CancellationToken,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
+        Self::project_on(&self.projection, cancel, f).await
+    }
+
+    async fn project_on<T: Send + 'static>(
+        slots: &Arc<Semaphore>,
+        cancel: &CancellationToken,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
         let permit = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "projection cancelled")),
-            p = self.projection.clone().acquire_owned() => p.map_err(|_| error(ErrorKind::Unavailable, "projection closed"))?,
+            p = slots.clone().acquire_owned() => p.map_err(|_| error(ErrorKind::Unavailable, "projection closed"))?,
         };
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1109,7 +1185,7 @@ impl Sessions {
                         MessageSender::User
                     });
                 }
-                let (original, _claim) = {
+                let (original, claim) = {
                     let mut state = live.state.lock().unwrap();
                     state.preflight(&message)?;
                     let claim = InputClaim::register(&live.state,&mut state,&message.context.request_id);
@@ -1117,6 +1193,17 @@ impl Sessions {
                 };
                 let mut meta = (*original).clone();
                 validate_media(&live, &message, &cancel).await?;
+                let offload = message.content.len() >= 32 * 1024 || !message.media.is_empty();
+                let observed = live.bus.has_recipient(&Audience::Session, "user_message_queued");
+                let prepare = move || {
+                    let view = live::pending_view(&message, observed);
+                    (message, view, claim)
+                };
+                let (message, view, _claim) = if offload {
+                    Core::project_on(&core.inbox_views, &cancel, prepare).await?
+                } else {
+                    prepare()
+                };
                 if cancel.is_cancelled() || core.stop.is_cancelled() {
                     return Err(error(
                         ErrorKind::Cancelled,
@@ -1143,12 +1230,13 @@ impl Sessions {
                     state.require_open().map(|()| {
                         live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
-                        let queued = state.enqueue(message);
+                        let queued = state.enqueue_prepared(message, view);
                         state.touched = std::time::Instant::now();
-                        live.bus.send(
-                            &Audience::Session,
-                            event(live.id(), &request_id, "user_message_queued", queued, false),
-                        );
+                        if let Some(queued) = queued {
+                            live.bus.send_prepared(&Audience::Session, queued);
+                        } else {
+                            live.bus.unobserved("user_message_queued");
+                        }
                     })
                 };
                 if let Err(err) = admitted {
@@ -1279,7 +1367,6 @@ impl Sessions {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let permit = core.read_projection.reserve(&cancel)?;
             let (cut, agent, stream, buffer, history) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
@@ -1288,7 +1375,7 @@ impl Sessions {
                 let agent = projection::tools(&live, &state.settings);
                 let bytes = state
                     .snapshot_bytes(request.replay)
-                    .saturating_add(agent.wire_bytes());
+                    .saturating_add(agent.resident_bytes());
                 let buffer = live::reserve_snapshot(&core.projection_buffers, bytes)?;
                 let stream = live.bus.subscribers.subscribe(
                     Filter {
@@ -1313,11 +1400,13 @@ impl Sessions {
             let session_id = live.id().to_owned();
             let id = session_id.clone();
             let replay = request.replay;
-            let events = permit
+            let (events, buffer) = core
+                .read_projection
+                .reserve(&cancel)?
                 .run(&cancel, move |token| {
-                    let _buffer = buffer;
                     let _history = history;
-                    cut.checked_initial(&id, &agent, replay, token)
+                    let events = cut.checked_initial(&id, &agent, replay, token)?;
+                    Ok((events, buffer))
                 })
                 .await?;
             if cancel.is_cancelled() {
@@ -1334,23 +1423,28 @@ impl Sessions {
                         Delivery::Event(event) => Ok(event),
                         Delivery::Refresh(refresh) => {
                             let captured = refresh.clone();
-                            refresh
+                            let projection = core.clone();
+                            let frame = refresh
                                 .frame
                                 .get_or_try_init(|| async {
                                     let permit = core.read_projection.reserve(&cancel)?;
                                     permit
                                         .run(&cancel, move |token| {
-                                            captured.snapshot.materialize_refresh(
-                                                &captured.event,
-                                                &captured.agent,
-                                                &core.read_projection,
-                                                token,
-                                            )
+                                            captured
+                                                .snapshot
+                                                .materialize_refresh(
+                                                    &captured.event,
+                                                    &captured.agent,
+                                                    &projection.read_projection,
+                                                    token,
+                                                )
+                                                .map(Arc::new)
                                         })
                                         .await
                                 })
-                                .await
-                                .map(|frame| frame.event.clone())
+                                .await?
+                                .clone();
+                            core.project(&cancel, move || frame.event.clone()).await
                         }
                     }
                 }
@@ -1380,7 +1474,13 @@ impl Sessions {
             Ok(EventSubscription {
                 session_id,
                 events: Box::pin(
-                    futures_util::stream::iter(events.into_iter().map(Ok)).chain(stream),
+                    async_stream::stream! {
+                        let _buffer = buffer;
+                        for event in events {
+                            yield Ok(event);
+                        }
+                    }
+                    .chain(stream),
                 ),
             })
         })
@@ -1399,13 +1499,16 @@ async fn validate_media(
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !valid_id
-            || !matches!(
-                media.mime.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            )
-        {
+        if !valid_id {
             return Err(invalid("invalid media reference"));
+        }
+        const SUPPORTED_IMAGE_MIMES: [&str; 4] =
+            ["image/gif", "image/jpeg", "image/png", "image/webp"];
+        if !SUPPORTED_IMAGE_MIMES.contains(&media.mime.as_str()) {
+            return Err(invalid(format!(
+                "unsupported media reference mime {:?} for id={:?} (supported: {:?})",
+                media.mime, media.id, SUPPORTED_IMAGE_MIMES,
+            )));
         }
         for (field, value, maximum) in [
             ("width", media.width, i64::from(u32::MAX)),

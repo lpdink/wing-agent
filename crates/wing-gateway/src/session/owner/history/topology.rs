@@ -52,10 +52,13 @@ struct Node {
     replay_bytes: usize,
     last_message: Option<usize>,
     terminal: Option<Terminal>,
+    terminal_parent: Option<String>,
 }
 
 struct Terminal {
     sid: String,
+    request: String,
+    done: bool,
     subtype: String,
     at: chrono::NaiveDateTime,
 }
@@ -311,7 +314,14 @@ impl History {
                 (!index.rejected.contains(&node.root)).then_some((node.row, terminal))
             })
             .max_by_key(|(row, _)| *row)
-            .map(|(_, terminal)| (terminal.subtype.clone(), terminal.at))
+            .map(|(_, terminal)| {
+                let subtype = if terminal.done {
+                    &terminal.subtype
+                } else {
+                    super::super::live::UNCONFIRMED_TURN
+                };
+                (subtype.to_owned(), terminal.at)
+            })
     }
 
     pub(in crate::session::owner) fn pin(
@@ -558,21 +568,51 @@ impl Index {
                 content.chars().take(100).collect::<String>().into(),
             );
         }
+        let event = (readable && str_field(record, "role") == Some("event"))
+            .then(|| str_field(record, "type"))
+            .flatten();
         let terminal = (|| {
-            if !readable {
-                return None;
-            }
-            if str_field(record, "type") != Some("turn_result")
-                || str_field(record, "role") != Some("event")
-            {
+            if event != Some("turn_result") {
                 return None;
             }
             Some(Terminal {
                 sid: str_field(record, "session_id")?.to_owned(),
+                request: str_field(record, "request_id")?.to_owned(),
+                done: false,
                 subtype: str_field(record, "subtype")?.to_owned(),
                 at: str_field(record, "created_at")?.parse().ok()?,
             })
         })();
+        let terminal_parent = ancestor.and_then(|node| {
+            node.terminal
+                .as_ref()
+                .and(parent.as_ref())
+                .or(node.terminal_parent.as_ref())
+        });
+        let terminal_parent = terminal_parent.filter(|id| {
+            self.by_id
+                .get(*id)
+                .and_then(|node| node.terminal.as_ref())
+                .is_some_and(|terminal| {
+                    str_field(record, "session_id") == Some(terminal.sid.as_str())
+                        && str_field(record, "request_id") == Some(terminal.request.as_str())
+                })
+        });
+        let root = ancestor.map_or(self.rows, |node| node.root);
+        let terminal_parent = match (event, terminal_parent.cloned()) {
+            (Some("done"), Some(result)) => {
+                self.by_id
+                    .get_mut(&result)
+                    .unwrap()
+                    .terminal
+                    .as_mut()
+                    .unwrap()
+                    .done = true;
+                None
+            }
+            (Some("error"), parent) => parent,
+            _ => None,
+        };
         if readable {
             self.tip = Some(id.clone());
         }
@@ -580,7 +620,7 @@ impl Index {
             id,
             Node {
                 row: self.rows,
-                root: ancestor.map_or(self.rows, |node| node.root),
+                root,
                 readable,
                 parent,
                 unzip,
@@ -590,6 +630,7 @@ impl Index {
                 replay_bytes,
                 last_message,
                 terminal,
+                terminal_parent,
             },
         );
     }
@@ -680,6 +721,7 @@ fn topology_size(record: &Document) -> usize {
         "parent_uuid",
         "unzip_last_uuid",
         "session_id",
+        "request_id",
         "subtype",
     ]
     .into_iter()
@@ -926,4 +968,69 @@ mod tests {
         next.scan_record(row("other", None, "text")).unwrap();
         assert_eq!(next.get("other").unwrap()["content"], "text");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn session_completion_requires_its_own_done_even_when_request_ids_repeat() {
+    let history = History::default();
+    let terminal = |id, parent, sid, request, kind, at| {
+        crate::session::owner::metadata::object(serde_json::json!({
+            "uuid":id, "parent_uuid":parent, "session_id":sid, "request_id":request,
+            "role":"event", "type":kind, "subtype":"success", "created_at":at,
+        }))
+    };
+    let at = "2026-12-24T01:00:00";
+    let later = "2026-12-24T02:00:00";
+    for row in [
+        terminal("older", None, "source", "rid", "turn_result", at),
+        terminal("other-done", Some("older"), "other", "rid", "done", at),
+        terminal(
+            "same-rid-different-parent",
+            Some("other-done"),
+            "source",
+            "rid",
+            "done",
+            at,
+        ),
+        terminal(
+            "newer",
+            Some("older"),
+            "source",
+            "rid",
+            "turn_result",
+            later,
+        ),
+        terminal("older-done", Some("older"), "source", "rid", "done", at),
+    ] {
+        history.scan_record(row).unwrap();
+    }
+    assert_eq!(
+        history.last_result("source").unwrap(),
+        ("error_during_execution".into(), later.parse().unwrap())
+    );
+    history
+        .scan_record(terminal(
+            "notice",
+            Some("newer"),
+            "source",
+            "rid",
+            "error",
+            later,
+        ))
+        .unwrap();
+    history
+        .scan_record(terminal(
+            "newer-done",
+            Some("notice"),
+            "source",
+            "rid",
+            "done",
+            later,
+        ))
+        .unwrap();
+    assert_eq!(
+        history.last_result("source").unwrap(),
+        ("success".into(), later.parse().unwrap())
+    );
 }

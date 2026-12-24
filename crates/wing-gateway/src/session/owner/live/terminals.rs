@@ -113,27 +113,15 @@ pub(super) fn settled(
     Ok((result, report))
 }
 
-pub(super) fn tool_draft(blocks: Vec<crate::boundary::model::ContentBlock>) -> Option<Document> {
-    use crate::boundary::model::ContentBlock;
-    if !blocks
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolUse(_)))
-    {
-        return None;
-    }
-    let blocks: Vec<_> = blocks
-        .into_iter()
-        .map(|block| match block {
-            ContentBlock::Text(text) => json!({"type":"text","text":text}),
-            ContentBlock::Thinking { text, redacted, .. } => {
-                json!({"type":"thinking","thinking":text,"redacted":redacted})
-            }
-            ContentBlock::ToolUse(call) => {
-                json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.arguments})
-            }
-        })
-        .collect();
-    Some(object(json!({"role":"assistant","content_blocks":blocks})))
+pub(super) fn unconfirmed(mut result: Event, detail: &str) -> Event {
+    result.uuid = None;
+    result
+        .fields
+        .insert("subtype".into(), UNCONFIRMED_TURN.into());
+    result.fields.insert("is_error".into(), true.into());
+    result.fields.insert("result".into(), detail.into());
+    result.fields.insert("errors".into(), json!([detail]));
+    result
 }
 
 #[cfg(test)]

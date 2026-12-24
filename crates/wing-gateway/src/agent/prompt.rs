@@ -16,12 +16,13 @@ use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result,
     agent::AgentSettings,
     config::ConfigSnapshot,
-    model::{CachePart, CacheSource, ModelContent, ModelMessage},
+    message::RequestContext,
+    model::{CachePart, CacheSource, ModelContent, ModelMessage, ToolDefinition},
 };
 
 use super::{
-    ConfigurationCommitted, Factory, InstalledResources, Runtime, ToolChangeUncertain,
-    check_cancel,
+    ConfigurationCommitted, Factory, InstalledResources, PreparedOwnerSettings, Runtime,
+    ToolChangeUncertain, check_cancel,
     history::{Append, compute, message_record, object},
     tool_schema,
 };
@@ -72,6 +73,58 @@ impl Factory {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) async fn prepare_owner_settings(
+        &self,
+        previous: &AgentSettings,
+        settings: AgentSettings,
+        cancel: &CancellationToken,
+    ) -> Result<PreparedOwnerSettings> {
+        let (config, generation) = self.configuration()?;
+        self.validate_settings_model(config.as_ref(), previous, &settings, cancel)
+            .await?;
+        let tools = self.resolve_tools(&settings)?;
+        let prompt = self.load_prompt(&settings, generation, cancel).await?;
+        self.check_generation(generation)?;
+        check_cancel(cancel)?;
+        Ok(PreparedOwnerSettings {
+            settings,
+            tools,
+            prompt,
+            steer: steer(&*config),
+        })
+    }
+
+    async fn validate_settings_model(
+        &self,
+        config: &dyn ConfigSnapshot,
+        previous: &AgentSettings,
+        settings: &AgentSettings,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if !validate_model(config, previous, settings)? {
+            return Ok(());
+        }
+        // An unchanged binding can still use a resident pool after a rejected reload.
+        if self.reload_resources_explicitly {
+            let lease = self
+                .deps
+                .provider
+                .clone()
+                .prepare_model(&settings.model, cancel)
+                .await?;
+            if lease.model().model_name != settings.model.model_name {
+                return Err(GatewayError::new(
+                    ErrorKind::Conflict,
+                    "model binding is not installed in the Provider pool",
+                ));
+            }
+            Ok(())
+        } else {
+            self.check_provider(config, &settings.model.provider_name, cancel)
+                .await
+        }
     }
 
     pub(super) async fn check_provider(
@@ -131,6 +184,28 @@ impl Factory {
         })
         .await
     }
+}
+
+#[derive(Clone, Copy)]
+enum SettingsGeneration {
+    Candidate(Option<u64>),
+    Confirmed,
+}
+
+impl SettingsGeneration {
+    fn check(self, factory: &Factory) -> Result<()> {
+        match self {
+            Self::Candidate(generation) => factory.check_generation(generation),
+            Self::Confirmed => Ok(()),
+        }
+    }
+}
+
+struct SettingsInstallation {
+    settings: AgentSettings,
+    tools: Arc<[ToolDefinition]>,
+    replacement: Option<Prompt>,
+    enabled_steer: bool,
 }
 
 impl Runtime {
@@ -193,31 +268,11 @@ impl Runtime {
         if incoming.is_none() && !new_generation && !reload_resources {
             return Ok(());
         }
-        let mut enabled_steer = steer(config.as_ref());
+        let enabled_steer = steer(config.as_ref());
         let mut settings = incoming.unwrap_or_else(|| self.settings.as_ref().clone());
-        let changed_model = validate_model(config.as_ref(), &self.settings, &settings)?;
-        // The resident pool may still serve an unchanged binding after rejecting a reload.
-        if changed_model {
-            if self.factory.reload_resources_explicitly {
-                let lease = self
-                    .factory
-                    .deps
-                    .provider
-                    .clone()
-                    .prepare_model(&settings.model, cancel)
-                    .await?;
-                if lease.model().model_name != settings.model.model_name {
-                    return Err(GatewayError::new(
-                        ErrorKind::Conflict,
-                        "model binding is not installed in the Provider pool",
-                    ));
-                }
-            } else {
-                self.factory
-                    .check_provider(config.as_ref(), &settings.model.provider_name, cancel)
-                    .await?;
-            }
-        }
+        self.factory
+            .validate_settings_model(&*config, &self.settings, &settings, cancel)
+            .await?;
         let tools = if !rebind_tools && settings.tool_refs == self.settings.tool_refs {
             self.tools.clone()
         } else {
@@ -244,24 +299,93 @@ impl Runtime {
             || self.settings.workspace != settings.workspace
             || self.settings.rule_patterns != settings.rule_patterns
             || self.settings.skill_patterns != settings.skill_patterns;
-        let (mut replacement, mut messages) = if prompt_changed {
-            let prompt = self
-                .factory
-                .load_prompt(&settings, generation, cancel)
-                .await?;
-            let (prompt, messages) = wait_for_preparation(
+        let replacement = if prompt_changed {
+            Some(
+                self.factory
+                    .load_prompt(&settings, generation, cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.install_settings(
+            SettingsInstallation {
+                settings,
+                tools,
+                replacement,
+                enabled_steer,
+            },
+            current,
+            SettingsGeneration::Candidate(generation),
+            cancel,
+        )
+        .await
+    }
+
+    pub(super) async fn apply_owner_settings(
+        &mut self,
+        context: &RequestContext,
+        prepared: PreparedOwnerSettings,
+        idle: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.check_not_fenced()?;
+        self.recover_tool_pair(context, cancel).await?;
+        if self.reload || (idle && self.compaction.owner.is_some()) {
+            self.reconcile_history(context, cancel).await?;
+        }
+        let PreparedOwnerSettings {
+            settings,
+            tools,
+            prompt,
+            steer,
+        } = prepared;
+        let tools = if self.settings.tool_refs == settings.tool_refs {
+            self.tools.clone()
+        } else {
+            tools
+        };
+        let current = self.control.stored_prefix()?.messages;
+        self.install_settings(
+            SettingsInstallation {
+                settings,
+                tools,
+                replacement: Some(prompt),
+                enabled_steer: steer,
+            },
+            current,
+            SettingsGeneration::Confirmed,
+            cancel,
+        )
+        .await
+    }
+
+    async fn install_settings(
+        &mut self,
+        installation: SettingsInstallation,
+        current: Arc<[ModelMessage]>,
+        generation: SettingsGeneration,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let SettingsInstallation {
+            settings,
+            tools,
+            mut replacement,
+            mut enabled_steer,
+        } = installation;
+        let mut messages = if let Some(prompt) = &replacement {
+            let prompt = prompt.clone();
+            wait_for_preparation(
                 cancel,
                 compute(&self.factory.workers, cancel, move || {
-                    let messages = std::iter::once(prompt.message())
+                    Ok(std::iter::once(prompt.message())
                         .chain(current.iter().skip(1).cloned())
-                        .collect();
-                    Ok((prompt, messages))
+                        .collect())
                 }),
             )
-            .await?;
-            (Some(prompt), messages)
+            .await?
         } else {
-            (None, current)
+            current
         };
         let active = messages.iter().any(|message| {
             matches!(
@@ -279,7 +403,7 @@ impl Runtime {
         } else {
             None
         };
-        self.factory.check_generation(generation)?;
+        generation.check(&self.factory)?;
         check_cancel(cancel)?;
         let mut committed_error = None;
         if let Some(content) = reminder {
@@ -291,7 +415,7 @@ impl Runtime {
             let factory = self.factory.clone();
             messages = self
                 .append_messages(messages, vec![record], Append::Regular, cancel, move || {
-                    factory.check_generation(generation)
+                    generation.check(&factory)
                 })
                 .await
                 .map_err(|error| {
@@ -314,7 +438,7 @@ impl Runtime {
                         error
                     }
                 })?;
-            if self.factory.check_generation(generation).is_err() {
+            if generation.check(&self.factory).is_err() {
                 match self
                     .reprepare_committed_prompt(&settings, messages.clone())
                     .await
@@ -337,7 +461,7 @@ impl Runtime {
             self.declared_tools = tools.clone();
         }
         if let Some(refresh) = &self.control.resources
-            && prompt_changed
+            && replacement.is_some()
         {
             refresh.reset(settings.clone());
         }

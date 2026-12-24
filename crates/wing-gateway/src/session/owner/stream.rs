@@ -6,43 +6,90 @@ use std::{
     },
 };
 
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    boundary::{CancellationToken, ErrorKind, Result, ResultStream},
-    session::{api::SessionListChange, http::budget::JsonBudget},
+    boundary::{CancellationToken, ErrorKind, Result, ResultStream, event::Event},
+    session::{
+        api::SessionListChange,
+        http::budget::{MAX_RESIDENT_EVENT_BYTES, event_resident_bytes_bounded},
+    },
 };
 
-use super::{error, live::Delivery};
+use super::{
+    error,
+    live::{Delivery, Publication},
+};
 
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
-const LARGE_EVENT_BYTES: usize = 64 * 1024 * 1024;
+const LARGE_EVENT_BYTES: usize = MAX_RESIDENT_EVENT_BYTES;
+const INLINE_CLONE_BYTES: usize = 256 * 1024;
+static CLONE_WORKERS: Semaphore = Semaphore::const_new(2);
 const QUEUE_ITEMS: usize = 128;
 const SUBSCRIBERS: usize = 256;
 
-pub(super) trait QueueCharge {
-    fn event_bytes(&self) -> Option<usize>;
+pub(super) trait Queued: Clone + Send + Sync + 'static {
+    type Output: Send;
+
+    fn owns_payload(&self) -> bool {
+        true
+    }
+
+    fn into_output(self) -> Self::Output;
 }
 
-impl QueueCharge for Delivery {
-    fn event_bytes(&self) -> Option<usize> {
+impl Queued for Publication {
+    type Output = Delivery;
+
+    fn owns_payload(&self) -> bool {
         match self {
-            Self::Event(event) => {
-                let mut budget = JsonBudget::new(LARGE_EVENT_BYTES);
-                Some(match budget.charge_event(event) {
-                    Ok(()) => LARGE_EVENT_BYTES - budget.remaining(),
-                    Err(_) => LARGE_EVENT_BYTES + 1,
-                })
-            }
-            Self::Refresh(_) => None,
+            Self::Event(event, _) => Arc::strong_count(event) == 1,
+            Self::Refresh(_) => true,
+        }
+    }
+
+    fn into_output(self) -> Delivery {
+        match self {
+            Self::Event(event, _) => Delivery::Event(Arc::unwrap_or_clone(event)),
+            Self::Refresh(refresh) => Delivery::Refresh(refresh),
         }
     }
 }
 
-impl QueueCharge for SessionListChange {
-    fn event_bytes(&self) -> Option<usize> {
-        None
+impl Queued for SessionListChange {
+    type Output = Self;
+
+    fn into_output(self) -> Self {
+        self
     }
+}
+
+pub(super) async fn clone_event(event: Arc<Event>) -> Result<Event> {
+    match Arc::try_unwrap(event) {
+        Ok(event) => Ok(event),
+        Err(event)
+            if matches!(
+                event_resident_bytes_bounded(&event, INLINE_CLONE_BYTES, 128),
+                Ok(Some(_))
+            ) =>
+        {
+            Ok(Arc::unwrap_or_clone(event))
+        }
+        Err(event) => copy(move || Arc::unwrap_or_clone(event)).await,
+    }
+}
+
+async fn copy<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    let permit = CLONE_WORKERS
+        .acquire()
+        .await
+        .expect("session clone pool stays open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| error(ErrorKind::Internal, "session event copy failed"))
 }
 
 #[derive(Default)]
@@ -60,7 +107,7 @@ enum Charge {
 impl Budget {
     fn reserve(&self, bytes: usize) -> Option<Charge> {
         if bytes > QUEUE_BYTES {
-            // A single event can exceed the backlog only when the transport can frame it.
+            // One large resident item is allowed in addition to the ordinary backlog.
             return (bytes <= LARGE_EVENT_BYTES
                 && !self.large_pending.swap(true, Ordering::Relaxed))
             .then_some(Charge::Large);
@@ -77,11 +124,16 @@ impl Budget {
 
 struct Item<T> {
     value: Arc<T>,
+    resident_bytes: usize,
+    _charge: QueueReservation,
+}
+
+struct QueueReservation {
     charge: Charge,
     budget: Arc<Budget>,
 }
 
-impl<T> Drop for Item<T> {
+impl Drop for QueueReservation {
     fn drop(&mut self) {
         match self.charge {
             Charge::Queued(bytes) => {
@@ -90,6 +142,24 @@ impl<T> Drop for Item<T> {
             Charge::Large => self.budget.large_pending.store(false, Ordering::Relaxed),
         }
     }
+}
+
+async fn take_item<T: Queued>(item: Item<T>) -> Result<T::Output> {
+    let Item {
+        value,
+        resident_bytes,
+        _charge,
+    } = item;
+    if resident_bytes <= INLINE_CLONE_BYTES
+        || (Arc::strong_count(&value) == 1 && value.owns_payload())
+    {
+        return Ok(Arc::unwrap_or_clone(value).into_output());
+    }
+    copy(move || {
+        let _charge = _charge;
+        Arc::unwrap_or_clone(value).into_output()
+    })
+    .await
 }
 
 struct Subscriber<T, F> {
@@ -103,6 +173,7 @@ type Subscribers<T, F> = Mutex<HashMap<uuid::Uuid, Subscriber<T, F>>>;
 
 pub(super) struct Hub<T, F> {
     members: Arc<Subscribers<T, F>>,
+    publishing: Mutex<()>,
     list_reset: OnceLock<Arc<Mutex<CancellationToken>>>,
 }
 
@@ -110,6 +181,7 @@ impl<T, F> Default for Hub<T, F> {
     fn default() -> Self {
         Self {
             members: Arc::default(),
+            publishing: Mutex::default(),
             list_reset: OnceLock::new(),
         }
     }
@@ -128,12 +200,12 @@ impl<T, F> Drop for Registration<T, F> {
     }
 }
 
-impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
+impl<T: Queued, F: Send + 'static> Hub<T, F> {
     pub(super) fn subscribe(
         &self,
         filter: F,
         cancel: CancellationToken,
-    ) -> Result<ResultStream<T>> {
+    ) -> Result<ResultStream<T::Output>> {
         let mut members = self.members.lock().unwrap();
         members.retain(|_, member| !member.cancel.is_cancelled());
         if members.len() == SUBSCRIBERS {
@@ -165,9 +237,13 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
                 };
                 if budget.lagged.load(Ordering::Acquire) { break true; }
                 let Some(item) = item else { break false; };
-                let value = (*item.value).clone();
-                drop(item);
-                yield Ok(value);
+                let value = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break false,
+                    value = take_item(item) => value,
+                };
+                if budget.lagged.load(Ordering::Acquire) { break true; }
+                yield value;
             };
             drop(registration);
             drop(receiver);
@@ -178,11 +254,15 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
     }
 
     pub(super) fn has_subscribers(&self) -> bool {
+        self.has_recipient(|_| true)
+    }
+
+    pub(super) fn has_recipient(&self, accepts: impl Fn(&F) -> bool) -> bool {
         self.members
             .lock()
             .unwrap()
             .values()
-            .any(|member| !member.cancel.is_cancelled())
+            .any(|member| !member.cancel.is_cancelled() && accepts(&member.filter))
     }
 
     pub(super) fn publish(
@@ -190,54 +270,67 @@ impl<T: Clone + Send + Sync + 'static, F: Send + 'static> Hub<T, F> {
         value: T,
         size: impl FnOnce(&T) -> usize,
         accepts: impl Fn(&F) -> bool,
-    ) -> u64
-    where
-        T: QueueCharge,
-    {
-        let mut members = self.members.lock().unwrap();
-        if !members
-            .values()
-            .any(|member| !member.cancel.is_cancelled() && accepts(&member.filter))
-        {
+    ) -> u64 {
+        let _publication = self.publishing.lock().unwrap();
+        let recipients: Vec<_> = self
+            .members
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, member)| {
+                (!member.cancel.is_cancelled() && accepts(&member.filter)).then_some(*id)
+            })
+            .collect();
+        if recipients.is_empty() {
             return 0;
         }
-        let size = value.event_bytes().unwrap_or_else(|| size(&value));
+        let size = size(&value);
         let value = Arc::new(value);
+        let mut members = self.members.lock().unwrap();
         let mut rejected = 0;
-        members.retain(|_, member| {
-            if member.cancel.is_cancelled() || member.sender.is_closed() {
-                return false;
-            }
-            if !accepts(&member.filter) {
-                return true;
-            }
-            let Some(charge) = member.budget.reserve(size) else {
-                member.budget.lagged.store(true, Ordering::Release);
-                rejected += 1;
-                return false;
+        for id in recipients {
+            let Some(member) = members.get(&id) else {
+                continue;
             };
-            if member
-                .sender
-                .try_send(Item {
-                    value: value.clone(),
-                    charge,
-                    budget: member.budget.clone(),
-                })
-                .is_err()
-            {
-                member.budget.lagged.store(true, Ordering::Release);
-                rejected += 1;
-                return false;
+            if member.cancel.is_cancelled() || member.sender.is_closed() {
+                members.remove(&id);
+                continue;
             }
-            true
-        });
+            let sent = member.budget.reserve(size).is_some_and(|charge| {
+                member
+                    .sender
+                    .try_send(Item {
+                        value: value.clone(),
+                        resident_bytes: size,
+                        _charge: QueueReservation {
+                            charge,
+                            budget: member.budget.clone(),
+                        },
+                    })
+                    .is_ok()
+            });
+            if !sent {
+                member.budget.lagged.store(true, Ordering::Release);
+                members.remove(&id);
+                rejected += 1;
+            }
+        }
         rejected
     }
 
+    pub(super) fn retire_matching(&self, accepts: impl Fn(&F) -> bool) {
+        self.members.lock().unwrap().retain(|_, member| {
+            if accepts(&member.filter) {
+                member.budget.lagged.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     pub(super) fn retire_lagged(&self) {
-        for (_, member) in self.members.lock().unwrap().drain() {
-            member.budget.lagged.store(true, Ordering::Release);
-        }
+        self.retire_matching(|_| true);
     }
 
     pub(super) fn close(&self) {

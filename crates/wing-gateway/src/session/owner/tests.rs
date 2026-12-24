@@ -23,7 +23,8 @@ use crate::boundary::{
         AsideRequest, FeedbackAnswer, SteerDisposition, TurnInput, TurnOutcome,
     },
     config::{
-        AgentTemplate, ConfigSnapshot, ConfigSource, ModelBinding, ProviderConfig, ProviderProtocol,
+        AgentTemplate, ConfigSnapshot, ConfigSource, ModelBinding, Paths, ProviderConfig,
+        ProviderProtocol,
     },
     event::{Audience, EventSink, EventSubscription},
     message::{InboundMessage, RequestContext},
@@ -1919,6 +1920,251 @@ async fn installed_move_recovery_preserves_cutoff_and_restores_activity_once() {
             .recover_move(&disk, &ticket, None, &cancel)
             .await
             .is_err()
+    );
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_freeze_write_failure_with_authoritative_absence_reopens_live_session() {
+    use crate::storage::{MoveDirection, MoveDisposition};
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        sessions: root.path().join("sessions"),
+        core: root.path().join("core"),
+    };
+    let cancel = CancellationToken::new();
+    let (owner, disk, wake) = physical_archive_owner(paths.clone(), &cancel).await;
+    let live = disk.file.claim("writer-denied", &cancel).await.unwrap();
+    disk.file
+        .save_metadata(
+            &live,
+            object(json!({"session_name":"writer denied"})),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let reservation = wake
+        .reserve_archive_preparation(&live.id, &cancel)
+        .await
+        .unwrap();
+    let ticket = disk
+        .begin_move_with_operation(
+            &live,
+            MoveDirection::Archive,
+            reservation.operation(),
+            false,
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reservation.retain();
+    assert_eq!(
+        disk.move_disposition(&ticket, &cancel).await.unwrap(),
+        MoveDisposition::Prepared
+    );
+    let db = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")
+        .unwrap();
+    let failure = owner
+        .core
+        .recover_move(&disk, &ticket, Some(MoveDirection::Archive), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Unavailable);
+    assert!(
+        disk.pending_move(&live.id, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        wake.rollback_archive_cutoff(&ticket, &cancel)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        disk.file
+            .resolve(&live.id, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Live
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    let retry = wake
+        .reserve_archive_preparation(&live.id, &cancel)
+        .await
+        .unwrap();
+    assert_ne!(retry.operation(), ticket.operation());
+    drop(retry);
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_recovery_preserves_the_original_freeze_if_reads_are_unavailable() {
+    use crate::storage::{MoveDirection, MoveDisposition};
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        sessions: root.path().join("sessions"),
+        core: root.path().join("core"),
+    };
+    let cancel = CancellationToken::new();
+    let (owner, disk, wake) = physical_archive_owner(paths.clone(), &cancel).await;
+    let live = disk.file.claim("unreadable-freeze", &cancel).await.unwrap();
+    disk.file
+        .save_metadata(
+            &live,
+            object(json!({"session_name":"unreadable freeze"})),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let ticket = disk
+        .begin_move(&live, MoveDirection::Archive, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let cutoff = wake.prepare_archive_move(&ticket, &cancel).await.unwrap();
+    let db = rusqlite::Connection::open(paths.core.join("wing.db")).unwrap();
+    db.execute_batch("ALTER TABLE wake_archive_freezes RENAME COLUMN through_id TO hidden_cutoff")
+        .unwrap();
+    owner
+        .core
+        .recover_pending_moves(&disk, true, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        owner
+            .core
+            .recover_move(&disk, &ticket, Some(MoveDirection::Restore), &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        disk.pending_move(&live.id, &cancel).await.unwrap().unwrap(),
+        ticket
+    );
+    assert_eq!(
+        disk.move_disposition(&ticket, &cancel).await.unwrap(),
+        MoveDisposition::Prepared
+    );
+    db.execute_batch("ALTER TABLE wake_archive_freezes RENAME COLUMN hidden_cutoff TO through_id")
+        .unwrap();
+    assert_eq!(
+        wake.rollback_archive_cutoff(&ticket, &cancel)
+            .await
+            .unwrap(),
+        Some(cutoff)
+    );
+    assert!(
+        !owner
+            .core
+            .recover_move(&disk, &ticket, Some(MoveDirection::Restore), &cancel)
+            .await
+            .unwrap()
+    );
+    assert!(
+        disk.pending_move(&live.id, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        wake.rollback_archive_cutoff(&ticket, &cancel)
+            .await
+            .unwrap(),
+        Some(cutoff)
+    );
+    assert!(wake.prepare_archive_move(&ticket, &cancel).await.is_err());
+    disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_sweep_only_reopens_manual_prepared_moves_without_a_freeze() {
+    use crate::storage::{MoveDirection, MoveDisposition};
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        sessions: root.path().join("sessions"),
+        core: root.path().join("core"),
+    };
+    let cancel = CancellationToken::new();
+    let (owner, disk, wake) = physical_archive_owner(paths, &cancel).await;
+    let mut tickets = Vec::new();
+    for id in ["not-frozen", "already-frozen"] {
+        let live = disk.file.claim(id, &cancel).await.unwrap();
+        disk.file
+            .save_metadata(&live, object(json!({"session_name": id})), &cancel)
+            .await
+            .unwrap();
+        let ticket = disk
+            .begin_move(&live, MoveDirection::Archive, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        tickets.push(ticket);
+    }
+    let [missing, frozen] = tickets.as_slice() else {
+        unreachable!()
+    };
+    let through = wake.prepare_archive_move(frozen, &cancel).await.unwrap();
+    let gate = owner.core.gate(missing.id());
+    let held = gate.lock(&cancel).await.unwrap();
+    owner
+        .core
+        .recover_pending_moves(&disk, false, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        disk.pending_move(missing.id(), &cancel)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(missing)
+    );
+    drop(held);
+    owner
+        .core
+        .recover_pending_moves(&disk, false, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        disk.pending_move(missing.id(), &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        disk.file
+            .resolve(missing.id(), &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+            .area,
+        StorageArea::Live
+    );
+    assert_eq!(
+        disk.move_disposition(frozen, &cancel).await.unwrap(),
+        MoveDisposition::Prepared
+    );
+    assert_eq!(
+        wake.archive_operation_cutoff(frozen.id(), frozen.operation(), &cancel)
+            .await
+            .unwrap(),
+        Some(through)
+    );
+    owner
+        .core
+        .recover_pending_moves(&disk, true, &cancel)
+        .await
+        .unwrap();
+    assert!(
+        disk.pending_move(frozen.id(), &cancel)
+            .await
+            .unwrap()
+            .is_none()
     );
     disk.shutdown.shutdown().await.unwrap();
 }

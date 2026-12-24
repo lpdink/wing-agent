@@ -3132,6 +3132,7 @@ sessions:
     drop(sub);
 
     native_active_settings_and_template_switch(&sessions, &provider, &cancel).await;
+    native_revocation_supersedes_interrupted_mailbox(&sessions, &provider, &cancel).await;
     native_tool_intent_recovers_confirmed_reminder(
         &sessions,
         &storage,
@@ -3517,6 +3518,7 @@ async fn native_active_settings_and_template_switch(
 ) {
     let id = "active-settings";
     create_native(sessions, id, cancel).await;
+    let live = sessions.core.live(id).unwrap();
     let mut sub = native_subscribe(sessions, id, false, cancel).await;
     let (resume, wait) = tokio::sync::oneshot::channel();
     *provider.3.lock().unwrap() = Some(wait);
@@ -3543,76 +3545,20 @@ async fn native_active_settings_and_template_switch(
                 .await
         }
     });
-    let live = sessions.core.live(id).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !live.state.lock().unwrap().compact_tool_update {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     assert_eq!(original.model_name, "model-one");
-    assert!(!update.is_finished());
-    drop(
-        tokio::time::timeout(Duration::from_secs(5), live.gate.lock(cancel))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
-    assert_eq!(
-        sessions.fork(id, "current", cancel).await.unwrap_err().kind,
-        ErrorKind::Conflict
-    );
-    assert_eq!(
-        sessions
-            .aside(
-                context(id, "blocked-aside"),
-                "pending settings".into(),
-                cancel.child_token()
-            )
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Conflict
-    );
-    let waiting = cancel.child_token();
-    let blocked = tokio::spawn({
-        let sessions = sessions.clone();
-        let token = waiting.clone();
-        async move {
-            sessions
-                .update(
-                    context(id, "waiting-update"),
-                    SessionUpdate {
-                        yolo: Some(true),
-                        ..Default::default()
-                    },
-                    &token,
-                )
-                .await
-        }
-    });
-    let full = live.gate.requests.available_permits();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while live.gate.requests.available_permits() == full {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    waiting.cancel();
-    assert_eq!(
-        blocked.await.unwrap().unwrap_err().kind,
-        ErrorKind::Cancelled
-    );
-    send_native(sessions, id, "queued after update", cancel).await;
-    provider.1.store(false, Ordering::Release);
-    resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), update)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["model_id"], "two");
+    assert_eq!(
+        provider.0.lock().unwrap().last().unwrap().model.model_name,
+        "model-one"
+    );
+    send_native(sessions, id, "queued after update", cancel).await;
+    provider.1.store(false, Ordering::Release);
+    resume.send(()).unwrap();
     event_of(&mut sub, "done").await;
     event_of(&mut sub, "done").await;
     assert_eq!(
@@ -3644,26 +3590,18 @@ async fn native_active_settings_and_template_switch(
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !live.state.lock().unwrap().compact_tool_update {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(
-        tokio::time::timeout(Duration::from_secs(5), live.gate.lock(cancel))
-            .await
-            .unwrap()
-            .unwrap(),
-    );
-    provider.1.store(false, Ordering::Release);
-    finish.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), resume)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["model_id"], "one");
+    assert_eq!(
+        provider.0.lock().unwrap().last().unwrap().model.model_name,
+        "model-two"
+    );
+    provider.1.store(false, Ordering::Release);
+    finish.send(()).unwrap();
     event_of(&mut sub, "done").await;
     assert_eq!(sessions.info(id, cancel).await.unwrap()["model_id"], "one");
 
@@ -4860,4 +4798,117 @@ async fn native_archive_recovery(
         true
     );
     assert!(storage.pending_move(fault, cancel).await.unwrap().is_none());
+}
+
+async fn native_revocation_supersedes_interrupted_mailbox(
+    sessions: &Sessions,
+    provider: &Capture,
+    cancel: &CancellationToken,
+) {
+    let id = "two-revocations";
+    create_native(sessions, id, cancel).await;
+    let tools = |names: &[&str]| SessionUpdate {
+        tools: Some(names.iter().map(|s| s.to_string()).collect()),
+        ..Default::default()
+    };
+    sessions
+        .update(context(id, "grant-two"), tools(&["Read", "Bash"]), cancel)
+        .await
+        .unwrap();
+    let mut sub = native_subscribe(sessions, id, false, cancel).await;
+    provider.1.store(true, Ordering::Release);
+    send_native(sessions, id, "old-stream", cancel).await;
+    tokio::time::timeout(Duration::from_secs(5), provider.2.notified())
+        .await
+        .unwrap();
+    sessions
+        .update(context(id, "remove-bash"), tools(&["Read"]), cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.info(id, cancel).await.unwrap()["tools"],
+        json!(["Read"])
+    );
+    sessions
+        .update(context(id, "remove-read"), tools(&[]), cancel)
+        .await
+        .unwrap();
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["tools"], json!([]));
+    sessions.interrupt(id, cancel).await.unwrap();
+    event_of(&mut sub, "interrupted").await;
+    provider.1.store(false, Ordering::Release);
+    send_native(sessions, id, "next-stream", cancel).await;
+    event_of(&mut sub, "done").await;
+    let live = sessions.core.live(id).unwrap();
+    let installed = live
+        .control
+        .lock()
+        .unwrap()
+        .native
+        .as_ref()
+        .unwrap()
+        .installed_configuration()
+        .unwrap();
+    assert!(installed.executable_tools.is_empty());
+    let log = live.log.records(cancel.child_token()).await.unwrap();
+    let reminders: Vec<_> = log
+        .filter_map(|row| async {
+            let row = row.unwrap();
+            str_field(&row, "content")
+                .filter(|text| {
+                    text.starts_with("[System Reminder] Your available tools have changed.")
+                })
+                .map(str::to_owned)
+        })
+        .collect()
+        .await;
+    assert_eq!(reminders.len(), 1);
+    assert!(reminders[0].contains("Bash") && reminders[0].contains("Read"));
+    assert!(reminders[0].contains("<tools>\n</tools>"));
+    drop(sub);
+    assert!(sessions.release(id, cancel).await.unwrap().0);
+    sessions.resume(id, None, cancel).await.unwrap();
+    assert_eq!(sessions.info(id, cancel).await.unwrap()["tools"], json!([]));
+}
+
+#[tokio::test]
+async fn session_reads_wait_for_their_sid_before_reserving_projection_workers() {
+    let f = Fixture::open(json!({})).await;
+    let sessions = f.sessions();
+    f.create(&sessions, "slow-read-owner", Some("Slow A"), None)
+        .await;
+    f.create(&sessions, "healthy-read-owner", Some("Healthy B"), None)
+        .await;
+    let live = sessions.core.live("slow-read-owner").unwrap();
+    let gate = live.gate.lock(&f.stop).await.unwrap();
+    let cancel = f.stop.child_token();
+    let mut history = Box::pin(sessions.get("slow-read-owner", &cancel));
+    let mut info = Box::pin(sessions.info("slow-read-owner", &cancel));
+    assert!(futures_util::poll!(&mut history).is_pending());
+    assert!(futures_util::poll!(&mut info).is_pending());
+    assert_eq!(
+        sessions.get("healthy-read-owner", &f.stop).await.unwrap()["name"],
+        "Healthy B"
+    );
+    assert_eq!(
+        sessions.info("healthy-read-owner", &f.stop).await.unwrap()["session_name"],
+        "Healthy B"
+    );
+    assert_eq!(
+        sessions
+            .list(Default::default(), &f.stop)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    cancel.cancel();
+    assert_eq!(history.await.unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(info.await.unwrap_err().kind, ErrorKind::Cancelled);
+    drop(gate);
+    assert_eq!(
+        sessions.info("slow-read-owner", &f.stop).await.unwrap()["session_name"],
+        "Slow A"
+    );
+    f.finish(sessions).await;
 }

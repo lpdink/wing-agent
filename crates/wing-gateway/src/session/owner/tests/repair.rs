@@ -210,29 +210,27 @@ async fn terminal_append_failure_keeps_confirmed_turn_and_suppresses_wake_in_bot
             f.store.faults.fail_done.store(true, Ordering::Relaxed);
         }
         f.send(&sessions, sid, "terminal", "body").await.unwrap();
-        let mut confirmed = None;
         for subscriber in [&mut watch, &mut second] {
             let result = take(subscriber, "turn_result").await;
-            assert_eq!(result.fields["subtype"], "success");
-            assert_eq!(result.fields["is_error"], false);
-            assert!(result.fields.contains_key("result"));
-            assert!(result.uuid.is_some());
-            if let Some(previous) = &confirmed {
-                assert_eq!(&result.uuid, previous);
-            }
-            confirmed = Some(result.uuid);
-            let diagnostic = take(subscriber, "error").await;
+            assert_eq!(result.fields["subtype"], "error_during_execution");
+            assert_eq!(result.fields["is_error"], true);
             assert!(
-                diagnostic.fields["message"]
+                result.fields["result"]
                     .as_str()
                     .unwrap()
-                    .contains("done")
+                    .contains("could not commit session done")
             );
+            assert!(result.uuid.is_none());
+            let diagnostic = take(subscriber, "error").await;
+            assert_eq!(result.fields["result"], diagnostic.fields["message"]);
             assert_eq!(diagnostic.uuid, None);
             assert_eq!(take(subscriber, "done").await.uuid, None);
         }
         let hot = sessions.status(sid, &f.cancel).await.unwrap();
-        assert_eq!(hot.last_turn_subtype.as_deref(), Some("success"));
+        assert_eq!(
+            hot.last_turn_subtype.as_deref(),
+            Some("error_during_execution")
+        );
         let get = sessions.get(sid, &f.cancel).await.unwrap();
         assert_eq!(get["messages"][1]["turn_result"]["is_error"], false);
         sessions.shutdown().await.unwrap();
@@ -249,7 +247,10 @@ async fn terminal_append_failure_keeps_confirmed_turn_and_suppresses_wake_in_bot
                 .count(),
             1
         );
-        assert_eq!(records.last().unwrap()["uuid"], json!(confirmed.unwrap()));
+        let committed = records.last().unwrap();
+        assert_eq!(committed["type"], "turn_result");
+        assert_eq!(committed["subtype"], "success");
+        assert!(committed["uuid"].as_str().is_some_and(|id| !id.is_empty()));
         assert!(!records.iter().any(|r| r["type"] == "done"));
         assert_eq!(disk.join("owner_history_uncertain").exists(), uncertain);
         {

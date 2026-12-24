@@ -340,27 +340,34 @@ impl Sessions {
     }
 
     async fn session_history(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
-        let config = self.core.deps.config.snapshot()?;
-        let (live, permit, snapshot, tools, buffer, history) =
-            self.read_snapshot(id, &*config, true, cancel).await?;
+        let SessionRead {
+            id,
+            permit,
+            snapshot,
+            tools,
+            buffer,
+            history,
+            ..
+        } = self.read_snapshot(id, true, cancel).await?;
         permit
             .run(cancel, move |token| {
                 let _buffer = buffer;
                 let _history = history;
-                snapshot.checked_get(live.id(), &tools, token)
+                snapshot.checked_get(&id, &tools, token)
             })
             .await
     }
 
     async fn session_info(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
-        let config = self.core.deps.config.snapshot()?;
-        let (_, permit, snapshot, tools, buffer, _) =
-            self.read_snapshot(id, &*config, false, cancel).await?;
-        let provider = self
-            .core
-            .deps
-            .config
-            .runtime_provider(&snapshot.settings.model.provider_name)?;
+        let SessionRead {
+            permit,
+            snapshot,
+            tools,
+            buffer,
+            provider,
+            ..
+        } = self.read_snapshot(id, false, cancel).await?;
+        let provider = provider?;
         let (thinking, effort) = effective_options(&snapshot.settings, &provider);
         permit
             .run(cancel, move |_| {
@@ -373,28 +380,19 @@ impl Sessions {
     async fn read_snapshot(
         &self,
         id: &str,
-        config: &dyn ConfigSnapshot,
         replay: bool,
         cancel: &CancellationToken,
-    ) -> Result<(
-        Arc<Live>,
-        projection::ProjectionPermit,
-        Snapshot,
-        projection::AgentView,
-        tokio::sync::OwnedSemaphorePermit,
-        Option<history::HistoryPin>,
-    )> {
-        let permit = self.core.read_projection.reserve(cancel)?;
+    ) -> Result<SessionRead> {
         let live = self
             .core
             .require_live(id, cancel)
             .await
             .map_err(read_owner_error)?;
         let gate = live.gate.lock(cancel).await?;
-        let (mut snapshot, tools, buffer, pin) = {
+        let (mut snapshot, tools, buffer, history) = {
             let state = live.state.lock().unwrap();
             let tools = projection::tools(&live, &state.settings);
-            let bytes = tools.wire_bytes().saturating_add(if replay {
+            let bytes = tools.resident_bytes().saturating_add(if replay {
                 state.history.replay_bytes(state.tip.as_deref())
             } else {
                 0
@@ -403,14 +401,36 @@ impl Sessions {
                 &self.core.projection_buffers,
                 bytes.saturating_add(1024),
             )?;
-            let pin = replay
+            let history = replay
                 .then(|| state.history.pin(state.tip.as_deref()))
                 .flatten();
-            (Snapshot::capture_read(&state), tools, buffer, pin)
+            (Snapshot::capture_read(&state), tools, buffer, history)
         };
-        metadata::refresh_display_name(config, &mut snapshot.settings.model)?;
+        let provider = self
+            .core
+            .deps
+            .config
+            .runtime_provider(&snapshot.settings.model.provider_name);
+        if self.core.native.is_some() {
+            if let Ok(provider) = &provider {
+                metadata::refresh_resident_model(provider, &mut snapshot.settings.model);
+            }
+        } else {
+            let config = self.core.deps.config.snapshot()?;
+            metadata::refresh_display_name(&*config, &mut snapshot.settings.model)?;
+        }
+        let id = live.id().to_owned();
         drop(gate);
-        Ok((live, permit, snapshot, tools, buffer, pin))
+        let permit = self.core.read_projection.reserve(cancel)?;
+        Ok(SessionRead {
+            id,
+            permit,
+            snapshot,
+            tools,
+            buffer,
+            history,
+            provider,
+        })
     }
 
     async fn session_status(
@@ -433,14 +453,17 @@ impl Sessions {
     }
 
     async fn session_branches(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
-        let permit = self.core.read_projection.reserve(cancel)?;
         let live = self
             .core
             .require_live(id, cancel)
             .await
             .map_err(read_owner_error)?;
+        let gate = live.gate.lock(cancel).await?;
         let snapshot = Snapshot::capture_read(&live.state.lock().unwrap());
-        permit
+        drop(gate);
+        self.core
+            .read_projection
+            .reserve(cancel)?
             .run(cancel, move |token| snapshot.checked_branches(token))
             .await
     }
@@ -524,7 +547,8 @@ impl Sessions {
 
     async fn archive_rows(&self, cancel: &CancellationToken) -> Result<Vec<Document>> {
         let config = self.core.deps.config.snapshot()?;
-        let permit = self.core.read_projection.reserve(cancel)?;
+        let buffer =
+            super::live::reserve_snapshot(&self.core.projection_buffers, MAX_SNAPSHOT_BYTES)?;
         let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
         let mut rows = Vec::new();
         let mut entries = Vec::new();
@@ -577,8 +601,11 @@ impl Sessions {
                 .map_err(|_| list_projection_full())?;
             rows.push((metadata::sort_time(&entry.id, &archived_time), row));
         }
-        permit
+        self.core
+            .read_projection
+            .reserve(cancel)?
             .run(cancel, move |_| {
+                let _buffer = buffer;
                 rows.sort_by(|a, b| {
                     b.0.total_cmp(&a.0)
                         .then_with(|| str_field(&a.1, "id").cmp(&str_field(&b.1, "id")))
@@ -632,6 +659,16 @@ impl Sessions {
     pub fn invalidate_session_list(&self) {
         self.reset_list_watchers();
     }
+}
+
+struct SessionRead {
+    id: String,
+    permit: projection::ProjectionPermit,
+    snapshot: Snapshot,
+    tools: projection::AgentView,
+    buffer: tokio::sync::OwnedSemaphorePermit,
+    history: Option<history::HistoryPin>,
+    provider: Result<Arc<ProviderConfig>>,
 }
 
 struct ConfigurationChange<'a>(&'a Live);
@@ -831,7 +868,7 @@ impl Core {
             .as_ref()
             .is_none_or(|statuses| statuses.contains(&SessionStatus::Inactive));
         let config = self.deps.config.snapshot()?;
-        let permit = self.read_projection.reserve(cancel)?;
+        let buffer = super::live::reserve_snapshot(&self.projection_buffers, MAX_SNAPSHOT_BYTES)?;
         let mut rows = Vec::new();
         let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
         let mut keep = |row: Option<SessionListRow>| -> Result<()> {
@@ -908,8 +945,10 @@ impl Core {
                 keep(live.read(self, &*config, cancel).await?)?;
             }
         }
-        permit
+        self.read_projection
+            .reserve(cancel)?
             .run(cancel, move |_| {
+                let _buffer = buffer;
                 rows.sort_by(|a, b| {
                     let inactive =
                         |row: &SessionListRow| str_field(&row.fields, "status") == Some("inactive");
@@ -996,11 +1035,12 @@ impl Core {
             settings.reasoning_effort = Some(effort);
         }
         if let Some(tools) = overrides.tools {
-            if let Some(native) = &self.native {
-                crate::config::resolve_tools(native.tools.as_ref(), &tools)?;
-            }
             put(&mut meta, "tools", json!(tools));
-            settings.tool_refs = tools;
+            settings.tool_refs = if let Some(native) = &self.native {
+                metadata::select_template_tool_refs(native.tools.as_ref(), &[], Some(&tools))?
+            } else {
+                tools
+            };
         }
         let replacing = self.native.is_none()
             && settings.tool_refs != live.state.lock().unwrap().settings.tool_refs;
@@ -1040,14 +1080,16 @@ impl Core {
             prepare_update(&*config, (*before).clone(), previous.clone(), &update).await?;
         let replacing = update.agent.is_some();
         if let Some(native) = &self.native {
-            if replacing && update.tools.is_none() {
-                settings.tool_refs = metadata::recovered_tool_refs(
+            if let Some(template) = &update.agent {
+                let template = config.template(Some(template))?;
+                settings.tool_refs = metadata::select_template_tool_refs(
                     native.tools.as_ref(),
-                    None,
-                    &settings.tool_refs,
+                    &template.tool_refs,
+                    update.tools.as_deref(),
                 )?;
-            } else if update.tools.is_some() {
-                crate::config::resolve_tools(native.tools.as_ref(), &settings.tool_refs)?;
+            } else if let Some(refs) = update.tools.as_deref() {
+                settings.tool_refs =
+                    metadata::select_template_tool_refs(native.tools.as_ref(), &[], Some(refs))?;
             }
         }
         check_cancel(cancel)?;
@@ -1220,6 +1262,34 @@ impl Core {
             }
         }
         let native = live.control.lock().unwrap().native.clone();
+        if !replacing
+            && active.is_some()
+            && let (Some(factory), Some(control)) = (&self.native, native.as_ref())
+        {
+            let prepared = factory
+                .agents
+                .prepare_owner_settings(&previous, settings.clone(), cancel)
+                .await?;
+            let _serial = control.lock_owner_settings(cancel).await?;
+            let meta =
+                configuration::merge_metadata(&live.state.lock().unwrap().meta, &before, &meta);
+            let intent = configuration::ToolSettingsIntent::prepare(
+                live, &before, &meta, &previous, &settings, cancel,
+            )
+            .await?;
+            let policy = live.begin_settings_restriction(&settings, restriction_only);
+            let stored = configuration::persist_owner_settings(live, intent, &meta, cancel).await;
+            live.finish_active_settings(
+                policy,
+                stored.is_ok().then_some((meta, settings)),
+                yolo_changed,
+            );
+            stored?;
+            control.commit_owner_settings(context.clone(), prepared);
+            publish_settings_change(live, &context, changed_fields);
+            live.notify_list();
+            return Ok(());
+        }
         let mut intent = if !replacing && native.is_some() {
             Some(
                 configuration::ToolSettingsIntent::prepare(
@@ -1230,33 +1300,7 @@ impl Core {
         } else {
             None
         };
-        let mut applied = None;
-        if let Some((finished, finishing)) = &active
-            && !replacing
-            && !finishing
-            && let Some(control) = native
-        {
-            let apply_cancel = cancel.child_token();
-            let request = crate::agent::ConfigurationUpdate::Settings {
-                settings: Box::new(settings.clone()),
-                rebind_tools: false,
-            };
-            let receipt =
-                match control.queue_configuration(context.clone(), request, apply_cancel.clone()) {
-                    Ok(receipt) => receipt,
-                    Err(err) => {
-                        configuration::clear_unstarted(live, intent.take()).await?;
-                        return Err(err);
-                    }
-                };
-            drop(gate);
-            tokio::select! {
-                biased;
-                result = receipt.confirmed() => applied = Some(result),
-                () = finished.cancelled() => apply_cancel.cancel(),
-            }
-            gate = live.gate.serial.clone().lock_owned().await;
-        } else if active.is_some() || compact.is_some() || replacing && !asides.is_empty() {
+        if active.is_some() || compact.is_some() || replacing && !asides.is_empty() {
             drop(gate);
             let settle = async {
                 if let Some((finished, _)) = active {
@@ -1293,9 +1337,7 @@ impl Core {
             .gate
             .check_generation(live.stored.generation())
             .and_then(|()| live.state.lock().unwrap().require_open());
-        if applied.is_none()
-            && let Err(err) = open
-        {
+        if let Err(err) = open {
             configuration::clear_unstarted(live, intent.take()).await?;
             return Err(err);
         }
@@ -1338,8 +1380,6 @@ impl Core {
             }
             self.install_agent(live, &mut owner, replacement).await;
             Ok(())
-        } else if let Some(applied) = applied {
-            configuration::settle(live, intent, applied, &meta, &settings, None).await
         } else {
             let mut owner = live.agent.lock().await;
             let agent = owner.as_mut().ok_or_else(missing)?;
@@ -1369,6 +1409,9 @@ impl Core {
             }
             Err(error) => return Err(error),
         };
+        if let Some(control) = native {
+            control.discard_owner_settings();
+        }
         {
             let mut state = live.state.lock().unwrap();
             if !replacing && let Some(dream) = live.dream_session_at(state.dream_generation) {
@@ -1709,6 +1752,7 @@ impl Core {
             check_cancel(cancel)?;
             if let Some(wake) = self.archive_wake.get() {
                 wake_reservation = Some(wake.reserve_archive_preparation(id, cancel).await?);
+                wake.archive_wake_cutoff(cancel).await?;
             }
             if let Some(live) = self.live(id) {
                 self.evict(live, "archived").await?;
@@ -2227,6 +2271,22 @@ impl Core {
         };
         let durable = CancellationToken::new();
         let cancel = if draft.is_some() { &durable } else { cancel };
+        // The caller holds the SID gate, so a new subscriber will take its own cut later.
+        if !live.bus.subscribers.has_subscribers() {
+            if draft.is_some() {
+                let (history, tip) = {
+                    let state = live.state.lock().unwrap();
+                    (state.history.clone(), state.tip.clone())
+                };
+                if let Ok(stats) = self
+                    .project(cancel, move || projection::cold_stats(&history, tip))
+                    .await
+                {
+                    live.state.lock().unwrap().stats = Arc::new(stats);
+                }
+            }
+            return aux_failure.map_or(Ok(draft), Err);
+        }
         for _ in 0..4 {
             let projected = async {
                 let permit = self.read_projection.reserve(cancel)?;
@@ -2254,7 +2314,9 @@ impl Core {
                         let mut snapshot = snapshot;
                         let stats = captured.as_ref().map(|_| snapshot.recompute_stats());
                         Ok((
-                            snapshot.rewind(&id, &request, captured, token)?,
+                            snapshot
+                                .rewind(&id, &request, captured, token)?
+                                .map(super::live::Publication::measure),
                             stats,
                             revision,
                         ))
@@ -2276,10 +2338,10 @@ impl Core {
                 continue;
             }
             if let Some(stats) = stats {
-                state.stats = stats;
+                state.stats = Arc::new(stats);
             }
             for event in events {
-                live.bus.send(&Audience::Session, event);
+                live.bus.send_prepared(&Audience::Session, event);
             }
             return aux_failure.map_or(Ok(draft), Err);
         }
@@ -2297,6 +2359,9 @@ impl Core {
     ) -> Result<Document> {
         let live = self.require_live(&context.session_id, cancel).await?;
         let gate = live.gate.lock(cancel).await?;
+        if live.state.lock().unwrap().compact.is_some() {
+            return Err(error(ErrorKind::Conflict, "compaction already in progress"));
+        }
         let mut agent = live.agent.try_lock().map_err(|_| {
             error(
                 ErrorKind::Conflict,
@@ -2380,22 +2445,24 @@ impl Core {
                 .await;
             live.bus.send(&Audience::Session, notice);
             if let Ok(mut stats) = stats {
+                let window = live
+                    .state
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .model
+                    .context_window_tokens;
+                stats.insert("context_window_tokens".into(), window.into());
+                let outbound = super::live::Publication::measure(event(
+                    live.id(),
+                    &context.request_id,
+                    "context_stats",
+                    stats.clone(),
+                    false,
+                ));
                 let mut state = live.state.lock().unwrap();
-                stats.insert(
-                    "context_window_tokens".into(),
-                    state.settings.model.context_window_tokens.into(),
-                );
-                state.stats = stats.clone();
-                live.bus.send(
-                    &Audience::Session,
-                    event(
-                        live.id(),
-                        &context.request_id,
-                        "context_stats",
-                        stats,
-                        false,
-                    ),
-                );
+                state.stats = Arc::new(stats);
+                live.bus.send_prepared(&Audience::Session, outbound);
             }
         }
         {

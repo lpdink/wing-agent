@@ -14,7 +14,10 @@ use crate::boundary::{
 };
 use crate::session::{
     api::{SessionIdentity, SessionListRow},
-    http::budget::{JsonBudget, MAX_SNAPSHOT_BYTES},
+    http::budget::{
+        JsonBudget, MAX_HTTP_HISTORY_BYTES, MAX_PROJECTION_SOURCE_BYTES, MAX_RESIDENT_EVENT_BYTES,
+        MAX_SNAPSHOT_BYTES, check_replay_event, event_resident_bytes,
+    },
 };
 
 use super::{
@@ -99,6 +102,15 @@ impl From<Vec<String>> for AgentView {
 impl AgentView {
     pub(super) fn capture(control: &InstalledControl, settings: &AgentSettings) -> Self {
         if let Some(native) = &control.native {
+            if let Some((tools, resources)) = native.owner_settings_view() {
+                return Self {
+                    tools: tools
+                        .iter()
+                        .map(|tool| tool.effective_llm_name().to_owned())
+                        .collect(),
+                    resources: Some(resources),
+                };
+            }
             if let Ok(installed) = native.installed_configuration()
                 && same_resource_scope(settings, &installed.settings)
                 && settings.tool_refs.iter().all(|name| {
@@ -141,12 +153,21 @@ impl AgentView {
         Self::from(tools)
     }
 
-    pub(super) fn wire_bytes(&self) -> usize {
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        match self.charge(&mut budget) {
-            Ok(()) => MAX_SNAPSHOT_BYTES - budget.remaining(),
-            Err(_) => MAX_SNAPSHOT_BYTES + 1,
-        }
+    pub(super) fn resident_bytes(&self) -> usize {
+        let tools = self.tools.iter().map(|tool| 32 + tool.len()).sum::<usize>();
+        self.resources.as_ref().map_or(tools, |resources| {
+            tools
+                .saturating_add(resources.system_prompt.len())
+                .saturating_add(resources.skills_info.len())
+                .saturating_add(
+                    resources
+                        .skills
+                        .iter()
+                        .chain(resources.rules.iter())
+                        .map(|entry| 32 + entry.len())
+                        .sum::<usize>(),
+                )
+        })
     }
 
     fn charge(&self, budget: &mut JsonBudget) -> std::io::Result<()> {
@@ -240,13 +261,13 @@ pub(super) struct Snapshot {
     status: SessionStatus,
     started: Option<String>,
     asks: Vec<String>,
-    assistant: Option<Arc<Document>>,
-    reasoning: String,
-    text: String,
-    uncommitted_tools: Vec<Document>,
+    assistant: Option<Arc<super::live::AssistantDraft>>,
+    reasoning: super::live::StreamText,
+    text: super::live::StreamText,
+    uncommitted_tools: Vec<(Arc<str>, super::live::ToolDraft)>,
     timings: Document,
-    pending: Vec<Document>,
-    stats: Document,
+    pending: Vec<Arc<Document>>,
+    stats: Arc<Document>,
     pub(super) usage: Document,
 }
 
@@ -281,8 +302,8 @@ impl Snapshot {
             started: None,
             asks: Vec::new(),
             assistant: None,
-            reasoning: String::new(),
-            text: String::new(),
+            reasoning: super::live::StreamText::default(),
+            text: super::live::StreamText::default(),
             uncommitted_tools: Vec::new(),
             timings: Document::new(),
             pending: Vec::new(),
@@ -295,8 +316,12 @@ impl Snapshot {
             cut.assistant = state.assistant.clone();
             cut.reasoning.clone_from(&state.reasoning);
             cut.text.clone_from(&state.text);
-            cut.uncommitted_tools = state.tools.values().cloned().collect();
-            cut.timings.clone_from(&state.timings);
+            cut.uncommitted_tools = state
+                .tools
+                .iter()
+                .map(|(id, draft)| (id.clone(), draft.clone()))
+                .collect();
+            cut.timings = state.timing_snapshot();
             cut.pending = state
                 .pending
                 .values()
@@ -354,10 +379,12 @@ impl Snapshot {
     }
 
     fn get_with_chain(&self, id: &str, agent: &AgentView, chain: &[Arc<Document>]) -> Document {
-        object(
+        let mut result = object(
             json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.template_name,
-            "workspace":self.settings.workspace,"status":status_name(self.status),"messages":projected_messages(chain),"agent":self.agent(agent)}),
-        )
+            "workspace":self.settings.workspace,"status":status_name(self.status),"agent":self.agent(agent)}),
+        );
+        result.insert("messages".into(), document_array(projected_messages(chain)));
+        result
     }
 
     pub(super) fn info(
@@ -417,10 +444,30 @@ impl Snapshot {
         draft: Option<String>,
     ) -> Event {
         let (uncommitted, tools_in_progress) = self.draft(chain);
+        let timings: Document = self
+            .timings
+            .iter()
+            .filter(|(_, timing)| timing.get("running").and_then(Value::as_bool) == Some(true))
+            .map(|(id, timing)| (id.clone(), timing.clone()))
+            .collect();
         let mut fields = object(
-            json!({"messages":projected_messages(chain),"events":history::facts(chain,&self.asks),"uncommitted":uncommitted,
-            "uncommitted_tools":tools_in_progress,"tool_execution_timings":self.timings,"pending_user_messages":self.pending,
+            json!({"uncommitted":uncommitted,"uncommitted_tools":tools_in_progress,
+            "tool_execution_timings":timings,
             "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
+        );
+        fields.insert(
+            "pending_user_messages".into(),
+            document_array(
+                self.pending
+                    .iter()
+                    .map(|message| (**message).clone())
+                    .collect(),
+            ),
+        );
+        fields.insert("messages".into(), document_array(projected_messages(chain)));
+        fields.insert(
+            "events".into(),
+            document_array(history::facts(chain, &self.asks)),
         );
         if agent {
             fields.insert("agent".into(), Value::Object(self.agent(view)));
@@ -433,22 +480,23 @@ impl Snapshot {
     }
 
     fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
-        let assistant = self
-            .assistant
-            .as_deref()
-            .filter(|draft| !represented_in_history(draft, chain));
-        let mut message = assistant.map(history::message).or_else(|| {
+        let assistant = self.assistant.as_ref().map(|draft| {
+            object(json!({"role":"assistant", "content_blocks":draft.event.fields.get("content_blocks"),
+                "ts":draft.event.fields.get("ts")}))
+        }).filter(|draft| !represented_in_history(draft, chain));
+        let mut message = assistant.as_ref().map(|draft| {
+            let mut message = history::message(draft);
+            message.shift_remove("ts");
+            message
+        }).or_else(|| {
             (!self.text.is_empty() || !self.reasoning.is_empty()).then(|| {
                 history::message(&object(json!({
-                    "role":"assistant", "content":self.text, "reasoning_content":self.reasoning,
+                    "role":"assistant", "content":self.text.materialize(), "reasoning_content":self.reasoning.materialize(),
                 })))
             })
         });
         let mut pending = Vec::new();
-        for tool in &self.uncommitted_tools {
-            let Some(call) = str_field(tool, "tool_call_id") else {
-                continue;
-            };
+        for (call, tool) in &self.uncommitted_tools {
             if message
                 .as_ref()
                 .and_then(|draft| draft.get("tool_calls"))
@@ -461,21 +509,13 @@ impl Snapshot {
             {
                 continue;
             }
-            let arguments = tool
-                .get("tool_args")
-                .and_then(Value::as_object)
-                .cloned()
-                .or_else(|| {
-                    if tool.get("is_final").and_then(Value::as_bool) != Some(true)
-                        && !self.timings.contains_key(call)
-                    {
-                        return None;
-                    }
-                    str_field(tool, "args_fragment")
-                        .and_then(|raw| serde_json::from_str::<Document>(raw).ok())
-                });
+            let arguments = tool.arguments().cloned().or_else(|| {
+                (tool.is_final || self.timings.contains_key(call.as_ref()))
+                    .then(|| serde_json::from_str::<Document>(&tool.fragment.materialize()).ok())
+                    .flatten()
+            });
             let Some(arguments) = arguments else {
-                pending.push(object(json!({"tool_call_id":call,"tool_name":tool.get("tool_name"),"args_fragment":tool.get("args_fragment")})));
+                pending.push(object(json!({"tool_call_id":call.as_ref(),"tool_name":tool.name(),"args_fragment":tool.fragment.materialize()})));
                 continue;
             };
             let draft = message.get_or_insert_with(|| {
@@ -485,7 +525,7 @@ impl Snapshot {
                 .entry("tool_calls")
                 .or_insert_with(|| Value::Array(Vec::new()));
             if let Some(calls) = calls.as_array_mut() {
-                calls.push(json!({"id":call,"name":tool.get("tool_name"),"arguments":arguments}));
+                calls.push(json!({"id":call.as_ref(),"name":tool.name(),"arguments":arguments}));
             }
         }
         (message, pending)
@@ -528,6 +568,9 @@ impl Snapshot {
         cancel: &CancellationToken,
         budget: &mut JsonBudget,
     ) -> Result<Vec<Arc<Document>>> {
+        budget
+            .spend(self.history.replay_bytes(self.tip.as_deref()))
+            .map_err(|_| projection_size())?;
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         let mut cursor = self.tip.clone();
@@ -539,10 +582,6 @@ impl Snapshot {
             let Some(record) = self.history.get(&id) else {
                 break;
             };
-            budget
-                .spend(128)
-                .and_then(|()| budget.charge(record.as_ref()))
-                .map_err(|_| projection_size())?;
             cursor = str_field(&record, "parent_uuid").map(str::to_owned);
             chain.push(record);
         }
@@ -562,19 +601,30 @@ impl Snapshot {
         }
         view.charge(&mut budget)
             .and_then(|()| {
+                for message in &self.pending {
+                    budget.charge(message.as_ref())?;
+                    budget.spend(1)?;
+                }
+                for (id, tool) in &self.uncommitted_tools {
+                    budget.spend(tool.fragment.wire_bytes().saturating_add(64))?;
+                    budget.charge(&(id.as_ref(), tool.name(), tool.arguments()))?;
+                }
+                budget.spend(self.reasoning.wire_bytes() + self.text.wire_bytes() + 4)?;
                 budget.charge(&(
-                    &self.pending,
-                    self.assistant.as_deref(),
-                    &self.reasoning,
-                    &self.text,
-                    &self.uncommitted_tools,
+                    self.assistant
+                        .as_ref()
+                        .and_then(|draft| draft.event.fields.get("content_blocks")),
                     &self.timings,
                     &self.usage,
-                    &self.stats,
+                    self.stats.as_ref(),
                 ))
             })
             .map_err(|_| projection_size())?;
-        Ok(budget)
+        let mut source = JsonBudget::new(MAX_PROJECTION_SOURCE_BYTES);
+        source
+            .spend(MAX_SNAPSHOT_BYTES - budget.remaining())
+            .map_err(|_| projection_size())?;
+        Ok(source)
     }
     pub(super) fn checked_get(
         &self,
@@ -585,7 +635,7 @@ impl Snapshot {
         check_projection_cancel(cancel)?;
         let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
         let result = self.get_with_chain(id, view, &chain);
-        JsonBudget::new(MAX_SNAPSHOT_BYTES)
+        JsonBudget::new(MAX_HTTP_HISTORY_BYTES)
             .charge(&result)
             .map_err(|_| projection_size())?;
         Ok(result)
@@ -604,10 +654,9 @@ impl Snapshot {
             None
         };
         let initial = self.initial_with_chain(id, view, chain.as_deref());
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
         initial
             .iter()
-            .try_for_each(|event| budget.charge_event(event))
+            .try_for_each(check_replay_event)
             .map_err(|_| projection_size())?;
         Ok(initial)
     }
@@ -622,7 +671,7 @@ impl Snapshot {
         let mut permit = limits
             .retained
             .clone()
-            .try_acquire_many_owned(MAX_SNAPSHOT_BYTES as u32)
+            .try_acquire_many_owned(MAX_RESIDENT_EVENT_BYTES as u32)
             .map_err(|_| {
                 error(
                     ErrorKind::Overloaded,
@@ -640,9 +689,10 @@ impl Snapshot {
         );
         frame.kind.clone_from(&event.kind);
         frame.created_at = event.created_at;
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        budget.charge_event(&frame).map_err(|_| projection_size())?;
-        drop(permit.split(budget.remaining()));
+        check_replay_event(&frame).map_err(|_| projection_size())?;
+        let bytes =
+            event_resident_bytes(&frame, MAX_RESIDENT_EVENT_BYTES).ok_or_else(projection_size)?;
+        drop(permit.split(MAX_RESIDENT_EVENT_BYTES - bytes));
         Ok(MaterializedRefresh {
             event: frame,
             _permit: permit,
@@ -650,8 +700,9 @@ impl Snapshot {
     }
 
     pub(super) fn recompute_stats(&mut self) -> Document {
-        self.stats = cold_stats(&self.history, self.tip.clone());
-        self.stats.clone()
+        let stats = cold_stats(&self.history, self.tip.clone());
+        self.stats = Arc::new(stats.clone());
+        stats
     }
 
     pub(super) fn rewind(
@@ -682,10 +733,9 @@ impl Snapshot {
                 false,
             ),
         ];
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
         events
             .iter()
-            .try_for_each(|event| budget.charge_event(event))
+            .try_for_each(check_replay_event)
             .map_err(|_| projection_size())?;
         Ok(events)
     }
@@ -713,7 +763,7 @@ impl Default for ProjectionLimits {
     fn default() -> Self {
         Self {
             workers: Arc::new(Semaphore::new(2)),
-            retained: Arc::new(Semaphore::new(4 * MAX_SNAPSHOT_BYTES)),
+            retained: Arc::new(Semaphore::new(2 * MAX_RESIDENT_EVENT_BYTES)),
         }
     }
 }
@@ -753,6 +803,10 @@ impl ProjectionPermit {
 pub(super) struct MaterializedRefresh {
     pub(super) event: Event,
     _permit: OwnedSemaphorePermit,
+}
+
+fn document_array(documents: Vec<Document>) -> Value {
+    Value::Array(documents.into_iter().map(Value::Object).collect())
 }
 
 fn projected_messages(chain: &[Arc<Document>]) -> Vec<Document> {

@@ -369,29 +369,38 @@ pub(super) fn template_settings(
     Ok((template.name, settings))
 }
 
+pub(super) fn select_template_tool_refs(
+    tools: &dyn crate::boundary::tools::ToolExecutor,
+    template: &[String],
+    overrides: Option<&[String]>,
+) -> Result<Vec<String>> {
+    crate::config::select_agent_tools(tools, template, overrides).map(canonical_tool_refs)
+}
+
+fn canonical_tool_refs(tools: Vec<crate::boundary::model::ToolDefinition>) -> Vec<String> {
+    tools
+        .into_iter()
+        .map(|tool| {
+            if tool.namespace == "default" {
+                tool.name
+            } else {
+                format!("{}.{}", tool.namespace, tool.name)
+            }
+        })
+        .collect()
+}
+
 pub(super) fn recovered_tool_refs(
     tools: &dyn crate::boundary::tools::ToolExecutor,
     recorded: Option<&[String]>,
     template: &[String],
 ) -> Result<Vec<String>> {
-    let canonical = |tools: Vec<crate::boundary::model::ToolDefinition>| {
-        tools
-            .into_iter()
-            .map(|tool| {
-                if tool.namespace == "default" {
-                    tool.name
-                } else {
-                    format!("{}.{}", tool.namespace, tool.name)
-                }
-            })
-            .collect()
-    };
     if let Some(refs) = recorded {
         if refs.is_empty() {
             return Ok(Vec::new());
         }
         match crate::config::resolve_template_tools(tools, refs) {
-            Ok(resolved) if !resolved.is_empty() => return Ok(canonical(resolved)),
+            Ok(resolved) if !resolved.is_empty() => return Ok(canonical_tool_refs(resolved)),
             Ok(_) => tracing::warn!("no recorded tool resolves; keeping template tools"),
             Err(err) if err.kind == ErrorKind::InvalidInput => {
                 tracing::warn!(%err, "recorded tool selection conflicts; keeping template tools");
@@ -399,7 +408,7 @@ pub(super) fn recovered_tool_refs(
             Err(err) => return Err(err),
         }
     }
-    crate::config::resolve_template_tools(tools, template).map(canonical)
+    select_template_tool_refs(tools, template, None)
 }
 
 pub(super) fn recorded_model(
@@ -429,6 +438,37 @@ pub(super) fn refresh_display_name(
     binding.display_name = find_binding(config, &binding.provider_name, &binding.model_name)?
         .and_then(|current| current.display_name);
     Ok(())
+}
+
+pub(super) fn refresh_resident_model(
+    provider: &crate::boundary::config::ProviderConfig,
+    binding: &mut ModelBinding,
+) {
+    let Some(models) = provider.options.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    if let Some(model) = binding
+        .model_id
+        .as_deref()
+        .and_then(|id| crate::config::provider_model(provider, id))
+    {
+        *binding = model;
+        return;
+    }
+    let spec = models.iter().find(|model| {
+        model.as_str() == Some(&binding.model_name)
+            || model.get("name").and_then(Value::as_str) == Some(&binding.model_name)
+    });
+    if let Some(spec) = spec {
+        if let Some(name) = spec.get("name").and_then(Value::as_str) {
+            binding.model_name = name.to_owned();
+        }
+        binding.display_name = spec
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned);
+    }
 }
 
 fn find_binding(
