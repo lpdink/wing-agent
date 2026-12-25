@@ -219,6 +219,8 @@ enum TransferError {
     Io(#[from] io::Error),
     #[error("Fleet client upload ended early: {0}")]
     Upload(axum::Error),
+    #[error("Fleet upstream write failed ({write}); reading the response failed: {read}")]
+    WriteAndRead { write: io::Error, read: io::Error },
     #[error("Fleet connection closed")]
     Closed,
 }
@@ -242,6 +244,32 @@ impl Wire {
 async fn send(request: Request, mut lease: Lease) -> Result<Exchange, TransferError> {
     let wire = lease.wire.as_mut().expect("leased HTTP connection");
     let (parts, mut body) = request.into_parts();
+    let write_error = match upload(&mut wire.socket, &parts, &mut body).await {
+        Ok(()) => None,
+        Err(TransferError::Io(error)) => {
+            tracing::debug!(%error, "Fleet HTTP upstream write failed; checking for a response");
+            Some(error)
+        }
+        Err(error) => return Err(error),
+    };
+    // HTTPcore tries to read the response even if the socket failed to write the request.
+    let response = wire.response.head(&mut wire.socket, &parts.method).await;
+    let head = match write_error {
+        Some(write) => {
+            let mut head = response.map_err(|read| TransferError::WriteAndRead { write, read })?;
+            head.keep_alive = false;
+            head
+        }
+        None => response?,
+    };
+    Ok(Exchange { head, lease })
+}
+
+async fn upload(
+    socket: &mut TcpStream,
+    parts: &http::request::Parts,
+    body: &mut Body,
+) -> Result<(), TransferError> {
     let target = parts
         .uri
         .path_and_query()
@@ -262,30 +290,28 @@ async fn send(request: Request, mut lease: Lease) -> Result<Exchange, TransferEr
         head.extend_from_slice(format!("content-length: {length}\r\n").as_bytes());
     }
     head.extend_from_slice(b"\r\n");
-    wire.socket.write_all(&head).await?;
+    socket.write_all(&head).await?;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(TransferError::Upload)?;
         if let Ok(data) = frame.into_data()
             && !data.is_empty()
         {
             if chunked {
-                wire.socket
+                socket
                     .write_all(format!("{:x}\r\n", data.len()).as_bytes())
                     .await?;
             }
-            wire.socket.write_all(&data).await?;
+            socket.write_all(&data).await?;
             if chunked {
-                wire.socket.write_all(b"\r\n").await?;
+                socket.write_all(b"\r\n").await?;
             }
         }
     }
     if chunked {
-        wire.socket.write_all(b"0\r\n\r\n").await?;
+        socket.write_all(b"0\r\n\r\n").await?;
     }
-    wire.socket.flush().await?;
-    // HTTPcore finishes the upload before starting the response read.
-    let head = wire.response.head(&mut wire.socket, &parts.method).await?;
-    Ok(Exchange { head, lease })
+    socket.flush().await?;
+    Ok(())
 }
 
 impl Exchange {
@@ -399,16 +425,16 @@ pub(super) async fn proxy(
         } => result,
     };
     match result {
-        Ok(exchange)
-            if exchange.head.status.is_informational()
-                || (connect && exchange.head.status.is_success()) =>
-        {
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                None,
-                Some("Unexpected Fleet upstream upgrade"),
-            )
+        Ok(exchange) if exchange.head.status == StatusCode::SWITCHING_PROTOCOLS => {
+            drop(exchange);
+            host.lost(&target);
+            offline(alias)
         }
+        Ok(exchange) if connect && exchange.head.status.is_success() => error_response(
+            StatusCode::BAD_GATEWAY,
+            None,
+            Some("Unexpected Fleet upstream upgrade"),
+        ),
         Ok(mut exchange) => {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = exchange.head.status;

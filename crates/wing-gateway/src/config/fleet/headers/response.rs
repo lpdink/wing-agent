@@ -205,10 +205,13 @@ fn parse_response<T>(
 fn field_value(value: &[u8]) -> io::Result<HeaderValue> {
     if value.contains(&b'\n') {
         let mut lines = value.split(|&byte| byte == b'\n');
-        let mut normalized = lines.next().unwrap_or_default().trim_ascii_end().to_vec();
+        let mut normalized = Vec::with_capacity(value.len());
+        let first = lines.next().expect("header value contains a newline");
+        normalized.extend_from_slice(first.strip_suffix(b"\r").unwrap_or(first));
         for line in lines {
             normalized.push(b' ');
-            normalized.extend_from_slice(line.trim_ascii_start().trim_ascii_end());
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            normalized.extend_from_slice(line.trim_ascii_start());
         }
         HeaderValue::from_bytes(&normalized)
     } else {
@@ -237,22 +240,30 @@ fn response_head(response: &Response<'_, '_>, method: &Method) -> io::Result<(He
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_bytes())),
     )?;
-    let length = length.map(|value| {
+    let length = if let Some(value) = length {
         let text = std::str::from_utf8(value).expect("validated decimal digits");
-        (
-            HeaderValue::from_bytes(value).expect("valid decimal length"),
-            text.parse::<u128>().expect("at most 20 decimal digits"),
-        )
-    });
-    if chunked {
-        headers.remove(header::CONTENT_LENGTH);
-    }
-    let length = length.map(|(value, number)| {
-        if !chunked {
-            headers.insert(header::CONTENT_LENGTH, value);
+        let number = text.parse::<u128>().expect("at most 20 decimal digits");
+        let lengths = headers.get_all(header::CONTENT_LENGTH);
+        let mut lengths = lengths.iter();
+        if chunked {
+            headers.remove(header::CONTENT_LENGTH);
+        } else if lengths
+            .next()
+            .is_some_and(|field| field.as_bytes() != value)
+            || lengths.next().is_some()
+        {
+            let value = HeaderValue::from_bytes(value).expect("valid decimal length");
+            headers.remove(header::CONTENT_LENGTH);
+            headers
+                .try_insert(header::CONTENT_LENGTH, value)
+                .map_err(|_| {
+                    invalid("Fleet upstream HTTP header names exceed HeaderMap representation")
+                })?;
         }
-        number
-    });
+        Some(number)
+    } else {
+        None
+    };
     let has_token = |token: &[u8]| {
         headers
             .get_all(header::CONNECTION)
@@ -278,7 +289,7 @@ fn response_head(response: &Response<'_, '_>, method: &Method) -> io::Result<(He
     let keep_alive = !upgrade
         && !matches!(body, Body::Close)
         && !has_token(b"close")
-        && (response.version == Some(1) || has_token(b"keep-alive"));
+        && response.version == Some(1);
     Ok((
         Head {
             status,
@@ -434,6 +445,80 @@ mod tests {
             io::ErrorKind::UnexpectedEof
         );
         assert!(read(&Method::HEAD, &[CHUNKED]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn folded_values_preserve_whitespace_before_the_line_break() {
+        let bytes = b"HTTP/1.1 200 OK\r\nX-Fold: aa  \r\n \tbb\t\t\n\t cc \t\r\n\r\n";
+        let mut wire = ResponseWire::default();
+        let head = wire
+            .head(&mut Batches([bytes.as_slice()].into()), &Method::GET)
+            .await
+            .unwrap();
+        assert_eq!(head.headers["x-fold"].as_bytes(), b"aa   bb\t\t cc");
+    }
+
+    #[tokio::test]
+    async fn distinct_names_fail_at_the_map_with_a_completed_event() {
+        let mut bytes = b"HTTP/1.1 200 OK\n".to_vec();
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        bytes.extend_from_slice(b"Content-Length: 1, 1\n");
+        for index in 0..24_575 {
+            bytes.extend_from_slice(&[
+                alphabet[index / (36 * 36)],
+                alphabet[index / 36 % 36],
+                alphabet[index % 36],
+                b':',
+                b'\n',
+            ]);
+        }
+        let parts: Vec<_> = bytes
+            .chunks(READ_BYTES)
+            .chain([b"\nx".as_slice()])
+            .collect();
+        let mut wire = ResponseWire::default();
+        let error = wire
+            .head(&mut Batches(parts.into()), &Method::GET)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("remained incomplete"));
+
+        let complete = [bytes.as_slice(), b"\nx"].concat();
+        let mut wire = ResponseWire::default();
+        let head = wire
+            .head(
+                &mut Batches(complete.chunks(READ_BYTES).collect()),
+                &Method::GET,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.headers.keys_len(), 24_576);
+        assert_eq!(head.headers[header::CONTENT_LENGTH], "1");
+        assert_eq!(
+            wire.data(&mut Batches(VecDeque::new()))
+                .await
+                .unwrap()
+                .unwrap(),
+            b"x"[..]
+        );
+
+        bytes.extend_from_slice(b"zzz:\n\nx");
+        let mut wire = ResponseWire::default();
+        let error = wire
+            .head(
+                &mut Batches(bytes.chunks(READ_BYTES).collect()),
+                &Method::GET,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("exceed HeaderMap representation"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
