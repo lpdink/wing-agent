@@ -6,6 +6,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::flow::FrameFlow;
+
 // uvloop reads one stream callback batch at a time before pausing for the app.
 pub(super) const READ_CHUNK: usize = 256_000;
 
@@ -15,6 +17,7 @@ pub(super) struct ReceiveBatch<S> {
     unrestricted: bool,
     scratch: Vec<u8>,
     unread: Range<usize>,
+    flow: Option<FrameFlow>,
 }
 
 impl<S> ReceiveBatch<S> {
@@ -25,11 +28,33 @@ impl<S> ReceiveBatch<S> {
             unrestricted: false,
             scratch: Vec::new(),
             unread: 0..0,
+            flow: None,
         }
     }
 
-    pub fn begin(&mut self) {
-        self.permit_read = true;
+    pub fn upstream(stream: S) -> Self {
+        Self {
+            flow: Some(FrameFlow::default()),
+            ..Self::new(stream)
+        }
+    }
+
+    pub fn read_ahead(&self) -> bool {
+        self.flow.is_some()
+    }
+
+    pub fn consume_message(&mut self) {
+        if let Some(flow) = &mut self.flow {
+            flow.consume_message();
+        }
+    }
+
+    pub fn begin(&mut self, ahead: bool) -> bool {
+        if !ahead && let Some(flow) = &mut self.flow {
+            flow.consume_partial();
+        }
+        self.permit_read = self.flow.as_ref().is_none_or(FrameFlow::can_read);
+        self.permit_read
     }
 
     pub fn read_completed(&self) -> bool {
@@ -67,7 +92,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for ReceiveBatch<S> {
             return Poll::Pending;
         }
         if buf.remaining() == READ_CHUNK {
+            let start = buf.filled().len();
             let result = ready!(Pin::new(&mut self.stream).poll_read(cx, buf));
+            if let Some(flow) = &mut self.flow {
+                flow.observe(&buf.filled()[start..]);
+            }
             self.permit_read = false;
             return Poll::Ready(result);
         }
@@ -75,6 +104,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for ReceiveBatch<S> {
         this.scratch.resize(READ_CHUNK, 0);
         let mut chunk = ReadBuf::new(&mut this.scratch);
         let result = ready!(Pin::new(&mut this.stream).poll_read(cx, &mut chunk));
+        if let Some(flow) = &mut this.flow {
+            flow.observe(chunk.filled());
+        }
         this.unread = 0..chunk.filled().len();
         this.copy_received(buf);
         this.permit_read = false;

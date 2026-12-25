@@ -1,23 +1,35 @@
 use std::{
+    future::Future,
     io::{self, IoSlice},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     task::{Context, Poll},
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
 
-// HTTPcore tests the incomplete h11 event after each read of at most 64 KiB.
+mod response;
+
+use response::ResponseWire;
+// HTTPcore reads in batches of at most 64 KiB.
 pub(super) const HTTP_READ_BYTES: usize = 64 * 1024;
-const HTTP_INCOMPLETE_BYTES: usize = 100 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) enum RequestMethod {
+    Other = 1,
+    Head,
+    Connect,
+}
+
 // http::HeaderMap cannot represent more entries, including duplicate header names.
 pub(super) const HTTP_HEADER_MAP_ENTRIES: usize = 1 << 15;
+
 #[derive(Default)]
 pub(super) struct UploadOrder {
     phase: AtomicU8,
@@ -57,85 +69,23 @@ impl UploadOrder {
 
 pub(super) struct TunnelStream {
     socket: TcpStream,
-    arm: Arc<AtomicBool>,
-    head: Head,
+    arm: Arc<AtomicU8>,
+    response: ResponseWire,
     pub upload: Arc<UploadOrder>,
 }
 
 impl TunnelStream {
-    pub fn new(socket: TcpStream) -> (Self, Arc<AtomicBool>) {
-        let arm = Arc::new(AtomicBool::new(true));
+    pub fn new(socket: TcpStream) -> (Self, Arc<AtomicU8>) {
+        let arm = Arc::new(AtomicU8::new(0));
         (
             Self {
                 socket,
                 arm: arm.clone(),
-                head: Head::new(),
+                response: ResponseWire::default(),
                 upload: Arc::default(),
             },
             arm,
         )
-    }
-}
-
-struct Head {
-    reading: bool,
-    bytes: usize,
-    line_bytes: usize,
-    first: bool,
-    status_prefix: [u8; 12],
-    interim: bool,
-    prev_cr: bool,
-}
-
-impl Head {
-    fn new() -> Self {
-        Self {
-            reading: true,
-            bytes: 0,
-            line_bytes: 0,
-            first: true,
-            status_prefix: [0; 12],
-            interim: false,
-            prev_cr: false,
-        }
-    }
-
-    fn read(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if !self.reading {
-            return Ok(());
-        }
-        for &byte in bytes {
-            if self.first
-                && let Some(slot) = self.status_prefix.get_mut(self.line_bytes)
-            {
-                *slot = byte;
-            }
-            self.bytes += 1;
-            self.line_bytes += 1;
-            if byte == b'\n' {
-                if self.first {
-                    self.interim =
-                        self.status_prefix[9] == b'1' && &self.status_prefix[9..] != b"101";
-                    self.first = false;
-                } else if self.line_bytes == if self.prev_cr { 2 } else { 1 } {
-                    if self.interim {
-                        *self = Self::new();
-                        continue;
-                    }
-                    self.reading = false;
-                    return Ok(());
-                }
-                self.line_bytes = 0;
-            }
-            self.prev_cr = byte == b'\r';
-        }
-        if self.bytes > HTTP_INCOMPLETE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Fleet upstream HTTP head remained incomplete past 100 KiB",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -145,13 +95,32 @@ impl AsyncRead for TunnelStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        std::task::ready!(self.upload.poll_readable(cx));
-        if self.arm.swap(false, Ordering::Relaxed) {
-            self.head = Head::new();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-        let start = buf.filled().len();
-        std::task::ready!(Pin::new(&mut self.socket).poll_read(cx, buf))?;
-        Poll::Ready(self.head.read(&buf.filled()[start..]))
+        std::task::ready!(self.upload.poll_readable(cx));
+        let this = &mut *self;
+        match this.arm.swap(0, Ordering::Relaxed) {
+            0 => {}
+            value if value == RequestMethod::Head as u8 => this.response.begin(RequestMethod::Head),
+            value if value == RequestMethod::Connect as u8 => {
+                this.response.begin(RequestMethod::Connect)
+            }
+            _ => this.response.begin(RequestMethod::Other),
+        }
+        loop {
+            let ready = this.response.next(buf.remaining())?;
+            if !ready.is_empty() {
+                buf.put_slice(&ready);
+                return Poll::Ready(Ok(()));
+            }
+            this.response.input.reserve(HTTP_READ_BYTES);
+            let mut socket = (&mut this.socket).take(HTTP_READ_BYTES as u64);
+            let read = std::pin::pin!(socket.read_buf(&mut this.response.input));
+            if std::task::ready!(read.poll(cx))? == 0 {
+                return Poll::Ready(this.response.eof());
+            }
+        }
     }
 }
 
