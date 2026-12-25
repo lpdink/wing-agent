@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 
+use futures_util::SinkExt;
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::timeout,
@@ -152,14 +154,104 @@ impl Drop for Gateway {
     }
 }
 
-pub(in crate::session::owner::tests) async fn frame(peer: &mut Peer, expected: &str) -> Value {
-    let message = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
-    let Message::Text(text) = message else {
-        panic!("unexpected WebSocket message {message:?}");
-    };
+pub(in crate::session::owner::tests) async fn frame<S>(
+    peer: &mut WebSocketStream<S>,
+    expected: &str,
+) -> Value
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let text = timeout(WAIT, async {
+        loop {
+            match peer.next().await.unwrap().unwrap() {
+                Message::Text(text) => break text,
+                Message::Ping(_) => peer.flush().await.unwrap(),
+                Message::Pong(_) => {}
+                message => panic!("unexpected WebSocket message {message:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     let frame: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(frame["type"], expected, "{frame}");
     frame
+}
+
+async fn frame_test_pair() -> (
+    WebSocketStream<tokio::io::DuplexStream>,
+    WebSocketStream<tokio::io::DuplexStream>,
+) {
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let (client, server) = tokio::io::duplex(4096);
+    (
+        WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+    )
+}
+
+#[tokio::test]
+async fn session_wire_frame_replies_to_ping_before_the_business_frame() {
+    let (mut peer, mut server) = frame_test_pair().await;
+    let payload = b"an exact ping payload".to_vec();
+    let exchange = async {
+        server
+            .send(Message::Pong(b"unsolicited".to_vec().into()))
+            .await
+            .unwrap();
+        server
+            .send(Message::Ping(payload.clone().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.next().await.unwrap().unwrap(),
+            Message::Pong(payload.into())
+        );
+        server
+            .send(Message::Text(
+                r#"{"type":"delivered","request_id":"expected"}"#.into(),
+            ))
+            .await
+            .unwrap();
+    };
+    let (received, ()) = tokio::join!(frame(&mut peer, "delivered"), exchange);
+    assert_eq!(received["request_id"], "expected");
+}
+
+#[tokio::test]
+async fn session_wire_frame_still_rejects_non_business_and_invalid_frames() {
+    use futures_util::FutureExt;
+    for message in [
+        Message::Binary(vec![0].into()),
+        Message::Close(None),
+        Message::Text(r#"{"type":"error"}"#.into()),
+        Message::Text("not-json".into()),
+    ] {
+        let (mut peer, mut server) = frame_test_pair().await;
+        server.send(message).await.unwrap();
+        assert!(
+            std::panic::AssertUnwindSafe(frame(&mut peer, "delivered"))
+                .catch_unwind()
+                .await
+                .is_err()
+        );
+    }
+    let (mut peer, server) = frame_test_pair().await;
+    drop(server);
+    assert!(
+        std::panic::AssertUnwindSafe(frame(&mut peer, "delivered"))
+            .catch_unwind()
+            .await
+            .is_err()
+    );
+    let (mut peer, mut server) = frame_test_pair().await;
+    server.get_mut().write_all(&[0x83, 0]).await.unwrap();
+    assert!(
+        std::panic::AssertUnwindSafe(frame(&mut peer, "delivered"))
+            .catch_unwind()
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

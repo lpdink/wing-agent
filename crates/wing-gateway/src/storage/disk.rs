@@ -293,6 +293,16 @@ pub(super) fn stage_atomic(
     bytes: &[u8],
     visible: bool,
 ) -> Result<tempfile::NamedTempFile> {
+    let tmp = stage_unsynced(path, bytes, visible)?;
+    tmp.as_file().sync_all().map_err(io)?;
+    Ok(tmp)
+}
+
+pub(super) fn stage_unsynced(
+    path: &Path,
+    bytes: &[u8],
+    visible: bool,
+) -> Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".wing-write-");
     #[cfg(unix)]
@@ -314,7 +324,6 @@ pub(super) fn stage_atomic(
             .set_permissions(metadata.permissions())
             .map_err(io)?;
     }
-    tmp.as_file().sync_all().map_err(io)?;
     Ok(tmp)
 }
 

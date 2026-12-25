@@ -1,9 +1,10 @@
 use std::{
-    fs::{self, File},
+    fs::{self, Metadata},
     future::Future,
-    io::Read,
+    io::{self, Read},
     path::Path,
     sync::{Arc, Mutex},
+    thread,
 };
 
 use serde::{Deserialize, Serialize};
@@ -83,10 +84,54 @@ fn stable_bytes(path: &Path) -> Result<Option<(Image, Vec<u8>)>> {
     )))
 }
 
-fn staged_image(file: &File, bytes: &[u8]) -> Result<Image> {
-    Ok(Image {
-        inode: disk::physical_id(&file.metadata().map_err(disk::io)?),
+fn staged_image(version: &Metadata, bytes: &[u8]) -> Image {
+    Image {
+        inode: disk::physical_id(version),
         digest: Sha256::digest(bytes).into(),
+    }
+}
+
+struct Staged {
+    file: NamedTempFile,
+    version: Metadata,
+}
+
+impl Staged {
+    fn write(path: &Path, bytes: &[u8], visible: bool) -> Result<Self> {
+        let file = disk::stage_unsynced(path, bytes, visible)?;
+        let version = file.as_file().metadata().map_err(disk::io)?;
+        Ok(Self { file, version })
+    }
+
+    fn verify(&mut self) -> Result<()> {
+        let current = fs::symlink_metadata(self.file.path()).map_err(|error| {
+            self.file.disable_cleanup(true);
+            disk::io(error)
+        })?;
+        if current.is_file() && disk::file_key(&current) == disk::file_key(&self.version) {
+            return Ok(());
+        }
+        if !current.is_file() || disk::physical_id(&current) != disk::physical_id(&self.version) {
+            self.file.disable_cleanup(true);
+        }
+        Err(disk::changed(
+            "staged metadata update file changed before publication",
+        ))
+    }
+}
+
+fn sync_pair(
+    data: impl FnOnce() -> io::Result<()> + Send,
+    proof: impl FnOnce() -> io::Result<()>,
+) -> Result<()> {
+    thread::scope(|scope| {
+        let worker = thread::Builder::new()
+            .name("wing-metadata-sync".into())
+            .spawn_scoped(scope, data)
+            .map_err(disk::io)?;
+        let proof = proof().map_err(disk::io);
+        let data = worker.join().expect("metadata sync worker panicked");
+        data.map_err(disk::io).and(proof)
     })
 }
 
@@ -180,40 +225,81 @@ pub(super) fn save(
         None
     };
     let _published = view.as_ref().map(|_| Published(state.metadata_cut.clone()));
-    let temporary = disk::stage_atomic(&target, &bytes, true)?;
-    let next = staged_image(temporary.as_file(), &bytes)?;
+    let mut temporary = Staged::write(&target, &bytes, true)?;
     let intent = Intent {
         version: 1,
         directory: physical,
         old,
-        next,
+        next: staged_image(&temporary.version, &bytes),
     };
+    let staged_proof = serde_json::to_vec(&intent)
+        .map_err(|_| disk::invalid("cannot encode metadata update proof"))
+        .and_then(|bytes| Staged::write(&path.join(INTENT), &bytes, false));
+    let mut proof = match staged_proof {
+        Ok(proof) => proof,
+        Err(error) => {
+            return temporary
+                .file
+                .as_file()
+                .sync_all()
+                .map_err(disk::io)
+                .and_then(|()| require_old(path, &intent))
+                .and(temporary.verify())
+                .and(Err(error));
+        }
+    };
+    let synced = sync_pair(
+        || temporary.file.as_file().sync_all(),
+        || proof.file.as_file().sync_all(),
+    );
+    if synced.is_err() {
+        return synced.and(temporary.verify()).and(proof.verify());
+    }
     if let Some(view) = view {
         *lock(&view.staged)? = Some(Image {
             inode: intent.next.inode.clone(),
             digest: intent.next.digest,
         });
     }
-    install(path, &target, temporary, &intent)
+    install(path, &target, temporary, proof, &intent)
 }
 
-fn install(path: &Path, target: &Path, temporary: NamedTempFile, intent: &Intent) -> Result<()> {
+fn require_old(path: &Path, intent: &Intent) -> Result<()> {
     if current(path, intent)? {
         return Err(disk::changed(
             "metadata update was installed before its proof",
         ));
     }
-    let proof = serde_json::to_vec(intent)
-        .map_err(|_| disk::invalid("cannot encode metadata update proof"))?;
-    disk::atomic(&path.join(INTENT), &proof)?;
+    Ok(())
+}
+
+fn install(
+    path: &Path,
+    target: &Path,
+    mut temporary: Staged,
+    mut proof: Staged,
+    intent: &Intent,
+) -> Result<()> {
+    // Either file sync can stall while an external writer changes the directory or old image.
+    require_old(path, intent)
+        .and(temporary.verify())
+        .and(proof.verify())?;
+    proof
+        .file
+        .persist_noclobber(path.join(INTENT))
+        .map_err(|error| disk::io(error.error))?;
     disk::sync_directory(path).map_err(write_uncertain)?;
     if current(path, intent).map_err(write_uncertain)? {
         return Err(write_uncertain(disk::changed(
             "metadata update installed by another writer",
         )));
     }
-    if let Err(error) = temporary.persist(target) {
-        let error = disk::io(error.error);
+    if let Err(error) = temporary.verify().and_then(|()| {
+        temporary
+            .file
+            .persist(target)
+            .map_err(|error| disk::io(error.error))
+    }) {
         if current(path, intent).map_err(write_uncertain)? {
             return Err(write_uncertain(error));
         }

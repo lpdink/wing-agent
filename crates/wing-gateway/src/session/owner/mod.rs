@@ -1157,16 +1157,12 @@ impl Sessions {
                 let admitted = {
                     let mut state = live.state.lock().unwrap();
                     state.require_open().map(|()| {
-                        live.bus.send(&Audience::Session, event(live.id(), &request_id, "delivered", Document::new(), false));
+                        let delivered = event(live.id(), &request_id, "delivered", Document::new(), false);
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue_prepared(message, view);
                         let receipt = confirm_done.then(|| live.wake_commit_receipt(&mut state, &request_id, cancel.clone(), wake_write));
                         state.touched = std::time::Instant::now();
-                        if let Some(queued) = queued {
-                            live.bus.send_prepared(&Audience::Session, queued);
-                        } else {
-                            live.bus.unobserved("user_message_queued");
-                        }
+                        live.bus.send_admitted(delivered, queued);
                         receipt
                     })
                 };
