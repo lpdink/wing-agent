@@ -417,26 +417,15 @@ async fn aside_releases_request_ownership_before_the_writer_settles() {
     let reply = request();
     tokio::pin!(reply);
     assert!(futures_util::poll!(&mut reply).is_pending());
-    let first = tokio::select! {
-        result = &mut reply => {
-            let result = result.unwrap();
-            assert_eq!(result["content"], "complete");
-            next_event(&mut stream).await
-        }
-        frame = next_event(&mut stream) => {
-            let result = futures_util::poll!(&mut reply);
-            let std::task::Poll::Ready(Ok(result)) = result else {
-                panic!("completed Aside was still waiting for transport");
-            };
-            assert_eq!(result["content"], "complete");
-            frame
-        }
-    };
+    let first = bounded(next_event(&mut stream)).await;
     assert_eq!(first.request_id, "same-rid");
     assert_eq!(first.fields["content"], "complete");
     let (_, first_receipt) = registry.0.lock().unwrap().remove(0);
     assert!(!first_receipt.is_closed());
+    assert_eq!(bounded(&mut reply).await.unwrap()["content"], "complete");
+    assert!(!first_receipt.is_closed());
     assert_eq!(bounded(request()).await.unwrap()["request_id"], "same-rid");
+    assert!(!first_receipt.is_closed());
     let next = next_event(&mut stream).await;
     assert_eq!(next.request_id, "same-rid");
     let (_, next_receipt) = registry.0.lock().unwrap().remove(0);
