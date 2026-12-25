@@ -1098,6 +1098,22 @@ impl Bus {
         Ok(())
     }
 
+    pub(super) fn send_admitted(&self, delivered: Event, queued: Option<Publication>) {
+        let audience = Audience::Session;
+        if let Some(queued) = queued {
+            let started = Instant::now();
+            self.subscribers.publish_group(
+                [Publication::measure(delivered), queued],
+                |filter, packet| Self::accepts(filter, &audience, packet.kind()),
+            );
+            self.observe_publication("delivered", started);
+            self.observe_publication("user_message_queued", started);
+        } else {
+            self.send(&audience, delivered);
+            self.unobserved("user_message_queued");
+        }
+    }
+
     pub(super) fn send_prepared(&self, audience: &Audience, publication: Publication) {
         let kind = publication.kind().to_owned();
         let started = Instant::now();
