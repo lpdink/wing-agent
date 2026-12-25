@@ -94,22 +94,57 @@ struct SignalSequence {
     activity: Arc<Activity>,
 }
 
-impl Drop for SignalSequence {
-    fn drop(&mut self) {
+struct PendingDispatch {
+    scope: Scope,
+    targets: Option<HashSet<String>>,
+}
+
+impl SignalSequence {
+    fn plan(&self, targets: HashSet<String>) {
         let mut local = self.local.lock().unwrap();
-        if let Some(scope) = local.pending_sequences.remove(&self.number)
-            && scope.kind == SignalKind::Done
-        {
-            if !local
-                .pending_sequences
-                .values()
-                .any(|pending| *pending == scope)
-            {
-                local.latest_done.remove(&scope.source);
-            }
+        let dispatch = local
+            .pending_sequences
+            .get_mut(&self.number)
+            .expect("live Wake signal sequence");
+        if dispatch.targets.as_ref() != Some(&targets) {
+            dispatch.targets = Some(targets);
             drop(local);
             self.activity.advance();
         }
+    }
+
+    fn target_admitted(&self, target: &str) {
+        let removed = self
+            .local
+            .lock()
+            .unwrap()
+            .pending_sequences
+            .get_mut(&self.number)
+            .and_then(|dispatch| dispatch.targets.as_mut())
+            .is_some_and(|targets| targets.remove(target));
+        if removed {
+            self.activity.advance();
+        }
+    }
+}
+
+impl Drop for SignalSequence {
+    fn drop(&mut self) {
+        let mut local = self.local.lock().unwrap();
+        let Some(dispatch) = local.pending_sequences.remove(&self.number) else {
+            return;
+        };
+        let scope = dispatch.scope;
+        if scope.kind == SignalKind::Done
+            && !local
+                .pending_sequences
+                .values()
+                .any(|pending| pending.scope == scope)
+        {
+            local.latest_done.remove(&scope.source);
+        }
+        drop(local);
+        self.activity.advance();
     }
 }
 
@@ -167,7 +202,7 @@ struct Local {
     stalled: HashSet<i64>,
     activated_after: HashMap<i64, u64>,
     last_sequence: u64,
-    pending_sequences: BTreeMap<u64, Scope>,
+    pending_sequences: BTreeMap<u64, PendingDispatch>,
     latest_done: HashMap<String, u64>,
     queued: HashMap<Scope, Weak<AtomicBool>>,
     losses: HashMap<Scope, Loss>,
@@ -964,7 +999,13 @@ impl WakeService {
             });
         local.last_sequence += 1;
         let number = local.last_sequence;
-        local.pending_sequences.insert(number, scope.clone());
+        local.pending_sequences.insert(
+            number,
+            PendingDispatch {
+                scope: scope.clone(),
+                targets: None,
+            },
+        );
         if kind == SignalKind::Done {
             local.latest_done.insert(scope.source.clone(), number);
         }

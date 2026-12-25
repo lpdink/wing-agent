@@ -37,48 +37,63 @@ pub struct Ops {
     pub metrics: Arc<Metrics>,
     pub catalog: Arc<Catalog>,
     config: Arc<dyn ConfigSource>,
+    main: Arc<dyn Database>,
     usage_reads: Arc<dyn Database>,
     rollup: Arc<rollup::Rollup>,
 }
 
 impl Ops {
-    /// Both ports address the same WAL database; usage_reads has its own bounded read connection.
+    /// The four owners address the same WAL database and serve independent lanes.
     pub fn new(
         config: Arc<dyn ConfigSource>,
         writes: Arc<dyn Database>,
         usage_reads: Arc<dyn Database>,
+        audit_writer: Arc<dyn Database>,
+        audit_witness: Arc<dyn Database>,
     ) -> Result<Arc<Self>> {
-        if Arc::ptr_eq(&writes, &usage_reads) {
+        let ports = [&writes, &usage_reads, &audit_writer, &audit_witness];
+        if ports.iter().enumerate().any(|(index, port)| {
+            ports[..index]
+                .iter()
+                .any(|earlier| Arc::ptr_eq(port, earlier))
+        }) {
             return Err(GatewayError::new(
                 ErrorKind::InvalidInput,
-                "usage requires an independent database read port",
+                "Main, Usage, Audit writer and Audit witness require independent database ports",
             ));
         }
         let metrics = Arc::new(Metrics::new(config.clone()));
         Ok(Arc::new(Self {
-            audit: Arc::new(Audit::new(
-                writes.clone(),
-                usage_reads.clone(),
-                metrics.clone(),
-            )),
+            audit: Arc::new(Audit::new(audit_writer, audit_witness, metrics.clone())),
             catalog: Arc::new(Catalog::new(writes.clone())),
-            rollup: Arc::new(rollup::Rollup::new(writes)),
+            rollup: Arc::new(rollup::Rollup::new(writes.clone())),
+            main: writes,
             metrics,
             config,
             usage_reads,
         }))
     }
-    pub(super) async fn verify_usage_reads(&self, writes: &dyn Database) -> Result<()> {
+    pub(super) async fn verify_database_ports(&self) -> Result<()> {
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
-        let (write, read) = tokio::try_join!(
-            query(writes, &cancel, database_identity),
+        let (main, usage, writer, witness) = tokio::try_join!(
+            query(self.main.as_ref(), &cancel, database_identity),
             query(self.usage_reads.as_ref(), &cancel, database_identity),
+            query(self.audit.database.as_ref(), &cancel, database_identity),
+            query(self.audit.reads.as_ref(), &cancel, database_identity),
         )?;
-        if write.0.is_empty() || write.0 != read.0 || write.1 || !read.1 || !write.2 || !read.2 {
+        if main.0.is_empty()
+            || main.1
+            || !main.2
+            || [(&usage, true), (&writer, false), (&witness, true)]
+                .into_iter()
+                .any(|(identity, read_only)| {
+                    identity.0 != main.0 || identity.1 != read_only || !identity.2
+                })
+        {
             return Err(GatewayError::new(
                 ErrorKind::InvalidInput,
-                "usage requires a read-only connection to the same main WAL database file",
+                "Usage requires a read-only connection to the same main WAL database file; Audit requires dedicated write and read connections to that file",
             ));
         }
         Ok(())
@@ -89,7 +104,7 @@ impl Ops {
         config: &Arc<dyn ConfigSource>,
         database: &Arc<dyn Database>,
     ) -> bool {
-        Arc::ptr_eq(&self.config, config) && self.audit.uses_database(database)
+        Arc::ptr_eq(&self.config, config) && Arc::ptr_eq(&self.main, database)
     }
 }
 

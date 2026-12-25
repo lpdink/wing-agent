@@ -77,10 +77,18 @@ impl FileDb {
     }
 
     fn read_lane(&self, gate: Option<Arc<Gate>>) -> Arc<Self> {
+        self.lane(true, gate)
+    }
+
+    fn write_lane(&self) -> Arc<Self> {
+        self.lane(false, None)
+    }
+
+    fn lane(&self, read_only: bool, gate: Option<Arc<Gate>>) -> Arc<Self> {
         Arc::new(Self {
             directory: self.directory.clone(),
             before_write: gate,
-            read_only: true,
+            read_only,
             fail_after_job: false.into(),
             veto_commit: false.into(),
         })
@@ -177,7 +185,14 @@ pub(in crate::services) fn config(enabled: bool) -> Arc<dyn ConfigSource> {
 }
 
 pub(super) fn new_ops(db: Arc<FileDb>) -> Arc<Ops> {
-    Ops::new(config(true), db.clone(), db.read_lane(None)).unwrap()
+    Ops::new(
+        config(true),
+        db.write_lane(),
+        db.read_lane(None),
+        db.clone(),
+        db.read_lane(None),
+    )
+    .unwrap()
 }
 
 pub(in crate::services) struct Live {
@@ -925,7 +940,14 @@ async fn metrics_bounds_labels_and_preserves_large_token_integers() {
 async fn metrics_toggle_setup_and_nonfile_db_path() {
     let db = FileDb::new(None);
     std::fs::create_dir(db.path()).unwrap();
-    let ops = Ops::new(config(false), db.clone(), db.read_lane(None)).unwrap();
+    let ops = Ops::new(
+        config(false),
+        db.clone(),
+        db.read_lane(None),
+        db.write_lane(),
+        db.read_lane(None),
+    )
+    .unwrap();
     let router = routes(ops.clone(), live());
     assert_eq!(
         get(&router, "/metrics").await.status(),
@@ -1774,7 +1796,14 @@ async fn maintenance_runs_storage_and_session_callbacks_only_under_supervision()
         .unwrap()
         .clone(),
     ))));
-    let ops = Ops::new(config.clone(), db.clone(), db.read_lane(None)).unwrap();
+    let ops = Ops::new(
+        config.clone(),
+        db.clone(),
+        db.read_lane(None),
+        db.write_lane(),
+        db.read_lane(None),
+    )
+    .unwrap();
     let ports = Arc::new(UnusedPorts);
     let dependencies = crate::boundary::services::ServiceDependencies {
         config,
@@ -2004,7 +2033,14 @@ async fn http_disconnect_interrupts_an_entered_usage_query_and_reuses_the_real_r
         inner: storage.usage_reads.clone(),
         gate: Mutex::new(None),
     });
-    let ops = Ops::new(config(true), storage.main.clone(), reads.clone()).unwrap();
+    let ops = Ops::new(
+        config(true),
+        storage.main.clone(),
+        reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let (stop, audit) = start(&ops.audit).await;
     ops.audit
         .submit(message("retained", None), &stop)
@@ -2076,9 +2112,16 @@ async fn slow_usage_lane_does_not_delay_audit_and_cancelled_read_releases_slot()
     });
     let db = FileDb::fixture();
     assert!(
-        matches!(Ops::new(config(true), db.clone(), db.clone()), Err(err) if err.kind == ErrorKind::InvalidInput)
+        matches!(Ops::new(config(true), db.clone(), db.clone(), db.write_lane(), db.read_lane(None)), Err(err) if err.kind == ErrorKind::InvalidInput)
     );
-    let ops = Ops::new(config(true), db.clone(), db.read_lane(Some(gate.clone()))).unwrap();
+    let ops = Ops::new(
+        config(true),
+        db.clone(),
+        db.read_lane(Some(gate.clone())),
+        db.write_lane(),
+        db.read_lane(None),
+    )
+    .unwrap();
     let (cancel, worker) = start(&ops.audit).await;
     let router = routes(ops.clone(), live());
     let reads = tokio::spawn(async move { get(&router, "/api/usage?since=all").await });
@@ -2215,10 +2258,21 @@ fn usage_deadline_interrupts_running_sql_and_clears_handler() {
 #[tokio::test]
 async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
     let db = FileDb::fixture();
+    let storage =
+        crate::storage::database::open(db.directory.path().to_path_buf(), CancellationToken::new())
+            .await
+            .unwrap();
     let writer = db.open();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let ops = new_ops(db.clone());
+    let ops = Ops::new(
+        config(true),
+        storage.main.clone(),
+        storage.usage_reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let (cancel, worker) = start(&ops.audit).await;
     let began = std::time::Instant::now();
     let receipt = ops.audit.submit(message("root", None), &cancel).unwrap();
@@ -2238,6 +2292,7 @@ async fn real_wal_write_lock_times_out_without_commit_or_deadlock() {
     writer.execute_batch("ROLLBACK").unwrap();
     assert!(ops.audit.shutdown().await.is_err());
     worker.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2409,7 +2464,14 @@ async fn maintenance_uses_s2_spill_retention_and_reclaim_on_base_database() {
             .unwrap(),
     );
     let deps = real_dependencies(&storage, config(true));
-    let ops = Ops::new(deps.config.clone(), storage.db.clone(), db.read_lane(None)).unwrap();
+    let ops = Ops::new(
+        deps.config.clone(),
+        storage.db.clone(),
+        db.read_lane(None),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
     assert!(oldest_retained.exists());
     maintenance.bind_storage(storage.clone()).unwrap();
@@ -2474,7 +2536,14 @@ async fn maintenance_uses_s2_spill_retention_and_reclaim_on_base_database() {
     .await
     .unwrap();
     assert_eq!(sessions, 3);
-    let restarted_ops = Ops::new(config(true), restarted.db.clone(), db.read_lane(None)).unwrap();
+    let restarted_ops = Ops::new(
+        config(true),
+        restarted.db.clone(),
+        db.read_lane(None),
+        restarted.audit_writer.clone(),
+        restarted.audit_witness.clone(),
+    )
+    .unwrap();
     let (_, restarted_audit) = start(&restarted_ops.audit).await;
     let router = routes(restarted_ops.clone(), live());
     let value: Value = serde_json::from_slice(
@@ -2511,7 +2580,14 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
     let storage = Arc::new(crate::storage::open(paths, cancel.clone()).await.unwrap());
     let deps = real_dependencies(&storage, config(true));
     let read_lane = db.read_lane(None);
-    let ops = Ops::new(deps.config.clone(), storage.db.clone(), read_lane.clone()).unwrap();
+    let ops = Ops::new(
+        deps.config.clone(),
+        storage.db.clone(),
+        read_lane.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
     maintenance.bind_storage(storage.clone()).unwrap();
     let stop = CancellationToken::new();
@@ -2577,6 +2653,141 @@ async fn failed_maintenance_is_visible_while_other_storage_work_continues() {
 }
 
 #[tokio::test]
+async fn real_audit_commit_and_lost_receipt_settle_while_main_and_usage_are_in_flight() {
+    struct LostReceipt {
+        writer: Arc<dyn Database>,
+        lose: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Database for LostReceipt {
+        async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            self.writer.execute(job, cancel).await?;
+            if self.lose.swap(false, Ordering::SeqCst) {
+                return Err(GatewayError::new(
+                    ErrorKind::WriteUncertain,
+                    "lost real commit receipt",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    async fn hold(
+        database: Arc<dyn Database>,
+        snapshot: bool,
+    ) -> (std::sync::mpsc::Sender<()>, JoinHandle<Result<()>>) {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async move {
+            database
+                .execute(
+                    Box::new(move |conn| {
+                        if snapshot {
+                            conn.execute_batch("BEGIN").map_err(sql)?;
+                            let count = |conn: &Connection| {
+                                conn.query_row("SELECT COUNT(*) FROM audit_user_message", [], |r| {
+                                    r.get::<_, i64>(0)
+                                })
+                                .map_err(sql)
+                            };
+                            let before = count(conn)?;
+                            entered.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                            assert_eq!(count(conn)?, before);
+                            conn.execute_batch("COMMIT").map_err(sql)?;
+                        } else {
+                            assert!(conn.is_autocommit());
+                            entered.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                        }
+                        Ok(())
+                    }),
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        (release, task)
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let storage =
+        crate::storage::database::open(temp.path().to_path_buf(), CancellationToken::new())
+            .await
+            .unwrap();
+    let writer = Arc::new(LostReceipt {
+        writer: storage.audit_writer.clone(),
+        lose: AtomicBool::new(false),
+    });
+    let ops = Ops::new(
+        config(true),
+        storage.main.clone(),
+        storage.usage_reads.clone(),
+        writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
+    ops.verify_database_ports().await.unwrap();
+    let (stop, worker) = start(&ops.audit).await;
+    let (release_main, main) = hold(storage.main.clone(), false).await;
+    let (release_usage, usage) = hold(storage.usage_reads.clone(), true).await;
+
+    let proof = async {
+        ops.audit
+            .submit(message("ordinary", None), &stop)
+            .unwrap()
+            .committed()
+            .await
+            .unwrap();
+        writer.lose.store(true, Ordering::SeqCst);
+        ops.audit
+            .submit(message("committed-without-ack", None), &stop)
+            .unwrap()
+            .committed()
+            .await
+            .unwrap();
+        ops.audit
+            .submit(message("after-witness", None), &stop)
+            .unwrap()
+            .committed()
+            .await
+            .unwrap();
+        ops.audit.flush(&stop).await.unwrap();
+        assert!(!main.is_finished());
+        assert!(!usage.is_finished());
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(2), proof).await;
+    release_main.send(()).unwrap();
+    release_usage.send(()).unwrap();
+    main.await.unwrap().unwrap();
+    usage.await.unwrap().unwrap();
+    outcome.expect("Audit waited for the Main or Usage owner");
+
+    let report = get(&routes(ops.clone(), live()), "/api/usage?since=all").await;
+    assert_eq!(report.status(), StatusCode::OK);
+    let report: Value = serde_json::from_slice(&body(report).await).unwrap();
+    assert_eq!(report["totals"]["user_messages"], 3);
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+
+    let db = Connection::open(temp.path().join("wing.db")).unwrap();
+    let mut rows = db
+        .prepare("SELECT session_id FROM audit_user_message ORDER BY id")
+        .unwrap();
+    let ids = rows
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids, ["ordinary", "committed-without-ack", "after-witness"]);
+}
+
+#[tokio::test]
 async fn usage_reads_warm_and_cold_wal_while_main_owner_is_blocked() {
     use crate::boundary::config::Paths;
     let db = FileDb::fixture();
@@ -2593,7 +2804,14 @@ async fn usage_reads_warm_and_cold_wal_while_main_owner_is_blocked() {
         .unwrap(),
     );
     let deps = real_dependencies(&storage, config(true));
-    let ops = Ops::new(deps.config.clone(), storage.db.clone(), db.read_lane(None)).unwrap();
+    let ops = Ops::new(
+        deps.config.clone(),
+        storage.db.clone(),
+        db.read_lane(None),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let maintenance = Maintenance::new(ops.clone(), &deps, vec![storage.file.clone()]).unwrap();
     maintenance.bind_storage(storage.clone()).unwrap();
     let (audit_stop, audit) = start(&ops.audit).await;
@@ -2704,7 +2922,14 @@ async fn database_queue_timeout_does_not_increment_sqlite_busy() {
         }
     }
     let db = FileDb::empty();
-    let ops = Ops::new(config(true), Arc::new(ExpiredQueue), db.read_lane(None)).unwrap();
+    let ops = Ops::new(
+        config(true),
+        Arc::new(ExpiredQueue),
+        db.read_lane(None),
+        Arc::new(ExpiredQueue),
+        db.read_lane(None),
+    )
+    .unwrap();
     let (cancel, audit) = start(&ops.audit).await;
     assert_eq!(
         ops.audit
@@ -2836,6 +3061,8 @@ async fn maintenance_rejects_wrong_storage_and_duplicate_terminal_binding() {
         deps.config.clone(),
         deps.database.clone(),
         db.read_lane(None),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
     )
     .unwrap();
     assert!(
@@ -3201,7 +3428,14 @@ async fn catalog_cancellation_before_a_queued_transaction_preserves_the_old_data
     });
     let db = FileDb::new(Some(gate.clone()));
     db.open().execute_batch(BASE_DB).unwrap();
-    let ops = new_ops(db.clone());
+    let ops = Ops::new(
+        config(true),
+        db.clone(),
+        db.read_lane(None),
+        db.write_lane(),
+        db.read_lane(None),
+    )
+    .unwrap();
     let cancel = CancellationToken::new();
     let metadata = initial_fork();
     let request =
@@ -3258,6 +3492,8 @@ async fn audit_recovers_lost_commit_and_rollback_receipts_after_read_outage() {
         });
         let ops = Ops::new(
             config(true),
+            db.write_lane(),
+            db.read_lane(None),
             db.clone(),
             db.read_lane(Some(read_gate.clone())),
         )
@@ -3312,6 +3548,8 @@ async fn audit_shutdown_settles_unreadable_witness_without_replaying() {
     });
     let ops = Ops::new(
         config(true),
+        db.write_lane(),
+        db.read_lane(None),
         db.clone(),
         db.read_lane(Some(read_gate.clone())),
     )
@@ -3394,7 +3632,14 @@ async fn rollup_requires_empty_old_projection_and_a_visible_built_marker() {
 async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
     let db = FileDb::empty();
     let config = config(true);
-    let ops = Ops::new(config.clone(), db.clone(), db.read_lane(None)).unwrap();
+    let ops = Ops::new(
+        config.clone(),
+        db.clone(),
+        db.read_lane(None),
+        db.write_lane(),
+        db.read_lane(None),
+    )
+    .unwrap();
     ops.catalog.bind_source(Arc::new(PublishedCatalog)).unwrap();
     let ports = Arc::new(UnusedPorts);
     let deps = crate::boundary::services::ServiceDependencies {
@@ -3466,6 +3711,8 @@ async fn catalog_storage_source_covers_all_areas_and_ignores_unpublished_forks()
         config(true),
         storage.db.clone(),
         storage.usage_reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
     )
     .unwrap();
     ops.catalog.bind_source(storage.clone()).unwrap();

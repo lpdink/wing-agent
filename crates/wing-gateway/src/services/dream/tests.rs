@@ -216,7 +216,7 @@ impl Env {
     }
 
     async fn memory(&self, db: Arc<dyn Database>) -> (Managed<dyn MemoryAccess>, DreamMemory) {
-        open_memory_with_dream(self.config.clone(), db)
+        open_memory_with_dream(self.config.clone(), db, self.store.memory_reads.clone())
             .await
             .unwrap()
     }
@@ -831,9 +831,13 @@ async fn real_provider_cache_and_sqlite_match_frozen_python_wire() {
     let reopened = storage::open(env.paths, CancellationToken::new())
         .await
         .unwrap();
-    let memory = crate::services::open_memory(env.config, reopened.memory_db.clone())
-        .await
-        .unwrap();
+    let memory = crate::services::open_memory(
+        env.config,
+        reopened.memory_db.clone(),
+        reopened.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     let mut detail = memory
         .port
         .query(doc(json!({"id":1})), &cancel)
@@ -2409,7 +2413,14 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
     let provider = provider::new(settings.clone()).unwrap();
     let ledger = provider::cache_ledger(storage.db.clone());
     let read_port = FileDb::read_only(&paths.core.join("wing.db"));
-    let ops = ops::Ops::new(settings.clone(), storage.db.clone(), read_port).unwrap();
+    let ops = ops::Ops::new(
+        settings.clone(),
+        storage.db.clone(),
+        read_port,
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let wake = new_wake(settings.clone(), storage.db.clone()).unwrap();
     let sessions = Sessions::standard();
     let maintenance = Arc::new(MaintenanceSessions {
@@ -2441,7 +2452,14 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
         .await
         .unwrap();
     let wrong_reads = FileDb::read_only(&second_paths.core.join("wing.db"));
-    let wrong_ops = ops::Ops::new(settings.clone(), storage.db.clone(), wrong_reads).unwrap();
+    let wrong_ops = ops::Ops::new(
+        settings.clone(),
+        storage.db.clone(),
+        wrong_reads,
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     assert_eq!(
         assemble(dependencies(), wake.clone(), assembly(wrong_ops))
             .await
@@ -2462,9 +2480,13 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
     );
     second.shutdown.shutdown().await.unwrap();
     let mut wrong = dependencies();
-    let (other, _) = open_memory_with_handle(settings.clone(), storage.memory_db.clone())
-        .await
-        .unwrap();
+    let (other, _) = open_memory_with_handle(
+        settings.clone(),
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     wrong.memory = other.port;
     assert_eq!(
         assemble(wrong, wake.clone(), assembly(ops.clone()))
@@ -2685,10 +2707,14 @@ async fn assembled_services_share_live_memory_metrics_and_real_storage() {
     let reopened = storage::open(paths, CancellationToken::new())
         .await
         .unwrap();
-    let memory = open_memory_with_dream(settings, reopened.memory_db.clone())
-        .await
-        .unwrap()
-        .0;
+    let memory = open_memory_with_dream(
+        settings,
+        reopened.memory_db.clone(),
+        reopened.memory_reads.clone(),
+    )
+    .await
+    .unwrap()
+    .0;
     let result = memory
         .port
         .query(doc(json!({"id":id})), &cancel)

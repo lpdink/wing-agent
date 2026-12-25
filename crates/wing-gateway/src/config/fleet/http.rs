@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     task::Context,
     time::{Duration, Instant},
@@ -37,7 +37,7 @@ type Driver = http1::Connection<TokioIo<headers::TunnelStream>, Body>;
 struct Wire {
     sender: http1::SendRequest<Body>,
     driver: Driver,
-    next_response: Arc<AtomicBool>,
+    next_response: Arc<AtomicU8>,
     upload: Arc<headers::UploadOrder>,
     slot: Option<ConnectionSlot>,
 }
@@ -289,7 +289,12 @@ impl HttpBody for UploadBody {
 
 async fn send(request: Request, mut lease: Lease) -> Result<Exchange, TransferError> {
     let wire = lease.wire.as_mut().expect("leased HTTP connection");
-    wire.next_response.store(true, Ordering::Relaxed);
+    let method = match *request.method() {
+        Method::HEAD => headers::RequestMethod::Head,
+        Method::CONNECT => headers::RequestMethod::Connect,
+        _ => headers::RequestMethod::Other,
+    };
+    wire.next_response.store(method as u8, Ordering::Relaxed);
     let request = request.map(|body| {
         if body.is_end_stream() {
             body

@@ -64,7 +64,7 @@ impl Database for Port {
             return Err(closed());
         }
         let (reply, result) = oneshot::channel();
-        let read_cancel = (self.kind == Kind::UsageReads).then(|| cancel.child_token());
+        let read_cancel = self.kind.is_reader().then(|| cancel.child_token());
         let _cancel_on_drop = read_cancel.clone().map(CancellationToken::drop_guard);
         self.tx
             .send(Work {
@@ -103,7 +103,8 @@ impl Database for FailedPort {
 pub(super) enum CloseOrder {
     Writer {
         reader_stop: CancellationToken,
-        reader_closed: CancellationToken,
+        readers_closed: Vec<CancellationToken>,
+        writer_close: Arc<Mutex<()>>,
     },
     Reader {
         _closed: DropGuard,
@@ -289,15 +290,27 @@ impl Worker {
     }
 
     fn close(&self, conn: Connection, close_order: &CloseOrder) -> Result<()> {
-        if let CloseOrder::Writer {
-            reader_stop,
-            reader_closed,
-        } = close_order
-        {
-            // The last writable connection can checkpoint a hot WAL on close.
-            reader_stop.cancel();
-            self.runtime.block_on(reader_closed.cancelled());
-        }
+        let _writer = match close_order {
+            CloseOrder::Writer {
+                reader_stop,
+                readers_closed,
+                writer_close,
+            } => {
+                reader_stop.cancel();
+                self.runtime.block_on(async {
+                    for closed in readers_closed {
+                        closed.cancelled().await;
+                    }
+                });
+                // Concurrent closes can both miss the last-writer WAL checkpoint.
+                Some(
+                    writer_close
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                )
+            }
+            _ => None,
+        };
         conn.close()
             .map_err(|(_, error)| unavailable("Cannot close SQLite connection", error))
     }
@@ -463,6 +476,8 @@ impl Database for Memory {
 struct OwnerThreads {
     main: Option<Thread>,
     reader: Option<Thread>,
+    audit_writer: Option<Thread>,
+    audit_witness: Option<Thread>,
     memory: Option<Thread>,
 }
 
@@ -471,6 +486,8 @@ pub(super) struct Joiner {
     joined: oneshot::Receiver<Result<()>>,
     pub(super) main: Option<Thread>,
     pub(super) reader: Option<Thread>,
+    pub(super) audit_writer: Option<Thread>,
+    pub(super) audit_witness: Option<Thread>,
 }
 
 impl Joiner {
@@ -483,9 +500,16 @@ impl Joiner {
             .spawn(move || {
                 if let Ok(threads) = work.blocking_recv() {
                     let reader = threads.reader.map_or(Ok(()), join);
+                    let audit_witness = threads.audit_witness.map_or(Ok(()), join);
+                    let audit_writer = threads.audit_writer.map_or(Ok(()), join);
                     let main = threads.main.map_or(Ok(()), join);
                     let memory = threads.memory.map_or(Ok(()), join);
-                    if let Err(Err(error)) = reply.send(main.and(reader).and(memory)) {
+                    if let Err(Err(error)) = reply.send(
+                        main.and(reader)
+                            .and(audit_writer)
+                            .and(audit_witness)
+                            .and(memory),
+                    ) {
                         tracing::error!(%error, "SQLite shutdown failed after its waiter dropped");
                     }
                 }
@@ -496,6 +520,8 @@ impl Joiner {
             joined,
             main: None,
             reader: None,
+            audit_writer: None,
+            audit_witness: None,
         })
     }
 
@@ -505,6 +531,8 @@ impl Joiner {
                 .send(OwnerThreads {
                     main: self.main.take(),
                     reader: self.reader.take(),
+                    audit_writer: self.audit_writer.take(),
+                    audit_witness: self.audit_witness.take(),
                     memory,
                 })
                 .map_err(|_| {

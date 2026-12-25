@@ -334,14 +334,26 @@ async fn configured_physical_pool_limits_keep_waiters_and_generations_independen
         let mut cancelled = Box::pin(pool.acquire());
         let mut waiting = pin!(pool.acquire());
         assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert_eq!(pool.state.lock().unwrap().waiting.len(), 1);
         assert!(futures_util::poll!(&mut waiting).is_pending());
+        {
+            let state = pool.state.lock().unwrap();
+            assert_eq!(state.waiting.len(), 2);
+            assert_eq!(state.entries.len(), held.len());
+        }
         // This poll tests pool independence after the setup has used Tokio's task budget.
         let replacement_request = tokio::task::unconstrained(replacement.acquire());
         assert!(futures_util::poll!(pin!(replacement_request)).is_ready());
         drop(cancelled);
+        assert_eq!(pool.state.lock().unwrap().waiting.len(), 1);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         drop(held.pop().unwrap());
-        timeout(WAIT, waiting).await.unwrap();
+        let acquired = timeout(WAIT, waiting).await.unwrap();
+        let state = pool.state.lock().unwrap();
+        assert!(state.waiting.is_empty());
+        assert_eq!(state.entries.len(), held.len() + 1);
+        drop(state);
+        drop(acquired);
     }
 
     let wide = Pool::new(None);

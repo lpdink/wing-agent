@@ -33,6 +33,7 @@ use crate::platform::error_response;
 
 use super::{Fleet, Host, Target, http as transport, offline};
 
+mod flow;
 mod handshake;
 mod receive;
 
@@ -275,10 +276,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         self.flush().await
     }
 
-    async fn receive(&self, messages: &mut VecDeque<Message>) -> Option<End> {
+    async fn receive(&self, messages: &mut VecDeque<Message>, ahead: bool) -> Option<End> {
         poll_fn(|cx| {
             let mut socket = self.socket.lock().unwrap();
-            socket.get_mut().begin();
+            socket.get_mut().begin(ahead);
             loop {
                 match Pin::new(&mut *socket).poll_next(cx) {
                     Poll::Ready(Some(Ok(Message::Pong(payload)))) => {
@@ -307,9 +308,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
                         }
                         return Poll::Ready(Some(End::Lost));
                     }
-                    Poll::Pending if !messages.is_empty() => return Poll::Ready(None),
-                    Poll::Pending if socket.get_mut().read_completed() => socket.get_mut().begin(),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending if !ahead && !messages.is_empty() => return Poll::Ready(None),
+                    Poll::Pending => {
+                        let io = socket.get_mut();
+                        if !io.read_completed() || !io.begin(ahead) {
+                            return Poll::Pending;
+                        }
+                    }
                 }
             }
         })
@@ -371,16 +376,34 @@ where
     R: AsyncRead + AsyncWrite + Unpin,
 {
     let mut messages = VecDeque::new();
+    let mut end = None;
+    let read_ahead = from.socket.lock().unwrap().get_ref().read_ahead();
     loop {
-        let end = from.receive(&mut messages).await;
+        if messages.is_empty() {
+            if let Some(end) = end {
+                return end;
+            }
+            end = from.receive(&mut messages, false).await;
+        }
         while let Some(message) = messages.pop_front() {
-            if let Err(error) = to.send(message).await {
+            from.socket.lock().unwrap().get_mut().consume_message();
+            let mut sending = std::pin::pin!(to.send(message));
+            let result = if read_ahead && end.is_none() {
+                tokio::select! {
+                    biased;
+                    result = &mut sending => result,
+                    received = from.receive(&mut messages, true) => {
+                        end = received;
+                        sending.await
+                    }
+                }
+            } else {
+                sending.await
+            };
+            if let Err(error) = result {
                 tracing::debug!(%error, "Fleet WebSocket write failed");
                 return End::WriteFailed;
             }
-        }
-        if let Some(end) = end {
-            return end;
         }
     }
 }
@@ -443,7 +466,7 @@ where
     );
     let remote = Peer::new(
         WebSocketStream::from_raw_socket(
-            ReceiveBatch::new(remote),
+            ReceiveBatch::upstream(remote),
             Role::Client,
             Some(configuration(None)),
         )

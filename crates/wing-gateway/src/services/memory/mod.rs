@@ -156,6 +156,7 @@ fn report_failure(operation: &'static str, phase: &'static str, error: &GatewayE
 struct Memory {
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
+    reads: Arc<dyn Database>,
     counters: ReadCounters,
     index_history: bool,
     trace_status: trace::Status,
@@ -171,8 +172,9 @@ struct Memory {
 pub async fn open_memory(
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
+    reads: Arc<dyn Database>,
 ) -> Result<Managed<dyn MemoryAccess>> {
-    open_memory_with_handle(config, db)
+    open_memory_with_handle(config, db, reads)
         .await
         .map(|(managed, _)| managed)
 }
@@ -181,8 +183,9 @@ pub async fn open_memory(
 pub async fn open_memory_with_dream(
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
+    reads: Arc<dyn Database>,
 ) -> Result<(Managed<dyn MemoryAccess>, DreamMemory)> {
-    let (managed, handle) = open_memory_with_handle(config, db).await?;
+    let (managed, handle) = open_memory_with_handle(config, db, reads).await?;
     Ok((managed, handle.dream()))
 }
 
@@ -199,11 +202,13 @@ impl MemoryHandle {
         &self,
         config: &Arc<dyn ConfigSource>,
         db: &Arc<dyn Database>,
+        reads: &Arc<dyn Database>,
         port: &Arc<dyn MemoryAccess>,
     ) -> bool {
         Arc::ptr_eq(&self.1, port)
             && Arc::ptr_eq(&self.0.config, config)
             && Arc::ptr_eq(&self.0.db, db)
+            && Arc::ptr_eq(&self.0.reads, reads)
     }
 
     pub(super) fn reserve_assembly(&self) -> Result<()> {
@@ -269,6 +274,7 @@ impl MemoryHandle {
 pub async fn open_memory_with_handle(
     config: Arc<dyn ConfigSource>,
     db: Arc<dyn Database>,
+    reads: Arc<dyn Database>,
 ) -> Result<(Managed<dyn MemoryAccess>, MemoryHandle)> {
     let snapshot = config.snapshot()?;
     let index_history = match snapshot.effective().get("memory") {
@@ -283,6 +289,7 @@ pub async fn open_memory_with_handle(
     let handle = Arc::new(Memory {
         config,
         db,
+        reads,
         counters: ReadCounters::default(),
         index_history,
         trace_status: trace::Status::new(index_history),
@@ -318,6 +325,7 @@ impl Memory {
     async fn execute<T: Send + 'static>(
         &self,
         cancel: &CancellationToken,
+        writing: bool,
         job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         if cancel.is_cancelled() {
@@ -327,8 +335,13 @@ impl Memory {
         let before_start = cancel.clone();
         let started = Arc::new(AtomicBool::new(false));
         let job_started = Arc::clone(&started);
-        // The dedicated worker owns accepted jobs through COMMIT, even after the caller goes away.
-        self.db
+        // The writer owns accepted jobs through COMMIT after the caller goes away.
+        let (database, admission) = if writing {
+            (&self.db, CancellationToken::new())
+        } else {
+            (&self.reads, cancel.clone())
+        };
+        database
             .execute(
                 Box::new(move |conn| {
                     if before_start.is_cancelled() {
@@ -339,7 +352,7 @@ impl Memory {
                     let _ = send.send(value);
                     Ok(())
                 }),
-                &CancellationToken::new(),
+                &admission,
             )
             .await
             .map_err(|error| {
@@ -354,7 +367,13 @@ impl Memory {
                 }
                 error
             })?;
-        receive.await.map_err(|_| unconfirmed())
+        receive.await.map_err(|_| {
+            if writing {
+                unconfirmed()
+            } else {
+                unavailable()
+            }
+        })
     }
 
     async fn run<T: Send + 'static>(
@@ -369,7 +388,7 @@ impl Memory {
         let stop = cancel.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
         let task = self
-            .admit(stop.clone(), operation, work)
+            .admit(stop.clone(), operation, writing, work)
             .await
             .map_err(|error| {
                 if error.kind == ErrorKind::Cancelled {
@@ -391,6 +410,7 @@ impl Memory {
         self: &Arc<Self>,
         cancel: CancellationToken,
         operation: &'static str,
+        writing: bool,
         work: impl FnOnce(&mut Connection, CancellationToken) -> Result<T> + Send + 'static,
     ) -> Result<tokio::task::JoinHandle<Result<T>>> {
         let _admission = self.admission.lock().await;
@@ -412,7 +432,7 @@ impl Memory {
             })?;
             let in_sql = cancel.clone();
             owner
-                .execute(&cancel, move |conn| work(conn, in_sql))
+                .execute(&cancel, writing, move |conn| work(conn, in_sql))
                 .await
                 .inspect_err(|error| report_failure(operation, "execute", error))
         }))
@@ -447,9 +467,9 @@ impl Port {
         let owner = self.0.clone();
         let result = self
             .0
-            .run(cancel, "query", false, move |conn, cancel| {
+            .run(cancel, "query", false, move |conn, _| {
                 let warnings = owner.trace_status.warnings();
-                sql::query(conn, request, owner.index_history, &warnings, cancel)
+                sql::query(conn, request, owner.index_history, &warnings)
             })
             .await?;
         self.0.counters.record(&result, detail);

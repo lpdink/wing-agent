@@ -80,7 +80,12 @@ pub async fn open_service_storage(
         .map_err(path_error)?;
     let sessions_root = paths.sessions.clone();
     let storage = crate::storage::open(paths, stop.clone()).await?;
-    let result = open_memory_with_handle(config.clone(), storage.memory_db.clone()).await;
+    let result = open_memory_with_handle(
+        config.clone(),
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+    )
+    .await;
     let (managed, memory) = match result {
         Ok(memory) => memory,
         Err(error) => {
@@ -134,7 +139,7 @@ pub struct PreparedServices {
 }
 
 impl ServiceAssembly {
-    /// Validates the read connection and prepares Memory workers without running them.
+    /// Validates the SQLite owners and prepares Memory workers without running them.
     pub async fn prepare(self, provider: Arc<dyn ModelProvider>) -> Result<PreparedServices> {
         let storage = &self.storage;
         if !self
@@ -148,9 +153,7 @@ impl ServiceAssembly {
         }
         // The main DB can fail independently of file sessions and Memory.
         if storage.storage.database_ready() {
-            self.ops
-                .verify_usage_reads(storage.storage.db.as_ref())
-                .await?;
+            self.ops.verify_database_ports().await?;
         }
         let memory = storage.memory.clone();
         let dream = DreamService::new(
@@ -216,9 +219,12 @@ impl PreparedServices {
         if !Arc::ptr_eq(&deps.database, &stores.db)
             || !Arc::ptr_eq(&deps.history, &stores.history)
             || !Arc::ptr_eq(&deps.provider, &provider)
-            || !memory
-                .memory
-                .matches(&deps.config, &stores.memory_db, &deps.memory)
+            || !memory.memory.matches(
+                &deps.config,
+                &stores.memory_db,
+                &stores.memory_reads,
+                &deps.memory,
+            )
         {
             return Err((
                 "services",

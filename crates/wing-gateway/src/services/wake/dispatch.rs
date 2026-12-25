@@ -17,10 +17,11 @@ use crate::boundary::{
 use crate::session::wake_write::WakeWrite;
 
 use super::{
-    InFlight, PORT_DEADLINE, Resource, Scope, Signal, SignalKind, WakeService, envelope,
+    InFlight, PORT_DEADLINE, Resource, Scope, Signal, SignalKind, SignalSequence, WakeService,
+    envelope, includes_event,
     receipt::{self, DoneReceipt},
     spec::{Spec, now_ms},
-    store::Trigger,
+    store::{IncomingSubscription, Trigger},
 };
 
 const DB_BACKOFF: Duration = Duration::from_secs(1);
@@ -33,7 +34,7 @@ enum Quiescence {
     WaitingForWake,
 }
 
-// A source plans in sequence. Only deliveries from that source to the same target share a receipt dependency.
+// A source plans in sequence. Repeated work for one source and target shares a receipt dependency.
 type TargetKey = (String, String);
 
 struct TargetTail {
@@ -78,6 +79,23 @@ enum Preparation {
 enum ClaimUnavailable {
     Frozen,
     Skipped,
+}
+
+enum TargetOrder {
+    Clear,
+    Waiting,
+    NeedsLookup,
+}
+
+struct TargetAdmission<'a> {
+    sequence: &'a SignalSequence,
+    target: String,
+}
+
+impl Drop for TargetAdmission<'_> {
+    fn drop(&mut self) {
+        self.sequence.target_admitted(&self.target);
+    }
 }
 
 struct Claim<'a> {
@@ -257,6 +275,7 @@ impl WakeService {
                         "wake: held done while its wake graph can still run"
                     );
                     return if pending {
+                        signal.sequence.plan(HashSet::new());
                         Preparation::Deferred(signal, WaitFor::Quiescence)
                     } else {
                         Preparation::Finished
@@ -318,6 +337,12 @@ impl WakeService {
                 return Preparation::Finished;
             }
         };
+        signal.sequence.plan(
+            subscribers
+                .iter()
+                .map(|(_, target)| target.clone())
+                .collect(),
+        );
         Preparation::Ready(signal, content, subscribers)
     }
 
@@ -358,6 +383,10 @@ impl WakeService {
             settled,
         } = job;
         let _settled = settled.drop_guard();
+        let mut arrival = Some(TargetAdmission {
+            sequence: &signal.sequence,
+            target: key.1.clone(),
+        });
         if let Some(previous) = previous {
             tokio::select! {
                 biased;
@@ -368,7 +397,8 @@ impl WakeService {
         let scope = &signal.scope;
         let number = signal.sequence.number;
         let held = signal.held;
-        for id in ids {
+        let mut ids = ids.into_iter().peekable();
+        while let Some(id) = ids.next() {
             let claim = loop {
                 let changed = self.activity.changed.notified();
                 if stop.is_cancelled() {
@@ -402,6 +432,9 @@ impl WakeService {
                 .clone()
                 .unwrap_or_else(|| content.to_owned());
             let admission = self.admit_delivery(&claim, message).await;
+            if ids.peek().is_none() {
+                drop(arrival.take());
+            }
             let done = scope.kind == SignalKind::Done;
             if !self
                 .settle_delivery(&claim, admission, i64::from(done), None)
@@ -496,7 +529,8 @@ impl WakeService {
     fn pending_done(&self, upstream: &[(String, bool)], sequence: u64) -> bool {
         let mut oldest = HashMap::new();
         let local = self.local();
-        for (number, scope) in &local.pending_sequences {
+        for (number, dispatch) in &local.pending_sequences {
+            let scope = &dispatch.scope;
             if scope.kind == SignalKind::Done
                 && local
                     .losses
@@ -524,6 +558,54 @@ impl WakeService {
         }
     }
 
+    fn target_order(
+        &self,
+        target: &str,
+        scope: &Scope,
+        sequence: u64,
+        incoming: Option<&[IncomingSubscription]>,
+    ) -> TargetOrder {
+        let local = self.local();
+        let mut lookup = false;
+        for (&number, older) in local.pending_sequences.range(..sequence) {
+            if older.scope.source == scope.source
+                || local.archives.contains_key(&older.scope.source)
+                || local
+                    .losses
+                    .get(&older.scope)
+                    .is_some_and(|loss| number <= loss.through)
+            {
+                continue;
+            }
+            let precedes = match (&older.targets, incoming) {
+                (Some(targets), _) => targets.contains(target),
+                (None, Some(incoming)) => incoming.iter().any(|trigger| {
+                    trigger.source == older.scope.source
+                        && includes_event(&trigger.events, older.scope.kind)
+                        && !local.stalled.contains(&trigger.id)
+                        && local
+                            .activated_after
+                            .get(&trigger.id)
+                            .is_none_or(|fence| *fence < number)
+                        && !(trigger.remaining_done == Some(1)
+                            && local.superseded_done(&older.scope, number))
+                }),
+                (None, None) => {
+                    lookup = true;
+                    false
+                }
+            };
+            if precedes {
+                return TargetOrder::Waiting;
+            }
+        }
+        if lookup {
+            TargetOrder::NeedsLookup
+        } else {
+            TargetOrder::Clear
+        }
+    }
+
     async fn claim<'a>(
         &'a self,
         id: i64,
@@ -545,6 +627,26 @@ impl WakeService {
         };
         if self.local().in_flight.contains_key(&id) {
             return Err(ClaimUnavailable::Skipped);
+        }
+        if let Some((scope, number, _)) = signal {
+            // Discover only predecessors for this target. The endpoint lease covers concurrent registration.
+            let order = match self.target_order(target, scope, number, None) {
+                TargetOrder::NeedsLookup => {
+                    match self.store.incoming(target.to_owned(), stop).await {
+                        Ok(incoming) => self.target_order(target, scope, number, Some(&incoming)),
+                        Err(_) if stop.is_cancelled() => return Err(ClaimUnavailable::Skipped),
+                        Err(error) => {
+                            self.metrics.dispatch_failed();
+                            self.stall(id, "load delivery predecessors", &error);
+                            return Err(ClaimUnavailable::Skipped);
+                        }
+                    }
+                }
+                order => order,
+            };
+            if matches!(order, TargetOrder::Waiting) {
+                return Err(ClaimUnavailable::Frozen);
+            }
         }
         let trigger = match self.store.active(id, stop).await {
             Ok(Some(trigger)) => trigger,

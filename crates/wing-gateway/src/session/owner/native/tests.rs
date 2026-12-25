@@ -21,6 +21,8 @@ async fn history_owner_confirms_long_terminal_tail_and_checks_retry_cut() {
         Arc::new(Config(Document::new())),
         storage.db.clone(),
         storage.usage_reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
     )
     .unwrap();
     let sessions = fixture.sessions();

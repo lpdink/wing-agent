@@ -422,9 +422,14 @@ async fn native_ask_limit_and_permission_change_clear_committed_draft() {
     let reads = storage::database::open(f.root.path().join("core"), f.cancel.child_token())
         .await
         .unwrap();
-    let ops =
-        crate::services::ops::Ops::new(f.config.clone(), f.storage.db.clone(), reads.main.clone())
-            .unwrap();
+    let ops = crate::services::ops::Ops::new(
+        f.config.clone(),
+        f.storage.db.clone(),
+        reads.usage_reads.clone(),
+        f.storage.audit_writer.clone(),
+        f.storage.audit_witness.clone(),
+    )
+    .unwrap();
     let audit_stop = f.cancel.child_token();
     let worker = tokio::spawn({
         let audit = ops.audit.clone();
@@ -854,10 +859,13 @@ async fn shutdown_discards_unstarted_native_inputs_and_persists_last_usage() {
 async fn dream_event_sink_releases_each_file_session_generation() {
     let f = Real::open().await;
     let config = Arc::new(Config(object(json!({"memory":{"dream_idle_seconds": 1}}))));
-    let (memory, dream) =
-        crate::services::open_memory_with_dream(config.clone(), f.storage.memory_db.clone())
-            .await
-            .unwrap();
+    let (memory, dream) = crate::services::open_memory_with_dream(
+        config.clone(),
+        f.storage.memory_db.clone(),
+        f.storage.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     let dream = crate::services::dream::DreamService::new(
         config.as_ref(),
         dream,
@@ -1780,6 +1788,8 @@ async fn integrated_owner_case(revocation: bool) {
         boot.source.clone(),
         storage.db.clone(),
         storage.usage_reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
     )
     .unwrap();
     let audit = tokio::spawn({

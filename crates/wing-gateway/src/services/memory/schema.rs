@@ -179,12 +179,12 @@ pub(super) async fn initialize(
     memory: &Memory,
     cancel: &crate::boundary::CancellationToken,
 ) -> Result<()> {
-    if !memory.execute(cancel, prepare).await? {
+    if !memory.execute(cancel, true, prepare).await? {
         return Ok(());
     }
     let mut cursor = 0;
     while let Some(last) = memory
-        .execute(cancel, move |db| rebuild(db, cursor))
+        .execute(cancel, true, move |db| rebuild(db, cursor))
         .await?
     {
         cursor = last;

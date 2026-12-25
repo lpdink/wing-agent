@@ -343,8 +343,8 @@ struct Queue {
 }
 
 pub struct Audit {
-    database: Arc<dyn Database>,
-    reads: Arc<dyn Database>,
+    pub(super) database: Arc<dyn Database>,
+    pub(super) reads: Arc<dyn Database>,
     metrics: Arc<Metrics>,
     queue: Mutex<Queue>,
     progress: watch::Sender<Progress>,
@@ -365,10 +365,6 @@ impl Audit {
             progress: watch::channel(Progress::default()).0,
             ready: Notify::new(),
         }
-    }
-
-    pub(super) fn uses_database(&self, database: &Arc<dyn Database>) -> bool {
-        Arc::ptr_eq(&self.database, database)
     }
 
     pub fn submit(&self, fact: AuditFact, cancel: &CancellationToken) -> Result<AuditReceipt> {

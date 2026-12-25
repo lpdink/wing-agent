@@ -53,13 +53,24 @@ impl Assembly {
         main.sql("PRAGMA journal_mode = WAL; DELETE FROM wake_trigger")
             .await;
         let reads = wake_fixtures::FileDb::read_only(&main_file.path());
-        let ops = Ops::new(config.clone(), main.clone(), reads.clone()).unwrap();
+        let ops = Ops::new(
+            config.clone(),
+            main.clone(),
+            reads.clone(),
+            main_file.clone(),
+            wake_fixtures::FileDb::read_only(&main_file.path()),
+        )
+        .unwrap();
         let memory_directory = tempfile::tempdir().unwrap();
         let memory_path = memory_directory.path().join("memory.db");
         memory_fixtures::fixture(&memory_path);
-        let memory = open_memory(config.clone(), memory_fixtures::FileDb::open(&memory_path))
-            .await
-            .unwrap();
+        let memory = open_memory(
+            config.clone(),
+            memory_fixtures::FileDb::open(&memory_path),
+            memory_fixtures::FileDb::open(&memory_path),
+        )
+        .await
+        .unwrap();
         let wake = new_wake(config.clone(), main.clone()).unwrap();
         let events: Arc<dyn WakeEvents> = wake.clone();
         let sessions = wake_fixtures::Sessions::standard();
@@ -294,6 +305,8 @@ async fn merged_services_confirm_base_wire_and_drain_before_reopening() {
         ops_fixtures::config(false),
         assembly.main.clone(),
         assembly.reads.clone(),
+        assembly.main_file.clone(),
+        wake_fixtures::FileDb::read_only(&assembly.main_file.path()),
     )
     .unwrap();
     assert_eq!(
@@ -507,9 +520,13 @@ async fn merged_services_confirm_base_wire_and_drain_before_reopening() {
             .await,
         1
     );
-    let memory = open_memory(config, memory_fixtures::FileDb::open(&memory_path))
-        .await
-        .unwrap();
+    let memory = open_memory(
+        config,
+        memory_fixtures::FileDb::open(&memory_path),
+        memory_fixtures::FileDb::open(&memory_path),
+    )
+    .await
+    .unwrap();
     let records = memory
         .port
         .query(
@@ -630,6 +647,8 @@ async fn readiness_rechecks_audit_after_wake_settles() {
         deps.config.clone(),
         deps.database.clone(),
         assembly.reads.clone(),
+        assembly.main_file.clone(),
+        wake_fixtures::FileDb::read_only(&assembly.main_file.path()),
     )
     .unwrap();
     let services = new(deps, wake.clone()).unwrap();
@@ -820,7 +839,14 @@ async fn disabled_memory_workers_need_no_history_root_and_cannot_be_assembled_tw
     let memory = owned.memory();
     tokio::fs::remove_dir(&paths.sessions).await.unwrap();
     let reads = wake_fixtures::FileDb::read_only(&paths.core.join("wing.db"));
-    let ops = Ops::new(config.clone(), storage.db.clone(), reads).unwrap();
+    let ops = Ops::new(
+        config.clone(),
+        storage.db.clone(),
+        reads,
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let sessions = wake_fixtures::Sessions::standard();
     let dependencies = || ServiceDependencies {
         config: config.clone(),
@@ -917,7 +943,14 @@ async fn trace_only_services_stop_reporting_admission_ready_after_join() {
         .unwrap();
     let storage = owned.storage();
     let reads = wake_fixtures::FileDb::read_only(&paths.core.join("wing.db"));
-    let ops = Ops::new(config.clone(), storage.db.clone(), reads).unwrap();
+    let ops = Ops::new(
+        config.clone(),
+        storage.db.clone(),
+        reads,
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let wake = new_wake(config.clone(), storage.db.clone()).unwrap();
     let sessions = wake_fixtures::Sessions::standard();
     let deps = ServiceDependencies {

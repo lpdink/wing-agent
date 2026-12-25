@@ -124,6 +124,8 @@ agents:
         boot.source.clone(),
         storage.db.clone(),
         storage.usage_reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
     )
     .unwrap();
     let agent = AgentDependencies {

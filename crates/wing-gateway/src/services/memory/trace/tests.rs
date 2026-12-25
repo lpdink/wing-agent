@@ -47,9 +47,13 @@ impl Fixture {
         };
         let token = CancellationToken::new();
         let storage = storage::open(paths.clone(), token.clone()).await.unwrap();
-        let (memory, handle) = open_memory_with_handle(config(enabled), storage.memory_db.clone())
-            .await
-            .unwrap();
+        let (memory, handle) = open_memory_with_handle(
+            config(enabled),
+            storage.memory_db.clone(),
+            storage.memory_reads.clone(),
+        )
+        .await
+        .unwrap();
         Self {
             paths,
             storage,
@@ -1293,6 +1297,75 @@ impl Database for ReceiptGate {
 }
 
 #[tokio::test]
+async fn trace_cursor_diagnostics_and_confirmation_read_while_memory_writer_waits_for_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), true).await;
+    fixture.write("snapshot", StorageArea::Live, HISTORY);
+    let index = fixture.index().await;
+    round(&index, &mut State::default()).await;
+    let store = &index.worker.store;
+    let sid: Arc<str> = Arc::from("snapshot");
+    let settled = store.load(sid.clone(), &fixture.token).await.unwrap();
+    assert!(settled.point.offset > 0);
+    let lock = Connection::open(fixture.db_path()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE; DELETE FROM trace_cursors")
+        .unwrap();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let writer = fixture.storage.memory_db.clone();
+    let write = tokio::spawn(async move {
+        writer
+            .execute(
+                Box::new(move |db| {
+                    entered.send(()).unwrap();
+                    db.execute_batch("BEGIN IMMEDIATE; COMMIT")
+                        .map_err(crate::services::memory::sql::sqlite)
+                }),
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    started.await.unwrap();
+    let snapshot = timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            store.load(sid.clone(), &fixture.token).await.unwrap(),
+            settled
+        );
+        assert_eq!(
+            store.ids(String::new(), &fixture.token).await.unwrap(),
+            ["snapshot"]
+        );
+        let info = store
+            .diagnostics(String::new(), &fixture.token)
+            .await
+            .unwrap();
+        assert_eq!(info.len(), 1);
+        assert_eq!((&*info[0].0, info[0].1), ("snapshot", false));
+        assert!(
+            store
+                .confirm(sid.clone(), settled.clone(), None, None, &fixture.token)
+                .await
+                .unwrap()
+        );
+        assert!(!write.is_finished());
+    })
+    .await;
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    write.await.unwrap().unwrap();
+    snapshot.expect("Trace waited for the Memory writer");
+    fixture.stop().await;
+
+    let reopened = Fixture::open(dir.path(), true).await;
+    assert!(!items(&reopened.search("beryllium").await).is_empty());
+    let index = reopened.index().await;
+    assert_eq!(
+        index.worker.store.load(sid, &reopened.token).await.unwrap(),
+        settled
+    );
+    reopened.stop().await;
+}
+
+#[tokio::test]
 async fn cancellation_waits_for_admitted_real_sqlite_commit_and_recovers_uncertain_ack() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::open(dir.path(), true).await;
@@ -1305,9 +1378,13 @@ async fn cancellation_waits_for_admitted_real_sqlite_commit_and_recovers_uncerta
         arrived: Notify::new(),
         release: Semaphore::new(0),
     });
-    let (memory, handle) = open_memory_with_handle(config(true), db.clone())
-        .await
-        .unwrap();
+    let (memory, handle) = open_memory_with_handle(
+        config(true),
+        db.clone(),
+        fixture.storage.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     let index = handle
         .history_index(
             fixture.storage.history.clone(),
@@ -1382,7 +1459,9 @@ async fn unsupported_shadow_schema_is_rejected_before_mutating_existing_bytes() 
     drop(connection);
     let bytes = fs::read(&path).unwrap();
     let db = crate::services::memory::tests::FileDb::open(&path);
-    let (memory, _) = open_memory_with_handle(config(true), db).await.unwrap();
+    let (memory, _) = open_memory_with_handle(config(true), db.clone(), db)
+        .await
+        .unwrap();
     let error = memory
         .port
         .query(Document::new(), &CancellationToken::new())
@@ -1471,9 +1550,13 @@ async fn lost_commit_receipt_is_rechecked_without_double_counting() {
         arrived: Notify::new(),
         release: Semaphore::new(0),
     });
-    let (memory, handle) = open_memory_with_handle(config(true), db.clone())
-        .await
-        .unwrap();
+    let (memory, handle) = open_memory_with_handle(
+        config(true),
+        db.clone(),
+        fixture.storage.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     memory
         .port
         .query(Document::new(), &fixture.token)
@@ -1930,9 +2013,13 @@ async fn partially_committed_batch_retries_or_reports_real_drain_failure() {
             arrived: Notify::new(),
             release: Semaphore::new(0),
         });
-        let (memory, handle) = open_memory_with_handle(config(true), db.clone())
-            .await
-            .unwrap();
+        let (memory, handle) = open_memory_with_handle(
+            config(true),
+            db.clone(),
+            fixture.storage.memory_reads.clone(),
+        )
+        .await
+        .unwrap();
         let index = handle
             .history_index(
                 fixture.storage.history.clone(),
