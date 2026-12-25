@@ -17,7 +17,7 @@ use super::{
     error,
     history::{self, History, HistoryCut},
     invalid,
-    live::{Live, State, event},
+    live::{Live, State, Stats, event},
     metadata::{object, sort_time, status_name, str_field, tag_meta, tags},
     native::InstalledControl,
 };
@@ -225,13 +225,13 @@ pub(super) struct Snapshot {
     status: SessionStatus,
     started: Option<String>,
     asks: Vec<String>,
-    assistant: Option<Arc<super::live::AssistantDraft>>,
+    assistant: Option<Arc<Event>>,
     reasoning: super::live::StreamText,
     text: super::live::StreamText,
     uncommitted_tools: Vec<(Arc<str>, super::live::ToolDraft)>,
     timings: Document,
     pending: Vec<Arc<Document>>,
-    stats: Arc<Document>,
+    stats: Stats,
     pub(super) usage: Document,
 }
 
@@ -436,10 +436,27 @@ impl Snapshot {
     }
 
     fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
-        let assistant = self.assistant.as_ref().map(|draft| {
-            object(json!({"role":"assistant", "content_blocks":draft.event.fields.get("content_blocks"),
-                "ts":draft.event.fields.get("ts")}))
-        }).filter(|draft| !represented_in_history(draft, chain));
+        let assistant_tools: HashSet<_> = self
+            .assistant
+            .as_ref()
+            .and_then(|draft| draft.fields.get("content_blocks"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+            .filter_map(|block| block.get("id").and_then(Value::as_str))
+            .collect();
+        let assistant = self
+            .assistant
+            .as_ref()
+            .filter(|_| !assistant_tools.is_empty())
+            .map(|draft| {
+                object(
+                    json!({"role":"assistant", "content_blocks":draft.fields.get("content_blocks"),
+                "ts":draft.fields.get("ts")}),
+                )
+            })
+            .filter(|draft| !represented_in_history(draft, chain));
         let mut message = assistant.as_ref().map(|draft| {
             let mut message = history::message(draft);
             message.shift_remove("ts");
@@ -453,16 +470,7 @@ impl Snapshot {
         });
         let mut pending = Vec::new();
         for (call, tool) in &self.uncommitted_tools {
-            if message
-                .as_ref()
-                .and_then(|draft| draft.get("tool_calls"))
-                .and_then(Value::as_array)
-                .is_some_and(|calls| {
-                    calls
-                        .iter()
-                        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(call))
-                })
-            {
+            if assistant_tools.contains(call.as_ref()) {
                 continue;
             }
             let arguments = tool.arguments().cloned().or_else(|| {
@@ -605,7 +613,7 @@ impl Snapshot {
             .history
             .chain_at(self.tip.as_deref(), false, self.cut, cancel)?;
         let stats = stats_for_chain(&chain);
-        self.stats = Arc::new(stats.clone());
+        self.stats = stats.clone().into();
         Ok(stats)
     }
 

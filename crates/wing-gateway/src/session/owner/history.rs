@@ -468,15 +468,24 @@ impl ObservedLog {
                 .iter()
                 .filter(|row| str_field(row, "type") == Some("user_message_accepted"))
                 .filter_map(|row| str_field(row, "origin_request_id"));
-            state.steering
-                && !state.preparing.is_empty()
-                && accepted.eq(state.preparing.iter().map(String::as_str))
+            state
+                .steer_batch
+                .as_ref()
+                .filter(|_| {
+                    !state.preparing.is_empty()
+                        && accepted.eq(state.preparing.iter().map(String::as_str))
+                })
+                .map(|batch| batch.id)
         };
         let note_rejection = |err: &crate::boundary::GatewayError| {
-            if steer && err.kind != ErrorKind::WriteUncertain {
+            if let Some(id) = steer
+                && err.kind != ErrorKind::WriteUncertain
+            {
                 let mut state = state.lock().unwrap();
-                if state.steering && !state.fenced {
-                    state.steer_rejection = Some((err.kind, err.detail.clone()));
+                if !state.fenced
+                    && let Some(batch) = state.steer_batch.as_mut().filter(|batch| batch.id == id)
+                {
+                    batch.rejection = Some((err.kind, err.detail.clone()));
                 }
             }
         };
@@ -554,7 +563,7 @@ impl ObservedLog {
         if let Err(err) = outcome {
             note_rejection(&err);
             // A rejected steer may requeue these inputs for a later physical attempt.
-            if !steer || err.kind == ErrorKind::WriteUncertain {
+            if steer.is_none() || err.kind == ErrorKind::WriteUncertain {
                 for write in wake_writes {
                     write.retain();
                 }

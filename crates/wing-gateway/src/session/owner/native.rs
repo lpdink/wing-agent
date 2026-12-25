@@ -491,7 +491,7 @@ impl Hydration {
             state.tip.clone_from(tip);
         }
         if let Some(stats) = &self.stats {
-            state.stats = Arc::new(stats.clone());
+            state.stats = stats.clone().into();
         }
     }
 }
@@ -706,7 +706,7 @@ impl Owner {
             state.draft_reset = reset;
         }
         state.clear_stream();
-        state.stats = Arc::new(stats(&cut.stats));
+        state.stats = stats(&cut.stats).into();
         live.bus.refresh(
             &Audience::Session,
             &state,
@@ -755,7 +755,7 @@ impl HistoryOwner for Owner {
         if !Self::during_open(id, |opening| opening.stats = Some(stats(value)))
             && let Ok(live) = self.live(id)
         {
-            live.state.lock().unwrap().stats = Arc::new(stats(value));
+            live.state.lock().unwrap().stats = stats(value).into();
         }
     }
 
