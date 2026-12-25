@@ -21,7 +21,7 @@ use crate::boundary::{
 
 use crate::storage::{Storage, database::reclaim_main};
 
-use super::{ErrorSignal, Metrics, Ops, cancelled};
+use super::{ErrorSignal, Metrics, Ops};
 
 const DAY: Duration = Duration::from_secs(86_400);
 const SECOND: Duration = Duration::from_secs(1);
@@ -200,23 +200,11 @@ impl Maintenance {
     }
 
     async fn advance_rollup(&self, cancel: &CancellationToken) -> Result<()> {
-        let ops = self.ops.clone();
-        crate::platform::default_executor::run(cancel, move |active| async move {
-            loop {
-                cancelled(&active)?;
-                match ops.rollup.advance(16, &active).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => tokio::task::yield_now().await,
-                    Err(error) => {
-                        if !active.is_cancelled() {
-                            ops.metrics.error(ErrorSignal::UsageRollupFailed);
-                        }
-                        return Err(error);
-                    }
-                }
+        self.ops.rollup.rebuild(cancel).await.inspect_err(|_| {
+            if !cancel.is_cancelled() {
+                self.ops.metrics.error(ErrorSignal::UsageRollupFailed);
             }
         })
-        .await
     }
 }
 

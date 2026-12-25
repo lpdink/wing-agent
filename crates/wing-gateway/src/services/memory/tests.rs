@@ -859,6 +859,59 @@ async fn oversized_page_integers_follow_base_validation_without_touching_sqlite(
 }
 
 #[tokio::test]
+async fn accepted_memory_read_survives_caller_cancellation_and_drains() {
+    use crate::platform::default_executor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::storage::database::open(dir.path().to_path_buf(), CancellationToken::new())
+        .await
+        .unwrap();
+    let (managed, handle) = open_memory_with_handle(
+        trace_config(false),
+        db.memory.clone(),
+        db.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
+    let memory = handle.0;
+    let cancel = CancellationToken::new();
+    memory.ensure_ready(&cancel).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..default_executor::workers() {
+        held.push(default_executor::borrow(&cancel).await.unwrap());
+    }
+    let query = |connection: &mut Connection, _| {
+        assert!(connection.is_readonly("main").unwrap());
+        connection
+            .query_row("SELECT count(*) FROM memory_documents", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(sql::sqlite)
+    };
+    let accepted = memory
+        .admit(cancel.clone(), "query", false, query)
+        .await
+        .unwrap();
+    cancel.cancel();
+    assert_eq!(
+        memory
+            .admit(cancel, "query", false, query)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    let shutdown = managed.shutdown.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+    drop(held.pop().unwrap());
+    assert_eq!(accepted.await.unwrap().unwrap(), 0);
+    shutdown.await.unwrap();
+    drop(held);
+    db.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn http_disconnect_cancels_an_entered_memory_sqlite_snapshot() {
     use tokio::{io::AsyncWriteExt, sync::oneshot, time::timeout};
 
