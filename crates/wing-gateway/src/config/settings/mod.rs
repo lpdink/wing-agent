@@ -58,7 +58,7 @@ impl ConfigService {
         mut transaction: reload::Transaction,
     ) -> Result<SetResponse> {
         let path = self.config_path.clone();
-        let outcome = blocking(move || save::save(&path, request)).await?;
+        let outcome = blocking((), move || save::save(&path, request)).await?;
         let (effective, change, backup_path, mut warnings) = match outcome {
             save::Outcome::Rejected(receipt) => return Ok(receipt),
             save::Outcome::Saved {

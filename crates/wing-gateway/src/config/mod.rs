@@ -25,7 +25,7 @@ use crate::{
         Document, ErrorKind, GatewayError, Result,
         config::{ConfigSnapshot, ConfigSource, Paths},
     },
-    platform::{DEFAULT_HOST, DEFAULT_PORT},
+    platform::{DEFAULT_HOST, DEFAULT_PORT, blocking as native},
 };
 
 pub use catalog::Problem;
@@ -189,7 +189,7 @@ impl ReloadReport {
 }
 
 pub async fn boot() -> Result<Boot> {
-    blocking(|| {
+    blocking((), || {
         let cwd = env::current_dir()
             .map_err(|error| io_failure("resolve the gateway working directory", &error))?;
         let home = input::home_dir()
@@ -393,10 +393,9 @@ impl ConfigService {
         let task = {
             let _state = self.state.read().map_err(|_| state_error())?;
             reload::check_stop(&self.control.stop)?;
-            self.control.tasks.spawn_blocking(job)
+            blocking(self.control.tasks.token(), job)
         };
         task.await
-            .map_err(|_| GatewayError::new(ErrorKind::Internal, "configuration worker failed"))?
     }
 }
 
@@ -423,12 +422,19 @@ fn setup_detail(problems: &[Problem]) -> String {
     detail
 }
 
-async fn blocking<T: Send + 'static>(
+// Serial transactions already hold their own task lifetime while awaiting their I/O.
+fn blocking<T: Send + 'static>(
+    lifetime: impl Send + 'static,
     job: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(job)
-        .await
-        .map_err(|_| GatewayError::new(ErrorKind::Internal, "configuration worker failed"))?
+) -> impl Future<Output = Result<T>> {
+    let task = native::spawn(lifetime, job);
+    async move {
+        task.await.map_err(|error| GatewayError {
+            kind: ErrorKind::Internal,
+            detail: format!("configuration worker failed: {error}"),
+            source: Some(error.into()),
+        })?
+    }
 }
 
 struct Disk {

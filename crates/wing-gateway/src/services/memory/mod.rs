@@ -331,15 +331,53 @@ impl Memory {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
+        if writing {
+            Self::execute_on(self.db.as_ref(), cancel, true, job).await
+        } else {
+            self.read_admitted(cancel, move |conn, _| job(conn)).await
+        }
+    }
+
+    async fn read_admitted<T: Send + 'static>(
+        &self,
+        observer: &CancellationToken,
+        job: impl FnOnce(&mut Connection, CancellationToken) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let reads = self.reads.clone();
+        let observer = observer.clone();
+        // Admission owns the queue entry. Only cancellation after handoff interrupts SQLite.
+        crate::platform::default_executor::run(&CancellationToken::new(), move |_| async move {
+            let mut active = observer.child_token();
+            if active.is_cancelled() {
+                active = CancellationToken::new();
+            }
+            let in_sql = active.clone();
+            Self::execute_on(reads.as_ref(), &active, false, move |conn| {
+                job(conn, in_sql)
+            })
+            .await
+        })
+        .await
+    }
+
+    async fn execute_on<T: Send + 'static>(
+        database: &dyn Database,
+        cancel: &CancellationToken,
+        writing: bool,
+        job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let (send, receive) = oneshot::channel();
         let before_start = cancel.clone();
         let started = Arc::new(AtomicBool::new(false));
         let job_started = Arc::clone(&started);
         // The writer owns accepted jobs through COMMIT after the caller goes away.
-        let (database, admission) = if writing {
-            (&self.db, CancellationToken::new())
+        let admission = if writing {
+            CancellationToken::new()
         } else {
-            (&self.reads, cancel.clone())
+            cancel.clone()
         };
         database
             .execute(
@@ -422,7 +460,12 @@ impl Memory {
         }
         let owner = Arc::clone(self);
         Ok(self.jobs.spawn(async move {
-            owner.ensure_ready(&cancel).await.map_err(|error| {
+            let ready = if writing {
+                cancel.clone()
+            } else {
+                CancellationToken::new()
+            };
+            owner.ensure_ready(&ready).await.map_err(|error| {
                 report_failure(operation, "schema", &error);
                 if error.kind == ErrorKind::WriteUncertain {
                     unavailable()
@@ -430,11 +473,15 @@ impl Memory {
                     error
                 }
             })?;
-            let in_sql = cancel.clone();
-            owner
-                .execute(&cancel, writing, move |conn| work(conn, in_sql))
-                .await
-                .inspect_err(|error| report_failure(operation, "execute", error))
+            let result = if writing {
+                let in_sql = cancel.clone();
+                owner
+                    .execute(&cancel, true, move |conn| work(conn, in_sql))
+                    .await
+            } else {
+                owner.read_admitted(&cancel, work).await
+            };
+            result.inspect_err(|error| report_failure(operation, "execute", error))
         }))
     }
 }

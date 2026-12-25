@@ -631,7 +631,8 @@ impl ConfigService {
         self.serial(move |service, mut transaction| async move {
             let path = service.config_path.clone();
             check_stop(&service.control.stop)?;
-            let (value, fingerprint, publish_commit) = match blocking(move || write(&path)).await? {
+            let saved = blocking((), move || write(&path)).await?;
+            let (value, fingerprint, publish_commit) = match saved {
                 SettingsWrite::Unchanged(value) => {
                     return Ok(SettingsActivation {
                         value,
@@ -709,7 +710,7 @@ impl ConfigService {
             .read()
             .map_err(|_| state_error())?
             .settings_revision;
-        let read = blocking(move || Ok(read_effective(&path, revision.as_deref()))).await?;
+        let read = blocking((), move || Ok(read_effective(&path, revision.as_deref()))).await?;
         match read {
             Ok((effective, fingerprint)) => {
                 let activation = self
@@ -789,7 +790,7 @@ impl ConfigService {
             return Ok(());
         };
         let path = self.config_path.clone();
-        blocking(move || {
+        blocking((), move || {
             let actual = config_fingerprint(&path)
                 .map_err(|error| io_failure("verify the saved configuration revision", &error))?;
             if actual != expected {
@@ -813,7 +814,7 @@ impl ConfigService {
     ) -> Result<()> {
         let auth = Arc::new(AuthPolicy::from_effective(&effective)?);
         let (cwd, home) = (self.cwd.clone(), self.home.clone());
-        let (snapshot, command_result) = blocking(move || {
+        let (snapshot, command_result) = blocking((), move || {
             let (commands, result) = match load_commands(&effective, &cwd, &home) {
                 Ok(commands) => (commands, Ok(None)),
                 Err(error) => (Commands::default(), Err(error)),
@@ -1031,7 +1032,7 @@ impl ConfigService {
                 generation,
             } => {
                 let (cwd, home) = (self.cwd.clone(), self.home.clone());
-                match blocking(move || {
+                match blocking((), move || {
                     let commands = load_commands(&effective, &cwd, &home)?;
                     Ok(Arc::new(Snapshot::new(effective, commands, generation)))
                 })

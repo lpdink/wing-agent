@@ -29,18 +29,19 @@ const COLUMNS: &str = "ts,ts_ms,fp,purpose,model,prompt,cached,expected,ref_fp,v
     fork_kind,fork_index,fork_label,fork_segments_affected,fork_tokens_lost,\
     fork_sha_before,fork_sha_after,fork_ref_ts,fork_src_path,fork_src_mtime,fork_src_size";
 
+#[derive(Clone)]
 pub(super) struct Ledger {
     db: Arc<dyn Database>,
-    writers: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    writers: Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>,
 }
 
-struct Writer<'a> {
-    ledger: &'a Ledger,
+struct Writer {
+    ledger: Ledger,
     sid: String,
     mutex: Arc<AsyncMutex<()>>,
 }
 
-impl Drop for Writer<'_> {
+impl Drop for Writer {
     fn drop(&mut self) {
         let mut writers = self
             .ledger
@@ -64,7 +65,73 @@ impl CacheLedger for Ledger {
             return Ok(None);
         }
         let writer = self.writer(&observation.session_id);
+        let ordered = writer.lock(cancel).await?;
+        let ledger = self.clone();
+        crate::platform::default_executor::run(cancel, move |active| async move {
+            let _writer = writer;
+            let _ordered = ordered;
+            ledger.record_inner(observation, &active).await
+        })
+        .await
+    }
+
+    async fn report(
+        &self,
+        session_id: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Document> {
+        let sid = session_id.to_owned();
+        let ledger = self.clone();
+        crate::platform::default_executor::run(cancel, move |active| async move {
+            ledger.report_inner(&sid, limit, &active).await
+        })
+        .await
+    }
+
+    async fn clear(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
+        let writer = self.writer(session_id);
         let _gate = writer.lock(cancel).await?;
+        let sid = session_id.to_owned();
+        self.job(cancel, move |conn| {
+            transaction(conn, |tx| {
+                tx.execute("DELETE FROM cache_call WHERE session_id=?", [&sid])?;
+                tx.execute("DELETE FROM cache_head WHERE session_id=?", [&sid])?;
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+impl Writer {
+    async fn lock(&self, cancel: &CancellationToken) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(super::cancelled()),
+            guard = self.mutex.clone().lock_owned() => Ok(guard),
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    crate::platform::blocking::spawn((), task)
+        .await
+        .map_err(|error| GatewayError {
+            kind: ErrorKind::Internal,
+            detail: "cache ledger preparation task failed".into(),
+            source: Some(error.into()),
+        })?
+}
+
+impl Ledger {
+    async fn record_inner(
+        &self,
+        observation: CacheObservation,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Document>> {
         let prepared = blocking(move || prepare(observation)).await?;
         let sid = prepared.data.session_id.clone();
         let hashes = prepared.prefixes.clone();
@@ -95,8 +162,7 @@ impl CacheLedger for Ledger {
         })
         .await
     }
-
-    async fn report(
+    async fn report_inner(
         &self,
         session_id: &str,
         limit: usize,
@@ -122,48 +188,14 @@ impl CacheLedger for Ledger {
         }
     }
 
-    async fn clear(&self, session_id: &str, cancel: &CancellationToken) -> Result<()> {
-        let writer = self.writer(session_id);
-        let _gate = writer.lock(cancel).await?;
-        let sid = session_id.to_owned();
-        self.job(cancel, move |conn| {
-            transaction(conn, |tx| {
-                tx.execute("DELETE FROM cache_call WHERE session_id=?", [&sid])?;
-                tx.execute("DELETE FROM cache_head WHERE session_id=?", [&sid])?;
-                Ok(())
-            })
-        })
-        .await
-    }
-}
-
-impl Writer<'_> {
-    async fn lock(&self, cancel: &CancellationToken) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(super::cancelled()),
-            guard = self.mutex.lock() => Ok(guard),
-        }
-    }
-}
-
-async fn blocking<T: Send + 'static>(
-    task: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(task).await.map_err(|_| {
-        GatewayError::new(ErrorKind::Internal, "cache ledger preparation task failed")
-    })?
-}
-
-impl Ledger {
     pub(super) fn new(db: Arc<dyn Database>) -> Self {
         Self {
             db,
-            writers: Mutex::new(HashMap::new()),
+            writers: Arc::default(),
         }
     }
 
-    fn writer(&self, sid: &str) -> Writer<'_> {
+    fn writer(&self, sid: &str) -> Writer {
         let mut writers = self.writers.lock().expect("cache ledger writers lock");
         let entry = writers.entry(sid.into()).or_default();
         let mutex = entry.upgrade().unwrap_or_else(|| {
@@ -172,7 +204,7 @@ impl Ledger {
             mutex
         });
         Writer {
-            ledger: self,
+            ledger: self.clone(),
             sid: sid.into(),
             mutex,
         }

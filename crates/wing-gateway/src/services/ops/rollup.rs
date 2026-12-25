@@ -125,14 +125,37 @@ impl Rollup {
         }
     }
 
-    /// Uses short, interruptible pages. Readers can use audit until the final built marker commits.
+    pub(super) async fn rebuild(&self, cancel: &CancellationToken) -> Result<()> {
+        let mut cursor = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return cancelled(cancel),
+            cursor = self.cursor.lock() => cursor,
+        };
+        let _work = crate::platform::default_executor::borrow(cancel).await?;
+        while !self.advance_pages(&mut cursor, 16, cancel).await? {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub async fn advance(&self, budget: usize, cancel: &CancellationToken) -> Result<bool> {
         let Ok(mut cursor) = self.cursor.try_lock() else {
             return Ok(false);
         };
+        self.advance_pages(&mut cursor, budget, cancel).await
+    }
+
+    /// Uses short, interruptible pages. Readers can use audit until the final built marker commits.
+    async fn advance_pages(
+        &self,
+        cursor: &mut Cursor,
+        budget: usize,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
         for _ in 0..budget {
             cancelled(cancel)?;
-            let prior = std::mem::take(&mut *cursor);
+            let prior = std::mem::take(cursor);
             let accepted = cancel.clone();
             *cursor = query(self.database.as_ref(), cancel, move |conn| {
                 cancelled(&accepted)?;

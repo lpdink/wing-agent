@@ -585,35 +585,31 @@ async fn cancellation_before_start_and_after_commit_drains_in_flight_database_wo
 }
 
 #[tokio::test]
-async fn concurrent_memory_calls_enter_storage_and_confirmation_failure_is_uncertain() {
+async fn shared_read_workers_wait_without_rejecting_and_write_confirmation_is_uncertain() {
     let tmp = tempfile::tempdir().unwrap();
-    let db = FileDb::open(&tmp.path().join("memory.db"));
-    let managed = open(Arc::clone(&db), false).await;
+    let path = tmp.path().join("memory.db");
+    let db = FileDb::open(&path);
+    let reads = FileDb::open(&path);
+    let managed = open_memory(trace_config(false), db.clone(), reads.clone())
+        .await
+        .unwrap();
     let cancel = CancellationToken::new();
     managed.port.query(Document::new(), &cancel).await.unwrap();
     let before = Gate::new();
-    db.before.lock().unwrap().replace(Arc::clone(&before));
+    reads.before.lock().unwrap().replace(Arc::clone(&before));
     let mut tasks = tokio::task::JoinSet::new();
-    const PREVIOUS_CAPACITY: u32 = 32;
+    let workers = crate::platform::default_executor::workers();
+    const PREVIOUS_CAPACITY: usize = 32;
     for _ in 0..PREVIOUS_CAPACITY {
         let port = Arc::clone(&managed.port);
         tasks.spawn(async move { port.query(Document::new(), &CancellationToken::new()).await });
     }
-    before.arrived(PREVIOUS_CAPACITY).await;
+    before.arrived(u32::try_from(workers).unwrap()).await;
     let router = routes(Arc::clone(&managed.port));
     let extra = tokio::spawn({
         let router = router.clone();
         async move { send(&router, "POST", "/api/memory/list", Some(json!({}))).await }
     });
-    before.arrived(1).await;
-    db.before.lock().unwrap().take();
-    before.release.add_permits(PREVIOUS_CAPACITY as usize + 1);
-    let (status, response) = extra.await.unwrap();
-    assert_eq!(status, 200);
-    assert_eq!(response["items"], json!([]));
-    while let Some(outcome) = tasks.join_next().await {
-        outcome.unwrap().unwrap();
-    }
     db.fail_confirmation.store(true, Ordering::Relaxed);
     let (status, response) = send(
         &router,
@@ -628,6 +624,16 @@ async fn concurrent_memory_calls_enter_storage_and_confirmation_failure_is_uncer
         json!({"error":"memory_write_unconfirmed",
         "detail":"Memory create could not be confirmed. The write may have committed. Check by ID or search before retrying."})
     );
+    assert!(!extra.is_finished());
+    assert_eq!(before.arrived.available_permits(), 0);
+    reads.before.lock().unwrap().take();
+    before.release.add_permits(PREVIOUS_CAPACITY + 1);
+    let (status, response) = extra.await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(response["items"][0]["summary"], "confirmed later");
+    while let Some(outcome) = tasks.join_next().await {
+        outcome.unwrap().unwrap();
+    }
     let page = managed.port.query(Document::new(), &cancel).await.unwrap();
     assert_eq!(page["items"][0]["summary"], "confirmed later");
     managed.shutdown.shutdown().await.unwrap();
@@ -850,6 +856,59 @@ async fn oversized_page_integers_follow_base_validation_without_touching_sqlite(
             .all(|(_, reads, hits)| *reads == 0 && *hits == 0)
     );
     memory.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn accepted_memory_read_survives_caller_cancellation_and_drains() {
+    use crate::platform::default_executor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::storage::database::open(dir.path().to_path_buf(), CancellationToken::new())
+        .await
+        .unwrap();
+    let (managed, handle) = open_memory_with_handle(
+        trace_config(false),
+        db.memory.clone(),
+        db.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
+    let memory = handle.0;
+    let cancel = CancellationToken::new();
+    memory.ensure_ready(&cancel).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..default_executor::workers() {
+        held.push(default_executor::borrow(&cancel).await.unwrap());
+    }
+    let query = |connection: &mut Connection, _| {
+        assert!(connection.is_readonly("main").unwrap());
+        connection
+            .query_row("SELECT count(*) FROM memory_documents", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(sql::sqlite)
+    };
+    let accepted = memory
+        .admit(cancel.clone(), "query", false, query)
+        .await
+        .unwrap();
+    cancel.cancel();
+    assert_eq!(
+        memory
+            .admit(cancel, "query", false, query)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    let shutdown = managed.shutdown.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+    drop(held.pop().unwrap());
+    assert_eq!(accepted.await.unwrap().unwrap(), 0);
+    shutdown.await.unwrap();
+    drop(held);
+    db.shutdown.shutdown().await.unwrap();
 }
 
 #[tokio::test]

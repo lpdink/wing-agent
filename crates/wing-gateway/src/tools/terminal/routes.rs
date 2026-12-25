@@ -240,6 +240,9 @@ async fn upgrade(
     let Some(Extension(owner)) = owner else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if let Some(response) = crate::platform::ws::downstream_handshake_rejection(&request) {
+        return response;
+    }
     let Ok(response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
     };

@@ -103,23 +103,28 @@ async fn configuration_and_refresh_commands_serialize_without_a_queue_limit() {
 #[tokio::test]
 async fn shutdown_joins_pending_discovery() {
     let stop = CancellationToken::new();
-    let cancel = CancellationToken::new();
-    let worker_cancel = cancel.clone();
     let (begun, started) = oneshot::channel();
     let (retired, mut finished) = oneshot::channel();
-    let job = tokio::task::spawn_blocking(move || {
-        begun.send(()).unwrap();
-        tokio::runtime::Handle::current().block_on(async {
-            timeout(Duration::from_secs(2), worker_cancel.cancelled())
-                .await
-                .unwrap();
-        });
-        retired.send(()).unwrap();
-        Ok(Vec::new())
+    let job = tokio::spawn({
+        let stop = stop.clone();
+        let runtime = tokio::runtime::Handle::current();
+        async move {
+            run_discovery(&stop, move |worker_cancel| {
+                begun.send(()).unwrap();
+                runtime.block_on(async {
+                    timeout(Duration::from_secs(2), worker_cancel.cancelled())
+                        .await
+                        .unwrap();
+                });
+                retired.send(()).unwrap();
+                Ok(Vec::new())
+            })
+            .await
+        }
     });
     started.await.unwrap();
     stop.cancel();
-    let error = finish_discovery(job, &stop, &cancel).await.err().unwrap();
+    let error = job.await.unwrap().err().unwrap();
     assert_eq!(error.kind, ErrorKind::Unavailable);
     finished.try_recv().unwrap();
 }

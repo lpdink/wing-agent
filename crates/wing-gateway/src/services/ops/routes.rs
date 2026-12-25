@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{
     boundary::{CancellationToken, ErrorKind, GatewayError, config::ConfigSource},
-    platform::blocking,
+    platform::{blocking, default_executor},
     services::Services,
 };
 
@@ -163,10 +163,9 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
             "gateway is in setup mode",
         );
     }
-    let request = match usage::Request::parse(raw) {
+    let request = match usage::Query::parse(raw) {
         Ok(request) => request,
-        Err(usage::QueryError::Semantic(err)) => return gateway_error(err),
-        Err(usage::QueryError::Shape(detail)) => {
+        Err(detail) => {
             return error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation_error",
@@ -176,34 +175,10 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
     };
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
-    let config = match ops.config.snapshot() {
-        Ok(config) => config,
-        Err(err) => return gateway_error(err),
-    };
-    let report = if source.database_ready() == Some(false) {
-        let empty = tokio::task::spawn_blocking(move || usage::empty(request)).await;
-        match empty {
-            Ok(report) => report,
-            Err(err) => return gateway_error(encoding_task_error(err)),
-        }
-    } else {
-        if let Err(err) = ops.audit.wait_for_usage(&cancel).await {
-            return gateway_error(err);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let reader_cancel = cancel.clone();
-        let read = query(ops.usage_reads.as_ref(), &cancel, move |conn| {
-            usage::read_until(conn, reader_cancel, deadline, |conn| {
-                usage::report(conn, request, config.effective())
-            })
-        });
-        let result = tokio::time::timeout_at(deadline.into(), read)
-            .await
-            .unwrap_or_else(|_| Err(usage::read_timeout()));
-        match result {
-            Ok(report) => report,
-            Err(err) => return gateway_error(err),
-        }
+    let report = read_usage(ops.clone(), source.clone(), &cancel, request).await;
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => return gateway_error(error),
     };
     if report.cold {
         ops.rollup.requested.notify_one();
@@ -214,6 +189,55 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
     match encoded {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(err) => gateway_error(err),
+    }
+}
+
+async fn read_usage(
+    ops: Arc<Ops>,
+    source: Arc<dyn MetricsSource>,
+    cancel: &CancellationToken,
+    request: usage::Query,
+) -> crate::boundary::Result<usage::Report> {
+    // Capture the request's config before spawning on the shared executor.
+    let config = ops.config.snapshot();
+    let (timed_out, mut deadline_elapsed) = tokio::sync::oneshot::channel();
+    let work = default_executor::run(cancel, move |active| async move {
+        ops.audit.wait_for_usage(&active).await?;
+        let request = request.validate()?;
+        let config = config?;
+        if source.database_ready() == Some(false) {
+            return Ok(usage::empty(request));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read_cancel = active.child_token();
+        let in_sql = read_cancel.clone();
+        let read = query(ops.usage_reads.as_ref(), &read_cancel, move |conn| {
+            usage::read_until(conn, in_sql, deadline, |conn| {
+                usage::report(conn, request, config.effective())
+            })
+        });
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => result,
+            () = tokio::time::sleep_until(deadline.into()) => {
+                read_cancel.cancel();
+                let _ = timed_out.send(());
+                let _ = read.await;
+                Err(usage::read_timeout())
+            }
+        }
+    });
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        settled = &mut work => settled,
+        result = &mut deadline_elapsed => {
+            if result.is_ok() {
+                Err(usage::read_timeout())
+            } else {
+                work.await
+            }
+        },
     }
 }
 

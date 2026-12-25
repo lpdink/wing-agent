@@ -1,4 +1,5 @@
 pub(crate) mod blocking;
+pub(crate) mod default_executor;
 use std::{
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
