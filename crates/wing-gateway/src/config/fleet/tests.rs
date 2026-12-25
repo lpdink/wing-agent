@@ -404,6 +404,35 @@ async fn reconciles_refreshes_rolls_back_and_cancels_each_host() {
     remote.stop().await;
 }
 
+#[tokio::test]
+async fn late_loss_from_retired_http_target_does_not_close_current_target() {
+    let remote = Server::new(platform::health_router(), CancellationToken::new()).await;
+    let fixture = Sandbox::new("Host working\nHostName synthetic.test\n");
+    let fleet = fixture.fleet(&CancellationToken::new());
+    fleet
+        .reconcile(Some(&config(remote.addr.port())))
+        .await
+        .unwrap();
+    fleet.refresh().await.unwrap();
+    let host = fleet.host("working").unwrap();
+    let retired = host.target().unwrap();
+
+    host.lost(&retired);
+    assert!(retired.stop.is_cancelled());
+    fleet.refresh().await.unwrap();
+    assert!(Arc::ptr_eq(&host, &fleet.host("working").unwrap()));
+    let current = host.target().unwrap();
+    assert!(!Arc::ptr_eq(&current, &retired));
+
+    host.lost(&retired);
+    assert!(Arc::ptr_eq(&current, &host.target().unwrap()));
+    assert!(!current.stop.is_cancelled());
+    fleet.shutdown().await.unwrap();
+    assert!(current.stop.is_cancelled());
+    fixture.reaped();
+    remote.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_http_enters_over_512_across_independent_tunnels() {
     const HOSTS: usize = 6;
