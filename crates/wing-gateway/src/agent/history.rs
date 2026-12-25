@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,7 +11,7 @@ use chrono::{Local, NaiveDateTime};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
 use crate::boundary::{
@@ -132,16 +133,40 @@ pub(super) async fn compute<T: Send + 'static>(
 ) -> Result<T> {
     check_cancel(cancel)?;
     let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-        check_cancel(&cancel)?;
-        job()
-    })
-    .await
-    .map_err(|error| {
-        GatewayError::new(
-            ErrorKind::Internal,
-            format!("agent history job failed: {error}"),
-        )
+    let (reply, result) = oneshot::channel();
+    let span = tracing::Span::current();
+    // History and tool preparation must keep progressing while unrelated blocking I/O is parked.
+    std::thread::Builder::new()
+        .name("wing-agent-history".into())
+        .spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                span.in_scope(|| {
+                    check_cancel(&cancel)?;
+                    job()
+                })
+            }))
+            .unwrap_or_else(|panic| {
+                let detail = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                Err(GatewayError::new(
+                    ErrorKind::Internal,
+                    format!("agent history job failed: {detail}"),
+                ))
+            });
+            let _ = reply.send(outcome);
+        })
+        .map_err(|source| GatewayError {
+            kind: ErrorKind::Unavailable,
+            detail: format!("could not start agent history worker: {source}"),
+            source: Some(source.into()),
+        })?;
+    result.await.map_err(|source| GatewayError {
+        kind: ErrorKind::Internal,
+        detail: "agent history worker lost its result".into(),
+        source: Some(source.into()),
     })?
 }
 

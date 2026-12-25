@@ -4,6 +4,9 @@ mod aside_tests;
 #[path = "parity_tests.rs"]
 mod parity;
 
+#[path = "blocking_tests.rs"]
+mod blocking;
+
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
@@ -316,8 +319,18 @@ impl ConfigSnapshot for Config {
             options: object(json!({"max_retries": self.0["retries"], "max_retry_delay": 0})),
         }))
     }
-    fn template(&self, _: Option<&str>) -> Result<AgentTemplate> {
-        panic!("S3 injects effective settings")
+    fn template(&self, name: Option<&str>) -> Result<AgentTemplate> {
+        assert_eq!(name, Some("agent-pool"));
+        Ok(AgentTemplate {
+            name: "agent-pool".into(),
+            model: settings().model,
+            system_prompt: "system".into(),
+            tool_refs: vec!["AskUserQuestion".into()],
+            skill_patterns: Vec::new(),
+            rule_patterns: Vec::new(),
+            max_turns: None,
+            yolo: Some(true),
+        })
     }
     fn expand_prompt(&self, _: &str, _: &str) -> Option<String> {
         panic!("S3 expands input")

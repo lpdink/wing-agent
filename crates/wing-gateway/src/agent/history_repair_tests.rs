@@ -46,6 +46,38 @@ async fn independent_blocking_history_jobs_start_before_earlier_jobs_release() {
     assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
 }
 
+#[tokio::test]
+async fn history_worker_preserves_os_errors_and_reports_panics() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing");
+    let stop = CancellationToken::new();
+    let failure = compute(&stop, move || {
+        std::fs::File::open(missing).map_err(|source| GatewayError {
+            kind: ErrorKind::NotFound,
+            detail: source.to_string(),
+            source: Some(source.into()),
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::NotFound);
+    assert_eq!(
+        failure
+            .source
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let failure = compute::<()>(&stop, || panic!("failed history projection"))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Internal);
+    assert!(failure.detail.contains("failed history projection"));
+    assert_eq!(compute(&stop, || Ok(42)).await.unwrap(), 42);
+}
+
 #[test]
 fn media_names_stay_explicit_on_live_events_and_optional_on_disk() {
     let item = MediaRef {
