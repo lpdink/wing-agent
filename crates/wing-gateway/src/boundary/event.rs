@@ -328,7 +328,10 @@ mod tests {
         drop(cancelled);
         assert!(futures_util::poll!(std::pin::pin!(late.ready())).is_pending());
         early.ready().await;
+        let same_position = early.clone();
         drop(early);
+        assert!(futures_util::poll!(std::pin::pin!(late.ready())).is_pending());
+        drop(same_position);
         late.ready().await;
     }
 
