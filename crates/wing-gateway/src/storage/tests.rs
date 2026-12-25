@@ -892,6 +892,63 @@ async fn corrupt_input_checkpoint_survives_recovery_and_blocks_writes() {
 }
 
 #[tokio::test]
+async fn pending_aux_write_preserves_deep_extensions_and_cold_recovery_counts() {
+    use crate::provider::token_count::TokenCount;
+    use serde_json::Value;
+
+    let (_root, paths, storage, cancel) = fixture().await;
+    let session = storage.file.claim("deep-pending", &cancel).await.unwrap();
+    let log = storage.file.open_log(&session, &cancel).await.unwrap();
+    let first =
+        serde_json::from_value(json!({"role": "user", "uuid": "start", "content": "anchor"}))
+            .unwrap();
+    log.append(vec![first], &cancel).await.unwrap();
+    let count = TokenCount::integer("18446744073709551617").unwrap();
+    let mut candidate = serde_json::from_value::<Document>(json!({
+        "compact_content": "ready", "start_uuid": "start", "end_uuid": "start",
+        "usage": {"prompt_tokens": count.clone().into_value()},
+    }))
+    .unwrap();
+    let depth = 1500;
+    let tree = (0..depth).fold(json!(42), |tree, _| Value::Array(vec![tree]));
+    candidate.insert("extra".into(), tree);
+    log.write_aux("pending_compact", candidate, &cancel)
+        .await
+        .unwrap();
+    let path = paths.sessions.join("deep-pending/pending_compact.json");
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(bytes.contains(&format!(
+        r#""extra":{}42{}"#,
+        "[".repeat(depth),
+        "]".repeat(depth)
+    )));
+    assert!(bytes.contains(r#""prompt_tokens":18446744073709551617"#));
+    drop(log);
+    storage.shutdown.shutdown().await.unwrap();
+
+    let cold = open(paths, cancel.clone()).await.unwrap();
+    let session = cold
+        .file
+        .resolve("deep-pending", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let log = cold.file.open_log(&session, &cancel).await.unwrap();
+    let data = log
+        .read_aux("pending_compact", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data["compact_content"], "ready");
+    assert_eq!(
+        TokenCount::from_value(&data["usage"]["prompt_tokens"]),
+        Some(count)
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), bytes);
+    cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn disk_aux_metadata_media_and_title_recovery() {
     let (_root, paths, storage, cancel) = fixture().await;
     let session = storage.file.claim("assets", &cancel).await.unwrap();

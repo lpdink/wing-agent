@@ -175,6 +175,49 @@ async fn full_and_filtered_summaries_share_only_the_authoritative_cut() {
 }
 
 #[tokio::test]
+async fn deep_legacy_metadata_updates_keep_the_initial_creation_snapshot() {
+    let (_root, paths, storage, cancel) = fixture().await;
+    let entry = storage.file.claim("deep-metadata", &cancel).await.unwrap();
+    let path = paths.sessions.join("deep-metadata/metadata.json");
+    let tree = format!("{}true{}", "[".repeat(1500), "]".repeat(1500));
+    let original = format!(
+        r#"{{"session_name":"old","creation":{{"created_at":"2024-01-01T00:00:00","workspace":"initial","extra":{tree}}},"ignored":{tree}}}"#
+    );
+    fs::write(&path, &original).unwrap();
+    storage.shutdown.shutdown().await.unwrap();
+
+    let cold = open(paths, cancel.clone()).await.unwrap();
+    let entry = cold
+        .file
+        .resolve(&entry.id, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let previous = cold.file.metadata(&entry, &cancel).await.unwrap().unwrap();
+    assert_eq!(previous["session_name"], "old");
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let mut update = document(json!({"session_name":"new","workspace":"updated"}));
+    let deep = (0..1500).fold(json!(true), |value, _| {
+        serde_json::Value::Array(vec![value])
+    });
+    update.insert("ignored".into(), deep);
+    cold.file
+        .save_metadata(&entry, update, &cancel)
+        .await
+        .unwrap();
+    let saved: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["session_name"], "new");
+    assert_eq!(saved["workspace"], "updated");
+    assert_eq!(
+        saved["creation"],
+        json!({"created_at":"2024-01-01T00:00:00","workspace":"initial"})
+    );
+    assert!(!saved.contains_key("ignored"));
+    assert!(!path.with_file_name(INTENT).exists());
+    cold.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cold_recovery_verifies_both_images_and_preserves_bad_proof() {
     for installed in [false, true] {
         let (_root, paths, storage, cancel) = fixture().await;

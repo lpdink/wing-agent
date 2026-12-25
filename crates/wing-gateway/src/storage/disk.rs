@@ -231,11 +231,11 @@ pub fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-pub fn json_object(path: &Path) -> Result<Option<Document>> {
+pub fn read_metadata(path: &Path) -> Result<Option<Document>> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    match super::json::decode(&bytes)? {
+    match super::json::decode_metadata(&bytes)? {
         Some(data) => Ok(Some(data)),
         None => {
             tracing::warn!(path = %path.display(), "invalid storage JSON object");
@@ -252,7 +252,7 @@ pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document
         .file_name()
         .is_some_and(|name| name == "pending_compact.json")
     {
-        Ok(crate::provider::token_count::decode_pending(&bytes).ok())
+        super::json::decode_pending(&bytes)
     } else {
         super::json::decode(&bytes)
     };
@@ -339,21 +339,21 @@ pub(super) fn clean_atomic_temps(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn write_object(path: &Path, data: &Document) -> Result<()> {
-    atomic_visible(path, &encode_object(path, data)?)
-}
-
-pub(super) fn encode_object(path: &Path, data: &Document) -> Result<Vec<u8>> {
-    super::json::check_depth(data)?;
-    if path
+pub fn write_aux(path: &Path, data: &Document) -> Result<()> {
+    let bytes = if path
         .file_name()
         .is_some_and(|name| name == "pending_compact.json")
     {
-        serde_json::to_vec(&crate::provider::token_count::Pending(data))
+        super::json::encode_pending(data)?
     } else {
-        serde_json::to_vec(data)
-    }
-    .map_err(|_| invalid("cannot encode storage JSON object"))
+        super::json::check_depth(data)?;
+        serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?
+    };
+    atomic_visible(path, &bytes)
+}
+
+pub(super) fn encode_metadata(data: &Document) -> Result<Vec<u8>> {
+    serde_json::to_vec(data).map_err(|_| invalid("cannot encode session metadata"))
 }
 
 /// Persists directory entries after an atomic write or a move.

@@ -233,9 +233,7 @@ pub(super) fn save_first(
     generation: u64,
     data: &Document,
 ) -> Result<()> {
-    crate::storage::json::check_depth(data)?;
-    let bytes = serde_json::to_vec(data)
-        .map_err(|_| disk::invalid("could not encode creation metadata"))?;
+    let bytes = disk::encode_metadata(data)?;
     let receipt = PublicationReceipt::new(id, generation, PublicationKind::Creation, path, &bytes)?;
     receipt.install(path)?;
     state.publication = Some(receipt.clone());
@@ -414,7 +412,7 @@ impl Store {
                         if append::initial_hidden(&path)? { return Ok(None); }
                         super::metadata::settle(&path)?;
                         let metadata = match disk::read_bytes(&path.join(disk::METADATA))? {
-                            Some(bytes) => match crate::storage::json::decode(&bytes) {
+                            Some(bytes) => match crate::storage::json::decode_metadata(&bytes) {
                                 Ok(Some(metadata)) => Some(metadata),
                                 _ => {
                                     tracing::warn!(session_id = %name, "legacy creation has invalid metadata; using available disk evidence");

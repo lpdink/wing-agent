@@ -654,25 +654,23 @@ impl Capability {
     }
 }
 
-async fn save_metadata(
-    cap: &Capability,
-    mut data: Document,
-    cancel: &CancellationToken,
-) -> Result<()> {
+async fn save_metadata(cap: &Capability, data: Document, cancel: &CancellationToken) -> Result<()> {
     let scope = cap.clone();
+    let data = crate::boundary::json::OwnedDocument::from(data);
     cap.run(cancel, true, move |state, path| {
+        let mut data = super::json::metadata_fields(&data);
         data.retain(|_, value| !value.is_null());
         if let Some(path) = path {
             if !scope.staging || state.stage.is_none() {
                 return metadata::save(&scope, state, path, data);
             }
             let target = path.join(METADATA);
-            let previous = disk::json_object(&target)?;
+            let previous = disk::read_metadata(&target)?;
             publication::preserve_creation(previous.as_ref(), &mut data);
             if previous.is_none() && data.is_empty() {
                 return Ok(());
             }
-            disk::write_object(&target, &data)?;
+            disk::atomic_visible(&target, &disk::encode_metadata(&data)?)?;
             disk::sync_directory(path).map_err(write_uncertain)
         } else {
             publication::preserve_creation(state.memory.metadata.as_ref(), &mut data);
@@ -1143,12 +1141,13 @@ impl HistoryLog for Log {
     }
 
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+        let data = crate::boundary::json::OwnedDocument::from(data);
         let name = disk::aux_name(key)?;
         let durable = recovery_aux(key);
         self.write(cancel, move |state, path| match path {
             Some(path) => {
                 state.synced_aux.remove(&name);
-                disk::write_object(&path.join(&name), &data)?;
+                disk::write_aux(&path.join(&name), &data)?;
                 if durable {
                     disk::sync_directory(path).map_err(write_uncertain)?;
                     state.synced_aux.insert(name);
@@ -1156,6 +1155,11 @@ impl HistoryLog for Log {
                 Ok(())
             }
             None => {
+                let data = if name == "pending_compact.json" {
+                    super::json::memory_pending(&data)
+                } else {
+                    data.into_document()
+                };
                 state.memory.aux.insert(name, data);
                 Ok(())
             }

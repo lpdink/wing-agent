@@ -328,7 +328,14 @@ async fn cutback_inspects_deep_history_without_weakening_bad_line_checks() {
         )
     };
     fs::write(&history, row(9986)).unwrap();
+    let metadata = session.join("metadata.json");
+    let pending = session.join("pending_compact.json");
+    fs::write(&metadata, row(1500)).unwrap();
+    fs::write(&pending, row(130)).unwrap();
     assert!(check(&paths).is_ok());
+    fs::write(&pending, br#"{"usage":[0,]}"#).unwrap();
+    refused(&paths, "invalid session document \"pending_compact.json\"");
+    fs::remove_file(&pending).unwrap();
     fs::write(&history, row(40_000)).unwrap();
     refused(&paths, "invalid history line 1");
 }
