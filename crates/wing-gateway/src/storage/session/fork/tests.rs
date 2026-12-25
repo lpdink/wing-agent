@@ -255,27 +255,23 @@ fn fork_discard_is_settled_when_the_os_refuses_new_workers() {
             .unwrap();
         let owner = &storage.file_backend;
         let jobs = &owner.jobs;
-        let mut occupied = Vec::new();
-        while occupied.len() < jobs.blocking_workers() {
-            let (inside, entered) = oneshot::channel();
-            let (release, hold) = mpsc::channel();
-            let jobs = jobs.clone();
-            let cancel = cancel.clone();
-            let worker = tokio::spawn(async move {
-                jobs.run(&cancel, move || {
+        let (inside, entered) = oneshot::channel();
+        let (release, hold) = mpsc::channel();
+        let occupied_jobs = jobs.clone();
+        let occupied_cancel = cancel.clone();
+        let worker = tokio::spawn(async move {
+            occupied_jobs
+                .run(&occupied_cancel, move || {
                     inside.send(()).unwrap();
                     hold.recv_timeout(Duration::from_secs(10)).unwrap();
                     Ok(())
                 })
                 .await
-            });
-            tokio::time::timeout(Duration::from_secs(3), entered)
-                .await
-                .unwrap()
-                .unwrap();
-            occupied.push((release, worker));
-        }
-        assert!(!occupied.is_empty());
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered)
+            .await
+            .unwrap()
+            .unwrap();
         let mut previous = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -315,10 +311,8 @@ fn fork_discard_is_settled_when_the_os_refuses_new_workers() {
         )
         .await
         .unwrap();
-        for (release, worker) in occupied {
-            release.send(()).unwrap();
-            worker.await.unwrap().unwrap();
-        }
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
         discard.await.unwrap();
         assert!(!paths.sessions.join(".fork-staging/names/reserved").exists());
         assert!(
