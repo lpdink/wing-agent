@@ -174,24 +174,23 @@ impl Runtime {
                 .clone()
                 .prepare_model(&self.settings.model, cancel)
                 .await?;
-            let policy = match logical_policy {
-                Some(policy) => policy,
-                None => {
-                    let policy = match lease.retry_policy() {
-                        Some(policy) => policy,
-                        None => {
-                            let configured = self
-                                .factory
-                                .deps
-                                .config
-                                .runtime_provider(&lease.model().provider_name)?;
-                            port.generation_retry_policy(&configured, cancel).await?
-                        }
-                    };
-                    logical_policy = Some(policy);
-                    policy
-                }
-            };
+            if logical_policy.is_none() {
+                let policy = match lease.retry_policy() {
+                    Some(policy) => policy,
+                    None => {
+                        let configured = self
+                            .factory
+                            .deps
+                            .config
+                            .runtime_provider(&lease.model().provider_name)?;
+                        port.generation_retry_policy(&configured, cancel).await?
+                    }
+                };
+                logical_policy = Some(policy);
+            }
+            let policy = logical_policy
+                .as_ref()
+                .expect("logical retry policy installed");
             policy.check_initial()?;
             self.prepare_leased_window(
                 context,
@@ -244,7 +243,7 @@ impl Runtime {
                 ),
                 Generation::MaxTurns => unreachable!("only the retry loop checks the turn limit"),
             };
-            if u64::from(attempt) >= policy.max_retries {
+            if !policy.allows_retry(attempt + 1) {
                 self.discard_terminal_draft(context, provider_attempt).await;
                 if let Some(owner) = &self.compaction.owner {
                     owner.generation_retry(true);
@@ -260,7 +259,7 @@ impl Runtime {
             self.publish_delta(event(
                 context,
                 "notice",
-                retry_fields(problem, attempt + 1, policy.max_retries, delay),
+                retry_fields(problem, attempt + 1, &policy.max_retries, delay),
             ))?;
             if let Some(owner) = &self.compaction.owner {
                 owner.generation_retry(false);
@@ -651,15 +650,23 @@ pub(super) fn transport_retry_fields(notice: &RetryNotice) -> Document {
     retry_fields(
         &notice.detail,
         notice.attempt,
-        notice.max_attempts,
+        &notice.max_attempts,
         notice.delay,
     )
 }
 
-fn retry_fields(problem: &str, attempt: u32, max_attempts: u64, retry_in_s: f64) -> Document {
+fn retry_fields(
+    problem: &str,
+    attempt: u32,
+    max_attempts: &crate::provider::token_count::TokenCount,
+    retry_in_s: f64,
+) -> Document {
     object(json!({
         "level": "warning", "message": format!("{problem} Retrying in {retry_in_s} seconds."),
-        "attempt": attempt, "max_attempts": max_attempts, "retry_in_s": retry_in_s,
+        "attempt": attempt, "max_attempts": max_attempts.clone().into_value(),
+        "retry_in_s": if retry_in_s == f64::NEG_INFINITY { json!("-Infinity") }
+            else if retry_in_s == f64::INFINITY { json!("Infinity") }
+            else { json!(retry_in_s) },
     }))
 }
 

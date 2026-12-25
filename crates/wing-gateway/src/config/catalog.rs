@@ -96,11 +96,18 @@ pub(super) fn project_yaml(
     path: &str,
     problems: &mut Problems,
 ) -> Value {
-    match value {
+    match value.into_node() {
+        YamlValue::RawScalar(text)
+            if schema.is_some_and(|node| node.key == "max_retry_delay")
+                && let Some(value) = super::provider_values::encode_delay(&text) =>
+        {
+            value
+        }
         YamlValue::RawScalar(text)
             if schema.is_some_and(|node| node.kind == Kind::Int && is_wide_field(&node.key))
-                && let Some(value) =
-                    oversized_literal(&schema.expect("integer field").key, &text) =>
+                && let Some(value) = super::extension::decimal(&text).and_then(|decimal| {
+                    oversized_literal(&schema.expect("integer field").key, &decimal)
+                }) =>
         {
             encode_wide(value)
         }
@@ -117,6 +124,9 @@ pub(super) fn project_yaml(
             }
         }
         YamlValue::Scalar(value) => value,
+        YamlValue::List(_) if schema.is_some_and(|node| node.kind != Kind::List) => {
+            Value::Array(Vec::new())
+        }
         YamlValue::List(items) => {
             let element = schema.and_then(|schema| schema.element.as_deref());
             Value::Array(
@@ -139,7 +149,7 @@ pub(super) fn project_yaml(
             )
         }
         YamlValue::Mapping(_)
-            if schema.is_some_and(|node| node.kind == Kind::Int && is_wide_field(&node.key)) =>
+            if schema.is_some_and(|node| !matches!(node.kind, Kind::Object | Kind::Map)) =>
         {
             Value::Object(Document::new())
         }
@@ -156,6 +166,7 @@ pub(super) fn project_yaml(
             }
             Value::Object(projected)
         }
+        YamlValue::Shared(_) => unreachable!("unwrapped YAML node"),
         YamlValue::Mapping(map) => Value::Object(
             map.into_iter()
                 .filter_map(|(key, value)| {
@@ -187,23 +198,39 @@ pub(super) fn project_yaml(
 }
 
 pub(super) fn extension_map(map: &YamlMap) -> Document {
+    project_extensions(map, true)
+}
+
+fn project_extensions(map: &YamlMap, thinking: bool) -> Document {
     let mut projected = Document::new();
     let mut used = std::collections::HashSet::new();
     let mut collisions = std::collections::HashSet::new();
     for (key, value) in map {
-        if let Some(key) = extension_key(key) {
-            if !used.insert(key.clone()) {
-                collisions.insert(key);
-            } else if let Some(value) = extension_json(value) {
-                projected.insert(key, value);
-            }
+        let Some(key) = extension_key(key) else {
+            continue;
+        };
+        if !used.insert(key.clone()) {
+            collisions.insert(key);
+            continue;
+        }
+        let value = if thinking
+            && key == "thinking"
+            && let YamlValue::Mapping(map) = value.get()
+        {
+            let fields = project_extensions(map, false);
+            (fields.len() == map.len()).then_some(Value::Object(fields))
+        } else {
+            super::extension::project(value)
+        };
+        if let Some(value) = value {
+            projected.insert(key, value);
         }
     }
     projected.retain(|key, _| !collisions.contains(key));
     projected
 }
 
-fn extension_key(key: &YamlKey) -> Option<String> {
+pub(super) fn extension_key(key: &YamlKey) -> Option<String> {
     match key {
         YamlKey::Text(key) => Some(key.clone()),
         YamlKey::Scalar { yaml, .. } => {
@@ -211,22 +238,6 @@ fn extension_key(key: &YamlKey) -> Option<String> {
             Some(scalar.to_string())
         }
         YamlKey::Unsupported => None,
-    }
-}
-
-fn extension_json(value: &YamlValue) -> Option<Value> {
-    match value {
-        YamlValue::Scalar(value) => Some(value.clone()),
-        YamlValue::List(items) => items
-            .iter()
-            .map(extension_json)
-            .collect::<Option<Vec<_>>>()
-            .map(Value::Array),
-        YamlValue::Mapping(map) => {
-            let projected = extension_map(map);
-            (projected.len() == map.len()).then_some(Value::Object(projected))
-        }
-        YamlValue::Tagged(..) | YamlValue::RawScalar(_) | YamlValue::Merge => None,
     }
 }
 
@@ -408,6 +419,18 @@ impl Node {
                 }
             }
             Kind::Int => integer(value)?.into(),
+            Kind::Float if self.key == "max_retry_delay" => {
+                let delay = super::provider_values::retry_delay(value)
+                    .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+                    .or_else(|| number(value, false))?;
+                if delay.is_finite() {
+                    delay.into()
+                } else {
+                    super::provider_values::encode_delay(super::provider_values::delay_literal(
+                        delay,
+                    ))?
+                }
+            }
             Kind::Float => number(value, path == "memory.dream_idle_seconds")?.into(),
             Kind::Str | Kind::Secret | Kind::Enum => {
                 let text = value.as_str()?;

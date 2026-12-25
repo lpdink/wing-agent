@@ -87,6 +87,7 @@ type Protocol = crate::boundary::config::ProviderProtocol;
 fn config(url: &str, protocol: Protocol, options: Value) -> Arc<Snap> {
     Arc::new(Snap {
         config: Arc::new(crate::boundary::config::ProviderConfig {
+            extensions_from_catalog: false,
             name: "test-provider".into(),
             protocol,
             base_url: url.into(),

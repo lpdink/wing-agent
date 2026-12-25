@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 
 mod decode;
 
-pub(crate) use decode::{DecodeError, http_text, websocket_text};
+pub(crate) use decode::{DecodeError, NonFinite, http_text, settings_text, websocket_text};
 
 pub(crate) const SOFT_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
@@ -21,6 +21,7 @@ pub(crate) const SOFT_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) enum AsciiJson {
     Compact,
     Spaced,
+    RetryNotice,
 }
 
 impl Formatter for AsciiJson {
@@ -31,7 +32,7 @@ impl Formatter for AsciiJson {
     ) -> io::Result<()> {
         if first {
             Ok(())
-        } else if matches!(self, Self::Spaced) {
+        } else if !matches!(self, Self::Compact) {
             writer.write_all(b", ")
         } else {
             writer.write_all(b",")
@@ -49,8 +50,22 @@ impl Formatter for AsciiJson {
     fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
         writer.write_all(match self {
             Self::Compact => b":",
-            Self::Spaced => b": ",
+            Self::Spaced | Self::RetryNotice => b": ",
         })
+    }
+
+    fn write_raw_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        // The retry event uses CPython's JSON spelling for an overflowing backoff interval.
+        let fragment = match (*self, fragment) {
+            (Self::RetryNotice, "-1e999") => "-Infinity",
+            (Self::RetryNotice, "1e999") => "Infinity",
+            _ => fragment,
+        };
+        writer.write_all(fragment.as_bytes())
     }
 
     fn write_string_fragment<W: Write + ?Sized>(
@@ -60,7 +75,7 @@ impl Formatter for AsciiJson {
     ) -> io::Result<()> {
         let last_literal = match self {
             Self::Compact => '\u{7f}',
-            Self::Spaced => '~',
+            Self::Spaced | Self::RetryNotice => '~',
         };
         if fragment.is_ascii() && (last_literal == '\u{7f}' || !fragment.as_bytes().contains(&127))
         {

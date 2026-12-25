@@ -484,6 +484,7 @@ impl ConfigSnapshot for Config {
     }
     fn provider(&self, name: &str) -> Result<Arc<ProviderConfig>> {
         Ok(Arc::new(ProviderConfig {
+            extensions_from_catalog: false,
             name: name.into(),
             protocol: ProviderProtocol::OpenAi,
             base_url: "http://127.0.0.1".into(),

@@ -1,6 +1,7 @@
 //! Configuration discovery, immutable generations and configuration HTTP routes.
 
 mod catalog;
+pub(crate) mod extension;
 pub mod fleet;
 mod input;
 pub(crate) mod provider_values;
@@ -476,8 +477,8 @@ impl Disk {
             }
             Err(error) => {
                 let location = error
-                    .location()
-                    .map(|p| format!("（第 {} 行，第 {} 列）", p.line(), p.column()))
+                    .location
+                    .map(|(line, column)| format!("（第 {line} 行，第 {column} 列）"))
                     .unwrap_or_default();
                 return Self::failed(
                     BootFailure::ParseError,

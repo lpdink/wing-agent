@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Write};
+use std::{borrow::Cow, collections::HashMap, fmt::Write};
 
 // Locked CPython 3.12.13 uses a 10,000-entry C recursion counter on Linux x86-64.
 // FastAPI/Starlette HTTP uses eight entries; Uvicorn's WS route uses seven, measured at the TCP endpoints.
@@ -29,6 +29,22 @@ pub(crate) fn websocket_text(text: &str) -> Result<Cow<'_, str>> {
         Some(normalized) => Cow::Owned(normalized),
         None => Cow::Borrowed(text),
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NonFinite {
+    NaN,
+    PositiveInfinity,
+    NegativeInfinity,
+}
+
+pub(crate) fn settings_text(bytes: &[u8]) -> Result<(Cow<'_, str>, HashMap<usize, NonFinite>)> {
+    let text = byte_text(bytes)?;
+    let (normalized, tokens) = scan_json(&text, HTTP_CONTAINERS, Some(HashMap::new()))?;
+    Ok((
+        normalized.map_or(text, Cow::Owned),
+        tokens.unwrap_or_default(),
+    ))
 }
 
 fn byte_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
@@ -142,15 +158,27 @@ struct Scanner<'a> {
     stack: Vec<Container>,
     max_depth: usize,
     normalized: Option<(String, usize)>,
+    nonfinite_tokens: Option<HashMap<usize, NonFinite>>,
 }
 
 fn scan(text: &str, max_depth: usize) -> Result<Option<String>> {
+    scan_json(text, max_depth, None).map(|(text, _)| text)
+}
+
+type Scan = (Option<String>, Option<HashMap<usize, NonFinite>>);
+
+fn scan_json(
+    text: &str,
+    max_depth: usize,
+    nonfinite_tokens: Option<HashMap<usize, NonFinite>>,
+) -> Result<Scan> {
     let mut scanner = Scanner {
         text,
         remaining: text.as_bytes(),
         stack: Vec::new(),
         max_depth,
         normalized: None,
+        nonfinite_tokens,
     };
     scanner.value()?;
     while let Some(container) = scanner.stack.last() {
@@ -176,10 +204,13 @@ fn scan(text: &str, max_depth: usize) -> Result<Option<String>> {
     if !scanner.remaining.is_empty() {
         return Err(DecodeError::Syntax);
     }
-    Ok(scanner.normalized.map(|(mut out, last)| {
-        out.push_str(&text[last..]);
-        out
-    }))
+    Ok((
+        scanner.normalized.map(|(mut out, last)| {
+            out.push_str(&text[last..]);
+            out
+        }),
+        scanner.nonfinite_tokens,
+    ))
 }
 
 impl Scanner<'_> {
@@ -228,9 +259,9 @@ impl Scanner<'_> {
             [b'n', ..] => self.expect(b"null"),
             [b't', ..] => self.expect(b"true"),
             [b'f', ..] => self.expect(b"false"),
-            [b'N', ..] => self.nonfinite(b"NaN", "1e999"),
-            [b'I', ..] => self.nonfinite(b"Infinity", "1e999"),
-            [b'-', b'I', ..] => self.nonfinite(b"-Infinity", "-1e999"),
+            [b'N', ..] => self.nonfinite(b"NaN", NonFinite::NaN),
+            [b'I', ..] => self.nonfinite(b"Infinity", NonFinite::PositiveInfinity),
+            [b'-', b'I', ..] => self.nonfinite(b"-Infinity", NonFinite::NegativeInfinity),
             [b'-' | b'0'..=b'9', ..] => self.number(),
             _ => Err(DecodeError::Syntax),
         }
@@ -296,13 +327,23 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn nonfinite(&mut self, literal: &[u8], replacement: &str) -> Result<()> {
+    fn nonfinite(&mut self, literal: &[u8], value: NonFinite) -> Result<()> {
         let start = self.text.len() - self.remaining.len();
         self.expect(literal)?;
         // RawValue accepts an overflowing float token. Finite protocol fields still reject it.
         let (out, last) = self.normalized.get_or_insert_with(|| (String::new(), 0));
         out.push_str(&self.text[*last..start]);
-        out.push_str(replacement);
+        if let Some(tokens) = &mut self.nonfinite_tokens {
+            // Maintain byte offsets for borrowed RawValue tokens in the settings document.
+            tokens.insert(start, value);
+            out.push('0');
+            out.extend(std::iter::repeat_n(' ', literal.len() - 1));
+        } else {
+            out.push_str(match value {
+                NonFinite::NegativeInfinity => "-1e999",
+                _ => "1e999",
+            });
+        }
         *last = start + literal.len();
         Ok(())
     }

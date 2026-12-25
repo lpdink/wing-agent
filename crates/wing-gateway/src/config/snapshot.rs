@@ -73,6 +73,7 @@ impl Snapshot {
                 (
                     name.clone(),
                     Arc::new(ProviderConfig {
+                        extensions_from_catalog: true,
                         name,
                         protocol,
                         base_url,

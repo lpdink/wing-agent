@@ -1,4 +1,7 @@
-use std::fmt::Write;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 use serde_json::Value;
 
@@ -7,7 +10,7 @@ use super::{
         catalog::{Kind, Node, Problem},
         input::{Tag, YamlKey, YamlValue, yaml, yaml_scalar},
     },
-    document::{from_json, unwritable},
+    document::unwritable,
 };
 
 pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem> {
@@ -16,6 +19,8 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
     };
     let mut output = Emitter {
         output: "# wing-agent configuration — $WING_HOME/core/config.yaml\n".into(),
+        repeated: repeated_nodes(value),
+        anchors: HashMap::new(),
     };
     let mut section = None;
     for child in &root.children {
@@ -50,6 +55,27 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
     Ok(bytes)
 }
 
+fn repeated_nodes(root: &YamlValue) -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    let mut repeated = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(value) = pending.pop() {
+        if let Some(id) = value.shared_id()
+            && !seen.insert(id)
+        {
+            repeated.insert(id);
+            continue;
+        }
+        match value.get() {
+            YamlValue::List(items) => pending.extend(items),
+            YamlValue::Mapping(map) => pending.extend(map.values()),
+            YamlValue::Tagged(_, value) => pending.push(value),
+            _ => (),
+        }
+    }
+    repeated
+}
+
 #[derive(Clone, Copy)]
 struct Layout {
     indent: usize,
@@ -78,6 +104,8 @@ impl Layout {
 
 struct Emitter {
     output: String,
+    repeated: HashSet<usize>,
+    anchors: HashMap<usize, usize>,
 }
 
 impl Emitter {
@@ -136,6 +164,28 @@ impl Emitter {
         value: &YamlValue,
         layout: Layout,
     ) -> Result<(), Problem> {
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+            if let Some(id) = value.shared_id().filter(|id| self.repeated.contains(id)) {
+                if let Some(anchor) = self.anchors.get(&id) {
+                    self.line(&format!("{prefix} *id{anchor}"), layout);
+                    return Ok(());
+                }
+                let anchor = self.anchors.len() + 1;
+                self.anchors.insert(id, anchor);
+                self.write_value(&format!("{prefix} &id{anchor}"), node, value.get(), layout)
+            } else {
+                self.write_value(prefix, node, value.get(), layout)
+            }
+        })
+    }
+
+    fn write_value(
+        &mut self,
+        prefix: &str,
+        node: Option<&Node>,
+        value: &YamlValue,
+        layout: Layout,
+    ) -> Result<(), Problem> {
         let body = match value {
             YamlValue::Scalar(Value::String(text)) => quoted(text),
             YamlValue::Scalar(value) => yaml_scalar(value),
@@ -177,7 +227,7 @@ impl Emitter {
                 };
                 return self.value(&format!("{prefix} {tag}"), None, value, layout);
             }
-            YamlValue::Merge => return Err(unwritable()),
+            YamlValue::Merge | YamlValue::Shared(_) => return Err(unwritable()),
         };
         self.line(&format!("{prefix} {body}"), layout);
         Ok(())
@@ -240,7 +290,7 @@ fn default_value(node: &Node) -> Option<YamlValue> {
                 .collect(),
         )),
         Kind::List if node.default.is_null() => Some(YamlValue::List(Vec::new())),
-        _ if !node.default.is_null() => Some(from_json(node.default.clone())),
+        _ if !node.default.is_null() => Some(YamlValue::from_json(node.default.clone())),
         _ => None,
     }
 }

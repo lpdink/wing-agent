@@ -64,7 +64,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
-yaml-edit = { version = "0.3.6", default-features = false }
+unsafe-libyaml = "0.2.11"
 zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]

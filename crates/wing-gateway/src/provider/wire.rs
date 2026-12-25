@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -242,7 +245,7 @@ fn apply_options(
     request: &ModelRequest,
     config: &ProviderConfig,
     anthropic: bool,
-) -> bool {
+) -> (bool, HashSet<String>) {
     let mut extra = config
         .options
         .get("extra_body")
@@ -282,10 +285,14 @@ fn apply_options(
             extra.insert("enable_thinking".into(), json!(enabled));
         }
     }
+    let mut extensions = HashSet::new();
     for (key, value) in extra {
-        body.entry(key).or_insert(value);
+        if let serde_json::map::Entry::Vacant(entry) = body.entry(key) {
+            extensions.insert(entry.key().to_owned());
+            entry.insert(value);
+        }
     }
-    beta
+    (beta, extensions)
 }
 
 pub(super) fn build(
@@ -407,7 +414,7 @@ pub(super) fn build(
     if !anthropic && request.stream {
         body.insert("stream_options".into(), json!({"include_usage":true}));
     }
-    let thinking_beta = apply_options(&mut body, &request, config, anthropic);
+    let (thinking_beta, mut extensions) = apply_options(&mut body, &request, config, anthropic);
     if !anthropic {
         if let Some(effort) = request
             .reasoning_effort
@@ -421,6 +428,7 @@ pub(super) fn build(
             .filter(|effort| !effort.is_empty())
         {
             body.insert("reasoning_effort".into(), json!(effort));
+            extensions.remove("reasoning_effort");
         }
         if explicit
             && let Some(session) = request
@@ -429,6 +437,7 @@ pub(super) fn build(
                 .filter(|session| !session.is_empty())
         {
             body.insert("prompt_cache_key".into(), json!(session));
+            extensions.remove("prompt_cache_key");
         }
     }
     let mut parts = Vec::new();
@@ -454,6 +463,7 @@ pub(super) fn build(
     let message_count = request.snapshot.messages.len() + usize::from(request.tail.is_some());
     let body = serde_json::to_vec(&crate::config::provider_values::ProviderNumbers {
         fields: &body,
+        extensions: config.extensions_from_catalog.then_some(&extensions),
         keys: if anthropic { &["max_tokens"] } else { &[] },
     })
     .map_err(|_| GatewayError::new(ErrorKind::InvalidInput, "could not encode model request"))?;

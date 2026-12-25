@@ -22,7 +22,7 @@ type Members<'a> = IndexMap<String, &'a RawValue>;
 pub struct TokenCount(BigInt);
 
 impl TokenCount {
-    fn integer(raw: &str) -> Option<Self> {
+    pub(crate) fn integer(raw: &str) -> Option<Self> {
         (raw.strip_prefix('-').unwrap_or(raw).len() <= MAX_DIGITS)
             .then(|| Self::decimal(raw))
             .flatten()
@@ -69,6 +69,10 @@ impl TokenCount {
 
     pub(crate) fn from_unsigned(value: u64) -> Self {
         Self(value.into())
+    }
+
+    pub(crate) fn is_negative(&self) -> bool {
+        self.0.sign() == num_bigint::Sign::Minus
     }
 
     pub(crate) fn as_u64(&self) -> Option<u64> {

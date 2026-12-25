@@ -583,7 +583,7 @@ async fn provider_lease_pins_metadata_and_real_transport_across_reload() {
     );
     let lease = provider.lease_model(&bound, &cancel).await.unwrap();
     assert_eq!(lease.view().generation, Some(10));
-    assert_eq!(lease.view().retry_policy.max_retries, 2);
+    assert_eq!(lease.view().retry_policy.max_retries.as_u64().unwrap(), 2);
     assert_eq!(lease.model().model_name, "installed");
     provider
         .prepare_reload(10, 11, replacement, &cancel)
@@ -593,7 +593,7 @@ async fn provider_lease_pins_metadata_and_real_transport_across_reload() {
         .unwrap();
     let fresh = provider.lease_model(&bound, &cancel).await.unwrap();
     assert_eq!(fresh.view().generation, Some(11));
-    assert_eq!(fresh.view().retry_policy.max_retries, 0);
+    assert_eq!(fresh.view().retry_policy.max_retries.as_u64().unwrap(), 0);
     let make = || {
         let mut req = request("installed", vec![]);
         req.model = bound.clone();

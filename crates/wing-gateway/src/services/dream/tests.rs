@@ -123,6 +123,7 @@ fn protocol_config(
     Arc::new(Source(Arc::new(Config {
         effective: doc(json!({"memory":{"dream_idle_seconds":idle}})),
         provider: Arc::new(ProviderConfig {
+            extensions_from_catalog: false,
             name: "dream-test".into(),
             protocol,
             base_url: address,
