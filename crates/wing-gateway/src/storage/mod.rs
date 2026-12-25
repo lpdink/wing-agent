@@ -6,7 +6,9 @@ pub mod database;
 mod disk;
 mod executor;
 mod json;
-pub(crate) use json::current_fork_readable;
+pub(crate) use json::{
+    current_fork_readable, memory_pending as pending_recovery_fields, metadata_fields,
+};
 mod scan;
 mod session;
 mod spill;

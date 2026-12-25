@@ -156,7 +156,7 @@ async fn memory_log_aux_media_and_file_collisions_are_session_local() {
             .read_aux("pending_compact", &cancel)
             .await
             .unwrap(),
-        Some(row("candidate"))
+        Some(row("candidate").into())
     );
     assert_eq!(
         log.write_aux("metadata", row("wrong"), &cancel)
@@ -891,6 +891,111 @@ async fn corrupt_input_checkpoint_survives_recovery_and_blocks_writes() {
     storage.shutdown.shutdown().await.unwrap();
 }
 
+#[test]
+fn cold_aux_preserves_deep_documents_and_fails_closed_on_broken_guards() {
+    use crate::boundary::json::{document_text, history_literal};
+    use serde_json::ser::CompactFormatter;
+
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let directory = tempfile::tempdir().unwrap();
+            for (file, strict, depth) in [("aux.json", false, 1500), ("guard.json", true, 12_000)] {
+                let path = directory.path().join(file);
+                let source = format!(
+                    r#"{{"extension":{}18446744073709551617{},"confirmed_tip":"tip"}}"#,
+                    "[".repeat(depth),
+                    "]".repeat(depth)
+                );
+                fs::write(&path, &source).unwrap();
+                let document = disk::read_aux(&path, true, strict).unwrap().unwrap();
+                let cloned = document.clone();
+                let mut leaf = &cloned["extension"];
+                for _ in 0..depth {
+                    leaf = &leaf[0];
+                }
+                assert_eq!(history_literal(leaf), Some("18446744073709551617"));
+                assert_eq!(document_text(&document, CompactFormatter), source);
+                disk::write_aux(&path, &cloned, strict).unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), source);
+                drop((document, cloned));
+
+                let broken = b"{\"extension\":[0,]}";
+                fs::write(&path, broken).unwrap();
+                if strict {
+                    assert_eq!(
+                        disk::read_aux(&path, true, strict).unwrap_err().kind,
+                        ErrorKind::WriteUncertain
+                    );
+                    assert_eq!(fs::read(&path).unwrap(), broken);
+                } else {
+                    assert!(disk::read_aux(&path, true, strict).unwrap().is_none());
+                    assert!(!path.exists());
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_aux_round_trips_across_file_and_memory_owners() {
+    use crate::boundary::json::copy_document;
+    use serde_json::Value;
+
+    let (_root, paths, storage, cancel) = fixture().await;
+    let mut input = Document::new();
+    input.insert(
+        "tree".into(),
+        (0..1500).fold(json!(42), |value, _| Value::Array(vec![value])),
+    );
+    let input = crate::boundary::json::OwnedDocument::from(input);
+    for (store, id) in [
+        (&storage.file, "aux-owner"),
+        (&storage.memory, "aux-memory"),
+    ] {
+        let session = store.claim(id, &cancel).await.unwrap();
+        let log = store.open_log(&session, &cancel).await.unwrap();
+        let (cold_log, cold_cancel) = (log.clone(), cancel.clone());
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let deep = (0..12_000).fold(Value::Null, |value, _| Value::Array(vec![value]));
+                let data = Document::from_iter([("tree".into(), deep)]);
+                drop(cold_log.write_aux("unpolled", data, &cold_cancel));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(log.read_aux("unpolled", &cancel).await.unwrap().is_none());
+        log.write_aux("opaque", copy_document(&input), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            log.read_aux("opaque", &cancel).await.unwrap().as_ref(),
+            Some(&input)
+        );
+        log.seal().await.unwrap();
+        assert_eq!(
+            log.write_aux("opaque", copy_document(&input), &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Conflict
+        );
+        let next = store.open_log(&session, &cancel).await.unwrap();
+        assert_eq!(
+            next.read_aux("opaque", &cancel).await.unwrap().as_ref(),
+            Some(&input)
+        );
+        next.delete_aux("opaque", &cancel).await.unwrap();
+        assert!(next.read_aux("opaque", &cancel).await.unwrap().is_none());
+    }
+    assert!(!paths.sessions.join("aux-owner/opaque.json").exists());
+    storage.shutdown.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn pending_aux_write_preserves_deep_extensions_and_cold_recovery_counts() {
     use crate::provider::token_count::TokenCount;
@@ -965,7 +1070,7 @@ async fn disk_aux_metadata_media_and_title_recovery() {
         .unwrap();
     assert_eq!(
         log.read_aux("pending_compact", &cancel).await.unwrap(),
-        Some(row("pending"))
+        Some(row("pending").into())
     );
     let aux = paths.sessions.join("assets/pending_compact.json");
     fs::write(&aux, b"corrupted").unwrap();

@@ -738,7 +738,10 @@ async fn metadata_unknown_admission_never_replaces_existing_metadata() {
         .write_aux("other", aux.clone(), token)
         .await
         .unwrap();
-    assert_eq!(live.log.read_aux("other", token).await.unwrap(), Some(aux));
+    assert_eq!(
+        live.log.read_aux("other", token).await.unwrap(),
+        Some(aux.into())
+    );
     live.log.delete_aux("other", token).await.unwrap();
     assert!(live.log.read_aux("other", token).await.unwrap().is_none());
     assert_eq!(

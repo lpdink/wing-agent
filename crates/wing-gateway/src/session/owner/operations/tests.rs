@@ -3273,11 +3273,11 @@ async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
             .read_aux("pending_compact_write", &f.stop)
             .await
             .unwrap(),
-        Some(observed.clone())
+        Some(observed.clone().into())
     );
     assert_eq!(
         base.read_aux("pending_compact", &f.stop).await.unwrap(),
-        Some(previous)
+        Some(previous.into())
     );
     assert_eq!(
         base.read_aux("pending_compact_write", &f.stop)
@@ -3294,7 +3294,7 @@ async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
         base.read_aux("pending_compact_write", &f.stop)
             .await
             .unwrap(),
-        Some(observed)
+        Some(observed.into())
     );
     assert_eq!(
         base.records(f.stop.child_token())
@@ -4161,7 +4161,7 @@ async fn tool_intent_recovery_requires_confirmed_bound_history_and_is_idempotent
     );
     assert_eq!(
         log.read_aux("owner_tool_settings", &f.stop).await.unwrap(),
-        Some(intent.clone())
+        Some(intent.clone().into())
     );
     assert_eq!(recover(false).await.unwrap(), disk);
     assert_eq!(recover(false).await.unwrap(), disk);
@@ -4186,7 +4186,7 @@ async fn tool_intent_recovery_requires_confirmed_bound_history_and_is_idempotent
     );
     assert_eq!(
         log.read_aux("owner_tool_settings", &f.stop).await.unwrap(),
-        Some(intent)
+        Some(intent.into())
     );
     f.storage.shutdown.shutdown().await.unwrap();
 }
@@ -4444,7 +4444,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
         object(json!({"uuid":"final","parent_uuid":root,"role":"user","content":"final"})),
         object(json!({"uuid":"known-event","parent_uuid":"final","role":"event","type":"done"})),
     ];
-    let receive = object(json!({"candidate_uuid":root,"final_uuid":"final"}));
+    let receive = object(json!({"candidate_uuid":root,"final_uuid":"final"})).into();
     for guard in [Some(&receive), None] {
         let indexed = fork::index_source(rows(source.clone()), "current", None, &stop)
             .await
@@ -4485,7 +4485,7 @@ async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy()
     assert!(
         matches!(fork::plan(indexed, Some("known-event"), "current", None, &rejected), Err(err) if err.kind == ErrorKind::HistoryChanged)
     );
-    let broken = object(json!({"candidate_uuid":root,"final_uuid":"previous"}));
+    let broken = object(json!({"candidate_uuid":root,"final_uuid":"previous"})).into();
     let indexed = fork::index_source(rows(source.clone()), "current", None, &stop)
         .await
         .unwrap();
@@ -4634,7 +4634,7 @@ async fn tool_intent_requires_one_valid_binding_before_metadata_can_advance() {
     assert_eq!(committed["tools"], json!(["Read"]));
     assert_eq!(committed["tags"], json!(["concurrent"]));
     tracked
-        .write_aux("owner_tool_settings", saved, &f.stop)
+        .write_aux_owned("owner_tool_settings", saved, &f.stop)
         .await
         .unwrap();
     assert_eq!(recover(committed.clone()).await.unwrap(), committed);

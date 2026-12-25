@@ -1,4 +1,4 @@
-use crate::boundary::storage::HistoryRecord;
+use crate::boundary::storage::{CompactionApplyGuard, HistoryRecord};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -203,7 +203,7 @@ async fn index(
 
 fn rejected_compaction(
     rows: &[SourceRow],
-    guard: Option<&Document>,
+    guard: Option<CompactionApplyGuard<'_>>,
     rejected_roots: &HashSet<String>,
 ) -> HashSet<String> {
     let index: HashMap<_, _> = rows
@@ -212,12 +212,7 @@ fn rejected_compaction(
         .filter(|(_, row)| row.readable)
         .filter_map(|(offset, row)| Some((row.id.as_deref()?, (offset, row))))
         .collect();
-    let explicit = guard.and_then(|doc| {
-        Some((
-            str_field(doc, "candidate_uuid")?,
-            str_field(doc, "final_uuid"),
-        ))
-    });
+    let explicit = guard.map(|guard| (guard.candidate, guard.final_row));
     let mut rejected = rejected_roots.clone();
     rejected.extend(
         rows.iter()
@@ -274,9 +269,12 @@ pub(super) fn plan(
     mut source: ForkSource,
     tip: Option<&str>,
     target: &str,
-    guard: Option<&Document>,
+    guard: Option<&crate::boundary::json::OwnedDocument>,
     rejected_roots: &HashSet<String>,
 ) -> Result<ForkPlan> {
+    let guard = guard
+        .map(|guard| CompactionApplyGuard::read(guard))
+        .transpose()?;
     let rejected = rejected_compaction(&source.rows, guard, rejected_roots);
     let (end, draft) = if target == "current" {
         let end = tip

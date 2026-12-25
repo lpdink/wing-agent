@@ -21,7 +21,7 @@ use crate::boundary::{
     message::RequestContext,
     model::{ContentBlock, ModelContent, ModelMessage, ToolCall},
     provider::Usage,
-    storage::{HistoryLog, MediaRef},
+    storage::{CompactionApplyGuard, HistoryLog, MediaRef},
 };
 
 use super::{
@@ -646,19 +646,20 @@ impl History {
 
     fn active(
         mut self,
-        apply_guard: Option<Document>,
+        apply_guard: Option<crate::boundary::json::OwnedDocument>,
         cancel: &CancellationToken,
     ) -> Result<Hydrated> {
+        let apply_guard = apply_guard
+            .as_deref()
+            .map(CompactionApplyGuard::read)
+            .transpose()?;
         let mut compactions = HashSet::new();
         let mut incomplete = HashSet::new();
         for (id, record) in &self.records {
             check_cancel(cancel)?;
             if let Some(uuid) = record.compact_candidate {
-                let boundary = match apply_guard
-                    .as_ref()
-                    .filter(|guard| string(guard, "candidate_uuid") == Some(id))
-                {
-                    Some(guard) => string(guard, "final_uuid"),
+                let boundary = match apply_guard.filter(|guard| guard.candidate == id) {
+                    Some(guard) => guard.final_row,
                     None => record.boundary.as_deref(),
                 };
                 if let Some(tail) = boundary

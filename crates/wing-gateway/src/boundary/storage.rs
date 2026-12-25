@@ -2,9 +2,10 @@ use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
-use super::{CancellationToken, Document, Result, ResultStream};
+use super::{CancellationToken, Document, Result, ResultStream, json::OwnedDocument};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MediaRef {
@@ -64,6 +65,30 @@ pub trait SpillStore: Send + Sync {
 /// Write-ahead input checkpoint retained only while a batch or earlier input is unresolved.
 pub(crate) const INBOX_CHECKPOINT: &str = "owner_inbox";
 
+#[derive(Clone, Copy)]
+pub(crate) struct CompactionApplyGuard<'a> {
+    pub candidate: &'a str,
+    pub final_row: Option<&'a str>,
+}
+
+impl<'a> CompactionApplyGuard<'a> {
+    pub(crate) fn read(document: &'a Document) -> Result<Self> {
+        let string = |key| document.get(key).and_then(serde_json::Value::as_str);
+        let candidate = string("candidate_uuid")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                super::GatewayError::new(
+                    super::ErrorKind::WriteUncertain,
+                    "invalid compaction apply guard",
+                )
+            })?;
+        Ok(Self {
+            candidate,
+            final_row: string("final_uuid"),
+        })
+    }
+}
+
 #[async_trait]
 pub trait HistoryLog: Send + Sync {
     /// Streams object records in disk order, with bounded read-ahead.
@@ -90,8 +115,26 @@ pub trait HistoryLog: Send + Sync {
         records: Vec<HistoryRecord>,
         cancel: &CancellationToken,
     ) -> Result<()>;
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>>;
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()>;
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedDocument>>;
+
+    fn write_aux<'a>(
+        &'a self,
+        key: &'a str,
+        data: Document,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.write_aux_owned(key, data.into(), cancel)
+    }
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()>;
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()>;
 
     /// Rejects future writes through this handle and waits for outstanding writes to settle.

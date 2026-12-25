@@ -542,10 +542,19 @@ impl HistoryLog for GeneratedHistory {
     ) -> Result<()> {
         unreachable!("read-only history")
     }
-    async fn read_aux(&self, _: &str, _: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        _: &str,
+        _: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         Ok(None)
     }
-    async fn write_aux(&self, _: &str, _: Document, _: &CancellationToken) -> Result<()> {
+    async fn write_aux_owned(
+        &self,
+        _: &str,
+        _: crate::boundary::json::OwnedDocument,
+        _: &CancellationToken,
+    ) -> Result<()> {
         unreachable!("read-only history")
     }
     async fn delete_aux(&self, _: &str, _: &CancellationToken) -> Result<()> {

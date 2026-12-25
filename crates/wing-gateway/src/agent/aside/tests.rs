@@ -368,11 +368,20 @@ impl HistoryLog for HydrationGate {
     ) -> Result<()> {
         self.history.append_records(records, cancel).await
     }
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         self.history.read_aux(key, cancel).await
     }
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        self.history.write_aux(key, data, cancel).await
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.history.write_aux_owned(key, data, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
         self.history.delete_aux(key, cancel).await

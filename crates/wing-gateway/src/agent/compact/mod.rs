@@ -351,9 +351,13 @@ impl Compaction {
     }
 }
 
-async fn decode_candidate(data: Document, cancel: &CancellationToken) -> Result<Option<Candidate>> {
+async fn decode_candidate(
+    data: crate::boundary::json::OwnedDocument,
+    cancel: &CancellationToken,
+) -> Result<Option<Candidate>> {
     history::compute(cancel, move || {
-        Ok(Candidate::deserialize(Value::Object(data))
+        let fields = crate::storage::pending_recovery_fields(&data);
+        Ok(Candidate::deserialize(Value::Object(fields))
             .ok()
             .filter(Candidate::stable_fields))
     })
