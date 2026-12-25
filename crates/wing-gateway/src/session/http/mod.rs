@@ -16,7 +16,7 @@ pub(crate) mod history_wire;
 mod list;
 pub(crate) mod replay;
 mod routes;
-pub(crate) use routes::SOCKET_REBIND;
+pub(crate) use routes::{SOCKET_BIND_CANCEL, SOCKET_REBIND};
 mod wire;
 
 #[cfg(test)]

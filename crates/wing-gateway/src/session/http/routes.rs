@@ -119,6 +119,7 @@ pub(super) async fn send(
 
 tokio::task_local! {
     pub(crate) static SOCKET_REBIND: (u64, bool);
+    pub(crate) static SOCKET_BIND_CANCEL: crate::boundary::CancellationToken;
 }
 
 pub(super) async fn subscribe(
@@ -214,6 +215,7 @@ pub(super) async fn subscribe(
     let jobs = request.jobs.clone();
     #[cfg(test)]
     let before_refresh = state.before_refresh;
+    let bind_cancel = stream_cancel.clone();
     let events = Box::pin(async_stream::stream! {
         let failure = loop {
             let next = tokio::select! {
@@ -274,8 +276,9 @@ pub(super) async fn subscribe(
                 "request cancelled",
             ));
         }
-        if let crate::boundary::event::SessionBinding::Bound(work) =
-            prepared(events, activate).map_err(HttpError::connection)?
+        if let crate::boundary::event::SessionBinding::Bound(work) = SOCKET_BIND_CANCEL
+            .sync_scope(bind_cancel, || prepared(events, activate))
+            .map_err(HttpError::connection)?
         {
             settle = work;
         }

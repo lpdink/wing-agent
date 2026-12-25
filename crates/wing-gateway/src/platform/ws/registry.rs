@@ -314,12 +314,14 @@ impl Registry {
         let SocketSubscription { session_id, events } = subscription;
         let mut bindings = client.subscription_state.lock().unwrap();
         client.check_live(ErrorKind::InvalidInput)?;
+        check_binding_cancel()?;
         let batch = match batch
             .ok_or(AdmissionError::Backlog)
             .and_then(|batch| client.outbox.prepare_initial(batch))
         {
             Ok(batch) => batch,
             Err(AdmissionError::Backlog) => {
+                check_binding_cancel()?;
                 client.stop_locked(&bindings, SLOW);
                 return Ok(SessionBinding::Recycled);
             }
@@ -339,6 +341,12 @@ impl Registry {
             initial,
         })?;
         let (turn, settle) = activate();
+        if turn.is_none()
+            && let Err(error) = check_binding_cancel()
+        {
+            cancel.cancel();
+            return Err(error);
+        }
         let feeds = bindings.sessions.entry(session_id).or_default();
         let batch = if turn.is_none() {
             for (_, previous) in feeds.drain(..) {
@@ -400,6 +408,19 @@ impl Registry {
             .filter(|client| client.key == *key && client.list_token.is_some())
             .ok_or_else(|| GatewayError::new(kind, "client not connected"))
     }
+}
+
+fn check_binding_cancel() -> Result<()> {
+    if crate::session::http::SOCKET_BIND_CANCEL
+        .try_with(CancellationToken::is_cancelled)
+        .unwrap_or_default()
+    {
+        return Err(GatewayError::new(
+            ErrorKind::Conflict,
+            "session subscription superseded",
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -966,6 +987,34 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn a_candidate_cancelled_during_activation_cannot_enqueue_a_prefix() {
+        let registry = Arc::new(Registry::new(Limits::default()));
+        let (lease, mut channels) = registry.reserve(None, false).unwrap();
+        lease.client.activate();
+        let key = lease.client.key.clone();
+        let candidate = CancellationToken::new();
+        let result = crate::session::http::SOCKET_BIND_CANCEL.sync_scope(candidate.clone(), || {
+            registry.commit_session_binding(
+                &key,
+                SocketSubscription {
+                    session_id: "same".into(),
+                    events: Box::pin(futures_util::stream::pending()),
+                },
+                Some(vec![Frames::new(vec!["obsolete prefix".into()])]),
+                Box::new(move || {
+                    candidate.cancel();
+                    (None, None)
+                }),
+            )
+        });
+        assert_eq!(result.err().unwrap().kind, ErrorKind::Conflict);
+        assert!(channels.writes.try_recv().is_err());
+        assert_eq!(lease.client.outbox.pending_bytes(), 0);
+        assert!(channels.streams.try_recv().unwrap().cancel.is_cancelled());
+        assert!(!lease.client.closed.is_cancelled());
+    }
 
     #[test]
     fn terminal_reason_and_subscription_commit_use_the_same_connection_order() {
