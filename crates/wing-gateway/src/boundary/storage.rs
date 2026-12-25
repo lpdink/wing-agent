@@ -2,6 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use super::{CancellationToken, Document, Result, ResultStream, json::OwnedDocument};
@@ -120,8 +121,13 @@ pub trait HistoryLog: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<Option<OwnedDocument>>;
 
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        self.write_aux_owned(key, data.into(), cancel).await
+    fn write_aux<'a>(
+        &'a self,
+        key: &'a str,
+        data: Document,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.write_aux_owned(key, data.into(), cancel)
     }
     async fn write_aux_owned(
         &self,

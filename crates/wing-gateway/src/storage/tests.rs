@@ -957,6 +957,18 @@ async fn ordinary_aux_round_trips_across_file_and_memory_owners() {
     ] {
         let session = store.claim(id, &cancel).await.unwrap();
         let log = store.open_log(&session, &cancel).await.unwrap();
+        let (cold_log, cold_cancel) = (log.clone(), cancel.clone());
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let deep = (0..12_000).fold(Value::Null, |value, _| Value::Array(vec![value]));
+                let data = Document::from_iter([("tree".into(), deep)]);
+                drop(cold_log.write_aux("unpolled", data, &cold_cancel));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(log.read_aux("unpolled", &cancel).await.unwrap().is_none());
         log.write_aux("opaque", copy_document(&input), &cancel)
             .await
             .unwrap();
