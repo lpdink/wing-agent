@@ -2683,6 +2683,111 @@ async fn assert_abandoned_frame(peer: &mut Peer) {
 }
 
 #[tokio::test]
+async fn queued_single_frame_events_give_a_dual_use_peer_a_tool_write_opportunity() {
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(Limits::default(), None, Some(hosts.clone())).await;
+    let (mut peer, _) = gateway.peer("?client_id=tool-1", "user").await;
+    let (mut independent, _) = gateway.peer("?client_id=independent", "user").await;
+    let writer = hosts.attached.lock().unwrap()["tool-1"].clone();
+    let publish = |index: usize| {
+        gateway
+            .registry
+            .publish(
+                Audience::Client("tool-1".into()),
+                record("text", None, index.to_string()),
+            )
+            .unwrap();
+    };
+    for index in 0..16 {
+        publish(index);
+    }
+    let receipt = writer
+        .try_send(remote(
+            "ordinary-load",
+            Instant::now() + WAIT,
+            CancellationToken::new(),
+            json!({}),
+        ))
+        .unwrap();
+    for index in 16..512 {
+        publish(index);
+    }
+    let pending = gateway.registry.metrics().pending_bytes;
+    assert!(pending > 0 && pending < queue::MAX_PENDING_EVENT_BYTES);
+    gateway
+        .registry
+        .publish(
+            Audience::Client("independent".into()),
+            record("text", None, "independent"),
+        )
+        .unwrap();
+    assert_eq!(value(&mut independent).await["content"], "independent");
+
+    let mut seen = 0;
+    loop {
+        let frame = value(&mut peer).await;
+        if frame["type"] == "tool_call_request" {
+            assert_eq!(frame["call_id"], "ordinary-load");
+            break;
+        }
+        assert!(seen < 16, "later ordinary events overtook the queued tool");
+        assert_eq!(frame["content"], seen.to_string());
+        seen += 1;
+    }
+    receipt.await.unwrap().unwrap();
+    peer.send(Message::Text(json!({
+        "type": "tool_call_result", "call_id": "ordinary-load", "result": "ok", "is_error": false,
+    }).to_string().into())).await.unwrap();
+    for index in seen..512 {
+        assert_eq!(value(&mut peer).await["content"], index.to_string());
+    }
+    independent
+        .send(Message::Ping(b"independent".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut independent).await,
+        Message::Pong(b"independent".to_vec().into())
+    );
+    gateway.end().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_publication_turn_releases_ordered_global_and_directed_frames() {
+    let gateway = Harness::start(Limits::default(), None, None).await;
+    let (mut peer, _) = gateway.peer("?client_id=ordered", "user").await;
+    let (mut independent, _) = gateway.peer("?client_id=independent", "user").await;
+    let key = gateway.registry.lookup("ordered").unwrap().key;
+    let cancelled = gateway.registry.socket_order(&key).unwrap().reserve();
+    gateway
+        .registry
+        .publish(Audience::Global, record("text", None, "global"))
+        .unwrap();
+    gateway
+        .registry
+        .publish(
+            Audience::Client("ordered".into()),
+            record("text", None, "directed"),
+        )
+        .unwrap();
+    assert_eq!(value(&mut independent).await["content"], "global");
+    peer.send(Message::Ping(
+        b"still independent of control".to_vec().into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        next(&mut peer).await,
+        Message::Pong(b"still independent of control".to_vec().into())
+    );
+    assert!(gateway.registry.metrics().pending_bytes > 0);
+    drop(cancelled);
+    assert_eq!(value(&mut peer).await["content"], "global");
+    assert_eq!(value(&mut peer).await["content"], "directed");
+    gateway.end().await;
+}
+
+#[tokio::test]
 async fn keepalive_and_tool_dispatch_run_between_frames_after_a_slow_write() {
     let hosts = Arc::new(Hosts::default());
     let gateway = Harness::start(
