@@ -13,12 +13,15 @@ use hyper_util::{
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpStream, lookup_host},
+    net::TcpStream,
     time::{Instant, sleep_until, timeout},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_util::task::TaskTracker;
 use tower::{ServiceExt, service_fn};
 use url::{Host, Url};
+
+use crate::platform::resolve_host;
 
 use super::{
     http_client::{Clocks, Connection, Error},
@@ -137,7 +140,11 @@ impl Connector {
         secrets
     }
 
-    pub(super) async fn open(&self, headers: &HeaderMap) -> Result<Connection, Error> {
+    pub(super) async fn open(
+        &self,
+        headers: &HeaderMap,
+        tracker: &TaskTracker,
+    ) -> Result<Connection, Error> {
         let mut input = Input::default();
         let secure = self.origin.scheme_str() == Some("https");
         let mut io: Box<dyn Socket> = if let Some(proxy) = &self.proxy {
@@ -158,7 +165,7 @@ impl Connector {
                         let host = proxy.uri().host().ok_or(Error::Connect)?;
                         origin_with_port("socks5", &format!("{host}:1080"))?
                     };
-                    let stream = dial(&proxy_dest, self.clocks.connect).await?;
+                    let stream = dial(&proxy_dest, self.clocks.connect, tracker).await?;
                     let mut stream = Some(TokioIo::new(stream));
                     let tcp = service_fn(move |_| {
                         std::future::ready(stream.take().ok_or(Error::Connect))
@@ -172,7 +179,7 @@ impl Connector {
                 }
                 Some("http" | "https") => {
                     let mut io: Box<dyn Socket> =
-                        Box::new(dial(proxy.uri(), self.clocks.connect).await?);
+                        Box::new(dial(proxy.uri(), self.clocks.connect, tracker).await?);
                     if proxy.uri().scheme_str() == Some("https") {
                         io = self.secure(proxy.uri(), io).await?;
                     }
@@ -202,7 +209,7 @@ impl Connector {
                 _ => return Err(Error::Connect),
             }
         } else {
-            Box::new(dial(&self.origin, self.clocks.connect).await?)
+            Box::new(dial(&self.origin, self.clocks.connect, tracker).await?)
         };
         if secure {
             io = self.secure(&self.origin, io).await?;
@@ -357,7 +364,7 @@ fn bypass(target: &Url, rule: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-async fn dial(uri: &Uri, clock: Duration) -> Result<TcpStream, Error> {
+async fn dial(uri: &Uri, clock: Duration, tracker: &TaskTracker) -> Result<TcpStream, Error> {
     let hostname = uri
         .host()
         .ok_or(Error::Connect)?
@@ -371,10 +378,9 @@ async fn dial(uri: &Uri, clock: Duration) -> Result<TcpStream, Error> {
             80
         });
     timeout(clock, async {
-        let mut addresses: Vec<_> = lookup_host((hostname, port))
+        let mut addresses = resolve_host(hostname, port, tracker)
             .await
-            .map_err(Error::Io)?
-            .collect();
+            .map_err(Error::Io)?;
         prefer_families(&mut addresses);
         race_addresses(addresses).await
     })

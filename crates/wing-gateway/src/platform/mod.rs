@@ -1,8 +1,12 @@
 pub(crate) mod blocking;
-use std::io;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+};
 
 use clap::Parser;
-use tokio::net::{TcpListener, TcpSocket, lookup_host};
+use tokio::net::{TcpListener, TcpSocket};
+use tokio_util::task::TaskTracker;
 
 mod health;
 mod http;
@@ -28,13 +32,34 @@ pub struct BindAddress {
     pub port: Option<u16>,
 }
 
+pub(crate) async fn resolve_host(
+    host: &str,
+    port: u16,
+    resolver_jobs: &TaskTracker,
+) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let host = host.to_owned();
+    blocking::spawn(resolver_jobs.token(), move || {
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(Iterator::collect)
+    })
+    .await?
+}
+
 impl BindAddress {
     pub async fn bind(self) -> io::Result<TcpListener> {
+        self.bind_tracked(&TaskTracker::new()).await
+    }
+
+    async fn bind_tracked(self, resolver_jobs: &TaskTracker) -> io::Result<TcpListener> {
         let host = self.host.as_deref().unwrap_or(DEFAULT_HOST);
         let port = self.port.unwrap_or(DEFAULT_PORT);
         let bind = async {
             let mut last_error = None;
-            for addr in lookup_host((host, port)).await? {
+            for addr in resolve_host(host, port, resolver_jobs).await? {
                 let listen = || {
                     let socket = if addr.is_ipv4() {
                         TcpSocket::new_v4()?
@@ -133,6 +158,48 @@ mod tests {
                 .to_string()
                 .contains(&format!("{DEFAULT_HOST}:{port}"))
         );
+    }
+
+    #[test]
+    fn named_bind_enters_the_system_resolver_while_tokio_blocking_is_occupied() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let held = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+            running.await.unwrap();
+            let witness = tokio::task::spawn_blocking(|| ());
+            let bound = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                BindAddress {
+                    host: Some("localhost".into()),
+                    port: Some(0),
+                }
+                .bind(),
+            )
+            .await;
+            let was_queued = !witness.is_finished();
+            release.send(()).unwrap();
+            held.await.unwrap();
+            witness.await.unwrap();
+            assert!(was_queued);
+            assert!(
+                bound
+                    .unwrap()
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .ip()
+                    .is_loopback()
+            );
+        });
     }
 
     #[tokio::test]

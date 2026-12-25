@@ -118,7 +118,7 @@ impl Client {
             Some(conn) => conn,
             None => self
                 .connector
-                .open(headers)
+                .open(headers, tracker)
                 .await
                 .map_err(|error| Error::Setup(Box::new(error)))?,
         };

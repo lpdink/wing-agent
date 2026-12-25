@@ -696,15 +696,23 @@ where
     })
     .await
     .map_err(io::Error::other)??;
-    let bind = BindAddress {
-        host: Some(host.clone()),
-        port: Some(port),
-    }
-    .bind();
-    let listener = tokio::select! {
-        biased;
-        () = stop.cancelled() => return Ok(()),
-        bound = bind => bound?,
+    let resolver_jobs = tokio_util::task::TaskTracker::new();
+    let listener = {
+        let bind = BindAddress {
+            host: Some(host.clone()),
+            port: Some(port),
+        }
+        .bind_tracked(&resolver_jobs);
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            bound = bind => Some(bound?),
+        }
+    };
+    let Some(listener) = listener else {
+        resolver_jobs.close();
+        resolver_jobs.wait().await;
+        return Ok(());
     };
     let listen_addr = listener.local_addr()?;
     let lock = if port == 0 {
