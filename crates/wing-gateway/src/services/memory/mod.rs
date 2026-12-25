@@ -328,6 +328,22 @@ impl Memory {
         writing: bool,
         job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        if !writing {
+            let reads = self.reads.clone();
+            return crate::platform::default_executor::run(cancel, move |active| async move {
+                Self::execute_on(reads.as_ref(), &active, false, job).await
+            })
+            .await;
+        }
+        Self::execute_on(self.db.as_ref(), cancel, true, job).await
+    }
+
+    async fn execute_on<T: Send + 'static>(
+        database: &dyn Database,
+        cancel: &CancellationToken,
+        writing: bool,
+        job: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -336,10 +352,10 @@ impl Memory {
         let started = Arc::new(AtomicBool::new(false));
         let job_started = Arc::clone(&started);
         // The writer owns accepted jobs through COMMIT after the caller goes away.
-        let (database, admission) = if writing {
-            (&self.db, CancellationToken::new())
+        let admission = if writing {
+            CancellationToken::new()
         } else {
-            (&self.reads, cancel.clone())
+            cancel.clone()
         };
         database
             .execute(

@@ -374,9 +374,14 @@ impl Scan {
         ids: &mut Vec<String>,
         changed: &mut bool,
     ) -> Result<()> {
-        let revision = source.directory_version(area, stop).await?;
+        // The Trace drive loop drains active scans on stop.
+        let revision = {
+            let _lease = crate::platform::default_executor::borrow(stop).await?;
+            source.directory_version(area, stop).await?
+        };
         *changed = self.covered.as_ref() != Some(&revision);
         self.status.pending = *changed;
+        let _lease = crate::platform::default_executor::borrow(stop).await?;
         if self.stream.is_none() {
             self.stream = Some(source.sessions(area, stop.clone()).await?);
             self.started.clone_from(&revision);
@@ -840,16 +845,6 @@ fn next_page(ids: &[String]) -> String {
     } else {
         String::new()
     }
-}
-
-async fn blocking<T: Send + 'static>(op: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(op)
-        .await
-        .map_err(|error| GatewayError {
-            kind: ErrorKind::Internal,
-            detail: "trace projection worker failed".into(),
-            source: Some(error.into()),
-        })?
 }
 
 #[cfg(test)]

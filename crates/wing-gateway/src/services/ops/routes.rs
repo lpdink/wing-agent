@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{
     boundary::{CancellationToken, ErrorKind, GatewayError, config::ConfigSource},
-    platform::blocking,
+    platform::{blocking, default_executor},
     services::Services,
 };
 
@@ -181,29 +181,13 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
         Err(err) => return gateway_error(err),
     };
     let report = if source.database_ready() == Some(false) {
-        let empty = tokio::task::spawn_blocking(move || usage::empty(request)).await;
-        match empty {
-            Ok(report) => report,
-            Err(err) => return gateway_error(encoding_task_error(err)),
-        }
+        default_executor::blocking(&cancel, move |_| Ok(usage::empty(request))).await
     } else {
-        if let Err(err) = ops.audit.wait_for_usage(&cancel).await {
-            return gateway_error(err);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let reader_cancel = cancel.clone();
-        let read = query(ops.usage_reads.as_ref(), &cancel, move |conn| {
-            usage::read_until(conn, reader_cancel, deadline, |conn| {
-                usage::report(conn, request, config.effective())
-            })
-        });
-        let result = tokio::time::timeout_at(deadline.into(), read)
-            .await
-            .unwrap_or_else(|_| Err(usage::read_timeout()));
-        match result {
-            Ok(report) => report,
-            Err(err) => return gateway_error(err),
-        }
+        read_usage(ops.clone(), &cancel, request, config).await
+    };
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => return gateway_error(error),
     };
     if report.cold {
         ops.rollup.requested.notify_one();
@@ -214,6 +198,51 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
     match encoded {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(err) => gateway_error(err),
+    }
+}
+
+async fn read_usage(
+    ops: Arc<Ops>,
+    cancel: &CancellationToken,
+    request: usage::Request,
+    config: Arc<dyn crate::boundary::config::ConfigSnapshot>,
+) -> crate::boundary::Result<usage::Report> {
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    let work = default_executor::run(cancel, move |active| async move {
+        ops.audit.wait_for_usage(&active).await?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read_cancel = active.child_token();
+        let in_sql = read_cancel.clone();
+        let read = query(ops.usage_reads.as_ref(), &read_cancel, move |conn| {
+            usage::read_until(conn, in_sql, deadline, |conn| {
+                usage::report(conn, request, config.effective())
+            })
+        });
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => { let _ = reply.send(result); }
+            () = tokio::time::sleep_until(deadline.into()) => {
+                read_cancel.cancel();
+                let _ = reply.send(Err(usage::read_timeout()));
+                let _ = read.await;
+            }
+        }
+        Ok(())
+    });
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        settled = &mut work => {
+            settled?;
+            result.await.map_err(encoding_task_error)?
+        }
+        report = &mut result => match report {
+            Ok(report) => report,
+            Err(_) => {
+                work.await?;
+                Err(GatewayError::new(ErrorKind::Internal, "Usage worker returned without a result"))
+            }
+        },
     }
 }
 

@@ -124,7 +124,11 @@ impl Maintenance {
                 "spill retention storage is not bound",
             )
         })?;
-        let sweep = storage.sweep_spills(stop).await?;
+        let storage = storage.clone();
+        let sweep = crate::platform::default_executor::run(stop, move |active| async move {
+            storage.sweep_spills(&active).await
+        })
+        .await?;
         if sweep.expired != 0 || sweep.evicted != 0 {
             tracing::info!(
                 expired = sweep.expired,
@@ -137,20 +141,23 @@ impl Maintenance {
     }
 
     pub(super) async fn reclaim(&self, stop: &CancellationToken) -> Result<()> {
-        reclaim_main(self.database.as_ref(), stop)
-            .await
-            .inspect_err(|error| {
-                if !(stop.is_cancelled() && error.kind == ErrorKind::Cancelled) {
-                    let signal = if super::sqlite_busy(error)
-                        || error.detail == "wing.db truncate deferred: WAL checkpoint busy"
-                    {
-                        ErrorSignal::DatabaseBusy
-                    } else {
-                        ErrorSignal::DatabaseReclaimFailed
-                    };
-                    self.ops.metrics.error(signal);
-                }
-            })
+        let database = self.database.clone();
+        crate::platform::default_executor::run(stop, move |active| async move {
+            reclaim_main(database.as_ref(), &active).await
+        })
+        .await
+        .inspect_err(|error| {
+            if !(stop.is_cancelled() && error.kind == ErrorKind::Cancelled) {
+                let signal = if super::sqlite_busy(error)
+                    || error.detail == "wing.db truncate deferred: WAL checkpoint busy"
+                {
+                    ErrorSignal::DatabaseBusy
+                } else {
+                    ErrorSignal::DatabaseReclaimFailed
+                };
+                self.ops.metrics.error(signal);
+            }
+        })
     }
 
     async fn reap_terminals(&self, stop: &CancellationToken) {
@@ -173,33 +180,43 @@ impl Maintenance {
     }
 
     async fn backfill_catalog(&self, stop: &CancellationToken) -> Result<usize> {
-        let catalog = &self.ops.catalog;
-        if let Some(storage) = self.storage.get() {
-            return catalog
-                .backfill_from(
-                    Some(storage.as_ref()),
-                    &[storage.file.clone(), storage.memory.clone()],
-                    stop,
-                )
-                .await;
-        }
-        catalog.backfill(&self.stores, stop).await
+        let ops = self.ops.clone();
+        let storage = self.storage.get().cloned();
+        let stores = self.stores.clone();
+        crate::platform::default_executor::run(stop, move |active| async move {
+            if let Some(storage) = storage {
+                return ops
+                    .catalog
+                    .backfill_from(
+                        Some(storage.as_ref()),
+                        &[storage.file.clone(), storage.memory.clone()],
+                        &active,
+                    )
+                    .await;
+            }
+            ops.catalog.backfill(&stores, &active).await
+        })
+        .await
     }
 
     async fn advance_rollup(&self, cancel: &CancellationToken) -> Result<()> {
-        loop {
-            cancelled(cancel)?;
-            match self.ops.rollup.advance(16, cancel).await {
-                Ok(true) => return Ok(()),
-                Ok(false) => tokio::task::yield_now().await,
-                Err(error) => {
-                    if !cancel.is_cancelled() {
-                        self.ops.metrics.error(ErrorSignal::UsageRollupFailed);
+        let ops = self.ops.clone();
+        crate::platform::default_executor::run(cancel, move |active| async move {
+            loop {
+                cancelled(&active)?;
+                match ops.rollup.advance(16, &active).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => tokio::task::yield_now().await,
+                    Err(error) => {
+                        if !active.is_cancelled() {
+                            ops.metrics.error(ErrorSignal::UsageRollupFailed);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             }
-        }
+        })
+        .await
     }
 }
 
@@ -244,7 +261,12 @@ impl Maintenance {
                 "archive-compress",
                 Duration::from_secs(30),
                 Duration::from_secs(60),
-                || self.sessions.compress_archived(&stop)
+                || {
+                    let sessions = self.sessions.clone();
+                    crate::platform::default_executor::run(&stop, move |active| async move {
+                        sessions.compress_archived(&active).await
+                    })
+                }
             ),
             periodic_job(
                 metrics,

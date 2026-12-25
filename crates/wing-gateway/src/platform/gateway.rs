@@ -84,6 +84,7 @@ async fn run_native(address: BindAddress) -> std::result::Result<ShutdownReason,
 async fn assemble(boot: Boot, context: PlatformContext) -> Result<PlatformRoutes> {
     let log = logging::install(&context)?;
     report_nofile();
+    context.register_process_shutdown(super::default_executor::current())?;
     let registry = ws::process_registry();
     context.register_process_shutdown(registry.clone())?;
     let started = context.started;

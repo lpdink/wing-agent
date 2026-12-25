@@ -2955,43 +2955,35 @@ async fn database_queue_timeout_does_not_increment_sqlite_busy() {
     audit.await.unwrap().unwrap();
 }
 
-#[test]
-fn degraded_usage_builds_on_the_shared_worker_while_metrics_can_render() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let source = Arc::new(Live {
-                ready: false,
-                setup: false,
-                core: None,
-            });
-            let router = routes(new_ops(FileDb::empty()), source);
-            let (entered, running) = tokio::sync::oneshot::channel();
-            let (release, finish) = std::sync::mpsc::channel();
-            let holder = tokio::task::spawn_blocking(move || {
-                entered.send(()).unwrap();
-                let _ = finish.recv();
-            });
-            running.await.unwrap();
-            let usage = get(&router, "/api/usage?since=2026-02-01&until=2026-02-02");
-            tokio::pin!(usage);
-            assert!(futures_util::poll!(usage.as_mut()).is_pending());
-            let response = tokio::time::timeout(Duration::from_secs(3), get(&router, "/metrics"))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(futures_util::poll!(usage.as_mut()).is_pending());
-            release.send(()).unwrap();
-            holder.await.unwrap();
-            let response = usage.await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let report: Value = serde_json::from_slice(&body(response).await).unwrap();
-            assert_eq!(report["totals"]["user_messages"], 0);
-            assert_eq!(report["rows"].as_array().unwrap().len(), 2);
-        });
+#[tokio::test]
+async fn degraded_usage_builds_on_the_shared_worker_while_metrics_can_render() {
+    use crate::platform::default_executor;
+
+    let source = Arc::new(Live {
+        ready: false,
+        setup: false,
+        core: None,
+    });
+    let router = routes(new_ops(FileDb::empty()), source);
+    let cancel = CancellationToken::new();
+    let mut holders = Vec::new();
+    for _ in 0..default_executor::workers() {
+        holders.push(default_executor::borrow(&cancel).await.unwrap());
+    }
+    let usage = get(&router, "/api/usage?since=2026-02-01&until=2026-02-02");
+    tokio::pin!(usage);
+    assert!(futures_util::poll!(usage.as_mut()).is_pending());
+    let response = tokio::time::timeout(Duration::from_secs(3), get(&router, "/metrics"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(futures_util::poll!(usage.as_mut()).is_pending());
+    drop(holders);
+    let response = usage.await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(report["totals"]["user_messages"], 0);
+    assert_eq!(report["rows"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
