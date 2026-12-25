@@ -89,7 +89,7 @@ pub struct EventSubscription {
     pub events: ResultStream<Event>,
 }
 
-/// Ordering across active session feeds on one physical socket.
+/// Publication order on one physical socket.
 #[derive(Default)]
 pub struct SocketOrder {
     state: Mutex<OrderState>,
@@ -99,34 +99,55 @@ pub struct SocketOrder {
 #[derive(Default)]
 struct OrderState {
     issued: u64,
-    next: u64,
-    completed: BTreeSet<u64>,
+    inserted: u64,
+    pending: BTreeSet<(u64, u64)>,
 }
 
 pub struct PublicationTurn {
     order: Arc<SocketOrder>,
-    index: u64,
+    position: (u64, u64),
 }
 
 impl SocketOrder {
     pub fn reserve(self: &Arc<Self>) -> PublicationTurn {
         let mut state = self.state.lock().unwrap();
-        let index = state.issued;
-        state.issued = index
+        state.issued = state
+            .issued
             .checked_add(1)
             .expect("socket publication sequence exhausted");
+        let position = (state.issued, 0);
+        state.pending.insert(position);
         PublicationTurn {
             order: self.clone(),
-            index,
+            position,
         }
+    }
+
+    pub(crate) fn last_reserved(&self) -> u64 {
+        self.state.lock().unwrap().issued
     }
 }
 
 impl PublicationTurn {
+    pub(crate) fn reserve_after(&self, predecessor: u64) -> Self {
+        // The initial prefix still owns its turn, so none of the affected writers can have passed it.
+        let mut state = self.order.state.lock().unwrap();
+        state.inserted = state
+            .inserted
+            .checked_add(1)
+            .expect("socket publication sequence exhausted");
+        let position = (self.position.0.max(predecessor), state.inserted);
+        state.pending.insert(position);
+        Self {
+            order: self.order.clone(),
+            position,
+        }
+    }
+
     pub async fn ready(&self) {
         loop {
             let changed = self.order.changed.notified();
-            if self.order.state.lock().unwrap().next == self.index {
+            if self.order.state.lock().unwrap().pending.first() == Some(&self.position) {
                 return;
             }
             changed.await;
@@ -137,16 +158,11 @@ impl PublicationTurn {
 impl Drop for PublicationTurn {
     fn drop(&mut self) {
         let mut state = self.order.state.lock().unwrap();
-        if self.index != state.next {
-            state.completed.insert(self.index);
-            return;
+        let was_first = state.pending.first() == Some(&self.position);
+        state.pending.remove(&self.position);
+        if was_first {
+            self.order.changed.notify_waiters();
         }
-        let mut next = self.index + 1;
-        while state.completed.remove(&next) {
-            next += 1;
-        }
-        state.next = next;
-        self.order.changed.notify_waiters();
     }
 }
 
@@ -327,6 +343,28 @@ mod tests {
         early.ready().await;
         drop(early);
         late.ready().await;
+    }
+
+    #[tokio::test]
+    async fn activated_publications_follow_their_predecessors_across_feeds() {
+        let order = Arc::new(SocketOrder::default());
+        let before_prefix = order.last_reserved();
+        let prefix = order.reserve();
+        let shared = order.reserve();
+        let after_shared = order.last_reserved();
+        let old_only = order.reserve();
+        let after_old_only = order.last_reserved();
+        let global = order.reserve();
+        let opening = prefix.reserve_after(before_prefix);
+        let assistant = prefix.reserve_after(after_shared);
+        let followup = prefix.reserve_after(after_old_only);
+
+        for turn in [
+            prefix, opening, shared, assistant, old_only, followup, global,
+        ] {
+            assert!(futures_util::poll!(std::pin::pin!(turn.ready())).is_ready());
+            drop(turn);
+        }
     }
 
     #[tokio::test]

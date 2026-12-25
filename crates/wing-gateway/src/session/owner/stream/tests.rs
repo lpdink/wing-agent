@@ -142,6 +142,93 @@ async fn blocking_copy_enters_while_two_previous_copies_are_held() {
 use crate::boundary::event::{Audience, Connection, ConnectionKey, EventSink, EventSubscription};
 use tokio::sync::oneshot;
 
+#[tokio::test]
+async fn superseded_activation_leaves_the_live_member_registered() {
+    let hub = Hub::<Publication, Filter>::default();
+    let order = Arc::<SocketOrder>::default();
+    let registry = Arc::new(Receipts::default());
+    let key = ConnectionKey {
+        client_id: "peer".into(),
+        instance: uuid::Uuid::new_v4(),
+    };
+    let subscribe = |generation, replay, cancel| {
+        let socket = SocketFilter::new(key.clone());
+        let route = crate::session::http::SOCKET_REBIND
+            .sync_scope((generation, replay, false), || {
+                Route::new(key.clone(), order.clone(), registry.clone())
+            });
+        let feed = hub
+            .subscribe_selected(
+                Filter {
+                    client_id: key.client_id.clone(),
+                    kinds: None,
+                    socket: Some(socket.clone()),
+                },
+                cancel,
+                Some(route),
+            )
+            .unwrap();
+        (socket, feed)
+    };
+    let (live, mut feed) = subscribe(1, false, CancellationToken::new());
+    assert!(
+        hub.activate_socket(&live, ReplayEligibility::default())
+            .0
+            .is_some()
+    );
+    let replaced = CancellationToken::new();
+    let (older, _older_feed) = subscribe(2, true, replaced.clone());
+    let newer = CancellationToken::new();
+    let (_, newer_feed) = subscribe(3, true, newer.clone());
+    assert!(replaced.is_cancelled());
+    assert!(
+        hub.activate_socket(&older, ReplayEligibility::default())
+            .0
+            .is_none()
+    );
+    newer.cancel();
+    drop(newer_feed);
+    hub.publish(
+        Publication::measure(event(
+            "sid",
+            "r",
+            "text",
+            object(json!({"content":"continues"})),
+            false,
+        )),
+        |_| true,
+    );
+    let (Delivery::Event(value), turn, _, _) = feed.next().await.unwrap().unwrap() else {
+        panic!("expected the old live publication");
+    };
+    assert_eq!(value.fields["content"], "continues");
+    turn.unwrap().ready().await;
+}
+
+#[test]
+fn an_unresolved_old_refresh_cannot_reserve_a_second_copy_during_handoff() {
+    let key = ConnectionKey {
+        client_id: "peer".into(),
+        instance: uuid::Uuid::new_v4(),
+    };
+    let mut route = Route::new(key, Arc::default(), Arc::new(Receipts::default()));
+    let refresh = route.eligibility.refresh();
+    let raw = Arc::new(Publication::measure(event(
+        "sid",
+        "r",
+        "diff_content",
+        object(json!({})),
+        true,
+    )));
+    let mut early = LiveAdmissions::default();
+    let payload = early.prepare(&mut route, &CancellationToken::new(), &raw, true);
+    assert!(!early.needs_encoding());
+    assert!(payload.admission.is_none());
+    assert!(Arc::ptr_eq(&raw, &payload.value));
+    let state = refresh.state.lock().unwrap();
+    assert!(matches!(&*state, Err(observations) if observations.is_empty()));
+}
+
 type Receipt = (Vec<ConnectionKey>, oneshot::Sender<Result<()>>);
 
 #[derive(Default)]

@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
+use futures_util::FutureExt;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
@@ -313,12 +314,14 @@ impl Registry {
         let SocketSubscription { session_id, events } = subscription;
         let mut bindings = client.subscription_state.lock().unwrap();
         client.check_live(ErrorKind::InvalidInput)?;
+        check_binding_cancel()?;
         let batch = match batch
             .ok_or(AdmissionError::Backlog)
             .and_then(|batch| client.outbox.prepare_initial(batch))
         {
             Ok(batch) => batch,
             Err(AdmissionError::Backlog) => {
+                check_binding_cancel()?;
                 client.stop_locked(&bindings, SLOW);
                 return Ok(SessionBinding::Recycled);
             }
@@ -338,6 +341,12 @@ impl Registry {
             initial,
         })?;
         let (turn, settle) = activate();
+        if turn.is_none()
+            && let Err(error) = check_binding_cancel()
+        {
+            cancel.cancel();
+            return Err(error);
+        }
         let feeds = bindings.sessions.entry(session_id).or_default();
         let batch = if turn.is_none() {
             for (_, previous) in feeds.drain(..) {
@@ -401,6 +410,19 @@ impl Registry {
     }
 }
 
+fn check_binding_cancel() -> Result<()> {
+    if crate::session::http::SOCKET_BIND_CANCEL
+        .try_with(CancellationToken::is_cancelled)
+        .unwrap_or_default()
+    {
+        return Err(
+            GatewayError::new(ErrorKind::Conflict, "session subscription superseded")
+                .with_code(crate::session::http::SOCKET_BIND_SUPERSEDED),
+        );
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Shutdown for Registry {
     async fn shutdown(&self) -> Result<()> {
@@ -443,11 +465,18 @@ impl EventSink for Registry {
         if recipients.is_empty() || event.kind == "llm_call_finished" {
             return Ok(());
         }
+        let recipients: Vec<_> = recipients
+            .into_iter()
+            .map(|client| {
+                let turn = client.event_order.reserve();
+                (client, turn)
+            })
+            .collect();
         let payload = Payload::Event(event);
         let frames = event_frames(&payload, self.limits.frame_bytes)?;
         let mut result = Ok(());
-        for client in recipients {
-            if let Err(error) = client.push(frames.clone(), payload.delivery_id(), None) {
+        for (client, turn) in recipients {
+            if let Err(error) = client.publish(turn, frames.clone(), payload.delivery_id()) {
                 result = Err(error);
             }
         }
@@ -697,6 +726,10 @@ struct Bindings {
 }
 
 pub(super) enum Feed {
+    Publication {
+        turn: PublicationTurn,
+        write: Write,
+    },
     Session {
         session_id: String,
         generation: uuid::Uuid,
@@ -847,17 +880,32 @@ impl Client {
             })
     }
 
-    pub(super) fn forward(
+    fn publish(
         &self,
-        cancel: &CancellationToken,
+        turn: PublicationTurn,
         frames: Arc<Frames>,
         delivery: Option<&str>,
     ) -> Result<()> {
-        let state = self.subscription_state.lock().unwrap();
-        if cancel.is_cancelled() {
-            return Ok(());
+        let write = self.reserve_event(&self.closed, frames, delivery)?;
+        if turn.ready().now_or_never().is_some() {
+            return self.admit(&self.closed, write);
         }
-        self.push_locked(&state, frames, delivery, None)
+        self.subscribe(Feed::Publication { turn, write })?;
+        Ok(())
+    }
+
+    pub(super) fn list_turn(
+        &self,
+        generation: u64,
+        cancel: &CancellationToken,
+    ) -> Option<PublicationTurn> {
+        let state = self.subscription_state.lock().unwrap();
+        (generation == state.list_generation && !cancel.is_cancelled())
+            .then(|| self.event_order.reserve())
+    }
+
+    pub(super) fn event_turn(&self) -> PublicationTurn {
+        self.event_order.reserve()
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {
@@ -939,6 +987,34 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+
+    #[test]
+    fn a_candidate_cancelled_during_activation_cannot_enqueue_a_prefix() {
+        let registry = Arc::new(Registry::new(Limits::default()));
+        let (lease, mut channels) = registry.reserve(None, false).unwrap();
+        lease.client.activate();
+        let key = lease.client.key.clone();
+        let candidate = CancellationToken::new();
+        let result = crate::session::http::SOCKET_BIND_CANCEL.sync_scope(candidate.clone(), || {
+            registry.commit_session_binding(
+                &key,
+                SocketSubscription {
+                    session_id: "same".into(),
+                    events: Box::pin(futures_util::stream::pending()),
+                },
+                Some(vec![Frames::new(vec!["obsolete prefix".into()])]),
+                Box::new(move || {
+                    candidate.cancel();
+                    (None, None)
+                }),
+            )
+        });
+        assert_eq!(result.err().unwrap().kind, ErrorKind::Conflict);
+        assert!(channels.writes.try_recv().is_err());
+        assert_eq!(lease.client.outbox.pending_bytes(), 0);
+        assert!(channels.streams.try_recv().unwrap().cancel.is_cancelled());
+        assert!(!lease.client.closed.is_cancelled());
+    }
 
     #[test]
     fn terminal_reason_and_subscription_commit_use_the_same_connection_order() {
