@@ -14,7 +14,7 @@ use crate::boundary::{
     services::{WakeDelivery, WakeSessionState},
 };
 
-use crate::session::wake_write::WakeWrite;
+use crate::{platform::blocking, session::wake_write::WakeWrite};
 
 use super::{
     InFlight, PORT_DEADLINE, Resource, Scope, Signal, SignalKind, SignalSequence, WakeService,
@@ -295,7 +295,7 @@ impl WakeService {
             .event
             .take()
             .expect("new Wake signal contains its event");
-        let content = match tokio::task::spawn_blocking(move || envelope::session(event)).await {
+        let content = match blocking::spawn((), move || envelope::session(event)).await {
             Ok(Ok(rendered)) => rendered,
             Ok(Err(error)) => {
                 tracing::error!(session_id = scope.source, ?error, "wake: incomplete event");
@@ -925,8 +925,7 @@ impl WakeService {
         let spec_text = spec_text.to_owned();
         let ordinal = trigger.count.saturating_add(1);
         let content =
-            tokio::task::spawn_blocking(move || envelope::timer(&spec_text, ordinal, &prompt))
-                .await;
+            blocking::spawn((), move || envelope::timer(&spec_text, ordinal, &prompt)).await;
         match content {
             Ok(content) => {
                 let admission = self.admit_delivery(claim, content).await;
