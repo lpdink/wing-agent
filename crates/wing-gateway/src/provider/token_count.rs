@@ -96,13 +96,6 @@ impl TokenCount {
         }
     }
 
-    pub(crate) fn storage_bytes(value: &Value) -> usize {
-        value
-            .get(EXCESS)
-            .and_then(Value::as_str)
-            .map_or(0, str::len)
-    }
-
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
         if let Some(value) = value.as_u64() {
             return Some(Self::from_unsigned(value));
