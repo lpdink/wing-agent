@@ -23,6 +23,8 @@ use crate::platform::{error_response, gateway_error};
 
 pub use supervisor::Fleet;
 use supervisor::{Host, Target};
+pub(crate) use ws::HandshakeLimits;
+pub use ws::init_websocket_handshake_limits;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FleetHealth {
