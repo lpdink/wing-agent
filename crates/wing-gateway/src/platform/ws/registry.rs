@@ -415,10 +415,10 @@ fn check_binding_cancel() -> Result<()> {
         .try_with(CancellationToken::is_cancelled)
         .unwrap_or_default()
     {
-        return Err(GatewayError::new(
-            ErrorKind::Conflict,
-            "session subscription superseded",
-        ));
+        return Err(
+            GatewayError::new(ErrorKind::Conflict, "session subscription superseded")
+                .with_code(crate::session::http::SOCKET_BIND_SUPERSEDED),
+        );
     }
     Ok(())
 }

@@ -17,6 +17,7 @@ mod list;
 pub(crate) mod replay;
 mod routes;
 pub(crate) use routes::{SOCKET_BIND_CANCEL, SOCKET_REBIND};
+pub(crate) const SOCKET_BIND_SUPERSEDED: &str = "socket_bind_superseded";
 mod wire;
 
 #[cfg(test)]

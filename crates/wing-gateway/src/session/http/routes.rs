@@ -277,9 +277,9 @@ pub(super) async fn subscribe(
             ));
         }
         if let crate::boundary::event::SessionBinding::Bound(work) = SOCKET_BIND_CANCEL
-            .sync_scope(bind_cancel.clone(), || prepared(events, activate))
+            .sync_scope(bind_cancel, || prepared(events, activate))
             .map_err(|error| {
-                if bind_cancel.is_cancelled() {
+                if error.code() == Some(super::SOCKET_BIND_SUPERSEDED) {
                     subscription_cancelled(&connection.closed)
                 } else {
                     HttpError::connection(error)
