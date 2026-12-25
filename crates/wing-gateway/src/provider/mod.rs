@@ -11,6 +11,7 @@ mod transport;
 mod wire;
 
 use std::{
+    io,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -27,6 +28,8 @@ use crate::boundary::{
     provider::{CacheLedger, ModelCall, ModelLease, ModelProvider, ModelRequest, StreamSnapshot},
     storage::Database,
 };
+
+use crate::platform::blocking;
 
 use self::{
     decode::Progress,
@@ -91,9 +94,11 @@ struct SelectedTransport {
 /// Checks the same HTTP transport construction used by prepared reloads. No network request is sent.
 pub async fn validate_transport(config: Arc<ProviderConfig>, preset: &str) -> Result<()> {
     let preset = preset.to_owned();
-    tokio::task::spawn_blocking(move || Transport::prepared(config, &preset, None).map(drop))
-        .await
-        .map_err(|_| GatewayError::new(ErrorKind::Internal, "provider validation task failed"))?
+    blocking::spawn((), move || {
+        Transport::prepared(config, &preset, None).map(drop)
+    })
+    .await
+    .map_err(|error| worker_failed("provider validation task failed", error))?
 }
 
 impl ProviderLease {
@@ -336,16 +341,16 @@ impl Provider {
                 result = async {
                     let streaming = request.stream;
                     let build_transport = transport.clone();
-                    let (request, plan) = tracker.spawn_blocking(move || {
+                    let (request, plan) = blocking::spawn(tracker.token(), move || {
                         let plan = MediaPlan::new(&request, &build_transport, policy);
                         (request, plan)
-                    }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preflight task failed"))?;
+                    }).await.map_err(|error| worker_failed("model request preflight task failed", error))?;
                     let slots = media::load(&request, plan, &call_stop).await;
                     let build_transport = transport.clone();
-                    let payload = tracker.spawn_blocking(move || {
+                    let payload = blocking::spawn(tracker.token(), move || {
                         build_transport.prepare()?;
                         wire::build(request, &build_transport.config, slots)
-                    }).await.map_err(|_| GatewayError::new(ErrorKind::Internal, "model request preparation task failed"))??;
+                    }).await.map_err(|error| worker_failed("model request preparation task failed", error))??;
                     worker_progress.1.get_or_init(|| payload.parts.clone());
                     transport.run(Call { progress: &worker_progress, frames: &sender, payload: &payload, streaming, tracker: &tracker, observation: &observation, acknowledge_retry }).await
                 } => result,
@@ -506,6 +511,12 @@ pub fn is_context_overflow(error: &GatewayError) -> bool {
         .source
         .as_ref()
         .is_some_and(|source| source.is::<transport::ContextOverflow>())
+}
+
+fn worker_failed(detail: &'static str, error: io::Error) -> GatewayError {
+    let mut failure = GatewayError::new(ErrorKind::Internal, detail);
+    failure.source = Some(error.into());
+    failure
 }
 
 fn cancelled() -> GatewayError {

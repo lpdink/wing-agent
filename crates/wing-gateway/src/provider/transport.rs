@@ -19,6 +19,8 @@ use crate::boundary::{
     provider::{ModelFrame, Usage, wait_retry},
 };
 
+use crate::platform::blocking;
+
 use super::{
     CallObservation, FailureClass, ProviderFrame, RetryDelivery, RetryNotice, RetryPolicy,
     decode::{
@@ -26,6 +28,7 @@ use super::{
     },
     observe::{GenerationEvidence, Observation},
     wire::Payload,
+    worker_failed,
 };
 
 mod connector;
@@ -471,15 +474,12 @@ impl Call<'_> {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> AttemptResult<T> {
         let span = tracing::Span::current();
-        self.tracker
-            .spawn_blocking(move || span.in_scope(work))
+        blocking::spawn(self.tracker.token(), move || span.in_scope(work))
             .await
-            .map_err(|_| {
-                Failure::new(
-                    ErrorKind::Internal,
-                    "upstream response decoding task failed",
-                    false,
-                )
+            .map_err(|error| Failure {
+                error: worker_failed("upstream response decoding task failed", error),
+                retry: false,
+                terminal_event: false,
             })
     }
 }
@@ -657,14 +657,6 @@ impl From<GatewayError> for Failure {
 }
 
 impl Failure {
-    fn new(kind: ErrorKind, detail: impl Into<String>, retry: bool) -> Self {
-        Self {
-            error: GatewayError::new(kind, detail),
-            retry,
-            terminal_event: false,
-        }
-    }
-
     fn classified(
         kind: ErrorKind,
         detail: impl Into<String>,
@@ -696,6 +688,12 @@ impl Failure {
     fn transport(error: http_client::Error) -> Self {
         if let Some(stage) = error.timeout_stage() {
             return Self::timeout(stage);
+        }
+        if let http_client::Error::DecodeWorker(error) = error {
+            let mut failure = Self::protocol("upstream content decoding task failed");
+            failure.error.source =
+                Some(anyhow::Error::new(error).context(Classified(FailureClass::StreamError)));
+            return failure;
         }
         if let http_client::Error::Protocol(detail) = &error {
             return Self::protocol(detail);
