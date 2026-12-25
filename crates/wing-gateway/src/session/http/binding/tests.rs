@@ -73,7 +73,8 @@ async fn session_http_retiring_old_stream_preserves_replacement() {
     let next_cancel = next.cancel.clone();
     let next_order = next.order;
     assert!(next.apply("held", true, || Ok(())).unwrap());
-    assert!(old_cancel.is_cancelled());
+    assert!(!old_cancel.is_cancelled());
+    old_cancel.cancel();
     retire_active(
         Arc::downgrade(&bindings),
         "held".to_owned(),

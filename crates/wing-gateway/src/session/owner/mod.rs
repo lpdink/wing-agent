@@ -27,7 +27,10 @@ use tokio_util::task::TaskTracker;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
     agent::{AgentSession, AgentSettings, FeedbackAnswer},
-    event::{Audience, EventSubscription},
+    event::{
+        ActivateSubscription, Audience, ConnectionKey, EventSubscription, SocketEvent, SocketOrder,
+        SocketSubscription,
+    },
     message::{InboundMessage, MessageSender, RequestContext},
     services::{WakeDelivery, WakeSessionState, WakeSessions},
     session::{
@@ -1287,21 +1290,22 @@ impl Sessions {
     async fn subscribe_session(
         &self,
         request: SessionSubscription,
-        socket: Option<crate::boundary::event::ConnectionKey>,
+        socket: Option<(ConnectionKey, Option<Arc<SocketOrder>>)>,
         cancel: CancellationToken,
-    ) -> Result<(EventSubscription, crate::session::api::ActivateSubscription)> {
+    ) -> Result<(SocketSubscription, ActivateSubscription)> {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let socket = socket.map(live::SocketFilter::new);
-            let activate: crate::session::api::ActivateSubscription = {
+            let (socket, order) = socket.map_or((None, None), |(key, order)| {
+                (Some(live::SocketFilter::new(key)), order)
+            });
+            let route = order
+                .zip(socket.as_ref())
+                .map(|(order, binding)| stream::Route::new(binding.key.clone(), order));
+            let activate: ActivateSubscription = {
                 let bus = live.bus.clone();
                 let socket = socket.clone();
-                Box::new(move || {
-                    if let Some(socket) = socket {
-                        bus.subscribers.activate_socket(&socket);
-                    }
-                })
+                Box::new(move || socket.and_then(|socket| bus.subscribers.activate_socket(&socket)))
             };
             let (cut, agent, stream) = {
                 let state = live.state.lock().unwrap();
@@ -1309,13 +1313,14 @@ impl Sessions {
                     return Err(error(ErrorKind::Conflict, "session is closing"));
                 }
                 let agent = projection::tools(&live, &state.settings);
-                let stream = live.bus.subscribers.subscribe(
+                let stream = live.bus.subscribers.subscribe_selected(
                     Filter {
                         client_id: request.client_id,
                         kinds: request.kinds,
                         socket,
                     },
                     cancel.clone(),
+                    route,
                 )?;
                 let cut = if request.replay {
                     projection::Snapshot::capture_replay(&state, &cancel)?
@@ -1345,7 +1350,8 @@ impl Sessions {
             let stream = stream.then(move |item| {
                 let cancel = cancel.clone();
                 async move {
-                    match item? {
+                    let (item, turn) = item?;
+                    let projected = match item {
                         Delivery::Event(event) => {
                             if matches!(
                                 event.kind.as_str(),
@@ -1382,11 +1388,12 @@ impl Sessions {
                             })
                             .await
                         }
-                    }
+                    };
+                    projected.map(|(event, facts)| (event, facts, turn))
                 }
             });
             let stream = stream.filter_map(move |item| {
-                if let Ok((event, facts)) = &item
+                if let Ok((event, facts, _)) = &item
                     && facts.is_none()
                     && event
                         .uuid
@@ -1395,19 +1402,22 @@ impl Sessions {
                 {
                     return ready(None);
                 }
-                ready(Some(item.map(|(event, facts)| {
+                ready(Some(item.map(|(event, facts, turn)| {
                     if let Some(facts) = facts {
                         replayed = facts;
                     }
-                    event
+                    SocketEvent { event, turn }
                 })))
             });
 
             Ok((
-                EventSubscription {
+                SocketSubscription {
                     session_id,
                     events: Box::pin(
-                        futures_util::stream::iter(events.into_iter().map(Ok)).chain(stream),
+                        futures_util::stream::iter(
+                            events.into_iter().map(|event| Ok(event.into())),
+                        )
+                        .chain(stream),
                     ),
                 },
                 activate,
@@ -1694,7 +1704,17 @@ impl SessionPort for Sessions {
     ) -> Result<EventSubscription> {
         self.subscribe_session(request, None, cancel)
             .await
-            .map(|(subscription, _)| subscription)
+            .map(|(subscription, _)| {
+                use futures_util::StreamExt;
+                EventSubscription {
+                    session_id: subscription.session_id,
+                    events: Box::pin(
+                        subscription
+                            .events
+                            .map(|item| item.map(|selected| selected.event)),
+                    ),
+                }
+            })
     }
 }
 

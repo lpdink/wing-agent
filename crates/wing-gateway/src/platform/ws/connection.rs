@@ -25,6 +25,7 @@ use tokio_util::task::TaskTracker;
 use crate::{
     boundary::{
         CancellationToken, Document, ErrorKind, GatewayError, Result,
+        event::{PublicationTurn, SocketEvent},
         message::{InboundMessage, RequestContext},
         tools::ToolHostWriter,
     },
@@ -951,19 +952,70 @@ async fn forward_subscription(
     cpu: Cpu<'_>,
     ordered: &tokio::sync::Mutex<()>,
 ) {
+    let session = match &mut job.feed {
+        Feed::Session {
+            session_id,
+            generation,
+            ..
+        } => Some((session_id.clone(), *generation)),
+        Feed::List { .. } => None,
+    };
+    let cancel = &job.cancel;
+    if let Feed::Session { initial, .. } = &mut job.feed {
+        let start = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            start = initial => start.ok(),
+        };
+        if let Some((turn, batch)) = start
+            && wait_for_turn(cancel, turn.as_ref()).await
+            && batch.is_none_or(|batch| client.admit(cancel, batch).is_ok())
+        {
+            drop(turn);
+            drive_subscription(client, job, cpu, ordered).await;
+        }
+    } else {
+        drive_subscription(client, job, cpu, ordered).await;
+    }
+    if let Some((session_id, generation)) = session {
+        client.retire_session(&session_id, generation);
+    }
+}
+
+async fn wait_for_turn(cancel: &CancellationToken, turn: Option<&PublicationTurn>) -> bool {
+    match turn {
+        Some(turn) => tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            () = turn.ready() => true,
+        },
+        None => !cancel.is_cancelled(),
+    }
+}
+
+async fn drive_subscription(
+    client: &Client,
+    mut job: Subscription,
+    cpu: Cpu<'_>,
+    ordered: &tokio::sync::Mutex<()>,
+) {
     let cancel = &job.cancel;
     let mut worker = Worker::default();
     loop {
         let result = match &mut job.feed {
-            Feed::Session { session_id, events } => {
+            Feed::Session {
+                session_id, events, ..
+            } => {
                 let next = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
                     next = next_feed(events, &mut worker) => next,
                 };
                 match next {
-                    Some(Ok(event)) if event.kind == "llm_call_finished" => continue,
-                    Some(Ok(mut event)) => {
+                    Some(Ok(SocketEvent { event, .. })) if event.kind == "llm_call_finished" => {
+                        continue;
+                    }
+                    Some(Ok(SocketEvent { mut event, turn })) => {
                         if event.session_id.as_ref().is_some_and(|id| id != session_id) {
                             client.fail_subscription(cancel, SUBSCRIPTION_FAILED);
                             return;
@@ -971,23 +1023,34 @@ async fn forward_subscription(
                         if event.session_id.is_none() {
                             event.session_id = Some(session_id.clone());
                         }
-                        forward(
-                            client,
-                            cancel,
-                            Payload::Event(event),
-                            cpu,
-                            ordered,
-                            &mut worker,
-                        )
-                        .await
-                    }
-                    failed => {
-                        if let Some(Err(error)) = failed {
-                            tracing::warn!(kind = ?error.kind, %session_id, "WebSocket subscription failed");
+                        if let Some(turn) = turn {
+                            forward_ordered(
+                                client,
+                                cancel,
+                                Payload::Event(event),
+                                cpu,
+                                &mut worker,
+                                turn,
+                            )
+                            .await
+                        } else {
+                            forward(
+                                client,
+                                cancel,
+                                Payload::Event(event),
+                                cpu,
+                                ordered,
+                                &mut worker,
+                            )
+                            .await
                         }
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(kind = ?error.kind, %session_id, "WebSocket subscription failed");
                         client.fail_subscription(cancel, SUBSCRIPTION_FAILED);
                         return;
                     }
+                    None => return,
                 }
             }
             Feed::List {
@@ -1080,6 +1143,30 @@ async fn next_feed<T>(
     .await
 }
 
+async fn forward_ordered(
+    client: &Client,
+    cancel: &CancellationToken,
+    payload: Payload,
+    cpu: Cpu<'_>,
+    worker: &mut Worker,
+    turn: PublicationTurn,
+) -> Result<()> {
+    let (frames, delivery) = prepare_event(client, cancel, payload, cpu, worker).await?;
+    let admitted = client.reserve_event(cancel, frames, delivery.as_deref())?;
+    let mut ready = std::pin::pin!(turn.ready());
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled()),
+        () = poll_fn(|cx| {
+            let polled = ready.as_mut().poll(cx);
+            if polled.is_pending() {
+                *worker = Worker::default();
+            }
+            polled
+        }) => client.admit(cancel, admitted),
+    }
+}
+
 async fn forward(
     client: &Client,
     cancel: &CancellationToken,
@@ -1094,19 +1181,25 @@ async fn forward(
         () = cancel.cancelled() => return Err(cancelled()),
         order = ordered.lock() => order,
     };
-    match cpu
-        .event(payload, client.frame_bytes(), cancel, Some(worker))
+    let (frames, delivery) = prepare_event(client, cancel, payload, cpu, worker).await?;
+    client.forward(cancel, frames, delivery.as_deref())
+}
+
+async fn prepare_event(
+    client: &Client,
+    cancel: &CancellationToken,
+    payload: Payload,
+    cpu: Cpu<'_>,
+    worker: &mut Worker,
+) -> Result<(Arc<Frames>, Option<String>)> {
+    cpu.event(payload, client.frame_bytes(), cancel, Some(worker))
         .await
-    {
-        Ok((frames, delivery)) => client.forward(cancel, frames, delivery.as_deref()),
-        Err(error) => {
+        .inspect_err(|error| {
             if !cancel.is_cancelled() {
                 tracing::warn!(%error, "WebSocket subscription encoding failed");
                 client.fail_subscription(cancel, SUBSCRIPTION_FAILED);
             }
-            Err(error)
-        }
-    }
+        })
 }
 
 fn list_reset(generation: u64, seq: u64) -> Payload {

@@ -1594,11 +1594,14 @@ async fn invalid_initial_events_fail_and_initial_backlog_recycles_the_accepted_p
         registry
             .clone()
             .prepare_session_binding(key.clone(), "session".into(), initial)
-            .unwrap()(subscription().events),
+            .unwrap()(
+            Box::pin(subscription().events.map(|item| item.map(Into::into))),
+            Box::new(|| None)
+        ),
         Ok(crate::boundary::event::SessionBinding::Recycled)
     ));
     assert!(channels.writes.try_recv().is_err());
-    assert!(channels.streams.try_recv().unwrap().cancel.is_cancelled());
+    assert!(channels.streams.try_recv().is_err());
     assert!(port.lookup("client").is_err());
     assert_eq!(
         port.unbind_list_through(&key, 4).unwrap_err().kind,

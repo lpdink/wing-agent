@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 
 use crate::boundary::{
     CancellationToken, Document, Result, ResultStream,
     config::AgentOverrides,
-    event::{ConnectionKey, ConnectionRegistry, EventSubscription},
+    event::{
+        ActivateSubscription, ConnectionKey, ConnectionRegistry, SocketOrder, SocketSubscription,
+    },
     message::RequestContext,
     session::{SessionPort, SessionStatus, SessionSubscription},
 };
@@ -84,17 +87,24 @@ pub struct SessionListWatch {
     pub changes: ResultStream<SessionListChange>,
 }
 
-pub type ActivateSubscription = Box<dyn FnOnce() + Send>;
-
 #[async_trait]
 pub trait SessionHttp: SessionPort {
     async fn subscribe_socket(
         &self,
         request: SessionSubscription,
         _key: ConnectionKey,
+        _order: Option<Arc<SocketOrder>>,
         cancel: CancellationToken,
-    ) -> Result<(EventSubscription, ActivateSubscription)> {
-        Ok((self.subscribe(request, cancel).await?, Box::new(|| {})))
+    ) -> Result<(SocketSubscription, ActivateSubscription)> {
+        let subscription = self.subscribe(request, cancel).await?;
+        let events = Box::pin(subscription.events.map(|item| item.map(Into::into)));
+        Ok((
+            SocketSubscription {
+                session_id: subscription.session_id,
+                events,
+            },
+            Box::new(|| None),
+        ))
     }
 
     async fn create(

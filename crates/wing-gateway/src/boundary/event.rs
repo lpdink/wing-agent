@@ -1,4 +1,12 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
+
+use futures_util::StreamExt;
+use tokio::sync::Notify;
 
 use super::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
 
@@ -40,9 +48,89 @@ pub struct EventSubscription {
     pub events: ResultStream<Event>,
 }
 
+/// Ordering across active session feeds on one physical socket.
+#[derive(Default)]
+pub struct SocketOrder {
+    state: Mutex<OrderState>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct OrderState {
+    issued: u64,
+    next: u64,
+    completed: BTreeSet<u64>,
+}
+
+pub struct PublicationTurn {
+    order: Arc<SocketOrder>,
+    index: u64,
+}
+
+impl SocketOrder {
+    pub fn reserve(self: &Arc<Self>) -> PublicationTurn {
+        let mut state = self.state.lock().unwrap();
+        let index = state.issued;
+        state.issued = index
+            .checked_add(1)
+            .expect("socket publication sequence exhausted");
+        PublicationTurn {
+            order: self.clone(),
+            index,
+        }
+    }
+}
+
+impl PublicationTurn {
+    pub async fn ready(&self) {
+        loop {
+            let changed = self.order.changed.notified();
+            if self.order.state.lock().unwrap().next == self.index {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Drop for PublicationTurn {
+    fn drop(&mut self) {
+        let mut state = self.order.state.lock().unwrap();
+        if self.index != state.next {
+            state.completed.insert(self.index);
+            return;
+        }
+        let mut next = self.index + 1;
+        while state.completed.remove(&next) {
+            next += 1;
+        }
+        state.next = next;
+        self.order.changed.notify_waiters();
+    }
+}
+
+pub struct SocketEvent {
+    pub event: Event,
+    pub turn: Option<PublicationTurn>,
+}
+
+impl From<Event> for SocketEvent {
+    fn from(event: Event) -> Self {
+        Self { event, turn: None }
+    }
+}
+
+pub struct SocketSubscription {
+    pub session_id: String,
+    pub events: ResultStream<SocketEvent>,
+}
+
+pub type ActivateSubscription = Box<dyn FnOnce() -> Option<PublicationTurn> + Send>;
+
 /// Encoding is complete. Commit rechecks the connection and installs the ordered prefix and feed.
-pub type PreparedSessionBinding =
-    Box<dyn FnOnce(ResultStream<Event>) -> Result<SessionBinding> + Send>;
+pub type PreparedSessionBinding = Box<
+    dyn FnOnce(ResultStream<SocketEvent>, ActivateSubscription) -> Result<SessionBinding> + Send,
+>;
 
 pub enum SessionBinding {
     Bound,
@@ -58,6 +146,9 @@ pub(crate) const DELIVERY_FENCE: &str = "_wing_delivery_fence";
 pub trait ConnectionRegistry: EventSink + 'static {
     fn lookup(&self, client_id: &str) -> Result<Connection>;
     fn authorize_list(&self, client_id: &str, token: &str) -> Result<Connection>;
+    fn socket_order(&self, _key: &ConnectionKey) -> Option<Arc<SocketOrder>> {
+        None
+    }
     /// Atomically binds against this live instance and replaces its previous session stream.
     fn bind_session(&self, key: &ConnectionKey, subscription: EventSubscription) -> Result<()>;
     /// Queues the initial prefix before the live stream can publish.
@@ -84,12 +175,14 @@ pub trait ConnectionRegistry: EventSink + 'static {
         session_id: String,
         initial: Vec<Event>,
     ) -> Result<PreparedSessionBinding> {
-        Ok(Box::new(move |events| {
+        Ok(Box::new(move |events, activate| {
+            let events = Box::pin(events.map(|item| item.map(|selected| selected.event)));
             self.bind_session_with_initial(
                 &key,
                 EventSubscription { session_id, events },
                 initial,
             )?;
+            activate();
             Ok(SessionBinding::Bound)
         }))
     }
@@ -161,6 +254,19 @@ mod tests {
         fn unbind_list(&self, _: &ConnectionKey, _: u64) {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_later_publication_preserves_the_earlier_turn() {
+        let order = Arc::new(SocketOrder::default());
+        let early = order.reserve();
+        let cancelled = order.reserve();
+        let late = order.reserve();
+        drop(cancelled);
+        assert!(futures_util::poll!(std::pin::pin!(late.ready())).is_pending());
+        early.ready().await;
+        drop(early);
+        late.ready().await;
     }
 
     #[tokio::test]

@@ -24,15 +24,18 @@ use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::{Agent, AgentSession, AgentSettings, AsideRequest},
     config::{ConfigSnapshot, ProviderConfig},
-    event::{Audience, ConnectionKey, ConnectionRegistry, EventSubscription},
+    event::{
+        ActivateSubscription, Audience, ConnectionKey, ConnectionRegistry, SocketOrder,
+        SocketSubscription,
+    },
     message::RequestContext,
     services::SessionMaintenance,
     session::{SessionStatus, SessionSubscription},
     storage::{ArchiveBudget, HistoryLog, MediaRef, StorageArea, StoredSession, StoredSummary},
 };
 use crate::session::api::{
-    ActivateSubscription, CreateSession, SessionHttp, SessionIdentity, SessionListChange,
-    SessionListFilter, SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
+    CreateSession, SessionHttp, SessionIdentity, SessionListChange, SessionListFilter,
+    SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
 };
 
 use super::{
@@ -51,9 +54,11 @@ impl SessionHttp for Sessions {
         &self,
         request: SessionSubscription,
         key: ConnectionKey,
+        order: Option<Arc<SocketOrder>>,
         cancel: CancellationToken,
-    ) -> Result<(EventSubscription, ActivateSubscription)> {
-        self.subscribe_session(request, Some(key), cancel).await
+    ) -> Result<(SocketSubscription, ActivateSubscription)> {
+        self.subscribe_session(request, Some((key, order)), cancel)
+            .await
     }
 
     async fn aside_socket(

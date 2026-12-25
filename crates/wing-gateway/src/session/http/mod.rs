@@ -11,7 +11,6 @@ use super::api::SessionHttp;
 use crate::boundary::{CancellationToken, event::ConnectionRegistry};
 
 mod binding;
-pub(crate) mod budget;
 mod dto;
 mod list;
 mod replay;
