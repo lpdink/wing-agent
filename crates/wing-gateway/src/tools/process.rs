@@ -65,9 +65,8 @@ pub(super) enum Scan {
 pub(super) async fn live_members(owner: Members, signal: Option<i32>) -> io::Result<usize> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
-        let scan = tokio::task::spawn_blocking(move || scan_members(owner, signal))
-            .await
-            .map_err(io::Error::other)??;
+        let scan =
+            crate::platform::blocking::spawn((), move || scan_members(owner, signal)).await??;
         match scan {
             Scan::Count(live) => return Ok(live),
             Scan::Changed if tokio::time::Instant::now() < deadline => {

@@ -48,7 +48,7 @@ pub(super) async fn execute(
         let command_for_check = command_for_check.to_owned();
         let config = config.clone();
         let safe = state
-            .blocking(cancel, move || {
+            .native_io(cancel, move || {
                 allowed(
                     &command_for_check,
                     config.effective().get("safe_command_patterns"),

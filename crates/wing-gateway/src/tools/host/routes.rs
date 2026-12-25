@@ -206,9 +206,8 @@ impl RouteState {
         &self,
         job: impl FnOnce() -> HttpResult<T> + Send + 'static,
     ) -> HttpResult<T> {
-        self.host
-            .spawn_io(job)
-            .map_err(|error| RouteError::new(StatusCode::SERVICE_UNAVAILABLE, error.detail))?
+        let task = self.host.admit()?;
+        crate::platform::blocking::spawn(task, job)
             .await
             .map_err(|err| {
                 tracing::error!(error = %err, "tool I/O job failed");

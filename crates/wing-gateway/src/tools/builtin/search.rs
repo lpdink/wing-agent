@@ -29,7 +29,7 @@ pub(super) async fn execute(
     let path = path_for(request.workspace.as_deref(), args.text("path"))?;
     let probe = path.clone();
     let kind = state
-        .blocking(cancel, move || {
+        .native_io(cancel, move || {
             Ok(probe.metadata().map(|meta| meta.is_file()))
         })
         .await?;
@@ -132,7 +132,7 @@ pub(super) async fn execute(
         #[cfg(test)]
         let gate = state.glob_gate.lock().unwrap().clone();
         let (count, paths) = state
-            .blocking(cancel, move || {
+            .shared_blocking(cancel, move || {
                 glob_results(lines, &active, |line| {
                     #[cfg(test)]
                     if let Some((started, release)) = &gate
@@ -154,7 +154,7 @@ pub(super) async fn execute(
     let mode = mode.to_owned();
     let active = cancel.clone();
     let result = state
-        .blocking(cancel, move || {
+        .native_io(cancel, move || {
             use std::fmt::Write;
 
             let basename = path.file_name().unwrap_or_default().to_string_lossy();

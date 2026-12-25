@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
+use tokio::{sync::oneshot, time::Instant};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use uuid::Uuid;
 
@@ -530,17 +530,6 @@ impl Host {
 
     pub(super) async fn closing(&self) {
         self.closing.cancelled().await;
-    }
-
-    pub(super) fn spawn_io<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<JoinHandle<T>> {
-        let task = self.admit()?;
-        Ok(tokio::task::spawn_blocking(move || {
-            let _task = task;
-            work()
-        }))
     }
 
     pub(in crate::tools) fn begin_shutdown(&self) {

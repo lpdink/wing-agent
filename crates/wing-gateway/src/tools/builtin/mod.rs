@@ -351,12 +351,17 @@ async fn deliver_result(
 }
 
 async fn remove_spills(spills: Vec<PathBuf>) {
-    for path in spills {
-        if let Err(error) = tokio::fs::remove_file(&path).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(path = %path.display(), %error, "could not remove unpublished Bash spill");
+    let work = crate::platform::blocking::spawn((), move || {
+        for path in spills {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %path.display(), %error, "could not remove unpublished Bash spill");
+            }
         }
+    });
+    if let Err(error) = work.await {
+        tracing::warn!(%error, "could not remove unpublished Bash spills");
     }
 }
 
@@ -464,21 +469,58 @@ impl State {
         result.map(Into::into)
     }
 
-    async fn blocking<F, T>(self: &Arc<Self>, cancel: &CancellationToken, work: F) -> ToolResult<T>
+    async fn native_io<T: Send + 'static>(
+        &self,
+        cancel: &CancellationToken,
+        work: impl FnOnce() -> ToolResult<T> + Send + 'static,
+    ) -> ToolResult<T> {
+        check_cancel(cancel)?;
+        let cancel = cancel.clone();
+        let span = tracing::Span::current();
+        crate::platform::blocking::spawn(self.tasks.token(), move || {
+            span.in_scope(|| {
+                check_cancel(&cancel)?;
+                work()
+            })
+        })
+        .await
+        .map_err(blocking_failure)?
+    }
+
+    async fn shared_blocking<F, T>(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+        work: F,
+    ) -> ToolResult<T>
     where
         F: FnOnce() -> ToolResult<T> + Send + 'static,
         T: Send + 'static,
     {
         check_cancel(cancel)?;
         let span = tracing::Span::current();
-        let result = self.tasks.spawn_blocking(move || span.in_scope(work)).await;
-        result.map_err(|error| {
-            GatewayError::new(
-                ErrorKind::Internal,
-                format!("builtin blocking task failed: {error}"),
-            )
-        })?
+        let active = cancel.clone();
+        let mut job = self.tasks.spawn_blocking(move || {
+            span.in_scope(|| {
+                check_cancel(&active)?;
+                work()
+            })
+        });
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                job.abort();
+                Err(cancelled().into())
+            }
+            result = &mut job => result.map_err(blocking_failure)?,
+        }
     }
+}
+
+fn blocking_failure(error: impl std::fmt::Display) -> GatewayError {
+    GatewayError::new(
+        ErrorKind::Internal,
+        format!("builtin blocking task failed: {error}"),
+    )
 }
 
 enum Failure {

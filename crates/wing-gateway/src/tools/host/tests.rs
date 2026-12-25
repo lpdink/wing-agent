@@ -1906,25 +1906,29 @@ async fn shutdown_settles_an_unpolled_tool_future_and_allows_parallel_shutdown()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn workspace_cancelled_body_is_tracked_until_the_blocking_read_finishes() {
+    use http_body_util::BodyExt;
+    use std::{
+        fs::File,
+        io::Write,
+        os::{
+            fd::{AsRawFd, OwnedFd},
+            unix::net::UnixStream,
+        },
+    };
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()
         .unwrap();
     runtime.block_on(async {
-        use http_body_util::BodyExt;
         let f = Fixture::new();
         let path = f.sessions.root.join("stream.txt");
         std::fs::write(&path, b"stream").unwrap();
         let read = uri("/api/workspace/read", &[("path", path.to_str().unwrap())]);
-        let mut held = Vec::new();
-        for _ in 0..64 {
-            let opened = response(&f.router, request("GET", &read, Body::empty())).await;
-            assert_eq!(opened.status(), 200);
-            held.push(opened.into_body());
-        }
         let (started, ready) = oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();
         let occupied = tokio::task::spawn_blocking(move || {
@@ -1932,22 +1936,69 @@ fn workspace_cancelled_body_is_tracked_until_the_blocking_read_finishes() {
             let _ = gate.recv();
         });
         ready.await.unwrap();
-        let mut in_flight = held.pop().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let opened = timeout(
+                WAIT,
+                response(&f.router, request("GET", &read, Body::empty())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(opened.status(), 200);
+            held.push(opened.into_body());
+        }
+        let mut complete = held.pop().unwrap();
+        assert_eq!(
+            timeout(WAIT, complete.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            b"stream".as_slice()
+        );
+
+        let (source, mut writer) = UnixStream::pair().unwrap();
+        let observer = source.try_clone().unwrap();
+        let mut in_flight = super::workspace::asset_body(
+            File::from(OwnedFd::from(source)),
+            2,
+            f.host.admit().unwrap(),
+        );
+        writer.write_all(b"a").unwrap();
         {
             let frame = in_flight.frame();
             tokio::pin!(frame);
             assert!(futures_util::poll!(&mut frame).is_pending());
+            timeout(WAIT, async {
+                loop {
+                    let mut pending: libc::c_int = -1;
+                    assert_eq!(
+                        unsafe { libc::ioctl(observer.as_raw_fd(), libc::FIONREAD, &mut pending) },
+                        0
+                    );
+                    if pending == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         }
         drop(in_flight);
+        drop(complete);
         drop(held);
         let shutdown = f.host.shutdown();
         tokio::pin!(shutdown);
         assert!(futures_util::poll!(&mut shutdown).is_pending());
-        release.send(()).unwrap();
-        occupied.await.unwrap();
+        writer.write_all(b"b").unwrap();
         timeout(WAIT, shutdown).await.unwrap().unwrap();
         let closed = response(&f.router, request("HEAD", &read, Body::empty())).await;
         assert_eq!(closed.status(), 503);
+        release.send(()).unwrap();
+        occupied.await.unwrap();
     });
 }
 
