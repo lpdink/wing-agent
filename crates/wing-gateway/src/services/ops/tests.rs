@@ -310,10 +310,10 @@ async fn routes_match_base_python_wire_using_both_usage_sources() {
     let conn = db.open();
     conn.execute("DELETE FROM usage_rollup_meta", []).unwrap();
     for (name, case) in cases {
-        let request =
-            usage::Request::parse(Some(uri(&case["params"])["/api/usage?".len()..].into()))
-                .ok()
-                .unwrap();
+        let request = usage::Query::parse(Some(uri(&case["params"])["/api/usage?".len()..].into()))
+            .unwrap()
+            .validate()
+            .unwrap();
         let mut conn = db.open();
         let config = ops.config.snapshot().unwrap();
         let actual = usage::report(&mut conn, request, config.effective()).unwrap();
@@ -2140,8 +2140,9 @@ async fn slow_usage_lane_does_not_delay_audit_and_cancelled_read_releases_slot()
     reads.abort();
     assert!(reads.await.unwrap_err().is_cancelled());
     assert_eq!(db.count("audit_user_message"), 5);
-    let request = usage::Request::parse(Some("since=all".into()))
-        .ok()
+    let request = usage::Query::parse(Some("since=all".into()))
+        .unwrap()
+        .validate()
         .unwrap();
     let snapshot = config(true).snapshot().unwrap();
     let error = usage::read_until(
@@ -2964,26 +2965,41 @@ async fn degraded_usage_builds_on_the_shared_worker_while_metrics_can_render() {
         setup: false,
         core: None,
     });
-    let router = routes(new_ops(FileDb::empty()), source);
-    let cancel = CancellationToken::new();
+    let ops = new_ops(FileDb::empty());
+    let (cancel, worker) = start(&ops.audit).await;
+    let router = routes(ops.clone(), source);
     let mut holders = Vec::new();
     for _ in 0..default_executor::workers() {
         holders.push(default_executor::borrow(&cancel).await.unwrap());
     }
     let usage = get(&router, "/api/usage?since=2026-02-01&until=2026-02-02");
-    tokio::pin!(usage);
+    let semantic = get(&router, "/api/usage?group_by=unknown");
+    tokio::pin!(usage, semantic);
     assert!(futures_util::poll!(usage.as_mut()).is_pending());
+    assert!(futures_util::poll!(semantic.as_mut()).is_pending());
+    let shape = get(
+        &router,
+        "/api/usage?group_by=unknown&tree=invalid&limit=201",
+    );
+    tokio::pin!(shape);
+    let std::task::Poll::Ready(shape) = futures_util::poll!(shape.as_mut()) else {
+        panic!("shape validation waited for a shared worker");
+    };
+    assert_eq!(shape.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let response = tokio::time::timeout(Duration::from_secs(3), get(&router, "/metrics"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(futures_util::poll!(usage.as_mut()).is_pending());
     drop(holders);
+    assert_eq!(semantic.await.status(), StatusCode::BAD_REQUEST);
     let response = usage.await;
     assert_eq!(response.status(), StatusCode::OK);
     let report: Value = serde_json::from_slice(&body(response).await).unwrap();
     assert_eq!(report["totals"]["user_messages"], 0);
     assert_eq!(report["rows"].as_array().unwrap().len(), 2);
+    ops.audit.shutdown().await.unwrap();
+    worker.await.unwrap().unwrap();
 }
 
 #[tokio::test]

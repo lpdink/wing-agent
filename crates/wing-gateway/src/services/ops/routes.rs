@@ -163,10 +163,9 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
             "gateway is in setup mode",
         );
     }
-    let request = match usage::Request::parse(raw) {
+    let request = match usage::Query::parse(raw) {
         Ok(request) => request,
-        Err(usage::QueryError::Semantic(err)) => return gateway_error(err),
-        Err(usage::QueryError::Shape(detail)) => {
+        Err(detail) => {
             return error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation_error",
@@ -176,15 +175,7 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
     };
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
-    let config = match ops.config.snapshot() {
-        Ok(config) => config,
-        Err(err) => return gateway_error(err),
-    };
-    let report = if source.database_ready() == Some(false) {
-        default_executor::blocking(&cancel, move |_| Ok(usage::empty(request))).await
-    } else {
-        read_usage(ops.clone(), &cancel, request, config).await
-    };
+    let report = read_usage(ops.clone(), source.clone(), &cancel, request).await;
     let report = match report {
         Ok(report) => report,
         Err(error) => return gateway_error(error),
@@ -203,13 +194,20 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
 
 async fn read_usage(
     ops: Arc<Ops>,
+    source: Arc<dyn MetricsSource>,
     cancel: &CancellationToken,
-    request: usage::Request,
-    config: Arc<dyn crate::boundary::config::ConfigSnapshot>,
+    request: usage::Query,
 ) -> crate::boundary::Result<usage::Report> {
-    let (reply, mut result) = tokio::sync::oneshot::channel();
+    // Capture the request's config before spawning on the shared executor.
+    let config = ops.config.snapshot();
+    let (timed_out, mut deadline_elapsed) = tokio::sync::oneshot::channel();
     let work = default_executor::run(cancel, move |active| async move {
         ops.audit.wait_for_usage(&active).await?;
+        let request = request.validate()?;
+        let config = config?;
+        if source.database_ready() == Some(false) {
+            return Ok(usage::empty(request));
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         let read_cancel = active.child_token();
         let in_sql = read_cancel.clone();
@@ -220,27 +218,24 @@ async fn read_usage(
         });
         tokio::pin!(read);
         tokio::select! {
-            result = &mut read => { let _ = reply.send(result); }
+            result = &mut read => result,
             () = tokio::time::sleep_until(deadline.into()) => {
                 read_cancel.cancel();
-                let _ = reply.send(Err(usage::read_timeout()));
+                let _ = timed_out.send(());
                 let _ = read.await;
+                Err(usage::read_timeout())
             }
         }
-        Ok(())
     });
     tokio::pin!(work);
     tokio::select! {
         biased;
-        settled = &mut work => {
-            settled?;
-            result.await.map_err(encoding_task_error)?
-        }
-        report = &mut result => match report {
-            Ok(report) => report,
-            Err(_) => {
-                work.await?;
-                Err(GatewayError::new(ErrorKind::Internal, "Usage worker returned without a result"))
+        settled = &mut work => settled,
+        result = &mut deadline_elapsed => {
+            if result.is_ok() {
+                Err(usage::read_timeout())
+            } else {
+                work.await
             }
         },
     }

@@ -8,10 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::{
-    sync::Notify,
-    time::{Instant, sleep_until},
-};
+use tokio::time::{Instant, sleep_until};
 
 use crate::boundary::{
     BackgroundService, CancellationToken, ErrorKind, GatewayError, Result,
@@ -232,7 +229,6 @@ impl Maintenance {
                 self.eviction_interval,
                 self.eviction_interval,
                 || self.sessions.evict_idle(&stop),
-                FollowUp::Regular,
             ),
             periodic_job(
                 metrics,
@@ -241,54 +237,74 @@ impl Maintenance {
                 self.archive_start,
                 self.archive_interval,
                 || self.sessions.archive_stale(&stop),
-                FollowUp::Regular,
             ),
-            periodic(
-                metrics,
-                &stop,
-                "archive-compress",
-                Duration::from_secs(30),
-                Duration::from_secs(60),
-                || {
-                    let sessions = self.sessions.clone();
-                    crate::platform::default_executor::run(&stop, move |active| async move {
-                        sessions.compress_archived(&active).await
-                    })
-                }
-            ),
-            periodic_job(
-                metrics,
-                &stop,
-                "session-catalog",
-                0.,
-                DAY.as_secs_f64(),
-                || self.backfill_catalog(&stop),
-                FollowUp::CatalogRetry,
-            ),
-            periodic_job(
-                metrics,
-                &stop,
-                "usage-rollup",
-                15.,
-                DAY.as_secs_f64(),
-                || self.advance_rollup(&stop),
-                FollowUp::Requested(&self.ops.rollup.requested),
-            ),
-            periodic(metrics, &stop, "db-reclaim", RECLAIM_START, DAY, || {
-                self.reclaim(&stop)
-            }),
-            periodic(
-                metrics,
-                &stop,
-                "spill-retention",
-                Duration::ZERO,
-                SPILL_INTERVAL,
-                || { self.sweep_spills(&stop) }
-            ),
+            self.run_shared_callbacks(&stop),
             self.reap_terminals(&stop),
             heartbeat(metrics, &stop),
         );
         Ok(())
+    }
+
+    async fn run_shared_callbacks(&self, stop: &CancellationToken) {
+        let now = Instant::now();
+        let mut jobs = [
+            SharedJob::new(SharedCallback::Catalog, now, Duration::ZERO, DAY),
+            SharedJob::new(
+                SharedCallback::Compress,
+                now,
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+            ),
+            SharedJob::new(SharedCallback::Reclaim, now, RECLAIM_START, DAY),
+            SharedJob::new(SharedCallback::Spills, now, Duration::ZERO, SPILL_INTERVAL),
+            SharedJob::new(SharedCallback::Rollup, now, Duration::from_secs(15), DAY),
+        ];
+        loop {
+            let next = jobs.iter().map(|job| job.next).min().unwrap();
+            let requested = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = self.ops.rollup.requested.notified() => true,
+                () = sleep_until(next.max(Instant::now() + MIN_TICK)) => false,
+            };
+            let due_at = Instant::now();
+            // The Python scheduler snapshots due jobs and awaits them in registration order.
+            for job in &mut jobs {
+                if stop.is_cancelled() {
+                    return;
+                }
+                if job.next > due_at && !(requested && job.callback == SharedCallback::Rollup) {
+                    continue;
+                }
+                let began = Instant::now();
+                let outcome = match job.callback {
+                    SharedCallback::Catalog => self.backfill_catalog(stop).await.map(|_| ()),
+                    SharedCallback::Compress => {
+                        let sessions = self.sessions.clone();
+                        crate::platform::default_executor::run(stop, move |active| async move {
+                            sessions.compress_archived(&active).await
+                        })
+                        .await
+                        .map(|_| ())
+                    }
+                    SharedCallback::Reclaim => self.reclaim(stop).await,
+                    SharedCallback::Spills => self.sweep_spills(stop).await,
+                    SharedCallback::Rollup => self.advance_rollup(stop).await,
+                };
+                let succeeded = outcome.is_ok();
+                if !report_job(&self.ops.metrics, stop, job.callback.name(), began, outcome) {
+                    return;
+                }
+                job.next = due_at + job.interval;
+                if job.callback == SharedCallback::Catalog
+                    && !succeeded
+                    && job.failed_attempts < CATALOG_RETRIES
+                {
+                    job.next = Instant::now() + Duration::from_secs(1 << job.failed_attempts);
+                    job.failed_attempts += 1;
+                }
+            }
+        }
     }
 }
 
@@ -296,6 +312,45 @@ impl Maintenance {
 impl BackgroundService for Maintenance {
     async fn run(&self, stop: CancellationToken) -> Result<()> {
         self.maintain(stop).await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedCallback {
+    Catalog,
+    Compress,
+    Reclaim,
+    Spills,
+    Rollup,
+}
+
+impl SharedCallback {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Catalog => "session-catalog",
+            Self::Compress => "archive-compress",
+            Self::Reclaim => "db-reclaim",
+            Self::Spills => "spill-retention",
+            Self::Rollup => "usage-rollup",
+        }
+    }
+}
+
+struct SharedJob {
+    callback: SharedCallback,
+    next: Instant,
+    interval: Duration,
+    failed_attempts: u32,
+}
+
+impl SharedJob {
+    fn new(callback: SharedCallback, now: Instant, initial: Duration, interval: Duration) -> Self {
+        Self {
+            callback,
+            next: now + initial,
+            interval,
+            failed_attempts: 0,
+        }
     }
 }
 
@@ -314,15 +369,8 @@ pub(super) async fn periodic<T, F: Future<Output = Result<T>>>(
         initial.as_secs_f64(),
         interval.as_secs_f64(),
         run,
-        FollowUp::Regular,
     )
     .await;
-}
-
-enum FollowUp<'a> {
-    Regular,
-    Requested(&'a Notify),
-    CatalogRetry,
 }
 
 async fn periodic_job<T, F: Future<Output = Result<T>>>(
@@ -332,49 +380,42 @@ async fn periodic_job<T, F: Future<Output = Result<T>>>(
     initial: f64,
     interval: f64,
     run: impl Fn() -> F,
-    follow_up: FollowUp<'_>,
 ) {
     let minimum = MIN_TICK.as_secs_f64();
     let mut scheduled = Instant::now();
     let mut delay = initial.max(minimum);
-    let mut failed_attempts = 0;
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => return,
             _ = wait_delay(scheduled, delay) => {},
-            _ = async {
-                if let FollowUp::Requested(request) = follow_up {
-                    request.notified().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {},
         }
         let began = Instant::now();
-        let outcome = run().await;
-        let elapsed = began.elapsed();
-        let succeeded = outcome.is_ok();
-        match outcome {
-            Ok(_) => metrics.job_finished(name, elapsed, true),
-            Err(error) if stop.is_cancelled() && error.kind == ErrorKind::Cancelled => return,
-            Err(error) => {
-                metrics.job_finished(name, elapsed, false);
-                tracing::warn!(job = name, ?error, "background job failed");
-            }
+        if !report_job(metrics, stop, name, began, run().await) {
+            return;
         }
         scheduled = Instant::now();
-        if !succeeded
-            && matches!(follow_up, FollowUp::CatalogRetry)
-            && failed_attempts < CATALOG_RETRIES
-        {
-            delay = f64::from(1_u32 << failed_attempts);
-            failed_attempts += 1;
-        } else {
-            failed_attempts = 0;
-            delay = (interval - scheduled.duration_since(began).as_secs_f64()).max(minimum);
+        delay = (interval - scheduled.duration_since(began).as_secs_f64()).max(minimum);
+    }
+}
+
+fn report_job<T>(
+    metrics: &Metrics,
+    stop: &CancellationToken,
+    name: &'static str,
+    began: Instant,
+    outcome: Result<T>,
+) -> bool {
+    let elapsed = began.elapsed();
+    match outcome {
+        Ok(_) => metrics.job_finished(name, elapsed, true),
+        Err(error) if stop.is_cancelled() && error.kind == ErrorKind::Cancelled => return false,
+        Err(error) => {
+            metrics.job_finished(name, elapsed, false);
+            tracing::warn!(job = name, ?error, "background job failed");
         }
     }
+    true
 }
 
 async fn wait_delay(began: Instant, seconds: f64) {
@@ -409,19 +450,11 @@ mod tests {
     async fn huge_first_delay_stays_pending_until_cancelled() {
         let metrics = Metrics::new(config(true));
         let stop = CancellationToken::new();
-        let work = periodic_job(
-            &metrics,
-            &stop,
-            "archive",
-            1e30,
-            1e30,
-            || async {
-                panic!("the archive delay has not elapsed");
-                #[allow(unreachable_code)]
-                Ok(())
-            },
-            FollowUp::Regular,
-        );
+        let work = periodic_job(&metrics, &stop, "archive", 1e30, 1e30, || async {
+            panic!("the archive delay has not elapsed");
+            #[allow(unreachable_code)]
+            Ok(())
+        });
         tokio::pin!(work);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), work.as_mut())

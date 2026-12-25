@@ -47,14 +47,14 @@ pub(super) struct Request {
     limit: usize,
 }
 
-pub(super) enum QueryError {
-    Semantic(GatewayError),
-    Shape(String),
+pub(super) struct Query {
+    params: HashMap<String, String>,
+    tree: bool,
+    limit: usize,
 }
 
-impl Request {
-    pub fn parse(raw: Option<String>) -> std::result::Result<Self, QueryError> {
-        use QueryError::{Semantic, Shape};
+impl Query {
+    pub fn parse(raw: Option<String>) -> std::result::Result<Self, String> {
         let mut params: HashMap<_, _> =
             url::form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes())
                 .into_owned()
@@ -67,9 +67,22 @@ impl Request {
             .map_or(Ok(20), |raw| parse_limit(&raw));
         let (tree, limit) = match (tree, limit) {
             (Ok(tree), Ok(limit)) => (tree, limit),
-            (Err(first), Err(second)) => return Err(Shape(format!("{first}; {second}"))),
-            (Err(error), _) | (_, Err(error)) => return Err(Shape(error.into())),
+            (Err(first), Err(second)) => return Err(format!("{first}; {second}")),
+            (Err(error), _) | (_, Err(error)) => return Err(error.into()),
         };
+        Ok(Self {
+            params,
+            tree,
+            limit,
+        })
+    }
+
+    pub fn validate(self) -> Result<Request> {
+        let Self {
+            mut params,
+            tree,
+            limit,
+        } = self;
         let group = match params.get("group_by").map(String::as_str).unwrap_or("day") {
             "day" => Group::Day,
             "model" => Group::Model,
@@ -79,45 +92,40 @@ impl Request {
             "agent" => Group::Agent,
             "origin" => Group::Origin,
             other => {
-                return Err(Semantic(invalid(format!(
+                return Err(invalid(format!(
                     "unknown group_by: {}; available: {GROUPS}",
                     repr(other)
-                ))));
+                )));
             }
         };
         let session_id = params.remove("session_id");
         if tree && session_id.is_none() {
-            return Err(Semantic(invalid("tree requires session_id")));
+            return Err(invalid("tree requires session_id"));
         }
         if let Some(id) = &session_id {
-            validate_id(id).map_err(Semantic)?;
+            validate_id(id)?;
         }
-        let until = params
-            .get("until")
-            .map_or_else(
-                || Ok(Local::now().date_naive()),
-                |raw| parse_day(raw, "until"),
-            )
-            .map_err(Semantic)?;
+        let until = params.get("until").map_or_else(
+            || Ok(Local::now().date_naive()),
+            |raw| parse_day(raw, "until"),
+        )?;
         let (since, all) = match params.get("since") {
             Some(raw) if raw.trim().eq_ignore_ascii_case("all") => (None, true),
-            Some(raw) => (Some(parse_day(raw, "since").map_err(Semantic)?), false),
+            Some(raw) => (Some(parse_day(raw, "since")?), false),
             None => (
                 Some(
                     until
                         .checked_sub_days(Days::new(WINDOW_DAYS))
                         .filter(|date| date.year() >= 1)
-                        .ok_or_else(|| {
-                            Semantic(invalid("usage date is outside the supported calendar"))
-                        })?,
+                        .ok_or_else(|| invalid("usage date is outside the supported calendar"))?,
                 ),
                 false,
             ),
         };
         if let Some(start) = since {
-            check_window(start, until).map_err(Semantic)?;
+            check_window(start, until)?;
         }
-        Ok(Self {
+        Ok(Request {
             since,
             all,
             until,

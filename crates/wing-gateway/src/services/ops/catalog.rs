@@ -601,8 +601,9 @@ mod tests {
             .unwrap()
         };
         let agent_messages = |conn: &mut rusqlite::Connection| {
-            let request = usage::Request::parse(Some("since=all&group_by=origin".into()))
-                .ok()
+            let request = usage::Query::parse(Some("since=all&group_by=origin".into()))
+                .unwrap()
+                .validate()
                 .unwrap();
             let report =
                 serde_json::to_value(usage::report(conn, request, &Document::new()).unwrap())
