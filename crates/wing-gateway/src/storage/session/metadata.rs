@@ -162,7 +162,7 @@ pub(super) fn save(
         }
         return publication::save_first(&cap.store, state, path, &cap.id, cap.generation, &data);
     };
-    let previous = super::super::json::decode_metadata(&old_bytes)?;
+    let previous = super::super::json::decode_metadata(&old_bytes, false)?;
     if previous.is_none() {
         tracing::warn!(?target, "invalid storage JSON object");
     }
@@ -391,8 +391,8 @@ impl ReadCut {
             .ok_or_else(|| disk::changed("session directory disappeared during projection"))?;
         super::archive_index::check_generation(generation, &self.session)?;
         self.verify(store, &path)?;
-        let metadata =
-            super::super::json::decode_metadata(&self.old)?.expect("captured valid metadata");
+        let metadata = super::super::json::decode_metadata(&self.old, false)?
+            .expect("captured valid metadata");
         let mut first_user_message = None;
         if matches!(view, View::Summary) {
             if !content_on_disk(&path, Some(&metadata))? {

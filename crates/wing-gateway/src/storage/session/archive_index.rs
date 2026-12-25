@@ -409,7 +409,7 @@ impl ArchiveFiles {
             if cancel.is_cancelled() || stop.is_cancelled() {
                 return Err(super::cancelled());
             }
-            match super::super::json::decode_metadata(&bytes)? {
+            match super::super::json::decode_metadata(&bytes, true)? {
                 Some(document) => metadata = document,
                 None => tracing::warn!(session_id = id, "invalid archived metadata JSON object"),
             }

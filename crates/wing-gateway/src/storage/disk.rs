@@ -235,7 +235,7 @@ pub fn read_metadata(path: &Path) -> Result<Option<Document>> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
-    match super::json::decode_metadata(&bytes)? {
+    match super::json::decode_metadata(&bytes, false)? {
         Some(data) => Ok(Some(data)),
         None => {
             tracing::warn!(path = %path.display(), "invalid storage JSON object");

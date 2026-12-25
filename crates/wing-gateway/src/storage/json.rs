@@ -14,6 +14,7 @@ use crate::provider::token_count;
 const AUX_DOCUMENT_DEPTH: usize = 1000;
 // Root included, measured at Python's cold list and session resume entry points.
 const METADATA_DEPTH: usize = 9_994;
+const ARCHIVE_METADATA_DEPTH: usize = 9_992;
 const PENDING_DEPTH: usize = 9_986;
 
 fn too_deep() -> GatewayError {
@@ -121,8 +122,13 @@ pub(super) fn valid_cutback_document(bytes: &[u8], pending: bool) -> bool {
     storage_text(bytes, depth).is_some_and(|text| text.trim_start().starts_with('{'))
 }
 
-pub(super) fn decode_metadata(bytes: &[u8]) -> Result<Option<Document>> {
-    Ok(decode_text_file(bytes, METADATA_DEPTH)?.and_then(|tree| metadata_fields(&tree)))
+pub(super) fn decode_metadata(bytes: &[u8], archive_projection: bool) -> Result<Option<Document>> {
+    let depth = if archive_projection {
+        ARCHIVE_METADATA_DEPTH
+    } else {
+        METADATA_DEPTH
+    };
+    Ok(decode_text_file(bytes, depth)?.and_then(|tree| metadata_fields(&tree)))
 }
 
 pub(super) fn metadata_fields(tree: &Document) -> Option<Document> {
@@ -533,6 +539,9 @@ mod tests {
                 assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata.as_bytes());
                 assert_eq!(std::fs::read(&pending_path).unwrap(), pending.as_bytes());
                 assert!(valid_cutback_document(pending.as_bytes(), true));
+                let archived = format!(r#"{{"session_name":"archive","extra":{}}}"#, deep(9992));
+                assert!(decode_metadata(archived.as_bytes(), false).unwrap().is_some());
+                assert!(decode_metadata(archived.as_bytes(), true).unwrap().is_none());
                 let boundary = format!(r#"{{"extra":{}}}"#, deep(9986));
                 assert!(!valid_cutback_document(boundary.as_bytes(), true));
                 assert!(valid_cutback_document(boundary.as_bytes(), false));

@@ -412,7 +412,7 @@ impl Store {
                         if append::initial_hidden(&path)? { return Ok(None); }
                         super::metadata::settle(&path)?;
                         let metadata = match disk::read_bytes(&path.join(disk::METADATA))? {
-                            Some(bytes) => match crate::storage::json::decode_metadata(&bytes) {
+                            Some(bytes) => match crate::storage::json::decode_metadata(&bytes, false) {
                                 Ok(Some(metadata)) => Some(metadata),
                                 _ => {
                                     tracing::warn!(session_id = %name, "legacy creation has invalid metadata; using available disk evidence");
