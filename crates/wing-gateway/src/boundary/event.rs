@@ -71,6 +71,12 @@ pub trait EventSink: Send + Sync {
         self.publish(Audience::Session, event)?;
         Ok(None)
     }
+
+    /// Select a background Aside terminal for admission by its existing producer task.
+    fn prepare_aside_done(&self, event: Event) -> Result<Option<EventAdmission>> {
+        self.publish(Audience::Session, event)?;
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

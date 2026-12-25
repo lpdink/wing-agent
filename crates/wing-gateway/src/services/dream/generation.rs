@@ -104,7 +104,7 @@ impl Batch<'_> {
             self.observe_cache(&mut reply, observation).await;
         }
         if let Some(outcome) = self.generation_stop() {
-            self.aside("aside_done", reply.fields);
+            self.aside_done(reply.fields).await;
             self.finish_aside(AsideOutcome::Success);
             self.finish(outcome);
             return;
@@ -128,7 +128,7 @@ impl Batch<'_> {
                 return;
             }
         };
-        self.aside("aside_done", reply.fields);
+        self.aside_done(reply.fields).await;
         self.finish_aside(AsideOutcome::Success);
         tracing::info!(
             session = self.job.session_id(),
@@ -454,6 +454,11 @@ impl Batch<'_> {
     fn aside(&self, kind: &str, mut fields: Document) {
         fields.insert("purpose".into(), PURPOSE.into());
         self.job.emit(&self.request, kind, fields);
+    }
+
+    async fn aside_done(&self, mut fields: Document) {
+        fields.insert("purpose".into(), PURPOSE.into());
+        self.job.aside_done(&self.request, fields).await;
     }
 
     fn notice(&self, level: &str, message: &str) {

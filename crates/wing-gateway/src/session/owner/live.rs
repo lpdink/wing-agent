@@ -1259,7 +1259,17 @@ impl EventSink for Bus {
         self.publish_event(audience, event, None).map(|_| ())
     }
 
-    fn prepare_tool_fact(&self, mut event: Event) -> Result<Option<EventAdmission>> {
+    fn prepare_tool_fact(&self, event: Event) -> Result<Option<EventAdmission>> {
+        self.prepare_session_event(event)
+    }
+
+    fn prepare_aside_done(&self, event: Event) -> Result<Option<EventAdmission>> {
+        self.prepare_session_event(event)
+    }
+}
+
+impl Bus {
+    fn prepare_session_event(&self, mut event: Event) -> Result<Option<EventAdmission>> {
         event.session_id = Some(self.id.clone());
         let started = Instant::now();
         let mut state = self.state.lock().unwrap();
@@ -1278,9 +1288,7 @@ impl EventSink for Bus {
             }))
         }))
     }
-}
 
-impl Bus {
     fn publish_event(
         &self,
         audience: Audience,
@@ -1431,14 +1439,14 @@ impl Bus {
             self.unobserved(&event.kind);
             return Ok(AsideTerminal::default());
         }
-        if event.kind == "aside_done" {
+        if let Some(connections) = connections.filter(|_| event.kind == "aside_done") {
             let inline = inline_clone(&event);
             let event = Arc::unwrap_or_clone(event);
             let kind = event.kind.clone();
             let started = Instant::now();
             let (fence, settle) =
                 self.subscribers
-                    .publish_aside(event, inline, connections, |filter| {
+                    .publish_aside(event, inline, Some(connections), |filter| {
                         Self::accepts(filter, &audience, &kind)
                     });
             self.observe_publication(&kind, started);

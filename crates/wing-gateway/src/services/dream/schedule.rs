@@ -340,16 +340,22 @@ impl Session {
         action(&mut self.state.lock().unwrap_or_else(|error| error.into_inner()))
     }
 
-    fn emit(&self, request: &str, kind: &str, fields: Document) {
-        let event = Event {
+    fn event(&self, request: &str, kind: &str, fields: Document) -> Event {
+        Event {
             kind: kind.into(),
             session_id: Some(self.id.clone()),
             request_id: request.into(),
             created_at: Local::now().naive_local(),
             uuid: None,
             fields,
-        };
-        if let Err(error) = self.events.publish(Audience::Session, event) {
+        }
+    }
+
+    fn emit(&self, request: &str, kind: &str, fields: Document) {
+        if let Err(error) = self
+            .events
+            .publish(Audience::Session, self.event(request, kind, fields))
+        {
             tracing::warn!(session = %self.id, request, kind, error = ?error.kind, "Dream event publication failed");
         }
     }
@@ -517,6 +523,18 @@ impl Job {
 
     pub(super) fn emit(&self, request: &str, kind: &str, fields: Document) {
         self.inner.emit(request, kind, fields);
+    }
+
+    pub(super) async fn aside_done(&self, request: &str, fields: Document) {
+        let event = self.inner.event(request, "aside_done", fields);
+        let result = match self.inner.events.prepare_aside_done(event) {
+            Ok(Some(admission)) => admission.await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(session = %self.inner.id, request, %error, "Dream terminal publication failed");
+        }
     }
 
     pub(super) fn notice(&self, request: &str, level: &str, message: &str) {
