@@ -293,6 +293,7 @@ struct Staged<T> {
     claimed: Arc<AtomicBool>,
     value: Mutex<Option<Arc<T>>>,
     admitted: Mutex<Option<Ordered<T>>>,
+    predecessor: u64,
     shared: Option<SharedPublication<T>>,
 }
 
@@ -833,6 +834,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                         claimed,
                         value: Mutex::new(None),
                         admitted: Mutex::new(None),
+                        predecessor: route.order.last_reserved(),
                         shared: handoffs.get(&route.key).map(|(_, shared)| shared.clone()),
                     });
                     route.staged.push(Arc::downgrade(&staged));
@@ -936,34 +938,27 @@ impl Hub<Publication, Filter> {
                             .and_then(|handoff| handoff.prefix.lock().unwrap().take())
                             .unwrap_or_else(|| route.order.reserve());
                         route.activate(eligibility.take().unwrap());
-                        let mut staged: Vec<_> = std::mem::take(&mut route.staged)
+                        let mut work = Vec::new();
+                        for staged in std::mem::take(&mut route.staged)
                             .into_iter()
                             .filter_map(|entry| entry.upgrade())
-                            .filter(|entry| !entry.claimed.swap(true, Ordering::Relaxed))
-                            .map(|entry| {
-                                let held = entry
-                                    .shared
-                                    .as_ref()
-                                    .and_then(|held| held.lock().unwrap().take());
-                                (entry, held, None)
-                            })
-                            .collect();
-                        let mut next = None;
-                        for (_, held, slot) in staged.iter_mut().rev() {
-                            if let Some(held) = held {
-                                next = Some(held.selected.0.clone());
+                        {
+                            if staged.claimed.swap(true, Ordering::Relaxed) {
+                                continue;
                             }
-                            *slot = next.clone();
-                        }
-                        let mut work = Vec::new();
-                        for (staged, held, slot) in staged {
                             let raw = staged.value.lock().unwrap().take().unwrap();
-                            let turn = slot.unwrap_or_else(|| route.order.reserve());
+                            let (turn, carried) = match staged
+                                .shared
+                                .as_ref()
+                                .and_then(|held| held.lock().unwrap().take())
+                            {
+                                Some(held) => {
+                                    let _ = held.restore.send(None);
+                                    (held.selected.0, Some(held.selected.1))
+                                }
+                                None => (prefix.reserve_after(staged.predecessor), None),
+                            };
                             let mut pending = LiveAdmissions::default();
-                            let carried = held.map(|held| {
-                                let _ = held.restore.send(None);
-                                held.selected.1
-                            });
                             let payload = if let Some(payload) =
                                 carried.filter(|payload| payload.transferable)
                             {
