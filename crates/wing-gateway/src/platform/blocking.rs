@@ -28,7 +28,14 @@ pub(crate) fn spawn<T: Send + 'static>(
     lifetime: impl Send + 'static,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> impl Future<Output = io::Result<T>> {
-    start(lifetime, job, None, None)
+    start(
+        lifetime,
+        job,
+        None,
+        None,
+        #[cfg(test)]
+        None,
+    )
 }
 
 pub(crate) fn reuse<T: Send + 'static>(
@@ -37,7 +44,14 @@ pub(crate) fn reuse<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     before_start: Option<Box<dyn FnOnce() + Send>>,
 ) -> impl Future<Output = io::Result<T>> + '_ {
-    start(lifetime, job, before_start, Some(worker))
+    start(
+        lifetime,
+        job,
+        before_start,
+        Some(worker),
+        #[cfg(test)]
+        None,
+    )
 }
 
 fn start<T: Send + 'static>(
@@ -45,10 +59,14 @@ fn start<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     before_start: Option<Box<dyn FnOnce() + Send>>,
     mut reuse: Option<&mut Worker>,
+    #[cfg(test)] after_delivery: Option<Box<dyn FnOnce() + Send>>,
 ) -> impl Future<Output = io::Result<T>> + '_ {
     let pending = Pending(Arc::new(Mutex::new(Some((lifetime, job)))));
     let worker = pending.0.clone();
     let (send, receive) = oneshot::channel();
+    let (waiter, finished) = oneshot::channel::<()>();
+    let result = Arc::new(Mutex::new(None));
+    let output = result.clone();
     let reusable = reuse.is_some();
     let work = move || {
         if let Some(before_start) = before_start {
@@ -56,13 +74,20 @@ fn start<T: Send + 'static>(
         }
         let (_lifetime, job) = worker.lock().unwrap().take()?;
         let value = job();
-        if reusable {
-            let (next, receive) = oneshot::channel();
-            send.send((value, Some(next))).ok().map(|()| receive)
-        } else {
-            let _ = send.send((value, None));
-            None
+        *output.lock().unwrap() = Some(value);
+        let (next, idle) = reusable.then(oneshot::channel).unzip();
+        let delivered = send.send(next).is_ok();
+        #[cfg(test)]
+        if delivered && let Some(after_delivery) = after_delivery {
+            after_delivery();
         }
+        if delivered {
+            // The worker owns an unclaimed result even after the ready notification.
+            let _ = finished.blocking_recv();
+        }
+        let unclaimed = output.lock().unwrap().take();
+        drop(unclaimed);
+        idle.filter(|_| delivered)
     };
     // The next handoff is available only after this job finishes. Losing the waiter also loses the handoff.
     let dispatched = match reuse.as_mut().and_then(|worker| worker.0.take()) {
@@ -83,7 +108,9 @@ fn start<T: Send + 'static>(
         // Cancellation may reclaim inputs before the native worker takes ownership.
         let _pending = pending;
         dispatched?;
-        let (value, idle) = receive.await.map_err(io::Error::other)?;
+        let _waiter = waiter;
+        let idle = receive.await.map_err(io::Error::other)?;
+        let value = result.lock().unwrap().take().unwrap();
         if let Some(worker) = reuse {
             worker.0 = idle;
         }
@@ -97,7 +124,7 @@ pub(crate) fn spawn_paused<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     before_start: Option<Box<dyn FnOnce() + Send>>,
 ) -> impl Future<Output = io::Result<T>> {
-    start(lifetime, job, before_start, None)
+    start(lifetime, job, before_start, None, None)
 }
 
 #[cfg(test)]
@@ -145,6 +172,59 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         dispose.send(()).unwrap();
         jobs.wait().await;
+    }
+
+    #[tokio::test]
+    async fn unclaimed_delivered_results_are_disposed_before_shutdown() {
+        struct Output(
+            std::sync::mpsc::Receiver<()>,
+            Option<oneshot::Sender<thread::ThreadId>>,
+        );
+        impl Drop for Output {
+            fn drop(&mut self) {
+                let _ = self.1.take().unwrap().send(thread::current().id());
+                self.0.recv().unwrap();
+            }
+        }
+
+        for reuse_worker in [false, true] {
+            let jobs = TaskTracker::new();
+            let mut worker = Worker::default();
+            let native = if reuse_worker {
+                Some(
+                    reuse(&mut worker, (), || thread::current().id(), None)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let (made, ready) = oneshot::channel();
+            let (sent, delivered) = oneshot::channel();
+            let (drop_started, dropping) = oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let pending = start(
+                jobs.token(),
+                move || {
+                    made.send(thread::current().id()).unwrap();
+                    Output(wait, Some(drop_started))
+                },
+                None,
+                reuse_worker.then_some(&mut worker),
+                Some(Box::new(move || sent.send(()).unwrap())),
+            );
+            let thread = ready.await.unwrap();
+            assert!(native.is_none_or(|native| native == thread));
+            delivered.await.unwrap();
+            jobs.close();
+            drop(pending);
+            assert_eq!(dropping.await.unwrap(), thread);
+            assert_eq!(jobs.len(), 1);
+            assert!(futures_util::poll!(std::pin::pin!(jobs.wait())).is_pending());
+            assert_eq!(spawn((), || 42).await.unwrap(), 42);
+            release.send(()).unwrap();
+            jobs.wait().await;
+        }
     }
 
     #[tokio::test]
@@ -203,6 +283,7 @@ mod tests {
                 entered.send(()).unwrap();
                 let _ = blocked.recv();
             })),
+            None,
             None,
         );
         running.await.unwrap();
