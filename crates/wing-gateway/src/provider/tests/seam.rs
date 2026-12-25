@@ -133,7 +133,7 @@ async fn provider_real_config_storage_seam() {
     let lease = provider.lease_model(&model, &cancel).await.unwrap();
     assert_eq!(lease.view().generation, Some(first.generation()));
     assert!(lease.view().base_url.ends_with("/original/v1"));
-    assert_eq!(lease.view().retry_policy.max_retries, 0);
+    assert_eq!(lease.view().retry_policy.max_retries.as_u64().unwrap(), 0);
     let make = || {
         let mut req = request(&model.model_name, vec![]);
         req.model = model.clone();
@@ -217,7 +217,15 @@ async fn provider_real_config_storage_seam() {
     assert_eq!(provider.inflight()["main"], 2);
     assert_eq!(provider.inflight()["extra"], 0);
     assert!(candidate.provider("removed").is_err());
-    assert_eq!(provider.retry_policy("removed").unwrap().max_retries, 0);
+    assert_eq!(
+        provider
+            .retry_policy("removed")
+            .unwrap()
+            .max_retries
+            .as_u64()
+            .unwrap(),
+        0
+    );
     assert_eq!(
         provider
             .retry_policy("extra")
@@ -300,7 +308,9 @@ async fn provider_real_config_storage_seam() {
             .provider_view("main")
             .unwrap()
             .retry_policy
-            .max_retries,
+            .max_retries
+            .as_u64()
+            .unwrap(),
         1
     );
     let mut leased = lease

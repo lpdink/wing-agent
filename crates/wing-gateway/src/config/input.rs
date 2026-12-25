@@ -1,18 +1,19 @@
 use std::{
-    borrow::Cow,
-    cell::Cell,
-    collections::HashMap,
+    collections::HashSet,
     fmt,
     fs::{File, Metadata, OpenOptions, Permissions},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use indexmap::IndexMap;
-use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+use serde::de::{self, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use yaml_edit::{YamlFile, YamlNode};
+
+mod yaml_events;
+pub(super) use yaml_events::yaml;
 
 pub(super) struct ConfigFile {
     pub bytes: Vec<u8>,
@@ -210,7 +211,7 @@ fn account_home(_: &[u8]) -> io::Result<PathBuf> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) enum YamlValue {
     Scalar(Value),
     List(Vec<YamlValue>),
@@ -218,6 +219,8 @@ pub(super) enum YamlValue {
     RawScalar(String),
     Tagged(Tag, Box<YamlValue>),
     Merge,
+    RecursiveAlias(String),
+    Shared(Shared),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -239,8 +242,70 @@ pub(super) enum YamlKey {
 }
 
 impl YamlValue {
-    pub(super) fn json(self) -> Value {
+    pub(super) fn shared(self) -> Self {
+        self.shared_with_anchor(None)
+    }
+
+    fn shared_with_anchor(self, anchor: Option<String>) -> Self {
+        Self::Shared(Shared {
+            value: Some(Arc::new(self)),
+            anchor: anchor.map(Arc::from),
+        })
+    }
+
+    pub(super) fn anchor(&self) -> Option<&str> {
         match self {
+            Self::Shared(node) => node.anchor.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn shared_id(&self) -> Option<usize> {
+        match self {
+            Self::Shared(value) => Some(value.id()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn get(&self) -> &Self {
+        match self {
+            Self::Shared(node) => node.value.as_deref().expect("live YAML node"),
+            value => value,
+        }
+    }
+
+    pub(super) fn get_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Shared(node) => Arc::make_mut(node.value.as_mut().expect("live YAML node")),
+            value => value,
+        }
+    }
+
+    pub(super) fn from_json(value: Value) -> Self {
+        match value {
+            Value::Object(map) => Self::Mapping(
+                map.into_iter()
+                    .map(|(key, value)| (YamlKey::Text(key), Self::from_json(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Self::List(items.into_iter().map(Self::from_json).collect()),
+            value => Self::Scalar(value),
+        }
+    }
+
+    pub(super) fn into_node(self) -> Self {
+        match self {
+            Self::Shared(mut node) => {
+                let inner = node.value.take().expect("live YAML node");
+                Arc::unwrap_or_clone(inner)
+            }
+            value => value,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn json(self) -> Value {
+        match self.into_node() {
             Self::Scalar(value) => value,
             Self::List(list) => Value::Array(list.into_iter().map(Self::json).collect()),
             Self::Mapping(map) => Value::Object(
@@ -251,39 +316,86 @@ impl YamlValue {
                     })
                     .collect(),
             ),
-            Self::Tagged(..) | Self::RawScalar(_) | Self::Merge => Value::Null,
+            Self::Tagged(..) | Self::RawScalar(_) | Self::Merge | Self::RecursiveAlias(_) => {
+                Value::Null
+            }
+            Self::Shared(_) => unreachable!("one shared edge"),
         }
     }
 }
 
-pub(super) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), serde_yaml_ng::Error> {
-    let original =
-        std::str::from_utf8(bytes).map_err(<serde_yaml_ng::Error as de::Error>::custom)?;
-    let source = source_for_serde(original)?;
-    let non_string_top_key = Cell::new(false);
-    // The CST supplies plain-scalar spans for PyYAML scalar compatibility.
-    let mut styles = HashMap::new();
-    walk_yaml(&source, &mut |node| {
-        if let YamlNode::Scalar(_) = node {
-            let range = node.byte_range();
-            if let Some(raw) = source.get(range.start as usize..range.end as usize)
-                && let Some(style) = legacy_scalar(raw.trim())
-            {
-                styles.insert(
-                    range.start as usize + raw.len() - raw.trim_start().len(),
-                    style,
-                );
+#[derive(Clone)]
+pub(super) struct Shared {
+    value: Option<Arc<YamlValue>>,
+    anchor: Option<Arc<str>>,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<YAML collection>")
+    }
+}
+
+impl Shared {
+    pub(super) fn id(&self) -> usize {
+        Arc::as_ptr(self.value.as_ref().expect("live YAML node")) as usize
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(node) = self.value.take().and_then(Arc::into_inner) {
+            let mut pending = vec![node];
+            while let Some(node) = pending.pop() {
+                match node {
+                    YamlValue::List(items) => pending.extend(items),
+                    YamlValue::Mapping(map) => pending.extend(map.into_values()),
+                    YamlValue::Tagged(_, nested) => pending.push(*nested),
+                    YamlValue::Shared(mut nested) => {
+                        pending.extend(nested.value.take().and_then(Arc::into_inner));
+                    }
+                    _ => (),
+                }
             }
         }
-    });
-    let reader = YamlReader {
-        non_string_top_key: &non_string_top_key,
-        source_start: source.as_ptr() as usize,
-        styles: &styles,
-        top: true,
-    };
-    let value = reader.deserialize(serde_yaml_ng::Deserializer::from_str(&source))?;
-    Ok((value, non_string_top_key.get()))
+    }
+}
+
+impl PartialEq for YamlValue {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        let mut compared = HashSet::new();
+        while let Some((left, right)) = pending.pop() {
+            if let (Self::Shared(left), Self::Shared(right)) = (left, right)
+                && (left.id() == right.id() || !compared.insert((left.id(), right.id())))
+            {
+                continue;
+            }
+            match (left.get(), right.get()) {
+                (Self::Scalar(a), Self::Scalar(b)) if a == b => (),
+                (Self::RawScalar(a), Self::RawScalar(b))
+                | (Self::RecursiveAlias(a), Self::RecursiveAlias(b))
+                    if a == b => {}
+                (Self::Merge, Self::Merge) => (),
+                (Self::List(a), Self::List(b)) if a.len() == b.len() => {
+                    pending.extend(a.iter().zip(b))
+                }
+                (Self::Mapping(a), Self::Mapping(b)) if a.len() == b.len() => {
+                    for (key, value) in a {
+                        let Some(other) = b.get(key) else {
+                            return false;
+                        };
+                        pending.push((value, other));
+                    }
+                }
+                (Self::Tagged(a, left), Self::Tagged(b, right)) if a == b => {
+                    pending.push((left, right))
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -293,121 +405,6 @@ enum Plain {
     Merge,
     Integer(i128),
     Float(f64),
-}
-
-fn walk_yaml(source: &str, visit: &mut impl FnMut(&YamlNode)) {
-    let file = YamlFile::parse(source).tree();
-    for doc in file.documents() {
-        if let Some(node) = doc
-            .as_mapping()
-            .map(YamlNode::Mapping)
-            .or_else(|| doc.as_sequence().map(YamlNode::Sequence))
-            .or_else(|| doc.as_scalar().map(YamlNode::Scalar))
-            .or_else(|| doc.as_tagged().map(YamlNode::TaggedNode))
-        {
-            visit_yaml(node, visit);
-        }
-    }
-}
-
-fn visit_yaml(node: YamlNode, visit: &mut impl FnMut(&YamlNode)) {
-    visit(&node);
-    match node {
-        YamlNode::Mapping(mapping) => {
-            for entry in mapping.entries() {
-                for node in [entry.key_node(), entry.value_node()].into_iter().flatten() {
-                    visit_yaml(node, visit);
-                }
-            }
-        }
-        YamlNode::Sequence(sequence) => {
-            for item in sequence.values() {
-                visit_yaml(item, visit);
-            }
-        }
-        YamlNode::TaggedNode(tagged) => {
-            if let Some(node) = tagged
-                .as_mapping()
-                .map(YamlNode::Mapping)
-                .or_else(|| tagged.as_sequence().map(YamlNode::Sequence))
-            {
-                visit_yaml(node, visit);
-            }
-        }
-        YamlNode::Scalar(_) | YamlNode::Alias(_) => {}
-    }
-}
-
-fn source_for_serde(source: &str) -> Result<Cow<'_, str>, serde_yaml_ng::Error> {
-    let mut edits = Vec::new();
-    let mut unknown_tag = false;
-    walk_yaml(source, &mut |node| {
-        let range = node.byte_range();
-        let Some(raw) = source.get(range.start as usize..range.end as usize) else {
-            return;
-        };
-        let value = raw.trim();
-        let start = range.start as usize + raw.len() - raw.trim_start().len();
-        match node {
-            YamlNode::TaggedNode(tagged) => {
-                let replacement = match tagged.resolved_tag().as_deref() {
-                    Some("!!binary") => "!wing-settings-binary",
-                    Some("!!timestamp") => "!wing-settings-timestamp",
-                    Some("!!set") => "!wing-settings-set",
-                    Some("!!omap") => "!wing-settings-omap",
-                    Some("!!pairs") => "!wing-settings-pairs",
-                    Some(
-                        "!!str" | "!!int" | "!!bool" | "!!float" | "!!null" | "!!map" | "!!seq",
-                    ) => return,
-                    _ => {
-                        unknown_tag = true;
-                        return;
-                    }
-                };
-                if let Some(tag) = tagged.tag()
-                    && value.starts_with(&tag)
-                {
-                    edits.push((start, start + tag.len(), replacement.to_owned()));
-                } else {
-                    unknown_tag = true;
-                }
-            }
-            YamlNode::Scalar(_) if matches!(legacy_integer(value), Some(Plain::RawScalar)) => {
-                edits.push((
-                    start,
-                    start + value.len(),
-                    format!("!wing-settings-integer {}", Value::String(value.to_owned())),
-                ));
-            }
-            YamlNode::Scalar(_) if yaml_12_only_number(value) => {
-                edits.push((
-                    start,
-                    start + value.len(),
-                    Value::String(value.to_owned()).to_string(),
-                ));
-            }
-            _ => {}
-        }
-    });
-    if unknown_tag {
-        return Err(de::Error::custom("unsupported YAML tag"));
-    }
-    if edits.is_empty() {
-        return Ok(Cow::Borrowed(source));
-    }
-    let mut normalized = String::with_capacity(source.len());
-    let mut copied = 0;
-    edits.sort_unstable_by_key(|(start, _, _)| *start);
-    for (start, end, replacement) in edits {
-        if start < copied || !source.is_char_boundary(end) {
-            return Err(de::Error::custom("invalid YAML scalar span"));
-        }
-        normalized.push_str(&source[copied..start]);
-        normalized.push_str(&replacement);
-        copied = end;
-    }
-    normalized.push_str(&source[copied..]);
-    Ok(Cow::Owned(normalized))
 }
 
 fn yaml_12_only_number(value: &str) -> bool {
@@ -517,35 +514,17 @@ fn underscored_float(value: &str) -> Option<Plain> {
         .flatten()
 }
 
-#[derive(Clone, Copy)]
-struct YamlReader<'a> {
-    non_string_top_key: &'a Cell<bool>,
-    source_start: usize,
-    styles: &'a HashMap<usize, Plain>,
-    top: bool,
-}
+struct ScalarReader;
 
-impl<'de> DeserializeSeed<'de> for YamlReader<'_> {
-    type Value = YamlValue;
-
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<YamlValue, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for YamlReader<'_> {
+impl<'de> Visitor<'de> for ScalarReader {
     type Value = YamlValue;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a YAML data value")
+        f.write_str("a YAML scalar")
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<YamlValue, E> {
         Ok(YamlValue::Scalar(Value::Null))
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<YamlValue, E> {
-        self.visit_unit()
     }
 
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<YamlValue, E> {
@@ -571,141 +550,32 @@ impl<'de> Visitor<'de> for YamlReader<'_> {
     }
 
     fn visit_u128<E: de::Error>(self, value: u128) -> Result<YamlValue, E> {
-        Ok(u64::try_from(value).map_or_else(
-            |_| YamlValue::RawScalar(value.to_string()),
-            |value| YamlValue::Scalar(value.into()),
-        ))
+        if let Ok(value) = u64::try_from(value) {
+            return self.visit_u64(value);
+        }
+        Ok(YamlValue::RawScalar(value.to_string()))
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<YamlValue, E> {
         Ok(serde_json::Number::from_f64(value).map_or_else(
             || {
-                let text = if value.is_nan() {
-                    ".nan"
-                } else if value.is_sign_negative() {
-                    "-.inf"
-                } else {
-                    ".inf"
-                };
-                YamlValue::RawScalar(text.into())
+                YamlValue::RawScalar(
+                    if value.is_nan() {
+                        ".nan"
+                    } else if value.is_sign_negative() {
+                        "-.inf"
+                    } else {
+                        ".inf"
+                    }
+                    .into(),
+                )
             },
             |value| YamlValue::Scalar(Value::Number(value)),
         ))
     }
 
-    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<YamlValue, E> {
-        let style = (value.as_ptr() as usize)
-            .checked_sub(self.source_start)
-            .and_then(|offset| self.styles.get(&offset));
-        match style {
-            Some(Plain::Bool(value)) => self.visit_bool(*value),
-            Some(Plain::Integer(value)) => self.visit_i128(*value),
-            Some(Plain::Float(value)) => self.visit_f64(*value),
-            Some(Plain::RawScalar) => Ok(YamlValue::RawScalar(value.to_owned())),
-            Some(Plain::Merge) => Ok(YamlValue::Merge),
-            None => self.visit_str(value),
-        }
-    }
-
     fn visit_str<E: de::Error>(self, value: &str) -> Result<YamlValue, E> {
         Ok(YamlValue::Scalar(Value::String(value.to_owned())))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<YamlValue, A::Error> {
-        let nested = Self { top: false, ..self };
-        let mut items = Vec::new();
-        while let Some(value) = seq.next_element_seed(nested)? {
-            items.push(value);
-        }
-        Ok(YamlValue::List(items))
-    }
-
-    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<YamlValue, A::Error> {
-        let (tag, variant) = data.variant::<String>()?;
-        let (tag, value) = match tag.as_str() {
-            "wing-settings-integer" => {
-                let value: String = variant.newtype_variant()?;
-                self.visit_str::<A::Error>(&value)?;
-                return Ok(YamlValue::RawScalar(value));
-            }
-            "wing-settings-binary" | "wing-settings-timestamp" => {
-                let text: String = variant.newtype_variant()?;
-                let tag = if tag == "wing-settings-binary" {
-                    Tag::Binary
-                } else {
-                    Tag::Timestamp
-                };
-                (tag, self.visit_str::<A::Error>(&text)?)
-            }
-            "wing-settings-set" => (
-                Tag::Set,
-                variant.newtype_variant_seed(Self { top: false, ..self })?,
-            ),
-            "wing-settings-omap" => (
-                Tag::Omap,
-                variant.newtype_variant_seed(Self { top: false, ..self })?,
-            ),
-            "wing-settings-pairs" => (
-                Tag::Pairs,
-                variant.newtype_variant_seed(Self { top: false, ..self })?,
-            ),
-            _ => return Err(de::Error::custom("unsupported YAML tag")),
-        };
-        Ok(YamlValue::Tagged(tag, Box::new(value)))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<YamlValue, A::Error> {
-        let nested = Self { top: false, ..self };
-        let mut object = IndexMap::new();
-        let mut merges = Vec::new();
-        while let Some(key) = map.next_key_seed(nested)? {
-            let value = map.next_value_seed(nested)?;
-            let key = match key {
-                YamlValue::Merge => {
-                    merges.extend(merge_maps(value)?);
-                    continue;
-                }
-                YamlValue::Scalar(Value::String(key)) => YamlKey::Text(key),
-                YamlValue::Scalar(key) => YamlKey::Scalar {
-                    yaml: yaml_scalar(&key),
-                    text: match key {
-                        Value::Bool(true) => "True".into(),
-                        Value::Bool(false) => "False".into(),
-                        Value::Null => "None".into(),
-                        _ => key.to_string(),
-                    },
-                },
-                YamlValue::RawScalar(yaml) => YamlKey::Scalar {
-                    text: yaml.clone(),
-                    yaml,
-                },
-                _ => YamlKey::Unsupported,
-            };
-            if self.top && !matches!(key, YamlKey::Text(_)) {
-                self.non_string_top_key.set(true);
-            }
-            object.insert(key, value);
-        }
-        for merged in merges {
-            for (key, value) in merged {
-                if self.top && !matches!(key, YamlKey::Text(_)) {
-                    self.non_string_top_key.set(true);
-                }
-                object.entry(key).or_insert(value);
-            }
-        }
-        Ok(YamlValue::Mapping(object))
-    }
-}
-
-fn merge_maps<E: de::Error>(value: YamlValue) -> Result<Vec<YamlMap>, E> {
-    let mapping = |value| match value {
-        YamlValue::Mapping(object) => Ok(object),
-        _ => Err(E::custom("YAML merge must refer to a mapping")),
-    };
-    match value {
-        YamlValue::List(seq) => seq.into_iter().map(mapping).collect(),
-        value => Ok(vec![mapping(value)?]),
     }
 }
 

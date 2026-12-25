@@ -266,7 +266,7 @@ impl Provider {
         let registry = self.registry.lock().expect("provider pool lock");
         self.check_open()?;
         if let Some(transport) = registry.transports.get(provider) {
-            return Ok(transport.transport.retry_policy);
+            return Ok(transport.transport.retry_policy.clone());
         }
         let snapshot = registry
             .current

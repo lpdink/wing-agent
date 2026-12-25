@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json, value::RawValue};
 
@@ -32,7 +34,6 @@ pub(super) fn oversized_literal(key: &str, input: &str) -> Option<String> {
     if digits.is_empty()
         || digits.len() > crate::provider::token_count::MAX_DIGITS
         || (negative && !matches!(key, "max_tokens" | "max_retries"))
-        || (!negative && key == "max_retries")
     {
         return None;
     }
@@ -59,9 +60,61 @@ pub(crate) fn wide_positive(value: &Value) -> bool {
     wide_literal(value).is_some_and(|text| !text.starts_with('-'))
 }
 
+const NONFINITE_DELAY: &str = "$wing::nonfinite_retry_delay";
+
+pub(super) fn encode_delay(literal: &str) -> Option<Value> {
+    let value = yaml_delay(literal)?;
+    Some(json!({NONFINITE_DELAY: delay_literal(value)}))
+}
+
+pub(super) fn yaml_delay(literal: &str) -> Option<f64> {
+    match literal {
+        ".inf" => Some(f64::INFINITY),
+        "-.inf" => Some(f64::NEG_INFINITY),
+        ".nan" => Some(f64::NAN),
+        _ => None,
+    }
+}
+
+pub(super) fn delay_literal(value: f64) -> &'static str {
+    if value.is_nan() {
+        ".nan"
+    } else if value.is_sign_negative() {
+        "-.inf"
+    } else {
+        ".inf"
+    }
+}
+
+pub(super) fn parse_delay(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if value.match_indices('_').any(|(index, _)| {
+        index == 0
+            || !bytes[index - 1].is_ascii_digit()
+            || !bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+    }) {
+        return None;
+    }
+    value.replace('_', "").parse().ok()
+}
+
+pub(crate) fn retry_delay(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| {
+            wide_literal(value)?
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
+        .or_else(|| yaml_delay(value.get(NONFINITE_DELAY)?.as_str()?))
+}
+
 pub(crate) struct ProviderNumbers<'a> {
     pub fields: &'a Document,
     pub keys: &'a [&'static str],
+    pub extensions: Option<&'a HashSet<String>>,
 }
 
 impl Serialize for ProviderNumbers<'_> {
@@ -74,6 +127,19 @@ impl Serialize for ProviderNumbers<'_> {
                 let raw =
                     RawValue::from_string(raw.to_owned()).map_err(serde::ser::Error::custom)?;
                 map.serialize_entry(key, &raw)?;
+            } else if self.keys.contains(&"max_retry_delay")
+                && key == "max_retry_delay"
+                && value.get(NONFINITE_DELAY).is_some()
+            {
+                map.serialize_entry(key, &Value::Null)?;
+            } else if self.extensions.is_some_and(|keys| keys.contains(key)) {
+                if key == "thinking"
+                    && let Some(thinking) = value.as_object()
+                {
+                    map.serialize_entry(key, &super::extension::WireThinking(thinking))?;
+                } else {
+                    map.serialize_entry(key, &super::extension::WireValue(value))?;
+                }
             } else {
                 map.serialize_entry(key, value)?;
             }
@@ -111,11 +177,13 @@ impl Serialize for SettingsProvider<'_> {
         match self.0.as_object() {
             Some(fields) => ProviderNumbers {
                 fields,
+                extensions: None,
                 keys: &[
                     "max_connections",
                     "image_max_bytes",
                     "max_tokens",
                     "max_retries",
+                    "max_retry_delay",
                 ],
             }
             .serialize(serializer),

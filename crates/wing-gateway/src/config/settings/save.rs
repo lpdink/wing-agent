@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, Permissions},
     io::{self, Write},
     path::Path,
@@ -6,7 +7,7 @@ use std::{
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use tempfile::NamedTempFile;
 
 use super::{
@@ -21,7 +22,10 @@ use super::{
     document::{self, unwritable},
     emit,
 };
-use crate::boundary::{Document, ErrorKind, GatewayError, Result};
+use crate::boundary::{
+    Document, ErrorKind, GatewayError, Result,
+    json::{NonFinite, settings_text},
+};
 
 pub(in crate::config) struct SetRequest {
     base: Option<String>,
@@ -36,7 +40,9 @@ impl SetRequest {
             #[serde(borrow)]
             document: &'a RawValue,
         }
-        if body
+        let (source, nonfinite) = settings_text(body).ok()?;
+        if source
+            .as_bytes()
             .iter()
             .copied()
             .find(|byte| !byte.is_ascii_whitespace())
@@ -44,9 +50,13 @@ impl SetRequest {
         {
             return None;
         }
-        let envelope: Envelope<'_> = serde_json::from_slice(body).ok()?;
+        let envelope: Envelope<'_> = serde_json::from_str(&source).ok()?;
         let raw = envelope.document.get();
-        let document = match decode_known(catalog::root(), envelope.document) {
+        let decoder = Input {
+            start: source.as_ptr() as usize,
+            nonfinite,
+        };
+        let document = match decoder.decode_known(catalog::root(), envelope.document) {
             Ok(document @ YamlValue::Mapping(_)) => Some(document),
             Ok(_) => return None,
             Err(error) if raw.starts_with('{') && error.is_syntax() => None,
@@ -59,40 +69,102 @@ impl SetRequest {
     }
 }
 
-fn decode_known(node: &catalog::Node, raw: &RawValue) -> serde_json::Result<YamlValue> {
-    if node.kind == catalog::Kind::Int
-        && !raw.get().contains(['.', 'e', 'E'])
-        && let Some(wide) = super::super::provider_values::oversized_literal(&node.key, raw.get())
-    {
-        return Ok(YamlValue::RawScalar(wide));
-    }
-    match (node.kind, raw.get().as_bytes().first()) {
-        (catalog::Kind::Object | catalog::Kind::Map, Some(b'{'))
-            if node.kind == catalog::Kind::Object || node.element.is_some() =>
+struct Input {
+    start: usize,
+    nonfinite: HashMap<usize, NonFinite>,
+}
+
+impl Input {
+    fn decode_known(&self, node: &catalog::Node, raw: &RawValue) -> serde_json::Result<YamlValue> {
+        if node.kind == catalog::Kind::Int
+            && !raw.get().contains(['.', 'e', 'E'])
+            && let Some(wide) =
+                super::super::provider_values::oversized_literal(&node.key, raw.get())
         {
-            let fields: IndexMap<String, &RawValue> = serde_json::from_str(raw.get())?;
-            fields
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    let child = if node.kind == catalog::Kind::Object {
-                        node.children.iter().find(|child| child.key == name)
+            return Ok(YamlValue::RawScalar(wide));
+        }
+        match (node.kind, raw.get().as_bytes().first()) {
+            (catalog::Kind::Object | catalog::Kind::Map, Some(b'{'))
+                if node.kind == catalog::Kind::Object || node.element.is_some() =>
+            {
+                let fields: IndexMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+                fields
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        let child = if node.kind == catalog::Kind::Object {
+                            node.children.iter().find(|child| child.key == name)
+                        } else {
+                            node.element.as_deref()
+                        }?;
+                        Some(
+                            self.decode_known(child, value)
+                                .map(|value| (YamlKey::Text(name), value)),
+                        )
+                    })
+                    .collect::<serde_json::Result<YamlMap>>()
+                    .map(YamlValue::Mapping)
+            }
+            (catalog::Kind::List, Some(b'[')) => {
+                let element = node.element.as_deref().expect("catalog list element");
+                serde_json::from_str::<Vec<&RawValue>>(raw.get())?
+                    .into_iter()
+                    .map(|item| self.decode_known(element, item))
+                    .collect::<serde_json::Result<Vec<_>>>()
+                    .map(YamlValue::List)
+            }
+            _ => self.decode_value(raw, node.key == "max_retry_delay"),
+        }
+    }
+
+    fn decode_value(
+        &self,
+        raw: &RawValue,
+        nonfinite_allowed: bool,
+    ) -> serde_json::Result<YamlValue> {
+        let token = raw.get();
+        if let Some(value) = self.nonfinite.get(&(token.as_ptr() as usize - self.start)) {
+            let literal = match value {
+                NonFinite::NaN => ".nan",
+                NonFinite::PositiveInfinity => ".inf",
+                NonFinite::NegativeInfinity => "-.inf",
+            };
+            return Ok(YamlValue::RawScalar(literal.to_owned()));
+        }
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+            match raw.get().as_bytes().first() {
+                Some(b'{') => serde_json::from_str::<IndexMap<String, &RawValue>>(raw.get())?
+                    .into_iter()
+                    .map(|(key, value)| Ok((YamlKey::Text(key), self.decode_value(value, false)?)))
+                    .collect::<serde_json::Result<YamlMap>>()
+                    .map(|map| YamlValue::Mapping(map).shared()),
+                Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(raw.get())?
+                    .into_iter()
+                    .map(|raw| self.decode_value(raw, false))
+                    .collect::<serde_json::Result<Vec<_>>>()
+                    .map(|items| YamlValue::List(items).shared()),
+                Some(b'-' | b'0'..=b'9') if !raw.get().contains(['.', 'e', 'E']) => {
+                    let text = raw.get();
+                    Ok(text
+                        .parse::<i64>()
+                        .map(|n| YamlValue::Scalar(n.into()))
+                        .or_else(|_| text.parse::<u64>().map(|n| YamlValue::Scalar(n.into())))
+                        .unwrap_or_else(|_| YamlValue::RawScalar(text.to_owned())))
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    let float = token.parse::<f64>().map_err(serde::de::Error::custom)?;
+                    if let Some(value) = serde_json::Number::from_f64(float) {
+                        Ok(YamlValue::Scalar(Value::Number(value)))
+                    } else if nonfinite_allowed {
+                        Ok(YamlValue::RawScalar(
+                            super::super::provider_values::delay_literal(float).to_owned(),
+                        ))
                     } else {
-                        node.element.as_deref()
-                    }?;
-                    Some(decode_known(child, value).map(|value| (YamlKey::Text(name), value)))
-                })
-                .collect::<serde_json::Result<YamlMap>>()
-                .map(YamlValue::Mapping)
-        }
-        (catalog::Kind::List, Some(b'[')) => {
-            let element = node.element.as_deref().expect("catalog list element");
-            serde_json::from_str::<Vec<&RawValue>>(raw.get())?
-                .into_iter()
-                .map(|item| decode_known(element, item))
-                .collect::<serde_json::Result<Vec<_>>>()
-                .map(YamlValue::List)
-        }
-        _ => serde_json::from_str(raw.get()).map(document::from_json),
+                        Err(serde::de::Error::custom("non-finite number"))
+                    }
+                }
+                _ => serde_json::from_str(raw.get()).map(YamlValue::Scalar),
+            }
+        })
     }
 }
 

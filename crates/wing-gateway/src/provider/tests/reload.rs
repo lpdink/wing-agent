@@ -91,7 +91,9 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
             .generation_retry_policy(&configured, &cancel)
             .await
             .unwrap()
-            .max_retries,
+            .max_retries
+            .as_u64()
+            .unwrap(),
         2
     );
     let mut call = observed(&provider, "old-request", cancel.child_token()).await;
@@ -106,7 +108,7 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
     assert_eq!(
         (
             notice.attempt,
-            notice.max_attempts,
+            notice.max_attempts.as_u64().unwrap(),
             notice.class,
             notice.delay
         ),
@@ -149,7 +151,9 @@ async fn retry_is_offered_before_backoff_and_retired_pool_keeps_the_same_call() 
             .generation_retry_policy(&configured, &cancel)
             .await
             .unwrap()
-            .max_retries,
+            .max_retries
+            .as_u64()
+            .unwrap(),
         0
     );
 
@@ -951,7 +955,7 @@ async fn observed_header_and_http_failures_preserve_retry_budget_and_terminal_de
                     assert_eq!(
                         (
                             delivery.notice.attempt,
-                            delivery.notice.max_attempts,
+                            delivery.notice.max_attempts.as_u64().unwrap(),
                             delivery.notice.class
                         ),
                         (attempt, 2, class)
@@ -1162,7 +1166,7 @@ fn retry_policy_uses_python_defaults_and_binary64_backoff() {
         RetryPolicy::from_config(&config.config)
     };
     let default = policy(json!({})).unwrap();
-    assert_eq!(default.max_retries, 10);
+    assert_eq!(default.max_retries.as_u64().unwrap(), 10);
     assert_eq!(default.delay_after(1).unwrap(), 3.0);
     assert_eq!(default.delay_after(10).unwrap(), 180.0);
     assert!(policy(json!({"max_retries":null})).is_err());
@@ -1175,10 +1179,10 @@ fn retry_policy_uses_python_defaults_and_binary64_backoff() {
     );
     let zero = policy(json!({"max_retries":0,"max_retry_delay":0})).unwrap();
     assert!(zero.check_initial().is_ok());
-    assert_eq!(zero.max_retries, 0);
+    assert_eq!(zero.max_retries.as_u64().unwrap(), 0);
     assert_eq!(zero.delay_after(1).unwrap(), 0.0);
     let policy = policy(json!({"max_retries":u64::MAX,"max_retry_delay":1e100})).unwrap();
-    assert_eq!(policy.max_retries, u64::MAX);
+    assert_eq!(policy.max_retries.as_u64().unwrap(), u64::MAX);
     assert_eq!(policy.delay_after(42).unwrap(), 6_597_069_766_656.0);
     assert_eq!(policy.delay_after(1024).unwrap(), 1e100);
     assert!(policy.delay_after(1025).is_err());
@@ -1205,7 +1209,10 @@ async fn wide_retry_notice_remains_exact_and_cancel_stops_the_actual_backoff() {
         panic!("missing retry delivery");
     };
     assert_eq!(delivery.notice.attempt, 1);
-    assert_eq!(delivery.notice.max_attempts, 4_294_967_295);
+    assert_eq!(
+        delivery.notice.max_attempts.as_u64().unwrap(),
+        4_294_967_295
+    );
     assert_eq!(delivery.notice.class, FailureClass::Http429);
     assert_eq!(delivery.notice.delay, 3.0);
     assert!(observations.0.lock().unwrap().is_empty());

@@ -21,6 +21,7 @@ pub struct ProviderConfig {
     pub api_key: String,
     /// Remaining validated and defaulted fields of BASE ProviderConfig.
     pub options: Document,
+    pub(crate) extensions_from_catalog: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::input::{expand_home, read_file, yaml};
+use super::input::{YamlKey, YamlValue, expand_home, read_file, yaml};
 use crate::boundary::{ErrorKind, GatewayError, Result, model::CacheSource};
 
 const SKILL_INTRO: &str = "# Agent Skills\nThe agent skills are a collection of folds of instructions, scripts, \
@@ -44,15 +44,11 @@ impl Commands {
                 let Some((input, _)) = resources.read(cwd, &path) else {
                     continue;
                 };
-                let Ok((header, body)) = frontmatter(&input) else {
+                let Ok((header, body)) = frontmatter(&input, true) else {
                     resources.warning(&path, "missing or invalid command front matter");
                     continue;
                 };
-                let Some(name) = header
-                    .get("name")
-                    .filter(|value| nonempty(value))
-                    .map(scalar_text)
-                else {
+                let Some(name) = header.name else {
                     resources.warning(&path, "missing command name");
                     continue;
                 };
@@ -61,20 +57,14 @@ impl Commands {
                     resources.warning(&path, "empty command name");
                     continue;
                 }
-                if !header["aliases"].is_null() && !header["aliases"].is_array() {
+                let aliases = header.aliases.unwrap_or_else(|()| {
                     resources.warning(&path, "command aliases must be a list");
-                }
+                    Vec::new()
+                });
                 let command = Command {
                     name: name.clone(),
-                    aliases: header
-                        .get("aliases")
-                        .and_then(Value::as_array)
-                        .map(|list| list.iter().map(scalar_text).collect())
-                        .unwrap_or_default(),
-                    description: header
-                        .get("description")
-                        .map(scalar_text)
-                        .unwrap_or_default(),
+                    aliases,
+                    description: header.description.unwrap_or_default(),
                     params: "[args]",
                     body: body.to_owned(),
                     path,
@@ -131,7 +121,7 @@ impl Commands {
         let Some((input, _)) = resources.read(cwd, &command.path) else {
             return Ok(None);
         };
-        let Ok((_, body)) = frontmatter(&input) else {
+        let Ok((_, body)) = frontmatter(&input, false) else {
             resources.warning(&command.path, "invalid command front matter");
             return Ok(None);
         };
@@ -262,19 +252,13 @@ fn load_resources(
             let Some((input, metadata)) = resources.read(cwd, &path) else {
                 continue;
             };
-            let Ok((header, _)) = frontmatter(&input) else {
+            let Ok((header, _)) = frontmatter(&input, false) else {
                 resources.warning(&path, "missing or invalid skill front matter");
                 continue;
             };
             let (Some(name), Some(description)) = (
-                header
-                    .get("name")
-                    .filter(|value| nonempty(value))
-                    .map(scalar_text),
-                header
-                    .get("description")
-                    .filter(|value| nonempty(value))
-                    .map(scalar_text),
+                header.name,
+                header.description.filter(|value| !value.is_empty()),
             ) else {
                 resources.warning(&path, "skill requires name and description");
                 continue;
@@ -436,9 +420,49 @@ fn resolve_workspace(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn frontmatter(input: &str) -> std::result::Result<(Value, &str), ()> {
+struct Metadata {
+    name: Option<String>,
+    description: Option<String>,
+    aliases: std::result::Result<Vec<String>, ()>,
+}
+
+impl Metadata {
+    fn read(header: &YamlValue, command: bool) -> Self {
+        let field = |name: &str| match header.get() {
+            YamlValue::Mapping(map) => map.get(&YamlKey::Text(name.to_owned())),
+            _ => None,
+        };
+        Self {
+            name: field("name")
+                .filter(|value| nonempty(value))
+                .map(scalar_text),
+            description: field("description")
+                .filter(|value| command || nonempty(value))
+                .map(scalar_text),
+            aliases: match field("aliases").map(YamlValue::get).filter(|_| command) {
+                Some(YamlValue::List(items)) => Ok(items.iter().map(scalar_text).collect()),
+                None
+                | Some(
+                    YamlValue::Scalar(Value::Null)
+                    | YamlValue::RawScalar(_)
+                    | YamlValue::Tagged(..)
+                    | YamlValue::Merge
+                    | YamlValue::RecursiveAlias(_),
+                ) => Ok(Vec::new()),
+                _ => Err(()),
+            },
+        }
+    }
+}
+
+fn frontmatter(input: &str, command: bool) -> std::result::Result<(Metadata, &str), ()> {
     let input = input.trim_start_matches('\u{feff}').trim();
-    let empty = || (Value::Object(serde_json::Map::new()), input);
+    let empty = || {
+        (
+            Metadata::read(&YamlValue::Scalar(Value::Null), command),
+            input,
+        )
+    };
     let Some((start, rest)) = input.split_once('\n') else {
         return Ok(empty());
     };
@@ -452,11 +476,16 @@ fn frontmatter(input: &str) -> std::result::Result<(Value, &str), ()> {
             || (!yaml_header && line.trim_end_matches('\n') == "}")
         {
             let header = if yaml_header {
-                yaml(&rest.as_bytes()[..offset]).map_err(|_| ())?.0.json()
+                yaml(&rest.as_bytes()[..offset]).map_err(|_| ())?.0
             } else {
-                serde_json::from_str(&input[..start.len() + 1 + offset + 1]).map_err(|_| ())?
+                YamlValue::from_json(
+                    serde_json::from_str(&input[..start.len() + 1 + offset + 1]).map_err(|_| ())?,
+                )
             };
-            return Ok((header, rest[offset + line.len()..].trim()));
+            return Ok((
+                Metadata::read(&header, command),
+                rest[offset + line.len()..].trim(),
+            ));
         }
         offset += line.len();
     }
@@ -468,49 +497,72 @@ fn delimiter(line: &str) -> bool {
     chars.len() >= 3 && chars.iter().all(|&b| b == b'-')
 }
 
-fn nonempty(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64() != Some(0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
+fn nonempty(value: &YamlValue) -> bool {
+    match value.get() {
+        YamlValue::Scalar(Value::Bool(value)) => *value,
+        YamlValue::Scalar(Value::Number(value)) => value.as_f64() != Some(0.0),
+        YamlValue::Scalar(Value::String(value)) => !value.is_empty(),
+        YamlValue::List(items) => !items.is_empty(),
+        YamlValue::Mapping(map) => map.keys().any(|key| matches!(key, YamlKey::Text(_))),
+        _ => false,
     }
 }
 
-fn scalar_text(value: &Value) -> String {
-    match value {
-        Value::String(value) => value.to_owned(),
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(number) => number.to_string(),
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(metadata_repr)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Object(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(key, value)| {
-                    format!("{}: {}", quote_metadata(key), metadata_repr(value))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+fn scalar_text(value: &YamlValue) -> String {
+    if let YamlValue::Scalar(Value::String(value)) = value.get() {
+        return value.clone();
     }
-}
-
-fn metadata_repr(value: &Value) -> String {
-    match value {
-        Value::String(value) => quote_metadata(value),
-        _ => scalar_text(value),
+    enum Part<'a> {
+        Node(&'a YamlValue),
+        Key(&'a str),
+        Separator(&'static str),
     }
+    let mut pending = vec![Part::Node(value)];
+    let mut out = String::new();
+    while let Some(part) = pending.pop() {
+        match part {
+            Part::Key(key) => out.push_str(&quote_metadata(key)),
+            Part::Separator(text) => out.push_str(text),
+            Part::Node(value) => match value.get() {
+                YamlValue::Scalar(Value::String(value)) => out.push_str(&quote_metadata(value)),
+                YamlValue::Scalar(Value::Bool(true)) => out.push_str("True"),
+                YamlValue::Scalar(Value::Bool(false)) => out.push_str("False"),
+                YamlValue::Scalar(Value::Number(value)) => out.push_str(&value.to_string()),
+                YamlValue::List(items) => {
+                    out.push('[');
+                    pending.push(Part::Separator("]"));
+                    for (index, item) in items.iter().enumerate().rev() {
+                        pending.push(Part::Node(item));
+                        if index != 0 {
+                            pending.push(Part::Separator(", "));
+                        }
+                    }
+                }
+                YamlValue::Mapping(map) => {
+                    out.push('{');
+                    pending.push(Part::Separator("}"));
+                    for (index, (key, value)) in map
+                        .iter()
+                        .rev()
+                        .filter_map(|(key, value)| match key {
+                            YamlKey::Text(text) => Some((text, value)),
+                            _ => None,
+                        })
+                        .enumerate()
+                    {
+                        if index != 0 {
+                            pending.push(Part::Separator(", "));
+                        }
+                        pending.push(Part::Node(value));
+                        pending.push(Part::Separator(": "));
+                        pending.push(Part::Key(key));
+                    }
+                }
+                _ => out.push_str("None"),
+            },
+        }
+    }
+    out
 }
 
 fn quote_metadata(text: &str) -> String {

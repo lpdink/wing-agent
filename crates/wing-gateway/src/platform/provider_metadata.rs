@@ -179,6 +179,7 @@ pub(super) fn public_config(provider: Arc<ProviderConfig>) -> Arc<ProviderConfig
         provider
     } else {
         Arc::new(ProviderConfig {
+            extensions_from_catalog: false,
             name: provider.name.clone(),
             protocol: provider.protocol,
             base_url,

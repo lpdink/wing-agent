@@ -139,7 +139,7 @@ impl ModelLease for ProviderLease {
     }
 
     fn retry_policy(&self) -> Option<RetryPolicy> {
-        Some(self.selected.transport.retry_policy)
+        Some(self.selected.transport.retry_policy.clone())
     }
 
     async fn generate_observed(
@@ -159,7 +159,7 @@ fn provider_view(transport: &Transport) -> ProviderView {
     ProviderView {
         base_url: url.into(),
         generation: transport.generation,
-        retry_policy: transport.retry_policy,
+        retry_policy: transport.retry_policy.clone(),
         protocol: transport.config.protocol,
         reasoning_effort: transport
             .config

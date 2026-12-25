@@ -754,7 +754,11 @@ agents:
         let binding = config.model(model).unwrap();
         let provider = config.provider(&binding.provider_name).unwrap();
         assert_eq!(
-            RetryPolicy::from_config(&provider).unwrap().max_retries,
+            RetryPolicy::from_config(&provider)
+                .unwrap()
+                .max_retries
+                .as_u64()
+                .unwrap(),
             budget,
             "{model}"
         );

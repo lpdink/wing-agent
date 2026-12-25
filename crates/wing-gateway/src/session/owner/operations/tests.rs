@@ -66,6 +66,7 @@ impl ConfigSnapshot for Config {
             return Err(missing());
         }
         Ok(Arc::new(ProviderConfig {
+            extensions_from_catalog: false,
             name: name.into(),
             protocol: ProviderProtocol::OpenAi,
             base_url: "http://127.0.0.1:1".into(),

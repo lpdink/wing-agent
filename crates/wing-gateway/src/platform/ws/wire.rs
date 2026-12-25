@@ -90,8 +90,22 @@ impl Serialize for Payload {
                         | DELIVERY_FENCE
                 )
             {
-                if event.kind == "compact_done" && RECEIPT_KEYS.contains(&name.as_str()) {
+                if (event.kind == "compact_done" && RECEIPT_KEYS.contains(&name.as_str()))
+                    || (event.kind == "notice" && name == "max_attempts")
+                {
                     serialize_field(&mut map, name, value)?;
+                } else if event.kind == "notice"
+                    && name == "retry_in_s"
+                    && let Some(literal @ ("-Infinity" | "Infinity")) = value.as_str()
+                {
+                    let fragment = if literal.starts_with('-') {
+                        "-1e999"
+                    } else {
+                        "1e999"
+                    };
+                    let raw = RawValue::from_string(fragment.to_owned())
+                        .map_err(serde::ser::Error::custom)?;
+                    map.serialize_entry(name, &raw)?;
                 } else if event.kind == "sync_session"
                     && name == "events"
                     && let Some(events) = value.as_array()
@@ -201,6 +215,7 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
         .serialize(&mut serde_json::Serializer::with_formatter(
             &mut buffer,
             match payload {
+                Payload::Event(event) if event.kind == "notice" => AsciiJson::RetryNotice,
                 Payload::Event(_) => AsciiJson::Spaced,
                 Payload::Document(_) => AsciiJson::Compact,
             },

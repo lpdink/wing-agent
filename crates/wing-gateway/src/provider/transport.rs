@@ -232,9 +232,7 @@ impl Transport {
             };
             match result {
                 Ok(completed) => return Ok((completed, evidence)),
-                Err(failure)
-                    if failure.retry && u64::from(attempt) <= self.retry_policy.max_retries =>
-                {
+                Err(failure) if failure.retry && self.retry_policy.allows_retry(attempt) => {
                     call.progress
                         .0
                         .lock()
@@ -243,7 +241,7 @@ impl Transport {
                     let delay = self.retry_policy.delay_after(attempt)?;
                     let notice = RetryNotice {
                         attempt,
-                        max_attempts: self.retry_policy.max_retries,
+                        max_attempts: self.retry_policy.max_retries.clone(),
                         delay,
                         class: failure_class(&failure.error),
                         detail: failure.error.detail,
@@ -254,7 +252,7 @@ impl Transport {
                         accepted.await.map_err(|_| disconnected())?;
                     }
                     call.observation.report(CallObservation::Retry(&notice));
-                    tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay, class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
+                    tracing::warn!(attempt, retries = ?self.retry_policy.max_retries, delay_seconds = delay, class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
                     wait_retry(delay).await;
                     attempt += 1;
                 }
@@ -1297,6 +1295,7 @@ mod tests {
             ),
         ] {
             let config = Arc::new(ProviderConfig {
+                extensions_from_catalog: false,
                 name: "fixture".into(),
                 protocol: ProviderProtocol::OpenAi,
                 base_url: "http://127.0.0.1:9".into(),

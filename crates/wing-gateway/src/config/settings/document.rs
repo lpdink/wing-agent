@@ -7,27 +7,15 @@ use super::super::{
     input::{YamlKey, YamlMap, YamlValue},
 };
 
-pub(super) fn from_json(value: Value) -> YamlValue {
-    match value {
-        Value::Object(map) => YamlValue::Mapping(
-            map.into_iter()
-                .map(|(key, value)| (YamlKey::Text(key), from_json(value)))
-                .collect(),
-        ),
-        Value::Array(list) => YamlValue::List(list.into_iter().map(from_json).collect()),
-        value => YamlValue::Scalar(value),
-    }
-}
-
 fn object(value: Option<&YamlValue>) -> Option<&YamlMap> {
-    match value? {
+    match value?.get() {
         YamlValue::Mapping(map) => Some(map),
         _ => None,
     }
 }
 
 fn list(value: Option<&YamlValue>) -> Option<&[YamlValue]> {
-    match value? {
+    match value?.get() {
         YamlValue::List(items) => Some(items),
         _ => None,
     }
@@ -38,7 +26,7 @@ fn field<'a>(value: Option<&'a YamlValue>, key: &str) -> Option<&'a YamlValue> {
 }
 
 fn text(value: &YamlValue) -> Option<&str> {
-    match value {
+    match value.get() {
         YamlValue::Scalar(Value::String(value)) => Some(value),
         _ => None,
     }
@@ -128,7 +116,7 @@ fn resolve_node(
     path: &str,
     notices: &mut Notices,
 ) -> Option<YamlValue> {
-    let value = match (node.kind, incoming) {
+    let value = match (node.kind, incoming.into_node()) {
         (Kind::Secret, YamlValue::Scalar(Value::Null)) => return previous.secret(path, notices),
         (Kind::Object, YamlValue::Mapping(mut map)) => YamlValue::Mapping(
             node.children
@@ -263,7 +251,7 @@ fn contains_hidden(key: &YamlKey, value: &YamlValue, visible: &Value) -> bool {
     let Some(projected) = visible.get(key) else {
         return true;
     };
-    *value != from_json(projected.clone())
+    *value != YamlValue::from_json(projected.clone())
 }
 
 fn restore_extensions(
@@ -291,7 +279,7 @@ fn restore_extensions(
             let replacement = incoming
                 .entry(key.clone())
                 .or_insert_with(|| YamlValue::Mapping(YamlMap::new()));
-            if let YamlValue::Mapping(replacement) = replacement {
+            if let YamlValue::Mapping(replacement) = replacement.get_mut() {
                 for (nested, value) in old_thinking {
                     if !matches!(nested, YamlKey::Text(name) if visible_thinking.is_some_and(|map| map.contains_key(name)))
                     {
@@ -339,7 +327,7 @@ fn graft<'a>(
     new: Option<&mut YamlValue>,
     leftovers: &mut Vec<(String, &'a YamlValue)>,
 ) -> Result<(), Problem> {
-    match (node.kind, old, new) {
+    match (node.kind, old.map(YamlValue::get), new) {
         (Kind::Object, Some(YamlValue::Mapping(old)), new) => {
             let mut map = match new {
                 Some(YamlValue::Mapping(map)) => Some(map),

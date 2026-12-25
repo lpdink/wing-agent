@@ -1,4 +1,7 @@
-use std::fmt::Write;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 use serde_json::Value;
 
@@ -7,7 +10,7 @@ use super::{
         catalog::{Kind, Node, Problem},
         input::{Tag, YamlKey, YamlValue, yaml, yaml_scalar},
     },
-    document::{from_json, unwritable},
+    document::unwritable,
 };
 
 pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem> {
@@ -16,6 +19,9 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
     };
     let mut output = Emitter {
         output: "# wing-agent configuration — $WING_HOME/core/config.yaml\n".into(),
+        aliases: aliases(value),
+        anchors: HashMap::new(),
+        next_anchor: 0,
     };
     let mut section = None;
     for child in &root.children {
@@ -50,6 +56,40 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
     Ok(bytes)
 }
 
+#[derive(Default)]
+struct Aliases {
+    repeated: HashSet<usize>,
+    names: HashSet<String>,
+    recursive: HashSet<String>,
+}
+
+fn aliases(root: &YamlValue) -> Aliases {
+    let mut seen = HashSet::new();
+    let mut aliases = Aliases::default();
+    let mut pending = vec![root];
+    while let Some(value) = pending.pop() {
+        if let Some(id) = value.shared_id()
+            && !seen.insert(id)
+        {
+            aliases.repeated.insert(id);
+            continue;
+        }
+        if let Some(anchor) = value.anchor() {
+            aliases.names.insert(anchor.to_owned());
+        }
+        match value.get() {
+            YamlValue::List(items) => pending.extend(items),
+            YamlValue::Mapping(map) => pending.extend(map.values()),
+            YamlValue::Tagged(_, value) => pending.push(value),
+            YamlValue::RecursiveAlias(anchor) => {
+                aliases.recursive.insert(anchor.clone());
+            }
+            _ => (),
+        }
+    }
+    aliases
+}
+
 #[derive(Clone, Copy)]
 struct Layout {
     indent: usize,
@@ -78,6 +118,9 @@ impl Layout {
 
 struct Emitter {
     output: String,
+    aliases: Aliases,
+    anchors: HashMap<usize, String>,
+    next_anchor: usize,
 }
 
 impl Emitter {
@@ -136,6 +179,44 @@ impl Emitter {
         value: &YamlValue,
         layout: Layout,
     ) -> Result<(), Problem> {
+        stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+            let original_anchor = value
+                .anchor()
+                .filter(|anchor| self.aliases.recursive.contains(*anchor));
+            if let Some(id) = value
+                .shared_id()
+                .filter(|id| original_anchor.is_some() || self.aliases.repeated.contains(id))
+            {
+                if let Some(anchor) = self.anchors.get(&id) {
+                    self.line(&format!("{prefix} *{anchor}"), layout);
+                    return Ok(());
+                }
+                let anchor = match original_anchor {
+                    Some(name) => name.to_owned(),
+                    None => loop {
+                        self.next_anchor += 1;
+                        let name = format!("id{}", self.next_anchor);
+                        if !self.aliases.names.contains(&name) {
+                            break name;
+                        }
+                    },
+                };
+                let prefix = format!("{prefix} &{anchor}");
+                self.anchors.insert(id, anchor);
+                self.write_value(&prefix, node, value.get(), layout)
+            } else {
+                self.write_value(prefix, node, value.get(), layout)
+            }
+        })
+    }
+
+    fn write_value(
+        &mut self,
+        prefix: &str,
+        node: Option<&Node>,
+        value: &YamlValue,
+        layout: Layout,
+    ) -> Result<(), Problem> {
         let body = match value {
             YamlValue::Scalar(Value::String(text)) => quoted(text),
             YamlValue::Scalar(value) => yaml_scalar(value),
@@ -177,7 +258,8 @@ impl Emitter {
                 };
                 return self.value(&format!("{prefix} {tag}"), None, value, layout);
             }
-            YamlValue::Merge => return Err(unwritable()),
+            YamlValue::RecursiveAlias(anchor) => format!("*{anchor}"),
+            YamlValue::Merge | YamlValue::Shared(_) => return Err(unwritable()),
         };
         self.line(&format!("{prefix} {body}"), layout);
         Ok(())
@@ -240,7 +322,7 @@ fn default_value(node: &Node) -> Option<YamlValue> {
                 .collect(),
         )),
         Kind::List if node.default.is_null() => Some(YamlValue::List(Vec::new())),
-        _ if !node.default.is_null() => Some(from_json(node.default.clone())),
+        _ if !node.default.is_null() => Some(YamlValue::from_json(node.default.clone())),
         _ => None,
     }
 }

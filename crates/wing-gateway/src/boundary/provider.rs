@@ -145,11 +145,10 @@ impl FailureClass {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RetryPolicy {
-    pub max_retries: u64,
+    pub max_retries: TokenCount,
     max_delay: f64,
-    skip_initial: bool,
 }
 
 impl RetryPolicy {
@@ -160,33 +159,28 @@ impl RetryPolicy {
                 format!("invalid upstream provider configuration ({field})"),
             )
         };
-        let (max_retries, skip_initial) = match config.options.get("max_retries") {
-            None => (10, false),
-            Some(value)
-                if value.as_i64().is_some_and(|count| count < 0)
-                    || crate::config::provider_values::wide_literal(value)
-                        .is_some_and(|count| count.starts_with('-')) =>
-            {
-                (0, true)
-            }
-            Some(value) => (value.as_u64().ok_or_else(|| invalid("max_retries"))?, false),
+        let max_retries = match config.options.get("max_retries") {
+            None => 10.into(),
+            Some(value) => TokenCount::from_value(value)
+                .or_else(|| {
+                    crate::config::provider_values::wide_literal(value)
+                        .and_then(TokenCount::integer)
+                })
+                .ok_or_else(|| invalid("max_retries"))?,
         };
         let max_delay = match config.options.get("max_retry_delay") {
             None => 180.0,
-            Some(value) => value
-                .as_f64()
-                .filter(|delay| delay.is_finite())
+            Some(value) => crate::config::provider_values::retry_delay(value)
                 .ok_or_else(|| invalid("max_retry_delay"))?,
         };
         Ok(Self {
             max_retries,
             max_delay,
-            skip_initial,
         })
     }
 
-    pub(crate) fn check_initial(self) -> Result<()> {
-        if self.skip_initial {
+    pub(crate) fn check_initial(&self) -> Result<()> {
+        if self.max_retries.is_negative() {
             return Err(GatewayError::new(
                 ErrorKind::Unavailable,
                 "negative max_retries leaves no upstream attempts",
@@ -195,7 +189,15 @@ impl RetryPolicy {
         Ok(())
     }
 
-    pub fn delay_after(self, attempt: u32) -> Result<f64> {
+    pub(crate) fn allows_retry(&self, retry: u32) -> bool {
+        !self.max_retries.is_negative()
+            && self
+                .max_retries
+                .as_u64()
+                .is_none_or(|budget| u64::from(retry) <= budget)
+    }
+
+    pub fn delay_after(&self, attempt: u32) -> Result<f64> {
         let exponent = attempt.saturating_sub(1);
         // Python converts 2**exponent to binary64 before applying the configured maximum.
         if exponent > f64::MAX_EXP as u32 - 1 {
@@ -212,6 +214,9 @@ pub(crate) async fn wait_retry(delay: f64) {
     if delay <= 0.0 {
         tokio::task::yield_now().await;
         return;
+    }
+    if delay == f64::INFINITY {
+        return std::future::pending::<()>().await;
     }
     if let Some(deadline) = retry_deadline(delay) {
         tokio::time::sleep_until(deadline).await;
@@ -235,7 +240,7 @@ fn retry_deadline(delay: f64) -> Option<tokio::time::Instant> {
 pub struct RetryNotice {
     pub attempt: u32,
     /// BASE notice counts retries available, excluding the initial request.
-    pub max_attempts: u64,
+    pub max_attempts: TokenCount,
     pub delay: f64,
     pub class: FailureClass,
     pub detail: String,
