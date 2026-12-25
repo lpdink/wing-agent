@@ -6,13 +6,16 @@ use std::{
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 use tempfile::NamedTempFile;
 
 use super::{
     super::{
         Disk, Problem, ReloadReport, catalog,
-        input::{config_file, config_fingerprint, fingerprint, scan_config, yaml},
+        input::{
+            YamlKey, YamlMap, YamlValue, config_file, config_fingerprint, fingerprint, scan_config,
+            yaml,
+        },
     },
     SavedSettings,
     document::{self, unwritable},
@@ -22,7 +25,7 @@ use crate::boundary::{Document, ErrorKind, GatewayError, Result};
 
 pub(in crate::config) struct SetRequest {
     base: Option<String>,
-    document: Option<Document>,
+    document: Option<YamlValue>,
 }
 
 impl SetRequest {
@@ -44,7 +47,7 @@ impl SetRequest {
         let envelope: Envelope<'_> = serde_json::from_slice(body).ok()?;
         let raw = envelope.document.get();
         let document = match decode_known(catalog::root(), envelope.document) {
-            Ok(Value::Object(document)) => Some(document),
+            Ok(document @ YamlValue::Mapping(_)) => Some(document),
             Ok(_) => return None,
             Err(error) if raw.starts_with('{') && error.is_syntax() => None,
             Err(_) => return None,
@@ -56,7 +59,13 @@ impl SetRequest {
     }
 }
 
-fn decode_known(node: &catalog::Node, raw: &RawValue) -> serde_json::Result<Value> {
+fn decode_known(node: &catalog::Node, raw: &RawValue) -> serde_json::Result<YamlValue> {
+    if node.kind == catalog::Kind::Int
+        && !raw.get().contains(['.', 'e', 'E'])
+        && let Some(wide) = super::super::provider_values::oversized_literal(&node.key, raw.get())
+    {
+        return Ok(YamlValue::RawScalar(wide));
+    }
     match (node.kind, raw.get().as_bytes().first()) {
         (catalog::Kind::Object | catalog::Kind::Map, Some(b'{'))
             if node.kind == catalog::Kind::Object || node.element.is_some() =>
@@ -70,10 +79,10 @@ fn decode_known(node: &catalog::Node, raw: &RawValue) -> serde_json::Result<Valu
                     } else {
                         node.element.as_deref()
                     }?;
-                    Some(decode_known(child, value).map(|value| (name, value)))
+                    Some(decode_known(child, value).map(|value| (YamlKey::Text(name), value)))
                 })
-                .collect::<serde_json::Result<Document>>()
-                .map(Value::Object)
+                .collect::<serde_json::Result<YamlMap>>()
+                .map(YamlValue::Mapping)
         }
         (catalog::Kind::List, Some(b'[')) => {
             let element = node.element.as_deref().expect("catalog list element");
@@ -81,9 +90,9 @@ fn decode_known(node: &catalog::Node, raw: &RawValue) -> serde_json::Result<Valu
                 .into_iter()
                 .map(|item| decode_known(element, item))
                 .collect::<serde_json::Result<Vec<_>>>()
-                .map(Value::Array)
+                .map(YamlValue::List)
         }
-        _ => serde_json::from_str(raw.get()),
+        _ => serde_json::from_str(raw.get()).map(document::from_json),
     }
 }
 
@@ -148,7 +157,7 @@ pub(super) fn save(path: &Path, request: SetRequest) -> Result<Outcome> {
         return Ok(reject(vec![unwritable()], warnings));
     };
     let root = catalog::root();
-    let incoming = document::resolve(root, document::from_json(document.into()), raw.as_ref());
+    let incoming = document::resolve(root, document, raw.as_ref());
     warnings.extend(incoming.warnings);
     let mut problems = catalog::Problems::default();
     for problem in incoming.problems {

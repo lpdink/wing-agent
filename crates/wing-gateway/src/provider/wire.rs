@@ -452,9 +452,11 @@ pub(super) fn build(
         parts.extend(history);
     }
     let message_count = request.snapshot.messages.len() + usize::from(request.tail.is_some());
-    let body = serde_json::to_vec(&body).map_err(|_| {
-        GatewayError::new(ErrorKind::InvalidInput, "could not encode model request")
-    })?;
+    let body = serde_json::to_vec(&crate::config::provider_values::ProviderNumbers {
+        fields: &body,
+        keys: if anthropic { &["max_tokens"] } else { &[] },
+    })
+    .map_err(|_| GatewayError::new(ErrorKind::InvalidInput, "could not encode model request"))?;
     Ok(Payload {
         body: body.into(),
         parts: parts.into(),

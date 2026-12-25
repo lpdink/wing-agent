@@ -22,7 +22,7 @@ fn client(listener: &TcpListener, clocks: Clocks) -> Client {
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    Client::new(&url, 1, clocks).unwrap()
+    Client::new(&url, Some(1), clocks).unwrap()
 }
 
 async fn request(stream: &mut BufReader<TcpStream>) -> usize {
@@ -202,7 +202,7 @@ async fn waiting_for_headers_and_an_abandoned_body_release_the_pool() {
 
 #[tokio::test]
 async fn free_slots_are_granted_in_order_without_waiting_for_the_first_task_to_run() {
-    let pool = Pool::new(2);
+    let pool = Pool::new(Some(2));
     let one = pool.acquire().await;
     let two = pool.acquire().await;
     let mut first = Box::pin(pool.acquire());
@@ -296,7 +296,7 @@ async fn a_long_request_target_does_not_have_to_fit_in_the_dial_authority() {
     let path = format!("/{}", "p".repeat(65_534 - origin.len()));
     let endpoint = Url::parse(&format!("{origin}{path}")).unwrap();
     assert_eq!(endpoint.as_str().len(), 65_535);
-    let client = Client::new(&endpoint, 1, CLOCKS).unwrap();
+    let client = Client::new(&endpoint, Some(1), CLOCKS).unwrap();
     let peer = tokio::spawn(async move {
         let (io, _) = listener.accept().await.unwrap();
         let mut io = BufReader::new(io);
@@ -318,4 +318,37 @@ async fn a_long_request_target_does_not_have_to_fit_in_the_dial_authority() {
     assert_eq!(response.head.status, 204);
     assert!(response.bytes().await.unwrap().is_empty());
     timeout(WAIT, peer).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn configured_physical_pool_limits_keep_waiters_and_generations_independent() {
+    for (max, keepalive) in [(1, 1), (23, 20), (100, 20), (2000, 20)] {
+        let pool = Pool::new(Some(max));
+        let replacement = Pool::new(Some(max));
+        assert_eq!(pool.keepalive, keepalive);
+        let mut held = Vec::new();
+        for _ in 0..max {
+            held.push(timeout(WAIT, pool.acquire()).await.unwrap());
+        }
+        assert_eq!(pool.state.lock().unwrap().entries.len(), held.len());
+        let mut cancelled = Box::pin(pool.acquire());
+        let mut waiting = pin!(pool.acquire());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        // This poll tests pool independence after the setup has used Tokio's task budget.
+        let replacement_request = tokio::task::unconstrained(replacement.acquire());
+        assert!(futures_util::poll!(pin!(replacement_request)).is_ready());
+        drop(cancelled);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(held.pop().unwrap());
+        timeout(WAIT, waiting).await.unwrap();
+    }
+
+    let wide = Pool::new(None);
+    assert_eq!(wide.keepalive, 20);
+    let mut held = Vec::new();
+    for _ in 0..2001 {
+        held.push(timeout(WAIT, wide.acquire()).await.unwrap());
+    }
+    assert_eq!(wide.state.lock().unwrap().entries.len(), held.len());
 }

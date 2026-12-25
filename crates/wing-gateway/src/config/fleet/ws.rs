@@ -1,25 +1,17 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     future::poll_fn,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::ready,
+    task::{Poll, ready},
     time::Duration,
 };
 
-use axum::{
-    body::{Body, HttpBody},
-    extract::Request,
-    response::Response,
-};
+use axum::{body::Body, extract::Request, response::Response};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, Version, header, uri::Authority};
-use http_body_util::BodyExt;
-use hyper::{
-    client::conn::http1,
-    upgrade::{OnUpgrade, Upgraded},
-};
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -39,7 +31,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::platform::error_response;
 
-use super::{Fleet, Host, Target, headers, http as transport, offline};
+use super::{Fleet, Host, Target, http as transport, offline};
+
+mod handshake;
+mod receive;
+
+use handshake::{Join, open};
+use receive::ReceiveBatch;
 
 const UPSTREAM_CLOSE: Duration = Duration::from_secs(1);
 const DOWNSTREAM_CLOSE: Duration = Duration::from_secs(10);
@@ -81,7 +79,7 @@ fn protocols(headers: &HeaderMap) -> Option<Vec<&str>> {
 
 fn configuration(max_message_size: Option<usize>) -> WebSocketConfig {
     WebSocketConfig::default()
-        .read_buffer_size(16 * 1024)
+        .read_buffer_size(receive::READ_CHUNK)
         .write_buffer_size(0)
         .max_message_size(max_message_size)
         .max_frame_size(max_message_size)
@@ -220,19 +218,7 @@ pub(super) async fn proxy(
         };
         match upgraded {
             Ok(Ok(socket)) => {
-                let local = WebSocketStream::from_raw_socket(
-                    TokioIo::new(socket),
-                    Role::Server,
-                    Some(configuration(Some(MAX_MESSAGE))),
-                )
-                .await;
-                let remote = WebSocketStream::from_raw_socket(
-                    TokioIo::new(remote),
-                    Role::Client,
-                    Some(configuration(None)),
-                )
-                .await;
-                bridge(local, remote, &stop, &target.stop).await;
+                bridge(TokioIo::new(socket), remote, &stop, &target.stop).await;
             }
             Ok(Err(error)) => tracing::debug!(%error, "Fleet downstream upgrade cancelled"),
             Err(_) => tracing::debug!("Fleet downstream upgrade timed out"),
@@ -241,90 +227,6 @@ pub(super) async fn proxy(
         return crate::platform::gateway_error(error);
     }
     response
-}
-
-enum Join {
-    Upgraded(Upgraded, Option<HeaderValue>),
-    Rejected(StatusCode),
-}
-
-async fn open(request: Request, target: &Target) -> anyhow::Result<Join> {
-    let expect = derive_accept_key(request.headers()[header::SEC_WEBSOCKET_KEY].as_bytes());
-    let offered = tokens(request.headers(), header::SEC_WEBSOCKET_PROTOCOL)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let socket = transport::dial(target.port, target.timeout).await?;
-    let limits = headers::WsLimits::configured()?;
-    let (socket, _) = headers::TunnelStream::new(socket, headers::Rules::WebSocket(limits));
-    let (mut sender, driver) = http1::Builder::new()
-        .max_headers(limits.count.min(headers::HTTP_HEADER_MAP_ENTRIES))
-        .max_buf_size(
-            limits
-                .line
-                .saturating_mul(limits.count.saturating_add(1))
-                .saturating_add(2)
-                .max(8192),
-        )
-        .handshake(TokioIo::new(socket))
-        .await?;
-    let mut driver = std::pin::pin!(driver.with_upgrades());
-    let mut handshake = std::pin::pin!(async {
-        let mut response = sender.send_request(request).await?;
-        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-            anyhow::ensure!(
-                response
-                    .body()
-                    .size_hint()
-                    .exact()
-                    .is_none_or(|bytes| bytes <= limits.body as u64),
-                "Fleet WebSocket rejection body exceeds the websockets limit"
-            );
-            let mut bytes = 0;
-            while let Some(frame) = response.body_mut().frame().await {
-                if let Ok(chunk) = frame?.into_data() {
-                    bytes += chunk.len();
-                    anyhow::ensure!(
-                        bytes <= limits.body,
-                        "Fleet WebSocket rejection body exceeds the websockets limit"
-                    );
-                }
-            }
-            return Ok(Join::Rejected(response.status()));
-        }
-        let headers = response.headers();
-        anyhow::ensure!(
-            requested(headers)
-                && tokens(headers, header::CONNECTION)
-                    .any(|token| token.eq_ignore_ascii_case("upgrade"))
-                && single(headers, header::SEC_WEBSOCKET_ACCEPT)
-                    .is_some_and(|value| value.as_bytes() == expect.as_bytes())
-                && !headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS),
-            "Invalid WebSocket response from Fleet upstream"
-        );
-        let protocol = headers.get(header::SEC_WEBSOCKET_PROTOCOL).cloned();
-        if let Some(protocol) = &protocol {
-            anyhow::ensure!(
-                headers
-                    .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-                    .iter()
-                    .count()
-                    == 1
-                    && offered
-                        .iter()
-                        .any(|name| name.as_bytes() == protocol.as_bytes()),
-                "Fleet upstream selected an unoffered WebSocket subprotocol"
-            );
-        }
-        Ok(Join::Upgraded(
-            hyper::upgrade::on(&mut response).await?,
-            protocol,
-        ))
-    });
-    tokio::select! {
-        biased;
-        result = &mut handshake => result,
-        done = &mut driver => { done?; handshake.await }
-    }
 }
 
 enum End {
@@ -341,12 +243,12 @@ struct Probe {
 
 struct Peer<S> {
     // Both relays and keepalive share one task. Only a socket poll holds the guard.
-    socket: Mutex<WebSocketStream<S>>,
+    socket: Mutex<WebSocketStream<ReceiveBatch<S>>>,
     probe: watch::Sender<Option<Probe>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
-    fn new(socket: WebSocketStream<S>) -> Self {
+    fn new(socket: WebSocketStream<ReceiveBatch<S>>) -> Self {
         Self {
             socket: Mutex::new(socket),
             probe: watch::Sender::new(None),
@@ -373,23 +275,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         self.flush().await
     }
 
-    async fn next(&self) -> Option<tungstenite::Result<Message>> {
-        loop {
-            match poll_fn(|cx| Pin::new(&mut *self.socket.lock().unwrap()).poll_next(cx)).await {
-                Some(Ok(Message::Pong(payload))) => {
-                    self.probe.send_if_modified(|probe| {
-                        let Some(probe) = probe else { return false };
-                        if !probe.answered && probe.payload == payload {
-                            probe.answered = true;
-                            return true;
+    async fn receive(&self, messages: &mut VecDeque<Message>) -> Option<End> {
+        poll_fn(|cx| {
+            let mut socket = self.socket.lock().unwrap();
+            socket.get_mut().begin();
+            loop {
+                match Pin::new(&mut *socket).poll_next(cx) {
+                    Poll::Ready(Some(Ok(Message::Pong(payload)))) => {
+                        self.probe.send_if_modified(|probe| {
+                            let Some(probe) = probe else { return false };
+                            if !probe.answered && probe.payload == payload {
+                                probe.answered = true;
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                    Poll::Ready(Some(Ok(Message::Ping(_)))) => {}
+                    Poll::Ready(Some(Ok(message @ (Message::Text(_) | Message::Binary(_))))) => {
+                        messages.push_back(message);
+                    }
+                    Poll::Ready(Some(Ok(Message::Close(frame)))) => {
+                        return Poll::Ready(Some(End::Close(frame)));
+                    }
+                    Poll::Ready(Some(Err(tungstenite::Error::Capacity(
+                        CapacityError::MessageTooLong { .. },
+                    )))) => return Poll::Ready(Some(End::TooLarge)),
+                    Poll::Ready(event) => {
+                        if let Some(Err(error)) = event {
+                            tracing::debug!(%error, "Fleet WebSocket stream ended");
                         }
-                        false
-                    });
+                        return Poll::Ready(Some(End::Lost));
+                    }
+                    Poll::Pending if !messages.is_empty() => return Poll::Ready(None),
+                    Poll::Pending if socket.get_mut().read_completed() => socket.get_mut().begin(),
+                    Poll::Pending => return Poll::Pending,
                 }
-                Some(Ok(Message::Ping(_))) => {}
-                message => return message,
             }
-        }
+        })
+        .await
     }
 
     async fn keepalive(&self, upstream: bool) {
@@ -434,8 +358,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         }
     }
 
-    fn into_socket(self) -> WebSocketStream<S> {
-        self.socket.into_inner().unwrap()
+    fn into_socket(self) -> WebSocketStream<ReceiveBatch<S>> {
+        let mut socket = self.socket.into_inner().unwrap();
+        socket.get_mut().unrestricted();
+        socket
     }
 }
 
@@ -444,26 +370,19 @@ where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
-    while let Some(frame) = from.next().await {
-        match frame {
-            Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
-                if let Err(error) = to.send(message).await {
-                    tracing::debug!(%error, "Fleet WebSocket write failed");
-                    return End::WriteFailed;
-                }
-            }
-            Ok(Message::Close(frame)) => return End::Close(frame),
-            Ok(_) => (),
-            Err(tungstenite::Error::Capacity(CapacityError::MessageTooLong { .. })) => {
-                return End::TooLarge;
-            }
-            Err(error) => {
-                tracing::debug!(%error, "Fleet WebSocket stream ended");
-                break;
+    let mut messages = VecDeque::new();
+    loop {
+        let end = from.receive(&mut messages).await;
+        while let Some(message) = messages.pop_front() {
+            if let Err(error) = to.send(message).await {
+                tracing::debug!(%error, "Fleet WebSocket write failed");
+                return End::WriteFailed;
             }
         }
+        if let Some(end) = end {
+            return end;
+        }
     }
-    End::Lost
 }
 
 fn close(code: CloseCode, reason: &'static str) -> Message {
@@ -501,12 +420,8 @@ fn forwarded_close(frame: Option<CloseFrame>) -> Message {
     )
 }
 
-async fn bridge<L, R>(
-    local: WebSocketStream<L>,
-    remote: WebSocketStream<R>,
-    stop: &CancellationToken,
-    lost: &CancellationToken,
-) where
+async fn bridge<L, R>(local: L, remote: R, stop: &CancellationToken, lost: &CancellationToken)
+where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
@@ -518,8 +433,22 @@ async fn bridge<L, R>(
         ShuttingDown,
         TunnelLost,
     }
-    let local = Peer::new(local);
-    let remote = Peer::new(remote);
+    let local = Peer::new(
+        WebSocketStream::from_raw_socket(
+            ReceiveBatch::new(local),
+            Role::Server,
+            Some(configuration(Some(MAX_MESSAGE))),
+        )
+        .await,
+    );
+    let remote = Peer::new(
+        WebSocketStream::from_raw_socket(
+            ReceiveBatch::new(remote),
+            Role::Client,
+            Some(configuration(None)),
+        )
+        .await,
+    );
     let end = {
         let mut to_local = std::pin::pin!(relay(&remote, &local));
         let mut to_remote = std::pin::pin!(relay(&local, &remote));

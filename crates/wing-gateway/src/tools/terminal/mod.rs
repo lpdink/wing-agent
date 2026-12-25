@@ -7,6 +7,8 @@ mod service;
 mod viewer;
 mod wire;
 
+#[cfg(unix)]
+pub(super) use routes::account_home;
 pub(super) use routes::routes;
 pub use service::{ReapCounts, Terminals};
 

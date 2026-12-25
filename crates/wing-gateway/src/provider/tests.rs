@@ -1024,7 +1024,7 @@ async fn invalid_transport_and_pool_saturation_fail_at_admission() {
         ),
         (
             "http://127.0.0.1",
-            json!({"max_retries":100_000_000_000i64}),
+            json!({"max_retries":1.5}),
             "max_retries",
         ),
     ] {

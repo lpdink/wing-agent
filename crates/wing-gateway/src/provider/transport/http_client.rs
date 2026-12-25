@@ -90,7 +90,7 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub(super) fn new(endpoint: &Url, max: u64, clocks: Clocks) -> Result<Self, Error> {
+    pub(super) fn new(endpoint: &Url, max: Option<u64>, clocks: Clocks) -> Result<Self, Error> {
         let connector = Connector::new(endpoint, clocks)?;
         let proxy_secrets = connector.proxy_secrets();
         Ok(Self {
@@ -225,7 +225,7 @@ impl Response<'_> {
 }
 
 struct Pool {
-    max: u64,
+    max: Option<u64>,
     keepalive: u64,
     state: Mutex<State>,
 }
@@ -253,10 +253,10 @@ enum Slot {
 }
 
 impl Pool {
-    fn new(max: u64) -> Self {
+    fn new(max: Option<u64>) -> Self {
         Self {
             max,
-            keepalive: max.min(20),
+            keepalive: max.map_or(20, |count| count.min(20)),
             state: Mutex::new(State::default()),
         }
     }
@@ -281,7 +281,10 @@ impl Pool {
                 .position(|entry| matches!(entry.slot, Slot::Idle(_)))
             {
                 index
-            } else if (state.entries.len() as u64) < self.max {
+            } else if self
+                .max
+                .is_none_or(|max| (state.entries.len() as u64) < max)
+            {
                 state.entries.push(Entry {
                     id: Arc::new(()),
                     slot: Slot::Active,

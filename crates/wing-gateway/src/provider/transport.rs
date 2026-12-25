@@ -16,7 +16,7 @@ use url::Url;
 use crate::boundary::{
     ErrorKind, GatewayError, Result,
     config::{ProviderConfig, ProviderProtocol},
-    provider::{ModelFrame, Usage},
+    provider::{ModelFrame, Usage, wait_retry},
 };
 
 use super::{
@@ -45,7 +45,7 @@ pub(super) struct Transport {
     endpoint: Url,
     headers: HeaderMap,
     client: OnceLock<Option<Client>>,
-    max_connections: u64,
+    max_connections: Option<u64>,
     pub(super) image_max_bytes: Option<u64>,
     first_chunk: Duration,
     total: Duration,
@@ -128,16 +128,22 @@ impl Transport {
         headers.insert(name, credential);
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         let options = &config.options;
+        // A cap beyond u64 cannot be reached by addressable connection leases.
         let connections = match options.get("max_connections") {
-            Some(Value::Null) => 100,
-            Some(value) => value
-                .as_u64()
-                .filter(|&value| value > 0)
-                .ok_or_else(|| config_error("max_connections"))?,
-            None => 2000,
+            Some(Value::Null) => Some(100),
+            Some(value) if crate::config::provider_values::wide_positive(value) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|&value| value > 0)
+                    .ok_or_else(|| config_error("max_connections"))?,
+            ),
+            None => Some(2000),
         };
         let image_max_bytes = match options.get("image_max_bytes") {
+            // Media references carry i64 lengths, so a wider positive limit admits all of them.
             None | Some(Value::Null) => None,
+            Some(value) if crate::config::provider_values::wide_positive(value) => None,
             Some(value) => Some(
                 value
                     .as_u64()
@@ -195,6 +201,7 @@ impl Transport {
     }
 
     pub(super) async fn run(&self, call: Call<'_>) -> Result<(CompletedCall, GenerationEvidence)> {
+        self.retry_policy.check_initial()?;
         let mut attempt = 1;
         let mut evidence = GenerationEvidence {
             verified: true,
@@ -225,13 +232,15 @@ impl Transport {
             };
             match result {
                 Ok(completed) => return Ok((completed, evidence)),
-                Err(failure) if failure.retry && attempt <= self.retry_policy.max_retries => {
+                Err(failure)
+                    if failure.retry && u64::from(attempt) <= self.retry_policy.max_retries =>
+                {
                     call.progress
                         .0
                         .lock()
                         .expect("model progress lock")
                         .discarded = true;
-                    let delay = self.retry_policy.delay_after(attempt);
+                    let delay = self.retry_policy.delay_after(attempt)?;
                     let notice = RetryNotice {
                         attempt,
                         max_attempts: self.retry_policy.max_retries,
@@ -245,8 +254,8 @@ impl Transport {
                         accepted.await.map_err(|_| disconnected())?;
                     }
                     call.observation.report(CallObservation::Retry(&notice));
-                    tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay.as_secs_f64(), class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
-                    tokio::time::sleep(delay).await;
+                    tracing::warn!(attempt, retries = self.retry_policy.max_retries, delay_seconds = delay, class = notice.class.as_str(), error = %notice.detail, "upstream model request will retry");
+                    wait_retry(delay).await;
                     attempt += 1;
                 }
                 Err(failure) => return Err(failure.error),
@@ -1277,11 +1286,15 @@ mod tests {
     #[test]
     fn connection_limits_follow_default_null_and_explicit_values() {
         for (options, max) in [
-            (json!({}), 2000),
-            (json!({"max_connections":null}), 100),
-            (json!({"max_connections":1}), 1),
-            (json!({"max_connections":23}), 23),
-            (json!({"max_connections":u64::MAX}), u64::MAX),
+            (json!({}), Some(2000)),
+            (json!({"max_connections":null}), Some(100)),
+            (json!({"max_connections":1}), Some(1)),
+            (json!({"max_connections":23}), Some(23)),
+            (json!({"max_connections":u64::MAX}), Some(u64::MAX)),
+            (
+                json!({"max_connections":{"$wing::provider_integer":"18446744073709551616"}}),
+                None,
+            ),
         ] {
             let config = Arc::new(ProviderConfig {
                 name: "fixture".into(),

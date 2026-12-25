@@ -239,7 +239,7 @@ pub(super) async fn dial(port: u16, deadline: Duration) -> io::Result<TcpStream>
 
 async fn connect(port: u16, wait: Duration) -> Result<Wire, TransferError> {
     let socket = dial(port, wait).await?;
-    let (socket, next_response) = headers::TunnelStream::new(socket, headers::Rules::Http);
+    let (socket, next_response) = headers::TunnelStream::new(socket);
     let upload = socket.upload.clone();
     let (sender, driver) = http1::Builder::new()
         .max_headers(headers::HTTP_HEADER_MAP_ENTRIES)

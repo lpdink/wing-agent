@@ -281,7 +281,7 @@ async fn provider_base_loopback_and_sqlite_interop() {
                     assert_eq!(python["level"], "warning");
                     assert_eq!(python["attempt"], notice.attempt);
                     assert_eq!(python["max_attempts"], notice.max_attempts);
-                    assert_eq!(python["retry_in_s"], notice.delay.as_secs_f64());
+                    assert_eq!(python["retry_in_s"], notice.delay);
                     assert_eq!(
                         notice.class,
                         match protocol {

@@ -18,38 +18,6 @@ pub(super) const HTTP_READ_BYTES: usize = 64 * 1024;
 const HTTP_INCOMPLETE_BYTES: usize = 100 * 1024;
 // http::HeaderMap cannot represent more entries, including duplicate header names.
 pub(super) const HTTP_HEADER_MAP_ENTRIES: usize = 1 << 15;
-#[derive(Clone, Copy)]
-pub(super) struct WsLimits {
-    pub count: usize,
-    pub line: usize,
-    pub body: usize,
-}
-
-impl WsLimits {
-    pub fn configured() -> io::Result<Self> {
-        fn read(key: &str, default: usize) -> io::Result<usize> {
-            match std::env::var(key) {
-                Ok(value) => value.trim().parse().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {key}"))
-                }),
-                Err(std::env::VarError::NotPresent) => Ok(default),
-                Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
-            }
-        }
-        Ok(Self {
-            count: read("WEBSOCKETS_MAX_NUM_HEADERS", 128)?,
-            line: read("WEBSOCKETS_MAX_LINE_LENGTH", 8192)?,
-            body: read("WEBSOCKETS_MAX_BODY_SIZE", 1_048_576)?,
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Rules {
-    Http,
-    WebSocket(WsLimits),
-}
-
 #[derive(Default)]
 pub(super) struct UploadOrder {
     phase: AtomicU8,
@@ -95,13 +63,13 @@ pub(super) struct TunnelStream {
 }
 
 impl TunnelStream {
-    pub fn new(socket: TcpStream, rules: Rules) -> (Self, Arc<AtomicBool>) {
+    pub fn new(socket: TcpStream) -> (Self, Arc<AtomicBool>) {
         let arm = Arc::new(AtomicBool::new(true));
         (
             Self {
                 socket,
                 arm: arm.clone(),
-                head: Head::new(rules),
+                head: Head::new(),
                 upload: Arc::default(),
             },
             arm,
@@ -110,7 +78,6 @@ impl TunnelStream {
 }
 
 struct Head {
-    rules: Rules,
     reading: bool,
     bytes: usize,
     line_bytes: usize,
@@ -121,9 +88,8 @@ struct Head {
 }
 
 impl Head {
-    fn new(rules: Rules) -> Self {
+    fn new() -> Self {
         Self {
-            rules,
             reading: true,
             bytes: 0,
             line_bytes: 0,
@@ -146,23 +112,14 @@ impl Head {
             }
             self.bytes += 1;
             self.line_bytes += 1;
-            if let Rules::WebSocket(limits) = self.rules
-                && self.line_bytes > limits.line
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Fleet WebSocket handshake line exceeds the websockets limit",
-                ));
-            }
             if byte == b'\n' {
                 if self.first {
-                    self.interim = matches!(self.rules, Rules::Http)
-                        && self.status_prefix[9] == b'1'
-                        && &self.status_prefix[9..] != b"101";
+                    self.interim =
+                        self.status_prefix[9] == b'1' && &self.status_prefix[9..] != b"101";
                     self.first = false;
                 } else if self.line_bytes == if self.prev_cr { 2 } else { 1 } {
                     if self.interim {
-                        *self = Self::new(self.rules);
+                        *self = Self::new();
                         continue;
                     }
                     self.reading = false;
@@ -172,7 +129,7 @@ impl Head {
             }
             self.prev_cr = byte == b'\r';
         }
-        if matches!(self.rules, Rules::Http) && self.bytes > HTTP_INCOMPLETE_BYTES {
+        if self.bytes > HTTP_INCOMPLETE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Fleet upstream HTTP head remained incomplete past 100 KiB",
@@ -190,7 +147,7 @@ impl AsyncRead for TunnelStream {
     ) -> Poll<io::Result<()>> {
         std::task::ready!(self.upload.poll_readable(cx));
         if self.arm.swap(false, Ordering::Relaxed) {
-            self.head = Head::new(self.head.rules);
+            self.head = Head::new();
         }
         let start = buf.filled().len();
         std::task::ready!(Pin::new(&mut self.socket).poll_read(cx, buf))?;
