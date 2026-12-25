@@ -67,10 +67,29 @@ pub(crate) const INBOX_CHECKPOINT: &str = "owner_inbox";
 #[async_trait]
 pub trait HistoryLog: Send + Sync {
     /// Streams object records in disk order, with bounded read-ahead.
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>>;
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>>;
+
+    async fn first_record_for_catalog(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Option<HistoryRecord>> {
+        use futures_util::StreamExt;
+        self.records(cancel).await?.next().await.transpose()
+    }
 
     /// Acknowledges the entire batch at the backend's commit boundary.
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()>;
+    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+        self.append_records(
+            records.into_iter().map(HistoryRecord::from).collect(),
+            cancel,
+        )
+        .await
+    }
+    async fn append_records(
+        &self,
+        records: Vec<HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()>;
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>>;
     async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()>;
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()>;
@@ -171,10 +190,41 @@ pub struct HistoryVersion {
     pub compressed: bool,
 }
 
+pub type HistoryRecord = super::json::OwnedDocument;
+
+// Message.dump_for_history uses Pydantic's JSON-mode model dump before appending a rewritten row.
+pub(crate) fn check_rewritten_message(record: &Document) -> Result<()> {
+    use serde_json::Value;
+    let Some(blocks) = record.get("content_blocks").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for input in blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter_map(|block| block.get("input").and_then(Value::as_object))
+    {
+        for value in input.values() {
+            let within = |depth| super::json::nonempty_containers_within(value, depth);
+            if !within(251) {
+                let detail = if within(254) {
+                    "Maximum serialization depth exceeded"
+                } else {
+                    "Error calling function `_serialize_flat`: ValueError: Maximum serialization depth exceeded"
+                };
+                return Err(super::GatewayError::new(
+                    super::ErrorKind::InvalidInput,
+                    detail,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct HistoryLine {
     pub end: u64,
     pub prefix: Vec<u8>,
-    pub record: Option<Document>,
+    pub record: Option<HistoryRecord>,
     pub blank: bool,
 }
 

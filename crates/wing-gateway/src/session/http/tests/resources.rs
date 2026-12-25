@@ -499,6 +499,55 @@ async fn session_http_refresh_deduplicates_only_the_committed_tools_over_ws() {
     live.close().await;
 }
 
+#[tokio::test]
+async fn incompatible_history_refresh_keeps_the_socket_and_its_live_cut() {
+    let owner = Arc::new(Owner::default());
+    let (live, mut peer) = websocket_session(&owner).await;
+    let body = r#"{"session_id":"refresh","replay":true,"kinds":["session_history_refreshed","tool_result_turn"]}"#;
+    assert_eq!(
+        live.call(Method::POST, "subscribe", Some(body), Some("client"))
+            .await
+            .0,
+        200
+    );
+    for kind in ["sync_session", "session_init", "context_stats"] {
+        assert_eq!(ws_frame(&mut peer).await["type"], kind);
+    }
+    let stamp = "2026-01-01T00:00:00.012345";
+    let mut arguments = Value::Bool(true);
+    for _ in 0..254 {
+        arguments = Value::Array(vec![arguments]);
+    }
+    let mut snapshot = json!({"messages":[
+        {"role":"assistant","ts":stamp,"tool_calls":[{"arguments":{}}]},
+        {"role":"tool","tool_call_id":"A"},
+    ]});
+    snapshot["messages"][0]["tool_calls"][0]["arguments"]["tree"] = arguments;
+    owner.emit_with_fields("refresh", "session_history_refreshed", "refresh", snapshot);
+    owner.emit_with_fields("refresh", "assistant_turn", "paired", json!({"ts":stamp}));
+    owner.emit_with_fields(
+        "refresh",
+        "tool_result_turn",
+        "paired",
+        json!({"tool_use_id":"A","content":"live result"}),
+    );
+    let live_result = ws_frame(&mut peer).await;
+    assert_eq!(live_result["type"], "tool_result_turn");
+    assert_eq!(live_result["content"], "live result");
+    owner.emit_with_fields(
+        "refresh",
+        "session_history_refreshed",
+        "again",
+        json!({"messages":[]}),
+    );
+    assert_eq!(
+        ws_frame(&mut peer).await["type"],
+        "session_history_refreshed"
+    );
+    peer.close(None).await.unwrap();
+    live.close().await;
+}
+
 async fn websocket_session(owner: &Arc<Owner>) -> (LiveServer, Peer) {
     let (live, _) = websocket_app(owner).await;
     let peer = websocket_peer(&live, "client").await;

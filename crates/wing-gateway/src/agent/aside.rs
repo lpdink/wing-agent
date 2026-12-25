@@ -462,7 +462,7 @@ fn render(
                 ..
             } => reasoning.push_str(&text),
             ContentBlock::Thinking { .. } => {}
-            ContentBlock::ToolUse(call) => tools.push(call.name),
+            ContentBlock::ToolUse(mut call) => tools.push(std::mem::take(&mut call.name)),
         }
     }
     if content.trim_matches(python_space).is_empty() {

@@ -41,8 +41,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::boundary::storage::{
-    ArchiveBudget, FileRef, HistoryLog, MediaReader, SessionFiles, SessionStore, StorageArea,
-    StoredSession, StoredSummary,
+    ArchiveBudget, FileRef, HistoryLog, HistoryRecord, MediaReader, SessionFiles, SessionStore,
+    StorageArea, StoredSession, StoredSummary,
 };
 use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
 
@@ -227,14 +227,14 @@ struct Generation {
 #[derive(Default)]
 struct Memory {
     metadata: Option<Document>,
-    log: Vec<Arc<Document>>,
+    log: Vec<Arc<HistoryRecord>>,
     aux: HashMap<String, Document>,
     media: HashMap<String, Bytes>,
     files: HashMap<String, Bytes>,
 }
 
 impl Memory {
-    fn append(&mut self, records: Vec<Document>) {
+    fn append(&mut self, records: Vec<HistoryRecord>) {
         self.log.extend(records.into_iter().map(Arc::new));
     }
 }
@@ -1026,9 +1026,12 @@ fn check_sealed(sealed: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-#[async_trait]
-impl HistoryLog for Log {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+impl Log {
+    async fn capture_records(
+        &self,
+        cancel: CancellationToken,
+        for_catalog: bool,
+    ) -> Result<ResultStream<HistoryRecord>> {
         let cap = self.cap.clone();
         let scope = cap.clone();
         let (snapshot, memory_limit) = scope
@@ -1044,7 +1047,12 @@ impl HistoryLog for Log {
             })
             .await?;
         if let Some(snapshot) = snapshot {
-            return Ok(scan::records(self.cap.store.jobs.clone(), snapshot, cancel));
+            return Ok(scan::records(
+                self.cap.store.jobs.clone(),
+                snapshot,
+                cancel,
+                for_catalog,
+            ));
         }
         let cap = self.cap.clone();
         Ok(Box::pin(async_stream::try_stream! {
@@ -1057,17 +1065,36 @@ impl HistoryLog for Log {
             }
         }))
     }
+}
 
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+#[async_trait]
+impl HistoryLog for Log {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>> {
+        self.capture_records(cancel, false).await
+    }
+
+    async fn first_record_for_catalog(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Option<HistoryRecord>> {
+        self.capture_records(cancel, true)
+            .await?
+            .next()
+            .await
+            .transpose()
+    }
+
+    async fn append_records(
+        &self,
+        records: Vec<HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let staging = self.cap.staging;
         self.write(cancel, move |state, path| {
             if records.is_empty() {
                 return Ok(());
             }
             if let Some(path) = path {
-                for record in &records {
-                    super::json::check_depth(record)?;
-                }
                 append::check_writable(state, Some(path))?;
                 let bytes = disk::encode_history(&records)?;
                 let session_path = path;

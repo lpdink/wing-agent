@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -34,6 +35,7 @@ struct SourceRow {
     compact_boundary: Option<Option<String>>,
     readable: bool,
     rejected: bool,
+    current_fork_skipped: bool,
 }
 
 pub(super) struct ForkPlan {
@@ -95,9 +97,9 @@ pub(super) fn readable_record(record: &Document, bad_calls: &mut HashSet<String>
 }
 
 pub(super) async fn index_source(
-    stream: ResultStream<Document>,
+    stream: ResultStream<HistoryRecord>,
     target: &str,
-    visibility: Option<(Arc<history::History>, history::HistoryCut)>,
+    visibility: Option<(Arc<history::History>, history::HistoryCut, bool)>,
     cancel: &CancellationToken,
 ) -> Result<ForkSource> {
     let runtime = tokio::runtime::Handle::current();
@@ -109,9 +111,9 @@ pub(super) async fn index_source(
 }
 
 async fn next_record(
-    stream: &mut ResultStream<Document>,
+    stream: &mut ResultStream<HistoryRecord>,
     cancel: &CancellationToken,
-) -> Result<Option<Document>> {
+) -> Result<Option<HistoryRecord>> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "fork history reading cancelled")),
@@ -120,9 +122,9 @@ async fn next_record(
 }
 
 async fn index(
-    mut stream: ResultStream<Document>,
+    mut stream: ResultStream<HistoryRecord>,
     target: &str,
-    visibility: Option<(Arc<history::History>, history::HistoryCut)>,
+    visibility: Option<(Arc<history::History>, history::HistoryCut, bool)>,
     cancel: &CancellationToken,
 ) -> Result<ForkSource> {
     let mut rows = Vec::new();
@@ -130,8 +132,11 @@ async fn index(
     let mut bad_calls = HashSet::new();
     while let Some(row) = next_record(&mut stream, cancel).await? {
         let id = str_field(&row, "uuid");
-        let readable = readable_record(&row, &mut bad_calls);
-        let visible = if let Some((history, cut)) = &visibility {
+        let current_fork_skipped = target == "current"
+            && visibility.as_ref().is_some_and(|(_, _, file)| *file)
+            && !crate::storage::current_fork_readable(&row);
+        let readable = !current_fork_skipped && readable_record(&row, &mut bad_calls);
+        let visible = if let Some((history, cut, _)) = &visibility {
             if rows.len() == cut.rows {
                 return Err(error(
                     ErrorKind::HistoryChanged,
@@ -152,7 +157,7 @@ async fn index(
                 {
                     let gate = visibility
                         .as_ref()
-                        .and_then(|(history, _)| history.fork_draft_gate.lock().unwrap().take());
+                        .and_then(|(history, _, _)| history.fork_draft_gate.lock().unwrap().take());
                     if let Some(gate) = gate {
                         gate.wait();
                     }
@@ -181,9 +186,10 @@ async fn index(
             compact_boundary: boundary.map(|boundary| boundary.map(str::to_owned)),
             readable,
             rejected: visible == Some(false),
+            current_fork_skipped,
         });
     }
-    if visibility.is_some_and(|(_, cut)| rows.len() != cut.rows) {
+    if visibility.is_some_and(|(_, cut, _)| rows.len() != cut.rows) {
         return Err(error(
             ErrorKind::HistoryChanged,
             "fork source ended before the confirmed history cut",
@@ -215,7 +221,7 @@ fn rejected_compaction(
     let mut rejected = rejected_roots.clone();
     rejected.extend(
         rows.iter()
-            .filter(|row| row.rejected)
+            .filter(|row| row.rejected && !row.current_fork_skipped)
             .filter_map(|row| row.id.clone()),
     );
     for (&uuid, &(_, row)) in &index {
@@ -247,7 +253,9 @@ fn rejected_compaction(
     }
     let mut children = HashMap::<&str, Vec<&str>>::new();
     for row in rows {
-        if let (Some(id), Some(parent)) = (row.id.as_deref(), row.parent.as_deref()) {
+        if !row.current_fork_skipped
+            && let (Some(id), Some(parent)) = (row.id.as_deref(), row.parent.as_deref())
+        {
             children.entry(parent).or_default().push(id);
         }
     }
@@ -277,7 +285,8 @@ pub(super) fn plan(
                     .rows
                     .iter()
                     .position(|row| {
-                        row.readable && row.id.as_deref() == Some(tip) && !rejected.contains(tip)
+                        row.id.as_deref() == Some(tip)
+                            && (row.current_fork_skipped || row.readable && !rejected.contains(tip))
                     })
                     .map(|position| position + 1)
                     .ok_or_else(|| {
@@ -349,11 +358,11 @@ pub(super) fn remap_row(
 }
 
 pub(super) async fn copy(
-    stream: ResultStream<Document>,
+    stream: ResultStream<HistoryRecord>,
     plan: Arc<ForkPlan>,
     stage: Option<Arc<dyn HistoryLog>>,
     cancel: &CancellationToken,
-) -> Result<(Vec<Document>, HashSet<String>)> {
+) -> Result<(Vec<HistoryRecord>, HashSet<String>)> {
     let runtime = tokio::runtime::Handle::current();
     let cancel = cancel.clone();
     // Discard must wait for any staged append already settling on this pass.
@@ -364,11 +373,11 @@ pub(super) async fn copy(
 }
 
 async fn copy_records(
-    mut stream: ResultStream<Document>,
+    mut stream: ResultStream<HistoryRecord>,
     plan: &ForkPlan,
     stage: Option<&dyn HistoryLog>,
     cancel: &CancellationToken,
-) -> Result<(Vec<Document>, HashSet<String>)> {
+) -> Result<(Vec<HistoryRecord>, HashSet<String>)> {
     let mut batch = Vec::new();
     let mut media = HashSet::new();
     let mut size = 0_usize;
@@ -390,7 +399,8 @@ async fn copy_records(
             if !batch.is_empty()
                 && (size.saturating_add(bytes) > COPY_BATCH_BYTES || batch.len() == COPY_BATCH_ROWS)
             {
-                log.append(std::mem::take(&mut batch), cancel).await?;
+                log.append_records(std::mem::take(&mut batch), cancel)
+                    .await?;
                 size = 0;
             }
             size = size.saturating_add(bytes);
@@ -400,7 +410,8 @@ async fn copy_records(
     if let Some(log) = stage
         && !batch.is_empty()
     {
-        log.append(std::mem::take(&mut batch), cancel).await?;
+        log.append_records(std::mem::take(&mut batch), cancel)
+            .await?;
     }
     Ok((batch, media))
 }

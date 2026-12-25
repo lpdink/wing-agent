@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::{
     collections::{HashMap, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -306,7 +307,7 @@ impl Journal {
         rows: usize,
         last_row: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<Document>> {
+    ) -> Result<Vec<HistoryRecord>> {
         let mut stream = self.log.records(cancel.clone()).await?;
         let mut sequence = 0;
         let mut tail = Vec::new();
@@ -351,6 +352,22 @@ impl Journal {
         self.append_checked(records, kind, cancel, || Ok(())).await
     }
 
+    pub(super) async fn append_records(
+        &self,
+        records: Vec<HistoryRecord>,
+        kind: Append,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.append_locked(
+            &mut *self.tip.lock().await,
+            records,
+            kind,
+            cancel,
+            || Ok(()),
+        )
+        .await
+    }
+
     pub(super) async fn append_checked(
         &self,
         records: Vec<Document>,
@@ -359,14 +376,20 @@ impl Journal {
         precommit: impl FnOnce() -> Result<()> + Send,
     ) -> Result<()> {
         let mut state = self.tip.lock().await;
-        self.append_locked(&mut state, records, kind, cancel, precommit)
-            .await
+        self.append_locked(
+            &mut state,
+            records.into_iter().map(Into::into).collect(),
+            kind,
+            cancel,
+            precommit,
+        )
+        .await
     }
 
     async fn append_locked(
         &self,
         state: &mut Tip,
-        records: Vec<Document>,
+        records: Vec<HistoryRecord>,
         kind: Append,
         cancel: &CancellationToken,
         precommit: impl FnOnce() -> Result<()> + Send,
@@ -399,12 +422,12 @@ impl Journal {
         check_cancel(cancel)?;
         precommit()?;
         check_cancel(cancel)?;
-        let mut result = self.log.append(records, cancel).await;
+        let mut result = self.log.append_records(records, cancel).await;
         if let Some(retry) = retry
             && result.as_ref().is_err_and(retryable_write)
         {
             tracing::warn!("retrying rolled-back assistant/tool history batch");
-            result = self.log.append(retry, cancel).await;
+            result = self.log.append_records(retry, cancel).await;
         }
         match result {
             Ok(()) => {
@@ -453,8 +476,14 @@ impl Journal {
                 "invalid persisted event payload",
             ));
         }
-        self.append_locked(&mut tip, vec![record], Append::Regular, cancel, || Ok(()))
-            .await?;
+        self.append_locked(
+            &mut tip,
+            vec![record.into()],
+            Append::Regular,
+            cancel,
+            || Ok(()),
+        )
+        .await?;
         Ok((on_commit(), self.publish(event)))
     }
 }
@@ -476,7 +505,7 @@ fn tail_changed() -> GatewayError {
 #[derive(Default)]
 pub(super) struct Hydrated {
     pub(super) tip: Option<String>,
-    pub(super) messages: Vec<Arc<Document>>,
+    pub(super) messages: Vec<Arc<HistoryRecord>>,
     pub(super) usage_anchor: Option<(usize, u64)>,
     pub(super) rows: usize,
     pub(super) compactions: HashSet<Uuid>,
@@ -487,7 +516,7 @@ pub(super) struct Hydrated {
 struct Record {
     parent: Option<String>,
     boundary: Option<String>,
-    payload: Option<Document>,
+    payload: Option<HistoryRecord>,
     prompt_tokens: Option<u64>,
     ordinal: usize,
     compact_candidate: Option<Uuid>,
@@ -503,7 +532,7 @@ struct History {
 }
 
 impl History {
-    fn ingest(&mut self, documents: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    fn ingest(&mut self, documents: Vec<HistoryRecord>, cancel: &CancellationToken) -> Result<()> {
         for record in documents {
             check_cancel(cancel)?;
             self.rows += 1;
@@ -707,9 +736,9 @@ impl History {
 }
 
 async fn next_record(
-    stream: &mut (impl futures_util::Stream<Item = Result<Document>> + Unpin),
+    stream: &mut (impl futures_util::Stream<Item = Result<HistoryRecord>> + Unpin),
     cancel: &CancellationToken,
-) -> Result<Option<Document>> {
+) -> Result<Option<HistoryRecord>> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(cancelled()),
@@ -748,54 +777,49 @@ fn string<'a>(record: &'a Document, key: &str) -> Option<&'a str> {
     record.get(key).and_then(Value::as_str)
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum StoredBlock {
-    Text {
-        text: String,
-    },
-    Thinking {
-        #[serde(default)]
-        thinking: String,
-        signature: Option<String>,
-        #[serde(default)]
-        redacted: bool,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        #[serde(default)]
-        input: Document,
-        input_error: Option<String>,
-    },
-}
-
-impl From<StoredBlock> for ContentBlock {
-    fn from(block: StoredBlock) -> Self {
-        match block {
-            StoredBlock::Text { text } => Self::Text(text),
-            StoredBlock::Thinking {
-                thinking,
-                signature,
-                redacted,
-            } => Self::Thinking {
-                text: thinking,
-                signature,
-                redacted,
+fn decode_block(value: &Value) -> std::result::Result<ContentBlock, ()> {
+    let fields = value.as_object().ok_or(())?;
+    let required = |key| string(fields, key).map(str::to_owned).ok_or(());
+    let optional = |key| match fields.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        _ => Err(()),
+    };
+    Ok(match string(fields, "type") {
+        Some("text") => ContentBlock::Text(required("text")?),
+        Some("thinking") => ContentBlock::Thinking {
+            text: if fields.contains_key("thinking") {
+                required("thinking")?
+            } else {
+                String::new()
             },
-            StoredBlock::ToolUse {
+            signature: optional("signature")?,
+            redacted: fields
+                .get("redacted")
+                .map_or(Ok(false), |value| value.as_bool().ok_or(()))?,
+        },
+        Some("tool_use") => {
+            let id = required("id")?;
+            let name = required("name")?;
+            let arguments_error = optional("input_error")?;
+            let arguments = match fields.get("input") {
+                Some(value @ Value::Object(input))
+                    if crate::boundary::json::history_literal(value).is_none() =>
+                {
+                    crate::boundary::json::copy_document(input)
+                }
+                None => Document::new(),
+                _ => return Err(()),
+            };
+            ContentBlock::ToolUse(ToolCall {
                 id,
                 name,
-                input,
-                input_error,
-            } => Self::ToolUse(ToolCall {
-                id,
-                name,
-                arguments: input,
-                arguments_error: input_error,
-            }),
+                arguments,
+                arguments_error,
+            })
         }
-    }
+        _ => return Err(()),
+    })
 }
 
 pub(super) fn decode_message(record: &Document, id: &str) -> std::result::Result<ModelMessage, ()> {
@@ -830,16 +854,16 @@ pub(super) fn decode_message(record: &Document, id: &str) -> std::result::Result
                 return Err(());
             }
             let blocks = blocks
-                .map(Vec::<StoredBlock>::deserialize)
-                .transpose()
-                .map_err(|_| ())?;
-            ModelContent::Assistant(
-                blocks
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(ContentBlock::from)
-                    .collect(),
-            )
+                .map(|value| {
+                    value
+                        .as_array()
+                        .ok_or(())?
+                        .iter()
+                        .map(decode_block)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            ModelContent::Assistant(blocks.unwrap_or_default())
         }
         "tool" => ModelContent::Tool {
             tool_call_id: string(record, "tool_call_id")

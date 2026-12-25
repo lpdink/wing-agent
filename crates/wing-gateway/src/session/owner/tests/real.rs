@@ -314,7 +314,7 @@ impl Real {
         let mut records = log.records(self.cancel.child_token()).await.unwrap();
         let mut rows = Vec::new();
         while let Some(record) = records.next().await {
-            rows.push(record.unwrap());
+            rows.push(record.unwrap().into_document());
         }
         rows
     }
@@ -2659,7 +2659,10 @@ async fn native_closed_wake_queue_reports_only_durable_loss(
     let done = take(&mut watch, "done").await;
     assert!(result.uuid.is_some() && done.uuid.is_some());
     bounded(reported.notified()).await;
-    assert_eq!(*facts.lock().unwrap(), [("handoff".into(), result.uuid)]);
+    assert_eq!(
+        *facts.lock().unwrap(),
+        [("handoff".into(), result.uuid.clone())]
+    );
     assert!(
         take(&mut watch, "notice").await.fields["message"]
             .as_str()
@@ -3497,7 +3500,7 @@ async fn independent_interrupt_jobs_enter_past_old_control_quota() {
         let interrupted = take(&mut watch, "interrupted").await;
         assert_eq!(interrupted.fields["dropped_request_ids"], json!([]));
         assert!(interrupted.uuid.is_some());
-        assert!(seen.insert(interrupted.request_id));
+        assert!(seen.insert(interrupted.request_id.clone()));
     }
     assert_eq!(live.state.lock().unwrap().idle_interrupts, 0);
     owner.shutdown().await.unwrap();

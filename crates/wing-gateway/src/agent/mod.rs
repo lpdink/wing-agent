@@ -966,8 +966,11 @@ impl Runtime {
             let raw = records
                 .iter()
                 .filter(|row| row["role"] != "event")
-                .cloned()
-                .map(Arc::new)
+                .map(|row| {
+                    Arc::new(crate::boundary::storage::HistoryRecord::from(
+                        crate::boundary::json::copy_document(row),
+                    ))
+                })
                 .collect::<Vec<_>>();
             let (projected, estimate) = compact::project(&raw, None)?;
             Ok((
@@ -1417,7 +1420,7 @@ fn prepare_input(
     let records: Vec<_> = std::iter::once(user)
         .chain(facts.iter().map(event_record))
         .collect();
-    let (_, tokens) = compact::project(&[Arc::new(records[0].clone())], None)?;
+    let (_, tokens) = compact::project(&[Arc::new(records[0].clone().into())], None)?;
     Ok(PreparedInput {
         events: InputEvents {
             committed,

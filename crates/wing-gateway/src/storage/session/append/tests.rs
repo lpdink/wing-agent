@@ -361,7 +361,7 @@ async fn persisted_intent_fences_cold_reopen_and_malformed_evidence_stays_fenced
             .try_next()
             .await
             .unwrap(),
-        Some(record("unit"))
+        Some(record("unit").into())
     );
     fs::write(path.join(INTENT), b"bad intent").unwrap();
     assert_eq!(

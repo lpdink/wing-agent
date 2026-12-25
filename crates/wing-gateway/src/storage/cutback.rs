@@ -306,7 +306,8 @@ fn inspect_history(mut reader: impl BufRead) -> Result<()> {
         }
         number += 1;
         ensure!(
-            line.iter().all(u8::is_ascii_whitespace) || json::decode(&line)?.is_some(),
+            line.iter().all(u8::is_ascii_whitespace)
+                || json::decode_history(&line, json::REPLAY_DEPTH)?.is_some(),
             "invalid history line {number}"
         );
     }

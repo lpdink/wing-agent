@@ -18,17 +18,27 @@ type Result<T> = std::result::Result<T, DecodeError>;
 
 pub(crate) fn http_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     let text = byte_text(bytes)?;
-    Ok(match scan(&text, HTTP_CONTAINERS)? {
-        Some(normalized) => Cow::Owned(normalized),
-        None => text,
-    })
+    Ok(
+        match scan_json(&text, HTTP_CONTAINERS, NonFiniteMode::Overflow)?.0 {
+            Some(normalized) => Cow::Owned(normalized),
+            None => text,
+        },
+    )
 }
 
 pub(crate) fn websocket_text(text: &str) -> Result<Cow<'_, str>> {
-    Ok(match scan(text, WS_CONTAINERS)? {
-        Some(normalized) => Cow::Owned(normalized),
-        None => Cow::Borrowed(text),
-    })
+    Ok(
+        match scan_json(text, WS_CONTAINERS, NonFiniteMode::Overflow)?.0 {
+            Some(normalized) => Cow::Owned(normalized),
+            None => Cow::Borrowed(text),
+        },
+    )
+}
+
+pub(crate) fn history_text(bytes: &[u8], depth: usize) -> Result<Cow<'_, str>> {
+    let text = byte_text(bytes)?;
+    scan_json(&text, depth, NonFiniteMode::Preserve)?;
+    Ok(text)
 }
 
 #[derive(Clone, Copy)]
@@ -40,7 +50,11 @@ pub(crate) enum NonFinite {
 
 pub(crate) fn settings_text(bytes: &[u8]) -> Result<(Cow<'_, str>, HashMap<usize, NonFinite>)> {
     let text = byte_text(bytes)?;
-    let (normalized, tokens) = scan_json(&text, HTTP_CONTAINERS, Some(HashMap::new()))?;
+    let (normalized, tokens) = scan_json(
+        &text,
+        HTTP_CONTAINERS,
+        NonFiniteMode::Offsets(HashMap::new()),
+    )?;
     Ok((
         normalized.map_or(text, Cow::Owned),
         tokens.unwrap_or_default(),
@@ -158,27 +172,25 @@ struct Scanner<'a> {
     stack: Vec<Container>,
     max_depth: usize,
     normalized: Option<(String, usize)>,
-    nonfinite_tokens: Option<HashMap<usize, NonFinite>>,
+    nonfinite: NonFiniteMode,
 }
 
-fn scan(text: &str, max_depth: usize) -> Result<Option<String>> {
-    scan_json(text, max_depth, None).map(|(text, _)| text)
+enum NonFiniteMode {
+    Overflow,
+    Offsets(HashMap<usize, NonFinite>),
+    Preserve,
 }
 
 type Scan = (Option<String>, Option<HashMap<usize, NonFinite>>);
 
-fn scan_json(
-    text: &str,
-    max_depth: usize,
-    nonfinite_tokens: Option<HashMap<usize, NonFinite>>,
-) -> Result<Scan> {
+fn scan_json(text: &str, max_depth: usize, nonfinite: NonFiniteMode) -> Result<Scan> {
     let mut scanner = Scanner {
         text,
         remaining: text.as_bytes(),
         stack: Vec::new(),
         max_depth,
         normalized: None,
-        nonfinite_tokens,
+        nonfinite,
     };
     scanner.value()?;
     while let Some(container) = scanner.stack.last() {
@@ -209,7 +221,10 @@ fn scan_json(
             out.push_str(&text[last..]);
             out
         }),
-        scanner.nonfinite_tokens,
+        match scanner.nonfinite {
+            NonFiniteMode::Offsets(tokens) => Some(tokens),
+            _ => None,
+        },
     ))
 }
 
@@ -330,10 +345,13 @@ impl Scanner<'_> {
     fn nonfinite(&mut self, literal: &[u8], value: NonFinite) -> Result<()> {
         let start = self.text.len() - self.remaining.len();
         self.expect(literal)?;
+        if matches!(self.nonfinite, NonFiniteMode::Preserve) {
+            return Ok(());
+        }
         // RawValue accepts an overflowing float token. Finite protocol fields still reject it.
         let (out, last) = self.normalized.get_or_insert_with(|| (String::new(), 0));
         out.push_str(&self.text[*last..start]);
-        if let Some(tokens) = &mut self.nonfinite_tokens {
+        if let NonFiniteMode::Offsets(tokens) = &mut self.nonfinite {
             // Maintain byte offsets for borrowed RawValue tokens in the settings document.
             tokens.insert(start, value);
             out.push('0');

@@ -273,6 +273,7 @@ async fn exercise(worker_count: usize) {
                     .records(stop.clone())
                     .await
                     .unwrap()
+                    .map_ok(crate::boundary::storage::HistoryRecord::into_document)
                     .try_collect()
                     .await
                     .unwrap();

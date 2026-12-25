@@ -122,7 +122,11 @@ pub trait SessionHttp: SessionPort {
         cancel: &CancellationToken,
     ) -> Result<Option<String>>;
 
-    async fn get(&self, session_id: &str, cancel: &CancellationToken) -> Result<Document>;
+    async fn get(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<crate::boundary::storage::HistoryRecord>;
     async fn info(&self, session_id: &str, cancel: &CancellationToken) -> Result<Document>;
     async fn status(
         &self,

@@ -125,11 +125,18 @@ struct TestLog {
 
 #[async_trait]
 impl HistoryLog for TestLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         self.log.records(cancel).await
     }
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
-        self.log.append(records, cancel).await?;
+    async fn append_records(
+        &self,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.log.append_records(records, cancel).await?;
         if self
             .fault
             .compare_exchange(7, 0, Ordering::AcqRel, Ordering::Acquire)

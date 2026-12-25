@@ -25,6 +25,7 @@ async fn session_large_batches_use_one_confirmed_append_in_both_backends() {
             let records = (start..start + count)
                 .map(|value| {
                     object(json!({"uuid":format!("row-{value}"),"role":"user","content":"data"}))
+                        .into()
                 })
                 .collect();
             history.verify_physical(&cancel).await.unwrap();
@@ -63,7 +64,11 @@ async fn session_physical_history_verification_rejects_inode_swap_and_truncation
         let history = StorageHistory::new(storage.clone(), SessionBackend::File, entry);
         history.capture(&cancel).await.unwrap();
         let first = object(json!({"uuid":"first","role":"user","content":"hello"}));
-        history.append(vec![first], &cancel, || {}).await.0.unwrap();
+        history
+            .append(vec![first.into()], &cancel, || {})
+            .await
+            .0
+            .unwrap();
         history.confirm_physical(true).await.unwrap();
         history.verify_physical(&cancel).await.unwrap();
         let file = sessions.join(id).join("history.jsonl");
@@ -149,7 +154,8 @@ async fn owner_indexes_a_complete_history_beyond_the_old_topology_budget() {
         Ok(object(json!({
             "uuid": format!("row-{i}"), "role":"user", "content": format!("message-{i}"),
             "parent_uuid": i.checked_sub(1).map(|previous| format!("row-{previous}"))
-        })))
+        }))
+        .into())
     });
     let cancel = CancellationToken::new();
     let (history, tip) = History::load(Box::pin(futures_util::stream::iter(rows)), &cancel)
@@ -174,23 +180,25 @@ async fn owner_indexes_a_complete_history_beyond_the_old_topology_budget() {
 async fn resident_histories_keep_full_payloads_past_the_previous_byte_budgets() {
     const ROWS: usize = 45;
     let body = std::sync::Arc::new("\0".repeat(1024 * 1024));
-    let histories =
-        futures_util::future::try_join_all((0..4).map(|session| {
-            let body = body.clone();
-            async move {
-                let rows = (0..ROWS).map(move |i| Ok(object(json!({
-                "uuid":format!("{session}-{i}"),"role":"user","content":body.as_str(),
-                "parent_uuid":i.checked_sub(1).map(|previous|format!("{session}-{previous}"))
-            }))));
-                History::load(
-                    Box::pin(futures_util::stream::iter(rows)),
-                    &CancellationToken::new(),
-                )
-                .await
-            }
-        }))
-        .await
-        .unwrap();
+    let histories = futures_util::future::try_join_all((0..4).map(|session| {
+        let body = body.clone();
+        async move {
+            let rows = (0..ROWS).map(move |i| {
+                Ok(object(json!({
+                    "uuid":format!("{session}-{i}"),"role":"user","content":body.as_str(),
+                    "parent_uuid":i.checked_sub(1).map(|previous|format!("{session}-{previous}"))
+                }))
+                .into())
+            });
+            History::load(
+                Box::pin(futures_util::stream::iter(rows)),
+                &CancellationToken::new(),
+            )
+            .await
+        }
+    }))
+    .await
+    .unwrap();
     for (session, (history, tip)) in histories.into_iter().enumerate() {
         let messages = history
             .chain_at(

@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashSet},
@@ -284,7 +285,7 @@ impl Snapshot {
         cut
     }
 
-    fn stats(&self, chain: Option<&[Arc<Document>]>) -> Document {
+    fn stats(&self, chain: Option<&[Arc<HistoryRecord>]>) -> Document {
         let count = self
             .stats
             .get("message_count")
@@ -331,12 +332,20 @@ impl Snapshot {
         )
     }
 
-    fn get_with_chain(&self, id: &str, agent: &AgentView, chain: &[Arc<Document>]) -> Document {
-        let mut result = object(
+    fn get_with_chain(
+        &self,
+        id: &str,
+        agent: &AgentView,
+        chain: &[Arc<HistoryRecord>],
+    ) -> HistoryRecord {
+        let mut result = HistoryRecord::from(object(
             json!({"session_id":id,"name":self.meta.get("session_name"),"template_name":self.template_name,
             "workspace":self.settings.workspace,"status":status_name(self.status),"agent":self.agent(agent)}),
+        ));
+        result.insert(
+            "messages".into(),
+            projected_array(projected_messages(chain)),
         );
-        result.insert("messages".into(), document_array(projected_messages(chain)));
         result
     }
 
@@ -395,7 +404,7 @@ impl Snapshot {
         id: &str,
         request: &str,
         view: &AgentView,
-        chain: &[Arc<Document>],
+        chain: &[Arc<HistoryRecord>],
         agent: bool,
         draft: Option<String>,
     ) -> Event {
@@ -406,11 +415,13 @@ impl Snapshot {
             .filter(|(_, timing)| timing.get("running").and_then(Value::as_bool) == Some(true))
             .map(|(id, timing)| (id.clone(), timing.clone()))
             .collect();
-        let mut fields = object(
-            json!({"uncommitted":uncommitted,"uncommitted_tools":tools_in_progress,
+        let mut fields = HistoryRecord::default();
+        if let Some(message) = uncommitted {
+            fields.insert("uncommitted".into(), Value::Object(message.into_document()));
+        }
+        fields.extend(object(json!({"uncommitted_tools":tools_in_progress,
             "tool_execution_timings":timings,
-            "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft}),
-        );
+            "status":status_name(self.status),"turn_started_at":self.started,"usage":self.usage,"draft":draft})));
         fields.insert(
             "pending_user_messages".into(),
             document_array(
@@ -420,10 +431,13 @@ impl Snapshot {
                     .collect(),
             ),
         );
-        fields.insert("messages".into(), document_array(projected_messages(chain)));
+        fields.insert(
+            "messages".into(),
+            projected_array(projected_messages(chain)),
+        );
         fields.insert(
             "events".into(),
-            document_array(history::facts(chain, &self.asks)),
+            projected_array(history::facts(chain, &self.asks)),
         );
         if agent {
             fields.insert("agent".into(), Value::Object(self.agent(view)));
@@ -432,10 +446,10 @@ impl Snapshot {
             }
         }
         fields.retain(|_, value| !value.is_null());
-        event(id, request, "sync_session", fields, false)
+        event(id, request, "sync_session", fields.into_document(), false)
     }
 
-    fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
+    fn draft(&self, chain: &[Arc<HistoryRecord>]) -> (Option<HistoryRecord>, Vec<Document>) {
         let assistant_tools: HashSet<_> = self
             .assistant
             .as_ref()
@@ -483,7 +497,7 @@ impl Snapshot {
                 continue;
             };
             let draft = message.get_or_insert_with(|| {
-                object(json!({"role":"assistant","content":"","uuid":null}))
+                object(json!({"role":"assistant","content":"","uuid":null})).into()
             });
             let calls = draft
                 .entry("tool_calls")
@@ -499,7 +513,7 @@ impl Snapshot {
         &self,
         id: &str,
         view: &AgentView,
-        chain: Option<&[Arc<Document>]>,
+        chain: Option<&[Arc<HistoryRecord>]>,
     ) -> Vec<Event> {
         let mut events = Vec::new();
         if let Some(chain) = chain {
@@ -520,7 +534,7 @@ impl Snapshot {
         events
     }
 
-    fn chain(&self, cancel: &CancellationToken) -> Result<Vec<Arc<Document>>> {
+    fn chain(&self, cancel: &CancellationToken) -> Result<Vec<Arc<HistoryRecord>>> {
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         let mut cursor = self.tip.clone();
@@ -544,7 +558,7 @@ impl Snapshot {
         id: &str,
         view: &AgentView,
         cancel: &CancellationToken,
-    ) -> Result<Document> {
+    ) -> Result<HistoryRecord> {
         check_projection_cancel(cancel)?;
         Ok(self.get_with_chain(id, view, &self.chain(cancel)?))
     }
@@ -592,15 +606,15 @@ impl Snapshot {
         event.fields = match event.kind.as_str() {
             "context_stats" => self.stats(Some(&self.chain(cancel)?)),
             "sync_session" => {
-                self.sync(
+                let mut frame = self.sync(
                     sid,
                     &event.request_id,
                     &AgentView::default(),
                     &self.chain(cancel)?,
                     false,
                     None,
-                )
-                .fields
+                );
+                std::mem::take(&mut frame.fields)
             }
             "branch_targets" => self.branches(cancel)?,
             _ => unreachable!("rewind refresh marker"),
@@ -715,7 +729,16 @@ fn document_array(documents: Vec<Document>) -> Value {
     Value::Array(documents.into_iter().map(Value::Object).collect())
 }
 
-fn projected_messages(chain: &[Arc<Document>]) -> Vec<Document> {
+fn projected_array(documents: Vec<HistoryRecord>) -> Value {
+    Value::Array(
+        documents
+            .into_iter()
+            .map(|row| Value::Object(row.into_document()))
+            .collect(),
+    )
+}
+
+fn projected_messages(chain: &[Arc<HistoryRecord>]) -> Vec<HistoryRecord> {
     let mut messages = history::messages(chain);
     for message in &mut messages {
         if let Some(media) = message.get_mut("media").and_then(Value::as_array_mut) {
@@ -728,7 +751,7 @@ fn projected_messages(chain: &[Arc<Document>]) -> Vec<Document> {
     messages
 }
 
-fn represented_in_history(draft: &Document, chain: &[Arc<Document>]) -> bool {
+fn represented_in_history(draft: &Document, chain: &[Arc<HistoryRecord>]) -> bool {
     // S4's post-commit assistant event has its own UUID and carries the message timestamp.
     let Some(record) = chain
         .iter()
@@ -744,14 +767,20 @@ fn represented_in_history(draft: &Document, chain: &[Arc<Document>]) -> bool {
     {
         return true;
     }
-    if draft.get("ts").is_none_or(Value::is_null) || draft.get("ts") != record.get("ts") {
+    if draft.get("ts").is_none_or(Value::is_null)
+        || !matches!((draft.get("ts"), record.get("ts")), (Some(a), Some(b)) if crate::boundary::json::equal(a,b))
+    {
         return false;
     }
     let draft = history::message(draft);
     let record = history::message(record);
     ["content", "reasoning_content", "tool_calls"]
         .into_iter()
-        .all(|key| draft.get(key) == record.get(key))
+        .all(|key| match (draft.get(key), record.get(key)) {
+            (Some(a), Some(b)) => crate::boundary::json::equal(a, b),
+            (None, None) => true,
+            _ => false,
+        })
 }
 
 pub(super) fn row(
@@ -790,7 +819,7 @@ pub(super) fn cold_stats(
     Ok(stats_for_chain(&chain))
 }
 
-fn stats_for_chain(chain: &[Arc<Document>]) -> Document {
+fn stats_for_chain(chain: &[Arc<HistoryRecord>]) -> Document {
     let boundary = chain
         .iter()
         .rev()
@@ -840,7 +869,11 @@ fn estimate(record: &Document) -> u64 {
                 call.get("name").and_then(Value::as_str),
                 call.get("arguments"),
             ) {
-                let _ = write!(text, "{name}({arguments})");
+                let _ = write!(
+                    text,
+                    "{name}({})",
+                    crate::boundary::json::value_text(arguments, serde_json::ser::CompactFormatter)
+                );
             }
         }
         text.push(']');

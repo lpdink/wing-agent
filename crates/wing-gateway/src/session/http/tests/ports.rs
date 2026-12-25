@@ -374,7 +374,11 @@ impl SessionHttp for Owner {
         }
         Ok(known(sid).is_ok().then(|| sid.to_owned()))
     }
-    async fn get(&self, sid: &str, cancel: &CancellationToken) -> Result<Document> {
+    async fn get(
+        &self,
+        sid: &str,
+        cancel: &CancellationToken,
+    ) -> Result<crate::boundary::storage::HistoryRecord> {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
         let gate = self.get_gates.lock().unwrap().pop_front();
         if let Some(gate) = gate {
@@ -393,7 +397,7 @@ impl SessionHttp for Owner {
         };
         Ok(doc(
             json!({"session_id": sid, "name": null, "template_name": "default", "workspace": null, "status": "idle", "messages": messages, "agent": null}),
-        ))
+        ).into())
     }
     async fn info(&self, sid: &str, _: &CancellationToken) -> Result<Document> {
         known(sid)?;

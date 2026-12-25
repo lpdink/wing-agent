@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize, ser::SerializeMap};
 use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field};
+use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field_with};
 
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     event::{DELIVERY_FENCE, Event},
-    json::{AsciiJson, DecodeError, RawObject, websocket_text},
+    json::{AsciiJson, DecodeError, JsonValue, PydanticValue, RawObject, websocket_text},
     message::RequestContext,
     storage::MediaRef,
     tools::RemoteResult,
@@ -93,7 +93,7 @@ impl Serialize for Payload {
                 if (event.kind == "compact_done" && RECEIPT_KEYS.contains(&name.as_str()))
                     || (event.kind == "notice" && name == "max_attempts")
                 {
-                    serialize_field(&mut map, name, value)?;
+                    serialize_field_with(&mut map, name, value, AsciiJson::Spaced)?;
                 } else if event.kind == "notice"
                     && name == "retry_in_s"
                     && let Some(literal @ ("-Infinity" | "Infinity")) = value.as_str()
@@ -110,9 +110,14 @@ impl Serialize for Payload {
                     && name == "events"
                     && let Some(events) = value.as_array()
                 {
-                    map.serialize_entry(name, &Reports(events))?;
+                    map.serialize_entry(name, &Reports(events, AsciiJson::Spaced))?;
+                } else if matches!(
+                    event.kind.as_str(),
+                    "sync_session" | "session_history_refreshed"
+                ) {
+                    map.serialize_entry(name, &PydanticValue(value, AsciiJson::Spaced))?;
                 } else {
-                    map.serialize_entry(name, value)?;
+                    map.serialize_entry(name, &JsonValue(value, AsciiJson::Spaced))?;
                 }
             }
         }

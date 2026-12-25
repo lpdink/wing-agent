@@ -26,7 +26,7 @@ use super::{
 pub(super) struct Plan {
     pub(super) snapshot: AgentRequestSnapshot,
     pub(super) lease: Option<Arc<dyn ModelLease>>,
-    pub(super) records: Vec<Arc<Document>>,
+    pub(super) records: Vec<Arc<crate::boundary::storage::HistoryRecord>>,
     pub(super) start: String,
     pub(super) end: String,
     pub(super) instruction: Option<String>,

@@ -3,10 +3,7 @@ use std::fmt::Write;
 use indexmap::IndexMap;
 use serde_json::Value;
 
-use crate::boundary::{
-    Document,
-    model::{ContentBlock, ModelContent, ModelMessage},
-};
+use crate::boundary::model::{ContentBlock, ModelContent, ModelMessage};
 
 const BODY: &str = r#"You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the conversation history will be replaced with this summary. Your summary should be structured, concise, and actionable. Include:
 
@@ -113,7 +110,7 @@ pub(super) fn without_media(mut message: ModelMessage) -> ModelMessage {
 pub(super) fn render(
     summary: &str,
     interval: &[ModelMessage],
-    records: &[std::sync::Arc<Document>],
+    records: &[std::sync::Arc<crate::boundary::storage::HistoryRecord>],
 ) -> String {
     let mut output = format!("[Compact] {summary}");
     let user = interval

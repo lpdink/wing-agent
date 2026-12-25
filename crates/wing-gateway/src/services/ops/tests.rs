@@ -1222,13 +1222,20 @@ struct FixtureLog(Option<Document>);
 
 #[async_trait]
 impl HistoryLog for FixtureLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         cancelled(&cancel)?;
         Ok(Box::pin(futures_util::stream::iter(
-            self.0.clone().into_iter().map(Ok),
+            self.0.clone().into_iter().map(|row| Ok(row.into())),
         )))
     }
-    async fn append(&self, _: Vec<Document>, _: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        _: Vec<crate::boundary::storage::HistoryRecord>,
+        _: &CancellationToken,
+    ) -> Result<()> {
         unreachable!()
     }
     async fn read_aux(&self, _: &str, _: &CancellationToken) -> Result<Option<Document>> {

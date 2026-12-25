@@ -184,9 +184,12 @@ pub(super) async fn subscribe(
         let key = connection.key.clone();
         let session_id = session_id.clone();
         move || {
-            let cut = if replay {
+            let cut = if replay && super::history_wire::snapshot_encodable(&initial[0]) {
                 super::replay::Cut::capture(&initial[0])
             } else {
+                if replay {
+                    initial.remove(0);
+                }
                 super::replay::Cut::default()
             };
             let prepared = registry
@@ -213,7 +216,7 @@ pub(super) async fn subscribe(
             };
             match next {
                 Some(Ok(event)) => {
-                    let (event, repeated) = if replay && matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
+                    let (event, repeated) = if matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
                         #[cfg(test)]
                         let before_capture = before_refresh.lock().unwrap().take();
                         let snapshot = wire::offload(&jobs, move || {
@@ -221,18 +224,23 @@ pub(super) async fn subscribe(
                             if let Some(before_capture) = before_capture {
                                 before_capture();
                             }
-                            let cut = super::replay::Cut::capture(&event);
-                            (event, cut)
+                            super::history_wire::snapshot_encodable(&event).then(|| {
+                                let cut = replay.then(|| super::replay::Cut::capture(&event));
+                                (event, cut)
+                            })
                         });
                         match tokio::select! {
                             biased;
                             () = stream_cancel.cancelled() => break None,
                             result = snapshot => result,
                         } {
-                            Ok((event, snapshot_cut)) => {
-                                cut = snapshot_cut;
+                            Ok(Some((event, snapshot_cut))) => {
+                                if let Some(snapshot_cut) = snapshot_cut {
+                                    cut = snapshot_cut;
+                                }
                                 (event, false)
                             }
+                            Ok(None) => continue,
                             Err(_) => break Some(GatewayError::new(ErrorKind::Unavailable, "session refresh could not be processed")),
                         }
                     } else {
@@ -326,7 +334,7 @@ pub(super) async fn get_session(
         .get(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    wire::json(&request.jobs, result).await
+    wire::history_json(&request.jobs, result).await
 }
 
 pub(super) async fn info(

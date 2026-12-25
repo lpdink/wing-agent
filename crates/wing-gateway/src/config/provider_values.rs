@@ -141,7 +141,10 @@ impl Serialize for ProviderNumbers<'_> {
                     map.serialize_entry(key, &super::extension::WireValue(value))?;
                 }
             } else {
-                map.serialize_entry(key, value)?;
+                map.serialize_entry(
+                    key,
+                    &crate::boundary::json::JsonValue(value, serde_json::ser::CompactFormatter),
+                )?;
             }
         }
         map.end()

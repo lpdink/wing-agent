@@ -322,7 +322,7 @@ impl Fixture {
         log.records(self.stop.child_token())
             .await
             .unwrap()
-            .map(|record| record.unwrap())
+            .map(|record| record.unwrap().into_document())
             .collect()
             .await
     }
@@ -1794,8 +1794,10 @@ async fn prepared_rewind_history_is_read_only_until_activation_and_tracks_follow
         .claim("prepared", json!({"session_name":"Prepared"}))
         .await;
     let base = f.storage.file.open_log(&entry, &f.stop).await.unwrap();
-    let pending =
-        rewind::PreparedRewind::new(base.clone(), object(json!({"uuid":"new","role":"system"})));
+    let pending = rewind::PreparedRewind::new(
+        base.clone(),
+        object(json!({"uuid":"new","role":"system"})).into(),
+    );
     assert_eq!(
         pending
             .records(f.stop.child_token())
@@ -3252,8 +3254,10 @@ async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
     base.write_aux("pending_compact", previous.clone(), &f.stop)
         .await
         .unwrap();
-    let stage =
-        rewind::PreparedRewind::new(base.clone(), object(json!({"uuid":"root","role":"system"})));
+    let stage = rewind::PreparedRewind::new(
+        base.clone(),
+        object(json!({"uuid":"root","role":"system"})).into(),
+    );
     stage.delete_aux("pending_compact", &f.stop).await.unwrap();
     let observed = object(json!({"checked":true}));
     stage
@@ -3304,7 +3308,7 @@ async fn rewind_aux_changes_follow_only_the_confirmed_history_commit() {
     std::fs::create_dir(&blocked).unwrap();
     let next = rewind::PreparedRewind::new(
         base.clone(),
-        object(json!({"uuid":"new-tip","role":"system"})),
+        object(json!({"uuid":"new-tip","role":"system"})).into(),
     );
     next.delete_aux("pending_compact", &f.stop).await.unwrap();
     assert!(next.commit().await.unwrap().finish().await.is_err());
@@ -4425,8 +4429,10 @@ async fn native_fork_streams_long_physical_history(
 
 #[tokio::test]
 async fn fork_plan_validates_the_compaction_receipt_and_detects_a_changed_copy() {
-    fn rows(values: Vec<Document>) -> crate::boundary::ResultStream<Document> {
-        Box::pin(futures_util::stream::iter(values.into_iter().map(Ok)))
+    fn rows(values: Vec<Document>) -> crate::boundary::ResultStream<HistoryRecord> {
+        Box::pin(futures_util::stream::iter(
+            values.into_iter().map(|row| Ok(row.into())),
+        ))
     }
     let stop = CancellationToken::new();
     let root = "2cf28319-1736-5dcc-8d30-73548df48c5f";
@@ -4512,7 +4518,7 @@ async fn fork_indexes_all_rows_and_preserves_large_drafts() {
         let size = size * 1024 * 1024;
         let target =
             object(json!({"uuid":"large-target","role":"user","content":"L".repeat(size)}));
-        let stream = Box::pin(futures_util::stream::iter([Ok(target)]));
+        let stream = Box::pin(futures_util::stream::iter([Ok(target.into())]));
         let indexed = fork::index_source(stream, "large-target", None, &stop)
             .await
             .unwrap();
@@ -4521,7 +4527,7 @@ async fn fork_indexes_all_rows_and_preserves_large_drafts() {
         assert_eq!(draft.len(), size);
         assert!(draft.bytes().all(|byte| byte == b'L'));
     }
-    let topology = (0..257).map(|i| Ok(object(json!({"uuid":format!("{i}-{}", "x".repeat(128 * 1024)), "role":"user", "content":"indexed"}))));
+    let topology = (0..257).map(|i| Ok(object(json!({"uuid":format!("{i}-{}", "x".repeat(128 * 1024)), "role":"user", "content":"indexed"})).into()));
     let indexed = fork::index_source(
         Box::pin(futures_util::stream::iter(topology)),
         "current",
@@ -4531,7 +4537,7 @@ async fn fork_indexes_all_rows_and_preserves_large_drafts() {
     .await
     .unwrap();
     assert_eq!(indexed.row_count(), 257);
-    let rows = (0..262_145).map(|_| Ok(Document::new()));
+    let rows = (0..262_145).map(|_| Ok(HistoryRecord::default()));
     let indexed = fork::index_source(
         Box::pin(futures_util::stream::iter(rows)),
         "current",
@@ -4542,7 +4548,7 @@ async fn fork_indexes_all_rows_and_preserves_large_drafts() {
     .unwrap();
     assert_eq!(indexed.row_count(), 262_145);
     stop.cancel();
-    let source = Box::pin(futures_util::stream::iter([Ok(Document::new())]));
+    let source = Box::pin(futures_util::stream::iter([Ok(HistoryRecord::default())]));
     assert!(
         matches!(fork::index_source(source, "current", None, &stop).await, Err(err) if err.kind == ErrorKind::Cancelled)
     );
@@ -4793,7 +4799,7 @@ async fn fork_copy_preserves_all_media_references() {
         "media": (0..16_385).map(|i| json!({"id":format!("media-{i}"),"mime":"image/png","bytes":1,"width":1,"height":1})).collect::<Vec<_>>() }),
     );
     let cut = fork::index_source(
-        Box::pin(iter([Ok(row.clone())])),
+        Box::pin(iter([Ok(row.clone().into())])),
         "current",
         None,
         &CancellationToken::new(),
@@ -4802,7 +4808,7 @@ async fn fork_copy_preserves_all_media_references() {
     .unwrap();
     let plan = fork::plan(cut, Some("media-heavy"), "current", None, &HashSet::new()).unwrap();
     let copy = fork::copy(
-        Box::pin(iter([Ok(row)])),
+        Box::pin(iter([Ok(row.into())])),
         Arc::new(plan),
         None,
         &CancellationToken::new(),

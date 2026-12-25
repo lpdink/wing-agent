@@ -123,7 +123,7 @@ pub struct TrackedHistory {
 
 pub struct AppendAttempt {
     ticket: AppendTicket,
-    records: Vec<Document>,
+    records: Vec<crate::boundary::storage::HistoryRecord>,
     log: Arc<Log>,
     guard: AttemptGuard,
 }
@@ -143,7 +143,15 @@ impl Drop for AttemptGuard {
 }
 
 impl TrackedHistory {
+    #[cfg(test)]
     pub fn prepare(&self, records: Vec<Document>) -> Result<AppendAttempt> {
+        self.prepare_records(records.into_iter().map(Into::into).collect())
+    }
+
+    pub(crate) fn prepare_records(
+        &self,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
+    ) -> Result<AppendAttempt> {
         check_sealed(&self.log.sealed)?;
         let uuids = records
             .iter()
@@ -215,9 +223,6 @@ impl AppendAttempt {
         log.write(cancel, move |state, path| {
             version::check_available(state, path)?;
             if let Some(path) = path {
-                for record in &records {
-                    crate::storage::json::check_depth(record)?;
-                }
                 let payload = Arc::new(disk::encode_history(&records)?);
                 let mut file = match &expected {
                     Some(boundary) => boundary.open_checked(path)?,
@@ -294,10 +299,10 @@ fn write_marked(
     attempted
 }
 
-pub(super) fn write_live(
+pub(super) fn write_live<D: std::borrow::Borrow<Document>>(
     state: &mut State,
     path: &Path,
-    records: &[Document],
+    records: &[D],
     bytes: Vec<u8>,
     file: &mut File,
 ) -> Result<()> {
@@ -316,17 +321,17 @@ fn write_live_with(
     write_live_inner(state, path, records, Arc::new(bytes.to_vec()), file, write)
 }
 
-fn write_live_inner(
+fn write_live_inner<D: std::borrow::Borrow<Document>>(
     state: &mut State,
     path: &Path,
-    records: &[Document],
+    records: &[D],
     bytes: Arc<Vec<u8>>,
     file: &mut File,
     write: impl FnOnce(&mut State, &Path, &mut File, Proof, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let ids: Vec<_> = records
         .iter()
-        .filter_map(|row| row.get("uuid")?.as_str())
+        .filter_map(|row| row.borrow().get("uuid")?.as_str())
         .collect();
     let uuids = if ids.len() == records.len() && valid_uuids(&ids) {
         ids.into_iter().map(str::to_owned).collect()

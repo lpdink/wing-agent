@@ -311,3 +311,24 @@ async fn cutback_validates_full_base_database_layouts() {
     drop(db);
     refused(&paths, "missing BASE SQLite table audit_tool_call");
 }
+
+#[tokio::test]
+async fn cutback_inspects_deep_history_without_weakening_bad_line_checks() {
+    let (_root, paths, storage, _) = fixture().await;
+    controls(&paths);
+    storage.shutdown.shutdown().await.unwrap();
+    let session = paths.sessions.join("deep-cut");
+    fs::create_dir(&session).unwrap();
+    let history = session.join("history.jsonl");
+    let row = |depth| {
+        format!(
+            r#"{{"role":"user","uuid":"deep","vendor":{}true{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    fs::write(&history, row(9986)).unwrap();
+    assert!(check(&paths).is_ok());
+    fs::write(&history, row(40_000)).unwrap();
+    refused(&paths, "invalid history line 1");
+}

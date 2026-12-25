@@ -116,7 +116,9 @@ async fn owner_port_confirms_a_long_suffix_and_fences_on_authoritative_reopen() 
         tail.push(row);
     }
     fixture.log.append(tail.clone(), &stop).await.unwrap();
-    let owner = ConfirmedOwner(Mutex::new(Some(compact::TailUpdate::Events(tail))));
+    let owner = ConfirmedOwner(Mutex::new(Some(compact::TailUpdate::Events(
+        tail.into_iter().map(Into::into).collect(),
+    ))));
     assert_eq!(
         journal
             .sync_tail(SID, Some(&owner), &stop)
@@ -505,7 +507,10 @@ struct GeneratedHistory {
 
 #[async_trait]
 impl HistoryLog for GeneratedHistory {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         let rows = self.rows;
         let bytes = self.bytes;
         let long_ids = self.long_ids;
@@ -526,11 +531,15 @@ impl HistoryLog for GeneratedHistory {
                     Ok((row, id))
                 }).await?;
                 parent = Some(id);
-                yield row;
+                yield row.into();
             }
         }))
     }
-    async fn append(&self, _: Vec<Document>, _: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        _: Vec<crate::boundary::storage::HistoryRecord>,
+        _: &CancellationToken,
+    ) -> Result<()> {
         unreachable!("read-only history")
     }
     async fn read_aux(&self, _: &str, _: &CancellationToken) -> Result<Option<Document>> {

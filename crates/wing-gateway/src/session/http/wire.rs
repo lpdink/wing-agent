@@ -319,6 +319,31 @@ pub(super) async fn json(jobs: &Jobs, value: impl Serialize + Send + 'static) ->
     Ok(respond(offload(jobs, move || encode(&value)).await??))
 }
 
+pub(super) async fn history_json(
+    jobs: &Jobs,
+    value: crate::boundary::storage::HistoryRecord,
+) -> HttpResult {
+    let response = offload(jobs, move || {
+        if !crate::boundary::json::history_is_utf8(&value) {
+            tracing::error!("Session response contains an unpaired surrogate");
+            return Err(HttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+            ));
+        }
+        if let Some(messages) = value.get("messages").and_then(serde_json::Value::as_array) {
+            super::history_wire::check_messages(messages, super::history_wire::HTTP_ARGUMENT_DEPTH)
+                .map_err(|error| {
+                    tracing::error!(%error, "Session response could not be encoded");
+                    HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                })?;
+        }
+        encode(&value)
+    })
+    .await??;
+    Ok(respond(response))
+}
+
 pub(super) fn respond(bytes: Vec<u8>) -> Response {
     (
         [(header::CONTENT_TYPE, "application/json")],

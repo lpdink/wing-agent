@@ -12,10 +12,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::boundary::storage::{
-    HistoryBatch, HistoryCheckpoint, HistoryLine, HistoryReader, HistorySource, HistoryVersion,
-    StorageArea,
+    HistoryBatch, HistoryCheckpoint, HistoryLine, HistoryReader, HistoryRecord, HistorySource,
+    HistoryVersion, StorageArea,
 };
-use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, ResultStream};
 
 use super::{
     disk::{self, GZIP, HISTORY, MAX_LINE},
@@ -178,18 +178,11 @@ impl Prefix {
     }
 }
 
-fn parse(bytes: &[u8]) -> Result<(Option<Document>, bool)> {
+fn parse(bytes: &[u8], depth: usize) -> Result<(Option<HistoryRecord>, bool)> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((None, true));
     }
-    if memchr::memmem::find(bytes, b"compact_done").is_some() {
-        match crate::provider::token_count::decode_report(bytes) {
-            Ok(Some(report)) => return Ok((Some(report), false)),
-            Ok(None) => (),
-            Err(_) => return Ok((None, false)),
-        }
-    }
-    Ok((json::decode(bytes)?, false))
+    Ok((json::decode_history(bytes, depth)?, false))
 }
 
 fn take_piece(
@@ -235,11 +228,11 @@ impl RecordCursor {
         }
     }
 
-    fn step(&mut self, limit: usize) -> Result<Vec<Document>> {
+    fn step(&mut self, limit: usize, depth: usize, max_rows: usize) -> Result<Vec<HistoryRecord>> {
         self.snapshot.check_plain()?;
         let mut output = Vec::new();
         let mut budget = limit;
-        while budget > 0 && output.len() < 128 && !self.eof {
+        while budget > 0 && output.len() < max_rows && !self.eof {
             let available = self.snapshot.version.upper.map_or(budget, |upper| {
                 (upper - self.position).min(budget as u64) as usize
             });
@@ -266,7 +259,7 @@ impl RecordCursor {
             budget -= count;
             self.eof = count == 0;
             if end || self.eof {
-                if let (Some(record), _) = parse(&self.line)? {
+                if let (Some(record), _) = parse(&self.line, depth)? {
                     output.push(record);
                 }
                 if self.line.capacity() > STEP {
@@ -285,13 +278,19 @@ pub(super) fn records(
     jobs: Arc<Jobs>,
     snapshot: Snapshot,
     cancel: CancellationToken,
-) -> ResultStream<Document> {
+    for_catalog: bool,
+) -> ResultStream<HistoryRecord> {
+    let (depth, max_rows) = if for_catalog {
+        (json::CATALOG_DEPTH, 1)
+    } else {
+        (json::REPLAY_DEPTH, 128)
+    };
     let cursor = Arc::new(Mutex::new(RecordCursor::new(snapshot)));
     Box::pin(async_stream::try_stream! {
         loop {
             let mut state = cursor.clone().lock_owned().await;
             let (items, eof) = jobs.run(&cancel, move || {
-                let items = state.step(STEP)?;
+                let items = state.step(STEP, depth, max_rows)?;
                 Ok((items, state.eof))
             }).await?;
             for item in items { yield item; }
@@ -311,9 +310,9 @@ pub(super) fn snapshot_title(
         if cancel.is_cancelled() || stop.is_cancelled() {
             return Err(cancelled());
         }
-        let rows = cursor.step(STEP)?;
+        let rows = cursor.step(STEP, json::TITLE_DEPTH, 128)?;
         let has_text = rows.iter().any(|row| disk::first_title(row).is_some());
-        let title = disk::title(rows.into_iter());
+        let title = disk::title(rows.iter().map(|row| &**row));
         if has_text {
             return Ok(title);
         }
@@ -573,7 +572,7 @@ impl Cursor {
     }
 
     fn finish_line(&mut self) -> Result<HistoryLine> {
-        let (record, blank) = parse(&self.line)?;
+        let (record, blank) = parse(&self.line, json::TRACE_DEPTH)?;
         self.line.clear();
         Ok(HistoryLine {
             end: self.position,

@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,7 +17,7 @@ pub(super) struct PreparedRewind {
 }
 
 struct Preparation {
-    node: Document,
+    node: HistoryRecord,
     aux: Vec<(String, Option<Document>)>,
 }
 
@@ -56,7 +57,7 @@ impl RewindCleanup {
 }
 
 impl PreparedRewind {
-    pub(super) fn new(history: Arc<dyn HistoryLog>, node: Document) -> Self {
+    pub(super) fn new(history: Arc<dyn HistoryLog>, node: HistoryRecord) -> Self {
         Self {
             history,
             pending: RwLock::new(Some(Preparation {
@@ -70,7 +71,7 @@ impl PreparedRewind {
         let mut pending = self.pending.write().await;
         let preparation = pending.as_ref().expect("rewind committed once");
         self.history
-            .append(vec![preparation.node.clone()], &CancellationToken::new())
+            .append_records(vec![preparation.node.clone()], &CancellationToken::new())
             .await?;
         Ok(RewindCleanup {
             history: self.history.clone(),
@@ -90,7 +91,10 @@ impl PreparedRewind {
         Ok(true)
     }
 
-    async fn records_with_tip(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records_with_tip(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<HistoryRecord>> {
         let pending = self.pending.read().await;
         let records = self.history.records(cancel).await?;
         if let Some(preparation) = pending.as_ref() {
@@ -141,13 +145,17 @@ impl PreparedRewind {
 
 #[async_trait]
 impl HistoryLog for PreparedRewind {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>> {
         self.records_with_tip(cancel).await
     }
 
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        records: Vec<HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         self.require_committed().await?;
-        self.history.append(records, cancel).await
+        self.history.append_records(records, cancel).await
     }
 
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {

@@ -1465,7 +1465,7 @@ async fn initialization_and_idle_interrupts_allocate_a_request_id_per_fact() {
             let frame = bounded(watch.events.next()).await.unwrap().unwrap();
             assert_eq!(&frame.kind, kind);
             assert_eq!(frame.session_id.as_deref(), Some(id));
-            assert!(seen.insert(frame.request_id));
+            assert!(seen.insert(frame.request_id.clone()));
         }
     }
 
