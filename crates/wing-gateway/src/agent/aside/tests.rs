@@ -678,6 +678,30 @@ async fn real_loopback() {
         &retry_frozen.prefix.tools
     ));
     cancel_preparing_configuration(&mut retry_runtime, settings.clone()).await;
+    let mut large_rule_settings = settings.clone();
+    let large_rule = "x".repeat(256 * 1024 + 1);
+    tokio::fs::write(path.join("oversized-rule.md"), &large_rule)
+        .await
+        .unwrap();
+    large_rule_settings.rule_patterns = vec!["oversized-rule.md".into()];
+    retry_runtime
+        .configure(large_rule_settings, &token)
+        .await
+        .unwrap();
+    let large_rule_snapshot = retry_runtime.control.request_snapshot().unwrap();
+    assert!(matches!(
+        &large_rule_snapshot.prefix.messages[0].content,
+        ModelContent::System(text) if text.contains(&large_rule)
+    ));
+    assert_eq!(
+        large_rule_snapshot.prefix.cache_parts[2]
+            .source
+            .as_ref()
+            .unwrap()
+            .size,
+        Some(large_rule.len() as u64)
+    );
+    Box::new(retry_runtime).close().await.unwrap();
     force_failed_switches(agent.as_mut(), &settings, &old_parts, &token).await;
     settings.model = hot.model("second").unwrap();
     settings.reasoning_effort = None;
@@ -892,21 +916,6 @@ async fn force_failed_switches(
             .unwrap_err()
             .detail
             .contains("model binding")
-    );
-
-    let mut broken = settings.clone();
-    let oversized_rule = settings
-        .workspace
-        .as_ref()
-        .unwrap()
-        .join("oversized-rule.md");
-    tokio::fs::write(oversized_rule, "x".repeat(256 * 1024 + 1))
-        .await
-        .unwrap();
-    broken.rule_patterns = vec!["oversized-rule.md".into()];
-    assert_eq!(
-        agent.configure(broken, token).await.unwrap_err().kind,
-        ErrorKind::Overloaded
     );
 
     let mut bad_workspace = settings.clone();

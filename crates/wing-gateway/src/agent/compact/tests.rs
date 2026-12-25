@@ -9,16 +9,19 @@ use axum::{
     routing::post,
 };
 use futures_util::StreamExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
 use super::*;
 use crate::agent::compact::{
     CompactionSignal, ContextStats, HistoryOwner, RefreshCause, RefreshCut, TailUpdate,
 };
-use crate::boundary::{
-    provider::{ProviderCall, ProviderFrame, RetryPolicy},
-    storage::{Database, SqliteJob},
+use crate::{
+    boundary::{
+        provider::RetryPolicy,
+        storage::{Database, SqliteJob},
+    },
+    provider::{CallIdentity, CallObservation, ProviderObserver},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -680,6 +683,7 @@ providers:
   models:
   - name: truncated-tools
   - name: transport
+  - name: transport-retry-ack
   - name: openai-error-eof
   - name: openai-error-done
   - name: interrupted-stream
@@ -726,7 +730,7 @@ providers:
   max_retry_delay: 5
   models:
   - name: transport-backoff-cancel
-  - name: transport-full-queue-cancel
+  - name: transport-retry-ack-cancel
 agents:
 - name: compact
   model: early
@@ -1148,7 +1152,7 @@ agents:
     real_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state).await;
     real_structured_error_during_cancel(&root, &boot.service, &provider.port, &upstream_state)
         .await;
-    real_cancel_with_full_retry_queue(&root, &boot.service, &upstream_state).await;
+    real_retry_waits_for_draft_reset_ack(&root, &boot.service, &upstream_state).await;
     real_openai_error_termination(&root, &boot.service, &provider.port, &upstream_state).await;
     assert!(
         upstream_state
@@ -3674,161 +3678,185 @@ async fn real_structured_error_during_cancel(
     }
 }
 
-struct PauseRetryFrames {
-    provider: Arc<dyn ModelProvider>,
-    pause: Arc<Gate>,
+#[derive(Debug, PartialEq, Eq)]
+enum RetryObservation {
+    Retry {
+        attempt: u32,
+        notice_published: bool,
+    },
+    Completed,
+    Cancelled,
 }
 
-#[async_trait]
-impl ModelProvider for PauseRetryFrames {
-    async fn generate(
-        &self,
-        request: ModelRequest,
-        cancel: CancellationToken,
-    ) -> Result<ModelCall> {
-        self.provider.generate(request, cancel).await
-    }
+struct RetryObserver {
+    bus: Arc<Bus>,
+    observations: mpsc::UnboundedSender<RetryObservation>,
+}
 
-    async fn generate_observed(
-        &self,
-        request: ModelRequest,
-        request_id: Option<String>,
-        cancel: CancellationToken,
-    ) -> Result<ProviderCall> {
-        let ProviderCall {
-            mut frames,
-            progress,
-        } = self
-            .provider
-            .generate_observed(request, request_id, cancel)
-            .await?;
-        let work = progress.clone();
-        let pause = self.pause.clone();
-        let frames = async_stream::stream! {
-            let mut paused = false;
-            while let Some(frame) = frames.next().await {
-                assert!(!matches!(frame, Ok(ProviderFrame::Retry(_))));
-                let text = matches!(frame, Ok(ProviderFrame::Model(ModelFrame::Text(_))));
-                yield frame;
-                if text && !paused {
-                    paused = true;
-                    tokio::time::timeout(TIMEOUT, async {
-                        while work.discarded_attempt() != Some(1) {
-                            tokio::task::yield_now().await;
-                        }
-                    }).await.unwrap();
-                    pause.block().await;
-                }
-            }
+impl ProviderObserver for RetryObserver {
+    fn observe(&self, call: &CallIdentity, observation: CallObservation<'_>) {
+        let observed = match observation {
+            CallObservation::Retry(notice) => RetryObservation::Retry {
+                attempt: notice.attempt,
+                notice_published: self.bus.events.lock().unwrap().iter().any(|event| {
+                    Some(event.request_id.as_str()) == call.request_id.as_deref()
+                        && event.kind == "notice"
+                        && event.fields["attempt"] == notice.attempt
+                }),
+            },
+            CallObservation::Completed { .. } => RetryObservation::Completed,
+            CallObservation::Cancelled { .. } => RetryObservation::Cancelled,
+            _ => return,
         };
-        Ok(ProviderCall {
-            frames: Box::pin(frames),
-            progress,
-        })
+        self.observations.send(observed).unwrap();
     }
 }
 
-async fn real_cancel_with_full_retry_queue(
+async fn real_retry_waits_for_draft_reset_ack(
     root: &Path,
     config: &Arc<crate::config::ConfigService>,
     upstream: &Upstream,
 ) {
-    let model = "transport-full-queue-cancel";
-    let fixture = Fixture::new(Vec::new());
-    let owner = Arc::new(RefreshOwner::new(&fixture));
-    owner.pending.lock().unwrap().push("still-queued".into());
-    let cancel = CancellationToken::new();
-    let provider = crate::provider::new_with_admin(config.current().unwrap(), 1, None);
-    let pause = Arc::new(Gate::default());
-    let managed = provider.managed();
-    let factory = integrated_fixture(
-        &fixture,
-        root,
-        config,
-        Arc::new(PauseRetryFrames {
-            provider: managed.port,
-            pause: pause.clone(),
-        }),
-    );
-    let mut opts = settings();
-    opts.model = config.current().unwrap().model(model).unwrap();
-    opts.tool_refs.clear();
-    let mut agent = factory
-        .open_runtime(
-            session(&fixture, fixture.log.clone(), opts),
-            Some(owner.clone()),
-            &cancel,
-        )
-        .await
-        .unwrap();
-    // After the consumer takes AttemptStarted and one text frame, eight deltas fill the Provider queue.
-    let sse = (0..9)
-        .map(|index| {
-            let delta = json!({"choices":[{"delta":{"content":format!("discarded {index}")}}]});
+    let deltas: Vec<_> = (0..9).map(|index| format!("discarded {index}")).collect();
+    let sse = deltas
+        .iter()
+        .map(|content| {
+            let delta = json!({"choices":[{"delta":{"content":content}}]});
             format!("data: {delta}\n\n")
         })
         .collect::<String>();
-    let disconnect = Arc::new(Gate::default());
-    upstream.script(
-        model,
-        true,
-        vec![Reply::Truncated {
-            prefix: sse,
-            disconnect: disconnect.clone(),
-        }],
-    );
-    let input = fixture.input(model);
-    let turn_cancel = cancel.clone();
-    let task = tokio::spawn(async move { agent.run_turn(input, turn_cancel).await });
-    disconnect.wait().await;
-    fixture.bus.wait_for("text").await;
-    disconnect.allow();
-    pause.wait().await;
-    assert_eq!(provider.inflight()["backed-off"], 1);
-    assert_eq!(upstream.requests_for(model).len(), 1);
-    cancel.cancel();
-    tokio::time::timeout(TIMEOUT, async {
-        while provider.inflight()["backed-off"] != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    pause.allow();
-    let outcome = tokio::time::timeout(TIMEOUT, task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(outcome, TurnOutcome::Interrupted));
-    {
-        let cuts = owner.cuts.lock().unwrap();
-        let [(cut, pending)] = cuts.as_slice() else {
-            panic!("expected one confirmed draft reset")
-        };
-        assert_eq!(cut.context.request_id, model);
-        assert!(matches!(
-            cut.cause,
-            RefreshCause::ProviderRetry {
-                attempt: Some(1),
-                reset: 1
-            }
-        ));
-        assert!(cut.committed_input_ids.is_empty());
-        assert_eq!(pending, &[String::from("still-queued")]);
-    }
-
-    assert!(
-        fixture
-            .log
-            .all()
+    for (model, cancel_at_ack) in [
+        ("transport-retry-ack", false),
+        ("transport-retry-ack-cancel", true),
+    ] {
+        let fixture = Fixture::new(Vec::new());
+        let owner = Arc::new(RefreshOwner::new(&fixture));
+        owner.pending.lock().unwrap().push("still-queued".into());
+        let refresh = Arc::new(Gate::default());
+        *owner.refresh_gate.lock().unwrap() = Some(refresh.clone());
+        let (observations, mut observed) = mpsc::unbounded_channel();
+        let provider = crate::provider::new_with_admin(
+            config.current().unwrap(),
+            1,
+            Some(Arc::new(RetryObserver {
+                bus: fixture.bus.clone(),
+                observations,
+            })),
+        );
+        let managed = provider.managed();
+        let factory = integrated_fixture(&fixture, root, config, managed.port);
+        let mut opts = settings();
+        opts.model = config.current().unwrap().model(model).unwrap();
+        let provider_name = opts.model.provider_name.clone();
+        opts.tool_refs.clear();
+        let cancel = CancellationToken::new();
+        let mut agent = factory
+            .open_runtime(
+                session(&fixture, fixture.log.clone(), opts),
+                Some(owner.clone()),
+                &cancel,
+            )
             .await
-            .iter()
-            .all(|row| row["role"] != "assistant")
-    );
-    assert_eq!(upstream.requests_for(model).len(), 1);
-    assert!(!fixture.bus.kinds().contains(&"notice".into()));
-    managed.shutdown.shutdown().await.unwrap();
+            .unwrap();
+        let disconnect = Arc::new(Gate::default());
+        let mut replies = vec![Reply::Truncated {
+            prefix: sse.clone(),
+            disconnect: disconnect.clone(),
+        }];
+        if !cancel_at_ack {
+            replies.push(Reply::Complete("replacement after ACK", 19));
+        }
+        upstream.script(model, true, replies);
+        let input = fixture.input(model);
+        let turn_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let outcome = agent.run_turn(input, turn_cancel).await;
+            (agent, outcome)
+        });
+        disconnect.wait().await;
+        fixture.bus.wait_for("text").await;
+        disconnect.allow();
+
+        // The real Retry consumer is inside draft reset, before publishing and acknowledging.
+        refresh.wait().await;
+        assert_eq!(provider.inflight()[&provider_name], 1);
+        assert_eq!(upstream.requests_for(model).len(), 1);
+        assert!(!task.is_finished());
+        assert_eq!(observed.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        {
+            let events = fixture.bus.events.lock().unwrap();
+            let text: Vec<_> = events
+                .iter()
+                .filter(|event| event.kind == "text")
+                .map(|event| event.fields["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(text, deltas);
+            assert!(!events.iter().any(|event| event.kind == "notice"));
+        }
+        {
+            let cuts = owner.cuts.lock().unwrap();
+            let [(cut, pending)] = cuts.as_slice() else {
+                panic!("expected one confirmed draft reset")
+            };
+            assert_eq!(cut.context.request_id, model);
+            assert!(matches!(
+                cut.cause,
+                RefreshCause::ProviderRetry {
+                    attempt: Some(1),
+                    reset: 1
+                }
+            ));
+            assert!(cut.committed_input_ids.is_empty());
+            assert_eq!(pending, &[String::from("still-queued")]);
+        }
+        if cancel_at_ack {
+            cancel.cancel();
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, observed.recv())
+                    .await
+                    .unwrap(),
+                Some(RetryObservation::Cancelled)
+            );
+            assert_eq!(provider.inflight()[&provider_name], 0);
+            assert!(!task.is_finished());
+        }
+        refresh.allow();
+
+        let (agent, outcome) = tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+        let rows = fixture.log.all().await;
+        let requests = upstream.requests_for(model);
+        if cancel_at_ack {
+            assert!(matches!(outcome.unwrap(), TurnOutcome::Interrupted));
+            assert!(rows.iter().all(|row| row["role"] != "assistant"));
+            assert_eq!(requests.len(), 1);
+            assert!(!fixture.bus.kinds().contains(&"notice".into()));
+        } else {
+            assert_eq!(settled(outcome)["result"], "replacement after ACK");
+            assert_eq!(
+                observed.try_recv(),
+                Ok(RetryObservation::Retry {
+                    attempt: 1,
+                    notice_published: true
+                })
+            );
+            assert_eq!(observed.try_recv(), Ok(RetryObservation::Completed));
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0], requests[1]);
+            let assistant: Vec<_> = rows
+                .iter()
+                .filter(|row| row["role"] == "assistant")
+                .collect();
+            assert_eq!(assistant.len(), 1);
+            assert_eq!(
+                assistant[0]["content_blocks"],
+                json!([{"type":"text","text":"replacement after ACK"}])
+            );
+        }
+        assert_eq!(observed.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(provider.inflight()[&provider_name], 0);
+        Box::new(agent).close().await.unwrap();
+        managed.shutdown.shutdown().await.unwrap();
+    }
 }
 
 async fn real_terminal_draft_refresh(
