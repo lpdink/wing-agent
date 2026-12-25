@@ -1185,6 +1185,107 @@ async fn ask_steer_backlog_interrupt_and_dropped_ids() {
 }
 
 #[tokio::test]
+async fn ordinary_delivery_precedes_failed_metadata_without_admitting_input() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let sid = "metadata-ack";
+    let rid = "same-id";
+    f.create(&sessions, sid).await;
+    let live = sessions.core.live(sid).unwrap();
+    let original = live.state.lock().unwrap().meta.clone();
+    let mut watch = f.sub(&sessions, sid, false).await;
+    take(&mut watch, "context_stats").await;
+
+    assert_eq!(
+        f.send(&sessions, sid, "invalid", " ")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    *live.gate.volatile_fence.lock().unwrap() = Some(live.stored.generation());
+    assert_eq!(
+        f.send(&sessions, sid, "fenced", "unavailable")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::WriteUncertain
+    );
+    *live.gate.volatile_fence.lock().unwrap() = None;
+    assert!(futures_util::poll!(watch.events.next()).is_pending());
+
+    *f.store.faults.slow_save.lock().unwrap() = Some(sid.into());
+    *f.store.faults.fail_save.lock().unwrap() = Some(sid.into());
+    let caller = f.cancel.child_token();
+    let request = tokio::spawn({
+        let sessions = sessions.clone();
+        let caller = caller.clone();
+        async move {
+            sessions
+                .post(input(sid, rid, "failed title"), &caller)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), f.store.faults.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(take(&mut watch, "delivered").await.request_id, rid);
+    assert!(futures_util::poll!(watch.events.next()).is_pending());
+    {
+        let state = live.state.lock().unwrap();
+        assert!(state.queue.is_empty() && state.pending.is_empty());
+        assert_eq!(*state.meta, *original);
+        assert_eq!(
+            state.check_request_id(rid).unwrap_err().kind,
+            ErrorKind::InvalidInput
+        );
+    }
+    assert!(live.gate.serial.try_lock().is_err());
+    assert!(!f.root.path().join(sid).join("history.jsonl").exists());
+
+    let waiting = f.cancel.child_token();
+    let duplicate = sessions.post(input(sid, rid, "cancelled duplicate"), &waiting);
+    tokio::pin!(duplicate);
+    assert!(futures_util::poll!(&mut duplicate).is_pending());
+    waiting.cancel();
+    assert_eq!(duplicate.await.unwrap_err().kind, ErrorKind::Cancelled);
+    caller.cancel();
+    assert!(!request.is_finished());
+    f.store.faults.release.notify_one();
+    let err = request.await.unwrap().unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert_eq!(err.detail, "injected metadata failure");
+    {
+        let state = live.state.lock().unwrap();
+        state.check_request_id(rid).unwrap();
+        assert_eq!(*state.meta, *original);
+        assert!(state.queue.is_empty() && state.pending.is_empty());
+    }
+    assert!(futures_util::poll!(watch.events.next()).is_pending());
+    assert!(!f.root.path().join(sid).join("history.jsonl").exists());
+
+    f.send(&sessions, sid, rid, "accepted title").await.unwrap();
+    assert_eq!(take(&mut watch, "delivered").await.request_id, rid);
+    assert_eq!(
+        take(&mut watch, "user_message_queued").await.request_id,
+        rid
+    );
+    assert_eq!(take(&mut watch, "done").await.request_id, rid);
+    assert_eq!(
+        f.send(&sessions, sid, rid, "duplicate after admission")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    assert!(futures_util::poll!(watch.events.next()).is_pending());
+    let view = sessions.get(sid, &f.cancel).await.unwrap();
+    assert_eq!(view["name"], "accepted title");
+    assert_eq!(view["messages"][0]["content"], "accepted title");
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn write_failure_retries_and_unknown_append_is_fenced() {
     let f = Fixture::new();
     let sessions = f.sessions();
