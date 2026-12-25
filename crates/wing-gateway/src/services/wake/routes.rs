@@ -12,7 +12,10 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::oneshot;
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
+use crate::{
+    boundary::{CancellationToken, ErrorKind, GatewayError, Result},
+    platform::blocking,
+};
 
 use super::{
     Control, WakeService, control_error, invalid,
@@ -504,24 +507,16 @@ async fn parse_body<T: DeserializeOwned + Send + 'static>(
 async fn blocking_request<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> HttpResult<T> {
-    Ok(tokio::task::spawn_blocking(job)
-        .await
-        .map_err(worker_error)?)
+    blocking::spawn((), job).await.map_err(|error| {
+        tracing::error!(?error, "wake HTTP worker failed");
+        GatewayError::new(ErrorKind::Internal, "wake HTTP worker failed").into()
+    })
 }
 
 async fn encode<T: Serialize>(
     encode: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> HttpResult<Response> {
-    Ok(
-        tokio::task::spawn_blocking(move || encode().map(|value| Json(value).into_response()))
-            .await
-            .map_err(worker_error)??,
-    )
-}
-
-fn worker_error(error: tokio::task::JoinError) -> GatewayError {
-    tracing::error!(error = ?error, "wake HTTP worker failed");
-    GatewayError::new(ErrorKind::Internal, "wake HTTP worker failed")
+    Ok(blocking_request(move || encode().map(|value| Json(value).into_response())).await??)
 }
 
 fn db_error(error: GatewayError) -> GatewayError {
