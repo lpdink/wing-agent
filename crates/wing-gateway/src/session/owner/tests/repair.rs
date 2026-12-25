@@ -4,12 +4,6 @@ use crate::boundary::{
 };
 use crate::session::api::SessionUpdate;
 
-pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(8), future)
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn admitted_archive_keeps_its_wake_cleanup_after_the_request_is_dropped() {
     let f = Fixture::new();
@@ -289,61 +283,43 @@ async fn refresh_keeps_streaming_delta_and_subscribe_deduplicates_persisted_fact
     f.create(&sessions, "watermark").await;
     let mut watch = f.sub(&sessions, "watermark", false).await;
     let live = sessions.core.live("watermark").unwrap();
-    let waiting = sessions
-        .core
-        .projection
-        .clone()
-        .acquire_many_owned(
-            sessions
-                .core
-                .projection
-                .available_permits()
-                .try_into()
-                .unwrap(),
+    take(&mut watch, "context_stats").await;
+    let delta = |text| {
+        event(
+            "watermark",
+            "stream",
+            "text",
+            object(json!({"content":text})),
+            false,
         )
-        .await
-        .unwrap();
-    let refreshing = {
-        let sessions = sessions.clone();
-        tokio::spawn(async move {
-            sessions
-                .rewind(
-                    context("watermark", "refresh"),
-                    "current",
-                    &CancellationToken::new(),
-                )
-                .await
-        })
     };
-    bounded(async {
-        while live.gate.serial.try_lock().is_ok() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
     live.bus
-        .publish(
-            Audience::Session,
-            event(
-                "watermark",
-                "stream",
-                "text",
-                object(json!({"content":"arrived during projection"})),
-                false,
-            ),
-        )
+        .publish(Audience::Session, delta("before cut"))
         .unwrap();
     assert_eq!(
         take(&mut watch, "text").await.fields["content"],
-        "arrived during projection"
+        "before cut"
     );
-    drop(waiting);
-    bounded(refreshing).await.unwrap().unwrap();
-    let sync = take(&mut watch, "sync_session").await;
-    assert_eq!(
-        sync.fields["uncommitted"]["content"],
-        "arrived during projection"
-    );
+    sessions
+        .rewind(context("watermark", "refresh"), "current", &f.cancel)
+        .await
+        .unwrap();
+    for text in ["after-1", "after-2", "after-3", "after-4"] {
+        live.bus.publish(Audience::Session, delta(text)).unwrap();
+    }
+    for kind in ["context_stats", "sync_session", "branch_targets"] {
+        let next = bounded(watch.events.next()).await.unwrap().unwrap();
+        assert_eq!(next.kind, kind);
+        assert_eq!(next.request_id, "refresh");
+        if kind == "sync_session" {
+            assert_eq!(next.fields["uncommitted"]["content"], "before cut");
+        }
+    }
+    for text in ["after-1", "after-2", "after-3", "after-4"] {
+        let next = bounded(watch.events.next()).await.unwrap().unwrap();
+        assert_eq!(next.kind, "text");
+        assert_eq!(next.fields["content"], text);
+    }
     let fact = event(
         "watermark",
         "stream",
@@ -545,6 +521,21 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
     let f = Fixture::new();
     let sessions = f.sessions();
     let id = "admission";
+    let unknown = format!("{}ท้าย", "x".repeat(128));
+    let rejected = sessions
+        .create(
+            CreateSession {
+                session_id: Some("unsupported-backend".into()),
+                backend: Some(unknown.clone()),
+                ..Default::default()
+            },
+            &f.cancel,
+        )
+        .await
+        .err()
+        .expect("unsupported backend must return an error");
+    assert_eq!(rejected.kind, ErrorKind::InvalidInput);
+    assert!(rejected.to_string().contains(&unknown));
     for request in [
         CreateSession {
             session_id: Some("/invalid".into()),
@@ -706,13 +697,6 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
             .unwrap(),
         WakeSessionState::Archived
     );
-    let gate = sessions.core.gate(id);
-    let held = gate.requests.acquire_many(16).await.unwrap();
-    assert_eq!(
-        gate.lock(&f.cancel).await.unwrap_err().kind,
-        ErrorKind::Overloaded
-    );
-    drop(held);
     let agent_owned = input("agent", "source", "from peer");
     f.create(&sessions, "agent").await;
     let mut watch = f.sub(&sessions, "agent", false).await;
@@ -731,21 +715,6 @@ async fn owner_admission_checks_precede_side_effects_and_idle_interrupt_is_order
         "agent"
     );
     take(&mut watch, "done").await;
-    let permits = sessions
-        .core
-        .requests
-        .clone()
-        .acquire_many_owned(256)
-        .await
-        .unwrap();
-    assert_eq!(
-        f.send(&sessions, "another", "blocked", "saturation")
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
-    drop(permits);
     sessions.shutdown().await.unwrap();
     assert_eq!(
         f.send(&sessions, "another", "blocked", "shutdown")
@@ -957,8 +926,15 @@ async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers
     }
     f.send(&sessions, sid, "asking", "ask").await.unwrap();
     take(&mut all, "ask").await;
-    let large = "x".repeat(3 * 1024 * 1024);
-    f.send(&sessions, sid, "large", &large).await.unwrap();
+    let data = "x".repeat(3 * 1024 * 1024);
+    let inputs: Vec<_> = (0..6)
+        .map(|i| (format!("pending-{i}"), format!("{i} {data} ✓")))
+        .collect();
+    for (request, content) in &inputs {
+        f.send(&sessions, sid, request, content).await.unwrap();
+    }
+    let mut current = f.sub(&sessions, sid, false).await;
+    take(&mut current, "context_stats").await;
     let live = sessions.core.live(sid).unwrap();
     live.bus
         .publish(
@@ -972,20 +948,68 @@ async fn refresh_shares_a_complete_cut_with_large_pending_across_old_subscribers
             ),
         )
         .unwrap();
+    take(&mut current, "session_history_refreshed").await;
+    sessions
+        .rewind(context(sid, "current-cut"), "current", &f.cancel)
+        .await
+        .unwrap();
+    live.bus
+        .publish(
+            Audience::Session,
+            event(
+                sid,
+                "asking",
+                "text",
+                object(json!({"content":"live after cut"})),
+                false,
+            ),
+        )
+        .unwrap();
+    let assert_pending = |refresh: &Event| {
+        let pending = refresh.fields["pending_user_messages"].as_array().unwrap();
+        assert_eq!(pending.len(), inputs.len());
+        for (item, (request, content)) in pending.iter().zip(&inputs) {
+            assert_eq!(item["origin_request_id"], request.as_str());
+            assert!(item["content"].as_str() == Some(content));
+        }
+    };
     for watch in &mut watches {
         let refresh = take(watch, "session_history_refreshed").await;
         assert!(refresh.fields["agent"].is_object());
         assert_eq!(refresh.fields["name"], "ask");
-        assert_eq!(
-            refresh.fields["pending_user_messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .len(),
-            large.len()
-        );
+        assert_pending(&refresh);
     }
-    sessions.interrupt(sid, &f.cancel).await.unwrap();
+    for kind in ["context_stats", "sync_session", "branch_targets", "text"] {
+        let frame = bounded(current.events.next()).await.unwrap().unwrap();
+        assert_eq!(frame.kind, kind);
+        if kind == "sync_session" {
+            assert_eq!(frame.request_id, "current-cut");
+            assert_pending(&frame);
+        }
+        if kind == "text" {
+            assert_eq!(frame.fields["content"], "live after cut");
+        }
+    }
+    drop(watches);
+    drop(all);
     sessions.shutdown().await.unwrap();
+    let mut dropped = Vec::new();
+    while let Some(frame) = bounded(current.events.next()).await {
+        let frame = frame.unwrap();
+        if frame.kind == "user_messages_dropped" {
+            dropped.extend(
+                frame.fields["origin_request_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned(),
+            );
+        }
+    }
+    assert_eq!(
+        dropped,
+        inputs.iter().map(|(id, _)| json!(id)).collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
@@ -1085,7 +1109,7 @@ struct BlockingAskWake {
     entered: Notify,
     done_entered: Notify,
     release: Notify,
-    accepted: Notify,
+    release_ask: Notify,
     order: Mutex<Vec<(String, Option<ErrorKind>)>>,
 }
 
@@ -1097,10 +1121,12 @@ impl WakeEvents for BlockingAskWake {
                 let call = event.fields["tool_call_id"].as_str().unwrap();
                 if call == "first" {
                     self.entered.notify_one();
-                    cancel.cancelled().await;
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "Ask cancelled")),
+                        () = self.release_ask.notified() => {},
+                    }
                 }
                 self.order.lock().unwrap().push((call.into(), None));
-                self.accepted.notify_one();
             }
             WakeSignal::TurnResult(_) => {
                 self.done_entered.notify_one();
@@ -1127,7 +1153,7 @@ impl crate::session::WakeRejection for BlockingAskWake {
 }
 
 #[tokio::test]
-async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
+async fn wake_handoff_drains_ordered_asks_past_old_capacity_and_reports_closed_receiver() {
     let f = Fixture::new();
     let wake = Arc::new(BlockingAskWake::default());
     let owner = f.sessions_with_wake(wake.clone());
@@ -1153,17 +1179,13 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
     };
     ask("first").unwrap();
     bounded(wake.entered.notified()).await;
-    for n in 0..32 {
+    for n in 0..40 {
         ask(&n.to_string()).unwrap();
     }
-    assert_eq!(ask("rejected").unwrap_err().kind, ErrorKind::Overloaded);
-    assert_eq!(
-        *wake.order.lock().unwrap(),
-        [("rejected".into(), Some(ErrorKind::Overloaded))]
-    );
+    assert!(wake.order.lock().unwrap().is_empty());
     let mut watch = f.sub(&owner, id, false).await;
     f.send(&owner, id, "ordinary", "ok").await.unwrap();
-    take(&mut watch, "done").await;
+    assert_eq!(take(&mut watch, "done").await.request_id, "ordinary");
     assert_eq!(
         owner.status(id, &f.cancel).await.unwrap().status,
         SessionStatus::Idle
@@ -1176,45 +1198,28 @@ async fn wake_intent_survives_local_capacity_and_ask_rejection_settles_once() {
             will_run_again: true
         }
     );
+    wake.release_ask.notify_one();
     bounded(wake.done_entered.notified()).await;
-    ask("after-loss").unwrap();
-    wake.release.notify_one();
-    bounded(wake.accepted.notified()).await;
     assert_eq!(
         *wake.order.lock().unwrap(),
-        [
-            ("rejected".into(), Some(ErrorKind::Overloaded)),
-            ("after-loss".into(), None)
-        ]
+        std::iter::once("first".into())
+            .chain((0..40).map(|n| n.to_string()))
+            .map(|call| (call, None))
+            .collect::<Vec<_>>()
     );
-    live.bus
-        .publish(
-            Audience::Session,
-            event(
-                id,
-                "ask",
-                "ask_settled",
-                object(json!({"tool_call_id":"after-loss"})),
-                false,
-            ),
-        )
-        .unwrap();
-    assert_eq!(
-        WakeSessions::state(owner.as_ref(), id, &f.cancel)
-            .await
-            .unwrap(),
-        WakeSessionState::Live {
-            will_run_again: false
-        }
-    );
+    ask("after-loss").unwrap();
+    wake.release.notify_one();
     live.wake_stop.cancel();
     let worker = live.wake_worker.lock().unwrap().take().unwrap();
     bounded(worker).await.unwrap().unwrap();
     assert_eq!(ask("closed").unwrap_err().kind, ErrorKind::Unavailable);
-    assert_eq!(
-        wake.order.lock().unwrap().last(),
-        Some(&("closed".into(), Some(ErrorKind::Unavailable)))
-    );
+    {
+        let order = wake.order.lock().unwrap();
+        assert_eq!(order.len(), 43);
+        assert_eq!(order[41], ("after-loss".into(), None));
+        assert_eq!(order[42], ("closed".into(), Some(ErrorKind::Unavailable)));
+    }
+    assert!(!live.state.lock().unwrap().asks.contains("closed"));
     owner.shutdown().await.unwrap();
 }
 
@@ -1502,4 +1507,188 @@ async fn initialization_and_idle_interrupts_allocate_a_request_id_per_fact() {
         );
     }
     sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_refresh_deduplicates_confirmed_facts_in_each_subscription() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let id = "shared-refresh";
+    f.create(&sessions, id).await;
+    let live = sessions.core.live(id).unwrap();
+    let cancel_first = f.cancel.child_token();
+    let mut first = sessions
+        .subscribe(
+            SessionSubscription {
+                session_id: id.into(),
+                client_id: "first".into(),
+                replay: false,
+                kinds: None,
+            },
+            cancel_first.clone(),
+        )
+        .await
+        .unwrap();
+    let mut peer = f.sub(&sessions, id, false).await;
+    for subscription in [&mut first, &mut peer] {
+        take(subscription, "context_stats").await;
+    }
+    let fact = |text| {
+        event(
+            id,
+            "stream",
+            "diff_content",
+            object(json!({"content":text})),
+            true,
+        )
+    };
+    let old = fact("already in cut");
+    live.persist_event(&old).await.unwrap();
+    let cause = |request| {
+        event(
+            id,
+            request,
+            "session_history_refreshed",
+            Document::new(),
+            false,
+        )
+    };
+    live.bus
+        .publish(Audience::Session, cause("batch-1"))
+        .unwrap();
+    live.bus.publish(Audience::Session, old.clone()).unwrap();
+    let new = fact("after cut");
+    live.persist_event(&new).await.unwrap();
+    live.bus.publish(Audience::Session, new.clone()).unwrap();
+    for subscription in [&mut first, &mut peer] {
+        let refresh = bounded(subscription.events.next()).await.unwrap().unwrap();
+        assert_eq!(refresh.kind, "session_history_refreshed");
+        assert_eq!(refresh.fields["events"].as_array().unwrap().len(), 1);
+        assert_eq!(refresh.fields["events"][0]["uuid"], json!(old.uuid));
+        let next = bounded(subscription.events.next()).await.unwrap().unwrap();
+        assert_eq!(next.uuid, new.uuid);
+    }
+    let (gate, entered, release) = BlockingGate::new();
+    *live.bus.refresh_gate.lock().unwrap() = Some(gate);
+    live.bus
+        .publish(Audience::Session, cause("batch-2"))
+        .unwrap();
+    let first_refresh = first.events.next();
+    tokio::pin!(first_refresh);
+    tokio::select! {
+        _ = &mut first_refresh => panic!("refresh returned before its gate"),
+        ready = bounded(entered) => ready.unwrap(),
+    }
+    cancel_first.cancel();
+    let failure = bounded(&mut first_refresh).await.unwrap().unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Cancelled);
+    live.bus.publish(Audience::Session, new.clone()).unwrap();
+    let delta = event(
+        id,
+        "stream",
+        "text",
+        object(json!({"content":"live tail"})),
+        false,
+    );
+    live.bus.publish(Audience::Session, delta).unwrap();
+    let refresh = bounded(peer.events.next()).await.unwrap().unwrap();
+    assert_eq!(refresh.request_id, "batch-2");
+    assert_eq!(refresh.fields["events"][1]["uuid"], json!(new.uuid));
+    let next = bounded(peer.events.next()).await.unwrap().unwrap();
+    assert_eq!(next.kind, "text");
+    assert_eq!(next.fields["content"], "live tail");
+    release.send(()).unwrap();
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_jobs_pass_old_request_and_control_counts_and_shutdown_drains_them() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    f.create(&sessions, "peer").await;
+    let (entered, mut admissions) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let mut jobs = tokio::task::JoinSet::new();
+    for index in 0..321 {
+        let owner = sessions.clone();
+        let cancel = f.cancel.clone();
+        let release = release.clone();
+        let entered = entered.clone();
+        jobs.spawn(async move {
+            owner
+                .job(&cancel, move |_, _| async move {
+                    entered.send(index).unwrap();
+                    release.cancelled().await;
+                    Ok(index)
+                })
+                .await
+        });
+    }
+    let mut started = Vec::new();
+    bounded(async {
+        for _ in 0..321 {
+            tokio::select! {
+                entry = admissions.recv() => started.push(entry.unwrap()),
+                early = jobs.join_next() => panic!("job completed before release: {early:?}"),
+            }
+        }
+    })
+    .await;
+    started.sort_unstable();
+    assert_eq!(started, (0..321).collect::<Vec<_>>());
+    let mut peer = f.sub(&sessions, "peer", false).await;
+    f.send(&sessions, "peer", "new-input", "still admitted")
+        .await
+        .unwrap();
+    assert_eq!(take(&mut peer, "done").await.request_id, "new-input");
+    sessions.interrupt("peer", &f.cancel).await.unwrap();
+    assert_eq!(
+        take(&mut peer, "interrupted").await.fields["dropped_request_ids"],
+        json!([])
+    );
+    let shutdown = sessions.shutdown();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    assert_eq!(
+        f.send(&sessions, "peer", "too-late", "closed")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unavailable
+    );
+    release.cancel();
+    let mut completed = Vec::new();
+    while let Some(result) = jobs.join_next().await {
+        completed.push(result.unwrap().unwrap());
+    }
+    completed.sort_unstable();
+    assert_eq!(completed, started);
+    bounded(shutdown).await.unwrap();
+}
+
+#[tokio::test]
+async fn gate_serializes_past_old_waiter_count_and_unlinks_cancelled_requests() {
+    let f = Fixture::new();
+    let owner = f.sessions();
+    let gate = owner.core.gate("same-id");
+    let held = gate.lock(&f.cancel).await.unwrap();
+    let cancelled = f.cancel.child_token();
+    let removed = gate.lock(&cancelled);
+    tokio::pin!(removed);
+    assert!(futures_util::poll!(&mut removed).is_pending());
+    let mut waiters = Vec::new();
+    for _ in 0..20 {
+        let mut waiter = Box::pin(gate.lock(&f.cancel));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        waiters.push(waiter);
+    }
+    cancelled.cancel();
+    assert_eq!(removed.await.unwrap_err().kind, ErrorKind::Cancelled);
+    drop(held);
+    for mut waiter in waiters {
+        let guard = futures_util::poll!(&mut waiter);
+        assert!(matches!(guard, std::task::Poll::Ready(Ok(_))));
+        drop(guard);
+    }
+    owner.shutdown().await.unwrap();
 }

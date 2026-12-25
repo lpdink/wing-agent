@@ -69,7 +69,6 @@ pub fn media_id(id: &str) -> Result<()> {
 
 pub fn aux_name(key: &str) -> Result<String> {
     if key.is_empty()
-        || key.len() > 100
         || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || matches!(key, "metadata" | "history")
     {
@@ -172,23 +171,18 @@ pub fn actual_name(path: &Path, identity: &Metadata) -> Result<String> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid storage name"))?;
     let parent = path.parent().expect("storage entry has a parent");
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        if let Ok(handle) = OpenOptions::new().read(true).custom_flags(flags).open(path)
-            && let Ok(actual) = fs::read_link(format!("/proc/self/fd/{}", handle.as_raw_fd()))
-            && actual.parent() == Some(parent)
-            && let Some(name) = actual.file_name().and_then(|name| name.to_str())
-        {
-            return Ok(name.to_owned());
-        }
-    }
     let mut alias = None;
     for entry in fs::read_dir(parent).map_err(io)? {
         let entry = entry.map_err(io)?;
         if entry.file_name() == name {
             return Ok(name.to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirEntryExt, MetadataExt};
+            if entry.ino() != 0 && entry.ino() != identity.ino() {
+                continue;
+            }
         }
         if let Some(metadata) = optional(fs::symlink_metadata(entry.path()))?
             && entry_id(&metadata) == entry_id(identity)
@@ -430,73 +424,32 @@ pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
     image.then(|| "[image message]".into())
 }
 
-#[cfg(test)]
-pub fn history_payload(records: &[Document]) -> Result<Vec<u8>> {
-    Ok(encode_history(records, None)?.bytes)
-}
+pub(super) fn encode_history(records: &[Document]) -> Result<Vec<u8>> {
+    struct Encoder(Vec<u8>);
 
-pub(super) struct EncodedHistory {
-    bytes: Vec<u8>,
-    pub(super) budget: super::executor::ByteLease,
-}
-
-impl std::ops::Deref for EncodedHistory {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl EncodedHistory {
-    #[cfg(test)]
-    pub fn for_test(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            budget: super::executor::ByteLease::new(None),
-        }
-    }
-}
-
-pub(super) fn encode_history(
-    records: &[Document],
-    pool: Option<std::sync::Arc<tokio::sync::Semaphore>>,
-) -> Result<EncodedHistory> {
-    struct Encoder(EncodedHistory);
     impl Write for Encoder {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let size = self.0.bytes.len().saturating_add(bytes.len());
-            self.0.budget.reserve(size).map_err(io::Error::other)?;
-            if size > self.0.bytes.capacity() {
-                let capacity = size.div_ceil(64 * 1024) * (64 * 1024);
-                self.0
-                    .bytes
-                    .try_reserve_exact(capacity - self.0.bytes.len())
-                    .map_err(io::Error::other)?;
-            }
-            self.0.bytes.extend_from_slice(bytes);
+            self.0.try_reserve(bytes.len()).map_err(io::Error::other)?;
+            self.0.extend_from_slice(bytes);
             Ok(bytes.len())
         }
+
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let mut encoder = Encoder(EncodedHistory {
-        bytes: Vec::new(),
-        budget: super::executor::ByteLease::new(pool),
-    });
+
+    let mut encoder = Encoder(Vec::new());
     for record in records {
         serde_json::to_writer(&mut encoder, &crate::provider::token_count::Report(record))
             .map_err(|error| {
                 if error.is_io() {
-                    super::executor::overloaded()
+                    io(error.into())
                 } else {
                     invalid("cannot encode history batch")
                 }
             })?;
-        encoder
-            .write_all(b"\n")
-            .map_err(|_| super::executor::overloaded())?;
+        encoder.write_all(b"\n").map_err(io)?;
     }
     Ok(encoder.0)
 }

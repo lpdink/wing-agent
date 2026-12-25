@@ -20,8 +20,7 @@ use super::{
     content_on_disk, disk, missing, scan, write_uncertain,
 };
 
-const JOURNAL: &str = ".wing-moves";
-const MAX_RECEIPT: u64 = 1024 * 1024;
+pub(super) const JOURNAL: &str = ".wing-moves";
 const FORMAT: &str = "wing-move-v1:";
 const NEXT: &[u8] = b"next:";
 const FRAME_HEADER: usize = NEXT.len() + 18;
@@ -190,9 +189,6 @@ impl Store {
         let header = format!("{FORMAT}{digest}\n");
         let final_suffix = confirmation(&digest).len();
         let size = payload.len() + header.len();
-        if (size + final_suffix) as u64 > MAX_RECEIPT {
-            return Err(disk::invalid("move receipt exceeds storage budget"));
-        }
         let path = dir.join(&record.receipt.id);
         if let Some((end, torn)) = previous
             .filter(|(end, _)| end + FRAME_HEADER + size + final_suffix <= JOURNAL_CHECKPOINT)
@@ -238,7 +234,7 @@ impl Store {
     fn mark_move_pending(&self, state: &mut State) {
         state.move_sync = true;
         state.move_read_checked = true;
-        self.moves.revision.fetch_add(1, Ordering::SeqCst);
+        state.archive_revision = self.moves.revision.fetch_add(1, Ordering::SeqCst) + 1;
     }
 
     pub(in crate::storage) fn check_move_write(&self, state: &State, id: &str) -> Result<()> {
@@ -760,7 +756,7 @@ impl Store {
         state.move_sync = false;
         state.prepared_move = None;
         state.move_read_checked = false;
-        self.moves.revision.fetch_add(1, Ordering::SeqCst);
+        state.archive_revision = self.moves.revision.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(())
     }
 
@@ -888,7 +884,7 @@ impl Store {
             state.move_sync = false;
             state.move_read_checked = true;
             state.prepared_move = None;
-            self.moves.revision.fetch_add(1, Ordering::SeqCst);
+            state.archive_revision = self.moves.revision.fetch_add(1, Ordering::SeqCst) + 1;
             let (_, actual, installed) = self.current_move_path(receipt)?;
             if !installed {
                 return Err(append::fenced(
@@ -1124,20 +1120,15 @@ pub(in crate::storage) fn check_cutback_moves(
 }
 
 fn load_record(path: &Path, id: &str) -> Result<Option<Record>> {
-    let Some(file) = disk::regular(path, false)? else {
+    let Some(mut file) = disk::regular(path, false)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take(MAX_RECEIPT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(disk::io)?;
+    file.read_to_end(&mut bytes).map_err(disk::io)?;
     decode_journal(&bytes, id).map(Some)
 }
 
 fn decode_journal(bytes: &[u8], id: &str) -> Result<Record> {
-    if bytes.len() as u64 > MAX_RECEIPT {
-        return Err(disk::invalid("move receipt exceeds storage budget"));
-    }
     let mut start = 0;
     let mut frame_end = None;
     let mut predecessor: Option<MoveReceipt> = None;
@@ -1248,7 +1239,7 @@ fn successor_size(bytes: &[u8]) -> Result<Option<usize>> {
             .ok_or_else(bad)
     };
     let size = hex(&bytes[NEXT.len()..13])?;
-    if hex(&bytes[14..22])? != !size || size == 0 || size as u64 > MAX_RECEIPT {
+    if hex(&bytes[14..22])? != !size || size == 0 {
         return Err(bad());
     }
     Ok(Some(size as usize))

@@ -383,7 +383,6 @@ impl Live {
             state.meta = Arc::new(meta);
             state.settings = settings;
             state.dream_source = None;
-            state.revision = state.revision.wrapping_add(1);
         }
     }
 }
@@ -492,7 +491,7 @@ impl Hydration {
             state.tip.clone_from(tip);
         }
         if let Some(stats) = &self.stats {
-            state.stats = Arc::new(stats.clone());
+            state.stats = stats.clone().into();
         }
     }
 }
@@ -622,19 +621,31 @@ impl Owner {
             .store
             .open_log(&live.stored.entry, cancel)
             .await?;
-        let state = live.state.lock().unwrap();
-        if state.fenced {
-            return Err(error(
-                ErrorKind::WriteUncertain,
-                "session history requires recovery",
-            ));
+        let (history, cut, current) = {
+            let state = live.state.lock().unwrap();
+            if state.fenced {
+                return Err(error(
+                    ErrorKind::WriteUncertain,
+                    "session history requires recovery",
+                ));
+            }
+            if state.sanitize_history {
+                return Ok(TailUpdate::Reopen);
+            }
+            (
+                state.history.clone(),
+                state.history.cut(),
+                state.tip.clone(),
+            )
+        };
+        if rows >= cut.rows {
+            return history.confirmed_tail(cut, rows, tip, current.as_deref(), cancel);
         }
-        if state.sanitize_history {
-            return Ok(TailUpdate::Reopen);
-        }
-        Ok(state
-            .history
-            .confirmed_tail(rows, tip, state.tip.as_deref()))
+        let tip = tip.map(str::to_owned);
+        super::projection::run(cancel, move |token| {
+            history.confirmed_tail(cut, rows, tip.as_deref(), current.as_deref(), token)
+        })
+        .await
     }
 
     async fn record_compaction_recovery(
@@ -651,10 +662,6 @@ impl Owner {
         }
         let live = self.live(id)?;
         let history = live.state.lock().unwrap().history.clone();
-        if history.needs_payloads(tip) {
-            let records = live.log.physical_records(live.stop.child_token()).await?;
-            history.restore_payloads(tip, records).await?;
-        }
         let mut state = live.state.lock().unwrap();
         history.reject_roots(rejected_roots);
         if tip.is_some_and(|tip| history.is_rejected(tip)) {
@@ -679,11 +686,9 @@ impl Owner {
                 .iter()
                 .any(|id| state.pending.contains_key(id))
         {
-            live.bus.subscribers.retire_lagged();
-            return Err(error(
-                ErrorKind::HistoryChanged,
-                "session refresh cut does not match confirmed history",
-            ));
+            let detail = "session refresh cut does not match confirmed history";
+            live.bus.subscribers.fail(ErrorKind::HistoryChanged, detail);
+            return Err(error(ErrorKind::HistoryChanged, detail));
         }
         if let RefreshCause::ProviderRetry { reset, .. } = cut.cause {
             if state
@@ -691,11 +696,9 @@ impl Owner {
                 .as_ref()
                 .is_none_or(|active| active.request != cut.context.request_id)
             {
-                live.bus.subscribers.retire_lagged();
-                return Err(error(
-                    ErrorKind::HistoryChanged,
-                    "session refresh does not match the active turn",
-                ));
+                let detail = "session refresh does not match the active turn";
+                live.bus.subscribers.fail(ErrorKind::HistoryChanged, detail);
+                return Err(error(ErrorKind::HistoryChanged, detail));
             }
             if reset <= state.draft_reset {
                 return Ok(());
@@ -703,8 +706,7 @@ impl Owner {
             state.draft_reset = reset;
         }
         state.clear_stream();
-        state.stats = Arc::new(stats(&cut.stats));
-        state.revision = state.revision.wrapping_add(1);
+        state.stats = stats(&cut.stats).into();
         live.bus.refresh(
             &Audience::Session,
             &state,
@@ -753,7 +755,7 @@ impl HistoryOwner for Owner {
         if !Self::during_open(id, |opening| opening.stats = Some(stats(value)))
             && let Ok(live) = self.live(id)
         {
-            live.state.lock().unwrap().stats = Arc::new(stats(value));
+            live.state.lock().unwrap().stats = stats(value).into();
         }
     }
 

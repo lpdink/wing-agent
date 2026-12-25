@@ -22,7 +22,6 @@ use super::{
 };
 
 pub(in crate::storage) const INTENT: &str = ".wing-metadata-write.json";
-const CUT_LIMIT: usize = 256 * 1024;
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -59,16 +58,13 @@ impl Drop for Published {
     }
 }
 
-fn stable_bytes(path: &Path, max: u64) -> Result<Option<(Image, Vec<u8>)>> {
-    let Some(file) = disk::regular(path, false)? else {
+fn stable_bytes(path: &Path) -> Result<Option<(Image, Vec<u8>)>> {
+    let Some(mut file) = disk::regular(path, false)? else {
         return Ok(None);
     };
     let before = file.metadata().map_err(disk::io)?;
     let mut bytes = Vec::new();
-    (&file)
-        .take(max)
-        .read_to_end(&mut bytes)
-        .map_err(disk::io)?;
+    file.read_to_end(&mut bytes).map_err(disk::io)?;
     let after = fs::symlink_metadata(path).map_err(disk::io)?;
     if !after.is_file()
         || disk::file_key(&before) != disk::file_key(&after)
@@ -107,7 +103,7 @@ fn current(path: &Path, intent: &Intent) -> Result<bool> {
             "session directory replaced during metadata update",
         ));
     }
-    let (found, _) = stable_bytes(&path.join(disk::METADATA), u64::MAX)?
+    let (found, _) = stable_bytes(&path.join(disk::METADATA))?
         .ok_or_else(|| disk::changed("session metadata disappeared during update"))?;
     if found == intent.next {
         Ok(true)
@@ -127,14 +123,14 @@ fn clear(path: &Path) -> Result<()> {
 
 pub(super) fn settle(path: &Path) -> Result<()> {
     let recover = || -> Result<()> {
-        let Some(file) = disk::regular(&path.join(INTENT), false)? else {
+        let Some(mut file) = disk::regular(&path.join(INTENT), false)? else {
             return Ok(());
         };
         let mut bytes = Vec::new();
-        file.take(4097).read_to_end(&mut bytes).map_err(disk::io)?;
+        file.read_to_end(&mut bytes).map_err(disk::io)?;
         let intent: Intent = serde_json::from_slice(&bytes)
             .map_err(|_| disk::invalid("invalid metadata update proof"))?;
-        if bytes.len() > 4096 || intent.version != 1 || intent.old.inode == intent.next.inode {
+        if intent.version != 1 || intent.old.inode == intent.next.inode {
             return Err(disk::invalid("invalid metadata update proof"));
         }
         let installed = current(path, &intent)?;
@@ -160,7 +156,7 @@ pub(super) fn save(
 ) -> Result<()> {
     settle(path)?;
     let target = path.join(disk::METADATA);
-    let Some((old, old_bytes)) = stable_bytes(&target, u64::MAX)? else {
+    let Some((old, old_bytes)) = stable_bytes(&target)? else {
         if data.is_empty() {
             return Ok(());
         }
@@ -178,7 +174,7 @@ pub(super) fn save(
     }
     let bytes = disk::encode_object(&target, &data)?;
     let physical = directory(path)?;
-    let view = if previous.is_some() && old_bytes.len() <= CUT_LIMIT && bytes.len() <= CUT_LIMIT {
+    let view = if previous.is_some() {
         publish_cut(cap, state, path, &physical, &old, old_bytes)?
     } else {
         None
@@ -341,7 +337,7 @@ impl Store {
             let store = self.clone();
             let snapshot = self
                 .jobs
-                .background(cancel, move || {
+                .run(cancel, move || {
                     let result = cut.project(&store, generation, view, &request);
                     if slot
                         .borrow()
@@ -375,7 +371,7 @@ impl ReadCut {
             ));
         }
         store.check_move_write(&State::default(), &self.session.id)?;
-        let (current, _) = stable_bytes(&path.join(disk::METADATA), CUT_LIMIT as u64 + 1)?
+        let (current, _) = stable_bytes(&path.join(disk::METADATA))?
             .ok_or_else(|| disk::changed("session metadata disappeared during projection"))?;
         if current != self.image && lock(&self.staged)?.as_ref() != Some(&current) {
             return Err(disk::changed("session metadata changed during projection"));
@@ -408,8 +404,7 @@ impl ReadCut {
                 .is_none_or(str::is_empty)
                 && let Some(snapshot) = scan::Snapshot::open(&path, None, self.session.area)?
             {
-                first_user_message =
-                    scan::snapshot_title(snapshot.admit(&store.jobs)?, cancel, &store.jobs.stop)?;
+                first_user_message = scan::snapshot_title(snapshot, cancel, &store.jobs.stop)?;
             }
         }
         self.verify(store, &path)?;

@@ -83,7 +83,7 @@ async fn steer_retry_keeps_queue_order_and_confirmed_batch_cannot_requeue() {
         ErrorKind::Conflict
     );
     assert!(state.lock().unwrap().queue.is_empty());
-    assert_eq!(state.lock().unwrap().pending_bytes, 0);
+    assert_eq!(state.lock().unwrap().pending.len(), 0);
     for index in 0..RECENT_IDS + 1 {
         state
             .lock()
@@ -102,47 +102,169 @@ async fn steer_retry_keeps_queue_order_and_confirmed_batch_cannot_requeue() {
 }
 
 #[tokio::test]
-async fn inbox_budget_is_shared_through_steer_retry_cancel_and_commit() {
-    let first = state();
-    let second = state();
-    let third = state();
-    let budget = Arc::new(Semaphore::new(2100));
-    for owner in [&first, &second, &third] {
-        owner.lock().unwrap().inbox_budget = budget.clone();
+async fn inbox_keeps_all_inputs_past_local_and_process_limits_through_retry_and_cancel() {
+    let owners: Vec<_> = (0..10).map(|_| state()).collect();
+    let large = "x".repeat(7 * 1024 * 1024);
+    for (index, owner) in owners.iter().enumerate() {
+        let mut message = input(format!("large-{index}"));
+        message.content = large.clone();
+        let mut state = owner.lock().unwrap();
+        state.preflight(&message).unwrap();
+        state.enqueue(message);
     }
-    enqueue(&first, "a");
-    enqueue(&second, "b");
-    let overloaded = || {
-        third
+    let first = &owners[0];
+    for n in 0..65 {
+        enqueue(first, &format!("input-{n}"));
+    }
+    let mut extra = input("extra");
+    extra.content = "x".repeat(10 * 1024 * 1024);
+    {
+        let mut state = first.lock().unwrap();
+        state.preflight(&extra).unwrap();
+        state.enqueue(extra);
+    }
+    let cancel = CancellationToken::new();
+    let mut inbox = Inbox(first.clone());
+    let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
+    assert_eq!(batch.messages().len(), 67);
+    assert_eq!(batch.messages()[0].content, large);
+    assert_eq!(batch.messages()[66].content.len(), 10 * 1024 * 1024);
+    batch.settle(SteerDisposition::Retry).await.unwrap();
+    let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
+    let ids: Vec<_> = batch
+        .messages()
+        .iter()
+        .map(|item| item.context.request_id.clone())
+        .collect();
+    assert_eq!(
+        ids[1..66],
+        (0..65).map(|n| format!("input-{n}")).collect::<Vec<_>>()
+    );
+    assert_eq!(ids[66], "extra");
+    first.lock().unwrap().commit_confirmed_inputs(ids);
+    batch.settle(SteerDisposition::Committed).await.unwrap();
+    assert_eq!(first.lock().unwrap().pending.len(), 0);
+    assert_eq!(
+        first
             .lock()
             .unwrap()
-            .preflight(&input("c"))
+            .preflight(&input("extra"))
             .unwrap_err()
-            .kind
-    };
-    assert_eq!(overloaded(), ErrorKind::Overloaded);
-    let mut inbox = Inbox(first.clone());
+            .kind,
+        ErrorKind::InvalidInput
+    );
+    for (n, owner) in owners.iter().enumerate().skip(1) {
+        let id = format!("large-{n}");
+        assert_eq!(owner.lock().unwrap().drop_queue(), [id.as_str()]);
+        let claim = {
+            let mut state = owner.lock().unwrap();
+            state.preflight(&input(&id)).unwrap();
+            let claim = InputClaim::register(owner, &mut state, &id);
+            assert_eq!(
+                state.preflight(&input(&id)).unwrap_err().kind,
+                ErrorKind::InvalidInput
+            );
+            claim
+        };
+        drop(claim);
+        enqueue(owner, &id);
+        assert_eq!(owner.lock().unwrap().drop_queue(), [id.as_str()]);
+    }
+}
+
+#[tokio::test]
+async fn durable_steer_drop_releases_evicted_rids_only_after_its_receipt() {
+    let owner = state();
     let cancel = CancellationToken::new();
+    let ids: Vec<_> = (0..=RECENT_IDS)
+        .map(|index| format!("batch-{index}"))
+        .collect();
+    for id in &ids {
+        enqueue(&owner, id);
+    }
+    let (reply, response) = oneshot::channel();
+    let wake_cancel = cancel.child_token();
+    owner.lock().unwrap().pending_inputs[&ids[0]].wake = Some(WakeInput {
+        write: None,
+        cancel: wake_cancel.clone(),
+        reply,
+    });
+    let mut inbox = Inbox(owner.clone());
     let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
-    assert_eq!(overloaded(), ErrorKind::Overloaded);
-    batch.settle(SteerDisposition::Retry).await.unwrap();
-    assert_eq!(overloaded(), ErrorKind::Overloaded);
-    assert_eq!(second.lock().unwrap().drop_queue(), ["b"]);
-    let claim = {
-        let mut state = third.lock().unwrap();
-        state.preflight(&input("c")).unwrap();
-        InputClaim::register(&third, &mut state, "c")
-    };
-    drop(claim);
-    enqueue(&third, "c");
-    let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
-    first
-        .lock()
-        .unwrap()
-        .commit_confirmed_inputs(vec!["a".into()]);
-    batch.settle(SteerDisposition::Committed).await.unwrap();
-    assert_eq!(third.lock().unwrap().drop_queue(), ["c"]);
-    assert_eq!(budget.available_permits(), 2100);
+    wake_cancel.cancel();
+    {
+        let mut state = owner.lock().unwrap();
+        assert!(!state.cancel_queued_wake(&ids[0]));
+        state.commit_confirmed_inputs(ids.clone());
+        assert_eq!(state.recent.len(), RECENT_IDS);
+        assert!(!state.recent.contains(&ids[0]));
+        assert_eq!(
+            state.check_request_id(&ids[0]).unwrap_err().kind,
+            ErrorKind::InvalidInput
+        );
+        assert!(state.pending.is_empty());
+    }
+    assert_eq!(
+        inbox.try_reserve(&cancel).await.err().unwrap().kind,
+        ErrorKind::Conflict
+    );
+    response.await.unwrap().unwrap();
+    drop(batch);
+    let state = owner.lock().unwrap();
+    assert!(state.require_open().is_ok());
+    assert!(state.check_request_id(&ids[0]).is_ok());
+    assert!(state.check_request_id(&ids[1]).is_err());
+}
+
+#[tokio::test]
+async fn partial_and_unknown_steer_settlement_fence_unconfirmed_inputs_without_retry() {
+    for disposition in [SteerDisposition::Retry, SteerDisposition::Uncertain] {
+        let owner = state();
+        let cancel = CancellationToken::new();
+        enqueue(&owner, "first");
+        enqueue(&owner, "second");
+        let (reply, mut response) = oneshot::channel();
+        owner.lock().unwrap().pending_inputs["second"].wake = Some(WakeInput {
+            write: None,
+            cancel: cancel.child_token(),
+            reply,
+        });
+        let mut inbox = Inbox(owner.clone());
+        let batch = inbox.try_reserve(&cancel).await.unwrap().unwrap();
+        if disposition == SteerDisposition::Retry {
+            owner
+                .lock()
+                .unwrap()
+                .commit_confirmed_inputs(vec!["first".into()]);
+            assert_eq!(
+                batch.settle(disposition).await.unwrap_err().kind,
+                ErrorKind::WriteUncertain
+            );
+        } else {
+            batch.settle(disposition).await.unwrap();
+        }
+        let mut state = owner.lock().unwrap();
+        assert!(state.fenced);
+        assert!(state.queue.is_empty());
+        assert!(!state.recent.contains("second"));
+        assert_eq!(
+            state.recent.contains("first"),
+            disposition == SteerDisposition::Retry
+        );
+        assert!(state.pending.contains_key("second"));
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        state.settle_pending(
+            "second",
+            Err(error(ErrorKind::WriteUncertain, "unconfirmed write")),
+        );
+        assert_eq!(
+            response.try_recv().unwrap().unwrap_err().kind,
+            ErrorKind::WriteUncertain
+        );
+    }
 }
 
 #[test]
@@ -232,8 +354,8 @@ impl WakeEvents for NoWake {
     }
 }
 
-fn pressure_bus(id: &str, workers: Arc<EventWorkers>) -> (Arc<Bus>, mpsc::Receiver<WakeHandoff>) {
-    let (wake, receiver) = mpsc::channel(4);
+fn pressure_bus(id: &str) -> (Arc<Bus>, mpsc::UnboundedReceiver<WakeHandoff>) {
+    let (wake, receiver) = mpsc::unbounded_channel();
     let state = state();
     let cancel = CancellationToken::new();
     state.lock().unwrap().active = Some(Active {
@@ -251,6 +373,7 @@ fn pressure_bus(id: &str, workers: Arc<EventWorkers>) -> (Arc<Bus>, mpsc::Receiv
     (
         Arc::new(Bus {
             subscribers: Hub::default(),
+            refresh_gate: Mutex::default(),
             state,
             list: Arc::default(),
             id: id.into(),
@@ -261,37 +384,16 @@ fn pressure_bus(id: &str, workers: Arc<EventWorkers>) -> (Arc<Bus>, mpsc::Receiv
             control: OnceLock::new(),
             wake_rejection: Arc::default(),
             done_loss: None,
-            projection_buffers: Arc::new(Semaphore::new(16 * 1024 * 1024)),
             ask_epoch: Mutex::default(),
-            event_workers: workers,
         }),
         receiver,
     )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
+async fn session_event_publication_keeps_complete_shared_snapshot_and_event_order() {
     use futures_util::StreamExt;
-    let workers = Arc::new(EventWorkers::new());
-    let mut jobs = Vec::new();
-    let mut releases = Vec::new();
-    for _ in 0..2 {
-        let (started, entered) = tokio::sync::oneshot::channel();
-        let (release, finish) = std::sync::mpsc::channel();
-        let workers = workers.clone();
-        jobs.push(tokio::spawn(async move {
-            workers.run(move || {
-                started.send(()).unwrap();
-                finish.recv_timeout(Duration::from_secs(4)).unwrap();
-            })
-        }));
-        tokio::time::timeout(Duration::from_secs(2), entered)
-            .await
-            .unwrap()
-            .unwrap();
-        releases.push(release);
-    }
-    let (large_tool, _) = pressure_bus("large-tool", workers.clone());
+    let (large_tool, _) = pressure_bus("large-tool");
     let waiting = tokio::spawn(async move {
         let args = json!({"tree":vec![json!({"key":[1, 2, 3]}); 4096]});
         large_tool
@@ -312,14 +414,7 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
             args.as_object()
         );
     });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while workers.waiters.available_permits() == 16 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let (bus, mut wake) = pressure_bus("third", workers.clone());
+    let (bus, mut wake) = pressure_bus("third");
     let cancel = CancellationToken::new();
     let mut existing = bus
         .subscribers
@@ -332,7 +427,7 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
             cancel.child_token(),
         )
         .unwrap();
-    let (one, _) = pressure_bus("large-text", workers.clone());
+    let (one, _) = pressure_bus("large-text");
     let producer = tokio::spawn(async move {
         let emit = |kind, data| {
             bus.publish(
@@ -357,7 +452,13 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
             json!({"tool_call_id":"choice","questions":[{"question":"Choose?"}]}),
         )
         .unwrap();
-        let reply = "abc\"雪".repeat(100_000);
+        emit(
+            "context_stats",
+            json!({"system_prompt_parts":["s".repeat(1024 * 1024)],"message_count":42}),
+        )
+        .unwrap();
+        emit("tool_call", json!({"tool_call_id":"choice","tool_name":"stale duplicate","tool_args":{"color":"red"}})).unwrap();
+        let reply = "abc\"雪".repeat(620_000);
         one.publish(
             Audience::Session,
             event(
@@ -369,11 +470,22 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
             ),
         )
         .unwrap();
-        assert_eq!(one.state.lock().unwrap().text.materialize(), reply);
+        one.publish(
+            Audience::Session,
+            event(
+                "large-text",
+                "running",
+                "text",
+                object(json!({"content":"ท้าย"})),
+                false,
+            ),
+        )
+        .unwrap();
+        assert_eq!(one.state.lock().unwrap().text.materialize(), reply + "ท้าย");
         let state = bus.state.lock().unwrap();
         let snapshot = Snapshot::capture_replay(&state, &CancellationToken::new()).unwrap();
         let events = snapshot
-            .checked_initial(
+            .initial(
                 "third",
                 &AgentView::default(),
                 true,
@@ -386,17 +498,34 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
             args
         );
         assert_eq!(events[0].fields["uncommitted"]["content"], "Choose");
+        assert_eq!(
+            events[0].fields["uncommitted"]["tool_calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(events[2].fields["message_count"], 42);
+        assert_eq!(
+            events[2].fields["system_prompt_parts"][0]
+                .as_str()
+                .unwrap()
+                .len(),
+            1024 * 1024
+        );
     });
-    let result = tokio::time::timeout(Duration::from_secs(2), producer).await;
-    for release in releases {
-        release.send(()).unwrap();
-    }
-    result.unwrap().unwrap();
-    for job in jobs {
-        job.await.unwrap().unwrap();
-    }
+    tokio::time::timeout(Duration::from_secs(5), producer)
+        .await
+        .unwrap()
+        .unwrap();
     waiting.await.unwrap();
-    for kind in ["assistant_turn", "tool_call", "ask"] {
+    for kind in [
+        "assistant_turn",
+        "tool_call",
+        "ask",
+        "context_stats",
+        "tool_call",
+    ] {
         let Delivery::Event(event) = existing.next().await.unwrap().unwrap() else {
             panic!("expected live event");
         };
@@ -408,45 +537,49 @@ async fn session_event_pressure_keeps_third_tool_ask_and_text_snapshots() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_event_work_admission_failure_does_not_poison_the_cut() {
-    let workers = Arc::new(EventWorkers::new());
-    let (bus, _) = pressure_bus("busy", workers.clone());
-    let _running = workers.slots.try_acquire_many(2).unwrap();
-    let _waiting = workers.waiters.try_acquire_many(16).unwrap();
-    let bulk = || object(json!({"tree":vec![json!({"key": [1, 2, 3]}); 512]}));
+#[tokio::test]
+async fn session_tool_snapshots_keep_all_timings_arguments_and_stream_fragments() {
+    let (bus, _) = pressure_bus("busy");
+    for n in 0..257 {
+        bus.publish(Audience::Session, event("busy", "running", "tool_execution_timing",
+            object(json!({"tool_call_id":format!("call-{n}"), "timing":{"running":true,"elapsed_ms":n}})), false)).unwrap();
+    }
+    let arg = "z".repeat(4 * 1024 * 1024 + 1);
     bus.publish(
         Audience::Session,
-        event("busy", "running", "notice", bulk(), false),
+        event(
+            "busy",
+            "running",
+            "tool_call_stream",
+            object(json!({"tool_call_id":"call-256", "tool_name":"test", "args_fragment":arg})),
+            false,
+        ),
     )
     .unwrap();
-    let _sink = bus
-        .subscribers
-        .subscribe(
-            Filter {
-                client_id: "observing".into(),
-                kinds: None,
-                socket: None,
-            },
-            CancellationToken::new(),
-        )
-        .unwrap();
-    let failure = bus
-        .publish(
-            Audience::Session,
-            event(
-                "busy",
-                "running",
-                "tool_call",
-                object(json!({
-                    "tool_call_id":"large", "tool_name":"test", "tool_args":bulk(),
-                })),
-                false,
-            ),
-        )
-        .unwrap_err();
-    assert_eq!(failure.kind, ErrorKind::Overloaded);
-    assert!(
-        Snapshot::capture_replay(&bus.state.lock().unwrap(), &CancellationToken::new()).is_ok()
-    );
+    bus.publish(Audience::Session, event("busy", "running", "tool_call",
+        object(json!({"tool_call_id":"call-256", "tool_name":"test", "tool_args":{"tail":"full"}, "args_fragment":"end"})), false)).unwrap();
+    {
+        let state = bus.state.lock().unwrap();
+        assert_eq!(state.timing_snapshot().len(), 257);
+        let draft = &state.tools["call-256"];
+        assert_eq!(draft.name(), Some("test"));
+        assert_eq!(draft.fragment.materialize(), arg + "end");
+        assert_eq!(draft.arguments().unwrap()["tail"], "full");
+        let token = CancellationToken::new();
+        assert!(Snapshot::capture_replay(&state, &token).is_ok());
+    }
+    bus.publish(
+        Audience::Session,
+        event(
+            "busy",
+            "running",
+            "tool_call_result",
+            object(json!({"tool_call_id":"call-256"})),
+            false,
+        ),
+    )
+    .unwrap();
+    let state = bus.state.lock().unwrap();
+    assert_eq!(state.timing_snapshot().len(), 256);
+    assert!(!state.timing_snapshot().contains_key("call-256"));
 }

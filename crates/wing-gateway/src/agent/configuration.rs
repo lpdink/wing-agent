@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use tokio::sync::oneshot;
 
@@ -84,7 +87,7 @@ pub(super) struct Updates {
 #[derive(Default)]
 struct UpdateState {
     closed: bool,
-    pending: Option<Pending>,
+    pending: VecDeque<Pending>,
     committed: Option<(RequestContext, PreparedOwnerSettings)>,
 }
 
@@ -93,7 +96,7 @@ impl Updates {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
         state.committed = None;
-        if let Some(pending) = state.pending.take() {
+        for pending in state.pending.drain(..) {
             let _ = pending.receipt.send(Err(closed()));
         }
     }
@@ -117,7 +120,7 @@ impl SessionControl {
         settings: PreparedOwnerSettings,
     ) {
         let mut state = self.updates.state.lock().unwrap();
-        if let Some(pending) = state.pending.take() {
+        for pending in state.pending.drain(..) {
             let _ = pending.receipt.send(Err(GatewayError::new(
                 ErrorKind::Conflict,
                 "configuration was superseded",
@@ -155,7 +158,7 @@ impl SessionControl {
         self.updates.state.lock().unwrap().committed = None;
     }
 
-    /// Admission reserves one slot. Only the writer's receipt confirms application.
+    /// Only the writer's receipt confirms application.
     pub fn queue_configuration(
         &self,
         context: RequestContext,
@@ -173,14 +176,8 @@ impl SessionControl {
         if state.closed {
             return Err(closed());
         }
-        if state.pending.is_some() {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "agent already has a pending configuration update",
-            ));
-        }
         let (receipt, result) = oneshot::channel();
-        state.pending = Some(Pending {
+        state.pending.push_back(Pending {
             context,
             update,
             cancel,
@@ -218,7 +215,15 @@ impl Runtime {
     }
 
     pub(super) async fn take_configuration_before_tools(&mut self) -> Result<()> {
-        if self.control.updates.state.lock().unwrap().pending.is_none() {
+        if self
+            .control
+            .updates
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .is_empty()
+        {
             return Ok(());
         }
         let control = self.control.clone();
@@ -227,8 +232,17 @@ impl Runtime {
     }
 
     async fn take_queued_configuration(&mut self, idle: bool) -> Result<()> {
-        let pending = self.control.updates.state.lock().unwrap().pending.take();
-        if let Some(pending) = pending {
+        let queued = self.control.updates.state.lock().unwrap().pending.len();
+        for _ in 0..queued {
+            let pending = self
+                .control
+                .updates
+                .state
+                .lock()
+                .unwrap()
+                .pending
+                .pop_front();
+            let Some(pending) = pending else { break };
             let result = self
                 .apply_configuration(pending.context, pending.update, idle, &pending.cancel)
                 .await;

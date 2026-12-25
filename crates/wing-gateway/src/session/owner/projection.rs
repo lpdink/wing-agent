@@ -5,26 +5,19 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::agent::InstalledResources;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, Result, agent::AgentSettings, event::Event,
     session::SessionStatus,
 };
-use crate::session::{
-    api::{SessionIdentity, SessionListRow},
-    http::budget::{
-        JsonBudget, MAX_HTTP_HISTORY_BYTES, MAX_PROJECTION_SOURCE_BYTES, MAX_RESIDENT_EVENT_BYTES,
-        MAX_SNAPSHOT_BYTES, check_replay_event, event_resident_bytes,
-    },
-};
+use crate::session::api::{SessionIdentity, SessionListRow};
 
 use super::{
     error,
-    history::{self, History},
+    history::{self, History, HistoryCut},
     invalid,
-    live::{Live, State, event},
+    live::{Live, State, Stats, event},
     metadata::{object, sort_time, status_name, str_field, tag_meta, tags},
     native::InstalledControl,
 };
@@ -153,36 +146,6 @@ impl AgentView {
         Self::from(tools)
     }
 
-    pub(super) fn resident_bytes(&self) -> usize {
-        let tools = self.tools.iter().map(|tool| 32 + tool.len()).sum::<usize>();
-        self.resources.as_ref().map_or(tools, |resources| {
-            tools
-                .saturating_add(resources.system_prompt.len())
-                .saturating_add(resources.skills_info.len())
-                .saturating_add(
-                    resources
-                        .skills
-                        .iter()
-                        .chain(resources.rules.iter())
-                        .map(|entry| 32 + entry.len())
-                        .sum::<usize>(),
-                )
-        })
-    }
-
-    fn charge(&self, budget: &mut JsonBudget) -> std::io::Result<()> {
-        budget.charge(&self.tools)?;
-        if let Some(resources) = &self.resources {
-            budget.charge(&(
-                resources.system_prompt.as_ref(),
-                resources.skills_info.as_ref(),
-                resources.skills.as_ref(),
-                resources.rules.as_ref(),
-            ))?;
-        }
-        Ok(())
-    }
-
     fn skills(&self) -> &[String] {
         self.resources
             .as_ref()
@@ -257,17 +220,18 @@ pub(super) struct Snapshot {
     pub(super) template_name: Option<String>,
     pub(super) settings: AgentSettings,
     pub(super) history: Arc<History>,
+    cut: HistoryCut,
     pub(super) tip: Option<String>,
     status: SessionStatus,
     started: Option<String>,
     asks: Vec<String>,
-    assistant: Option<Arc<super::live::AssistantDraft>>,
+    assistant: Option<Arc<Event>>,
     reasoning: super::live::StreamText,
     text: super::live::StreamText,
     uncommitted_tools: Vec<(Arc<str>, super::live::ToolDraft)>,
     timings: Document,
     pending: Vec<Arc<Document>>,
-    stats: Arc<Document>,
+    stats: Stats,
     pub(super) usage: Document,
 }
 
@@ -280,14 +244,6 @@ impl Snapshot {
     }
     pub(super) fn capture_replay(state: &State, cancel: &CancellationToken) -> Result<Self> {
         check_projection_cancel(cancel)?;
-        let pending = state
-            .pending
-            .values()
-            .fold(0usize, |total, (_, bytes)| total.saturating_add(*bytes));
-        let text = state.text.len().saturating_add(state.reasoning.len());
-        if state.snapshot_overflow || pending.saturating_add(text) > MAX_SNAPSHOT_BYTES {
-            return Err(projection_size());
-        }
         Ok(Self::capture(state))
     }
 
@@ -297,6 +253,7 @@ impl Snapshot {
             template_name: str_field(&state.meta, "template_name").map(str::to_owned),
             settings: state.settings.clone(),
             history: state.history.clone(),
+            cut: state.history.cut(),
             tip: state.tip.clone(),
             status: state.status(),
             started: None,
@@ -322,11 +279,7 @@ impl Snapshot {
                 .map(|(id, draft)| (id.clone(), draft.clone()))
                 .collect();
             cut.timings = state.timing_snapshot();
-            cut.pending = state
-                .pending
-                .values()
-                .map(|(value, _)| value.clone())
-                .collect();
+            cut.pending = state.pending.values().cloned().collect();
         }
         cut
     }
@@ -393,17 +346,22 @@ impl Snapshot {
         url: &str,
         thinking: bool,
         effort: Option<&str>,
-    ) -> Document {
+        cancel: &CancellationToken,
+    ) -> Result<Document> {
         let chain = self
             .stats
             .get("message_count")
             .and_then(Value::as_u64)
             .is_none()
-            .then(|| self.history.chain(self.tip.clone(), false));
+            .then(|| {
+                self.history
+                    .chain_at(self.tip.as_deref(), false, self.cut, cancel)
+            })
+            .transpose()?;
         let stats = self.stats(chain.as_deref());
         let model = &self.settings.model;
         let tags = tags(&self.meta);
-        object(
+        Ok(object(
             json!({"model":model.model_name,"model_id":model.model_id,"provider_name":model.provider_name,"model_display_name":model.display_name,
             "thinking":thinking,"reasoning_effort":effort,"api_url":url,"yolo":self.settings.yolo,"tools":agent.tools,
             "context_window_tokens":model.context_window_tokens,"keep_recent_tokens":model.keep_recent_tokens,"system_prompt":self.system_prompt(agent),
@@ -411,22 +369,20 @@ impl Snapshot {
             "template_name":self.template_name,"session_name":self.meta.get("session_name"),"workdir":self.settings.workspace,
             "parent_session_id":self.meta.get("parent_session_id"),"status":status_name(self.status),"last_turn_end":self.meta.get("last_turn_end"),
             "last_turn_subtype":self.meta.get("last_turn_subtype"),"tags":tags,"tag_meta":tag_meta(&self.meta,&tags),"usage":self.usage}),
-        )
+        ))
     }
 
-    pub(super) fn checked_branches(&self, cancel: &CancellationToken) -> Result<Document> {
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
+    pub(super) fn branches(&self, cancel: &CancellationToken) -> Result<Document> {
         let mut targets = Vec::new();
-        for record in self.history.chain(self.tip.clone(), true) {
+        for record in self
+            .history
+            .chain_at(self.tip.as_deref(), true, self.cut, cancel)?
+        {
             check_projection_cancel(cancel)?;
             if str_field(&record, "role") == Some("user")
                 && let Some(content) = str_field(&record, "content").filter(|s| !s.is_empty())
             {
                 let target = json!({"uuid":record.get("uuid"),"role":"user","content":content.chars().take(100).collect::<String>()});
-                budget
-                    .spend(1)
-                    .and_then(|()| budget.charge(&target))
-                    .map_err(|_| projection_size())?;
                 targets.push(target);
             }
         }
@@ -480,10 +436,27 @@ impl Snapshot {
     }
 
     fn draft(&self, chain: &[Arc<Document>]) -> (Option<Document>, Vec<Document>) {
-        let assistant = self.assistant.as_ref().map(|draft| {
-            object(json!({"role":"assistant", "content_blocks":draft.event.fields.get("content_blocks"),
-                "ts":draft.event.fields.get("ts")}))
-        }).filter(|draft| !represented_in_history(draft, chain));
+        let assistant_tools: HashSet<_> = self
+            .assistant
+            .as_ref()
+            .and_then(|draft| draft.fields.get("content_blocks"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+            .filter_map(|block| block.get("id").and_then(Value::as_str))
+            .collect();
+        let assistant = self
+            .assistant
+            .as_ref()
+            .filter(|_| !assistant_tools.is_empty())
+            .map(|draft| {
+                object(
+                    json!({"role":"assistant", "content_blocks":draft.fields.get("content_blocks"),
+                "ts":draft.fields.get("ts")}),
+                )
+            })
+            .filter(|draft| !represented_in_history(draft, chain));
         let mut message = assistant.as_ref().map(|draft| {
             let mut message = history::message(draft);
             message.shift_remove("ts");
@@ -497,16 +470,7 @@ impl Snapshot {
         });
         let mut pending = Vec::new();
         for (call, tool) in &self.uncommitted_tools {
-            if message
-                .as_ref()
-                .and_then(|draft| draft.get("tool_calls"))
-                .and_then(Value::as_array)
-                .is_some_and(|calls| {
-                    calls
-                        .iter()
-                        .any(|entry| entry.get("id").and_then(Value::as_str) == Some(call))
-                })
-            {
+            if assistant_tools.contains(call.as_ref()) {
                 continue;
             }
             let arguments = tool.arguments().cloned().or_else(|| {
@@ -556,14 +520,7 @@ impl Snapshot {
         events
     }
 
-    fn checked_chain(
-        &self,
-        cancel: &CancellationToken,
-        budget: &mut JsonBudget,
-    ) -> Result<Vec<Arc<Document>>> {
-        budget
-            .spend(self.history.replay_bytes(self.tip.as_deref()))
-            .map_err(|_| projection_size())?;
+    fn chain(&self, cancel: &CancellationToken) -> Result<Vec<Arc<Document>>> {
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         let mut cursor = self.tip.clone();
@@ -572,7 +529,7 @@ impl Snapshot {
             if !seen.insert(id.clone()) {
                 break;
             }
-            let Some(record) = self.history.get(&id) else {
+            let Some(record) = self.history.get_at(&id, self.cut) else {
                 break;
             };
             cursor = str_field(&record, "parent_uuid").map(str::to_owned);
@@ -582,58 +539,17 @@ impl Snapshot {
         Ok(chain)
     }
 
-    fn capture_budget(&self, view: &AgentView) -> Result<JsonBudget> {
-        let mut budget = JsonBudget::new(MAX_SNAPSHOT_BYTES);
-        if view.resources.is_none() {
-            budget
-                .charge(&(
-                    &self.settings.system_prompt,
-                    &self.settings.append_system_prompt,
-                ))
-                .map_err(|_| projection_size())?;
-        }
-        view.charge(&mut budget)
-            .and_then(|()| {
-                for message in &self.pending {
-                    budget.charge(message.as_ref())?;
-                    budget.spend(1)?;
-                }
-                for (id, tool) in &self.uncommitted_tools {
-                    budget.spend(tool.fragment.wire_bytes().saturating_add(64))?;
-                    budget.charge(&(id.as_ref(), tool.name(), tool.arguments()))?;
-                }
-                budget.spend(self.reasoning.wire_bytes() + self.text.wire_bytes() + 4)?;
-                budget.charge(&(
-                    self.assistant
-                        .as_ref()
-                        .and_then(|draft| draft.event.fields.get("content_blocks")),
-                    &self.timings,
-                    &self.usage,
-                    self.stats.as_ref(),
-                ))
-            })
-            .map_err(|_| projection_size())?;
-        let mut source = JsonBudget::new(MAX_PROJECTION_SOURCE_BYTES);
-        source
-            .spend(MAX_SNAPSHOT_BYTES - budget.remaining())
-            .map_err(|_| projection_size())?;
-        Ok(source)
-    }
-    pub(super) fn checked_get(
+    pub(super) fn get(
         &self,
         id: &str,
         view: &AgentView,
         cancel: &CancellationToken,
     ) -> Result<Document> {
         check_projection_cancel(cancel)?;
-        let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
-        let result = self.get_with_chain(id, view, &chain);
-        JsonBudget::new(MAX_HTTP_HISTORY_BYTES)
-            .charge(&result)
-            .map_err(|_| projection_size())?;
-        Ok(result)
+        Ok(self.get_with_chain(id, view, &self.chain(cancel)?))
     }
-    pub(super) fn checked_initial(
+
+    pub(super) fn initial(
         &self,
         id: &str,
         view: &AgentView,
@@ -641,37 +557,18 @@ impl Snapshot {
         cancel: &CancellationToken,
     ) -> Result<Vec<Event>> {
         check_projection_cancel(cancel)?;
-        let chain = if replay {
-            Some(self.checked_chain(cancel, &mut self.capture_budget(view)?)?)
-        } else {
-            None
-        };
-        let initial = self.initial_with_chain(id, view, chain.as_deref());
-        initial
-            .iter()
-            .try_for_each(check_replay_event)
-            .map_err(|_| projection_size())?;
-        Ok(initial)
+        let chain = replay.then(|| self.chain(cancel)).transpose()?;
+        Ok(self.initial_with_chain(id, view, chain.as_deref()))
     }
+
     pub(super) fn materialize_refresh(
         &self,
         event: &Event,
         view: &AgentView,
-        limits: &ProjectionLimits,
         cancel: &CancellationToken,
-    ) -> Result<MaterializedRefresh> {
+    ) -> Result<Arc<Event>> {
         check_projection_cancel(cancel)?;
-        let mut permit = limits
-            .retained
-            .clone()
-            .try_acquire_many_owned(MAX_RESIDENT_EVENT_BYTES as u32)
-            .map_err(|_| {
-                error(
-                    ErrorKind::Overloaded,
-                    "session refresh memory budget is busy",
-                )
-            })?;
-        let chain = self.checked_chain(cancel, &mut self.capture_budget(view)?)?;
+        let chain = self.chain(cancel)?;
         let mut frame = self.sync(
             event.session_id.as_deref().unwrap_or_default(),
             &event.request_id,
@@ -682,20 +579,42 @@ impl Snapshot {
         );
         frame.kind.clone_from(&event.kind);
         frame.created_at = event.created_at;
-        check_replay_event(&frame).map_err(|_| projection_size())?;
-        let bytes =
-            event_resident_bytes(&frame, MAX_RESIDENT_EVENT_BYTES).ok_or_else(projection_size)?;
-        drop(permit.split(MAX_RESIDENT_EVENT_BYTES - bytes));
-        Ok(MaterializedRefresh {
-            event: frame,
-            _permit: permit,
-        })
+        Ok(Arc::new(frame))
     }
 
-    pub(super) fn recompute_stats(&mut self) -> Document {
-        let stats = cold_stats(&self.history, self.tip.clone());
-        self.stats = Arc::new(stats.clone());
-        stats
+    pub(super) fn materialize_rewind(
+        &self,
+        marker: &Event,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Event>> {
+        let mut event = marker.clone();
+        let sid = event.session_id.as_deref().unwrap_or_default();
+        event.fields = match event.kind.as_str() {
+            "context_stats" => self.stats(Some(&self.chain(cancel)?)),
+            "sync_session" => {
+                self.sync(
+                    sid,
+                    &event.request_id,
+                    &AgentView::default(),
+                    &self.chain(cancel)?,
+                    false,
+                    None,
+                )
+                .fields
+            }
+            "branch_targets" => self.branches(cancel)?,
+            _ => unreachable!("rewind refresh marker"),
+        };
+        Ok(Arc::new(event))
+    }
+
+    pub(super) fn recompute_stats(&mut self, cancel: &CancellationToken) -> Result<Document> {
+        let chain = self
+            .history
+            .chain_at(self.tip.as_deref(), false, self.cut, cancel)?;
+        let stats = stats_for_chain(&chain);
+        self.stats = stats.clone().into();
+        Ok(stats)
     }
 
     pub(super) fn rewind(
@@ -706,10 +625,8 @@ impl Snapshot {
         cancel: &CancellationToken,
     ) -> Result<[Event; 3]> {
         let agent = AgentView::default();
-        let mut budget = self.capture_budget(&agent)?;
-        budget.charge(&draft).map_err(|_| projection_size())?;
-        let chain = self.checked_chain(cancel, &mut budget)?;
-        let events = [
+        let chain = self.chain(cancel)?;
+        Ok([
             event(
                 id,
                 request,
@@ -718,84 +635,80 @@ impl Snapshot {
                 false,
             ),
             self.sync(id, request, &agent, &chain, false, draft),
-            event(
-                id,
-                request,
-                "branch_targets",
-                self.checked_branches(cancel)?,
-                false,
-            ),
-        ];
-        events
-            .iter()
-            .try_for_each(check_replay_event)
-            .map_err(|_| projection_size())?;
-        Ok(events)
+            event(id, request, "branch_targets", self.branches(cancel)?, false),
+        ])
     }
 }
 
-fn projection_size() -> crate::boundary::GatewayError {
-    error(
-        ErrorKind::Overloaded,
-        "session snapshot exceeds its byte budget",
-    )
-}
-
-fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
+pub(super) fn check_projection_cancel(cancel: &CancellationToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(error(ErrorKind::Cancelled, "projection cancelled"));
     }
     Ok(())
 }
-pub(super) struct ProjectionLimits {
-    workers: Arc<Semaphore>,
-    retained: Arc<Semaphore>,
+fn start<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<tokio::sync::oneshot::Receiver<Result<T>>> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let span = tracing::Span::current();
+    std::thread::Builder::new()
+        .name("wing-session-history".into())
+        .spawn(move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| span.in_scope(work)))
+                    .unwrap_or_else(|panic| {
+                        let detail = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic");
+                        Err(error(
+                            ErrorKind::Internal,
+                            format!("session history worker failed: {detail}"),
+                        ))
+                    });
+            let _ = reply.send(result);
+        })
+        .map_err(|source| crate::boundary::GatewayError {
+            kind: ErrorKind::Unavailable,
+            detail: "could not start session history worker".into(),
+            source: Some(source.into()),
+        })?;
+    Ok(result)
 }
 
-impl Default for ProjectionLimits {
-    fn default() -> Self {
-        Self {
-            workers: Arc::new(Semaphore::new(2)),
-            retained: Arc::new(Semaphore::new(2 * MAX_RESIDENT_EVENT_BYTES)),
-        }
-    }
+async fn finish<T>(result: tokio::sync::oneshot::Receiver<Result<T>>) -> Result<T> {
+    result
+        .await
+        .map_err(|source| crate::boundary::GatewayError {
+            kind: ErrorKind::Internal,
+            detail: "session history worker failed".into(),
+            source: Some(source.into()),
+        })?
 }
 
-impl ProjectionLimits {
-    pub(super) fn reserve(&self, cancel: &CancellationToken) -> Result<ProjectionPermit> {
-        check_projection_cancel(cancel)?;
-        self.workers
-            .clone()
-            .try_acquire_owned()
-            .map(ProjectionPermit)
-            .map_err(|_| error(ErrorKind::Overloaded, "session read projection is busy"))
-    }
+pub(super) async fn settle<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    finish(start(work)?).await
 }
-pub(super) struct ProjectionPermit(OwnedSemaphorePermit);
 
-impl ProjectionPermit {
-    pub(super) async fn run<T: Send + 'static>(
-        self,
-        cancel: &CancellationToken,
-        work: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        check_projection_cancel(cancel)?;
-        let token = cancel.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            let _permit = self.0;
-            check_projection_cancel(&token)?;
-            work(&token)
-        });
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "projection cancelled")),
-            result = worker => result.map_err(|error| super::error(ErrorKind::Internal, format!("read projection failed: {error}")))?,
-        }
+pub(super) async fn run<T: Send + 'static>(
+    cancel: &CancellationToken,
+    work: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    check_projection_cancel(cancel)?;
+    let worker_cancel = cancel.child_token();
+    let _abandoned = worker_cancel.clone().drop_guard();
+    let result = start(move || {
+        check_projection_cancel(&worker_cancel)?;
+        work(&worker_cancel)
+    })?;
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "projection cancelled")),
+        result = finish(result) => result,
     }
-}
-pub(super) struct MaterializedRefresh {
-    pub(super) event: Event,
-    _permit: OwnedSemaphorePermit,
 }
 
 fn document_array(documents: Vec<Document>) -> Value {
@@ -868,8 +781,16 @@ pub(super) fn row(
     })
 }
 
-pub(super) fn cold_stats(history: &History, tip: Option<String>) -> Document {
-    let chain = history.chain(tip, false);
+pub(super) fn cold_stats(
+    history: &History,
+    tip: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Document> {
+    let chain = history.chain_at(tip.as_deref(), false, history.cut(), cancel)?;
+    Ok(stats_for_chain(&chain))
+}
+
+fn stats_for_chain(chain: &[Arc<Document>]) -> Document {
     let boundary = chain
         .iter()
         .rev()
@@ -879,7 +800,7 @@ pub(super) fn cold_stats(history: &History, tip: Option<String>) -> Document {
             .iter()
             .position(|record| str_field(record, "uuid") == Some(uuid))
             .map(|index| &chain[index + 1..]),
-        None => Some(chain.as_slice()),
+        None => Some(chain),
     };
     let server = trusted.into_iter().flatten().rev().find_map(|record| {
         record

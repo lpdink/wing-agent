@@ -99,10 +99,7 @@ fn read_receipt(path: &Path, id: &str, name: &str) -> Result<Option<PublicationR
             return Ok(None);
         };
         let mut bytes = Vec::new();
-        file.by_ref()
-            .take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(disk::io)?;
+        file.read_to_end(&mut bytes).map_err(disk::io)?;
         let evidence: PublicationEvidence = serde_json::from_slice(&bytes)
             .map_err(|_| disk::invalid("invalid storage publication evidence"))?;
         if evidence.version != 1
@@ -112,7 +109,7 @@ fn read_receipt(path: &Path, id: &str, name: &str) -> Result<Option<PublicationR
         }
         let receipt: PublicationReceipt = serde_json::from_str(evidence.receipt.get())
             .map_err(|_| disk::invalid("invalid storage publication receipt"))?;
-        if receipt.id != id || bytes.len() > 4096 {
+        if receipt.id != id {
             return Err(disk::invalid("invalid storage publication identity"));
         }
         receipt.check_directory(path)?;
@@ -175,7 +172,9 @@ pub(super) fn finish(
     install_outcome(path, receipt, SETTLED)?;
     state.publication = None;
     state.fork_sync = None;
-    store.moves.revision.fetch_add(1, super::Ordering::SeqCst);
+    store
+        .history_visibility
+        .fetch_add(1, super::Ordering::SeqCst);
     Ok(published(state, receipt, &directory))
 }
 
@@ -383,7 +382,23 @@ impl Store {
             };
             Box::pin(futures_util::stream::iter(ids.into_iter().map(Ok)))
         };
-        let hints = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let hints = if area == StorageArea::Archived {
+            if let Some(root) = self.area(area) {
+                Some(
+                    self.jobs
+                        .run(&cancel, move || {
+                            Ok(super::archive_index::creation_hints(&root)
+                                .map_err(std::sync::Arc::new))
+                        })
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let hints = std::sync::Arc::new(hints);
         let store = self.clone();
         Ok(Box::pin(async_stream::stream! {
             while let Some(next) = ids.next().await {
@@ -409,12 +424,13 @@ impl Store {
                             None => None,
                         };
                         if metadata.is_none() {
-                            if area == StorageArea::Archived {
-                                let mut cache = super::lock(&hints)?;
-                                if cache.is_none() {
-                                    *cache = Some(super::archive_index::creation_hints(path.parent().expect("archive parent"))?);
-                                }
-                                hint = cache.as_ref().and_then(|index| index.get(&name, &info, scan_started));
+                            if let Some(catalog) = hints.as_ref() {
+                                let catalog = catalog.as_ref().map_err(|error| crate::boundary::GatewayError {
+                                    kind: error.kind,
+                                    detail: error.detail.clone(),
+                                    source: Some(anyhow::Error::new(error.clone())),
+                                })?;
+                                hint = catalog.get(&name, &info, scan_started);
                             }
                             if hint.is_none() && (append::confirmed_limit(state, &path)?.or(state.confirmed) == Some(0)
                                 || (disk::regular(&path.join(disk::HISTORY), false)?.is_none()

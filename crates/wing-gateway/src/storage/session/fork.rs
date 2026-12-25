@@ -7,12 +7,12 @@ use std::{
 use tokio::sync::oneshot;
 
 use crate::boundary::storage::{HistoryLog, SessionFiles, StorageArea, StoredSession};
-use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
+use crate::boundary::{CancellationToken, Document, ErrorKind, Result};
 
 use super::{
     Capability, Generation, Log, Memory, State, Store, archived, disk, lock, missing, publication,
 };
-use crate::storage::executor::{cancelled, overloaded};
+use crate::storage::executor::cancelled;
 
 pub(super) const STAGING: &str = ".fork-staging";
 
@@ -61,11 +61,6 @@ impl Store {
         if !disk::valid_id(id) {
             return Err(disk::invalid("invalid fork destination session id"));
         }
-        let slot = self
-            .forks
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| overloaded())?;
         let store = self.clone();
         let id = id.to_owned();
         let request = cancel.clone();
@@ -73,7 +68,6 @@ impl Store {
         let (discard, dropped) = oneshot::channel::<oneshot::Sender<Result<()>>>();
         self.jobs.register(cancel, |actors| {
             actors.spawn(async move {
-                let _slot = slot;
                 let result = store.stage_fork(&id, &request).await;
                 let entry = match result {
                     Ok(cap) => cap,
@@ -91,7 +85,9 @@ impl Store {
                         _ = request.cancelled() => None,
                     }
                 };
-                let cleaned = store.discard_stage(entry).await;
+                let cleaned = store
+                    .jobs
+                    .remember_cleanup(store.discard_stage(entry).await);
                 if let Some(ack) = published_or_discarded {
                     let _ = ack.send(cleaned);
                 } else if let Err(error) = cleaned {
@@ -163,35 +159,31 @@ impl Store {
     async fn discard_stage(&self, cap: Capability) -> Result<()> {
         let lease = self.lane(&cap.id)?;
         let order = lease.lane.order.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let _order = order;
-            let mut state = lock(&lease.lane.data)?;
-            if state
-                .stage
-                .as_ref()
-                .is_none_or(|stage| stage.generation != cap.generation)
-            {
-                return Ok(());
-            }
-            let stage = state.stage.take().expect("same staged generation");
-            let release = release_reservation(&cap.store, &cap.id);
-            state.memory = Memory::default();
-            state.confirmed = None;
-            lease
-                .lane
-                .retained
-                .store(state.retained(), Ordering::Release);
-            if let Some(directory) = stage.directory {
-                directory.close().map_err(disk::io)?;
-            }
-            release
-        })
-        .await
-        .map_err(|cause| GatewayError {
-            kind: ErrorKind::Internal,
-            detail: "fork cleanup worker failed".into(),
-            source: Some(cause.into()),
-        })?
+        self.jobs
+            .cleanup(move || {
+                let _order = order;
+                let mut state = lock(&lease.lane.data)?;
+                if state
+                    .stage
+                    .as_ref()
+                    .is_none_or(|stage| stage.generation != cap.generation)
+                {
+                    return Ok(());
+                }
+                let stage = state.stage.take().expect("same staged generation");
+                let release = release_reservation(&cap.store, &cap.id);
+                state.memory = Memory::default();
+                state.confirmed = None;
+                lease
+                    .lane
+                    .retained
+                    .store(state.retained(), Ordering::Release);
+                if let Some(directory) = stage.directory {
+                    directory.close().map_err(disk::io)?;
+                }
+                release
+            })
+            .await
     }
 }
 
@@ -359,7 +351,7 @@ impl ForkStage {
                         }
                         owner.jobs.check(&lifetime)?;
                         owner.jobs.check(&request)?;
-                        owner.moves.rename_locked(path, &root.join(&id))?;
+                        disk::rename_new(path, &root.join(&id))?;
                         if let Err(error) = release_reservation(&owner, &id) {
                             tracing::warn!(%error, session_id = %id, "could not release published fork reservation");
                         }

@@ -100,19 +100,17 @@ fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
     let row = |role, kind, id, parent| {
         object(json!({"role":role,"type":kind,"uuid":id,"parent_uuid":parent}))
     };
-    history
-        .scan_record(row("user", "", "user", None::<&str>))
-        .unwrap();
-    history
-        .scan_record(row("event", "turn_result", "result", Some("user")))
-        .unwrap();
-    history
-        .scan_record(row("event", "error", "error", Some("result")))
-        .unwrap();
-    history
-        .scan_record(row("event", "done", "done", Some("error")))
-        .unwrap();
-    let TailUpdate::Events(events) = history.confirmed_tail(1, Some("user"), Some("done")) else {
+    history.scan_record(row("user", "", "user", None::<&str>));
+    history.scan_record(row("event", "turn_result", "result", Some("user")));
+    history.scan_record(row("event", "error", "error", Some("result")));
+    history.scan_record(row("event", "done", "done", Some("error")));
+    let cancel = CancellationToken::new();
+    let confirmed_tail = |rows, tip, current| {
+        history
+            .confirmed_tail(history.cut(), rows, tip, current, &cancel)
+            .unwrap()
+    };
+    let TailUpdate::Events(events) = confirmed_tail(1, Some("user"), Some("done")) else {
         panic!("terminal tail should advance");
     };
     assert_eq!(
@@ -123,25 +121,121 @@ fn tracked_agent_tail_only_reuses_consecutive_terminal_events_on_same_branch() {
         ["result", "error", "done"]
     );
     assert!(
-        matches!(history.confirmed_tail(4,Some("done"),Some("done")),TailUpdate::Events(rows) if rows.is_empty())
+        matches!(confirmed_tail(4,Some("done"),Some("done")),TailUpdate::Events(rows) if rows.is_empty())
     );
     assert!(matches!(
-        history.confirmed_tail(4, Some("done"), Some("user")),
+        confirmed_tail(4, Some("done"), Some("user")),
         TailUpdate::Reopen
     ));
     assert!(matches!(
-        history.confirmed_tail(1, Some("missing"), Some("done")),
+        confirmed_tail(1, Some("missing"), Some("done")),
         TailUpdate::Reopen
     ));
     assert!(matches!(
-        history.confirmed_tail(1, Some("user"), Some("error")),
+        confirmed_tail(1, Some("user"), Some("error")),
         TailUpdate::Reopen
     ));
-    history
-        .scan_record(row("user", "", "next", Some("done")))
+    history.scan_record(row("user", "", "next", Some("done")));
+    assert!(matches!(
+        confirmed_tail(1, Some("user"), Some("next")),
+        TailUpdate::Reopen
+    ));
+}
+
+#[tokio::test]
+async fn owner_indexes_a_complete_history_beyond_the_old_topology_budget() {
+    const COUNT: usize = 131_073;
+    let rows = (0..COUNT).map(|i| {
+        Ok(object(json!({
+            "uuid": format!("row-{i}"), "role":"user", "content": format!("message-{i}"),
+            "parent_uuid": i.checked_sub(1).map(|previous| format!("row-{previous}"))
+        })))
+    });
+    let cancel = CancellationToken::new();
+    let (history, tip) = History::load(Box::pin(futures_util::stream::iter(rows)), &cancel)
+        .await
         .unwrap();
-    assert!(matches!(
-        history.confirmed_tail(1, Some("user"), Some("next")),
-        TailUpdate::Reopen
+    let chain = history
+        .chain_at(tip.as_deref(), false, history.cut(), &cancel)
+        .unwrap();
+    assert_eq!(chain.len(), COUNT);
+    for (index, row) in chain.iter().enumerate() {
+        assert_eq!(row["content"], format!("message-{index}"));
+    }
+    let cut = history.cut();
+    assert_eq!(cut.rows, COUNT);
+    assert_eq!(
+        history.visibility_at(cut, COUNT, &format!("row-{}", COUNT - 1)),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn resident_histories_keep_full_payloads_past_the_previous_byte_budgets() {
+    const ROWS: usize = 45;
+    let body = std::sync::Arc::new("\0".repeat(1024 * 1024));
+    let histories =
+        futures_util::future::try_join_all((0..4).map(|session| {
+            let body = body.clone();
+            async move {
+                let rows = (0..ROWS).map(move |i| Ok(object(json!({
+                "uuid":format!("{session}-{i}"),"role":"user","content":body.as_str(),
+                "parent_uuid":i.checked_sub(1).map(|previous|format!("{session}-{previous}"))
+            }))));
+                History::load(
+                    Box::pin(futures_util::stream::iter(rows)),
+                    &CancellationToken::new(),
+                )
+                .await
+            }
+        }))
+        .await
+        .unwrap();
+    for (session, (history, tip)) in histories.into_iter().enumerate() {
+        let messages = history
+            .chain_at(
+                tip.as_deref(),
+                false,
+                history.cut(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(messages.len(), ROWS);
+        for (index, row) in messages.iter().enumerate() {
+            assert_eq!(row["uuid"], format!("{session}-{index}"));
+            assert_eq!(row["content"].as_str(), Some(body.as_str()));
+        }
+    }
+}
+
+#[test]
+fn captured_history_cut_preserves_old_visibility_and_excludes_later_rows() {
+    let history = History::default();
+    history.scan_record(object(
+        json!({"uuid":"root","role":"user","content":"at capture"}),
     ));
+    let cut = history.cut();
+    history.scan_record(object(
+        json!({"uuid":"late","role":"user","parent_uuid":"root","content":"after capture"}),
+    ));
+    history.reject_roots(&["root".into()]);
+    assert!(history.get("root").is_none());
+    assert!(history.get_at("late", cut).is_none());
+    assert_eq!(
+        history
+            .chain_at(Some("root"), false, cut, &CancellationToken::new())
+            .unwrap()[0]["content"],
+        "at capture"
+    );
+    assert!(
+        history
+            .chain_at(
+                Some("root"),
+                false,
+                history.cut(),
+                &CancellationToken::new()
+            )
+            .unwrap()
+            .is_empty()
+    );
 }

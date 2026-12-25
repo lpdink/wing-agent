@@ -1,60 +1,81 @@
 use super::*;
-use crate::boundary::ResultStream;
-
-#[test]
-fn capacity_is_reserved_and_released_across_owners() {
-    static LIMIT: budget::Budget = budget::Budget::new(100);
-    let mut first = LIMIT.reserve(60).unwrap();
-    let mut second = LIMIT.reserve(40).unwrap();
-    assert!(first.resize(61).is_err());
-    assert_eq!(first.size(), 60);
-    second.release_to(10);
-    first.resize(90).unwrap();
-    assert!(LIMIT.reserve(1).is_err());
-    drop(first);
-    drop(second);
-    assert!(LIMIT.reserve(100).is_ok());
-}
+use std::time::Duration;
 
 #[tokio::test]
-async fn ingest_slices_measure_nested_assistant_blocks_and_tool_arguments() {
-    let nested = "界".repeat(410_000);
-    let assistant =
-        object(json!({"role": "assistant", "content_blocks": [{"type": "text", "text": nested}]}));
-    let tool = object(json!({"role": "assistant", "content_blocks": [{
-        "type": "tool_use", "id": "real-call", "name": "Write", "input": {"data": [nested]}
-    }]}));
-    let huge = object(json!({"role": "user", "content": "x".repeat(3 * 1024 * 1024)}));
-    let tail = object(json!({"role": "event", "type": "done"}));
-    let mut rows: ResultStream<Document> = Box::pin(futures_util::stream::iter(
-        [assistant, tool, huge, tail].into_iter().map(Ok),
-    ));
-    let cancel = CancellationToken::new();
-    let mut slices = IngestSlices::default();
-    for min in [1_230_000, 1_230_000, 3 * 1024 * 1024, 0] {
-        let segment = slices.next(&mut rows, &cancel).await.unwrap();
-        assert_eq!(segment.len(), 1);
-        assert!(segment[0].1 > min);
+async fn independent_blocking_history_jobs_start_before_earlier_jobs_release() {
+    let (entered, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let mut releases = Vec::new();
+    let mut tasks = Vec::new();
+    for index in 0..5 {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let entered = entered.clone();
+        let stop = CancellationToken::new();
+        tasks.push(tokio::spawn(async move {
+            compute(&stop, move || {
+                entered.send(index).unwrap();
+                let _ = hold.recv();
+                if index == 1 {
+                    return Err(GatewayError::new(ErrorKind::Internal, "test EIO"));
+                }
+                Ok(index)
+            })
+            .await
+        }));
+        releases.push(release);
     }
-    assert!(slices.next(&mut rows, &cancel).await.unwrap().is_empty());
+    let mut entered = HashSet::new();
+    for _ in 0..5 {
+        entered.insert(
+            tokio::time::timeout(Duration::from_secs(4), starts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(entered, HashSet::from([0, 1, 2, 3, 4]));
+    drop(releases);
+    for (index, task) in tasks.into_iter().enumerate() {
+        match task.await.unwrap() {
+            Err(error) if index == 1 => assert_eq!(error.detail, "test EIO"),
+            result => assert_eq!(result.unwrap(), index),
+        }
+    }
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let result = compute::<()>(&stop, || panic!("cancelled work started")).await;
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
 }
 
 #[tokio::test]
-async fn confirmed_result_work_has_capacity_when_history_workers_are_occupied() {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let bulk = budget::BULK.clone().acquire_many_owned(2).await.unwrap();
-    let cancel = CancellationToken::new();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        compute(&CONFIRMATIONS, &cancel, move || {
-            done_tx.send(42).unwrap();
-            Ok(())
-        }),
-    )
-    .await;
-    drop(bulk);
-    result.unwrap().unwrap();
-    assert_eq!(done_rx.try_recv().unwrap(), 42);
+async fn history_worker_preserves_os_errors_and_reports_panics() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing");
+    let stop = CancellationToken::new();
+    let failure = compute(&stop, move || {
+        std::fs::File::open(missing).map_err(|source| GatewayError {
+            kind: ErrorKind::NotFound,
+            detail: source.to_string(),
+            source: Some(source.into()),
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::NotFound);
+    assert_eq!(
+        failure
+            .source
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let failure = compute::<()>(&stop, || panic!("failed history projection"))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Internal);
+    assert!(failure.detail.contains("failed history projection"));
+    assert_eq!(compute(&stop, || Ok(42)).await.unwrap(), 42);
 }
 
 #[test]

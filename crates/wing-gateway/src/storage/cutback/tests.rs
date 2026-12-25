@@ -102,6 +102,12 @@ async fn cutback_handles_committed_and_pending_session_proofs() {
     storage.shutdown.shutdown().await.unwrap();
     let live = paths.sessions.join("good");
     assert!(live.join(".wing-publication-settled.json").exists() && check(&paths).is_ok());
+    let mut marker = fs::OpenOptions::new()
+        .append(true)
+        .open(live.join(".wing-publication-settled.json"))
+        .unwrap();
+    marker.write_all(&[b' '; 4096]).unwrap();
+    assert!(check(&paths).is_ok());
     for (name, message) in [
         (".append-pending.json", "history append intent"),
         (".wing-publication.json", "storage publication"),

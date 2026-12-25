@@ -1,9 +1,10 @@
 use super::*;
-use crate::boundary::{Shutdown, config::Paths};
-use crate::session::owner::tests::{Config, Fixture, context, take};
+use crate::boundary::{Shutdown, config::Paths, storage::HistoryLog};
+use crate::session::api::SessionHttp;
+use crate::session::owner::tests::{BlockingGate, Config, Fixture, bounded, context, take};
 
 #[tokio::test]
-async fn history_owner_checks_retry_cut_and_keeps_pending_on_old_subscription() {
+async fn history_owner_confirms_long_terminal_tail_and_checks_retry_cut() {
     let fixture = Fixture::new();
     let temp = tempfile::tempdir().unwrap();
     let token = CancellationToken::new();
@@ -27,6 +28,82 @@ async fn history_owner_checks_retry_cut_and_keeps_pending_on_old_subscription() 
         core: OnceLock::from(Arc::downgrade(&sessions.core)),
         ops,
     };
+    let id = "confirmed-tail";
+    fixture.create(&sessions, id).await;
+    let live = sessions.core.live(id).unwrap();
+    let seed = object(serde_json::json!({"role":"user","uuid":"seed","content":"root"}));
+    live.log.append(vec![seed], &token).await.unwrap();
+    let mut parent = "seed".to_owned();
+    let mut terminal = Vec::new();
+    for i in 0..18 {
+        let uuid = format!("terminal-{i}");
+        terminal.push(object(serde_json::json!({
+            "role":"event", "type":"interrupted", "request_id":format!("turn-{i}"),
+            "dropped_request_ids":[],
+            "session_id":id, "uuid":uuid, "parent_uuid":parent,
+        })));
+        parent = uuid;
+    }
+    with_owner(&live, async {
+        assert!(matches!(
+            owner.confirmed_tail(id, 1, Some("seed"), &token).await.unwrap(),
+            TailUpdate::Events(rows) if rows.is_empty()
+        ));
+        live.log.append(terminal.clone(), &token).await.unwrap();
+        assert!(matches!(
+            owner.confirmed_tail(id, 1, Some("seed"), &token).await.unwrap(),
+            TailUpdate::Events(rows) if rows == terminal
+        ));
+        let cancel = token.child_token();
+        let (gate, entered, release) = BlockingGate::new();
+        let history = live.state.lock().unwrap().history.clone();
+        *history.tail_gate.lock().unwrap() = Some(gate);
+        let tail = owner.confirmed_tail(id, 1, Some("seed"), &cancel);
+        tokio::pin!(tail);
+        tokio::select! {
+            result = &mut tail => panic!("terminal scan returned before the gate: {}", result.is_ok()),
+            ready = bounded(entered) => ready.unwrap(),
+        }
+        let mut snapshot = bounded(fixture.sub(&sessions, id, true)).await;
+        assert_eq!(take(&mut snapshot, "sync_session").await.fields["events"].as_array().unwrap().len(), 18);
+        drop(snapshot);
+        let peer_id = "tail-peer";
+        bounded(fixture.create(&sessions, peer_id)).await;
+        let mut peer = bounded(fixture.sub(&sessions, peer_id, false)).await;
+        bounded(fixture.send(&sessions, peer_id, "independent", "peer input")).await.unwrap();
+        assert_eq!(take(&mut peer, "done").await.request_id, "independent");
+        cancel.cancel();
+        assert!(matches!(bounded(&mut tail).await, Err(err) if err.kind == ErrorKind::Cancelled));
+        let next_tail = owner.confirmed_tail(id, 1, Some("seed"), &token);
+        assert!(matches!(bounded(next_tail).await.unwrap(), TailUpdate::Events(rows) if rows == terminal));
+        release.send(()).unwrap();
+        let next = object(serde_json::json!({"role":"user","uuid":"next","content":"new tip","parent_uuid":parent}));
+        live.log.append(vec![next], &token).await.unwrap();
+        assert!(matches!(
+            owner.confirmed_tail(id, 1, Some("seed"), &token).await.unwrap(),
+            TailUpdate::Reopen
+        ));
+    }).await;
+    assert!(sessions.release(id, &token).await.unwrap().0);
+    sessions.resume(id, None, &token).await.unwrap();
+    let mut cold = fixture.sub(&sessions, id, true).await;
+    let replay = take(&mut cold, "sync_session").await;
+    assert_eq!(
+        replay.fields["events"].as_array().unwrap().len(),
+        terminal.len()
+    );
+    for (event, persisted) in replay.fields["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&terminal)
+    {
+        assert_eq!(event["uuid"], persisted["uuid"]);
+        assert_eq!(event["request_id"], persisted["request_id"]);
+    }
+    assert_eq!(replay.fields["messages"][1]["content"], "new tip");
+    drop(cold);
+
     let id = "retry-cut";
     fixture.create(&sessions, id).await;
     let mut watch = fixture.sub(&sessions, id, false).await;
@@ -117,6 +194,20 @@ async fn history_owner_checks_retry_cut_and_keeps_pending_on_old_subscription() 
         );
     })
     .await;
+    let failure = futures_util::StreamExt::next(&mut watch.events)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::HistoryChanged);
+    assert_eq!(
+        failure.detail,
+        "session refresh does not match the active turn"
+    );
+    assert!(
+        futures_util::StreamExt::next(&mut watch.events)
+            .await
+            .is_none()
+    );
     sessions.shutdown().await.unwrap();
     storage.shutdown.shutdown().await.unwrap();
 }

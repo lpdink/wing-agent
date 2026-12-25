@@ -22,12 +22,8 @@ use super::{
     Runtime, Turn, check_cancel,
     control::FrozenProgress,
     elapsed_ms,
-    history::{compute, document_bytes, event, object, usage_document},
+    history::{compute, event, object, usage_document},
 };
-
-const MAX_TOOL_CALLS: usize = 64;
-const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
-const MAX_STREAM_FRAMES: usize = 262_144;
 
 #[derive(Default)]
 pub(super) struct Generated {
@@ -137,9 +133,7 @@ impl Generated {
     fn valid_calls(&self) -> bool {
         let mut ids = HashSet::new();
         self.blocks.iter().all(|block| match block {
-            ContentBlock::ToolUse(call) => {
-                !call.id.is_empty() && ids.len() < MAX_TOOL_CALLS && ids.insert(&call.id)
-            }
+            ContentBlock::ToolUse(call) => !call.id.is_empty() && ids.insert(&call.id),
             _ => true,
         })
     }
@@ -332,8 +326,6 @@ impl Runtime {
         let mut attempt_reported_usage = false;
         let mut cache_recorded = false;
         let mut stop = None;
-        let mut bytes = 0_usize;
-        let mut frames = 0_usize;
         loop {
             let next = tokio::select! {
                 biased;
@@ -387,24 +379,6 @@ impl Runtime {
                 Ok(ProviderFrame::Model(frame)) => frame,
                 Err(error) => return Err(error),
             };
-            if matches!(frame, ModelFrame::AttemptStarted(_)) {
-                bytes = 0;
-                frames = 0;
-            }
-            frames += 1;
-            bytes = bytes.saturating_add(match &frame {
-                ModelFrame::Text(text) | ModelFrame::Reasoning(text) => text.len(),
-                ModelFrame::ToolDelta(delta) => {
-                    delta.args_fragment.len() + delta.id.len() + delta.name.len()
-                }
-                _ => 0,
-            });
-            if bytes > MAX_STREAM_BYTES || frames > MAX_STREAM_FRAMES {
-                return Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "model stream exceeded the agent budget",
-                ));
-            }
             match frame {
                 ModelFrame::AttemptStarted(attempt) => {
                     if seen_attempt.is_some_and(|previous| attempt <= previous) {
@@ -487,31 +461,25 @@ impl Runtime {
                 } => {
                     let progress = call.progress.clone();
                     let (blocks, frozen, attempted_tools, unfinished_tools, valid, has_text) =
-                        compute(
-                            &self.factory.workers,
-                            &CancellationToken::new(),
-                            move || {
-                                measure_blocks(&blocks)?;
-                                let progress = progress.snapshot();
-                                let frozen = Arc::new(FrozenProgress(StreamSnapshot {
-                                    attempt: seen_attempt.or(progress.attempt),
-                                    blocks: blocks.clone(),
-                                    ..StreamSnapshot::default()
-                                }));
-                                let unfinished_tools = progress.unfinished_tool_calls;
-                                let attempted_tools = tool_attempted || unfinished_tools > 0;
-                                let (valid, has_text) =
-                                    validate_blocks(&blocks, unfinished_tools > 0);
-                                Ok((
-                                    blocks,
-                                    frozen,
-                                    attempted_tools,
-                                    unfinished_tools,
-                                    valid,
-                                    has_text,
-                                ))
-                            },
-                        )
+                        compute(&CancellationToken::new(), move || {
+                            let progress = progress.snapshot();
+                            let frozen = Arc::new(FrozenProgress(StreamSnapshot {
+                                attempt: seen_attempt.or(progress.attempt),
+                                blocks: blocks.clone(),
+                                ..StreamSnapshot::default()
+                            }));
+                            let unfinished_tools = progress.unfinished_tool_calls;
+                            let attempted_tools = tool_attempted || unfinished_tools > 0;
+                            let (valid, has_text) = validate_blocks(&blocks, unfinished_tools > 0);
+                            Ok((
+                                blocks,
+                                frozen,
+                                attempted_tools,
+                                unfinished_tools,
+                                valid,
+                                has_text,
+                            ))
+                        })
                         .await?;
                     merge_usage(&mut latest_usage, &mut stop, usage);
                     if let Some(usage) = &mut latest_usage {
@@ -662,19 +630,14 @@ impl Runtime {
             }
             Generated::default()
         } else {
-            compute(
-                &self.factory.workers,
-                &CancellationToken::new(),
-                move || {
-                    let snapshot = call.progress.snapshot();
-                    if snapshot.attempt == seen_attempt {
-                        measure_blocks(&snapshot.blocks)?;
-                        Ok(partial(snapshot.blocks, usage))
-                    } else {
-                        Ok(Generated::default())
-                    }
-                },
-            )
+            compute(&CancellationToken::new(), move || {
+                let snapshot = call.progress.snapshot();
+                if snapshot.attempt == seen_attempt {
+                    Ok(partial(snapshot.blocks, usage))
+                } else {
+                    Ok(Generated::default())
+                }
+            })
             .await?
         };
         Ok(Generation::Interrupted {
@@ -726,49 +689,12 @@ fn validate_blocks(blocks: &[ContentBlock], unfinished_tools: bool) -> (bool, bo
     let mut ids = HashSet::new();
     for block in blocks {
         if let ContentBlock::ToolUse(call) = block
-            && (call.id.is_empty() || ids.len() == MAX_TOOL_CALLS || !ids.insert(&call.id))
+            && (call.id.is_empty() || !ids.insert(&call.id))
         {
             return (false, has_text);
         }
     }
     (!ids.is_empty() || (has_text && !unfinished_tools), has_text)
-}
-
-fn measure_blocks(blocks: &[ContentBlock]) -> Result<usize> {
-    if blocks.len() > 4096 {
-        return Err(GatewayError::new(
-            ErrorKind::Overloaded,
-            "model returned too many content blocks",
-        ));
-    }
-    let mut bytes = 0_usize;
-    for block in blocks {
-        bytes = bytes.saturating_add(match block {
-            ContentBlock::Text(text) => text.len(),
-            ContentBlock::Thinking {
-                text, signature, ..
-            } => text.len() + signature.as_ref().map_or(0, String::len),
-            ContentBlock::ToolUse(call) => {
-                if call.id.len() > 4096 || call.name.len() > 4096 {
-                    return Err(GatewayError::new(
-                        ErrorKind::Overloaded,
-                        "model tool call identifier exceeds its budget",
-                    ));
-                }
-                document_bytes(&call.arguments)?
-                    + call.name.len()
-                    + call.id.len()
-                    + call.arguments_error.as_ref().map_or(0, String::len)
-            }
-        });
-        if bytes > MAX_STREAM_BYTES {
-            return Err(GatewayError::new(
-                ErrorKind::Overloaded,
-                "model content blocks exceeded the agent budget",
-            ));
-        }
-    }
-    Ok(bytes.saturating_mul(6).saturating_add(blocks.len() * 128))
 }
 
 fn merge_usage(latest: &mut Option<Usage>, stop: &mut Option<String>, usage: Usage) {
@@ -787,9 +713,7 @@ fn has_usage(usage: &Usage) -> bool {
 fn partial(mut blocks: Vec<ContentBlock>, usage: Option<Usage>) -> Generated {
     let mut ids = HashSet::new();
     blocks.retain(|block| match block {
-        ContentBlock::ToolUse(call) => {
-            !call.id.is_empty() && ids.len() < MAX_TOOL_CALLS && ids.insert(call.id.clone())
-        }
+        ContentBlock::ToolUse(call) => !call.id.is_empty() && ids.insert(call.id.clone()),
         _ => true,
     });
     Generated {

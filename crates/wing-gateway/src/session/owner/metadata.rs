@@ -70,6 +70,11 @@ pub(super) fn validate_title(title: &str) -> Result<()> {
 }
 
 pub(super) async fn canonical_workspace(workspace: &str) -> Result<String> {
+    let workspace = workspace.to_owned();
+    super::projection::settle(move || resolve_workspace(&workspace)).await
+}
+
+fn resolve_workspace(workspace: &str) -> Result<String> {
     let path = if workspace == "~" || workspace.starts_with("~/") {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| invalid("cannot expand workspace without a home directory"))?;
@@ -79,11 +84,9 @@ pub(super) async fn canonical_workspace(workspace: &str) -> Result<String> {
     } else {
         PathBuf::from(workspace)
     };
-    let resolved = tokio::fs::canonicalize(path)
-        .await
+    let resolved = std::fs::canonicalize(path)
         .map_err(|err| invalid(format!("invalid workspace path {workspace:?}: {err}")))?;
-    let attrs = tokio::fs::metadata(&resolved)
-        .await
+    let attrs = std::fs::metadata(&resolved)
         .map_err(|err| invalid(format!("invalid workspace path {workspace:?}: {err}")))?;
     if !attrs.is_dir() {
         return Err(invalid(format!(

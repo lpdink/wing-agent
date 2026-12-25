@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -29,8 +29,6 @@ use crate::boundary::{
     storage::{Database, SqliteJob},
 };
 
-pub(super) const QUEUE_CAPACITY: usize = 64;
-const MAIN_QUEUE_WAIT: Duration = Duration::from_secs(1);
 const READ_INTERRUPT_INTERVAL: Duration = Duration::from_millis(10);
 
 type Thread = JoinHandle<Result<()>>;
@@ -38,12 +36,11 @@ type Thread = JoinHandle<Result<()>>;
 struct Work {
     job: SqliteJob,
     reply: oneshot::Sender<Result<()>>,
-    submitted: Instant,
     read_cancel: Option<CancellationToken>,
 }
 
 pub(super) struct Port {
-    tx: mpsc::Sender<Work>,
+    tx: mpsc::UnboundedSender<Work>,
     stop: CancellationToken,
     kind: Kind,
     readiness: DatabaseReadiness,
@@ -70,18 +67,12 @@ impl Database for Port {
         let read_cancel = (self.kind == Kind::UsageReads).then(|| cancel.child_token());
         let _cancel_on_drop = read_cancel.clone().map(CancellationToken::drop_guard);
         self.tx
-            .try_send(Work {
+            .send(Work {
                 job,
                 reply,
-                submitted: Instant::now(),
                 read_cancel,
             })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    GatewayError::new(ErrorKind::Overloaded, "SQLite queue is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => closed(),
-            })?;
+            .map_err(|_| closed())?;
         result.await.map_err(|_| {
             GatewayError::new(
                 ErrorKind::WriteUncertain,
@@ -126,7 +117,7 @@ pub(super) fn start(
     stop: CancellationToken,
     close_order: CloseOrder,
 ) -> Result<(Arc<Port>, Thread, oneshot::Receiver<()>)> {
-    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (tx, rx) = mpsc::unbounded_channel();
     let (ready, started) = oneshot::channel();
     let readiness = DatabaseReadiness {
         ready: Arc::new(AtomicBool::new(false)),
@@ -251,7 +242,7 @@ impl Worker {
 
     fn run(
         &self,
-        mut rx: mpsc::Receiver<Work>,
+        mut rx: mpsc::UnboundedReceiver<Work>,
         ready: oneshot::Sender<()>,
         close_order: CloseOrder,
     ) -> Result<()> {
@@ -276,7 +267,7 @@ impl Worker {
             }
             rx.recv().await
         }) {
-            let result = self.execute(&mut state, work.job, work.submitted, work.read_cancel);
+            let result = self.execute(&mut state, work.job, work.read_cancel);
             if let Err(Err(error)) = work.reply.send(result)
                 && error.kind != ErrorKind::Cancelled
             {
@@ -315,7 +306,6 @@ impl Worker {
         &self,
         state: &mut State,
         job: SqliteJob,
-        submitted: Instant,
         read_cancel: Option<CancellationToken>,
     ) -> Result<()> {
         if self.stop.is_cancelled() {
@@ -327,12 +317,6 @@ impl Worker {
         }
         if let Some(cancel) = &read_cancel {
             check_cancelled(cancel)?;
-        }
-        if self.kind != Kind::Memory && submitted.elapsed() >= MAIN_QUEUE_WAIT {
-            return Err(GatewayError::new(
-                ErrorKind::TimedOut,
-                "SQLite job expired in the queue before it started",
-            ));
         }
         state.execute(self, job, read_cancel)
     }
@@ -378,15 +362,67 @@ impl Worker {
 
 type Joined = Shared<BoxFuture<'static, std::result::Result<(), Arc<GatewayError>>>>;
 
+pub(super) struct MemoryReads {
+    path: PathBuf,
+    jobs: super::super::executor::Jobs,
+}
+
+#[async_trait]
+impl Database for MemoryReads {
+    async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+        if self.jobs.stop.is_cancelled() {
+            return Err(closed());
+        }
+        let path = self.path.clone();
+        let request = cancel.child_token();
+        let _cancel_on_drop = request.clone().drop_guard();
+        let in_sql = request.clone();
+        let stop = self.jobs.stop.clone();
+        self.jobs
+            .run(&request, move || {
+                let mut conn = connection::connect_memory_read(&path)?;
+                let request = in_sql.clone();
+                let shutdown = stop.clone();
+                conn.progress_handler(
+                    1024,
+                    Some(move || request.is_cancelled() || shutdown.is_cancelled()),
+                )
+                .map_err(sqlite_error)?;
+                check_cancelled(&stop)?;
+                check_cancelled(&in_sql)?;
+                let result = run_job(&mut conn, job);
+                if !conn.is_autocommit() {
+                    conn.progress_handler(0, None::<fn() -> bool>)
+                        .map_err(sqlite_error)?;
+                    rollback(&conn)?;
+                    result?;
+                    return Err(GatewayError::new(
+                        ErrorKind::Internal,
+                        "Memory read left an open transaction",
+                    ));
+                }
+                check_cancelled(&stop)?;
+                check_cancelled(&in_sql)?;
+                result
+            })
+            .await
+    }
+}
+
 pub(super) struct Memory {
     path: PathBuf,
     stop: CancellationToken,
     worker: Mutex<Option<(Arc<Port>, Thread)>>,
+    pub(super) reads: Arc<MemoryReads>,
 }
 
 impl Memory {
     pub(super) fn new(path: PathBuf, stop: CancellationToken) -> Self {
         Self {
+            reads: Arc::new(MemoryReads {
+                path: path.clone(),
+                jobs: super::super::executor::Jobs::new(stop.child_token()),
+            }),
             path,
             stop,
             worker: Mutex::new(None),
@@ -424,6 +460,80 @@ impl Database for Memory {
     }
 }
 
+struct OwnerThreads {
+    main: Option<Thread>,
+    reader: Option<Thread>,
+    memory: Option<Thread>,
+}
+
+pub(super) struct Joiner {
+    start: Option<oneshot::Sender<OwnerThreads>>,
+    joined: oneshot::Receiver<Result<()>>,
+    pub(super) main: Option<Thread>,
+    pub(super) reader: Option<Thread>,
+}
+
+impl Joiner {
+    pub(super) fn start() -> Result<Self> {
+        let (start, work) = oneshot::channel::<OwnerThreads>();
+        let (reply, joined) = oneshot::channel();
+        // Reserve the join thread before opening any connections, including under OS exhaustion.
+        thread::Builder::new()
+            .name("wing-sqlite-join".into())
+            .spawn(move || {
+                if let Ok(threads) = work.blocking_recv() {
+                    let reader = threads.reader.map_or(Ok(()), join);
+                    let main = threads.main.map_or(Ok(()), join);
+                    let memory = threads.memory.map_or(Ok(()), join);
+                    if let Err(Err(error)) = reply.send(main.and(reader).and(memory)) {
+                        tracing::error!(%error, "SQLite shutdown failed after its waiter dropped");
+                    }
+                }
+            })
+            .map_err(|error| unavailable("Cannot start SQLite join thread", error))?;
+        Ok(Self {
+            start: Some(start),
+            joined,
+            main: None,
+            reader: None,
+        })
+    }
+
+    fn handoff(&mut self, memory: Option<Thread>) -> Result<()> {
+        if let Some(start) = self.start.take() {
+            start
+                .send(OwnerThreads {
+                    main: self.main.take(),
+                    reader: self.reader.take(),
+                    memory,
+                })
+                .map_err(|_| {
+                    GatewayError::new(
+                        ErrorKind::Internal,
+                        "SQLite join thread exited before receiving owners",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self, memory: Option<Thread>) -> Result<()> {
+        self.handoff(memory)?;
+        (&mut self.joined)
+            .await
+            .map_err(|error| unavailable("SQLite join task failed", error))?
+    }
+}
+
+impl Drop for Joiner {
+    fn drop(&mut self) {
+        // Startup can be abandoned before an Owners value takes over shutdown.
+        if let Err(error) = self.handoff(None) {
+            tracing::error!(%error, "Could not hand off SQLite owners for shutdown");
+        }
+    }
+}
+
 pub(super) struct Owners {
     stop: CancellationToken,
     readiness: DatabaseReadiness,
@@ -434,20 +544,16 @@ impl Owners {
     pub(super) fn new(
         stop: CancellationToken,
         readiness: DatabaseReadiness,
-        main: Thread,
-        reader: Option<Thread>,
+        joiner: Joiner,
         memory: Arc<Memory>,
     ) -> Self {
         let joined = async move {
-            tokio::task::spawn_blocking(move || {
-                let reader = reader.map_or(Ok(()), join);
-                let main = join(main);
-                let memory = memory.take_thread().map_or(Ok(()), join);
-                main.and(reader).and(memory)
-            })
-            .await
-            .map_err(|error| unavailable("SQLite join task failed", error))?
-            .map_err(Arc::new)
+            let memory_reads = memory.reads.jobs.shutdown().await;
+            joiner
+                .finish(memory.take_thread())
+                .await
+                .and(memory_reads)
+                .map_err(Arc::new)
         }
         .boxed()
         .shared();

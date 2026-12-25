@@ -21,15 +21,16 @@ use super::{
     metadata::{now, object, str_field},
 };
 
+#[cfg(test)]
 mod fork;
 mod topology;
-pub(super) use topology::{HISTORY_WORKING_SET, History, HistoryPin};
+use topology::PreparedRow;
+pub(super) use topology::{History, HistoryCut};
 
 pub(super) struct ObservedLog {
     pub(super) storage: Arc<dyn HistoryLog>,
     pub(super) state: Weak<Mutex<State>>,
     pub(super) writer: tokio::sync::Mutex<()>,
-    pub(super) cpu: Arc<tokio::sync::Semaphore>,
     pub(super) generation: super::StorageGeneration,
     pub(super) gate: Arc<super::Gate>,
     pub(super) tracked: Option<StorageHistory>,
@@ -461,45 +462,46 @@ impl ObservedLog {
         if records.is_empty() {
             return Ok(());
         }
-        let (history, request_tip, steer) = {
+        let steer = {
             let state = state.lock().unwrap();
             let accepted = records
                 .iter()
                 .filter(|row| str_field(row, "type") == Some("user_message_accepted"))
                 .filter_map(|row| str_field(row, "origin_request_id"));
-            let steer = state.steering
-                && !state.preparing.is_empty()
-                && accepted.eq(state.preparing.iter().map(String::as_str));
-            (state.history.clone(), state.tip.clone(), steer)
+            state
+                .steer_batch
+                .as_ref()
+                .filter(|_| {
+                    !state.preparing.is_empty()
+                        && accepted.eq(state.preparing.iter().map(String::as_str))
+                })
+                .map(|batch| batch.id)
         };
         let note_rejection = |err: &crate::boundary::GatewayError| {
-            if steer && err.kind != ErrorKind::WriteUncertain {
+            if let Some(id) = steer
+                && err.kind != ErrorKind::WriteUncertain
+            {
                 let mut state = state.lock().unwrap();
-                if state.steering && !state.fenced {
-                    state.steer_rejection = Some((err.kind, err.detail.clone()));
+                if !state.fenced
+                    && let Some(batch) = state.steer_batch.as_mut().filter(|batch| batch.id == id)
+                {
+                    batch.rejection = Some((err.kind, err.detail.clone()));
                 }
             }
         };
-        let cpu = self
-            .cpu
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| error(ErrorKind::Unavailable, "history processing closed"))?;
-        let (storage, mirror, reservation) = tokio::task::spawn_blocking(move || {
-            let _cpu = cpu;
-            let reservation = history.reserve_append(&records, request_tip.as_deref())?;
-            let mirror = records.clone();
-            Ok::<_, crate::boundary::GatewayError>((records, mirror, reservation))
+        let (storage, prepared) = super::projection::settle(move || {
+            let prepared = records
+                .iter()
+                .cloned()
+                .map(PreparedRow::new)
+                .collect::<Vec<_>>();
+            Ok((records, prepared))
         })
-        .await
-        .map_err(|err| {
-            error(
-                ErrorKind::Internal,
-                format!("history batch preparation failed: {err}"),
-            )
-        })?
-        .inspect_err(note_rejection)?;
+        .await?;
+        let mirror = prepared
+            .iter()
+            .map(PreparedRow::document)
+            .collect::<Vec<_>>();
         if mirror
             .iter()
             .any(|row| str_field(row, "sender") == Some("compaction"))
@@ -517,7 +519,7 @@ impl ObservedLog {
         {
             active.finishing = true;
         }
-        let has_input = mirror.iter().any(is_input);
+        let has_input = mirror.iter().any(|row| is_input(row));
         let input_ids: Vec<_> = mirror
             .iter()
             .filter(|row| has_input && str_field(row, "type") == Some("user_message_accepted"))
@@ -561,7 +563,7 @@ impl ObservedLog {
         if let Err(err) = outcome {
             note_rejection(&err);
             // A rejected steer may requeue these inputs for a later physical attempt.
-            if !steer || err.kind == ErrorKind::WriteUncertain {
+            if steer.is_none() || err.kind == ErrorKind::WriteUncertain {
                 for write in wake_writes {
                     write.retain();
                 }
@@ -589,7 +591,7 @@ impl ObservedLog {
         for write in wake_writes {
             write.retain();
         }
-        for record in &mirror {
+        for record in mirror {
             match str_field(record, "role") {
                 Some("assistant" | "tool") => stream_committed = true,
                 _ if is_input(record) => input_committed = true,
@@ -601,10 +603,9 @@ impl ObservedLog {
                 state.asks.shift_remove(id);
             }
         }
-        if let Some(tip) = state.history.commit_append(mirror, reservation) {
+        if let Some(tip) = state.history.commit_append(prepared) {
             state.tip = Some(tip);
         }
-        state.revision = state.revision.wrapping_add(1);
         if stream_committed {
             state.clear_stream();
         }
@@ -639,6 +640,17 @@ fn is_input(record: &Document) -> bool {
 }
 
 impl ObservedLog {
+    pub(super) async fn lock_writer(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(error(ErrorKind::Cancelled, "history request cancelled")),
+            guard = self.writer.lock() => Ok(guard),
+        }
+    }
+
     pub(super) async fn physical_records(
         &self,
         cancel: CancellationToken,
@@ -665,7 +677,7 @@ impl ObservedLog {
                         .as_ref()
                         .ok()
                         .and_then(|record| str_field(record, "uuid"))
-                        .is_some_and(|id| history.visibility_at(row + 1, id) == Some(false));
+                        .is_some_and(|id| history.is_hidden_row(row + 1, id));
                     std::future::ready(!hidden)
                 })
                 .map(|(_, record)| record),

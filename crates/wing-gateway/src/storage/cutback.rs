@@ -165,16 +165,6 @@ pub(super) fn file(path: &Path) -> Result<Option<File>> {
     Ok(None)
 }
 
-fn bounded(file: File, max: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= max,
-        "document exceeds inspection limit"
-    );
-    Ok(bytes)
-}
-
 fn inspect_sessions(root: &Path) -> Result<HashSet<String>> {
     let live = inspect_area(root, false)?;
     let archived = disk::archive_root(root);
@@ -278,9 +268,10 @@ fn inspect_session(path: &Path, id: &str, archived: bool) -> Result<()> {
             _ if name.starts_with('.') => bail!("unrecognized private session entry {name:?}"),
             disk::HISTORY | disk::GZIP => (),
             _ => {
-                let input = file(&child.path())?.context("session entry disappeared")?;
+                let mut input = file(&child.path())?.context("session entry disappeared")?;
                 if name.ends_with(".json") {
-                    let contents = bounded(input, 64 * 1024 * 1024)?;
+                    let mut contents = Vec::new();
+                    input.read_to_end(&mut contents)?;
                     ensure!(
                         json::decode(&contents)?.is_some(),
                         "invalid session document {name:?}"
@@ -309,18 +300,11 @@ fn inspect_history(mut reader: impl BufRead) -> Result<()> {
     let mut number = 0;
     loop {
         line.clear();
-        let read = reader
-            .by_ref()
-            .take(disk::MAX_LINE as u64 + 1)
-            .read_until(b'\n', &mut line)?;
+        let read = reader.read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok(());
         }
         number += 1;
-        ensure!(
-            read <= disk::MAX_LINE,
-            "history line {number} exceeds the inspection limit"
-        );
         ensure!(
             line.iter().all(u8::is_ascii_whitespace) || json::decode(&line)?.is_some(),
             "invalid history line {number}"
@@ -345,10 +329,11 @@ fn inspect_assets(path: &Path, media: bool) -> Result<()> {
 }
 
 fn inspect_core(core: &Path, archived: &HashSet<String>) -> Result<()> {
-    let config = file(&core.join("config.yaml"))?
+    let mut config = file(&core.join("config.yaml"))?
         .context("config.yaml is missing from the selected core")?;
-    let config: serde_yaml_ng::Value =
-        serde_yaml_ng::from_slice(&bounded(config, 8 * 1024 * 1024)?)?;
+    let mut contents = Vec::new();
+    config.read_to_end(&mut contents)?;
+    let config: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&contents)?;
     ensure!(config.is_mapping(), "config.yaml must contain a mapping");
     let main = core.join("wing.db");
     let db = inspect_database(&main)?.context("wing.db is missing from the selected core")?;

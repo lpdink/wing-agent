@@ -14,16 +14,14 @@ use crate::boundary::{
 };
 
 use super::super::{
-    Factory, check_cancel, document_bytes,
+    Factory, check_cancel,
     history::{self, Journal, object},
     stream::transport_retry_fields,
 };
 use super::{
-    AUX_KEY, AUX_WRITE_GUARD, Candidate, CompactionSignal, HistoryOwner, MAX_COMPACT_BYTES,
-    discard_guarded, project, template,
+    AUX_KEY, AUX_WRITE_GUARD, Candidate, CompactionSignal, HistoryOwner, discard_guarded, project,
+    template,
 };
-
-const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct Plan {
     pub(super) snapshot: AgentRequestSnapshot,
@@ -108,7 +106,7 @@ impl Compactor {
         };
         let count = records.len();
         let original = snapshot.prefix.messages.clone();
-        snapshot.prefix.messages = history::compute_bulk(cancel, move || {
+        snapshot.prefix.messages = history::compute(cancel, move || {
             Ok(original[..count + 1]
                 .iter()
                 .cloned()
@@ -180,20 +178,12 @@ impl Compactor {
             )
         })?;
         *final_usage = Some(usage.clone());
-        let (compact_content, format) = history::compute_bulk(cancel, move || {
+        let (compact_content, format) = history::compute(cancel, move || {
             let mut text = String::new();
             let mut attempted = tools;
             for block in blocks {
                 match block {
-                    ContentBlock::Text(part) => {
-                        if text.len().saturating_add(part.len()) > MAX_SUMMARY_BYTES {
-                            return Err(GatewayError::new(
-                                ErrorKind::Overloaded,
-                                "compact summary exceeds its byte budget",
-                            ));
-                        }
-                        text.push_str(&part);
-                    }
+                    ContentBlock::Text(part) => text.push_str(&part),
                     ContentBlock::ToolUse(_) => attempted = true,
                     ContentBlock::Thinking { .. } => {}
                 }
@@ -203,12 +193,6 @@ impl Compactor {
             };
             let (interval, _) = project(&records, None)?;
             let content = template::render(&summary, &interval, &records);
-            if content.len() > MAX_COMPACT_BYTES {
-                return Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "compact node exceeds its byte budget",
-                ));
-            }
             Ok((Some(content), format))
         })
         .await?;
@@ -253,19 +237,14 @@ impl Compactor {
         for (index, field) in USAGE_KEYS.into_iter().enumerate() {
             usage_fields.insert(field.into(), usage.token_count(index).into_value());
         }
-        let mut candidate = Candidate {
+        Ok(Candidate {
             compact_content,
             start_uuid: start,
             end_uuid: end,
             usage: Some(usage_fields),
             timestamp: history::now().format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
             cut: Some(count),
-            memory: None,
-        };
-        if self.mode == "auto" {
-            candidate.reserve_memory()?;
-        }
-        Ok(candidate)
+        })
     }
 
     pub(super) async fn prepare_pending(
@@ -275,21 +254,14 @@ impl Compactor {
     ) -> Result<Candidate> {
         let candidate = self.generate(plan, cancel).await?;
         check_cancel(cancel)?;
-        let (candidate, data) = history::compute_bulk(cancel, move || {
+        let (candidate, data) = history::compute(cancel, move || {
             let data = serde_json::to_value(&candidate).map_err(|error| {
                 GatewayError::new(
                     ErrorKind::Internal,
                     format!("compact candidate encoding failed: {error}"),
                 )
             })?;
-            let data = object(data);
-            if document_bytes(&data)? > 2 * MAX_COMPACT_BYTES {
-                return Err(GatewayError::new(
-                    ErrorKind::Overloaded,
-                    "pending compaction aux exceeds its byte budget",
-                ));
-            }
-            Ok((candidate, data))
+            Ok((candidate, object(data)))
         })
         .await?;
         store_pending(&self.journal, candidate.id(), data, cancel).await?;

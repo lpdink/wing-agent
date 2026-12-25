@@ -30,6 +30,7 @@ pub struct Databases {
     pub main: Arc<dyn Database>,
     pub usage_reads: Arc<dyn Database>,
     pub memory: Arc<dyn Database>,
+    pub memory_reads: Arc<dyn Database>,
     pub shutdown: Arc<dyn Shutdown>,
     readiness: DatabaseReadiness,
 }
@@ -63,6 +64,7 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     check_cancelled(&stop)?;
     let stop = stop.child_token();
     let startup = stop.clone().drop_guard();
+    let mut joiner = worker::Joiner::start()?;
     let path = core.join("wing.db");
     let reader_stop = stop.child_token();
     let reader_closed = CancellationToken::new();
@@ -76,6 +78,7 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
             reader_closed,
         },
     )?;
+    joiner.main = Some(main_thread);
     let readiness = main.database_readiness();
     let memory = Arc::new(worker::Memory::new(
         core.join("memory").join("memory.db"),
@@ -98,20 +101,22 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
             "Usage reads require the main database to be ready",
         ))
     };
-    let (usage_reads, reader_thread, reader_started): (Arc<dyn Database>, _, _) = match reader {
-        Ok((port, thread, started)) => (port, Some(thread), Some(started)),
+    let (usage_reads, reader_started): (Arc<dyn Database>, _) = match reader {
+        Ok((port, thread, started)) => {
+            joiner.reader = Some(thread);
+            (port, Some(started))
+        }
         Err(error) => {
             if readiness.is_ready() && !stop.is_cancelled() {
                 tracing::error!(?error, "SQLite usage owner could not start");
             }
-            (Arc::new(worker::FailedPort(Arc::new(error))), None, None)
+            (Arc::new(worker::FailedPort(Arc::new(error))), None)
         }
     };
     let shutdown = Arc::new(worker::Owners::new(
         stop.clone(),
         readiness.clone(),
-        main_thread,
-        reader_thread,
+        joiner,
         memory.clone(),
     ));
     if let Some(started) = reader_started
@@ -136,6 +141,7 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     Ok(Databases {
         main,
         usage_reads,
+        memory_reads: memory.reads.clone(),
         memory,
         shutdown,
         readiness,

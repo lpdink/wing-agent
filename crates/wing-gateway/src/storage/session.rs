@@ -38,7 +38,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::boundary::storage::{
     ArchiveBudget, FileRef, HistoryLog, MediaReader, SessionFiles, SessionStore, StorageArea,
@@ -49,11 +49,9 @@ use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Resu
 use super::{
     archive,
     disk::{self, GZIP, HISTORY, METADATA},
-    executor::{Jobs, cancelled, overloaded},
+    executor::{Jobs, cancelled},
     scan,
 };
-
-const SESSION_ADMITTED: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct Store {
@@ -65,9 +63,7 @@ pub(super) struct Store {
     history_visibility: Arc<AtomicU64>,
     moves: Arc<NamespaceMoves>,
     move_journal_ready: Arc<AtomicBool>,
-    forks: Arc<Semaphore>,
     archive_index: Arc<AsyncMutex<()>>,
-    index_slots: Arc<Semaphore>,
     namespace: Arc<Namespace>,
 }
 
@@ -76,6 +72,8 @@ struct NamespaceMoves {
     active: AtomicUsize,
     revision: AtomicU64,
     acknowledgments: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    archive_scan_ready: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl NamespaceMoves {
@@ -100,16 +98,15 @@ struct Namespace {
 
 impl Namespace {
     fn order(&self, id: &str) -> Result<Arc<AsyncMutex<()>>> {
-        let key = id.to_lowercase();
         let mut orders = lock(&self.orders)?;
-        if let Some(order) = orders.get(&key).and_then(std::sync::Weak::upgrade) {
+        if let Some(order) = orders.get(id).and_then(std::sync::Weak::upgrade) {
             return Ok(order);
         }
         if orders.len() >= 1024 && orders.len().is_multiple_of(256) {
             orders.retain(|_, order| order.strong_count() > 0);
         }
         let order = Arc::new(AsyncMutex::new(()));
-        orders.insert(key, Arc::downgrade(&order));
+        orders.insert(id.to_owned(), Arc::downgrade(&order));
         Ok(order)
     }
 
@@ -161,7 +158,6 @@ impl Namespace {
 }
 
 struct Lane {
-    queue: Arc<Semaphore>,
     order: Arc<AsyncMutex<()>>,
     data: Mutex<State>,
     metadata_cut: metadata::Slot,
@@ -205,6 +201,7 @@ pub(super) struct State {
     publication: Option<PublicationReceipt>,
     move_sync: bool,
     move_read_checked: bool,
+    archive_revision: u64,
     prepared_move: Option<uuid::Uuid>,
     history_became_visible: bool,
     aborting_move: Option<MoveReceipt>,
@@ -231,23 +228,14 @@ struct Generation {
 struct Memory {
     metadata: Option<Document>,
     log: Vec<Arc<Document>>,
-    log_budget: Option<super::executor::ByteLease>,
-    log_bytes: usize,
     aux: HashMap<String, Document>,
     media: HashMap<String, Bytes>,
     files: HashMap<String, Bytes>,
 }
 
 impl Memory {
-    fn append(&mut self, records: Vec<Document>, jobs: &Jobs) -> Result<()> {
-        let encoded = disk::encode_history(&records, Some(jobs.append_bytes.clone()))?;
-        let bytes = self.log_bytes.saturating_add(encoded.len());
-        self.log_budget
-            .get_or_insert_with(|| super::executor::ByteLease::new(Some(jobs.memory_bytes.clone())))
-            .reserve(bytes)?;
-        self.log_bytes = bytes;
+    fn append(&mut self, records: Vec<Document>) {
         self.log.extend(records.into_iter().map(Arc::new));
-        Ok(())
     }
 }
 
@@ -312,16 +300,13 @@ impl Store {
             history_visibility: Arc::default(),
             moves: Arc::default(),
             move_journal_ready: Arc::default(),
-            forks: Arc::new(Semaphore::new(16)),
             archive_index: Arc::default(),
-            index_slots: Arc::new(Semaphore::new(8)),
         }
     }
 
     pub(super) fn memory_peer(&self) -> Self {
         let mut memory = Self::new(None, self.jobs.clone());
         memory.namespace = self.namespace.clone();
-        memory.forks = self.forks.clone();
         memory
     }
 
@@ -344,23 +329,21 @@ impl Store {
 
     fn lane(&self, id: &str) -> Result<LaneLease> {
         let mut lanes = lock(&self.lanes)?;
-        if !lanes.contains_key(id) && lanes.len() >= 65_536 {
-            return Err(overloaded());
-        }
-        let order = self.namespace.order(id)?;
-        let entry = lanes.entry(id.into()).or_insert_with(|| {
-            let state = State::default();
-            LaneEntry {
-                lane: Arc::new(Lane {
-                    queue: Arc::new(Semaphore::new(SESSION_ADMITTED)),
-                    order,
-                    metadata_cut: state.metadata_cut.clone(),
-                    data: Mutex::new(state),
-                    retained: AtomicBool::default(),
-                }),
-                leases: 0,
+        let entry = match lanes.entry(id.into()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let state = State::default();
+                entry.insert(LaneEntry {
+                    lane: Arc::new(Lane {
+                        order: self.namespace.order(id)?,
+                        metadata_cut: state.metadata_cut.clone(),
+                        data: Mutex::new(state),
+                        retained: AtomicBool::default(),
+                    }),
+                    leases: 0,
+                })
             }
-        });
+        };
         entry.leases += 1;
         Ok(LaneLease {
             lanes: self.lanes.clone(),
@@ -375,14 +358,8 @@ impl Store {
         cancel: &CancellationToken,
         operation: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admission = self.jobs.admit(cancel)?;
+        self.jobs.check(cancel)?;
         let lease = self.lane(id)?;
-        let queued = lease
-            .lane
-            .queue
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| overloaded())?;
         let order = tokio::select! {
             biased;
             _ = self.jobs.stop.cancelled() => return Err(cancelled()),
@@ -391,8 +368,8 @@ impl Store {
         };
         let history_visibility = self.history_visibility.clone();
         self.jobs
-            .accepted(cancel, admission, false, move || {
-                let (_order, _queued) = (order, queued);
+            .run(cancel, move || {
+                let _order = order;
                 let mut state = lock(&lease.lane.data)?;
                 let result = operation(&mut state);
                 if std::mem::take(&mut state.history_became_visible) {
@@ -422,8 +399,43 @@ impl Store {
         };
         let name = id.to_owned();
         let root = root.clone();
-        self.at(id, cancel, move |_| canonical_on_disk(&root, &name))
-            .await
+        self.at(id, cancel, move |state| {
+            canonical_on_disk(&root, &name, state)
+        })
+        .await
+    }
+
+    pub(super) async fn at_lookup<T: Send + 'static>(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+        operation: impl FnOnce(&mut State, &str, bool) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        enum Lookup<T, F> {
+            Done(T),
+            Alias(String, F),
+        }
+        let store = self.clone();
+        let name = id.to_owned();
+        let lookup = self
+            .at(id, cancel, move |state| {
+                let Some(root) = &store.root else {
+                    return operation(state, &name, true).map(Lookup::Done);
+                };
+                match canonical_on_disk(root, &name, state)? {
+                    Some(actual) if actual != name => Ok(Lookup::Alias(actual, operation)),
+                    found => operation(state, &name, found.is_some()).map(Lookup::Done),
+                }
+            })
+            .await?;
+        match lookup {
+            Lookup::Done(result) => Ok(result),
+            Lookup::Alias(id, operation) => {
+                let name = id.clone();
+                self.at(&id, cancel, move |state| operation(state, &name, true))
+                    .await
+            }
+        }
     }
 
     fn stamp(
@@ -560,9 +572,7 @@ impl Store {
         } else {
             None
         };
-        let mut snapshot = scan::Snapshot::open(&path, boundary, area)?
-            .map(|snapshot| snapshot.admit(&self.jobs))
-            .transpose()?;
+        let mut snapshot = scan::Snapshot::open(&path, boundary, area)?;
         if let Some(snapshot) = snapshot.as_mut()
             && area == StorageArea::Live
             && !snapshot.version.compressed
@@ -675,20 +685,40 @@ async fn save_metadata(
     .await
 }
 
-fn canonical_on_disk(root: &Path, id: &str) -> Result<Option<String>> {
-    for parent in [root.to_owned(), disk::archive_root(root)] {
+fn canonical_on_disk(root: &Path, id: &str, state: &State) -> Result<Option<String>> {
+    for (slot, parent) in [root.to_owned(), disk::archive_root(root)]
+        .into_iter()
+        .enumerate()
+    {
         if !disk::optional(fs::symlink_metadata(&parent))?.is_some_and(|info| info.is_dir()) {
             continue;
         }
         let path = parent.join(id);
         if let Some(metadata) = disk::optional(fs::symlink_metadata(&path))? {
             if metadata.is_dir() {
+                if state.entries[slot]
+                    .as_ref()
+                    .is_some_and(|entry| entry.identity == disk::entry_id(&metadata))
+                {
+                    return Ok(Some(id.to_owned()));
+                }
                 return disk::actual_name(&path, &metadata).map(Some);
             }
             if metadata.is_symlink() {
                 return Err(disk::changed(
                     "storage directory is occupied by a symbolic link",
                 ));
+            }
+        }
+    }
+    // A native alias can miss both parents during restore. The journal precedes the rename.
+    let journal = root.join(movement::JOURNAL);
+    if disk::optional(fs::symlink_metadata(&journal))?.is_some_and(|info| info.is_dir()) {
+        let path = journal.join(id);
+        if let Some(info) = disk::optional(fs::symlink_metadata(&path))?.filter(Metadata::is_file) {
+            let actual = disk::actual_name(&path, &info)?;
+            if actual != id {
+                return Ok(Some(actual));
             }
         }
     }
@@ -765,13 +795,18 @@ fn content_on_disk(path: &Path, metadata: Option<&Document>) -> Result<bool> {
 #[async_trait]
 impl SessionStore for Store {
     async fn resolve(&self, id: &str, cancel: &CancellationToken) -> Result<Option<StoredSession>> {
-        let Some(id) = self.canonical(id, cancel).await? else {
+        if !disk::valid_id(id) {
             return Ok(None);
-        };
+        }
         let store = self.clone();
-        let name = id.clone();
-        self.at(&id, cancel, move |state| store.resolved_at(state, &name))
-            .await
+        self.at_lookup(id, cancel, move |state, name, found| {
+            if found {
+                store.resolved_at(state, name)
+            } else {
+                Ok(None)
+            }
+        })
+        .await
     }
 
     async fn claim(&self, id: &str, cancel: &CancellationToken) -> Result<StoredSession> {
@@ -832,19 +867,21 @@ impl SessionStore for Store {
                         return Err(disk::changed("session is owned by memory storage"));
                     }
                     let path = root.join(&name);
-                    store.check_incomplete_publication(state, &name, &path)?;
-                    let mut created = false;
-                    if disk::directory(&path)?.is_none() {
+                    let existing = disk::directory(&path)?;
+                    let created = existing.is_none();
+                    let metadata = if let Some(existing) = existing {
+                        existing
+                    } else {
                         disk::mkdir(&path)?;
-                        created = true;
-                    }
-                    if created || state.entries[0].is_none() {
-                        disk::sync_directory(root).map_err(write_uncertain)?;
-                    }
-                    let metadata = fs::symlink_metadata(&path).map_err(disk::io)?;
+                        disk::directory(&path)?.ok_or_else(missing)?
+                    };
                     let actual = disk::actual_name(&path, &metadata)?;
                     if actual != name {
                         return Ok(Claimed::Alias(actual));
+                    }
+                    store.check_incomplete_publication(state, &name, &path)?;
+                    if created || state.entries[0].is_none() {
+                        disk::sync_directory(root).map_err(write_uncertain)?;
                     }
                     store.clean_private_writes(state, &path, StorageArea::Live);
                     Ok(Claimed::Session(store.stamp(
@@ -1000,8 +1037,6 @@ impl HistoryLog for Log {
                     path.map(|path| scan::Snapshot::open(path, state.confirmed, cap.area))
                         .transpose()?
                         .flatten()
-                        .map(|snapshot| snapshot.admit(&cap.store.jobs))
-                        .transpose()?
                 } else {
                     cap.store.history_snapshot(state, &cap.id, cap.area)?
                 };
@@ -1025,19 +1060,16 @@ impl HistoryLog for Log {
 
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
         let staging = self.cap.staging;
-        let jobs = self.cap.store.jobs.clone();
-        let admission = jobs.charge_history(&records, cancel).await?;
         self.write(cancel, move |state, path| {
-            let _bytes = admission;
             if records.is_empty() {
                 return Ok(());
             }
-            for record in &records {
-                super::json::check_depth(record)?;
-            }
             if let Some(path) = path {
+                for record in &records {
+                    super::json::check_depth(record)?;
+                }
                 append::check_writable(state, Some(path))?;
-                let bytes = disk::encode_history(&records, Some(jobs.append_bytes.clone()))?;
+                let bytes = disk::encode_history(&records)?;
                 let session_path = path;
                 let path = path.join(HISTORY);
                 if !staging || state.stage.is_none() {
@@ -1052,7 +1084,7 @@ impl HistoryLog for Log {
                     disk::append(&mut file, &bytes, &mut state.confirmed)?;
                 }
             } else {
-                state.memory.append(records, &jobs)?;
+                state.memory.append(records);
             }
             Ok(())
         })

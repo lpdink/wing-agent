@@ -175,6 +175,21 @@ pub(super) fn connect_usage_reads(path: &Path, timeout: Duration) -> Result<Conn
     }
     conn.busy_timeout(Kind::UsageReads.busy_timeout())
         .map_err(sqlite_error)?;
+    set_read_only(&conn)?;
+    Ok(conn)
+}
+
+pub(super) fn connect_memory_read(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
+    conn.busy_timeout(MEMORY_BUSY).map_err(sqlite_error)?;
+    set_read_only(&conn)?;
+    Ok(conn)
+}
+
+fn set_read_only(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "query_only", true)
         .map_err(sqlite_error)?;
     conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -190,8 +205,7 @@ pub(super) fn connect_usage_reads(path: &Path, timeout: Duration) -> Result<Conn
         } if !pragma_name.eq_ignore_ascii_case("wal_checkpoint") => Authorization::Allow,
         _ => Authorization::Deny,
     }))
-    .map_err(sqlite_error)?;
-    Ok(conn)
+    .map_err(sqlite_error)
 }
 
 fn checked_version(conn: &Connection) -> Result<i64> {

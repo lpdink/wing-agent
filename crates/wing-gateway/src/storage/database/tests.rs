@@ -12,13 +12,14 @@ use rusqlite::{
 use tempfile::TempDir;
 use tokio::{sync::oneshot, time::timeout};
 
-use super::{Databases, open, reclaim_main, sqlite_error, transaction, worker::QUEUE_CAPACITY};
+use super::{Databases, open, reclaim_main, sqlite_error, transaction};
 use crate::boundary::{CancellationToken, ErrorKind, Result, storage::Database};
 
 #[path = "seams.rs"]
 mod seams;
 
 const DEADLINE: Duration = Duration::from_secs(10);
+const QUEUED_JOBS: usize = 72;
 
 async fn test_db() -> (TempDir, Databases) {
     let dir = tempfile::tempdir().unwrap();
@@ -590,7 +591,7 @@ async fn accepted_jobs_drain_in_fifo_order_even_if_callers_disappear() {
     assert!(poll!(&mut first).is_pending());
     timeout(DEADLINE, inside).await.unwrap().unwrap();
     let mut queued = Vec::new();
-    for id in 0..QUEUE_CAPACITY {
+    for id in 0..QUEUED_JOBS {
         let mut next = db.main.execute(
             Box::new(move |conn| {
                 conn.execute("INSERT INTO jobs(payload) VALUES (?)", [id as i64])
@@ -602,13 +603,6 @@ async fn accepted_jobs_drain_in_fifo_order_even_if_callers_disappear() {
         assert!(poll!(&mut next).is_pending());
         queued.push(next);
     }
-    assert_eq!(
-        sql(&*db.main, "INSERT INTO jobs(payload) VALUES (999)")
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
     assert_eq!(integer(&*db.memory, "PRAGMA user_version").await, 0);
     cancel.cancel();
     assert_eq!(
@@ -627,7 +621,7 @@ async fn accepted_jobs_drain_in_fifo_order_even_if_callers_disappear() {
     }
     assert_eq!(
         integer(&*db.main, "SELECT count(*) FROM jobs").await,
-        QUEUE_CAPACITY as i64 + 1
+        QUEUED_JOBS as i64 + 1
     );
     stop.cancel();
     assert_eq!(
@@ -650,7 +644,7 @@ async fn accepted_jobs_drain_in_fifo_order_even_if_callers_disappear() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(observed, (-1..QUEUE_CAPACITY as i64).collect::<Vec<_>>());
+    assert_eq!(observed, (-1..QUEUED_JOBS as i64).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -807,15 +801,17 @@ async fn shutdown_surfaces_owner_panic_after_joining_both_threads() {
     );
     assert!(poll!(&mut memory_job).is_pending());
     timeout(DEADLINE, inside).await.unwrap().unwrap();
-    let failed = std::thread::spawn(|| panic!("SQLite thread exited unexpectedly"));
+    let mut joiner = super::worker::Joiner::start().unwrap();
+    joiner.main = Some(std::thread::spawn(|| {
+        panic!("SQLite thread exited unexpectedly")
+    }));
     let owners = super::worker::Owners::new(
         stop.clone(),
         super::DatabaseReadiness {
             ready: Default::default(),
             stop: stop.clone(),
         },
-        failed,
-        None,
+        joiner,
         memory.clone(),
     );
     let mut shutdown = owners.shutdown();
@@ -899,16 +895,20 @@ async fn transaction_blocks_later_statements_after_rollback_or_aborted_statement
 }
 
 #[tokio::test]
-async fn queued_job_expires_before_sql_while_writer_is_occupied() {
-    let (_dir, db) = test_db().await;
+async fn queued_jobs_execute_after_a_real_sqlite_busy_wait() {
+    let (dir, db) = test_db().await;
+    let external = Connection::open(dir.path().join("wing.db")).unwrap();
+    external.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (entered, inside) = oneshot::channel();
     let (release, wait) = oneshot::channel();
     let cancel = CancellationToken::new();
     let mut running = db.main.execute(
-        Box::new(move |_| {
+        Box::new(move |conn| {
+            conn.busy_timeout(Duration::from_millis(1100))
+                .map_err(sqlite_error)?;
             entered.send(()).unwrap();
             wait.blocking_recv().unwrap();
-            Ok(())
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(sqlite_error)
         }),
         &cancel,
     );
@@ -916,24 +916,21 @@ async fn queued_job_expires_before_sql_while_writer_is_occupied() {
     timeout(DEADLINE, inside).await.unwrap().unwrap();
     let mut queued = db.main.execute(
         Box::new(|conn| {
-            conn.execute_batch("CREATE TABLE expired(x)")
+            conn.query_row("SELECT 17", [], |row| row.get::<_, i64>(0))
+                .map(|value| assert_eq!(value, 17))
                 .map_err(sqlite_error)
         }),
         &cancel,
     );
     assert!(poll!(&mut queued).is_pending());
-    tokio::time::sleep(Duration::from_millis(1050)).await;
     release.send(()).unwrap();
-    running.await.unwrap();
-    assert_eq!(queued.await.unwrap_err().kind, ErrorKind::TimedOut);
-    assert_eq!(
-        integer(
-            &*db.main,
-            "SELECT count(*) FROM sqlite_schema WHERE name='expired'"
-        )
-        .await,
-        0
-    );
+    let error = timeout(DEADLINE, running).await.unwrap().unwrap_err();
+    assert!(super::is_busy(
+        error.source.as_ref().unwrap().downcast_ref().unwrap()
+    ));
+    timeout(DEADLINE, queued).await.unwrap().unwrap();
+    external.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(integer(&*db.main, "PRAGMA busy_timeout").await, 5000);
     db.shutdown.shutdown().await.unwrap();
 }
 
@@ -1022,4 +1019,127 @@ async fn reclaim_shrinks_main_at_non_utf8_path() {
         1
     );
     db.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_reads_take_separate_snapshots_while_the_writer_waits() {
+    let (dir, db) = test_db().await;
+    sql(
+        &*db.memory,
+        "PRAGMA journal_mode=WAL; CREATE TABLE notes(value INTEGER); INSERT INTO notes VALUES (1)",
+    )
+    .await
+    .unwrap();
+    let other = Connection::open(dir.path().join("memory/memory.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (entered, started) = oneshot::channel();
+    let cancel = CancellationToken::new();
+    let mut writing = db.memory.execute(
+        Box::new(|conn| {
+            entered.send(()).unwrap();
+            conn.execute_batch("INSERT INTO notes VALUES (2)")
+                .map_err(sqlite_error)
+        }),
+        &cancel,
+    );
+    assert!(poll!(&mut writing).is_pending());
+    timeout(DEADLINE, started).await.unwrap().unwrap();
+    let readers: Vec<_> = (0..34)
+        .map(|_| {
+            read(&*db.memory_reads, |conn| {
+                conn.query_row("SELECT sum(value) FROM notes", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+        })
+        .collect();
+    for observed in timeout(
+        Duration::from_secs(3),
+        futures_util::future::join_all(readers),
+    )
+    .await
+    .unwrap()
+    {
+        assert_eq!(observed.unwrap(), 1);
+    }
+    assert!(poll!(&mut writing).is_pending());
+    assert!(
+        sql(&*db.memory_reads, "INSERT INTO notes VALUES (99)")
+            .await
+            .is_err()
+    );
+    let interrupted = CancellationToken::new();
+    interrupted.cancel();
+    assert_eq!(
+        db.memory_reads
+            .execute(Box::new(|_| panic!("cancelled read ran")), &interrupted)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+    other.execute_batch("COMMIT").unwrap();
+    timeout(DEADLINE, writing).await.unwrap().unwrap();
+    assert_eq!(
+        integer(&*db.memory_reads, "SELECT sum(value) FROM notes").await,
+        3
+    );
+    db.shutdown.shutdown().await.unwrap();
+    assert_eq!(
+        sql(&*db.memory_reads, "SELECT 1").await.unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_join_thread_start_failure_keeps_the_os_error() {
+    const CHILD: &str = "WING_SQLITE_JOIN_EAGAIN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let uid_map = fs::read_to_string("/proc/self/uid_map").unwrap();
+        let initial_root =
+            unsafe { libc::getuid() == 0 } && uid_map.split_whitespace().take(2).eq(["0", "0"]);
+        if initial_root {
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::database::tests::sqlite_join_thread_start_failure_keeps_the_os_error",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut previous = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut previous) },
+        0
+    );
+    let blocked = libc::rlimit {
+        rlim_cur: 0,
+        ..previous
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &blocked) }, 0);
+    let result = super::worker::Joiner::start();
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &previous) }, 0);
+    let error = result.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(error.detail, "Cannot start SQLite join thread");
+    assert_eq!(
+        error
+            .source
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    eprintln!("SQLite join thread startup preserved native EAGAIN");
 }

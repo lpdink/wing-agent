@@ -62,10 +62,47 @@ struct Faults {
     commit_then_uncertain: AtomicBool,
     fail_interrupted: AtomicBool,
     slow_append: Mutex<Option<String>>,
+    open_gates: GateMap,
+    record_gates: GateMap,
     slow_save: Mutex<Option<String>>,
     slow_archive: AtomicBool,
     entered: Notify,
     release: Notify,
+}
+
+type GateMap = Mutex<std::collections::HashMap<String, TestGate>>;
+
+struct TestGate {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<Result<()>>,
+}
+
+impl TestGate {
+    async fn hold(gates: &GateMap, id: &str, cancel: &CancellationToken) -> Result<()> {
+        let gate = gates.lock().unwrap().remove(id);
+        if let Some(Self { entered, release }) = gate {
+            entered.send(()).unwrap();
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(error(ErrorKind::Cancelled, "held operation cancelled")),
+                result = release => result.unwrap()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn install(gates: &GateMap, id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<Result<()>>) {
+        let (entered, reached) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        gates.lock().unwrap().insert(
+            id.into(),
+            Self {
+                entered,
+                release: wait,
+            },
+        );
+        (reached, release)
+    }
 }
 
 struct Files(PathBuf);
@@ -116,7 +153,9 @@ struct DiskLog {
 
 #[async_trait]
 impl HistoryLog for DiskLog {
-    async fn records(&self, _: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+        let id = self.dir.file_name().unwrap().to_str().unwrap();
+        TestGate::hold(&self.faults.record_gates, id, &cancel).await?;
         let content = match tokio::fs::read_to_string(self.dir.join("history.jsonl")).await {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -381,8 +420,9 @@ impl SessionStore for Store {
     async fn open_log(
         &self,
         session: &StoredSession,
-        _: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<Arc<dyn HistoryLog>> {
+        TestGate::hold(&self.faults.open_gates, &session.id, cancel).await?;
         Ok(Arc::new(DiskLog {
             dir: self.path(&session.id, session.area),
             faults: self.faults.clone(),
@@ -514,12 +554,16 @@ struct Factory {
     opens: AtomicUsize,
     closes: Arc<AtomicUsize>,
     panic_at_close: Mutex<Option<String>>,
+    aside_gates: GateMap,
+    close_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    emit_aside_done: AtomicBool,
 }
 struct TestAgent {
     owned: AgentSession,
     control: Arc<Control>,
     closes: Arc<AtomicUsize>,
     panic_at_close: bool,
+    close_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 struct Control {
     settings: Mutex<AgentSettings>,
@@ -541,13 +585,28 @@ impl AgentFactory for Factory {
             control,
             closes: self.closes.clone(),
             panic_at_close,
+            close_barrier: self.close_barrier.lock().unwrap().clone(),
         }))
     }
     async fn aside(&self, request: AsideRequest, cancel: CancellationToken) -> Result<Document> {
+        TestGate::hold(&self.aside_gates, &request.context.request_id, &cancel).await?;
         if cancel.is_cancelled() {
             return Err(error(ErrorKind::Cancelled, "cancelled"));
         }
-        Ok(object(json!({"content":request.question})))
+        let result = object(json!({"content":request.question}));
+        if self.emit_aside_done.load(Ordering::Relaxed) {
+            request.events.publish(
+                Audience::Session,
+                event(
+                    &request.context.session_id,
+                    &request.context.request_id,
+                    "aside_done",
+                    result.clone(),
+                    false,
+                ),
+            )?;
+        }
+        Ok(result)
     }
 }
 #[async_trait]
@@ -718,9 +777,43 @@ impl Agent for TestAgent {
         Ok(object(json!({"original_tokens":7,"compressed_tokens":3})))
     }
     async fn close(self: Box<Self>) -> Result<()> {
+        if let Some(barrier) = &self.close_barrier {
+            barrier.wait().await;
+        }
         self.closes.fetch_add(1, Ordering::Relaxed);
         assert!(!self.panic_at_close, "injected close panic");
         Ok(())
+    }
+}
+
+pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(8), future)
+        .await
+        .unwrap()
+}
+
+pub(super) struct BlockingGate {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl BlockingGate {
+    pub(super) fn new() -> (Self, oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, observed) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered,
+                release: held,
+            },
+            observed,
+            release,
+        )
+    }
+
+    pub(super) fn wait(self) {
+        self.entered.send(()).unwrap();
+        self.release.recv_timeout(Duration::from_secs(8)).unwrap();
     }
 }
 
@@ -749,6 +842,10 @@ impl Fixture {
             cancel: CancellationToken::new(),
         }
     }
+    pub(super) fn emit_aside_done(&self) {
+        self.factory.emit_aside_done.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn sessions(&self) -> Arc<Sessions> {
         self.sessions_with_wake(self.wake.clone())
     }
@@ -1043,36 +1140,20 @@ async fn ask_steer_backlog_interrupt_and_dropped_ids() {
         .await
         .unwrap();
     take(&mut watch, "ask").await;
-    for index in 0..64 {
-        f.send(
-            &sessions,
-            "ask-session",
-            &format!("queued-{index}"),
-            "queued",
-        )
-        .await
-        .unwrap();
+    let queued: Vec<_> = (0..66).map(|index| format!("queued-{index}")).collect();
+    for id in &queued {
+        f.send(&sessions, "ask-session", id, "queued")
+            .await
+            .unwrap();
+        assert_eq!(take(&mut watch, "delivered").await.request_id, *id);
         assert_eq!(
             take(&mut watch, "user_message_queued").await.request_id,
-            format!("queued-{index}")
+            *id
         );
     }
-    assert_eq!(
-        f.send(&sessions, "ask-session", "overflow", "queued")
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::Overloaded
-    );
     sessions.interrupt("ask-session", &f.cancel).await.unwrap();
     let interrupted = take(&mut watch, "interrupted").await;
-    assert_eq!(
-        interrupted.fields["dropped_request_ids"]
-            .as_array()
-            .unwrap()
-            .len(),
-        64
-    );
+    assert_eq!(interrupted.fields["dropped_request_ids"], json!(queued));
     assert_eq!(
         sessions
             .status("ask-session", &f.cancel)
@@ -1167,7 +1248,7 @@ async fn write_failure_retries_and_unknown_append_is_fenced() {
 }
 
 #[tokio::test]
-async fn backpressure_and_drop_detach_only_the_affected_subscriptions() {
+async fn slow_subscription_retains_order_and_drop_detaches_only_that_subscription() {
     let f = Fixture::new();
     let sessions = f.sessions();
     f.create(&sessions, "stream").await;
@@ -1189,10 +1270,11 @@ async fn backpressure_and_drop_detach_only_the_affected_subscriptions() {
         );
         assert_eq!(take(&mut healthy, "text").await.fields["index"], index);
     }
-    assert_eq!(
-        slow.events.next().await.unwrap().unwrap_err().kind,
-        ErrorKind::Lagged
-    );
+    for index in 0..160 {
+        assert_eq!(take(&mut slow, "text").await.fields["index"], index);
+    }
+    assert!(futures_util::poll!(slow.events.next()).is_pending());
+    drop(slow);
     assert_eq!(
         sessions
             .release("stream", &f.cancel)
@@ -1585,15 +1667,17 @@ async fn stream_cut_keeps_pending_tool_arguments_and_filters_only_live_events() 
         ErrorKind::Conflict
     );
     drop(quiet);
-    publish("text", object(json!({"content":"x".repeat(4*1024*1024)}))).unwrap();
-    assert_eq!(
-        sessions
-            .subscribe(watch(None), f.cancel.child_token())
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        ErrorKind::Overloaded
+    let long = "x".repeat(4 * 1024 * 1024);
+    publish("text", object(json!({"content":long}))).unwrap();
+    publish("text", object(json!({"content":"tail"}))).unwrap();
+    let mut replay = sessions
+        .subscribe(watch(None), f.cancel.child_token())
+        .await
+        .unwrap();
+    let full = take(&mut replay, "sync_session").await;
+    assert!(
+        full.fields["uncommitted"]["content"].as_str()
+            == Some(&format!("partial included{long}tail"))
     );
     sessions.shutdown().await.unwrap();
 }
@@ -2167,4 +2251,222 @@ async fn archive_sweep_only_reopens_manual_prepared_moves_without_a_freeze() {
             .is_none()
     );
     disk.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_open_allows_a_fifth_session_while_four_are_in_storage() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    for id in ["cold-a", "cold-b", "cold-c", "cold-d", "cold-peer"] {
+        f.create(&sessions, id).await;
+        assert!(sessions.release(id, &f.cancel).await.unwrap().0);
+        let history = f.store.path(id, StorageArea::Live).join("history.jsonl");
+        tokio::fs::write(
+            history,
+            format!("{}\n", json!({"role":"user","uuid":"seed","content":id})),
+        )
+        .await
+        .unwrap();
+    }
+    let mut held = Vec::new();
+    for id in ["cold-a", "cold-b", "cold-c", "cold-d"] {
+        let (in_storage, release) = TestGate::install(&f.store.faults.open_gates, id);
+        let cancel = f.cancel.child_token();
+        let request = cancel.clone();
+        let owner = sessions.clone();
+        let open = tokio::spawn(async move { owner.resume(id, None, &request).await });
+        tokio::time::timeout(Duration::from_secs(5), in_storage)
+            .await
+            .unwrap()
+            .unwrap();
+        held.push((id, cancel, release, open));
+    }
+    let gateway = composed::wire::Gateway::start(&sessions).await;
+    let (status, reply) = gateway
+        .post("resume", json!({"session_id":"cold-peer"}), "caller")
+        .await;
+    assert!(status.is_success(), "{status} {reply}");
+    assert_eq!(reply["session_id"], "cold-peer");
+    assert_eq!(
+        sessions.get("cold-peer", &f.cancel).await.unwrap()["messages"][0]["content"],
+        "cold-peer"
+    );
+    assert!(
+        held.iter()
+            .all(|(id, _, _, open)| !open.is_finished() && sessions.core.live(id).is_none())
+    );
+    let (id, cancel, _release, open) = held.remove(0);
+    let mut archive = Box::pin(sessions.set_archived(id, true, &f.cancel));
+    assert!(futures_util::poll!(&mut archive).is_pending());
+    assert!(!f.store.path(id, StorageArea::Archived).exists());
+    cancel.cancel();
+    assert_eq!(
+        open.await.unwrap().err().unwrap().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(archive.await.unwrap()["changed"], true);
+    assert_eq!(
+        sessions
+            .resume(id, None, &f.cancel)
+            .await
+            .err()
+            .unwrap()
+            .kind,
+        ErrorKind::SessionArchived
+    );
+    assert_eq!(
+        sessions.set_archived(id, false, &f.cancel).await.unwrap()["changed"],
+        true
+    );
+    assert_eq!(
+        sessions
+            .resume(id, None, &f.cancel)
+            .await
+            .unwrap()
+            .session_id,
+        id
+    );
+    let (id, _, release, open) = held.remove(0);
+    release
+        .send(Err(error(ErrorKind::Unavailable, "injected open failure")))
+        .unwrap();
+    let failure = open.await.unwrap().err().unwrap();
+    assert_eq!(
+        (failure.kind, failure.detail.as_str()),
+        (ErrorKind::Unavailable, "injected open failure")
+    );
+    assert!(sessions.core.live(id).is_none());
+    for (id, _, release, open) in held {
+        release.send(Ok(())).unwrap();
+        assert_eq!(open.await.unwrap().unwrap().session_id, id);
+        assert!(sessions.core.live(id).is_some());
+    }
+    gateway.end().await;
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_allows_a_fifth_source_while_four_confirmed_prefix_reads_are_held() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    let ids = ["fork-a", "fork-b", "fork-c", "fork-d", "fork-peer"];
+    for id in ids {
+        f.create(&sessions, id).await;
+        let live = sessions.core.live(id).unwrap();
+        live.log
+            .append(
+                vec![object(json!({"role":"user","uuid":"seed","content":id}))],
+                &f.cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let mut held = Vec::new();
+    for id in &ids[..4] {
+        let (entered, release) = TestGate::install(&f.store.faults.record_gates, id);
+        let (owner, id, cancel) = (sessions.clone(), *id, f.cancel.child_token());
+        let request = cancel.clone();
+        let fork = tokio::spawn(async move { owner.fork(id, "current", &request).await });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        held.push((id, cancel, release, fork));
+    }
+    let gateway = composed::wire::Gateway::start(&sessions).await;
+    let (status, reply) = gateway
+        .post(
+            "fork",
+            json!({"source_session_id":"fork-peer","target_uuid":"current"}),
+            "caller",
+        )
+        .await;
+    assert!(status.is_success(), "{status} {reply}");
+    let child = reply["session_id"].as_str().unwrap();
+    assert_eq!(
+        sessions.get(child, &f.cancel).await.unwrap()["messages"][0]["content"],
+        "fork-peer"
+    );
+    assert!(held.iter().all(|(_, _, _, fork)| !fork.is_finished()));
+    let (_, cancel, _release, fork) = held.remove(0);
+    cancel.cancel();
+    assert_eq!(fork.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+    for (id, _, release, fork) in held {
+        release.send(Ok(())).unwrap();
+        let (child, _) = fork.await.unwrap().unwrap();
+        assert_eq!(
+            sessions.get(&child, &f.cancel).await.unwrap()["messages"][0]["content"],
+            id
+        );
+    }
+    let stored = f
+        .store
+        .summaries(StorageArea::Live, f.cancel.child_token())
+        .await
+        .unwrap();
+    let rows = stored.collect::<Vec<_>>().await;
+    assert!(rows.iter().all(Result::is_ok));
+    assert_eq!(rows.len(), 9);
+    gateway.end().await;
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ninth_aside_completes_while_eight_in_the_same_session_are_held() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    f.create(&sessions, "asides").await;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        let id = format!("aside-{i}");
+        let (entered, release) = TestGate::install(&f.factory.aside_gates, &id);
+        let owner = sessions.clone();
+        let request = context("asides", &id);
+        let cancel = f.cancel.child_token();
+        let job = tokio::spawn(async move { owner.aside(request, id, cancel).await });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        held.push((release, job));
+    }
+    let gateway = composed::wire::Gateway::start(&sessions).await;
+    let (status, reply) = gateway
+        .post(
+            "aside",
+            json!({"session_id":"asides","request_id":"aside-peer","content":"ninth aside"}),
+            "caller",
+        )
+        .await;
+    assert!(status.is_success(), "{status} {reply}");
+    assert_eq!(reply["content"], "ninth aside");
+    assert!(held.iter().all(|(_, job)| !job.is_finished()));
+    for (i, (release, job)) in held.into_iter().enumerate() {
+        release.send(Ok(())).unwrap();
+        assert_eq!(job.await.unwrap().unwrap()["content"], format!("aside-{i}"));
+    }
+    assert!(
+        sessions.get("asides", &f.cancel).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    gateway.end().await;
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_starts_all_session_closes_before_waiting_for_any_one() {
+    let f = Fixture::new();
+    let sessions = f.sessions();
+    *f.factory.close_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(18)));
+    for index in 0..18 {
+        f.create(&sessions, &format!("close-{index}")).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), sessions.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.factory.closes.load(Ordering::Relaxed), 18);
+    assert!(sessions.core.live.lock().unwrap().is_empty());
 }
