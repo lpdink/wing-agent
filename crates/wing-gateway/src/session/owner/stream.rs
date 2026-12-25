@@ -173,6 +173,8 @@ pub(super) struct Route<T> {
     order: Arc<SocketOrder>,
     registry: Arc<dyn ConnectionRegistry>,
     active: bool,
+    binding_order: Option<u64>,
+    binding_cancel: Option<CancellationToken>,
     handoff: Option<Arc<ReplayHandoff<T>>>,
     staged: Vec<Weak<Staged<T>>>,
     eligibility: ReplayEligibility,
@@ -184,14 +186,20 @@ impl<T> Route<T> {
         order: Arc<SocketOrder>,
         registry: Arc<dyn ConnectionRegistry>,
     ) -> Self {
+        let binding = crate::session::http::SOCKET_REBIND
+            .try_with(|cut| *cut)
+            .ok();
+        let handoff = binding
+            .filter(|(_, replay)| *replay)
+            .map(|_| Arc::new(ReplayHandoff::new(order.clone())));
         Self {
             key,
-            order: order.clone(),
+            order,
             registry,
             active: false,
-            handoff: crate::session::http::SOCKET_REPLAY
-                .try_with(|replay| replay.then(|| Arc::new(ReplayHandoff::new(order.clone()))))
-                .unwrap_or_default(),
+            binding_order: binding.map(|(order, _)| order),
+            binding_cancel: None,
+            handoff,
             staged: Vec::new(),
             eligibility: ReplayEligibility::default(),
         }
@@ -208,6 +216,7 @@ impl<T> Route<T> {
     fn active(&mut self, eligibility: ReplayEligibility) -> PublicationTurn {
         self.eligibility = eligibility;
         self.active = true;
+        self.binding_cancel = None;
         self.order.reserve()
     }
 }
@@ -550,7 +559,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
         &self,
         filter: F,
         cancel: CancellationToken,
-        route: Option<Route<T>>,
+        mut route: Option<Route<T>>,
     ) -> Result<SelectedStream<T::Output>> {
         let mut members = self.members.lock().unwrap();
         if self.closed.load(Ordering::Relaxed) {
@@ -559,18 +568,36 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                 "session subscription source closed",
             ));
         }
-        if let Some(route) = &route {
+        if let Some(route) = &mut route {
+            let competes = |previous: &Route<T>| {
+                !previous.active
+                    && previous.key == route.key
+                    && (previous.handoff.is_some() || route.handoff.is_some())
+            };
+            if members.values().any(|member| {
+                !member.cancel.is_cancelled()
+                    && member.route.as_ref().is_some_and(|previous| {
+                        competes(previous) && previous.binding_order > route.binding_order
+                    })
+            }) {
+                return Err(error(
+                    ErrorKind::Conflict,
+                    "session subscription superseded",
+                ));
+            }
             members.retain(|_, previous| {
-                if let Some(previous_route) = &previous.route
-                    && !previous_route.active
-                    && previous_route.key == route.key
-                    && (previous_route.handoff.is_some() || route.handoff.is_some())
+                if let Some(previous_route) =
+                    previous.route.as_ref().filter(|route| competes(route))
                 {
+                    if let Some(request) = &previous_route.binding_cancel {
+                        request.cancel();
+                    }
                     previous.cancel.cancel();
                     return false;
                 }
                 true
             });
+            route.binding_cancel = Some(cancel.clone());
         }
         let cancel = cancel.child_token();
         let lifetime = cancel.clone().drop_guard();

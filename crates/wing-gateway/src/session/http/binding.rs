@@ -192,6 +192,10 @@ async fn retire_active(bindings: Weak<Bindings>, canonical: String, active: Acti
 }
 
 impl Change {
+    pub(super) fn order(&self) -> u64 {
+        self.order
+    }
+
     pub(super) fn apply(
         self,
         canonical: &str,

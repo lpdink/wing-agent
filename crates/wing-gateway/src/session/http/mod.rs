@@ -16,7 +16,7 @@ pub(crate) mod history_wire;
 mod list;
 pub(crate) mod replay;
 mod routes;
-pub(crate) use routes::SOCKET_REPLAY;
+pub(crate) use routes::SOCKET_REBIND;
 mod wire;
 
 #[cfg(test)]

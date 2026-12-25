@@ -118,7 +118,7 @@ pub(super) async fn send(
 }
 
 tokio::task_local! {
-    pub(crate) static SOCKET_REPLAY: bool;
+    pub(crate) static SOCKET_REBIND: (u64, bool);
 }
 
 pub(super) async fn subscribe(
@@ -155,7 +155,7 @@ pub(super) async fn subscribe(
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-        result = SOCKET_REPLAY.scope(replay, state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.clone(), private_assistant, stream_cancel.clone())) => result.map_err(HttpError::missing_session)?,
+        result = SOCKET_REBIND.scope((change.order(), replay), state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.clone(), private_assistant, stream_cancel.clone())) => result.map_err(HttpError::missing_session)?,
     };
     let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
     for expected in [
