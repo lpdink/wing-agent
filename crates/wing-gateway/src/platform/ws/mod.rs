@@ -224,12 +224,12 @@ pub(crate) fn downstream_handshake_rejection(request: &Request) -> Option<Respon
         || !headers
             .get_all(header::UPGRADE)
             .iter()
-            .last()
+            .next_back()
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
         || !headers
             .get_all(header::CONNECTION)
             .iter()
-            .last()
+            .next_back()
             .is_some_and(|value| {
                 value
                     .as_bytes()
