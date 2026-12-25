@@ -5,7 +5,7 @@ use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::boundary::{
-    services::{WakeEvents, WakeSignal},
+    services::{WakeEvents, WakeSessions, WakeSignal},
     storage::{Database, SqliteJob},
 };
 
@@ -222,4 +222,201 @@ async fn deferred_source_blocks_younger_asks_but_not_independent_sources() {
             .number,
         2
     );
+}
+
+#[tokio::test]
+async fn cross_source_asks_order_only_targets_shared_with_the_older_signal() {
+    let (_dir, db) = empty_db().await;
+    db.sql("INSERT INTO wake_trigger(id,kind,target_session_id,source_session_id,on_events,remaining_done,created_at_ms)
+            VALUES(1,'session','target','source','ask',1,1),
+                  (2,'session','target','leaf','ask',1,1),
+                  (3,'session','cold','leaf','ask',1,1)").await;
+    let reader = Arc::new(HeldSubscriberRead {
+        db: db.clone(),
+        reads: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+    });
+    let wake = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
+    wake.bind_reads(reader.clone()).unwrap();
+    let sessions = Sessions::standard();
+    wake.attach_sessions(sessions.clone()).unwrap();
+    let mut signals = wake.receivers.lock().unwrap().take().unwrap().signals;
+    let stop = CancellationToken::new();
+    ask(&wake, "source", "older", &stop).await;
+    let preparing = wake.prepare_signal(signals.try_recv().unwrap(), &stop);
+    tokio::pin!(preparing);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = reader.entered.notified() => {},
+            _ = &mut preparing => panic!("older source still awaits its reader receipt"),
+        }
+    })
+    .await
+    .unwrap();
+    ask(&wake, "leaf", "newer", &stop).await;
+    let Preparation::Ready(newer, newer_text, subscribers) = wake
+        .prepare_signal(signals.try_recv().unwrap(), &stop)
+        .await
+    else {
+        panic!("the independent source must finish preparing");
+    };
+    let mut tails = HashMap::new();
+    let mut jobs = order_targets(&newer, subscribers, &mut tails);
+    let peer = jobs.swap_remove(jobs.iter().position(|job| job.key.1 == "cold").unwrap());
+    assert!(
+        wake.deliver_target(&newer, &newer_text, peer, &stop)
+            .await
+            .1
+    );
+    assert_eq!(
+        db.number("SELECT fire_count FROM wake_trigger WHERE id=3")
+            .await,
+        1
+    );
+    let claim = wake
+        .claim(
+            2,
+            "target",
+            Some((&newer.scope, newer.sequence.number, false)),
+            &stop,
+        )
+        .await;
+    assert!(
+        matches!(claim, Err(ClaimUnavailable::Frozen)),
+        "newer source claimed a shared target before its predecessor had resolved"
+    );
+    drop(claim);
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_trigger WHERE id IN (1,2) AND fire_count!=0")
+            .await,
+        0
+    );
+    reader.release.add_permits(1);
+    let Preparation::Ready(older, older_text, subscribers) = preparing.await else {
+        panic!("older source must still be eligible after reader release");
+    };
+    let jobs_older = order_targets(&older, subscribers, &mut tails);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            wake.deliver_signal(newer, newer_text, jobs, &stop),
+            wake.deliver_signal(older, older_text, jobs_older, &stop)
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.number("SELECT count(*) FROM wake_trigger WHERE fire_count=1 AND remaining_done=1")
+            .await,
+        3
+    );
+    let delivered = sessions.delivered.lock().unwrap();
+    let calls: Vec<_> = delivered
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.origin_session_id.as_deref()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("cold", Some("leaf")),
+            ("target", Some("source")),
+            ("target", Some("leaf"))
+        ]
+    );
+    assert!(delivered[1].content.contains("tool_call_id=older)"));
+    assert!(delivered[2].content.contains("tool_call_id=newer)"));
+}
+
+#[tokio::test]
+async fn cross_source_target_turn_ends_at_admission_before_history_receipt() {
+    struct ReceiptPort {
+        sessions: Arc<Sessions>,
+        awaiting_history: Notify,
+        history: CancellationToken,
+    }
+
+    #[async_trait]
+    impl WakeSessions for ReceiptPort {
+        async fn state(&self, sid: &str, cancel: &CancellationToken) -> Result<WakeSessionState> {
+            self.sessions.state(sid, cancel).await
+        }
+
+        async fn deliver(&self, delivery: WakeDelivery, cancel: &CancellationToken) -> Result<()> {
+            let older = delivery.origin_session_id.as_deref() == Some("source");
+            self.sessions.deliver(delivery, cancel).await?;
+            if older {
+                let history = self.history.clone();
+                WakeService::install_done_receipt(Box::pin(async move {
+                    history.cancelled().await;
+                    Ok(())
+                }));
+                self.awaiting_history.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    let (_dir, db) = empty_db().await;
+    db.sql("INSERT INTO wake_trigger(id,kind,target_session_id,source_session_id,on_events,remaining_done,created_at_ms)
+            VALUES(1,'session','target','source','done',1,1),(2,'session','target','leaf','ask',1,1)").await;
+    let wake = new_wake(Arc::new(NoConfig), db.clone()).unwrap();
+    let port = Arc::new(ReceiptPort {
+        sessions: Sessions::standard(),
+        awaiting_history: Notify::new(),
+        history: CancellationToken::new(),
+    });
+    wake.attach_sessions(port.clone()).unwrap();
+    let mut signals = wake.receivers.lock().unwrap().take().unwrap().signals;
+    let stop = CancellationToken::new();
+    wake.accept(signal("done", "source"), &stop).await.unwrap();
+    let Preparation::Ready(older, content, subscribers) = wake
+        .prepare_signal(signals.try_recv().unwrap(), &stop)
+        .await
+    else {
+        panic!("older Done must be ready to deliver");
+    };
+    let mut tails = HashMap::new();
+    let jobs = order_targets(&older, subscribers, &mut tails);
+    let delivery = wake.deliver_signal(older, content, jobs, &stop);
+    tokio::pin!(delivery);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = port.awaiting_history.notified() => {},
+            _ = &mut delivery => panic!("the first delivery must wait for history"),
+        }
+    })
+    .await
+    .unwrap();
+    ask(&wake, "leaf", "independent-accounting", &stop).await;
+    let Preparation::Ready(newer, content, subscribers) = wake
+        .prepare_signal(signals.try_recv().unwrap(), &stop)
+        .await
+    else {
+        panic!("newer Ask must be ready to deliver");
+    };
+    let jobs = order_targets(&newer, subscribers, &mut tails);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wake.deliver_signal(newer, content, jobs, &stop),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.number("SELECT fire_count FROM wake_trigger WHERE id=2")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.number("SELECT fire_count FROM wake_trigger WHERE id=1")
+            .await,
+        0
+    );
+    port.history.cancel();
+    delivery.await;
+    assert_eq!(
+        db.number("SELECT fire_count FROM wake_trigger WHERE id=1 AND state='done'")
+            .await,
+        1
+    );
+    assert_eq!(port.sessions.delivered.lock().unwrap().len(), 2);
 }

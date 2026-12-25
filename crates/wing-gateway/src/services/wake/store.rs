@@ -84,6 +84,13 @@ impl Trigger {
     }
 }
 
+pub(super) struct IncomingSubscription {
+    pub(super) id: i64,
+    pub(super) source: String,
+    pub(super) events: String,
+    pub(super) remaining_done: Option<i64>,
+}
+
 pub(super) struct Registration {
     pub(super) kind: Kind,
     pub(super) target: String,
@@ -696,6 +703,22 @@ impl Store {
                  AND id<=?3 ORDER BY id",
             )?;
             statement.query_map(params![source, kind.text(), through], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        }, cancel).await
+    }
+
+    pub(super) async fn incoming(
+        &self,
+        target: String,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<IncomingSubscription>> {
+        self.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT id,source_session_id,on_events,remaining_done FROM wake_trigger
+                 WHERE target_session_id=?1 AND state='active' AND kind='session' AND source_session_id IS NOT NULL",
+            )?;
+            statement.query_map([target], |row| Ok(IncomingSubscription {
+                id: row.get(0)?, source: row.get(1)?, events: row.get(2)?, remaining_done: row.get(3)?,
+            }))?.collect()
         }, cancel).await
     }
 
