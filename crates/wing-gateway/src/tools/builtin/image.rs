@@ -44,7 +44,7 @@ pub(super) async fn execute(
         .unwrap_or(8000);
     let active = cancel.clone();
     let (content, media, bytes) = state
-        .blocking(cancel, move || {
+        .native_io(cancel, move || {
             read_image(&path, max_bytes, max_edge, &active)
         })
         .await?;

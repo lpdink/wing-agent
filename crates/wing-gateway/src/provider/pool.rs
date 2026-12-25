@@ -1,20 +1,23 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    io,
     sync::{Arc, Mutex, Weak},
 };
 
 use serde_json::Value;
-use tokio::task::JoinHandle;
-use tokio_util::sync::DropGuard;
+use tokio_util::{sync::DropGuard, task::task_tracker::TaskTrackerToken};
 
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result,
     config::{ConfigSnapshot, ProviderConfig},
 };
 
+use crate::platform::blocking;
+
 use super::{
     FailureClass, ImagePolicy, Provider, RetryPolicy, SelectedTransport, cancelled,
     transport::{Transport, classified_error},
+    worker_failed,
 };
 
 type Transports = HashMap<String, SelectedTransport>;
@@ -199,7 +202,7 @@ impl Provider {
     ) -> Result<PreparedReload> {
         let build_cancel = cancel.child_token();
         let _abandoned = build_cancel.clone().drop_guard();
-        let job = {
+        let lifetime = {
             let registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
             if cancel.is_cancelled() {
@@ -208,8 +211,9 @@ impl Provider {
             if generation <= expected || registry.generation != Some(expected) {
                 return Err(stale());
             }
-            self.build_job(snapshot.clone(), build_cancel, Some(generation))
+            self.workers.token()
         };
+        let job = self.build_job(lifetime, snapshot.clone(), build_cancel, Some(generation));
         let replacements = self.await_build(job, cancel).await?;
         let closed = CancellationToken::new();
         let id = Arc::new(());
@@ -307,7 +311,7 @@ impl Provider {
         loop {
             let build_cancel = cancel.child_token();
             let _abandoned = build_cancel.clone().drop_guard();
-            let (target, job) = {
+            let (target, lifetime) = {
                 let mut registry = self.registry.lock().expect("provider pool lock");
                 self.check_open()?;
                 let target = source.snapshot()?;
@@ -320,9 +324,9 @@ impl Provider {
                 {
                     return Ok(());
                 }
-                let job = self.build_job(target.clone(), build_cancel, None);
-                (target, job)
+                (target, self.workers.token())
             };
+            let job = self.build_job(lifetime, target.clone(), build_cancel, None);
             let prepared = self.await_build(job, cancel).await;
             let mut registry = self.registry.lock().expect("provider pool lock");
             self.check_open()?;
@@ -355,12 +359,13 @@ impl Provider {
 
     fn build_job(
         &self,
+        lifetime: TaskTrackerToken,
         snapshot: Arc<dyn ConfigSnapshot>,
         cancel: CancellationToken,
         generation: Option<u64>,
-    ) -> JoinHandle<Build> {
+    ) -> impl Future<Output = io::Result<Build>> + use<> {
         let stopping = self.stopping.clone();
-        self.workers.spawn_blocking(move || {
+        blocking::spawn(lifetime, move || {
             let entries = snapshot
                 .effective()
                 .get("providers")
@@ -403,12 +408,16 @@ impl Provider {
         })
     }
 
-    async fn await_build(&self, job: JoinHandle<Build>, cancel: &CancellationToken) -> Build {
+    async fn await_build(
+        &self,
+        job: impl Future<Output = io::Result<Build>>,
+        cancel: &CancellationToken,
+    ) -> Build {
         tokio::select! {
             biased;
             () = self.stopping.cancelled() => Err(closed()),
             () = cancel.cancelled() => Err(cancelled()),
-            result = job => result.map_err(|_| GatewayError::new(ErrorKind::Internal, "provider reload worker failed"))?,
+            result = job => result.map_err(|error| worker_failed("provider reload worker failed", error))?,
         }
     }
 }

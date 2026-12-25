@@ -48,12 +48,15 @@ pub(super) async fn execute(
             scan = state.read_scans.clone().acquire_owned() => scan.expect("Read scan pool stays open"),
         };
         let active = cancel.clone();
-        let content = state
-            .blocking(cancel, move || {
-                let _scan = scan;
-                read(&path, &args, &active)
-            })
-            .await?;
+        let reading = state.native_io(cancel, move || {
+            let _scan = scan;
+            read(&path, &args, &active)
+        });
+        let content = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(super::cancelled().into()),
+            result = reading => result?,
+        };
         check_cancel(cancel)?;
         return Ok(output(content, true));
     }
@@ -65,7 +68,7 @@ pub(super) async fn execute(
         .lock()
         .unwrap()
         .take_if(|gate| gate.path == requested);
-    let resolution = state.blocking(cancel, move || {
+    let resolution = state.native_io(cancel, move || {
         let target = resolve_target(&requested, false)
             .map_err(|error| mutation_error(tool, &requested, &error))?;
         #[cfg(test)]
@@ -110,7 +113,7 @@ pub(super) async fn execute(
     let requested = path.clone();
     let id = request.call.id.clone();
     let result = state
-        .blocking(cancel, move || {
+        .native_io(cancel, move || {
             check_cancel(&active)?;
             if target_path(&requested).map_err(|error| mutation_error(tool, &requested, &error))?
                 != target

@@ -253,28 +253,29 @@ pub(super) async fn start(
         let blocked_stop = stop.clone();
         #[cfg(test)]
         let gate = state.spawn_gate.lock().unwrap().take();
-        let mut launch = state
-            .tasks
-            .spawn_blocking(move || {
-                if blocked_cancel.is_cancelled() || blocked_stop.is_cancelled() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "subprocess launch cancelled",
-                    ));
-                }
-                #[cfg(test)]
-                let observed = gate.map(|gate| {
-                    let _ = gate.started.send(());
-                    let _ = gate.release.recv();
-                    gate.pid
-                });
-                let process = Process::spawn(&mut command)?;
-                #[cfg(test)]
-                if let Some(observed) = observed {
-                    let _ = observed.send(process.group);
-                }
-                Ok::<_, io::Error>(process)
+        let runtime = tokio::runtime::Handle::current();
+        let launch = crate::platform::blocking::spawn(state.tasks.token(), move || {
+            if blocked_cancel.is_cancelled() || blocked_stop.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "subprocess launch cancelled",
+                ));
+            }
+            #[cfg(test)]
+            let observed = gate.map(|gate| {
+                let _ = gate.started.send(());
+                let _ = gate.release.recv();
+                gate.pid
             });
+            let _runtime = runtime.enter();
+            let process = Process::spawn(&mut command)?;
+            #[cfg(test)]
+            if let Some(observed) = observed {
+                let _ = observed.send(process.group);
+            }
+            Ok::<_, io::Error>(process)
+        });
+        tokio::pin!(launch);
         let key = uuid::Uuid::new_v4();
         let launched = tokio::select! {
             biased;
@@ -292,7 +293,7 @@ pub(super) async fn start(
                 launch.await
             },
         };
-        let mut process = match launched.map_err(io::Error::other).and_then(|r| r) {
+        let mut process = match launched.and_then(|r| r) {
             Ok(process) => process,
             Err(error) => {
                 state.cleanup.settled(key, None);

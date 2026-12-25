@@ -11,8 +11,9 @@ use axum::{
 use indexmap::IndexMap;
 use serde_json::{Value, json, value::RawValue};
 
-use crate::boundary::{
-    CancellationToken, Document, ErrorKind, GatewayError, services::MemoryAccess,
+use crate::{
+    boundary::{CancellationToken, Document, ErrorKind, GatewayError, services::MemoryAccess},
+    platform::blocking,
 };
 
 use super::{
@@ -238,9 +239,12 @@ async fn body(request: Request, shape: Body) -> Result<Document, HttpError> {
         .map_err(|_| HttpError::validation("There was an error parsing the body"))?;
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    tokio::task::spawn_blocking(move || parse_body(&bytes, shape, &cancel))
+    blocking::spawn((), move || parse_body(&bytes, shape, &cancel))
         .await
-        .map_err(|_| HttpError::from(super::unavailable()))?
+        .map_err(|error| {
+            tracing::error!(%error, "memory body worker failed");
+            HttpError::from(super::unavailable())
+        })?
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<(), HttpError> {

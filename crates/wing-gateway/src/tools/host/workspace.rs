@@ -459,13 +459,12 @@ fn stream_file(
                     None => None,
                 };
                 // The blocking job owns the descriptor and shutdown token if the body is dropped.
-                let (returned_file, chunk) = tokio::task::spawn_blocking(move || -> io::Result<_> {
-                    let _worker = worker;
+                let (returned_file, chunk) = crate::platform::blocking::spawn(worker, move || -> io::Result<_> {
                     if cursor != offset { file.file.seek(io::SeekFrom::Start(offset))?; }
                     let mut chunk = vec![0; size];
                     file.file.read_exact(&mut chunk)?;
                     Ok((file, Bytes::from(chunk)))
-                }).await.map_err(io::Error::other)??;
+                }).await??;
                 file = returned_file;
                 offset += chunk.len() as u64;
                 cursor = offset;

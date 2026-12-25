@@ -920,6 +920,57 @@ async fn idle_windows_follow_turn_interrupt_compaction_and_reset() {
     env.store.shutdown.shutdown().await.unwrap();
 }
 
+#[test]
+fn ready_dream_reply_is_saved_while_the_runtime_blocking_worker_is_held() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;
+            let (memory, worker, mut calls) =
+                script_worker(&env, env.store.memory_db.clone(), WAIT).await;
+            let (files, _) = env.file(SID).await;
+            let log = Arc::new(EventLog::default());
+            let session = worker.session(SID, &files, &log);
+            turn(&session, 6);
+            let call = next_call(&mut calls).await;
+
+            let (entered, running) = oneshot::channel();
+            let (release, finish) = std::sync::mpsc::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = finish.recv();
+            });
+            running.await.unwrap();
+            call.reply
+                .send(frames(
+                    r#"[{"summary":"isolated response","content":"confirmed dream body"}]"#,
+                    "stop",
+                ))
+                .ok()
+                .unwrap();
+            wait_for_metric(
+                &worker.service,
+                "wing_dream_notes_total{outcome=\"inserted\"} 1",
+            )
+            .await;
+            let rows = memory
+                .port
+                .query(Document::new(), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(rows["items"][0]["summary"], "isolated response");
+            assert!(!holder.is_finished());
+            release.send(()).unwrap();
+            holder.await.unwrap();
+            worker.finish().await;
+            memory.shutdown.shutdown().await.unwrap();
+            env.store.shutdown.shutdown().await.unwrap();
+        });
+}
+
 #[tokio::test]
 async fn invalid_and_empty_replies_do_not_write_and_failed_windows_are_reconsidered() {
     let env = Env::new(config(json!(IDLE.as_secs_f64()), String::new())).await;

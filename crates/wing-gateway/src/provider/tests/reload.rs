@@ -439,8 +439,17 @@ async fn anthropic_tool_raw_selection_is_safe_for_duplicate_keys_and_unrelated_f
     }
 }
 
-#[tokio::test]
-async fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
+#[test]
+fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(check_abandoned_reload());
+}
+
+async fn check_abandoned_reload() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::oneshot;
     struct BlockingSnapshot {
@@ -474,6 +483,15 @@ async fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
     }
     let initial = config("http://127.0.0.1/v1", Protocol::OpenAi, json!({}));
     let provider = new_with_admin(initial.clone(), 1, None);
+    let (blocking_started, saturated) = oneshot::channel();
+    let (free_default_pool, gate) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        blocking_started.send(()).unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+    });
+    timeout(WAIT, saturated).await.unwrap().unwrap();
+    let mut waiting = tokio::task::spawn_blocking(|| ());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
     let (enter, entered) = oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let candidate = Arc::new(BlockingSnapshot {
@@ -501,8 +519,15 @@ async fn abandoned_reload_future_cancels_catalog_build_before_next_provider() {
             .unwrap(),
         1
     );
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let mut shutdown = std::pin::pin!(provider.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
     release.send(()).unwrap();
-    provider.shutdown().await.unwrap();
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    free_default_pool.send(()).unwrap();
+    blocker.await.unwrap();
+    waiting.await.unwrap();
     assert_eq!(candidate.looked_up.load(Ordering::SeqCst), 1);
 }
 

@@ -29,6 +29,7 @@ use crate::tools::drain::Cleanup;
 use crate::tools::drain::{RETRY_INTERVAL, io_attempt};
 
 use super::{
+    blocking::Blocking,
     history::History,
     process::{self, Exit, Size},
 };
@@ -148,7 +149,7 @@ impl ViewerLease {
 pub(super) struct Attachment {
     pub viewer: Viewer,
     pub info: Info,
-    pub replay: tokio::task::JoinHandle<Bytes>,
+    pub replay: Blocking<Bytes>,
     pub truncated: bool,
     pub initial_resize: oneshot::Receiver<io::Result<()>>,
     pub output: mpsc::UnboundedReceiver<Output>,
@@ -251,7 +252,7 @@ impl Terminals {
             if cancel.is_cancelled() {
                 return Err(not_running());
             }
-            self.tasks.spawn_blocking(move || {
+            Blocking::spawn(&self.tasks, move || {
                 if cancel.is_cancelled() {
                     return Err(not_running());
                 }
@@ -259,7 +260,7 @@ impl Terminals {
                     .map_err(|error| GatewayError::new(ErrorKind::InvalidInput, error.to_string()))
             })
         };
-        work.await.map_err(|error| {
+        work.join().await.map_err(|error| {
             tracing::error!(%error, "terminal directory probe failed");
             GatewayError::new(ErrorKind::Internal, "terminal directory probe failed")
         })?
@@ -314,6 +315,8 @@ impl Terminals {
             if full && !self.stop.is_cancelled() {
                 self.reap().await;
             }
+            let cancel = self.stop.child_token();
+            let _guard = cancel.clone().drop_guard();
             let (reply, response) = oneshot::channel();
             {
                 let _admission = self.registry.lock().unwrap();
@@ -323,7 +326,7 @@ impl Terminals {
                 self.start_reaper();
                 let service = self.clone();
                 self.tasks.spawn(async move {
-                    service.start(create, reply).await;
+                    service.start(create, reply, cancel).await;
                 });
             }
             response.await.map_err(|_| {
@@ -333,12 +336,16 @@ impl Terminals {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn start(self: Arc<Self>, create: Create, mut reply: oneshot::Sender<Result<Info>>) {
+    async fn start(
+        self: Arc<Self>,
+        create: Create,
+        reply: oneshot::Sender<Result<Info>>,
+        cancel: CancellationToken,
+    ) {
         // Python serializes slot admission through PTY startup and publication.
         let creating = tokio::select! {
             biased;
-            () = self.stop.cancelled() => { let _ = reply.send(Err(not_running())); return; }
-            () = reply.closed() => return,
+            () = cancel.cancelled() => { let _ = reply.send(Err(not_running())); return; }
             creating = self.creating.lock() => creating,
         };
         let slot = {
@@ -358,7 +365,13 @@ impl Terminals {
         };
         #[cfg(test)]
         let pty_started = self.pty_started.lock().unwrap().clone();
-        let started = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Handle::current();
+        let started = Blocking::spawn(&self.tasks, move || {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // Register the master and child with the gateway's reactor.
+            let _runtime = runtime.enter();
             let pty = process::Pty::spawn(
                 &create.shell,
                 &create.cwd,
@@ -369,11 +382,16 @@ impl Terminals {
             if let Some(pty_started) = pty_started {
                 pty_started(pty.pid());
             }
-            Ok::<_, io::Error>((create, pty))
+            Ok::<_, io::Error>(Some((create, pty)))
         })
+        .join()
         .await;
         let (create, mut pty) = match started {
-            Ok(Ok(started)) => started,
+            Ok(Ok(Some(started))) => started,
+            Ok(Ok(None)) => {
+                let _ = reply.send(Err(not_running()));
+                return;
+            }
             Ok(Err(error)) => {
                 let detail = match error.raw_os_error() {
                     Some(errno) => format!("[Errno {errno}] {error}"),
@@ -781,7 +799,7 @@ impl Terminal {
         let truncated = history.truncated;
         #[cfg(test)]
         let gate = service.replay_gate.lock().unwrap().clone();
-        let replay = service.tasks.spawn_blocking(move || {
+        let replay = Blocking::spawn(&service.tasks, move || {
             #[cfg(test)]
             if let Some(gate) = gate {
                 gate();

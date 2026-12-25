@@ -57,7 +57,7 @@ pub(super) async fn serve(
             None => { peer_closed = true; Close(1000, "") }
         },
         result = async {
-            let replay = replay.await.map_err(|error| {
+            let replay = replay.join().await.map_err(|error| {
                 tracing::error!(%error, "terminal replay failed");
                 Close(1011, "terminal replay failed")
             })?;

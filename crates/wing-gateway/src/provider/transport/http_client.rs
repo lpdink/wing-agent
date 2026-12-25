@@ -18,6 +18,8 @@ use tokio::{
 use tokio_util::task::TaskTracker;
 use url::Url;
 
+use crate::platform::blocking;
+
 use super::{
     connector::{Connector, Socket, field},
     encoding::Decoder,
@@ -50,6 +52,8 @@ pub(super) enum Error {
     Incomplete(&'static str),
     #[error("invalid upstream content encoding")]
     Decode(#[source] io::Error),
+    #[error("upstream content decoding task failed")]
+    DecodeWorker(#[source] io::Error),
 }
 
 impl Error {
@@ -156,17 +160,18 @@ impl Client {
             .collect();
         let tracker = tracker.clone();
         let body = Box::pin(async_stream::try_stream! {
+            let mut worker = blocking::Worker::default();
             loop {
                 let bytes = conn.input.data(&mut conn.io, clocks.read, &mut framing).await?;
                 let eof = bytes.is_none();
                 let mut bytes = bytes.unwrap_or_default();
                 if !decoders.is_empty() {
-                    (decoders, bytes) = tracker.spawn_blocking(move || {
+                    (decoders, bytes) = blocking::reuse(&mut worker, tracker.token(), move || {
                         for decoder in &mut decoders {
                             bytes = decoder.decode(bytes, eof)?;
                         }
                         Ok::<_, Error>((decoders, bytes))
-                    }).await.map_err(|_| Error::Protocol("upstream content decoding task failed"))??;
+                    }, None).await.map_err(Error::DecodeWorker)??;
                 }
                 if !bytes.is_empty() {
                     yield bytes;
