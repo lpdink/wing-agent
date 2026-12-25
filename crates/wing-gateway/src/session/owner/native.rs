@@ -23,7 +23,7 @@ use crate::{
         agent::{
             Agent, AgentControl, AgentDependencies, AgentSession, AgentSettings, FeedbackAnswer,
         },
-        event::{Audience, Event, EventSink},
+        event::{Audience, Event, EventAdmission, EventSink},
         services::WakeEvents,
         session::SessionDependencies,
         tools::{ToolExecutor, ToolOutput, ToolRequest},
@@ -389,12 +389,21 @@ impl Live {
 
 struct DreamEvents(Weak<dyn EventSink>);
 
-impl EventSink for DreamEvents {
-    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+impl DreamEvents {
+    fn owner(&self) -> Result<Arc<dyn EventSink>> {
         self.0
             .upgrade()
-            .ok_or_else(|| error(ErrorKind::Cancelled, "Dream session event owner closed"))?
-            .publish(audience, event)
+            .ok_or_else(|| error(ErrorKind::Cancelled, "Dream session event owner closed"))
+    }
+}
+
+impl EventSink for DreamEvents {
+    fn publish(&self, audience: Audience, event: Event) -> Result<()> {
+        self.owner()?.publish(audience, event)
+    }
+
+    fn prepare_aside_done(&self, event: Event) -> Result<Option<EventAdmission>> {
+        self.owner()?.prepare_aside_done(event)
     }
 }
 
