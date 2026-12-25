@@ -56,7 +56,7 @@ impl Sandbox {
         let cwd = self.root.path().to_owned();
         let paths = self.paths.clone();
         let home = self.home.clone();
-        blocking(move || Ok(boot_with(paths, cwd, home)))
+        blocking((), move || Ok(boot_with(paths, cwd, home)))
             .await
             .unwrap()
     }
@@ -603,6 +603,68 @@ async fn reload_keeps_old_config_on_parse_error_and_clears_failed_commands() {
             .contains("created template")
     );
     assert!(Arc::ptr_eq(&new, &boot.service.current().unwrap()));
+}
+
+#[test]
+fn settings_io_completes_with_the_default_blocking_worker_occupied() {
+    use std::time::Duration;
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let sandbox = Sandbox::new();
+            sandbox.config(MINIMAL);
+            let service = sandbox.boot().await.service;
+            service
+                .install_runtime(Arc::new(TraceOwner(Arc::new(ReloadTrace::default()))))
+                .await
+                .unwrap();
+            let (entered, observed) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            observed.await.unwrap();
+            let extra = tokio::task::spawn_blocking(|| ());
+            let router = routes(service.clone(), Arc::new(Registry));
+            let (status, current) = tokio::time::timeout(
+                Duration::from_secs(5),
+                http(&router, "GET", "/api/settings/get", Value::Null),
+            )
+            .await
+            .expect("configuration read must not wait for the Tokio blocking pool");
+            assert_eq!(status, StatusCode::OK);
+            let mut values = current["values"].clone();
+            values["agents"][0]["system_prompt"] = json!("independent configuration job");
+            let (status, saved) = tokio::time::timeout(
+                Duration::from_secs(5),
+                http(
+                    &router,
+                    "POST",
+                    "/api/settings/set",
+                    json!({
+                        "base": current["fingerprint"], "document": values,
+                    }),
+                ),
+            )
+            .await
+            .expect("configuration save must not wait for the Tokio blocking pool");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(saved["ok"], true, "{saved}");
+            assert_eq!(saved["reload"]["ok"], true, "{saved}");
+            assert_eq!(
+                fs::read(service.config_path().with_extension("yaml.bak")).unwrap(),
+                MINIMAL.as_bytes()
+            );
+            assert!(!extra.is_finished());
+            release.send(()).unwrap();
+            holder.await.unwrap();
+            extra.await.unwrap();
+        });
 }
 
 #[tokio::test]
