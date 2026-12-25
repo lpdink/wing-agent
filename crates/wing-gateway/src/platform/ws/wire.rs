@@ -58,6 +58,18 @@ impl Serialize for Payload {
             Self::Document(fields) => return fields.serialize(serializer),
             Self::Event(event) => event,
         };
+        WireEvent(event).serialize(serializer)
+    }
+}
+
+struct WireEvent<'a>(&'a Event);
+
+impl Serialize for WireEvent<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let event = self.0;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("type", &event.kind)?;
         let stamp = event.created_at;
@@ -199,15 +211,27 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
     frame_text(payload.kind(), encode_text(payload)?, frame_bytes)
 }
 
+pub(super) fn encode_live(event: &Event, frame_bytes: usize) -> Result<Arc<Frames>> {
+    let text = serialize_text(&WireEvent(event), AsciiJson::Spaced)?;
+    frame_text(&event.kind, text, frame_bytes).map(Frames::new)
+}
+
 pub(super) fn encode_text(payload: &Payload) -> Result<String> {
+    serialize_text(
+        payload,
+        match payload {
+            Payload::Event(_) => AsciiJson::Spaced,
+            Payload::Document(_) => AsciiJson::Compact,
+        },
+    )
+}
+
+fn serialize_text(payload: &impl Serialize, format: AsciiJson) -> Result<String> {
     let mut buffer = Vec::new();
     payload
         .serialize(&mut serde_json::Serializer::with_formatter(
             &mut buffer,
-            match payload {
-                Payload::Event(_) => AsciiJson::Spaced,
-                Payload::Document(_) => AsciiJson::Compact,
-            },
+            format,
         ))
         .map_err(serialization)?;
     Ok(String::from_utf8(buffer).expect("JSON serializer emits UTF-8"))

@@ -27,7 +27,7 @@ pub enum Audience {
     Global,
 }
 
-/// Non-blocking publication to an ordered owner. A slow subscriber is detached independently.
+/// Publication to an ordered owner. A slow subscriber is detached independently.
 pub trait EventSink: Send + Sync {
     fn publish(&self, audience: Audience, event: Event) -> Result<()>;
 }
@@ -109,14 +109,22 @@ impl Drop for PublicationTurn {
     }
 }
 
+/// A selected socket already owns the encoded event's exact pending byte charge.
+pub type AdmittedSocketEvent = Box<dyn FnOnce() -> Result<()> + Send>;
+
 pub struct SocketEvent {
     pub event: Event,
     pub turn: Option<PublicationTurn>,
+    pub admitted: Option<AdmittedSocketEvent>,
 }
 
 impl From<Event> for SocketEvent {
     fn from(event: Event) -> Self {
-        Self { event, turn: None }
+        Self {
+            event,
+            turn: None,
+            admitted: None,
+        }
     }
 }
 
@@ -148,6 +156,14 @@ pub trait ConnectionRegistry: EventSink + 'static {
     fn authorize_list(&self, client_id: &str, token: &str) -> Result<Connection>;
     fn socket_order(&self, _key: &ConnectionKey) -> Option<Arc<SocketOrder>> {
         None
+    }
+    /// Encode once and reserve on the exact selected instances. Called off the async executor.
+    fn admit_live_event(
+        &self,
+        _event: &Event,
+        recipients: &[(ConnectionKey, CancellationToken)],
+    ) -> Result<Vec<Option<AdmittedSocketEvent>>> {
+        Ok(recipients.iter().map(|_| None).collect())
     }
     /// Atomically binds against this live instance and replaces its previous session stream.
     fn bind_session(&self, key: &ConnectionKey, subscription: EventSubscription) -> Result<()>;

@@ -1033,7 +1033,20 @@ async fn drive_subscription(
                     Some(Ok(SocketEvent { event, .. })) if event.kind == "llm_call_finished" => {
                         continue;
                     }
-                    Some(Ok(SocketEvent { mut event, turn })) => {
+                    Some(Ok(SocketEvent {
+                        admitted: Some(admit),
+                        turn,
+                        ..
+                    })) => {
+                        worker = Worker::default();
+                        if !wait_for_turn(cancel, turn.as_ref()).await {
+                            return;
+                        }
+                        admit()
+                    }
+                    Some(Ok(SocketEvent {
+                        mut event, turn, ..
+                    })) => {
                         if event.session_id.as_ref().is_some_and(|id| id != session_id) {
                             client.fail_subscription(cancel, SUBSCRIPTION_FAILED);
                             return;

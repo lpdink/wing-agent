@@ -8,9 +8,7 @@ use futures_util::StreamExt;
 use crate::boundary::{
     CancellationToken, Document, Result, ResultStream,
     config::AgentOverrides,
-    event::{
-        ActivateSubscription, ConnectionKey, ConnectionRegistry, SocketOrder, SocketSubscription,
-    },
+    event::{ActivateSubscription, ConnectionKey, ConnectionRegistry, SocketSubscription},
     message::RequestContext,
     session::{SessionPort, SessionStatus, SessionSubscription},
 };
@@ -93,7 +91,7 @@ pub trait SessionHttp: SessionPort {
         &self,
         request: SessionSubscription,
         _key: ConnectionKey,
-        _order: Option<Arc<SocketOrder>>,
+        _registry: Arc<dyn ConnectionRegistry>,
         cancel: CancellationToken,
     ) -> Result<(SocketSubscription, ActivateSubscription)> {
         let subscription = self.subscribe(request, cancel).await?;

@@ -151,7 +151,7 @@ pub(super) async fn subscribe(
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.socket_order(&connection.key), stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
+        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.clone(), stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
     for expected in [
@@ -215,7 +215,7 @@ pub(super) async fn subscribe(
                 next = events.next() => next,
             };
             match next {
-                Some(Ok(SocketEvent { event, turn })) => {
+                Some(Ok(SocketEvent { event, turn, admitted })) => {
                     let (event, repeated) = if replay && matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
                         #[cfg(test)]
                         let before_capture = before_refresh.lock().unwrap().take();
@@ -243,7 +243,7 @@ pub(super) async fn subscribe(
                         (event, repeated)
                     };
                     if !(repeated || private_assistant && event.kind == "assistant_turn") {
-                        yield Ok(SocketEvent { event, turn });
+                        yield Ok(SocketEvent { event, turn, admitted });
                     }
                 }
                 Some(Err(error)) => break Some(error),

@@ -7,14 +7,17 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 use crate::{
     boundary::{
         CancellationToken, ErrorKind, Result, ResultStream,
         event::{
-            ConnectionKey, ConnectionRegistry, DELIVERY_FENCE, DeliveryFence, Event,
-            PublicationTurn, SocketOrder,
+            AdmittedSocketEvent, ConnectionKey, ConnectionRegistry, DELIVERY_FENCE, DeliveryFence,
+            Event, PublicationTurn, SocketOrder,
         },
     },
     session::api::SessionListChange,
@@ -154,15 +157,21 @@ async fn take_item<T: Queued>(
 pub(super) struct Route {
     key: ConnectionKey,
     order: Arc<SocketOrder>,
+    registry: Arc<dyn ConnectionRegistry>,
     active: bool,
     staged: Vec<Weak<Staged>>,
 }
 
 impl Route {
-    pub(super) fn new(key: ConnectionKey, order: Arc<SocketOrder>) -> Self {
+    pub(super) fn new(
+        key: ConnectionKey,
+        order: Arc<SocketOrder>,
+        registry: Arc<dyn ConnectionRegistry>,
+    ) -> Self {
         Self {
             key,
             order,
+            registry,
             active: false,
             staged: Vec::new(),
         }
@@ -191,12 +200,15 @@ enum Selection {
     Staged(Arc<Staged>),
 }
 
+type Admission = oneshot::Receiver<Result<Option<AdmittedSocketEvent>>>;
+
 struct Selected<T> {
     value: Arc<T>,
     route: Selection,
+    admission: Option<Admission>,
 }
 
-type SelectedStream<T> = ResultStream<(T, Option<PublicationTurn>)>;
+type SelectedStream<T> = ResultStream<(T, Option<PublicationTurn>, Option<AdmittedSocketEvent>)>;
 
 struct Subscriber<T, F> {
     filter: F,
@@ -249,7 +261,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
     ) -> Result<ResultStream<T::Output>> {
         Ok(Box::pin(
             self.subscribe_selected(filter, cancel, None)?
-                .map(|item| item.map(|(value, _)| value)),
+                .map(|item| item.map(|(value, _, _)| value)),
         ))
     }
 
@@ -297,7 +309,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                     item = receiver.recv() => item,
                 };
                 if failure.get().is_some() { break; }
-                let Some(Selected { value: item, route }) = item else { break; };
+                let Some(Selected { value: item, route, admission }) = item else { break; };
                 let turn = match route {
                     Selection::Internal => None,
                     Selection::Active(turn) => Some(turn),
@@ -306,13 +318,28 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                         Some(turn)
                     }
                 };
+                let admitted = if let Some(admission) = admission {
+                    let result = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break,
+                        result = admission => result,
+                    };
+                    match result {
+                        Ok(Ok(Some(admitted))) => Some(admitted),
+                        Ok(Ok(None)) => continue,
+                        Ok(Err(error)) => { yield Err(error); break; }
+                        Err(_) => { yield Err(error(ErrorKind::Unavailable, "live publication admission stopped")); break; }
+                    }
+                } else {
+                    None
+                };
                 let value = tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     value = take_item(item, #[cfg(test)] &copy_gate) => value,
                 };
                 if failure.get().is_some() { break; }
-                yield value.map(|value| (value, turn));
+                yield value.map(|value| (value, turn, admitted));
             }
             drop(registration);
             drop(receiver);
@@ -345,14 +372,16 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
     ) {
         let mut members = self.members.lock().unwrap();
         for value in values.map(Arc::new) {
-            Self::dispatch(&mut members, &|filter| accepts(filter, &value), |_| &value);
+            Self::dispatch(&mut members, &|filter| accepts(filter, &value), |_, _| {
+                (value.clone(), None)
+            });
         }
     }
 
-    fn dispatch<'a>(
+    fn dispatch(
         members: &mut HashMap<uuid::Uuid, Subscriber<T, F>>,
         accepts: &impl Fn(&F) -> bool,
-        payload: impl Fn(&F) -> &'a Arc<T>,
+        mut payload: impl FnMut(&Subscriber<T, F>, &Selection) -> (Arc<T>, Option<Admission>),
     ) {
         members.retain(|_, member| !member.cancel.is_cancelled() && !member.sender.is_closed());
         let active: HashSet<_> = members
@@ -382,11 +411,13 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                     Selection::Staged(staged)
                 }
             };
+            let (value, admission) = payload(member, &route);
             member
                 .sender
                 .send(Selected {
-                    value: payload(&member.filter).clone(),
+                    value,
                     route,
+                    admission,
                 })
                 .is_ok()
         });
@@ -424,6 +455,48 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
 }
 
 impl Hub<Publication, Filter> {
+    pub(super) fn select_live(
+        &self,
+        event: &Arc<Event>,
+        accepts: impl Fn(&Filter) -> bool,
+    ) -> LiveAdmissions {
+        let raw = Arc::new(Publication::shared(event.clone()));
+        let mut marker = None;
+        let mut pending = LiveAdmissions::default();
+        Self::dispatch(
+            &mut self.members.lock().unwrap(),
+            &accepts,
+            |member, selection| {
+                if let Selection::Active(_) = selection {
+                    let route = member.route.as_ref().unwrap();
+                    let (send, receive) = oneshot::channel();
+                    pending
+                        .registry
+                        .get_or_insert_with(|| route.registry.clone());
+                    pending
+                        .targets
+                        .push((route.key.clone(), member.cancel.clone()));
+                    pending.replies.push(send);
+                    // Streaming deltas have no replay identity. Keep only metadata in the feed.
+                    let marker = marker.get_or_insert_with(|| {
+                        Arc::new(Publication::measure(Event {
+                            kind: event.kind.clone(),
+                            session_id: event.session_id.clone(),
+                            request_id: event.request_id.clone(),
+                            created_at: event.created_at,
+                            uuid: None,
+                            fields: crate::boundary::Document::new(),
+                        }))
+                    });
+                    (marker.clone(), Some(receive))
+                } else {
+                    (raw.clone(), None)
+                }
+            },
+        );
+        pending
+    }
+
     pub(super) fn activate_socket(&self, binding: &SocketFilter) -> Option<PublicationTurn> {
         let mut members = self.members.lock().unwrap();
         let mut prefix = None;
@@ -499,14 +572,49 @@ impl Hub<Publication, Filter> {
             })
         });
         let plain = Arc::new(Publication::Event(event, inline));
-        Self::dispatch(&mut members, &accepts, |filter| {
-            if filter.socket.as_ref().is_some_and(|socket| socket.active) {
+        Self::dispatch(&mut members, &accepts, |member, _| {
+            let value = if member
+                .filter
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.active)
+            {
                 marked.as_ref().unwrap_or(&plain)
             } else {
                 &plain
-            }
+            };
+            (value.clone(), None)
         });
         fence
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveAdmissions {
+    registry: Option<Arc<dyn ConnectionRegistry>>,
+    targets: Vec<(ConnectionKey, CancellationToken)>,
+    replies: Vec<oneshot::Sender<Result<Option<AdmittedSocketEvent>>>>,
+}
+
+impl LiveAdmissions {
+    pub(super) fn settle(self, event: &Event) {
+        let Some(registry) = self.registry else {
+            return;
+        };
+        match registry.admit_live_event(event, &self.targets) {
+            Ok(writes) => {
+                assert_eq!(self.replies.len(), writes.len());
+                for (reply, write) in self.replies.into_iter().zip(writes) {
+                    let _ = reply.send(Ok(write));
+                }
+            }
+            Err(failure) => {
+                tracing::warn!(%failure, "could not encode live session publication");
+                for reply in self.replies {
+                    let _ = reply.send(Err(error(failure.kind, &failure.detail)));
+                }
+            }
+        }
     }
 }
 

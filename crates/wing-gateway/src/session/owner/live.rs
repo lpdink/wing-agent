@@ -942,7 +942,7 @@ impl Publication {
         Self::shared(Arc::new(event))
     }
 
-    fn shared(event: Arc<Event>) -> Self {
+    pub(super) fn shared(event: Arc<Event>) -> Self {
         let inline = inline_clone(&event);
         Self::Event(event, inline)
     }
@@ -1180,6 +1180,33 @@ impl EventSink for AsideEvents {
     }
 }
 
+thread_local! {
+    static NATIVE_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+async fn run_native_turn<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let (reply, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("wing-owner-turn".into())
+        .spawn(move || {
+            let _ = reply.send(work());
+        })
+        .map_err(|source| crate::boundary::GatewayError {
+            kind: ErrorKind::Unavailable,
+            detail: "could not start session turn worker".into(),
+            source: Some(source.into()),
+        })?;
+    result
+        .await
+        .map_err(|source| crate::boundary::GatewayError {
+            kind: ErrorKind::Internal,
+            detail: "session turn worker stopped".into(),
+            source: Some(source.into()),
+        })
+}
+
 impl EventSink for Bus {
     fn publish(&self, audience: Audience, event: Event) -> Result<()> {
         self.publish_event(audience, event, None).map(|_| ())
@@ -1349,6 +1376,21 @@ impl Bus {
                 });
             self.observe_publication(&kind, started);
             fence
+        } else if NATIVE_TURN.get()
+            && event.uuid.is_none()
+            && matches!(
+                event.kind.as_str(),
+                "text" | "reasoning" | "tool_call_stream"
+            )
+        {
+            let started = Instant::now();
+            let pending = self.subscribers.select_live(&event, |filter| {
+                Self::accepts(filter, &audience, &event.kind)
+            });
+            drop(state);
+            pending.settle(&event);
+            self.observe_publication(&event.kind, started);
+            Ok(None)
         } else {
             self.send_prepared(&audience, Publication::shared(event));
             Ok(None)
@@ -1387,7 +1429,7 @@ pub(super) struct Live {
     pub(super) log: Arc<ObservedLog>,
     pub(super) files: Arc<dyn SessionFiles>,
     pub(super) control: Control,
-    pub(super) agent: tokio::sync::Mutex<Option<Box<dyn Agent>>>,
+    pub(super) agent: Arc<tokio::sync::Mutex<Option<Box<dyn Agent>>>>,
     pub(super) gate: Arc<Gate>,
     pub(super) bus: Arc<Bus>,
     pub(super) stop: CancellationToken,
@@ -1516,7 +1558,7 @@ impl Live {
             let ready = self.state.lock().unwrap().can_start_turn();
             let mut agent_guard = None;
             if ready {
-                let mut writer = self.agent.lock().await;
+                let mut writer = self.agent.clone().lock_owned().await;
                 if let Some(agent) = writer.as_mut() {
                     self.install_prepared_resources(agent.as_mut()).await;
                 }
@@ -1527,7 +1569,7 @@ impl Live {
                 self.install_prepared_resources(agent.as_mut()).await;
             }
             let settings_gate = if agent_guard.is_some() {
-                match self.gate.serial.try_lock() {
+                match self.gate.serial.clone().try_lock_owned() {
                     Ok(gate) => Some(gate),
                     Err(_) => {
                         drop(agent_guard);
@@ -1586,44 +1628,57 @@ impl Live {
             };
             self.notify_list();
             let request_id = input.context.request_id.clone();
-            let Some(agent) = agent_guard.as_deref_mut().and_then(Option::as_mut) else {
+            let Some(mut writer) = agent_guard else {
                 break;
             };
+            if writer.is_none() {
+                break;
+            }
             use futures_util::FutureExt;
             use tracing::Instrument;
-            let outcome =
-                match std::panic::AssertUnwindSafe(super::native::with_owner(&self, async {
-                    let settings = {
-                        let mut state = self.state.lock().unwrap();
-                        std::mem::take(&mut state.apply_permission).then(|| state.settings.clone())
-                    };
-                    if let Some(settings) = settings {
-                        if let Err(err) = agent.configure(settings, &cancel).await {
-                            self.state.lock().unwrap().apply_permission = true;
-                            return Err(err);
+            let live = self.clone();
+            let span = crate::services::ops::session_span(self.id(), Some(&request_id));
+            let runtime = tokio::runtime::Handle::current();
+            // The synchronous event sink runs on this turn's native thread, with no shared CPU queue.
+            let run = run_native_turn(move || {
+                let agent = writer.as_mut().unwrap();
+                let outcome = runtime.block_on(
+                    std::panic::AssertUnwindSafe(super::native::with_owner(&live, async {
+                        let settings = {
+                            let mut state = live.state.lock().unwrap();
+                            std::mem::take(&mut state.apply_permission)
+                                .then(|| state.settings.clone())
+                        };
+                        if let Some(settings) = settings {
+                            if let Err(err) = agent.configure(settings, &cancel).await {
+                                live.state.lock().unwrap().apply_permission = true;
+                                return Err(err);
+                            }
+                            live.control.lock().unwrap().port = agent.control();
                         }
-                        self.control.lock().unwrap().port = agent.control();
-                    }
-                    drop(settings_gate);
-                    agent.run_turn(input, cancel).await
-                }))
-                .catch_unwind()
-                .instrument(crate::services::ops::session_span(
-                    self.id(),
-                    Some(&request_id),
-                ))
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(_) => {
-                        self.state.lock().unwrap().fenced = true;
-                        tracing::error!(session_id = self.id(), "agent worker panicked");
-                        Err(error(
-                            ErrorKind::Internal,
-                            "the session agent stopped unexpectedly",
-                        ))
-                    }
-                };
+                        drop(settings_gate);
+                        NATIVE_TURN.set(true);
+                        agent.run_turn(input, cancel).await
+                    }))
+                    .catch_unwind()
+                    .instrument(span),
+                );
+                let outcome = outcome.unwrap_or_else(|_| {
+                    live.state.lock().unwrap().fenced = true;
+                    tracing::error!(session_id = live.id(), "agent worker panicked");
+                    Err(error(
+                        ErrorKind::Internal,
+                        "the session agent stopped unexpectedly",
+                    ))
+                });
+                (writer, outcome)
+            })
+            .await;
+            let (mut agent_guard, outcome) = match run {
+                Ok(result) => result,
+                Err(error) => (self.agent.clone().lock_owned().await, Err(error)),
+            };
+            let agent = agent_guard.as_mut().unwrap();
             self.install_prepared_resources(agent.as_mut()).await;
             if let Some(active) = &mut self.state.lock().unwrap().active {
                 active.finishing = true;

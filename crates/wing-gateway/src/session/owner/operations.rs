@@ -25,8 +25,7 @@ use crate::boundary::{
     agent::{Agent, AgentSession, AgentSettings, AsideRequest},
     config::{ConfigSnapshot, ProviderConfig},
     event::{
-        ActivateSubscription, Audience, ConnectionKey, ConnectionRegistry, SocketOrder,
-        SocketSubscription,
+        ActivateSubscription, Audience, ConnectionKey, ConnectionRegistry, SocketSubscription,
     },
     message::RequestContext,
     services::SessionMaintenance,
@@ -54,10 +53,13 @@ impl SessionHttp for Sessions {
         &self,
         request: SessionSubscription,
         key: ConnectionKey,
-        order: Option<Arc<SocketOrder>>,
+        registry: Arc<dyn ConnectionRegistry>,
         cancel: CancellationToken,
     ) -> Result<(SocketSubscription, ActivateSubscription)> {
-        self.subscribe_session(request, Some((key, order)), cancel)
+        let route = registry
+            .socket_order(&key)
+            .map(|order| super::stream::Route::new(key.clone(), order, registry));
+        self.subscribe_session(request, Some((key, route)), cancel)
             .await
     }
 

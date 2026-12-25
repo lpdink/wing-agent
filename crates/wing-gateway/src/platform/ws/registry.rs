@@ -16,9 +16,10 @@ use uuid::Uuid;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream, Shutdown,
     event::{
-        ActivateSubscription, Audience, Connection, ConnectionKey, ConnectionRegistry,
-        DELIVERY_FENCE, DeliveryFence, Event, EventSink, EventSubscription, PreparedSessionBinding,
-        PublicationTurn, SessionBinding, SocketEvent, SocketOrder, SocketSubscription,
+        ActivateSubscription, AdmittedSocketEvent, Audience, Connection, ConnectionKey,
+        ConnectionRegistry, DELIVERY_FENCE, DeliveryFence, Event, EventSink, EventSubscription,
+        PreparedSessionBinding, PublicationTurn, SessionBinding, SocketEvent, SocketOrder,
+        SocketSubscription,
     },
     tools::{RemoteWrite, ToolHostWriter, ToolHosts},
 };
@@ -27,7 +28,10 @@ use super::{
     Limits,
     delivery::Deliveries,
     queue::{AdmissionError, Outbox, Receipt, ToolWrite, Write, disconnected},
-    wire::{Frames, Payload, direct_frame, encode_text, event_frames, frame_text, opaque_id},
+    wire::{
+        Frames, Payload, direct_frame, encode_live, encode_text, event_frames, frame_text,
+        opaque_id,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -555,6 +559,39 @@ impl ConnectionRegistry for Registry {
         self.current(key, ErrorKind::InvalidInput)
             .ok()
             .map(|client| client.event_order.clone())
+    }
+
+    fn admit_live_event(
+        &self,
+        event: &Event,
+        recipients: &[(ConnectionKey, CancellationToken)],
+    ) -> Result<Vec<Option<AdmittedSocketEvent>>> {
+        let active: Vec<_> = recipients
+            .iter()
+            .map(|(key, cancel)| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                self.current(key, ErrorKind::Unavailable)
+                    .ok()
+                    .filter(|client| client.visible())
+            })
+            .collect();
+        if active.iter().all(Option::is_none) {
+            return Ok(active.into_iter().map(|_| None).collect());
+        }
+        let frames = encode_live(event, self.limits.frame_bytes)?;
+        Ok(active
+            .into_iter()
+            .zip(recipients)
+            .map(|(client, (_, cancel))| {
+                let client = client?;
+                let write = client.reserve_event(cancel, frames.clone(), None).ok()?;
+                let cancel = cancel.clone();
+                let admitted: AdmittedSocketEvent = Box::new(move || client.admit(&cancel, write));
+                Some(admitted)
+            })
+            .collect())
     }
 
     fn unbind_session(&self, key: &ConnectionKey, session_id: &str) {

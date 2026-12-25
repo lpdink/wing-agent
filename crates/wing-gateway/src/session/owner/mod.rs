@@ -739,7 +739,7 @@ impl Core {
             log,
             files,
             control: bus.install_control(opened.control),
-            agent: tokio::sync::Mutex::new(Some(opened.agent)),
+            agent: Arc::new(tokio::sync::Mutex::new(Some(opened.agent))),
             gate,
             bus,
             stop: self.stop.child_token(),
@@ -1290,18 +1290,15 @@ impl Sessions {
     async fn subscribe_session(
         &self,
         request: SessionSubscription,
-        socket: Option<(ConnectionKey, Option<Arc<SocketOrder>>)>,
+        socket: Option<(ConnectionKey, Option<stream::Route>)>,
         cancel: CancellationToken,
     ) -> Result<(SocketSubscription, ActivateSubscription)> {
         projection::validate_kinds(request.kinds.as_ref())?;
         self.job(&cancel, move |core, cancel| async move {
             let (live, _gate) = core.load_locked(&request.session_id, &cancel).await?;
-            let (socket, order) = socket.map_or((None, None), |(key, order)| {
-                (Some(live::SocketFilter::new(key)), order)
+            let (socket, route) = socket.map_or((None, None), |(key, route)| {
+                (Some(live::SocketFilter::new(key)), route)
             });
-            let route = order
-                .zip(socket.as_ref())
-                .map(|(order, binding)| stream::Route::new(binding.key.clone(), order));
             let activate: ActivateSubscription = {
                 let bus = live.bus.clone();
                 let socket = socket.clone();
@@ -1350,7 +1347,7 @@ impl Sessions {
             let stream = stream.then(move |item| {
                 let cancel = cancel.clone();
                 async move {
-                    let (item, turn) = item?;
+                    let (item, turn, admitted) = item?;
                     let projected = match item {
                         Delivery::Event(event) => {
                             if matches!(
@@ -1389,11 +1386,11 @@ impl Sessions {
                             .await
                         }
                     };
-                    projected.map(|(event, facts)| (event, facts, turn))
+                    projected.map(|(event, facts)| (event, facts, turn, admitted))
                 }
             });
             let stream = stream.filter_map(move |item| {
-                if let Ok((event, facts, _)) = &item
+                if let Ok((event, facts, _, _)) = &item
                     && facts.is_none()
                     && event
                         .uuid
@@ -1402,11 +1399,15 @@ impl Sessions {
                 {
                     return ready(None);
                 }
-                ready(Some(item.map(|(event, facts, turn)| {
+                ready(Some(item.map(|(event, facts, turn, admitted)| {
                     if let Some(facts) = facts {
                         replayed = facts;
                     }
-                    SocketEvent { event, turn }
+                    SocketEvent {
+                        event,
+                        turn,
+                        admitted,
+                    }
                 })))
             });
 
