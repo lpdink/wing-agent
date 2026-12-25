@@ -112,8 +112,13 @@ fn storage_text(bytes: &[u8], depth: usize) -> Option<std::borrow::Cow<'_, str>>
     history_text(bytes, depth).ok()
 }
 
-pub(super) fn valid_cutback_document(bytes: &[u8]) -> bool {
-    storage_text(bytes, TRACE_DEPTH).is_some_and(|text| text.trim_start().starts_with('{'))
+pub(super) fn valid_cutback_document(bytes: &[u8], pending: bool) -> bool {
+    let depth = if pending {
+        PENDING_DEPTH
+    } else {
+        METADATA_DEPTH
+    };
+    storage_text(bytes, depth).is_some_and(|text| text.trim_start().starts_with('{'))
 }
 
 pub(super) fn decode_metadata(bytes: &[u8]) -> Result<Option<Document>> {
@@ -527,7 +532,10 @@ mod tests {
                 );
                 assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata.as_bytes());
                 assert_eq!(std::fs::read(&pending_path).unwrap(), pending.as_bytes());
-                assert!(valid_cutback_document(pending.as_bytes()));
+                assert!(valid_cutback_document(pending.as_bytes(), true));
+                let boundary = format!(r#"{{"extra":{}}}"#, deep(9986));
+                assert!(!valid_cutback_document(boundary.as_bytes(), true));
+                assert!(valid_cutback_document(boundary.as_bytes(), false));
 
                 let unsupported = format!(r#"{{"future":{}}}"#, deep(40_000));
                 std::fs::write(&metadata_path, &unsupported).unwrap();
@@ -536,7 +544,7 @@ mod tests {
                 std::fs::write(&pending_path, &unsupported).unwrap();
                 assert!(super::super::disk::read_aux(&pending_path, true, false).unwrap().is_none());
                 assert!(!pending_path.exists());
-                assert!(!valid_cutback_document(unsupported.as_bytes()));
+                assert!(!valid_cutback_document(unsupported.as_bytes(), false));
                 for invalid in [
                     format!(r#"{{"session_name":"written","tools":[{}]}}"#, deep(130)),
                     format!(r#"{{"session_name":"written","usage":{{"turns":{}}}}}"#, deep(130)),
