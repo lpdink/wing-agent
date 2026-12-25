@@ -364,7 +364,7 @@ fn archive_time(path: &Path, native: Option<&str>, row: &ArchiveEntry) -> Result
             && chrono::NaiveDateTime::parse_from_str(indexed, format).is_ok()
     });
     if let Some(activity) = python_activity
-        && disk::json_object(&path.join(disk::METADATA))?
+        && disk::read_metadata(&path.join(disk::METADATA))?
             .and_then(|metadata| {
                 metadata
                     .get("last_interaction")
@@ -409,7 +409,7 @@ impl ArchiveFiles {
             if cancel.is_cancelled() || stop.is_cancelled() {
                 return Err(super::cancelled());
             }
-            match super::super::json::decode(&bytes)? {
+            match super::super::json::decode_metadata(&bytes, true)? {
                 Some(document) => metadata = document,
                 None => tracing::warn!(session_id = id, "invalid archived metadata JSON object"),
             }

@@ -1,16 +1,21 @@
-use serde_json::{Value, value::RawValue};
+use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde_json::{Value, ser::CompactFormatter, value::RawValue};
 
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     json::{
-        dispose, document_containers_within, history_key, history_text, literal_value,
-        surrogate_key,
+        JsonValue, OwnedDocument, dispose, document_containers_within, document_text, history_key,
+        history_literal, history_text, literal_value, logical_key, surrogate_key,
     },
     storage::HistoryRecord,
 };
 use crate::provider::token_count;
 
 const AUX_DOCUMENT_DEPTH: usize = 1000;
+// Root included, measured at Python's cold list and session resume entry points.
+const METADATA_DEPTH: usize = 9_994;
+const ARCHIVE_METADATA_DEPTH: usize = 9_992;
+const PENDING_DEPTH: usize = 9_986;
 
 fn too_deep() -> GatewayError {
     GatewayError::new(
@@ -63,23 +68,248 @@ pub(super) fn decode_history(bytes: &[u8], depth: usize) -> Result<Option<Histor
     {
         HistoryRecord::from(row)
     } else {
-        let Ok(text) = history_text(bytes, depth) else {
+        let Some(row) = decode_tree(bytes, depth)? else {
             return Ok(None);
         };
-        if !text.trim_start().starts_with('{') {
-            return Ok(None);
-        }
-        let (Value::Object(fields), source_depth) =
-            Builder::default().decode(text.as_bytes(), depth, true)?
-        else {
-            unreachable!("validated history object");
-        };
-        HistoryRecord::from_history(fields, source_depth)
+        row
     };
     if !token_count::restore_history_report(&mut row) {
         return Ok(None);
     }
     Ok(Some(row))
+}
+
+fn decode_tree(bytes: &[u8], depth: usize) -> Result<Option<OwnedDocument>> {
+    let Ok(text) = history_text(bytes, depth) else {
+        return Ok(None);
+    };
+    build_object(&text, depth)
+}
+
+fn build_object(text: &str, depth: usize) -> Result<Option<OwnedDocument>> {
+    if !text.trim_start().starts_with('{') {
+        return Ok(None);
+    }
+    let (Value::Object(fields), source_depth) =
+        Builder::default().decode(text.as_bytes(), depth, true)?
+    else {
+        unreachable!("validated JSON object");
+    };
+    Ok(Some(OwnedDocument::from_history(fields, source_depth)))
+}
+
+fn decode_text_file(bytes: &[u8], depth: usize) -> Result<Option<OwnedDocument>> {
+    match storage_text(bytes, depth) {
+        Some(text) => build_object(&text, depth),
+        None => Ok(None),
+    }
+}
+
+fn storage_text(bytes: &[u8], depth: usize) -> Option<std::borrow::Cow<'_, str>> {
+    str::from_utf8(bytes).ok()?;
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        return None;
+    }
+    history_text(bytes, depth).ok()
+}
+
+pub(super) fn valid_cutback_document(bytes: &[u8], pending: bool) -> bool {
+    let depth = if pending {
+        PENDING_DEPTH
+    } else {
+        METADATA_DEPTH
+    };
+    storage_text(bytes, depth).is_some_and(|text| text.trim_start().starts_with('{'))
+}
+
+pub(super) fn decode_metadata(bytes: &[u8], archive_projection: bool) -> Result<Option<Document>> {
+    let depth = if archive_projection {
+        ARCHIVE_METADATA_DEPTH
+    } else {
+        METADATA_DEPTH
+    };
+    Ok(decode_text_file(bytes, depth)?.and_then(|tree| metadata_fields(&tree)))
+}
+
+pub(super) fn metadata_fields(tree: &Document) -> Option<Document> {
+    let mut fields = Document::new();
+    for (key, value) in tree {
+        let value = match key.as_str() {
+            "tags" | "tools" if !value.is_null() => {
+                let values = value
+                    .as_array()?
+                    .iter()
+                    .map(|item| item.as_str().map(Value::from));
+                Value::Array(values.collect::<Option<Vec<_>>>()?)
+            }
+            "creation" if !value.is_null() => Value::Object(checked_flat_fields(
+                object(value)?,
+                &["created_at", "workspace", "template_name", "model_id"],
+            )?),
+            "usage" if !value.is_null() => Value::Object(checked_flat_fields(
+                object(value)?,
+                &[
+                    "user_messages",
+                    "human_messages",
+                    "llm_calls",
+                    "tool_calls",
+                    "turns",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "cached_tokens",
+                    "llm_time_ms",
+                    "tool_time_ms",
+                ],
+            )?),
+            "tag_meta" if let Some(tags) = object(value) => Value::Object(
+                tags.iter()
+                    .filter_map(|(tag, value)| {
+                        let entry = object(value)?;
+                        if entry
+                            .get("added_at")
+                            .is_some_and(|value| !value.is_null() && !value.is_string())
+                        {
+                            return None;
+                        }
+                        Some((
+                            logical_key(tag).to_owned(),
+                            Value::Object(flat_fields(entry)),
+                        ))
+                    })
+                    .collect(),
+            ),
+            "session_name"
+            | "workspace"
+            | "last_interaction"
+            | "forked_from"
+            | "parent_session_id"
+            | "template_name"
+            | "model_id"
+            | "model_name"
+            | "provider_name"
+            | "system_prompt"
+            | "append_system_prompt"
+            | "thinking"
+            | "reasoning_effort"
+            | "yolo"
+            | "max_turns"
+            | "last_turn_end"
+            | "last_turn_subtype" => scalar(value)?,
+            _ => match scalar(value) {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        fields.insert(logical_key(key).to_owned(), value);
+    }
+    Some(fields)
+}
+
+fn checked_flat_fields(fields: &Document, typed: &[&str]) -> Option<Document> {
+    let projected = flat_fields(fields);
+    typed
+        .iter()
+        .all(|key| !fields.contains_key(*key) || projected.contains_key(*key))
+        .then_some(projected)
+}
+
+fn flat_fields(fields: &Document) -> Document {
+    fields
+        .iter()
+        .filter_map(|(key, value)| Some((logical_key(key).to_owned(), scalar(value)?)))
+        .collect()
+}
+
+fn scalar(value: &Value) -> Option<Value> {
+    if let Some(raw) = history_literal(value) {
+        serde_json::from_str(raw).ok()
+    } else {
+        (!value.is_array() && !value.is_object()).then(|| value.clone())
+    }
+}
+
+fn object(value: &Value) -> Option<&Document> {
+    value
+        .as_object()
+        .filter(|_| history_literal(value).is_none())
+}
+
+pub(super) fn decode_pending(bytes: &[u8]) -> Result<Option<Document>> {
+    let Some(tree) = decode_text_file(bytes, PENDING_DEPTH)? else {
+        return Ok(None);
+    };
+    let fields = project_pending(&tree, |value| {
+        history_literal(value)
+            .map(literal_value)
+            .or_else(|| scalar(value))
+    });
+    // The exact-count decoder sees a shallow projection of an already validated file.
+    Ok(token_count::decode_pending(document_text(&fields, CompactFormatter).as_bytes()).ok())
+}
+
+pub(super) fn memory_pending(fields: &Document) -> Document {
+    project_pending(fields, |value| {
+        token_count::TokenCount::from_value(value).map(token_count::TokenCount::into_value)
+    })
+}
+
+fn project_pending(tree: &Document, count: impl Fn(&Value) -> Option<Value>) -> Document {
+    tree.iter()
+        .filter_map(|(key, value)| {
+            let projected = match (key.as_str(), object(value)) {
+                ("usage", Some(usage)) => Value::Object(
+                    usage
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            let value = if token_count::USAGE_KEYS.contains(&key.as_str()) {
+                                count(value).unwrap_or(Value::Null)
+                            } else {
+                                scalar(value)?
+                            };
+                            Some((logical_key(key).to_owned(), value))
+                        })
+                        .collect(),
+                ),
+                ("usage" | "compact_content" | "start_uuid" | "end_uuid" | "timestamp", _) => {
+                    scalar(value).unwrap_or_else(|| false.into())
+                }
+                ("discarded", _) => scalar(value).unwrap_or_else(|| true.into()),
+                _ => scalar(value)?,
+            };
+            Some((logical_key(key).to_owned(), projected))
+        })
+        .collect()
+}
+
+pub(super) fn encode_pending(fields: &Document) -> Result<Vec<u8>> {
+    check_history_depth(fields)?;
+    let bytes = if document_containers_within(fields, 3) {
+        serde_json::to_vec(&token_count::Pending(fields))
+    } else {
+        serde_json::to_vec(&PendingJson(fields, false))
+    };
+    bytes.map_err(|_| super::disk::invalid("cannot encode storage JSON object"))
+}
+
+struct PendingJson<'a>(&'a Document, bool);
+
+impl Serialize for PendingJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            if self.1 && token_count::USAGE_KEYS.contains(&key.as_str()) {
+                token_count::serialize_field(&mut map, key, value)?;
+            } else if !self.1
+                && key == "usage"
+                && let Some(usage) = value.as_object()
+            {
+                map.serialize_entry(key, &PendingJson(usage, true))?;
+            } else {
+                map.serialize_entry(key, &JsonValue(value, CompactFormatter))?;
+            }
+        }
+        map.end()
+    }
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Option<Document>> {
@@ -283,6 +513,63 @@ fn scalar_error(source: serde_json::Error) -> GatewayError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_small_stack_projects_deep_storage_and_rejects_damaged_files() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let directory = tempfile::tempdir().unwrap();
+                let metadata_path = directory.path().join("metadata.json");
+                let pending_path = directory.path().join("pending_compact.json");
+                let deep = |depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                let metadata = format!(r#"{{"creation":{{"created_at":"2024-01-01T00:00:00","future":{}}},"session_name":"deep"}}"#, deep(9992));
+                let pending = format!(r#"{{"compact_content":"retained","future":{},"usage":{{"prompt_tokens":18446744073709551617,"extra":{}}}}}"#, deep(9985), deep(130));
+                std::fs::write(&metadata_path, &metadata).unwrap();
+                std::fs::write(&pending_path, &pending).unwrap();
+                let read = super::super::disk::read_metadata(&metadata_path).unwrap().unwrap();
+                assert_eq!(read["creation"]["created_at"], "2024-01-01T00:00:00");
+                assert_eq!(read["session_name"], "deep");
+                let read = super::super::disk::read_aux(&pending_path, true, false).unwrap().unwrap();
+                assert_eq!(read["compact_content"], "retained");
+                assert_eq!(
+                    token_count::TokenCount::from_value(&read["usage"]["prompt_tokens"]),
+                    token_count::TokenCount::integer("18446744073709551617")
+                );
+                assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata.as_bytes());
+                assert_eq!(std::fs::read(&pending_path).unwrap(), pending.as_bytes());
+                assert!(valid_cutback_document(pending.as_bytes(), true));
+                let archived = format!(r#"{{"session_name":"archive","extra":{}}}"#, deep(9992));
+                assert!(decode_metadata(archived.as_bytes(), false).unwrap().is_some());
+                assert!(decode_metadata(archived.as_bytes(), true).unwrap().is_none());
+                let boundary = format!(r#"{{"extra":{}}}"#, deep(9986));
+                assert!(!valid_cutback_document(boundary.as_bytes(), true));
+                assert!(valid_cutback_document(boundary.as_bytes(), false));
+
+                let unsupported = format!(r#"{{"future":{}}}"#, deep(40_000));
+                std::fs::write(&metadata_path, &unsupported).unwrap();
+                assert!(super::super::disk::read_metadata(&metadata_path).unwrap().unwrap().is_empty());
+                assert_eq!(std::fs::read(&metadata_path).unwrap(), unsupported.as_bytes());
+                std::fs::write(&pending_path, &unsupported).unwrap();
+                assert!(super::super::disk::read_aux(&pending_path, true, false).unwrap().is_none());
+                assert!(!pending_path.exists());
+                assert!(!valid_cutback_document(unsupported.as_bytes(), false));
+                for invalid in [
+                    format!(r#"{{"session_name":"written","tools":[{}]}}"#, deep(130)),
+                    format!(r#"{{"session_name":"written","usage":{{"turns":{}}}}}"#, deep(130)),
+                ] {
+                    std::fs::write(&metadata_path, &invalid).unwrap();
+                    assert!(super::super::disk::read_metadata(&metadata_path).unwrap().unwrap().is_empty());
+                    assert_eq!(std::fs::read(&metadata_path).unwrap(), invalid.as_bytes());
+                }
+                let malformed = format!(r#"{{"extra":{},"usage":[0,]}}"#, deep(130));
+                assert!(decode_pending(malformed.as_bytes()).unwrap().is_none());
+                assert!(decode_pending(br#"{"usage":{"prompt_tokens":{"$wing::compact_token_count":"7"}}}"#).unwrap().is_none());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn current_fork_retains_original_parse_depth_and_private_scalar_keys_do_not_collide() {

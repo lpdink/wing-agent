@@ -272,10 +272,12 @@ fn inspect_session(path: &Path, id: &str, archived: bool) -> Result<()> {
                 if name.ends_with(".json") {
                     let mut contents = Vec::new();
                     input.read_to_end(&mut contents)?;
-                    ensure!(
-                        json::decode(&contents)?.is_some(),
-                        "invalid session document {name:?}"
-                    );
+                    let valid = match name {
+                        disk::METADATA => json::valid_cutback_document(&contents, false),
+                        "pending_compact.json" => json::valid_cutback_document(&contents, true),
+                        _ => json::decode(&contents)?.is_some(),
+                    };
+                    ensure!(valid, "invalid session document {name:?}");
                 }
             }
         }

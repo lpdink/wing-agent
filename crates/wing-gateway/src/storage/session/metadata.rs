@@ -190,7 +190,7 @@ pub(super) fn settle(path: &Path) -> Result<()> {
 
 pub(super) fn read(path: &Path) -> Result<Option<Document>> {
     settle(path)?;
-    disk::json_object(&path.join(disk::METADATA))
+    disk::read_metadata(&path.join(disk::METADATA))
 }
 
 pub(super) fn save(
@@ -207,17 +207,17 @@ pub(super) fn save(
         }
         return publication::save_first(&cap.store, state, path, &cap.id, cap.generation, &data);
     };
-    let previous = super::super::json::decode(&old_bytes)?;
+    let previous = super::super::json::decode_metadata(&old_bytes, false)?;
     if previous.is_none() {
         tracing::warn!(?target, "invalid storage JSON object");
     }
     publication::preserve_creation(previous.as_ref(), &mut data);
     // The explicit move receipt already fences recovery and offline cutback through its ACK.
     if cap.store.has_explicit_move(&cap.id)? {
-        disk::write_object(&target, &data)?;
+        disk::atomic_visible(&target, &disk::encode_metadata(&data)?)?;
         return disk::sync_directory(path).map_err(write_uncertain);
     }
-    let bytes = disk::encode_object(&target, &data)?;
+    let bytes = disk::encode_metadata(&data)?;
     let physical = directory(path)?;
     let view = if previous.is_some() {
         publish_cut(cap, state, path, &physical, &old, old_bytes)?
@@ -477,7 +477,8 @@ impl ReadCut {
             .ok_or_else(|| disk::changed("session directory disappeared during projection"))?;
         super::archive_index::check_generation(generation, &self.session)?;
         self.verify(store, &path)?;
-        let metadata = super::super::json::decode(&self.old)?.expect("captured valid metadata");
+        let metadata = super::super::json::decode_metadata(&self.old, false)?
+            .expect("captured valid metadata");
         let mut first_user_message = None;
         if matches!(view, View::Summary) {
             if !content_on_disk(&path, Some(&metadata))? {
