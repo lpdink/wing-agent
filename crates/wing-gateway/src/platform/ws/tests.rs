@@ -2856,7 +2856,7 @@ async fn a_started_event_can_finish_before_backlog_close_without_flushing_the_qu
     assert_eq!(
         gateway
             .registry
-            .publish(target, record("text", None, &"b".repeat(6 * 1024 * 1024)))
+            .publish(target, record("text", None, "b".repeat(6 * 1024 * 1024)))
             .unwrap_err()
             .kind,
         ErrorKind::Overloaded
