@@ -3894,3 +3894,166 @@ async fn an_earlier_write_can_create_the_parent_of_a_later_leaf_alias() {
     assert_eq!(std::fs::read(rig.file("new/target")).unwrap(), b"edited");
     assert!(rig.file("alias").is_symlink());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_batch_reservations_order_aliases_prepared_before_the_first_write() {
+    use super::mutation_order::{Orders, Turn};
+
+    let rig = Rig::new(json!({}), Ports::default());
+    std::fs::write(rig.file("target"), "original").unwrap();
+    std::os::unix::fs::symlink("target", rig.file("alias")).unwrap();
+    let facts = Arc::new(Ports {
+        gate: Some(Semaphore::new(0)),
+        ..Ports::default()
+    });
+    let mut write = rig.request("Write", json!({"path":"target","content":"first"}), true);
+    write.events = facts.clone();
+    let edit = rig.request(
+        "Edit",
+        json!({"path":"alias","old_string":"first","new_string":"second"}),
+        true,
+    );
+    let independent = rig.request(
+        "Write",
+        json!({"path":"other","content":"independent"}),
+        true,
+    );
+    let order = Orders::default();
+    let earlier = order.reserve(&write.context, "Write");
+    let later = order.reserve(&edit.context, "Edit");
+    let other = order.reserve(&independent.context, "Write");
+    let cancel = CancellationToken::new();
+    let (ready, resolved) = oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    *rig.tools.state.target_gate.lock().unwrap() = Some(files::TargetGate {
+        path: rig.file("alias"),
+        reached: ready,
+        release: hold,
+    });
+    let later = tokio::spawn({
+        let tools = rig.tools.clone();
+        let cancel = cancel.clone();
+        async move { Turn::scope(later, tools.execute(edit, cancel)).await }
+    });
+    time::timeout(Duration::from_secs(3), resolved)
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"original");
+
+    let earlier = tokio::spawn({
+        let tools = rig.tools.clone();
+        let cancel = cancel.clone();
+        async move { Turn::scope(earlier, tools.execute(write, cancel)).await }
+    });
+    time::timeout(Duration::from_secs(3), facts.entered.notified())
+        .await
+        .unwrap();
+    let result = time::timeout(
+        Duration::from_secs(3),
+        Turn::scope(other, rig.tools.execute(independent, cancel)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.success);
+    assert_eq!(std::fs::read(rig.file("other")).unwrap(), b"independent");
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"first");
+    assert!(!earlier.is_finished() && !later.is_finished());
+    facts.gate.as_ref().unwrap().add_permits(1);
+    assert!(earlier.await.unwrap().unwrap().success);
+    assert!(later.await.unwrap().unwrap().success);
+    assert_eq!(std::fs::read(rig.file("target")).unwrap(), b"second");
+    let first = &facts.facts.lock().unwrap()[0].1;
+    assert_eq!(first["old_text"], "original");
+    assert_eq!(first["new_text"], "first");
+    let emitted = rig.ports.facts.lock().unwrap();
+    let edit = &emitted
+        .iter()
+        .find(|(_, fields)| fields["new_text"] == "second")
+        .unwrap()
+        .1;
+    assert_eq!(edit["old_text"], "first");
+}
+
+#[tokio::test]
+async fn model_batch_reservations_release_on_drop_rejection_and_cancellation() {
+    use super::mutation_order::{Orders, Turn};
+
+    time::timeout(Duration::from_secs(3), async {
+        let rig = Rig::new(json!({}), Ports::default());
+        let update = |status| {
+            let todos: Vec<_> = (0..3)
+                .map(|n| json!({"content":n.to_string(),"status":status}))
+                .collect();
+            rig.request("TodoWrite", json!({"todos":todos}), true)
+        };
+        let pending = update("pending");
+        let completed = update("completed");
+        let mut invalid = update("pending");
+        invalid.call.arguments_error = Some("invalid JSON".into());
+        let order = Orders::default();
+        let reserve = || order.reserve(&pending.context, "TodoWrite");
+        let mut abandoned = Box::pin(Turn::scope(reserve(), std::future::pending::<()>()));
+        assert!(futures_util::poll!(&mut abandoned).is_pending());
+        let invalid_turn = reserve();
+        let cancelled_turn = reserve();
+        let pending_turn = reserve();
+        let completed_turn = reserve();
+        let cancelled = CancellationToken::new();
+        let mut blocked = Box::pin(Turn::scope(
+            cancelled_turn,
+            rig.tools.execute(update("completed"), cancelled.clone()),
+        ));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        let cancel = CancellationToken::new();
+        let mut last = Box::pin(Turn::scope(
+            completed_turn,
+            rig.tools.execute(completed, cancel.clone()),
+        ));
+        assert!(futures_util::poll!(&mut last).is_pending());
+
+        let mut peer = update("completed");
+        peer.context.session_id = "peer".into();
+        let peer_result = Turn::scope(
+            order.reserve(&peer.context, "TodoWrite"),
+            rig.tools.execute(peer, cancel.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(peer_result.success && !peer_result.content.contains("marked"));
+        assert!(
+            rig.call(
+                "Write",
+                json!({"path":"while-pending","content":"committed"})
+            )
+            .await
+            .success
+        );
+        assert_eq!(
+            std::fs::read(rig.file("while-pending")).unwrap(),
+            b"committed"
+        );
+        assert!(
+            !Turn::scope(invalid_turn, rig.tools.execute(invalid, cancel.clone()))
+                .await
+                .unwrap()
+                .success
+        );
+        cancelled.cancel();
+        expect_error(blocked.await, ErrorKind::Cancelled);
+        assert!(futures_util::poll!(&mut last).is_pending());
+        drop(abandoned);
+        assert!(
+            Turn::scope(pending_turn, rig.tools.execute(pending, cancel))
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(last.await.unwrap().content.contains("marked 3 tasks"));
+    })
+    .await
+    .unwrap();
+}

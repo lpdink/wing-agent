@@ -21,6 +21,8 @@ use crate::boundary::{
     tools::{Ask, ToolEvent, ToolEvents, ToolFeedback, ToolOutput, ToolRequest},
 };
 
+use crate::tools::{MutationOrders, MutationTurn};
+
 use super::{
     Runtime, cancelled, check_cancel,
     control::{SessionControl, Waiter},
@@ -493,6 +495,12 @@ impl Execution {
     }
 }
 
+struct BatchCall {
+    index: usize,
+    definition: Option<usize>,
+    turn: Option<MutationTurn>,
+}
+
 impl Runtime {
     pub(super) async fn execute_batch(
         &self,
@@ -501,9 +509,30 @@ impl Runtime {
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Vec<Execution> {
+        let order = MutationOrders::default();
+        let planned = calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let definition = self
+                    .tools
+                    .binary_search_by(|tool| tool.effective_llm_name().cmp(call.name.as_str()))
+                    .ok();
+                let turn = definition
+                    .map(|i| &self.tools[i])
+                    .filter(|tool| tool.namespace == "default")
+                    .and_then(|tool| order.reserve(context, &tool.name));
+                BatchCall {
+                    index,
+                    definition,
+                    turn,
+                }
+            })
+            .collect::<Vec<_>>();
         join_all(
-            (0..calls.len())
-                .map(|index| self.execute_tool(context, calls.clone(), index, generation, cancel)),
+            planned
+                .into_iter()
+                .map(|plan| self.execute_tool(context, calls.clone(), plan, generation, cancel)),
         )
         .await
     }
@@ -512,10 +541,15 @@ impl Runtime {
         &self,
         context: &RequestContext,
         calls: Arc<[ToolCall]>,
-        index: usize,
+        plan: BatchCall,
         generation: &AgentSettings,
         cancel: &CancellationToken,
     ) -> Execution {
+        let BatchCall {
+            index,
+            definition,
+            turn,
+        } = plan;
         if let Err(error) = self.journal.admit_tool(cancel).await {
             return if error.kind == ErrorKind::Cancelled {
                 Execution::interrupted(None)
@@ -533,7 +567,7 @@ impl Runtime {
         let preparation_calls = calls.clone();
         let tools = self.tools.clone();
         let settle = CancellationToken::new();
-        let prepared = compute(&settle, move || {
+        let preparation = compute(&settle, move || {
             let call = &preparation_calls[index];
             let started = event(
                 &event_context,
@@ -542,9 +576,21 @@ impl Runtime {
                     "tool_call_id": call.id, "tool_name": call.name, "tool_args": call.arguments,
                 })),
             );
-            Ok((started, Self::prepare_tool(&tools, call)))
-        })
-        .await;
+            Ok((
+                started,
+                Self::prepare_tool(definition.map(|i| &tools[i]), call),
+            ))
+        });
+        tokio::pin!(preparation);
+        let (turn, prepared) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                // An admitted call still settles its history and events on interruption.
+                drop(turn);
+                (None, preparation.await)
+            }
+            result = &mut preparation => (turn, result),
+        };
         let (started, prepared) = match prepared {
             Ok(value) => value,
             Err(error) => return Execution::failed_preparation(error),
@@ -552,10 +598,13 @@ impl Runtime {
         let _ = self.journal.publish(started);
         let execution = match prepared {
             Ok((definition, prepared)) => {
-                self.invoke(context, definition, prepared, generation, cancel)
+                self.invoke(context, definition, prepared, generation, cancel, turn)
                     .await
             }
-            Err(reason) => Execution::rejected(reason),
+            Err(reason) => {
+                drop(turn);
+                Execution::rejected(reason)
+            }
         };
         let event_context = context.clone();
         let model = generation.model.model_name.clone();
@@ -607,7 +656,7 @@ impl Runtime {
     }
 
     fn prepare_tool(
-        tools: &[ToolDefinition],
+        definition: Option<&ToolDefinition>,
         call: &ToolCall,
     ) -> std::result::Result<(ToolDefinition, ToolCall), String> {
         if let Some(error) = call
@@ -620,15 +669,12 @@ impl Runtime {
                 call.name
             ));
         }
-        let definition = tools
-            .iter()
-            .find(|tool| tool.effective_llm_name() == call.name)
-            .ok_or_else(|| {
-                format!(
-                    "Error: unknown tool: {}, or you don't have permission to use it.",
-                    call.name
-                )
-            })?;
+        let definition = definition.ok_or_else(|| {
+            format!(
+                "Error: unknown tool: {}, or you don't have permission to use it.",
+                call.name
+            )
+        })?;
         let allowed: Vec<_> = definition
             .params
             .iter()
@@ -657,6 +703,7 @@ impl Runtime {
         call: ToolCall,
         generation: &AgentSettings,
         cancel: &CancellationToken,
+        turn: Option<MutationTurn>,
     ) -> Execution {
         let builtin = definition.namespace == "default";
         let bash = builtin && definition.name == "Bash";
@@ -674,7 +721,7 @@ impl Runtime {
         });
         let started = Instant::now();
         let channel = Arc::new(ToolChannel(invocation.clone()));
-        let result = AssertUnwindSafe(self.factory.deps.tools.execute(
+        let execution = self.factory.deps.tools.execute(
             ToolRequest {
                 context: context.clone(),
                 definition,
@@ -688,15 +735,16 @@ impl Runtime {
                 events: channel,
             },
             cancel.clone(),
-        ))
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| {
-            Err(GatewayError::new(
-                ErrorKind::Internal,
-                "tool executor panicked",
-            ))
-        });
+        );
+        let result = AssertUnwindSafe(MutationTurn::scope(turn, execution))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(GatewayError::new(
+                    ErrorKind::Internal,
+                    "tool executor panicked",
+                ))
+            });
         let failure = invocation.close().await;
         let elapsed = elapsed_ms(started);
         let elapsed = Some(elapsed);
