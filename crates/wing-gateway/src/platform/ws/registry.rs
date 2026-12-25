@@ -27,7 +27,7 @@ use super::{
     Limits,
     delivery::Deliveries,
     queue::{AdmissionError, Outbox, Receipt, ToolWrite, Write, disconnected},
-    wire::{Frames, Payload, direct_frame, encode, event_frames, opaque_id},
+    wire::{Frames, Payload, direct_frame, encode_text, event_frames, frame_text, opaque_id},
 };
 
 #[derive(Clone, Copy)]
@@ -253,7 +253,11 @@ impl Registry {
         .map(drop)
     }
 
-    fn encode_initial(&self, session_id: &str, initial: Vec<Event>) -> Result<Vec<Arc<Frames>>> {
+    fn encode_initial(
+        &self,
+        session_id: &str,
+        initial: Vec<Event>,
+    ) -> Result<Option<Vec<Arc<Frames>>>> {
         #[cfg(test)]
         if !initial.is_empty() {
             let before_encode = self.before_initial_encoding.lock().unwrap().take();
@@ -261,7 +265,8 @@ impl Registry {
                 before_encode();
             }
         }
-        let mut batch = Vec::with_capacity(initial.len());
+        let mut batch = Some(Vec::with_capacity(initial.len()));
+        let mut remaining = self.limits.outbound_bytes;
         for mut event in initial {
             if event.session_id.as_ref().is_some_and(|id| id != session_id) {
                 return Err(GatewayError::new(
@@ -270,10 +275,21 @@ impl Registry {
                 ));
             }
             event.session_id = Some(session_id.to_owned());
-            batch.push(Frames::new(encode(
-                &Payload::Event(event),
-                self.limits.frame_bytes,
-            )?));
+            let payload = Payload::Event(event);
+            let text = encode_text(&payload)?;
+            // Chunk envelopes and escaping can only add bytes to the serialized event.
+            if let Some(batch) = &mut batch
+                && text.len() <= remaining
+            {
+                let frames =
+                    Frames::new(frame_text(payload.kind(), text, self.limits.frame_bytes)?);
+                if let Some(left) = remaining.checked_sub(frames.bytes) {
+                    remaining = left;
+                    batch.push(frames);
+                    continue;
+                }
+            }
+            batch = None;
         }
         Ok(batch)
     }
@@ -282,14 +298,17 @@ impl Registry {
         &self,
         key: &ConnectionKey,
         subscription: SocketSubscription,
-        batch: Vec<Arc<Frames>>,
+        batch: Option<Vec<Arc<Frames>>>,
         activate: ActivateSubscription,
     ) -> Result<SessionBinding> {
         let client = self.current(key, ErrorKind::InvalidInput)?;
         let SocketSubscription { session_id, events } = subscription;
         let mut bindings = client.subscription_state.lock().unwrap();
         client.check_live(ErrorKind::InvalidInput)?;
-        let batch = match client.outbox.prepare_initial(batch) {
+        let batch = match batch
+            .ok_or(AdmissionError::Backlog)
+            .and_then(|batch| client.outbox.prepare_initial(batch))
+        {
             Ok(batch) => batch,
             Err(AdmissionError::Backlog) => {
                 client.stop_locked(&bindings, SLOW);

@@ -153,10 +153,18 @@ impl Drop for Gateway {
 }
 
 pub(in crate::session::owner::tests) async fn frame(peer: &mut Peer, expected: &str) -> Value {
-    let message = timeout(WAIT, peer.next()).await.unwrap().unwrap().unwrap();
-    let Message::Text(text) = message else {
-        panic!("unexpected WebSocket message {message:?}");
-    };
+    let text = timeout(WAIT, async {
+        loop {
+            match peer.next().await.unwrap().unwrap() {
+                Message::Text(text) => break text,
+                Message::Ping(_) => peer.flush().await.unwrap(),
+                Message::Pong(_) => {}
+                other => panic!("unexpected WebSocket message {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     let frame: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(frame["type"], expected, "{frame}");
     frame

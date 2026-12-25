@@ -196,6 +196,10 @@ struct Chunk<'a> {
 }
 
 pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8Bytes>> {
+    frame_text(payload.kind(), encode_text(payload)?, frame_bytes)
+}
+
+pub(super) fn encode_text(payload: &Payload) -> Result<String> {
     let mut buffer = Vec::new();
     payload
         .serialize(&mut serde_json::Serializer::with_formatter(
@@ -206,7 +210,10 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
             },
         ))
         .map_err(serialization)?;
-    let text = String::from_utf8(buffer).expect("JSON serializer emits UTF-8");
+    Ok(String::from_utf8(buffer).expect("JSON serializer emits UTF-8"))
+}
+
+pub(super) fn frame_text(kind: &str, text: String, frame_bytes: usize) -> Result<Vec<Utf8Bytes>> {
     if text.len() <= frame_bytes {
         return Ok(vec![text.into()]);
     }
@@ -217,7 +224,7 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
         id: &id,
         index: 0,
         count: 0,
-        of_type: payload.kind(),
+        of_type: kind,
         data: "",
     };
     let base_overhead = serde_json::to_vec(&envelope).map_err(serialization)?.len();
