@@ -597,7 +597,7 @@ async fn anthropic_interleaved_fragments_signature_and_sync_usage() {
         matches!(&blocks[3], ContentBlock::ToolUse(tool) if tool.id == "one" && tool.arguments_error.as_ref().unwrap().contains("JSON object"))
     );
     assert!(
-        matches!(&blocks[4], ContentBlock::ToolUse(tool) if tool.arguments["path"] == "already-here")
+        matches!(&blocks[4], ContentBlock::ToolUse(tool) if tool.arguments.is_empty() && tool.arguments_error.is_none())
     );
     let seen = server.seen().await;
     assert_eq!(seen.path, "/v1/messages");
@@ -1067,7 +1067,7 @@ async fn invalid_transport_and_pool_saturation_fail_at_admission() {
 }
 
 #[tokio::test]
-async fn provider_rejects_type_confusion_and_out_of_range_integers_at_tool_finality() {
+async fn provider_keeps_wide_integers_and_rejects_invalid_argument_types() {
     let large = "18446744073709551617";
     let open_call = |index, id: &str, arguments: Value| json!({"index":index,"id":id,"function":{"name":"OptionalTool","arguments":arguments}});
     let large_json = format!(r#"{{"nested":[{large}]}}"#);
@@ -1138,22 +1138,32 @@ async fn provider_rejects_type_confusion_and_out_of_range_integers_at_tool_final
                 })
                 .collect();
             assert_eq!(tools[0].id, "type");
-            assert!(tools[0].arguments.is_empty() && tools[0].arguments_error.is_some());
-            assert_eq!(tools[1].id, "large");
-            assert!(
-                tools[1].arguments.is_empty()
-                    && tools[1]
-                        .arguments_error
-                        .as_ref()
-                        .unwrap()
-                        .contains("64-bit")
+            assert!(tools[0].arguments.is_empty());
+            assert_eq!(
+                tools[0].arguments_error.is_some(),
+                protocol == Protocol::OpenAi || !stream
             );
+            assert_eq!(tools[1].id, "large");
+            assert!(tools[1].arguments_error.is_none());
+            let literal = crate::boundary::json::history_literal;
+            match (protocol, stream) {
+                (Protocol::OpenAi, true) => {
+                    assert_eq!(literal(&tools[1].arguments["nested"][0]), Some(large))
+                }
+                (Protocol::OpenAi, false) => assert_eq!(
+                    literal(&tools[1].arguments["x"]),
+                    Some("-9223372036854775809")
+                ),
+                (Protocol::Anthropic, true) => assert!(tools[1].arguments.is_empty()),
+                (Protocol::Anthropic, false) => {
+                    assert_eq!(literal(&tools[1].arguments["integer"]), Some(large))
+                }
+            }
             if stream {
                 assert!(tools[2].arguments.is_empty() && tools[2].arguments_error.is_none());
-                assert_eq!(tools[3].arguments["integer"].as_u64(), Some(u64::MAX));
-                assert_eq!(tools[3].arguments["float"].as_f64(), Some(1.8446744e19));
                 assert!(tools[3].arguments_error.is_none());
                 if protocol == Protocol::Anthropic {
+                    assert!(tools[3].arguments.is_empty());
                     assert!(
                         tools[4]
                             .arguments_error
@@ -1161,6 +1171,10 @@ async fn provider_rejects_type_confusion_and_out_of_range_integers_at_tool_final
                             .unwrap()
                             .contains("JSON string")
                     );
+                } else {
+                    assert_eq!(tools[3].arguments["integer"].as_u64(), Some(u64::MAX));
+                    assert_eq!(tools[3].arguments["float"].as_f64(), Some(1.8446744e19));
+                    assert_eq!(tools[3].arguments["string"], "\"18446744073709551617");
                 }
             }
             assert_eq!(call.progress.snapshot().unfinished_tool_calls, 0);
@@ -1686,4 +1700,45 @@ async fn default_pool_queues_the_2001st_real_request_until_one_connection_is_can
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn sync_providers_keep_deep_arguments_and_exact_numbers_from_http() {
+    let arguments = format!(
+        r#"{{"wide":18446744073709551617,"tree":{}42{}}}"#,
+        "[".repeat(140),
+        "]".repeat(140)
+    );
+    let openai = Reply::json(
+        json!({"choices":[{"message":{"content":"summary","tool_calls":[{"id":"real-sync","function":{"name":"Capture","arguments":arguments}}]}}]}),
+        200,
+    );
+    let anthropic = Reply {
+        chunks: vec![Bytes::from(format!(
+            r#"{{"content":[{{"type":"text","text":"summary"}},{{"type":"tool_use","id":"real-sync","name":"Capture","input":{arguments}}}]}}"#
+        ))],
+        ..Reply::json(Value::Null, 200)
+    };
+    let mut server = Server::start([openai, anthropic]).await;
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let provider = managed(config(&server.url(""), protocol, json!({"max_retries":0})));
+        let mut req = request("sync", vec![user("input", "summarize", vec![])]);
+        req.stream = false;
+        let (blocks, _, attempted, _) =
+            completed(&mut start(&provider, req, CancellationToken::new()).await).await;
+        let [ContentBlock::Text(text), ContentBlock::ToolUse(call)] = blocks.as_slice() else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(text, "summary");
+        assert!(attempted && call.arguments_error.is_none());
+        assert_eq!(call.id, "real-sync");
+        assert_eq!(
+            crate::boundary::json::document_text(
+                &call.arguments,
+                serde_json::ser::CompactFormatter
+            ),
+            arguments
+        );
+        assert_eq!(server.seen().await.body["stream"], false);
+    }
 }

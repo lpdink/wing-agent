@@ -104,19 +104,35 @@ pub(super) fn media_value(media: &[MediaRef], disk: bool) -> Value {
     media
 }
 
+pub(super) fn tool_block(call: &ToolCall) -> Document {
+    let mut fields = object(json!({"type":"tool_use", "id":call.id, "name":call.name}));
+    fields.insert(
+        "input".into(),
+        Value::Object(crate::boundary::json::copy_document(&call.arguments)),
+    );
+    fields
+}
+
 pub(super) fn blocks_value(blocks: &[ContentBlock]) -> Value {
-    Value::Array(
-        blocks.iter().map(|block| Value::Object(optional_fields(match block {
-            ContentBlock::Text(text) => object(json!({"type": "text", "text": text})),
-            ContentBlock::Thinking { text, signature, redacted } => object(json!({
-                "type": "thinking", "thinking": text, "signature": signature, "redacted": redacted,
-            })),
-            ContentBlock::ToolUse(call) => object(json!({
-                "type": "tool_use", "id": call.id, "name": call.name,
-                "input": call.arguments, "input_error": call.arguments_error,
-            })),
-        }))).collect(),
-    )
+    Value::Array(blocks.iter().map(|block| Value::Object(optional_fields(match block {
+        ContentBlock::Text(text) => object(json!({"type": "text", "text": text})),
+        ContentBlock::Thinking { text, signature, redacted } => object(json!({
+            "type": "thinking", "thinking": text, "signature": signature, "redacted": redacted,
+        })),
+        ContentBlock::ToolUse(call) => {
+            let mut fields = tool_block(call);
+            if let Some(error) = &call.arguments_error {
+                fields.insert("input_error".into(), error.as_str().into());
+            }
+            fields
+        }
+    }))).collect())
+}
+
+pub(super) fn arguments_encodable(call: &ToolCall, depth: usize) -> bool {
+    call.arguments
+        .values()
+        .all(|value| crate::boundary::json::nonempty_containers_within(value, depth))
 }
 
 pub(super) fn usage_document(usage: &Usage) -> Document {
@@ -349,7 +365,13 @@ impl Journal {
         kind: Append,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.append_checked(records, kind, cancel, || Ok(())).await
+        self.append_checked(
+            records.into_iter().map(Into::into).collect(),
+            kind,
+            cancel,
+            || Ok(()),
+        )
+        .await
     }
 
     pub(super) async fn append_records(
@@ -370,20 +392,14 @@ impl Journal {
 
     pub(super) async fn append_checked(
         &self,
-        records: Vec<Document>,
+        records: Vec<HistoryRecord>,
         kind: Append,
         cancel: &CancellationToken,
         precommit: impl FnOnce() -> Result<()> + Send,
     ) -> Result<()> {
         let mut state = self.tip.lock().await;
-        self.append_locked(
-            &mut state,
-            records.into_iter().map(Into::into).collect(),
-            kind,
-            cancel,
-            precommit,
-        )
-        .await
+        self.append_locked(&mut state, records, kind, cancel, precommit)
+            .await
     }
 
     async fn append_locked(

@@ -29,7 +29,8 @@ async fn anthropic_invalid_utf8_preserves_other_blocks_and_paired_tools() {
             start_anthropic(0, "recovered", r#"{"value":"\udc00"}"#),
             event(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"value\":42}"}})),
             anthropic_stop(0),
-            start_anthropic(1, "still-bad", r#"{"value":"\ud800x"}"#),
+            start_anthropic(1, "still-bad", r#"{"ignored":"\ud800x"}"#),
+            event(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":r#"{"value":"\ud800x"}"#}})),
             anthropic_stop(1),
             event(json!({"type":"message_stop"})),
         ]),
@@ -88,7 +89,7 @@ async fn independent_tool_state_does_not_finalize_rejected_arguments() {
             event(json!({"type":"message_stop"})),
         ]),
         Reply::sse([
-            delta(json!({"content":"prefix","tool_calls":[{"id":"wide","function":{"name":"ReadFile","arguments":"{\"n\":18446744073709551617}"}}]})),
+            delta(json!({"content":"prefix","tool_calls":[{"id":"bad-args","function":{"name":"ReadFile","arguments":"{\"n\":}"}}]})),
             stop("tool_calls"), "data: [DONE]\n\n".into(),
         ]),
         Reply::sse([delta(json!({"content":"prefix","tool_calls":[{"id":"open","function":{"name":"ReadFile","arguments":"{"}}]}))]),
@@ -108,7 +109,7 @@ async fn independent_tool_state_does_not_finalize_rejected_arguments() {
             ModelFrame::ToolDelta(delta) => assert!(!delta.is_final),
             ModelFrame::Completed { blocks, .. } => {
                 assert!(
-                    matches!(&blocks[1], ContentBlock::ToolUse(tool) if tool.id == "wide" && tool.arguments_error.is_some())
+                    matches!(&blocks[1], ContentBlock::ToolUse(tool) if tool.id == "bad-args" && tool.arguments_error.is_some())
                 );
                 break;
             }

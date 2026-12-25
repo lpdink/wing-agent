@@ -7,6 +7,7 @@ mod media;
 mod observe;
 mod pool;
 pub(crate) mod token_count;
+mod tool_json;
 mod transport;
 mod wire;
 

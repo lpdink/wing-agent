@@ -79,7 +79,7 @@ pub(super) async fn execute(
         command.args(["--files", "--glob", args.text("pattern")]);
     } else {
         mode = args.text("output_mode");
-        limit = Some(args.head_limit());
+        limit = args.head_limit();
         if args.flag("i") {
             command.arg("-i");
         }

@@ -346,7 +346,8 @@ async fn provider_base_loopback_and_sqlite_interop() {
             assert!(attempted);
             assert!(
                 matches!(blocks.as_slice(), [ContentBlock::ToolUse(tool)] if tool.id == "wide-tool" &&
-                tool.arguments.is_empty() && tool.arguments_error.as_ref().unwrap().contains("64-bit"))
+                tool.arguments_error.is_none() &&
+                crate::boundary::json::history_literal(&tool.arguments["oversized"]) == Some(format!("1{}", "0".repeat(400)).as_str()))
             );
         }
         provider.shutdown.shutdown().await.unwrap();

@@ -359,7 +359,7 @@ async fn automatic_reload_rejects_entire_bad_catalog_and_recovers_on_next_valid_
 }
 
 #[tokio::test]
-async fn out_of_range_anthropic_wire_number_keeps_pairing_in_stream_and_sync() {
+async fn anthropic_initial_input_is_ignored_and_sync_preserves_wide_numbers() {
     let huge = "9".repeat(400);
     let block =
         format!(r#"{{"type":"tool_use","id":"wide","name":"ReadFile","input":{{"size":{huge}}}}}"#);
@@ -386,9 +386,19 @@ async fn out_of_range_anthropic_wire_number_keeps_pairing_in_stream_and_sync() {
         let mut call = start(&provider, request, CancellationToken::new()).await;
         let (blocks, _, attempted, _) = completed(&mut call).await;
         assert!(attempted);
-        assert!(matches!(blocks.as_slice(), [ContentBlock::ToolUse(call)] if
-            call.id == "wide" && call.name == "ReadFile" && call.arguments.is_empty() &&
-            call.arguments_error.as_ref().unwrap().contains("64-bit")));
+        let [ContentBlock::ToolUse(tool)] = blocks.as_slice() else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!((tool.id.as_str(), tool.name.as_str()), ("wide", "ReadFile"));
+        assert!(tool.arguments_error.is_none());
+        if stream {
+            assert!(tool.arguments.is_empty());
+        } else {
+            assert_eq!(
+                crate::boundary::json::history_literal(&tool.arguments["size"]),
+                Some(huge.as_str())
+            );
+        }
     }
 }
 
@@ -425,17 +435,31 @@ async fn anthropic_tool_raw_selection_is_safe_for_duplicate_keys_and_unrelated_f
         Protocol::Anthropic,
         json!({"max_retries":0}),
     ));
-    for stream in [true, true, true, false, false] {
+    for (stream, literal) in [
+        (true, None),
+        (true, None),
+        (true, None),
+        (false, Some("18446744073709551617")),
+        (false, Some(gigantic.as_str())),
+    ] {
         let mut req = request("tool", vec![]);
         req.stream = stream;
         let (blocks, _, attempted, _) =
             completed(&mut start(&provider, req, CancellationToken::new()).await).await;
         assert!(attempted);
-        assert!(
-            matches!(blocks.as_slice(), [ContentBlock::ToolUse(tool)] if tool.id == "t1" && tool.arguments.is_empty() &&
-            tool.arguments_error.as_ref().unwrap().contains("64-bit")),
-            "{blocks:?}"
-        );
+        let [ContentBlock::ToolUse(tool)] = blocks.as_slice() else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(tool.id, "t1");
+        assert!(tool.arguments_error.is_none());
+        if let Some(literal) = literal {
+            assert_eq!(
+                crate::boundary::json::history_literal(&tool.arguments["n"]),
+                Some(literal)
+            );
+        } else {
+            assert!(tool.arguments.is_empty());
+        }
     }
 }
 

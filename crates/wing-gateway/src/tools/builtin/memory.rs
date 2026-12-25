@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::boundary::json::{OwnedDocument, copy_document, dispose};
+
 use super::{
     CancellationToken, Document, ErrorKind, Failure, GatewayError, Tool, ToolOutput, ToolRequest,
     ToolResult, check_cancel, output, python_space, rejected, warning,
@@ -16,18 +18,21 @@ pub(super) async fn execute(
     cancel: &CancellationToken,
 ) -> ToolResult<ToolOutput> {
     check_cancel(cancel)?;
-    let mut arguments = request.call.arguments.clone();
-    let action = if tool == Tool::MemoryWrite {
-        Some(arguments.remove("action").ok_or_else(invalid_action)?)
-    } else {
-        None
-    };
+    let mut arguments = OwnedDocument::from(copy_document(&request.call.arguments));
+    if tool == Tool::MemoryWrite && !arguments.contains_key("action") {
+        return Err(invalid_action());
+    }
     let Some(memory) = request.memory.as_deref() else {
         warn(request, UNAVAILABLE, cancel).await;
         return Err(rejected(UNAVAILABLE));
     };
-    if let Some(action) = action {
-        let action = action.as_str().ok_or_else(invalid_action)?;
+    if tool == Tool::MemoryWrite {
+        let action = arguments.remove("action").ok_or_else(invalid_action)?;
+        let Value::String(action) = action else {
+            dispose(action);
+            return Err(invalid_action());
+        };
+        let action = action.as_str();
         if action == "create" {
             let mut origin = Document::from_iter([
                 ("session_id".into(), json!(request.context.session_id)),
@@ -44,12 +49,16 @@ pub(super) async fn execute(
                     })?),
                 );
             }
-            arguments.insert("origin".into(), Value::Object(origin));
+            if let Some(previous) = arguments.insert("origin".into(), Value::Object(origin)) {
+                dispose(previous);
+            }
         }
         request
             .feedback
             .interruption_hint(&request.call.id, WRITE_UNCERTAIN.into());
-        let receipt = memory.write(action, arguments, cancel).await;
+        let receipt = memory
+            .write(action, arguments.into_document(), cancel)
+            .await;
         let receipt = match receipt {
             Ok(receipt) => receipt,
             Err(error) => return Err(classify(request, error, cancel).await),
@@ -58,7 +67,7 @@ pub(super) async fn execute(
     }
 
     let detail = arguments.contains_key("id");
-    let reply = match memory.query(arguments, cancel).await {
+    let reply = match memory.query(arguments.into_document(), cancel).await {
         Ok(reply) => reply,
         Err(error) => return Err(classify(request, error, cancel).await),
     };

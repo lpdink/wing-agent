@@ -467,16 +467,17 @@ impl Execution {
         context: &RequestContext,
         model: &str,
         call: &ToolCall,
-    ) -> crate::boundary::event::Event {
-        event(
-            context,
-            "tool_call_result",
-            object(json!({
-                "tool_call_id": call.id, "tool_name": call.name, "tool_args": call.arguments,
+    ) -> Option<crate::boundary::event::Event> {
+        super::history::arguments_encodable(call, 254).then(|| {
+            let mut fields = object(json!({
+                "tool_call_id": call.id, "tool_name": call.name,
                 "tool_result": self.output.content, "tool_success": self.output.success,
                 "tool_media": media_value(&self.output.media, false), "model": model, "duration_ms": self.elapsed,
-            })),
-        )
+            }));
+            fields.insert("tool_args".into(), Value::Object(crate::boundary::json::copy_document(&call.arguments)));
+            crate::boundary::json::normalize_history_nonfinite(&mut fields);
+            event(context, "tool_call_result", fields)
+        })
     }
 
     pub(super) fn turn_event(
@@ -569,13 +570,15 @@ impl Runtime {
         let settle = CancellationToken::new();
         let preparation = compute(&settle, move || {
             let call = &preparation_calls[index];
-            let started = event(
-                &event_context,
-                "tool_call",
-                object(json!({
-                    "tool_call_id": call.id, "tool_name": call.name, "tool_args": call.arguments,
-                })),
-            );
+            let started = super::history::arguments_encodable(call, 254).then(|| {
+                let mut fields = object(json!({"tool_call_id": call.id, "tool_name": call.name}));
+                fields.insert(
+                    "tool_args".into(),
+                    Value::Object(crate::boundary::json::copy_document(&call.arguments)),
+                );
+                crate::boundary::json::normalize_history_nonfinite(&mut fields);
+                event(&event_context, "tool_call", fields)
+            });
             Ok((
                 started,
                 Self::prepare_tool(definition.map(|i| &tools[i]), call),
@@ -595,7 +598,9 @@ impl Runtime {
             Ok(value) => value,
             Err(error) => return Execution::failed_preparation(error),
         };
-        let _ = self.journal.publish(started);
+        if let Some(started) = started {
+            let _ = self.journal.publish(started);
+        }
         let execution = match prepared {
             Ok((definition, prepared)) => {
                 self.invoke(context, definition, prepared, generation, cancel, turn)
@@ -615,14 +620,14 @@ impl Runtime {
             let call = &event_calls[index];
             Ok([
                 result.result_event(&event_context, &model, call),
-                result.turn_event(&event_context, call),
+                Some(result.turn_event(&event_context, call)),
             ])
         })
         .await;
         let mut execution = Arc::into_inner(execution).expect("tool event preparation completed");
         match events {
             Ok(events) => {
-                for event in events {
+                for event in events.into_iter().flatten() {
                     if let Err(error) = self.journal.publish(event) {
                         execution.failure.get_or_insert_with(|| {
                             GatewayError::new(
@@ -684,7 +689,8 @@ impl Runtime {
             && let Some(unknown) = call
                 .arguments
                 .keys()
-                .filter(|key| !allowed.contains(&key.as_str()))
+                .map(|key| crate::boundary::json::logical_key(key))
+                .filter(|key| !allowed.contains(key))
                 .min()
         {
             return Err(format!(
