@@ -375,10 +375,7 @@ impl PartialEq for YamlValue {
                 (Self::Scalar(a), Self::Scalar(b)) if a == b => (),
                 (Self::RawScalar(a), Self::RawScalar(b))
                 | (Self::RecursiveAlias(a), Self::RecursiveAlias(b))
-                    if a == b =>
-                {
-                    ()
-                }
+                    if a == b => {}
                 (Self::Merge, Self::Merge) => (),
                 (Self::List(a), Self::List(b)) if a.len() == b.len() => {
                     pending.extend(a.iter().zip(b))
