@@ -33,6 +33,7 @@ pub mod host;
 pub mod terminal;
 
 pub use builtin::SessionYolo;
+pub(crate) use builtin::mutation_order::{Orders as MutationOrders, Turn as MutationTurn};
 pub use host::{HostConnection, MediaUploadCounts, validate_selection};
 
 #[cfg(test)]

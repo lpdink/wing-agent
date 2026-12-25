@@ -5,7 +5,7 @@ mod bash;
 mod files;
 mod image;
 mod memory;
-mod mutation_order;
+pub(super) mod mutation_order;
 mod process;
 mod search;
 mod todo;
@@ -212,7 +212,7 @@ impl Builtins {
             let turn = self
                 .state
                 .mutation_order
-                .reserve(&request.context, &request.definition.name);
+                .enter(&request.context, &request.definition.name);
             self.state.tasks.spawn(
                 async move {
                     let result = invocation

@@ -3261,3 +3261,67 @@ async fn uncertain_conclusion_invalidates_request_snapshot() {
 
 #[path = "compact/tests.rs"]
 mod compaction;
+
+#[tokio::test]
+async fn model_batch_todos_follow_model_order_through_the_composite_executor() {
+    let mut fixture = Fixture::new(vec![
+        call_script(
+            (0..64)
+                .map(|index| {
+                    let status = if index % 2 == 0 {
+                        "pending"
+                    } else {
+                        "completed"
+                    };
+                    let todos: Vec<_> = (0..3)
+                        .map(|n| json!({"content": n.to_string(), "status": status}))
+                        .collect();
+                    ContentBlock::ToolUse(ToolCall {
+                        id: format!("item-{}", 1000 - index),
+                        name: "TodoWrite".into(),
+                        arguments: object(json!({"todos": todos})),
+                        arguments_error: None,
+                    })
+                })
+                .collect(),
+        ),
+        text("todos confirmed"),
+    ]);
+    use_real_builtin_tools(&mut fixture);
+    let mut settings = settings();
+    settings.tool_refs = vec!["TodoWrite".into()];
+    let mut agent = fixture.open(settings).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("todo-model-order"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["result"], "todos confirmed");
+    fixture.owner_done(&result).await;
+    let rows = fixture.log.all().await;
+    assert_chain(&rows);
+    let tools: Vec<_> = rows.iter().filter(|row| row["role"] == "tool").collect();
+    assert_eq!(tools.len(), 64);
+    let events = fixture.bus.events.lock().unwrap();
+    let live: std::collections::HashMap<_, _> = events
+        .iter()
+        .filter(|event| event.kind == "tool_call_result")
+        .map(|event| {
+            (
+                event.fields["tool_call_id"].as_str().unwrap(),
+                &event.fields["tool_result"],
+            )
+        })
+        .collect();
+    assert_eq!(live.len(), tools.len());
+    for (index, row) in tools.into_iter().enumerate() {
+        let id = format!("item-{}", 1000 - index);
+        assert_eq!(row["tool_call_id"], id);
+        assert_eq!(row["tool_success"], true);
+        assert_eq!(
+            row["content"].as_str().unwrap().contains("marked 3 tasks"),
+            index % 2 == 1
+        );
+        assert_eq!(live[id.as_str()], &row["content"]);
+    }
+}
