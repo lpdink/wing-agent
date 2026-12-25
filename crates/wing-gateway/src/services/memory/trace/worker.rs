@@ -1,4 +1,7 @@
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -12,7 +15,10 @@ use super::{
     projection::{Output, Projection},
     store,
 };
-use crate::services::memory::{cancelled, request};
+use crate::{
+    platform,
+    services::memory::{cancelled, request},
+};
 
 const READ_CHUNK_BYTES: usize = 128 * 1024;
 const READ_CHUNKS: usize = 4;
@@ -411,16 +417,32 @@ impl Worker {
             let token = if work.accepted() { &accepted } else { cancel };
             let batch = work.batch.as_ref().expect("projection produced a batch");
             if batch.prepared.is_empty() && !batch.output.evidence.is_empty() {
-                let mut batch = work.batch.take().expect("unprepared trace batch");
+                let pending = Arc::new(Mutex::new(work.batch.take()));
+                let input = pending.clone();
                 let token = token.clone();
-                work.batch = Some(
-                    blocking(move || {
-                        batch.prepared =
-                            store::prepare(&mut batch.output, &token, store::SAVE_LINES - saved)?;
-                        Ok(batch)
-                    })
-                    .await?,
-                );
+                let prepared = platform::blocking::spawn((), move || {
+                    let mut batch = input
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unprepared trace batch");
+                    batch.prepared =
+                        store::prepare(&mut batch.output, &token, store::SAVE_LINES - saved)?;
+                    Ok::<_, GatewayError>(batch)
+                })
+                .await;
+                match prepared {
+                    Ok(batch) => work.batch = Some(batch?),
+                    Err(error) => {
+                        // If dispatch failed before the worker took the batch, drain still owns it.
+                        work.batch = pending.lock().unwrap().take();
+                        return Err(GatewayError {
+                            kind: ErrorKind::Internal,
+                            detail: "trace index preparation worker failed".into(),
+                            source: Some(error.into()),
+                        });
+                    }
+                }
             }
             let batch = work.batch.as_mut().expect("prepared trace batch");
             let Some(segment) = batch.prepared.front().cloned() else {

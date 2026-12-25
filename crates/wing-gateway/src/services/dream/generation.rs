@@ -18,6 +18,7 @@ use crate::boundary::{
     provider::{CacheObservation, ModelFrame, ModelRequest, ProviderFrame, Usage},
 };
 use crate::{
+    platform::blocking,
     provider::observe_generation,
     services::memory::{DreamNote, DreamOrigin, NoteText},
 };
@@ -108,15 +109,19 @@ impl Batch<'_> {
             self.finish(outcome);
             return;
         }
-        let parsed = tokio::task::spawn_blocking(move || {
+        let parsed = blocking::spawn((), move || {
             let notes = reply.notes();
             (reply, notes)
         })
         .await;
         let (reply, notes) = match parsed {
             Ok(parsed) => parsed,
-            Err(_) => {
-                let error = GatewayError::new(ErrorKind::Internal, "Dream note processing failed");
+            Err(error) => {
+                let error = GatewayError {
+                    kind: ErrorKind::Internal,
+                    detail: "Dream note processing failed".into(),
+                    source: Some(error.into()),
+                };
                 self.failed_aside(AsideOutcome::Error, &error.detail);
                 self.fail(&error);
                 self.finish(BatchOutcome::GenerationError);
@@ -255,7 +260,7 @@ impl Batch<'_> {
             !facts.verified
         });
         let duration = started.elapsed().as_millis() as u64;
-        let reply = tokio::task::spawn_blocking(move || {
+        let reply = blocking::spawn((), move || {
             Reply::from_blocks(
                 blocks,
                 usage,
@@ -266,8 +271,10 @@ impl Batch<'_> {
             )
         })
         .await
-        .map_err(|_| {
-            GatewayError::new(ErrorKind::Internal, "Dream response processing failed")
+        .map_err(|error| GatewayError {
+            kind: ErrorKind::Internal,
+            detail: "Dream response processing failed".into(),
+            source: Some(error.into()),
         })??;
         let observation = snapshot.cache_probe.then(|| CacheObservation {
             session_id: self.job.session_id().into(),
