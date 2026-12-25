@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
+use futures_util::FutureExt;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
@@ -443,11 +444,18 @@ impl EventSink for Registry {
         if recipients.is_empty() || event.kind == "llm_call_finished" {
             return Ok(());
         }
+        let recipients: Vec<_> = recipients
+            .into_iter()
+            .map(|client| {
+                let turn = client.event_order.reserve();
+                (client, turn)
+            })
+            .collect();
         let payload = Payload::Event(event);
         let frames = event_frames(&payload, self.limits.frame_bytes)?;
         let mut result = Ok(());
-        for client in recipients {
-            if let Err(error) = client.push(frames.clone(), payload.delivery_id(), None) {
+        for (client, turn) in recipients {
+            if let Err(error) = client.publish(turn, frames.clone(), payload.delivery_id()) {
                 result = Err(error);
             }
         }
@@ -697,6 +705,10 @@ struct Bindings {
 }
 
 pub(super) enum Feed {
+    Publication {
+        turn: PublicationTurn,
+        write: Write,
+    },
     Session {
         session_id: String,
         generation: uuid::Uuid,
@@ -847,17 +859,32 @@ impl Client {
             })
     }
 
-    pub(super) fn forward(
+    fn publish(
         &self,
-        cancel: &CancellationToken,
+        turn: PublicationTurn,
         frames: Arc<Frames>,
         delivery: Option<&str>,
     ) -> Result<()> {
-        let state = self.subscription_state.lock().unwrap();
-        if cancel.is_cancelled() {
-            return Ok(());
+        let write = self.reserve_event(&self.closed, frames, delivery)?;
+        if turn.ready().now_or_never().is_some() {
+            return self.admit(&self.closed, write);
         }
-        self.push_locked(&state, frames, delivery, None)
+        self.subscribe(Feed::Publication { turn, write })?;
+        Ok(())
+    }
+
+    pub(super) fn list_turn(
+        &self,
+        generation: u64,
+        cancel: &CancellationToken,
+    ) -> Option<PublicationTurn> {
+        let state = self.subscription_state.lock().unwrap();
+        (generation == state.list_generation && !cancel.is_cancelled())
+            .then(|| self.event_order.reserve())
+    }
+
+    pub(super) fn event_turn(&self) -> PublicationTurn {
+        self.event_order.reserve()
     }
 
     pub(super) fn fail_subscription(&self, cancel: &CancellationToken, close: Close) {

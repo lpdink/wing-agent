@@ -952,24 +952,24 @@ async fn subscriptions(
     mut jobs: mpsc::UnboundedReceiver<Subscription>,
     cpu: Cpu<'_>,
 ) {
-    let ordered = tokio::sync::Mutex::new(());
     let mut active = FuturesUnordered::new();
     loop {
         tokio::select! {
             biased;
             () = client.closed.cancelled() => return,
             _ = active.next(), if !active.is_empty() => {},
-            Some(job) = jobs.recv() => active.push(forward_subscription(client, job, cpu, &ordered)),
+            Some(job) = jobs.recv() => active.push(forward_subscription(client, job, cpu)),
         }
     }
 }
 
-async fn forward_subscription(
-    client: &Client,
-    mut job: Subscription,
-    cpu: Cpu<'_>,
-    ordered: &tokio::sync::Mutex<()>,
-) {
+async fn forward_subscription(client: &Client, mut job: Subscription, cpu: Cpu<'_>) {
+    if let Feed::Publication { turn, write } = job.feed {
+        if wait_for_turn(&job.cancel, Some(&turn)).await {
+            let _ = client.admit(&job.cancel, write);
+        }
+        return;
+    }
     let session = match &mut job.feed {
         Feed::Session {
             session_id,
@@ -977,6 +977,7 @@ async fn forward_subscription(
             ..
         } => Some((session_id.clone(), *generation)),
         Feed::List { .. } => None,
+        Feed::Publication { .. } => unreachable!(),
     };
     let cancel = &job.cancel;
     if let Feed::Session { initial, .. } = &mut job.feed {
@@ -990,10 +991,10 @@ async fn forward_subscription(
             && batch.is_none_or(|batch| client.admit(cancel, batch).is_ok())
         {
             drop(turn);
-            drive_subscription(client, job, cpu, ordered).await;
+            drive_subscription(client, job, cpu).await;
         }
     } else {
-        drive_subscription(client, job, cpu, ordered).await;
+        drive_subscription(client, job, cpu).await;
     }
     if let Some((session_id, generation)) = session {
         client.retire_session(&session_id, generation);
@@ -1011,12 +1012,7 @@ async fn wait_for_turn(cancel: &CancellationToken, turn: Option<&PublicationTurn
     }
 }
 
-async fn drive_subscription(
-    client: &Client,
-    mut job: Subscription,
-    cpu: Cpu<'_>,
-    ordered: &tokio::sync::Mutex<()>,
-) {
+async fn drive_subscription(client: &Client, mut job: Subscription, cpu: Cpu<'_>) {
     let cancel = &job.cancel;
     let mut worker = Worker::default();
     loop {
@@ -1054,27 +1050,15 @@ async fn drive_subscription(
                         if event.session_id.is_none() {
                             event.session_id = Some(session_id.clone());
                         }
-                        if let Some(turn) = turn {
-                            forward_ordered(
-                                client,
-                                cancel,
-                                Payload::Event(event),
-                                cpu,
-                                &mut worker,
-                                turn,
-                            )
-                            .await
-                        } else {
-                            forward(
-                                client,
-                                cancel,
-                                Payload::Event(event),
-                                cpu,
-                                ordered,
-                                &mut worker,
-                            )
-                            .await
-                        }
+                        forward_ordered(
+                            client,
+                            cancel,
+                            Payload::Event(event),
+                            cpu,
+                            &mut worker,
+                            turn.unwrap_or_else(|| client.event_turn()),
+                        )
+                        .await
                     }
                     Some(Err(error)) => {
                         tracing::warn!(kind = ?error.kind, %session_id, "WebSocket subscription failed");
@@ -1098,59 +1082,26 @@ async fn drive_subscription(
                     () = cancel.cancelled() => return,
                     next = next_feed(frames, &mut worker) => next,
                 };
-                match next {
-                    Some(Ok(frame))
-                        if list_kind(&frame, *generation, next_seq)
-                            == Some("session_list_changed") =>
-                    {
-                        let result = forward(
-                            client,
-                            cancel,
-                            Payload::Document(frame),
-                            cpu,
-                            ordered,
-                            &mut worker,
-                        )
-                        .await;
-                        *seq = next_seq;
-                        result
-                    }
-                    other => {
-                        let frame = match other {
-                            Some(Ok(frame))
-                                if list_kind(&frame, *generation, next_seq)
-                                    == Some("session_list_reset") =>
-                            {
-                                frame
-                            }
-                            _ => {
-                                let _ = forward(
-                                    client,
-                                    cancel,
-                                    list_reset(*generation, next_seq),
-                                    cpu,
-                                    ordered,
-                                    &mut worker,
-                                )
-                                .await;
-                                client.retire_list(*generation);
-                                return;
-                            }
-                        };
-                        let _ = forward(
-                            client,
-                            cancel,
-                            Payload::Document(frame),
-                            cpu,
-                            ordered,
-                            &mut worker,
-                        )
-                        .await;
-                        client.retire_list(*generation);
-                        return;
-                    }
+                let (payload, retire) = match next {
+                    Some(Ok(frame)) => match list_kind(&frame, *generation, next_seq) {
+                        Some("session_list_changed") => (Payload::Document(frame), false),
+                        Some("session_list_reset") => (Payload::Document(frame), true),
+                        _ => (list_reset(*generation, next_seq), true),
+                    },
+                    _ => (list_reset(*generation, next_seq), true),
+                };
+                let Some(turn) = client.list_turn(*generation, cancel) else {
+                    return;
+                };
+                let result = forward_ordered(client, cancel, payload, cpu, &mut worker, turn).await;
+                if retire {
+                    client.retire_list(*generation);
+                    return;
                 }
+                *seq = next_seq;
+                result
             }
+            Feed::Publication { .. } => unreachable!(),
         };
         if result.is_err() {
             return;
@@ -1196,24 +1147,6 @@ async fn forward_ordered(
             polled
         }) => client.admit(cancel, admitted),
     }
-}
-
-async fn forward(
-    client: &Client,
-    cancel: &CancellationToken,
-    payload: Payload,
-    cpu: Cpu<'_>,
-    ordered: &tokio::sync::Mutex<()>,
-    worker: &mut Worker,
-) -> Result<()> {
-    // Preserve the order chosen by this connection's feed multiplexer across async encoding.
-    let _order = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(cancelled()),
-        order = ordered.lock() => order,
-    };
-    let (frames, delivery) = prepare_event(client, cancel, payload, cpu, worker).await?;
-    client.forward(cancel, frames, delivery.as_deref())
 }
 
 async fn prepare_event(
