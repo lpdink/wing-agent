@@ -1,3 +1,5 @@
+use std::fs;
+
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
         services::{WakeEvents, WakeSignal},
         session::{SessionDependencies, SessionPort, SessionSubscription},
     },
-    session::api::{CreateSession, SessionHttp},
+    session::api::{CreateSession, SessionHttp, SessionUpdate},
 };
 
 use super::*;
@@ -104,6 +106,37 @@ async fn exercise(worker_count: usize) {
     )
     .await
     .unwrap();
+    for (writer, reader) in [
+        (&storage.db, &storage.usage_reads),
+        (&storage.memory_db, &storage.memory_reads),
+    ] {
+        writer.execute(Box::new(|conn| {
+            conn.execute_batch("CREATE TABLE pool_probe(value INTEGER); INSERT INTO pool_probe VALUES (42)")
+                .map_err(crate::storage::database::sqlite_error)
+        }), &stop).await.unwrap();
+        reader
+            .execute(
+                Box::new(|conn| {
+                    let value = conn
+                        .query_row("SELECT value FROM pool_probe", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .map_err(crate::storage::database::sqlite_error)?;
+                    assert_eq!(value, 42);
+                    Ok(())
+                }),
+                &stop,
+            )
+            .await
+            .unwrap();
+    }
+    let canonical_workspace = root.path().join("peer-workspace");
+    fs::create_dir(&canonical_workspace).unwrap();
+    let canonical_workspace = canonical_workspace.canonicalize().unwrap();
+    let workspace_alias = root.path().join("peer-workspace-link");
+    std::os::unix::fs::symlink(&canonical_workspace, &workspace_alias).unwrap();
+    let not_a_directory = root.path().join("workspace-file");
+    fs::write(&not_a_directory, b"regular file").unwrap();
     let config = Arc::new(Config(object(json!({"steer":true,"retries":0}))));
     let cache = Arc::new(NoCache);
     let provider = Arc::new(FakeProvider {
@@ -252,11 +285,59 @@ async fn exercise(worker_count: usize) {
                     if sid == peer { "done" } else { "interrupted" }
                 );
             }
+            let update_workspace = |path: &Path, cancel| {
+                sessions.update(
+                    input(peer, "workspace", "").context,
+                    SessionUpdate {
+                        workspace: Some(path.display().to_string()),
+                        ..Default::default()
+                    },
+                    cancel,
+                )
+            };
+            update_workspace(&workspace_alias, &stop).await.unwrap();
+            for (path, detail) in [
+                (not_a_directory, "workspace path is not a directory"),
+                (
+                    root.path().join("missing-workspace"),
+                    "invalid workspace path",
+                ),
+            ] {
+                let error = update_workspace(&path, &stop).await.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::InvalidInput);
+                assert!(error.detail.contains(detail), "{}", error.detail);
+            }
+            let cancelled = stop.child_token();
+            cancelled.cancel();
+            assert_eq!(
+                update_workspace(root.path(), &cancelled)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Cancelled
+            );
+            let stored = storage.file.resolve(peer, &stop).await.unwrap().unwrap();
+            let metadata = storage
+                .file
+                .metadata(&stored, &stop)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(metadata["workspace"], json!(canonical_workspace));
+            assert_eq!(
+                sessions.get(peer, &stop).await.unwrap()["workspace"],
+                json!(canonical_workspace)
+            );
+            eprintln!(
+                "Workspace alias persisted and actual filesystem errors and cancellation settled"
+            );
+
             drop(peer_events);
             drop(parked_events);
             assert!(sessions.release(peer, &stop).await.unwrap().0);
             sessions.resume(peer, None, &stop).await.unwrap();
             let replay = sessions.get(peer, &stop).await.unwrap();
+            assert_eq!(replay["workspace"], json!(canonical_workspace));
             assert!(replay["messages"].as_array().unwrap().iter().any(|row| {
                 row.get("content").and_then(Value::as_str) == Some("actual answer")
             }));
@@ -265,6 +346,27 @@ async fn exercise(worker_count: usize) {
             eprintln!(
                 "Both physical chains checked, peer cold reopen and Agent/Owner shutdown confirmed"
             );
+            let (first, second) =
+                tokio::join!(storage.shutdown.shutdown(), storage.shutdown.shutdown());
+            first.unwrap();
+            second.unwrap();
+            assert!(!storage.database_ready());
+            for database in [
+                &storage.db,
+                &storage.usage_reads,
+                &storage.memory_db,
+                &storage.memory_reads,
+            ] {
+                let error = database
+                    .execute(
+                        Box::new(|_| panic!("closed SQLite port executed work")),
+                        &stop,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind, ErrorKind::Unavailable);
+            }
+            eprintln!("All SQLite owners joined and Storage shutdown settled");
         };
     sessions
         .post(
@@ -294,8 +396,6 @@ async fn exercise(worker_count: usize) {
     if !before_release {
         business.await;
     }
-    storage.shutdown.shutdown().await.unwrap();
-    eprintln!("Storage shutdown confirmed after releasing its SQLite join dependency");
     assert!(
         before_release,
         "independent SID completed only after the shared blocking workers were released"

@@ -801,15 +801,17 @@ async fn shutdown_surfaces_owner_panic_after_joining_both_threads() {
     );
     assert!(poll!(&mut memory_job).is_pending());
     timeout(DEADLINE, inside).await.unwrap().unwrap();
-    let failed = std::thread::spawn(|| panic!("SQLite thread exited unexpectedly"));
+    let mut joiner = super::worker::Joiner::start().unwrap();
+    joiner.main = Some(std::thread::spawn(|| {
+        panic!("SQLite thread exited unexpectedly")
+    }));
     let owners = super::worker::Owners::new(
         stop.clone(),
         super::DatabaseReadiness {
             ready: Default::default(),
             stop: stop.clone(),
         },
-        failed,
-        None,
+        joiner,
         memory.clone(),
     );
     let mut shutdown = owners.shutdown();
@@ -1087,4 +1089,57 @@ async fn memory_reads_take_separate_snapshots_while_the_writer_waits() {
         sql(&*db.memory_reads, "SELECT 1").await.unwrap_err().kind,
         ErrorKind::Unavailable
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_join_thread_start_failure_keeps_the_os_error() {
+    const CHILD: &str = "WING_SQLITE_JOIN_EAGAIN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let uid_map = fs::read_to_string("/proc/self/uid_map").unwrap();
+        let initial_root =
+            unsafe { libc::getuid() == 0 } && uid_map.split_whitespace().take(2).eq(["0", "0"]);
+        if initial_root {
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::database::tests::sqlite_join_thread_start_failure_keeps_the_os_error",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut previous = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut previous) },
+        0
+    );
+    let blocked = libc::rlimit {
+        rlim_cur: 0,
+        ..previous
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &blocked) }, 0);
+    let result = super::worker::Joiner::start();
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &previous) }, 0);
+    let error = result.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(error.detail, "Cannot start SQLite join thread");
+    assert_eq!(
+        error
+            .source
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    eprintln!("SQLite join thread startup preserved native EAGAIN");
 }

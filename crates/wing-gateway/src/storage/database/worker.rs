@@ -460,6 +460,80 @@ impl Database for Memory {
     }
 }
 
+struct OwnerThreads {
+    main: Option<Thread>,
+    reader: Option<Thread>,
+    memory: Option<Thread>,
+}
+
+pub(super) struct Joiner {
+    start: Option<oneshot::Sender<OwnerThreads>>,
+    joined: oneshot::Receiver<Result<()>>,
+    pub(super) main: Option<Thread>,
+    pub(super) reader: Option<Thread>,
+}
+
+impl Joiner {
+    pub(super) fn start() -> Result<Self> {
+        let (start, work) = oneshot::channel::<OwnerThreads>();
+        let (reply, joined) = oneshot::channel();
+        // Reserve the join thread before opening any connections, including under OS exhaustion.
+        thread::Builder::new()
+            .name("wing-sqlite-join".into())
+            .spawn(move || {
+                if let Ok(threads) = work.blocking_recv() {
+                    let reader = threads.reader.map_or(Ok(()), join);
+                    let main = threads.main.map_or(Ok(()), join);
+                    let memory = threads.memory.map_or(Ok(()), join);
+                    if let Err(Err(error)) = reply.send(main.and(reader).and(memory)) {
+                        tracing::error!(%error, "SQLite shutdown failed after its waiter dropped");
+                    }
+                }
+            })
+            .map_err(|error| unavailable("Cannot start SQLite join thread", error))?;
+        Ok(Self {
+            start: Some(start),
+            joined,
+            main: None,
+            reader: None,
+        })
+    }
+
+    fn handoff(&mut self, memory: Option<Thread>) -> Result<()> {
+        if let Some(start) = self.start.take() {
+            start
+                .send(OwnerThreads {
+                    main: self.main.take(),
+                    reader: self.reader.take(),
+                    memory,
+                })
+                .map_err(|_| {
+                    GatewayError::new(
+                        ErrorKind::Internal,
+                        "SQLite join thread exited before receiving owners",
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self, memory: Option<Thread>) -> Result<()> {
+        self.handoff(memory)?;
+        (&mut self.joined)
+            .await
+            .map_err(|error| unavailable("SQLite join task failed", error))?
+    }
+}
+
+impl Drop for Joiner {
+    fn drop(&mut self) {
+        // Startup can be abandoned before an Owners value takes over shutdown.
+        if let Err(error) = self.handoff(None) {
+            tracing::error!(%error, "Could not hand off SQLite owners for shutdown");
+        }
+    }
+}
+
 pub(super) struct Owners {
     stop: CancellationToken,
     readiness: DatabaseReadiness,
@@ -470,21 +544,16 @@ impl Owners {
     pub(super) fn new(
         stop: CancellationToken,
         readiness: DatabaseReadiness,
-        main: Thread,
-        reader: Option<Thread>,
+        joiner: Joiner,
         memory: Arc<Memory>,
     ) -> Self {
         let joined = async move {
             let memory_reads = memory.reads.jobs.shutdown().await;
-            tokio::task::spawn_blocking(move || {
-                let reader = reader.map_or(Ok(()), join);
-                let main = join(main);
-                let memory = memory.take_thread().map_or(Ok(()), join);
-                main.and(reader).and(memory).and(memory_reads)
-            })
-            .await
-            .map_err(|error| unavailable("SQLite join task failed", error))?
-            .map_err(Arc::new)
+            joiner
+                .finish(memory.take_thread())
+                .await
+                .and(memory_reads)
+                .map_err(Arc::new)
         }
         .boxed()
         .shared();
