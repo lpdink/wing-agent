@@ -117,41 +117,89 @@ pub(super) fn valid_cutback_document(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn decode_metadata(bytes: &[u8]) -> Result<Option<Document>> {
-    Ok(decode_text_file(bytes, METADATA_DEPTH)?.map(|tree| metadata_fields(&tree)))
+    Ok(decode_text_file(bytes, METADATA_DEPTH)?.and_then(|tree| metadata_fields(&tree)))
 }
 
-pub(super) fn metadata_fields(tree: &Document) -> Document {
-    tree.iter()
-        .filter_map(|(key, value)| {
-            let value = match (key.as_str(), object(value)) {
-                ("tags" | "tools", _) if value.is_array() => {
-                    let values = value.as_array()?.iter().filter_map(scalar).collect();
-                    Value::Array(values)
-                }
-                ("creation" | "usage", Some(fields)) => Value::Object(flat_fields(fields)),
-                ("tag_meta", Some(fields)) => Value::Object(
-                    fields
-                        .iter()
-                        .filter_map(|(tag, value)| {
-                            let entry = object(value)?;
-                            if entry
-                                .get("added_at")
-                                .is_some_and(|value| !value.is_null() && !value.is_string())
-                            {
-                                return None;
-                            }
-                            Some((
-                                logical_key(tag).to_owned(),
-                                Value::Object(flat_fields(entry)),
-                            ))
-                        })
-                        .collect(),
-                ),
-                _ => scalar(value)?,
-            };
-            Some((logical_key(key).to_owned(), value))
-        })
-        .collect()
+pub(super) fn metadata_fields(tree: &Document) -> Option<Document> {
+    let mut fields = Document::new();
+    for (key, value) in tree {
+        let value = match key.as_str() {
+            "tags" | "tools" if !value.is_null() => {
+                let values = value
+                    .as_array()?
+                    .iter()
+                    .map(|item| item.as_str().map(Value::from));
+                Value::Array(values.collect::<Option<Vec<_>>>()?)
+            }
+            "creation" if !value.is_null() => Value::Object(checked_flat_fields(
+                object(value)?,
+                &["created_at", "workspace", "template_name", "model_id"],
+            )?),
+            "usage" if !value.is_null() => Value::Object(checked_flat_fields(
+                object(value)?,
+                &[
+                    "user_messages",
+                    "human_messages",
+                    "llm_calls",
+                    "tool_calls",
+                    "turns",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "cached_tokens",
+                    "llm_time_ms",
+                    "tool_time_ms",
+                ],
+            )?),
+            "tag_meta" if let Some(tags) = object(value) => Value::Object(
+                tags.iter()
+                    .filter_map(|(tag, value)| {
+                        let entry = object(value)?;
+                        if entry
+                            .get("added_at")
+                            .is_some_and(|value| !value.is_null() && !value.is_string())
+                        {
+                            return None;
+                        }
+                        Some((
+                            logical_key(tag).to_owned(),
+                            Value::Object(flat_fields(entry)),
+                        ))
+                    })
+                    .collect(),
+            ),
+            "session_name"
+            | "workspace"
+            | "last_interaction"
+            | "forked_from"
+            | "parent_session_id"
+            | "template_name"
+            | "model_id"
+            | "model_name"
+            | "provider_name"
+            | "system_prompt"
+            | "append_system_prompt"
+            | "thinking"
+            | "reasoning_effort"
+            | "yolo"
+            | "max_turns"
+            | "last_turn_end"
+            | "last_turn_subtype" => scalar(value)?,
+            _ => match scalar(value) {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        fields.insert(logical_key(key).to_owned(), value);
+    }
+    Some(fields)
+}
+
+fn checked_flat_fields(fields: &Document, typed: &[&str]) -> Option<Document> {
+    let projected = flat_fields(fields);
+    typed
+        .iter()
+        .all(|key| !fields.contains_key(*key) || projected.contains_key(*key))
+        .then_some(projected)
 }
 
 fn flat_fields(fields: &Document) -> Document {
@@ -489,6 +537,14 @@ mod tests {
                 assert!(super::super::disk::read_aux(&pending_path, true, false).unwrap().is_none());
                 assert!(!pending_path.exists());
                 assert!(!valid_cutback_document(unsupported.as_bytes()));
+                for invalid in [
+                    format!(r#"{{"session_name":"written","tools":[{}]}}"#, deep(130)),
+                    format!(r#"{{"session_name":"written","usage":{{"turns":{}}}}}"#, deep(130)),
+                ] {
+                    std::fs::write(&metadata_path, &invalid).unwrap();
+                    assert!(super::super::disk::read_metadata(&metadata_path).unwrap().unwrap().is_empty());
+                    assert_eq!(std::fs::read(&metadata_path).unwrap(), invalid.as_bytes());
+                }
                 let malformed = format!(r#"{{"extra":{},"usage":[0,]}}"#, deep(130));
                 assert!(decode_pending(malformed.as_bytes()).unwrap().is_none());
                 assert!(decode_pending(br#"{"usage":{"prompt_tokens":{"$wing::compact_token_count":"7"}}}"#).unwrap().is_none());

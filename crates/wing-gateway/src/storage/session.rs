@@ -658,7 +658,8 @@ async fn save_metadata(cap: &Capability, data: Document, cancel: &CancellationTo
     let scope = cap.clone();
     let data = crate::boundary::json::OwnedDocument::from(data);
     cap.run(cancel, true, move |state, path| {
-        let mut data = super::json::metadata_fields(&data);
+        let mut data = super::json::metadata_fields(&data)
+            .ok_or_else(|| disk::invalid("invalid session metadata fields"))?;
         data.retain(|_, value| !value.is_null());
         if let Some(path) = path {
             if !scope.staging || state.stage.is_none() {
