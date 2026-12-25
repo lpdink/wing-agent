@@ -434,7 +434,10 @@ fn yaml_merges_literals_and_large_flat_documents() {
     let (_, bad) = yaml(b"0: value\nvalid: 1\n").unwrap();
     assert!(bad);
     assert!(yaml(b"first: 1\n---\nsecond: 2").is_err());
-    assert!(yaml(b"a: &a [*a]").is_err());
+    assert!(yaml(b"a: *undefined").is_err());
+    assert!(yaml(b"a: &a [*a]").is_ok());
+    assert!(yaml(b"future: {[]: 1}").is_err());
+    assert!(yaml(b"future: !!int 1_0.5").is_err());
     assert!(yaml(b"a: !invalid tagged").is_err());
     let repeated = format!("a: &unit 'value'\nb: [{}]", "*unit, ".repeat(66_000));
     let (doc, _) = yaml(repeated.as_bytes()).unwrap();

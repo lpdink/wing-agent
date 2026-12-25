@@ -2,7 +2,6 @@ use std::{collections::HashMap, ffi::CStr, marker::PhantomData, mem::MaybeUninit
 
 use serde::de::{Deserializer as _, Error as _, Visitor as _};
 use serde_json::Value;
-use unsafe_libyaml as sys;
 
 use super::{
     Plain, ScalarReader, Tag, YamlKey, YamlMap, YamlValue, legacy_scalar, yaml_12_only_number,
@@ -41,25 +40,30 @@ pub(in crate::config) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), YamlErr
     loop {
         let event = parser.next()?;
         let (value, anchor) = match event.0.type_ {
-            sys::YAML_STREAM_END_EVENT => break,
-            sys::YAML_STREAM_START_EVENT | sys::YAML_DOCUMENT_END_EVENT => continue,
-            sys::YAML_DOCUMENT_START_EVENT => {
+            unsafe_libyaml::YAML_STREAM_END_EVENT => break,
+            unsafe_libyaml::YAML_STREAM_START_EVENT | unsafe_libyaml::YAML_DOCUMENT_END_EVENT => {
+                continue;
+            }
+            unsafe_libyaml::YAML_DOCUMENT_START_EVENT => {
                 if std::mem::replace(&mut seen_document, true) {
                     return Err(Error::custom("expected a single YAML document").into());
                 }
                 continue;
             }
-            sys::YAML_ALIAS_EVENT => {
+            unsafe_libyaml::YAML_ALIAS_EVENT => {
                 // The event owns the anchor string until it is deleted.
                 let name =
                     unsafe { event.property(event.0.data.alias.anchor) }.expect("alias name");
                 let value = anchors
                     .get(name)
-                    .and_then(Option::<YamlValue>::as_ref)
-                    .ok_or_else(|| Error::custom("undefined or recursive YAML alias"))?;
-                (value.clone(), None)
+                    .ok_or_else(|| Error::custom("undefined YAML alias"))?;
+                let value = match value {
+                    Some(value) => YamlValue::clone(value),
+                    None => YamlValue::RecursiveAlias(name.to_owned()),
+                };
+                (value, None)
             }
-            sys::YAML_SCALAR_EVENT => {
+            unsafe_libyaml::YAML_SCALAR_EVENT => {
                 // The scalar event supplies a UTF-8 slice and optional NUL-terminated properties.
                 let data = unsafe { event.0.data.scalar };
                 let value = unsafe { slice::from_raw_parts(data.value, data.length as usize) };
@@ -68,12 +72,17 @@ pub(in crate::config) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), YamlErr
                     unsafe { (event.property(data.tag), event.property(data.anchor)) };
                 reserve(&mut anchors, anchor)?;
                 (
-                    scalar(value, data.style == sys::YAML_PLAIN_SCALAR_STYLE, tag)?,
+                    scalar(
+                        value,
+                        data.style == unsafe_libyaml::YAML_PLAIN_SCALAR_STYLE,
+                        tag,
+                    )?,
                     anchor.map(str::to_owned),
                 )
             }
-            sys::YAML_MAPPING_START_EVENT | sys::YAML_SEQUENCE_START_EVENT => {
-                let mapping = event.0.type_ == sys::YAML_MAPPING_START_EVENT;
+            unsafe_libyaml::YAML_MAPPING_START_EVENT
+            | unsafe_libyaml::YAML_SEQUENCE_START_EVENT => {
+                let mapping = event.0.type_ == unsafe_libyaml::YAML_MAPPING_START_EVENT;
                 // The union member matches the parser event kind.
                 let (tag, anchor) = unsafe {
                     if mapping {
@@ -93,7 +102,7 @@ pub(in crate::config) fn yaml(bytes: &[u8]) -> Result<(YamlValue, bool), YamlErr
                 });
                 continue;
             }
-            sys::YAML_MAPPING_END_EVENT | sys::YAML_SEQUENCE_END_EVENT => {
+            unsafe_libyaml::YAML_MAPPING_END_EVENT | unsafe_libyaml::YAML_SEQUENCE_END_EVENT => {
                 let collection = collections
                     .pop()
                     .expect("parser paired collection start and end");
@@ -145,7 +154,7 @@ impl Collection {
             Some(tag) => YamlValue::Tagged(tag, Box::new(value)),
             None => value,
         };
-        Ok((value.shared(), self.anchor))
+        Ok((value.shared_with_anchor(self.anchor.clone()), self.anchor))
     }
 }
 
@@ -177,7 +186,8 @@ fn mapping(items: Vec<YamlValue>) -> Result<YamlMap, Error> {
                 text: yaml.clone(),
                 yaml,
             },
-            _ => YamlKey::Unsupported,
+            YamlValue::Tagged(Tag::Binary | Tag::Timestamp, _) => YamlKey::Unsupported,
+            _ => return Err(Error::custom("unhashable YAML mapping key")),
         };
         map.insert(key, value);
     }
@@ -208,6 +218,12 @@ fn core_tag(tag: &str) -> Option<&str> {
 }
 
 fn scalar(value: &str, plain: bool, tag: Option<&str>) -> Result<YamlValue, Error> {
+    stacker::maybe_grow(256 * 1024, 1024 * 1024, || {
+        resolve_scalar(value, plain, tag)
+    })
+}
+
+fn resolve_scalar(value: &str, plain: bool, tag: Option<&str>) -> Result<YamlValue, Error> {
     if let Some(tag) = tag.filter(|tag| *tag != "!") {
         return match core_tag(tag) {
             Some("str") => ScalarReader.visit_str(value),
@@ -222,19 +238,18 @@ fn scalar(value: &str, plain: bool, tag: Option<&str>) -> Result<YamlValue, Erro
             Some("merge") => Ok(YamlValue::Merge),
             Some(tag @ ("int" | "bool" | "float" | "null")) => {
                 if let Some(result) = plain_scalar(value)
-                    && matches!(
-                        (tag, &result),
-                        (
-                            "int",
-                            Ok(YamlValue::Scalar(Value::Number(_)) | YamlValue::RawScalar(_))
-                        ) | ("float", Ok(YamlValue::Scalar(Value::Number(_))))
-                            | ("bool", Ok(YamlValue::Scalar(Value::Bool(_))))
-                    )
+                    && result.as_ref().is_ok_and(|result| matches_tag(tag, result))
                 {
                     return result;
                 }
                 let source = format!("!!{tag} {}", Value::String(value.to_owned()));
-                serde_yaml_ng::Deserializer::from_str(&source).deserialize_any(ScalarReader)
+                let result =
+                    serde_yaml_ng::Deserializer::from_str(&source).deserialize_any(ScalarReader)?;
+                if matches_tag(tag, &result) {
+                    Ok(result)
+                } else {
+                    Err(Error::custom("invalid scalar for its YAML tag"))
+                }
             }
             _ => Err(Error::custom("unsupported YAML scalar tag")),
         };
@@ -264,6 +279,21 @@ fn scalar(value: &str, plain: bool, tag: Option<&str>) -> Result<YamlValue, Erro
     ScalarReader.visit_str(value)
 }
 
+fn matches_tag(tag: &str, value: &YamlValue) -> bool {
+    match (tag, value) {
+        ("int", YamlValue::Scalar(Value::Number(number))) => !number.is_f64(),
+        ("int", YamlValue::RawScalar(text)) => super::super::extension::decimal(text).is_some(),
+        ("float", YamlValue::Scalar(Value::Number(number))) => number.is_f64(),
+        ("float", YamlValue::RawScalar(text)) => {
+            super::super::provider_values::yaml_delay(text).is_some()
+        }
+        ("bool", YamlValue::Scalar(Value::Bool(_))) | ("null", YamlValue::Scalar(Value::Null)) => {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn plain_scalar(value: &str) -> Option<Result<YamlValue, Error>> {
     Some(match legacy_scalar(value)? {
         Plain::Bool(value) => ScalarReader.visit_bool(value),
@@ -274,7 +304,10 @@ fn plain_scalar(value: &str) -> Option<Result<YamlValue, Error>> {
     })
 }
 
-struct Parser<'a>(Box<MaybeUninit<sys::yaml_parser_t>>, PhantomData<&'a [u8]>);
+struct Parser<'a>(
+    Box<MaybeUninit<unsafe_libyaml::yaml_parser_t>>,
+    PhantomData<&'a [u8]>,
+);
 
 impl<'a> Parser<'a> {
     fn new(input: &'a [u8]) -> Result<Self, Error> {
@@ -282,11 +315,14 @@ impl<'a> Parser<'a> {
         let mut parser = Box::new(MaybeUninit::uninit());
         // The boxed parser stays at a fixed address and the borrowed input outlives it.
         unsafe {
-            if sys::yaml_parser_initialize(parser.as_mut_ptr()).fail {
+            if unsafe_libyaml::yaml_parser_initialize(parser.as_mut_ptr()).fail {
                 return Err(Error::custom("could not initialize YAML parser"));
             }
-            sys::yaml_parser_set_encoding(parser.as_mut_ptr(), sys::YAML_UTF8_ENCODING);
-            sys::yaml_parser_set_input_string(
+            unsafe_libyaml::yaml_parser_set_encoding(
+                parser.as_mut_ptr(),
+                unsafe_libyaml::YAML_UTF8_ENCODING,
+            );
+            unsafe_libyaml::yaml_parser_set_input_string(
                 parser.as_mut_ptr(),
                 input.as_ptr(),
                 input.len() as u64,
@@ -299,7 +335,7 @@ impl<'a> Parser<'a> {
         let mut event = MaybeUninit::uninit();
         // On success libyaml initializes the event and transfers ownership to the caller.
         unsafe {
-            if sys::yaml_parser_parse(self.0.as_mut_ptr(), event.as_mut_ptr()).fail {
+            if unsafe_libyaml::yaml_parser_parse(self.0.as_mut_ptr(), event.as_mut_ptr()).fail {
                 let parser = &*self.0.as_ptr();
                 let detail = if parser.problem.is_null() {
                     "libyaml could not parse the document".to_owned()
@@ -321,16 +357,16 @@ impl<'a> Parser<'a> {
 impl Drop for Parser<'_> {
     fn drop(&mut self) {
         // A Parser is only constructed after successful initialization.
-        unsafe { sys::yaml_parser_delete(self.0.as_mut_ptr()) }
+        unsafe { unsafe_libyaml::yaml_parser_delete(self.0.as_mut_ptr()) }
     }
 }
 
-struct Event(sys::yaml_event_t);
+struct Event(unsafe_libyaml::yaml_event_t);
 
 impl Drop for Event {
     fn drop(&mut self) {
         // Each successful parse hands this wrapper exactly one owned event.
-        unsafe { sys::yaml_event_delete(&mut self.0) }
+        unsafe { unsafe_libyaml::yaml_event_delete(&mut self.0) }
     }
 }
 

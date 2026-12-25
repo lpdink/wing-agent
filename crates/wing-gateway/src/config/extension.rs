@@ -47,6 +47,7 @@ struct Graph {
 enum Node {
     Scalar(Value),
     Integer(String),
+    RecursiveAlias,
     List(Vec<usize>),
     Map(indexmap::IndexMap<String, usize>),
 }
@@ -64,6 +65,7 @@ fn record(
         let node = match value.get() {
             YamlValue::Scalar(value) => Node::Scalar(value.clone()),
             YamlValue::RawScalar(text) => Node::Integer(decimal(text)?),
+            YamlValue::RecursiveAlias(_) => Node::RecursiveAlias,
             YamlValue::List(items) => Node::List(
                 items
                     .iter()
@@ -153,6 +155,9 @@ fn write_node(graph: &Graph, output: &mut String) -> Result<(), &'static str> {
                         return Err("upstream integer exceeds Python's decimal conversion limit");
                     }
                     output.push_str(value);
+                }
+                Node::RecursiveAlias => {
+                    return Err("recursive YAML extension cannot be serialized as provider JSON");
                 }
                 Node::List(items) => {
                     output.push('[');

@@ -116,7 +116,11 @@ impl Input {
         }
     }
 
-    fn decode_value(&self, raw: &RawValue, retry_delay: bool) -> serde_json::Result<YamlValue> {
+    fn decode_value(
+        &self,
+        raw: &RawValue,
+        nonfinite_allowed: bool,
+    ) -> serde_json::Result<YamlValue> {
         let token = raw.get();
         if let Some(value) = self.nonfinite.get(&(token.as_ptr() as usize - self.start)) {
             let literal = match value {
@@ -150,7 +154,7 @@ impl Input {
                     let float = token.parse::<f64>().map_err(serde::de::Error::custom)?;
                     if let Some(value) = serde_json::Number::from_f64(float) {
                         Ok(YamlValue::Scalar(Value::Number(value)))
-                    } else if retry_delay {
+                    } else if nonfinite_allowed {
                         Ok(YamlValue::RawScalar(
                             super::super::provider_values::delay_literal(float).to_owned(),
                         ))

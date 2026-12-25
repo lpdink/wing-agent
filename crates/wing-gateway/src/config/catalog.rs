@@ -97,11 +97,15 @@ pub(super) fn project_yaml(
     problems: &mut Problems,
 ) -> Value {
     match value.into_node() {
-        YamlValue::RawScalar(text)
-            if schema.is_some_and(|node| node.key == "max_retry_delay")
-                && let Some(value) = super::provider_values::encode_delay(&text) =>
-        {
-            value
+        YamlValue::RawScalar(text) if schema.is_some_and(|node| node.key == "max_retry_delay") => {
+            if let Some(value) = super::provider_values::encode_delay(&text) {
+                value
+            } else if let Some(decimal) = super::extension::decimal(&text) {
+                encode_wide(decimal)
+            } else {
+                problems.push(Problem::field(path, "invalid_value", "Expected a number"));
+                Value::Null
+            }
         }
         YamlValue::RawScalar(text)
             if schema.is_some_and(|node| node.kind == Kind::Int && is_wide_field(&node.key))
@@ -111,7 +115,10 @@ pub(super) fn project_yaml(
         {
             encode_wide(value)
         }
-        YamlValue::Tagged(..) | YamlValue::RawScalar(_) | YamlValue::Merge => {
+        YamlValue::Tagged(..)
+        | YamlValue::RawScalar(_)
+        | YamlValue::Merge
+        | YamlValue::RecursiveAlias(_) => {
             problems.push(Problem::field(
                 path,
                 "invalid_value",
@@ -233,10 +240,11 @@ fn project_extensions(map: &YamlMap, thinking: bool) -> Document {
 pub(super) fn extension_key(key: &YamlKey) -> Option<String> {
     match key {
         YamlKey::Text(key) => Some(key.clone()),
-        YamlKey::Scalar { yaml, .. } => {
-            let scalar = serde_json::from_str::<Value>(yaml).ok()?;
-            Some(scalar.to_string())
-        }
+        YamlKey::Scalar { yaml, .. } => super::extension::decimal(yaml).or_else(|| {
+            serde_json::from_str::<Value>(yaml)
+                .ok()
+                .map(|scalar| scalar.to_string())
+        }),
         YamlKey::Unsupported => None,
     }
 }
@@ -421,7 +429,7 @@ impl Node {
             Kind::Int => integer(value)?.into(),
             Kind::Float if self.key == "max_retry_delay" => {
                 let delay = super::provider_values::retry_delay(value)
-                    .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+                    .or_else(|| super::provider_values::parse_delay(value.as_str()?))
                     .or_else(|| number(value, false))?;
                 if delay.is_finite() {
                     delay.into()
@@ -571,6 +579,9 @@ impl Node {
                 .as_str()
                 .map_or(Value::Null, |url| public_url(url).into()),
             Kind::Int if wide_literal(value).is_some() => value.clone(),
+            Kind::Float if self.key == "max_retry_delay" && wide_literal(value).is_some() => {
+                value.clone()
+            }
             _ if value.is_object() || value.is_array() => Value::Null,
             _ => value.clone(),
         })

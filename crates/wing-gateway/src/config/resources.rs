@@ -446,7 +446,8 @@ impl Metadata {
                     YamlValue::Scalar(Value::Null)
                     | YamlValue::RawScalar(_)
                     | YamlValue::Tagged(..)
-                    | YamlValue::Merge,
+                    | YamlValue::Merge
+                    | YamlValue::RecursiveAlias(_),
                 ) => Ok(Vec::new()),
                 _ => Err(()),
             },

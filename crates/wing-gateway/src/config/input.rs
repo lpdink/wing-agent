@@ -219,6 +219,7 @@ pub(super) enum YamlValue {
     RawScalar(String),
     Tagged(Tag, Box<YamlValue>),
     Merge,
+    RecursiveAlias(String),
     Shared(Shared),
 }
 
@@ -242,7 +243,21 @@ pub(super) enum YamlKey {
 
 impl YamlValue {
     pub(super) fn shared(self) -> Self {
-        Self::Shared(Shared(Some(Arc::new(self))))
+        self.shared_with_anchor(None)
+    }
+
+    fn shared_with_anchor(self, anchor: Option<String>) -> Self {
+        Self::Shared(Shared {
+            value: Some(Arc::new(self)),
+            anchor: anchor.map(Arc::from),
+        })
+    }
+
+    pub(super) fn anchor(&self) -> Option<&str> {
+        match self {
+            Self::Shared(node) => node.anchor.as_deref(),
+            _ => None,
+        }
     }
 
     pub(super) fn shared_id(&self) -> Option<usize> {
@@ -254,14 +269,14 @@ impl YamlValue {
 
     pub(super) fn get(&self) -> &Self {
         match self {
-            Self::Shared(node) => node.0.as_deref().expect("live YAML node"),
+            Self::Shared(node) => node.value.as_deref().expect("live YAML node"),
             value => value,
         }
     }
 
     pub(super) fn get_mut(&mut self) -> &mut Self {
         match self {
-            Self::Shared(node) => Arc::make_mut(node.0.as_mut().expect("live YAML node")),
+            Self::Shared(node) => Arc::make_mut(node.value.as_mut().expect("live YAML node")),
             value => value,
         }
     }
@@ -281,7 +296,7 @@ impl YamlValue {
     pub(super) fn into_node(self) -> Self {
         match self {
             Self::Shared(mut node) => {
-                let inner = node.0.take().expect("live YAML node");
+                let inner = node.value.take().expect("live YAML node");
                 Arc::unwrap_or_clone(inner)
             }
             value => value,
@@ -301,14 +316,19 @@ impl YamlValue {
                     })
                     .collect(),
             ),
-            Self::Tagged(..) | Self::RawScalar(_) | Self::Merge => Value::Null,
+            Self::Tagged(..) | Self::RawScalar(_) | Self::Merge | Self::RecursiveAlias(_) => {
+                Value::Null
+            }
             Self::Shared(_) => unreachable!("one shared edge"),
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Shared(Option<Arc<YamlValue>>);
+pub(super) struct Shared {
+    value: Option<Arc<YamlValue>>,
+    anchor: Option<Arc<str>>,
+}
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -318,13 +338,13 @@ impl fmt::Debug for Shared {
 
 impl Shared {
     pub(super) fn id(&self) -> usize {
-        Arc::as_ptr(self.0.as_ref().expect("live YAML node")) as usize
+        Arc::as_ptr(self.value.as_ref().expect("live YAML node")) as usize
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if let Some(node) = self.0.take().and_then(Arc::into_inner) {
+        if let Some(node) = self.value.take().and_then(Arc::into_inner) {
             let mut pending = vec![node];
             while let Some(node) = pending.pop() {
                 match node {
@@ -332,7 +352,7 @@ impl Drop for Shared {
                     YamlValue::Mapping(map) => pending.extend(map.into_values()),
                     YamlValue::Tagged(_, nested) => pending.push(*nested),
                     YamlValue::Shared(mut nested) => {
-                        pending.extend(nested.0.take().and_then(Arc::into_inner));
+                        pending.extend(nested.value.take().and_then(Arc::into_inner));
                     }
                     _ => (),
                 }
@@ -353,7 +373,12 @@ impl PartialEq for YamlValue {
             }
             match (left.get(), right.get()) {
                 (Self::Scalar(a), Self::Scalar(b)) if a == b => (),
-                (Self::RawScalar(a), Self::RawScalar(b)) if a == b => (),
+                (Self::RawScalar(a), Self::RawScalar(b))
+                | (Self::RecursiveAlias(a), Self::RecursiveAlias(b))
+                    if a == b =>
+                {
+                    ()
+                }
                 (Self::Merge, Self::Merge) => (),
                 (Self::List(a), Self::List(b)) if a.len() == b.len() => {
                     pending.extend(a.iter().zip(b))

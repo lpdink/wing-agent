@@ -86,9 +86,28 @@ pub(super) fn delay_literal(value: f64) -> &'static str {
     }
 }
 
+pub(super) fn parse_delay(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if value.match_indices('_').any(|(index, _)| {
+        index == 0
+            || !bytes[index - 1].is_ascii_digit()
+            || !bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+    }) {
+        return None;
+    }
+    value.replace('_', "").parse().ok()
+}
+
 pub(crate) fn retry_delay(value: &Value) -> Option<f64> {
     value
         .as_f64()
+        .or_else(|| {
+            wide_literal(value)?
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
         .or_else(|| yaml_delay(value.get(NONFINITE_DELAY)?.as_str()?))
 }
 

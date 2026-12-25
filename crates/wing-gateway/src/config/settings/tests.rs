@@ -1632,3 +1632,19 @@ async fn tcp_save_publishes_the_next_generation_while_previous_fleet_work_is_pen
     server.await.unwrap().unwrap();
     config.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn unrelated_edit_preserves_a_recursive_yaml_extension() {
+    let initial = format!("{MINIMAL}future: &id1 [*id1]\n");
+    let sandbox = Sandbox::new(&initial);
+    let router = settings_routes(sandbox.config.clone());
+    let mut current = get(&router, "get").await;
+    assert_eq!(current["problems"], json!([]));
+    current["values"]["yolo"] = json!(true);
+    let receipt = set(&router, &current["fingerprint"], &current["values"]).await;
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_eq!(receipt["changed"], json!(["yolo"]));
+    assert_eq!(fs::read(sandbox.backup()).unwrap(), initial.as_bytes());
+    let output = fs::read_to_string(&sandbox.path).unwrap();
+    assert!(output.contains("future: &id1\n  - *id1"), "{output}");
+}

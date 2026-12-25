@@ -19,8 +19,9 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
     };
     let mut output = Emitter {
         output: "# wing-agent configuration — $WING_HOME/core/config.yaml\n".into(),
-        repeated: repeated_nodes(value),
+        aliases: aliases(value),
         anchors: HashMap::new(),
+        next_anchor: 0,
     };
     let mut section = None;
     for child in &root.children {
@@ -55,25 +56,38 @@ pub(super) fn prepare(root: &Node, value: &YamlValue) -> Result<Vec<u8>, Problem
     Ok(bytes)
 }
 
-fn repeated_nodes(root: &YamlValue) -> HashSet<usize> {
+#[derive(Default)]
+struct Aliases {
+    repeated: HashSet<usize>,
+    names: HashSet<String>,
+    recursive: HashSet<String>,
+}
+
+fn aliases(root: &YamlValue) -> Aliases {
     let mut seen = HashSet::new();
-    let mut repeated = HashSet::new();
+    let mut aliases = Aliases::default();
     let mut pending = vec![root];
     while let Some(value) = pending.pop() {
         if let Some(id) = value.shared_id()
             && !seen.insert(id)
         {
-            repeated.insert(id);
+            aliases.repeated.insert(id);
             continue;
+        }
+        if let Some(anchor) = value.anchor() {
+            aliases.names.insert(anchor.to_owned());
         }
         match value.get() {
             YamlValue::List(items) => pending.extend(items),
             YamlValue::Mapping(map) => pending.extend(map.values()),
             YamlValue::Tagged(_, value) => pending.push(value),
+            YamlValue::RecursiveAlias(anchor) => {
+                aliases.recursive.insert(anchor.clone());
+            }
             _ => (),
         }
     }
-    repeated
+    aliases
 }
 
 #[derive(Clone, Copy)]
@@ -104,8 +118,9 @@ impl Layout {
 
 struct Emitter {
     output: String,
-    repeated: HashSet<usize>,
-    anchors: HashMap<usize, usize>,
+    aliases: Aliases,
+    anchors: HashMap<usize, String>,
+    next_anchor: usize,
 }
 
 impl Emitter {
@@ -165,14 +180,30 @@ impl Emitter {
         layout: Layout,
     ) -> Result<(), Problem> {
         stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
-            if let Some(id) = value.shared_id().filter(|id| self.repeated.contains(id)) {
+            let original_anchor = value
+                .anchor()
+                .filter(|anchor| self.aliases.recursive.contains(*anchor));
+            if let Some(id) = value
+                .shared_id()
+                .filter(|id| original_anchor.is_some() || self.aliases.repeated.contains(id))
+            {
                 if let Some(anchor) = self.anchors.get(&id) {
-                    self.line(&format!("{prefix} *id{anchor}"), layout);
+                    self.line(&format!("{prefix} *{anchor}"), layout);
                     return Ok(());
                 }
-                let anchor = self.anchors.len() + 1;
+                let anchor = match original_anchor {
+                    Some(name) => name.to_owned(),
+                    None => loop {
+                        self.next_anchor += 1;
+                        let name = format!("id{}", self.next_anchor);
+                        if !self.aliases.names.contains(&name) {
+                            break name;
+                        }
+                    },
+                };
+                let prefix = format!("{prefix} &{anchor}");
                 self.anchors.insert(id, anchor);
-                self.write_value(&format!("{prefix} &id{anchor}"), node, value.get(), layout)
+                self.write_value(&prefix, node, value.get(), layout)
             } else {
                 self.write_value(prefix, node, value.get(), layout)
             }
@@ -227,6 +258,7 @@ impl Emitter {
                 };
                 return self.value(&format!("{prefix} {tag}"), None, value, layout);
             }
+            YamlValue::RecursiveAlias(anchor) => format!("*{anchor}"),
             YamlValue::Merge | YamlValue::Shared(_) => return Err(unwritable()),
         };
         self.line(&format!("{prefix} {body}"), layout);
