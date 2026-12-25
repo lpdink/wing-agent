@@ -766,7 +766,7 @@ impl Hub<Publication, Filter> {
                             Box::new(move || {
                                 for (raw, pending) in work {
                                     let (event, delivery) = raw.event().unwrap();
-                                    pending.settle(event, delivery);
+                                    let _ = pending.settle(event, delivery);
                                 }
                             })
                         });
@@ -857,7 +857,7 @@ impl Hub<Publication, Filter> {
         let settle = (!pending.targets.is_empty()).then(|| -> SettleSubscription {
             Box::new(move || {
                 let (event, delivery) = marked.as_ref().unwrap_or(&plain).event().unwrap();
-                pending.settle(event, delivery);
+                let _ = pending.settle(event, delivery);
             })
         });
         (fence, settle)
@@ -873,11 +873,15 @@ pub(super) struct LiveAdmissions {
 }
 
 impl LiveAdmissions {
+    pub(super) fn needs_encoding(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
     pub(super) fn into_work(self, raw: Arc<Publication>) -> Option<SettleSubscription> {
         (!self.targets.is_empty()).then(|| -> SettleSubscription {
             Box::new(move || {
                 let (event, delivery) = raw.event().unwrap();
-                self.settle(event, delivery);
+                let _ = self.settle(event, delivery);
             })
         })
     }
@@ -945,9 +949,9 @@ impl LiveAdmissions {
         }
     }
 
-    pub(super) fn settle(self, event: &Event, delivery: Option<&str>) {
+    pub(super) fn settle(self, event: &Event, delivery: Option<&str>) -> Result<()> {
         let Some(registry) = self.registry else {
-            return;
+            return Ok(());
         };
         match registry.admit_live_event(event, delivery, &self.targets) {
             Ok(writes) => {
@@ -955,12 +959,14 @@ impl LiveAdmissions {
                 for (reply, write) in self.replies.into_iter().zip(writes) {
                     let _ = reply.send(Ok(write));
                 }
+                Ok(())
             }
             Err(failure) => {
                 tracing::warn!(%failure, "could not encode live session publication");
                 for reply in self.replies {
                     let _ = reply.send(Err(error(failure.kind, &failure.detail)));
                 }
+                Err(failure)
             }
         }
     }

@@ -135,9 +135,10 @@ impl Invocation {
         fields.insert("tool_call_id".into(), json!(self.tool_call_id));
         let update = event(&self.context, &kind, fields);
         let delivered = if durable {
+            let settle = CancellationToken::new();
             match self
                 .journal
-                .publish_fact(identified(update), &CancellationToken::new(), || ())
+                .publish_fact(identified(update), &settle, || ())
                 .await
             {
                 Ok(((), delivered)) => delivered,

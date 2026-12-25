@@ -59,9 +59,18 @@ pub enum Audience {
     Global,
 }
 
+/// Completes admission of an already selected publication before its producer advances.
+pub type EventAdmission = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
 /// Publication to an ordered owner. A slow subscriber is detached independently.
 pub trait EventSink: Send + Sync {
     fn publish(&self, audience: Audience, event: Event) -> Result<()>;
+
+    /// Select a committed tool fact in source order. Poll the returned admission outside source locks.
+    fn prepare_tool_fact(&self, event: Event) -> Result<Option<EventAdmission>> {
+        self.publish(Audience::Session, event)?;
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

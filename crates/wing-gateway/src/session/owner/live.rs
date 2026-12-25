@@ -20,8 +20,8 @@ use crate::boundary::{
         Agent, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput, TurnOutcome,
     },
     event::{
-        Audience, ConnectionKey, ConnectionRegistry, DeliveryFence, Event, EventSink,
-        SettleSubscription,
+        Audience, ConnectionKey, ConnectionRegistry, DeliveryFence, Event, EventAdmission,
+        EventSink, SettleSubscription,
     },
     message::{InboundMessage, MessageSender},
     services::{WakeEvents, WakeSessionState},
@@ -1237,6 +1237,26 @@ impl EventSink for Bus {
     fn publish(&self, audience: Audience, event: Event) -> Result<()> {
         self.publish_event(audience, event, None).map(|_| ())
     }
+
+    fn prepare_tool_fact(&self, mut event: Event) -> Result<Option<EventAdmission>> {
+        event.session_id = Some(self.id.clone());
+        let started = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        state.touched = started;
+        let kind = event.kind.clone();
+        let raw = Arc::new(Publication::shared(Arc::new(event)));
+        let pending = self.subscribers.select_live(&raw, |filter| {
+            Self::accepts(filter, &Audience::Session, &kind)
+        });
+        drop(state);
+        self.observe_publication(&kind, started);
+        Ok(pending.needs_encoding().then(|| -> EventAdmission {
+            Box::pin(super::projection::settle(move || {
+                let (event, delivery) = raw.event().unwrap();
+                pending.settle(event, delivery)
+            }))
+        }))
+    }
 }
 
 impl Bus {
@@ -1414,7 +1434,7 @@ impl Bus {
                     Self::accepts(filter, &audience, &event.kind)
                 });
             drop(state);
-            pending.settle(&event, None);
+            let _ = pending.settle(&event, None);
             self.observe_publication(&event.kind, started);
             Ok(AsideTerminal::default())
         } else {
