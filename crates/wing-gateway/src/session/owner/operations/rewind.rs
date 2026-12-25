@@ -1,13 +1,11 @@
-use crate::boundary::storage::HistoryRecord;
+use crate::boundary::{json::OwnedDocument, storage::HistoryRecord};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use tokio::sync::RwLock;
 
-use crate::boundary::{
-    CancellationToken, Document, ErrorKind, Result, ResultStream, storage::HistoryLog,
-};
+use crate::boundary::{CancellationToken, ErrorKind, Result, ResultStream, storage::HistoryLog};
 
 use super::error;
 
@@ -18,12 +16,12 @@ pub(super) struct PreparedRewind {
 
 struct Preparation {
     node: HistoryRecord,
-    aux: Vec<(String, Option<Document>)>,
+    aux: Vec<(String, Option<OwnedDocument>)>,
 }
 
 pub(super) struct RewindCleanup {
     history: Arc<dyn HistoryLog>,
-    aux: Vec<(String, Option<Document>)>,
+    aux: Vec<(String, Option<OwnedDocument>)>,
 }
 
 impl RewindCleanup {
@@ -31,7 +29,7 @@ impl RewindCleanup {
         let commit = CancellationToken::new();
         for (key, data) in self.aux {
             let result = match data {
-                Some(data) => self.history.write_aux(&key, data, &commit).await,
+                Some(data) => self.history.write_aux_owned(&key, data, &commit).await,
                 None => match self.history.delete_aux(&key, &commit).await {
                     Err(_) if key == "pending_compact" => {
                         let discarded = super::object(serde_json::json!({"discarded":"rewind"}));
@@ -79,7 +77,7 @@ impl PreparedRewind {
         })
     }
 
-    async fn defer_aux(&self, key: &str, data: Option<&Document>) -> Result<bool> {
+    async fn defer_aux(&self, key: &str, data: Option<&OwnedDocument>) -> Result<bool> {
         let mut pending = self.pending.write().await;
         let Some(preparation) = pending.as_mut() else {
             return Ok(false);
@@ -110,7 +108,7 @@ impl PreparedRewind {
         &self,
         key: &str,
         cancel: &CancellationToken,
-    ) -> Result<Option<Document>> {
+    ) -> Result<Option<OwnedDocument>> {
         let pending = self.pending.read().await;
         if let Some(preparation) = pending.as_ref()
             && let Some((_, data)) = preparation.aux.iter().rev().find(|(entry, _)| entry == key)
@@ -123,14 +121,14 @@ impl PreparedRewind {
     async fn update_aux(
         &self,
         key: &str,
-        value: Option<Document>,
+        value: Option<OwnedDocument>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         if self.defer_aux(key, value.as_ref()).await? {
             return Ok(());
         }
         match value {
-            Some(value) => self.history.write_aux(key, value, cancel).await,
+            Some(value) => self.history.write_aux_owned(key, value, cancel).await,
             None => self.history.delete_aux(key, cancel).await,
         }
     }
@@ -158,14 +156,18 @@ impl HistoryLog for PreparedRewind {
         self.history.append_records(records, cancel).await
     }
 
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedDocument>> {
         self.aux_with_pending_writes(key, cancel).await
     }
 
-    async fn write_aux(
+    async fn write_aux_owned(
         &self,
         key: &str,
-        value: Document,
+        value: OwnedDocument,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.update_aux(key, Some(value), cancel).await

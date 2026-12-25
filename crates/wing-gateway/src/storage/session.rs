@@ -228,7 +228,7 @@ struct Generation {
 struct Memory {
     metadata: Option<Document>,
     log: Vec<Arc<HistoryRecord>>,
-    aux: HashMap<String, Document>,
+    aux: HashMap<String, crate::boundary::json::OwnedDocument>,
     media: HashMap<String, Bytes>,
     files: HashMap<String, Bytes>,
 }
@@ -1012,6 +1012,7 @@ fn recovery_aux(key: &str) -> bool {
         crate::boundary::storage::INBOX_CHECKPOINT
             | "owner_history_uncertain"
             | "owner_metadata_uncertain"
+            | "owner_tool_settings"
             | "pending_compact"
             | "pending_compact_write"
             | "pending_compact_apply"
@@ -1117,7 +1118,11 @@ impl HistoryLog for Log {
         .await
     }
 
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         let name = disk::aux_name(key)?;
         let strict = key != "pending_compact" && recovery_aux(key);
         let sealed = self.sealed.clone();
@@ -1141,14 +1146,18 @@ impl HistoryLog for Log {
             .await
     }
 
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        let data = crate::boundary::json::OwnedDocument::from(data);
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let name = disk::aux_name(key)?;
         let durable = recovery_aux(key);
         self.write(cancel, move |state, path| match path {
             Some(path) => {
                 state.synced_aux.remove(&name);
-                disk::write_aux(&path.join(&name), &data)?;
+                disk::write_aux(&path.join(&name), &data, durable)?;
                 if durable {
                     disk::sync_directory(path).map_err(write_uncertain)?;
                     state.synced_aux.insert(name);
@@ -1157,9 +1166,9 @@ impl HistoryLog for Log {
             }
             None => {
                 let data = if name == "pending_compact.json" {
-                    super::json::memory_pending(&data)
+                    super::json::memory_pending(&data).into()
                 } else {
-                    data.into_document()
+                    data
                 };
                 state.memory.aux.insert(name, data);
                 Ok(())

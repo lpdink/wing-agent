@@ -275,7 +275,7 @@ fn inspect_session(path: &Path, id: &str, archived: bool) -> Result<()> {
                     let valid = match name {
                         disk::METADATA => json::valid_cutback_document(&contents, false),
                         "pending_compact.json" => json::valid_cutback_document(&contents, true),
-                        _ => json::decode(&contents)?.is_some(),
+                        _ => json::valid_cutback_aux(&contents),
                     };
                     ensure!(valid, "invalid session document {name:?}");
                 }

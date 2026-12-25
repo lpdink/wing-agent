@@ -254,14 +254,25 @@ impl HistoryLog for DiskLog {
         }
         Ok(())
     }
-    async fn read_aux(&self, key: &str, _: &CancellationToken) -> Result<Option<Document>> {
-        read_json(&self.dir.join(key)).await
+    async fn read_aux(
+        &self,
+        key: &str,
+        _: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
+        read_json(&self.dir.join(key))
+            .await
+            .map(|value| value.map(Into::into))
     }
-    async fn write_aux(&self, key: &str, data: Document, _: &CancellationToken) -> Result<()> {
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        _: &CancellationToken,
+    ) -> Result<()> {
         if self.faults.fail_aux.swap(false, Ordering::Relaxed) {
             return Err(error(ErrorKind::Unavailable, "test aux write failed"));
         }
-        save_json(&self.dir.join(key), data).await
+        save_json(&self.dir.join(key), data.into_document()).await
     }
     async fn delete_aux(&self, key: &str, _: &CancellationToken) -> Result<()> {
         tokio::fs::remove_file(self.dir.join(key)).await.map_err(io)

@@ -98,17 +98,31 @@ async fn read(
     log: &dyn HistoryLog,
     cancel: &CancellationToken,
 ) -> Result<Option<ToolSettingsIntent>> {
-    log.read_aux(TOOL_SETTINGS_INTENT, cancel)
-        .await?
-        .map(|data| {
-            serde_json::from_value(Value::Object(data)).map_err(|_| {
-                error(
-                    ErrorKind::WriteUncertain,
-                    "invalid tool settings recovery intent",
-                )
-            })
+    let Some(data) = log.read_aux(TOOL_SETTINGS_INTENT, cancel).await? else {
+        return Ok(None);
+    };
+    let decode = || {
+        let tools = |key| Vec::<String>::deserialize(data.get(key)?).ok();
+        let optional =
+            |key| Option::<String>::deserialize(data.get(key).unwrap_or(&Value::Null)).ok();
+        let change = data.get("change")?;
+        if crate::boundary::json::history_literal(change).is_some() {
+            return None;
+        }
+        Some(ToolSettingsIntent {
+            old_tools: tools("old_tools")?,
+            new_tools: tools("new_tools")?,
+            change: crate::storage::metadata_fields(change.as_object()?)?,
+            previous_tip: optional("previous_tip")?,
+            reminder_uuid: optional("reminder_uuid")?,
         })
-        .transpose()
+    };
+    decode().map(Some).ok_or_else(|| {
+        error(
+            ErrorKind::WriteUncertain,
+            "invalid tool settings recovery intent",
+        )
+    })
 }
 
 pub(super) async fn clear_unstarted(live: &Live, intent: Option<ToolSettingsIntent>) -> Result<()> {
@@ -423,12 +437,21 @@ impl HistoryLog for ToolReminderLog {
         self.0.append_records(records, cancel).await
     }
 
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         self.0.read_aux(key, cancel).await
     }
 
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        self.0.write_aux(key, data, cancel).await
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.0.write_aux_owned(key, data, cancel).await
     }
 
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {

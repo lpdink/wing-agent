@@ -244,7 +244,11 @@ pub fn read_metadata(path: &Path) -> Result<Option<Document>> {
     }
 }
 
-pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document>> {
+pub fn read_aux(
+    path: &Path,
+    heal: bool,
+    strict: bool,
+) -> Result<Option<crate::boundary::json::OwnedDocument>> {
     let Some(bytes) = read_bytes(path)? else {
         return Ok(None);
     };
@@ -252,9 +256,9 @@ pub fn read_aux(path: &Path, heal: bool, strict: bool) -> Result<Option<Document
         .file_name()
         .is_some_and(|name| name == "pending_compact.json")
     {
-        super::json::decode_pending(&bytes)
+        super::json::decode_pending(&bytes).map(|data| data.map(Into::into))
     } else {
-        super::json::decode(&bytes)
+        super::json::decode_aux(&bytes, strict)
     };
     if strict && !matches!(&decoded, Ok(Some(_))) {
         return Err(uncertain(io::Error::other(
@@ -348,15 +352,14 @@ pub(super) fn clean_atomic_temps(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn write_aux(path: &Path, data: &Document) -> Result<()> {
+pub fn write_aux(path: &Path, data: &Document, recovery: bool) -> Result<()> {
     let bytes = if path
         .file_name()
         .is_some_and(|name| name == "pending_compact.json")
     {
         super::json::encode_pending(data)?
     } else {
-        super::json::check_depth(data)?;
-        serde_json::to_vec(data).map_err(|_| invalid("cannot encode storage JSON object"))?
+        super::json::encode_aux(data, recovery)?
     };
     atomic_visible(path, &bytes)
 }

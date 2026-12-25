@@ -99,6 +99,7 @@ impl ObservedDisk {
             .await
             .unwrap()
             .unwrap()
+            .into_document()
     }
 }
 
@@ -159,11 +160,20 @@ impl HistoryLog for ObservedDisk {
         Ok(())
     }
 
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         self.disk.read_aux(key, cancel).await
     }
 
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         if key == "pending_compact_write" && self.fail_guard_write.load(Ordering::SeqCst) {
             return Err(io_error(std::io::Error::from(
                 std::io::ErrorKind::PermissionDenied,
@@ -178,7 +188,7 @@ impl HistoryLog for ObservedDisk {
                 "test discard replacement cannot be written",
             ));
         }
-        self.disk.write_aux(key, data, cancel).await?;
+        self.disk.write_aux_owned(key, data, cancel).await?;
         if key == AUX
             && !self
                 .disk
@@ -1360,7 +1370,10 @@ async fn manual_discard_fences_pending_when_unlink_and_marker_both_fail() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert_eq!(
+        log.read_aux(AUX, &cancel).await.unwrap(),
+        Some(pending.into())
+    );
     assert!(
         log.read_aux("pending_compact_write", &cancel)
             .await
@@ -1427,7 +1440,7 @@ async fn compact_input_rollback_preserves_candidate_and_uncertain_commit_fences_
     assert_eq!(error["subtype"], "error_during_execution");
     assert_eq!(
         log.read_aux(AUX, &cancel).await.unwrap(),
-        Some(pending.clone())
+        Some(pending.clone().into())
     );
     assert!(owner.cuts.lock().unwrap().is_empty());
     assert!(f.provider.requests.lock().unwrap().is_empty());
@@ -1437,7 +1450,10 @@ async fn compact_input_rollback_preserves_candidate_and_uncertain_commit_fences_
         matches!(agent.run_turn(f.input("uncertain-input"), cancel.clone()).await, Err(error) if error.kind == ErrorKind::WriteUncertain)
     );
     assert!(agent.control().request_snapshot().is_err());
-    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert_eq!(
+        log.read_aux(AUX, &cancel).await.unwrap(),
+        Some(pending.into())
+    );
     assert!(owner.cuts.lock().unwrap().is_empty());
     assert!(f.provider.requests.lock().unwrap().is_empty());
     agent.close().await.unwrap();
@@ -2231,7 +2247,7 @@ async fn open_ignores_compact_batches_torn_at_root_inside_tool_pair_or_after_inp
             *owner.recovered_tip.lock().unwrap(),
             rows.last().unwrap()["uuid"].as_str().map(str::to_owned)
         );
-        assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(data));
+        assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(data.into()));
         assert_eq!(
             log.read_aux("pending_compact_write", &cancel)
                 .await
@@ -2300,7 +2316,10 @@ async fn torn_compact_with_an_unwritable_discard_guard_reopens_and_can_apply_a_n
             .unwrap()
             .is_none()
     );
-    assert_eq!(log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert_eq!(
+        log.read_aux(AUX, &cancel).await.unwrap(),
+        Some(pending.into())
+    );
     assert!(
         log.read_aux("pending_compact_write", &cancel)
             .await
@@ -2442,7 +2461,10 @@ async fn zero_turns_does_not_consume_a_ready_compaction() {
         settled(agent.run_turn(f.input("no-model"), cancel.clone()).await)["subtype"],
         "error_max_turns"
     );
-    assert_eq!(f.log.read_aux(AUX, &cancel).await.unwrap(), Some(pending));
+    assert_eq!(
+        f.log.read_aux(AUX, &cancel).await.unwrap(),
+        Some(pending.into())
+    );
     assert_eq!(&f.log.all().await[..rows.len()], &rows);
     assert!(f.provider.requests.lock().unwrap().is_empty());
 }

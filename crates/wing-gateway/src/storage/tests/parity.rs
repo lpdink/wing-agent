@@ -412,7 +412,7 @@ async fn auxiliary_keys_reach_the_filesystem_without_an_extra_length_limit() {
     );
     assert_eq!(
         log.read_aux(&key, &cancel).await.unwrap(),
-        Some(value.clone())
+        Some(value.clone().into())
     );
     log.delete_aux(&key, &cancel).await.unwrap();
     assert!(log.read_aux(&key, &cancel).await.unwrap().is_none());

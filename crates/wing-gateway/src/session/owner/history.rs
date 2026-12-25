@@ -741,13 +741,22 @@ impl HistoryLog for ObservedLog {
         let _writer = self.writer.lock().await;
         self.append_locked(&*self.state()?, records, cancel).await
     }
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         self.storage.read_aux(key, cancel).await
     }
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let _writer = self.writer.lock().await;
         self.validate_aux_write(key)?;
-        self.storage.write_aux(key, data, cancel).await
+        self.storage.write_aux_owned(key, data, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
         let _writer = self.writer.lock().await;

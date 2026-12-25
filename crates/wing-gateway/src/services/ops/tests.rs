@@ -1238,10 +1238,19 @@ impl HistoryLog for FixtureLog {
     ) -> Result<()> {
         unreachable!()
     }
-    async fn read_aux(&self, _: &str, _: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        _: &str,
+        _: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         unreachable!()
     }
-    async fn write_aux(&self, _: &str, _: Document, _: &CancellationToken) -> Result<()> {
+    async fn write_aux_owned(
+        &self,
+        _: &str,
+        _: crate::boundary::json::OwnedDocument,
+        _: &CancellationToken,
+    ) -> Result<()> {
         unreachable!()
     }
     async fn delete_aux(&self, _: &str, _: &CancellationToken) -> Result<()> {

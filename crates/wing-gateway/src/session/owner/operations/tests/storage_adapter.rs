@@ -149,11 +149,20 @@ impl HistoryLog for TestLog {
         }
         Ok(())
     }
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         self.log.read_aux(key, cancel).await
     }
-    async fn write_aux(&self, key: &str, doc: Document, cancel: &CancellationToken) -> Result<()> {
-        self.log.write_aux(key, doc, cancel).await
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        doc: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.log.write_aux_owned(key, doc, cancel).await
     }
     async fn delete_aux(&self, key: &str, cancel: &CancellationToken) -> Result<()> {
         self.log.delete_aux(key, cancel).await

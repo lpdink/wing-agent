@@ -1,17 +1,17 @@
 use serde::{Serialize, Serializer, ser::SerializeMap};
-use serde_json::{Value, ser::CompactFormatter, value::RawValue};
+use serde_json::{Value, ser::CompactFormatter};
 
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     json::{
-        JsonValue, OwnedDocument, dispose, document_containers_within, document_text, history_key,
-        history_literal, history_text, literal_value, logical_key, surrogate_key,
+        JsonValue, OwnedDocument, dispose, document_containers_within, document_text,
+        history_is_utf8, history_key, history_literal, history_text, literal_value, logical_key,
+        surrogate_key,
     },
     storage::HistoryRecord,
 };
 use crate::provider::token_count;
 
-const AUX_DOCUMENT_DEPTH: usize = 1000;
 // Root included, measured at Python's cold list and session resume entry points.
 const METADATA_DEPTH: usize = 9_994;
 const ARCHIVE_METADATA_DEPTH: usize = 9_992;
@@ -22,10 +22,6 @@ fn too_deep() -> GatewayError {
         ErrorKind::HistoryTooLarge,
         "storage JSON exceeds the nesting limit",
     )
-}
-
-pub(super) fn check_depth(document: &Document) -> Result<()> {
-    check_document_depth(document, AUX_DOCUMENT_DEPTH)
 }
 
 // Root included. These are the remaining CPython 3.12.13 _json frames at the measured entry points.
@@ -91,7 +87,7 @@ fn build_object(text: &str, depth: usize) -> Result<Option<OwnedDocument>> {
         return Ok(None);
     }
     let (Value::Object(fields), source_depth) =
-        Builder::default().decode(text.as_bytes(), depth, true)?
+        Builder::default().decode(text.as_bytes(), depth)?
     else {
         unreachable!("validated JSON object");
     };
@@ -131,7 +127,7 @@ pub(super) fn decode_metadata(bytes: &[u8], archive_projection: bool) -> Result<
     Ok(decode_text_file(bytes, depth)?.and_then(|tree| metadata_fields(&tree)))
 }
 
-pub(super) fn metadata_fields(tree: &Document) -> Option<Document> {
+pub(crate) fn metadata_fields(tree: &Document) -> Option<Document> {
     let mut fields = Document::new();
     for (key, value) in tree {
         let value = match key.as_str() {
@@ -247,7 +243,7 @@ pub(super) fn decode_pending(bytes: &[u8]) -> Result<Option<Document>> {
     Ok(token_count::decode_pending(document_text(&fields, CompactFormatter).as_bytes()).ok())
 }
 
-pub(super) fn memory_pending(fields: &Document) -> Document {
+pub(crate) fn memory_pending(fields: &Document) -> Document {
     project_pending(fields, |value| {
         token_count::TokenCount::from_value(value).map(token_count::TokenCount::into_value)
     })
@@ -312,33 +308,24 @@ impl Serialize for PendingJson<'_> {
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> Result<Option<Document>> {
-    decode_at(bytes, AUX_DOCUMENT_DEPTH)
+pub(super) fn decode_aux(bytes: &[u8], recovery: bool) -> Result<Option<OwnedDocument>> {
+    // Ordinary aux uses Python FileMessageLog's native JSON envelope. Rust recovery proofs have no Python reader.
+    let depth = if recovery { usize::MAX } else { WRITE_DEPTH };
+    decode_text_file(bytes, depth)
 }
 
-fn decode_at(bytes: &[u8], depth: usize) -> Result<Option<Document>> {
-    if let Ok(object) = serde_json::from_slice(bytes) {
-        return Ok(Some(object));
-    }
-    let Ok(raw) = serde_json::from_slice::<&RawValue>(bytes) else {
-        return Ok(None);
-    };
-    if !raw.get().starts_with('{') {
-        return Ok(None);
-    }
-    match decode_value(raw, depth)? {
-        Value::Object(object) => Ok(Some(object)),
-        _ => unreachable!("validated JSON object"),
-    }
+pub(super) fn valid_cutback_aux(bytes: &[u8]) -> bool {
+    storage_text(bytes, WRITE_DEPTH).is_some_and(|text| text.trim_start().starts_with('{'))
 }
 
-fn decode_value(raw: &RawValue, depth: usize) -> Result<Value> {
-    if let Ok(value) = serde_json::from_str(raw.get()) {
-        return Ok(value);
+pub(super) fn encode_aux(fields: &Document, recovery: bool) -> Result<Vec<u8>> {
+    if !recovery {
+        check_history_depth(fields)?;
     }
-    Builder::default()
-        .decode(raw.get().as_bytes(), depth, false)
-        .map(|(value, _)| value)
+    if !history_is_utf8(fields) {
+        return Err(super::disk::invalid("cannot encode storage JSON as UTF-8"));
+    }
+    Ok(document_text(fields, CompactFormatter).into_bytes())
 }
 
 #[derive(Default)]
@@ -374,8 +361,8 @@ impl Drop for Builder {
 }
 
 impl Builder {
-    // RawValue validates the syntax iteratively before the fallback builds containers.
-    fn decode(mut self, mut bytes: &[u8], depth: usize, history: bool) -> Result<(Value, usize)> {
+    // The scanner validates the syntax before this builds containers.
+    fn decode(mut self, mut bytes: &[u8], depth: usize) -> Result<(Value, usize)> {
         while let Some((&first, rest)) = bytes.split_first() {
             bytes = match first {
                 b'{' | b'[' => {
@@ -408,17 +395,9 @@ impl Builder {
                     let parsed = serde_json::from_slice::<String>(raw);
                     let raw = || std::str::from_utf8(raw).expect("validated UTF-8");
                     if let Some(Frame::Object(_, key @ None)) = self.stack.last_mut() {
-                        *key = Some(if history {
-                            parsed.map_or_else(|_| surrogate_key(raw()), history_key)
-                        } else {
-                            parsed.map_err(scalar_error)?
-                        });
+                        *key = Some(parsed.map_or_else(|_| surrogate_key(raw()), history_key));
                     } else {
-                        let value = match parsed {
-                            Ok(text) => Value::String(text),
-                            Err(_) if history => literal_value(raw()),
-                            Err(error) => return Err(scalar_error(error)),
-                        };
+                        let value = parsed.map_or_else(|_| literal_value(raw()), Value::String);
                         self.attach(value);
                     }
                     &bytes[length..]
@@ -431,12 +410,9 @@ impl Builder {
                         })
                         .unwrap_or(bytes.len());
                     let raw = &bytes[..length];
-                    let value = if history {
-                        history_scalar(std::str::from_utf8(raw).expect("validated UTF-8"))
-                    } else {
-                        serde_json::from_slice(raw).map_err(scalar_error)?
-                    };
-                    self.attach(value);
+                    self.attach(history_scalar(
+                        std::str::from_utf8(raw).expect("validated UTF-8"),
+                    ));
                     &bytes[length..]
                 }
             };
@@ -499,14 +475,6 @@ fn string_end(mut bytes: &[u8]) -> usize {
         }
         consumed += end + 2;
         bytes = &bytes[end + 2..];
-    }
-}
-
-fn scalar_error(source: serde_json::Error) -> GatewayError {
-    GatewayError {
-        kind: ErrorKind::Unavailable,
-        detail: "storage JSON scalar cannot be represented".into(),
-        source: Some(source.into()),
     }
 }
 

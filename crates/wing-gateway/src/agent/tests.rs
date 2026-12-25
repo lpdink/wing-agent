@@ -222,18 +222,29 @@ impl HistoryLog for Disk {
         self.batches.lock().unwrap().push(kinds);
         Ok(())
     }
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         check_cancel(cancel)?;
         let path = self.path.with_file_name(format!("{key}.json"));
         match tokio::fs::read(&path).await {
             Ok(data) => Ok(Some(
-                serde_json::from_slice(&data).unwrap_or_else(|_| object(json!({"corrupt": true}))),
+                serde_json::from_slice::<Document>(&data)
+                    .unwrap_or_else(|_| object(json!({"corrupt": true})))
+                    .into(),
             )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(io_error(error)),
         }
     }
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         let path = self.path.with_file_name(format!("{key}.json"));
         tokio::task::spawn_blocking(move || {

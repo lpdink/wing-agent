@@ -39,12 +39,21 @@ impl HistoryLog for HeldGuard {
         self.log.append_records(rows, cancel).await
     }
 
-    async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
+    async fn read_aux(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<crate::boundary::json::OwnedDocument>> {
         self.log.read_aux(key, cancel).await
     }
 
-    async fn write_aux(&self, key: &str, data: Document, cancel: &CancellationToken) -> Result<()> {
-        self.log.write_aux(key, data, cancel).await?;
+    async fn write_aux_owned(
+        &self,
+        key: &str,
+        data: crate::boundary::json::OwnedDocument,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.log.write_aux_owned(key, data, cancel).await?;
         if key == AUX_WRITE_GUARD {
             self.installed.notify_one();
             self.release.notified().await;
