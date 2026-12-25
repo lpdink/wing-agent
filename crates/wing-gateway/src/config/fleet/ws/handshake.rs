@@ -1,44 +1,22 @@
 use anyhow::{Context, ensure};
 use axum::extract::Request;
 use http::{HeaderValue, StatusCode, header};
+use num_bigint::{BigInt, BigUint, Sign};
 use tokio::{
-    io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use super::{Target, tokens, transport};
 
+mod limits;
+
+use limits::{Limits, permits};
+
 pub(super) enum Join {
     Upgraded(BufReader<TcpStream>, Option<HeaderValue>),
     Rejected(StatusCode),
-}
-
-#[derive(Clone, Copy)]
-struct Limits {
-    count: usize,
-    line: usize,
-    body: usize,
-}
-
-impl Limits {
-    fn configured() -> anyhow::Result<Self> {
-        fn read(key: &str, default: usize) -> anyhow::Result<usize> {
-            match std::env::var(key) {
-                Ok(value) => value
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("invalid {key}")),
-                Err(std::env::VarError::NotPresent) => Ok(default),
-                Err(error) => Err(error.into()),
-            }
-        }
-        Ok(Self {
-            count: read("WEBSOCKETS_MAX_NUM_HEADERS", 128)?,
-            line: read("WEBSOCKETS_MAX_LINE_LENGTH", 8192)?,
-            body: read("WEBSOCKETS_MAX_BODY_SIZE", 1_048_576)?,
-        })
-    }
 }
 
 pub(super) async fn open(request: Request, target: &Target) -> anyhow::Result<Join> {
@@ -62,11 +40,11 @@ pub(super) async fn open(request: Request, target: &Target) -> anyhow::Result<Jo
 
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
-    read_line(&mut reader, &mut line, limits.line).await?;
+    read_line(&mut reader, &mut line, &limits.line).await?;
     let status = status_code(&line)?;
-    let fields = read_headers(&mut reader, &mut line, limits).await?;
+    let fields = read_headers(&mut reader, &mut line, &limits).await?;
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        read_rejection(&mut reader, &mut line, limits, status, &fields).await?;
+        read_rejection(&mut reader, &mut line, &limits, status, &fields).await?;
         return Ok(Join::Rejected(status));
     }
     let mut upgrades = fields.tokens(b"Upgrade");
@@ -96,9 +74,13 @@ pub(super) async fn open(request: Request, target: &Target) -> anyhow::Result<Jo
 async fn read_line(
     reader: &mut BufReader<TcpStream>,
     line: &mut Vec<u8>,
-    max: usize,
+    max: &BigInt,
 ) -> anyhow::Result<()> {
     line.clear();
+    ensure!(
+        permits(max, 0),
+        "Fleet WebSocket HTTP line exceeds the websockets limit"
+    );
     loop {
         let available = reader.fill_buf().await?;
         ensure!(
@@ -108,7 +90,9 @@ async fn read_line(
         let newline = available.iter().position(|&byte| byte == b'\n');
         let length = newline.map_or(available.len(), |end| end + 1);
         ensure!(
-            length <= max - line.len(),
+            line.len()
+                .checked_add(length)
+                .is_some_and(|size| permits(max, size)),
             "Fleet WebSocket HTTP line exceeds the websockets limit"
         );
         line.extend_from_slice(&available[..length]);
@@ -209,16 +193,20 @@ impl Fields {
 async fn read_headers(
     reader: &mut BufReader<TcpStream>,
     line: &mut Vec<u8>,
-    limits: Limits,
+    limits: &Limits,
 ) -> anyhow::Result<Fields> {
+    ensure!(
+        permits(&limits.count, 0),
+        "Fleet WebSocket headers exceed the websockets limit"
+    );
     let mut fields = Fields::default();
     loop {
-        read_line(reader, line, limits.line).await?;
+        read_line(reader, line, &limits.line).await?;
         if line.is_empty() {
             return Ok(fields);
         }
         ensure!(
-            fields.0.len() < limits.count,
+            permits(&limits.count, fields.0.len() + 1),
             "Fleet WebSocket headers exceed the websockets limit"
         );
         let (name, value) =
@@ -231,29 +219,34 @@ async fn read_headers(
     }
 }
 
-async fn discard(reader: &mut BufReader<TcpStream>, length: usize) -> anyhow::Result<()> {
-    let length = length as u64;
-    let copied = io::copy(&mut reader.take(length), &mut io::sink()).await?;
-    ensure!(
-        copied == length,
-        "incomplete Fleet WebSocket rejection body"
-    );
+async fn discard(reader: &mut BufReader<TcpStream>, mut length: BigUint) -> anyhow::Result<()> {
+    while length.bits() != 0 {
+        let available = reader.fill_buf().await?;
+        ensure!(
+            !available.is_empty(),
+            "incomplete Fleet WebSocket rejection body"
+        );
+        let len =
+            usize::try_from(&length).map_or(available.len(), |count| count.min(available.len()));
+        reader.consume(len);
+        length -= len;
+    }
     Ok(())
 }
 
-fn chunk_length(line: &[u8]) -> anyhow::Result<usize> {
+fn chunk_length(line: &[u8]) -> anyhow::Result<BigUint> {
     let value = line.split(|&byte| byte == b';').next().unwrap_or_default();
     ensure!(
         !value.is_empty() && value.iter().all(u8::is_ascii_hexdigit),
         "invalid Fleet WebSocket chunk size"
     );
-    Ok(usize::from_str_radix(std::str::from_utf8(value)?, 16)?)
+    BigUint::parse_bytes(value, 16).context("invalid Fleet WebSocket chunk size")
 }
 
 async fn read_rejection(
     reader: &mut BufReader<TcpStream>,
     line: &mut Vec<u8>,
-    limits: Limits,
+    limits: &Limits,
     status: StatusCode,
     fields: &Fields,
 ) -> anyhow::Result<()> {
@@ -268,45 +261,53 @@ async fn read_rejection(
             coding == b"chunked",
             "unsupported Fleet WebSocket transfer coding"
         );
-        let mut remaining = limits.body;
+        let mut remaining = limits.body.to_biguint();
         loop {
-            read_line(reader, line, limits.line).await?;
+            read_line(reader, line, &limits.line).await?;
             let size = chunk_length(line)?;
-            if size == 0 {
+            if size.bits() == 0 {
                 read_headers(reader, line, limits).await?;
                 return Ok(());
             }
-            ensure!(
-                size <= remaining,
-                "Fleet WebSocket rejection body exceeds the websockets limit"
-            );
+            let budget = remaining
+                .as_mut()
+                .filter(|budget| size <= **budget)
+                .context("Fleet WebSocket rejection body exceeds the websockets limit")?;
+            *budget -= &size;
             discard(reader, size).await?;
             let mut end = [0; 2];
             reader.read_exact(&mut end).await?;
             ensure!(end == *b"\r\n", "invalid Fleet WebSocket chunk ending");
-            remaining -= size;
         }
     }
+    ensure!(
+        limits.body.sign() != Sign::Minus,
+        "Fleet WebSocket rejection body exceeds the websockets limit"
+    );
+    let mut remaining = limits.body.magnitude().clone();
     if let Some(length) = fields.single(b"Content-Length")? {
         ensure!(
             !length.is_empty() && length.iter().all(u8::is_ascii_digit),
             "invalid Fleet WebSocket Content-Length"
         );
-        let length: usize = std::str::from_utf8(length)?.parse()?;
+        let length =
+            BigUint::parse_bytes(length, 10).context("invalid Fleet WebSocket Content-Length")?;
         ensure!(
-            length <= limits.body,
+            length <= remaining,
             "Fleet WebSocket rejection body exceeds the websockets limit"
         );
         return discard(reader, length).await;
     }
-    io::copy(
-        &mut (&mut *reader).take(limits.body as u64),
-        &mut io::sink(),
-    )
-    .await?;
-    ensure!(
-        reader.fill_buf().await?.is_empty(),
-        "Fleet WebSocket rejection body exceeds the websockets limit"
-    );
-    Ok(())
+    loop {
+        let len = reader.fill_buf().await?.len();
+        if len == 0 {
+            return Ok(());
+        }
+        ensure!(
+            usize::try_from(&remaining).map_or(true, |budget| len <= budget),
+            "Fleet WebSocket rejection body exceeds the websockets limit"
+        );
+        reader.consume(len);
+        remaining -= len;
+    }
 }
