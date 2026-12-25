@@ -423,6 +423,61 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
 }
 
 #[tokio::test]
+async fn ordinary_bus_terminal_does_not_abandon_an_admission_receiver() {
+    use crate::boundary::Shutdown;
+    use crate::session::owner::tests::Fixture;
+
+    let fixture = Fixture::new();
+    let owner = fixture.sessions();
+    let sid = "dream-terminal";
+    fixture.create(&owner, sid).await;
+    let bus = &owner.core.live(sid).unwrap().bus;
+    let binding = socket("observer");
+    let registry = Arc::new(Receipts::default());
+    let order = Arc::new(SocketOrder::default());
+    let mut stream = bus
+        .subscribers
+        .subscribe_selected(
+            Filter {
+                client_id: binding.key.client_id.clone(),
+                kinds: None,
+                socket: Some(binding.clone()),
+            },
+            CancellationToken::new(),
+            Some(Route::new(binding.key.clone(), order, registry.clone())),
+        )
+        .unwrap();
+    drop(
+        bus.subscribers
+            .activate_socket(&binding, Default::default()),
+    );
+    for kind in ["aside_started", "aside_done", "notice"] {
+        bus.publish(
+            Audience::Session,
+            event(
+                sid,
+                "background-result",
+                kind,
+                object(json!({"purpose":"dream"})),
+                false,
+            ),
+        )
+        .unwrap();
+    }
+    for expected in ["aside_started", "aside_done", "notice"] {
+        let (Delivery::Event(event), turn, admission, _) = stream.next().await.unwrap().unwrap()
+        else {
+            panic!("expected a live event");
+        };
+        assert_eq!(event.kind, expected);
+        assert!(admission.is_none());
+        turn.unwrap().ready().await;
+    }
+    assert!(registry.0.lock().unwrap().is_empty());
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn aside_transport_receipt_failure_preserves_the_completed_answer() {
     use crate::boundary::Shutdown;
 

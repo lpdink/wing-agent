@@ -1209,9 +1209,7 @@ impl EventSink for AsideEvents {
         }
         let request_id = event.request_id.clone();
         let session_id = self.bus.id.clone();
-        let mut terminal = self
-            .bus
-            .publish_event(audience, event, self.connections.as_deref())?;
+        let mut terminal = self.bus.publish_event(audience, event, Some(self))?;
         if let Some(fence) = terminal.fence.take() {
             terminal.fence = Some(Box::pin(async move {
                 if let Err(err) = fence.await {
@@ -1293,7 +1291,7 @@ impl Bus {
         &self,
         audience: Audience,
         mut event: Event,
-        connections: Option<&dyn ConnectionRegistry>,
+        aside: Option<&AsideEvents>,
     ) -> Result<AsideTerminal> {
         event.session_id = Some(self.id.clone());
         let event = Arc::new(event);
@@ -1439,16 +1437,17 @@ impl Bus {
             self.unobserved(&event.kind);
             return Ok(AsideTerminal::default());
         }
-        if let Some(connections) = connections.filter(|_| event.kind == "aside_done") {
+        if let Some(aside) = aside.filter(|_| event.kind == "aside_done") {
             let inline = inline_clone(&event);
             let event = Arc::unwrap_or_clone(event);
             let kind = event.kind.clone();
             let started = Instant::now();
-            let (fence, settle) =
-                self.subscribers
-                    .publish_aside(event, inline, Some(connections), |filter| {
-                        Self::accepts(filter, &audience, &kind)
-                    });
+            let (fence, settle) = self.subscribers.publish_aside(
+                event,
+                inline,
+                aside.connections.as_deref(),
+                |filter| Self::accepts(filter, &audience, &kind),
+            );
             self.observe_publication(&kind, started);
             let fence = fence.unwrap_or_else(|err| {
                 tracing::warn!(session_id = %self.id, %err, "Aside terminal receipt unavailable");
