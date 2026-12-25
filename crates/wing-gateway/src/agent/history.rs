@@ -500,7 +500,18 @@ impl Journal {
             || Ok(()),
         )
         .await?;
-        Ok((on_commit(), self.publish(event)))
+        let value = on_commit();
+        if event.kind != "diff_content" {
+            return Ok((value, self.publish(event)));
+        }
+        let admission = self.sink.prepare_tool_fact(event);
+        drop(tip);
+        let delivery = match admission {
+            Ok(Some(admission)) => admission.await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        Ok((value, delivery))
     }
 }
 

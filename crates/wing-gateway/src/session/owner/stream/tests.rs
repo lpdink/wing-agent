@@ -228,12 +228,13 @@ fn terminal(hub: &Hub<Publication, Filter>, registry: &Receipts) -> Option<Deliv
         object(json!({"content":"answer"})),
         false,
     );
-    hub.publish_aside(one, true, registry, |filter| {
+    hub.publish_aside(one, true, Some(registry), |filter| {
         filter
             .kinds
             .as_ref()
             .is_none_or(|kinds| kinds.contains("aside_done"))
     })
+    .0
     .unwrap()
 }
 
@@ -258,7 +259,7 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
         CancellationToken::new(),
         Some("text"),
     );
-    hub.activate_socket(&observer);
+    hub.activate_socket(&observer, Default::default());
     assert!(terminal(&hub, &registry).is_none());
     assert!(registry.0.lock().unwrap().is_empty());
     assert!(
@@ -280,9 +281,9 @@ async fn aside_fence_selects_only_admitted_active_socket_generation() {
     let mut active = watch(&hub, Some(replacement.clone()), cancel.clone(), None);
     let full = socket("full");
     let mut delayed = watch(&hub, Some(full.clone()), CancellationToken::new(), None);
-    hub.activate_socket(&key);
-    hub.activate_socket(&replacement);
-    hub.activate_socket(&full);
+    hub.activate_socket(&key, Default::default());
+    hub.activate_socket(&replacement, Default::default());
+    hub.activate_socket(&full, Default::default());
     for index in 0..130 {
         hub.publish(
             Publication::measure(event(
@@ -350,8 +351,9 @@ async fn aside_transport_receipt_failure_preserves_the_completed_answer() {
         CancellationToken::new(),
         None,
     );
-    bus.subscribers.activate_socket(&binding);
-    let events = crate::session::owner::live::AsideEvents::new(bus.clone(), registry.clone());
+    bus.subscribers
+        .activate_socket(&binding, Default::default());
+    let events = crate::session::owner::live::AsideEvents::new(bus.clone(), Some(registry.clone()));
     for (id, kind) in [
         ("disconnected", ErrorKind::Unavailable),
         ("timeout", ErrorKind::TimedOut),
@@ -375,7 +377,7 @@ async fn aside_transport_receipt_failure_preserves_the_completed_answer() {
         assert_eq!(keys.as_slice(), std::slice::from_ref(&binding.key));
         sent.send(Err(error(kind, "test observer transport failed")))
             .unwrap();
-        events.take_fence().unwrap().await.unwrap();
+        events.take_terminal().fence.unwrap().await.unwrap();
     }
     owner.shutdown().await.unwrap();
 }
@@ -401,7 +403,9 @@ async fn aside_releases_request_ownership_before_the_writer_settles() {
         cancel.child_token(),
         None,
     );
-    live.bus.subscribers.activate_socket(&binding);
+    live.bus
+        .subscribers
+        .activate_socket(&binding, Default::default());
     let request = || {
         owner.aside_socket(
             context(id, "same-rid"),
@@ -413,26 +417,15 @@ async fn aside_releases_request_ownership_before_the_writer_settles() {
     let reply = request();
     tokio::pin!(reply);
     assert!(futures_util::poll!(&mut reply).is_pending());
-    let first = tokio::select! {
-        result = &mut reply => {
-            let result = result.unwrap();
-            assert_eq!(result["content"], "complete");
-            next_event(&mut stream).await
-        }
-        frame = next_event(&mut stream) => {
-            let result = futures_util::poll!(&mut reply);
-            let std::task::Poll::Ready(Ok(result)) = result else {
-                panic!("completed Aside was still waiting for transport");
-            };
-            assert_eq!(result["content"], "complete");
-            frame
-        }
-    };
+    let first = bounded(next_event(&mut stream)).await;
     assert_eq!(first.request_id, "same-rid");
     assert_eq!(first.fields["content"], "complete");
     let (_, first_receipt) = registry.0.lock().unwrap().remove(0);
     assert!(!first_receipt.is_closed());
+    assert_eq!(bounded(&mut reply).await.unwrap()["content"], "complete");
+    assert!(!first_receipt.is_closed());
     assert_eq!(bounded(request()).await.unwrap()["request_id"], "same-rid");
+    assert!(!first_receipt.is_closed());
     let next = next_event(&mut stream).await;
     assert_eq!(next.request_id, "same-rid");
     let (_, next_receipt) = registry.0.lock().unwrap().remove(0);

@@ -16,8 +16,10 @@ use uuid::Uuid;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream, Shutdown,
     event::{
-        Audience, Connection, ConnectionKey, ConnectionRegistry, DELIVERY_FENCE, DeliveryFence,
-        Event, EventSink, EventSubscription, PreparedSessionBinding, SessionBinding,
+        ActivateSubscription, AdmittedSocketEvent, Audience, Connection, ConnectionKey,
+        ConnectionRegistry, DELIVERY_FENCE, DeliveryFence, Event, EventSink, EventSubscription,
+        PreparedSessionBinding, PublicationTurn, SessionBinding, SocketEvent, SocketOrder,
+        SocketSubscription,
     },
     tools::{RemoteWrite, ToolHostWriter, ToolHosts},
 };
@@ -25,8 +27,11 @@ use crate::boundary::{
 use super::{
     Limits,
     delivery::Deliveries,
-    queue::{AdmissionError, Outbox, Receipt, ToolWrite, Write},
-    wire::{Frames, Payload, direct_frame, encode, event_frames, opaque_id},
+    queue::{AdmissionError, Outbox, Receipt, ToolWrite, Write, disconnected},
+    wire::{
+        Frames, Payload, direct_frame, encode_live, encode_text, event_frames, frame_text,
+        opaque_id,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -47,6 +52,10 @@ impl Close {
 
     pub(super) fn recycling(self) -> bool {
         self.recycle.is_some()
+    }
+
+    pub(super) fn backlog(self) -> bool {
+        matches!(self.recycle, Some(Recycle::Backlog))
     }
 
     fn detach_reason(self) -> &'static str {
@@ -170,6 +179,7 @@ impl Registry {
             declared: is_declared,
             list_token: (!tool_only).then(opaque_id),
             subscription_state: Mutex::default(),
+            event_order: Arc::default(),
             subscriptions,
             outbox,
             deliveries: self.deliveries.clone(),
@@ -236,11 +246,26 @@ impl Registry {
         initial: Vec<Event>,
     ) -> Result<()> {
         let batch = self.encode_initial(&subscription.session_id, initial)?;
-        self.commit_session_binding(key, subscription, batch)
-            .map(drop)
+        let events = Box::pin(futures_util::StreamExt::map(subscription.events, |item| {
+            item.map(Into::into)
+        }));
+        self.commit_session_binding(
+            key,
+            SocketSubscription {
+                session_id: subscription.session_id,
+                events,
+            },
+            batch,
+            Box::new(|| (None, None)),
+        )
+        .map(drop)
     }
 
-    fn encode_initial(&self, session_id: &str, initial: Vec<Event>) -> Result<Vec<Arc<Frames>>> {
+    fn encode_initial(
+        &self,
+        session_id: &str,
+        initial: Vec<Event>,
+    ) -> Result<Option<Vec<Arc<Frames>>>> {
         #[cfg(test)]
         if !initial.is_empty() {
             let before_encode = self.before_initial_encoding.lock().unwrap().take();
@@ -248,7 +273,8 @@ impl Registry {
                 before_encode();
             }
         }
-        let mut batch = Vec::with_capacity(initial.len());
+        let mut batch = Some(Vec::with_capacity(initial.len()));
+        let mut remaining = self.limits.outbound_bytes;
         for mut event in initial {
             if event.session_id.as_ref().is_some_and(|id| id != session_id) {
                 return Err(GatewayError::new(
@@ -257,10 +283,21 @@ impl Registry {
                 ));
             }
             event.session_id = Some(session_id.to_owned());
-            batch.push(Frames::new(encode(
-                &Payload::Event(event),
-                self.limits.frame_bytes,
-            )?));
+            let payload = Payload::Event(event);
+            let text = encode_text(&payload)?;
+            // Chunk envelopes and escaping can only add bytes to the serialized event.
+            if let Some(batch) = &mut batch
+                && text.len() <= remaining
+            {
+                let frames =
+                    Frames::new(frame_text(payload.kind(), text, self.limits.frame_bytes)?);
+                if let Some(left) = remaining.checked_sub(frames.bytes) {
+                    remaining = left;
+                    batch.push(frames);
+                    continue;
+                }
+            }
+            batch = None;
         }
         Ok(batch)
     }
@@ -268,37 +305,57 @@ impl Registry {
     fn commit_session_binding(
         &self,
         key: &ConnectionKey,
-        subscription: EventSubscription,
-        batch: Vec<Arc<Frames>>,
+        subscription: SocketSubscription,
+        batch: Option<Vec<Arc<Frames>>>,
+        activate: ActivateSubscription,
     ) -> Result<SessionBinding> {
         let client = self.current(key, ErrorKind::InvalidInput)?;
-        let EventSubscription { session_id, events } = subscription;
+        let SocketSubscription { session_id, events } = subscription;
         let mut bindings = client.subscription_state.lock().unwrap();
         client.check_live(ErrorKind::InvalidInput)?;
-        let cancel = client.subscribe(Feed::Session {
-            session_id: session_id.clone(),
-            events,
-        })?;
-        if !batch.is_empty()
-            && let Err(error) = client.outbox.push_initial(batch)
+        let batch = match batch
+            .ok_or(AdmissionError::Backlog)
+            .and_then(|batch| client.outbox.prepare_initial(batch))
         {
-            cancel.cancel();
-            return match error {
-                AdmissionError::Backlog => {
-                    // The live subscription request was accepted. The writer closes the slow peer.
-                    client.stop_locked(&bindings, SLOW);
-                    Ok(SessionBinding::Recycled)
-                }
-                AdmissionError::Closed => Err(GatewayError::new(
+            Ok(batch) => batch,
+            Err(AdmissionError::Backlog) => {
+                client.stop_locked(&bindings, SLOW);
+                return Ok(SessionBinding::Recycled);
+            }
+            Err(AdmissionError::Closed) => {
+                return Err(GatewayError::new(
                     ErrorKind::InvalidInput,
                     "client not connected",
-                )),
-            };
-        }
-        if let Some(old) = bindings.sessions.insert(session_id, cancel) {
-            old.cancel();
-        }
-        Ok(SessionBinding::Bound)
+                ));
+            }
+        };
+        let generation = uuid::Uuid::new_v4();
+        let (start, initial) = oneshot::channel();
+        let cancel = client.subscribe(Feed::Session {
+            session_id: session_id.clone(),
+            generation,
+            events,
+            initial,
+        })?;
+        let (turn, settle) = activate();
+        let feeds = bindings.sessions.entry(session_id).or_default();
+        let batch = if turn.is_none() {
+            for (_, previous) in feeds.drain(..) {
+                previous.cancel();
+            }
+            if let Some(batch) = batch {
+                client
+                    .outbox
+                    .push_prepared(batch)
+                    .map_err(AdmissionError::gateway)?;
+            }
+            None
+        } else {
+            batch
+        };
+        feeds.push((generation, cancel));
+        let _ = start.send((turn, batch));
+        Ok(SessionBinding::Bound(settle))
     }
 
     /// Public list unsubscribe semantics. Exact unbind is reserved for internal cleanup.
@@ -445,8 +502,13 @@ impl ConnectionRegistry for Registry {
         initial: Vec<Event>,
     ) -> Result<PreparedSessionBinding> {
         let batch = self.encode_initial(&session_id, initial)?;
-        Ok(Box::new(move |events| {
-            self.commit_session_binding(&key, EventSubscription { session_id, events }, batch)
+        Ok(Box::new(move |events, activate| {
+            self.commit_session_binding(
+                &key,
+                SocketSubscription { session_id, events },
+                batch,
+                activate,
+            )
         }))
     }
 
@@ -493,16 +555,58 @@ impl ConnectionRegistry for Registry {
         Ok(wait)
     }
 
+    fn socket_order(&self, key: &ConnectionKey) -> Option<Arc<SocketOrder>> {
+        self.current(key, ErrorKind::InvalidInput)
+            .ok()
+            .map(|client| client.event_order.clone())
+    }
+
+    fn admit_live_event(
+        &self,
+        event: &Event,
+        delivery: Option<&str>,
+        recipients: &[(ConnectionKey, CancellationToken)],
+    ) -> Result<Vec<Option<AdmittedSocketEvent>>> {
+        let active: Vec<_> = recipients
+            .iter()
+            .map(|(key, cancel)| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                self.current(key, ErrorKind::Unavailable).ok()
+            })
+            .collect();
+        if active.iter().all(Option::is_none) {
+            return Ok(active.into_iter().map(|_| None).collect());
+        }
+        let frames = encode_live(event, self.limits.frame_bytes)?;
+        Ok(active
+            .into_iter()
+            .zip(recipients)
+            .map(|(client, (_, cancel))| {
+                let client = client?;
+                let write = client
+                    .reserve_event(cancel, frames.clone(), delivery)
+                    .ok()?;
+                let cancel = cancel.clone();
+                let admitted: AdmittedSocketEvent = Box::new(move || client.admit(&cancel, write));
+                Some(admitted)
+            })
+            .collect())
+    }
+
     fn unbind_session(&self, key: &ConnectionKey, session_id: &str) {
         if let Ok(client) = self.current(key, ErrorKind::InvalidInput)
-            && let Some(cancel) = client
+            && let Some(feeds) = client
                 .subscription_state
                 .lock()
                 .unwrap()
                 .sessions
                 .remove(session_id)
         {
-            cancel.cancel();
+            for (_, cancel) in feeds {
+                cancel.cancel();
+            }
         }
     }
 
@@ -587,7 +691,7 @@ pub(super) struct Channels {
 
 #[derive(Default)]
 struct Bindings {
-    sessions: HashMap<String, CancellationToken>,
+    sessions: HashMap<String, Vec<(uuid::Uuid, CancellationToken)>>,
     list_generation: u64,
     list: Option<CancellationToken>,
 }
@@ -595,7 +699,9 @@ struct Bindings {
 pub(super) enum Feed {
     Session {
         session_id: String,
-        events: ResultStream<Event>,
+        generation: uuid::Uuid,
+        events: ResultStream<SocketEvent>,
+        initial: oneshot::Receiver<(Option<PublicationTurn>, Option<Write>)>,
     },
     List {
         generation: u64,
@@ -619,6 +725,7 @@ pub(super) struct Client {
     pub(super) declared: bool,
     pub(super) list_token: Option<String>,
     subscription_state: Mutex<Bindings>,
+    event_order: Arc<SocketOrder>,
     subscriptions: mpsc::UnboundedSender<Subscription>,
     outbox: Outbox,
     deliveries: Arc<Deliveries>,
@@ -757,6 +864,51 @@ impl Client {
         let state = self.subscription_state.lock().unwrap();
         if !cancel.is_cancelled() {
             self.stop_locked(&state, close);
+        }
+    }
+
+    pub(super) fn reserve_event(
+        &self,
+        cancel: &CancellationToken,
+        frames: Arc<Frames>,
+        delivery: Option<&str>,
+    ) -> Result<Write> {
+        let state = self.subscription_state.lock().unwrap();
+        if cancel.is_cancelled() {
+            return Err(disconnected());
+        }
+        self.check_live(ErrorKind::Unavailable)?;
+        let delivery = delivery.and_then(|id| self.deliveries.take(id, &self.key));
+        self.outbox
+            .prepare_event(frames, delivery, None)
+            .map_err(|error| {
+                if matches!(error, AdmissionError::Backlog) {
+                    self.stop_locked(&state, SLOW);
+                }
+                error.gateway()
+            })
+    }
+
+    pub(super) fn admit(&self, cancel: &CancellationToken, batch: Write) -> Result<()> {
+        let _state = self.subscription_state.lock().unwrap();
+        if cancel.is_cancelled() {
+            return Err(disconnected());
+        }
+        self.check_live(ErrorKind::Unavailable)?;
+        self.outbox
+            .push_prepared(batch)
+            .map_err(AdmissionError::gateway)
+    }
+
+    pub(super) fn retire_session(&self, session: &str, generation: uuid::Uuid) {
+        let mut bindings = self.subscription_state.lock().unwrap();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            bindings.sessions.entry(session.to_owned())
+        {
+            entry.get_mut().retain(|(id, _)| *id != generation);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
         }
     }
 

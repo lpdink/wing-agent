@@ -518,7 +518,7 @@ async fn accepted_metadata_write_keeps_its_lane_through_cancel_and_archive() {
     .unwrap();
     write_cancel.cancel();
     let target = path.join(disk::METADATA);
-    assert_eq!(disk::json_object(&target).unwrap(), Some(old));
+    assert_eq!(disk::read_metadata(&target).unwrap(), Some(old));
     assert!(!path.join(INTENT).exists());
     assert!(!writer.is_finished());
     let later = CancellationToken::new();

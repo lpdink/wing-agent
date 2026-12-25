@@ -11,11 +11,10 @@ use super::api::SessionHttp;
 use crate::boundary::{CancellationToken, event::ConnectionRegistry};
 
 mod binding;
-pub(crate) mod budget;
 mod dto;
-mod history_wire;
+pub(crate) mod history_wire;
 mod list;
-mod replay;
+pub(crate) mod replay;
 mod routes;
 mod wire;
 

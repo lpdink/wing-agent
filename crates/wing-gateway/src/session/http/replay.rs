@@ -15,15 +15,15 @@ pub(super) fn with_pair_marker(
     (kinds, private_assistant)
 }
 
-#[derive(Default)]
-pub(super) struct Cut {
+#[derive(Clone, Default)]
+pub(crate) struct Cut {
     assistant: Option<(Value, chrono::NaiveDateTime)>,
     tools: BTreeSet<String>,
     request: Option<String>,
 }
 
 impl Cut {
-    pub(super) fn observe(&mut self, event: &Event) -> bool {
+    pub(crate) fn observe(&mut self, event: &Event) -> bool {
         match event.kind.as_str() {
             "assistant_turn" => {
                 if self.assistant.take().is_some_and(|(stamp, built)| {
@@ -49,7 +49,7 @@ impl Cut {
         false
     }
 
-    pub(super) fn capture(event: &Event) -> Self {
+    pub(crate) fn capture(event: &Event) -> Self {
         let Some(messages) = event.fields.get("messages").and_then(Value::as_array) else {
             return Self::default();
         };

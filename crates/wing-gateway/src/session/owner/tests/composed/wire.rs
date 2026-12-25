@@ -1450,7 +1450,8 @@ async fn wire_aside_keeps_its_answer_when_one_observer_generation_disappears() {
                 replay: false,
                 kinds: Some(["aside_done".into()].into_iter().collect()),
             },
-            Some(departing.key),
+            Some((departing.key, None)),
+            false,
             f.cancel.child_token(),
         )
         .await

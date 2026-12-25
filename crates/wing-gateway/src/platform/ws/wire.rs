@@ -58,6 +58,18 @@ impl Serialize for Payload {
             Self::Document(fields) => return fields.serialize(serializer),
             Self::Event(event) => event,
         };
+        WireEvent(event).serialize(serializer)
+    }
+}
+
+struct WireEvent<'a>(&'a Event);
+
+impl Serialize for WireEvent<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let event = self.0;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("type", &event.kind)?;
         let stamp = event.created_at;
@@ -215,18 +227,44 @@ struct Chunk<'a> {
 }
 
 pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8Bytes>> {
+    frame_text(payload.kind(), encode_text(payload)?, frame_bytes)
+}
+
+pub(super) fn encode_live(event: &Event, frame_bytes: usize) -> Result<Arc<Frames>> {
+    let text = serialize_text(&WireEvent(event), event_formatter(event))?;
+    frame_text(&event.kind, text, frame_bytes).map(Frames::new)
+}
+
+pub(super) fn encode_text(payload: &Payload) -> Result<String> {
+    serialize_text(
+        payload,
+        match payload {
+            Payload::Event(event) => event_formatter(event),
+            Payload::Document(_) => AsciiJson::Compact,
+        },
+    )
+}
+
+fn event_formatter(event: &Event) -> AsciiJson {
+    if event.kind == "notice" {
+        AsciiJson::RetryNotice
+    } else {
+        AsciiJson::Spaced
+    }
+}
+
+fn serialize_text(payload: &impl Serialize, format: AsciiJson) -> Result<String> {
     let mut buffer = Vec::new();
     payload
         .serialize(&mut serde_json::Serializer::with_formatter(
             &mut buffer,
-            match payload {
-                Payload::Event(event) if event.kind == "notice" => AsciiJson::RetryNotice,
-                Payload::Event(_) => AsciiJson::Spaced,
-                Payload::Document(_) => AsciiJson::Compact,
-            },
+            format,
         ))
         .map_err(serialization)?;
-    let text = String::from_utf8(buffer).expect("JSON serializer emits UTF-8");
+    Ok(String::from_utf8(buffer).expect("JSON serializer emits UTF-8"))
+}
+
+pub(super) fn frame_text(kind: &str, text: String, frame_bytes: usize) -> Result<Vec<Utf8Bytes>> {
     if text.len() <= frame_bytes {
         return Ok(vec![text.into()]);
     }
@@ -237,7 +275,7 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
         id: &id,
         index: 0,
         count: 0,
-        of_type: payload.kind(),
+        of_type: kind,
         data: "",
     };
     let base_overhead = serde_json::to_vec(&envelope).map_err(serialization)?.len();

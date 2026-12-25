@@ -25,15 +25,17 @@ use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     agent::{Agent, AgentSession, AgentSettings, AsideRequest},
     config::{ConfigSnapshot, ProviderConfig},
-    event::{Audience, ConnectionKey, ConnectionRegistry, EventSubscription},
+    event::{
+        ActivateSubscription, Audience, ConnectionKey, ConnectionRegistry, SocketSubscription,
+    },
     message::RequestContext,
     services::SessionMaintenance,
     session::{SessionStatus, SessionSubscription},
     storage::{ArchiveBudget, HistoryLog, MediaRef, StorageArea, StoredSession, StoredSummary},
 };
 use crate::session::api::{
-    ActivateSubscription, CreateSession, SessionHttp, SessionIdentity, SessionListChange,
-    SessionListFilter, SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
+    CreateSession, SessionHttp, SessionIdentity, SessionListChange, SessionListFilter,
+    SessionListRow, SessionListWatch, SessionStatusView, SessionUpdate,
 };
 
 use super::{
@@ -52,9 +54,15 @@ impl SessionHttp for Sessions {
         &self,
         request: SessionSubscription,
         key: ConnectionKey,
+        registry: Arc<dyn ConnectionRegistry>,
+        private_assistant: bool,
         cancel: CancellationToken,
-    ) -> Result<(EventSubscription, ActivateSubscription)> {
-        self.subscribe_session(request, Some(key), cancel).await
+    ) -> Result<(SocketSubscription, ActivateSubscription)> {
+        let route = registry
+            .socket_order(&key)
+            .map(|order| super::stream::Route::new(key.clone(), order, registry));
+        self.subscribe_session(request, Some((key, route)), private_assistant, cancel)
+            .await
     }
 
     async fn aside_socket(
@@ -2510,36 +2518,46 @@ impl Core {
         drop(gate);
         context.session_id = live.id().into();
         let request_id = context.request_id.clone();
-        let delivery = connections.map(|connections| {
-            Arc::new(super::live::AsideEvents::new(live.bus.clone(), connections))
-        });
-        let events: Arc<dyn crate::boundary::event::EventSink> = match &delivery {
-            Some(delivery) => delivery.clone(),
-            None => live.bus.clone(),
-        };
+        let delivery = Arc::new(super::live::AsideEvents::new(live.bus.clone(), connections));
         let request = AsideRequest {
             context,
             question: content,
             purpose: Some("btw".into()),
             snapshot,
             files: live.files.clone(),
-            events,
+            events: delivery.clone(),
         };
         if let Some(ops) = &self.bridges.ops {
             ops.metrics.aside_started("btw");
         }
-        let result = forward_cancel(
-            cancel,
-            &token,
-            self.deps.agents.aside(request, token.clone()).instrument(
-                crate::services::ops::session_span(live.id(), Some(&request_id)),
-            ),
-        )
+        let factory = self.deps.agents.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let span = crate::services::ops::session_span(live.id(), Some(&request_id));
+        let aside_cancel = token.clone();
+        let terminal_result = forward_cancel(cancel, &token, async move {
+            super::live::run_native_owner("wing-owner-aside", "aside", move || {
+                super::live::NATIVE_PUBLICATION.set(true);
+                let result =
+                    runtime.block_on(factory.aside(request, aside_cancel).instrument(span));
+                let terminal = delivery.take_terminal();
+                if let Some(settle) = terminal.settle {
+                    settle();
+                }
+                (result, terminal.fence)
+            })
+            .await
+        })
         .await;
-        if let Some(fence) = delivery.and_then(|delivery| delivery.take_fence()) {
-            // The writer settles observers independently of the completed Aside and its RID.
-            self.jobs.spawn(fence);
-        }
+        let result = match terminal_result {
+            Ok((result, fence)) => {
+                if let Some(fence) = fence {
+                    // The writer settles observers independently of the completed Aside and its RID.
+                    self.jobs.spawn(fence);
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
         if let Some(ops) = &self.bridges.ops {
             let outcome = match &result {
                 Ok(_) => "success",
