@@ -205,6 +205,30 @@ async fn superseded_activation_leaves_the_live_member_registered() {
     turn.unwrap().ready().await;
 }
 
+#[test]
+fn an_unresolved_old_refresh_cannot_reserve_a_second_copy_during_handoff() {
+    let key = ConnectionKey {
+        client_id: "peer".into(),
+        instance: uuid::Uuid::new_v4(),
+    };
+    let mut route = Route::new(key, Arc::default(), Arc::new(Receipts::default()));
+    let refresh = route.eligibility.refresh();
+    let raw = Arc::new(Publication::measure(event(
+        "sid",
+        "r",
+        "diff_content",
+        object(json!({})),
+        true,
+    )));
+    let mut early = LiveAdmissions::default();
+    let payload = early.prepare(&mut route, &CancellationToken::new(), &raw, true);
+    assert!(!early.needs_encoding());
+    assert!(payload.admission.is_none());
+    assert!(Arc::ptr_eq(&raw, &payload.value));
+    let state = refresh.state.lock().unwrap();
+    assert!(matches!(&*state, Err(observations) if observations.is_empty()));
+}
+
 type Receipt = (Vec<ConnectionKey>, oneshot::Sender<Result<()>>);
 
 #[derive(Default)]

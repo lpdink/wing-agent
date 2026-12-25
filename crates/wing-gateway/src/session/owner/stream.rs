@@ -894,15 +894,10 @@ impl Hub<Publication, Filter> {
             raw.as_ref(),
             |member, selection| match selection {
                 Selection::Active(_) => {
-                    pending.prepare(member.route.as_mut().unwrap(), &member.cancel, raw)
+                    pending.prepare(member.route.as_mut().unwrap(), &member.cancel, raw, false)
                 }
                 Selection::Held(_) => {
-                    // The selected write may outlive the old logical feed on this physical socket.
-                    pending.prepare(
-                        member.route.as_mut().unwrap(),
-                        &CancellationToken::new(),
-                        raw,
-                    )
+                    pending.prepare(member.route.as_mut().unwrap(), &member.cancel, raw, true)
                 }
                 _ => raw.clone().into(),
             },
@@ -975,7 +970,7 @@ impl Hub<Publication, Filter> {
                                 raw.observe_replay(&mut route.eligibility);
                                 payload
                             } else {
-                                pending.prepare(route, &member.cancel, &raw)
+                                pending.prepare(route, &member.cancel, &raw, false)
                             };
                             *staged.admitted.lock().unwrap() = Some((turn, payload));
                             if !pending.targets.is_empty() {
@@ -1074,14 +1069,15 @@ impl Hub<Publication, Filter> {
                     &plain
                 };
                 match selection {
-                    Selection::Active(_) => {
-                        pending.prepare(member.route.as_mut().unwrap(), &member.cancel, value)
-                    }
-                    Selection::Held(_) => pending.prepare(
+                    Selection::Active(_) => pending.prepare(
                         member.route.as_mut().unwrap(),
-                        &CancellationToken::new(),
+                        &member.cancel,
                         value,
+                        false,
                     ),
+                    Selection::Held(_) => {
+                        pending.prepare(member.route.as_mut().unwrap(), &member.cancel, value, true)
+                    }
                     _ => value.clone().into(),
                 }
             },
@@ -1123,6 +1119,7 @@ impl LiveAdmissions {
         route: &mut Route<Publication>,
         cancel: &CancellationToken,
         raw: &Arc<Publication>,
+        handoff: bool,
     ) -> SelectedPayload<Publication> {
         if replay_refresh(raw) {
             let mut refresh = route.eligibility.refresh();
@@ -1153,6 +1150,15 @@ impl LiveAdmissions {
                 };
             }
         } else if event.uuid.is_some() || replay_transition(event) {
+            if handoff {
+                // A pending refresh can still make this publication a replay duplicate.
+                if replay_transition(event)
+                    && let Err(observations) = &mut *pending_state
+                {
+                    observations.push(ReplayObservation::Metadata(event_marker(event)));
+                }
+                return raw.clone().into();
+            }
             transferable = false;
         }
         let prepare = if transferable { self } else { &mut deferred };
@@ -1160,7 +1166,13 @@ impl LiveAdmissions {
         prepare
             .registry
             .get_or_insert_with(|| route.registry.clone());
-        prepare.targets.push((route.key.clone(), cancel.clone()));
+        // The selected physical write can survive retirement of its original logical feed.
+        let cancel = if handoff {
+            CancellationToken::new()
+        } else {
+            cancel.clone()
+        };
+        prepare.targets.push((route.key.clone(), cancel));
         prepare.replies.push(send);
         let value = prepare
             .marker
