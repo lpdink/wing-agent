@@ -1,5 +1,6 @@
 //! Owned PTY lifecycles and the terminal HTTP and WebSocket surface.
 
+mod blocking;
 mod history;
 mod process;
 mod routes;

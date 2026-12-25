@@ -1065,6 +1065,54 @@ async fn fifth_replay_attaches_and_owns_input_while_four_other_replays_are_block
     rig.finish().await;
 }
 
+#[test]
+fn terminal_http_and_replay_progress_while_the_default_blocking_pool_is_full() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let rig = Rig::start(false).await;
+            let terminal = rig.create().await;
+            let mut old = rig
+                .open(id(&terminal), "80", "24", None, None)
+                .await
+                .unwrap();
+            attached(&mut old).await;
+            shell(&mut old, "printf 'history-%s\\n' ready\r").await;
+            read_until(&mut old, b"history-ready\r\n").await;
+
+            let (occupied, entered) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                occupied.send(()).unwrap();
+                let _ = gate.recv();
+            });
+            entered.await.unwrap();
+            let witness = tokio::task::spawn_blocking(|| ());
+            let second = rig.create().await;
+            assert_ne!(id(&second), id(&terminal));
+            let mut replacement = rig
+                .open(id(&terminal), "101", "37", None, None)
+                .await
+                .unwrap();
+            let (info, replay) = attached(&mut replacement).await;
+            assert_eq!(info["cols"], 101);
+            assert!(memchr::memmem::find(&replay, b"history-ready\r\n").is_some());
+            closed(&mut old, 4009, "superseded").await;
+            shell(&mut replacement, "stty size; printf 'next-%s\\n' output\r").await;
+            let output = read_until(&mut replacement, b"next-output\r\n").await;
+            assert!(memchr::memmem::find(&output, b"37 101\r\n").is_some());
+            assert!(!witness.is_finished());
+
+            drop(release);
+            holder.await.unwrap();
+            witness.await.unwrap();
+            rig.finish().await;
+        });
+}
+
 #[tokio::test]
 async fn abandoning_or_stopping_serialized_startup_reaps_unpublished_children() {
     use super::{process::Size, service::Create};
@@ -1094,7 +1142,13 @@ async fn abandoning_or_stopping_serialized_startup_reaps_unpublished_children() 
         assert!(live_pid(pid));
         assert_eq!(service.count(), 0);
         assert_eq!(service.slots_in_use(), 1);
-        *service.pty_started.lock().unwrap() = None;
+        let (launched, mut pids) = tokio::sync::mpsc::unbounded_channel();
+        *service.pty_started.lock().unwrap() = Some(Arc::new(move |pid| {
+            launched.send(pid).unwrap();
+        }));
+        let mut abandoned = Box::pin(service.create(create()));
+        assert!(futures_util::poll!(&mut abandoned).is_pending());
+        drop(abandoned);
         let mut waiting = Box::pin(service.create(create()));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         let stopped_start = if stop {
@@ -1137,8 +1191,13 @@ async fn abandoning_or_stopping_serialized_startup_reaps_unpublished_children() 
         assert_eq!(service.slots_in_use(), 0);
         assert!(!live_pid(pid));
         if let Some(pid) = visible_pid {
+            assert_eq!(pids.try_recv().unwrap(), pid as u32);
             assert!(!live_pid(pid));
         }
+        assert!(matches!(
+            pids.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 }
 
@@ -1231,6 +1290,38 @@ async fn shutdown_joins_started_directory_probe_after_http_owner_abandons_it() {
         .await
         .unwrap_err();
     assert_eq!(refused.kind, ErrorKind::Unavailable);
+}
+
+#[tokio::test]
+async fn shutdown_joins_started_replay_after_the_viewer_leaves() {
+    let rig = Rig::start(false).await;
+    let terminal = rig.create().await;
+    let terminals = rig.tools.terminals();
+    let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    *terminals.replay_gate.lock().unwrap() = Some(Arc::new(move || {
+        started.send(()).unwrap();
+        let _ = gate.lock().unwrap().recv();
+    }));
+    let size = super::process::Size { cols: 80, rows: 24 };
+    let attachment = terminals.attach(id(&terminal), size).ok().unwrap();
+    timeout(WAIT, entered.recv()).await.unwrap().unwrap();
+    drop(attachment);
+
+    let mut shutdown = Box::pin(terminals.shutdown());
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    timeout(WAIT, async {
+        while terminals.slots_in_use() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    drop(release);
+    timeout(WAIT, shutdown).await.unwrap().unwrap();
+    rig.finish().await;
 }
 
 #[tokio::test]
