@@ -27,7 +27,6 @@ const RECLAIM_START: Duration = Duration::from_secs(15);
 const TERMINAL_INTERVAL: Duration = Duration::from_secs(60);
 const TERMINAL_IDLE: Duration = Duration::from_secs(30 * 60);
 const MIN_TICK: Duration = Duration::from_millis(10);
-const CATALOG_RETRIES: u32 = 6;
 
 #[async_trait]
 pub trait TerminalReaper: Send + Sync {
@@ -248,7 +247,7 @@ impl Maintenance {
     async fn run_shared_callbacks(&self, stop: &CancellationToken) {
         let now = Instant::now();
         let mut jobs = [
-            SharedJob::new(SharedCallback::Catalog, now, Duration::ZERO, DAY),
+            SharedJob::catalog(now),
             SharedJob::new(
                 SharedCallback::Compress,
                 now,
@@ -267,44 +266,51 @@ impl Maintenance {
                 () = self.ops.rollup.requested.notified() => true,
                 () = sleep_until(next.max(Instant::now() + MIN_TICK)) => false,
             };
-            let due_at = Instant::now();
-            // The Python scheduler snapshots due jobs and awaits them in registration order.
-            for job in &mut jobs {
-                if stop.is_cancelled() {
-                    return;
-                }
-                if job.next > due_at && !(requested && job.callback == SharedCallback::Rollup) {
-                    continue;
-                }
-                let began = Instant::now();
-                let outcome = match job.callback {
-                    SharedCallback::Catalog => self.backfill_catalog(stop).await.map(|_| ()),
-                    SharedCallback::Compress => {
-                        let sessions = self.sessions.clone();
-                        crate::platform::default_executor::run(stop, move |active| async move {
-                            sessions.compress_archived(&active).await
-                        })
-                        .await
-                        .map(|_| ())
-                    }
-                    SharedCallback::Reclaim => self.reclaim(stop).await,
-                    SharedCallback::Spills => self.sweep_spills(stop).await,
-                    SharedCallback::Rollup => self.advance_rollup(stop).await,
-                };
-                let succeeded = outcome.is_ok();
-                if !report_job(&self.ops.metrics, stop, job.callback.name(), began, outcome) {
-                    return;
-                }
-                job.next = due_at + job.interval;
-                if job.callback == SharedCallback::Catalog
-                    && !succeeded
-                    && job.failed_attempts < CATALOG_RETRIES
-                {
-                    job.next = Instant::now() + Duration::from_secs(1 << job.failed_attempts);
-                    job.failed_attempts += 1;
-                }
+            if !self
+                .run_due_callbacks(stop, &mut jobs, Instant::now(), requested)
+                .await
+            {
+                return;
             }
         }
+    }
+
+    pub(super) async fn run_due_callbacks(
+        &self,
+        stop: &CancellationToken,
+        jobs: &mut [SharedJob],
+        due_at: Instant,
+        requested: bool,
+    ) -> bool {
+        // The Python scheduler snapshots due jobs and awaits them in registration order.
+        for job in jobs {
+            if stop.is_cancelled() {
+                return false;
+            }
+            if job.next > due_at && !(requested && job.callback == SharedCallback::Rollup) {
+                continue;
+            }
+            job.next = due_at + job.interval;
+            let began = Instant::now();
+            let outcome = match job.callback {
+                SharedCallback::Catalog => self.backfill_catalog(stop).await.map(|_| ()),
+                SharedCallback::Compress => {
+                    let sessions = self.sessions.clone();
+                    crate::platform::default_executor::run(stop, move |active| async move {
+                        sessions.compress_archived(&active).await
+                    })
+                    .await
+                    .map(|_| ())
+                }
+                SharedCallback::Reclaim => self.reclaim(stop).await,
+                SharedCallback::Spills => self.sweep_spills(stop).await,
+                SharedCallback::Rollup => self.advance_rollup(stop).await,
+            };
+            if !report_job(&self.ops.metrics, stop, job.callback.name(), began, outcome) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -336,20 +342,22 @@ impl SharedCallback {
     }
 }
 
-struct SharedJob {
+pub(super) struct SharedJob {
     callback: SharedCallback,
     next: Instant,
     interval: Duration,
-    failed_attempts: u32,
 }
 
 impl SharedJob {
+    pub(super) fn catalog(now: Instant) -> Self {
+        Self::new(SharedCallback::Catalog, now, Duration::ZERO, DAY)
+    }
+
     fn new(callback: SharedCallback, now: Instant, initial: Duration, interval: Duration) -> Self {
         Self {
             callback,
             next: now + initial,
             interval,
-            failed_attempts: 0,
         }
     }
 }

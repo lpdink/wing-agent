@@ -3683,7 +3683,7 @@ async fn rollup_requires_empty_old_projection_and_a_visible_built_marker() {
 }
 
 #[tokio::test]
-async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
+async fn catalog_maintenance_waits_for_the_next_period_and_keeps_initial_fields() {
     let db = FileDb::empty();
     let config = config(true);
     let ops = Ops::new(
@@ -3709,29 +3709,79 @@ async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
             flushed: false.into(),
         }),
     };
-    db.open().execute_batch(
-        "CREATE TRIGGER block_catalog BEFORE INSERT ON session_catalog BEGIN SELECT RAISE(IGNORE); END;",
-    ).unwrap();
     let worker = Maintenance::new(ops.clone(), &deps, vec![]).unwrap();
     let stop = CancellationToken::new();
-    let lifetime = stop.clone();
-    let task = tokio::spawn(async move { worker.run(lifetime).await });
-    wait_for_metric(
-        &ops,
-        "wing_background_job_failures_total{job=\"session-catalog\"} 1",
-        Duration::from_secs(2),
-    )
-    .await;
+    let initial = tokio::time::Instant::now();
+    let day = Duration::from_secs(86_400);
+    let mut jobs = [maintenance::SharedJob::catalog(initial)];
+    let failure_metric = |count| {
+        assert!(ops.metrics.render(live().as_ref()).lines().any(|line| line
+            == format!("wing_background_job_failures_total{{job=\"session-catalog\"}} {count}")));
+    };
+    let blocked = |enabled| {
+        db.open().execute_batch(if enabled {
+            "CREATE TRIGGER block_catalog BEFORE INSERT ON session_catalog BEGIN SELECT RAISE(IGNORE); END;"
+        } else {
+            "DROP TRIGGER block_catalog"
+        }).unwrap();
+    };
+    blocked(true);
+    assert!(
+        worker
+            .run_due_callbacks(&stop, &mut jobs, initial, false)
+            .await
+    );
+    failure_metric(1);
     assert_eq!(db.count("session_catalog"), 0);
+    blocked(false);
+    for early in [Duration::from_secs(64), day - Duration::from_secs(1)] {
+        assert!(
+            worker
+                .run_due_callbacks(&stop, &mut jobs, initial + early, false)
+                .await
+        );
+        failure_metric(1);
+        assert_eq!(db.count("session_catalog"), 0);
+    }
+    assert!(
+        worker
+            .run_due_callbacks(&stop, &mut jobs, initial + day, false)
+            .await
+    );
+    assert!(
+        ops.metrics.render(live().as_ref()).contains(
+            "wing_background_job_last_success_timestamp_seconds{job=\"session-catalog\"}"
+        )
+    );
+    assert_eq!(db.count("session_catalog"), 2);
+
     db.open()
-        .execute_batch("DROP TRIGGER block_catalog")
+        .execute("DELETE FROM session_catalog WHERE session_id='fork'", [])
         .unwrap();
-    wait_for_metric(
-        &ops,
-        "wing_background_job_last_success_timestamp_seconds{job=\"session-catalog\"}",
-        Duration::from_secs(4),
-    )
-    .await;
+    blocked(true);
+    let later = initial + 2 * day;
+    assert!(
+        worker
+            .run_due_callbacks(&stop, &mut jobs, later, false)
+            .await
+    );
+    failure_metric(2);
+    assert_eq!(db.count("session_catalog"), 1);
+    blocked(false);
+    for early in [Duration::from_secs(64), day - Duration::from_secs(1)] {
+        assert!(
+            worker
+                .run_due_callbacks(&stop, &mut jobs, later + early, false)
+                .await
+        );
+        failure_metric(2);
+        assert_eq!(db.count("session_catalog"), 1);
+    }
+    assert!(
+        worker
+            .run_due_callbacks(&stop, &mut jobs, later + day, false)
+            .await
+    );
     assert_eq!(db.count("session_catalog"), 2);
     let fork: (String, String) = db
         .open()
@@ -3744,7 +3794,12 @@ async fn catalog_maintenance_retries_and_keeps_confirmed_initial_fields() {
     assert_eq!(fork, ("/initial".into(), "initial-model".into()));
     assert_eq!(ops.catalog.backfill(&[], &stop).await.unwrap(), 0);
     stop.cancel();
-    task.await.unwrap().unwrap();
+    assert!(
+        !worker
+            .run_due_callbacks(&stop, &mut jobs, later + 2 * day, false)
+            .await
+    );
+    worker.run(stop).await.unwrap();
 }
 
 #[tokio::test]
