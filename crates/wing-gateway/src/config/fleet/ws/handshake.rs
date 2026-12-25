@@ -12,6 +12,8 @@ use super::{Target, tokens, transport};
 
 mod limits;
 
+pub(crate) use limits::Limits as HandshakeLimits;
+pub use limits::init_websocket_handshake_limits;
 use limits::{Limits, permits};
 
 pub(super) enum Join {
@@ -42,9 +44,9 @@ pub(super) async fn open(request: Request, target: &Target) -> anyhow::Result<Jo
     let mut line = Vec::new();
     read_line(&mut reader, &mut line, &limits.line).await?;
     let status = status_code(&line)?;
-    let fields = read_headers(&mut reader, &mut line, &limits).await?;
+    let fields = read_headers(&mut reader, &mut line, limits).await?;
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        read_rejection(&mut reader, &mut line, &limits, status, &fields).await?;
+        read_rejection(&mut reader, &mut line, limits, status, &fields).await?;
         return Ok(Join::Rejected(status));
     }
     let mut upgrades = fields.tokens(b"Upgrade");
@@ -196,7 +198,7 @@ async fn read_headers(
     limits: &Limits,
 ) -> anyhow::Result<Fields> {
     ensure!(
-        permits(&limits.count, 0),
+        limits.allows_count(0),
         "Fleet WebSocket headers exceed the websockets limit"
     );
     let mut fields = Fields::default();
@@ -206,7 +208,7 @@ async fn read_headers(
             return Ok(fields);
         }
         ensure!(
-            permits(&limits.count, fields.0.len() + 1),
+            limits.allows_count(fields.0.len() + 1),
             "Fleet WebSocket headers exceed the websockets limit"
         );
         let (name, value) =

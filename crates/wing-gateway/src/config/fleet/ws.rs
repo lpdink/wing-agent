@@ -37,6 +37,8 @@ mod flow;
 mod handshake;
 mod receive;
 
+pub(crate) use handshake::HandshakeLimits;
+pub use handshake::init_websocket_handshake_limits;
 use handshake::{Join, open};
 use receive::ReceiveBatch;
 
@@ -169,6 +171,9 @@ pub(super) async fn proxy(
             Some("Invalid WebSocket request"),
         )
     };
+    if let Some(response) = crate::platform::ws::downstream_handshake_rejection(&request) {
+        return response;
+    }
     let Some(key) = client_key(&request) else {
         return bad_request();
     };

@@ -1,19 +1,47 @@
-use anyhow::Context;
+use std::sync::OnceLock;
+
+use anyhow::{Context, ensure};
 use num_bigint::{BigInt, Sign};
 
-pub(super) struct Limits {
+pub(crate) struct Limits {
     pub count: BigInt,
     pub line: BigInt,
     pub body: BigInt,
 }
 
+static CONFIGURED: OnceLock<Result<Limits, String>> = OnceLock::new();
+
+pub fn init_websocket_handshake_limits() -> anyhow::Result<()> {
+    Limits::configured().map(|_| ())
+}
+
 impl Limits {
-    pub fn configured() -> anyhow::Result<Self> {
+    pub fn configured() -> anyhow::Result<&'static Self> {
+        CONFIGURED
+            .get_or_init(|| Self::read().map_err(|error| format!("{error:#}")))
+            .as_ref()
+            .map_err(|detail| anyhow::anyhow!("{detail}"))
+    }
+
+    fn read() -> anyhow::Result<Self> {
+        let digit_limit = match std::env::var("PYTHONINTMAXSTRDIGITS") {
+            Ok(value) => python_digit_limit(&value).context("invalid PYTHONINTMAXSTRDIGITS")?,
+            Err(std::env::VarError::NotPresent) => 4300,
+            Err(error) => return Err(error.into()),
+        };
         Ok(Self {
-            count: read("WEBSOCKETS_MAX_NUM_HEADERS", 128)?,
-            line: read("WEBSOCKETS_MAX_LINE_LENGTH", 8192)?,
-            body: read("WEBSOCKETS_MAX_BODY_SIZE", 1_048_576)?,
+            count: read("WEBSOCKETS_MAX_NUM_HEADERS", 128, digit_limit)?,
+            line: read("WEBSOCKETS_MAX_LINE_LENGTH", 8192, digit_limit)?,
+            body: read("WEBSOCKETS_MAX_BODY_SIZE", 1_048_576, digit_limit)?,
         })
+    }
+
+    pub fn allows_count(&self, count: usize) -> bool {
+        permits(&self.count, count)
+    }
+
+    pub fn allows_line(&self, length: usize) -> bool {
+        permits(&self.line, length)
     }
 }
 
@@ -21,15 +49,35 @@ pub(super) fn permits(limit: &BigInt, size: usize) -> bool {
     limit.sign() != Sign::Minus && usize::try_from(limit).map_or(true, |max| size <= max)
 }
 
-fn read(key: &str, default: u32) -> anyhow::Result<BigInt> {
+// CPython 3.12 applies its decimal conversion limit when importing websockets.http11.
+fn python_digit_limit(value: &str) -> Option<usize> {
+    if value.is_empty() {
+        return Some(4300);
+    }
+    let limit: i32 = value
+        .trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+        .parse()
+        .ok()?;
+    (limit == 0 || limit >= 640).then_some(limit as usize)
+}
+
+fn read(key: &str, default: u32, digit_limit: usize) -> anyhow::Result<BigInt> {
     match std::env::var(key) {
-        Ok(value) => parse_integer(&value).with_context(|| format!("invalid {key}")),
+        Ok(value) => {
+            let (sign, digits) =
+                integer_digits(&value).with_context(|| format!("invalid {key}"))?;
+            ensure!(
+                digit_limit == 0 || digits.len() <= digit_limit,
+                "invalid {key}: exceeds Python's {digit_limit}-digit integer conversion limit"
+            );
+            BigInt::from_radix_be(sign, &digits, 10).with_context(|| format!("invalid {key}"))
+        }
         Err(std::env::VarError::NotPresent) => Ok(default.into()),
         Err(error) => Err(error.into()),
     }
 }
 
-fn parse_integer(value: &str) -> Option<BigInt> {
+fn integer_digits(value: &str) -> Option<(Sign, Vec<u8>)> {
     let value = value.trim();
     let negative = value.starts_with('-');
     let value = value.strip_prefix(['-', '+']).unwrap_or(value);
@@ -47,7 +95,7 @@ fn parse_integer(value: &str) -> Option<BigInt> {
         return None;
     }
     let sign = if negative { Sign::Minus } else { Sign::Plus };
-    BigInt::from_radix_be(sign, &digits, 10)
+    Some((sign, digits))
 }
 
 // Decimal digit blocks in Unicode 15.0, as used by the locked CPython 3.12 int parser.
@@ -75,6 +123,27 @@ fn decimal_digit(ch: char) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_integer(value: &str) -> Option<BigInt> {
+        let (sign, digits) = integer_digits(value)?;
+        BigInt::from_radix_be(sign, &digits, 10)
+    }
+
+    #[test]
+    fn python_decimal_conversion_guard_uses_interpreter_spelling() {
+        for (value, expected) in [
+            ("", 4300),
+            ("0", 0),
+            ("-0", 0),
+            (" +0640", 640),
+            ("2147483647", 2147483647),
+        ] {
+            assert_eq!(python_digit_limit(value), Some(expected), "{value:?}");
+        }
+        for value in ["639", "-1", "640 ", "6_40", "٦٤٠", "2147483648"] {
+            assert_eq!(python_digit_limit(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn python_decimal_spelling_and_arbitrary_precision() {

@@ -63,6 +63,8 @@ fn check_cutback() -> ExitCode {
 
 #[tokio::main]
 async fn start(address: BindAddress) -> Result<ShutdownReason, StartupError> {
+    wing_gateway::config::fleet::init_websocket_handshake_limits()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     run_with_shutdown_reason(address).await
 }
 

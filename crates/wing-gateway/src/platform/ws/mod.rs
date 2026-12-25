@@ -10,11 +10,11 @@ use std::{
 use axum::{
     Extension, Router,
     body::Body,
-    extract::{Request, State},
+    extract::{OriginalUri, Request, State},
     response::{IntoResponse, Response},
     routing::get,
 };
-use http::{HeaderMap, StatusCode, Uri};
+use http::{HeaderMap, StatusCode, Uri, Version, header};
 use hyper_util::rt::TokioIo;
 use tokio_tungstenite::{
     WebSocketStream,
@@ -26,6 +26,8 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use crate::boundary::{CancellationToken, Result, session::SessionPort, tools::ToolHosts};
+
+use crate::config::fleet::HandshakeLimits;
 
 use super::policy::AuthorizedUpgrade;
 
@@ -212,6 +214,80 @@ impl UpgradeOwner {
     }
 }
 
+pub(crate) fn downstream_handshake_rejection(request: &Request) -> Option<Response> {
+    let headers = request.headers();
+    if request.version() != Version::HTTP_11
+        || request
+            .extensions()
+            .get::<hyper::upgrade::OnUpgrade>()
+            .is_none()
+        || !headers
+            .get_all(header::UPGRADE)
+            .iter()
+            .last()
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        || !headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .last()
+            .is_some_and(|value| {
+                value
+                    .as_bytes()
+                    .split(|&byte| byte == b',')
+                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+            })
+    {
+        return None;
+    }
+    let status = match HandshakeLimits::configured() {
+        Ok(limits) => handshake_status(request, limits)?,
+        Err(error) => {
+            tracing::error!(%error, "cannot initialize WebSocket handshake limits");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    Some((status, [(header::CONNECTION, "close")]).into_response())
+}
+
+fn handshake_status(request: &Request, limits: &HandshakeLimits) -> Option<StatusCode> {
+    // Uvicorn reconstructs the line with one space per separator and HTTP/1.1.
+    // A fragment removed by http::Uri can only make the original target longer.
+    let uri = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or(request.uri(), |uri| &uri.0);
+    let target = uri.path_and_query().map_or(0, |path| path.as_str().len());
+    let scheme = uri.scheme_str().map_or(0, |scheme| scheme.len() + 3);
+    let authority = uri
+        .authority()
+        .map_or(0, |authority| authority.as_str().len());
+    if !limits.allows_line(
+        request.method().as_str().len() + target + scheme + authority + b"  HTTP/1.1\r\n".len(),
+    ) {
+        return Some(StatusCode::URI_TOO_LONG);
+    }
+
+    let headers = request.headers();
+    // httptools and Hyper both strip surrounding OWS. Hyper may collapse Content-Length rows.
+    if !limits.allows_count(headers.len())
+        || headers.iter().any(|(name, value)| {
+            !limits.allows_line(name.as_str().len() + value.as_bytes().len() + b": \r\n".len())
+        })
+    {
+        return Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    }
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.as_bytes() != b"0")
+    {
+        return Some(StatusCode::BAD_REQUEST);
+    }
+    // SansIO passes the absolute target to ASGI as its path, so it cannot match a WS route.
+    uri.scheme().is_some().then_some(StatusCode::FORBIDDEN)
+}
+
 async fn upgrade(
     State(state): State<Arc<Transport>>,
     owner: Option<Extension<UpgradeOwner>>,
@@ -239,6 +315,9 @@ async fn upgrade(
     let Some(Extension(owner)) = owner else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if let Some(response) = downstream_handshake_rejection(&request) {
+        return response;
+    }
     let Ok(mut response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -292,3 +371,79 @@ async fn upgrade(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    #[test]
+    fn visible_request_target_includes_absolute_authority_and_crlf() {
+        let mut request = Request::builder()
+            .uri("http://localhost/ws?key=value")
+            .body(Body::empty())
+            .unwrap();
+        let mut limits = HandshakeLimits {
+            count: 128.into(),
+            line: b"GET http://localhost/ws?key=value HTTP/1.1\r\n"
+                .len()
+                .into(),
+            body: 0.into(),
+        };
+        assert_eq!(
+            handshake_status(&request, &limits),
+            Some(StatusCode::FORBIDDEN)
+        );
+        limits.line -= 1;
+        assert_eq!(
+            handshake_status(&request, &limits),
+            Some(StatusCode::URI_TOO_LONG)
+        );
+        *request.uri_mut() = "/ws?key=value#removed".parse().unwrap();
+        limits.line = b"GET /ws?key=value HTTP/1.1\r\n".len().into();
+        assert_eq!(handshake_status(&request, &limits), None);
+    }
+
+    #[test]
+    fn reconstructed_fields_count_each_visible_value_and_require_exact_zero_body() {
+        let mut request = Request::builder()
+            .uri("/ws")
+            .header("x", "long enough for one line")
+            .header("X", "same name counts again")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .unwrap();
+        let mut limits = HandshakeLimits {
+            count: 3.into(),
+            line: b"x: long enough for one line\r\n".len().into(),
+            body: (-1).into(),
+        };
+        assert_eq!(handshake_status(&request, &limits), None);
+        limits.line -= 1;
+        assert_eq!(
+            handshake_status(&request, &limits),
+            Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        );
+        limits.line = 8192.into();
+        limits.count -= 1;
+        assert_eq!(
+            handshake_status(&request, &limits),
+            Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        );
+        limits.count = 10.into();
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, "00".parse().unwrap());
+        assert_eq!(
+            handshake_status(&request, &limits),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        request.headers_mut().remove(header::CONTENT_LENGTH);
+        request
+            .headers_mut()
+            .insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        assert_eq!(
+            handshake_status(&request, &limits),
+            Some(StatusCode::BAD_REQUEST)
+        );
+    }
+}
