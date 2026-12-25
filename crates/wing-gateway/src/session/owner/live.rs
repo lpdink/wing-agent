@@ -286,7 +286,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
+    pub(super) fn require_input_open(&self) -> Result<()> {
         self.require_open()?;
         if self.replacing {
             return Err(error(
@@ -294,6 +294,11 @@ impl State {
                 "session agent is being replaced",
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn preflight(&self, message: &InboundMessage) -> Result<()> {
+        self.require_input_open()?;
         self.check_request_id(&message.context.request_id)
     }
 

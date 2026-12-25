@@ -1136,13 +1136,9 @@ impl Sessions {
                 } else {
                     prepare()
                 };
-                if cancel.is_cancelled() || core.stop.is_cancelled() {
-                    return Err(error(
-                        ErrorKind::Cancelled,
-                        "send cancelled before admission",
-                    ));
-                }
                 let request_id = message.context.request_id.clone();
+                let delivered = || event(live.id(), &request_id, "delivered", Document::new(), false);
+                let wake = message.sender == Some(MessageSender::Wake);
                 if str_field(&meta, "session_name").is_none()
                     && matches!(
                         message.sender,
@@ -1156,16 +1152,37 @@ impl Sessions {
                     );
                 }
                 meta.insert("last_interaction".into(), now().into());
+                {
+                    let state = if wake {
+                        None
+                    } else {
+                        live.gate.check_generation(live.stored.generation())?;
+                        Some(live.state.lock().unwrap())
+                    };
+                    if cancel.is_cancelled() || core.stop.is_cancelled() {
+                        return Err(error(ErrorKind::Cancelled, "send cancelled before admission"));
+                    }
+                    if let Some(state) = state {
+                        state.require_input_open()?;
+                        // Ordinary delivery acknowledges validation. Inbox admission still needs the metadata ACK.
+                        live.bus.send(&Audience::Session, delivered());
+                    }
+                }
                 live.save(meta).await?;
                 let admitted = {
                     let mut state = live.state.lock().unwrap();
                     state.require_open().map(|()| {
-                        let delivered = event(live.id(), &request_id, "delivered", Document::new(), false);
                         if let Some(dream) = live.dream_session_at(state.dream_generation) { dream.leave_idle(); }
                         let queued = state.enqueue_prepared(message, view);
                         let receipt = confirm_done.then(|| live.wake_commit_receipt(&mut state, &request_id, cancel.clone(), wake_write));
                         state.touched = std::time::Instant::now();
-                        live.bus.send_admitted(delivered, queued);
+                        if wake {
+                            live.bus.send_admitted(delivered(), queued);
+                        } else if let Some(queued) = queued {
+                            live.bus.send_prepared(&Audience::Session, queued);
+                        } else {
+                            live.bus.unobserved("user_message_queued");
+                        }
                         receipt
                     })
                 };
