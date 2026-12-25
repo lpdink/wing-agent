@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::{
     sync::{Notify, mpsc, oneshot},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -171,7 +171,7 @@ pub(super) async fn run(
         hello.insert("session_list_token".into(), token.clone().into());
     }
     if client.hello(hello).is_err() {
-        close_socket(&mut sink, client.close_reason()).await;
+        close_socket(&mut sink, client.close_reason(), None).await;
         return;
     }
     if client.declared
@@ -183,6 +183,7 @@ pub(super) async fn run(
             close_socket(
                 &mut sink,
                 Close::new(1011, "tool host attachment unavailable"),
+                None,
             )
             .await;
             return;
@@ -268,6 +269,7 @@ pub(super) async fn run(
             cpu,
             gate: &gate,
             clean: true,
+            recycle_deadline: None,
         }
         .run(channels.writes, channels.tools)
         .await;
@@ -352,7 +354,11 @@ fn oversized(metrics: Option<&Metrics>) -> Close {
     INPUT_LIMIT
 }
 
-async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close) -> bool {
+async fn close_socket(
+    sink: &mut SplitSink<Socket, Message>,
+    close: Close,
+    deadline: Option<Instant>,
+) -> bool {
     if close.code == 1006 {
         return false;
     }
@@ -369,7 +375,8 @@ async fn close_socket(sink: &mut SplitSink<Socket, Message>, close: Close) -> bo
         }
     };
     if close.recycling() {
-        matches!(timeout(RECYCLE_TIMEOUT, send).await, Ok(Ok(())))
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + RECYCLE_TIMEOUT);
+        matches!(timeout_at(deadline, send).await, Ok(Ok(())))
     } else {
         let _ = send.await;
         false
@@ -384,6 +391,7 @@ struct Writer<'a> {
     cpu: Cpu<'a>,
     gate: &'a WriteGate,
     clean: bool,
+    recycle_deadline: Option<Instant>,
 }
 
 impl Writer<'_> {
@@ -516,7 +524,13 @@ impl Writer<'_> {
             }
         }
         drop((initial, outgoing, tools));
-        self.clean && close_socket(&mut self.sink, self.client.close_reason()).await
+        self.clean
+            && close_socket(
+                &mut self.sink,
+                self.client.close_reason(),
+                self.recycle_deadline,
+            )
+            .await
     }
 
     async fn event(
@@ -566,21 +580,39 @@ impl Writer<'_> {
 
     async fn frame(&mut self, message: Option<Message>) -> Result<()> {
         let mut started = false;
-        let write = async {
-            started = true;
+        let result = {
             let send = async {
                 match message {
                     Some(message) => self.sink.send(message).await,
                     None => self.sink.flush().await,
                 }
             };
-            flush_frame(self.state.limits.write_timeout, send).await
+            let mut write = std::pin::pin!(flush_frame(self.state.limits.write_timeout, send));
+            tokio::select! {
+                biased;
+                () = self.client.closed.cancelled() => {
+                    if self.client.draining_deliveries() {
+                        started = true;
+                        write.await
+                    } else if started && self.client.close_reason().backlog() {
+                        // A started ordinary frame and the Close share the recycle deadline.
+                        let deadline = Instant::now() + RECYCLE_TIMEOUT;
+                        self.recycle_deadline = Some(deadline);
+                        timeout_at(deadline, write).await.unwrap_or_else(|_| Err(timed_out()))
+                    } else {
+                        Err(disconnected())
+                    }
+                },
+                result = poll_fn(|cx| {
+                    started = true;
+                    write.as_mut().poll(cx)
+                }) => result,
+            }
         };
-        let result = during_event_write(self.client, write).await;
         if let Err(error) = &result {
             tracing::debug!(%error, "WebSocket frame write failed");
             if started {
-                // A control flush or Close would commit bytes left in the cancelled send.
+                // No further frame can safely follow a send that failed mid-frame.
                 self.gate.finish(false);
                 self.clean = false;
             }
@@ -725,20 +757,6 @@ async fn during_tool_write<T>(
         () = receipt.cancel.cancelled() => Err(cancelled()),
         () = sleep_until(receipt.deadline) => Err(timed_out()),
         result = write => result,
-    }
-}
-
-async fn during_event_write<T>(
-    client: &Client,
-    write: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let mut write = std::pin::pin!(write);
-    tokio::select! {
-        biased;
-        () = client.closed.cancelled() => {
-            if client.draining_deliveries() { write.await } else { Err(disconnected()) }
-        },
-        result = &mut write => result,
     }
 }
 

@@ -50,6 +50,10 @@ impl Close {
         self.recycle.is_some()
     }
 
+    pub(super) fn backlog(self) -> bool {
+        matches!(self.recycle, Some(Recycle::Backlog))
+    }
+
     fn detach_reason(self) -> &'static str {
         match self.recycle {
             Some(Recycle::Backlog) => "event backlog exceeds byte limit",

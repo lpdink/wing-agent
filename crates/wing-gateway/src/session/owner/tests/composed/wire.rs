@@ -157,7 +157,7 @@ pub(in crate::session::owner::tests) async fn frame(peer: &mut Peer, expected: &
         loop {
             match peer.next().await.unwrap().unwrap() {
                 Message::Text(text) => break text,
-                Message::Ping(_) => peer.flush().await.unwrap(),
+                Message::Ping(_) => futures_util::SinkExt::flush(peer).await.unwrap(),
                 Message::Pong(_) => {}
                 other => panic!("unexpected WebSocket message {other:?}"),
             }

@@ -2805,6 +2805,79 @@ async fn real_tcp_accepts_exact_event_bytes_and_recycles_one_byte_over() {
 }
 
 #[tokio::test]
+async fn a_started_event_can_finish_before_backlog_close_without_flushing_the_queue() {
+    let gateway = Harness::start(
+        Limits {
+            outbound_bytes: 12 * 1024 * 1024,
+            ..Limits::default()
+        },
+        None,
+        None,
+    )
+    .await;
+    let (mut slow, _) = gateway.peer("?client_id=backlog-partial", "user").await;
+    let (mut healthy, _) = gateway.peer("?client_id=backlog-healthy", "user").await;
+    let old = gateway.registry.lookup("backlog-partial").unwrap();
+    let terminated = gateway.registry.termination(&old.key).unwrap();
+    let target = Audience::Client("backlog-partial".into());
+    let text = "a".repeat(7 * 1024 * 1024);
+    gateway
+        .registry
+        .publish(target.clone(), record("text", None, &text))
+        .unwrap();
+    let MaybeTlsStream::Plain(socket) = slow.get_ref() else {
+        unreachable!()
+    };
+    assert_eq!(
+        timeout(WAIT, socket.peek(&mut [0])).await.unwrap().unwrap(),
+        1
+    );
+    assert!(gateway.registry.metrics().pending_bytes > 7 * 1024 * 1024);
+    gateway
+        .registry
+        .publish(
+            target.clone(),
+            record("text", None, "queued, never started"),
+        )
+        .unwrap();
+    assert_eq!(
+        gateway
+            .registry
+            .publish(target, record("text", None, &"b".repeat(6 * 1024 * 1024)))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Overloaded
+    );
+    assert!(old.closed.is_cancelled());
+    gateway
+        .registry
+        .publish(
+            Audience::Client("backlog-healthy".into()),
+            record("text", None, "unaffected"),
+        )
+        .unwrap();
+    assert_eq!(value(&mut healthy).await["content"], "unaffected");
+    assert_eq!(
+        value(&mut slow).await["content"].as_str(),
+        Some(text.as_str())
+    );
+    let Message::Close(Some(close)) = next(&mut slow).await else {
+        panic!("expected Close after the started frame");
+    };
+    assert_eq!(u16::from(close.code), 1013);
+    assert_eq!(close.reason, "slow consumer");
+    slow.flush().await.unwrap();
+    timeout(WAIT, terminated.cancelled()).await.unwrap();
+    let (mut fresh, _) = gateway.peer("?client_id=backlog-partial", "user").await;
+    assert_ne!(
+        old.key,
+        gateway.registry.lookup("backlog-partial").unwrap().key
+    );
+    fresh.close(None).await.unwrap();
+    gateway.end().await;
+}
+
+#[tokio::test]
 async fn clean_backlog_close_accepts_the_peers_echo_after_unregistering_the_identity() {
     let gateway = Harness::start(
         Limits {
