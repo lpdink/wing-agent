@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -7,14 +7,20 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 use crate::{
     boundary::{
         CancellationToken, ErrorKind, Result, ResultStream,
-        event::{ConnectionRegistry, DELIVERY_FENCE, DeliveryFence, Event},
+        event::{
+            AdmittedSocketEvent, ConnectionKey, ConnectionRegistry, DELIVERY_FENCE, DeliveryFence,
+            Event, PublicationTurn, SettleSubscription, SocketOrder,
+        },
     },
-    session::{api::SessionListChange, http::budget::event_resident_bytes_bounded},
+    session::{api::SessionListChange, http::replay::Cut},
 };
 
 use super::{
@@ -25,10 +31,46 @@ use super::{
 const INLINE_CLONE_BYTES: usize = 256 * 1024;
 
 pub(super) fn inline_clone(event: &Event) -> bool {
-    matches!(
-        event_resident_bytes_bounded(event, INLINE_CLONE_BYTES, 128),
-        Ok(Some(_))
-    )
+    use serde_json::Value;
+    let mut bytes = INLINE_CLONE_BYTES;
+    let mut visits = 128usize;
+    fn spend(left: &mut usize, amount: usize) -> bool {
+        match left.checked_sub(amount) {
+            Some(rest) => {
+                *left = rest;
+                true
+            }
+            None => false,
+        }
+    }
+    fn fields(fields: &crate::boundary::Document, left: &mut usize, visits: &mut usize) -> bool {
+        fields
+            .iter()
+            .all(|(key, value)| spend(left, 48 + key.capacity()) && fits(value, left, visits))
+    }
+    fn fits(value: &Value, left: &mut usize, visits: &mut usize) -> bool {
+        spend(visits, 1)
+            && match value {
+                Value::String(text) => spend(left, text.capacity()),
+                Value::Array(values) => {
+                    spend(
+                        left,
+                        values
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Value>()),
+                    ) && values.iter().all(|value| fits(value, left, visits))
+                }
+                Value::Object(values) => fields(values, left, visits),
+                _ => true,
+            }
+    }
+    spend(
+        &mut bytes,
+        128 + event.kind.capacity()
+            + event.request_id.capacity()
+            + event.session_id.as_ref().map_or(0, String::capacity)
+            + event.uuid.as_ref().map_or(0, String::capacity),
+    ) && fields(&event.fields, &mut bytes, &mut visits)
 }
 
 pub(super) trait Queued: Clone + Send + Sync + 'static {
@@ -39,6 +81,10 @@ pub(super) trait Queued: Clone + Send + Sync + 'static {
     }
 
     fn into_output(self) -> Self::Output;
+
+    fn observe_replay(&self, _eligibility: &mut ReplayEligibility) -> Option<ReplayUpdate> {
+        None
+    }
 }
 
 impl Queued for Publication {
@@ -51,6 +97,16 @@ impl Queued for Publication {
             }
             Self::Refresh(_) => false,
         }
+    }
+
+    fn observe_replay(&self, eligibility: &mut ReplayEligibility) -> Option<ReplayUpdate> {
+        if replay_refresh(self) {
+            return Some(eligibility.refresh());
+        }
+        if let Some((event, _)) = self.event() {
+            eligibility.observe_raw(event);
+        }
+        None
     }
 
     fn into_output(self) -> Delivery {
@@ -112,9 +168,290 @@ async fn take_item<T: Queued>(
     Ok(Arc::unwrap_or_clone(value).into_output())
 }
 
+pub(super) struct Route<T> {
+    key: ConnectionKey,
+    order: Arc<SocketOrder>,
+    registry: Arc<dyn ConnectionRegistry>,
+    active: bool,
+    staged: Vec<Weak<Staged<T>>>,
+    eligibility: ReplayEligibility,
+}
+
+impl<T> Route<T> {
+    pub(super) fn new(
+        key: ConnectionKey,
+        order: Arc<SocketOrder>,
+        registry: Arc<dyn ConnectionRegistry>,
+    ) -> Self {
+        Self {
+            key,
+            order,
+            registry,
+            active: false,
+            staged: Vec::new(),
+            eligibility: ReplayEligibility::default(),
+        }
+    }
+
+    fn target(&self, cancel: &CancellationToken) -> RefreshRecipient {
+        RefreshRecipient {
+            registry: self.registry.clone(),
+            key: self.key.clone(),
+            cancel: cancel.clone(),
+        }
+    }
+
+    fn active(&mut self, eligibility: ReplayEligibility) -> PublicationTurn {
+        self.eligibility = eligibility;
+        self.active = true;
+        self.order.reserve()
+    }
+}
+
+struct Staged<T> {
+    claimed: Arc<AtomicBool>,
+    value: Mutex<Option<Arc<T>>>,
+    admitted: Mutex<Option<(PublicationTurn, SelectedPayload<T>)>>,
+}
+
+enum Selection<T> {
+    Internal,
+    Active(PublicationTurn),
+    Staged(Arc<Staged<T>>),
+}
+
+type Admission = oneshot::Receiver<Result<Option<AdmittedSocketEvent>>>;
+
+struct SelectedPayload<T> {
+    value: Arc<T>,
+    admission: Option<Admission>,
+    refresh: Option<ReplayUpdate>,
+}
+
+impl<T> From<Arc<T>> for SelectedPayload<T> {
+    fn from(value: Arc<T>) -> Self {
+        Self {
+            value,
+            admission: None,
+            refresh: None,
+        }
+    }
+}
+
+struct Selected<T> {
+    payload: Option<SelectedPayload<T>>,
+    route: Selection<T>,
+}
+
+#[derive(Default)]
+struct ReplayRules {
+    facts: HashSet<String>,
+    cut: Option<Cut>,
+}
+
+impl ReplayRules {
+    fn capture(sync: Option<&Event>, replay: bool) -> Self {
+        let Some(sync) = sync else {
+            return Self::default();
+        };
+        Self {
+            facts: super::projection::replayed_facts(sync),
+            cut: replay.then(|| Cut::capture(sync)),
+        }
+    }
+
+    fn filters(&mut self, event: &Event, private_assistant: bool) -> bool {
+        event
+            .uuid
+            .as_ref()
+            .is_some_and(|id| self.facts.contains(id))
+            || self.cut.as_mut().is_some_and(|cut| cut.observe(event))
+            || private_assistant && event.kind == "assistant_turn"
+    }
+}
+
+type ReplayState = std::result::Result<ReplayRules, Vec<ReplayObservation>>;
+
+enum ReplayObservation {
+    Metadata(Arc<Publication>),
+    Selected(Arc<Publication>, LiveAdmissions),
+}
+
+#[derive(Clone)]
+pub(super) struct ReplayUpdate {
+    state: Arc<Mutex<ReplayState>>,
+    replay: bool,
+    private_assistant: bool,
+    recipient: Option<RefreshRecipient>,
+    previous: Option<Arc<Mutex<ReplayState>>>,
+}
+
+#[derive(Clone)]
+struct RefreshRecipient {
+    registry: Arc<dyn ConnectionRegistry>,
+    key: ConnectionKey,
+    cancel: CancellationToken,
+}
+
+impl ReplayUpdate {
+    pub(super) fn settle(&self, event: &Event) -> Result<Option<AdmittedSocketEvent>> {
+        let admitted = if let Some(recipient) = &self.recipient {
+            recipient
+                .registry
+                .admit_live_event(
+                    event,
+                    None,
+                    &[(recipient.key.clone(), recipient.cancel.clone())],
+                )?
+                .pop()
+                .flatten()
+        } else {
+            None
+        };
+        self.resolve(ReplayRules::capture(Some(event), self.replay));
+        Ok(admitted)
+    }
+
+    pub(super) fn skip(self) {
+        let rules = {
+            let previous = self.previous.as_ref().expect("refresh has a predecessor");
+            let mut previous = previous.lock().unwrap();
+            let Ok(rules) = &mut *previous else {
+                unreachable!("the preceding replay cut was resolved");
+            };
+            std::mem::take(rules)
+        };
+        self.resolve(rules);
+    }
+
+    fn resolve(&self, mut rules: ReplayRules) {
+        let mut work = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            let Err(observations) = std::mem::replace(&mut *state, Ok(ReplayRules::default()))
+            else {
+                unreachable!("one materialization per subscription refresh");
+            };
+            for observation in observations {
+                match observation {
+                    ReplayObservation::Metadata(raw) => {
+                        rules.filters(raw.event().unwrap().0, self.private_assistant);
+                    }
+                    ReplayObservation::Selected(raw, pending) => {
+                        if rules.filters(raw.event().unwrap().0, self.private_assistant) {
+                            pending.suppress();
+                        } else if let Some(settle) = pending.into_work(raw) {
+                            work.push(settle);
+                        }
+                    }
+                }
+            }
+            *state = Ok(rules);
+        }
+        for settle in work {
+            settle();
+        }
+    }
+}
+
+pub(super) struct ReplayEligibility {
+    current: ReplayUpdate,
+}
+
+impl Default for ReplayEligibility {
+    fn default() -> Self {
+        Self::capture(None, false, false)
+    }
+}
+
+impl ReplayEligibility {
+    pub(super) fn capture(sync: Option<&Event>, replay: bool, private_assistant: bool) -> Self {
+        Self {
+            current: ReplayUpdate {
+                state: Arc::new(Mutex::new(Ok(ReplayRules::capture(sync, replay)))),
+                replay,
+                private_assistant,
+                recipient: None,
+                previous: None,
+            },
+        }
+    }
+
+    fn refresh(&mut self) -> ReplayUpdate {
+        let previous = std::mem::replace(
+            &mut self.current.state,
+            Arc::new(Mutex::new(Err(Vec::new()))),
+        );
+        ReplayUpdate {
+            previous: Some(previous),
+            ..self.current.clone()
+        }
+    }
+
+    fn observe_raw(&mut self, event: &Event) {
+        if !replay_transition(event) {
+            return;
+        }
+        match &mut *self.current.state.lock().unwrap() {
+            Ok(rules) => {
+                rules.filters(event, self.current.private_assistant);
+            }
+            Err(observations) => {
+                observations.push(ReplayObservation::Metadata(event_marker(event)))
+            }
+        }
+    }
+}
+
+fn replay_refresh(value: &Publication) -> bool {
+    matches!(value.kind(), "sync_session" | "session_history_refreshed")
+}
+
+fn replay_transition(event: &Event) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "assistant_turn"
+            | "tool_result_turn"
+            | "turn_started"
+            | "user_message_committed"
+            | "turn_result"
+            | "done"
+            | "interrupted"
+    )
+}
+
+fn event_marker(event: &Event) -> Arc<Publication> {
+    let fields = ["ts", "tool_use_id"]
+        .into_iter()
+        .filter_map(|key| {
+            event
+                .fields
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(|value| (key.into(), value.into()))
+        })
+        .collect();
+    Arc::new(Publication::measure(Event {
+        kind: event.kind.clone(),
+        session_id: event.session_id.clone(),
+        request_id: event.request_id.clone(),
+        created_at: event.created_at,
+        uuid: event.uuid.clone(),
+        fields,
+    }))
+}
+
+type SelectedStream<T> = ResultStream<(
+    T,
+    Option<PublicationTurn>,
+    Option<AdmittedSocketEvent>,
+    Option<ReplayUpdate>,
+)>;
+
 struct Subscriber<T, F> {
     filter: F,
-    sender: mpsc::UnboundedSender<Arc<T>>,
+    sender: mpsc::UnboundedSender<Selected<T>>,
+    route: Option<Route<T>>,
     cancel: CancellationToken,
     failure: Arc<OnceLock<(ErrorKind, String)>>,
 }
@@ -160,6 +497,18 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
         filter: F,
         cancel: CancellationToken,
     ) -> Result<ResultStream<T::Output>> {
+        Ok(Box::pin(
+            self.subscribe_selected(filter, cancel, None)?
+                .map(|item| item.map(|(value, _, _, _)| value)),
+        ))
+    }
+
+    pub(super) fn subscribe_selected(
+        &self,
+        filter: F,
+        cancel: CancellationToken,
+        route: Option<Route<T>>,
+    ) -> Result<SelectedStream<T::Output>> {
         let mut members = self.members.lock().unwrap();
         if self.closed.load(Ordering::Relaxed) {
             return Err(error(
@@ -181,6 +530,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
             Subscriber {
                 filter,
                 sender,
+                route,
                 cancel: cancel.clone(),
                 failure: failure.clone(),
             },
@@ -197,14 +547,38 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                     item = receiver.recv() => item,
                 };
                 if failure.get().is_some() { break; }
-                let Some(item) = item else { break; };
+                let Some(Selected { payload, route }) = item else { break; };
+                let (payload, turn) = match route {
+                    Selection::Internal => (payload.unwrap(), None),
+                    Selection::Active(turn) => (payload.unwrap(), Some(turn)),
+                    Selection::Staged(staged) => {
+                        let Some((turn, payload)) = staged.admitted.lock().unwrap().take() else { continue; };
+                        (payload, Some(turn))
+                    }
+                };
+                let SelectedPayload { value, admission, refresh } = payload;
+                let admitted = if let Some(admission) = admission {
+                    let result = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break,
+                        result = admission => result,
+                    };
+                    match result {
+                        Ok(Ok(Some(admitted))) => Some(admitted),
+                        Ok(Ok(None)) => continue,
+                        Ok(Err(error)) => { yield Err(error); break; }
+                        Err(_) => { yield Err(error(ErrorKind::Unavailable, "live publication admission stopped")); break; }
+                    }
+                } else {
+                    None
+                };
                 let value = tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    value = take_item(item, #[cfg(test)] &copy_gate) => value,
+                    value = take_item(value, #[cfg(test)] &copy_gate) => value,
                 };
                 if failure.get().is_some() { break; }
-                yield value;
+                yield value.map(|value| (value, turn, admitted, refresh));
             }
             drop(registration);
             drop(receiver);
@@ -235,13 +609,71 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
         values: [T; N],
         accepts: impl Fn(&F, &T) -> bool,
     ) {
-        let values = values.map(Arc::new);
-        self.members.lock().unwrap().retain(|_, member| {
-            !member.cancel.is_cancelled()
-                && !member.sender.is_closed()
-                && values.iter().all(|value| {
-                    !accepts(&member.filter, value) || member.sender.send(value.clone()).is_ok()
-                })
+        let mut members = self.members.lock().unwrap();
+        for value in values.map(Arc::new) {
+            Self::dispatch(
+                &mut members,
+                &|filter| accepts(filter, &value),
+                |member, selection| {
+                    let mut payload = SelectedPayload::from(value.clone());
+                    if matches!(selection, Selection::Active(_)) {
+                        let route = member.route.as_mut().unwrap();
+                        payload.refresh =
+                            value
+                                .observe_replay(&mut route.eligibility)
+                                .map(|mut refresh| {
+                                    refresh.recipient = Some(route.target(&member.cancel));
+                                    refresh
+                                });
+                    }
+                    payload
+                },
+            );
+        }
+    }
+
+    fn dispatch(
+        members: &mut HashMap<uuid::Uuid, Subscriber<T, F>>,
+        accepts: &impl Fn(&F) -> bool,
+        mut payload: impl FnMut(&mut Subscriber<T, F>, &Selection<T>) -> SelectedPayload<T>,
+    ) {
+        members.retain(|_, member| !member.cancel.is_cancelled() && !member.sender.is_closed());
+        let active: HashSet<_> = members
+            .values()
+            .filter_map(|member| {
+                let route = member.route.as_ref()?;
+                (route.active && accepts(&member.filter)).then(|| route.key.clone())
+            })
+            .collect();
+        // Copies staged for competing binds share the claim for this exact publication and socket.
+        let mut claims = HashMap::<_, Arc<AtomicBool>>::new();
+        members.retain(|_, member| {
+            if !accepts(&member.filter) {
+                return true;
+            }
+            let route = match member.route.as_mut() {
+                None => Selection::Internal,
+                Some(route) if route.active => Selection::Active(route.order.reserve()),
+                Some(route) if active.contains(&route.key) => return true,
+                Some(route) => {
+                    let claimed = claims.entry(route.key.clone()).or_default().clone();
+                    let staged = Arc::new(Staged {
+                        claimed,
+                        value: Mutex::new(None),
+                        admitted: Mutex::new(None),
+                    });
+                    route.staged.push(Arc::downgrade(&staged));
+                    Selection::Staged(staged)
+                }
+            };
+            let payload = payload(member, &route);
+            let payload = if let Selection::Staged(staged) = &route {
+                *staged.value.lock().unwrap() = Some(payload.value);
+                None
+            } else {
+                Some(payload)
+            };
+            member.sender.send(Selected { payload, route }).is_ok()
         });
     }
 
@@ -277,26 +709,89 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
 }
 
 impl Hub<Publication, Filter> {
-    pub(super) fn activate_socket(&self, binding: &SocketFilter) {
+    pub(super) fn select_live(
+        &self,
+        raw: &Arc<Publication>,
+        accepts: impl Fn(&Filter) -> bool,
+    ) -> LiveAdmissions {
+        let mut pending = LiveAdmissions::default();
+        Self::dispatch(
+            &mut self.members.lock().unwrap(),
+            &accepts,
+            |member, selection| {
+                if matches!(selection, Selection::Active(_)) {
+                    let route = member.route.as_mut().unwrap();
+                    return pending.prepare(route, &member.cancel, raw);
+                }
+                raw.clone().into()
+            },
+        );
+        pending
+    }
+
+    pub(super) fn activate_socket(
+        &self,
+        binding: &SocketFilter,
+        eligibility: ReplayEligibility,
+    ) -> (Option<PublicationTurn>, Option<SettleSubscription>) {
         let mut members = self.members.lock().unwrap();
-        for member in members.values_mut() {
+        let mut activation = (None, None);
+        let mut eligibility = Some(eligibility);
+        members.retain(|_, member| {
             if let Some(socket) = &mut member.filter.socket
                 && socket.key == binding.key
             {
-                socket.active = socket.binding == binding.binding;
+                if socket.binding == binding.binding {
+                    socket.active = true;
+                    if let Some(route) = &mut member.route {
+                        let prefix = route.active(eligibility.take().unwrap());
+                        let mut work = Vec::new();
+                        for staged in std::mem::take(&mut route.staged)
+                            .into_iter()
+                            .filter_map(|entry| entry.upgrade())
+                        {
+                            if staged.claimed.swap(true, Ordering::Relaxed) {
+                                continue;
+                            }
+                            let raw = staged.value.lock().unwrap().take().unwrap();
+                            let turn = route.order.reserve();
+                            let mut pending = LiveAdmissions::default();
+                            let payload = pending.prepare(route, &member.cancel, &raw);
+                            *staged.admitted.lock().unwrap() = Some((turn, payload));
+                            if !pending.targets.is_empty() {
+                                work.push((raw, pending));
+                            }
+                        }
+                        let settle = (!work.is_empty()).then(|| -> SettleSubscription {
+                            Box::new(move || {
+                                for (raw, pending) in work {
+                                    let (event, delivery) = raw.event().unwrap();
+                                    pending.settle(event, delivery);
+                                }
+                            })
+                        });
+                        activation = (Some(prefix), settle);
+                    }
+                } else if socket.active && member.route.is_some() {
+                    // Dropping only the sender lets the old feed settle already-selected work.
+                    return false;
+                } else {
+                    socket.active = false;
+                }
             }
-        }
+            true
+        });
+        activation
     }
 
     pub(super) fn publish_aside(
         &self,
         mut event: Event,
         inline: bool,
-        connections: &dyn ConnectionRegistry,
+        connections: Option<&dyn ConnectionRegistry>,
         accepts: impl Fn(&Filter) -> bool,
-    ) -> Result<Option<DeliveryFence>> {
+    ) -> (Result<Option<DeliveryFence>>, Option<SettleSubscription>) {
         let mut members = self.members.lock().unwrap();
-        let mut admitted = Vec::new();
         let mut recipients = Vec::new();
         let cancellations = FuturesUnordered::new();
         // Keep socket activation, receipt assignment, and ordered enqueue in one critical section.
@@ -312,12 +807,9 @@ impl Hub<Publication, Filter> {
                 recipients.push(socket.key.clone());
                 cancellations.push(member.cancel.clone().cancelled_owned());
             }
-            admitted.push((member.sender.clone(), fenced.is_some()));
             true
         });
-        let fence = if recipients.is_empty() {
-            Ok(None)
-        } else {
+        let fence = if let Some(connections) = connections.filter(|_| !recipients.is_empty()) {
             let deadline = Instant::now() + std::time::Duration::from_secs(2);
             connections.fence_delivery(&mut event, &recipients, deadline).map(|fence| {
                 let mut cancellations = cancellations;
@@ -330,6 +822,8 @@ impl Hub<Publication, Filter> {
                 });
                 Some(wait)
             })
+        } else {
+            Ok(None)
         };
         let marker = event.fields.shift_remove(DELIVERY_FENCE);
         let event = Arc::new(event);
@@ -343,15 +837,132 @@ impl Hub<Publication, Filter> {
             })
         });
         let plain = Arc::new(Publication::Event(event, inline));
-        for (sender, fenced) in admitted {
-            let value = if fenced {
+        let mut pending = LiveAdmissions::default();
+        Self::dispatch(&mut members, &accepts, |member, selection| {
+            let value = if member
+                .filter
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.active)
+            {
                 marked.as_ref().unwrap_or(&plain)
             } else {
                 &plain
             };
-            let _ = sender.send(value.clone());
+            if matches!(selection, Selection::Active(_)) {
+                return pending.prepare(member.route.as_mut().unwrap(), &member.cancel, value);
+            }
+            value.clone().into()
+        });
+        let settle = (!pending.targets.is_empty()).then(|| -> SettleSubscription {
+            Box::new(move || {
+                let (event, delivery) = marked.as_ref().unwrap_or(&plain).event().unwrap();
+                pending.settle(event, delivery);
+            })
+        });
+        (fence, settle)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveAdmissions {
+    registry: Option<Arc<dyn ConnectionRegistry>>,
+    targets: Vec<(ConnectionKey, CancellationToken)>,
+    replies: Vec<oneshot::Sender<Result<Option<AdmittedSocketEvent>>>>,
+    marker: Option<Arc<Publication>>,
+}
+
+impl LiveAdmissions {
+    pub(super) fn into_work(self, raw: Arc<Publication>) -> Option<SettleSubscription> {
+        (!self.targets.is_empty()).then(|| -> SettleSubscription {
+            Box::new(move || {
+                let (event, delivery) = raw.event().unwrap();
+                self.settle(event, delivery);
+            })
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        route: &mut Route<Publication>,
+        cancel: &CancellationToken,
+        raw: &Arc<Publication>,
+    ) -> SelectedPayload<Publication> {
+        if replay_refresh(raw) {
+            let mut refresh = route.eligibility.refresh();
+            refresh.recipient = Some(route.target(cancel));
+            return SelectedPayload {
+                value: raw.clone(),
+                admission: None,
+                refresh: Some(refresh),
+            };
         }
-        fence
+        let Some((event, _)) = raw.event() else {
+            return raw.clone().into();
+        };
+        let replay = &route.eligibility.current;
+        let mut pending_state = replay.state.lock().unwrap();
+        let mut prepare = self;
+        let mut deferred = LiveAdmissions::default();
+        if let Ok(rules) = &mut *pending_state {
+            if rules.filters(event, replay.private_assistant) {
+                let (send, receive): (_, Admission) = oneshot::channel();
+                let _ = send.send(Ok(Some(Box::new(|| Ok(())))));
+                return SelectedPayload {
+                    value: event_marker(event),
+                    admission: Some(receive),
+                    refresh: None,
+                };
+            }
+        } else if event.uuid.is_some() || replay_transition(event) {
+            prepare = &mut deferred;
+        }
+        let (send, receive) = oneshot::channel();
+        prepare
+            .registry
+            .get_or_insert_with(|| route.registry.clone());
+        prepare.targets.push((route.key.clone(), cancel.clone()));
+        prepare.replies.push(send);
+        let value = prepare
+            .marker
+            .get_or_insert_with(|| event_marker(event))
+            .clone();
+        if let Err(observations) = &mut *pending_state
+            && !deferred.targets.is_empty()
+        {
+            observations.push(ReplayObservation::Selected(raw.clone(), deferred));
+        }
+        SelectedPayload {
+            value,
+            admission: Some(receive),
+            refresh: None,
+        }
+    }
+
+    fn suppress(self) {
+        for reply in self.replies {
+            let _ = reply.send(Ok(Some(Box::new(|| Ok(())))));
+        }
+    }
+
+    pub(super) fn settle(self, event: &Event, delivery: Option<&str>) {
+        let Some(registry) = self.registry else {
+            return;
+        };
+        match registry.admit_live_event(event, delivery, &self.targets) {
+            Ok(writes) => {
+                assert_eq!(self.replies.len(), writes.len());
+                for (reply, write) in self.replies.into_iter().zip(writes) {
+                    let _ = reply.send(Ok(write));
+                }
+            }
+            Err(failure) => {
+                tracing::warn!(%failure, "could not encode live session publication");
+                for reply in self.replies {
+                    let _ = reply.send(Err(error(failure.kind, &failure.detail)));
+                }
+            }
+        }
     }
 }
 

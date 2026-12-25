@@ -15,7 +15,7 @@ use super::{
 };
 use crate::boundary::{
     Document, ErrorKind, GatewayError,
-    event::{EventSubscription, SessionBinding},
+    event::{SocketEvent, SocketSubscription},
     message::InboundMessage,
     session::{SessionStatus, SessionSubscription},
 };
@@ -142,7 +142,7 @@ pub(super) async fn subscribe(
         kinds,
     };
     let (
-        EventSubscription {
+        SocketSubscription {
             session_id,
             mut events,
         },
@@ -151,7 +151,7 @@ pub(super) async fn subscribe(
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
+        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.clone(), private_assistant, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
     for expected in [
@@ -168,7 +168,10 @@ pub(super) async fn subscribe(
             () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
             next = events.next() => next,
         };
-        let first = next.transpose().map_err(HttpError::missing_session)?;
+        let first = next
+            .transpose()
+            .map_err(HttpError::missing_session)?
+            .map(|selected| selected.event);
         let first = first
             .filter(|event| event.kind == expected)
             .ok_or_else(|| {
@@ -215,7 +218,7 @@ pub(super) async fn subscribe(
                 next = events.next() => next,
             };
             match next {
-                Some(Ok(event)) => {
+                Some(Ok(SocketEvent { event, turn, admitted })) => {
                     let (event, repeated) = if matches!(event.kind.as_str(), "sync_session" | "session_history_refreshed") {
                         #[cfg(test)]
                         let before_capture = before_refresh.lock().unwrap().take();
@@ -248,17 +251,18 @@ pub(super) async fn subscribe(
                         (event, repeated)
                     };
                     if !(repeated || private_assistant && event.kind == "assistant_turn") {
-                        yield Ok(event);
+                        yield Ok(SocketEvent { event, turn, admitted });
                     }
                 }
                 Some(Err(error)) => break Some(error),
-                None => break Some(GatewayError::new(ErrorKind::Unavailable, "session subscription ended")),
+                None => break None,
             }
         };
         drop(events);
         drop(guard);
         if let Some(error) = failure { yield Err(error); }
     });
+    let mut settle = None;
     if !change.apply(&session_id, true, || {
         if request.token.is_cancelled() {
             return Err(HttpError::new(
@@ -266,13 +270,17 @@ pub(super) async fn subscribe(
                 "request cancelled",
             ));
         }
-        let binding = prepared(events).map_err(HttpError::connection)?;
-        if matches!(binding, SessionBinding::Bound) {
-            activate();
+        if let crate::boundary::event::SessionBinding::Bound(work) =
+            prepared(events, activate).map_err(HttpError::connection)?
+        {
+            settle = work;
         }
         Ok(())
     })? {
         return Err(subscription_cancelled(&connection.closed));
+    }
+    if let Some(settle) = settle {
+        wire::offload(&request.jobs, settle).await?;
     }
     Ok(ok())
 }

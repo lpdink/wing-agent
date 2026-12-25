@@ -152,16 +152,14 @@ impl Outbox {
         self.deliveries.load(Ordering::Relaxed) != 0
     }
 
-    fn enqueue(&self, bytes: usize, build: impl FnOnce() -> Write) -> Admission<()> {
+    fn check_admission(&self, bytes: usize) -> Admission<()> {
         if self.sender.is_closed() {
             return Err(AdmissionError::Closed);
         }
         if bytes > self.max_bytes - self.pending_bytes() {
             return Err(AdmissionError::Backlog);
         }
-        self.sender
-            .send(build())
-            .map_err(|_| AdmissionError::Closed)
+        Ok(())
     }
 
     fn event(
@@ -185,24 +183,39 @@ impl Outbox {
         delivery: Option<delivery::Sender>,
         reply: Option<oneshot::Sender<()>>,
     ) -> Admission<()> {
-        self.enqueue(frames.bytes, || {
-            Write::Event(self.event(frames, delivery, reply))
-        })
+        let event = self.prepare_event(frames, delivery, reply)?;
+        self.push_prepared(event)
     }
 
-    pub(super) fn push_initial(&self, frames: Vec<Arc<Frames>>) -> Admission<()> {
-        self.enqueue(frames.iter().map(|frames| frames.bytes).sum(), || {
-            Write::Initial(
-                frames
-                    .into_iter()
-                    .map(|frames| self.event(frames, None, None))
-                    .collect(),
-            )
-        })
+    pub(super) fn prepare_event(
+        &self,
+        frames: Arc<Frames>,
+        delivery: Option<delivery::Sender>,
+        reply: Option<oneshot::Sender<()>>,
+    ) -> Admission<Write> {
+        self.check_admission(frames.bytes)?;
+        Ok(Write::Event(self.event(frames, delivery, reply)))
+    }
+
+    pub(super) fn prepare_initial(&self, frames: Vec<Arc<Frames>>) -> Admission<Option<Write>> {
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        self.check_admission(frames.iter().map(|frames| frames.bytes).sum())?;
+        Ok(Some(Write::Initial(
+            frames
+                .into_iter()
+                .map(|frames| self.event(frames, None, None))
+                .collect(),
+        )))
+    }
+
+    pub(super) fn push_prepared(&self, batch: Write) -> Admission<()> {
+        self.sender.send(batch).map_err(|_| AdmissionError::Closed)
     }
 
     pub(super) fn push_hello(&self, frames: Arc<Frames>) -> Admission<()> {
-        self.enqueue(0, || Write::Hello(frames))
+        self.push_prepared(Write::Hello(frames))
     }
 
     pub(super) fn push_tool(&self, document: Document, receipt: Receipt) -> Admission<()> {
@@ -216,6 +229,37 @@ impl Outbox {
 mod tests {
     use super::*;
     use crate::platform::ws::wire::SOFT_FRAME_BYTES;
+
+    #[test]
+    fn prepared_frames_are_charged_before_their_ordered_write() {
+        let (outbox, mut receiver, _) = Outbox::new(5);
+        let frames = |text: &'static str| Frames::new(vec![text.into()]);
+        let earlier = outbox
+            .prepare_initial(vec![frames("ab")])
+            .ok()
+            .flatten()
+            .unwrap();
+        let later = outbox
+            .prepare_event(frames("cde"), None, None)
+            .ok()
+            .unwrap();
+        assert_eq!(outbox.pending_bytes(), 5);
+        assert!(matches!(
+            outbox.prepare_event(frames("f"), None, None),
+            Err(AdmissionError::Backlog)
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(outbox.push_prepared(earlier).is_ok());
+        let inflight = receiver.try_recv().unwrap();
+        assert_eq!(outbox.pending_bytes(), 5);
+        drop(later);
+        assert_eq!(outbox.pending_bytes(), 2);
+        drop(inflight);
+        assert_eq!(outbox.pending_bytes(), 0);
+    }
 
     #[tokio::test]
     async fn pending_event_boundary_includes_inflight_frames_excludes_direct_writes() {

@@ -233,10 +233,10 @@ impl Change {
         } else {
             state.active.remove(canonical)
         };
-        if let Some(previous) = previous {
-            previous.cancel.cancel();
-        }
         if !bind {
+            if let Some(previous) = previous {
+                previous.cancel.cancel();
+            }
             for (_, pending) in state.pending.range(..self.order) {
                 if pending.binding
                     && (pending.requested_sid == operation.requested_sid

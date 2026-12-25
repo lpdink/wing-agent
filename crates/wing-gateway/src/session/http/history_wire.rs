@@ -35,24 +35,25 @@ fn check_message(message: &Value, depth: usize) -> serde_json::Result<()> {
     Ok(())
 }
 
-pub(super) fn snapshot_encodable(event: &Event) -> bool {
+pub(crate) fn snapshot_encodable(event: &Event) -> bool {
+    snapshot_depth(event).inspect_err(|error| {
+        tracing::warn!(%error, kind = %event.kind, session_id = ?event.session_id, "Session snapshot could not be encoded");
+    }).is_ok()
+}
+
+pub(crate) fn snapshot_depth(event: &Event) -> serde_json::Result<()> {
     let messages = event
         .fields
         .get("messages")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let result = check_messages(messages, WS_ARGUMENT_DEPTH).and_then(|()| {
+    check_messages(messages, WS_ARGUMENT_DEPTH).and_then(|()| {
         event
             .fields
             .get("uncommitted")
             .map_or(Ok(()), |row| check_message(row, WS_ARGUMENT_DEPTH))
-    });
-    if let Err(error) = result {
-        tracing::warn!(%error, kind = %event.kind, session_id = ?event.session_id, "Session snapshot could not be encoded");
-        return false;
-    }
-    true
+    })
 }
 
 #[cfg(test)]
