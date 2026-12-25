@@ -68,7 +68,14 @@ async fn observed_agent_uses_real_audit_writer_without_counting_direct_events() 
         sessions: dir.path().join("sessions"),
     };
     let store = storage::open(paths, cancel.child_token()).await.unwrap();
-    let ops = Ops::new(config(true), store.db.clone(), store.usage_reads.clone()).unwrap();
+    let ops = Ops::new(
+        config(true),
+        store.db.clone(),
+        store.usage_reads.clone(),
+        store.audit_writer.clone(),
+        store.audit_witness.clone(),
+    )
+    .unwrap();
     let worker = tokio::spawn({
         let (audit, stop) = (ops.audit.clone(), cancel.child_token());
         async move { audit.run(stop).await }

@@ -3,7 +3,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -29,6 +29,8 @@ pub use transaction::{Transaction, transaction};
 pub struct Databases {
     pub main: Arc<dyn Database>,
     pub usage_reads: Arc<dyn Database>,
+    pub audit_writer: Arc<dyn Database>,
+    pub audit_witness: Arc<dyn Database>,
     pub memory: Arc<dyn Database>,
     pub memory_reads: Arc<dyn Database>,
     pub shutdown: Arc<dyn Shutdown>,
@@ -58,7 +60,7 @@ impl Databases {
     }
 }
 
-/// Opens the main writer and its independent usage reader before returning.
+/// Opens the Main, Usage and Audit connections before returning.
 /// Memory starts on demand. A degraded port returns its own error when used.
 pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     check_cancelled(&stop)?;
@@ -66,7 +68,11 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     let startup = stop.clone().drop_guard();
     let mut joiner = worker::Joiner::start()?;
     let path = core.join("wing.db");
+    let writer_close = Arc::new(Mutex::new(()));
     let reader_stop = stop.child_token();
+    let witness_stop = reader_stop.child_token();
+    let witness_closed = CancellationToken::new();
+    let close_witness = witness_closed.clone().drop_guard();
     let reader_closed = CancellationToken::new();
     let close_reader = reader_closed.clone().drop_guard();
     let (main, main_thread, main_started) = worker::start(
@@ -75,7 +81,8 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
         stop.clone(),
         worker::CloseOrder::Writer {
             reader_stop: reader_stop.clone(),
-            reader_closed,
+            readers_closed: vec![reader_closed, witness_closed.clone()],
+            writer_close: writer_close.clone(),
         },
     )?;
     joiner.main = Some(main_thread);
@@ -85,46 +92,48 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
         stop.clone(),
     ));
     let main_started = main_started.await.is_ok();
-    let reader = if readiness.is_ready() && !stop.is_cancelled() {
-        worker::start(
-            path,
-            connection::Kind::UsageReads,
-            reader_stop,
-            worker::CloseOrder::Reader {
-                _closed: close_reader,
-            },
-        )
-    } else {
-        drop(close_reader);
-        Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "Usage reads require the main database to be ready",
-        ))
-    };
-    let (usage_reads, reader_started): (Arc<dyn Database>, _) = match reader {
-        Ok((port, thread, started)) => {
-            joiner.reader = Some(thread);
-            (port, Some(started))
-        }
-        Err(error) => {
-            if readiness.is_ready() && !stop.is_cancelled() {
-                tracing::error!(?error, "SQLite usage owner could not start");
-            }
-            (Arc::new(worker::FailedPort(Arc::new(error))), None)
-        }
-    };
+    let ready = readiness.is_ready();
+    let usage_reads = start_lane(
+        &path,
+        connection::Kind::UsageReads,
+        reader_stop,
+        worker::CloseOrder::Reader {
+            _closed: close_reader,
+        },
+        ready,
+        &mut joiner.reader,
+    )
+    .await;
+    let audit_writer = start_lane(
+        &path,
+        connection::Kind::AuditWriter,
+        stop.child_token(),
+        worker::CloseOrder::Writer {
+            reader_stop: witness_stop.clone(),
+            readers_closed: vec![witness_closed],
+            writer_close,
+        },
+        ready,
+        &mut joiner.audit_writer,
+    )
+    .await;
+    let audit_witness = start_lane(
+        &path,
+        connection::Kind::AuditWitness,
+        witness_stop,
+        worker::CloseOrder::Reader {
+            _closed: close_witness,
+        },
+        ready,
+        &mut joiner.audit_witness,
+    )
+    .await;
     let shutdown = Arc::new(worker::Owners::new(
         stop.clone(),
         readiness.clone(),
         joiner,
         memory.clone(),
     ));
-    if let Some(started) = reader_started
-        && started.await.is_err()
-        && !stop.is_cancelled()
-    {
-        tracing::error!("SQLite usage owner exited during startup");
-    }
     if !main_started || stop.is_cancelled() {
         let cancelled = stop.is_cancelled();
         shutdown.shutdown().await?;
@@ -141,11 +150,58 @@ pub async fn open(core: PathBuf, stop: CancellationToken) -> Result<Databases> {
     Ok(Databases {
         main,
         usage_reads,
+        audit_writer,
+        audit_witness,
         memory_reads: memory.reads.clone(),
         memory,
         shutdown,
         readiness,
     })
+}
+
+async fn start_lane(
+    path: &std::path::Path,
+    kind: connection::Kind,
+    stop: CancellationToken,
+    close_order: worker::CloseOrder,
+    main_ready: bool,
+    thread_slot: &mut Option<std::thread::JoinHandle<Result<()>>>,
+) -> Arc<dyn Database> {
+    let result = if main_ready && !stop.is_cancelled() {
+        worker::start(path.to_path_buf(), kind, stop.clone(), close_order)
+    } else {
+        drop(close_order);
+        let detail = match kind {
+            connection::Kind::UsageReads => "Usage reads require the main database to be ready",
+            connection::Kind::AuditWriter => {
+                "The Audit writer requires the main database to be ready"
+            }
+            connection::Kind::AuditWitness => {
+                "The Audit witness requires the main database to be ready"
+            }
+            _ => unreachable!("only auxiliary lanes depend on Main"),
+        };
+        Err(GatewayError::new(ErrorKind::Unavailable, detail))
+    };
+    match result {
+        Ok((port, thread, started)) => {
+            *thread_slot = Some(thread);
+            if started.await.is_err() && !stop.is_cancelled() {
+                tracing::error!(database = kind.name(), "SQLite owner exited during startup");
+            }
+            port
+        }
+        Err(error) => {
+            if main_ready && !stop.is_cancelled() {
+                tracing::error!(
+                    database = kind.name(),
+                    ?error,
+                    "SQLite owner could not start"
+                );
+            }
+            Arc::new(worker::FailedPort(Arc::new(error)))
+        }
+    }
 }
 
 fn cancelled_error() -> GatewayError {

@@ -2158,11 +2158,13 @@ type MemoryHandle = crate::boundary::Managed<dyn crate::boundary::services::Memo
 
 async fn memory_handle(
     db: Arc<dyn crate::boundary::storage::Database>,
+    reads: Arc<dyn crate::boundary::storage::Database>,
     history: bool,
 ) -> MemoryHandle {
     crate::services::open_memory(
         Arc::new(Settings(doc(json!({"memory":{"index_history": history}})))),
         db,
+        reads,
     )
     .await
     .unwrap()
@@ -2190,7 +2192,12 @@ async fn memory_tools_use_real_s2_and_s8_and_reopen_with_origin() {
     let rig = Rig::new(json!({}), Ports::default());
     let root = rig.file("storage");
     let storage = memory_storage(&root).await;
-    let memory = memory_handle(storage.memory_db.clone(), true).await;
+    let memory = memory_handle(
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+        true,
+    )
+    .await;
     let first = use_memory(&rig, &memory, "MemoryWrite", json!({"action":"create", "summary":"Street   Quartz 北京", "content":"Keep this line.\n  Keep formatting."})).await;
     assert!(
         first.success && first.content == "Created 1",
@@ -2315,7 +2322,12 @@ async fn memory_tools_use_real_s2_and_s8_and_reopen_with_origin() {
     drop((memory, storage));
 
     let storage = memory_storage(&root).await;
-    let memory = memory_handle(storage.memory_db.clone(), false).await;
+    let memory = memory_handle(
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+        false,
+    )
+    .await;
     let detail = use_memory(&rig, &memory, "MemoryQuery", json!({"id":1})).await;
     assert!(
         detail.success
@@ -2378,7 +2390,7 @@ async fn memory_uncertain_confirmation_and_cancelled_receipt_can_be_read_back() 
         fault: AtomicUsize::new(0),
         stall: Stall::default(),
     });
-    let memory = memory_handle(port.clone(), false).await;
+    let memory = memory_handle(port.clone(), storage.memory_reads.clone(), false).await;
     assert!(
         use_memory(&rig, &memory, "MemoryQuery", json!({}))
             .await
@@ -2448,7 +2460,12 @@ async fn memory_cancel_before_sql_start_does_not_write() {
     use crate::boundary::storage::Database;
     let rig = Rig::new(json!({}), Ports::default());
     let storage = memory_storage(&rig.file("storage")).await;
-    let memory = memory_handle(storage.memory_db.clone(), false).await;
+    let memory = memory_handle(
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+        false,
+    )
+    .await;
     assert_eq!(
         use_memory(&rig, &memory, "MemoryQuery", json!({}))
             .await
@@ -2677,7 +2694,12 @@ async fn base_memory_disk_import_preserves_trusted_source_and_trace_permissions(
         .await
         .unwrap();
     let storage = memory_storage(&root).await;
-    let memory = memory_handle(storage.memory_db.clone(), false).await;
+    let memory = memory_handle(
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+        false,
+    )
+    .await;
     let trace = use_memory(&rig, &memory, "MemoryQuery", json!({"id":4})).await;
     assert!(
         trace.success && trace.content.contains("[4] trace") && trace.content.contains("segment=1")
@@ -2927,7 +2949,7 @@ async fn memory_uncertain_still_returns_recovery_hint_if_notice_is_lost() {
         fault: AtomicUsize::new(0),
         stall: Stall::default(),
     });
-    let memory = memory_handle(port.clone(), false).await;
+    let memory = memory_handle(port.clone(), storage.memory_reads.clone(), false).await;
     assert!(
         use_memory(&rig, &memory, "MemoryQuery", json!({}))
             .await

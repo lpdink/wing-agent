@@ -142,7 +142,14 @@ async fn usage_progress_and_snapshot_do_not_delay_real_audit_or_wake_commits() {
     assert!(store.database_ready());
     let live = Arc::new(Live(store.database_readiness()));
     let config = Arc::new(Config::default());
-    let ops = Ops::new(config.clone(), store.db.clone(), store.usage_reads.clone()).unwrap();
+    let ops = Ops::new(
+        config.clone(),
+        store.db.clone(),
+        store.usage_reads.clone(),
+        store.audit_writer.clone(),
+        store.audit_witness.clone(),
+    )
+    .unwrap();
     let audit = ops.audit.clone();
     let audit_stop = CancellationToken::new();
     let audit_task = tokio::spawn({
@@ -397,6 +404,15 @@ async fn main_degradation_and_reader_start_failure_are_visible_separately() {
             .detail
             .contains("require the main database")
     );
+    for audit in [&degraded.audit_writer, &degraded.audit_witness] {
+        let error = sql(audit.as_ref(), "SELECT 1").await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert!(
+            error
+                .detail
+                .contains("requires the main database to be ready")
+        );
+    }
     degraded.shutdown.shutdown().await.unwrap();
 
     let (dir, db) = test_db().await;
@@ -425,7 +441,14 @@ async fn main_degradation_and_reader_start_failure_are_visible_separately() {
             .contains("in WAL mode")
     );
     let live = Arc::new(Live(db.database_readiness()));
-    let ops = Ops::new(Arc::new(Config::default()), db.main.clone(), reader).unwrap();
+    let ops = Ops::new(
+        Arc::new(Config::default()),
+        db.main.clone(),
+        reader,
+        db.audit_writer.clone(),
+        db.audit_witness.clone(),
+    )
+    .unwrap();
     let audit = ops.audit.clone();
     let audit_stop = CancellationToken::new();
     let audit_task = tokio::spawn({
@@ -468,9 +491,13 @@ async fn actual_s8_memory_rejects_legacy_before_wal_and_enables_wal_after_valida
         .unwrap();
     drop(external);
     let bytes = fs::read(&path).unwrap();
-    let mem = services::open_memory(Arc::new(Config::default()), db.memory.clone())
-        .await
-        .unwrap();
+    let mem = services::open_memory(
+        Arc::new(Config::default()),
+        db.memory.clone(),
+        db.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     let router = services::memory::routes(mem.port.clone());
     let (status, body) = request(&router, "POST", "/api/memory/list", Some(json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -505,9 +532,13 @@ async fn actual_s8_memory_rejects_legacy_before_wal_and_enables_wal_after_valida
     .await
     .unwrap();
     assert_eq!(cold, "delete");
-    let mem = services::open_memory(Arc::new(Config::default()), db.memory.clone())
-        .await
-        .unwrap();
+    let mem = services::open_memory(
+        Arc::new(Config::default()),
+        db.memory.clone(),
+        db.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     let router = services::memory::routes(mem.port.clone());
     let (status, note) = request(
         &router,

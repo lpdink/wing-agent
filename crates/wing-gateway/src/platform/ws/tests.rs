@@ -2026,8 +2026,14 @@ async fn real_runtime_route_records_frames_and_rejects_failed_host_attachment() 
     let storage = crate::storage::open(paths, stop.child_token())
         .await
         .unwrap();
-    let ops =
-        crate::services::ops::Ops::new(Arc::new(Config), storage.db, storage.usage_reads).unwrap();
+    let ops = crate::services::ops::Ops::new(
+        Arc::new(Config),
+        storage.db,
+        storage.usage_reads,
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let auth = Arc::new(AuthPolicy::default());

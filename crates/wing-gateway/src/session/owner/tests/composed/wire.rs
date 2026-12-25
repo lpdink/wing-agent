@@ -801,6 +801,8 @@ async fn native_resources_and_list_io_recovery(root: PathBuf) {
         boot.source.clone(),
         storage.db.clone(),
         storage.usage_reads.clone(),
+        storage.audit_writer.clone(),
+        storage.audit_witness.clone(),
     )
     .unwrap();
     let tools = crate::tools::new(boot.source.clone(), storage.spills.clone()).unwrap();

@@ -35,22 +35,30 @@ const MEMORY_BUSY: Duration = Duration::from_secs(5);
 pub(super) enum Kind {
     Main,
     UsageReads,
+    AuditWriter,
+    AuditWitness,
     Memory,
 }
 
 impl Kind {
     pub(super) fn busy_timeout(self) -> Duration {
         match self {
-            Self::Main => MAIN_BUSY,
-            Self::UsageReads => USAGE_READ_BUSY,
+            Self::Main | Self::AuditWriter => MAIN_BUSY,
+            Self::UsageReads | Self::AuditWitness => USAGE_READ_BUSY,
             Self::Memory => MEMORY_BUSY,
         }
+    }
+
+    pub(super) fn is_reader(self) -> bool {
+        matches!(self, Self::UsageReads | Self::AuditWitness)
     }
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Main => "wing.db",
             Self::UsageReads => "wing.db usage reads",
+            Self::AuditWriter => "wing.db audit writer",
+            Self::AuditWitness => "wing.db audit witness",
             Self::Memory => "memory.db",
         }
     }
@@ -58,7 +66,7 @@ impl Kind {
 
 pub(super) fn connect(path: &Path, kind: Kind, cancel: &CancellationToken) -> Result<Connection> {
     let budget = match kind {
-        Kind::Main | Kind::UsageReads => MAIN_OPEN_BUDGET,
+        Kind::Main | Kind::UsageReads | Kind::AuditWriter | Kind::AuditWitness => MAIN_OPEN_BUDGET,
         Kind::Memory => MEMORY_BUSY,
     };
     let deadline = Instant::now() + budget;
@@ -90,8 +98,8 @@ fn connect_once(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Connection> {
-    if kind == Kind::UsageReads {
-        return connect_usage_reads(path, timeout);
+    if kind.is_reader() || kind == Kind::AuditWriter {
+        return connect_migrated(path, kind, timeout);
     }
     let parent = path
         .parent()
@@ -151,7 +159,9 @@ fn connect_once(
             conn.pragma_update(None, "synchronous", "FULL")
                 .map_err(sqlite_error)?;
         }
-        Kind::UsageReads => unreachable!("usage reads open on a read-only connection"),
+        Kind::UsageReads | Kind::AuditWriter | Kind::AuditWitness => {
+            unreachable!("opened as a migrated database")
+        }
     }
     conn.busy_timeout(kind.busy_timeout())
         .map_err(sqlite_error)?;
@@ -163,19 +173,39 @@ fn journal_mode(conn: &Connection) -> Result<String> {
         .map_err(sqlite_error)
 }
 
-pub(super) fn connect_usage_reads(path: &Path, timeout: Duration) -> Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
-    conn.busy_timeout(timeout).map_err(sqlite_error)?;
-    if checked_version(&conn)? != SCHEMA_VERSION || journal_mode(&conn)? != "wal" {
-        return Err(GatewayError::new(
-            ErrorKind::Unavailable,
-            "Usage reads require the migrated wing.db in WAL mode",
-        ));
-    }
-    conn.busy_timeout(Kind::UsageReads.busy_timeout())
+fn connect_migrated(path: &Path, kind: Kind, timeout: Duration) -> Result<Connection> {
+    let access = if kind.is_reader() {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let conn = Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(sqlite_error)?;
-    set_read_only(&conn)?;
+    conn.busy_timeout(timeout).map_err(sqlite_error)?;
+    if checked_version(&conn)? != SCHEMA_VERSION
+        || journal_mode(&conn)? != "wal"
+        || conn.is_readonly("main").map_err(sqlite_error)? != kind.is_reader()
+    {
+        let detail = match kind {
+            Kind::UsageReads => "Usage reads require the migrated wing.db in WAL mode",
+            Kind::AuditWriter => {
+                "The Audit writer requires the migrated wing.db in WAL mode with write access"
+            }
+            Kind::AuditWitness => {
+                "The Audit witness requires the migrated wing.db in WAL mode with read-only access"
+            }
+            _ => unreachable!("only auxiliary lanes check the migrated database"),
+        };
+        return Err(GatewayError::new(ErrorKind::Unavailable, detail));
+    }
+    conn.busy_timeout(kind.busy_timeout())
+        .map_err(sqlite_error)?;
+    if kind.is_reader() {
+        set_read_only(&conn)?;
+    } else {
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(sqlite_error)?;
+    }
     Ok(conn)
 }
 

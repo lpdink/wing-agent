@@ -1779,10 +1779,13 @@ pub(super) async fn integrated_services(
     crate::session::IntegratedServices,
     Arc<dyn crate::boundary::Shutdown>,
 ) {
-    let (memory, dream) =
-        crate::services::open_memory_with_dream(agent.config.clone(), storage.memory_db.clone())
-            .await
-            .unwrap();
+    let (memory, dream) = crate::services::open_memory_with_dream(
+        agent.config.clone(),
+        storage.memory_db.clone(),
+        storage.memory_reads.clone(),
+    )
+    .await
+    .unwrap();
     let dream = crate::services::dream::DreamService::new(
         agent.config.as_ref(),
         dream,

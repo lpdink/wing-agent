@@ -62,18 +62,13 @@ impl Store {
         op: impl FnOnce(&Connection, &str) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let root = self.root.clone();
-        let query_cancel = cancel.clone();
         self.memory
-            .execute(cancel, move |db| {
+            .execute(cancel, writing, move |db| {
                 let operation = |tx: &Connection| {
                     schema::check_current(tx)?;
                     op(tx, &root)
                 };
-                if writing {
-                    sql::transaction(db, true, operation)
-                } else {
-                    sql::read_transaction(db, query_cancel, operation)
-                }
+                sql::transaction(db, writing, operation)
             })
             .await
     }

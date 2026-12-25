@@ -68,7 +68,7 @@ impl DreamMemory {
         let _cancel_on_drop = stop.clone().drop_guard();
         let task = self
             .0
-            .admit(stop, "create_dream", move |db, cancel| {
+            .admit(stop, "create_dream", true, move |db, cancel| {
                 sql::transaction(db, true, |tx| {
                     if cancel.is_cancelled() {
                         return Err(cancelled());

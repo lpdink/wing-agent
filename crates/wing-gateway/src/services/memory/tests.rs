@@ -165,7 +165,9 @@ pub(super) fn trace_config(enabled: bool) -> Arc<dyn ConfigSource> {
 }
 
 async fn open(db: Arc<FileDb>, history: bool) -> Managed<dyn MemoryAccess> {
-    open_memory(trace_config(history), db).await.unwrap()
+    open_memory(trace_config(history), db.clone(), db)
+        .await
+        .unwrap()
 }
 
 async fn send(router: &Router, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -823,7 +825,7 @@ async fn oversized_page_integers_follow_base_validation_without_touching_sqlite(
     let path = directory.path().join("memory.db");
     fixture(&path);
     let db = FileDb::open(&path);
-    let (memory, handle) = open_memory_with_handle(trace_config(false), db.clone())
+    let (memory, handle) = open_memory_with_handle(trace_config(false), db.clone(), db.clone())
         .await
         .unwrap();
     let app = routes(memory.port.clone());
@@ -848,6 +850,98 @@ async fn oversized_page_integers_follow_base_validation_without_touching_sqlite(
             .all(|(_, reads, hits)| *reads == 0 && *hits == 0)
     );
     memory.shutdown.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http_disconnect_cancels_an_entered_memory_sqlite_snapshot() {
+    use tokio::{io::AsyncWriteExt, sync::oneshot, time::timeout};
+
+    struct ReadProbe {
+        entered: oneshot::Sender<CancellationToken>,
+        interrupted: oneshot::Sender<rusqlite::ErrorCode>,
+    }
+
+    struct ReadGate {
+        db: Arc<dyn Database>,
+        probe: StdMutex<Option<ReadProbe>>,
+    }
+
+    #[async_trait]
+    impl Database for ReadGate {
+        async fn execute(&self, job: SqliteJob, cancel: &CancellationToken) -> Result<()> {
+            let probe = self.probe.lock().unwrap().take();
+            let token = cancel.clone();
+            self.db.execute(Box::new(move |db| {
+                if let Some(ReadProbe { entered, interrupted }) = probe {
+                    assert!(db.is_readonly("main").unwrap());
+                    entered.send(token).unwrap();
+                    let error = db.query_row(
+                        "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n < 1000000000)
+                         SELECT sum(n) FROM i",
+                        [], |row| row.get::<_, i64>(0),
+                    ).unwrap_err();
+                    interrupted.send(error.sqlite_error_code().unwrap()).unwrap();
+                    return Err(sql::sqlite(error));
+                }
+                job(db)
+            }), cancel).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::storage::database::open(dir.path().to_path_buf(), CancellationToken::new())
+        .await
+        .unwrap();
+    let (entered, reading) = oneshot::channel();
+    let (interrupted, cancelled_sql) = oneshot::channel();
+    let reads = Arc::new(ReadGate {
+        db: db.memory_reads.clone(),
+        probe: StdMutex::new(Some(ReadProbe {
+            entered,
+            interrupted,
+        })),
+    });
+    let memory = open_memory(trace_config(false), db.memory.clone(), reads)
+        .await
+        .unwrap();
+    let routes = routes(memory.port.clone());
+    let (status, note) = send(
+        &routes,
+        "POST",
+        "/api/memory",
+        Some(json!({"summary":"snapshot", "content":"durable"})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let url = format!("/api/memory/{}", note["id"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(
+        axum::serve(listener, routes.clone())
+            .with_graceful_shutdown(stop.clone().cancelled_owned())
+            .into_future(),
+    );
+    let mut client = tokio::net::TcpStream::connect(peer).await.unwrap();
+    client
+        .write_all(format!("GET {url} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let budget = Duration::from_secs(3);
+    let token = timeout(budget, reading).await.unwrap().unwrap();
+    assert!(!token.is_cancelled());
+    drop(client);
+    timeout(budget, token.cancelled()).await.unwrap();
+    assert_eq!(
+        timeout(budget, cancelled_sql).await.unwrap().unwrap(),
+        rusqlite::ErrorCode::OperationInterrupted
+    );
+    let (status, row) = send(&routes, "GET", &url, None).await;
+    assert_eq!((status, row["content"].as_str()), (200, Some("durable")));
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    memory.shutdown.shutdown().await.unwrap();
+    db.shutdown.shutdown().await.unwrap();
 }
 
 #[tokio::test]

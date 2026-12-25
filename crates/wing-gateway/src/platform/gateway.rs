@@ -260,6 +260,8 @@ impl RuntimeAssembler for Assembler {
             config.clone(),
             storage.db.clone(),
             storage.usage_reads.clone(),
+            storage.audit_writer.clone(),
+            storage.audit_witness.clone(),
         )
         .map_err(|error| assembly_failure("operations", error))?;
         ops.catalog
