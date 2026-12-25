@@ -1,12 +1,10 @@
 use std::{
     collections::BTreeMap,
     io,
-    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::Context,
     time::{Duration, Instant},
 };
 
@@ -17,9 +15,8 @@ use axum::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header};
 use http_body_util::BodyExt;
-use hyper::{body::Incoming, client::conn::http1};
-use hyper_util::rt::TokioIo;
 use tokio::{
+    io::AsyncWriteExt,
     net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
@@ -32,13 +29,9 @@ const POOL_CONNECTIONS: usize = 100;
 const POOL_IDLE: usize = 20;
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-type Driver = http1::Connection<TokioIo<headers::TunnelStream>, Body>;
-
 struct Wire {
-    sender: http1::SendRequest<Body>,
-    driver: Driver,
-    next_response: Arc<AtomicU8>,
-    upload: Arc<headers::UploadOrder>,
+    socket: TcpStream,
+    response: headers::ResponseWire,
     slot: Option<ConnectionSlot>,
 }
 
@@ -59,7 +52,7 @@ struct Lease {
 }
 
 struct Exchange {
-    response: http::Response<Incoming>,
+    head: headers::Head,
     lease: Lease,
 }
 
@@ -110,7 +103,7 @@ impl ProxyClient {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             count: self.open.clone(),
         };
-        let mut wire = connect(port, wait).await?;
+        let mut wire = Wire::connect(port, wait).await?;
         wire.slot = Some(slot);
         lease.wire = Some(wire);
         Ok(lease)
@@ -127,10 +120,9 @@ impl ProxyClient {
     }
 
     fn evict_idle(&self, idle: &mut BTreeMap<u64, (Instant, Wire)>) {
-        let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
         idle.retain(|_, (since, wire)| {
             since.elapsed() <= KEEP_ALIVE
-                && Pin::new(&mut wire.driver).poll(&mut context).is_pending()
+                && matches!(wire.socket.try_read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         });
         // Locked HTTPcore measures surplus against all entries when iterating idle sockets.
         while self.open.load(Ordering::Relaxed) > POOL_IDLE && idle.pop_first().is_some() {}
@@ -225,8 +217,8 @@ fn downstream_headers(headers: &mut HeaderMap, alias: &str, port: u16) {
 enum TransferError {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error(transparent)]
-    Http(#[from] hyper::Error),
+    #[error("Fleet client upload ended early: {0}")]
+    Upload(axum::Error),
     #[error("Fleet connection closed")]
     Closed,
 }
@@ -237,123 +229,84 @@ pub(super) async fn dial(port: u16, deadline: Duration) -> io::Result<TcpStream>
     Ok(socket)
 }
 
-async fn connect(port: u16, wait: Duration) -> Result<Wire, TransferError> {
-    let socket = dial(port, wait).await?;
-    let (socket, next_response) = headers::TunnelStream::new(socket);
-    let upload = socket.upload.clone();
-    let (sender, driver) = http1::Builder::new()
-        .max_headers(headers::HTTP_HEADER_MAP_ENTRIES)
-        .read_buf_exact_size(Some(headers::HTTP_READ_BYTES))
-        .handshake(TokioIo::new(socket))
-        .await?;
-    Ok(Wire {
-        sender,
-        driver,
-        next_response,
-        upload,
-        slot: None,
-    })
-}
-
-struct UploadBody {
-    body: Body,
-    upload: Arc<headers::UploadOrder>,
-}
-
-impl HttpBody for UploadBody {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
-        if self.body.is_end_stream()
-            || frame
-                .as_ref()
-                .is_none_or(|result| result.as_ref().is_ok_and(hyper::body::Frame::is_trailers))
-        {
-            self.upload.end_body();
-        }
-        std::task::Poll::Ready(frame)
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.body.size_hint()
-    }
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+impl Wire {
+    async fn connect(port: u16, wait: Duration) -> io::Result<Self> {
+        Ok(Self {
+            socket: dial(port, wait).await?,
+            response: headers::ResponseWire::default(),
+            slot: None,
+        })
     }
 }
 
 async fn send(request: Request, mut lease: Lease) -> Result<Exchange, TransferError> {
     let wire = lease.wire.as_mut().expect("leased HTTP connection");
-    let method = match *request.method() {
-        Method::HEAD => headers::RequestMethod::Head,
-        Method::CONNECT => headers::RequestMethod::Connect,
-        _ => headers::RequestMethod::Other,
-    };
-    wire.next_response.store(method as u8, Ordering::Relaxed);
-    let request = request.map(|body| {
-        if body.is_end_stream() {
-            body
-        } else {
-            wire.upload.begin();
-            Body::new(UploadBody {
-                body,
-                upload: wire.upload.clone(),
-            })
-        }
-    });
-    let mut sent = std::pin::pin!(wire.sender.send_request(request));
-    let response = tokio::select! {
-        biased;
-        response = &mut sent => response?,
-        done = &mut wire.driver => {
-            lease.wire = None;
-            done?;
-            sent.await?
-        }
-    };
-    Ok(Exchange { response, lease })
-}
-
-impl Exchange {
-    async fn next_frame(
-        &mut self,
-    ) -> Result<Option<hyper::body::Frame<axum::body::Bytes>>, hyper::Error> {
-        loop {
-            let body = self.response.body_mut();
-            let Some(wire) = self.lease.wire.as_mut() else {
-                return body.frame().await.transpose();
-            };
-            tokio::select! {
-                biased;
-                frame = body.frame() => return frame.transpose(),
-                result = &mut wire.driver => {
-                    self.lease.wire = None;
-                    result?;
-                }
+    let (parts, mut body) = request.into_parts();
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let mut head = format!("{} {target} HTTP/1.1\r\n", parts.method).into_bytes();
+    for (name, value) in &parts.headers {
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    let chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
+    if !chunked
+        && !parts.headers.contains_key(header::CONTENT_LENGTH)
+        && let Some(length) = body.size_hint().exact()
+        && length != 0
+    {
+        head.extend_from_slice(format!("content-length: {length}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    wire.socket.write_all(&head).await?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(TransferError::Upload)?;
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            if chunked {
+                wire.socket
+                    .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+                    .await?;
+            }
+            wire.socket.write_all(&data).await?;
+            if chunked {
+                wire.socket.write_all(b"\r\n").await?;
             }
         }
     }
+    if chunked {
+        wire.socket.write_all(b"0\r\n\r\n").await?;
+    }
+    wire.socket.flush().await?;
+    // HTTPcore finishes the upload before starting the response read.
+    let head = wire.response.head(&mut wire.socket, &parts.method).await?;
+    Ok(Exchange { head, lease })
+}
 
-    async fn finish(&mut self, target: &Target) -> Result<(), TransferError> {
-        let Some(mut wire) = self.lease.wire.take() else {
-            return Ok(());
-        };
-        // Readiness requires the response and the upload to finish their HTTP/1 cycle.
-        tokio::select! {
-            biased;
-            () = target.stop.cancelled() => Err(TransferError::Closed),
-            done = &mut wire.driver => done.map_err(TransferError::from),
-            ready = wire.sender.ready() => {
-                if ready.is_ok() {
-                    target.http.recycle(wire);
-                }
-                Ok(())
-            }
+impl Exchange {
+    async fn next_data(&mut self) -> io::Result<Option<axum::body::Bytes>> {
+        let wire = self.lease.wire.as_mut().expect("reading HTTP connection");
+        wire.response.data(&mut wire.socket).await
+    }
+
+    fn is_complete(&self) -> bool {
+        self.lease
+            .wire
+            .as_ref()
+            .is_none_or(|wire| wire.response.is_complete())
+    }
+
+    fn finish(&mut self, target: &Target) {
+        if let Some(wire) = self.lease.wire.take()
+            && self.head.keep_alive
+            && !wire.response.buffered()
+        {
+            target.http.recycle(wire);
         }
     }
 }
@@ -372,20 +325,18 @@ pub(super) async fn health(port: u16, wait: Duration) -> anyhow::Result<FleetHea
             .header(header::HOST, ssh::address(port).to_string())
             .body(Body::empty())?;
         let lease = Lease {
-            wire: Some(connect(port, wait).await?),
+            wire: Some(Wire::connect(port, wait).await?),
             _permit: None,
         };
         let mut exchange = send(request, lease).await?;
-        let status = exchange.response.status();
+        let status = exchange.head.status;
         anyhow::ensure!(
             status.is_success(),
             "Remote Gateway health returned HTTP {status}"
         );
         let mut bytes = Vec::new();
-        while let Some(frame) = exchange.next_frame().await? {
-            if let Ok(chunk) = frame.into_data() {
-                bytes.extend_from_slice(&chunk);
-            }
+        while let Some(chunk) = exchange.next_data().await? {
+            bytes.extend_from_slice(&chunk);
         }
         let report: HealthReport = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("Invalid remote Gateway health response"))?;
@@ -438,19 +389,19 @@ pub(super) async fn proxy(
         result = async {
             let lease = target.http.checkout(target.port, target.timeout).await?;
             let mut exchange = send(request, lease).await?;
-            let status = exchange.response.status();
-            if exchange.response.body().is_end_stream()
+            let status = exchange.head.status;
+            if exchange.is_complete()
                 && !(status.is_informational() || connect && status.is_success())
             {
-                exchange.finish(&target).await?;
+                exchange.finish(&target);
             }
             Ok(exchange)
         } => result,
     };
     match result {
         Ok(exchange)
-            if exchange.response.status().is_informational()
-                || (connect && exchange.response.status().is_success()) =>
+            if exchange.head.status.is_informational()
+                || (connect && exchange.head.status.is_success()) =>
         {
             error_response(
                 StatusCode::BAD_GATEWAY,
@@ -460,15 +411,15 @@ pub(super) async fn proxy(
         }
         Ok(mut exchange) => {
             let mut response = Response::new(Body::empty());
-            *response.status_mut() = exchange.response.status();
-            *response.headers_mut() = std::mem::take(exchange.response.headers_mut());
+            *response.status_mut() = exchange.head.status;
+            *response.headers_mut() = std::mem::take(&mut exchange.head.headers);
             downstream_headers(response.headers_mut(), alias, target.port);
-            if !exchange.response.body().is_end_stream() {
+            if !exchange.is_complete() {
                 *response.body_mut() = body_stream(exchange, host, target);
             }
             response
         }
-        Err(TransferError::Http(error)) if error.is_user() => {
+        Err(TransferError::Upload(error)) => {
             tracing::debug!(%error, "Fleet client upload ended early");
             error_response(StatusCode::from_u16(499).unwrap(), None, None)
         }
@@ -484,33 +435,31 @@ pub(super) async fn proxy(
 fn body_stream(mut exchange: Exchange, host: Arc<Host>, target: Arc<Target>) -> Body {
     let stream = async_stream::stream! {
         loop {
-            let frame: Result<_, TransferError> = tokio::select! {
+            let data = tokio::select! {
                 biased;
                 () = target.stop.cancelled() => Err(TransferError::Closed),
-                result = exchange.next_frame() => result.map_err(TransferError::Http),
+                result = exchange.next_data() => result.map_err(TransferError::Io),
             };
-            let result = match frame {
-                Ok(Some(frame)) => {
-                    if exchange.response.body().is_end_stream() {
-                        let result = exchange.finish(&target).await;
-                        if let Ok(data) = frame.into_data() { yield Ok(data); }
-                        result
-                    } else {
-                        if let Ok(data) = frame.into_data() { yield Ok(data); }
-                        continue;
+            match data {
+                Ok(Some(data)) => {
+                    let done = exchange.is_complete();
+                    if done { exchange.finish(&target); }
+                    yield Ok(data);
+                    if done { break; }
+                }
+                Ok(None) => {
+                    exchange.finish(&target);
+                    break;
+                }
+                Err(error) => {
+                    if !matches!(error, TransferError::Closed) {
+                        tracing::debug!(alias = %host.spec.alias, %error, "Fleet HTTP response interrupted");
+                        host.lost(&target);
                     }
+                    yield Err(error);
+                    break;
                 }
-                Ok(None) => exchange.finish(&target).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                if !matches!(error, TransferError::Closed) {
-                    tracing::debug!(alias = %host.spec.alias, %error, "Fleet HTTP response interrupted");
-                    host.lost(&target);
-                }
-                yield Err(error);
             }
-            break;
         }
     };
     Body::from_stream(stream)
