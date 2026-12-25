@@ -2,6 +2,7 @@ pub(crate) mod blocking;
 use std::{
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
+    thread,
 };
 
 use clap::Parser;
@@ -41,12 +42,19 @@ pub(crate) async fn resolve_host(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let host = host.to_owned();
-    blocking::spawn(resolver_jobs.token(), move || {
-        (host.as_str(), port)
-            .to_socket_addrs()
-            .map(Iterator::collect)
-    })
-    .await?
+    let lifetime = resolver_jobs.token();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    // Once submitted, a system lookup runs even if its caller drops the result.
+    thread::Builder::new()
+        .name("gateway dns".into())
+        .spawn(move || {
+            let _lifetime = lifetime;
+            let addresses = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect);
+            let _ = send.send(addresses);
+        })?;
+    receive.await.map_err(io::Error::other)?
 }
 
 impl BindAddress {
