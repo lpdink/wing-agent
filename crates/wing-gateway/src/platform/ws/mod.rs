@@ -30,7 +30,9 @@ use crate::boundary::{CancellationToken, Result, session::SessionPort, tools::To
 use super::policy::AuthorizedUpgrade;
 
 mod connection;
+mod deflate;
 mod delivery;
+mod ingress;
 mod io;
 mod queue;
 mod registry;
@@ -237,8 +239,18 @@ async fn upgrade(
     let Some(Extension(owner)) = owner else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Ok(response) = create_response_with_body(&request, Body::empty) else {
+    let Ok(mut response) = create_response_with_body(&request, Body::empty) else {
         return StatusCode::BAD_REQUEST.into_response();
+    };
+    let compression = match deflate::negotiate(request.headers()) {
+        Ok(Some((header, deflate))) => {
+            response
+                .headers_mut()
+                .insert(http::header::SEC_WEBSOCKET_EXTENSIONS, header);
+            Some(deflate)
+        }
+        Ok(None) => None,
+        Err(()) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let declared = request.uri().query().and_then(|query| {
         url::form_urlencoded::parse(query.as_bytes())
@@ -259,11 +271,18 @@ async fn upgrade(
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1024)
             .max_message_size(Some(state.limits.inbound_message))
-            .max_frame_size(Some(state.limits.inbound_message));
+            .max_frame_size(Some(state.limits.inbound_message))
+            .accept_unmasked_frames(compression.is_some());
         let gate = Arc::new(io::WriteGate::default());
         let io = io::GuardedIo {
             io: TokioIo::new(io),
             gate: gate.clone(),
+            ingress: Some(ingress::Ingress::new(
+                state.limits.inbound_message,
+                compression,
+                state.registry.clone(),
+                cpu.clone(),
+            )),
         };
         let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         connection::run(socket, state, lease, outbox, stop, (cpu, gate)).await;

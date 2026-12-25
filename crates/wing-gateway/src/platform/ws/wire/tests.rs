@@ -81,6 +81,27 @@ fn ws_wire_compact_measurement_matches_charged_frames() {
     assert!(frames.texts[0].contains("\u{7f}\\u00e9\\ud83c\\udf31"));
 }
 
+#[test]
+fn chunk_envelopes_fit_across_decimal_count_boundaries() {
+    let text = r#"\"é🌱"#.repeat(400);
+    let fields = Document::from_iter([
+        ("type".into(), "esc\"apeé".into()),
+        ("value".into(), text.clone().into()),
+    ]);
+    let frames = encode(&Payload::Document(fields), 160).unwrap();
+    assert!(frames.len() > 100);
+    let mut body = String::new();
+    for (index, frame) in frames.iter().enumerate() {
+        assert!(frame.len() <= 160);
+        let chunk: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(chunk["index"], index);
+        assert_eq!(chunk["count"], frames.len());
+        assert_eq!(chunk["of_type"], "esc\"apeé");
+        body.push_str(chunk["data"].as_str().unwrap());
+    }
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["value"], text);
+}
+
 struct Receiver(mpsc::UnboundedSender<String>);
 
 #[async_trait]

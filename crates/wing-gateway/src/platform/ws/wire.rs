@@ -220,22 +220,18 @@ pub(super) fn encode(payload: &Payload, frame_bytes: usize) -> Result<Vec<Utf8By
         of_type: payload.kind(),
         data: "",
     };
-    let overhead = |count| {
-        serde_json::to_vec(&Chunk {
-            index: count - 1,
-            count,
-            ..envelope
-        })
-        .map(|head| head.len())
-        .map_err(serialization)
+    let base_overhead = serde_json::to_vec(&envelope).map_err(serialization)?.len();
+    let overhead = |count: usize| {
+        let digits = |value: usize| value.checked_ilog10().unwrap_or(0) as usize;
+        base_overhead + digits(count - 1) + digits(count)
     };
-    let mut reserve = overhead(text.len() / frame_bytes.max(1) + 2)?;
+    let mut reserve = overhead(text.len() / frame_bytes.max(1) + 2);
     let pieces = loop {
         let Some(budget) = frame_bytes.checked_sub(reserve).filter(|&bytes| bytes >= 6) else {
             return Ok(vec![text.into()]);
         };
         let pieces = split_text(&text, budget);
-        let needed = overhead(pieces.len())?;
+        let needed = overhead(pieces.len());
         if needed <= reserve {
             break pieces;
         }
