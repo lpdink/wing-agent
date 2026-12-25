@@ -458,6 +458,12 @@ pub(super) fn build(
         parts.extend(history);
     }
     let message_count = request.snapshot.messages.len() + usize::from(request.tail.is_some());
+    if !crate::boundary::json::history_is_http_json(&body) {
+        return Err(GatewayError::new(
+            ErrorKind::InvalidInput,
+            "could not encode model request",
+        ));
+    }
     let body = serde_json::to_vec(&crate::config::provider_values::ProviderNumbers {
         fields: &body,
         keys: if anthropic { &["max_tokens"] } else { &[] },

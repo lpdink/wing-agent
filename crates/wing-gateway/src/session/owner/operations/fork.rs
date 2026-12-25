@@ -132,7 +132,10 @@ async fn index(
     let mut bad_calls = HashSet::new();
     while let Some(row) = next_record(&mut stream, cancel).await? {
         let id = str_field(&row, "uuid");
-        let readable = readable_record(&row, &mut bad_calls);
+        let current_fork_skipped = target == "current"
+            && visibility.as_ref().is_some_and(|(_, _, file)| *file)
+            && !crate::storage::current_fork_readable(&row);
+        let readable = !current_fork_skipped && readable_record(&row, &mut bad_calls);
         let visible = if let Some((history, cut, _)) = &visibility {
             if rows.len() == cut.rows {
                 return Err(error(
@@ -183,9 +186,7 @@ async fn index(
             compact_boundary: boundary.map(|boundary| boundary.map(str::to_owned)),
             readable,
             rejected: visible == Some(false),
-            current_fork_skipped: target == "current"
-                && visibility.as_ref().is_some_and(|(_, _, file)| *file)
-                && !crate::storage::current_fork_readable(&row),
+            current_fork_skipped,
         });
     }
     if visibility.is_some_and(|(_, cut, _)| rows.len() != cut.rows) {
@@ -220,7 +221,7 @@ fn rejected_compaction(
     let mut rejected = rejected_roots.clone();
     rejected.extend(
         rows.iter()
-            .filter(|row| row.rejected)
+            .filter(|row| row.rejected && !row.current_fork_skipped)
             .filter_map(|row| row.id.clone()),
     );
     for (&uuid, &(_, row)) in &index {
@@ -252,7 +253,9 @@ fn rejected_compaction(
     }
     let mut children = HashMap::<&str, Vec<&str>>::new();
     for row in rows {
-        if let (Some(id), Some(parent)) = (row.id.as_deref(), row.parent.as_deref()) {
+        if !row.current_fork_skipped
+            && let (Some(id), Some(parent)) = (row.id.as_deref(), row.parent.as_deref())
+        {
             children.entry(parent).or_default().push(id);
         }
     }
@@ -282,7 +285,8 @@ pub(super) fn plan(
                     .rows
                     .iter()
                     .position(|row| {
-                        row.readable && row.id.as_deref() == Some(tip) && !rejected.contains(tip)
+                        row.id.as_deref() == Some(tip)
+                            && (row.current_fork_skipped || row.readable && !rejected.contains(tip))
                     })
                     .map(|position| position + 1)
                     .ok_or_else(|| {
@@ -305,8 +309,7 @@ pub(super) fn plan(
     let mut ids = HashMap::new();
     let mut head = None;
     for row in &mut source.rows {
-        row.readable &=
-            !row.current_fork_skipped && row.id.as_ref().is_none_or(|id| !rejected.contains(id));
+        row.readable &= row.id.as_ref().is_none_or(|id| !rejected.contains(id));
         if row.readable
             && let Some(id) = &row.id
         {

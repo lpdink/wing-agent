@@ -12,15 +12,20 @@ use serde_json::ser::Formatter;
 use serde_json::value::RawValue;
 
 mod decode;
+mod history_scalar;
 mod tree;
 
 pub use tree::OwnedDocument;
 pub(crate) use tree::{
-    DocumentDebug, JsonValue, copy_document, copy_value, dispose, dispose_document,
-    document_containers_within, document_text, equal, nonempty_containers_within, value_text,
+    DocumentDebug, JsonValue, PydanticValue, copy_document, copy_value, dispose, dispose_document,
+    document_containers_within, document_text, equal, history_is_http_json, history_is_utf8,
+    nonempty_containers_within, normalize_history_nonfinite, value_text,
 };
 
-pub(crate) use decode::{DecodeError, http_text, websocket_text};
+pub(crate) use decode::{DecodeError, history_text, http_text, websocket_text};
+pub(crate) use history_scalar::{
+    history_key, history_literal, literal_value, logical_key, surrogate_key, surrogate_key_literal,
+};
 
 pub(crate) const SOFT_FRAME_BYTES: usize = 8 * 1024 * 1024;
 

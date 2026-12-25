@@ -324,6 +324,13 @@ pub(super) async fn history_json(
     value: crate::boundary::storage::HistoryRecord,
 ) -> HttpResult {
     let response = offload(jobs, move || {
+        if !crate::boundary::json::history_is_utf8(&value) {
+            tracing::error!("Session response contains an unpaired surrogate");
+            return Err(HttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+            ));
+        }
         if let Some(messages) = value.get("messages").and_then(serde_json::Value::as_array) {
             super::history_wire::check_messages(messages, super::history_wire::HTTP_ARGUMENT_DEPTH)
                 .map_err(|error| {

@@ -470,6 +470,7 @@ async fn long_scan_resumes_in_steps_preserves_lineage_and_reports_changes() {
 pub(super) struct SyncFile {
     file: File,
     actions: Vec<SyncAction>,
+    writes: Vec<(usize, Option<u8>)>,
     pub(super) fail_truncate: bool,
 }
 
@@ -485,6 +486,7 @@ impl Read for SyncFile {
 }
 impl Write for SyncFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes.push((buf.len(), buf.first().copied()));
         self.file.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -533,9 +535,30 @@ impl SyncFile {
         Self {
             file,
             actions,
+            writes: Vec::new(),
             fail_truncate: false,
         }
     }
+}
+
+#[test]
+fn missing_history_separator_is_written_with_the_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(HISTORY);
+    let original = br#"{"role":"user","uuid":"old"}"#;
+    fs::write(&path, original).unwrap();
+    let payload = b"{\"role\":\"user\",\"uuid\":\"new\"}\n";
+    let mut file = SyncFile::open(path.clone(), vec![SyncAction::Failure]);
+    let mut confirmed = None;
+    assert!(disk::append(&mut file, payload, &mut confirmed).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    disk::append(&mut file, payload, &mut confirmed).unwrap();
+    assert_eq!(file.writes, [(payload.len() + 1, Some(b'\n')); 2]);
+    assert!(confirmed.is_none());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [original.as_slice(), b"\n", payload].concat()
+    );
 }
 
 #[tokio::test]

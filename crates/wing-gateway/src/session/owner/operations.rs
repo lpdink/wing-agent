@@ -3049,6 +3049,7 @@ fn rewind_node(history: &history::History, target: &str) -> Result<(HistoryRecor
                 copied.insert("model_name".into(), model.into());
             }
             canonical_record(&mut copied);
+            crate::boundary::json::normalize_history_nonfinite(&mut copied);
             break copied;
         }
         parent_id = str_field(&parent, "parent_uuid").map(str::to_owned);

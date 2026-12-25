@@ -803,7 +803,11 @@ fn decode_block(value: &Value) -> std::result::Result<ContentBlock, ()> {
             let name = required("name")?;
             let arguments_error = optional("input_error")?;
             let arguments = match fields.get("input") {
-                Some(Value::Object(input)) => crate::boundary::json::copy_document(input),
+                Some(value @ Value::Object(input))
+                    if crate::boundary::json::history_literal(value).is_none() =>
+                {
+                    crate::boundary::json::copy_document(input)
+                }
                 None => Document::new(),
                 _ => return Err(()),
             };

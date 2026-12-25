@@ -8,21 +8,31 @@ use serde::{Serialize, Serializer};
 use serde_json::{
     Value,
     ser::{CompactFormatter, Formatter},
-    value::RawValue,
 };
 
+use super::history_scalar::{
+    history_literal, logical_key, nonfinite, serialize_fragment, surrogate_key_literal,
+};
 use crate::boundary::Document;
 
 #[derive(Default)]
-pub struct OwnedDocument(Document);
+pub struct OwnedDocument(Document, Option<usize>);
 
 impl From<Document> for OwnedDocument {
     fn from(document: Document) -> Self {
-        Self(document)
+        Self(document, None)
     }
 }
 
 impl OwnedDocument {
+    pub(crate) fn from_history(document: Document, source_depth: usize) -> Self {
+        Self(document, Some(source_depth))
+    }
+
+    pub(crate) fn source_depth(&self) -> Option<usize> {
+        self.1
+    }
+
     pub(crate) fn into_document(mut self) -> Document {
         std::mem::take(&mut self.0)
     }
@@ -56,7 +66,7 @@ impl Drop for OwnedDocument {
 
 impl Clone for OwnedDocument {
     fn clone(&self) -> Self {
-        Self(copy_document(self))
+        Self(copy_document(self), self.1)
     }
 }
 
@@ -68,10 +78,15 @@ impl fmt::Debug for OwnedDocument {
 
 impl Serialize for OwnedDocument {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if document_within(self, INLINE_DEPTH) {
+        if plain_document(self, INLINE_DEPTH) {
             return self.0.serialize(serializer);
         }
-        serialize_raw(Children::Object(self.iter()), serializer, CompactFormatter)
+        serialize_raw(
+            Children::Object(self.iter()),
+            serializer,
+            CompactFormatter,
+            true,
+        )
     }
 }
 
@@ -87,7 +102,7 @@ impl fmt::Debug for DocumentDebug<'_> {
 }
 
 fn fmt_document(document: &Document, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if document_within(document, INLINE_DEPTH) {
+    if plain_document(document, INLINE_DEPTH) {
         return fmt::Debug::fmt(document, f);
     }
     f.write_str(&document_text(document, CompactFormatter))
@@ -313,16 +328,107 @@ fn containers_within<'a>(
     true
 }
 
+fn plain_document(document: &Document, remaining: usize) -> bool {
+    document
+        .iter()
+        .all(|(key, value)| !key.starts_with('\0') && plain_value(value, remaining))
+}
+
+fn plain_value(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Object(fields) => remaining > 0 && plain_document(fields, remaining - 1),
+        Value::Array(items) => {
+            remaining > 0 && items.iter().all(|item| plain_value(item, remaining - 1))
+        }
+        _ => true,
+    }
+}
+
+pub(crate) fn history_is_utf8(document: &Document) -> bool {
+    history_members_fit(document, |raw| !raw.starts_with('"'))
+}
+
+pub(crate) fn history_is_http_json(document: &Document) -> bool {
+    history_members_fit(document, |raw| !raw.starts_with('"') && !nonfinite(raw))
+}
+
+fn history_members_fit(document: &Document, accept: impl Fn(&str) -> bool) -> bool {
+    if plain_document(document, INLINE_DEPTH) {
+        return true;
+    }
+    let mut pending = vec![Children::Object(document.iter())];
+    while let Some(children) = pending.last_mut() {
+        if let Some((key, value)) = children.next() {
+            if key.is_some_and(|key| surrogate_key_literal(key).is_some())
+                || history_literal(value).is_some_and(|raw| !accept(raw))
+            {
+                return false;
+            }
+            if let Some(children) = Children::of(value) {
+                pending.push(children);
+            }
+        } else {
+            pending.pop();
+        }
+    }
+    true
+}
+
+pub(crate) fn normalize_history_nonfinite(fields: &mut Document) {
+    if plain_document(fields, INLINE_DEPTH) {
+        return;
+    }
+    let mut pending: Vec<_> = fields.values_mut().collect();
+    while let Some(value) = pending.pop() {
+        if history_literal(value).is_some_and(nonfinite) {
+            *value = Value::Null;
+        } else {
+            match value {
+                Value::Object(fields) => pending.extend(fields.values_mut()),
+                Value::Array(items) => pending.extend(items),
+                _ => (),
+            }
+        }
+    }
+}
+
+pub(crate) struct PydanticValue<'a, F>(pub &'a Value, pub F);
+
+impl<F: Formatter + Clone> Serialize for PydanticValue<'_, F> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_value(self.0, serializer, self.1.clone(), true)
+    }
+}
+
 pub(crate) struct JsonValue<'a, F>(pub &'a Value, pub F);
 
 impl<F: Formatter + Clone> Serialize for JsonValue<'_, F> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match Children::of(self.0) {
-            Some(children) if !within(self.0, INLINE_DEPTH) => {
-                serialize_raw(children, serializer, self.1.clone())
-            }
-            _ => self.0.serialize(serializer),
+        serialize_value(self.0, serializer, self.1.clone(), false)
+    }
+}
+
+fn serialize_value<S: Serializer, F: Formatter + Clone>(
+    value: &Value,
+    serializer: S,
+    format: F,
+    pydantic: bool,
+) -> Result<S::Ok, S::Error> {
+    if let Some(raw) = history_literal(value) {
+        return serialize_fragment(
+            if pydantic && nonfinite(raw) {
+                "null"
+            } else {
+                raw
+            },
+            serializer,
+        );
+    }
+    match Children::of(value) {
+        Some(children) if !plain_value(value, INLINE_DEPTH) => {
+            serialize_raw(children, serializer, format, pydantic)
         }
+        _ => value.serialize(serializer),
     }
 }
 
@@ -330,18 +436,22 @@ fn serialize_raw<S: Serializer, F: Formatter + Clone>(
     children: Children<'_>,
     serializer: S,
     format: F,
+    pydantic: bool,
 ) -> Result<S::Ok, S::Error> {
     let mut output = Vec::new();
-    write_children(&mut output, children, format).map_err(serde::ser::Error::custom)?;
+    write_children(&mut output, children, format, pydantic).map_err(serde::ser::Error::custom)?;
     let text = std::str::from_utf8(&output).expect("JSON formatter emits UTF-8");
-    let raw: &RawValue = serde_json::from_str(text).map_err(serde::ser::Error::custom)?;
-    raw.serialize(serializer)
+    serialize_fragment(text, serializer)
 }
 
 pub(crate) fn value_text(value: &Value, format: impl Formatter + Clone) -> String {
     let mut output = Vec::new();
+    if let Some(raw) = history_literal(value) {
+        return raw.to_owned();
+    }
     if let Some(children) = Children::of(value) {
-        write_children(&mut output, children, format).expect("writing JSON to a Vec cannot fail");
+        write_children(&mut output, children, format, false)
+            .expect("writing JSON to a Vec cannot fail");
     } else {
         value
             .serialize(&mut serde_json::Serializer::with_formatter(
@@ -355,8 +465,13 @@ pub(crate) fn value_text(value: &Value, format: impl Formatter + Clone) -> Strin
 
 pub(crate) fn document_text(document: &Document, format: impl Formatter + Clone) -> String {
     let mut output = Vec::new();
-    write_children(&mut output, Children::Object(document.iter()), format)
-        .expect("writing to a Vec cannot fail");
+    write_children(
+        &mut output,
+        Children::Object(document.iter()),
+        format,
+        false,
+    )
+    .expect("writing to a Vec cannot fail");
     String::from_utf8(output).expect("JSON formatter emits UTF-8")
 }
 
@@ -364,6 +479,7 @@ fn write_children<W: Write, F: Formatter + Clone>(
     out: &mut W,
     root: Children<'_>,
     mut format: F,
+    pydantic: bool,
 ) -> serde_json::Result<()> {
     fn begin<W: Write>(
         format: &mut impl Formatter,
@@ -390,16 +506,27 @@ fn write_children<W: Write, F: Formatter + Clone>(
         };
         if let Some(key) = key {
             format.begin_object_key(out, *first).map_err(wrap_io)?;
-            key.serialize(&mut serde_json::Serializer::with_formatter(
-                &mut *out,
-                format.clone(),
-            ))?;
+            if let Some(raw) = surrogate_key_literal(key) {
+                out.write_all(raw.as_bytes()).map_err(wrap_io)?;
+            } else {
+                logical_key(key).serialize(&mut serde_json::Serializer::with_formatter(
+                    &mut *out,
+                    format.clone(),
+                ))?;
+            }
             format.begin_object_value(out).map_err(wrap_io)?;
         } else {
             format.begin_array_value(out, *first).map_err(wrap_io)?;
         }
         *first = false;
-        if let Some(children) = Children::of(value) {
+        if let Some(raw) = history_literal(value) {
+            let raw = if pydantic && nonfinite(raw) {
+                "null"
+            } else {
+                raw
+            };
+            out.write_all(raw.as_bytes()).map_err(wrap_io)?;
+        } else if let Some(children) = Children::of(value) {
             begin(&mut format, out, &children).map_err(wrap_io)?;
             pending.push((children, true));
         } else {

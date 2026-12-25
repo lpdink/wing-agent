@@ -498,6 +498,7 @@ fn rewrite(
             }
             crate::boundary::json::dispose(value);
         }
+        crate::boundary::json::normalize_history_nonfinite(&mut copy);
         records.push(copy);
     }
     records.extend(input.into_iter().map(HistoryRecord::from));

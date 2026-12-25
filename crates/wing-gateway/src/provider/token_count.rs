@@ -100,13 +100,6 @@ impl TokenCount {
         }
     }
 
-    pub(crate) fn storage_bytes(value: &Value) -> usize {
-        value
-            .get(EXCESS)
-            .and_then(Value::as_str)
-            .map_or(0, str::len)
-    }
-
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
         if let Some(value) = value.as_u64() {
             return Some(Self::from_unsigned(value));
@@ -206,7 +199,10 @@ impl<F: Formatter + Clone> Serialize for Report<'_, F> {
             if exact && RECEIPT_KEYS.contains(&key.as_str()) {
                 serialize_field_with(&mut map, key, value, self.1.clone())?;
             } else {
-                map.serialize_entry(key, &JsonValue(value, self.1.clone()))?;
+                map.serialize_entry(
+                    crate::boundary::json::logical_key(key),
+                    &JsonValue(value, self.1.clone()),
+                )?;
             }
         }
         map.end()
@@ -253,34 +249,22 @@ fn restore_field(raw: &RawValue) -> serde_json::Result<Value> {
         .ok_or_else(|| serde_json::Error::custom("invalid compaction token count"))
 }
 
-pub(crate) fn decode_report(
-    bytes: &[u8],
-    other: impl Fn(&RawValue) -> crate::boundary::Result<Value>,
-) -> crate::boundary::Result<Option<crate::boundary::storage::HistoryRecord>> {
-    let convert = |error: serde_json::Error| crate::boundary::GatewayError {
-        kind: crate::boundary::ErrorKind::InvalidInput,
-        detail: "invalid stored compaction report".into(),
-        source: Some(error.into()),
-    };
-    let fields: Members<'_> = serde_json::from_slice(bytes).map_err(convert)?;
-    let field = |key| {
-        fields
-            .get(key)
-            .and_then(|raw| serde_json::from_str::<&str>(raw.get()).ok())
-    };
-    if field("type") != Some("compact_done") || field("role") != Some("event") {
-        return Ok(None);
+pub(crate) fn restore_history_report(report: &mut Document) -> bool {
+    if !is_report(report) || report.get("role").and_then(Value::as_str) != Some("event") {
+        return true;
     }
-    let mut report = crate::boundary::storage::HistoryRecord::default();
-    for (key, value) in fields {
-        let value = if RECEIPT_KEYS.contains(&key.as_str()) {
-            restore_field(value).map_err(convert)?
-        } else {
-            other(value)?
-        };
-        report.insert(key, value);
+    for key in RECEIPT_KEYS {
+        if let Some(value) = report.get_mut(key) {
+            let count = if let Some(number) = value.as_number() {
+                TokenCount::integer(&number.to_string())
+            } else {
+                crate::boundary::json::history_literal(value).and_then(TokenCount::integer)
+            };
+            let Some(count) = count else { return false };
+            *value = count.into_value();
+        }
     }
-    Ok(Some(report))
+    true
 }
 
 pub(crate) fn decode_pending(bytes: &[u8]) -> serde_json::Result<Document> {
@@ -378,15 +362,16 @@ mod tests {
         let report = format!(
             r#"{{"role":"event","type":"compact_done","original_tokens":{wide},"compressed_tokens":7}}"#
         );
-        let decode = |raw: &RawValue| {
-            serde_json::from_str(raw.get()).map_err(|err| {
-                crate::boundary::GatewayError::new(
-                    crate::boundary::ErrorKind::InvalidInput,
-                    err.to_string(),
-                )
-            })
-        };
-        let fields = decode_report(report.as_bytes(), decode).unwrap().unwrap();
+        let mut fields = Document::from_iter([
+            ("role".into(), "event".into()),
+            ("type".into(), "compact_done".into()),
+            (
+                "original_tokens".into(),
+                crate::boundary::json::literal_value(&wide),
+            ),
+            ("compressed_tokens".into(), 7.into()),
+        ]);
+        assert!(restore_history_report(&mut fields));
         assert!(valid_receipt(&fields));
         assert_eq!(
             serde_json::to_string(&Report(&fields, CompactFormatter)).unwrap(),
@@ -409,12 +394,11 @@ mod tests {
             r#"{"usage":null,"disagreed":true}"#
         );
         let raw = br#"{"role":"event","type":"compact_done","original_tokens":{"$wing::compact_token_count":"7"},"compressed_tokens":0}"#;
-        assert!(decode_report(raw, decode).is_err());
-        assert!(
-            decode_report(br#"{"role":"user","content":"compact_done"}"#, decode)
-                .unwrap()
-                .is_none()
-        );
+        let mut fields = serde_json::from_slice(raw).unwrap();
+        assert!(!restore_history_report(&mut fields));
+        let mut row =
+            serde_json::from_slice(br#"{"role":"user","content":"compact_done"}"#).unwrap();
+        assert!(restore_history_report(&mut row));
         assert!(TokenCount::from_value(&json!({EXCESS: wide, "extra": true})).is_none());
         assert!(TokenCount::from_value(&Value::Null).is_none());
     }

@@ -1,21 +1,21 @@
 use serde::ser::Error as _;
 use serde_json::Value;
 
-use crate::boundary::json::nonempty_containers_within;
+use crate::boundary::{event::Event, json::nonempty_containers_within};
 
 // Pydantic-core 2.50.5 guards inferred containers inside HistoryToolCall.arguments.
 // The WS model dump charges one more entry than the HTTP JSON writer. Empty leaves use no entry.
 pub(super) const HTTP_ARGUMENT_DEPTH: usize = 254;
-pub(crate) const WS_ARGUMENT_DEPTH: usize = 253;
+const WS_ARGUMENT_DEPTH: usize = 253;
 
-pub(crate) fn check_messages(messages: &[Value], depth: usize) -> serde_json::Result<()> {
+pub(super) fn check_messages(messages: &[Value], depth: usize) -> serde_json::Result<()> {
     for message in messages {
         check_message(message, depth)?;
     }
     Ok(())
 }
 
-pub(crate) fn check_message(message: &Value, depth: usize) -> serde_json::Result<()> {
+fn check_message(message: &Value, depth: usize) -> serde_json::Result<()> {
     let Some(calls) = message.get("tool_calls").and_then(Value::as_array) else {
         return Ok(());
     };
@@ -33,6 +33,26 @@ pub(crate) fn check_message(message: &Value, depth: usize) -> serde_json::Result
         }
     }
     Ok(())
+}
+
+pub(super) fn snapshot_encodable(event: &Event) -> bool {
+    let messages = event
+        .fields
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let result = check_messages(messages, WS_ARGUMENT_DEPTH).and_then(|()| {
+        event
+            .fields
+            .get("uncommitted")
+            .map_or(Ok(()), |row| check_message(row, WS_ARGUMENT_DEPTH))
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, kind = %event.kind, session_id = ?event.session_id, "Session snapshot could not be encoded");
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

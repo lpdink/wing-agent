@@ -15,7 +15,7 @@ use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field_with};
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     event::{DELIVERY_FENCE, Event},
-    json::{AsciiJson, DecodeError, JsonValue, RawObject, websocket_text},
+    json::{AsciiJson, DecodeError, JsonValue, PydanticValue, RawObject, websocket_text},
     message::RequestContext,
     storage::MediaRef,
     tools::RemoteResult,
@@ -58,20 +58,6 @@ impl Serialize for Payload {
             Self::Document(fields) => return fields.serialize(serializer),
             Self::Event(event) => event,
         };
-        if matches!(
-            event.kind.as_str(),
-            "sync_session" | "session_history_refreshed"
-        ) {
-            use crate::session::http::history_wire::{
-                WS_ARGUMENT_DEPTH, check_message, check_messages,
-            };
-            if let Some(messages) = event.fields.get("messages").and_then(Value::as_array) {
-                check_messages(messages, WS_ARGUMENT_DEPTH).map_err(serde::ser::Error::custom)?;
-            }
-            if let Some(message) = event.fields.get("uncommitted") {
-                check_message(message, WS_ARGUMENT_DEPTH).map_err(serde::ser::Error::custom)?;
-            }
-        }
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("type", &event.kind)?;
         let stamp = event.created_at;
@@ -111,6 +97,11 @@ impl Serialize for Payload {
                     && let Some(events) = value.as_array()
                 {
                     map.serialize_entry(name, &Reports(events, AsciiJson::Spaced))?;
+                } else if matches!(
+                    event.kind.as_str(),
+                    "sync_session" | "session_history_refreshed"
+                ) {
+                    map.serialize_entry(name, &PydanticValue(value, AsciiJson::Spaced))?;
                 } else {
                     map.serialize_entry(name, &JsonValue(value, AsciiJson::Spaced))?;
                 }

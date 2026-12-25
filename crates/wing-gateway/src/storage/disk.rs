@@ -443,6 +443,12 @@ pub(super) fn encode_history<D: std::borrow::Borrow<Document>>(records: &[D]) ->
     for record in records {
         let record = record.borrow();
         super::json::check_history_depth(record)?;
+        if !crate::boundary::json::history_is_utf8(record) {
+            return Err(GatewayError::new(
+                ErrorKind::Internal,
+                "cannot encode history batch as UTF-8",
+            ));
+        }
         serde_json::to_writer(
             &mut encoder,
             &crate::provider::token_count::Report(record, serde_json::ser::CompactFormatter),
@@ -497,7 +503,15 @@ pub fn append(
     let separator = needs_separator(file, start)?;
     *confirmed = Some(start);
     let write = if separator {
-        file.write_all(b"\n").and_then(|()| file.write_all(payload))
+        let mut batch = Vec::new();
+        batch
+            .try_reserve_exact(payload.len().saturating_add(1))
+            .map_err(io::Error::other)
+            .and_then(|()| {
+                batch.push(b'\n');
+                batch.extend_from_slice(payload);
+                file.write_all(&batch)
+            })
     } else {
         file.write_all(payload)
     };

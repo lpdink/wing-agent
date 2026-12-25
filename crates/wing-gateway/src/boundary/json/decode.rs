@@ -18,17 +18,22 @@ type Result<T> = std::result::Result<T, DecodeError>;
 
 pub(crate) fn http_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     let text = byte_text(bytes)?;
-    Ok(match scan(&text, HTTP_CONTAINERS)? {
+    Ok(match scan(&text, HTTP_CONTAINERS, true)? {
         Some(normalized) => Cow::Owned(normalized),
         None => text,
     })
 }
 
 pub(crate) fn websocket_text(text: &str) -> Result<Cow<'_, str>> {
-    Ok(match scan(text, WS_CONTAINERS)? {
+    Ok(match scan(text, WS_CONTAINERS, true)? {
         Some(normalized) => Cow::Owned(normalized),
         None => Cow::Borrowed(text),
     })
+}
+pub(crate) fn history_text(bytes: &[u8], depth: usize) -> Result<Cow<'_, str>> {
+    let text = byte_text(bytes)?;
+    scan(&text, depth, false)?;
+    Ok(text)
 }
 
 fn byte_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
@@ -142,15 +147,17 @@ struct Scanner<'a> {
     stack: Vec<Container>,
     max_depth: usize,
     normalized: Option<(String, usize)>,
+    normalize_nonfinite: bool,
 }
 
-fn scan(text: &str, max_depth: usize) -> Result<Option<String>> {
+fn scan(text: &str, max_depth: usize, normalize_nonfinite: bool) -> Result<Option<String>> {
     let mut scanner = Scanner {
         text,
         remaining: text.as_bytes(),
         stack: Vec::new(),
         max_depth,
         normalized: None,
+        normalize_nonfinite,
     };
     scanner.value()?;
     while let Some(container) = scanner.stack.last() {
@@ -299,6 +306,9 @@ impl Scanner<'_> {
     fn nonfinite(&mut self, literal: &[u8], replacement: &str) -> Result<()> {
         let start = self.text.len() - self.remaining.len();
         self.expect(literal)?;
+        if !self.normalize_nonfinite {
+            return Ok(());
+        }
         // RawValue accepts an overflowing float token. Finite protocol fields still reject it.
         let (out, last) = self.normalized.get_or_insert_with(|| (String::new(), 0));
         out.push_str(&self.text[*last..start]);

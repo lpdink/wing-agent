@@ -1,7 +1,10 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::boundary::model::CachePart;
+use crate::boundary::{
+    json::{history_literal, logical_key, surrogate_key_literal},
+    model::CachePart,
+};
 
 pub(super) fn part(label: String, value: &Value) -> CachePart {
     let canonical = python_json(value, true);
@@ -81,7 +84,9 @@ impl<'a> Frame<'a> {
 
     fn of(value: &'a Value, canonical: bool) -> Option<Self> {
         match value {
-            Value::Object(fields) => Some(Self::object(fields, canonical)),
+            Value::Object(fields) if history_literal(value).is_none() => {
+                Some(Self::object(fields, canonical))
+            }
             Value::Array(items) => Some(Self::Array(items.iter())),
             _ => None,
         }
@@ -117,7 +122,11 @@ fn write_tree(out: &mut String, root: Frame<'_>, canonical: bool) {
         }
         *first = false;
         if let Some(key) = key {
-            out.push_str(&serde_json::to_string(key).expect("JSON string"));
+            if let Some(raw) = surrogate_key_literal(key) {
+                out.push_str(raw);
+            } else {
+                out.push_str(&serde_json::to_string(logical_key(key)).expect("JSON string"));
+            }
             out.push_str(if canonical { ":" } else { ": " });
         }
         if let Some(frame) = Frame::of(value, canonical) {
@@ -130,7 +139,9 @@ fn write_tree(out: &mut String, root: Frame<'_>, canonical: bool) {
 }
 
 fn write_scalar(out: &mut String, value: &Value) {
-    if let Value::Number(number) = value
+    if let Some(raw) = history_literal(value) {
+        out.push_str(raw);
+    } else if let Value::Number(number) = value
         && let Some(number) = number.as_f64().filter(|_| number.is_f64())
     {
         let text = format!("{number:?}");
