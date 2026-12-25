@@ -69,6 +69,14 @@ pub trait HistoryLog: Send + Sync {
     /// Streams object records in disk order, with bounded read-ahead.
     async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>>;
 
+    async fn first_record_for_catalog(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Option<HistoryRecord>> {
+        use futures_util::StreamExt;
+        self.records(cancel).await?.next().await.transpose()
+    }
+
     /// Acknowledges the entire batch at the backend's commit boundary.
     async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
         self.append_records(

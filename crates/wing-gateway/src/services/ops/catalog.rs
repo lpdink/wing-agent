@@ -151,7 +151,7 @@ impl Source<'_> {
             }
         };
         let log = store.open_log(session, cancel).await?;
-        log.records(cancel.clone()).await?.next().await.transpose()
+        log.first_record_for_catalog(cancel.clone()).await
     }
 }
 

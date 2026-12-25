@@ -228,11 +228,11 @@ impl RecordCursor {
         }
     }
 
-    fn step(&mut self, limit: usize, depth: usize) -> Result<Vec<HistoryRecord>> {
+    fn step(&mut self, limit: usize, depth: usize, max_rows: usize) -> Result<Vec<HistoryRecord>> {
         self.snapshot.check_plain()?;
         let mut output = Vec::new();
         let mut budget = limit;
-        while budget > 0 && output.len() < 128 && !self.eof {
+        while budget > 0 && output.len() < max_rows && !self.eof {
             let available = self.snapshot.version.upper.map_or(budget, |upper| {
                 (upper - self.position).min(budget as u64) as usize
             });
@@ -278,13 +278,19 @@ pub(super) fn records(
     jobs: Arc<Jobs>,
     snapshot: Snapshot,
     cancel: CancellationToken,
+    for_catalog: bool,
 ) -> ResultStream<HistoryRecord> {
+    let (depth, max_rows) = if for_catalog {
+        (json::CATALOG_DEPTH, 1)
+    } else {
+        (json::REPLAY_DEPTH, 128)
+    };
     let cursor = Arc::new(Mutex::new(RecordCursor::new(snapshot)));
     Box::pin(async_stream::try_stream! {
         loop {
             let mut state = cursor.clone().lock_owned().await;
             let (items, eof) = jobs.run(&cancel, move || {
-                let items = state.step(STEP, json::REPLAY_DEPTH)?;
+                let items = state.step(STEP, depth, max_rows)?;
                 Ok((items, state.eof))
             }).await?;
             for item in items { yield item; }
@@ -304,7 +310,7 @@ pub(super) fn snapshot_title(
         if cancel.is_cancelled() || stop.is_cancelled() {
             return Err(cancelled());
         }
-        let rows = cursor.step(STEP, json::TITLE_DEPTH)?;
+        let rows = cursor.step(STEP, json::TITLE_DEPTH, 128)?;
         let has_text = rows.iter().any(|row| disk::first_title(row).is_some());
         let title = disk::title(rows.iter().map(|row| &**row));
         if has_text {

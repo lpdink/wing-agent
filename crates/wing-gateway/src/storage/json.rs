@@ -27,6 +27,7 @@ pub(super) fn check_depth(document: &Document) -> Result<()> {
 pub(super) const REPLAY_DEPTH: usize = 9_989;
 const CURRENT_FORK_DEPTH: usize = 9_987;
 pub(super) const TITLE_DEPTH: usize = 9_991;
+pub(super) const CATALOG_DEPTH: usize = 9_992;
 pub(super) const TRACE_DEPTH: usize = 9_997;
 const WRITE_DEPTH: usize = 9_997;
 

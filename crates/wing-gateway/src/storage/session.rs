@@ -1026,9 +1026,12 @@ fn check_sealed(sealed: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-#[async_trait]
-impl HistoryLog for Log {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>> {
+impl Log {
+    async fn capture_records(
+        &self,
+        cancel: CancellationToken,
+        for_catalog: bool,
+    ) -> Result<ResultStream<HistoryRecord>> {
         let cap = self.cap.clone();
         let scope = cap.clone();
         let (snapshot, memory_limit) = scope
@@ -1044,7 +1047,12 @@ impl HistoryLog for Log {
             })
             .await?;
         if let Some(snapshot) = snapshot {
-            return Ok(scan::records(self.cap.store.jobs.clone(), snapshot, cancel));
+            return Ok(scan::records(
+                self.cap.store.jobs.clone(),
+                snapshot,
+                cancel,
+                for_catalog,
+            ));
         }
         let cap = self.cap.clone();
         Ok(Box::pin(async_stream::try_stream! {
@@ -1056,6 +1064,24 @@ impl HistoryLog for Log {
                 offset = end;
             }
         }))
+    }
+}
+
+#[async_trait]
+impl HistoryLog for Log {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>> {
+        self.capture_records(cancel, false).await
+    }
+
+    async fn first_record_for_catalog(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Option<HistoryRecord>> {
+        self.capture_records(cancel, true)
+            .await?
+            .next()
+            .await
+            .transpose()
     }
 
     async fn append_records(
