@@ -133,7 +133,9 @@ pub struct SocketSubscription {
     pub events: ResultStream<SocketEvent>,
 }
 
-pub type ActivateSubscription = Box<dyn FnOnce() -> Option<PublicationTurn> + Send>;
+pub type SettleSubscription = Box<dyn FnOnce() + Send>;
+pub type ActivateSubscription =
+    Box<dyn FnOnce() -> (Option<PublicationTurn>, Option<SettleSubscription>) + Send>;
 
 /// Encoding is complete. Commit rechecks the connection and installs the ordered prefix and feed.
 pub type PreparedSessionBinding = Box<
@@ -141,7 +143,7 @@ pub type PreparedSessionBinding = Box<
 >;
 
 pub enum SessionBinding {
-    Bound,
+    Bound(Option<SettleSubscription>),
     Recycled,
 }
 
@@ -161,6 +163,7 @@ pub trait ConnectionRegistry: EventSink + 'static {
     fn admit_live_event(
         &self,
         _event: &Event,
+        _delivery: Option<&str>,
         recipients: &[(ConnectionKey, CancellationToken)],
     ) -> Result<Vec<Option<AdmittedSocketEvent>>> {
         Ok(recipients.iter().map(|_| None).collect())
@@ -198,8 +201,8 @@ pub trait ConnectionRegistry: EventSink + 'static {
                 EventSubscription { session_id, events },
                 initial,
             )?;
-            activate();
-            Ok(SessionBinding::Bound)
+            let (_, settle) = activate();
+            Ok(SessionBinding::Bound(settle))
         }))
     }
 

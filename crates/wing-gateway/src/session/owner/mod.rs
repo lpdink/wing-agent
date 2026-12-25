@@ -1290,7 +1290,8 @@ impl Sessions {
     async fn subscribe_session(
         &self,
         request: SessionSubscription,
-        socket: Option<(ConnectionKey, Option<stream::Route>)>,
+        socket: Option<(ConnectionKey, Option<stream::Route<live::Publication>>)>,
+        private_assistant: bool,
         cancel: CancellationToken,
     ) -> Result<(SocketSubscription, ActivateSubscription)> {
         projection::validate_kinds(request.kinds.as_ref())?;
@@ -1299,11 +1300,7 @@ impl Sessions {
             let (socket, route) = socket.map_or((None, None), |(key, route)| {
                 (Some(live::SocketFilter::new(key)), route)
             });
-            let activate: ActivateSubscription = {
-                let bus = live.bus.clone();
-                let socket = socket.clone();
-                Box::new(move || socket.and_then(|socket| bus.subscribers.activate_socket(&socket)))
-            };
+            let binding = socket.clone();
             let (cut, agent, stream) = {
                 let state = live.state.lock().unwrap();
                 if state.closing {
@@ -1330,24 +1327,34 @@ impl Sessions {
             let session_id = live.id().to_owned();
             let id = session_id.clone();
             let replay = request.replay;
-            let (events, mut replayed) = projection::run(&cancel, move |token| {
+            let (events, mut replayed, eligibility) = projection::run(&cancel, move |token| {
                 let events = cut.initial(&id, &agent, replay, token)?;
                 let replayed = events
                     .iter()
                     .find(|event| event.kind == "sync_session")
                     .map(projection::replayed_facts)
                     .unwrap_or_default();
-                Ok((events, replayed))
+                let eligibility = stream::ReplayEligibility::capture(
+                    events.first().filter(|event| event.kind == "sync_session"),
+                    private_assistant,
+                );
+                Ok((events, replayed, eligibility))
             })
             .await?;
             if cancel.is_cancelled() {
                 return Err(error(ErrorKind::Cancelled, "subscription cancelled"));
             }
+            let bus = live.bus.clone();
+            let activate: ActivateSubscription = Box::new(move || {
+                binding.map_or((None, None), |binding| {
+                    bus.subscribers.activate_socket(&binding, eligibility)
+                })
+            });
             use futures_util::{StreamExt, future::ready};
             let stream = stream.then(move |item| {
                 let cancel = cancel.clone();
                 async move {
-                    let (item, turn, admitted) = item?;
+                    let (item, turn, admitted, replay_update) = item?;
                     let projected = match item {
                         Delivery::Event(event) => {
                             if matches!(
@@ -1355,12 +1362,16 @@ impl Sessions {
                                 "sync_session" | "session_history_refreshed"
                             ) {
                                 projection::run(&cancel, move |_| {
+                                    let admitted = match replay_update {
+                                        Some(refresh) => refresh.settle(&event)?,
+                                        None => admitted,
+                                    };
                                     let facts = projection::replayed_facts(&event);
-                                    Ok((event, Some(facts)))
+                                    Ok((event, Some(facts), admitted))
                                 })
                                 .await
                             } else {
-                                Ok((event, None))
+                                Ok((event, None, admitted))
                             }
                         }
                         Delivery::Refresh(refresh) => {
@@ -1376,17 +1387,21 @@ impl Sessions {
                                 .await?
                                 .clone();
                             projection::run(&cancel, move |_| {
+                                let admitted = match replay_update {
+                                    Some(refresh) => refresh.settle(&frame)?,
+                                    None => admitted,
+                                };
                                 let facts = matches!(
                                     frame.kind.as_str(),
                                     "sync_session" | "session_history_refreshed"
                                 )
                                 .then(|| projection::replayed_facts(&frame));
-                                Ok(((*frame).clone(), facts))
+                                Ok(((*frame).clone(), facts, admitted))
                             })
                             .await
                         }
                     };
-                    projected.map(|(event, facts)| (event, facts, turn, admitted))
+                    projected.map(|(event, facts, admitted)| (event, facts, turn, admitted))
                 }
             });
             let stream = stream.filter_map(move |item| {
@@ -1703,7 +1718,7 @@ impl SessionPort for Sessions {
         request: SessionSubscription,
         cancel: CancellationToken,
     ) -> Result<EventSubscription> {
-        self.subscribe_session(request, None, cancel)
+        self.subscribe_session(request, None, false, cancel)
             .await
             .map(|(subscription, _)| {
                 use futures_util::StreamExt;

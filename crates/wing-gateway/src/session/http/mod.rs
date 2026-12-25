@@ -13,7 +13,7 @@ use crate::boundary::{CancellationToken, event::ConnectionRegistry};
 mod binding;
 mod dto;
 mod list;
-mod replay;
+pub(crate) mod replay;
 mod routes;
 mod wire;
 

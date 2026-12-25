@@ -19,7 +19,10 @@ use crate::boundary::{
     agent::{
         Agent, AgentSettings, SteerBatch, SteerDisposition, TurnInbox, TurnInput, TurnOutcome,
     },
-    event::{Audience, ConnectionKey, ConnectionRegistry, DeliveryFence, Event, EventSink},
+    event::{
+        Audience, ConnectionKey, ConnectionRegistry, DeliveryFence, Event, EventSink,
+        SettleSubscription,
+    },
     message::{InboundMessage, MessageSender},
     services::{WakeEvents, WakeSessionState},
     session::SessionStatus,
@@ -947,7 +950,15 @@ impl Publication {
         Self::Event(event, inline)
     }
 
-    fn kind(&self) -> &str {
+    pub(super) fn event(&self) -> Option<(&Event, Option<&str>)> {
+        match self {
+            Self::Event(event, _) => Some((event, None)),
+            Self::Fenced(event, _, delivery) => Some((event, Some(delivery))),
+            Self::Refresh(_) => None,
+        }
+    }
+
+    pub(super) fn kind(&self) -> &str {
         match self {
             Self::Event(event, _) | Self::Fenced(event, _, _) => &event.kind,
             Self::Refresh(refresh) => &refresh.event.kind,
@@ -1014,6 +1025,21 @@ pub(super) fn changed(hub: &ListHub, id: &str) {
 impl Bus {
     pub(super) fn send(&self, audience: &Audience, event: Event) {
         self.send_shared(audience, Arc::new(event));
+    }
+
+    fn select_report(&self, event: Arc<Event>) -> Option<SettleSubscription> {
+        if !self.has_recipient(&Audience::Session, &event.kind) {
+            self.unobserved(&event.kind);
+            return None;
+        }
+        let kind = event.kind.clone();
+        let started = Instant::now();
+        let raw = Arc::new(Publication::shared(event));
+        let selected = self.subscribers.select_live(&raw, |filter| {
+            Self::accepts(filter, &Audience::Session, &kind)
+        });
+        self.observe_publication(&kind, started);
+        selected.into_work(raw)
     }
 
     fn send_shared(&self, audience: &Audience, event: Arc<Event>) {
@@ -1129,23 +1155,29 @@ fn json_string_bytes(text: &str) -> usize {
     })
 }
 
+#[derive(Default)]
+pub(super) struct AsideTerminal {
+    pub(super) fence: Option<DeliveryFence>,
+    pub(super) settle: Option<SettleSubscription>,
+}
+
 pub(super) struct AsideEvents {
     bus: Arc<Bus>,
-    connections: Arc<dyn ConnectionRegistry>,
-    fence: Mutex<Option<DeliveryFence>>,
+    connections: Option<Arc<dyn ConnectionRegistry>>,
+    terminal: Mutex<AsideTerminal>,
 }
 
 impl AsideEvents {
-    pub(super) fn new(bus: Arc<Bus>, connections: Arc<dyn ConnectionRegistry>) -> Self {
+    pub(super) fn new(bus: Arc<Bus>, connections: Option<Arc<dyn ConnectionRegistry>>) -> Self {
         Self {
             bus,
             connections,
-            fence: Mutex::default(),
+            terminal: Mutex::default(),
         }
     }
 
-    pub(super) fn take_fence(&self) -> Option<DeliveryFence> {
-        self.fence.lock().unwrap().take()
+    pub(super) fn take_terminal(&self) -> AsideTerminal {
+        std::mem::take(&mut *self.terminal.lock().unwrap())
     }
 }
 
@@ -1155,54 +1187,48 @@ impl EventSink for AsideEvents {
             return self.bus.publish(audience, event);
         }
         let request_id = event.request_id.clone();
-        let fence = match self
+        let session_id = self.bus.id.clone();
+        let mut terminal = self
             .bus
-            .publish_event(audience, event, Some(&*self.connections))
-        {
-            Ok(Some(fence)) => {
-                let session_id = self.bus.id.clone();
-                let receipt: DeliveryFence = Box::pin(async move {
-                    if let Err(err) = fence.await {
-                        tracing::warn!(%session_id, %request_id, %err, "Aside terminal delivery failed");
-                    }
-                    Ok(())
-                });
-                Some(receipt)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                tracing::warn!(session_id = %self.bus.id, %request_id, %err, "Aside terminal receipt unavailable");
-                None
-            }
-        };
-        *self.fence.lock().unwrap() = fence;
+            .publish_event(audience, event, self.connections.as_deref())?;
+        if let Some(fence) = terminal.fence.take() {
+            terminal.fence = Some(Box::pin(async move {
+                if let Err(err) = fence.await {
+                    tracing::warn!(%session_id, %request_id, %err, "Aside terminal delivery failed");
+                }
+                Ok(())
+            }));
+        }
+        *self.terminal.lock().unwrap() = terminal;
         Ok(())
     }
 }
 
 thread_local! {
-    static NATIVE_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static NATIVE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-async fn run_native_turn<T: Send + 'static>(
+pub(super) async fn run_native_owner<T: Send + 'static>(
+    name: &'static str,
+    operation: &'static str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
     let (reply, result) = oneshot::channel();
     std::thread::Builder::new()
-        .name("wing-owner-turn".into())
+        .name(name.into())
         .spawn(move || {
             let _ = reply.send(work());
         })
         .map_err(|source| crate::boundary::GatewayError {
             kind: ErrorKind::Unavailable,
-            detail: format!("could not start session turn worker: {source}"),
+            detail: format!("could not start session {operation} worker: {source}"),
             source: Some(source.into()),
         })?;
     result
         .await
         .map_err(|source| crate::boundary::GatewayError {
             kind: ErrorKind::Internal,
-            detail: "session turn worker stopped".into(),
+            detail: format!("session {operation} worker stopped"),
             source: Some(source.into()),
         })
 }
@@ -1219,7 +1245,7 @@ impl Bus {
         audience: Audience,
         mut event: Event,
         connections: Option<&dyn ConnectionRegistry>,
-    ) -> Result<Option<DeliveryFence>> {
+    ) -> Result<AsideTerminal> {
         event.session_id = Some(self.id.clone());
         let event = Arc::new(event);
         let mut ask_epoch = (event.kind == "ask").then(|| self.ask_epoch.lock().unwrap());
@@ -1228,7 +1254,7 @@ impl Bus {
         if event.kind == "session_history_refreshed" && event.fields.is_empty() {
             state.clear_stream();
             self.refresh(&audience, &state, Arc::unwrap_or_clone(event));
-            return Ok(None);
+            return Ok(AsideTerminal::default());
         }
         let status = state.status();
         if let Some(epoch) = ask_epoch.as_mut() {
@@ -1358,42 +1384,42 @@ impl Bus {
             ops.observe_agent_event(&event, durable);
         }
         if event.kind == "llm_call_finished" {
-            return Ok(None);
+            return Ok(AsideTerminal::default());
         }
         if !self.has_recipient(&audience, &event.kind) {
             self.unobserved(&event.kind);
-            return Ok(None);
+            return Ok(AsideTerminal::default());
         }
-        if let Some(connections) = connections {
+        if event.kind == "aside_done" {
             let inline = inline_clone(&event);
             let event = Arc::unwrap_or_clone(event);
             let kind = event.kind.clone();
             let started = Instant::now();
-            let fence = self
-                .subscribers
-                .publish_aside(event, inline, connections, |filter| {
-                    Self::accepts(filter, &audience, &kind)
-                });
+            let (fence, settle) =
+                self.subscribers
+                    .publish_aside(event, inline, connections, |filter| {
+                        Self::accepts(filter, &audience, &kind)
+                    });
             self.observe_publication(&kind, started);
-            fence
-        } else if NATIVE_TURN.get()
-            && event.uuid.is_none()
-            && matches!(
-                event.kind.as_str(),
-                "text" | "reasoning" | "tool_call_stream"
-            )
-        {
-            let started = Instant::now();
-            let pending = self.subscribers.select_live(&event, |filter| {
-                Self::accepts(filter, &audience, &event.kind)
+            let fence = fence.unwrap_or_else(|err| {
+                tracing::warn!(session_id = %self.id, %err, "Aside terminal receipt unavailable");
+                None
             });
+            Ok(AsideTerminal { fence, settle })
+        } else if NATIVE_PUBLICATION.get() && event.kind != "ask" {
+            let started = Instant::now();
+            let pending = self
+                .subscribers
+                .select_live(&Arc::new(Publication::shared(event.clone())), |filter| {
+                    Self::accepts(filter, &audience, &event.kind)
+                });
             drop(state);
-            pending.settle(&event);
+            pending.settle(&event, None);
             self.observe_publication(&event.kind, started);
-            Ok(None)
+            Ok(AsideTerminal::default())
         } else {
             self.send_prepared(&audience, Publication::shared(event));
-            Ok(None)
+            Ok(AsideTerminal::default())
         }
     }
 }
@@ -1639,55 +1665,76 @@ impl Live {
             let live = self.clone();
             let span = crate::services::ops::session_span(self.id(), Some(&request_id));
             let runtime = tokio::runtime::Handle::current();
+            let owner = core.upgrade();
+            let turn_owner = owner.clone();
+            let rid = request_id.clone();
             // The synchronous event sink runs on this turn's native thread, with no shared CPU queue.
-            let run = run_native_turn(move || {
-                let agent = writer.as_mut().unwrap();
-                let outcome = runtime.block_on(
-                    std::panic::AssertUnwindSafe(super::native::with_owner(&live, async {
-                        let settings = {
-                            let mut state = live.state.lock().unwrap();
-                            std::mem::take(&mut state.apply_permission)
-                                .then(|| state.settings.clone())
-                        };
-                        if let Some(settings) = settings {
-                            if let Err(err) = agent.configure(settings, &cancel).await {
-                                live.state.lock().unwrap().apply_permission = true;
-                                return Err(err);
+            let run = run_native_owner("wing-owner-turn", "turn", move || {
+                runtime.block_on(async {
+                    let agent = writer.as_mut().unwrap();
+                    let outcome =
+                        std::panic::AssertUnwindSafe(super::native::with_owner(&live, async {
+                            let settings = {
+                                let mut state = live.state.lock().unwrap();
+                                std::mem::take(&mut state.apply_permission)
+                                    .then(|| state.settings.clone())
+                            };
+                            if let Some(settings) = settings {
+                                if let Err(err) = agent.configure(settings, &cancel).await {
+                                    live.state.lock().unwrap().apply_permission = true;
+                                    return Err(err);
+                                }
+                                live.control.lock().unwrap().port = agent.control();
                             }
-                            live.control.lock().unwrap().port = agent.control();
-                        }
-                        drop(settings_gate);
-                        NATIVE_TURN.set(true);
-                        agent.run_turn(input, cancel).await
-                    }))
-                    .catch_unwind()
-                    .instrument(span),
-                );
-                let outcome = outcome.unwrap_or_else(|_| {
-                    live.state.lock().unwrap().fenced = true;
-                    tracing::error!(session_id = live.id(), "agent worker panicked");
-                    Err(error(
-                        ErrorKind::Internal,
-                        "the session agent stopped unexpectedly",
-                    ))
-                });
-                (writer, outcome)
+                            drop(settings_gate);
+                            NATIVE_PUBLICATION.set(true);
+                            agent.run_turn(input, cancel).await
+                        }))
+                        .catch_unwind()
+                        .instrument(span)
+                        .await;
+                    let outcome = outcome.unwrap_or_else(|_| {
+                        live.state.lock().unwrap().fenced = true;
+                        tracing::error!(session_id = live.id(), "agent worker panicked");
+                        Err(error(
+                            ErrorKind::Internal,
+                            "the session agent stopped unexpectedly",
+                        ))
+                    });
+                    live.install_prepared_resources(agent.as_mut()).await;
+                    live.mark_finishing();
+                    drop(writer);
+                    let mut reports = Vec::new();
+                    let signal = live
+                        .finish_turn(&rid, outcome, turn_owner.as_deref(), &mut reports)
+                        .await;
+                    for report in reports {
+                        report();
+                    }
+                    signal
+                })
             })
             .await;
-            let (mut agent_guard, outcome) = match run {
-                Ok(result) => result,
-                Err(error) => (self.agent.clone().lock_owned().await, Err(error)),
+            let signal = match run {
+                Ok(signal) => signal,
+                Err(error) => {
+                    self.mark_finishing();
+                    let mut reports = Vec::new();
+                    let signal = self
+                        .finish_turn(&request_id, Err(error), owner.as_deref(), &mut reports)
+                        .await;
+                    if !reports.is_empty() {
+                        let _ = super::projection::settle(move || {
+                            for report in reports {
+                                report();
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    signal
+                }
             };
-            let agent = agent_guard.as_mut().unwrap();
-            self.install_prepared_resources(agent.as_mut()).await;
-            if let Some(active) = &mut self.state.lock().unwrap().active {
-                active.finishing = true;
-            }
-            drop(agent_guard);
-            let owner = core.upgrade();
-            let signal = self
-                .finish_turn(&request_id, outcome, owner.as_deref())
-                .await;
             finished.cancel();
             if let Some(handoff) = signal
                 && let Err(rejected) = self.bus.wake.send(handoff)
@@ -1897,11 +1944,18 @@ impl Live {
         result
     }
 
+    fn mark_finishing(&self) {
+        if let Some(active) = &mut self.state.lock().unwrap().active {
+            active.finishing = true;
+        }
+    }
+
     async fn finish_turn(
         self: &Arc<Self>,
         request: &str,
         mut outcome: Result<TurnOutcome>,
         core: Option<&super::Core>,
+        reports: &mut Vec<SettleSubscription>,
     ) -> Option<WakeHandoff> {
         let mut gate = self.gate.serial.lock().await;
         let asides = {
@@ -2027,21 +2081,31 @@ impl Live {
                         .failed_turn(
                             request,
                             "agent settled without a committed turn_result".into(),
+                            reports,
                         )
                         .await;
                 };
                 match terminals::settled(self.id(), request, &record, fields) {
-                    Ok((result, report)) => self.settle_result(result, report).await,
-                    Err(err) => self.report_failed_turn(request, err.detail, false).await,
+                    Ok((result, report)) => self.settle_result(result, report, reports).await,
+                    Err(err) => {
+                        self.report_failed_turn(request, err.detail, false, reports)
+                            .await
+                    }
                 }
             }
-            Err(err) => self.failed_turn(request, err.to_string()).await,
+            Err(err) => self.failed_turn(request, err.to_string(), reports).await,
             Ok(TurnOutcome::Interrupted) => unreachable!(),
         }
     }
 
-    async fn failed_turn(&self, request: &str, detail: String) -> Option<WakeHandoff> {
-        self.report_failed_turn(request, detail, true).await
+    async fn failed_turn(
+        &self,
+        request: &str,
+        detail: String,
+        reports: &mut Vec<SettleSubscription>,
+    ) -> Option<WakeHandoff> {
+        self.report_failed_turn(request, detail, true, reports)
+            .await
     }
 
     async fn report_failed_turn(
@@ -2049,6 +2113,7 @@ impl Live {
         request: &str,
         detail: String,
         persist: bool,
+        reports: &mut Vec<SettleSubscription>,
     ) -> Option<WakeHandoff> {
         let mut report = event(
             self.id(),
@@ -2065,11 +2130,17 @@ impl Live {
         self.settle_result(
             report,
             Some(terminals::error_event(self.id(), request, detail)),
+            reports,
         )
         .await
     }
 
-    async fn settle_result(&self, result: Event, mut report: Option<Event>) -> Option<WakeHandoff> {
+    async fn settle_result(
+        &self,
+        result: Event,
+        mut report: Option<Event>,
+        reports: &mut Vec<SettleSubscription>,
+    ) -> Option<WakeHandoff> {
         if let Some(event) = &mut report {
             let _ = self.persist_report(event).await;
         }
@@ -2136,14 +2207,16 @@ impl Live {
         }
         let (late, interrupted) = self.complete_state(wake_eligible);
         self.report_dropped(&result.request_id, late.clone());
-        self.bus.send_shared(&Audience::Session, result.clone());
-        if let Some(report) = report {
-            self.bus.send(&Audience::Session, report);
+        for event in std::iter::once(result.clone()).chain(
+            [report, settlement_error, Some(done)]
+                .into_iter()
+                .flatten()
+                .map(Arc::new),
+        ) {
+            if let Some(settle) = self.bus.select_report(event) {
+                reports.push(settle);
+            }
         }
-        if let Some(error) = settlement_error {
-            self.bus.send(&Audience::Session, error);
-        }
-        self.bus.send(&Audience::Session, done);
         if let Some(report) = interrupted.as_ref() {
             self.confirm_interruption(&result.request_id, late, report)
                 .await;

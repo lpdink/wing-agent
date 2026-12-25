@@ -151,7 +151,7 @@ pub(super) async fn subscribe(
         biased;
         () = request.token.cancelled() => return Err(HttpError::new(StatusCode::SERVICE_UNAVAILABLE, "request cancelled")),
         () = stream_cancel.cancelled() => return Err(subscription_cancelled(&connection.closed)),
-        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.clone(), stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
+        result = state.sessions.subscribe_socket(subscription, connection.key.clone(), state.connections.clone(), private_assistant, stream_cancel.clone()) => result.map_err(HttpError::missing_session)?,
     };
     let mut initial = Vec::with_capacity(if replay { 3 } else { 2 });
     for expected in [
@@ -254,6 +254,7 @@ pub(super) async fn subscribe(
         drop(guard);
         if let Some(error) = failure { yield Err(error); }
     });
+    let mut settle = None;
     if !change.apply(&session_id, true, || {
         if request.token.is_cancelled() {
             return Err(HttpError::new(
@@ -261,10 +262,17 @@ pub(super) async fn subscribe(
                 "request cancelled",
             ));
         }
-        prepared(events, activate).map_err(HttpError::connection)?;
+        if let crate::boundary::event::SessionBinding::Bound(work) =
+            prepared(events, activate).map_err(HttpError::connection)?
+        {
+            settle = work;
+        }
         Ok(())
     })? {
         return Err(subscription_cancelled(&connection.closed));
+    }
+    if let Some(settle) = settle {
+        wire::offload(&request.jobs, settle).await?;
     }
     Ok(ok())
 }

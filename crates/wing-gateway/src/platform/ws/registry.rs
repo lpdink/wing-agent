@@ -256,7 +256,7 @@ impl Registry {
                 events,
             },
             batch,
-            Box::new(|| None),
+            Box::new(|| (None, None)),
         )
         .map(drop)
     }
@@ -337,7 +337,7 @@ impl Registry {
             events,
             initial,
         })?;
-        let turn = activate();
+        let (turn, settle) = activate();
         let feeds = bindings.sessions.entry(session_id).or_default();
         let batch = if turn.is_none() {
             for (_, previous) in feeds.drain(..) {
@@ -355,7 +355,7 @@ impl Registry {
         };
         feeds.push((generation, cancel));
         let _ = start.send((turn, batch));
-        Ok(SessionBinding::Bound)
+        Ok(SessionBinding::Bound(settle))
     }
 
     /// Public list unsubscribe semantics. Exact unbind is reserved for internal cleanup.
@@ -564,6 +564,7 @@ impl ConnectionRegistry for Registry {
     fn admit_live_event(
         &self,
         event: &Event,
+        delivery: Option<&str>,
         recipients: &[(ConnectionKey, CancellationToken)],
     ) -> Result<Vec<Option<AdmittedSocketEvent>>> {
         let active: Vec<_> = recipients
@@ -584,7 +585,9 @@ impl ConnectionRegistry for Registry {
             .zip(recipients)
             .map(|(client, (_, cancel))| {
                 let client = client?;
-                let write = client.reserve_event(cancel, frames.clone(), None).ok()?;
+                let write = client
+                    .reserve_event(cancel, frames.clone(), delivery)
+                    .ok()?;
                 let cancel = cancel.clone();
                 let admitted: AdmittedSocketEvent = Box::new(move || client.admit(&cancel, write));
                 Some(admitted)

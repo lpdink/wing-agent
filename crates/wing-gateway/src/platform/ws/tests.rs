@@ -1608,7 +1608,7 @@ async fn invalid_initial_events_fail_and_initial_backlog_recycles_the_accepted_p
             .prepare_session_binding(key.clone(), "session".into(), initial)
             .unwrap()(
             Box::pin(subscription().events.map(|item| item.map(Into::into))),
-            Box::new(|| None)
+            Box::new(|| (None, None))
         ),
         Ok(crate::boundary::event::SessionBinding::Recycled)
     ));

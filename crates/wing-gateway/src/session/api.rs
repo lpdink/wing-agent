@@ -92,6 +92,7 @@ pub trait SessionHttp: SessionPort {
         request: SessionSubscription,
         _key: ConnectionKey,
         _registry: Arc<dyn ConnectionRegistry>,
+        _private_assistant: bool,
         cancel: CancellationToken,
     ) -> Result<(SocketSubscription, ActivateSubscription)> {
         let subscription = self.subscribe(request, cancel).await?;
@@ -101,7 +102,7 @@ pub trait SessionHttp: SessionPort {
                 session_id: subscription.session_id,
                 events,
             },
-            Box::new(|| None),
+            Box::new(|| (None, None)),
         ))
     }
 
