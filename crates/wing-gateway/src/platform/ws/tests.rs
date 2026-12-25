@@ -875,7 +875,19 @@ async fn real_slow_consumer_is_dropped_independently() {
     assert_eq!(value(&mut healthy).await["content"], "healthy");
     timeout(WAIT, slow.closed.cancelled()).await.unwrap();
     assert_eq!(gateway.registry.metrics().backlog_exceeded, 1);
-    assert_abandoned_frame(&mut slow_peer).await;
+    let first = value(&mut slow_peer).await;
+    assert_eq!(first["type"], "_chunk");
+    assert_eq!(first["index"], 0);
+    assert_eq!(first["count"], 2);
+    let plain = wire::encode_text(&Payload::Event(record(
+        "text",
+        None,
+        "a".repeat(12 * 1024 * 1024),
+    )))
+    .unwrap();
+    let fragment = first["data"].as_str().unwrap();
+    assert!(fragment.len() > 7 * 1024 * 1024 && plain.starts_with(fragment));
+    assert_backlog_close(&mut slow_peer).await;
     gateway.end().await;
 }
 
@@ -2795,7 +2807,8 @@ async fn real_tcp_accepts_exact_event_bytes_and_recycles_one_byte_over() {
             assert!(!target.closed.is_cancelled());
         } else {
             assert_eq!(final_result.unwrap_err().kind, ErrorKind::Overloaded);
-            assert_abandoned_frame(&mut peer).await;
+            assert_eq!(value(&mut peer).await["content"], bulk.fields["content"]);
+            assert_backlog_close(&mut peer).await;
         }
         drop(peer);
         timeout(WAIT, target.closed.cancelled()).await.unwrap();
@@ -2861,12 +2874,7 @@ async fn a_started_event_can_finish_before_backlog_close_without_flushing_the_qu
         value(&mut slow).await["content"].as_str(),
         Some(text.as_str())
     );
-    let Message::Close(Some(close)) = next(&mut slow).await else {
-        panic!("expected Close after the started frame");
-    };
-    assert_eq!(u16::from(close.code), 1013);
-    assert_eq!(close.reason, "slow consumer");
-    slow.flush().await.unwrap();
+    assert_backlog_close(&mut slow).await;
     timeout(WAIT, terminated.cancelled()).await.unwrap();
     let (mut fresh, _) = gateway.peer("?client_id=backlog-partial", "user").await;
     assert_ne!(
@@ -2875,6 +2883,15 @@ async fn a_started_event_can_finish_before_backlog_close_without_flushing_the_qu
     );
     fresh.close(None).await.unwrap();
     gateway.end().await;
+}
+
+async fn assert_backlog_close(peer: &mut Peer) {
+    let Message::Close(Some(close)) = next(peer).await else {
+        panic!("expected Close after the started frame");
+    };
+    assert_eq!(u16::from(close.code), 1013);
+    assert_eq!(close.reason, "slow consumer");
+    peer.flush().await.unwrap();
 }
 
 #[tokio::test]
