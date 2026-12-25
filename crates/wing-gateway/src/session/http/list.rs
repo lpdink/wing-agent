@@ -156,11 +156,12 @@ pub(super) async fn list(
     OriginalUri(uri): OriginalUri,
 ) -> HttpResult {
     let filter = dto::list_filter(&uri)?;
-    let rows = state
-        .sessions
-        .list(filter, &request.token)
-        .await
-        .map_err(HttpError::list_read)?;
+    let sessions = state.sessions.clone();
+    let rows = crate::platform::default_executor::run(&request.token, move |active| async move {
+        sessions.list(filter, &active).await
+    })
+    .await
+    .map_err(HttpError::list_read)?;
     #[derive(Serialize)]
     struct OrdinaryList {
         sessions: Vec<Document>,
@@ -195,12 +196,17 @@ pub(super) async fn subscribe(
     let cancel = reservation.scan.cancel.clone();
     let guard = cancel.clone().drop_guard();
     let generation = body.generation;
+    let sessions = state.sessions.clone();
+    let watch = cancel.clone();
+    let snapshot = crate::platform::default_executor::run(&cancel, move |_| async move {
+        sessions.watch_list(watch).await
+    });
     let SessionListWatch { rows, changes } = tokio::select! {
         biased;
         () = request.token.cancelled() => return Err(HttpError::invalidated()),
         () = cancel.cancelled() => return Err(HttpError::invalidated()),
         () = reservation.scan.reset.cancelled() => return Err(HttpError::invalidated()),
-        result = state.sessions.watch_list(cancel.clone()) => result.map_err(HttpError::list_read)?,
+        result = snapshot => result.map_err(HttpError::list_read)?,
     };
     let prepare = wire::offload(&request.jobs, move || {
         #[derive(Serialize)]

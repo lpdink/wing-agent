@@ -277,10 +277,11 @@ impl Actor {
         } {
             match work {
                 Work::Configure(request) => {
+                    let stop = self.stop.clone();
                     let result = match request.source {
                         ReconcileSource::Explicit(settings) => {
                             self.settings.clone_from(&settings);
-                            self.reconcile(settings).await
+                            self.reconcile(settings, &stop).await
                         }
                         ReconcileSource::Published(generation) => {
                             match self
@@ -290,7 +291,7 @@ impl Actor {
                                 .and_then(|published| published())
                             {
                                 Ok(current) if generation == current.generation => {
-                                    self.reconcile(current.settings).await
+                                    self.reconcile(current.settings, &stop).await
                                 }
                                 Ok(_) => Ok(()),
                                 Err(error) => Err(error),
@@ -299,13 +300,25 @@ impl Actor {
                     };
                     let _ = request.reply.send(result);
                 }
-                Work::Refresh(reply) if !reply.is_closed() => {
+                Work::Refresh(mut reply) if !reply.is_closed() => {
                     let settings = self.published.as_ref().map_or_else(
                         || Ok(self.settings.clone()),
                         |published| published().map(|current| current.settings),
                     );
                     let result = match settings {
-                        Ok(settings) => self.reconcile(settings).await,
+                        Ok(settings) => {
+                            let waiting = self.stop.child_token();
+                            let reconcile = self.reconcile(settings, &waiting);
+                            tokio::pin!(reconcile);
+                            tokio::select! {
+                                biased;
+                                () = reply.closed() => {
+                                    waiting.cancel();
+                                    reconcile.await
+                                }
+                                result = &mut reconcile => result,
+                            }
+                        }
                         Err(error) => Err(error),
                     };
                     let result = result.map(|()| {
@@ -324,20 +337,22 @@ impl Actor {
         join_workers(std::mem::take(&mut self.workers).into_values().collect()).await;
     }
 
-    async fn reconcile(&mut self, settings: Option<Arc<Settings>>) -> boundary::Result<()> {
+    async fn reconcile(
+        &mut self,
+        settings: Option<Arc<Settings>>,
+        cancel: &CancellationToken,
+    ) -> boundary::Result<()> {
         let mut desired = Vec::new();
         let mut interval = Duration::ZERO;
         if let Some(settings) = settings {
             interval = settings.interval();
             let config = self.ssh_config.clone();
-            let cancel = self.stop.child_token();
-            let scan_stop = cancel.clone();
-            let scan = tokio::task::spawn_blocking(move || {
-                discovery::discover(config.as_deref(), &settings, &scan_stop)
-            });
-            desired = finish_discovery(scan, &self.stop, &cancel).await?;
+            desired = run_discovery(cancel, move |active| {
+                discovery::discover(config.as_deref(), &settings, &active)
+            })
+            .await?;
         }
-        if self.stop.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(closing());
         }
         let mut previous = std::mem::take(&mut self.workers);
@@ -381,23 +396,22 @@ impl Actor {
     }
 }
 
-async fn finish_discovery(
-    mut job: JoinHandle<io::Result<Vec<HostSpec>>>,
+async fn run_discovery(
     stop: &CancellationToken,
-    scan: &CancellationToken,
+    discover: impl FnOnce(CancellationToken) -> io::Result<Vec<HostSpec>> + Send + 'static,
 ) -> boundary::Result<Vec<HostSpec>> {
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => (),
-        result = &mut job => return result
-            .map_err(|error| GatewayError::new(ErrorKind::Internal, format!("Fleet discovery stopped: {error}")))?
-            .map_err(|error| GatewayError::new(ErrorKind::Unavailable, format!("Fleet discovery failed: {error}"))),
+    let result = crate::platform::default_executor::blocking(stop, move |active| {
+        discover(active).map_err(|error| GatewayError {
+            kind: ErrorKind::Unavailable,
+            detail: format!("Fleet discovery failed: {error}"),
+            source: Some(error.into()),
+        })
+    })
+    .await;
+    if stop.is_cancelled() {
+        return Err(closing());
     }
-    scan.cancel();
-    if let Err(error) = job.await {
-        tracing::error!(%error, "Could not join cancelled Fleet discovery");
-    }
-    Err(closing())
+    result
 }
 
 async fn join_workers(workers: Vec<Worker>) {

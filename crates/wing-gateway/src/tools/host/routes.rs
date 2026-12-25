@@ -768,11 +768,11 @@ async fn upload_file(
     if data.len() as u64 > limit {
         return Err(size_error(data.len() as u64, limit, "file", "files"));
     }
-    let file = initial
-        .files
-        .write_file(&name, data, &cancel)
-        .await
-        .map_err(upload_write_error)?;
+    let file = crate::platform::default_executor::run(&cancel, move |active| async move {
+        initial.files.write_file(&name, data, &active).await
+    })
+    .await
+    .map_err(upload_write_error)?;
     Ok(Json(
         json!({"ok": true, "file": {"name": file.name, "path": file.path, "bytes": file.bytes}}),
     ))

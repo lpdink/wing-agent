@@ -498,21 +498,17 @@ impl State {
         T: Send + 'static,
     {
         check_cancel(cancel)?;
-        let span = tracing::Span::current();
-        let active = cancel.clone();
-        let mut job = self.tasks.spawn_blocking(move || {
-            span.in_scope(|| {
-                check_cancel(&active)?;
-                work()
-            })
+        let tracked = self.tasks.token();
+        let job = crate::platform::default_executor::blocking(cancel, move |active| {
+            let _tracked = tracked;
+            Ok(check_cancel(&active)
+                .map_err(Into::into)
+                .and_then(|()| work()))
         });
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                job.abort();
-                Err(cancelled().into())
-            }
-            result = &mut job => result.map_err(blocking_failure)?,
+            () = cancel.cancelled() => Err(cancelled().into()),
+            result = job => result?,
         }
     }
 }

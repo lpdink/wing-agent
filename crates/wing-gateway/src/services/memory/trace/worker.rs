@@ -11,7 +11,7 @@ use crate::boundary::{
 };
 
 use super::{
-    Counts, Cursor, Point, blocking,
+    Counts, Cursor, Point,
     projection::{Output, Projection},
     store,
 };
@@ -230,7 +230,7 @@ impl Worker {
             let cursor = self.store.load(id.clone(), cancel).await?;
             outcome.paused = Some((cursor.paused, cursor.paused));
             *loaded = Some(cursor.clone());
-            let Some(mut reader) = self.source.open_reader(id, cancel).await? else {
+            let Some(mut reader) = self.open_reader(id, cancel).await? else {
                 if (cursor.point.offset > 0 || cursor.pending.offset > 0)
                     && !(cursor.paused
                         && cursor.rejected_version.as_deref().is_none_or(str::is_empty))
@@ -290,6 +290,7 @@ impl Worker {
         }
         rejected.clone_from(&work.reader.version().key);
         if work.batch.is_none() {
+            let lease = platform::default_executor::borrow(cancel).await?;
             let lines = read(&mut *work.reader, cancel).await?;
             let version = work.reader.version();
             let frozen = version.compressed || version.key.starts_with("0:1:");
@@ -298,7 +299,7 @@ impl Worker {
                 .take()
                 .expect("projection available until read");
             let token = cancel.clone();
-            let (projection, batch) = blocking(move || {
+            let projected = platform::blocking::spawn(lease, move || {
                 let mut output = Output::default();
                 for line in lines.lines {
                     if token.is_cancelled() {
@@ -320,9 +321,15 @@ impl Worker {
                     uncertain: false,
                     prepared: VecDeque::new(),
                 };
-                Ok((projection, batch))
+                Ok::<_, GatewayError>((projection, batch))
             })
-            .await?;
+            .await
+            .map_err(|error| GatewayError {
+                kind: ErrorKind::Internal,
+                detail: "trace projection worker failed".into(),
+                source: Some(error.into()),
+            })?;
+            let (projection, batch) = projected?;
             work.batch = Some(batch);
             work.projection = Some(projection);
         }
@@ -351,8 +358,22 @@ impl Worker {
         Ok(())
     }
 
+    async fn open_reader(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<dyn HistoryReader>>> {
+        let source = self.source.clone();
+        let id = id.to_owned();
+        platform::default_executor::run(cancel, move |active| async move {
+            source.open_reader(&id, &active).await
+        })
+        .await
+    }
+
     async fn verify(&self, id: &str, work: &mut Work, cancel: &CancellationToken) -> Result<bool> {
         for _ in 0..READ_CHUNKS {
+            let _lease = platform::default_executor::borrow(cancel).await?;
             work.reader.read(READ_CHUNK_BYTES, 0, cancel).await?;
             if work.reader.at_offset(work.cursor.pending.offset) {
                 break;
@@ -361,7 +382,7 @@ impl Worker {
         if !work.reader.at_offset(work.cursor.pending.offset) {
             return Ok(false);
         }
-        let mut replay = self.source.open_reader(id, cancel).await?.ok_or_else(|| {
+        let mut replay = self.open_reader(id, cancel).await?.ok_or_else(|| {
             GatewayError::new(
                 ErrorKind::Unavailable,
                 "Trace history disappeared after pending verification.",

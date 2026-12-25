@@ -130,16 +130,21 @@ pub(super) async fn execute(
         }
         let active = cancel.clone();
         #[cfg(test)]
-        let gate = state.glob_gate.lock().unwrap().clone();
+        let gate = state
+            .glob_gate
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|(started, release)| (started, release, tokio::runtime::Handle::current()));
         let (count, paths) = state
             .shared_blocking(cancel, move || {
                 glob_results(lines, &active, |line| {
                     #[cfg(test)]
-                    if let Some((started, release)) = &gate
+                    if let Some((started, release, runtime)) = &gate
                         && !release.is_cancelled()
                     {
                         let _ = started.try_send(());
-                        tokio::runtime::Handle::current().block_on(release.cancelled());
+                        runtime.block_on(release.cancelled());
                     }
                     path.join(line).metadata()
                 })
