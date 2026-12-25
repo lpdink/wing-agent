@@ -392,21 +392,25 @@ fn prefer_families(addresses: &mut [SocketAddr]) {
 }
 
 async fn race_addresses(addresses: Vec<SocketAddr>) -> Result<TcpStream, Error> {
+    const STAGGER: Duration = Duration::from_millis(250);
     let mut addresses = addresses.into_iter().enumerate().peekable();
+    let Some((mut latest, first)) = addresses.next() else {
+        return Err(Error::Connect);
+    };
     let mut pending = FuturesUnordered::new();
-    let mut start_at = Instant::now();
-    let mut latest = None;
+    pending.push(connect_address(latest, first));
+    let mut start_at = Instant::now() + STAGGER;
     loop {
         tokio::select! {
             Some((index, result)) = pending.next(), if !pending.is_empty() => {
                 if let Ok(stream) = result { return Ok(stream); }
-                if latest == Some(index) { start_at = Instant::now(); }
+                if latest == index { start_at = Instant::now(); }
             }
             () = sleep_until(start_at), if addresses.peek().is_some() => {
                 let (index, address) = addresses.next().expect("available DNS address");
-                latest = Some(index);
+                latest = index;
                 pending.push(connect_address(index, address));
-                start_at = Instant::now() + Duration::from_millis(250);
+                start_at = Instant::now() + STAGGER;
             }
             else => return Err(Error::Connect),
         }
@@ -426,7 +430,31 @@ async fn connect_address(index: usize, address: SocketAddr) -> (usize, std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, TcpSocket},
+    };
+
+    #[tokio::test]
+    async fn first_poll_starts_the_dial_and_dropping_it_closes_the_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut dial = Box::pin(race_addresses(vec![listener.local_addr().unwrap()]));
+        let first_poll = futures_util::poll!(&mut dial);
+        let (mut peer, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the first poll started the TCP handshake")
+            .unwrap();
+
+        drop(first_poll);
+        drop(dial);
+        assert_eq!(
+            timeout(Duration::from_secs(2), peer.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn no_proxy_rules_match_ip_wildcard_and_delimit_dns_suffixes() {
@@ -464,6 +492,7 @@ mod tests {
         );
         let ready = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ready_addr = ready.local_addr().unwrap();
+        let started = Instant::now();
         let connected = timeout(
             Duration::from_secs(2),
             race_addresses(vec![blocked_addr, ready_addr]),
@@ -471,6 +500,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(250));
         assert_eq!(connected.peer_addr().unwrap(), ready_addr);
         assert_eq!(
             ready.accept().await.unwrap().1,
