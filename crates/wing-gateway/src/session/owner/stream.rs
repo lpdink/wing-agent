@@ -82,6 +82,14 @@ pub(super) trait Queued: Clone + Send + Sync + 'static {
 
     fn into_output(self) -> Self::Output;
 
+    fn live_matches(&self, _eligibility: &ReplayEligibility) -> bool {
+        true
+    }
+
+    fn private_marker(&self, _route: &Route<Self>) -> bool {
+        false
+    }
+
     fn observe_replay(&self, _eligibility: &mut ReplayEligibility) -> Option<ReplayUpdate> {
         None
     }
@@ -97,6 +105,30 @@ impl Queued for Publication {
             }
             Self::Refresh(_) => false,
         }
+    }
+
+    fn live_matches(&self, eligibility: &ReplayEligibility) -> bool {
+        let Some((event, _)) = self.event() else {
+            return true;
+        };
+        let state = eligibility.current.state.lock().unwrap();
+        match &*state {
+            Ok(rules) => {
+                !rules
+                    .facts
+                    .contains(event.uuid.as_deref().unwrap_or_default())
+                    && !rules
+                        .cut
+                        .as_ref()
+                        .is_some_and(|cut| cut.clone().observe(event))
+                    && !(eligibility.current.private_assistant && event.kind == "assistant_turn")
+            }
+            Err(_) => true,
+        }
+    }
+
+    fn private_marker(&self, route: &Route<Self>) -> bool {
+        route.eligibility.current.private_assistant && self.kind() == "assistant_turn"
     }
 
     fn observe_replay(&self, eligibility: &mut ReplayEligibility) -> Option<ReplayUpdate> {
@@ -190,18 +222,22 @@ impl<T> Route<T> {
             .try_with(|cut| *cut)
             .ok();
         let handoff = binding
-            .filter(|(_, replay)| *replay)
-            .map(|_| Arc::new(ReplayHandoff::new(order.clone())));
+            .filter(|(_, replay, _)| *replay)
+            .map(|_| Arc::new(ReplayHandoff::default()));
         Self {
             key,
             order,
             registry,
             active: false,
-            binding_order: binding.map(|(order, _)| order),
+            binding_order: binding.map(|(order, _, _)| order),
             binding_cancel: None,
             handoff,
             staged: Vec::new(),
-            eligibility: ReplayEligibility::default(),
+            eligibility: ReplayEligibility::capture(
+                None,
+                false,
+                binding.is_some_and(|(_, _, private)| private),
+            ),
         }
     }
 
@@ -213,62 +249,57 @@ impl<T> Route<T> {
         }
     }
 
-    fn active(&mut self, eligibility: ReplayEligibility) -> PublicationTurn {
+    fn activate(&mut self, eligibility: ReplayEligibility) {
         self.eligibility = eligibility;
         self.active = true;
         self.binding_cancel = None;
-        self.order.reserve()
     }
 }
 
-// Only a replay replacement can invalidate the old feed's post-snapshot publications.
+type Ordered<T> = (PublicationTurn, SelectedPayload<T>);
+
 struct ReplayHandoff<T> {
-    order: Arc<SocketOrder>,
-    previous: Mutex<Vec<HeldPublication<T>>>,
+    prefix: Mutex<Option<PublicationTurn>>,
+    held: Mutex<Vec<SharedPublication<T>>>,
 }
+
+impl<T> Default for ReplayHandoff<T> {
+    fn default() -> Self {
+        Self {
+            prefix: Mutex::default(),
+            held: Mutex::default(),
+        }
+    }
+}
+
+type SharedPublication<T> = Arc<Mutex<Option<HeldPublication<T>>>>;
 
 struct HeldPublication<T> {
-    replaced: bool,
-    sender: mpsc::UnboundedSender<Selected<T>>,
-    payload: SelectedPayload<T>,
-}
-
-impl<T> ReplayHandoff<T> {
-    fn new(order: Arc<SocketOrder>) -> Self {
-        Self {
-            order,
-            previous: Mutex::default(),
-        }
-    }
-
-    fn resolve(&self, committed: bool) {
-        for held in self.previous.lock().unwrap().drain(..) {
-            if (!committed || !held.replaced) && !held.sender.is_closed() {
-                let _ = held.sender.send(Selected {
-                    payload: Some(held.payload),
-                    route: Selection::Active(self.order.reserve()),
-                });
-            }
-        }
-    }
+    selected: Ordered<T>,
+    restore: oneshot::Sender<Option<Ordered<T>>>,
 }
 
 impl<T> Drop for ReplayHandoff<T> {
     fn drop(&mut self) {
-        self.resolve(false);
+        for held in self.held.get_mut().unwrap().drain(..) {
+            if let Some(held) = held.lock().unwrap().take() {
+                let _ = held.restore.send(Some(held.selected));
+            }
+        }
     }
 }
 
 struct Staged<T> {
     claimed: Arc<AtomicBool>,
     value: Mutex<Option<Arc<T>>>,
-    admitted: Mutex<Option<(PublicationTurn, SelectedPayload<T>)>>,
+    admitted: Mutex<Option<Ordered<T>>>,
+    shared: Option<SharedPublication<T>>,
 }
 
 enum Selection<T> {
     Internal,
     Active(PublicationTurn),
-    Held(Arc<ReplayHandoff<T>>, bool),
+    Held(oneshot::Receiver<Option<Ordered<T>>>),
     Staged(Arc<Staged<T>>),
 }
 
@@ -278,6 +309,7 @@ struct SelectedPayload<T> {
     value: Arc<T>,
     admission: Option<Admission>,
     refresh: Option<ReplayUpdate>,
+    transferable: bool,
 }
 
 impl<T> From<Arc<T>> for SelectedPayload<T> {
@@ -286,6 +318,7 @@ impl<T> From<Arc<T>> for SelectedPayload<T> {
             value,
             admission: None,
             refresh: None,
+            transferable: false,
         }
     }
 }
@@ -634,13 +667,21 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                 let (payload, turn) = match route {
                     Selection::Internal => (payload.unwrap(), None),
                     Selection::Active(turn) => (payload.unwrap(), Some(turn)),
-                    Selection::Held(..) => unreachable!(),
+                    Selection::Held(wait) => {
+                        let selected = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            selected = wait => selected.ok().flatten(),
+                        };
+                        let Some((turn, payload)) = selected else { continue; };
+                        (payload, Some(turn))
+                    }
                     Selection::Staged(staged) => {
                         let Some((turn, payload)) = staged.admitted.lock().unwrap().take() else { continue; };
                         (payload, Some(turn))
                     }
                 };
-                let SelectedPayload { value, admission, refresh } = payload;
+                let SelectedPayload { value, admission, refresh, .. } = payload;
                 let admitted = if let Some(admission) = admission {
                     let result = tokio::select! {
                         biased;
@@ -698,7 +739,7 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
             Self::dispatch(
                 &mut members,
                 &|filter| accepts(filter, &value),
-                true,
+                &value,
                 |member, selection| {
                     let mut payload = SelectedPayload::from(value.clone());
                     if matches!(selection, Selection::Active(_) | Selection::Held(..)) {
@@ -720,29 +761,35 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
     fn dispatch(
         members: &mut HashMap<uuid::Uuid, Subscriber<T, F>>,
         accepts: &impl Fn(&F) -> bool,
-        replay_handoff: bool,
+        value: &T,
         mut payload: impl FnMut(&mut Subscriber<T, F>, &Selection<T>) -> SelectedPayload<T>,
     ) {
         members.retain(|_, member| !member.cancel.is_cancelled() && !member.sender.is_closed());
-        let active: HashSet<_> = members
+        let active: HashMap<_, _> = members
             .values()
             .filter_map(|member| {
                 let route = member.route.as_ref()?;
-                (route.active && accepts(&member.filter)).then(|| route.key.clone())
+                (route.active && accepts(&member.filter))
+                    .then(|| (route.key.clone(), value.live_matches(&route.eligibility)))
             })
             .collect();
         let handoffs: HashMap<_, _> = members
             .values()
             .filter_map(|member| {
                 let route = member.route.as_ref()?;
-                let handoff = route.handoff.as_ref().filter(|_| replay_handoff)?;
+                let handoff = route.handoff.as_ref()?;
+                if !matches!(active.get(&route.key), Some(true))
+                    || !accepts(&member.filter)
+                    || value.private_marker(route)
+                {
+                    return None;
+                }
                 Some((
                     route.key.clone(),
-                    (handoff.clone(), accepts(&member.filter)),
+                    (handoff.clone(), Arc::new(Mutex::new(None))),
                 ))
             })
             .collect();
-        // Copies staged for competing binds share the claim for this exact publication and socket.
         let mut claims = HashMap::<_, Arc<AtomicBool>>::new();
         members.retain(|_, member| {
             if !accepts(&member.filter) {
@@ -750,13 +797,34 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
             }
             let route = match member.route.as_mut() {
                 None => Selection::Internal,
-                Some(route) if route.active => match handoffs.get(&route.key) {
-                    Some((handoff, replaced)) => Selection::Held(handoff.clone(), *replaced),
-                    None => Selection::Active(route.order.reserve()),
-                },
-                Some(route)
-                    if active.contains(&route.key) && !handoffs.contains_key(&route.key) =>
-                {
+                Some(route) if route.active => {
+                    if let Some((handoff, shared)) = handoffs.get(&route.key) {
+                        // The prefix gets a place only when a publication already owns this socket.
+                        handoff
+                            .prefix
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| route.order.reserve());
+                        let turn = route.order.reserve();
+                        let (restore, wait) = oneshot::channel();
+                        let selection = Selection::Held(wait);
+                        let payload = payload(member, &selection);
+                        *shared.lock().unwrap() = Some(HeldPublication {
+                            selected: (turn, payload),
+                            restore,
+                        });
+                        handoff.held.lock().unwrap().push(shared.clone());
+                        return member
+                            .sender
+                            .send(Selected {
+                                payload: None,
+                                route: selection,
+                            })
+                            .is_ok();
+                    }
+                    Selection::Active(route.order.reserve())
+                }
+                Some(route) if route.handoff.is_none() && active.contains_key(&route.key) => {
                     return true;
                 }
                 Some(route) => {
@@ -765,39 +833,20 @@ impl<T: Queued, F: Send + 'static> Hub<T, F> {
                         claimed,
                         value: Mutex::new(None),
                         admitted: Mutex::new(None),
+                        shared: handoffs.get(&route.key).map(|(_, shared)| shared.clone()),
                     });
                     route.staged.push(Arc::downgrade(&staged));
                     Selection::Staged(staged)
                 }
             };
             let payload = payload(member, &route);
-            match route {
-                Selection::Held(handoff, replaced) => {
-                    handoff.previous.lock().unwrap().push(HeldPublication {
-                        replaced,
-                        sender: member.sender.clone(),
-                        payload,
-                    });
-                    true
-                }
-                Selection::Staged(ref staged) => {
-                    *staged.value.lock().unwrap() = Some(payload.value);
-                    member
-                        .sender
-                        .send(Selected {
-                            payload: None,
-                            route,
-                        })
-                        .is_ok()
-                }
-                _ => member
-                    .sender
-                    .send(Selected {
-                        payload: Some(payload),
-                        route,
-                    })
-                    .is_ok(),
-            }
+            let payload = if let Selection::Staged(staged) = &route {
+                *staged.value.lock().unwrap() = Some(payload.value);
+                None
+            } else {
+                Some(payload)
+            };
+            member.sender.send(Selected { payload, route }).is_ok()
         });
     }
 
@@ -842,26 +891,20 @@ impl Hub<Publication, Filter> {
         Self::dispatch(
             &mut self.members.lock().unwrap(),
             &accepts,
-            true,
-            |member, selection| {
-                let mut payload = SelectedPayload::from(raw.clone());
-                match selection {
-                    Selection::Active(_) => {
-                        let route = member.route.as_mut().unwrap();
-                        pending.prepare(route, &member.cancel, raw)
-                    }
-                    Selection::Held(..) => {
-                        let route = member.route.as_mut().unwrap();
-                        payload.refresh =
-                            raw.observe_replay(&mut route.eligibility)
-                                .map(|mut refresh| {
-                                    refresh.recipient = Some(route.target(&member.cancel));
-                                    refresh
-                                });
-                        payload
-                    }
-                    _ => payload,
+            raw.as_ref(),
+            |member, selection| match selection {
+                Selection::Active(_) => {
+                    pending.prepare(member.route.as_mut().unwrap(), &member.cancel, raw)
                 }
+                Selection::Held(_) => {
+                    // The selected write may outlive the old logical feed on this physical socket.
+                    pending.prepare(
+                        member.route.as_mut().unwrap(),
+                        &CancellationToken::new(),
+                        raw,
+                    )
+                }
+                _ => raw.clone().into(),
             },
         );
         pending
@@ -873,6 +916,16 @@ impl Hub<Publication, Filter> {
         eligibility: ReplayEligibility,
     ) -> (Option<PublicationTurn>, Option<SettleSubscription>) {
         let mut members = self.members.lock().unwrap();
+        if !members.values().any(|member| {
+            !member.cancel.is_cancelled()
+                && !member.sender.is_closed()
+                && member.filter.socket.as_ref().is_some_and(|socket| {
+                    socket.key == binding.key && socket.binding == binding.binding
+                })
+        }) {
+            let _ = crate::session::http::SOCKET_BIND_CANCEL.try_with(CancellationToken::cancel);
+            return (None, None);
+        }
         let mut activation = (None, None);
         let mut eligibility = Some(eligibility);
         members.retain(|_, member| {
@@ -882,22 +935,48 @@ impl Hub<Publication, Filter> {
                 if socket.binding == binding.binding {
                     socket.active = true;
                     if let Some(route) = &mut member.route {
-                        if let Some(handoff) = route.handoff.take() {
-                            handoff.resolve(true);
-                        }
-                        let prefix = route.active(eligibility.take().unwrap());
-                        let mut work = Vec::new();
-                        for staged in std::mem::take(&mut route.staged)
+                        let handoff = route.handoff.take();
+                        let prefix = handoff
+                            .as_ref()
+                            .and_then(|handoff| handoff.prefix.lock().unwrap().take())
+                            .unwrap_or_else(|| route.order.reserve());
+                        route.activate(eligibility.take().unwrap());
+                        let mut staged: Vec<_> = std::mem::take(&mut route.staged)
                             .into_iter()
                             .filter_map(|entry| entry.upgrade())
-                        {
-                            if staged.claimed.swap(true, Ordering::Relaxed) {
-                                continue;
+                            .filter(|entry| !entry.claimed.swap(true, Ordering::Relaxed))
+                            .map(|entry| {
+                                let held = entry
+                                    .shared
+                                    .as_ref()
+                                    .and_then(|held| held.lock().unwrap().take());
+                                (entry, held, None)
+                            })
+                            .collect();
+                        let mut next = None;
+                        for (_, held, slot) in staged.iter_mut().rev() {
+                            if let Some(held) = held {
+                                next = Some(held.selected.0.clone());
                             }
+                            *slot = next.clone();
+                        }
+                        let mut work = Vec::new();
+                        for (staged, held, slot) in staged {
                             let raw = staged.value.lock().unwrap().take().unwrap();
-                            let turn = route.order.reserve();
+                            let turn = slot.unwrap_or_else(|| route.order.reserve());
                             let mut pending = LiveAdmissions::default();
-                            let payload = pending.prepare(route, &member.cancel, &raw);
+                            let carried = held.map(|held| {
+                                let _ = held.restore.send(None);
+                                held.selected.1
+                            });
+                            let payload = if let Some(payload) =
+                                carried.filter(|payload| payload.transferable)
+                            {
+                                raw.observe_replay(&mut route.eligibility);
+                                payload
+                            } else {
+                                pending.prepare(route, &member.cancel, &raw)
+                            };
                             *staged.admitted.lock().unwrap() = Some((turn, payload));
                             if !pending.targets.is_empty() {
                                 work.push((raw, pending));
@@ -979,22 +1058,34 @@ impl Hub<Publication, Filter> {
         });
         let plain = Arc::new(Publication::Event(event, inline));
         let mut pending = LiveAdmissions::default();
-        Self::dispatch(&mut members, &accepts, false, |member, selection| {
-            let value = if member
-                .filter
-                .socket
-                .as_ref()
-                .is_some_and(|socket| socket.active)
-            {
-                marked.as_ref().unwrap_or(&plain)
-            } else {
-                &plain
-            };
-            if matches!(selection, Selection::Active(_)) {
-                return pending.prepare(member.route.as_mut().unwrap(), &member.cancel, value);
-            }
-            value.clone().into()
-        });
+        Self::dispatch(
+            &mut members,
+            &accepts,
+            plain.as_ref(),
+            |member, selection| {
+                let value = if member
+                    .filter
+                    .socket
+                    .as_ref()
+                    .is_some_and(|socket| socket.active)
+                {
+                    marked.as_ref().unwrap_or(&plain)
+                } else {
+                    &plain
+                };
+                match selection {
+                    Selection::Active(_) => {
+                        pending.prepare(member.route.as_mut().unwrap(), &member.cancel, value)
+                    }
+                    Selection::Held(_) => pending.prepare(
+                        member.route.as_mut().unwrap(),
+                        &CancellationToken::new(),
+                        value,
+                    ),
+                    _ => value.clone().into(),
+                }
+            },
+        );
         let settle = (!pending.targets.is_empty()).then(|| -> SettleSubscription {
             Box::new(move || {
                 let (event, delivery) = marked.as_ref().unwrap_or(&plain).event().unwrap();
@@ -1040,6 +1131,7 @@ impl LiveAdmissions {
                 value: raw.clone(),
                 admission: None,
                 refresh: Some(refresh),
+                transferable: false,
             };
         }
         let Some((event, _)) = raw.event() else {
@@ -1047,7 +1139,7 @@ impl LiveAdmissions {
         };
         let replay = &route.eligibility.current;
         let mut pending_state = replay.state.lock().unwrap();
-        let mut prepare = self;
+        let mut transferable = true;
         let mut deferred = LiveAdmissions::default();
         if let Ok(rules) = &mut *pending_state {
             if rules.filters(event, replay.private_assistant) {
@@ -1057,11 +1149,13 @@ impl LiveAdmissions {
                     value: event_marker(event),
                     admission: Some(receive),
                     refresh: None,
+                    transferable: false,
                 };
             }
         } else if event.uuid.is_some() || replay_transition(event) {
-            prepare = &mut deferred;
+            transferable = false;
         }
+        let prepare = if transferable { self } else { &mut deferred };
         let (send, receive) = oneshot::channel();
         prepare
             .registry
@@ -1081,6 +1175,7 @@ impl LiveAdmissions {
             value,
             admission: Some(receive),
             refresh: None,
+            transferable,
         }
     }
 

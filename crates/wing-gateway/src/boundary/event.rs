@@ -103,7 +103,10 @@ struct OrderState {
     completed: BTreeSet<u64>,
 }
 
-pub struct PublicationTurn {
+#[derive(Clone)]
+pub struct PublicationTurn(Arc<Turn>);
+
+struct Turn {
     order: Arc<SocketOrder>,
     index: u64,
 }
@@ -115,18 +118,18 @@ impl SocketOrder {
         state.issued = index
             .checked_add(1)
             .expect("socket publication sequence exhausted");
-        PublicationTurn {
+        PublicationTurn(Arc::new(Turn {
             order: self.clone(),
             index,
-        }
+        }))
     }
 }
 
 impl PublicationTurn {
     pub async fn ready(&self) {
         loop {
-            let changed = self.order.changed.notified();
-            if self.order.state.lock().unwrap().next == self.index {
+            let changed = self.0.order.changed.notified();
+            if self.0.order.state.lock().unwrap().next == self.0.index {
                 return;
             }
             changed.await;
@@ -134,7 +137,7 @@ impl PublicationTurn {
     }
 }
 
-impl Drop for PublicationTurn {
+impl Drop for Turn {
     fn drop(&mut self) {
         let mut state = self.order.state.lock().unwrap();
         if self.index != state.next {
