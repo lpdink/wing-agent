@@ -15,10 +15,13 @@ use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field_with};
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     event::{DELIVERY_FENCE, Event},
-    json::{AsciiJson, DecodeError, JsonValue, PydanticValue, RawObject, websocket_text},
+    json::{
+        AsciiJson, DecodeError, JsonValue, OwnedDocument, PydanticValue, RawObject,
+        nonempty_containers_within, websocket_text,
+    },
     message::RequestContext,
     storage::MediaRef,
-    tools::RemoteResult,
+    tools::{RemoteCall, RemoteResult},
 };
 
 pub(super) use crate::boundary::json::SOFT_FRAME_BYTES;
@@ -213,6 +216,36 @@ pub(super) fn direct_frame(document: &Document) -> Result<Utf8Bytes> {
     serde_json::to_string(document)
         .map(Into::into)
         .map_err(serialization)
+}
+
+pub(super) fn tool_frame(call: &RemoteCall) -> Result<Utf8Bytes> {
+    // Pydantic's ToolCallRequest.model_dump_json permits 254 nonempty containers per argument.
+    if !call
+        .arguments
+        .values()
+        .all(|value| nonempty_containers_within(value, 254))
+    {
+        return Err(GatewayError::new(
+            ErrorKind::Unavailable,
+            "maximum remote tool arguments serialization depth exceeded",
+        ));
+    }
+    #[derive(Serialize)]
+    struct Request<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        call_id: &'a str,
+        name: &'a str,
+        arguments: &'a OwnedDocument,
+    }
+    serde_json::to_string(&Request {
+        kind: "tool_call_request",
+        call_id: &call.call_id,
+        name: &call.name,
+        arguments: &call.arguments,
+    })
+    .map(Into::into)
+    .map_err(serialization)
 }
 
 #[derive(Serialize)]

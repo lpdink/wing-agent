@@ -925,16 +925,10 @@ impl ToolHostWriter for Client {
         self.check_live(ErrorKind::Unavailable)?;
         write.check_active()?;
         let (receipt, completed) = Receipt::new(write.deadline, write.cancel);
-        let payload = Document::from_iter([
-            ("type".into(), "tool_call_request".into()),
-            ("call_id".into(), write.call.call_id.into()),
-            ("name".into(), write.call.name.into()),
-            ("arguments".into(), write.call.arguments.into()),
-        ]);
         let _state = self.subscription_state.lock().unwrap();
         self.check_live(ErrorKind::Unavailable)?;
         self.outbox
-            .push_tool(payload, receipt)
+            .push_tool(write.call, receipt)
             .map_err(AdmissionError::gateway)?;
         Ok(completed)
     }

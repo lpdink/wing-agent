@@ -11,7 +11,6 @@ use uuid::Uuid;
 use crate::boundary::{
     CancellationToken, ErrorKind, GatewayError, Result, Shutdown,
     config::ConfigSource,
-    json::{history_literal, logical_key, nonempty_containers_within, normalize_history_nonfinite},
     model::{ToolCall, ToolDefinition},
     tools::{RemoteCall, RemoteResult, RemoteWrite, ToolHostWriter, ToolHosts, ToolOutput},
 };
@@ -19,30 +18,6 @@ use crate::boundary::{
 use super::MediaUploadCounts;
 
 const DEFAULT_TIMEOUT: f64 = 1800.0;
-
-fn remote_arguments_representable(arguments: &crate::boundary::Document) -> bool {
-    use serde_json::Value;
-
-    let mut pending = Vec::new();
-    let mut fields = Some(arguments);
-    loop {
-        if let Some(object) = fields.take() {
-            for (key, value) in object {
-                if logical_key(key) != key {
-                    return false;
-                }
-                pending.push(value);
-            }
-        }
-        match pending.pop() {
-            Some(value) if history_literal(value).is_some() => return false,
-            Some(Value::Object(object)) => fields = Some(object),
-            Some(Value::Array(items)) => pending.extend(items),
-            Some(_) => (),
-            None => return true,
-        }
-    }
-}
 
 /// Stores remote definitions and pending calls. `Tools` can use the same handle for HTTP and WS.
 pub struct Host {
@@ -415,22 +390,6 @@ impl Host {
         if budget.is_zero() {
             return Err(timeout());
         }
-        // ToolCallRequest.model_dump_json permits 254 nonempty containers below each argument.
-        if !call
-            .arguments
-            .values()
-            .all(|value| nonempty_containers_within(value, 254))
-        {
-            return Err(dispatch_error(
-                "maximum remote tool arguments serialization depth exceeded",
-            ));
-        }
-        normalize_history_nonfinite(&mut call.arguments);
-        if !remote_arguments_representable(&call.arguments) {
-            return Err(dispatch_error(
-                "the remote writer cannot encode lossless tool arguments",
-            ));
-        }
         let deadline = Instant::now()
             .checked_add(budget)
             .ok_or_else(|| error(ErrorKind::Internal, "invalid remote tool deadline"))?;
@@ -501,7 +460,7 @@ impl Host {
             call: RemoteCall {
                 call_id: id,
                 name: name.clone(),
-                arguments: std::mem::take(&mut call.arguments),
+                arguments: std::mem::take(&mut call.arguments).into(),
             },
             deadline,
             cancel: cancel_write,

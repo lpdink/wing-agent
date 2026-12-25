@@ -6,6 +6,7 @@ use tokio::{sync::oneshot, time::Instant};
 use super::{
     CancellationToken, Document, ErrorKind, GatewayError, Result,
     config::ModelBinding,
+    json::OwnedDocument,
     message::RequestContext,
     model::{ToolCall, ToolDefinition},
     services::MemoryAccess,
@@ -65,7 +66,7 @@ pub trait ToolExecutor: Send + Sync {
 pub struct RemoteCall {
     pub call_id: String,
     pub name: String,
-    pub arguments: Document,
+    pub arguments: OwnedDocument,
 }
 
 pub struct RemoteResult {
@@ -119,7 +120,7 @@ mod tests {
             call: RemoteCall {
                 call_id: "call".into(),
                 name: "Read".into(),
-                arguments: Document::new(),
+                arguments: OwnedDocument::default(),
             },
             deadline: Instant::now() + Duration::from_secs(60),
             cancel: CancellationToken::new(),

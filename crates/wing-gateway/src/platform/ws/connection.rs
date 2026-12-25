@@ -27,7 +27,7 @@ use crate::{
         CancellationToken, Document, ErrorKind, GatewayError, Result,
         event::{PublicationTurn, SocketEvent},
         message::{InboundMessage, RequestContext},
-        tools::ToolHostWriter,
+        tools::{RemoteCall, ToolHostWriter},
     },
     platform::blocking::{self, Worker},
     services::ops::{ErrorSignal, Metrics},
@@ -43,8 +43,8 @@ use super::{
         Subscription, WRITE_FAILED, WRITE_TIMEOUT,
     },
     wire::{
-        Frames, HARD_FRAME_BYTES, Inbound, Payload, coded_error_frame, decode, direct_frame,
-        encode, error_frame,
+        Frames, HARD_FRAME_BYTES, Inbound, Payload, coded_error_frame, decode, encode, error_frame,
+        tool_frame,
     },
 };
 
@@ -621,11 +621,11 @@ impl Writer<'_> {
         result
     }
 
-    async fn tool(&mut self, ToolWrite(document, mut receipt): ToolWrite) -> Result<()> {
+    async fn tool(&mut self, ToolWrite(call, mut receipt): ToolWrite) -> Result<()> {
         if write_tool(
             &mut self.sink,
             self.client,
-            document,
+            call,
             &mut receipt,
             self.cpu,
             self.gate,
@@ -643,14 +643,14 @@ impl Writer<'_> {
 async fn write_tool(
     sink: &mut SplitSink<Socket, Message>,
     client: &Client,
-    document: Document,
+    call: RemoteCall,
     receipt: &mut Receipt,
     cpu: Cpu<'_>,
     gate: &WriteGate,
 ) -> bool {
     let encode = async {
         active(receipt)?;
-        cpu.run(move || direct_frame(&document)).await?
+        cpu.run(move || tool_frame(&call)).await?
     };
     let frame = match during_tool_write(client, receipt, encode).await {
         Ok(frame) => frame,

@@ -8,7 +8,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result, tools::RemoteCall};
 
 use super::{delivery, wire::Frames};
 
@@ -108,7 +108,7 @@ pub(super) enum Write {
     Hello(Arc<Frames>),
 }
 
-pub(super) struct ToolWrite(pub(super) Document, pub(super) Receipt);
+pub(super) struct ToolWrite(pub(super) RemoteCall, pub(super) Receipt);
 
 // The connection state lock serializes admissions with binding and close.
 pub(super) struct Outbox {
@@ -218,9 +218,9 @@ impl Outbox {
         self.push_prepared(Write::Hello(frames))
     }
 
-    pub(super) fn push_tool(&self, document: Document, receipt: Receipt) -> Admission<()> {
+    pub(super) fn push_tool(&self, call: RemoteCall, receipt: Receipt) -> Admission<()> {
         self.tools
-            .send(ToolWrite(document, receipt))
+            .send(ToolWrite(call, receipt))
             .map_err(|_| AdmissionError::Closed)
     }
 }
@@ -273,7 +273,18 @@ mod tests {
         let hello = Frames::new(vec!["hello".into()]);
         assert!(outbox.push_hello(hello).is_ok());
         let (receipt, settled) = Receipt::new(Instant::now(), CancellationToken::new());
-        assert!(outbox.push_tool(Document::new(), receipt).is_ok());
+        assert!(
+            outbox
+                .push_tool(
+                    RemoteCall {
+                        call_id: "test".into(),
+                        name: "Echo".into(),
+                        arguments: Default::default()
+                    },
+                    receipt
+                )
+                .is_ok()
+        );
         assert_eq!(outbox.pending_bytes(), MAX_PENDING_EVENT_BYTES);
         let additional = Frames::new(vec!["x".into()]);
         assert!(matches!(

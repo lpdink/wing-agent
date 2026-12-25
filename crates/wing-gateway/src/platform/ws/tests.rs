@@ -935,7 +935,7 @@ fn remote(
         call: RemoteCall {
             call_id: call_id.into(),
             name: "Echo".into(),
-            arguments: arguments.as_object().unwrap().clone(),
+            arguments: arguments.as_object().unwrap().clone().into(),
         },
         deadline,
         cancel,
@@ -1010,6 +1010,81 @@ async fn remote_io_uses_real_receipts_and_the_bound_host_identity() {
             .kind,
         ErrorKind::Unavailable
     );
+}
+
+#[tokio::test]
+async fn remote_socket_encodes_exact_arguments_and_reports_depth_failure_without_writing() {
+    use crate::boundary::json::{history_key, literal_value};
+
+    let hosts = Arc::new(Hosts::default());
+    let gateway = Harness::start(Limits::default(), None, Some(hosts.clone())).await;
+    let (mut peer, _) = gateway.peer("?client_id=precise", "tool_runtime").await;
+    let writer = hosts.attached.lock().unwrap()["precise"].clone();
+    let positive = "18446744073709551617";
+    let negative = "-18446744073709551617";
+    let scalar = literal_value(positive);
+    let key = scalar.as_object().unwrap().keys().next().unwrap();
+    let key_on_wire = serde_json::to_string(key).unwrap();
+    let actual_object = Value::Object(Document::from_iter([(
+        history_key(key.clone()),
+        "41".into(),
+    )]));
+    let mut mixed = literal_value(negative);
+    for _ in 0..70 {
+        mixed = Value::Array(vec![Value::Object(Document::from_iter([(
+            "k".into(),
+            mixed,
+        )]))]);
+    }
+    let mut precise = remote(
+        "exact",
+        Instant::now() + WAIT,
+        CancellationToken::new(),
+        json!({}),
+    );
+    precise.call.arguments.extend([
+        ("integer".into(), scalar.clone()),
+        ("text".into(), positive.into()),
+        ("actual".into(), actual_object),
+        ("tree".into(), mixed),
+        ("nonfinite".into(), literal_value("NaN")),
+    ]);
+    let receipt = writer.try_send(precise).unwrap();
+    let frame = next(&mut peer).await;
+    let expected = format!(
+        r#"{{"type":"tool_call_request","call_id":"exact","name":"Echo","arguments":{{"integer":{positive},"text":"{positive}","actual":{{{key_on_wire}:"41"}},"tree":{}{negative}{},"nonfinite":null}}}}"#,
+        "[{\"k\":".repeat(70),
+        "}]".repeat(70),
+    );
+    assert_eq!(frame.to_text().unwrap(), expected);
+    timeout(WAIT, receipt).await.unwrap().unwrap().unwrap();
+
+    let mut too_deep = scalar;
+    for _ in 0..255 {
+        too_deep = Value::Array(vec![too_deep]);
+    }
+    let mut invalid = remote(
+        "invalid",
+        Instant::now() + WAIT,
+        CancellationToken::new(),
+        json!({}),
+    );
+    invalid.call.arguments.insert("tree".into(), too_deep);
+    let receipt = writer.try_send(invalid).unwrap();
+    let error = timeout(WAIT, receipt).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(error.detail.contains("serialization depth"));
+    let receipt = writer
+        .try_send(remote(
+            "next",
+            Instant::now() + WAIT,
+            CancellationToken::new(),
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(value(&mut peer).await["call_id"], "next");
+    timeout(WAIT, receipt).await.unwrap().unwrap().unwrap();
+    gateway.end().await;
 }
 
 #[tokio::test]
