@@ -2,7 +2,7 @@ use std::{collections::HashSet, time::Duration};
 
 use serde_json::{Value, json};
 
-use crate::boundary::tools::Ask;
+use crate::boundary::{json::history_literal, tools::Ask};
 
 use super::{
     Arguments, CancellationToken, Document, ErrorKind, Result, ToolOutput, ToolRequest, ToolResult,
@@ -102,13 +102,16 @@ fn normalize(questions: &[Value]) -> ToolResult<Vec<Document>> {
         .iter()
         .enumerate()
         .map(|(i, raw)| {
-            let obj = raw.as_object().ok_or_else(|| {
-                rejected(format!(
-                    "Question #{} is malformed: {}",
-                    i + 1,
-                    python_repr(raw)
-                ))
-            })?;
+            let obj = raw
+                .as_object()
+                .filter(|_| history_literal(raw).is_none())
+                .ok_or_else(|| {
+                    rejected(format!(
+                        "Question #{} is malformed: {}",
+                        i + 1,
+                        python_repr(raw)
+                    ))
+                })?;
             let id = obj
                 .get("id")
                 .filter(|value| python_truthy(value))
@@ -171,7 +174,7 @@ fn normalize_options(options: Option<&Value>, id: &str) -> ToolResult<Vec<Value>
                 Value::String(label) => {
                     (label.trim_matches(python_space).to_owned(), String::new())
                 }
-                Value::Object(option) => {
+                Value::Object(option) if history_literal(value).is_none() => {
                     (str_field(option, "label"), str_field(option, "description"))
                 }
                 _ => {

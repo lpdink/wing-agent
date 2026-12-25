@@ -112,7 +112,7 @@ impl Generated {
         }
         for block in &self.blocks {
             if let ContentBlock::ToolUse(call) = block {
-                blocks.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments}));
+                blocks.push(Value::Object(super::history::tool_block(call)));
             }
         }
         blocks

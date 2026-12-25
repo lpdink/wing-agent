@@ -3336,3 +3336,57 @@ async fn model_batch_todos_follow_model_order_through_the_composite_executor() {
         assert_eq!(live[id.as_str()], &row["content"]);
     }
 }
+
+#[tokio::test]
+async fn unencodable_generated_arguments_allow_the_tool_effect_but_do_not_confirm_a_pair() {
+    let mut tree = json!(42);
+    for _ in 0..1_100 {
+        tree = Value::Array(vec![tree]);
+    }
+    let mut arguments = object(json!({"path":"effect", "content":"committed before history"}));
+    arguments.insert("metadata".into(), tree);
+    let mut fixture = Fixture::new(vec![
+        call_script(vec![ContentBlock::ToolUse(ToolCall {
+            id: "deep-write".into(),
+            name: "Write".into(),
+            arguments,
+            arguments_error: None,
+        })]),
+        text("subsequent turn works"),
+    ]);
+    use_real_builtin_tools(&mut fixture);
+    let mut policy = settings();
+    policy.tool_refs = vec!["Write".into()];
+    let mut agent = fixture.open(policy).await;
+    let result = settled(
+        agent
+            .run_turn(fixture.input("too-deep-to-store"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert!(
+        result["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("arguments serialization depth")
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.temp.path().join("effect")).unwrap(),
+        "committed before history"
+    );
+    let records = fixture.log.all().await;
+    assert_chain(&records);
+    assert!(
+        !records
+            .iter()
+            .any(|row| matches!(row["role"].as_str(), Some("assistant" | "tool")))
+    );
+    fixture.owner_done(&result).await;
+    let next = settled(
+        agent
+            .run_turn(fixture.input("recovered"), CancellationToken::new())
+            .await,
+    );
+    assert_eq!(next["result"], "subsequent turn works");
+    assert_eq!(next["subtype"], "success");
+}

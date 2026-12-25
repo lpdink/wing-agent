@@ -4,7 +4,10 @@ use chrono::{DateTime, FixedOffset, NaiveDate, SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::boundary::{Document, ErrorKind, GatewayError, Result};
+use crate::boundary::{
+    Document, ErrorKind, GatewayError, Result,
+    json::{OwnedDocument, dispose, logical_key},
+};
 
 use super::analyzer::space;
 
@@ -30,10 +33,12 @@ pub(super) fn invalid(detail: impl Into<String>) -> GatewayError {
 }
 
 pub(super) fn valid_id(value: Value) -> Result<i64> {
-    value
+    let id = value
         .as_i64()
         .filter(|&id| id > 0)
-        .ok_or_else(|| invalid(ID_ERROR))
+        .ok_or_else(|| invalid(ID_ERROR));
+    dispose(value);
+    id
 }
 
 pub(super) fn session_id(value: &str) -> bool {
@@ -67,9 +72,12 @@ fn take_text(fields: &mut Document, key: &str, limit: Option<usize>) -> Result<O
             check_text(key, &value, limit)?;
             Ok(Some(value))
         }
-        Some(_) => Err(invalid(format!(
-            "{key} must be nonblank UTF-8 text without NUL."
-        ))),
+        Some(value) => {
+            dispose(value);
+            Err(invalid(format!(
+                "{key} must be nonblank UTF-8 text without NUL."
+            )))
+        }
         None => Ok(None),
     }
 }
@@ -77,7 +85,8 @@ fn take_text(fields: &mut Document, key: &str, limit: Option<usize>) -> Result<O
 fn unknown(fields: &Document, allowed: &[&str]) -> Result<()> {
     if let Some(key) = fields
         .keys()
-        .filter(|key| !allowed.contains(&key.as_str()))
+        .map(|key| logical_key(key))
+        .filter(|key| !allowed.contains(key))
         .min()
     {
         return Err(invalid(format!("Unknown memory argument: {key}.")));
@@ -94,18 +103,23 @@ pub(super) struct Origin {
 
 impl Origin {
     fn parse(value: Value) -> Result<Self> {
-        let Value::Object(mut fields) = value else {
-            return Err(invalid(if value.is_null() {
+        let Value::Object(fields) = value else {
+            let is_null = value.is_null();
+            dispose(value);
+            return Err(invalid(if is_null {
                 "Omit origin when unused."
             } else {
                 "Use an origin with session_id and model_name."
             }));
         };
+        let mut fields = OwnedDocument::from(fields);
         unknown(&fields, &["session_id", "model_name", "workspace"])?;
-        let session_id = fields
-            .remove("session_id")
-            .filter(|v| v.as_str().is_some_and(session_id));
-        let Some(Value::String(session_id)) = session_id else {
+        let Some(session_id) = fields
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|value| session_id(value))
+            .map(str::to_owned)
+        else {
             return Err(invalid("Invalid origin session_id."));
         };
         let model_name = take_text(&mut fields, "model_name", None)?
@@ -133,7 +147,8 @@ pub(super) enum Write {
 }
 
 impl Write {
-    pub fn parse(action: &str, mut fields: Document) -> Result<Self> {
+    pub fn parse(action: &str, fields: Document) -> Result<Self> {
+        let mut fields = OwnedDocument::from(fields);
         unknown(&fields, &["id", "summary", "content", "origin"])?;
         match action {
             "create" => {
@@ -159,9 +174,9 @@ impl Write {
                 })
             }
             "update" => {
-                let Some(id) = fields
-                    .remove("id")
-                    .filter(|_| !fields.contains_key("origin"))
+                let Some(id) = (!fields.contains_key("origin"))
+                    .then(|| fields.remove("id"))
+                    .flatten()
                 else {
                     return Err(invalid(
                         r#"Use MemoryWrite(action="update", id=123, content="…")."#,
@@ -182,7 +197,7 @@ impl Write {
                 })
             }
             "delete" => {
-                let Some(id) = fields.remove("id").filter(|_| fields.is_empty()) else {
+                let Some(id) = (fields.len() == 1).then(|| fields.remove("id")).flatten() else {
                     return Err(invalid(r#"Use MemoryWrite(action="delete", id=123)."#));
                 };
                 Ok(Self::Delete(valid_id(id)?))
@@ -211,8 +226,8 @@ pub(super) struct Browse {
 }
 
 impl Query {
-    pub fn parse(mut fields: Document) -> Result<Self> {
-        Self::parse_page(&mut fields, false, false)
+    pub fn parse(fields: Document) -> Result<Self> {
+        Self::parse_page(&mut OwnedDocument::from(fields), false, false)
     }
 
     pub(super) fn parse_page(
@@ -220,13 +235,13 @@ impl Query {
         limit_overflow: bool,
         offset_overflow: bool,
     ) -> Result<Self> {
-        if let Some(id) = fields.remove("id") {
-            if !fields.is_empty() {
+        if fields.contains_key("id") {
+            if fields.len() != 1 {
                 return Err(invalid(
                     "Use MemoryQuery(id=123) without any other arguments.",
                 ));
             }
-            return Ok(Self::Get(valid_id(id)?));
+            return Ok(Self::Get(valid_id(fields.remove("id").unwrap())?));
         }
         let mut allowed = BROWSE_FIELDS.to_vec();
         allowed.push("text");
@@ -235,7 +250,7 @@ impl Query {
             return Err(invalid(format!("Omit {key} when unused.")));
         }
         let text = take_text(fields, "text", Some(512))?;
-        let sources = match fields.remove("sources") {
+        let sources = match fields.get("sources") {
             None => SOURCES.into_iter().collect(),
             Some(Value::Array(values)) if !values.is_empty() => values
                 .iter()
@@ -248,28 +263,28 @@ impl Query {
                 .collect::<Result<_>>()?,
             Some(_) => return Err(invalid("sources must contain explicit, dream or trace.")),
         };
-        let session_id = match fields.remove("session_id") {
-            Some(Value::String(value)) if session_id(&value) => Some(value),
+        let session_id = match fields.get("session_id") {
+            Some(Value::String(value)) if session_id(value) => Some(value.clone()),
             None => None,
             Some(_) => return Err(invalid("Invalid session_id filter.")),
         };
         let workspace = take_text(fields, "workspace", None)?;
         let model_name = take_text(fields, "model_name", None)?;
         let message_uuid = take_text(fields, "message_uuid", None)?;
-        let since = time_field(fields.remove("since"), "since")?;
-        let until = time_field(fields.remove("until"), "until")?;
+        let since = time_field(fields.get("since"), "since")?;
+        let until = time_field(fields.get("until"), "until")?;
         if let (Some(since), Some(until)) = (since, until)
             && since >= until
         {
             return Err(invalid("since must be earlier than until."));
         }
         let limit = (!limit_overflow)
-            .then(|| fields.remove("limit").map_or(Some(5), |v| v.as_i64()))
+            .then(|| fields.get("limit").map_or(Some(5), Value::as_i64))
             .flatten()
             .filter(|n| (1..=100).contains(n))
             .ok_or_else(|| invalid("limit must be an integer from 1 to 100."))?;
         let offset = (!offset_overflow)
-            .then(|| fields.remove("offset").map_or(Some(0), |v| v.as_i64()))
+            .then(|| fields.get("offset").map_or(Some(0), Value::as_i64))
             .flatten()
             .filter(|&n| n >= 0)
             .ok_or_else(|| invalid("offset must be an integer from 0 to 9223372036854775807."))?;
@@ -320,7 +335,7 @@ pub(super) fn timestamp(value: &str) -> Option<i64> {
     Some(local.and_local_timezone(tz).single()?.timestamp_micros())
 }
 
-fn time_field(value: Option<Value>, field: &str) -> Result<Option<i64>> {
+fn time_field(value: Option<&Value>, field: &str) -> Result<Option<i64>> {
     value
         .map(|value| {
             value.as_str().and_then(timestamp).ok_or_else(|| {

@@ -8,7 +8,10 @@ use indexmap::IndexMap;
 use serde::de::Error as _;
 use serde_json::{Value, value::RawValue};
 
-use super::token_count::{MAX_DIGITS, TokenCount};
+use super::{
+    token_count::{MAX_DIGITS, TokenCount},
+    tool_json::{self, InvalidArguments},
+};
 
 use crate::boundary::{
     Document,
@@ -42,17 +45,13 @@ pub(super) struct Attempt {
     cache_creation: TokenCount,
 }
 
-const TOOL_NUMBER_RANGE: &str = "Tool call contains an integer outside the supported 64-bit range";
-
 #[derive(Clone, Default)]
 pub(super) struct Pending {
     id: Arc<str>,
     name: Arc<str>,
     args: Arc<String>,
     emitted: usize,
-    initial: Option<Arc<Document>>,
     error: Option<&'static str>,
-    initial_error: Option<&'static str>,
 }
 
 impl Pending {
@@ -67,25 +66,10 @@ impl Pending {
         }
     }
 
-    fn with_input(data: &Value, raw: Option<&RawValue>) -> Self {
-        let value = &data["input"];
-        let error = match raw {
-            Some(raw) => input_error(raw),
-            None if !value.is_null() => {
-                Some("Tool call arguments could not be verified from the original input")
-            }
-            None => None,
-        };
+    fn anthropic(data: &Value) -> Self {
         Self {
             id: str_field(data, "id").into(),
             name: str_field(data, "name").into(),
-            initial: if error.is_none() {
-                value.as_object().cloned().map(Arc::new)
-            } else {
-                None
-            },
-            error: error.filter(|error| *error != TOOL_UTF8),
-            initial_error: error.filter(|error| *error == TOOL_UTF8),
             ..Self::default()
         }
     }
@@ -104,23 +88,17 @@ impl Pending {
         }))
     }
 
-    fn finish(self) -> ContentBlock {
-        let (arguments, arguments_error) = if let Some(error) = self.error {
-            (Document::new(), Some(error.into()))
-        } else if self.args.trim().is_empty() {
-            (
-                self.initial.map(Arc::unwrap_or_clone).unwrap_or_default(),
-                self.initial_error.map(str::to_owned),
-            )
-        } else {
-            parse_tool_arguments(&self.args)
+    fn finish(self) -> Result<ContentBlock, InvalidArguments> {
+        let (arguments, arguments_error) = match self.error {
+            Some(error) => (Document::new(), Some(error.into())),
+            None => tool_json::parse(&self.args)?,
         };
-        ContentBlock::ToolUse(ToolCall {
+        Ok(ContentBlock::ToolUse(ToolCall {
             id: self.id.to_string(),
             name: self.name.to_string(),
             arguments,
             arguments_error,
-        })
+        }))
     }
 }
 
@@ -135,7 +113,7 @@ pub(super) struct FinalizedTools {
 }
 
 impl ToolFinalization {
-    pub(super) fn parse(self, data: &Value) -> FinalizedTools {
+    pub(super) fn parse(self, data: &Value) -> Result<FinalizedTools, InvalidArguments> {
         let mut frames = Vec::new();
         let mut finish = |index, mut call: Pending| {
             frames.extend(call.delta(true));
@@ -143,9 +121,9 @@ impl ToolFinalization {
                 tracing::warn!("upstream returned a tool call without a pairing ID");
                 None
             } else {
-                Some(call.finish())
+                Some(call.finish()?)
             };
-            (index, block)
+            Ok((index, block))
         };
         let blocks: Vec<_> = match self {
             Self::OpenAi(mut pending) => {
@@ -156,9 +134,9 @@ impl ToolFinalization {
                 pending
                     .into_iter()
                     .map(|(index, call)| finish(index, call))
-                    .collect()
+                    .collect::<Result<_, _>>()?
             }
-            Self::Anthropic(index, call) => vec![finish(index, call)],
+            Self::Anthropic(index, call) => vec![finish(index, call)?],
         };
         let rejected: std::collections::HashSet<_> = blocks
             .iter()
@@ -176,7 +154,7 @@ impl ToolFinalization {
                 delta.is_final = false;
             }
         }
-        FinalizedTools { frames, blocks }
+        Ok(FinalizedTools { frames, blocks })
     }
 }
 
@@ -205,60 +183,13 @@ fn raw_field<'a>(raw: &'a str, field: &str) -> Option<&'a RawValue> {
         .copied()
 }
 
-const TOOL_UTF8: &str =
-    "Tool call arguments must be valid UTF-8. Replace lone surrogate characters.";
-
-fn input_error(raw: &RawValue) -> Option<&'static str> {
-    let input = raw.get().trim_start();
-    if input == "null" {
-        None
-    } else if !input.starts_with('{') {
-        Some("Tool call arguments must be a JSON object")
-    } else if oversized_integer(input) {
-        Some(TOOL_NUMBER_RANGE)
-    } else if has_lone_surrogate(input) {
-        Some(TOOL_UTF8)
-    } else {
-        None
-    }
-}
-
-fn has_lone_surrogate(raw: &str) -> bool {
-    fn escaped_unit(bytes: &[u8]) -> Option<u16> {
-        let hex = bytes.strip_prefix(b"\\u")?.get(..4)?;
-        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
-    }
-    let mut rest = raw.as_bytes();
-    while let Some(offset) = memchr::memchr(b'\\', rest) {
-        rest = &rest[offset..];
-        let Some(unit) = escaped_unit(rest) else {
-            rest = &rest[rest.len().min(2)..];
-            continue;
-        };
-        rest = &rest[6..];
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if !escaped_unit(rest).is_some_and(|next| (0xDC00..=0xDFFF).contains(&next)) {
-                return true;
-            }
-            rest = &rest[6..];
-        } else if (0xDC00..=0xDFFF).contains(&unit) {
-            return true;
-        }
-    }
-    false
-}
-
 fn block_input(raw: &RawValue) -> Option<&RawValue> {
     raw_field(raw.get(), "input")
 }
 
-pub(super) fn anthropic_input(raw: &str, data: &Value) -> Option<Pending> {
+pub(super) fn anthropic_input(data: &Value) -> Option<Pending> {
     let block = &data["content_block"];
-    if block["type"] != "tool_use" {
-        return None;
-    }
-    let input = raw_field(raw, "content_block").and_then(block_input);
-    Some(Pending::with_input(block, input))
+    (block["type"] == "tool_use").then(|| Pending::anthropic(block))
 }
 
 fn anthropic_inputs(raw: &str) -> Vec<&RawValue> {
@@ -417,14 +348,13 @@ fn parse_anthropic_block(block: &RawValue) -> serde_json::Result<Value> {
     }) {
         return result;
     }
+    if let Some(input) = fields.get("input") {
+        tool_json::validate_embedded_input(input.get()).map_err(serde_json::Error::custom)?;
+    }
     fields
         .into_iter()
-        .map(|(key, value)| {
-            if key == "input" && input_error(value).is_some() {
-                return Ok((key, Value::Object(Document::new())));
-            }
-            Ok((key, serde_json::from_str(value.get())?))
-        })
+        .filter(|(key, _)| key != "input")
+        .map(|(key, value)| Ok((key, serde_json::from_str(value.get())?)))
         .collect::<serde_json::Result<Document>>()
         .map(Value::Object)
 }
@@ -458,42 +388,6 @@ fn integer_literals(raw: &str) -> impl Iterator<Item = &str> {
         }
         None
     })
-}
-
-fn oversized_integer(raw: &str) -> bool {
-    integer_literals(raw).any(|number| {
-        number.len() >= 19
-            && if number.starts_with('-') {
-                number.parse::<i64>().is_err()
-            } else {
-                number.parse::<u64>().is_err()
-            }
-    })
-}
-
-fn parse_tool_arguments(raw: &str) -> (Document, Option<String>) {
-    if raw.trim_start().starts_with('{') && oversized_integer(raw) {
-        return (Document::new(), Some(TOOL_NUMBER_RANGE.into()));
-    }
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(fields)) => (fields, None),
-        Ok(_) => (
-            Document::new(),
-            Some(format!(
-                "Tool call arguments must be a JSON object. Arguments received:\n{raw}"
-            )),
-        ),
-        Err(error) => {
-            let description = if error.to_string().contains("surrogate")
-                || error.to_string().contains("unicode code point")
-            {
-                TOOL_UTF8.into()
-            } else {
-                format!("Invalid JSON in tool call arguments: {error}. Arguments received:\n{raw}")
-            };
-            (Document::new(), Some(description))
-        }
-    }
 }
 
 impl Progress {
@@ -691,7 +585,12 @@ impl Attempt {
         }
     }
 
-    pub(super) fn sync(&mut self, data: &Value, raw: &str, anthropic: bool) {
+    pub(super) fn sync(
+        &mut self,
+        data: &Value,
+        raw: &str,
+        anthropic: bool,
+    ) -> Result<(), InvalidArguments> {
         if anthropic {
             self.usage.stop_reason = data["stop_reason"].as_str().map(str::to_owned);
             let inputs = anthropic_inputs(raw);
@@ -701,8 +600,12 @@ impl Attempt {
                 } else if block["type"] == "tool_use" {
                     self.tool_attempted = true;
                     let raw_input = inputs.get(index).and_then(|raw| block_input(raw));
+                    let mut pending = Pending::anthropic(block);
+                    if let Some(input) = raw_input.filter(|input| input.get() != "null") {
+                        pending.args = Arc::new(input.get().to_owned());
+                    }
                     self.anthropic_blocks
-                        .insert(index as u64, Pending::with_input(block, raw_input).finish());
+                        .insert(index as u64, pending.finish()?);
                 } else if block["type"] == "server_tool_use" {
                     self.tool_attempted = true;
                 }
@@ -722,10 +625,11 @@ impl Attempt {
                     ..Pending::default()
                 };
                 pending.append(&function["arguments"]);
-                self.openai_tools.push(pending.finish());
+                self.openai_tools.push(pending.finish()?);
             }
             self.usage.stop_reason = choice["finish_reason"].as_str().map(str::to_owned);
         }
+        Ok(())
     }
 
     pub(super) fn openai(
@@ -910,7 +814,7 @@ mod tests {
         assert!(
             matches!(unpublished.blocks.as_slice(), [ContentBlock::Text(text)] if text == "before")
         );
-        let finalized = staged.parse(&final_event);
+        let finalized = staged.parse(&final_event).unwrap();
         assert_eq!(progress.snapshot().pending_tools[0].args_fragment, "{");
         frames.clear();
         progress

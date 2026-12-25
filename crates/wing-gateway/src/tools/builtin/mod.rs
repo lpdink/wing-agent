@@ -29,6 +29,7 @@ use tracing::Instrument;
 use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
     config::ConfigSource,
+    json::{OwnedDocument, copy_value, history_literal, logical_key},
     message::RequestContext,
     model::ToolDefinition,
     storage::SpillStore,
@@ -688,25 +689,60 @@ fn python_string(text: &str) -> String {
 }
 
 fn python_repr(value: &Value) -> String {
-    match value {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::String(text) => python_string(text),
-        Value::Number(number) => number.to_string(),
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(python_repr).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Object(items) => format!(
-            "{{{}}}",
-            items
-                .iter()
-                .map(|(key, value)| { format!("{}: {}", python_string(key), python_repr(value)) })
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    enum Part<'a> {
+        Value(&'a Value),
+        Key(&'a str),
+        Text(&'static str),
     }
+    let mut text = String::new();
+    let mut pending = vec![Part::Value(value)];
+    while let Some(part) = pending.pop() {
+        match part {
+            Part::Key(key) => text.push_str(&python_string(logical_key(key))),
+            Part::Text(literal) => text.push_str(literal),
+            Part::Value(value) => {
+                if let Some(raw) = history_literal(value) {
+                    text.push_str(match raw {
+                        "NaN" => "nan",
+                        "Infinity" => "inf",
+                        "-Infinity" => "-inf",
+                        _ => raw,
+                    });
+                    continue;
+                }
+                match value {
+                    Value::Null => text.push_str("None"),
+                    Value::Bool(true) => text.push_str("True"),
+                    Value::Bool(false) => text.push_str("False"),
+                    Value::String(value) => text.push_str(&python_string(value)),
+                    Value::Number(value) => text.push_str(&value.to_string()),
+                    Value::Array(items) => {
+                        text.push('[');
+                        pending.push(Part::Text("]"));
+                        for (index, value) in items.iter().enumerate().rev() {
+                            pending.push(Part::Value(value));
+                            if index != 0 {
+                                pending.push(Part::Text(", "));
+                            }
+                        }
+                    }
+                    Value::Object(items) => {
+                        text.push('{');
+                        pending.push(Part::Text("}"));
+                        for (index, (key, value)) in items.iter().enumerate().rev() {
+                            pending.push(Part::Value(value));
+                            pending.push(Part::Text(": "));
+                            pending.push(Part::Key(key));
+                            if index != 0 {
+                                pending.push(Part::Text(", "));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    text
 }
 
 fn validate_strict(arguments: &Document, definition: &ToolDefinition) -> ToolResult<()> {
@@ -720,7 +756,8 @@ fn validate_strict(arguments: &Document, definition: &ToolDefinition) -> ToolRes
         .collect();
     if let Some(key) = arguments
         .keys()
-        .filter(|key| !allowed.contains(&key.as_str()))
+        .map(|key| logical_key(key))
+        .filter(|key| !allowed.contains(key))
         .min()
     {
         return Err(rejected(format!(
@@ -733,11 +770,11 @@ fn validate_strict(arguments: &Document, definition: &ToolDefinition) -> ToolRes
     Ok(())
 }
 
-struct Arguments(Document);
+struct Arguments(OwnedDocument);
 
 impl Arguments {
     fn parse(arguments: &Document, definition: &ToolDefinition) -> ToolResult<Self> {
-        let mut normal = Document::new();
+        let mut normal = OwnedDocument::default();
         for parameter in &definition.params {
             let name = parameter["name"].as_str().unwrap();
             // Bash's description only labels the invocation in clients.
@@ -747,9 +784,22 @@ impl Arguments {
             let value = arguments.get(name).unwrap_or(&parameter["default"]);
             if definition.name == "Grep" && name == "head_limit" {
                 let limit = match value {
-                    Value::Bool(flag) => u64::from(*flag),
+                    Value::Bool(flag) => Some(usize::from(*flag)),
                     Value::Number(number) if number.is_i64() || number.is_u64() => {
-                        number.as_u64().unwrap_or_default()
+                        usize::try_from(number.as_u64().unwrap_or_default()).ok()
+                    }
+                    value
+                        if let Some(raw) = history_literal(value)
+                            && raw
+                                .trim_start_matches('-')
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit()) =>
+                    {
+                        if raw.starts_with('-') {
+                            Some(0)
+                        } else {
+                            raw.parse::<usize>().ok()
+                        }
                     }
                     _ => {
                         return Err(rejected(format!(
@@ -758,7 +808,7 @@ impl Arguments {
                         )));
                     }
                 };
-                normal.insert(name.into(), limit.into());
+                normal.insert(name.into(), limit.map_or(Value::Null, Value::from));
                 continue;
             }
             let kind = parameter["type"].as_str().unwrap();
@@ -775,7 +825,7 @@ impl Arguments {
                     definition.name
                 )));
             }
-            normal.insert(name.into(), value.clone());
+            normal.insert(name.into(), copy_value(value));
         }
         Ok(Self(normal))
     }
@@ -786,8 +836,10 @@ impl Arguments {
     fn integer(&self, name: &str) -> i64 {
         self.0[name].as_i64().unwrap()
     }
-    fn head_limit(&self) -> usize {
-        usize::try_from(self.0["head_limit"].as_u64().unwrap()).unwrap_or(usize::MAX)
+    fn head_limit(&self) -> Option<usize> {
+        self.0["head_limit"]
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
     }
     fn flag(&self, name: &str) -> bool {
         self.0[name].as_bool().unwrap()

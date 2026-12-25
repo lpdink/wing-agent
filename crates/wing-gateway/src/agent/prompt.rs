@@ -407,9 +407,13 @@ impl Runtime {
             let reminder_uuid = record["uuid"].as_str().unwrap().to_owned();
             let factory = self.factory.clone();
             messages = self
-                .append_messages(messages, vec![record], Append::Regular, cancel, move || {
-                    generation.check(&factory)
-                })
+                .append_messages(
+                    messages,
+                    vec![record.into()],
+                    Append::Regular,
+                    cancel,
+                    move || generation.check(&factory),
+                )
                 .await
                 .map_err(|error| {
                     if error.kind == ErrorKind::WriteUncertain {

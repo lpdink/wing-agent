@@ -98,7 +98,11 @@ fn file_capacity_overwrites_large_old_text_with_exact_lines_and_full_diff() {
     }
     drop(old);
     assert_eq!(fs::metadata(&file).unwrap().len(), 20 * 1024 * 1024);
-    let args = Arguments(serde_json::from_value(json!({"content":"replacement"})).unwrap());
+    let args = Arguments(
+        serde_json::from_value::<crate::boundary::Document>(json!({"content":"replacement"}))
+            .unwrap()
+            .into(),
+    );
     let result = mutate_ok(mutate(
         &file,
         &file,
@@ -123,8 +127,11 @@ fn file_capacity_keeps_each_diff_window_in_dense_edits() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("text");
     let args = Arguments(
-        serde_json::from_value(json!({"old_string":"old", "new_string":"new", "replace_all":true}))
-            .unwrap(),
+        serde_json::from_value::<crate::boundary::Document>(
+            json!({"old_string":"old", "new_string":"new", "replace_all":true}),
+        )
+        .unwrap()
+        .into(),
     );
     for count in [5000, 20_000] {
         let old = "old\n".repeat(count);
@@ -161,10 +168,11 @@ fn replacing_in_a_small_revision_can_expand_the_file_past_the_old_result_cap() {
     let replacement = "a".repeat(10 << 20);
     fs::write(&file, &original).unwrap();
     let args = Arguments(
-        serde_json::from_value(json!({
+        serde_json::from_value::<crate::boundary::Document>(json!({
             "old_string":"before", "new_string":replacement, "replace_all":true,
         }))
-        .unwrap(),
+        .unwrap()
+        .into(),
     );
     let result = mutate_ok(mutate(
         &file,
@@ -195,7 +203,11 @@ fn file_capacity_reports_a_complete_empty_previous_revision() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("empty");
     File::create(&file).unwrap();
-    let args = Arguments(serde_json::from_value(json!({"content":"replacement"})).unwrap());
+    let args = Arguments(
+        serde_json::from_value::<crate::boundary::Document>(json!({"content":"replacement"}))
+            .unwrap()
+            .into(),
+    );
     let result = mutate_ok(mutate(
         &file,
         &file,
@@ -244,10 +256,17 @@ fn invalid_utf8_preserves_bytes_and_large_edit_succeeds() {
     let target = dir.path().join("text");
     let cancel = CancellationToken::new();
     let edit = Arguments(
-        serde_json::from_value(json!({"old_string":"x","new_string":"z","replace_all":false}))
-            .unwrap(),
+        serde_json::from_value::<crate::boundary::Document>(
+            json!({"old_string":"x","new_string":"z","replace_all":false}),
+        )
+        .unwrap()
+        .into(),
     );
-    let write = Arguments(serde_json::from_value(json!({"content":"valid"})).unwrap());
+    let write = Arguments(
+        serde_json::from_value::<crate::boundary::Document>(json!({"content":"valid"}))
+            .unwrap()
+            .into(),
+    );
     let invalid = b"x\xe2\x82";
     fs::write(&target, invalid).unwrap();
     assert!(matches!(

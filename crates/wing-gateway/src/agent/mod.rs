@@ -43,8 +43,9 @@ use crate::boundary::{
 
 use self::{
     history::{
-        Append, Hydrated, Journal, blocks_value, compute, decode_message, event, event_payload,
-        event_record, hydrate, identified, media_value, message_record, object, usage_document,
+        Append, Hydrated, Journal, arguments_encodable, blocks_value, compute, decode_message,
+        event, event_payload, event_record, hydrate, identified, media_value, message_record,
+        object, usage_document,
     },
     stream::{Generated, Generation},
     tools::Execution,
@@ -713,7 +714,9 @@ impl Runtime {
                 if !cancel.is_cancelled() {
                     self.take_configuration_before_tools().await?;
                 }
-                if let Err(error) = self.publish_delta(assistant.event.take().unwrap()) {
+                if let Some(event) = assistant.event.take()
+                    && let Err(error) = self.publish_delta(event)
+                {
                     self.discard_terminal_draft(&context, self.provider_attempt)
                         .await;
                     return Err(error);
@@ -845,8 +848,12 @@ impl Runtime {
             events.compacted = true;
         } else {
             records.extend(events.started.iter().map(event_record));
-            self.commit_messages(records, Append::Regular, cancel)
-                .await?;
+            self.commit_messages(
+                records.into_iter().map(Into::into).collect(),
+                Append::Regular,
+                cancel,
+            )
+            .await?;
         }
         Ok(events)
     }
@@ -942,7 +949,7 @@ impl Runtime {
 
     async fn commit_messages(
         &mut self,
-        records: Vec<Document>,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
         kind: Append,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -957,7 +964,7 @@ impl Runtime {
     async fn append_messages(
         &mut self,
         current: Arc<[ModelMessage]>,
-        records: Vec<Document>,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
         kind: Append,
         cancel: &CancellationToken,
         precommit: impl FnOnce() -> Result<()> + Send,
@@ -966,13 +973,17 @@ impl Runtime {
             let raw = records
                 .iter()
                 .filter(|row| row["role"] != "event")
-                .map(|row| {
-                    Arc::new(crate::boundary::storage::HistoryRecord::from(
-                        crate::boundary::json::copy_document(row),
-                    ))
-                })
+                .map(|row| Arc::new(row.clone()))
                 .collect::<Vec<_>>();
             let (projected, estimate) = compact::project(&raw, None)?;
+            let mut records = records;
+            if matches!(kind, Append::Pair)
+                && let Some(assistant) =
+                    records.first_mut().filter(|row| row["role"] == "assistant")
+            {
+                // Python's history serializer writes nonfinite values as null while the live turn retains them.
+                crate::boundary::json::normalize_history_nonfinite(assistant);
+            }
             Ok((
                 records,
                 raw,
@@ -1024,15 +1035,33 @@ impl Runtime {
         let context = context.clone();
         compute(&CancellationToken::new(), move || {
             let record = assistant_record(&generated, &model, workspace.as_deref());
-            let event = identified(event(&context, "assistant_turn", object(json!({
-                "content_blocks": generated.wire_blocks(), "ts": record.get("ts"),
-                "model": model, "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
-            }))));
             let calls = generated.calls();
+            // Pydantic's Message and AssistantTurnEvent enter input with different serializer depths.
+            let history_encodable = calls.iter().all(|call| arguments_encodable(call, 251));
+            let event = calls.iter().all(|call| arguments_encodable(call, 253)).then(|| {
+                let mut fields = object(json!({
+                    "ts": record.get("ts"), "model": model,
+                    "stop_reason": generated.wire_stop_reason(), "usage": generated.usage_wire(),
+                }));
+                fields.insert(
+                    "content_blocks".into(),
+                    Value::Array(generated.wire_blocks()),
+                );
+                crate::boundary::json::normalize_history_nonfinite(&mut fields);
+                identified(event(&context, "assistant_turn", fields))
+            });
             let dream_confirmed = generated.dream_call_confirmed(&calls);
-            Ok(AssistantOutput { record, event: Some(event), prompt_tokens: prompt_tokens(&generated),
-                calls, text: generated.text(), dream_confirmed })
-        }).await
+            Ok(AssistantOutput {
+                record,
+                event,
+                history_encodable,
+                prompt_tokens: prompt_tokens(&generated),
+                calls,
+                text: generated.text(),
+                dream_confirmed,
+            })
+        })
+        .await
     }
 
     async fn commit_assistant(
@@ -1044,6 +1073,14 @@ impl Runtime {
         model: &ModelBinding,
         turn_cancel: &CancellationToken,
     ) -> Result<Vec<Execution>> {
+        if !assistant.history_encodable {
+            self.discard_terminal_draft(context, self.provider_attempt)
+                .await;
+            return Err(GatewayError::new(
+                ErrorKind::Unavailable,
+                "maximum assistant tool arguments serialization depth exceeded",
+            ));
+        }
         let calls_count = calls.len();
         let model_name = model.model_name.clone();
         let event_context = context.clone();
@@ -1056,16 +1093,16 @@ impl Runtime {
                     ids.push(call.id.clone());
                 }
                 if !execution.notified {
-                    events.push(execution.result_event(&event_context, &model_name, call));
+                    events.extend(execution.result_event(&event_context, &model_name, call));
                     events.push(execution.turn_event(&event_context, call));
                 }
             }
-            let records: Arc<[Document]> = std::iter::once(assistant.record)
+            let records: Arc<[_]> = std::iter::once(assistant.record)
                 .chain(
                     calls
                         .iter()
                         .zip(&executions)
-                        .map(|(call, execution)| execution.record(call)),
+                        .map(|(call, execution)| execution.record(call).into()),
                 )
                 .collect();
             Ok((records, events, executions, ids))
@@ -1259,7 +1296,7 @@ impl Runtime {
 
 struct PendingToolPair {
     context: RequestContext,
-    records: Arc<[Document]>,
+    records: Arc<[crate::boundary::storage::HistoryRecord]>,
     ids: Vec<String>,
     prompt_tokens: Option<u64>,
     model: ModelBinding,
@@ -1289,25 +1326,28 @@ impl PendingToolPair {
 }
 
 struct AssistantOutput {
-    record: Document,
+    record: crate::boundary::storage::HistoryRecord,
     event: Option<crate::boundary::event::Event>,
+    history_encodable: bool,
     prompt_tokens: Option<u64>,
     calls: Vec<ToolCall>,
     text: String,
     dream_confirmed: bool,
 }
 
-fn assistant_record(generated: &Generated, model: &str, workspace: Option<&Path>) -> Document {
-    message_record(
-        "assistant",
-        object(json!({
-            "content_blocks": blocks_value(&generated.blocks),
-            "usage": generated.usage.as_ref().map(usage_document),
-            "stop_reason": generated.stop_reason,
-            "workspace": workspace.map(Path::to_string_lossy),
-            "model_name": generated.usage.as_ref().is_none_or(|usage| usage.model.is_empty()).then_some(model),
-        })),
-    )
+fn assistant_record(
+    generated: &Generated,
+    model: &str,
+    workspace: Option<&Path>,
+) -> crate::boundary::storage::HistoryRecord {
+    let mut fields = object(json!({
+        "usage": generated.usage.as_ref().map(usage_document),
+        "stop_reason": generated.stop_reason,
+        "workspace": workspace.map(Path::to_string_lossy),
+        "model_name": generated.usage.as_ref().is_none_or(|usage| usage.model.is_empty()).then_some(model),
+    }));
+    fields.insert("content_blocks".into(), blocks_value(&generated.blocks));
+    message_record("assistant", fields).into()
 }
 
 fn prompt_tokens(generated: &Generated) -> Option<u64> {

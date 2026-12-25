@@ -383,7 +383,7 @@ impl Transport {
                         .map_err(|_| Failure::protocol("invalid upstream token count"))?;
                     state.record_usage(usage, anthropic);
                 }
-                state.sync(&parsed, raw, anthropic);
+                state.sync(&parsed, raw, anthropic).map_err(|error| Failure::protocol(error.detail()))?;
                 let error = event_failure("", &parsed);
                 if let Some(error) = &error {
                     tracing::warn!(detail = %error.error.detail, "upstream sent an error in a successful model response");
@@ -1101,10 +1101,12 @@ async fn stream_response(
         // Publish all effects of the event together after its tool arguments have decoded.
         let (data, finals) = if let Some(staged) = staged {
             call.offload(move || {
-                let finals = staged.parse(&data);
-                (data, Some(finals))
+                let finals = staged
+                    .parse(&data)
+                    .map_err(|error| Failure::protocol(error.detail()))?;
+                Ok::<_, Failure>((data, Some(finals)))
             })
-            .await?
+            .await??
         } else {
             (data, None)
         };
@@ -1204,7 +1206,7 @@ fn parse_event(event: Event, anthropic: bool) -> AttemptResult<Option<ParsedEven
     }
     let kind = data["type"].as_str().unwrap_or(&event.kind).to_owned();
     let initial = if anthropic && kind == "content_block_start" {
-        anthropic_input(&event.data, &data)
+        anthropic_input(&data)
     } else {
         None
     };
