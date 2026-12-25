@@ -51,6 +51,7 @@ async fn records(log: &dyn HistoryLog, cancel: &CancellationToken) -> Vec<Docume
     log.records(cancel.clone())
         .await
         .unwrap()
+        .map_ok(crate::boundary::storage::HistoryRecord::into_document)
         .try_collect()
         .await
         .unwrap()
@@ -422,7 +423,7 @@ async fn long_scan_resumes_in_steps_preserves_lineage_and_reports_changes() {
     assert!(next.at_offset(last.end));
     assert_eq!(
         next.read(1024, 4, &cancel).await.unwrap().lines[0].record,
-        Some(tail)
+        Some(tail.into())
     );
     let path = paths.sessions.join("long/history.jsonl");
     let writable = || OpenOptions::new().write(true).open(&path).unwrap();
@@ -789,7 +790,7 @@ async fn legacy_lines_and_live_partial_vs_frozen_final_line() {
         .unwrap();
     let batch = reader.read(1024, 100, &cancel).await.unwrap();
     assert!(batch.eof && !batch.partial && !batch.damaged_tail);
-    assert_eq!(batch.lines.last().unwrap().record, Some(row("last")));
+    assert_eq!(batch.lines.last().unwrap().record, Some(row("last").into()));
     storage.file.restore("partial", &cancel).await.unwrap();
     let session = storage
         .file
@@ -1453,7 +1454,7 @@ async fn confirmed_large_record_reopens_and_only_indexing_enforces_line_limit() 
         .unwrap()
         .unwrap();
     let first = cursor.read(128 * 1024, 1, &cancel).await.unwrap();
-    assert_eq!(first.lines[0].record, Some(row("first")));
+    assert_eq!(first.lines[0].record, Some(row("first").into()));
     loop {
         match cursor.read(128 * 1024, 1, &cancel).await {
             Ok(batch) => assert!(batch.lines.is_empty() && !batch.eof),
@@ -1467,75 +1468,131 @@ async fn confirmed_large_record_reopens_and_only_indexing_enforces_line_limit() 
 }
 
 #[tokio::test]
-async fn deep_records_are_replayed_or_reported_without_skipping() {
+async fn file_history_replays_deep_rows_and_rejects_unencodable_batches_atomically() {
+    use crate::{boundary::storage::HistoryRecord, storage::SessionBackend};
+    use serde_json::Value;
+
+    fn nested(depth: usize, id: &str) -> HistoryRecord {
+        let mut leaf = json!({"string":"nested: \" 🦊", "integer":3, "bool":true, "none":null});
+        for index in 0..depth {
+            leaf = if index % 2 == 0 {
+                Value::Array(vec![leaf])
+            } else {
+                Value::Object(Document::from_iter([("child".into(), leaf)]))
+            };
+        }
+        let mut record = HistoryRecord::from(row(id));
+        record.insert("uuid".into(), id.into());
+        record.insert("extended".into(), leaf);
+        record
+    }
+
     let (_root, paths, storage, cancel) = fixture().await;
     let session = storage.file.claim("nested", &cancel).await.unwrap();
     let log = storage.file.open_log(&session, &cancel).await.unwrap();
-    let mut data = json!({"string":"nested: \" \u{1f98a}", "integer":3, "bool":true, "none":null});
-    for _ in 0..140 {
-        data = json!([{"child":data}]);
-    }
-    let mut record = row("deep");
-    record.insert("extended".into(), data);
-    log.append(vec![record.clone(), row("following")], &cancel)
+    let expected = [
+        nested(1100, "deep"),
+        nested(9985, "deepest"),
+        row("following").into(),
+    ];
+    log.append_records(expected.to_vec(), &cancel)
         .await
         .unwrap();
-    assert_eq!(
-        records(&*log, &cancel).await,
-        [record.clone(), row("following")]
-    );
+    let replayed = log
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(replayed, expected);
     let mut cursor = storage
         .history
         .open_reader("nested", &cancel)
         .await
         .unwrap()
         .unwrap();
-    let first = cursor.read(64 * 1024, 1, &cancel).await.unwrap();
-    assert_eq!(first.lines[0].record, Some(record));
-    assert_eq!(
-        cursor.read(64 * 1024, 1, &cancel).await.unwrap().lines[0].record,
-        Some(row("following"))
-    );
-
-    let mut data = json!(false);
-    for _ in 0..1_001 {
-        data = serde_json::Value::Array(vec![data]);
+    for record in &expected {
+        let first = cursor.read(128 * 1024, 1, &cancel).await.unwrap();
+        assert_eq!(first.lines[0].record.as_ref(), Some(record));
     }
-    let mut oversized = row("rejected");
-    oversized.insert("deep".into(), data);
+
     let history = paths.sessions.join("nested/history.jsonl");
     let before = fs::read(&history).unwrap();
+    let tracked = storage
+        .tracked_history(SessionBackend::File, &session, &cancel)
+        .await
+        .unwrap();
+    let cut = storage
+        .history_boundary(SessionBackend::File, &session, &cancel)
+        .await
+        .unwrap();
+    let make_batch = || vec![nested(0, "batch-prefix"), nested(40_000, "rejected")];
     assert_eq!(
-        log.append(vec![row("batch prefix"), oversized], &cancel)
+        log.append_records(make_batch(), &cancel)
             .await
             .unwrap_err()
             .kind,
         ErrorKind::HistoryTooLarge
     );
     assert_eq!(fs::read(&history).unwrap(), before);
-    let externally_written = format!("{{\"deep\":{}0{}}}\n", "[".repeat(1_001), "]".repeat(1_001));
-    fs::write(history, externally_written).unwrap();
-    let mut cursor = storage
-        .history
-        .open_reader("nested", &cancel)
-        .await
-        .unwrap()
-        .unwrap();
+    let attempt = tracked.prepare_records(make_batch()).unwrap();
     assert_eq!(
-        cursor.read(64 * 1024, 1, &cancel).await.err().unwrap().kind,
+        attempt.commit(&cancel).await.unwrap_err().kind,
         ErrorKind::HistoryTooLarge
     );
-    assert!(!cursor.at_offset(0));
+    assert_eq!(fs::read(&history).unwrap(), before);
     assert_eq!(
-        log.records(cancel.clone())
-            .await
-            .unwrap()
-            .try_next()
+        storage
+            .compare_and_append(
+                SessionBackend::File,
+                &session,
+                &cut,
+                make_batch()
+                    .into_iter()
+                    .map(HistoryRecord::into_document)
+                    .collect(),
+                &cancel
+            )
             .await
             .unwrap_err()
             .kind,
         ErrorKind::HistoryTooLarge
     );
+    assert_eq!(fs::read(&history).unwrap(), before);
+
+    let bad = format!(
+        "{{\"uuid\":\"skip\",\"deep\":{}0{}}}\n",
+        "[".repeat(40_000),
+        "]".repeat(40_000)
+    );
+    let malformed = b"{\"bad\":[}}\n";
+    let good = disk::encode_history(&[nested(1500, "confirmed")]).unwrap();
+    fs::write(&history, [bad.as_bytes(), malformed, &good].concat()).unwrap();
+    let mut trace = storage
+        .history
+        .open_reader("nested", &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let batch = trace.read(128 * 1024, 3, &cancel).await.unwrap();
+    assert_eq!(batch.lines.len(), 3);
+    assert_eq!(batch.lines[0].end, bad.len() as u64);
+    assert_eq!(batch.lines[1].end, (bad.len() + malformed.len()) as u64);
+    assert!(
+        batch.lines[..2]
+            .iter()
+            .all(|line| !line.blank && line.record.is_none())
+    );
+    assert_eq!(batch.lines[2].record, Some(nested(1500, "confirmed")));
+    let rows = log
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows, [nested(1500, "confirmed")]);
     storage.shutdown.shutdown().await.unwrap();
 }
 

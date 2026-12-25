@@ -11,7 +11,7 @@ use crate::boundary::{
 };
 
 use super::{
-    fingerprint::{part, python_json},
+    fingerprint::part,
     media::{FOLLOWUP_GUIDE, MediaSlot, image_block},
 };
 
@@ -114,10 +114,16 @@ fn assistant(blocks: &[ContentBlock], anthropic: bool) -> Value {
             ContentBlock::Text(text) if !text.is_empty() => Some(text_block(text)),
             ContentBlock::Thinking { signature, redacted: true, .. } => Some(json!({"type":"redacted_thinking", "data":signature.as_deref().unwrap_or("")})),
             ContentBlock::Thinking { text, signature, .. } if !text.trim().is_empty() || signature.as_ref().is_some_and(|s| !s.is_empty()) => Some(json!({"type":"thinking", "thinking":text, "signature":signature.as_deref().unwrap_or("")})),
-            ContentBlock::ToolUse(call) => Some(json!({"type":"tool_use", "id":call.id, "name":call.name, "input":call.arguments})),
+            ContentBlock::ToolUse(call) => {
+                let mut wire = json!({"type":"tool_use", "id":call.id, "name":call.name});
+                wire["input"] = Value::Object(crate::boundary::json::copy_document(&call.arguments));
+                Some(wire)
+            },
             _ => None,
         }).collect();
-        return json!({"role":"assistant", "content":content});
+        let mut wire = json!({"role":"assistant"});
+        wire["content"] = Value::Array(content);
+        return wire;
     }
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -128,7 +134,7 @@ fn assistant(blocks: &[ContentBlock], anthropic: bool) -> Value {
             ContentBlock::Thinking { text, redacted: false, .. } => reasoning.push_str(text),
             ContentBlock::Thinking { .. } => (),
             ContentBlock::ToolUse(call) => tools.push(json!({"id":call.id, "type":"function", "function":{
-                "name":call.name, "arguments":python_json(&Value::Object(call.arguments.clone()), false),
+                "name":call.name, "arguments":super::fingerprint::python_object(&call.arguments),
             }})),
         }
     }
@@ -364,7 +370,7 @@ pub(super) fn build(
         mark_last(&mut wire);
     }
 
-    let mut body = Document::new();
+    let mut body = crate::boundary::json::OwnedDocument::default();
     body.insert("model".into(), json!(request.model.model_name));
     body.insert("messages".into(), Value::Array(wire));
     if anthropic {

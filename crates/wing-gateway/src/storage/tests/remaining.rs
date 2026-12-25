@@ -1041,7 +1041,7 @@ async fn native_name_aliases_share_the_file_generation_and_reservation() {
             .unwrap();
         assert_eq!(
             snapshot.read(256, 4, &token).await.unwrap().lines[0].record,
-            Some(row("native value"))
+            Some(row("native value").into())
         );
         storage.file.archive(alias, &token).await.unwrap();
         let archive = storage.file.resolve(alias, &token).await.unwrap().unwrap();

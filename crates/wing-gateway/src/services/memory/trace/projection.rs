@@ -387,7 +387,10 @@ impl Projection {
             let role = record
                 .filter(|record| {
                     record.get("uuid").is_none_or(|uuid| {
-                        uuid.is_null() || Some(uuid) != record.get("usage_boundary_uuid")
+                        uuid.is_null()
+                            || record
+                                .get("usage_boundary_uuid")
+                                .is_none_or(|id| !crate::boundary::json::equal(uuid, id))
                     })
                 })
                 .and_then(|record| record.get("role"))

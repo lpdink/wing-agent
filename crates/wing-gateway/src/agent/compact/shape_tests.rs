@@ -5,8 +5,8 @@ use crate::boundary::{
 
 use super::*;
 
-fn row(role: &str, value: Value) -> Arc<Document> {
-    Arc::new(message_record(role, object(value)))
+fn row(role: &str, value: Value) -> Arc<HistoryRecord> {
+    Arc::new(message_record(role, object(value)).into())
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn window_estimate_matches_base_token_examples() {
         let mut record = entry["message"].as_object().unwrap().clone();
         record.insert("uuid".into(), json!("oracle"));
         assert_eq!(
-            project(&[Arc::new(record)], None).unwrap().1,
+            project(&[Arc::new(record.into())], None).unwrap().1,
             entry["tokens"].as_u64().unwrap()
         );
     }

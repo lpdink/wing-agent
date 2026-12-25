@@ -126,7 +126,7 @@ impl Source<'_> {
         &self,
         session: &StoredSession,
         cancel: &CancellationToken,
-    ) -> Result<Option<Document>> {
+    ) -> Result<Option<crate::boundary::storage::HistoryRecord>> {
         let store = match self {
             Self::Store(store) => *store,
             Self::Confirmed(_, stores) => {

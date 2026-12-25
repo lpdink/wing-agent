@@ -130,7 +130,10 @@ impl Disk {
 
 #[async_trait]
 impl HistoryLog for Disk {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         check_cancel(&cancel)?;
         let gate = self.read_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -139,10 +142,17 @@ impl HistoryLog for Disk {
             return Err(cancelled());
         }
         Ok(Box::pin(stream::iter(
-            Self::read(self.path.clone()).await?.into_iter().map(Ok),
+            Self::read(self.path.clone())
+                .await?
+                .into_iter()
+                .map(|row| Ok(row.into())),
         )))
     }
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         check_cancel(cancel)?;
         let kinds = records
             .iter()

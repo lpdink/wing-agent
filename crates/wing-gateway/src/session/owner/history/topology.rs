@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -45,7 +46,7 @@ struct Node {
     root: usize,
     readable: bool,
     parent: Option<String>,
-    document: Option<Arc<Document>>,
+    document: Option<Arc<HistoryRecord>>,
     last_message: Option<usize>,
     terminal: Option<Terminal>,
     terminal_parent: Option<String>,
@@ -60,7 +61,7 @@ struct Terminal {
 }
 
 pub(super) struct PreparedRow {
-    document: Arc<Document>,
+    document: Arc<HistoryRecord>,
     readable: bool,
 }
 
@@ -69,7 +70,7 @@ impl PreparedRow {
         &self.document
     }
 
-    pub(super) fn new(record: Document) -> Self {
+    pub(super) fn new(record: HistoryRecord) -> Self {
         let readable = readable(&record);
         Self {
             document: Arc::new(record),
@@ -80,7 +81,7 @@ impl PreparedRow {
 
 impl History {
     pub(in crate::session::owner) async fn load(
-        mut records: ResultStream<Document>,
+        mut records: ResultStream<HistoryRecord>,
         cancel: &CancellationToken,
     ) -> Result<(Arc<Self>, Option<String>)> {
         let runtime = tokio::runtime::Handle::current();
@@ -103,7 +104,7 @@ impl History {
 
     #[cfg(test)]
     pub(super) fn scan_record(&self, record: Document) {
-        self.add_record(PreparedRow::new(record));
+        self.add_record(PreparedRow::new(record.into()));
     }
 
     fn add_record(&self, row: PreparedRow) {
@@ -151,7 +152,7 @@ impl History {
             .map(|(id, _)| id.clone())
     }
 
-    pub(in crate::session::owner) fn get(&self, id: &str) -> Option<Arc<Document>> {
+    pub(in crate::session::owner) fn get(&self, id: &str) -> Option<Arc<HistoryRecord>> {
         let index = self.index.lock().unwrap();
         index.visible(id)?.document.clone()
     }
@@ -164,7 +165,7 @@ impl History {
         &self,
         id: &str,
         cut: HistoryCut,
-    ) -> Option<Arc<Document>> {
+    ) -> Option<Arc<HistoryRecord>> {
         self.index
             .lock()
             .unwrap()
@@ -179,7 +180,7 @@ impl History {
         across_compaction: bool,
         cut: HistoryCut,
         cancel: &CancellationToken,
-    ) -> Result<Vec<Arc<Document>>> {
+    ) -> Result<Vec<Arc<HistoryRecord>>> {
         let mut chain = Vec::new();
         let mut last = cut.rows.saturating_add(1);
         let mut next = tip;

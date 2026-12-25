@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -381,7 +382,11 @@ fn reminder_id(record: &Document) -> Option<&str> {
 }
 
 impl ToolReminderLog {
-    async fn bind_reminder(&self, records: &[Document], cancel: &CancellationToken) -> Result<()> {
+    async fn bind_reminder(
+        &self,
+        records: &[HistoryRecord],
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         if let [record] = records
             && let Some(id) = reminder_id(record)
             && let Some(mut intent) = read(&*self.0, cancel).await?
@@ -405,13 +410,17 @@ impl ToolReminderLog {
 
 #[async_trait]
 impl HistoryLog for ToolReminderLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>> {
         self.0.records(cancel).await
     }
 
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        records: Vec<HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         self.bind_reminder(&records, cancel).await?;
-        self.0.append(records, cancel).await
+        self.0.append_records(records, cancel).await
     }
 
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {

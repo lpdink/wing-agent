@@ -502,7 +502,7 @@ impl Reply {
                     redacted: false,
                     ..
                 } => reasoning.push_str(&text),
-                ContentBlock::ToolUse(call) => tools.push(call.name),
+                ContentBlock::ToolUse(mut call) => tools.push(std::mem::take(&mut call.name)),
                 ContentBlock::Thinking { .. } => (),
             }
         }

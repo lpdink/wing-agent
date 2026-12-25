@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::boundary::storage::StoredSession;
-use crate::boundary::{CancellationToken, Document, ErrorKind, GatewayError, Result};
+use crate::boundary::{CancellationToken, ErrorKind, GatewayError, Result};
 
 use super::{Capability, State, Store, append, disk};
 
@@ -161,7 +161,7 @@ impl Store {
         &self,
         entry: &StoredSession,
         expected: &HistoryBoundary,
-        records: Vec<Document>,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let cap = self.cap(entry)?;
@@ -175,9 +175,6 @@ impl Store {
                 ));
             }
             if let Some(path) = path {
-                for record in &records {
-                    super::super::json::check_depth(record)?;
-                }
                 let bytes = disk::encode_history(&records)?;
                 let mut file = expected.open_checked(path)?;
                 append::write_live(state, path, &records, bytes, &mut file)?;

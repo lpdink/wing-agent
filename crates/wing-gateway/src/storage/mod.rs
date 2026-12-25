@@ -6,6 +6,7 @@ pub mod database;
 mod disk;
 mod executor;
 mod json;
+pub(crate) use json::current_fork_readable;
 mod scan;
 mod session;
 mod spill;
@@ -94,7 +95,12 @@ impl Storage {
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.backend(backend)
-            .compare_and_append(session, expected, records, cancel)
+            .compare_and_append(
+                session,
+                expected,
+                records.into_iter().map(Into::into).collect(),
+                cancel,
+            )
             .await
     }
 

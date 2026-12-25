@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize, ser::SerializeMap};
 use serde_json::{Value, json, value::RawValue};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field};
+use crate::provider::token_count::{RECEIPT_KEYS, Reports, serialize_field_with};
 
 use crate::boundary::{
     Document, ErrorKind, GatewayError, Result,
     event::{DELIVERY_FENCE, Event},
-    json::{AsciiJson, DecodeError, RawObject, websocket_text},
+    json::{AsciiJson, DecodeError, JsonValue, RawObject, websocket_text},
     message::RequestContext,
     storage::MediaRef,
     tools::RemoteResult,
@@ -58,6 +58,20 @@ impl Serialize for Payload {
             Self::Document(fields) => return fields.serialize(serializer),
             Self::Event(event) => event,
         };
+        if matches!(
+            event.kind.as_str(),
+            "sync_session" | "session_history_refreshed"
+        ) {
+            use crate::session::http::history_wire::{
+                WS_ARGUMENT_DEPTH, check_message, check_messages,
+            };
+            if let Some(messages) = event.fields.get("messages").and_then(Value::as_array) {
+                check_messages(messages, WS_ARGUMENT_DEPTH).map_err(serde::ser::Error::custom)?;
+            }
+            if let Some(message) = event.fields.get("uncommitted") {
+                check_message(message, WS_ARGUMENT_DEPTH).map_err(serde::ser::Error::custom)?;
+            }
+        }
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("type", &event.kind)?;
         let stamp = event.created_at;
@@ -91,14 +105,14 @@ impl Serialize for Payload {
                 )
             {
                 if event.kind == "compact_done" && RECEIPT_KEYS.contains(&name.as_str()) {
-                    serialize_field(&mut map, name, value)?;
+                    serialize_field_with(&mut map, name, value, AsciiJson::Spaced)?;
                 } else if event.kind == "sync_session"
                     && name == "events"
                     && let Some(events) = value.as_array()
                 {
-                    map.serialize_entry(name, &Reports(events))?;
+                    map.serialize_entry(name, &Reports(events, AsciiJson::Spaced))?;
                 } else {
-                    map.serialize_entry(name, value)?;
+                    map.serialize_entry(name, &JsonValue(value, AsciiJson::Spaced))?;
                 }
             }
         }

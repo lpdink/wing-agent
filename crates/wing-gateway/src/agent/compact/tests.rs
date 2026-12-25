@@ -101,12 +101,19 @@ impl ObservedDisk {
 
 #[async_trait]
 impl HistoryLog for ObservedDisk {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.disk.records(cancel).await
     }
 
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let reminder = if records[0]
             .get("sender")
             .is_some_and(|sender| sender == "system")
@@ -134,7 +141,7 @@ impl HistoryLog for ObservedDisk {
             if kept > 0 {
                 assert!(kept < records.len());
                 self.disk
-                    .append(records.into_iter().take(kept).collect(), cancel)
+                    .append_records(records.into_iter().take(kept).collect(), cancel)
                     .await?;
                 return Err(GatewayError::new(
                     ErrorKind::WriteUncertain,
@@ -142,7 +149,7 @@ impl HistoryLog for ObservedDisk {
                 ));
             }
         }
-        self.disk.append(records, cancel).await?;
+        self.disk.append_records(records, cancel).await?;
         if let Some(gate) = gate {
             gate.block().await;
         }
@@ -260,7 +267,9 @@ impl HistoryOwner for RefreshOwner {
         if let Some(document) = next.first() {
             assert_eq!(document["parent_uuid"].as_str(), tip);
         }
-        Ok(TailUpdate::Events(next))
+        Ok(TailUpdate::Events(
+            next.into_iter().map(Into::into).collect(),
+        ))
     }
 
     async fn recovered_compaction(

@@ -14,7 +14,7 @@ async fn state(contents: Vec<String>) -> State {
             let row =
                 object(json!({"uuid":id,"parent_uuid":parent,"role":"user","content":content}));
             parent = Some(id);
-            Ok(row)
+            Ok(row.into())
         })
         .collect::<Vec<_>>();
     let (history, tip) = History::load(
@@ -215,7 +215,7 @@ async fn session_media_projection_preserves_names_and_supplies_the_public_null()
         "uuid":"media-message", "role":"user", "content":"two pictures", "media":[unnamed, named]
     }));
     let (history, tip) = History::load(
-        Box::pin(futures_util::stream::iter([Ok(row)])),
+        Box::pin(futures_util::stream::iter([Ok(row.into())])),
         &CancellationToken::new(),
     )
     .await

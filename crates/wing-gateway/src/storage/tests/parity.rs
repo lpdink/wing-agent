@@ -336,7 +336,7 @@ async fn memory_history_preserves_deep_values_in_plain_tracked_and_fork_writes()
         .unwrap();
     let make_row = |uuid: &str| {
         let mut value = json!("leaf");
-        for _ in 0..1100 {
+        for _ in 0..40_000 {
             value = serde_json::Value::Array(vec![value]);
         }
         let mut row = row("deep");
@@ -355,7 +355,14 @@ async fn memory_history_preserves_deep_values_in_plain_tracked_and_fork_writes()
         .commit(&cancel)
         .await
         .unwrap();
-    let prefix = records(&*history.history, &cancel).await;
+    let prefix = history
+        .history
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
     let child = storage
         .begin_fork(SessionBackend::Memory, "deep-child", &cancel)
         .await
@@ -364,15 +371,21 @@ async fn memory_history_preserves_deep_values_in_plain_tracked_and_fork_writes()
         .save_metadata(metadata("fork"), &cancel)
         .await
         .unwrap();
-    child.history.append(prefix, &cancel).await.unwrap();
+    child.history.append_records(prefix, &cancel).await.unwrap();
     let child = child.publish(&cancel).await.unwrap();
     let forked = storage.memory.open_log(&child, &cancel).await.unwrap();
-    let rows = records(&*forked, &cancel).await;
+    let rows = forked
+        .records(cancel.clone())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 2);
     for (record, uuid) in rows.iter().zip(["plain", "tracked"]) {
         assert_eq!(record["uuid"], uuid);
         let mut value = &record["deep"];
-        for _ in 0..1100 {
+        for _ in 0..40_000 {
             let children = value.as_array().unwrap();
             assert_eq!(children.len(), 1);
             value = &children[0];

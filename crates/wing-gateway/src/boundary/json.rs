@@ -12,6 +12,13 @@ use serde_json::ser::Formatter;
 use serde_json::value::RawValue;
 
 mod decode;
+mod tree;
+
+pub use tree::OwnedDocument;
+pub(crate) use tree::{
+    DocumentDebug, JsonValue, copy_document, copy_value, dispose, dispose_document,
+    document_containers_within, document_text, equal, nonempty_containers_within, value_text,
+};
 
 pub(crate) use decode::{DecodeError, http_text, websocket_text};
 

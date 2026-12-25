@@ -331,10 +331,10 @@ impl Host {
     pub async fn execute(
         &self,
         definition: &ToolDefinition,
-        call: ToolCall,
+        mut call: ToolCall,
         cancel: CancellationToken,
     ) -> Result<ToolOutput> {
-        if let Some(detail) = call.arguments_error {
+        if let Some(detail) = call.arguments_error.take() {
             return Ok(output(detail, false));
         }
         let config = self.config.snapshot()?;
@@ -361,7 +361,7 @@ impl Host {
     async fn dispatch(
         &self,
         definition: &ToolDefinition,
-        call: ToolCall,
+        mut call: ToolCall,
         cancel: CancellationToken,
         budget: Duration,
     ) -> Result<RemoteResult> {
@@ -460,7 +460,7 @@ impl Host {
             call: RemoteCall {
                 call_id: id,
                 name: name.clone(),
-                arguments: call.arguments,
+                arguments: std::mem::take(&mut call.arguments),
             },
             deadline,
             cancel: cancel_write,

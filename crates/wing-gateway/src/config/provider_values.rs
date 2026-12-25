@@ -75,7 +75,10 @@ impl Serialize for ProviderNumbers<'_> {
                     RawValue::from_string(raw.to_owned()).map_err(serde::ser::Error::custom)?;
                 map.serialize_entry(key, &raw)?;
             } else {
-                map.serialize_entry(key, value)?;
+                map.serialize_entry(
+                    key,
+                    &crate::boundary::json::JsonValue(value, serde_json::ser::CompactFormatter),
+                )?;
             }
         }
         map.end()

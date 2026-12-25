@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 pub(super) mod configuration;
 mod fork;
 mod rewind;
@@ -134,7 +135,7 @@ impl SessionHttp for Sessions {
         self.canonical_live_id(session_id, cancel).await
     }
 
-    async fn get(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
+    async fn get(&self, id: &str, cancel: &CancellationToken) -> Result<HistoryRecord> {
         self.session_history(id, cancel).await
     }
 
@@ -354,7 +355,7 @@ impl Sessions {
             .map(|found| found.entry.id))
     }
 
-    async fn session_history(&self, id: &str, cancel: &CancellationToken) -> Result<Document> {
+    async fn session_history(&self, id: &str, cancel: &CancellationToken) -> Result<HistoryRecord> {
         let SessionRead {
             id,
             snapshot,
@@ -1907,7 +1908,11 @@ impl Core {
                     state.tip.clone(),
                     state.meta.clone(),
                     state.settings.clone(),
-                    (state.history.clone(), state.history.cut()),
+                    (
+                        state.history.clone(),
+                        state.history.cut(),
+                        live.stored.backend() == crate::storage::SessionBackend::File,
+                    ),
                 )
             };
             if let Some(tracked) = &live.log.tracked {
@@ -2084,7 +2089,7 @@ impl Core {
             .iter()
             .filter_map(|row| str_field(row, "uuid").map(str::to_owned))
             .collect();
-        if let Err(err) = child_log.append(records, &commit).await {
+        if let Err(err) = child_log.append_records(records, &commit).await {
             if err.kind == ErrorKind::WriteUncertain {
                 ObservedLog::write_fence(
                     &*child_log,
@@ -2881,7 +2886,9 @@ fn canonical_record(record: &mut Document) {
     record.retain(|_, value| !value.is_null());
     if str_field(record, "role") == Some("assistant") {
         for key in ["content", "reasoning_content", "tool_calls"] {
-            record.shift_remove(key);
+            if let Some(value) = record.shift_remove(key) {
+                crate::boundary::json::dispose(value);
+            }
         }
     }
 }
@@ -2983,7 +2990,7 @@ fn remap(mut records: Vec<Document>) -> (Vec<Document>, HashSet<String>) {
     (records, media)
 }
 
-fn rewind_node(history: &history::History, target: &str) -> Result<(Document, String)> {
+fn rewind_node(history: &history::History, target: &str) -> Result<(HistoryRecord, String)> {
     let target = history
         .get(target)
         .ok_or_else(|| invalid(format!("uuid {target:?} not found")))?;
@@ -3002,7 +3009,7 @@ fn rewind_node(history: &history::History, target: &str) -> Result<(Document, St
     let mut seen = HashSet::new();
     let parent = loop {
         let Some(id) = parent_id.take() else {
-            break object(json!({"role":"system","content":"[rewind_to_root]"}));
+            break object(json!({"role":"system","content":"[rewind_to_root]"})).into();
         };
         if !seen.insert(id.clone()) {
             return Err(invalid("rewind target has a parent cycle"));
@@ -3011,7 +3018,8 @@ fn rewind_node(history: &history::History, target: &str) -> Result<(Document, St
             .get(&id)
             .ok_or_else(|| invalid(format!("parent uuid {id} not found")))?;
         if str_field(&parent, "role") != Some("event") {
-            let mut copied = Document::new();
+            crate::boundary::storage::check_rewritten_message(&parent)?;
+            let mut copied = HistoryRecord::default();
             for key in [
                 "role",
                 "content",
@@ -3029,7 +3037,7 @@ fn rewind_node(history: &history::History, target: &str) -> Result<(Document, St
                 "unzip_last_uuid",
             ] {
                 if let Some(value) = parent.get(key) {
-                    copied.insert(key.into(), value.clone());
+                    copied.insert(key.into(), crate::boundary::json::copy_value(value));
                 }
             }
             if let Some(model) = parent

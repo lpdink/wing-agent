@@ -326,7 +326,7 @@ pub(super) async fn get_session(
         .get(&sid, &request.token)
         .await
         .map_err(HttpError::session_read)?;
-    wire::json(&request.jobs, result).await
+    wire::history_json(&request.jobs, result).await
 }
 
 pub(super) async fn info(

@@ -147,14 +147,10 @@ pub(super) fn tokens(message: &ModelMessage) -> u64 {
                     size.add(sep);
                     size.add(&call.name);
                     size.chars += 2;
-                    let mut args = Vec::new();
-                    let mut serializer =
-                        serde_json::Serializer::with_formatter(&mut args, PythonJson);
-                    if serde::Serialize::serialize(&call.arguments, &mut serializer).is_ok()
-                        && let Ok(text) = std::str::from_utf8(&args)
-                    {
-                        size.add(text);
-                    }
+                    size.add(&crate::boundary::json::document_text(
+                        &call.arguments,
+                        PythonJson,
+                    ));
                     sep = ", ";
                 }
             }

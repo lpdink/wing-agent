@@ -405,10 +405,10 @@ pub(super) fn display_title(line: &str) -> String {
         .collect()
 }
 
-pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
+pub fn title<'a>(rows: impl Iterator<Item = &'a Document>) -> Option<String> {
     let mut image = false;
     for row in rows {
-        if let Some(line) = first_title(&row) {
+        if let Some(line) = first_title(row) {
             return Some(display_title(line));
         }
         image |= row.get("role").and_then(Value::as_str) == Some("user")
@@ -424,7 +424,7 @@ pub fn title(rows: impl Iterator<Item = Document>) -> Option<String> {
     image.then(|| "[image message]".into())
 }
 
-pub(super) fn encode_history(records: &[Document]) -> Result<Vec<u8>> {
+pub(super) fn encode_history<D: std::borrow::Borrow<Document>>(records: &[D]) -> Result<Vec<u8>> {
     struct Encoder(Vec<u8>);
 
     impl Write for Encoder {
@@ -441,14 +441,19 @@ pub(super) fn encode_history(records: &[Document]) -> Result<Vec<u8>> {
 
     let mut encoder = Encoder(Vec::new());
     for record in records {
-        serde_json::to_writer(&mut encoder, &crate::provider::token_count::Report(record))
-            .map_err(|error| {
-                if error.is_io() {
-                    io(error.into())
-                } else {
-                    invalid("cannot encode history batch")
-                }
-            })?;
+        let record = record.borrow();
+        super::json::check_history_depth(record)?;
+        serde_json::to_writer(
+            &mut encoder,
+            &crate::provider::token_count::Report(record, serde_json::ser::CompactFormatter),
+        )
+        .map_err(|error| {
+            if error.is_io() {
+                io(error.into())
+            } else {
+                invalid("cannot encode history batch")
+            }
+        })?;
         encoder.write_all(b"\n").map_err(io)?;
     }
     Ok(encoder.0)

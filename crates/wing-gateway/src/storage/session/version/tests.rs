@@ -1,4 +1,5 @@
 use super::*;
+use crate::boundary::Document;
 use crate::storage::{SessionBackend, tests::fixture};
 use serde_json::json;
 

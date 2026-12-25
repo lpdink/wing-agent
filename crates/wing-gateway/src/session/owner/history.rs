@@ -1,3 +1,4 @@
+use crate::boundary::storage::HistoryRecord;
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, Weak},
@@ -179,7 +180,7 @@ impl StorageHistory {
 
     async fn append(
         &self,
-        records: Vec<Document>,
+        records: Vec<HistoryRecord>,
         cancel: &CancellationToken,
         begin_wake_writes: impl FnOnce(),
     ) -> (Result<()>, bool) {
@@ -215,7 +216,7 @@ impl StorageHistory {
                 Err(err) => return (Err(err), false),
             }
             begin_wake_writes();
-            if let Err(err) = log.history.append(records, cancel).await {
+            if let Err(err) = log.history.append_records(records, cancel).await {
                 if err.kind == ErrorKind::WriteUncertain {
                     return self.settle_pending(err, None, &settle).await;
                 }
@@ -223,7 +224,7 @@ impl StorageHistory {
             }
             return (Ok(()), false);
         }
-        let attempt = match log.prepare(records) {
+        let attempt = match log.prepare_records(records) {
             Ok(attempt) => attempt,
             Err(err) => return (Err(err), false),
         };
@@ -426,7 +427,7 @@ impl ObservedLog {
         let parent = state.lock().unwrap().tip.clone();
         self.append_locked(
             &state,
-            vec![event_record(event, parent.as_deref())],
+            vec![event_record(event, parent.as_deref()).into()],
             &CancellationToken::new(),
         )
         .await
@@ -441,7 +442,7 @@ impl ObservedLog {
     async fn append_locked(
         &self,
         state: &Mutex<State>,
-        records: Vec<Document>,
+        records: Vec<HistoryRecord>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         if state.lock().unwrap().fenced {
@@ -558,7 +559,7 @@ impl ObservedLog {
             }
         } else {
             begin_wake_writes();
-            (self.storage.append(storage, cancel).await, false)
+            (self.storage.append_records(storage, cancel).await, false)
         };
         if let Err(err) = outcome {
             note_rejection(&err);
@@ -654,12 +655,15 @@ impl ObservedLog {
     pub(super) async fn physical_records(
         &self,
         cancel: CancellationToken,
-    ) -> Result<ResultStream<Document>> {
+    ) -> Result<ResultStream<HistoryRecord>> {
         let cutoff = self.state()?.lock().unwrap().history_cut.clone();
         records_through(&*self.storage, cutoff, cancel).await
     }
 
-    async fn confirmed_records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn confirmed_records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<HistoryRecord>> {
         let (history, sanitize) = {
             let state = self.state()?;
             let state = state.lock().unwrap();
@@ -705,7 +709,7 @@ pub(super) async fn records_through(
     storage: &dyn HistoryLog,
     cutoff: Option<Option<String>>,
     cancel: CancellationToken,
-) -> Result<ResultStream<Document>> {
+) -> Result<ResultStream<HistoryRecord>> {
     let Some(cutoff) = cutoff else {
         return storage.records(cancel).await;
     };
@@ -726,10 +730,14 @@ pub(super) async fn records_through(
 
 #[async_trait]
 impl HistoryLog for ObservedLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<HistoryRecord>> {
         self.confirmed_records(cancel).await
     }
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        records: Vec<HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let _writer = self.writer.lock().await;
         self.append_locked(&*self.state()?, records, cancel).await
     }
@@ -796,16 +804,26 @@ fn wire_event(event: &Event) -> Document {
     result
 }
 
-pub(super) fn message(record: &Document) -> Document {
+pub(super) fn message(record: &Document) -> HistoryRecord {
     let role = str_field(record, "role").unwrap_or_default();
-    let mut result = object(
-        json!({"role":role,"content":str_field(record,"content").unwrap_or_default(),"uuid":record.get("uuid")}),
-    );
+    use crate::boundary::json::copy_value;
+    let copy_field = |record: &Value, key| record.get(key).map_or(Value::Null, copy_value);
+    let mut result = HistoryRecord::from(Document::from_iter([
+        ("role".into(), role.into()),
+        (
+            "content".into(),
+            str_field(record, "content").unwrap_or_default().into(),
+        ),
+        (
+            "uuid".into(),
+            record.get("uuid").map_or(Value::Null, copy_value),
+        ),
+    ]));
     for key in ["ts", "tool_call_id", "media", "origin_session_id", "sender"] {
         if let Some(v) = record.get(key).filter(|v| {
             !v.is_null() && v.as_str() != Some("") && !v.as_array().is_some_and(Vec::is_empty)
         }) {
-            result.insert(key.into(), v.clone());
+            result.insert(key.into(), crate::boundary::json::copy_value(v));
         }
     }
     if role == "tool"
@@ -821,9 +839,29 @@ pub(super) fn message(record: &Document) -> Document {
         let mut tools = Vec::new();
         for block in blocks {
             match block.get("type").and_then(Value::as_str) {
-                Some("text") => content.push_str(block.get("text").and_then(Value::as_str).unwrap_or_default()),
-                Some("thinking") if block.get("redacted").and_then(Value::as_bool) != Some(true) => thinking.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or_default()),
-                Some("tool_use") => tools.push(json!({"id":block.get("id"),"name":block.get("name"),"arguments":block.get("input")})),
+                Some("text") => content.push_str(
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
+                Some("thinking")
+                    if block.get("redacted").and_then(Value::as_bool) != Some(true) =>
+                {
+                    thinking.push_str(
+                        block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                }
+                Some("tool_use") => {
+                    tools.push(Value::Object(Document::from_iter([
+                        ("id".into(), copy_field(block, "id")),
+                        ("name".into(), copy_field(block, "name")),
+                        ("arguments".into(), copy_field(block, "input")),
+                    ])));
+                }
                 _ => {}
             }
         }
@@ -839,15 +877,15 @@ pub(super) fn message(record: &Document) -> Document {
             if let Some(value) = record.get(key).filter(|v| {
                 !v.is_null() && v.as_str() != Some("") && !v.as_array().is_some_and(Vec::is_empty)
             }) {
-                result.insert(key.into(), value.clone());
+                result.insert(key.into(), crate::boundary::json::copy_value(value));
             }
         }
     }
     result
 }
 
-pub(super) fn messages(chain: &[Arc<Document>]) -> Vec<Document> {
-    let mut result: Vec<Document> = Vec::new();
+pub(super) fn messages(chain: &[Arc<HistoryRecord>]) -> Vec<HistoryRecord> {
+    let mut result: Vec<HistoryRecord> = Vec::new();
     let mut anchor = None::<usize>;
     for record in chain {
         match (str_field(record, "role"), str_field(record, "type")) {
@@ -869,7 +907,7 @@ pub(super) fn messages(chain: &[Arc<Document>]) -> Vec<Document> {
     result
 }
 
-pub(super) fn facts(chain: &[Arc<Document>], asks: &[String]) -> Vec<Document> {
+pub(super) fn facts(chain: &[Arc<HistoryRecord>], asks: &[String]) -> Vec<HistoryRecord> {
     let mut seen = HashSet::new();
     let mut result: Vec<_> = chain
         .iter()
@@ -890,19 +928,21 @@ pub(super) fn facts(chain: &[Arc<Document>], asks: &[String]) -> Vec<Document> {
                 "error" | "interrupted" | "diff_content" | "compact_done" => {}
                 _ => return None,
             }
-            let mut wire = (**record).clone();
-            wire.retain(|key, value| {
-                !value.is_null()
-                    && !matches!(
-                        key.as_str(),
-                        "ts" | "target"
-                            | "role"
-                            | "parent_uuid"
-                            | "unzip_last_uuid"
-                            | "usage_boundary_uuid"
-                    )
-            });
-            Some(wire)
+            let fields = record
+                .iter()
+                .filter(|(key, value)| {
+                    !value.is_null()
+                        && !matches!(
+                            key.as_str(),
+                            "ts" | "target"
+                                | "role"
+                                | "parent_uuid"
+                                | "unzip_last_uuid"
+                                | "usage_boundary_uuid"
+                        )
+                })
+                .map(|(key, value)| (key.clone(), crate::boundary::json::copy_value(value)));
+            Some(HistoryRecord::from(Document::from_iter(fields)))
         })
         .collect();
     result.reverse();

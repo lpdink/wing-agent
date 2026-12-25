@@ -18,14 +18,14 @@ fn session_projection_estimates_cold_tool_and_image_content() {
 fn session_projection_requires_matching_commit_evidence() {
     let draft = object(json!({"role":"assistant","uuid":"wire-id","ts":7,"content":"first"}));
     assert!(!represented_in_history(&draft, &[]));
-    let same = Arc::new(object(json!({"role":"assistant","uuid":"wire-id"})));
+    let same = Arc::new(object(json!({"role":"assistant","uuid":"wire-id"})).into());
     assert!(represented_in_history(&draft, &[same]));
-    let other = Arc::new(object(
-        json!({"role":"assistant","uuid":"history-id","ts":6,"content":"first"}),
-    ));
+    let other = Arc::new(
+        object(json!({"role":"assistant","uuid":"history-id","ts":6,"content":"first"})).into(),
+    );
     assert!(!represented_in_history(&draft, &[other]));
-    let collision = Arc::new(object(
-        json!({"role":"assistant","uuid":"history-id","ts":7,"content":"different"}),
-    ));
+    let collision = Arc::new(
+        object(json!({"role":"assistant","uuid":"history-id","ts":7,"content":"different"})).into(),
+    );
     assert!(!represented_in_history(&draft, &[collision]));
 }

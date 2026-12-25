@@ -225,7 +225,7 @@ async fn composed_create_send_replay_and_cold_resume() {
         assert_eq!(event.request_id, "request-one");
         assert_eq!(event.session_id.as_deref(), Some(sid));
         if event.kind == "turn_result" {
-            result_id = event.uuid;
+            result_id = event.uuid.clone();
         }
     }
     let response = get(&app, "branches?session_id=http-chain").await.1;

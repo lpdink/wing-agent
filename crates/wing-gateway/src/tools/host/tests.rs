@@ -371,7 +371,11 @@ fn invoke_integrated(
     reference: &str,
     cancel: CancellationToken,
 ) -> JoinHandle<Result<ToolOutput>> {
-    let request = bound_request(tools, reference, Value::Object(tool_call().arguments));
+    let request = bound_request(
+        tools,
+        reference,
+        Value::Object(tool_call().arguments.clone()),
+    );
     let tools = tools.clone();
     tokio::spawn(async move { tools.execute(request, cancel).await })
 }
@@ -1570,7 +1574,11 @@ async fn tcp_routes_and_ws_dispatch_roundtrip_with_expired_frames_never_sent() {
 
     f.settings.set(json!({}));
     let cancel = CancellationToken::new();
-    let request = bound_request(&tools, "actual.Echo", Value::Object(tool_call().arguments));
+    let request = bound_request(
+        &tools,
+        "actual.Echo",
+        Value::Object(tool_call().arguments.clone()),
+    );
     let execution = tools.execute(request, cancel.clone());
     tokio::pin!(execution);
     assert!(futures_util::poll!(&mut execution).is_pending());

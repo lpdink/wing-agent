@@ -24,12 +24,19 @@ struct HeldGuard {
 
 #[async_trait]
 impl HistoryLog for HeldGuard {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         self.log.records(cancel).await
     }
 
-    async fn append(&self, rows: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
-        self.log.append(rows, cancel).await
+    async fn append_records(
+        &self,
+        rows: Vec<crate::boundary::storage::HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.log.append_records(rows, cancel).await
     }
 
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
@@ -83,7 +90,7 @@ async fn replacement_cannot_observe_a_guard_from_an_inflight_compaction_on_the_s
     let row = message_record("user", object(json!({"content": "original"})));
     let marker = row["uuid"].as_str().unwrap().to_owned();
     let records = Window {
-        records: vec![Arc::new(row)],
+        records: vec![Arc::new(row.into())],
         ..Window::default()
     };
     let mut previous = Compaction::default();

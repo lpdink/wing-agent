@@ -153,7 +153,10 @@ struct DiskLog {
 
 #[async_trait]
 impl HistoryLog for DiskLog {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         let id = self.dir.file_name().unwrap().to_str().unwrap();
         TestGate::hold(&self.faults.record_gates, id, &cancel).await?;
         let content = match tokio::fs::read_to_string(self.dir.join("history.jsonl")).await {
@@ -164,12 +167,18 @@ impl HistoryLog for DiskLog {
         let records: Vec<_> = content
             .lines()
             .map(|line| {
-                serde_json::from_str(line).map_err(|e| error(ErrorKind::Internal, e.to_string()))
+                serde_json::from_str::<Document>(line)
+                    .map(Into::into)
+                    .map_err(|e| error(ErrorKind::Internal, e.to_string()))
             })
             .collect();
         Ok(Box::pin(futures_util::stream::iter(records)))
     }
-    async fn append(&self, records: Vec<Document>, _: &CancellationToken) -> Result<()> {
+    async fn append_records(
+        &self,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
+        _: &CancellationToken,
+    ) -> Result<()> {
         if self.sealed.load(Ordering::Relaxed) {
             return Err(error(ErrorKind::Conflict, "sealed test log"));
         }
@@ -523,10 +532,10 @@ impl WakeEvents for Wake {
         let event = match signal {
             WakeSignal::Ask(e) | WakeSignal::TurnResult(e) => e,
         };
-        self.0
-            .lock()
-            .unwrap()
-            .push((event.kind, Value::Object(event.fields)));
+        self.0.lock().unwrap().push((
+            event.kind.clone(),
+            Value::Object(crate::boundary::json::copy_document(&event.fields)),
+        ));
         Ok(())
     }
     async fn cancel_for_session(&self, id: &str, _: &CancellationToken) -> Result<usize> {
@@ -648,7 +657,7 @@ impl TestAgent {
         let mut source = self.owned.history.records(cancel.child_token()).await?;
         let mut last = None;
         while let Some(row) = source.next().await {
-            last = str_field(&row?, "uuid").map(str::to_owned);
+            last = str_field(&*row?, "uuid").map(str::to_owned);
         }
         let mut batch = Vec::new();
         for mut record in records {

@@ -353,13 +353,20 @@ struct HydrationGate {
 
 #[async_trait]
 impl HistoryLog for HydrationGate {
-    async fn records(&self, cancel: CancellationToken) -> Result<ResultStream<Document>> {
+    async fn records(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ResultStream<crate::boundary::storage::HistoryRecord>> {
         self.entered.notify_one();
         self.release.acquire().await.unwrap().forget();
         self.history.records(cancel).await
     }
-    async fn append(&self, records: Vec<Document>, cancel: &CancellationToken) -> Result<()> {
-        self.history.append(records, cancel).await
+    async fn append_records(
+        &self,
+        records: Vec<crate::boundary::storage::HistoryRecord>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.history.append_records(records, cancel).await
     }
     async fn read_aux(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Document>> {
         self.history.read_aux(key, cancel).await

@@ -1,5 +1,7 @@
 //! Agent-owned compaction and the session owner's ordered refresh boundary.
 
+use crate::boundary::storage::HistoryRecord;
+
 mod aux_owner;
 mod estimate;
 mod generation;
@@ -91,7 +93,7 @@ pub enum CompactionSignal<'a> {
 }
 
 pub enum TailUpdate {
-    Events(Vec<Document>),
+    Events(Vec<HistoryRecord>),
     Reopen,
 }
 
@@ -134,13 +136,13 @@ pub trait HistoryOwner: Send + Sync {
 
 #[derive(Default)]
 pub(super) struct Window {
-    pub(super) records: Vec<Arc<Document>>,
+    pub(super) records: Vec<Arc<HistoryRecord>>,
     pub(super) estimate: u64,
     pub(super) anchor: Option<(usize, u64)>,
 }
 
 pub(super) fn project(
-    records: &[Arc<Document>],
+    records: &[Arc<HistoryRecord>],
     system: Option<ModelMessage>,
 ) -> Result<(Vec<ModelMessage>, u64)> {
     let mut messages: Vec<_> = system.into_iter().collect();
@@ -391,7 +393,7 @@ fn discard_conflict(error: GatewayError) -> GatewayError {
     )
 }
 
-fn candidate_cut(candidate: &Candidate, records: &[Arc<Document>]) -> Option<usize> {
+fn candidate_cut(candidate: &Candidate, records: &[Arc<HistoryRecord>]) -> Option<usize> {
     let id_matches = |row: &Document, id: &str| row.get("uuid").and_then(Value::as_str) == Some(id);
     if !id_matches(records.first()?, &candidate.start_uuid) {
         return None;
@@ -409,7 +411,7 @@ fn candidate_cut(candidate: &Candidate, records: &[Arc<Document>]) -> Option<usi
     (cut == safe_cut(records, cut)).then_some(cut)
 }
 
-fn safe_cut(records: &[Arc<Document>], mut cut: usize) -> usize {
+fn safe_cut(records: &[Arc<HistoryRecord>], mut cut: usize) -> usize {
     // Tool results stand immediately after the assistant that requested them.
     if records
         .get(cut)
@@ -452,15 +454,15 @@ async fn discard_guarded(log: &dyn HistoryLog, id: &str) -> Result<()> {
 }
 
 struct Rewrite {
-    records: Vec<Document>,
-    messages: Vec<Arc<Document>>,
+    records: Vec<HistoryRecord>,
+    messages: Vec<Arc<HistoryRecord>>,
     prefix: Arc<[ModelMessage]>,
     estimate: u64,
 }
 
 fn rewrite(
     candidate: Candidate,
-    retained: &[Arc<Document>],
+    retained: &[Arc<HistoryRecord>],
     input: Vec<Document>,
     system: ModelMessage,
     manual: bool,
@@ -482,22 +484,23 @@ fn rewrite(
         .iter()
         .filter_map(|row| Some((row.get("uuid")?.as_str()?, Uuid::new_v4().to_string())))
         .collect::<HashMap<_, _>>();
-    let mut records: Vec<_> = std::iter::once(root)
-        .chain(retained.iter().map(|row| {
-            let id = row["uuid"].as_str().unwrap();
-            let mut copy = row.as_ref().clone();
-            copy.insert("uuid".into(), json!(remap[id]));
-            copy.shift_remove("parent_uuid");
-            if let Some(boundary) = copy
-                .shift_remove("usage_boundary_uuid")
-                .and_then(|value| value.as_str().and_then(|id| remap.get(id)).cloned())
-            {
+    let mut records = Vec::with_capacity(1 + retained.len() + input.len());
+    records.push(HistoryRecord::from(root));
+    for row in retained {
+        crate::boundary::storage::check_rewritten_message(row)?;
+        let id = row["uuid"].as_str().unwrap();
+        let mut copy = row.as_ref().clone();
+        copy.insert("uuid".into(), json!(remap[id]));
+        copy.shift_remove("parent_uuid");
+        if let Some(value) = copy.shift_remove("usage_boundary_uuid") {
+            if let Some(boundary) = value.as_str().and_then(|id| remap.get(id)) {
                 copy.insert("usage_boundary_uuid".into(), json!(boundary));
             }
-            copy
-        }))
-        .chain(input)
-        .collect();
+            crate::boundary::json::dispose(value);
+        }
+        records.push(copy);
+    }
+    records.extend(input.into_iter().map(HistoryRecord::from));
     let boundary = records
         .iter()
         .rev()
@@ -976,7 +979,7 @@ impl Runtime {
             })?;
         }
         self.journal
-            .append(rewrite.records, Append::Compact, cancel)
+            .append_records(rewrite.records, Append::Compact, cancel)
             .await?;
         self.window = Window {
             records: rewrite.messages,

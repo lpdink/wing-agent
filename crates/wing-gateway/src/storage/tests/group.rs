@@ -284,7 +284,7 @@ async fn paused_readers_do_not_reject_other_readers() {
     for cursor in &mut paused {
         let batch = cursor.read(128, 1, &cancel).await.unwrap();
         assert!(batch.eof);
-        assert_eq!(batch.lines[0].record, Some(row("first")));
+        assert_eq!(batch.lines[0].record, Some(row("first").into()));
     }
     drop(paused);
     assert!(

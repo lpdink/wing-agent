@@ -1,8 +1,7 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
 use super::{CancellationToken, Document, ErrorKind, GatewayError, Result, ResultStream};
 
-#[derive(Clone, Debug)]
 pub struct Event {
     pub kind: String,
     pub session_id: Option<String>,
@@ -10,6 +9,38 @@ pub struct Event {
     pub created_at: chrono::NaiveDateTime,
     pub uuid: Option<String>,
     pub fields: Document,
+}
+
+impl Clone for Event {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind.clone(),
+            session_id: self.session_id.clone(),
+            request_id: self.request_id.clone(),
+            created_at: self.created_at,
+            uuid: self.uuid.clone(),
+            fields: super::json::copy_document(&self.fields),
+        }
+    }
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Event")
+            .field("kind", &self.kind)
+            .field("session_id", &self.session_id)
+            .field("request_id", &self.request_id)
+            .field("created_at", &self.created_at)
+            .field("uuid", &self.uuid)
+            .field("fields", &super::json::DocumentDebug(&self.fields))
+            .finish()
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        super::json::dispose_document(std::mem::take(&mut self.fields));
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -1,9 +1,9 @@
 use std::io::{self, Write};
 
 use serde::{Serialize, ser::SerializeMap};
-use serde_json::Value;
+use serde_json::{Value, ser::CompactFormatter};
 
-use crate::boundary::event::Event;
+use crate::boundary::{event::Event, json::JsonValue};
 
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_HTTP_HISTORY_BYTES: usize = 64 * 1024 * 1024;
@@ -99,7 +99,7 @@ impl Serialize for WsEvent<'_> {
                         | "unzip_last_uuid"
                 )
             {
-                map.serialize_entry(key, value)?;
+                map.serialize_entry(key, &JsonValue(value, CompactFormatter))?;
             }
         }
         map.end()

@@ -7,9 +7,13 @@ use serde::{
     de::Error as _,
     ser::{SerializeMap, SerializeSeq},
 };
-use serde_json::{Value, value::RawValue};
+use serde_json::{
+    Value,
+    ser::{CompactFormatter, Formatter},
+    value::RawValue,
+};
 
-use crate::boundary::Document;
+use crate::boundary::{Document, json::JsonValue};
 
 pub(crate) const USAGE_KEYS: [&str; 3] = ["prompt_tokens", "completion_tokens", "cached_tokens"];
 pub(crate) const RECEIPT_KEYS: [&str; 2] = ["original_tokens", "compressed_tokens"];
@@ -148,6 +152,15 @@ pub(crate) fn serialize_field<S: SerializeMap>(
     key: &str,
     value: &Value,
 ) -> Result<(), S::Error> {
+    serialize_field_with(map, key, value, CompactFormatter)
+}
+
+pub(crate) fn serialize_field_with<S: SerializeMap>(
+    map: &mut S,
+    key: &str,
+    value: &Value,
+    format: impl Formatter + Clone,
+) -> Result<(), S::Error> {
     if let Some(fields) = value.as_object().filter(|fields| fields.len() == 1)
         && let Some(text) = fields.get(EXCESS).and_then(Value::as_str)
         && let Some(count) = TokenCount::decimal(text)
@@ -160,7 +173,7 @@ pub(crate) fn serialize_field<S: SerializeMap>(
         let raw = RawValue::from_string(text.to_owned()).map_err(serde::ser::Error::custom)?;
         return map.serialize_entry(key, &raw);
     }
-    map.serialize_entry(key, value)
+    map.serialize_entry(key, &JsonValue(value, format))
 }
 
 pub(crate) struct CountFields<'a>(pub &'a Document, pub &'static [&'static str]);
@@ -183,28 +196,33 @@ pub(crate) fn is_report(fields: &Document) -> bool {
     fields.get("type").and_then(Value::as_str) == Some("compact_done")
 }
 
-pub(crate) struct Report<'a>(pub &'a Document);
+pub(crate) struct Report<'a, F>(pub &'a Document, pub F);
 
-impl Serialize for Report<'_> {
+impl<F: Formatter + Clone> Serialize for Report<'_, F> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if is_report(self.0) {
-            CountFields(self.0, &RECEIPT_KEYS).serialize(serializer)
-        } else {
-            self.0.serialize(serializer)
+        let exact = is_report(self.0);
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            if exact && RECEIPT_KEYS.contains(&key.as_str()) {
+                serialize_field_with(&mut map, key, value, self.1.clone())?;
+            } else {
+                map.serialize_entry(key, &JsonValue(value, self.1.clone()))?;
+            }
         }
+        map.end()
     }
 }
 
-pub(crate) struct Reports<'a>(pub &'a [Value]);
+pub(crate) struct Reports<'a, F>(pub &'a [Value], pub F);
 
-impl Serialize for Reports<'_> {
+impl<F: Formatter + Clone> Serialize for Reports<'_, F> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
         for item in self.0 {
             if let Some(fields) = item.as_object() {
-                sequence.serialize_element(&Report(fields))?;
+                sequence.serialize_element(&Report(fields, self.1.clone()))?;
             } else {
-                sequence.serialize_element(item)?;
+                sequence.serialize_element(&JsonValue(item, self.1.clone()))?;
             }
         }
         sequence.end()
@@ -235,8 +253,16 @@ fn restore_field(raw: &RawValue) -> serde_json::Result<Value> {
         .ok_or_else(|| serde_json::Error::custom("invalid compaction token count"))
 }
 
-pub(crate) fn decode_report(bytes: &[u8]) -> serde_json::Result<Option<Document>> {
-    let fields: Members<'_> = serde_json::from_slice(bytes)?;
+pub(crate) fn decode_report(
+    bytes: &[u8],
+    other: impl Fn(&RawValue) -> crate::boundary::Result<Value>,
+) -> crate::boundary::Result<Option<crate::boundary::storage::HistoryRecord>> {
+    let convert = |error: serde_json::Error| crate::boundary::GatewayError {
+        kind: crate::boundary::ErrorKind::InvalidInput,
+        detail: "invalid stored compaction report".into(),
+        source: Some(error.into()),
+    };
+    let fields: Members<'_> = serde_json::from_slice(bytes).map_err(convert)?;
     let field = |key| {
         fields
             .get(key)
@@ -245,18 +271,16 @@ pub(crate) fn decode_report(bytes: &[u8]) -> serde_json::Result<Option<Document>
     if field("type") != Some("compact_done") || field("role") != Some("event") {
         return Ok(None);
     }
-    fields
-        .into_iter()
-        .map(|(key, value)| {
-            let value = if RECEIPT_KEYS.contains(&key.as_str()) {
-                restore_field(value)?
-            } else {
-                serde_json::from_str(value.get())?
-            };
-            Ok((key, value))
-        })
-        .collect::<serde_json::Result<_>>()
-        .map(Some)
+    let mut report = crate::boundary::storage::HistoryRecord::default();
+    for (key, value) in fields {
+        let value = if RECEIPT_KEYS.contains(&key.as_str()) {
+            restore_field(value).map_err(convert)?
+        } else {
+            other(value)?
+        };
+        report.insert(key, value);
+    }
+    Ok(Some(report))
 }
 
 pub(crate) fn decode_pending(bytes: &[u8]) -> serde_json::Result<Document> {
@@ -354,12 +378,23 @@ mod tests {
         let report = format!(
             r#"{{"role":"event","type":"compact_done","original_tokens":{wide},"compressed_tokens":7}}"#
         );
-        let fields = decode_report(report.as_bytes()).unwrap().unwrap();
+        let decode = |raw: &RawValue| {
+            serde_json::from_str(raw.get()).map_err(|err| {
+                crate::boundary::GatewayError::new(
+                    crate::boundary::ErrorKind::InvalidInput,
+                    err.to_string(),
+                )
+            })
+        };
+        let fields = decode_report(report.as_bytes(), decode).unwrap().unwrap();
         assert!(valid_receipt(&fields));
-        assert_eq!(serde_json::to_string(&Report(&fields)).unwrap(), report);
+        assert_eq!(
+            serde_json::to_string(&Report(&fields, CompactFormatter)).unwrap(),
+            report
+        );
         let live = json!([fields, false]);
         assert_eq!(
-            serde_json::to_string(&Reports(live.as_array().unwrap())).unwrap(),
+            serde_json::to_string(&Reports(live.as_array().unwrap(), CompactFormatter)).unwrap(),
             format!("[{report},false]")
         );
         let pending = format!(
@@ -374,9 +409,9 @@ mod tests {
             r#"{"usage":null,"disagreed":true}"#
         );
         let raw = br#"{"role":"event","type":"compact_done","original_tokens":{"$wing::compact_token_count":"7"},"compressed_tokens":0}"#;
-        assert!(decode_report(raw).is_err());
+        assert!(decode_report(raw, decode).is_err());
         assert!(
-            decode_report(br#"{"role":"user","content":"compact_done"}"#)
+            decode_report(br#"{"role":"user","content":"compact_done"}"#, decode)
                 .unwrap()
                 .is_none()
         );

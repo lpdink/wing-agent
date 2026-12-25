@@ -2,11 +2,11 @@ use futures_util::StreamExt;
 
 use crate::boundary::{CancellationToken, ErrorKind, Result};
 
-use super::{Document, message, str_field};
+use super::{HistoryRecord, message, str_field};
 use super::{ObservedLog, error};
 
 pub(in crate::session::owner) struct ForkHistory {
-    pub(in crate::session::owner) records: Vec<Document>,
+    pub(in crate::session::owner) records: Vec<HistoryRecord>,
     pub(in crate::session::owner) draft: String,
 }
 

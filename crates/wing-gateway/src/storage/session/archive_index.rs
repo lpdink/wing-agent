@@ -905,7 +905,7 @@ impl Store {
                         .and_then(Value::as_str)
                         .is_none_or(str::is_empty)
                     {
-                        disk::title(state.memory.log.iter().map(|record| (**record).clone()))
+                        disk::title(state.memory.log.iter().map(|record| &***record))
                     } else {
                         None
                     };
