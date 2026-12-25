@@ -13,9 +13,11 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use crate::boundary::{CancellationToken, ErrorKind, GatewayError, config::ConfigSource};
-
-use crate::services::Services;
+use crate::{
+    boundary::{CancellationToken, ErrorKind, GatewayError, config::ConfigSource},
+    platform::blocking,
+    services::Services,
+};
 
 use super::{Metrics, MetricsSource, Ops, RuntimeMetrics, query, usage};
 
@@ -128,7 +130,7 @@ async fn metrics(State(binding): State<Binding>) -> Response {
 }
 
 async fn scrape(render: impl FnOnce() -> String + Send + 'static) -> Response {
-    let body = tokio::task::spawn_blocking(render).await;
+    let body = blocking::spawn((), render).await;
     match body {
         Ok(body) => (
             [(
@@ -206,7 +208,7 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
     if report.cold {
         ops.rollup.requested.notify_one();
     }
-    let encoded = tokio::task::spawn_blocking(move || encode(&report))
+    let encoded = blocking::spawn((), move || encode(&report))
         .await
         .unwrap_or_else(|err| Err(encoding_task_error(err)));
     match encoded {
@@ -215,7 +217,7 @@ async fn usage(State(binding): State<Binding>, RawQuery(raw): RawQuery) -> Respo
     }
 }
 
-fn encoding_task_error(error: tokio::task::JoinError) -> GatewayError {
+fn encoding_task_error(error: impl Into<anyhow::Error>) -> GatewayError {
     GatewayError {
         kind: ErrorKind::Internal,
         detail: "usage response worker failed".into(),
