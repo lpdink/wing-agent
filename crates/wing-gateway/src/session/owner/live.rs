@@ -1195,7 +1195,7 @@ async fn run_native_turn<T: Send + 'static>(
         })
         .map_err(|source| crate::boundary::GatewayError {
             kind: ErrorKind::Unavailable,
-            detail: "could not start session turn worker".into(),
+            detail: format!("could not start session turn worker: {source}"),
             source: Some(source.into()),
         })?;
     result

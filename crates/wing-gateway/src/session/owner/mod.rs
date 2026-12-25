@@ -28,7 +28,7 @@ use crate::boundary::{
     CancellationToken, Document, ErrorKind, GatewayError, Result, Shutdown,
     agent::{AgentSession, AgentSettings, FeedbackAnswer},
     event::{
-        ActivateSubscription, Audience, ConnectionKey, EventSubscription, SocketEvent, SocketOrder,
+        ActivateSubscription, Audience, ConnectionKey, EventSubscription, SocketEvent,
         SocketSubscription,
     },
     message::{InboundMessage, MessageSender, RequestContext},

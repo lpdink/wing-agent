@@ -572,9 +572,7 @@ impl ConnectionRegistry for Registry {
                 if cancel.is_cancelled() {
                     return None;
                 }
-                self.current(key, ErrorKind::Unavailable)
-                    .ok()
-                    .filter(|client| client.visible())
+                self.current(key, ErrorKind::Unavailable).ok()
             })
             .collect();
         if active.iter().all(Option::is_none) {
