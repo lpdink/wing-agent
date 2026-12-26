@@ -116,8 +116,12 @@ func TestCompactGenerationFormats(t *testing.T) {
 		{"<summary>copy<read-files /></summary>", false, "noncanonical"},
 		{"<summary>first</summary><summary>second</summary>", false, "noncanonical"},
 	} {
-		if got := compactOutputFormat(tc.text, tc.tool); got != tc.want {
-			t.Errorf("compactOutputFormat(%q, %t) = %q, want %q", tc.text, tc.tool, got, tc.want)
+		runner := New(Dependencies{Generate: func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error) {
+			return provider.Result{Final: true, ToolAttempted: tc.tool, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: tc.text}}}, nil
+		}})
+		result, err := runner.Summarize(t.Context(), CompactRequest{})
+		if result.OutputFormat != tc.want || (err != nil) != (tc.want == "missing_tags") {
+			t.Errorf("summarize(%q, %t) = %+v, %v; want output format %q", tc.text, tc.tool, result, err, tc.want)
 		}
 	}
 }

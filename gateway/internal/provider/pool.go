@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -57,6 +58,16 @@ func closeEntries(entries map[string]*poolEntry) {
 // A removed name remains usable if its client was already in use or built by
 // a previous reset. The settings layer controls which new sessions can bind it.
 func (p *Pool) Reset(configs []Config) (int, error) {
+	return p.replace(configs, true)
+}
+
+// Initialize installs startup clients before any session has resolved them.
+// Generate or Bind makes a startup client visible as it is first used.
+func (p *Pool) Initialize(configs []Config) (int, error) {
+	return p.replace(configs, false)
+}
+
+func (p *Pool) replace(configs []Config, visible bool) (int, error) {
 	fresh, err := buildEntries(configs)
 	if err != nil {
 		return 0, err
@@ -80,7 +91,7 @@ func (p *Pool) Reset(configs []Config) (int, error) {
 		}
 	}
 	for name, entry := range fresh {
-		entry.visible = true
+		entry.visible = visible
 		p.current[name] = entry
 	}
 	p.mu.Unlock()
@@ -113,6 +124,7 @@ func (p *Pool) resolveLocked(name string) (*poolEntry, error) {
 
 // Options contains the read-only defaults from an existing provider instance.
 type Options struct {
+	APIURL          string
 	Thinking        bool
 	ReasoningEffort string
 	MaxRetries      int
@@ -130,6 +142,7 @@ func (p *Pool) Peek(name string) (Options, bool) {
 	}
 	client := entry.client
 	return Options{
+		APIURL:          strings.TrimRight(client.config.BaseURL, "/"),
 		Thinking:        ConfiguredThinking(client.config.Protocol, client.extra),
 		ReasoningEffort: client.config.ReasoningEffort,
 		MaxRetries:      client.config.MaxRetries, MaxRetryDelay: client.config.MaxRetryDelay,

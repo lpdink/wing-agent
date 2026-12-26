@@ -46,10 +46,6 @@ type Call struct {
 	ProbeCache      bool
 	CacheParts      []CacheSegment
 	Accumulator     *Accumulator
-
-	// OnResponse runs synchronously on each successful response, before its
-	// body is read. The context is scoped to the upstream attempt.
-	OnResponse func(context.Context)
 }
 
 // PreparedRequest is an upstream request with the optional cache observation.
@@ -358,14 +354,6 @@ func projectImage(ctx context.Context, access MediaAccess, role conversation.Rol
 	return object{"type": "image_url", "image_url": object{"url": "data:" + plan.Ref.MIME + ";base64," + encoded.data}}, true
 }
 
-func userText(msg conversation.Message) string {
-	text := value(msg.Content)
-	if msg.OriginSessionID != "" {
-		return "[wing] comes from wing session: " + msg.OriginSessionID + "\n\n" + text
-	}
-	return text
-}
-
 func appendText(text string, tail []object) []object {
 	if text == "" {
 		return tail
@@ -377,7 +365,7 @@ func openAIMessage(msg conversation.Message, extra []object) object {
 	wire := object{"role": msg.Role}
 	text := value(msg.Content)
 	if msg.Role == conversation.RoleUser {
-		text = userText(msg)
+		text = msg.UserTextWithOrigin()
 	}
 	if msg.Role == conversation.RoleAssistant {
 		var body, thought strings.Builder
@@ -445,7 +433,7 @@ func anthropicMessage(msg conversation.Message, extra []object) object {
 		}
 		blocks = []object{{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": content}}
 	case conversation.RoleUser:
-		blocks = appendText(userText(msg), extra)
+		blocks = appendText(msg.UserTextWithOrigin(), extra)
 	}
 	if len(blocks) == 0 {
 		return nil

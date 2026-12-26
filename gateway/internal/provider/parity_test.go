@@ -101,3 +101,42 @@ func TestPoolPeekDoesNotPinUnboundProvider(t *testing.T) {
 		t.Fatalf("removed but bound provider options: %+v, present=%v", got, ok)
 	}
 }
+
+func TestStartupPoolPublishesOnlyResolvedClientsUntilReload(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ready"}}]}`))
+	}))
+	defer server.Close()
+	pool, err := NewPool(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	config := []Config{
+		{Name: "used", BaseURL: server.URL + "/v1/"},
+		{Name: "unused", BaseURL: server.URL},
+	}
+	if count, err := pool.Initialize(config); count != 2 || err != nil {
+		t.Fatalf("Initialize = %d, %v", count, err)
+	}
+	if _, ok := pool.Peek("used"); ok || len(pool.Inflight()) != 0 {
+		t.Fatalf("startup leaked a provider: %v", pool.Inflight())
+	}
+	result, err := pool.Generate(t.Context(), "used", Call{}, nil)
+	active, ok := pool.Peek("used")
+	if err != nil || !result.Final || !ok || active.APIURL != server.URL+"/v1" || len(pool.Inflight()) != 1 {
+		t.Fatalf("after first call: result=%+v error=%v provider=%+v present=%v counts=%v", result, err, active, ok, pool.Inflight())
+	}
+	config[0].BaseURL = "http://[::1"
+	if _, err := pool.Reset(config); err == nil {
+		t.Fatal("invalid reload accepted")
+	}
+	retained, ok := pool.Peek("used")
+	if !ok || retained != active || len(pool.Inflight()) != 1 {
+		t.Fatalf("failed reload replaced the active provider or exposed the unused provider: %+v, %v", retained, pool.Inflight())
+	}
+	config[0].BaseURL = server.URL
+	if _, err := pool.Reset(config); err != nil || len(pool.Inflight()) != 2 {
+		t.Fatalf("successful reload: %v, %v", err, pool.Inflight())
+	}
+}
