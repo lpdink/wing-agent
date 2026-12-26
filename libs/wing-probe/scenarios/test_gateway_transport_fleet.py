@@ -30,8 +30,9 @@ async def test_transport_setup_repair_starts_fleet(tmp_path: Path) -> None:
     overrides, log = install_fake_ssh(tmp_path / "fake")
     async with ProbeEnv(tmp_path / "remote", auth=_auth("probe-remote-key")) as remote:
         assert remote.port is not None
+        hub = _RepairHub(tmp_path / "hub", remote.port, overrides)
         async with (
-            _RepairHub(tmp_path / "hub", remote.port, overrides) as hub,
+            hub,
             httpx.AsyncClient(base_url=hub.gateway_url, trust_env=False) as client,
         ):
             holder = hub.process
