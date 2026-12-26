@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -134,12 +135,15 @@ func (s *Store) writeTrace(ctx context.Context, root, id string, segments []docu
 func sameOptional(a, b *string) bool { return a == b || a != nil && b != nil && *a == *b }
 
 func historyRoot(root string) (string, error) {
-	absolute, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
+	if !filepath.IsAbs(root) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// Abs and Join would clean a parent component before following its preceding symlink.
+		root = cwd + string(os.PathSeparator) + root
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
-	return resolved, err
+	return filepath.EvalSymlinks(root)
 }
 
 // ResetTrace removes one source's trace rows and cursor. Run while its indexer
