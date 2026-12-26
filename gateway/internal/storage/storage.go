@@ -13,6 +13,7 @@ import (
 )
 
 var (
+	ErrSessionDirMissing  = errors.New("session directory missing")
 	ErrInvalidName        = errors.New("invalid storage name")
 	ErrInvalidRecord      = errors.New("invalid JSON object")
 	ErrSealed             = errors.New("message log sealed")

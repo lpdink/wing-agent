@@ -31,9 +31,10 @@ type ArchiveEntry struct {
 }
 
 type archiveRevision struct {
-	Device uint64 `json:"device"`
-	Inode  uint64 `json:"inode"`
-	Change int64  `json:"changed_ns"`
+	Device         uint64 `json:"device"`
+	Inode          uint64 `json:"inode"`
+	Change         int64  `json:"changed_ns"`
+	MetadataChange int64  `json:"metadata_changed_ns,omitempty"`
 }
 
 type indexedArchiveEntry struct {
@@ -46,7 +47,24 @@ func revisionAt(path string) (archiveRevision, error) {
 	if err := unix.Lstat(path, &info); err != nil {
 		return archiveRevision{}, err
 	}
-	return archiveRevision{Device: uint64(info.Dev), Inode: uint64(info.Ino), Change: info.Ctim.Nano()}, nil
+	return diskRevision(info), nil
+}
+
+func diskRevision(info unix.Stat_t) archiveRevision {
+	return archiveRevision{Device: uint64(info.Dev), Inode: uint64(info.Ino), Change: info.Ctim.Nano()}
+}
+
+func archiveIndexRevision(dir string) (archiveRevision, error) {
+	revision, err := revisionAt(dir)
+	if err != nil {
+		return revision, err
+	}
+	meta, err := revisionAt(pathIn(dir, metadataFile))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return revision, err
+	}
+	revision.MetadataChange = meta.Change
+	return revision, nil
 }
 
 func (s *FileStore) ResolveArchivedID(id string) (string, error) {
@@ -217,11 +235,23 @@ func (s *FileStore) Unarchive(id string) error {
 	if err := vacant(target); err != nil {
 		return err
 	}
+	source := pathIn(archive, real)
+	cleanArchiveTemps(source)
+	if err := restoreCompressedHistory(source); err != nil {
+		s.recordArchiveCorruption(err)
+		return err
+	}
 	s.layout.Lock()
-	err = os.Rename(pathIn(archive, real), target)
+	err = vacant(target)
+	if err == nil {
+		err = os.Rename(source, target)
+	}
 	s.layout.Unlock()
 	if err != nil {
 		return err
+	}
+	if err := unlinkIfPresent(archiveStage(archive, real)); err != nil {
+		slog.Warn("Could not remove staged archive compression", "session_id", real, "error", err)
 	}
 	if _, err := s.reconcileArchive(archive, nil); err != nil {
 		slog.Warn("Could not update archive index", "path", archive, "error", err)
@@ -311,20 +341,20 @@ func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntr
 			dirty = true
 			continue
 		}
-		revision, err := revisionAt(pathIn(root, id))
+		revision, err := archiveIndexRevision(pathIn(root, id))
 		if err != nil {
 			return nil, err
 		}
 		if replacement, ok := updates[id]; ok {
 			entry = indexedArchiveEntry{ArchiveEntry: replacement, Revision: &revision}
 			dirty = true
-		} else if staleArchiveEntry(entry, revision, publishedAt) {
+		} else if staleArchiveEntry(entry, revision, publishedAt, pathIn(root, id)) {
 			// A restore and rearchive can both succeed while the same index
 			// replacement keeps failing. Recover from the current directory.
 			dirty = true
 			continue
 		} else {
-			if entry.Revision == nil || entry.ID != id {
+			if entry.Revision == nil || *entry.Revision != revision || entry.ID != id {
 				dirty = true
 			}
 			entry.ID = id
@@ -350,7 +380,7 @@ func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntr
 			}
 			entry = s.archiveEntry(root, id, meta)
 		}
-		revision, err := revisionAt(pathIn(root, id))
+		revision, err := archiveIndexRevision(pathIn(root, id))
 		if err != nil {
 			return nil, err
 		}
@@ -376,12 +406,19 @@ func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntr
 	return result, nil
 }
 
-func staleArchiveEntry(entry indexedArchiveEntry, revision archiveRevision, publishedAt time.Time) bool {
-	if entry.Revision != nil {
-		return *entry.Revision != revision
+func staleArchiveEntry(entry indexedArchiveEntry, revision archiveRevision, publishedAt time.Time, dir string) bool {
+	previous := entry.Revision
+	if previous != nil && *previous == revision {
+		return false
 	}
-	// Older indexes omit the revision. Accept their snapshot if the entry
-	// has not changed since the index was written.
+	// Publishing compressed history changes directory ctime without changing the archived snapshot.
+	if info, _ := os.Lstat(pathIn(dir, historyGzip)); info != nil && info.Mode().IsRegular() {
+		return previous != nil && (previous.Device != revision.Device || previous.Inode != revision.Inode ||
+			previous.MetadataChange != revision.MetadataChange)
+	}
+	if previous != nil {
+		return previous.Device != revision.Device || previous.Inode != revision.Inode || previous.Change != revision.Change
+	}
 	return revision.Change > publishedAt.UnixNano()
 }
 
@@ -389,13 +426,17 @@ func (s *FileStore) archiveEntry(root, id string, meta Metadata) ArchiveEntry {
 	name := meta.SessionName
 	if name == nil || *name == "" {
 		file, size, err := s.historySnapshot(root, id, false)
+		name = nil
 		if err == nil && file != nil {
 			defer file.Close()
 			name = firstUserTitle(func(yield func(json.RawMessage) bool) error {
-				return scanHistory(file, size, yield)
+				err = scanHistorySnapshot(file, size, yield)
+				return err
 			})
-		} else {
-			name = nil
+		}
+		if err != nil {
+			s.recordArchiveCorruption(err)
+			slog.Warn("Could not read archived history", "session_id", id, "error", err)
 		}
 	}
 	return ArchiveEntry{

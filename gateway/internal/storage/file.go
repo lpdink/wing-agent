@@ -37,6 +37,7 @@ type FileStore struct {
 	truncateHistory     func(*os.File, int64) error
 	unlinkHistory       func(string) error
 	writeArchiveIndex   func(string, []byte) error
+	onArchiveCorrupt    func()
 }
 
 type fileSessionLock struct {

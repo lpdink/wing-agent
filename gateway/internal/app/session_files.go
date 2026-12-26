@@ -87,6 +87,8 @@ func sessionFileError(id string, err error) error {
 	switch {
 	case errors.Is(err, session.ErrArchived):
 		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: fmt.Sprintf("session %q is archived; restore it before use", id)}
+	case errors.Is(err, storage.ErrSessionDirMissing):
+		return sessionError(session.ErrNotFound)
 	case errors.Is(err, session.ErrInvalidInput):
 		return &httpapi.Error{Status: 400, Detail: strings.TrimPrefix(err.Error(), session.ErrInvalidInput.Error()+": ")}
 	default:
