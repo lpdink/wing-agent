@@ -36,6 +36,7 @@ type Dependencies struct {
 	Commands       func() *commands.Registry
 	BashRules      func() tools.BashRules
 	Generate       func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error)
+	RetryLimits    func(string) (int, time.Duration, bool)
 	Tools          *tools.Registry
 	Storage        *storage.FileStore
 	SessionsPath   string
@@ -224,10 +225,11 @@ func New(ctx context.Context, options Options) (*App, error) {
 		createServices = newServices
 	}
 	a.services = createServices(ctx, Dependencies{
-		Config:    func() *settings.Config { return a.state.Load().config },
-		Commands:  func() *commands.Registry { return a.state.Load().commands },
-		BashRules: func() tools.BashRules { return a.state.Load().bashRules },
-		Generate:  a.generate, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
+		Config:      func() *settings.Config { return a.state.Load().config },
+		Commands:    func() *commands.Registry { return a.state.Load().commands },
+		BashRules:   func() tools.BashRules { return a.state.Load().bashRules },
+		RetryLimits: a.pool.RetryLimits,
+		Generate:    a.generate, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
 		WorkingDir: cwd, DB: db, Logger: logger, Metrics: a.metrics,
 		SessionChanged: func(id string) {
 			if wire := a.activeWire.Load(); wire != nil {

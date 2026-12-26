@@ -185,9 +185,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		MediaPolicy: &media.Policy{MaxImages: values.Images.MaxImages, CountQuantum: values.Images.CountQuantum,
 			RequestBudgetBytes: int64(values.Images.RequestBudgetBytes), EvictQuantumBytes: int64(values.Images.EvictQuantumBytes)},
 		Limits: execution.Limits, MaxTurns: execution.MaxTurns, Steer: execution.Steer,
-	}
-	if config, ok := cfg.LookupProvider(model.ProviderName); ok {
-		binding.GenerationRetry = &turn.RetryPolicy{MaxRetries: config.MaxRetries, MaxDelay: seconds(config.MaxRetryDelay)}
+		GenerationRetry: d.generationRetry(cfg, model.ProviderName),
 	}
 	truncate := values.ToolResultTruncate
 	binding.Invocation.BashCapture = &tools.BashCaptureLimits{MaxLength: -1, KeepChars: truncate.KeepChars}
@@ -197,6 +195,18 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 			MaxLength: *truncate.MaxLength, KeepChars: truncate.KeepChars}
 	}
 	return binding
+}
+
+func (d Dependencies) generationRetry(cfg *settings.Config, name string) *turn.RetryPolicy {
+	if d.RetryLimits != nil {
+		if retries, delay, ok := d.RetryLimits(name); ok {
+			return &turn.RetryPolicy{MaxRetries: retries, MaxDelay: delay}
+		}
+	}
+	if declared, ok := cfg.LookupProvider(name); ok {
+		return &turn.RetryPolicy{MaxRetries: declared.MaxRetries, MaxDelay: seconds(declared.MaxRetryDelay)}
+	}
+	return nil
 }
 
 var toolImageCodec = tools.ImageCodec{

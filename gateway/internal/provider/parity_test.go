@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNonStreamingPayloadWithoutCompletionKeepsUsage(t *testing.T) {
@@ -97,7 +98,7 @@ func TestPoolPeekDoesNotPinUnboundProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok := pool.Peek("fixture")
-	if !ok || !got.Thinking || got.ReasoningEffort != "low" || got.MaxRetries != config.MaxRetries || got.MaxRetryDelay != config.MaxRetryDelay {
+	if !ok || !got.Thinking || got.ReasoningEffort != "low" {
 		t.Fatalf("removed but bound provider options: %+v, present=%v", got, ok)
 	}
 }
@@ -113,14 +114,17 @@ func TestStartupPoolPublishesOnlyResolvedClientsUntilReload(t *testing.T) {
 	}
 	defer pool.Close()
 	config := []Config{
-		{Name: "used", BaseURL: server.URL + "/v1/"},
+		{Name: "used", BaseURL: server.URL + "/v1/", MaxRetries: 1, MaxRetryDelay: 125 * time.Millisecond},
 		{Name: "unused", BaseURL: server.URL},
 	}
 	if count, err := pool.Initialize(config); count != 2 || err != nil {
 		t.Fatalf("Initialize = %d, %v", count, err)
 	}
+	if retries, delay, ok := pool.RetryLimits("used"); !ok || retries != 1 || delay != 125*time.Millisecond {
+		t.Fatalf("startup budget = %d, %v, present=%v", retries, delay, ok)
+	}
 	if _, ok := pool.Peek("used"); ok || len(pool.Inflight()) != 0 {
-		t.Fatalf("startup leaked a provider: %v", pool.Inflight())
+		t.Fatalf("reading retry limits exposed a startup provider: %v", pool.Inflight())
 	}
 	result, err := pool.Generate(t.Context(), "used", Call{}, nil)
 	active, ok := pool.Peek("used")
@@ -128,6 +132,7 @@ func TestStartupPoolPublishesOnlyResolvedClientsUntilReload(t *testing.T) {
 		t.Fatalf("after first call: result=%+v error=%v provider=%+v present=%v counts=%v", result, err, active, ok, pool.Inflight())
 	}
 	config[0].BaseURL = "http://[::1"
+	config[0].MaxRetries, config[0].MaxRetryDelay = 0, 0
 	if _, err := pool.Reset(config); err == nil {
 		t.Fatal("invalid reload accepted")
 	}
@@ -135,8 +140,21 @@ func TestStartupPoolPublishesOnlyResolvedClientsUntilReload(t *testing.T) {
 	if !ok || retained != active || len(pool.Inflight()) != 1 {
 		t.Fatalf("failed reload replaced the active provider or exposed the unused provider: %+v, %v", retained, pool.Inflight())
 	}
+	if retries, delay, ok := pool.RetryLimits("used"); !ok || retries != 1 || delay != 125*time.Millisecond {
+		t.Fatalf("failed reload budget = %d, %v, present=%v", retries, delay, ok)
+	}
 	config[0].BaseURL = server.URL
 	if _, err := pool.Reset(config); err != nil || len(pool.Inflight()) != 2 {
 		t.Fatalf("successful reload: %v, %v", err, pool.Inflight())
+	}
+	if _, err := pool.Reset(config[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if retries, delay, ok := pool.RetryLimits("used"); !ok || retries != 0 || delay != 0 {
+		t.Fatalf("removed provider budget = %d, %v, present=%v", retries, delay, ok)
+	}
+	pool.Close()
+	if _, _, ok := pool.RetryLimits("used"); ok {
+		t.Fatal("closed provider still has a visible budget")
 	}
 }

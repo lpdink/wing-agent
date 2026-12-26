@@ -127,8 +127,6 @@ type Options struct {
 	APIURL          string
 	Thinking        bool
 	ReasoningEffort string
-	MaxRetries      int
-	MaxRetryDelay   time.Duration
 }
 
 // Peek reads the current instance's defaults without binding a provider name.
@@ -145,8 +143,19 @@ func (p *Pool) Peek(name string) (Options, bool) {
 		APIURL:          strings.TrimRight(client.config.BaseURL, "/"),
 		Thinking:        ConfiguredThinking(client.config.Protocol, client.extra),
 		ReasoningEffort: client.config.ReasoningEffort,
-		MaxRetries:      client.config.MaxRetries, MaxRetryDelay: client.config.MaxRetryDelay,
 	}, true
+}
+
+// RetryLimits reads the current client's budget without taking a lease.
+// Startup clients can serve requests before they are visible to Peek and Inflight.
+func (p *Pool) RetryLimits(name string) (int, time.Duration, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.current[name]
+	if entry == nil {
+		return 0, 0, false
+	}
+	return entry.client.config.MaxRetries, entry.client.config.MaxRetryDelay, true
 }
 
 // Generate acquires and registers the lease atomically against Reset and Close.
