@@ -206,9 +206,10 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sqlite.Open(ctx, filepath.Join(core, "wing.db"))
+	dbPath := filepath.Join(core, "wing.db")
+	db, err := sqlite.Open(ctx, dbPath)
 	if err != nil {
-		logger.Error("wing.db disabled", "error", err)
+		logger.Error("wing.db disabled at "+dbPath+":", "error", err)
 	}
 	a := &App{Endpoint: endpoint, ctx: ctx, path: path, version: options.Version, cwd: cwd,
 		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
@@ -239,6 +240,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 			}
 		},
 	})
+	if transport, ok := a.services.Sessions.(*sessionTransport); ok {
+		transport.providerOptions = a.pool.Peek
+	}
 	if boot.OK() {
 		result := a.enterOperational(boot.Config)
 		if !result.OK {
@@ -261,6 +265,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		policyHost = "0.0.0.0"
 	}
 	a.terminal = terminal.New(func(id, reason string) {
+		a.metrics.observeTerminalReaped(reason)
 		logger.Info("terminal reaped", "id", id, "reason", reason)
 	})
 	remote := tools.NewRemote(registry, func() time.Duration {

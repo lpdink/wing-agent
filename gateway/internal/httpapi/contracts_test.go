@@ -116,9 +116,11 @@ func TestRegisteredRoutesAndOpenAPIOperations(t *testing.T) {
 	}
 	send := doc.Paths["/api/session/send"]["post"]
 	read := doc.Paths["/api/workspace/read"]["get"]
+	files := doc.Paths["/api/session/files"]["post"]
 	if !strings.Contains(string(send.Body), "SendMessageRequest") || !strings.Contains(string(send.Responses), "SendMessageResponse") ||
 		!strings.Contains(string(read.Parameters), `"name":"path","in":"query","required":true`) ||
-		!strings.Contains(string(doc.Paths["/api/session/files"]["post"].Body), "application/octet-stream") ||
+		len(files.Body) != 0 || !strings.Contains(string(files.Responses), "FileUploadResponse") ||
+		!strings.Contains(string(files.Parameters), `"name":"session_id","in":"query","required":true`) ||
 		!strings.Contains(string(doc.Paths["/api/settings/set"]["post"].Body), "SettingsSetRequest") ||
 		doc.Paths["/api/extra"]["get"].ID != "extra" || doc.Paths["/metrics"] != nil || doc.Paths["/api/wake/cancel"] != nil {
 		t.Fatalf("unexpected OpenAPI operations: send=%+v read=%+v", send, read)

@@ -78,11 +78,7 @@ func (a *App) previewAgent(cfg *settings.Config, req resolveAgentRequest) (resol
 	declared, _ := cfg.LookupProvider(model.ProviderName)
 	apiURL, thinking, effort := declared.APIURL(), declared.ConfiguredThinking(), declared.ReasoningEffort
 	if active, ok := a.pool.Peek(model.ProviderName); ok {
-		apiURL, thinking = active.APIURL, active.Thinking
-		effort = nil
-		if active.ReasoningEffort != "" {
-			effort = &active.ReasoningEffort
-		}
+		apiURL, thinking, effort = active.APIURL, active.Thinking, nonemptyString(active.ReasoningEffort)
 	}
 	if req.Thinking != nil {
 		thinking = *req.Thinking
