@@ -25,7 +25,7 @@ use super::App;
 use super::AppIntent;
 use super::transport::GatewayEndpoint;
 use super::transport::Transport;
-use super::transport::connect_transport;
+use super::transport::connect_transport_with_cursors;
 use crate::config::AppConfig;
 use crate::config::ThemePalette;
 use crate::shared::panels::settings::InterfaceSource;
@@ -667,7 +667,7 @@ const RESTART_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `Ctrl+R`：shutdown → 等不可达 → 重新拉起 → 重连 → 会话恢复。
 ///
-/// 复用既有的两段式连接（[`connect_transport`] + `runner::recover_subscription`），
+/// 复用既有的两段式连接（[`connect_transport_with_cursors`] + `runner::recover_subscription`），
 /// 不重写任何重连逻辑。两条容易踩的线：
 ///
 /// 1. **端口可能刚被改过**（用户改 `gateway.port` 保存 + `Ctrl+R` 的意义就是这个）：
@@ -731,7 +731,7 @@ pub(super) async fn restart_gateway(
     }
 
     // 5. 重连 + 会话恢复（与 run loop 的 retry 臂同一对原语）。
-    match connect_transport(endpoint).await {
+    match connect_transport_with_cursors(endpoint, app.stream_cursors.clone()).await {
         Ok(new_transport) => {
             *transport = Some(new_transport);
             match super::runner::recover_subscription(app, transport).await {

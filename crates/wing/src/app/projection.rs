@@ -891,6 +891,10 @@ impl App {
                     created_at: String::new(),
                     session_id: None,
                     request_id: String::new(),
+                    cursor: None,
+                    baseline_cursor: None,
+                    bootstrap_id: None,
+                    fallback_reason: None,
                 },
             });
         }

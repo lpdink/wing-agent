@@ -555,6 +555,17 @@ class TestChunkedDelivery:
         await wait_until_async(lambda: len(fast.sent) == 2)
         await server.drop_client(other, reason="test complete")
 
+    async def test_recovery_payload_uses_registered_websocket(self):
+        server = _make_server()
+        stub = _RecordingWs()
+        ws = _as_ws(stub)
+        _register(server, ws)
+
+        assert server._enqueue_recovery_payload("client-1", '{"ok":true}', "text")
+        await wait_until_async(lambda: len(stub.sent) == 1)
+        assert json.loads(stub.sent[0]) == {"ok": True}
+        await server.drop_client(ws, reason="test complete")
+
     async def test_drop_releases_a_queued_error_reply(self, monkeypatch):
         server = _make_server()
         stub = _RecordingWs()

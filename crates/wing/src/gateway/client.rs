@@ -30,6 +30,7 @@ use crate::protocol::WingEvent;
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub client_id: String,
+    pub event_epoch: Option<String>,
     session_list_token: Option<String>,
 }
 
@@ -233,6 +234,7 @@ impl GatewayClient {
 
         let info = ConnectionInfo {
             client_id: connect_resp.client_id,
+            event_epoch: connect_resp.event_epoch,
             session_list_token: connect_resp
                 .session_list_token
                 .filter(|_| connect_resp.session_list_watch == Some(1)),

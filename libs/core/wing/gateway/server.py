@@ -42,6 +42,7 @@ from wing.config import (
 from wing.config.boot import BootFailure, BootResult, boot_config
 from wing.event import ErrorEvent, LLMCallFinishedEvent, WingEvent, wire_dump
 from wing.event_bus import event_bus
+from wing.event_stream import EventStreamRegistry
 from wing.request_context import get_request_context
 from wing.runtime import WingRuntime, WriteEffectResult
 from wing.system import ReloadResult, ReloadResultItem, record_step
@@ -234,6 +235,7 @@ class GatewayServer:
         self._client_to_ws: dict[str, WebSocket] = {}
         self._ws_to_client: dict[WebSocket, str] = {}
         self._event_senders: dict[WebSocket, _EventSender] = {}
+        self._event_stream = EventStreamRegistry()
         self._remote_tools = RemoteToolManager()
         self.session_list = SessionListWatch(
             lambda session_id: self.runtime.read_list_session(session_id),
@@ -360,6 +362,9 @@ class GatewayServer:
             items.append(ReloadResultItem(name="runtime", ok=False, detail=str(e)))
             log.error(f"setup mode: cannot enter operational mode — {e}")
             return ReloadResult(ok=False, items=items)
+        runtime.configure_event_stream(
+            self._event_stream, self._enqueue_recovery_payload
+        )
         items.append(ReloadResultItem(name="runtime", ok=True))
 
         # ⑤ 后台周期任务（lifespan 的 startup 已跑过时补启；幂等）。装配只有这一处——有哪些任务、各自的周期 /
@@ -523,6 +528,7 @@ class GatewayServer:
         self._background_requested = True
         if self._in_setup_mode:
             return
+        event_bus.attach_stream_registry(self._event_stream)
         self.runtime.reaper.attach()
         self._background.start()
         self._start_wake()
@@ -533,6 +539,7 @@ class GatewayServer:
         await self._background.stop()
         if not self._in_setup_mode:
             self.runtime.reaper.detach()
+        event_bus.detach_stream_registry(self._event_stream)
 
     def _start_wake(self) -> None:
         """启动唤醒调度循环（幂等；生命周期与 ``BackgroundScheduler`` 同层）。
@@ -612,7 +619,7 @@ class GatewayServer:
         if target is None or (target.scope == "client" and not target.client_ids):
             return
 
-        payload = json.dumps(wire_dump(event))
+        payload = event._wire_payload or json.dumps(wire_dump(event))
         frames = _event_frames(payload, event.type)
 
         if target.scope == "global":
@@ -640,6 +647,14 @@ class GatewayServer:
             log.debug(
                 f"Request error could not be queued for {self._ws_to_client.get(ws)}"
             )
+
+    def _enqueue_recovery_payload(
+        self, client_id: str, payload: str, of_type: str
+    ) -> bool:
+        ws = self._client_to_ws.get(client_id)
+        if ws is None:
+            return False
+        return self._schedule_send(ws, _event_frames(payload, of_type), of_type)
 
     def _schedule_send(
         self,

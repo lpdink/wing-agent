@@ -22,10 +22,13 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use wing::protocol::AsideDeltaKind;
+use wing::protocol::ConnectResponse;
 use wing::protocol::SessionMessage;
 use wing::protocol::WingEvent;
+use wing_api_client::models::SubscribeRequest;
 
 const FRAMES: &str = include_str!("fixtures/wire_events.jsonl");
+const RECOVERY_FRAMES: &str = include_str!("fixtures/session_recovery_wire.jsonl");
 
 /// The naive local ISO string the Python side serializes (`datetime.now()` shape).
 const CREATED_NAIVE: &str = "2026-01-02T03:04:05.123456";
@@ -507,4 +510,41 @@ fn session_list_reset_decode() {
         panic!("session_list_reset frame decoded to the wrong variant");
     };
     assert_eq!(generation, Some(1));
+}
+
+#[test]
+fn recovery_fixture_round_trips_connect_subscribe_and_events() {
+    for line in RECOVERY_FRAMES.lines() {
+        let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+        let kind = envelope["kind"].as_str().unwrap();
+        let payload = &envelope["payload"];
+        match kind {
+            "connect" => {
+                let response: ConnectResponse = serde_json::from_value(payload.clone()).unwrap();
+                assert_eq!(
+                    response.event_epoch.as_deref(),
+                    Some("gateway-epoch-contract")
+                );
+            }
+            "subscribe" => {
+                let request: SubscribeRequest = serde_json::from_value(payload.clone()).unwrap();
+                let cursor = request.after.expect("recovery request cursor");
+                assert_eq!(cursor.seq, 7);
+                assert_eq!(cursor.generation, 2);
+            }
+            "event" => {
+                let event: WingEvent = serde_json::from_value(payload.clone()).unwrap();
+                let meta = event.meta().expect("event metadata");
+                assert_eq!(event.session_id(), Some("20260102-030405-a1b2c3d4"),);
+                assert!(meta.cursor.is_some() || meta.baseline_cursor.is_some());
+                let mut round = wire(&event);
+                round
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|_, value| !value.is_null());
+                assert_eq!(round, *payload);
+            }
+            other => panic!("unknown recovery fixture kind: {other}"),
+        }
+    }
 }

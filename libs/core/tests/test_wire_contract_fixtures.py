@@ -108,6 +108,7 @@ from wing.event import (
     SessionInitEvent,
     SessionStateChangedEvent,
     SettingsChangedEvent,
+    StreamCursor,
     SyncSessionEvent,
     TextEvent,
     ToolCallEvent,
@@ -124,13 +125,14 @@ from wing.event import (
     UserMessagesDroppedEvent,
     wire_dump,
 )
+from wing.gateway.protocol import ConnectResponse
 from wing.gateway.protocol.memory import (
     MemoryCreateRequest,
     MemoryListRequest,
     MemorySearchRequest,
     MemoryUpdateRequest,
 )
-from wing.gateway.protocol.session import AsideResponse, AsideUsage
+from wing.gateway.protocol.session import AsideResponse, AsideUsage, SubscribeRequest
 from wing.gateway.routes.memory import router as memory_router
 from wing.gateway.routes.session import router as session_router
 from wing.gateway.session_list import SessionListWatch, _list_row
@@ -175,6 +177,12 @@ _REQUEST = "req-contract-0001"
 _ASIDE_REQUEST = "req-contract-aside-1"
 _CLIENT = "contract-client"
 _TOOL_CALL_ID = "tc-contract-1"
+_STREAM_CURSOR = StreamCursor(
+    epoch="gateway-epoch-contract",
+    session_id=_SESSION,
+    generation=2,
+    seq=7,
+)
 #: 64 位小写 hex（`MediaRef.id` 是内容的 sha256）。值本身只要跨机器确定。
 _MEDIA_ID = "5f2a" * 16
 
@@ -204,6 +212,7 @@ CREATE_FIXTURE = (
 )
 MEMORY_FIXTURE = REPO_ROOT / "crates/wing-api-client/tests/fixtures/memory_wire.json"
 EVENTS_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/wire_events.jsonl"
+RECOVERY_FIXTURE = REPO_ROOT / "crates/wing/tests/fixtures/session_recovery_wire.jsonl"
 MEMORY_SETTINGS_FIXTURE = (
     REPO_ROOT / "crates/wing/tests/fixtures/memory_settings_wire.json"
 )
@@ -441,6 +450,7 @@ def event_frames() -> list[str]:
             created_at=_CREATED,
             request_id=_REQUEST,
             session_id=_SESSION,
+            cursor=_STREAM_CURSOR,
         ),
         NoticeEvent(
             level="warning",
@@ -528,6 +538,104 @@ def event_frames() -> list[str]:
     # 其余 25 个可广播事件类型：门禁覆盖面本身由下面那条穷尽性断言钉住。
     frames.extend(remaining_event_frames())
     return frames
+
+
+def recovery_frames() -> list[str]:
+    """Recovery protocol frames from real Python models and ``wire_dump``."""
+    baseline = StreamCursor(
+        epoch="gateway-epoch-contract",
+        session_id=_SESSION,
+        generation=2,
+        seq=7,
+    )
+    bootstrap_id = "bootstrap-contract-1"
+    sync = SyncSessionEvent(
+        session_id=_SESSION,
+        pending_user_messages=[],
+        status="idle",
+        baseline_cursor=baseline,
+        bootstrap_id=bootstrap_id,
+        fallback_reason="evicted",
+        created_at=_CREATED,
+        request_id=_REQUEST,
+    )
+    init = SessionInitEvent(
+        uuid=_node_uuid(0x30),
+        session_id=_SESSION,
+        tools=["Bash"],
+        model="qwen4-max",
+        cwd="/tmp/contract-ws",
+        baseline_cursor=baseline,
+        bootstrap_id=bootstrap_id,
+        created_at=_CREATED,
+        request_id=_REQUEST,
+    )
+    completion = SessionInitEvent(
+        uuid=_node_uuid(0x31),
+        session_id=_SESSION,
+        tools=["Bash"],
+        model="qwen4-max",
+        cwd="/tmp/contract-ws",
+        baseline_cursor=baseline,
+        recovery_complete=True,
+        created_at=_CREATED,
+        request_id=_REQUEST,
+    )
+    stats = ContextStatsEvent(
+        session_id=_SESSION,
+        message_count=7,
+        total_tokens=123,
+        context_window_tokens=32768,
+        baseline_cursor=baseline,
+        bootstrap_id=bootstrap_id,
+        created_at=_CREATED,
+        request_id=_REQUEST,
+    )
+    connect = ConnectResponse(
+        client_id=_CLIENT,
+        session_list_token="list-token",
+        session_list_watch=1,
+        event_epoch=baseline.epoch,
+    )
+    subscribe = SubscribeRequest(
+        session_id=_SESSION,
+        replay=True,
+        after=baseline,
+    )
+    return [
+        json.dumps(
+            {"kind": "connect", "payload": connect.model_dump(exclude_none=True)}
+        ),
+        json.dumps(
+            {
+                "kind": "subscribe",
+                "payload": subscribe.model_dump(mode="json", exclude_none=True),
+            }
+        ),
+        json.dumps({"kind": "event", "payload": wire_dump(sync)}),
+        json.dumps({"kind": "event", "payload": wire_dump(init)}),
+        json.dumps({"kind": "event", "payload": wire_dump(completion)}),
+        json.dumps({"kind": "event", "payload": wire_dump(stats)}),
+        json.dumps(
+            {
+                "kind": "event",
+                "payload": wire_dump(
+                    TextEvent(
+                        content="replayed",
+                        session_id=_SESSION,
+                        request_id=_REQUEST,
+                        cursor=StreamCursor(
+                            epoch=baseline.epoch,
+                            session_id=_SESSION,
+                            generation=baseline.generation,
+                            seq=8,
+                        ),
+                        created_at=_CREATED,
+                    )
+                ),
+            }
+        ),
+    ]
 
 
 def _tool_history_messages() -> list[HistoryMessage]:
@@ -1706,6 +1814,7 @@ if __name__ == "__main__":
         CREATE_FIXTURE.write_text(_render(create_response_payload()))
         MEMORY_FIXTURE.write_text(_render(memory_payloads()))
         EVENTS_FIXTURE.write_text(_render_jsonl(event_frames()))
+        RECOVERY_FIXTURE.write_text(_render_jsonl(recovery_frames()))
     print(f"wrote {API_FIXTURE}")
     print(f"wrote {ASIDE_FIXTURE}")
     print(f"wrote {INFO_FIXTURE}")
@@ -1713,5 +1822,6 @@ if __name__ == "__main__":
     print(f"wrote {CREATE_FIXTURE}")
     print(f"wrote {MEMORY_FIXTURE}")
     print(f"wrote {EVENTS_FIXTURE}")
+    print(f"wrote {RECOVERY_FIXTURE}")
     MEMORY_SETTINGS_FIXTURE.write_text(memory_settings_node_payload(), encoding="utf-8")
     print(f"wrote {MEMORY_SETTINGS_FIXTURE}")

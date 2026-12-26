@@ -81,6 +81,10 @@ fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
         created_at: "2026-01-01T00:00:00+00:00".into(),
         session_id: app.session_id().map(str::to_owned),
         request_id: "start".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
     app.handle_event(WingEvent::TurnStarted { meta: meta.clone() });
     app.register_ask_panel(AskPanel::new("ask-1".into(), vec![test_question()]));
@@ -115,7 +119,14 @@ fn test_concurrent_asks_keep_second_panel_after_first_answer_is_rejected() {
         status_code: 400,
         error_code: Some(crate::protocol::FEEDBACK_WAITER_INACTIVE.into()),
         detail: None,
-        meta: EventMeta { request_id, ..meta },
+        meta: EventMeta {
+            request_id,
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
+            ..meta
+        },
     });
     assert!(app.turn.working);
     assert!(matches!(

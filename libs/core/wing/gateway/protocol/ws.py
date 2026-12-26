@@ -35,6 +35,9 @@ class ConnectResponse(BaseModel):
     session_list_watch: Literal[1] | None = Field(
         default=None, description="1 表示支持会话列表订阅"
     )
+    event_epoch: str | None = Field(
+        default=None, description="session 事件恢复游标所属的网关 epoch"
+    )
 
 
 class ClientRequest(BaseModel):

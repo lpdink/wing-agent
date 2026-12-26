@@ -122,6 +122,7 @@ async def handle_ws(ws: WebSocket) -> None:
             client_id=client_id,
             session_list_watch=None if list_token is None else 1,
             session_list_token=list_token,
+            event_epoch=server._event_stream.epoch,
         )
         await ws.send_json(response.model_dump(exclude_none=True))
         log.info(f"Client connected: {client_id} (role={role or 'no-auth'})")

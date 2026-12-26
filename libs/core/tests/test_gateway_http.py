@@ -25,7 +25,7 @@ from wing.agent import SessionBusyError, WingAgent
 from wing.common.utils import InvalidInputError
 from wing.context import CompactionAborted
 from wing.config import ApiKeyEntry, AuthConfig
-from wing.event import AgentInfo, SessionInfo
+from wing.event import AgentInfo, SessionInfo, StreamCursor
 from wing.session import SessionArchivedError, TagMutation
 from wing.store import ArchivedSession, SessionUsage, TagMeta
 
@@ -514,6 +514,36 @@ class TestSessionSubscribe:
             "test-session-id",
             replay=replay is not False,
             kinds=None,
+        )
+
+    def test_subscribe_after_reaches_the_runtime(
+        self, client: TestClient, mock_runtime
+    ):
+        resp = client.post(
+            "/api/session/subscribe",
+            json={
+                "session_id": "test-session-id",
+                "after": {
+                    "epoch": "epoch",
+                    "session_id": "test-session-id",
+                    "generation": 0,
+                    "seq": 3,
+                },
+            },
+            headers={"X-Client-Id": "test-client-id"},
+        )
+        assert resp.status_code == 200
+        mock_runtime.subscribe.assert_called_once_with(
+            "test-client-id",
+            "test-session-id",
+            replay=True,
+            kinds=None,
+            after=StreamCursor(
+                epoch="epoch",
+                session_id="test-session-id",
+                generation=0,
+                seq=3,
+            ),
         )
 
     def test_subscribe_kinds_reach_the_runtime(self, client: TestClient, mock_runtime):
