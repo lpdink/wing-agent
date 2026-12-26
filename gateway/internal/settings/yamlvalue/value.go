@@ -33,9 +33,31 @@ type Timestamp struct {
 
 type Set []any
 
+// Reference retains the identity of an anchored collection in a config document.
+// The reader resolves its target before returning the document.
+type Reference struct{ Target any }
+
+func Resolve(value any) any {
+	if reference, ok := value.(*Reference); ok {
+		return reference.Target
+	}
+	return value
+}
+
+// PairSequence distinguishes PyYAML's tuple entries from ordinary lists.
+type PairSequence struct {
+	Tag   string
+	Items []any
+}
+
 var yamlLine = regexp.MustCompile(`\bline [0-9]+\b`)
 
-func Parse(raw []byte) (any, error) {
+func Parse(raw []byte) (any, error) { return parse(raw, false) }
+
+// ParseDocument retains YAML graph identity and pair types for lossless settings saves.
+func ParseDocument(raw []byte) (any, error) { return parse(raw, true) }
+
+func parse(raw []byte, preserve bool) (any, error) {
 	if !utf8.Valid(raw) {
 		return nil, errors.New("invalid UTF-8")
 	}
@@ -56,15 +78,45 @@ func Parse(raw []byte) (any, error) {
 		return nil, errors.New("expected one YAML document")
 	}
 	reader := yamlReader{active: make(map[*yaml.Node]bool), aliasBudget: max(10000, len(raw)*16)}
+	if preserve {
+		reader.anchors = make(map[*yaml.Node]*Reference)
+		reader.anchorCost = make(map[*yaml.Node]int)
+	}
 	return reader.read(root.Content[0], false)
 }
 
 type yamlReader struct {
 	active      map[*yaml.Node]bool
+	anchors     map[*yaml.Node]*Reference
+	anchorCost  map[*yaml.Node]int
+	visits      int
 	aliasBudget int
 }
 
 func (r *yamlReader) read(node *yaml.Node, alias bool) (any, error) {
+	r.visits++
+	if reference := r.anchors[node]; reference != nil {
+		cost := max(1, r.anchorCost[node])
+		r.visits += cost - 1
+		r.aliasBudget -= cost
+		if r.aliasBudget < 0 {
+			return nil, errors.New("too many YAML alias expansions")
+		}
+		return reference, nil
+	}
+	if r.anchors != nil && node.Anchor != "" && (node.Kind == yaml.MappingNode || node.Kind == yaml.SequenceNode) {
+		reference := &Reference{}
+		r.anchors[node] = reference
+		start := r.visits - 1
+		var err error
+		reference.Target, err = r.readValue(node, alias)
+		r.anchorCost[node] = r.visits - start
+		return reference, err
+	}
+	return r.readValue(node, alias)
+}
+
+func (r *yamlReader) readValue(node *yaml.Node, alias bool) (any, error) {
 	if r.active[node] {
 		return nil, errors.New("recursive YAML alias")
 	}
@@ -104,13 +156,16 @@ func (r *yamlReader) read(node *yaml.Node, alias bool) (any, error) {
 				return nil, err
 			}
 			if node.ShortTag() != "!!seq" {
-				mapping, ok := value.(Mapping)
+				mapping, ok := Resolve(value).(Mapping)
 				if !ok || len(mapping) != 1 {
 					return nil, fmt.Errorf("YAML ordered map or pair requires singleton entries at line %d", child.Line)
 				}
 				value = []any{mapping[0].Key, mapping[0].Value}
 			}
 			values = append(values, value)
+		}
+		if r.anchors != nil && node.ShortTag() != "!!seq" {
+			return PairSequence{Tag: node.ShortTag(), Items: values}, nil
 		}
 		return values, nil
 	case yaml.ScalarNode:
@@ -156,6 +211,7 @@ func (r *yamlReader) readMapping(node *yaml.Node, alias bool) (Mapping, error) {
 		if err != nil {
 			return nil, err
 		}
+		value = Resolve(value)
 		if mapping, ok := value.(Mapping); ok {
 			for _, entry := range mapping {
 				insert(entry)
@@ -164,7 +220,7 @@ func (r *yamlReader) readMapping(node *yaml.Node, alias bool) (Mapping, error) {
 		}
 		if list, ok := value.([]any); ok {
 			for i := len(list) - 1; i >= 0; i-- {
-				mapping, ok := list[i].(Mapping)
+				mapping, ok := Resolve(list[i]).(Mapping)
 				if !ok {
 					return nil, fmt.Errorf("YAML merge requires a mapping at line %d", keyNode.Line)
 				}
@@ -185,8 +241,9 @@ func (r *yamlReader) readMapping(node *yaml.Node, alias bool) (Mapping, error) {
 		if err != nil {
 			return nil, err
 		}
+		key = Resolve(key)
 		switch key.(type) {
-		case Mapping, Set, []any:
+		case Mapping, Set, []any, PairSequence:
 			return nil, fmt.Errorf("invalid YAML mapping key at line %d", keyNode.Line)
 		}
 		value, err := r.read(node.Content[index+1], alias)

@@ -53,7 +53,7 @@ func boot(path string, create func(string, []byte) error) BootResult {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		initial := map[string]any{"providers": []any{}, "agents": []any{}}
-		template, _ := emitConfig(initial, nil)
+		template, _, _ := emitConfig(initial, nil)
 		createErr := create(path, []byte(template))
 		switch {
 		case createErr == nil:
@@ -105,14 +105,14 @@ func boot(path string, create func(string, []byte) error) BootResult {
 }
 
 func parseConfig(raw []byte) (yamlvalue.Mapping, error) {
-	value, err := yamlvalue.Parse(raw)
+	value, err := yamlvalue.ParseDocument(raw)
 	if err != nil {
 		return nil, fmt.Errorf("config.yaml 不是合法 YAML：%w", err)
 	}
 	if value == nil {
 		return yamlvalue.Mapping{}, nil
 	}
-	if mapping, ok := value.(yamlvalue.Mapping); ok {
+	if mapping, ok := yamlvalue.Resolve(value).(yamlvalue.Mapping); ok {
 		return mapping, nil
 	}
 	return nil, fmt.Errorf("config.yaml 顶层必须是映射，实得 %s", yamlType(value))
@@ -136,7 +136,7 @@ func endpointOf(mapping yamlvalue.Mapping) Endpoint {
 	var gateway yamlvalue.Mapping
 	for _, entry := range mapping {
 		if entry.Key == "gateway" {
-			gateway, _ = entry.Value.(yamlvalue.Mapping)
+			gateway, _ = yamlvalue.Resolve(entry.Value).(yamlvalue.Mapping)
 			break
 		}
 	}

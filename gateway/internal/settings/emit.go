@@ -20,15 +20,18 @@ type emitter struct {
 	extra     []extraKey
 	used      map[string]bool
 	extraKeys map[string]map[string]bool
+	placed    []extraKey
+	anchors   map[*yamlvalue.Reference]string
 	problems  []Problem
 }
 
-func emitConfig(values map[string]any, extras []extraKey) (string, []Problem) {
+func emitConfig(values map[string]any, extras []extraKey) (string, []extraKey, []Problem) {
 	e := emitter{
 		lines:     []string{"# wing-agent configuration — $WING_HOME/core/config.yaml"},
 		extra:     extras,
 		used:      make(map[string]bool),
 		extraKeys: make(map[string]map[string]bool),
+		anchors:   make(map[*yamlvalue.Reference]string),
 	}
 	section := ""
 	for _, node := range catalog.Children {
@@ -46,7 +49,7 @@ func emitConfig(values map[string]any, extras []extraKey) (string, []Problem) {
 			e.extraField(entry, "", 0)
 		}
 	}
-	return strings.Join(e.lines, "\n") + "\n", e.problems
+	return strings.Join(e.lines, "\n") + "\n", e.placed, e.problems
 }
 
 func (e *emitter) line(indent int, text string, commented bool) {
@@ -57,7 +60,6 @@ func (e *emitter) line(indent int, text string, commented bool) {
 }
 
 func (e *emitter) field(node *SettingNode, value any, path string, indent int, commented, defaults bool) {
-	key := node.Key + ":"
 	if value == missing {
 		if !defaults || (!node.Required && !node.HasDefault) {
 			return
@@ -77,6 +79,7 @@ func (e *emitter) field(node *SettingNode, value any, path string, indent int, c
 			}
 		}
 	}
+	key := e.keyPrefix(quoteKey(node.Key), indent, commented)
 	if object, ok := value.(map[string]any); ok && node.Kind == "object" {
 		if len(object) == 0 && !commented && !e.hasExtras(path) {
 			e.line(indent, key+" {}", false)
@@ -87,6 +90,24 @@ func (e *emitter) field(node *SettingNode, value any, path string, indent int, c
 		e.children(node, object, path, indent+2, commented, defaults)
 		if len(e.lines) == start+1 {
 			e.lines[start] += " {}"
+		}
+		return
+	}
+	if object, ok := value.(map[string]any); ok && node.Kind == "map" && node.Element != nil {
+		if len(object) == 0 {
+			e.line(indent, key+" {}", commented)
+			return
+		}
+		e.line(indent, key, commented)
+		keys := make([]string, 0, len(object))
+		for alias := range object {
+			keys = append(keys, alias)
+		}
+		slices.Sort(keys)
+		for _, alias := range keys {
+			element := *node.Element
+			element.Key = alias
+			e.field(&element, object[alias], mapValuePath(path, alias), indent+2, commented, false)
 		}
 		return
 	}
@@ -138,29 +159,30 @@ func (e *emitter) extraField(entry extraKey, destination string, indent int) {
 		e.extraKeys[destination] = keys
 	}
 	if keys[entry.key] || (destination == "" && catalog.child(entry.key) != nil) {
-		source := childPath(entry.parent, entry.key)
-		e.problems = append(e.problems, problem("", Conflict,
-			fmt.Sprintf("无法保留未知字段 %q：写回位置与其他字段 %q 冲突", source, childPath(destination, entry.key)),
-			"在 config.yaml 中重命名或移除冲突的未知字段后重试"))
+		e.problems = append(e.problems, yamlWriteProblem("请手工整理 config.yaml 中保存后会重名的未知键，再重试"))
 		return
 	}
 	keys[entry.key] = true
+	e.placed = append(e.placed, extraKey{destination, entry.key, entry.value})
 	e.line(indent, unknownKeyNote, false)
 	e.keyed(quoteKey(entry.key), entry.value, indent, false)
 }
 
-func (e *emitter) keyed(key string, value any, indent int, commented bool) {
+func (e *emitter) keyPrefix(key string, indent int, commented bool) string {
 	if utf8.RuneCountInString(key) > 1024 {
 		e.line(indent, "? "+key, commented)
-		e.raw(":", value, indent, commented)
-		return
+		return ":"
 	}
-	e.raw(key+":", value, indent, commented)
+	return key + ":"
+}
+
+func (e *emitter) keyed(key string, value any, indent int, commented bool) {
+	e.raw(e.keyPrefix(key, indent, commented), value, indent, commented)
 }
 
 func (e *emitter) listItem(node *SettingNode, value any, path string, indent int, commented, defaults bool) {
 	if object, ok := value.(map[string]any); ok && node.Kind == "object" {
-		if len(object) == 0 {
+		if len(object) == 0 && !e.hasExtras(path) {
 			e.line(indent, "- {}", commented)
 			return
 		}
@@ -182,6 +204,16 @@ func (e *emitter) listItem(node *SettingNode, value any, path string, indent int
 
 func (e *emitter) raw(prefix string, value any, indent int, commented bool) {
 	switch value := value.(type) {
+	case *yamlvalue.Reference:
+		if anchor, exists := e.anchors[value]; exists {
+			e.line(indent, prefix+" *"+anchor, commented)
+			return
+		}
+		anchor := fmt.Sprintf("id%03d", len(e.anchors)+1)
+		e.anchors[value] = anchor
+		e.raw(prefix+" &"+anchor, value.Target, indent, commented)
+	case yamlvalue.PairSequence:
+		e.problems = append(e.problems, yamlWriteProblem("请在 config.yaml 中查找 "+value.Tag+"，手工改写为普通 YAML 列表或映射后重试"))
 	case map[string]any:
 		mapping := make(yamlvalue.Mapping, 0, len(value))
 		keys := make([]string, 0, len(value))
@@ -281,7 +313,10 @@ func scalarText(value any) string {
 }
 
 func safePlainString(value string) bool {
-	if value == "" || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\r\n\t\u0085\u2028\u2029") || yamlvalue.PlainTag(value) != "!!str" {
+	if value == "" || strings.TrimSpace(value) != value || yamlvalue.PlainTag(value) != "!!str" ||
+		strings.ContainsFunc(value, func(r rune) bool {
+			return r < 0x20 || r >= 0x7f && r <= 0x9f || r == '\u2028' || r == '\u2029' || r == '\ufffe' || r == '\uffff'
+		}) {
 		return false
 	}
 	loaded, err := yamlvalue.Parse([]byte("value: " + value))

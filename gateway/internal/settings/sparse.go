@@ -1,6 +1,49 @@
 package settings
 
-import "github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
+import (
+	"bytes"
+	"encoding/json"
+	"regexp"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
+)
+
+var simplePathKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func mapValuePath(path, key string) string {
+	if simplePathKey.MatchString(key) {
+		return childPath(path, key)
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(key)
+	quoted := bytes.TrimSuffix(out.Bytes(), []byte{'\n'})
+	if bytes.ContainsAny([]byte(key), "\u2028\u2029") {
+		// Go escapes these separators even with HTML escaping disabled.
+		// Skip other escapes so a literal backslash-u sequence stays literal.
+		escaped := quoted
+		quoted = make([]byte, 0, len(escaped))
+		for i := 0; i < len(escaped); i++ {
+			if escaped[i] == '\\' {
+				switch {
+				case bytes.HasPrefix(escaped[i:], []byte(`\u2028`)):
+					quoted = append(quoted, "\u2028"...)
+					i += 5
+					continue
+				case bytes.HasPrefix(escaped[i:], []byte(`\u2029`)):
+					quoted = append(quoted, "\u2029"...)
+					i += 5
+					continue
+				}
+				quoted = append(quoted, escaped[i])
+				i++
+			}
+			quoted = append(quoted, escaped[i])
+		}
+	}
+	return path + "[" + string(quoted) + "]"
+}
 
 type extraKey struct {
 	parent string
@@ -9,6 +52,9 @@ type extraKey struct {
 }
 
 func splitKnown(node *SettingNode, value any, path string, extras *[]extraKey) any {
+	if node.Kind != "map" || node.Element != nil {
+		value = yamlvalue.Resolve(value)
+	}
 	if node.Kind == "object" {
 		if mapping, ok := value.(yamlvalue.Mapping); ok {
 			out := make(map[string]any, len(mapping))
@@ -19,6 +65,16 @@ func splitKnown(node *SettingNode, value any, path string, extras *[]extraKey) a
 				} else if extras != nil {
 					*extras = append(*extras, extraKey{path, yamlvalue.String(entry.Key), entry.Value})
 				}
+			}
+			return out
+		}
+	}
+	if node.Kind == "map" && node.Element != nil {
+		if mapping, ok := value.(yamlvalue.Mapping); ok {
+			out := make(yamlvalue.Mapping, 0, len(mapping))
+			for _, entry := range mapping {
+				path := mapValuePath(path, yamlvalue.String(entry.Key))
+				out = append(out, yamlvalue.Entry{Key: entry.Key, Value: splitKnown(node.Element, entry.Value, path, extras)})
 			}
 			return out
 		}

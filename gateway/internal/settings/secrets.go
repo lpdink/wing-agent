@@ -3,6 +3,8 @@ package settings
 import (
 	"fmt"
 	"reflect"
+
+	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
 
 type SecretState struct {
@@ -58,6 +60,16 @@ func mask(node *SettingNode, value any, path string, secrets map[string]SecretSt
 			return out
 		}
 	}
+	if node.Kind == "map" && node.Element != nil {
+		if items := asMapping(value); items != nil {
+			out := make(map[string]any, len(items))
+			for _, entry := range items {
+				key := yamlvalue.String(entry.Key)
+				out[key] = mask(node.Element, entry.Value, mapValuePath(path, key), secrets)
+			}
+			return out
+		}
+	}
 	return projectValue(value)
 }
 
@@ -82,6 +94,14 @@ func resolveSecrets(node *SettingNode, value, current any, path string, warnings
 				if resolved != missing {
 					out[child.Key] = resolved
 				}
+			}
+			return out
+		}
+		if node.Kind == "map" && node.Element != nil {
+			old := mapItems(asMapping(current))
+			out := make(map[string]any, len(value))
+			for key, item := range value {
+				out[key] = resolveSecrets(node.Element, item, getField(old, key), mapValuePath(path, key), warnings)
 			}
 			return out
 		}
@@ -174,5 +194,7 @@ func secretSentinels(node *SettingNode, value, candidate any, path string) []str
 }
 
 func equalEditorValues(left, right any) bool {
-	return reflect.DeepEqual(projectValue(left), projectValue(right))
+	projection := yamlProjection{}
+	previous := projection.value(right)
+	return !projection.pairs && reflect.DeepEqual(projectValue(left), previous)
 }

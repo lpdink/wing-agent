@@ -2,6 +2,7 @@ package settings
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -25,7 +26,9 @@ type Values struct {
 	Images              ImagesConfig             `json:"images"`
 	Files               FilesConfig              `json:"files"`
 	Sessions            SessionsConfig           `json:"sessions"`
+	Memory              MemoryConfig             `json:"memory"`
 	Gateway             GatewayConfig            `json:"gateway"`
+	Fleet               FleetConfig              `json:"fleet"`
 	Hooks               []string                 `json:"hooks"`
 	Commands            CommandsConfig           `json:"commands"`
 	Log                 LogConfig                `json:"log"`
@@ -73,6 +76,13 @@ func (m ModelSpec) EffectiveID() string {
 	return m.Name
 }
 
+func (m ModelSpec) VisibleDisplayName() *string {
+	if m.DisplayName == nil || strings.TrimSpace(*m.DisplayName) == "" {
+		return nil
+	}
+	return clonePtr(m.DisplayName)
+}
+
 func (m ModelSpec) clone() ModelSpec {
 	m.ID = clonePtr(m.ID)
 	m.DisplayName = clonePtr(m.DisplayName)
@@ -111,6 +121,7 @@ type ToolResultTruncateConfig struct {
 
 type ImagesConfig struct {
 	MaxBytes           int `json:"max_bytes"`
+	MaxEdge            int `json:"max_edge"`
 	MaxImages          int `json:"max_images"`
 	CountQuantum       int `json:"count_quantum"`
 	RequestBudgetBytes int `json:"request_budget_bytes"`
@@ -136,6 +147,28 @@ type ArchiveConfig struct {
 	IdleDays             float64 `json:"idle_days"`
 	SweepIntervalSeconds float64 `json:"sweep_interval_seconds"`
 	StartupDelaySeconds  float64 `json:"startup_delay_seconds"`
+}
+
+type MemoryConfig struct {
+	DreamIdleSeconds *float64 `json:"dream_idle_seconds"`
+	IndexHistory     bool     `json:"index_history"`
+}
+
+type FleetConfig struct {
+	Enabled               bool                       `json:"enabled"`
+	Include               []string                   `json:"include"`
+	Exclude               []string                   `json:"exclude"`
+	RemotePort            int                        `json:"remote_port"`
+	ProbeIntervalSeconds  float64                    `json:"probe_interval_seconds"`
+	ConnectTimeoutSeconds float64                    `json:"connect_timeout_seconds"`
+	Hosts                 map[string]FleetHostConfig `json:"hosts"`
+}
+
+type FleetHostConfig struct {
+	Hostname *string `json:"hostname"`
+	User     *string `json:"user"`
+	Port     *int    `json:"port"`
+	APIKey   string  `json:"api_key"`
 }
 
 type GatewayConfig struct {
@@ -249,10 +282,26 @@ func (c *Config) Values() Values {
 	}
 	v.SafeCommandPatterns = slices.Clone(v.SafeCommandPatterns)
 	v.ToolResultTruncate.MaxLength = clonePtr(v.ToolResultTruncate.MaxLength)
+	v.Memory.DreamIdleSeconds = clonePtr(v.Memory.DreamIdleSeconds)
+	v.Fleet = c.Fleet()
 	v.Gateway = c.Gateway()
 	v.Hooks = slices.Clone(v.Hooks)
 	v.Commands.Paths = slices.Clone(v.Commands.Paths)
 	return v
+}
+
+func (c *Config) Fleet() FleetConfig {
+	fleet := c.values.Fleet
+	fleet.Include = slices.Clone(fleet.Include)
+	fleet.Exclude = slices.Clone(fleet.Exclude)
+	fleet.Hosts = maps.Clone(fleet.Hosts)
+	for alias, host := range fleet.Hosts {
+		host.Hostname = clonePtr(host.Hostname)
+		host.User = clonePtr(host.User)
+		host.Port = clonePtr(host.Port)
+		fleet.Hosts[alias] = host
+	}
+	return fleet
 }
 
 func (c *Config) Gateway() GatewayConfig {
@@ -269,6 +318,36 @@ func (c *Config) LookupProvider(name string) (ProviderConfig, bool) {
 		}
 	}
 	return ProviderConfig{}, false
+}
+
+func (p ProviderConfig) APIURL() string { return strings.TrimRight(p.BaseURL, "/") }
+
+func (p ProviderConfig) ConfiguredThinking() bool {
+	if p.Protocol == "anthropic" {
+		options, _ := p.ExtraBody["thinking"].(map[string]any)
+		return options["type"] == "enabled"
+	}
+	value, exists := p.ExtraBody["enable_thinking"]
+	if !exists {
+		return true
+	}
+	switch value := value.(type) {
+	case nil:
+		return false
+	case bool:
+		return value
+	case string:
+		return value != ""
+	case json.Number:
+		number, _ := value.Float64()
+		return number != 0
+	case []any:
+		return len(value) != 0
+	case map[string]any:
+		return len(value) != 0
+	default:
+		return true
+	}
 }
 
 func (p ProviderConfig) LookupModel(name string) (ModelSpec, bool) {
@@ -336,6 +415,22 @@ func (c *Config) LookupAgent(name string) (AgentConfig, bool) {
 		}
 	}
 	return AgentConfig{}, false
+}
+
+func (c *Config) Yolo() bool { return c.values.Yolo }
+
+func (c *Config) RequireAgent(name *string) (AgentConfig, error) {
+	if name == nil {
+		return c.DefaultAgent(), nil
+	}
+	if agent, ok := c.LookupAgent(*name); ok {
+		return agent, nil
+	}
+	names := make([]string, 0, len(c.values.Agents))
+	for _, agent := range c.values.Agents {
+		names = append(names, fmt.Sprintf("'%s'", agent.Name))
+	}
+	return AgentConfig{}, fmt.Errorf("Agent 模板 '%s' 不存在。可用模板: [%s]", *name, strings.Join(names, ", "))
 }
 
 func (c *Config) DefaultAgent() AgentConfig {

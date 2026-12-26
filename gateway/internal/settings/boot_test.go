@@ -75,6 +75,45 @@ func TestBootAndLookup(t *testing.T) {
 	}
 }
 
+func TestBootFleetMemoryAndImageSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	writeFixture(t, path, validYAML)
+	defaults := Boot(path).Config.Values()
+	if defaults.Memory.DreamIdleSeconds != nil || defaults.Memory.IndexHistory || defaults.Images.MaxEdge != 8000 ||
+		!defaults.Fleet.Enabled || defaults.Fleet.RemotePort != 32523 || defaults.Fleet.ProbeIntervalSeconds != 60 ||
+		defaults.Fleet.ConnectTimeoutSeconds != 5 || len(defaults.Fleet.Hosts) != 0 {
+		t.Fatalf("unexpected settings defaults: memory=%+v images=%+v fleet=%+v", defaults.Memory, defaults.Images, defaults.Fleet)
+	}
+	writeFixture(t, path, validYAML+`memory: {dream_idle_seconds: 270, index_history: true}
+images: {max_edge: 4096}
+fleet:
+  include: [dev]
+  exclude: [offline]
+  hosts:
+    dev: {hostname: fixture, user: builder, port: 4321, api_key: test-only}
+`)
+	boot := Boot(path)
+	if !boot.OK() {
+		t.Fatalf("boot: %+v", boot.Problems)
+	}
+	values := boot.Config.Values()
+	fleet, host := values.Fleet, values.Fleet.Hosts["dev"]
+	if !values.Memory.IndexHistory || *values.Memory.DreamIdleSeconds != 270 || values.Images.MaxEdge != 4096 ||
+		fleet.Include[0] != "dev" || fleet.Exclude[0] != "offline" ||
+		*host.Hostname != "fixture" || *host.User != "builder" || *host.Port != 4321 || host.APIKey != "test-only" {
+		t.Fatalf("unexpected effective settings: memory=%+v images=%+v fleet=%+v", values.Memory, values.Images, fleet)
+	}
+	*values.Memory.DreamIdleSeconds = 1
+	fleet.Include[0], fleet.Exclude[0] = "changed", "changed"
+	*host.Hostname, *host.User, *host.Port = "changed", "changed", 1
+	delete(fleet.Hosts, "dev")
+	again := boot.Config.Values()
+	if *again.Memory.DreamIdleSeconds != 270 || again.Fleet.Include[0] != "dev" || again.Fleet.Exclude[0] != "offline" ||
+		*again.Fleet.Hosts["dev"].Hostname != "fixture" || *again.Fleet.Hosts["dev"].User != "builder" || *again.Fleet.Hosts["dev"].Port != 4321 {
+		t.Fatal("mutable fields escaped the effective settings snapshot")
+	}
+}
+
 func TestBootProblemRetainsEndpoint(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	writeFixture(t, path, validYAML+"7: unknown\ngateway: {port: 1234}\n")

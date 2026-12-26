@@ -105,7 +105,11 @@ func Validate(values map[string]any) (*Config, []Problem) {
 	if len(problems) > 0 {
 		return nil, problems
 	}
-	data, err := json.Marshal(projectRuntime(verified))
+	projected, cyclic := projectRuntime(verified)
+	if cyclic {
+		return nil, []Problem{documentProblem("config.yaml 无法解析：运行设置中含循环 YAML 引用")}
+	}
+	data, err := json.Marshal(projected)
 	if err != nil {
 		return nil, []Problem{documentProblem("config.yaml 无法解析：配置值不能转换为 JSON")}
 	}
@@ -172,9 +176,21 @@ func validateField(node *SettingNode, raw any, path string, problems *[]Problem)
 		}
 		message = "Input should be a valid list"
 	case "map":
-		switch raw.(type) {
-		case map[string]any, yamlvalue.Mapping:
-			return raw
+		if items := asMapping(raw); items != nil {
+			if node.Element == nil {
+				return raw
+			}
+			out := make(map[string]any, len(items))
+			for _, entry := range items {
+				key := yamlvalue.String(entry.Key)
+				itemPath := mapValuePath(path, key)
+				if _, ok := entry.Key.(string); !ok {
+					*problems = append(*problems, problem(itemPath+".[key]", InvalidValue, "Input should be a valid string", ""))
+					continue
+				}
+				out[key] = validateField(node.Element, entry.Value, itemPath, problems)
+			}
+			return out
 		}
 		message = "Input should be a valid dictionary"
 	case "str", "secret", "enum":
@@ -191,7 +207,11 @@ func validateField(node *SettingNode, raw any, path string, problems *[]Problem)
 			return value
 		}
 	case "bool":
-		if value, ok := asBool(raw); ok {
+		if node.strict {
+			if value, ok := raw.(bool); ok {
+				return value
+			}
+		} else if value, ok := asBool(raw); ok {
 			return value
 		}
 		message = "Input should be a valid boolean"
@@ -206,6 +226,15 @@ func validateField(node *SettingNode, raw any, path string, problems *[]Problem)
 			return value
 		}
 	case "float":
+		if node.strict {
+			switch raw.(type) {
+			case bool, string, []byte:
+				message = "Input should be a valid number"
+			}
+			if message != "" {
+				break
+			}
+		}
 		value, ok := asFloat(raw)
 		if !ok {
 			message = "Input should be a valid number"

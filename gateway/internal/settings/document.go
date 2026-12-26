@@ -60,13 +60,19 @@ func ReadDocument(path string) (Document, error) {
 		Values: map[string]any{}, Secrets: map[string]SecretState{},
 		Fingerprint: disk.fingerprint, ConfigPath: path,
 	}
-	if disk.parseError != nil {
-		view.Problems = []Problem{documentProblem(disk.parseError.Error())}
-		return view, nil
+	view.Problems = disk.problems()
+	if disk.parseError == nil {
+		view.Values = mask(catalog, disk.values, "", view.Secrets).(map[string]any)
 	}
-	_, view.Problems = Validate(disk.values)
-	view.Values = mask(catalog, disk.values, "", view.Secrets).(map[string]any)
 	return view, nil
+}
+
+func (d diskDocument) problems() []Problem {
+	if d.parseError != nil {
+		return []Problem{documentProblem(d.parseError.Error())}
+	}
+	_, problems := Validate(d.values)
+	return problems
 }
 
 // Store serializes writes to one config path. Construct one Store per application.
@@ -78,6 +84,14 @@ type Store struct {
 func NewStore(path string) *Store { return &Store{path: path} }
 
 func (s *Store) ReadDocument() (Document, error) { return ReadDocument(s.path) }
+
+func (s *Store) Status() (string, []Problem, error) {
+	disk, err := readDisk(s.path)
+	if err != nil {
+		return AbsentFingerprint, nil, err
+	}
+	return disk.fingerprint, disk.problems(), nil
+}
 
 // ConflictError carries the current disk fingerprint for optimistic saves.
 type ConflictError struct {
@@ -123,29 +137,20 @@ func (s *Store) Save(document map[string]any, base *string) (SaveResult, error) 
 		result.Warnings = append(result.Warnings, unparseableConfigWarning)
 	}
 	incoming := resolveSecrets(catalog, document, disk.values, "", &result.Warnings).(map[string]any)
-	_, result.Problems = Validate(incoming)
+	config, problems := Validate(incoming)
+	result.Problems = problems
 	if len(result.Problems) > 0 {
 		return result, nil
 	}
-	text, conflicts := emitConfig(incoming, disk.extra)
-	if len(conflicts) != 0 {
-		result.Problems = conflicts
+	text, placed, problems := emitConfig(incoming, disk.extra)
+	if len(problems) != 0 {
+		result.Problems = problems[:1]
 		return result, nil
 	}
 	encoded := []byte(text)
-	parsed, err := parseConfig(encoded)
-	if err != nil {
-		return SaveResult{}, fmt.Errorf("render config.yaml: %w", err)
-	}
-	written := splitKnown(catalog, parsed, "", nil).(map[string]any)
-	var renderDiff SaveResult
-	diff(catalog, incoming, written, "", &renderDiff)
-	if len(renderDiff.Changed) != 0 {
-		return SaveResult{}, errors.New("render config.yaml: merged document changes declared settings")
-	}
-	config, problems := Validate(written)
-	if len(problems) > 0 {
-		return SaveResult{}, errors.New("render config.yaml: merged document is invalid")
+	if !verifySettingsYAML(encoded, incoming, placed) {
+		result.Problems = []Problem{yamlWriteProblem("请检查本次编辑的值和 config.yaml 的自定义键，再重试")}
+		return result, nil
 	}
 	// An editor can change the file while validation runs. Recheck immediately before the writes.
 	currentRaw, err := os.ReadFile(s.path)
@@ -172,6 +177,34 @@ func (s *Store) Save(document map[string]any, base *string) (SaveResult, error) 
 	result.OK = true
 	result.Config = config
 	result.Fingerprint = Fingerprint(encoded)
-	diff(catalog, disk.values, written, "", &result)
+	diff(catalog, disk.values, incoming, "", &result)
 	return result, nil
+}
+
+func yamlWriteProblem(hint string) Problem {
+	return problem("", InvalidValue, "设置无法无损写入 YAML，配置文件未修改", hint)
+}
+
+func verifySettingsYAML(encoded []byte, expected map[string]any, placed []extraKey) bool {
+	parsed, err := parseConfig(encoded)
+	if err != nil {
+		return false
+	}
+	var extras []extraKey
+	written := splitKnown(catalog, parsed, "", &extras)
+	if len(placed) != len(extras) || !equalDiskValues(expected, written) {
+		return false
+	}
+	type location struct{ parent, key string }
+	byLocation := make(map[location]any, len(placed))
+	for _, entry := range placed {
+		byLocation[location{entry.parent, entry.key}] = entry.value
+	}
+	for _, entry := range extras {
+		value, ok := byLocation[location{entry.parent, entry.key}]
+		if !ok || !equalDiskValues(value, entry.value) {
+			return false
+		}
+	}
+	return true
 }

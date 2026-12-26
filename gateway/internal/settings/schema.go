@@ -69,6 +69,7 @@ type SettingNode struct {
 	Variants       []*SettingNode  `json:"variants"`
 	identityField  string
 	limitedChoices bool
+	strict         bool
 }
 
 func (n *SettingNode) UnmarshalJSON(data []byte) error {
@@ -81,6 +82,7 @@ func (n *SettingNode) UnmarshalJSON(data []byte) error {
 		*fields
 		IdentityField  string `json:"identity_field"`
 		LimitedChoices bool   `json:"limited_choices"`
+		Strict         bool   `json:"strict"`
 	}{fields: (*fields)(n)}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -89,6 +91,7 @@ func (n *SettingNode) UnmarshalJSON(data []byte) error {
 	}
 	n.identityField = raw.IdentityField
 	n.limitedChoices = raw.LimitedChoices
+	n.strict = raw.Strict
 	return nil
 }
 

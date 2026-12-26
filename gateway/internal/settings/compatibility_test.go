@@ -220,8 +220,20 @@ func TestRoundTripYAMLCollectionsAndRuntimeMapKeys(t *testing.T) {
 		t.Fatalf("runtime pair shape = %#v", body["pairs"])
 	}
 	result, err := store.Save(doc.Values, &doc.Fingerprint)
-	if err != nil || !result.OK || len(result.Changed) != 0 || !reflect.DeepEqual(result.Config.Values().Providers[0].ExtraBody, body) {
-		t.Fatalf("save specialized YAML = %+v, %v", result, err)
+	if err != nil || result.OK || len(result.Problems) != 1 || result.Problems[0].Kind != InvalidValue ||
+		result.Problems[0].Hint == nil || !strings.Contains(*result.Problems[0].Hint, "!!omap") {
+		t.Fatalf("pair sequences must be reported without rewriting: %+v, %v", result, err)
+	}
+	if readFixture(t, path) != text || result.BackupPath != nil || result.Fingerprint != doc.Fingerprint {
+		t.Fatal("rejected save changed the disk transaction")
+	}
+
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "!!pairs ", ""), "!!omap ", "")
+	writeFixture(t, path, text)
+	doc = readSettings(t, path)
+	result, err = store.Save(doc.Values, &doc.Fingerprint)
+	if err != nil || !result.OK || len(result.Changed) != 0 {
+		t.Fatalf("save regular YAML collections = %+v, %v", result, err)
 	}
 	written := readFixture(t, path)
 	if !strings.Contains(written, "? \""+longKey+"\"") {
@@ -232,7 +244,8 @@ func TestRoundTripYAMLCollectionsAndRuntimeMapKeys(t *testing.T) {
 		t.Fatalf("read saved extras = %+v, %v", disk, err)
 	}
 	future := projectValue(disk.extra[0].value).(map[string]any)
-	if !reflect.DeepEqual(future["y"], wantPairs) || !reflect.DeepEqual(future["x"], []any{[]any{"a", json.Number("1")}, []any{"b", json.Number("2")}}) {
+	if !reflect.DeepEqual(future["y"], []any{map[string]any{"a": json.Number("1")}, map[string]any{"a": json.Number("2")}}) ||
+		!reflect.DeepEqual(future["x"], []any{map[string]any{"a": json.Number("1")}, map[string]any{"b": json.Number("2")}}) {
 		t.Fatalf("saved extra shapes = %#v", future)
 	}
 }
@@ -269,7 +282,8 @@ func TestOrphanedUnknownFieldsCannotOverwriteConfiguration(t *testing.T) {
 			store := NewStore(path)
 			for range 2 {
 				result, err := store.Save(doc.Values, &doc.Fingerprint)
-				if err != nil || result.OK || len(result.Problems) != 1 || result.Problems[0].Kind != Conflict || result.Fingerprint != doc.Fingerprint {
+				if err != nil || result.OK || len(result.Problems) != 1 || result.Problems[0].Kind != InvalidValue || result.Problems[0].Hint == nil ||
+					!strings.Contains(*result.Problems[0].Hint, "重名") || result.Fingerprint != doc.Fingerprint {
 					t.Fatalf("collision receipt = %+v, %v", result, err)
 				}
 			}

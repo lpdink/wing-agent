@@ -10,12 +10,40 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
 
-func projectValue(value any) any { return projectYAML(value, false) }
+type yamlProjection struct {
+	runtime bool
+	active  map[*yamlvalue.Reference]bool
+	cyclic  bool
+	pairs   bool
+}
 
-func projectRuntime(value any) any { return projectYAML(value, true) }
+func projectValue(value any) any {
+	p := yamlProjection{}
+	return p.value(value)
+}
 
-func projectYAML(value any, runtime bool) any {
+func projectRuntime(value any) (any, bool) {
+	p := yamlProjection{runtime: true}
+	projected := p.value(value)
+	return projected, p.cyclic
+}
+
+func (p *yamlProjection) value(value any) any {
 	switch value := value.(type) {
+	case *yamlvalue.Reference:
+		if p.active[value] {
+			p.cyclic = true
+			return nil
+		}
+		if p.active == nil {
+			p.active = make(map[*yamlvalue.Reference]bool)
+		}
+		p.active[value] = true
+		defer delete(p.active, value)
+		return p.value(value.Target)
+	case yamlvalue.PairSequence:
+		p.pairs = true
+		return p.value(value.Items)
 	case yamlvalue.Mapping:
 		out := make(map[string]any, len(value))
 		for _, entry := range value {
@@ -24,29 +52,29 @@ func projectYAML(value any, runtime bool) any {
 			case bool:
 				key = strconv.FormatBool(typed)
 			case nil:
-				if runtime {
+				if p.runtime {
 					key = "null"
 				}
 			case yamlvalue.Timestamp:
 				key = typed.ISO
 			}
-			out[key] = projectYAML(entry.Value, runtime)
+			out[key] = p.value(entry.Value)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(value))
 		for key, item := range value {
-			out[key] = projectYAML(item, runtime)
+			out[key] = p.value(item)
 		}
 		return out
 	case []any:
 		out := make([]any, len(value))
 		for i, item := range value {
-			out[i] = projectYAML(item, runtime)
+			out[i] = p.value(item)
 		}
 		return out
 	case yamlvalue.Set:
-		return projectYAML([]any(value), runtime)
+		return p.value([]any(value))
 	case yamlvalue.Timestamp:
 		return value.ISO
 	case []byte:
@@ -58,11 +86,11 @@ func projectYAML(value any, runtime bool) any {
 	case uint64:
 		return json.Number(strconv.FormatUint(value, 10))
 	case float32:
-		return projectYAML(float64(value), runtime)
+		return p.value(float64(value))
 	case json.Number:
 		if strings.ContainsAny(string(value), ".eE") {
 			if number, err := value.Float64(); err == nil {
-				return projectYAML(number, runtime)
+				return p.value(number)
 			}
 		}
 		return value
