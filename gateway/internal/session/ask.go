@@ -24,6 +24,7 @@ type Answer struct {
 	Question Question
 	State    string
 	Text     *string
+	Input    *Input
 }
 
 type pendingQuestion struct {
@@ -33,8 +34,9 @@ type pendingQuestion struct {
 }
 
 type askResult struct {
-	text string
-	err  error
+	text  string
+	err   error
+	input *Input
 }
 
 // Ask registers a tool question and returns the exact directed user answer.
@@ -90,7 +92,7 @@ func (t *Turn) endWaiting(waiting *pendingQuestion, status string, cause error) 
 }
 
 func (st *state) answer(waiting *pendingQuestion, input Input) {
-	result := askResult{text: input.Content}
+	result := askResult{text: input.Content, input: &input}
 	if strings.TrimSpace(input.Content) == AskCancelToken {
 		st.settleQuestion(waiting, "cancelled", nil, result)
 	} else {
@@ -98,13 +100,13 @@ func (st *state) answer(waiting *pendingQuestion, input Input) {
 	}
 }
 
-func (waiting *pendingQuestion) settledEvent(status string, answer *string) Event {
-	return waiting.turn.event("ask_settled", Answer{Question: waiting.question, State: status, Text: answer})
+func (waiting *pendingQuestion) settledEvent(status string, answer *string, input *Input) Event {
+	return waiting.turn.event("ask_settled", Answer{Question: waiting.question, State: status, Text: answer, Input: input})
 }
 
 func (st *state) settleQuestion(waiting *pendingQuestion, status string, answer *string, result askResult) {
 	delete(st.questions, waiting.question.ToolCallID)
-	st.publish(waiting.settledEvent(status, answer))
+	st.publish(waiting.settledEvent(status, answer, result.input))
 	waiting.result <- result
 }
 
@@ -113,7 +115,7 @@ func (st *state) interruptQuestions() {
 	events := make([]Event, 0, len(st.questions))
 	for _, waiting := range st.questions {
 		waiters = append(waiters, waiting)
-		events = append(events, waiting.settledEvent("interrupted", nil))
+		events = append(events, waiting.settledEvent("interrupted", nil, nil))
 	}
 	events = st.preparePublication(events)
 	for index, waiting := range waiters {

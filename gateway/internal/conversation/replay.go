@@ -33,6 +33,8 @@ type ReplayMessage struct {
 	Reasoning       string           `json:"reasoning_content,omitempty"`
 	ToolCalls       []ReplayToolCall `json:"tool_calls,omitempty"`
 	ToolCallID      string           `json:"tool_call_id,omitempty"`
+	ToolSuccess     *bool            `json:"tool_success,omitempty"`
+	Sender          MessageSender    `json:"sender,omitempty"`
 	Media           []ReplayMediaRef `json:"media,omitempty"`
 	OriginSessionID *string          `json:"origin_session_id,omitempty"`
 	TurnResult      *TurnResult      `json:"turn_result,omitempty"`
@@ -42,7 +44,10 @@ func ProjectMessage(message Message) ReplayMessage {
 	out := ReplayMessage{
 		Role: message.Role, Content: message.Text(), UUID: optionalField(message.UUID, message.emptyUUID),
 		Timestamp: message.Timestamp, Reasoning: message.Reasoning(), ToolCallID: message.ToolCallID,
-		OriginSessionID: optionalField(message.OriginSessionID, message.emptyOrigin),
+		OriginSessionID: optionalField(message.OriginSessionID, message.emptyOrigin), Sender: message.Sender,
+	}
+	if message.Role == RoleTool {
+		out.ToolSuccess = message.ToolSuccess
 	}
 	for _, call := range message.ToolCalls() {
 		out.ToolCalls = append(out.ToolCalls, ReplayToolCall{call.ID, call.Name, call.Arguments})

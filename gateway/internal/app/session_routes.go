@@ -22,7 +22,7 @@ func (s *sessionTransport) list(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := s.service.List(r.Context(), filter)
 	if err != nil {
-		httpapi.WriteError(w, sessionError(err))
+		httpapi.WriteError(w, sessionListError(err))
 		return
 	}
 	type item struct {
@@ -82,13 +82,20 @@ func parseListFilter(r *http.Request) (session.ListFilter, error) {
 func (s *sessionTransport) ListRows(ctx context.Context) ([]httpapi.SessionListRow, error) {
 	rows, err := s.service.List(ctx, session.ListFilter{})
 	if err != nil {
-		return nil, err
+		return nil, sessionListError(err)
 	}
 	out := make([]httpapi.SessionListRow, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, watchRow(row))
 	}
 	return out, nil
+}
+
+func sessionListError(err error) error {
+	if errors.Is(err, session.ErrListUnavailable) {
+		return &httpapi.Error{Status: http.StatusServiceUnavailable, Detail: session.ErrListUnavailable.Error()}
+	}
+	return sessionError(err)
 }
 
 func (s *sessionTransport) ListRow(ctx context.Context, id string) (*httpapi.SessionListRow, error) {
@@ -106,7 +113,7 @@ func watchRow(row session.Row) httpapi.SessionListRow {
 		tags[tag] = httpapi.TagMeta{AddedAt: value.AddedAt}
 	}
 	return httpapi.SessionListRow{ID: row.ID, Name: row.Name, Workspace: row.Workspace,
-		ParentSessionID: row.ParentSessionID, CreatedAt: row.CreatedAt, LastInteraction: row.LastInteraction,
+		ParentSessionID: row.ParentSessionID, CreatedAt: row.CreatedAt, TemplateName: row.TemplateName, LastInteraction: row.LastInteraction,
 		LastTurnEnd: row.LastTurnEnd, LastTurnSubtype: row.LastTurnSubtype, Status: row.Status,
 		Tags: row.Tags, TagMeta: tags, ModelID: row.ModelID, ModelName: &row.ModelName,
 		ProviderName: &row.ProviderName, ModelDisplayName: row.DisplayName,

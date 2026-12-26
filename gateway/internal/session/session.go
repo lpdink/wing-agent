@@ -47,6 +47,13 @@ type Journal interface {
 	Append(context.Context, []conversation.Message) error
 }
 
+type Status struct {
+	SessionID       string  `json:"session_id"`
+	Status          string  `json:"status"`
+	LastTurnEnd     *string `json:"last_turn_end"`
+	LastTurnSubtype *string `json:"last_turn_subtype"`
+}
+
 // Snapshot represents one coherent point in the session's commit sequence.
 type Snapshot struct {
 	ID               string
@@ -102,29 +109,30 @@ type Session struct {
 }
 
 type state struct {
-	writeDone        chan struct{}
-	lastActive       time.Time
-	replacing        bool
-	background       *compactOperation
-	pendingCompact   *conversation.PendingCompact
-	inbox            inbox
-	chain            *conversation.Chain
-	managed          *managedSession
-	deferred         []Event
-	lastUsageFlush   time.Time
-	usageDirty       bool
-	compact          *compactOperation
-	watchers         map[string]Send
-	asides           map[string]asideFlight
-	active           *Turn
-	questions        map[string]*pendingQuestion
-	uncommitted      []conversation.Block
-	uncommittedTools []PendingTool
-	toolTimings      map[string]ToolTiming
-	interrupted      [][]string
-	startedAt        *time.Time
-	writing          bool
-	closing          bool
+	writeDone                chan struct{}
+	lastActive               time.Time
+	replacing                chan struct{}
+	background               *compactOperation
+	pendingCompact           *conversation.PendingCompact
+	compactionFailureNoticed bool
+	inbox                    inbox
+	chain                    *conversation.Chain
+	managed                  *managedSession
+	deferred                 []Event
+	lastUsageFlush           time.Time
+	usageDirty               bool
+	compact                  *compactOperation
+	watchers                 map[string]Send
+	asides                   map[string]asideFlight
+	active                   *Turn
+	questions                map[string]*pendingQuestion
+	uncommitted              []conversation.Block
+	uncommittedTools         []PendingTool
+	toolTimings              map[string]ToolTiming
+	interrupted              [][]string
+	startedAt                *time.Time
+	writing                  bool
+	closing                  bool
 }
 
 // New starts the state owner. History is the already recovered active chain.
@@ -169,7 +177,7 @@ func (s *Session) loop(st state) {
 			}
 			return
 		}
-		if !st.closing && !st.replacing && st.active == nil && st.compact == nil && len(st.inbox.queued) != 0 {
+		if !st.closing && st.replacing == nil && st.active == nil && st.compact == nil && len(st.inbox.queued) != 0 {
 			s.startTurn(&st)
 		}
 	}
@@ -220,6 +228,14 @@ func change(ctx context.Context, s *Session, apply func(*state) error) error {
 
 // Post reserves an input or delivers a directed answer to a live waiter.
 func (s *Session) Post(ctx context.Context, in Input) error {
+	if in.Sender == "" {
+		in.Sender = conversation.SenderUser
+		if in.OriginSessionID != "" {
+			in.Sender = conversation.SenderAgent
+		}
+	} else if !in.Sender.Valid() {
+		return invalidf("invalid message sender: %q", in.Sender)
+	}
 	return change(ctx, s, func(st *state) error {
 		if err := st.inbox.checkID(in.RequestID); err != nil {
 			return err
@@ -252,7 +268,7 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 		if st.closing {
 			return ErrClosed
 		}
-		if st.replacing {
+		if st.replacing != nil {
 			return ErrBusy
 		}
 		if s.run == nil {
@@ -262,7 +278,7 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 		st.publish(Event{Type: "delivered", SessionID: s.id, RequestID: in.RequestID})
 		if st.managed != nil {
 			meta := st.managed.metadata
-			if !directed && meta.SessionName == nil {
+			if !directed && meta.SessionName == nil && in.Sender.UserText() {
 				meta.SessionName = storage.TitleLine(in.Content)
 			}
 			meta.LastInteraction = ptr(stamp(time.Now()))
@@ -402,7 +418,12 @@ func (st *state) publishPrepared(events ...Event) {
 
 // Snapshot returns the last confirmed history and any in-flight state.
 func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
-	return invoke(ctx, s, func(st *state) (Snapshot, error) { return st.snapshot(s.id), nil })
+	return invoke(ctx, s, func(st *state) (Snapshot, error) {
+		if st.closing {
+			return Snapshot{}, ErrClosed
+		}
+		return st.snapshot(s.id), nil
+	})
 }
 
 func (st *state) snapshot(id string) Snapshot {

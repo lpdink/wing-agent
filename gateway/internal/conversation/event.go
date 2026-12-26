@@ -65,7 +65,15 @@ var commonEventFields = eventFields(false, `created_at:d request_id:s session_id
 
 var snapshotEvent = eventFields(false, `messages:[]o=[] uncommitted:o? uncommitted_tools:[]o=[] events:[]o=[] pending_user_messages:[]o status:idle|inactive|working|waiting turn_started_at:s? tool_execution_timings:o={} agent:o? name:s? draft:s? usage:o?`)
 
+func EventKinds() []string {
+	return slices.Sorted(maps.Keys(eventSchemas))
+}
+
 var eventSchemas = map[string]eventSchema{
+	"aside_delta":               eventFields(false, `purpose:s="" kind:text|reasoning content:s=""`),
+	"aside_done":                eventFields(false, `purpose:s="" content:s="" reasoning_content:s? stop_reason:s? prompt_tokens:i=0 completion_tokens:i=0 cached_tokens:i=0 tools_ignored:[]s=[] cache_expected_tokens:i? cache_verdict:s="" duration_ms:i=0 model:s=""`),
+	"aside_failed":              eventFields(false, `purpose:s="" message:s=""`),
+	"aside_started":             eventFields(false, `purpose:s=""`),
 	"ask":                       eventFields(true, `tool_call_id:s="" questions:[]o`),
 	"ask_settled":               eventFields(true, `tool_call_id:s="" questions:[]o state:answered|cancelled|expired|interrupted answer:s?`),
 	"assistant_turn":            eventFields(false, `content_blocks:[]o ts:s? model:s="" stop_reason:s? usage:o?`),
@@ -91,12 +99,12 @@ var eventSchemas = map[string]eventSchema{
 	"tool_call_result":          eventFields(false, `tool_name:s tool_args:o tool_call_id:s tool_result:s tool_success:b model:s="" tool_media:[]o duration_ms:i?`),
 	"tool_call_stream":          eventFields(false, `tool_call_id:s tool_name:s args_fragment:s="" is_final:b=false`),
 	"tool_execution_timing":     eventFields(false, `tool_call_id:s timing:o`),
-	"tool_result_turn":          eventFields(false, `tool_use_id:s tool_name:s content:s is_error:b=false`),
+	"tool_result_turn":          eventFields(false, `tool_use_id:s tool_name:s content:s is_error:b=false interrupted:b?`),
 	"turn_result":               eventFields(true, `subtype:s="success" is_error:b=false result:s? num_turns:i=0 duration_ms:i=0 usage:o? errors:[]s=[]`),
 	"turn_started":              eventFields(true, ``),
-	"user_message_accepted":     eventFields(true, `content:s origin_request_id:s="" origin_session_id:s?`),
-	"user_message_committed":    eventFields(false, `message_uuid:s ts:s? origin_request_ids:[]s content:s media:[]o origin_session_id:s?`),
-	"user_message_queued":       eventFields(false, `origin_request_id:s content:s media:[]o origin_session_id:s?`),
+	"user_message_accepted":     eventFields(true, `content:s origin_request_id:s="" origin_session_id:s? sender:user|agent|wake|system|compaction|mixed?`),
+	"user_message_committed":    eventFields(false, `message_uuid:s ts:s? origin_request_ids:[]s content:s media:[]o origin_session_id:s? sender:user|agent|wake|system|compaction|mixed?`),
+	"user_message_queued":       eventFields(false, `origin_request_id:s content:s media:[]o origin_session_id:s? sender:user|agent|wake|system|compaction|mixed?`),
 	"user_messages_dropped":     eventFields(false, `origin_request_ids:[]s`),
 }
 

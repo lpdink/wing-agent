@@ -18,6 +18,7 @@ type CreateRequest struct {
 	Spec            *string `json:"spec"`
 	Prompt          *string `json:"prompt"`
 	Times           *int64  `json:"times"`
+	CycleGuard      bool    `json:"cycle_guard"`
 }
 
 type Info struct {
@@ -101,7 +102,7 @@ func (r CreateRequest) Registration() (Registration, error) {
 	}
 	return Registration{
 		Kind: r.Kind, TargetSessionID: *r.TargetSessionID, SourceSessionID: r.SourceSessionID,
-		OnEvents: r.OnEvents, Spec: r.Spec, Prompt: r.Prompt, Times: r.Times,
+		OnEvents: r.OnEvents, Spec: r.Spec, Prompt: r.Prompt, Times: r.Times, CycleGuard: r.CycleGuard,
 	}, nil
 }
 
@@ -112,6 +113,22 @@ func (r *CreateRequest) UnmarshalJSON(data []byte) error {
 	}
 	*r = CreateRequest{}
 	var times *wireInteger
+	if raw, ok := fields["cycle_guard"]; ok {
+		var value string
+		if err := json.Unmarshal(raw, &value); err == nil && string(raw) != "null" {
+			var parseErr error
+			r.CycleGuard, parseErr = ParseAll(value)
+			if parseErr != nil {
+				return errors.New("cycle_guard must be a boolean")
+			}
+		} else if value, err := strconv.ParseFloat(string(raw), 64); err == nil && (value == 0 || value == 1) {
+			r.CycleGuard = value == 1
+		} else if string(raw) == "true" || string(raw) == "false" {
+			r.CycleGuard = string(raw) == "true"
+		} else {
+			return errors.New("cycle_guard must be a boolean")
+		}
+	}
 	for _, field := range []struct {
 		name string
 		dst  any

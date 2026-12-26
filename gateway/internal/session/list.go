@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"slices"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
+var ErrListUnavailable = errors.New("session list temporarily unavailable")
+
 type ListFilter struct {
 	Statuses []string
 	Tags     []string
@@ -23,6 +26,7 @@ type ListFilter struct {
 type Row struct {
 	ID              string                     `json:"id"`
 	Name            *string                    `json:"name"`
+	TemplateName    *string                    `json:"template_name"`
 	Workspace       *string                    `json:"workspace"`
 	ParentSessionID *string                    `json:"parent_session_id"`
 	CreatedAt       *string                    `json:"created_at"`
@@ -192,7 +196,10 @@ func readListSummaries(ctx context.Context, backend Backend, ids []string) ([]st
 	if listPathUnavailable(backend, err) {
 		return nil, nil
 	}
-	return rows, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrListUnavailable, err)
+	}
+	return rows, nil
 }
 
 func listPathUnavailable(backend Backend, err error) bool {
@@ -238,7 +245,7 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 		createdAt = nonempty(meta.Creation.CreatedAt)
 	}
 	return &Row{
-		ID: summary.ID, Name: name, Workspace: meta.Workspace, ParentSessionID: meta.ParentSessionID,
+		ID: summary.ID, Name: name, TemplateName: meta.TemplateName, Workspace: meta.Workspace, ParentSessionID: meta.ParentSessionID,
 		CreatedAt: createdAt, LastInteraction: meta.LastInteraction, LastTurnEnd: meta.LastTurnEnd, LastTurnSubtype: meta.LastTurnSubtype,
 		Status: status, Tags: tags, TagMeta: cleanTagMeta(meta.TagMeta, tags), ModelID: nonempty(model.ID),
 		ModelName: model.Name, ProviderName: model.ProviderName,
@@ -325,6 +332,13 @@ func firstLocalOccurrence(ts time.Time) time.Time {
 }
 
 func archiveEligible(id string, meta storage.Metadata, cutoff time.Time) bool {
-	activity, ok := sessionEpoch(id, meta.LastInteraction, time.Local)
+	activity, ok := sessionEpoch("", meta.LastInteraction, time.Local)
+	if !ok {
+		var createdAt *string
+		if meta.Creation != nil {
+			createdAt = nonempty(meta.Creation.CreatedAt)
+		}
+		activity, ok = sessionEpoch(id, createdAt, time.Local)
+	}
 	return ok && activity.Before(cutoff) && !slices.Contains(meta.Tags, "pin")
 }

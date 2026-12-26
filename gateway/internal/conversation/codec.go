@@ -129,6 +129,9 @@ type messageRecord struct {
 	Blocks            *[]blockRecord `json:"content_blocks,omitempty"`
 	Media             []MediaRef     `json:"media,omitempty"`
 	OriginSessionID   *string        `json:"origin_session_id,omitempty"`
+	Sender            *MessageSender `json:"sender,omitempty"`
+	ModelName         *string        `json:"model_name,omitempty"`
+	Workspace         *string        `json:"workspace,omitempty"`
 	ToolCallID        *string        `json:"tool_call_id,omitempty"`
 	ToolSuccess       *bool          `json:"tool_success,omitempty"`
 	Usage             *usageRecord   `json:"usage,omitempty"`
@@ -203,13 +206,19 @@ func decodeMessage(raw RawRecord) (Message, error) {
 	message := Message{
 		Role: role, Timestamp: timestamp, Content: row.Content, Media: row.Media,
 		ToolSuccess: row.ToolSuccess, Usage: usage, StopReason: row.StopReason,
-		FlatToolCalls: row.ToolCalls,
+		FlatToolCalls: row.ToolCalls, ModelName: row.ModelName, Workspace: row.Workspace,
 	}
 	message.UUID = optionalText(row.UUID, &message.emptyUUID)
 	message.ParentUUID = optionalText(row.ParentUUID, &message.emptyParent)
 	message.UnzipLastUUID = optionalText(row.UnzipLastUUID, &message.emptyUnzip)
 	message.UsageBoundaryUUID = optionalText(row.UsageBoundaryUUID, &message.emptyBoundary)
 	message.OriginSessionID = optionalText(row.OriginSessionID, &message.emptyOrigin)
+	if row.Sender != nil {
+		if role != RoleUser || !row.Sender.Valid() {
+			return Message{}, fmt.Errorf("invalid sender %q for %s message", *row.Sender, role)
+		}
+		message.Sender = *row.Sender
+	}
 	message.ToolCallID = optionalText(row.ToolCallID, &message.emptyToolCall)
 	if !absent(raw["content_blocks"]) {
 		var blocks []RawRecord
@@ -419,6 +428,9 @@ func validateMessage(message Message) error {
 	if !validRole(message.Role) {
 		return fmt.Errorf("invalid message role %q", message.Role)
 	}
+	if message.Sender != "" && (message.Role != RoleUser || !message.Sender.Valid()) {
+		return fmt.Errorf("invalid sender %q for %s message", message.Sender, message.Role)
+	}
 	if message.Role == RoleAssistant && (message.Content != nil || len(message.FlatToolCalls) != 0) {
 		return errors.New("assistant history requires ordered blocks")
 	}
@@ -470,7 +482,10 @@ func encodeMessage(message Message, timestamp string) (RawRecord, error) {
 		Role:              message.Role, Timestamp: message.Timestamp, Content: message.Content,
 		Media: message.Media, OriginSessionID: optionalField(message.OriginSessionID, message.emptyOrigin),
 		ToolCallID: optionalField(message.ToolCallID, message.emptyToolCall), ToolSuccess: message.ToolSuccess,
-		Usage: encodeUsage(message.Usage), StopReason: message.StopReason, ToolCalls: message.FlatToolCalls,
+		Usage: encodeUsage(message.Usage), ModelName: message.ModelName, Workspace: message.Workspace, StopReason: message.StopReason, ToolCalls: message.FlatToolCalls,
+	}
+	if message.Sender != "" {
+		row.Sender = &message.Sender
 	}
 	if trimSpace(row.Timestamp) == "" {
 		row.Timestamp = timestamp

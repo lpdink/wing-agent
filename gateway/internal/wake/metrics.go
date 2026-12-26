@@ -12,6 +12,7 @@ type DeliveryCounts struct {
 type Metrics struct {
 	Session, Timer DeliveryCounts
 	Held           uint64
+	CyclesRejected uint64
 	DispatchFailed uint64
 	WriteLost      uint64
 }
@@ -28,6 +29,7 @@ func (c *deliveryCounters) snapshot() DeliveryCounts {
 type counters struct {
 	session, timer deliveryCounters
 	held           atomic.Uint64
+	cyclesRejected atomic.Uint64
 	dispatchFailed atomic.Uint64
 	writeLost      atomic.Uint64
 }
@@ -37,7 +39,7 @@ type counters struct {
 func (s *Service) Metrics() Metrics {
 	return Metrics{
 		Session: s.counters.session.snapshot(), Timer: s.counters.timer.snapshot(),
-		Held: s.counters.held.Load(), DispatchFailed: s.counters.dispatchFailed.Load(),
+		Held: s.counters.held.Load(), CyclesRejected: s.counters.cyclesRejected.Load(), DispatchFailed: s.counters.dispatchFailed.Load(),
 		WriteLost: s.counters.writeLost.Load(),
 	}
 }

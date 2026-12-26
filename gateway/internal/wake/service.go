@@ -71,7 +71,7 @@ func (s *Service) Create(ctx context.Context, req Registration, createdBy string
 	if err != nil {
 		return Registered{}, err
 	}
-	return s.register(ctx, t, req.Times, revision)
+	return s.register(ctx, t, req.Times, req.CycleGuard, revision)
 }
 
 func (s *Service) validate(ctx context.Context, req Registration, createdBy string) (Trigger, error) {
@@ -126,6 +126,9 @@ func (s *Service) validateTimer(req Registration, t *Trigger, now time.Time) err
 	if value(req.SourceSessionID) != "" {
 		return errorf(ErrInvalid, "timer wake does not take source_session_id")
 	}
+	if req.CycleGuard {
+		return errorf(ErrInvalid, "cycle_guard only applies to session wakes")
+	}
 	if strings.TrimSpace(value(req.Spec)) == "" {
 		return errorf(ErrInvalid, "timer wake requires a spec (in/at/every/daily)")
 	}
@@ -176,7 +179,7 @@ func parseEvents(text string) (string, error) {
 }
 
 func selfWakeError() error {
-	return errorf(ErrInvalid, "source_session_id and target_session_id must differ（唤醒自己会立刻再触发一轮，不做防环）")
+	return errorf(ErrInvalid, "source_session_id and target_session_id must differ（唤醒自己会立刻再触发一轮，一律拒绝）")
 }
 
 func (s *Service) requireSession(ctx context.Context, id, field string) (string, error) {
@@ -199,14 +202,14 @@ func sessionError(err error, field, id string) error {
 	}
 }
 
-func (s *Service) register(ctx context.Context, t Trigger, times *int64, revision uint64) (Registered, error) {
+func (s *Service) register(ctx context.Context, t Trigger, times *int64, cycleGuard bool, revision uint64) (Registered, error) {
 	for ctx.Err() == nil {
 		if err := s.mutations.lock(ctx); err != nil {
 			return Registered{}, err
 		}
 		current := s.archive.Load()
 		if current == revision {
-			saved, created, err := s.store.register(ctx, t, times)
+			saved, created, err := s.store.register(ctx, t, times, cycleGuard)
 			if err == nil {
 				s.writesMu.Lock()
 				delete(s.stalled, saved.ID)
@@ -219,6 +222,11 @@ func (s *Service) register(ctx context.Context, t Trigger, times *int64, revisio
 				s.writesMu.Unlock()
 			}
 			s.mutations.unlock()
+			if errors.Is(err, ErrCycle) {
+				s.counters.cyclesRejected.Add(1)
+				s.log.Info("wake: cycle-guard rejected self-directed registration", "source_session_id", value(t.SourceSessionID), "target_session_id", t.TargetSessionID)
+				return Registered{}, err
+			}
 			if err != nil {
 				s.log.Warn("wake: failed to persist trigger", "error", err)
 				return Registered{}, errorf(ErrUnavailable, "wake unavailable: failed to persist trigger")
@@ -231,7 +239,7 @@ func (s *Service) register(ctx context.Context, t Trigger, times *int64, revisio
 			s.notify()
 			return Registered{Trigger: saved, Created: created}, nil
 		}
-		// An archive callback crossed validation/materialization. Recheck the
+		// An archive callback crossed validation. Recheck the
 		// live endpoints outside the lock before committing against this epoch.
 		s.mutations.unlock()
 		revision = current

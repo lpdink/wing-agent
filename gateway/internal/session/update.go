@@ -42,15 +42,13 @@ func (s *Service) Update(ctx context.Context, id string, update UpdateOptions) (
 		if err := owner.beginReplacement(ctx); err != nil {
 			return Snapshot{}, err
 		}
-		defer func() {
-			_ = change(context.Background(), owner, func(st *state) error { st.replacing = false; return nil })
-		}()
+		defer owner.endReplacement()
 	}
 	return invoke(ctx, owner, func(st *state) (Snapshot, error) {
 		if st.closing {
 			return Snapshot{}, ErrClosed
 		}
-		if st.replacing && update.Agent == nil {
+		if st.replacing != nil && update.Agent == nil {
 			return Snapshot{}, ErrBusy
 		}
 		return st.applyUpdate(cfg, update)
@@ -103,28 +101,57 @@ func (s *Service) validateUpdate(cfg *settings.Config, update *UpdateOptions) er
 }
 
 func (s *Session) beginReplacement(ctx context.Context) error {
-	settled, err := invoke(ctx, s, func(st *state) (<-chan struct{}, error) {
-		if st.closing || st.replacing {
-			return nil, ErrBusy
+	type admission struct {
+		previous <-chan struct{}
+		settling <-chan struct{}
+	}
+	for {
+		result, err := invoke(ctx, s, func(st *state) (admission, error) {
+			if st.closing {
+				return admission{}, ErrClosed
+			}
+			if st.replacing != nil {
+				return admission{previous: st.replacing}, nil
+			}
+			st.replacing = make(chan struct{})
+			st.cancelBackground()
+			ids := st.inbox.discardQueue()
+			if st.active != nil {
+				st.interrupted = append(st.interrupted, ids)
+				st.interruptQuestions()
+				st.clearUncommitted()
+				st.active.cancel()
+				return admission{settling: st.active.settled}, nil
+			}
+			if st.compact != nil {
+				st.compact.cancel()
+				return admission{settling: st.compact.done}, nil
+			}
+			return admission{}, nil
+		})
+		if err != nil {
+			return err
 		}
-		st.replacing = true
-		st.cancelBackground()
-		ids := st.inbox.discardQueue()
-		if st.active != nil {
-			st.interrupted = append(st.interrupted, ids)
-			st.interruptQuestions()
-			st.clearUncommitted()
-			st.active.cancel()
-			return st.active.settled, nil
+		if result.previous == nil {
+			if err := s.waitReplacement(ctx, result.settling); err != nil {
+				s.endReplacement()
+				return err
+			}
+			return nil
 		}
-		if st.compact != nil {
-			st.compact.cancel()
-			return st.compact.done, nil
+		select {
+		case <-result.previous:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.done:
+			return ErrClosed
 		}
-		return nil, nil
-	})
-	if err != nil || settled == nil {
-		return err
+	}
+}
+
+func (s *Session) waitReplacement(ctx context.Context, settled <-chan struct{}) error {
+	if settled == nil {
+		return nil
 	}
 	wait := time.NewTimer(s.interruptWait())
 	defer wait.Stop()
@@ -132,12 +159,18 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 	case <-settled:
 		return nil
 	case <-ctx.Done():
-		err = ctx.Err()
+		return ctx.Err()
 	case <-wait.C:
-		err = fmt.Errorf("%w: previous execution is still settling", ErrBusy)
+		return fmt.Errorf("%w: previous execution is still settling", ErrBusy)
 	}
-	_ = change(context.Background(), s, func(st *state) error { st.replacing = false; return nil })
-	return err
+}
+
+func (s *Session) endReplacement() {
+	_ = change(context.Background(), s, func(st *state) error {
+		close(st.replacing)
+		st.replacing = nil
+		return nil
+	})
 }
 
 func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapshot, error) {
@@ -170,9 +203,6 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	}
 	if err := st.commitBinding(meta, b, update.Tools != nil); err != nil {
 		return Snapshot{}, err
-	}
-	if update.Agent != nil {
-		st.clearPending()
 	}
 	fields := map[string]any{}
 	if update.ModelID != nil || update.Agent != nil {

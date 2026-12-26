@@ -18,10 +18,16 @@ func (e Event) Wire() conversation.RawRecord {
 	switch data := e.Data.(type) {
 	case Input:
 		fields = inputFields(data)
+		if e.Type == "user_message_accepted" {
+			delete(fields, "media")
+		}
 	case InputCommit:
 		m := data.Message
 		fields = map[string]any{"message_uuid": m.UUID, "ts": m.Timestamp, "content": m.Text(), "origin_request_ids": data.RequestIDs}
 		fields["media"] = wireMedia(m.Media)
+		if m.Sender != "" {
+			fields["sender"] = m.Sender
+		}
 		if m.OriginSessionID != "" {
 			fields["origin_session_id"] = m.OriginSessionID
 		}
@@ -89,6 +95,9 @@ func (e Event) envelope(raw conversation.RawRecord) conversation.RawRecord {
 func inputFields(in Input) map[string]any {
 	fields := map[string]any{"content": in.Content, "origin_request_id": in.RequestID}
 	fields["media"] = wireMedia(in.Media)
+	if in.Sender != "" {
+		fields["sender"] = in.Sender
+	}
 	if in.OriginSessionID != "" {
 		fields["origin_session_id"] = in.OriginSessionID
 	}

@@ -18,7 +18,7 @@ type postPort struct {
 	postOverride func(context.Context, string, string, string) error
 }
 
-func (p postPort) Post(ctx context.Context, id, content, requestID string) error {
+func (p postPort) Post(ctx context.Context, id, content, requestID, _ string) error {
 	return p.postOverride(ctx, id, content, requestID)
 }
 

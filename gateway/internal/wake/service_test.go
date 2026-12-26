@@ -26,7 +26,7 @@ type fakeSessions struct {
 }
 
 type message struct {
-	id, content, requestID string
+	id, content, requestID, originID string
 }
 
 func newSessions(ids ...string) *fakeSessions {
@@ -61,11 +61,11 @@ func (f *fakeSessions) SessionWillRunAgain(_ context.Context, id string) (bool, 
 	return f.busy[id], f.runError
 }
 
-func (f *fakeSessions) Post(ctx context.Context, id, content, requestID string) error {
+func (f *fakeSessions) Post(ctx context.Context, id, content, requestID, originID string) error {
 	if _, err := f.ResolveSession(ctx, id); err != nil {
 		return err
 	}
-	m := message{id, content, requestID}
+	m := message{id, content, requestID, originID}
 	if f.post != nil {
 		if err := f.post(ctx, m); err != nil {
 			return err

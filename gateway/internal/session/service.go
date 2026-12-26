@@ -488,7 +488,34 @@ func (s *Service) Get(ctx context.Context, id string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return owner.Snapshot(ctx)
+	snapshot, err := owner.Snapshot(ctx)
+	return snapshot, s.loadedReadError(id, err)
+}
+
+// Status reads the loaded owner's verdict without projecting history or configuration.
+func (s *Service) Status(ctx context.Context, id string) (Status, error) {
+	owner, err := s.findLoaded(id)
+	if err != nil {
+		return Status{}, err
+	}
+	status, err := invoke(ctx, owner, func(st *state) (Status, error) {
+		if st.closing {
+			return Status{}, ErrClosed
+		}
+		meta := st.managed.metadata
+		return Status{owner.id, st.status(), copyPtr(meta.LastTurnEnd), copyPtr(meta.LastTurnSubtype)}, nil
+	})
+	return status, s.loadedReadError(id, err)
+}
+
+func (s *Service) loadedReadError(id string, err error) error {
+	if !errors.Is(err, ErrClosed) {
+		return err
+	}
+	if _, _, lookupErr := s.resolve(id); lookupErr != nil {
+		return lookupErr
+	}
+	return notFound(id)
 }
 
 func (s *Service) ResolveSession(_ context.Context, id string) (string, error) {
@@ -497,6 +524,9 @@ func (s *Service) ResolveSession(_ context.Context, id string) (string, error) {
 }
 
 func (s *Service) Post(ctx context.Context, id string, input Input) error {
+	if input.Sender != "" && !input.Sender.Valid() {
+		return invalidf("invalid message sender: %q", input.Sender)
+	}
 	if err := validateInput(input); err != nil {
 		return err
 	}
@@ -523,7 +553,7 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, ki
 	if err != nil {
 		return err
 	}
-	return owner.Attach(ctx, subscriptionKey(key, id), replay, func(snapshot Snapshot) bool {
+	err = owner.Attach(ctx, subscriptionKey(key, owner.id), replay, func(snapshot Snapshot) bool {
 		events := make([]Event, 0, 3)
 		if replay {
 			events = append(events, Event{Type: "sync_session", SessionID: owner.id, Data: snapshot})
@@ -535,11 +565,12 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, ki
 		}
 		return send(events...)
 	}, filter.wrap(send))
+	return s.loadedReadError(id, err)
 }
 
 func (s *Service) Unsubscribe(ctx context.Context, id, key string) {
 	if owner, err := s.findLoaded(id); err == nil {
-		_ = owner.Detach(ctx, subscriptionKey(key, id))
+		_ = owner.Detach(ctx, subscriptionKey(key, owner.id))
 	}
 }
 
