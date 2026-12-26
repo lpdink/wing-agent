@@ -306,7 +306,7 @@ func (m *Min) Generate(ctx context.Context, call Call, emit func(Frame)) (Result
 		if cause := context.Cause(ctx); cause != nil {
 			return result, cause
 		}
-		if attempt > m.config.MaxRetries {
+		if !retryable(err) || attempt > m.config.MaxRetries {
 			m.reportRetry(emit, attempt, err, 0, true)
 			return result, err
 		}

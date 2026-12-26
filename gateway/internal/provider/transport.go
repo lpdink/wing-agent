@@ -44,6 +44,19 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("LLM API error %d for url %s: %s", e.StatusCode, e.URL, snippet)
 }
 
+func retryable(err error) bool {
+	var upstream *HTTPError
+	if !errors.As(err, &upstream) || upstream.StatusCode < 400 || upstream.StatusCode >= 500 {
+		return true
+	}
+	switch upstream.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
 // StreamError is an error sent as an SSE event by the upstream.
 type StreamError struct {
 	Data    json.RawMessage
