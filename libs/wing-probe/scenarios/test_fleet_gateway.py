@@ -1,4 +1,4 @@
-"""Two real gateways with a direct TCP tunnel seam and no sshd dependency."""
+"""Exercise a real Fleet hub over fake SSH against an instrumented upstream."""
 
 import asyncio
 import base64
@@ -15,13 +15,14 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 import yaml
+from test_gateway_fleet import install_fake_ssh
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Origin
 
 from wing_probe import ProbeEnv, Script, Turn
 from wing_probe.driver.session import Driver
-from wing_probe.env import reserve_port
+from wing_probe.env import reserve_port, resolve_gateway_bin
 
 _HUB_HEADERS = {"Authorization": "Bearer fleet-hub-key"}
 _HUB_AUTH = {
@@ -31,24 +32,9 @@ _HUB_AUTH = {
 _REMOTE_AUTH = {"enabled": True, "keys": [{"key": "fleet-remote-key"}]}
 
 
-class _FleetEnv(ProbeEnv):
-    """带独立 fleet 配置段的真网关：ssh config 与 fleet 段由场景给定。
-
-    每个 env 一份 ssh config 文件（按 ``root.name`` 区分，同一 ``tmp_path`` 下
-    可以并存多个 env）。
-    """
-
-    def __init__(
-        self, root: Path, launcher: Path, *, ssh_config: str, fleet: dict[str, Any]
-    ) -> None:
-        path = root.parent / f"test-ssh-config-{root.name}"
-        path.write_text(ssh_config)
-        super().__init__(
-            root,
-            auth=_HUB_AUTH,
-            gateway_bin=launcher,
-            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(path)},
-        )
+class _FleetConfigEnv(ProbeEnv):
+    def __init__(self, root: Path, *, fleet: dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(root, **kwargs)
         self.fleet = fleet
 
     def _render_config(self, port: int) -> str:
@@ -57,13 +43,32 @@ class _FleetEnv(ProbeEnv):
         return yaml.safe_dump(document, sort_keys=False)
 
 
-class _Hub(_FleetEnv):
+class FleetHubEnv(_FleetConfigEnv):
+    """Use the selected gateway with an isolated SSH config and fake SSH."""
+
     def __init__(
-        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+        self,
+        root: Path,
+        *,
+        ssh_config: str,
+        fleet: dict[str, Any],
+        auth: dict[str, Any] | None = None,
     ) -> None:
+        overrides, _ = install_fake_ssh(root / "fake-ssh")
+        super().__init__(root, fleet=fleet, auth=auth, env_overrides=overrides)
+        path = self.user_home / ".ssh" / "config"
+        path.parent.mkdir(parents=True)
+        path.write_text(ssh_config)
+
+    async def stop(self) -> None:
+        await self.shutdown()
+
+
+class _Hub(FleetHubEnv):
+    def __init__(self, root: Path, remote_port: int, offline_port: int) -> None:
         super().__init__(
             root,
-            launcher,
+            auth=_HUB_AUTH,
             ssh_config=(
                 "Host working\n HostName dev.test\n"
                 "Host dead\n HostName dead.test\n"
@@ -157,6 +162,19 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
                 "hop": None,
             }
 
+    await _check_http_stream(client, remote)
+
+    waiting = asyncio.create_task(client.get("/m/working/probe/wait-headers"))
+    try:
+        assert await _file_contents(remote.root / "waiting-for-headers") == b"ready"
+    finally:
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert await _file_contents(remote.root / "upstream-disconnected") == b"closed"
+
+
+async def _check_http_stream(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
     async def upload() -> AsyncIterator[bytes]:
         yield b"first\x00"
         assert await _file_contents(remote.root / "request-received") == b"first\x00"
@@ -184,15 +202,6 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         )
         (remote.root / "release-response").touch()
         assert b"".join([chunk async for chunk in chunks]) == b"\x00\xffsecond"
-
-    waiting = asyncio.create_task(client.get("/m/working/probe/wait-headers"))
-    try:
-        assert await _file_contents(remote.root / "waiting-for-headers") == b"ready"
-    finally:
-        waiting.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiting
-    assert await _file_contents(remote.root / "upstream-disconnected") == b"closed"
 
 
 async def _check_redirects(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
@@ -326,9 +335,24 @@ async def _check_media(client: httpx.AsyncClient, session_id: str) -> None:
         assert response.status_code == 200 and response.content == png
 
 
-def _gateway_launcher(tmp_path: Path) -> Path:
+class _FleetUpstream(ProbeEnv):
+    """Serve the instrumented HTTP and WebSocket routes used by this scenario."""
+
+    fleet_upstream_fixture = True
+
+    def __init__(self, root: Path, launcher: Path) -> None:
+        super().__init__(
+            root,
+            gateway_bin=launcher,
+            auth=_REMOTE_AUTH,
+            models=["probe/remote-only"],
+            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": ""},
+        )
+
+
+def _upstream_launcher(tmp_path: Path) -> Path:
     entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
-    launcher = tmp_path / "gateway"
+    launcher = tmp_path / "fleet-upstream"
     launcher.write_text(
         f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
     )
@@ -338,16 +362,54 @@ def _gateway_launcher(tmp_path: Path) -> Path:
 
 @pytest.mark.asyncio
 async def test_fleet_gateway(tmp_path: Path) -> None:
-    launcher = _gateway_launcher(tmp_path)
-    async with ProbeEnv(
-        tmp_path / "remote",
-        gateway_bin=launcher,
-        auth=_REMOTE_AUTH,
-        models=["probe/remote-only"],
-    ) as remote:
+    remote = _FleetUpstream(tmp_path / "remote", _upstream_launcher(tmp_path))
+    async with remote:
         assert remote.port is not None
-        async with _Hub(tmp_path / "hub", remote.port, reserve_port(), launcher) as hub:
+        async with _Hub(tmp_path / "hub", remote.port, reserve_port()) as hub:
+            assert remote.fleet_upstream_fixture is True
+            assert not getattr(type(hub), "fleet_upstream_fixture", False)
+            assert hub.gateway_bin == resolve_gateway_bin()
             await _check_fleet(hub, remote)
+
+
+@pytest.mark.asyncio
+async def test_fleet_refresh_with_saturated_python_proxy_pool(tmp_path: Path) -> None:
+    """The Python launcher's only proxy connection stays busy during refresh."""
+    launcher = _upstream_launcher(tmp_path)
+    ssh_config = tmp_path / "ssh-config"
+    ssh_config.write_text("Host working\n HostName dev.test\n")
+    async with _FleetUpstream(tmp_path / "remote", launcher) as remote:
+        assert remote.port is not None
+        async with (
+            _FleetConfigEnv(
+                tmp_path / "hub",
+                gateway_bin=launcher,
+                auth=_HUB_AUTH,
+                env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(ssh_config)},
+                fleet={
+                    "enabled": True,
+                    "remote_port": remote.port,
+                    "connect_timeout_seconds": 2,
+                    "probe_interval_seconds": 300,
+                    "hosts": {"working": {"api_key": "fleet-remote-key"}},
+                },
+            ) as hub,
+            httpx.AsyncClient(
+                base_url=hub.gateway_url,
+                headers=_HUB_HEADERS,
+                trust_env=False,
+                timeout=10,
+            ) as client,
+        ):
+            refreshed = await client.post("/api/fleet/refresh")
+            assert refreshed.status_code == 200, refreshed.text
+            assert [
+                (host["alias"], host["status"]) for host in refreshed.json()["hosts"]
+            ] == [
+                ("local", "online"),
+                ("working", "online"),
+            ]
+            await _check_http_stream(client, remote)
 
 
 _THROTTLED_ALIASES = ("dead-a", "dead-b", "dead-c")
@@ -398,7 +460,6 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
     采样点，而探测期间状态是 ``connecting``（``_watch`` 开隧道前就写入）——慢机器上
     单点采样必撞这一下。
     """
-    launcher = _gateway_launcher(tmp_path)
     attempts = 0
 
     async def refuse(
@@ -415,9 +476,9 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
     backend = await asyncio.start_server(refuse, "127.0.0.1", 0)
     try:
         dead_port = backend.sockets[0].getsockname()[1]
-        async with _FleetEnv(
+        async with FleetHubEnv(
             tmp_path / "throttle",
-            launcher,
+            auth=_HUB_AUTH,
             ssh_config="".join(
                 f"Host {alias}\n HostName {alias}.test\n"
                 for alias in _THROTTLED_ALIASES

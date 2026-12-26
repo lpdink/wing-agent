@@ -31,3 +31,5 @@ scenarios/test_worker_interrupt_recovery.py::test_interrupt_reports_a_stalled_wo
 scenarios/test_worker_resilience.py::test_indeterminate_append_refreshes_two_subscribers_and_recovers_in_process
 # Verifies Python gateway coverage collected through sitecustomize.
 tests/test_env_coverage.py::test_stop_flushes_coverage_before_killing
+# The Python Fleet launcher injects a one-connection proxy pool to test refresh during streaming.
+scenarios/test_fleet_gateway.py::test_fleet_refresh_with_saturated_python_proxy_pool
