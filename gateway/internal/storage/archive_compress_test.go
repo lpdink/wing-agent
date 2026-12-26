@@ -90,6 +90,8 @@ func TestCompressArchiveRestoresExactBytesAndKeepsIndexedTime(t *testing.T) {
 
 func TestArchiveDualFormsAndCorruptGzip(t *testing.T) {
 	store := openFileStore(t)
+	corruptions := 0
+	store.ObserveArchiveCorruption(func() { corruptions++ })
 	root := pathIn(store.root, archiveDir)
 	plain := []byte("{\"role\":\"user\",\"content\":\"usable title\"}\n")
 	packed := packedBytes(t, plain)
@@ -128,6 +130,9 @@ func TestArchiveDualFormsAndCorruptGzip(t *testing.T) {
 	assertAbsent(t, pathIn(store.root, "corrupt"))
 	assertAbsent(t, pathIn(bad, historyFile))
 	assertAbsent(t, pathIn(bad, historyTemp+".stale"))
+	if corruptions != 2 {
+		t.Fatalf("listing and refusing corrupted history reported %d corruptions", corruptions)
+	}
 }
 
 // Block the first compression read after staging to exercise restore and rearchive deterministically.

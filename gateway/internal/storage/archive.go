@@ -238,6 +238,7 @@ func (s *FileStore) Unarchive(id string) error {
 	source := pathIn(archive, real)
 	cleanArchiveTemps(source)
 	if err := restoreCompressedHistory(source); err != nil {
+		s.recordArchiveCorruption(err)
 		return err
 	}
 	s.layout.Lock()
@@ -434,6 +435,7 @@ func (s *FileStore) archiveEntry(root, id string, meta Metadata) ArchiveEntry {
 			})
 		}
 		if err != nil {
+			s.recordArchiveCorruption(err)
 			slog.Warn("Could not read archived history", "session_id", id, "error", err)
 		}
 	}

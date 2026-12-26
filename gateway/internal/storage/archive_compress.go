@@ -29,6 +29,17 @@ const (
 
 var ErrArchiveCorrupt = errors.New("archive history is corrupt")
 
+// ObserveArchiveCorruption installs the metric callback before the store serves requests.
+func (s *FileStore) ObserveArchiveCorruption(report func()) {
+	s.onArchiveCorrupt = report
+}
+
+func (s *FileStore) recordArchiveCorruption(err error) {
+	if errors.Is(err, ErrArchiveCorrupt) && s.onArchiveCorrupt != nil {
+		s.onArchiveCorrupt()
+	}
+}
+
 // CompressArchived compacts one round of frozen histories. The existing archive
 // lock protects staging and publication. Compression and validation use open fds.
 func (s *FileStore) CompressArchived(ctx context.Context, limit int) (int, error) {
@@ -54,6 +65,7 @@ func (s *FileStore) CompressArchived(ctx context.Context, limit int) (int, error
 		}
 		size, err := s.compressArchive(ctx, root, id)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && ctx.Err() == nil {
+			s.recordArchiveCorruption(err)
 			slog.WarnContext(ctx, "Could not compress archived history", "session_id", id, "error", err)
 		}
 		if size != 0 {
@@ -125,7 +137,7 @@ func (s *FileStore) compressArchive(ctx context.Context, root, id string) (int64
 		return 0, err
 	}
 	if size != n || size != info.Size() {
-		return 0, fmt.Errorf("history size changed during compression: read %d, restored %d, expected %d", n, size, info.Size())
+		return 0, fmt.Errorf("%w: read %d history bytes, restored %d, expected %d", ErrArchiveCorrupt, n, size, info.Size())
 	}
 
 	s.archiveMu.Lock()
