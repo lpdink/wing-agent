@@ -51,14 +51,10 @@ func (s *Service) claim(ctx context.Context, a attempt) (Trigger, *flight) {
 }
 
 func (s *Service) planEvent(w *worker, d *dispatchQueue, e observed) {
-	if e.kind == Done {
-		if _, ok := d.deferred[e.source]; ok {
-			delete(d.deferred, e.source)
-			s.releaseFact(w)
-		}
-	}
-	if !s.plan(w, d, e, false) {
-		s.releaseFact(w)
+	if pending := s.plan(w, d, e, false); len(pending) > 0 {
+		d.deferred[e.source] = deferredDone{event: e, upstreamTargets: pending}
+	} else if e.kind == Done {
+		delete(d.deferred, e.source)
 	}
 }
 
@@ -67,18 +63,18 @@ func (s *Service) reconsiderDeferred(w *worker, d *dispatchQueue) {
 		if d.dependencyInFlight(held.upstreamTargets) {
 			continue
 		}
-		if !s.plan(w, d, held.event, true) {
-			delete(d.deferred, source)
-			s.releaseFact(w)
-		} else if d.factAttempts[held.event.sequence] > 0 {
+		if pending := s.plan(w, d, held.event, true); len(pending) > 0 {
+			held.upstreamTargets = pending
+			d.deferred[source] = held
+		} else {
 			delete(d.deferred, source)
 		}
 	}
 }
 
-func (s *Service) plan(w *worker, d *dispatchQueue, e observed, alreadyHeld bool) bool {
+func (s *Service) plan(w *worker, d *dispatchQueue, e observed, alreadyHeld bool) map[string]bool {
 	if w.ctx.Err() != nil {
-		return false
+		return nil
 	}
 	triggers, err := s.store.activeForSource(w.ctx, e.source)
 	if err != nil {
@@ -86,35 +82,34 @@ func (s *Service) plan(w *worker, d *dispatchQueue, e observed, alreadyHeld bool
 			s.counters.dispatchFailed.Add(1)
 			s.log.Warn("wake: failed to load triggers", "source_session_id", e.source, "error", err)
 		}
-		return false
+		return nil
 	}
 	triggers = slices.DeleteFunc(triggers, func(t Trigger) bool {
 		return !s.eligible(t.ID, e.sequence) || !slices.Contains(strings.Split(t.OnEvents, ","), e.kind)
 	})
 	if len(triggers) == 0 {
-		return false
+		return nil
 	}
 	if e.kind == Done {
-		moving, pending, err := s.branchState(w, d, e)
+		moving, upstream, err := s.branchState(w, d, e)
 		switch {
 		case err != nil:
 			s.log.Warn("wake: failed to judge quiescence; delivering anyway", "source_session_id", e.source, "error", err)
-		case moving || len(pending) > 0:
+		case moving || len(upstream) > 0:
 			if !alreadyHeld {
 				s.counters.held.Add(1)
 				s.log.Info("wake: held done", "source_session_id", e.source, "triggers", len(triggers))
 			}
-			if moving {
-				return false
+			if !moving {
+				return upstream
 			}
-			d.deferred[e.source] = deferredDone{event: e, upstreamTargets: pending}
-			return true
+			return nil
 		}
 	}
 	for _, t := range triggers {
 		d.add(attempt{id: t.ID, target: t.TargetSessionID, event: e})
 	}
-	return true
+	return nil
 }
 
 // branchState reports concrete outstanding work and targets that may still

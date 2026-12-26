@@ -49,7 +49,7 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client, id string, replay bool, kinds []string) error {
 	s.mu.Lock()
 	key := s.keys[client]
-	if client.Context().Err() != nil {
+	if client.Context().Err() != nil || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return &httpapi.Error{Status: 400, Detail: "client not connected"}
 	}
@@ -58,7 +58,7 @@ func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client
 		s.keys[client] = key
 	}
 	s.mu.Unlock()
-	err := s.service.Subscribe(ctx, id, key, replay, kinds, func(events ...session.Event) bool {
+	err := s.service.Subscribe(ctx, client.Context(), id, key, replay, kinds, func(events ...session.Event) bool {
 		batch := make([]httpapi.Event, 0, len(events))
 		for _, event := range events {
 			batch = append(batch, httpapi.Event{Type: event.Type, Value: event.Wire()})
@@ -82,12 +82,8 @@ func (s *sessionTransport) Unsubscribe(ctx context.Context, client *httpapi.Clie
 
 func (s *sessionTransport) Disconnect(client *httpapi.Client) {
 	s.mu.Lock()
-	key := s.keys[client]
 	delete(s.keys, client)
 	s.mu.Unlock()
-	if key != "" {
-		s.service.Disconnect(s.ctx, key)
-	}
 }
 
 func (s *sessionTransport) register(router *httpapi.Router) {

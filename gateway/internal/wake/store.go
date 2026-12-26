@@ -231,9 +231,8 @@ func (s store) reschedule(ctx context.Context, id, ms int64) (int64, error) {
 	return s.update(ctx, `UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id = ? AND state = 'active'`, ms, id)
 }
 
-// timerSchedule reads only the due IDs and the first future deadline. Slots
-// excluded after a lost write are filtered without SQLite parameter limits.
-func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int64]struct{}, limit int) ([]int64, *int64, error) {
+// timerSchedule returns due IDs in deadline order and the first future deadline.
+func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int64]struct{}) ([]int64, *int64, error) {
 	var ids []int64
 	var next *int64
 	err := s.db.WithConn(ctx, 0, func(conn *sqlite.Queries) error {
@@ -257,9 +256,6 @@ func (s store) timerSchedule(ctx context.Context, cutoff int64, stalled map[int6
 				break
 			}
 			ids = append(ids, id)
-			if len(ids) == limit {
-				break
-			}
 		}
 		return rows.Err()
 	})
