@@ -13,6 +13,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
+	"github.com/lpdink/wing-agent/gateway/internal/turn"
 )
 
 const btwPrompt = `## This is a side question. It is NOT part of the main task and must not change it.
@@ -76,6 +77,12 @@ func (s *sessionTransport) aside(w http.ResponseWriter, r *http.Request) {
 		"cache_verdict": result.CacheVerdict, "duration_ms": result.DurationMS,
 		"usage": map[string]json.Number{"prompt_tokens": result.Usage.PromptTokenCount(),
 			"completion_tokens": result.Usage.CompletionTokenCount(), "cached_tokens": result.Usage.CachedTokenCount()},
+	})
+}
+
+func (d Dependencies) bindAside(runner *turn.Runner) session.RunAside {
+	return d.Metrics.runAside(func(ctx context.Context, request session.AsideRequest, delta func(string, string)) (session.AsideResult, error) {
+		return runner.Aside(ctx, request, d.turnBinding(request.SessionID, request.Execution), delta)
 	})
 }
 

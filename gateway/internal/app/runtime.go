@@ -45,14 +45,8 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 	})
 	service, wakes := newWakeSessionService(ctx, deps, session.Options{
 		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Logger: deps.Logger,
-		Run: deps.Metrics.runTurn(runner.Run),
-		RunAside: deps.Metrics.runAside(func(ctx context.Context, request session.AsideRequest, delta func(string, string)) (session.AsideResult, error) {
-			result, err := runner.Aside(ctx, request, deps.turnBinding(request.SessionID, request.Execution), delta)
-			if ctx.Err() != nil {
-				return session.AsideResult{}, session.ErrAsideInterrupted
-			}
-			return result, err
-		}),
+		Run:             deps.Metrics.runTurn(runner.Run),
+		RunAside:        deps.bindAside(runner),
 		RunDream:        runMemoryDream(memory.NewDreamer(library, deps.Logger, observeDreamNotes(deps.Metrics.registry))),
 		OnDreamStarted:  func() { deps.Metrics.registry.Add(metrics.DreamStarted, 1) },
 		OnDreamFinished: func(outcome string) { deps.Metrics.registry.Add(metrics.DreamFinished, 1, outcome) },

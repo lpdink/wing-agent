@@ -73,8 +73,11 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 	}
 	if nonzeroUsage(lastUsage) {
 		result.Usage = *lastUsage
-		cache := r.observeCache(ctx, request.SessionID, "aside:"+request.Purpose, binding, lastUsage, lastSegments)
-		result.CacheExpected, result.CacheVerdict = cache.Expected, cache.Verdict
+		// The answer is complete. Cancellation can stop cache accounting.
+		if ctx.Err() == nil {
+			cache := r.observeCache(ctx, request.SessionID, "aside:"+request.Purpose, binding, lastUsage, lastSegments)
+			result.CacheExpected, result.CacheVerdict = cache.Expected, cache.Verdict
+		}
 	}
 	return result, nil
 }
