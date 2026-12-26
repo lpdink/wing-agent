@@ -329,7 +329,18 @@ func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 		t.Fatalf("blocked RPC error = %v", err)
 	}
 	select {
-	case <-sessions.done:
+	case disconnected := <-sessions.done:
+		if disconnected != client {
+			t.Fatal("session cleanup received the wrong connection")
+		}
+		select {
+		case detached := <-remote.detached:
+			if detached != client {
+				t.Fatal("detached the wrong tool host")
+			}
+		default:
+			t.Fatal("session cleanup ran before tool detach")
+		}
 		if stats := s.WebSocketStats(); stats.RecycledWriteTimeout != 1 || stats.Clients != 0 {
 			t.Fatalf("socket was not recycled for its write timeout: %+v", stats)
 		}
