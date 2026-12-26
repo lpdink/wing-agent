@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"time"
 )
@@ -101,15 +102,22 @@ func (r *Registry) RecordTool(name string, success bool, duration *time.Duration
 	r.Observe(ToolDuration, duration.Seconds(), name)
 }
 
-// RecordCompactionTokens accepts token counts representable as int64. At the
-// parsing boundary, pass 0 for out-of-range counts and keep the original result.
-func (r *Registry) RecordCompactionTokens(ctx context.Context, mode string, prompt, completion, cached int64) {
+// RecordCompactionTokens observes the provider's exact counts, including overflow diagnostics.
+func (r *Registry) RecordCompactionTokens(ctx context.Context, mode string, prompt, completion json.Number) {
 	if mode != "manual" && mode != "auto" {
 		return
 	}
-	r.recordTokens(ctx, CompactionTokens, prompt, "prompt", mode)
-	r.recordTokens(ctx, CompactionTokens, completion, "completion", mode)
-	r.recordTokens(ctx, CompactionTokens, cached, "cached", mode)
+	for _, token := range []struct {
+		kind  string
+		count json.Number
+	}{{"prompt", prompt}, {"completion", completion}} {
+		count, err := token.count.Int64()
+		if err != nil {
+			r.warnTokenRange(ctx, token.kind)
+			continue
+		}
+		r.recordTokens(ctx, CompactionTokens, count, token.kind, mode)
+	}
 }
 
 func (r *Registry) recordTokens(ctx context.Context, family Metric, amount int64, kind string, labels ...string) {
@@ -117,10 +125,14 @@ func (r *Registry) recordTokens(ctx context.Context, family Metric, amount int64
 		return
 	}
 	if amount < 0 || amount > 1<<53 {
-		r.options.Logger.WarnContext(ctx, "Ignoring provider "+kind+" token count outside (0, 2**53]")
+		r.warnTokenRange(ctx, kind)
 		return
 	}
 	r.Add(family, amount, append(labels, kind)...)
+}
+
+func (r *Registry) warnTokenRange(ctx context.Context, kind string) {
+	r.options.Logger.WarnContext(ctx, "Ignoring provider "+kind+" token count outside (0, 2**53]")
 }
 
 func (r *Registry) RecordCompaction(mode, outcome string) {
@@ -128,7 +140,7 @@ func (r *Registry) RecordCompaction(mode, outcome string) {
 		return
 	}
 	switch outcome {
-	case "applied", "failed", "discarded":
+	case "applied", "failed", "discarded", "cancelled":
 		r.Add(Compactions, 1, mode, outcome)
 	}
 }

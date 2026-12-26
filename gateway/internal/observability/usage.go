@@ -144,6 +144,9 @@ func (l *Ledger) Report(ctx context.Context, query UsageQuery, label ModelLabel)
 	if err := ctx.Err(); err != nil {
 		return UsageReport{}, err
 	}
+	if err := l.flushAudit(ctx); err != nil {
+		return UsageReport{}, err
+	}
 	window, group, limit, err := parseUsageQuery(query, l.now().Local())
 	if err != nil {
 		return UsageReport{}, err

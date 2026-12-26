@@ -12,18 +12,21 @@ import (
 )
 
 // Ledger borrows the gateway database. A nil database disables persistence.
-// It holds no session state and never owns or closes the database.
+// Its optional audit writer owns a separate connection to the same database.
 type Ledger struct {
 	db        *sqlite.DB
 	log       *slog.Logger
 	now       func() time.Time
 	dbFailure func(kind string)
 	warned    atomic.Bool
+	writer    *auditWriter
 }
 
 type LedgerOptions struct {
 	Logger *slog.Logger
 	Now    func() time.Time
+	// AsyncAudit moves diagnostic event writes off the producer and requires CloseAudit.
+	AsyncAudit bool
 	// DatabaseFailure observes operational SQLite failures as busy or write_failed.
 	// The callback must be concurrency-safe. Startup degradation belongs to the database owner.
 	DatabaseFailure func(kind string)
@@ -36,7 +39,11 @@ func NewLedger(db *sqlite.DB, options LedgerOptions) *Ledger {
 	if options.Logger == nil {
 		options.Logger = slog.New(slog.DiscardHandler)
 	}
-	return &Ledger{db: db, log: options.Logger, now: options.Now, dbFailure: options.DatabaseFailure}
+	ledger := &Ledger{db: db, log: options.Logger, now: options.Now, dbFailure: options.DatabaseFailure}
+	if options.AsyncAudit && db != nil {
+		ledger.writer = newAuditWriter(ledger)
+	}
+	return ledger
 }
 
 // Attribution identifies the event independently of the context used to write it.
@@ -87,14 +94,14 @@ type UserMessage struct {
 // RecordLLMCall appends a live llm_call_metrics fact.
 func (l *Ledger) RecordLLMCall(ctx context.Context, call LLMCall) {
 	ms, ts := timestamp(call.At.Local())
-	l.writeAudit(ctx, "llm_call_metrics", `INSERT INTO audit_llm_call (
+	l.recordAudit(ctx, "llm_call_metrics", `INSERT INTO audit_llm_call (
 		ts_ms, ts, session_id, request_id, model, provider, prompt_tokens, completion_tokens,
 		cached_tokens, first_chunk_rt_ms, tokens_per_sec, duration_ms, stop_reason
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		[]any{ms, ts, call.SessionID, call.RequestID, call.Model, call.Provider, call.PromptTokens,
-			call.CompletionTokens, call.CachedTokens, call.FirstChunkRTMS, call.TokensPerSecond, call.DurationMS, call.StopReason},
-		upsertRollupLLM, ts, call.SessionID, call.Provider, call.Model, call.PromptTokens, call.CompletionTokens,
-		call.CachedTokens, call.DurationMS)
+		[]any{ms, ts, sqlValue(call.SessionID), sqlValue(call.RequestID), call.Model, sqlValue(call.Provider), call.PromptTokens,
+			call.CompletionTokens, call.CachedTokens, sqlValue(call.FirstChunkRTMS), sqlValue(call.TokensPerSecond), sqlValue(call.DurationMS), sqlValue(call.StopReason)},
+		upsertRollupLLM, ts, sqlValue(call.SessionID), sqlValue(call.Provider), call.Model, call.PromptTokens, call.CompletionTokens,
+		call.CachedTokens, sqlValue(call.DurationMS))
 }
 
 // RecordToolCall skips a synthetic result that has no execution time.
@@ -103,11 +110,11 @@ func (l *Ledger) RecordToolCall(ctx context.Context, call ToolCall) {
 		return
 	}
 	ms, ts := timestamp(call.At.Local())
-	l.writeAudit(ctx, "tool_call_result", `INSERT INTO audit_tool_call (
+	l.recordAudit(ctx, "tool_call_result", `INSERT INTO audit_tool_call (
 		ts_ms, ts, session_id, request_id, tool_name, tool_call_id, success, duration_ms
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		[]any{ms, ts, call.SessionID, call.RequestID, call.Name, call.CallID, call.Success, call.DurationMS},
-		upsertRollupTool, ts, call.SessionID, call.Name, !call.Success, call.DurationMS)
+		[]any{ms, ts, sqlValue(call.SessionID), sqlValue(call.RequestID), call.Name, sqlValue(call.CallID), call.Success, *call.DurationMS},
+		upsertRollupTool, ts, sqlValue(call.SessionID), call.Name, !call.Success, *call.DurationMS)
 }
 
 func (l *Ledger) RecordCompaction(ctx context.Context, event Compaction) {
@@ -115,9 +122,9 @@ func (l *Ledger) RecordCompaction(ctx context.Context, event Compaction) {
 		return
 	}
 	ms, ts := timestamp(event.At.Local())
-	l.writeDiagnostic(ctx, "compact_done", `INSERT INTO audit_compaction (
+	l.recordAudit(ctx, "compact_done", `INSERT INTO audit_compaction (
 		ts_ms, ts, session_id, model, original_tokens, compressed_tokens
-	) VALUES (?, ?, ?, ?, ?, ?)`, ms, ts, event.SessionID, event.Model, event.OriginalTokens, event.CompressedTokens)
+	) VALUES (?, ?, ?, ?, ?, ?)`, []any{ms, ts, event.SessionID, sqlValue(event.Model), sqlValue(event.OriginalTokens), sqlValue(event.CompressedTokens)}, "")
 }
 
 func (l *Ledger) RecordUserMessage(ctx context.Context, event UserMessage) {
@@ -127,12 +134,12 @@ func (l *Ledger) RecordUserMessage(ctx context.Context, event UserMessage) {
 	ms, ts := timestamp(event.At.Local())
 	const insert = `INSERT INTO audit_user_message (ts_ms, ts, session_id, origin_session_id, sender_kind, tool_call_id)
 		VALUES (?, ?, ?, ?, ?, ?)`
-	args := []any{ms, ts, event.SessionID, event.OriginSessionID, event.SenderKind, event.ToolCallID}
+	args := []any{ms, ts, event.SessionID, sqlValue(event.OriginSessionID), sqlValue(event.SenderKind), sqlValue(event.ToolCallID)}
 	if event.ToolCallID != nil {
-		l.writeDiagnostic(ctx, "record directed Ask reply", insert, args...)
+		l.recordAudit(ctx, "record directed Ask reply", insert, args, "")
 		return
 	}
-	l.writeAudit(ctx, "user_message_accepted", insert, args, upsertRollupMessage,
+	l.recordAudit(ctx, "user_message_accepted", insert, args, upsertRollupMessage,
 		ts, event.SessionID, event.SenderKind != nil && *event.SenderKind == "user")
 }
 
@@ -147,29 +154,22 @@ func (l *Ledger) writeDiagnostic(ctx context.Context, operation, query string, a
 	})
 }
 
-func (l *Ledger) writeAudit(ctx context.Context, operation, insert string, args []any, rollup string, rollupArgs ...any) {
+// Copy optional event fields while the producer owns them.
+func sqlValue[T any](value *T) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+func (l *Ledger) recordAudit(ctx context.Context, operation, insert string, args []any, rollup string, rollupArgs ...any) {
+	row := auditRow{operation: operation, insert: insert, args: args, rollup: rollup, rollupArgs: rollupArgs}
+	if l.writer != nil {
+		l.writer.submit(ctx, row)
+		return
+	}
 	l.diagnosticWrite(ctx, operation, func(ctx context.Context) error {
-		var statementErr error
-		err := l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
-			_, statementErr = q.ExecContext(ctx, insert, args...)
-			if statementErr == nil {
-				_, statementErr = q.ExecContext(ctx, rollup, rollupArgs...)
-			}
-			return statementErr
-		})
-		// A statement failure guarantees rollback. An unconfirmed commit must
-		// never cause a second insert of the same fact.
-		if statementErr == nil || ctx.Err() != nil {
-			return err
-		}
-		l.recordDatabaseFailure(ctx, operation, statementErr)
-		return l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
-			if _, err := q.ExecContext(ctx, `UPDATE usage_rollup_meta SET built = 0 WHERE id = 1 AND built <> 0`); err != nil {
-				return err
-			}
-			_, err := q.ExecContext(ctx, insert, args...)
-			return err
-		})
+		return l.writeAuditBatch(ctx, l.db, sqlite.DiagnosticBusyTimeout, []auditRow{row})
 	})
 }
 

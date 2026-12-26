@@ -27,8 +27,8 @@ type WakeDeliveryReadout struct {
 }
 
 type WakeReadout struct {
-	Session, Timer                  WakeDeliveryReadout
-	Held, DispatchFailed, WriteLost uint64
+	Session, Timer                                  WakeDeliveryReadout
+	Held, CyclesRejected, DispatchFailed, WriteLost uint64
 }
 
 // Sources supplies the state owned by other gateway packages. Each optional
@@ -169,6 +169,9 @@ func collectWake(snapshot WakeReadout, put func(Metric, float64, ...string)) {
 	}
 	if snapshot.Held != 0 {
 		put(WakeHeld, float64(snapshot.Held))
+	}
+	if snapshot.CyclesRejected != 0 {
+		put(WakeCyclesRejected, float64(snapshot.CyclesRejected))
 	}
 	if snapshot.DispatchFailed != 0 {
 		put(Errors, float64(snapshot.DispatchFailed), "wake", "dispatch_failed")

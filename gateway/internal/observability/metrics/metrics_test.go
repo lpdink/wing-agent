@@ -1,9 +1,11 @@
 package metrics
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,7 +43,7 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 	for _, prompt := range []int64{1 << 53, 1, 1, 1, 1, 1<<53 + 1, -1} {
 		r.RecordLLMUsage(ctx, LLMUsage{Provider: "probe", Model: "known", PromptTokens: prompt, CompletionTokens: 7,
 			Duration: 500 * time.Millisecond, FirstChunk: 200 * time.Millisecond})
-		r.RecordCompactionTokens(ctx, "manual", prompt, 7, 0)
+		r.RecordCompactionTokens(ctx, "manual", json.Number(strconv.FormatInt(prompt, 10)), "7")
 	}
 	declared = "current"
 	expected := int64(100)
@@ -62,6 +64,7 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 	r.RecordTurn("success", 3, &toolDuration)
 	r.RecordTurn("unsupported", 10, nil)
 	r.RecordCompaction("auto", "applied")
+	r.RecordCompaction("auto", "cancelled")
 	r.RecordEvent("turn_result", 100*time.Microsecond)
 	r.RecordEvent("arbitrary event", time.Millisecond)
 	r.RecordError("ws", "invalid_frame")
@@ -105,6 +108,7 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 		`wing_turn_duration_seconds_count 1`,
 		`wing_llm_rounds_per_turn_sum 3`,
 		`wing_compactions_total{mode="auto",outcome="applied"} 1`,
+		`wing_compactions_total{mode="auto",outcome="cancelled"} 1`,
 		`wing_event_bus_events_total{type="turn_result"} 1`,
 		`wing_event_bus_events_total{type="other"} 1`,
 		`wing_event_bus_fanout_seconds_count 2`,
