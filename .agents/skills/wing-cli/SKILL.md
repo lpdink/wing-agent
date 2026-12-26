@@ -20,17 +20,36 @@ tags: [cli, orchestration, reference, wake, headless]
 - `wing resume` 只是把逐出会话读回内存；带 prompt 续跑是 `wing run -r`。
 - `wing run` 创建的会话一律 yolo（危险命令不询问）——工具集与工作区边界在 prompt 里写清。
 
-## 唤醒与等待
+## 父子会话与通知
 
-- `wing run` 默认登记「子会话 done/ask → 唤醒我」，目标 = `$WING_SESSION_ID`（Bash 工具注入）；不在 agent shell 里则静默关闭（`--notify-to` 指定）。收口一律长等：`wing wait <sid...> --timeout 1800`（Bash timeout 1900；`set -e` 脚本用 `|| true` 接住超时退出码再解析 JSON）。`status=timeout` 原样重等（wait 幂等；`result` 里那句 `(last poll: status=working)` / `(last poll error: …)` 是超时前最后一次探测看到的东西——它说「还在动」还是「网关答不上来」），别的失败先看 `result`/`subtype`——`subtype=not_found`（`status=gone`，轮询撞上 404）**不用原样重等**：网关手里已经没有这个会话了，下一步照 `result` 里那句走（`wing ps --all` 看清单 / `wing resume <sid>` 把盘上的读回来 / 归档就 `wing archive --restore <sid>`）；起步就 404 的那条落在 `subtype=error`（还没轮到轮询，同一个 404 两副面孔）；`subtype=ask_pending` **不是可重试的暂态**：按 `result` 里那行命令答一句，再原样重 wait 一轮；答不了就停下来问，别用 `|| true` 转圈（它毫秒级就返回，循环只是在同一秒里反复建订阅）。wait 返回只说明这一轮结束（WS 的 TurnResult，或状态已 `idle`/`inactive`，或 `waiting` = 有 ask 在挂），不代表它下面已静息；done 信封才是整支静息的判据，所以通知保持默认开——信封随后到就按它判读，不是重复。
-- **两条出口报同一套 `subtype` + `is_error`**：WS 的 `TurnResult` 与状态已 `idle`/`inactive` 的快照读同一份收口结论（后者取 `/api/session/info` 的 `last_turn_subtype`）——error 收口的会话在 idle 出口同样是 `is_error:true` + **退出码 1**。
-- **`--json` 的 `last_turn_end` 是那一次收口的时间戳**（本地 naive ISO，只有 idle 出口有）：`wing wait` 不跟踪 turn 身份，取的是**最后一次收口**轮次。拿它和你**派发 prompt 的时刻**比——不晚于那个时刻，说明你这一轮没落 `turn_result`（中断收场），读到的是上一轮的旧账。起手就已 `idle` 的会话照常采纳（那可能就是它正常的结论）。
-- 从未收口过的会话没有这两个字段，`subtype` 回落到 `success`。
-- **done = 整支静息**，不是「本轮说完」：它派出的会话还在跑时这次收口押住不投，等真静息才叫你。ask 永远立即送达。
-- **指向自己的 notify 带防环**：子会话用 `wing run -r <父> -p "汇报"` 给父传消息时，notify 想反向订阅父的收口，会与派发时的订阅成环——网关拒绝这条登记（回执 `notify: off (wake cycle: ...)`），**消息照发**。判据是边的形状：`--notify-to $WING_SESSION_ID` 同样防环；`--notify-to <别的会话>` / `wing wake` / `wing watch` 不做防环。
-- 同一 `(source, target, on_events)` 重复登记 = 刷新那一条订阅，不产生第二条投递路径。
-- **`wing wait` 会放行提问中的会话**：停在 `waiting`（有在挂的 ask）的会话不会自己回到 idle（在 `--timeout` 的尺度内——ask 要几分钟才过期，那是调用方的时钟不是 wait 的），所以 wait 一看到提问就返回 `status=waiting` / `subtype=ask_pending`（退出码仍是 1——没静息），`pending_asks[0].tool_call_id` 与能照抄的答复命令都在 `result` 里（多问的 ask 是每题一行，`result` 会点名每一问）。照它答一句，然后原样重 wait（wait 幂等）——**同一个 ask 还挂着时重 wait 只会立刻再返回一次**，所以答不了就到此为止。`result` 里没带提问原文（快照没取到）时它会指路 `wing asks <sid>`；`subtype=ask_settled` 是探到 `waiting` 之后提问已经不在了（已答/取消/过期），这条原样重 wait 即可。
-- 唤醒落在工具结果边界上：长 sleep 会把唤醒压到睡醒才送达。等会话用长 wait，不用 sleep。
+1. 在直属派发者的 agent shell 中进入目标工作树，保留自动注入的 `WING_SESSION_ID`。新建会话的 `parent_session_id` 记录血缘，`wing run` 另行默认登记子级 `done,ask` 到调用者。`-r` 续派沿用原血缘，只有原直属上级负责续派。
+2. 读 `wing run --json` 的 `session_id`、`started_at`、`workspace`、`tools`、`parent_session_id` 和 `notify`。检查 `notify.target_session_id` 与 `notify.on_events`。`notify_off` 说明本次未登记新通知。外部 shell 无父会话或显式 `--no-notify` 时没有新回调，回答 ask 沿用派发时的登记。防环拒绝或登记请求失败时，任务提示词仍会发送。普通派发缺失通知必须记录并核实，不能因此重复开工。
+3. 团队内保持默认通知，不用 `--no-notify`、`--notify-to` 或自定义事件覆盖。子级只提交产物和最终答复。禁止向上级、祖先或同级主动发送消息、执行 `wing run -r` 回报、用 `wing wake` 或 `wing watch` 登记唤醒、另建订阅或走其他旁路。防环可能只拒绝通知登记，消息仍会发出。
+4. `ask` 即时入队。`done` 沿有效的 done 订阅判断静息，未登记成功的后代不在这条通知链上。对同一来源、目标和事件重复登记会刷新订阅。按 SID、轮次时间和交付物核对迟到或重复回执，不能据此重复开工。
+
+## 长等与收口
+
+派发完且没有其他独立决策时，立即 `wing wait <直属 SID...> --timeout 1800 --json`，Bash 工具超时至少 1900 秒。不要 sleep 或短轮询。退出码 1 也可能有有效结果，保留退出码，逐条读 `results[]`，没有有效 JSON 先排查 CLI 与网关。
+
+在 `set -e` 的 Bash 中，给已有的直属 SID 数组 `sids` 保存返回值再判读，避免非零退出中断收口。
+
+```bash
+rc=0
+out=$(wing wait "${sids[@]}" --timeout 1800 --json) || rc=$?
+printf 'wait exit=%s\n%s\n' "$rc" "$out"
+```
+
+批量 `wait` 等所有 SID 返回或超时才输出。Ask 入队后，派发者要等当前工具返回才能处理。无人值守且不提问的步骤可批量长等。有时效要求的 Ask 则单独长等该 SID，其他工作继续后台运行。多个需要及时回答的步骤分波派发，避免被同一批工具调用挡住。
+
+| 返回 | 动作 |
+|---|---|
+| `status=timeout` | 看 `result` 中最后探测状态。仍在工作就只对未完成 SID 原样长等。持续探测失败要显式报告并排查 |
+| `subtype=ask_pending` | 用 `pending_asks` 或 `wing asks` 取得问题和工具调用 ID，按授权回答后再等。同一个 ask 未结算时重等会立即返回并反复建订阅。答不了就交回决策，停止重等 |
+| `subtype=ask_settled` | 提问已经结算，重新长等 |
+| `status=gone` 或 `subtype=not_found` | 核对 `wing ps --all --json`、会话存档和实际错误。首次探测 404 也可能是 `subtype=error`。按需 `wing resume`，归档恢复须在授权范围内 |
+| 其他结果 | 核对 `is_error`、`subtype`、`result` 和实际交付物。`idle` 或 `inactive` 也可能是执行失败 |
+
+`wait` 可由本轮 WS 的 TurnResult 或状态快照返回，不能证明后代全部结束。快照中的 `last_turn_end` 是本地时间，若早于本次派发或时间无法区分，核对 `wing tail` 与交付物。被中断可能只剩上轮结果，从未收口时甚至可能返回默认 success。结合默认 done、直属后代状态和本轮证据确认完成，检查遗留后台进程。已有收口却缺少预期通知时，用 `wing watch --list --all --json` 按通知 ID 只读核查投递，结合 `wing ps --all --json` 的血缘与台账核实后代。登记或投递失败必须报告，证据不足标记阻塞，不对 idle 反复 wait 或补发唤醒。
 
 ## 回答 ask
 
@@ -48,10 +67,11 @@ wing run -r <sid> --tool-call-id <id> -p "<header>: <answer>"   # 每题一行�
 
 ## 编排的最小形状
 
+先用 `wing tools` 核对角色所需的工具。在已设置 `WORKTREE`、`TASK`、`PROMPT`（任务书绝对路径）的直属派发者 shell 执行，保留完整回执。核对回执后再用其中的 SID 长等。
+
 ```sh
-cd <worktree>   # workspace = 派发进程的 cwd
-SID=$(wing run --json --tools "Bash,Read,Write,Edit,Grep,Glob" --tag task=<name> -p "$(cat prompt.md)" | jq -r .session_id)
-# 派完长等收口：wing wait "$SID" --timeout 1800（Bash timeout 1900）；被唤醒时用 wing tail / wing info 判读
+cd "$WORKTREE" && prompt=$(cat "$PROMPT") && test -n "$prompt" &&
+  wing run --json --tools "Bash,Read,Glob,Grep,Write,Edit" --tag "task=$TASK" --tag executor -p "$prompt"
 ```
 
-任务归属：自己的任务自己做，不转手子 agent 抄结果；执行者交付前可派一轮独立 review；reviewer 不再派发。多 agent 排期见 [wing-scheduler](../wing-scheduler/SKILL.md)，单批审查见 [wing-review](../wing-review/SKILL.md)。
+跨组用 [wing-manager](../wing-manager/SKILL.md)，单组多步骤用 [wing-scheduler](../wing-scheduler/SKILL.md)，独立双审用 [wing-review](../wing-review/SKILL.md)。
