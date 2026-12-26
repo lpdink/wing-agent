@@ -179,6 +179,8 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	}
 	// Python records the child's resolved tools by effective model name.
 	source.metadata.Tools = ptr(binding.tools.RefsByLLMName())
+	source.metadata.Creation = &storage.SessionCreation{CreatedAt: value(source.metadata.LastInteraction),
+		Workspace: source.metadata.Workspace, TemplateName: source.metadata.TemplateName, ModelID: source.metadata.ModelID}
 	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}
 	nodes := make([]conversation.Node, 0, len(source.plan.Records))
 	for _, record := range source.plan.Records {

@@ -191,6 +191,15 @@ func (s *FileStore) ReadSummary(id string) (*Summary, error) {
 // ReadSummaries reads all sessions for a nil selection, or only the exact
 // directory keys in a non-nil selection. Unavailable entries are skipped.
 func (s *FileStore) ReadSummaries(ctx context.Context, ids []string) ([]Summary, error) {
+	return s.readSummaries(ctx, ids, false)
+}
+
+// CatalogSummaries also includes empty sessions with a creation record.
+func (s *FileStore) CatalogSummaries(ctx context.Context) ([]Summary, error) {
+	return s.readSummaries(ctx, nil, true)
+}
+
+func (s *FileStore) readSummaries(ctx context.Context, ids []string, catalog bool) ([]Summary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -232,7 +241,7 @@ func (s *FileStore) ReadSummaries(ctx context.Context, ids []string) ([]Summary,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		row, err := s.readSummary(ctx, root, id, entries[id])
+		row, err := s.readSummary(ctx, root, id, entries[id], catalog)
 		if summaryEntryUnavailable(err) {
 			continue
 		}
@@ -326,10 +335,10 @@ func summaryDirectories(ctx context.Context, root *os.Root, selection map[string
 	}
 }
 
-func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, entry fs.FileInfo) (*Summary, error) {
+func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, entry fs.FileInfo, catalog bool) (*Summary, error) {
 	s.layout.RLock()
 	unlock := s.lockCanonical(id)
-	summary, file, size, err := s.summarySnapshot(ctx, root, id, entry)
+	summary, file, size, err := s.summarySnapshot(ctx, root, id, entry, catalog)
 	unlock()
 	if file != nil {
 		defer file.Close()
@@ -343,7 +352,7 @@ func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, e
 	return summary, err
 }
 
-func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id string, entry fs.FileInfo) (*Summary, *os.File, int64, error) {
+func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id string, entry fs.FileInfo, catalog bool) (*Summary, *os.File, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, err
 	}
@@ -382,6 +391,9 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	}
 	if intent != nil && intent.staged {
 		offset, recovering = intent.previousSize, true
+	}
+	if catalog && meta.Creation != nil {
+		return &Summary{ID: id, Metadata: meta}, nil, 0, nil
 	}
 	if len(meta.Tags) == 0 && (meta.SessionName == nil || *meta.SessionName == "") {
 		if recovering && offset == noPreviousHistory {

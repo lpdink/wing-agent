@@ -286,11 +286,7 @@ func (m *gatewayMetrics) onCompact(request session.CompactRequest, summary sessi
 }
 
 func (m *gatewayMetrics) onCreate(id string, meta storage.Metadata) {
-	created := catalogSession(id, meta)
-	if initial := meta.Creation; initial != nil {
-		created.CreatedAt, created.ModelID = initial.CreatedAt, initial.ModelID
-	}
-	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), created)
+	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), catalogSession(id, meta))
 }
 
 func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
@@ -450,7 +446,7 @@ func (m *gatewayMetrics) catalogCandidates(ctx context.Context, yield func(obser
 	if ctx.Err() != nil {
 		return
 	}
-	live, err := m.store.ListSummaries()
+	live, err := m.store.CatalogSummaries(ctx)
 	if err != nil && !yield(observability.CatalogCandidate{}, err) {
 		return
 	}
@@ -516,6 +512,11 @@ func catalogCandidate(id string, meta storage.Metadata) observability.CatalogCan
 }
 
 func catalogSession(id string, meta storage.Metadata) observability.CatalogSession {
-	return observability.CatalogSession{SessionID: id, ParentSessionID: meta.ParentSessionID,
+	result := observability.CatalogSession{SessionID: id, ParentSessionID: meta.ParentSessionID,
 		ForkedFrom: meta.ForkedFrom, Workspace: meta.Workspace, TemplateName: meta.TemplateName, ModelID: meta.ModelID}
+	if initial := meta.Creation; initial != nil {
+		result.CreatedAt, result.Workspace, result.TemplateName, result.ModelID =
+			initial.CreatedAt, initial.Workspace, initial.TemplateName, initial.ModelID
+	}
+	return result
 }

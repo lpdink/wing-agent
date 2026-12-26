@@ -156,6 +156,10 @@ func (l *Ledger) catalogIDs(ctx context.Context) (map[string]struct{}, error) {
 }
 
 func (l *Ledger) catalogTime(ctx context.Context, candidate CatalogCandidate, location *time.Location) (catalogStamp, string, bool) {
+	if at, ok := parseCatalogTime(candidate.CreatedAt, location); ok {
+		at.text = candidate.CreatedAt
+		return at, "create", true
+	}
 	const idTimeLayout = "20060102-150405"
 	if len(candidate.SessionID) >= len(idTimeLayout) {
 		if at, err := time.Parse(idTimeLayout, candidate.SessionID[:len(idTimeLayout)]); err == nil && at.Year() > 0 {

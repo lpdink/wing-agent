@@ -106,7 +106,7 @@ func watchRow(row session.Row) httpapi.SessionListRow {
 		tags[tag] = httpapi.TagMeta{AddedAt: value.AddedAt}
 	}
 	return httpapi.SessionListRow{ID: row.ID, Name: row.Name, Workspace: row.Workspace,
-		ParentSessionID: row.ParentSessionID, LastInteraction: row.LastInteraction,
+		ParentSessionID: row.ParentSessionID, CreatedAt: row.CreatedAt, LastInteraction: row.LastInteraction,
 		LastTurnEnd: row.LastTurnEnd, LastTurnSubtype: row.LastTurnSubtype, Status: row.Status,
 		Tags: row.Tags, TagMeta: tags, ModelID: row.ModelID, ModelName: &row.ModelName,
 		ProviderName: &row.ProviderName, ModelDisplayName: row.DisplayName,

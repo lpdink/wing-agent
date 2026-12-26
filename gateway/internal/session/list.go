@@ -243,7 +243,7 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 		Status: status, Tags: tags, TagMeta: cleanTagMeta(meta.TagMeta, tags), ModelID: nonempty(model.ID),
 		ModelName: model.Name, ProviderName: model.ProviderName,
 		DisplayName: ModelDisplayName(config, model.ProviderName, model.Name),
-		SortTime:    sessionSortTime(summary.ID, meta.LastInteraction),
+		SortTime:    sessionSortTime(summary.ID, meta.LastInteraction, createdAt),
 	}, nil
 }
 
@@ -257,8 +257,11 @@ func ModelDisplayName(config *settings.Config, providerName, modelName string) *
 	return spec.DisplayName
 }
 
-func sessionSortTime(id string, interaction *string) float64 {
-	epoch, ok := sessionEpoch(id, interaction, time.Local)
+func sessionSortTime(id string, interaction, createdAt *string) float64 {
+	epoch, ok := sessionEpoch("", interaction, time.Local)
+	if !ok {
+		epoch, ok = sessionEpoch(id, createdAt, time.Local)
+	}
 	if !ok {
 		return 0
 	}
