@@ -138,7 +138,7 @@ func TestHTTPObservationLeavesBothUpgradesOnRawWriter(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("WING_HOME", home)
-	terminals := terminal.New()
+	terminals := terminal.New(nil)
 	t.Cleanup(terminals.Shutdown)
 	paths := make(chan string, 8)
 	s := New(Options{Terminals: terminals, OnHTTPRequest: func(_, path, _ string, _ int, _ time.Duration) { paths <- path }})

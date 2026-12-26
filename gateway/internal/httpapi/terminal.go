@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -136,26 +134,10 @@ func (s *Server) closeTerminal(w http.ResponseWriter, r *http.Request) {
 	}{OK{true}, s.options.Terminals.Close(*body.ID)})
 }
 
-func allowedTerminalOrigin(r *http.Request) bool {
-	if len(r.Header.Values("Origin")) == 0 {
-		return true
-	}
-	origin, err := url.Parse(r.Header.Get("Origin"))
-	if err != nil || origin.Hostname() == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
-		(origin.Scheme != "http" && origin.Scheme != "https") {
-		return false
-	}
-	if loopback(strings.ToLower(origin.Hostname())) {
-		return true
-	}
-	host, err := url.Parse(origin.Scheme + "://" + r.Host)
-	return err == nil && strings.EqualFold(origin.Hostname(), host.Hostname()) && origin.Port() == host.Port()
-}
-
 func (s *Server) serveTerminalWS(w http.ResponseWriter, r *http.Request) {
 	policy := s.policy()
 	role, ok := policy.authorize(extractKey(r, true))
-	if policy.Setup || !ok || role == RoleToolRuntime || !allowedTerminalOrigin(r) {
+	if policy.Setup || !ok || role == RoleToolRuntime || !s.checkWebSocketOrigin(r) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

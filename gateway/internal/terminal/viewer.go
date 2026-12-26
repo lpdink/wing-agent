@@ -38,6 +38,7 @@ func (t *Terminal) Attach(cols, rows int) (*Viewer, Attachment, []byte, error) {
 	}
 	viewer := &Viewer{term: t, ready: make(chan struct{}, 1), done: make(chan struct{})}
 	t.viewer = viewer
+	t.detachedAt = time.Time{}
 	t.resize(cols, rows, false)
 	select {
 	case <-t.pumped:
@@ -100,15 +101,9 @@ func (v *Viewer) write(data []byte) bool {
 	if !v.ownsInput() {
 		return false
 	}
-	for len(data) > 0 {
-		_ = t.master.SetWriteDeadline(time.Now().Add(time.Second))
-		n, err := t.master.Write(data)
-		data = data[n:]
-		if err != nil && !(os.IsTimeout(err) && v.ownsInput()) {
-			return false
-		}
-	}
-	return true
+	// Once accepted by the PTY owner, this chunk drains before replacement input.
+	_, err := t.master.Write(data)
+	return err == nil
 }
 
 func (v *Viewer) Detach() {
@@ -116,9 +111,14 @@ func (v *Viewer) Detach() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.viewer == v {
-		t.viewer = nil
-		v.finish(1000, "")
+		t.detachViewer(1000, "")
 	}
+}
+
+func (t *Terminal) detachViewer(code int, reason string) {
+	t.viewer.finish(code, reason)
+	t.viewer = nil
+	t.detachedAt = time.Now()
 }
 
 func (v *Viewer) finish(code int, reason string) {

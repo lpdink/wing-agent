@@ -17,6 +17,7 @@ import (
 )
 
 const MaxTerminals = 8
+const IdleTTL = 30 * time.Minute
 
 var ErrLimit = errors.New("terminal limit reached")
 var ErrMissing = errors.New("terminal not found")
@@ -26,10 +27,11 @@ type Service struct {
 	terms    map[string]*Terminal
 	closing  map[string]chan struct{}
 	stopping bool
+	onReaped func(id, reason string)
 }
 
-func New() *Service {
-	return &Service{terms: make(map[string]*Terminal), closing: make(map[string]chan struct{})}
+func New(onReaped func(id, reason string)) *Service {
+	return &Service{terms: make(map[string]*Terminal), closing: make(map[string]chan struct{}), onReaped: onReaped}
 }
 
 type CreateOptions struct {
@@ -66,6 +68,12 @@ func (s *Service) Create(options CreateOptions) (Info, error) {
 	}
 	shell := shellPath(options.Shell)
 	s.mu.Lock()
+	full := len(s.terms)+len(s.closing) >= MaxTerminals
+	s.mu.Unlock()
+	if full {
+		s.Reap(time.Now())
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping || len(s.terms)+len(s.closing) >= MaxTerminals {
 		return Info{}, ErrLimit
@@ -85,7 +93,7 @@ func (s *Service) Create(options CreateOptions) (Info, error) {
 	}
 	info := Info{ID: id, Title: filepath.Base(shell), CWD: cwd, Shell: shell,
 		PID: cmd.Process.Pid, Cols: options.Cols, Rows: options.Rows, CreatedAt: time.Now().UTC(), Alive: true}
-	t := &Terminal{info: info, master: file, exited: make(chan struct{}), pumped: make(chan struct{})}
+	t := &Terminal{info: info, master: file, detachedAt: time.Now(), exited: make(chan struct{}), pumped: make(chan struct{})}
 	s.terms[id] = t
 	go t.wait(cmd)
 	go t.pump()
@@ -129,7 +137,7 @@ func (s *Service) List() []Info {
 
 func (s *Service) Close(id string) bool {
 	s.mu.Lock()
-	done := s.beginClose(id, false)
+	done, _ := s.beginClose(id, false, time.Time{})
 	s.mu.Unlock()
 	if done == nil {
 		return false
@@ -144,7 +152,7 @@ func (s *Service) Shutdown() {
 	s.mu.Lock()
 	s.stopping = true
 	for id := range s.terms {
-		s.beginClose(id, true)
+		s.beginClose(id, true, time.Time{})
 	}
 	done := make([]chan struct{}, 0, len(s.closing))
 	for _, closing := range s.closing {
@@ -156,13 +164,40 @@ func (s *Service) Shutdown() {
 	}
 }
 
-func (s *Service) beginClose(id string, shutdown bool) <-chan struct{} {
+// Reap closes unwatched terminals whose shell has exited or detach has expired.
+func (s *Service) Reap(now time.Time) {
+	type closing struct {
+		id, reason string
+		done       <-chan struct{}
+	}
+	s.mu.Lock()
+	var reaped []closing
+	if !s.stopping {
+		for id := range s.terms {
+			if done, reason := s.beginClose(id, false, now); done != nil {
+				reaped = append(reaped, closing{id, reason, done})
+			}
+		}
+	}
+	s.mu.Unlock()
+	for _, closed := range reaped {
+		<-closed.done
+		if s.onReaped != nil {
+			s.onReaped(closed.id, closed.reason)
+		}
+	}
+}
+
+func (s *Service) beginClose(id string, shutdown bool, reapAt time.Time) (<-chan struct{}, string) {
 	t := s.terms[id]
 	if t == nil {
-		return nil
+		return nil, ""
+	}
+	reason, eligible := t.beginClose(reapAt)
+	if !eligible {
+		return nil, ""
 	}
 	delete(s.terms, id)
-	t.beginClose()
 	done := make(chan struct{})
 	s.closing[id] = done
 	go func() {
@@ -172,7 +207,7 @@ func (s *Service) beginClose(id string, shutdown bool) <-chan struct{} {
 		delete(s.closing, id)
 		close(done)
 	}()
-	return done
+	return done, reason
 }
 
 func ValidSize(cols, rows int) bool {
@@ -180,15 +215,16 @@ func ValidSize(cols, rows int) bool {
 }
 
 type Terminal struct {
-	mu      sync.Mutex
-	inputMu sync.Mutex
-	info    Info
-	master  *os.File
-	history history
-	viewer  *Viewer
-	closed  bool
-	exited  chan struct{}
-	pumped  chan struct{}
+	mu         sync.Mutex
+	inputMu    sync.Mutex
+	info       Info
+	master     *os.File
+	history    history
+	viewer     *Viewer
+	detachedAt time.Time
+	closed     bool
+	exited     chan struct{}
+	pumped     chan struct{}
 }
 
 func (t *Terminal) snapshot() Info {
@@ -220,7 +256,7 @@ func (t *Terminal) pump() {
 		_ = t.master.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		n, err := t.master.Read(buf)
 		if n > 0 {
-			t.appendOutput(slices.Clone(buf[:n]))
+			t.appendOutput(buf[:n])
 		}
 		if err == nil {
 			continue
@@ -249,19 +285,31 @@ func (t *Terminal) appendOutput(data []byte) {
 	defer t.mu.Unlock()
 	t.history.append(data)
 	if v := t.viewer; v != nil && !v.queueOutput(data) {
-		v.finish(1013, "slow consumer")
-		t.viewer = nil
+		t.detachViewer(1013, "slow consumer")
 	}
 }
 
-func (t *Terminal) beginClose() {
+func (t *Terminal) beginClose(reapAt time.Time) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	reason := ""
+	if !reapAt.IsZero() {
+		switch {
+		case t.viewer != nil:
+			return "", false
+		case !t.info.Alive:
+			reason = "exited"
+		case reapAt.Sub(t.detachedAt) >= IdleTTL:
+			reason = "idle"
+		default:
+			return "", false
+		}
+	}
 	t.closed = true
 	if t.viewer != nil {
-		t.viewer.finish(1000, "terminal closed")
-		t.viewer = nil
+		t.detachViewer(1000, "terminal closed")
 	}
+	return reason, true
 }
 
 func (t *Terminal) stop(shutdown bool) {

@@ -231,7 +231,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	policy := s.policy()
 	role, authorized := policy.authorize(extractKey(r, true))
 	id := queryLast(r, "client_id")
-	if policy.Setup || !authorized || id == "default" || (role == RoleToolRuntime && id == "") {
+	if policy.Setup || !authorized || !s.checkWebSocketOrigin(r) || id == "default" || (role == RoleToolRuntime && id == "") {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -477,8 +477,13 @@ type ErrorFrame struct {
 func (c *Client) sendFrameError(err error, session, request string) {
 	frame := ErrorFrame{Type: "error", CreatedAt: time.Now().Format("2006-01-02T15:04:05.000000"), Status: 500, Message: err.Error(), SessionID: session, RequestID: request}
 	var apiErr *Error
-	if errors.As(err, &apiErr) && apiErr.Status == 400 {
-		frame.Status, frame.ErrorCode = apiErr.Status, apiErr.Code
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case http.StatusBadRequest:
+			frame.Status, frame.ErrorCode = apiErr.Status, apiErr.Code
+		case http.StatusConflict:
+			frame.Status = apiErr.Status
+		}
 	}
 	if request == "" {
 		frame.RequestID = randomID()

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,7 @@ type Options struct {
 	Host, Version, Commit string
 	Started               time.Time
 	Origins               []string
+	Logger                *slog.Logger
 	Policy                func() Policy
 	Shutdown              func()
 	// HTTPMiddleware wraps ordinary HTTP requests. WebSocket upgrades use the
@@ -66,6 +69,9 @@ func New(options Options) *Server {
 		options.Started = time.Now()
 	}
 	options.Origins = slices.Clone(options.Origins)
+	if options.Logger == nil {
+		options.Logger = slog.Default()
+	}
 	s := &Server{options: options, router: Router{routes: make(map[string][]route)}, peers: make(map[string]*Client)}
 	s.router.HandleFunc(http.MethodGet, "/api/health", s.health)
 	s.registerWorkspace()
@@ -267,6 +273,7 @@ func WriteJSON(w http.ResponseWriter, status int, value any) {
 		data = []byte(`{"error":"internal_error","detail":"Internal Server Error"}`)
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }

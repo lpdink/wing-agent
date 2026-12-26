@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -175,32 +176,70 @@ func (s disconnectingSessions) Disconnect(*httpapi.Client) {
 	<-s.proceed
 }
 
-func TestDirectoryOwnershipFollowsAliases(t *testing.T) {
+func TestInstanceOwnershipFollowsAliases(t *testing.T) {
 	root := t.TempDir()
-	path, alias := filepath.Join(root, "data"), filepath.Join(root, "alias")
-	first, err := lockDirectory(path, nil)
+	core, alias := filepath.Join(root, "core"), filepath.Join(root, "alias")
+	first, err := lockInstance(core, filepath.Join(core, "sessions"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
-	if err := os.Symlink(path, alias); err != nil {
+	defer first.close()
+	if err := os.Symlink(core, alias); err != nil {
 		t.Fatal(err)
 	}
-	if second, err := lockDirectory(alias, nil); err == nil {
-		_ = second.Close()
-		t.Fatal("a path alias acquired a second writer")
+	if second, err := lockInstance(alias, filepath.Join(alias, "sessions")); !errors.Is(err, ErrInstanceLocked) {
+		if second != nil {
+			_ = second.close()
+		}
+		t.Fatalf("alias should contend on the original lock, got %v", err)
 	}
-	if nested, err := lockDirectory(alias, first); nested != nil || err != nil {
-		t.Fatalf("an already-owned directory should share its lock, got %v, %v", nested, err)
-	}
-	if err := first.Close(); err != nil {
+	if err := first.close(); err != nil {
 		t.Fatal(err)
 	}
-	second, err := lockDirectory(alias, nil)
+	second, err := lockInstance(alias, filepath.Join(alias, "sessions"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Close(); err != nil {
+	if err := second.close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDefaultSessionsAliasUsesOnlyCoreLock(t *testing.T) {
+	root := t.TempDir()
+	core := filepath.Join(root, "core")
+	sessions := filepath.Join(core, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(sessions, alias); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := lockInstance(core, alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locks.close()
+	if _, err := os.Stat(filepath.Join(sessions, sessionsLockName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the default store should be covered by the core lock: %v", err)
+	}
+}
+
+func TestLockFileCannotTruncateSymlinkTarget(t *testing.T) {
+	root := t.TempDir()
+	victim := filepath.Join(root, "untouched")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(root, coreLockName)); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := lockFile(root, coreLockName); err == nil {
+		_ = file.Close()
+		t.Fatal("acquired an instance lock through a symlink")
+	}
+	if content, err := os.ReadFile(victim); err != nil || string(content) != "keep" {
+		t.Fatalf("symlink target contents %q: %v", content, err)
 	}
 }
