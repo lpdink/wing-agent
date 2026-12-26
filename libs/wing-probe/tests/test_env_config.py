@@ -4,6 +4,7 @@
 （假 Provider 同款栈，不是产品网关）。
 """
 
+import os
 import socket
 from pathlib import Path
 from typing import Any, cast
@@ -153,6 +154,25 @@ def test_env_layout_is_under_root(tmp_path: Path) -> None:
 def test_env_vars_override(tmp_path: Path) -> None:
     env = ProbeEnv(tmp_path, env_overrides={"WING_HOME": "/elsewhere"})
     assert env.env_vars()["WING_HOME"] == "/elsewhere"
+
+
+def test_env_vars_isolate_outer_session_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    overrides = {
+        "WING_SESSION_ID": "stale-session",
+        "WING_MODEL_NAME": "stale-model",
+        "WING_WORKSPACE": "/stale-workspace",
+    }
+    for key in overrides:
+        monkeypatch.setenv(key, "outer-context")
+
+    inherited = overrides.keys() & ProbeEnv(tmp_path).env_vars().keys()
+    assert not inherited
+
+    child = ProbeEnv(tmp_path, env_overrides=overrides).env_vars()
+    assert {key: child[key] for key in overrides} == overrides
+    assert all(os.environ[key] == "outer-context" for key in overrides)
 
 
 def test_env_unstarted_attrs_and_idempotent_stop(tmp_path: Path) -> None:

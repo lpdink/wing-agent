@@ -44,7 +44,11 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
         ),
         Turn.of(text="local reply"),
     )
+    gateway = probe.env.process
+    assert gateway is not None and gateway.poll() is None
     env = probe.env.env_vars()
+    # A failed health check must not let the CLI start a replacement gateway.
+    env["WING_GATEWAY_CMD"] = str(probe.env.root / "no-autostart")
     env.pop("WING_SESSION_ID", None)
     process = await asyncio.create_subprocess_exec(
         str(Path(os.environ["WING_BIN"]).resolve(strict=True)),
@@ -57,6 +61,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
     writer, reader = process.stdin, process.stdout
     assert writer and reader
     external: Session | None = None
+    permissions = 0
     transcript: list[tuple[str, str, str]] = []
     tools: list[tuple[str, str | None]] = []
 
@@ -74,6 +79,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
         return frame
 
     async def request(i: int, method: str, **params: Any) -> dict[str, Any]:
+        nonlocal permissions
         frame = {"jsonrpc": "2.0", "method": method, "id": i, "params": params}
         writer.write(json.dumps(frame).encode() + b"\n")
         await writer.drain()
@@ -81,6 +87,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
             reply = await receive()
             if reply.get("method") == "session/request_permission":
                 # Leave the ACP permission card open while another client answers.
+                permissions += 1
                 assert external is not None, reply
                 ask = await external.watch.expect("ask", within=10)
                 await external.answer(ask, "Choice: one")
@@ -132,6 +139,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
             sessionId=sid,
             prompt=[{"type": "text", "text": "same"}],
         )
+        assert permissions == 1
         assert result["stopReason"] == "end_turn"
         assert (sid, "completed") in tools
         assert transcript[6:] == [
@@ -141,6 +149,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
         ]
         writer.close()
         assert await asyncio.wait_for(process.wait(), timeout=10) == 0
+        assert probe.env.process is gateway and gateway.poll() is None
     finally:
         if process.returncode is None:
             process.kill()
