@@ -110,6 +110,7 @@ type Measures struct {
 	CachedTokens     int64 `json:"cached_tokens"`
 	LLMTimeMS        int64 `json:"llm_time_ms"`
 	ToolTimeMS       int64 `json:"tool_time_ms"`
+	HumanMessages    int64 `json:"human_messages"`
 }
 
 type UsageRow struct {
@@ -151,20 +152,36 @@ func (l *Ledger) Report(ctx context.Context, query UsageQuery, label ModelLabel)
 	var totals Measures
 	var buckets []usageBucket
 	if l.db != nil {
-		err = l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
-			dataSince, err = earliestDay(ctx, queries)
-			if err != nil {
-				return err
-			}
-			window.resolveAll(dataSince)
-			if window.sessionID != nil {
-				if err := checkUsageScope(ctx, queries, *window.sessionID); err != nil {
+		useRollup := l.EnsureUsageRollup(ctx, false) == nil
+		read := func(preferRollup bool) error {
+			return l.db.WithReadTx(ctx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+				rollup := false
+				var err error
+				if preferRollup {
+					rollup, err = usageRollupBuilt(ctx, queries)
+					if err != nil {
+						return err
+					}
+				}
+				dataSince, err = earliestDay(ctx, queries, rollup)
+				if err != nil {
 					return err
 				}
-			}
-			totals, buckets, err = readUsage(ctx, queries, window, group)
-			return err
-		})
+				window.resolveAll(dataSince)
+				if window.sessionID != nil {
+					if err := checkUsageScope(ctx, queries, *window.sessionID); err != nil {
+						return err
+					}
+				}
+				totals, buckets, err = readUsage(ctx, queries, window, group, rollup)
+				return err
+			})
+		}
+		err = read(useRollup)
+		if err != nil && useRollup && !errors.Is(err, ErrUnknownSession) && ctx.Err() == nil {
+			l.recordDatabaseFailure(ctx, "read usage rollup", err)
+			err = read(false)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return UsageReport{}, ctx.Err()
@@ -397,6 +414,7 @@ func textOrEmpty(s *string) string {
 func (m *Measures) add(other Measures) {
 	m.Sessions += other.Sessions
 	m.UserMessages += other.UserMessages
+	m.HumanMessages += other.HumanMessages
 	m.LLMCalls += other.LLMCalls
 	m.ToolCalls += other.ToolCalls
 	m.ToolErrors += other.ToolErrors

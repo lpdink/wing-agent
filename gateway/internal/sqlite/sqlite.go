@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	SchemaVersion         = 6
+	SchemaVersion         = 8
 	DefaultBusyTimeout    = 5 * time.Second
 	DiagnosticBusyTimeout = 250 * time.Millisecond
 	startupBusyTimeout    = 200 * time.Millisecond
@@ -37,6 +37,7 @@ var migrations embed.FS
 // DB owns one physical connection at a time. A nil DB represents disabled storage.
 type DB struct {
 	pool *sql.DB
+	path string
 }
 
 // Open opens the supplied wing.db path and completes migrations before returning.
@@ -75,7 +76,7 @@ func open(ctx context.Context, path string, scripts fs.FS) (*DB, error) {
 	}
 	pool.SetMaxOpenConns(1)
 	pool.SetMaxIdleConns(1)
-	db := &DB{pool: pool}
+	db := &DB{pool: pool, path: path}
 	if err := initialize(ctx, db, scripts); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("open wing.db %q: %w", path, err)
@@ -150,7 +151,7 @@ func retryStartupLock(ctx context.Context, attempt func(time.Duration) error) er
 		if ctx.Err() != nil {
 			return errors.Join(ctx.Err(), err)
 		}
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || !isSQLiteLockError(err) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || !IsBusy(err) {
 			return err
 		}
 		lockErr = err
@@ -165,7 +166,8 @@ func retryStartupLock(ctx context.Context, attempt func(time.Duration) error) er
 	}
 }
 
-func isSQLiteLockError(err error) bool {
+// IsBusy recognizes SQLite lock contention, including extended result codes.
+func IsBusy(err error) bool {
 	var sqliteErr *driverSQLite.Error
 	if !errors.As(err, &sqliteErr) {
 		return false
@@ -296,14 +298,19 @@ func (db *DB) withConn(ctx context.Context, busy time.Duration, fn func(*sql.Con
 // callback error rolls back the transaction. A nil return confirms commit.
 func (db *DB) WithTx(ctx context.Context, busy time.Duration, fn func(*Queries) error) error {
 	return db.withConn(ctx, busy, func(conn *sql.Conn) error {
-		return transact(ctx, conn, func(tx *sql.Tx) error {
-			return runQueries(tx, fn)
-		})
+		return transact(ctx, conn, nil, fn)
 	})
 }
 
-func transact(ctx context.Context, conn *sql.Conn, fn func(*sql.Tx) error) error {
-	tx, err := conn.BeginTx(ctx, nil)
+// WithReadTx holds a WAL read snapshot without taking SQLite's write lock.
+func (db *DB) WithReadTx(ctx context.Context, busy time.Duration, fn func(*Queries) error) error {
+	return db.withConn(ctx, busy, func(conn *sql.Conn) error {
+		return transact(ctx, conn, &sql.TxOptions{ReadOnly: true}, fn)
+	})
+}
+
+func transact(ctx context.Context, conn *sql.Conn, options *sql.TxOptions, fn func(*Queries) error) error {
+	tx, err := conn.BeginTx(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -312,7 +319,7 @@ func transact(ctx context.Context, conn *sql.Conn, fn func(*sql.Tx) error) error
 			discard(conn)
 		}
 	}()
-	if err := fn(tx); err != nil {
+	if err := runQueries(tx, fn); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

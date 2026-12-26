@@ -31,6 +31,7 @@ const (
 	HomeDiskFree           Metric = "wing_home_disk_free_bytes"
 	EventLoopLag           Metric = "wing_event_loop_lag_seconds"
 	EventLoopLagMax        Metric = "wing_event_loop_lag_max_seconds"
+	EventLoopStallDumps    Metric = "wing_event_loop_stall_dumps_total"
 	ScrapeDuration         Metric = "wing_metrics_scrape_duration_seconds"
 	HTTPRequests           Metric = "wing_http_requests_total"
 	HTTPDuration           Metric = "wing_http_request_duration_seconds"
@@ -51,11 +52,19 @@ const (
 	AsideStarted           Metric = "wing_aside_started_total"
 	AsideFinished          Metric = "wing_aside_finished_total"
 	DreamStarted           Metric = "wing_dream_started_total"
+	DreamFinished          Metric = "wing_dream_finished_total"
+	DreamNotes             Metric = "wing_dream_notes_total"
+	MemoryHits             Metric = "wing_memory_hits_total"
+	MemoryReads            Metric = "wing_memory_reads_total"
+	MemoryTraceAttribution Metric = "wing_memory_trace_attribution_ratio"
 	AsksSettled            Metric = "wing_asks_settled_total"
 	LLMErrors              Metric = "wing_llm_errors_total"
 	LLMRetries             Metric = "wing_llm_retries_total"
 	Errors                 Metric = "wing_errors_total"
 	Compactions            Metric = "wing_compactions_total"
+	CompactionStarted      Metric = "wing_compaction_started_total"
+	CompactionGeneration   Metric = "wing_compaction_generation_total"
+	CompactionOutput       Metric = "wing_compaction_output_total"
 	CompactionDuration     Metric = "wing_compaction_duration_seconds"
 	CompactionTokens       Metric = "wing_compaction_tokens_total"
 	WakeDeliveries         Metric = "wing_wake_deliveries_total"
@@ -115,6 +124,7 @@ func declarations() []declaration {
 		readout(HomeDiskFree, "Bytes available to Wing on its home filesystem"),
 		readout(EventLoopLag, "Latest event loop heartbeat delay in seconds"),
 		readout(EventLoopLagMax, "Maximum event loop heartbeat delay since the last scrape"),
+		counter(EventLoopStallDumps, "Event loop stall stack dumps"),
 		gauge(ScrapeDuration, "Time to render the previous scrape in seconds"),
 		counter(HTTPRequests, "HTTP requests by method, route and status", "method", "route", "status"),
 		histogram(HTTPDuration, "HTTP request duration in seconds by route", []float64{.005, .025, .1, .5, 2, 10, 60}, "route"),
@@ -134,12 +144,20 @@ func declarations() []declaration {
 		histogram(ToolDuration, "Duration of executed tool calls", []float64{.05, .2, 1, 5, 15, 60, 300}, "tool"),
 		counter(AsideStarted, "Aside generations started", "purpose"),
 		counter(AsideFinished, "Aside generation outcomes", "purpose", "outcome"),
-		counter(DreamStarted, "Dream generations started"),
+		counter(DreamStarted, "Dream batches admitted"),
+		counter(DreamFinished, "Dream batch outcomes (timeout means the Dream generation deadline expired)", "outcome"),
+		counter(DreamNotes, "Dream candidate note outcomes", "outcome"),
+		counter(MemoryHits, "Memory summaries returned by lists and searches", "source"),
+		counter(MemoryReads, "Memory details returned by ID", "source"),
+		gauge(MemoryTraceAttribution, "Fraction of trace actions with recorded attribution", "field"),
 		counter(AsksSettled, "Ask rounds settled by state", "state"),
 		counter(LLMErrors, "Final LLM failures by class", "class"),
 		counter(LLMRetries, "LLM failures followed by retry backoff", "stage"),
 		counter(Errors, "Errors by component and kind", "component", "kind"),
 		counter(Compactions, "Compaction outcomes", "mode", "outcome"),
+		counter(CompactionStarted, "Compaction generations started", "mode"),
+		counter(CompactionGeneration, "Compaction generation outcomes", "mode", "outcome"),
+		counter(CompactionOutput, "Compaction response formats", "mode", "format"),
 		histogram(CompactionDuration, "Time spent in compaction calls", nil, "mode"),
 		counter(CompactionTokens, "Tokens used by compaction calls", "mode", "kind"),
 		cumulativeReadout(WakeDeliveries, "Wake message delivery attempts", "kind", "outcome"),
