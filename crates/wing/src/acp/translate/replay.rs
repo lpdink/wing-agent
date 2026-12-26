@@ -24,8 +24,6 @@
 //! `in_progress`（中断轮次的真实状态）。
 
 use crate::protocol::SessionSnapshot;
-use agent_client_protocol::schema::v1::ContentBlock;
-use agent_client_protocol::schema::v1::ContentChunk;
 use agent_client_protocol::schema::v1::SessionUpdate;
 
 use serde::Deserialize as _;
@@ -81,7 +79,7 @@ fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<Sess
         }
     };
     match message.role.as_str() {
-        "user" => user_chunk(&message.content),
+        "user" => super::user_chunk(&message.content),
         "assistant" => assistant_updates(cards, &message),
         "tool" => tool_updates(cards, &message),
         role => {
@@ -90,16 +88,6 @@ fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<Sess
             Vec::new()
         }
     }
-}
-
-/// user 消息 → `UserMessageChunk`（空内容不产帧，与实时文本映射同口径）。
-fn user_chunk(content: &str) -> Vec<SessionUpdate> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-    vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
-        ContentBlock::from(content.to_string()),
-    ))]
 }
 
 /// assistant 消息 → 思考块 + 文本块 + 逐个工具卡片（创建）。
@@ -157,6 +145,7 @@ fn fact_event_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::schema::v1::ContentBlock;
     use agent_client_protocol::schema::v1::Diff;
     use agent_client_protocol::schema::v1::ToolCallContent;
     use agent_client_protocol::schema::v1::ToolCallStatus;

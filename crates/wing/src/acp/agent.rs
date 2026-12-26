@@ -73,9 +73,9 @@ use super::model;
 use super::session::Attached;
 use super::session::HubError;
 use super::session::NewSessionParams;
-use super::session::SNAPSHOT_TIMEOUT;
 use super::session::SessionHub;
 use super::session::Turn;
+use super::session::send_update;
 use super::translate;
 use crate::protocol::WingEvent;
 
@@ -119,13 +119,27 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         responder: Responder<NewSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let hub = Arc::clone(&hub_new);
+                let pending = hub.pending_reply();
                 let defaults = Arc::clone(&defaults);
                 // `spawn` 自身要借用 `cx`，闭包里用的连接单独克隆一份。
                 let task_cx = cx.clone();
                 cx.spawn(async move {
                     match create_session(&hub, &defaults, request).await {
-                        Ok((session_id, response)) => {
-                            responder.respond(response)?;
+                        Ok((mut attached, response)) => {
+                            let session_id = response.session_id.clone();
+                            let mut pending_response = Some(responder);
+                            if let Err(error) = attached.start_live(&task_cx, || {
+                                pending_response
+                                    .take()
+                                    .expect("new response")
+                                    .respond(response)
+                            }) {
+                                attached.rollback(&hub).await;
+                                return match pending_response {
+                                    Some(responder) => responder.respond_with_error(error),
+                                    None => Err(error),
+                                };
+                            }
                             // 应答之后再补发命令列表：此刻客户端已认识该 sessionId，
                             // 通知不会落到「未知会话」上。
                             if let Some(update) = available_commands_update(&hub).await {
@@ -137,6 +151,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         }
                         Err(error) => responder.respond_with_error(error)?,
                     }
+                    drop(pending);
                     Ok(())
                 })?;
                 Ok(())
@@ -226,11 +241,13 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     )
                     .await;
                     match result {
-                        Ok(()) => {
+                        Ok(attached) => {
                             // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
                             let options = model_options(&hub, &session_key).await;
                             responder
                                 .respond(LoadSessionResponse::new().config_options(options))?;
+                            // 同会话 gate 持有至响应入队。
+                            drop(attached);
                         }
                         Err(error) => responder.respond_with_error(error)?,
                     }
@@ -263,11 +280,13 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     )
                     .await;
                     match result {
-                        Ok(()) => {
+                        Ok(attached) => {
                             // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
                             let options = model_options(&hub, &session_key).await;
                             responder
                                 .respond(ResumeSessionResponse::new().config_options(options))?;
+                            // 同会话 gate 持有至响应入队。
+                            drop(attached);
                         }
                         Err(error) => responder.respond_with_error(error)?,
                     }
@@ -307,8 +326,10 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                 let hub = Arc::clone(&hub_close);
                 let pending = hub.pending_reply();
                 cx.spawn(async move {
-                    hub.close_session(&request.session_id.to_string()).await;
-                    responder.respond(CloseSessionResponse::new())?;
+                    match hub.close_session(&request.session_id.to_string()).await {
+                        Ok(()) => responder.respond(CloseSessionResponse::new())?,
+                        Err(error) => responder.respond_with_error(hub_error(error))?,
+                    }
                     drop(pending);
                     Ok(())
                 })?;
@@ -334,7 +355,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
             tokio::select! {
                 () = cx.incoming_closed() => Ok(()),
                 () = hub.closed() => Err(Error::internal_error()
-                    .data("gateway connection lost; wing acp is exiting")),
+                    .data("session event stream unavailable; wing acp is exiting")),
             }
         })
         .await
@@ -406,21 +427,21 @@ fn agent_capabilities() -> AgentCapabilities {
 // session/new
 // ============================================================
 
-/// 建 ACP 会话：校验 cwd → 建 wing 会话 → 返回（sessionId, 应答）。
+/// 建 ACP 会话：校验 cwd → 建 wing 会话 → 返回挂载句柄与应答。
 ///
 /// 命令列表由调用方在应答之后补发（见 handler）。
 async fn create_session(
     hub: &Arc<SessionHub>,
     defaults: &SessionDefaults,
     request: NewSessionRequest,
-) -> Result<(SessionId, NewSessionResponse), Error> {
+) -> Result<(Attached, NewSessionResponse), Error> {
     let cwd = validate_cwd(&request.cwd)?;
     log_ignored_request_fields(
         request.mcp_servers.len(),
         request.additional_directories.len(),
     );
 
-    let session_id = hub
+    let attached = hub
         .new_session(NewSessionParams {
             workspace: cwd,
             template: defaults.template.clone(),
@@ -429,12 +450,13 @@ async fn create_session(
         .await
         .map_err(hub_error)?;
 
-    tracing::info!(session_id = %session_id, "acp: session created");
+    let session_id = attached.session_id();
+    tracing::info!(session_id, "acp: session created");
     // 模型 config options（id=model / category=model / select，值 = 纯 model_id）。
-    let options = model_options(hub, &session_id).await;
+    let options = model_options(hub, session_id).await;
     let session_id = SessionId::new(session_id);
     Ok((
-        session_id.clone(),
+        attached,
         NewSessionResponse::new(session_id).config_options(options),
     ))
 }
@@ -643,32 +665,19 @@ enum HistoryReplay {
     Skip,
 }
 
-/// `session/load` / `session/resume` 的共同流程（帧序见 `session.rs::attach_session`）：
-///
-/// 1. `POST /api/session/resume`：校验会话存在（404 → invalid params）+ 水合进网关内存；
-/// 2. `hub.attach_session`：入表 + 取 gate + **arm 事件接收端**（必须早于订阅）；
-/// 3. `hub.subscribe_session`：订阅；网关随即推一份 `sync_session` 快照；
-/// 4. （load）读快照 → 逐条回放投影；
-/// 5. 标题 / 用量 / 命令（`GET /api/session/info` + `/api/commands`）；
-/// 6. disarm（drop [`Attached`]）→ 调用方回响应（**回放完成前不响应**）。
+/// load 在响应前完成历史回放，resume 只订阅增量。
 async fn restore_session(
     hub: &Arc<SessionHub>,
     cx: &ConnectionTo<Client>,
     session_id: SessionId,
     cwd: &std::path::Path,
     replay: HistoryReplay,
-) -> Result<(), Error> {
+) -> Result<Attached, Error> {
     let key = session_id.to_string();
-    let mut attached = attach_existing(hub, &key, cwd).await?;
-
-    if replay == HistoryReplay::Load {
-        let snapshot = attached
-            .read_snapshot(SNAPSHOT_TIMEOUT)
-            .await
-            .map_err(hub_error)?;
-        for update in attached.replay_updates(&snapshot) {
-            send_update(cx, &session_id, update)?;
-        }
+    let mut attached = attach_existing(hub, &key, cwd, replay).await?;
+    if let Err(error) = attached.start_live(cx, || Ok(())) {
+        attached.rollback(hub).await;
+        return Err(error);
     }
 
     for update in session_facts(hub, &key).await {
@@ -682,9 +691,7 @@ async fn restore_session(
         )?;
     }
 
-    // 卸载：回到空闲语义（事件丢弃，下一个 prompt 自己再 arm）。
-    drop(attached);
-    Ok(())
+    Ok(attached)
 }
 
 /// resume（校验 + 水合）→ 挂载（arm + subscribe）；返回挂载句柄（持有 gate 与事件接收端）。
@@ -696,6 +703,7 @@ async fn attach_existing(
     hub: &Arc<SessionHub>,
     session_id: &str,
     cwd: &std::path::Path,
+    replay: HistoryReplay,
 ) -> Result<Attached, Error> {
     let resumed = hub.http.resume_session(session_id).await.map_err(|err| {
         if err.is_session_archived() {
@@ -726,7 +734,7 @@ async fn attach_existing(
     }
 
     let attached = hub
-        .attach_and_subscribe(session_id)
+        .attach_and_subscribe(session_id, replay == HistoryReplay::Load)
         .await
         .map_err(hub_error)?;
     Ok(attached)
@@ -753,19 +761,6 @@ async fn session_facts(hub: &Arc<SessionHub>, session_id: &str) -> Vec<SessionUp
     }
 }
 
-/// 发一条 `session/update` 通知（失败记 warn 后继续向上抛：连接坏掉时调用方收口）。
-fn send_update(
-    cx: &ConnectionTo<Client>,
-    session_id: &SessionId,
-    update: SessionUpdate,
-) -> Result<(), Error> {
-    cx.send_notification(SessionNotification::new(session_id.clone(), update))
-        .map_err(|err| {
-            tracing::warn!(error = %err, "acp: failed to send session/update");
-            err
-        })
-}
-
 /// 记录本构建不桥接的请求字段（MCP / 额外工作目录）：明确记日志，别让客户端以为生效了。
 fn log_ignored_request_fields(mcp_servers: usize, additional_directories: usize) {
     if mcp_servers > 0 {
@@ -790,13 +785,13 @@ fn log_ignored_request_fields(mcp_servers: usize, additional_directories: usize)
 enum AskReply {
     /// 需要回写这个答案（`None` = 事件不可应答，只记日志）。
     Write(Option<ask::AskOutcome>),
-    /// 本会话已请求取消：不回写（feedback waiter 已被 interrupt 清除）。
+    /// 已由外端作答、取消或收到终态，不回写。
     Abandoned,
 }
 
 /// 驱动一轮 prompt，直到终态（或错误）。
 ///
-/// 事件流：`turn.next_event()` → [`Turn::updates_for`] 翻译 → `session/update` 通知；
+/// 展示帧由会话分流器推送，`turn.next_event()` 只接收本地交互与终态。
 /// `turn_end` 判定终态（`turn_result` / `interrupted` / `error`）。
 async fn run_turn(
     hub: &Arc<SessionHub>,
@@ -811,24 +806,20 @@ async fn run_turn(
         .map_err(hub_error)?;
 
     loop {
-        let Some(event) = turn.next_event().await else {
-            // 事件流终止（WS 断开 / hub 收尾）：报可诊断的错误，让客户端看到原因。
-            return Err(
-                Error::internal_error().data("gateway event stream ended before the turn finished")
-            );
-        };
+        let event = turn.next_event(hub).await.map_err(hub_error)?;
+        if matches!(event, WingEvent::TurnStarted { .. }) {
+            // 被打断的轮次没有 turn_result，后继 worker 已经开始新轮次。
+            return Ok(PromptResponse::new(StopReason::Cancelled));
+        }
 
         // Ask 事件：elicitation 表单（或逐题 permission，见 `ask`）；答案经 WS `ClientRequest` 定向 resolve
         // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时
         // 等事件流终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。
         if let WingEvent::Ask { tool_call_id, .. } = &event {
-            // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**——取消让事件循环
-            // 立即恢复消费 `interrupted`，即使客户端仍开着权限卡或表单，`session/prompt` 也以 `cancelled` 收口。
             let reply = tokio::select! {
-                // `biased` + 取消臂在前：取消已置位时优先走取消路——取消后丢弃应答永远
-                // 安全（轮次本来要以 `cancelled` 收口），随机挑臂没有语义收益。
+                // 优先处理网关已结算或取消的 Ask，避免回写迟到的答复。
                 biased;
-                () = turn.cancel_requested() => AskReply::Abandoned,
+                ended = turn.ask_ended(tool_call_id) => { ended.map_err(hub_error)?; AskReply::Abandoned },
                 outcome = ask::resolve(hub, cx, &session_id, &event) => AskReply::Write(outcome),
                 () = hub.stream_dead() => {
                     tracing::warn!(
@@ -858,36 +849,14 @@ async fn run_turn(
                 AskReply::Abandoned => tracing::debug!(
                     session_id = %session_key,
                     tool_call_id = %tool_call_id,
-                    "acp: ask abandoned after cancel; the turn will close as cancelled"
+                    "acp: ask settled elsewhere or cancelled"
                 ),
             }
-        }
-
-        for update in turn.updates_for(&event) {
-            cx.send_notification(SessionNotification::new(session_id.clone(), update))
-                .map_err(|err| {
-                    tracing::warn!(error = %err, "acp: failed to send session/update");
-                    err
-                })?;
         }
 
         let Some(end) = translate::turn_end(&event) else {
             continue;
         };
-
-        // 终态之后、把 gate 还回去之前，先把**本轮尾帧**消化掉：后端的异常帧序是
-        // `turn_result → error → done`，只消费第一个终态的话，那条 `error` 会被下一个
-        // 排队 prompt 当成自己的终态（见 `Turn::drain_trailing`）。
-        for trailing in turn.drain_trailing().await {
-            for update in turn.updates_for(&trailing) {
-                cx.send_notification(SessionNotification::new(session_id.clone(), update))
-                    .map_err(|err| {
-                        tracing::warn!(error = %err, "acp: failed to send session/update");
-                        err
-                    })?;
-            }
-        }
-
         return match end {
             translate::TurnEnd::EndTurn => Ok(PromptResponse::new(StopReason::EndTurn)),
             translate::TurnEnd::Cancelled => Ok(PromptResponse::new(StopReason::Cancelled)),
