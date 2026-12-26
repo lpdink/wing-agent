@@ -129,11 +129,11 @@ func (d Dependencies) resolveTurn(ctx context.Context, current *session.Turn) (t
 		return turn.Binding{}, err
 	}
 	binding := d.turnBinding(current.SessionID(), execution)
-	binding.Tools = binding.Tools.WithMemoryNotices(func(message string) {
+	binding.Invocation.EmitMemoryNotice = func(message string) {
 		if err := current.Emit(ctx, "notice", map[string]any{"level": "warning", "message": message}); err != nil && ctx.Err() == nil {
 			d.Logger.WarnContext(ctx, "publish memory tool notice", "error", err)
 		}
-	})
+	}
 	binding.Invocation.EmitDiff = func(diff tools.Diff) {
 		if err := current.Emit(ctx, "diff_content", diff); err != nil && ctx.Err() == nil {
 			d.Logger.ErrorContext(ctx, "publish tool diff", "error", err)
