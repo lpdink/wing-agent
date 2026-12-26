@@ -83,7 +83,6 @@ type Service struct {
 	loaded          map[string]*Session
 	reservations    map[string]chan struct{}
 	admissionClosed chan struct{}
-	closing         bool
 }
 
 // CreateOptions carries the initial session options and explicit overrides.
@@ -614,28 +613,26 @@ func (s *Service) Interrupt(ctx context.Context, id string) error {
 
 func (s *Service) Close(ctx context.Context) error {
 	s.mu.Lock()
-	if !s.closing {
-		s.closing = true
+	if !s.isClosing() {
 		close(s.admissionClosed)
 	}
-	owners := slices.Collect(maps.Values(s.loaded))
-	operations := slices.Collect(maps.Values(s.reservations))
+	owners := slices.AppendSeq(make([]*Session, 0, len(s.loaded)), maps.Values(s.loaded))
+	operations := slices.AppendSeq(make([]chan struct{}, 0, len(s.reservations)), maps.Values(s.reservations))
 	s.mu.Unlock()
-	var results []error
-	settled := make(chan error, len(owners))
+
+	// A blocked commit must not delay cancellation of other owners.
 	for _, owner := range owners {
-		go func() { settled <- owner.Close(ctx) }()
+		owner.stop()
 	}
-	for range owners {
-		if err := <-settled; err != nil {
+	var results []error
+	for _, owner := range owners {
+		if err := waitClosed(ctx, owner.done); err != nil {
 			results = append(results, err)
 		}
 	}
 	for _, pending := range operations {
-		select {
-		case <-pending:
-		case <-ctx.Done():
-			return errors.Join(append(results, ctx.Err())...)
+		if err := waitClosed(ctx, pending); err != nil {
+			return errors.Join(append(results, err)...)
 		}
 	}
 	return errors.Join(results...)

@@ -139,7 +139,7 @@ func (st *state) publishRequired(event Event) error {
 		st.publish(event)
 		return nil
 	}
-	if st.writing {
+	if st.writeDone != nil {
 		return errCommitInFlight
 	}
 	events := []Event{stampEvent(event)}

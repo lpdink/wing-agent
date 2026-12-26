@@ -136,7 +136,6 @@ type state struct {
 	toolTimings              map[string]ToolTiming
 	interrupted              [][]string
 	startedAt                *time.Time
-	writing                  bool
 	closing                  bool
 }
 
@@ -406,7 +405,7 @@ func (st *state) stagePublication(events []Event) []Event {
 	st.lastActive = time.Now()
 	prepared := make([]Event, 0, len(events))
 	for _, event := range events {
-		if st.writing && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
+		if st.writeDone != nil && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
 			st.deferred = append(st.deferred, event)
 			continue
 		}
@@ -612,11 +611,15 @@ func (s *Session) waitTurnInterrupt(ctx context.Context, settled <-chan struct{}
 	}
 }
 
-// Close waits for outstanding work to settle and stops the owner.
+// Close stops the owner and waits for outstanding work to settle.
 func (s *Session) Close(ctx context.Context) error {
 	s.stop()
+	return waitClosed(ctx, s.done)
+}
+
+func waitClosed(ctx context.Context, done <-chan struct{}) error {
 	select {
-	case <-s.done:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

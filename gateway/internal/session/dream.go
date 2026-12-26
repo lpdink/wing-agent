@@ -73,7 +73,7 @@ func (st *state) dreamDelay() time.Duration {
 
 func (st *state) dreamEligible() bool {
 	return st.dreamDelay() > 0 && !st.dream.idleSince.IsZero() && st.dream.Eligible() &&
-		!st.closing && st.replacing == nil && st.active == nil && st.compact == nil && !st.writing &&
+		!st.closing && st.replacing == nil && st.active == nil && st.compact == nil && st.writeDone == nil &&
 		len(st.inbox.queued) == 0 && st.managed.binding.pendingPublication == nil
 }
 

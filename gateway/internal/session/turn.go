@@ -71,7 +71,7 @@ func (t *Turn) Steer(ctx context.Context) (bool, error) {
 		if st.active != t {
 			return nil, ErrStaleTurn
 		}
-		if len(st.inbox.preparing) != 0 || st.writing {
+		if len(st.inbox.preparing) != 0 || st.writeDone != nil {
 			return nil, errCommitInFlight
 		}
 		// An interrupted turn stays active while new inputs queue for its successor.
@@ -150,7 +150,7 @@ func (t *Turn) append(
 	var plan conversation.HistoryPlan
 	var pending *conversation.PendingCompact
 	err := t.update(ctx, func(st *state) error {
-		if st.writing {
+		if st.writeDone != nil {
 			return errCommitInFlight
 		}
 		if err := ctx.Err(); err != nil {
@@ -187,7 +187,6 @@ func (t *Turn) append(
 				messages[index] = *node.Message
 			}
 		}
-		st.writing = true
 		st.writeDone = make(chan struct{})
 		return nil
 	})
@@ -205,7 +204,6 @@ func (t *Turn) append(
 		appendErr = t.session.journal.Append(settlement, messages)
 	}
 	return t.update(settlement, func(st *state) error {
-		st.writing = false
 		close(st.writeDone)
 		st.writeDone = nil
 		if appendErr == nil {
