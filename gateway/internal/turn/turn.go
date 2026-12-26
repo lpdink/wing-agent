@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -28,6 +29,7 @@ type Binding struct {
 	Declarations    []conversation.ToolDeclaration
 	Tools           tools.Snapshot
 	Invocation      tools.Invocation
+	Logger          *slog.Logger
 	Media           provider.MediaAccess
 	MediaPolicy     *media.Policy
 	Limits          *conversation.CompactLimits
