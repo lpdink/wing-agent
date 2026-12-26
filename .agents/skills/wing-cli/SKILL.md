@@ -24,12 +24,14 @@ tags: [cli, orchestration, reference, wake, headless]
 
 1. 在直属派发者的 agent shell 中进入目标工作树，保留自动注入的 `WING_SESSION_ID`。新建会话的 `parent_session_id` 记录血缘，`wing run` 另行默认登记子级 `done,ask` 到调用者。`-r` 续派沿用原血缘，只有原直属上级负责续派。
 2. 读 `wing run --json` 的 `session_id`、`started_at`、`workspace`、`tools`、`parent_session_id` 和 `notify`。检查 `notify.target_session_id` 与 `notify.on_events`。如果出现 `notify_off`，消息仍可能已送达。外部 shell 启动根任务没有父级属于正常情况，回答 ask 沿用原登记。普通派发缺失通知必须显式记录并核查，用长等和任务树确认进展，不重复创建。
-3. 团队内保持默认通知，不用 `--no-notify`、`--notify-to` 或自定义事件覆盖。子级只提交产物和最终答复。禁止向上级、祖先或同级主动发送消息、执行 `wing run -r` 回报、使用 `wing wake`、`wing watch`、自建订阅或其他旁路唤醒。防环可能只拒绝通知登记，消息仍会发出。
-4. `ask` 即时通知。`done` 等整支静息才投递。对同一来源、目标和事件重复登记会刷新订阅。按 SID、轮次时间和交付物核对迟到或重复回执，不能据此重复开工。
+3. 团队内保持默认通知，不用 `--no-notify`、`--notify-to` 或自定义事件覆盖。子级只提交产物和最终答复。禁止向上级、祖先或同级主动发送消息、执行 `wing run -r` 回报、用 `wing wake` 或 `wing watch` 登记唤醒、另建订阅或走其他旁路。防环可能只拒绝通知登记，消息仍会发出。
+4. `ask` 即时入队。`done` 沿有效的 done 订阅判断静息，未登记成功的后代不在这条通知链上。对同一来源、目标和事件重复登记会刷新订阅。按 SID、轮次时间和交付物核对迟到或重复回执，不能据此重复开工。
 
 ## 长等与收口
 
 派发完且没有其他独立决策时，立即 `wing wait <直属 SID...> --timeout 1800 --json`，Bash 工具超时至少 1900 秒。不要 sleep 或短轮询。退出码 1 也可能有有效结果，保留退出码，逐条读 `results[]`，没有有效 JSON 先排查 CLI 与网关。
+
+批量 `wait` 等所有 SID 返回或超时才输出。Ask 入队后，派发者要等当前工具返回才能处理。无人值守且不提问的步骤可批量长等。有时效要求的 Ask 则单独长等该 SID，其他工作继续后台运行。多个需要及时回答的步骤分波派发，避免被同一批工具调用挡住。
 
 | 返回 | 动作 |
 |---|---|
@@ -39,7 +41,7 @@ tags: [cli, orchestration, reference, wake, headless]
 | `status=gone` 或 `subtype=not_found` | 核对 `wing ps --all --json`、会话存档和实际错误。首次探测 404 也可能是 `subtype=error`。按需 `wing resume`，归档恢复须在授权范围内 |
 | 其他结果 | 核对 `is_error`、`subtype`、`result` 和实际交付物。`idle` 或 `inactive` 也可能是执行失败 |
 
-`wait` 可由本轮 WS 的 TurnResult 或状态快照返回，不能证明后代全部结束。快照中的 `last_turn_end` 是本地时间，若早于本次派发或时间无法区分，核对 `wing tail` 与交付物。被中断可能只剩上轮结果，从未收口时甚至可能返回默认 success。结合默认 done、直属后代状态和本轮证据确认完成，检查遗留后台进程。等待和通知都不代替验收。
+`wait` 可由本轮 WS 的 TurnResult 或状态快照返回，不能证明后代全部结束。快照中的 `last_turn_end` 是本地时间，若早于本次派发或时间无法区分，核对 `wing tail` 与交付物。被中断可能只剩上轮结果，从未收口时甚至可能返回默认 success。结合默认 done、直属后代状态和本轮证据确认完成，检查遗留后台进程。已有收口却缺少预期通知时，用 `wing watch --list --all --json` 按通知 ID 只读核查投递，结合 `wing ps --all --json` 的血缘与台账核实后代。登记或投递失败必须报告，证据不足标记阻塞，不对 idle 反复 wait 或补发唤醒。
 
 ## 回答 ask
 
@@ -57,10 +59,11 @@ wing run -r <sid> --tool-call-id <id> -p "<header>: <answer>"   # 每题一行�
 
 ## 编排的最小形状
 
-在已设置 `WORKTREE`、`TASK`、`PROMPT`（任务书绝对路径）的直属派发者 shell 执行，保留完整回执。核对回执后再用其中的 SID 长等。
+先用 `wing tools` 核对角色所需的工具。在已设置 `WORKTREE`、`TASK`、`PROMPT`（任务书绝对路径）的直属派发者 shell 执行，保留完整回执。核对回执后再用其中的 SID 长等。
 
 ```sh
-cd "$WORKTREE" && wing run --json --tag "task=$TASK" --tag executor -p "$(cat "$PROMPT")"
+cd "$WORKTREE" && prompt=$(cat "$PROMPT") && test -n "$prompt" &&
+  wing run --json --tools "Bash,Read,Write,Edit" --tag "task=$TASK" --tag executor -p "$prompt"
 ```
 
 跨组用 [wing-manager](../wing-manager/SKILL.md)，单组多步骤用 [wing-scheduler](../wing-scheduler/SKILL.md)，独立双审用 [wing-review](../wing-review/SKILL.md)。
