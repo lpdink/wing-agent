@@ -9,7 +9,7 @@ mod blocking;
 
 use std::{
     collections::{HashSet, VecDeque},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -250,7 +250,12 @@ impl HistoryLog for Disk {
         tokio::task::spawn_blocking(move || {
             let mut staged =
                 tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(io_error)?;
-            serde_json::to_writer(&mut staged, &data).unwrap();
+            {
+                let mut writer = BufWriter::new(staged.as_file_mut());
+                serde_json::to_writer(&mut writer, &data)
+                    .map_err(|error| io_error(error.into()))?;
+                writer.flush().map_err(io_error)?;
+            }
             staged.as_file().sync_all().map_err(io_error)?;
             staged
                 .persist(path)
