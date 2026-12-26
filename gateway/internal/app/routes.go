@@ -42,6 +42,7 @@ func (a *App) register(router *httpapi.Router) {
 	router.HandleFunc(http.MethodGet, "/api/commands", a.listCommands)
 	router.HandleFunc(http.MethodGet, "/api/models", a.listModels)
 	router.HandleFunc(http.MethodGet, "/api/agents", a.listAgents)
+	router.HandleFunc(http.MethodPost, "/api/agent/resolve", a.resolveAgent)
 	router.HandleFunc(http.MethodGet, "/api/tools", a.listTools)
 }
 
@@ -72,13 +73,19 @@ func (a *App) getSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *App) settingsStatus(w http.ResponseWriter, _ *http.Request) {
-	doc, setup := a.readSettings()
+	current := a.state.Load()
+	fingerprint, problems, err := a.docs.Status()
+	if err != nil {
+		problems = []settings.Problem{{Kind: settings.InvalidValue, Message: err.Error()}}
+	}
+	problems = settings.MergeProblems(problems, current.problems)
+	setup := current.policy.Setup
 	httpapi.WriteJSON(w, http.StatusOK, struct {
 		Valid       bool               `json:"valid"`
 		Setup       bool               `json:"setup_mode"`
 		Problems    []settings.Problem `json:"problems"`
 		Fingerprint string             `json:"fingerprint"`
-	}{!setup && len(doc.Problems) == 0, setup, doc.Problems, doc.Fingerprint})
+	}{!setup && len(problems) == 0, setup, problems, fingerprint})
 }
 
 func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {

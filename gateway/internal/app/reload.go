@@ -41,7 +41,12 @@ func (r *reloadResult) add(name, detail string, err error) bool {
 
 func setupFailure(result reloadResult) settings.Problem {
 	last := result.Results[len(result.Results)-1]
-	return settings.Problem{Kind: settings.InvalidValue, Message: "配置合法但运行时装配失败：" + last.Name + ": " + *last.Detail}
+	detail := "failed"
+	if last.Detail != nil {
+		detail = *last.Detail
+	}
+	hint := "检查运行环境（日志目录写权限 / hooks / store 路径）后重启；配置文件本身没有内容问题"
+	return settings.Problem{Kind: settings.InvalidValue, Message: "配置合法但运行时装配失败：" + last.Name + ": " + detail, Hint: &hint}
 }
 
 func (a *App) enterOperational(config *settings.Config) reloadResult {

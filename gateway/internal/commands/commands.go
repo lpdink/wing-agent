@@ -25,44 +25,72 @@ type Diagnostic struct {
 	Message string
 }
 
-// Registry is an immutable registration snapshot. Registering a name or alias
-// again changes its binding while retaining the order of the original key.
+// Registry is an immutable registration snapshot.
 type Registry struct {
 	byName map[string]Command
-	order  []string
+	order  []Command
 }
 
 // Load reads command metadata from each path pattern in declaration order.
 // Per-file errors produce diagnostics. A pattern error returns an empty registry.
 func Load(cwd string, patterns []string) (*Registry, []Diagnostic, error) {
-	registry := &Registry{byName: make(map[string]Command)}
+	var definitions []Command
 	var diagnostics []Diagnostic
 	for _, pattern := range patterns {
 		paths, err := resourcepath.Match(cwd, pattern, true)
 		if err != nil {
 			return &Registry{}, diagnostics, err
 		}
+		slices.Sort(paths)
 		for _, path := range paths {
 			command, diagnostic := loadCommand(path)
 			if diagnostic != "" {
 				diagnostics = append(diagnostics, Diagnostic{Path: path, Message: diagnostic})
 			}
 			if command != nil {
-				registry.register(*command)
+				definitions = append(definitions, *command)
 			}
 		}
 	}
-	return registry, diagnostics, nil
+	return newRegistry(definitions), diagnostics, nil
 }
 
-func (r *Registry) register(command Command) {
-	keys := append([]string{command.Name}, command.Aliases...)
-	for _, key := range keys {
-		if _, exists := r.byName[key]; !exists {
-			r.order = append(r.order, key)
-		}
-		r.byName[key] = command
+func newRegistry(definitions []Command) *Registry {
+	primary := make(map[string]int, len(definitions))
+	for index, command := range definitions {
+		primary[command.Name] = index
 	}
+	aliases := make(map[string]int)
+	for index, command := range definitions {
+		if primary[command.Name] != index {
+			continue
+		}
+		for _, alias := range command.Aliases {
+			if _, exists := primary[alias]; !exists {
+				aliases[alias] = index
+			}
+		}
+	}
+	registry := &Registry{byName: make(map[string]Command, len(primary)+len(aliases))}
+	for index, command := range definitions {
+		if primary[command.Name] != index {
+			continue
+		}
+		declared := command.Aliases
+		command.Aliases = []string{}
+		for _, alias := range declared {
+			if owner, exists := aliases[alias]; exists && owner == index {
+				command.Aliases = append(command.Aliases, alias)
+				delete(aliases, alias)
+			}
+		}
+		registry.order = append(registry.order, command)
+		registry.byName[command.Name] = command
+		for _, alias := range command.Aliases {
+			registry.byName[alias] = command
+		}
+	}
+	return registry
 }
 
 func (r *Registry) List() []Command {
@@ -70,14 +98,9 @@ func (r *Registry) List() []Command {
 	if r == nil {
 		return commands
 	}
-	seen := make(map[string]bool)
-	for _, key := range r.order {
-		command := r.byName[key]
-		if !seen[command.Name] {
-			seen[command.Name] = true
-			command.Aliases = slices.Clone(command.Aliases)
-			commands = append(commands, command)
-		}
+	for _, command := range r.order {
+		command.Aliases = slices.Clone(command.Aliases)
+		commands = append(commands, command)
 	}
 	return commands
 }

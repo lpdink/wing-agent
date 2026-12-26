@@ -68,8 +68,12 @@ func TestAliasesAndFailedReload(t *testing.T) {
 		t.Fatalf("load failed: %v, %v", diagnostics, err)
 	}
 	list := registry.List()
-	if len(list) != 2 || list[0].Name != "second" || list[1].Name != "plan" {
-		t.Fatalf("duplicate aliases list = %+v", list)
+	if len(list) != 2 || list[0].Name != "plan" || list[1].Name != "second" ||
+		!slices.Equal(list[0].Aliases, []string{"first"}) || !slices.Equal(list[1].Aliases, []string{"alias"}) {
+		t.Fatalf("effective aliases list = %+v", list)
+	}
+	if text, err := registry.ExpandInput("/plan"); err != nil || text != "first" {
+		t.Fatalf("primary command expansion = %q, %v", text, err)
 	}
 	if text, err := registry.ExpandInput("/alias"); err != nil || text != "second" {
 		t.Fatalf("alias expansion = %q, %v", text, err)
