@@ -3,9 +3,6 @@
 //! 装置（假网关 /
 //! 客户端 / 临时 WING_HOME）见 [`acp_harness`]。纪律：不联网、不碰用户网关与 `~/.wing`，
 //! 端口临时分配，每测试独立进程。
-//!
-//! 十二个测试 = 清单七组（list / load+resume / close 各自成函数，便于失败定位）+ 两个
-//! 回归（冷启动 stdout 清洁、取消后迟到应答不回写）。
 
 #![allow(clippy::print_stderr)] // harness 的调试回调（WING_ACP_E2E_TRACE=1）写 stderr
 
@@ -82,6 +79,32 @@ use agent_client_protocol::schema::v1::ToolCallUpdate;
 use agent_client_protocol::schema::v1::ToolKind;
 use serde_json::Value;
 use serde_json::json;
+
+fn request_event(sid: &str, request: &str, event: Value) -> Value {
+    let mut frame = wing_event(sid, event);
+    frame["request_id"] = json!(request);
+    frame
+}
+
+fn committed(ids: &[&str], content: &str) -> Value {
+    json!({"type": "user_message_committed", "origin_request_ids": ids,
+        "message_uuid": format!("msg-{}", ids[0]), "content": content, "media": []})
+}
+
+/// 网关把本轮首条输入的 request_id 传给整轮事件，工具应答另有自己的 id。
+fn commit_prompt<'a>(
+    gw: &FakeGateway,
+    sid: &'a str,
+    inbound: &'a Value,
+) -> impl Fn(Value) -> Value + 'a {
+    let id = inbound["request_id"].as_str().unwrap();
+    let local = move |event| request_event(sid, id, event);
+    gw.push(local(committed(
+        &[id],
+        inbound["content"].as_str().unwrap(),
+    )));
+    local
+}
 
 /// 场景开始：initialize（默认能力 = terminal；`elicitation` 决定是否广告表单能力）。
 async fn initialize(
@@ -275,6 +298,7 @@ async fn prompt_streams_in_order_and_reports_end_turn() {
                     frame["session_id"] == sid.as_str() && frame["content"] == "改一下这个文件"
                 })
                 .await;
+            let local = commit_prompt(&gw, &sid, &inbound);
             assert!(
                 inbound.get("tool_call_id").is_none(),
                 "普通 prompt 不带 tool_call_id：{inbound}"
@@ -294,7 +318,7 @@ async fn prompt_streams_in_order_and_reports_end_turn() {
                 done(),
             ];
             for frame in frames {
-                gw.push(wing_event(&sid, frame));
+                gw.push(local(frame));
             }
             let response = prompt.await.expect("prompt 任务被取消")?;
             assert_eq!(response.stop_reason, StopReason::EndTurn);
@@ -411,10 +435,12 @@ async fn cancel_interrupts_the_gateway_and_reports_cancelled() {
             let sid = new.session_id.to_string();
 
             let prompt = spawn_prompt(&connection, new.session_id.clone(), "跑一个长任务")?;
-            gw.wait_ws_inbound("prompt 上行帧", |frame| {
-                frame["session_id"] == sid.as_str() && frame["content"] == "跑一个长任务"
-            })
-            .await;
+            let inbound = gw
+                .wait_ws_inbound("prompt 上行帧", |frame| {
+                    frame["session_id"] == sid.as_str() && frame["content"] == "跑一个长任务"
+                })
+                .await;
+            let local = commit_prompt(&gw, &sid, &inbound);
 
             // 轮次在途：cancel 必须变成网关侧的 interrupt。
             connection.send_notification(CancelNotification::new(new.session_id.clone()))?;
@@ -427,7 +453,7 @@ async fn cancel_interrupts_the_gateway_and_reports_cancelled() {
             );
 
             // 网关广播 interrupted → 轮次以 stopReason: cancelled 收口。
-            gw.push(wing_event(&sid, interrupted()));
+            gw.push(local(interrupted()));
             let response = prompt.await.expect("prompt 任务被取消")?;
             assert_eq!(response.stop_reason, StopReason::Cancelled);
             Ok(())
@@ -491,25 +517,25 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
                 ),
             ] {
                 let prompt = spawn_prompt(&connection, new.session_id.clone(), command)?;
-                gw.wait_ws_inbound("prompt 上行帧", |frame| {
-                    frame["session_id"] == sid.as_str() && frame["content"] == command
-                })
-                .await;
+                let inbound = gw
+                    .wait_ws_inbound("prompt 上行帧", |frame| {
+                        frame["session_id"] == sid.as_str() && frame["content"] == command
+                    })
+                    .await;
+                let local = commit_prompt(&gw, &sid, &inbound);
 
                 // 真实帧序：工具卡片先建（title = 命令首行），再发 ask。
-                gw.push(wing_event(
-                    &sid,
-                    tool_call(tool_call_id, "Bash", json!({"command": command})),
-                ));
-                gw.push(wing_event(
-                    &sid,
-                    single_choice_ask(
-                        tool_call_id,
-                        "Bash",
-                        &format!("Allow running: {command}?"),
-                        &["y", "yolo", "n"],
-                    ),
-                ));
+                gw.push(local(tool_call(
+                    tool_call_id,
+                    "Bash",
+                    json!({"command": command}),
+                )));
+                gw.push(local(single_choice_ask(
+                    tool_call_id,
+                    "Bash",
+                    &format!("Allow running: {command}?"),
+                    &["y", "yolo", "n"],
+                )));
 
                 // 权限卡片：逐题 id + 保留 optionId（label 原样展示）+ Skip。
                 let request = rec.wait_permission("permission 请求", turn).await;
@@ -538,24 +564,18 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
                 assert_eq!(answer["session_id"], sid.as_str());
 
                 if turn == 1 {
-                    let mut rejection = wing_event(
-                        &sid,
-                        json!({
-                            "type": "error",
-                            "status_code": 400,
-                            "error_code": "feedback_waiter_inactive",
-                            "message": "no active feedback waiter for this tool_call_id",
-                        }),
-                    );
+                    let mut rejection = local(json!({
+                        "type": "error",
+                        "status_code": 400,
+                        "error_code": "feedback_waiter_inactive",
+                        "message": "no active feedback waiter for this tool_call_id",
+                    }));
                     rejection["request_id"] = answer["request_id"].clone();
                     gw.push(rejection);
                 }
-                gw.push(wing_event(
-                    &sid,
-                    tool_call_result(tool_call_id, "Bash", "ok", true),
-                ));
-                gw.push(wing_event(&sid, turn_result()));
-                gw.push(wing_event(&sid, done()));
+                gw.push(local(tool_call_result(tool_call_id, "Bash", "ok", true)));
+                gw.push(local(turn_result()));
+                gw.push(local(done()));
                 let response = prompt.await.expect("prompt 任务被取消")?;
                 assert_eq!(response.stop_reason, StopReason::EndTurn, "第 {turn} 轮");
 
@@ -644,12 +664,13 @@ async fn questions_ask_maps_to_elicitation_form() {
             let sid = new.session_id.to_string();
 
             let prompt = spawn_prompt(&connection, new.session_id.clone(), "帮我确认几个问题")?;
-            gw.wait_ws_inbound("prompt 上行帧", |frame| {
+            let inbound = gw.wait_ws_inbound("prompt 上行帧", |frame| {
                 frame["session_id"] == sid.as_str()
             })
             .await;
-            gw.push(wing_event(&sid, tool_call("tc-ask", "AskUserQuestion", json!({}))));
-            gw.push(wing_event(&sid, questions_ask("tc-ask", questions)));
+            let local = commit_prompt(&gw, &sid, &inbound);
+            gw.push(local(tool_call("tc-ask", "AskUserQuestion", json!({}))));
+            gw.push(local(questions_ask("tc-ask", questions)));
 
             // 表单请求：scope 带 toolCallId，schema 每题一个 property。
             let request = rec.wait_elicitation("elicitation 请求", 1).await;
@@ -684,8 +705,8 @@ async fn questions_ask_maps_to_elicitation_form() {
                 "Fruit: banana\nTags: urgent, later\nq3: (user did not answer)"
             );
 
-            gw.push(wing_event(&sid, turn_result()));
-            gw.push(wing_event(&sid, done()));
+            gw.push(local(turn_result()));
+            gw.push(local(done()));
             let response = prompt.await.expect("prompt 任务被取消")?;
             assert_eq!(response.stop_reason, StopReason::EndTurn);
             assert!(
@@ -701,11 +722,12 @@ async fn questions_ask_maps_to_elicitation_form() {
                 },
             ]);
             let prompt = spawn_prompt(&connection, new.session_id.clone(), "再问一次")?;
-            gw.wait_ws_inbound("prompt 上行帧", |frame| {
+            let inbound = gw.wait_ws_inbound("prompt 上行帧", |frame| {
                 frame["content"] == "再问一次"
             })
             .await;
-            gw.push(wing_event(&sid, questions_ask("tc-ask-2", single.clone())));
+            let local = commit_prompt(&gw, &sid, &inbound);
+            gw.push(local(questions_ask("tc-ask-2", single.clone())));
             let second = rec.wait_elicitation("第二次 elicitation", 2).await;
             assert_eq!(second["message"], "重试吗？", "单题取问题全文");
             let fallback = rec.wait_permission("降级后的回退 permission", 1).await;
@@ -714,24 +736,25 @@ async fn questions_ask_maps_to_elicitation_form() {
                 .wait_ws_inbound("第二轮回写", |frame| frame["tool_call_id"] == "tc-ask-2")
                 .await;
             assert_eq!(answer["content"], "Retry: a");
-            gw.push(wing_event(&sid, turn_result()));
+            gw.push(local(turn_result()));
             let response = prompt.await.expect("prompt 任务被取消")?;
             assert_eq!(response.stop_reason, StopReason::EndTurn);
 
             // 第三轮：降级是进程级粘性状态——不再发 elicitation，直接回退。
             let prompt = spawn_prompt(&connection, new.session_id.clone(), "第三次")?;
-            gw.wait_ws_inbound("prompt 上行帧", |frame| {
+            let inbound = gw.wait_ws_inbound("prompt 上行帧", |frame| {
                 frame["content"] == "第三次"
             })
             .await;
-            gw.push(wing_event(&sid, questions_ask("tc-ask-3", single)));
+            let local = commit_prompt(&gw, &sid, &inbound);
+            gw.push(local(questions_ask("tc-ask-3", single)));
             let fallback = rec.wait_permission("粘性降级后的回退 permission", 2).await;
             assert_eq!(fallback["toolCall"]["toolCallId"], "tc-ask-3:r1");
             let answer = gw
                 .wait_ws_inbound("第三轮回写", |frame| frame["tool_call_id"] == "tc-ask-3")
                 .await;
             assert_eq!(answer["content"], "Retry: b");
-            gw.push(wing_event(&sid, turn_result()));
+            gw.push(local(turn_result()));
             let response = prompt.await.expect("prompt 任务被取消")?;
             assert_eq!(response.stop_reason, StopReason::EndTurn);
             assert_eq!(
@@ -794,15 +817,14 @@ async fn questions_ask_falls_back_to_per_question_permissions() {
             let sid = new.session_id.to_string();
 
             let prompt = spawn_prompt(&connection, new.session_id.clone(), "帮我确认几个问题")?;
-            gw.wait_ws_inbound("prompt 上行帧", |frame| {
-                frame["session_id"] == sid.as_str()
-            })
-            .await;
-            gw.push(wing_event(
-                &sid,
-                tool_call("tc-ask", "AskUserQuestion", json!({})),
-            ));
-            gw.push(wing_event(&sid, questions_ask("tc-ask", questions)));
+            let inbound = gw
+                .wait_ws_inbound("prompt 上行帧", |frame| {
+                    frame["session_id"] == sid.as_str()
+                })
+                .await;
+            let local = commit_prompt(&gw, &sid, &inbound);
+            gw.push(local(tool_call("tc-ask", "AskUserQuestion", json!({}))));
+            gw.push(local(questions_ask("tc-ask", questions)));
 
             // 逐题串行：合成 toolCallId `<真实 id>:<题号>`，选项保留 id + 逃生选项。
             let first = rec.wait_permission("第 1 题的 permission", 1).await;
@@ -832,8 +854,8 @@ async fn questions_ask_falls_back_to_per_question_permissions() {
                 "Fruit: banana\nNotes: (user did not answer)"
             );
 
-            gw.push(wing_event(&sid, turn_result()));
-            gw.push(wing_event(&sid, done()));
+            gw.push(local(turn_result()));
+            gw.push(local(done()));
             let response = prompt.await.expect("prompt 任务被取消")?;
             assert_eq!(response.stop_reason, StopReason::EndTurn);
             assert!(
@@ -1140,7 +1162,7 @@ async fn session_load_replays_before_the_response_and_resume_skips_it() {
     let mut snapshot = sync_session("s-old", messages, events);
     // 半成品投影不得漏进回放。
     snapshot["uncommitted"] = json!({"role": "assistant", "content": "UNCOMMITTED-LEAK"});
-    gateway.set_snapshot("s-old", snapshot);
+    gateway.set_subscription_frames("s-old", vec![snapshot]);
 
     let recorder = Recorder::new();
     let permissions = PermissionScript::new();
@@ -1601,25 +1623,25 @@ async fn cancel_during_an_ask_discards_the_late_answer() {
 
             let command = "rm -rf /tmp/wing-e2e-scratch";
             let prompt = spawn_prompt(&connection, new.session_id.clone(), command)?;
-            gw.wait_ws_inbound("prompt 上行帧", |frame| {
-                frame["session_id"] == sid.as_str() && frame["content"] == command
-            })
-            .await;
+            let inbound = gw
+                .wait_ws_inbound("prompt 上行帧", |frame| {
+                    frame["session_id"] == sid.as_str() && frame["content"] == command
+                })
+                .await;
+            let local = commit_prompt(&gw, &sid, &inbound);
 
             // 工具卡片 + 单选题 ask（客户端会收到权限卡，但先不点）。
-            gw.push(wing_event(
-                &sid,
-                tool_call("tc-cancel-ask", "Bash", json!({"command": command})),
-            ));
-            gw.push(wing_event(
-                &sid,
-                single_choice_ask(
-                    "tc-cancel-ask",
-                    "Bash",
-                    &format!("Allow running: {command}?"),
-                    &["y", "n", "yolo"],
-                ),
-            ));
+            gw.push(local(tool_call(
+                "tc-cancel-ask",
+                "Bash",
+                json!({"command": command}),
+            )));
+            gw.push(local(single_choice_ask(
+                "tc-cancel-ask",
+                "Bash",
+                &format!("Allow running: {command}?"),
+                &["y", "n", "yolo"],
+            )));
             let request = rec.wait_permission("permission 请求", 1).await;
             assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask:confirm");
 
@@ -1627,7 +1649,7 @@ async fn cancel_during_an_ask_discards_the_late_answer() {
             connection.send_notification(CancelNotification::new(new.session_id.clone()))?;
             gw.wait_request("interrupt", |r| r.path == "/api/session/interrupt")
                 .await;
-            gw.push(wing_event(&sid, interrupted()));
+            gw.push(local(interrupted()));
 
             // (a) 立刻以 cancelled 收口——不等迟到的应答。
             let response = prompt.await.expect("prompt 任务被取消")?;
@@ -1792,7 +1814,15 @@ async fn frame_order_is_pinned_on_the_wire() {
         },
         {"role": "tool", "content": "applied a", "tool_call_id": "tc-a", "tool_name": "Edit"},
     ]);
-    gateway.set_snapshot("s-old", sync_session("s-old", messages, json!([])));
+    gateway.set_subscription_frames(
+        "s-old",
+        vec![
+            text("已在快照中"),
+            sync_session("s-old", messages, json!([])),
+            committed(&["external"], "快照后的新消息"),
+            text("实时回复"),
+        ],
+    );
 
     let mut agent = RawAgent::spawn(&home);
     agent
@@ -1829,8 +1859,14 @@ async fn frame_order_is_pinned_on_the_wire() {
         }))
         .await;
     let before = agent.until_response(3).await;
+    let (live, replay): (Vec<_>, Vec<_>) = before.into_iter().partition(|frame| {
+        matches!(
+            frame["params"]["update"]["content"]["text"].as_str(),
+            Some("快照后的新消息" | "实时回复")
+        )
+    });
     assert_eq!(
-        describe_kinds(&RawAgent::kinds(&before)),
+        describe_kinds(&RawAgent::kinds(&replay)),
         concat!(
             "user_message_chunk → agent_thought_chunk → agent_message_chunk → ",
             "tool_call → tool_call_update → session_info_update → usage_update → ",
@@ -1838,6 +1874,21 @@ async fn frame_order_is_pinned_on_the_wire() {
         ),
         "load 的回放帧必须全部先于应答"
     );
+    // WS 增量与 HTTP 事实帧间没有顺序保证。用同一条 WS 的下一帧划定断言窗口。
+    gateway.push(wing_event("s-old", text("barrier")));
+    let mut updates: Vec<_> = live.iter().map(|f| f["params"]["update"].clone()).collect();
+    loop {
+        let update = agent.next_update().await;
+        if update["content"]["text"] == "barrier" {
+            break;
+        }
+        updates.push(update);
+    }
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0]["sessionUpdate"], "user_message_chunk");
+    assert_eq!(updates[0]["content"]["text"], "快照后的新消息");
+    assert_eq!(updates[1]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(updates[1]["content"]["text"], "实时回复");
 
     // session/resume：不回放——应答之前只有事实帧。
     agent
@@ -1853,6 +1904,83 @@ async fn frame_order_is_pinned_on_the_wire() {
         "resume 不回放历史（只补事实帧）"
     );
 
+    gateway.push(wing_event("s-old", text("resume live")));
+    assert_eq!(agent.next_update().await["content"]["text"], "resume live");
     agent.shutdown().await;
     drop(gateway);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_updates_and_foreign_turns_do_not_steal_a_prompt() {
+    let harness = Harness::start().await;
+    let gw = Arc::clone(&harness.gateway);
+    let workspace = harness.workspace();
+    let rec = Recorder::new();
+    run_client(
+        harness.agent(),
+        Arc::clone(&rec),
+        PermissionScript::new(),
+        ElicitationScript::new(),
+        async move |cx: ConnectionTo<Agent>| {
+            initialize(&cx, false).await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(workspace))
+                .block_task()
+                .await?
+                .session_id;
+            let sid = session.to_string();
+            let other = |frame| request_event(&sid, "outside", frame);
+            gw.push(wing_event("unknown", text("wrong session")));
+            gw.push(other(committed(&["outside"], "same")));
+            gw.push(other(text("first")));
+            rec.wait_update("idle", &sid, |u| u["content"]["text"] == "first")
+                .await;
+            let mut prompt = spawn_prompt(&cx, session.clone(), "same")?;
+            let inbound = gw
+                .wait_ws_inbound("local prompt", |f| f["content"] == "same")
+                .await;
+            let id = inbound["request_id"].as_str().unwrap();
+            for event in [
+                single_choice_ask("foreign", "Bash", "Run?", &["yes", "no"]),
+                turn_result(),
+                json!({"type":"error", "message":"external"}),
+                done(),
+                interrupted(),
+            ] {
+                gw.push(other(event));
+            }
+            // 批次首条来自外端，本地输入与外部输入正文相同。
+            let other = |frame| request_event(&sid, "another", frame);
+            gw.push(other(committed(&["another", id], "same\nsame")));
+            for origin in ["another", id] {
+                gw.push(other(json!({
+                    "type": "user_message_accepted", "origin_request_id": origin, "content": "same",
+                })));
+            }
+            gw.push(other(text("shared")));
+            rec.wait_update("shared output", &sid, |u| u["content"]["text"] == "shared")
+                .await;
+            assert!(rec.permissions().is_empty());
+            assert!(matches!(
+                prompt.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            gw.push(other(turn_result()));
+            gw.push(other(done()));
+            gw.push(other(text("next")));
+            assert_eq!(prompt.await.unwrap()?.stop_reason, StopReason::EndTurn);
+            rec.wait_update("next turn", &sid, |u| u["content"]["text"] == "next")
+                .await;
+            let messages: Vec<_> = rec
+                .updates_for(&sid)
+                .into_iter()
+                .filter_map(|u| u["content"]["text"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(messages, ["same", "first", "same", "shared", "next"]);
+            assert!(rec.updates_for("unknown").is_empty());
+            Ok(())
+        },
+    )
+    .await
+    .expect("跨端推送与 prompt 隔离");
 }

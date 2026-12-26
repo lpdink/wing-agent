@@ -113,7 +113,7 @@ pub struct GatewayState {
     create_seq: AtomicUsize,
     sessions: Mutex<Vec<Value>>,
     resumable: Mutex<HashMap<String, Option<String>>>,
-    snapshots: Mutex<HashMap<String, Value>>,
+    subscription_frames: Mutex<HashMap<String, Vec<Value>>>,
     states: Mutex<HashMap<String, SessionState>>,
     infos: Mutex<HashMap<String, SessionInfoState>>,
     models: Mutex<Value>,
@@ -130,7 +130,7 @@ impl GatewayState {
             create_seq: AtomicUsize::new(0),
             sessions: Mutex::new(Vec::new()),
             resumable: Mutex::new(HashMap::new()),
-            snapshots: Mutex::new(HashMap::new()),
+            subscription_frames: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
             infos: Mutex::new(HashMap::new()),
             models: Mutex::new(json!({"providers": []})),
@@ -252,13 +252,13 @@ impl FakeGateway {
             .insert(session_id.to_string(), workspace.map(str::to_string));
     }
 
-    /// 订阅该会话时推的 `sync_session` 快照（缺省推空快照）。
-    pub fn set_snapshot(&self, session_id: &str, frame: Value) {
+    /// 请求回放时连发的快照与增量（缺省推空快照）。
+    pub fn set_subscription_frames(&self, session_id: &str, frames: Vec<Value>) {
         self.state
-            .snapshots
+            .subscription_frames
             .lock()
             .expect("gateway state")
-            .insert(session_id.to_string(), frame);
+            .insert(session_id.to_string(), frames);
     }
 
     /// 预置会话状态（`GET /api/session/get`）：`(model_id, provider, 调用名, 展示名)`。
@@ -566,23 +566,27 @@ fn route(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             // 与真网关同语义（`routes/session.py`）：订阅即推一份快照。
-            let frame = state
-                .snapshots
+            if body.is_some_and(|body| body["replay"] == false) {
+                return (200, json!({"ok": true}));
+            }
+            let frames = state
+                .subscription_frames
                 .lock()
                 .expect("gateway state")
                 .get(session_id)
                 .cloned()
                 .unwrap_or_else(|| {
-                    json!({
+                    vec![json!({
                         "type": "sync_session",
                         "session_id": session_id,
                         "status": "idle",
                         "messages": [],
                         "events": [],
-                    })
+                    })]
                 });
-            let frame = crate::acp_harness::wing_event(session_id, frame);
-            push(state, frame);
+            for frame in frames {
+                push(state, crate::acp_harness::wing_event(session_id, frame));
+            }
             (200, json!({"ok": true}))
         }
         ("POST", "/api/session/unsubscribe") => (200, json!({"ok": true})),
