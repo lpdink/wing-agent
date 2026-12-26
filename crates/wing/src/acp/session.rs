@@ -18,6 +18,9 @@
 //! 每个会话一把 `tokio::sync::Mutex`（gate）。[`SessionHub::begin_turn`] 先排队拿 gate（等前一轮
 //! 终态），再装事件通道、投递用户消息；[`Turn`] 持有 gate guard 与事件接收端，Drop 时一并释放。
 //! 同会话第二个 prompt 因此天然排队（不拒绝、不丢弃）。
+//! 网关只能中断整个会话。ACP 输入排在外端长轮次之后时，取消会等到该输入提交并起轮才发送，
+//! 不能撤回已排队的输入。interrupt HTTP 失败以 RPC 错误说明结果未知，避免重试误伤后续轮次。
+//! 网关若继续工作，提交和输出仍按会话推送。
 //!
 //! # 挂载（session/load · session/resume）
 //!
@@ -180,11 +183,14 @@ struct EntryState {
     model_relay_dirty: bool,
 }
 
-/// 批处理或 steer 时，整轮的 request_id 可能属于另一条输入。
 struct Prompt {
+    /// 本次 ACP 输入自身的 request_id，用于排除回显。
     origin: String,
+    /// Committed / Dropped 记录整轮的 request_id，合批或 steer 时可能属于另一条输入。
     input: Input,
+    /// 同批含外端输入，只转发外端的逐条确认。
     mixed: bool,
+    /// 提交前到达的取消意图在提交时生效。
     cancel_pending: bool,
 }
 
@@ -327,8 +333,9 @@ impl SessionEntry {
     }
 
     /// 落「本条目正在关闭」标记（`close_session` 在有界等待之前调用）。
-    fn mark_closing(&self) {
-        self.inner.lock().expect("entry mutex poisoned").closing = true;
+    fn mark_closing(&self) -> bool {
+        let mut state = self.inner.lock().expect("entry mutex poisoned");
+        !std::mem::replace(&mut state.closing, true)
     }
 
     /// 本条目是否已被 `close` 决定回收（单测观察 `mark_closing` 的时序；生产路径不看这里
@@ -402,7 +409,8 @@ impl SessionEntry {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
         if state.attach_armed {
             if !self.enqueue(&state, event) {
-                hub.mark_stream_dead();
+                // 只终止本次挂载，其他会话仍能使用同一个 WS。
+                state.events = None;
             }
             return;
         }
@@ -873,17 +881,10 @@ impl SessionHub {
         .await;
         if let Err(error) = result {
             if created {
-                if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
-                    tracing::warn!(
-                        session_id,
-                        error = %err,
-                        "acp: rollback unsubscribe failed; the route self-heals when this process exits",
-                    );
-                }
-                self.remove_entry(session_id);
+                self.rollback_subscription(session_id).await;
             } else if let Some(cx) = self.client_connection() {
                 attached
-                    .start_live(&cx)
+                    .start_live(&cx, || Ok(()))
                     .map_err(|err| HubError::Gateway(err.to_string()))?;
             }
             return Err(error);
@@ -927,6 +928,7 @@ impl SessionHub {
             Attached {
                 session_id: session_id.to_string(),
                 entry,
+                created,
                 prefix: Vec::new(),
                 history: Vec::new(),
                 rx,
@@ -936,25 +938,43 @@ impl SessionHub {
         ))
     }
 
-    /// 关门后持有同一会话的 gate 直到退订完成。退订失败保留关闭标记，允许重试 close。
+    async fn rollback_subscription(&self, session_id: &str) {
+        if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
+            tracing::warn!(session_id, error = %err, "acp: rollback unsubscribe failed");
+        }
+        self.remove_entry(session_id);
+    }
+
+    /// 同会话的 gate 持有到退订完成。超时不撤订，退订结果不确定时重新确认路由。
     pub async fn close_session(&self, session_id: &str) -> Result<(), HubError> {
         let Ok(entry) = self.entry(session_id) else {
             return Ok(());
         };
-        entry.mark_closing();
+        if !entry.mark_closing() {
+            return Err(HubError::Gateway(
+                "session close already in progress".into(),
+            ));
+        }
         entry.signal_cancel_if_armed();
-        let _gate = tokio::time::timeout(CLOSE_GRACE, entry.gate.lock())
-            .await
-            .map_err(|_| {
-                HubError::Timeout(format!("session {session_id} still busy; retry close"))
-            })?;
+        let Ok(_gate) = tokio::time::timeout(CLOSE_GRACE, entry.gate.lock()).await else {
+            entry.inner.lock().expect("entry mutex poisoned").closing = false;
+            return Err(HubError::Timeout(format!(
+                "session {session_id} still busy; retry close"
+            )));
+        };
         if !self.is_current_entry(session_id, &entry) {
             return Ok(());
         }
-        self.http
-            .unsubscribe(session_id, &self.client_id)
-            .await
-            .map_err(gateway_error)?;
+        if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
+            if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
+                self.remove_entry(session_id);
+                return Err(HubError::Gateway(format!(
+                    "unsubscribe failed: {err}; could not restore subscription: {restore}; reload session"
+                )));
+            }
+            entry.inner.lock().expect("entry mutex poisoned").closing = false;
+            return Err(gateway_error(err));
+        }
         // 网关有其他订阅者时不能逐出，交给 reaper 即可。
         if let Err(err) = self.http.release_session(session_id).await {
             tracing::warn!(session_id, error = %err, "acp: release failed during close");
@@ -1233,6 +1253,7 @@ pub struct NewSessionParams {
 
 /// 挂载期间暂存实时事件。回放后在同一把锁内排空缓存、切换为直接推送。
 pub struct Attached {
+    created: bool,
     prefix: Vec<WingEvent>,
     history: Vec<SessionUpdate>,
     session_id: String,
@@ -1243,20 +1264,22 @@ pub struct Attached {
 }
 
 impl Attached {
-    pub fn ensure_connected(&self) -> Result<(), Error> {
+    /// 在同一把锁内确认缓存完整、排入 new 响应或回放，并切换到直接推送。
+    pub fn start_live(
+        &mut self,
+        cx: &ConnectionTo<Client>,
+        ready: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut state = self.entry.inner.lock().expect("entry mutex poisoned");
         if self.rx.is_closed() {
-            return Err(Error::internal_error().data("session event stream closed during attach"));
+            return Err(Error::internal_error()
+                .data("session attach buffer full or stream closed; reload session"));
         }
-        Ok(())
-    }
-
-    pub fn start_live(&mut self, cx: &ConnectionTo<Client>) -> Result<(), Error> {
-        self.ensure_connected()?;
+        ready()?;
         let session_id = SessionId::new(self.session_id.as_str());
         for update in self.history.drain(..) {
             send_update(cx, &session_id, update)?;
         }
-        let mut state = self.entry.inner.lock().expect("entry mutex poisoned");
         for event in self.prefix.drain(..) {
             state.publish(cx, &self.session_id, &event)?;
         }
@@ -1265,6 +1288,12 @@ impl Attached {
         }
         state.attach_armed = false;
         Ok(())
+    }
+
+    pub async fn rollback(&self, hub: &SessionHub) {
+        if self.created {
+            hub.rollback_subscription(&self.session_id).await;
+        }
     }
 
     /// 本会话的 wing 会话 id（原样作 ACP sessionId）。
@@ -1449,7 +1478,9 @@ impl Turn {
                     _ = async { let _ = self.cancelled.wait_for(|cancelled| *cancelled).await; }, if !self.interrupt_sent => {
                         self.interrupt_sent = true;
                         if self.entry.has_turn_in_flight() {
-                            hub.http.interrupt_session(&self.session_id).await.map_err(gateway_error)?;
+                            hub.http.interrupt_session(&self.session_id).await.map_err(|err| {
+                                HubError::Gateway(format!("interrupt failed; session may still be running: {err}"))
+                            })?;
                         }
                         continue;
                     }
@@ -1492,7 +1523,7 @@ impl Turn {
             while self.deferred.len() < EVENT_BUFFER {
                 let event = self.rx.recv().await.ok_or(HubError::Disconnected)?;
                 match event {
-                    WingEvent::SyncSession(snapshot) => {
+                    WingEvent::SyncSession(snapshot) if snapshot.agent.is_some() => {
                         return Ok(snapshot.status.turn_in_flight());
                     }
                     WingEvent::TurnStarted { .. } => return Ok(false),
@@ -1530,10 +1561,14 @@ impl Turn {
                     }
                     self.deferred.push_back(event);
                 }
-                _ => {
+                WingEvent::TurnStarted { .. }
+                | WingEvent::SessionHistoryRefreshed(_)
+                | WingEvent::TurnResult { .. }
+                | WingEvent::Error { .. } => {
                     self.deferred.push_front(event);
                     return Ok(());
                 }
+                _ => continue,
             }
         }
     }
@@ -1615,10 +1650,11 @@ mod tests {
         let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
         hub.dispatch(control("user_message_committed", &request_id));
         hub.request_cancel("s1");
-        assert!(matches!(
-            turn.next_event(&hub).await,
-            Err(HubError::Gateway(_))
-        ));
+        let error = turn
+            .next_event(&hub)
+            .await
+            .expect_err("interrupt transport failed");
+        assert!(error.to_string().contains("session may still be running"));
     }
 
     #[tokio::test]
@@ -1690,20 +1726,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mount_overflow_enters_the_stream_failure_path_before_exit() {
-        let (hub, _outbound) = test_hub();
+    async fn mount_overflow_leaves_other_sessions_running() {
+        let (hub, mut outbound) = test_hub();
         hub.register("other");
         let mut turn = hub.begin_turn("other", "prompt").await.unwrap();
         let (mut attached, _) = hub.attach_session("s1").await.unwrap();
         for _ in 0..=EVENT_BUFFER {
             hub.dispatch(event("s1"));
         }
-        assert!(hub.stream_dead.load(Ordering::SeqCst));
-        assert!(!*hub.closed.borrow());
-        hub.fail_in_flight();
+        assert!(!hub.stream_dead.load(Ordering::SeqCst));
+        assert!(attached.rx.is_closed());
+        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        let mut terminal = control("turn_result", &request_id);
+        if let WingEvent::TurnResult { meta, .. } = &mut terminal {
+            meta.session_id = Some("other".into());
+        }
+        hub.dispatch(terminal);
         assert!(matches!(
             turn.next_event(&hub).await,
-            Err(HubError::Disconnected)
+            Ok(WingEvent::TurnResult { .. })
         ));
         assert!(attached.read_snapshot(SNAPSHOT_TIMEOUT).await.is_err());
     }
@@ -1796,7 +1837,7 @@ mod tests {
         SessionHub::new_unstarted(http, "client-test".into())
     }
 
-    /// 测试用 hub，HTTP 指向一个「记录请求行」的极简监听：**订阅一律 500**（触发回滚），
+    /// 测试用 hub，HTTP 指向一个「记录请求行」的极简监听：首次订阅回 500（触发回滚），
     /// 其余路径 200。用来观察「发不发 HTTP / 发的是哪条路径」。
     ///
     /// 桩一条连接只服务一个请求，所以响应必须带 `Connection: close`：不带的话客户端会按
@@ -1809,6 +1850,17 @@ mod tests {
         mpsc::Receiver<Outbound>,
         Arc<Mutex<Vec<String>>>,
     ) {
+        recording_http_failure("/api/session/subscribe").await
+    }
+
+    async fn recording_http_failure(
+        fail_path: &'static str,
+    ) -> (
+        Arc<SessionHub>,
+        mpsc::Receiver<Outbound>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let fail_once = Arc::new(AtomicBool::new(true));
         use tokio::io::AsyncReadExt as _;
         use tokio::io::AsyncWriteExt as _;
 
@@ -1821,6 +1873,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let recorded = Arc::clone(&recorded);
+                let fail_once = Arc::clone(&fail_once);
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut buf = [0u8; 1024];
@@ -1838,9 +1891,9 @@ mod tests {
                     if line.is_empty() {
                         return;
                     }
-                    let subscribe = line.contains("/api/session/subscribe");
+                    let fail = line.contains(fail_path) && fail_once.swap(false, Ordering::SeqCst);
                     recorded.lock().expect("request lines").push(line);
-                    let (status, body) = if subscribe {
+                    let (status, body) = if fail {
                         (
                             "500 Internal Server Error",
                             r#"{"error":"boom","detail":"subscribe failed"}"#,
@@ -2085,10 +2138,44 @@ mod tests {
             "close 未在有界等待前落「正在关闭」标记",
         )
         .await;
+        assert!(matches!(
+            hub.close_session(sid).await,
+            Err(HubError::Gateway(_))
+        ));
         drop(turn);
         assert!(closing.await.expect("close task joins").is_err());
-        assert!(hub.knows(sid));
-        assert!(hub.close_session(sid).await.is_err());
+        assert!(!hub.knows(sid), "退订与恢复都失败后允许重新加载");
+        hub.close_session(sid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_unsubscribe_restores_the_live_route_before_reopening() {
+        let (hub, _outbound, lines) = recording_http_failure("/api/session/unsubscribe").await;
+        hub.register("s1");
+
+        assert!(matches!(
+            hub.close_session("s1").await,
+            Err(HubError::Gateway(_))
+        ));
+        assert!(lines.lock().unwrap()[1].starts_with("POST /api/session/subscribe"));
+        drop(hub.begin_turn("s1", "still open").await.unwrap());
+        hub.close_session("s1").await.unwrap();
+        assert!(!hub.knows("s1"));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_close_keeps_the_session_usable() {
+        let (hub, _outbound, lines) = hub_with_recording_http().await;
+        let entry = hub.register("s1");
+        let gate = entry.gate.lock().await;
+        assert!(matches!(
+            hub.close_session("s1").await,
+            Err(HubError::Timeout(_))
+        ));
+        drop(gate);
+        assert!(lines.lock().unwrap().is_empty());
+        drop(hub.begin_turn("s1", "retry").await.unwrap());
+        hub.close_session("s1").await.unwrap();
     }
 
     /// `session/load` 排在 close 之后：挂载一个正在关闭的条目会以「快照超时」收场，
@@ -2133,9 +2220,9 @@ mod tests {
         assert!(entry.updates_for(&stream).is_empty());
     }
 
-    /// 事件通道满时关闭连接，避免丢失终态后静默挂起。
+    /// 底层投递只报告失败，由分流器决定影响范围。
     #[test]
-    fn a_full_event_channel_drops_instead_of_blocking() {
+    fn a_full_event_channel_reports_backpressure_without_blocking() {
         let entry = SessionEntry::new("s1");
         let mut rx = entry.arm_turn("req-1".into()).expect("armed");
         for i in 0..EVENT_BUFFER {

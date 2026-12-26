@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import Probe, ToolCall, Turn
+from wing_probe import Probe, Session, ToolCall, Turn
 
 
 @pytest.mark.asyncio
@@ -56,6 +56,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
     )
     writer, reader = process.stdin, process.stdout
     assert writer and reader
+    external: Session | None = None
     transcript: list[tuple[str, str, str]] = []
     tools: list[tuple[str, str | None]] = []
 
@@ -80,6 +81,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
             reply = await receive()
             if reply.get("method") == "session/request_permission":
                 # Leave the ACP permission card open while another client answers.
+                assert external is not None, reply
                 ask = await external.watch.expect("ask", within=10)
                 await external.answer(ask, "Choice: one")
             elif reply.get("id") == i:

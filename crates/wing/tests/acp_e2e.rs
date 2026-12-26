@@ -2048,7 +2048,9 @@ async fn an_external_interrupt_needs_an_ordered_idle_snapshot() {
         json!([]),
     );
     active["status"] = json!("working");
-    gw.set_subscription_frames(sid, vec![active, text("continued")]);
+    let mut rewind = sync_session(sid, json!([]), json!([]));
+    rewind["agent"] = Value::Null;
+    gw.set_subscription_frames(sid, vec![rewind, active, text("continued")]);
     gw.push(wing_event(sid, interrupted()));
     assert_eq!(agent.next_update().await["content"]["text"], "continued");
 
@@ -2077,7 +2079,20 @@ async fn an_external_interrupt_needs_an_ordered_idle_snapshot() {
     let inbound = gw
         .wait_ws_inbound("prompt", |f| f["content"] == "interrupted")
         .await;
-    let _local = commit_prompt(&gw, sid, &inbound);
+    let id = inbound["request_id"].as_str().unwrap();
+    gw.push(wing_event(
+        sid,
+        committed(&["req-e2e", id], "extra\ninterrupted"),
+    ));
+    for (origin, content) in [("req-e2e", "extra"), (id, "interrupted")] {
+        gw.push(wing_event(
+            sid,
+            json!({
+                "type": "user_message_accepted", "origin_request_id": origin, "content": content,
+            }),
+        ));
+    }
+    assert_eq!(agent.next_update().await["content"]["text"], "extra");
     gw.set_subscription_frames(sid, vec![sync_session(sid, json!([]), json!([]))]);
     gw.push(wing_event(sid, interrupted()));
     let response = agent.next_frame().await;

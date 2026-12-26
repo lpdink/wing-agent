@@ -127,8 +127,19 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     match create_session(&hub, &defaults, request).await {
                         Ok((mut attached, response)) => {
                             let session_id = response.session_id.clone();
-                            responder.respond(response)?;
-                            attached.start_live(&task_cx)?;
+                            let mut pending_response = Some(responder);
+                            if let Err(error) = attached.start_live(&task_cx, || {
+                                pending_response
+                                    .take()
+                                    .expect("new response")
+                                    .respond(response)
+                            }) {
+                                attached.rollback(&hub).await;
+                                return match pending_response {
+                                    Some(responder) => responder.respond_with_error(error),
+                                    None => Err(error),
+                                };
+                            }
                             // 应答之后再补发命令列表：此刻客户端已认识该 sessionId，
                             // 通知不会落到「未知会话」上。
                             if let Some(update) = available_commands_update(&hub).await {
@@ -230,11 +241,13 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     )
                     .await;
                     match result {
-                        Ok(_attached) => {
+                        Ok(attached) => {
                             // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
                             let options = model_options(&hub, &session_key).await;
                             responder
                                 .respond(LoadSessionResponse::new().config_options(options))?;
+                            // 同会话 gate 持有至响应入队。
+                            drop(attached);
                         }
                         Err(error) => responder.respond_with_error(error)?,
                     }
@@ -267,11 +280,13 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     )
                     .await;
                     match result {
-                        Ok(_attached) => {
+                        Ok(attached) => {
                             // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
                             let options = model_options(&hub, &session_key).await;
                             responder
                                 .respond(ResumeSessionResponse::new().config_options(options))?;
+                            // 同会话 gate 持有至响应入队。
+                            drop(attached);
                         }
                         Err(error) => responder.respond_with_error(error)?,
                     }
@@ -439,7 +454,6 @@ async fn create_session(
     tracing::info!(session_id, "acp: session created");
     // 模型 config options（id=model / category=model / select，值 = 纯 model_id）。
     let options = model_options(hub, session_id).await;
-    attached.ensure_connected()?;
     let session_id = SessionId::new(session_id);
     Ok((
         attached,
@@ -661,7 +675,10 @@ async fn restore_session(
 ) -> Result<Attached, Error> {
     let key = session_id.to_string();
     let mut attached = attach_existing(hub, &key, cwd, replay).await?;
-    attached.start_live(cx)?;
+    if let Err(error) = attached.start_live(cx, || Ok(())) {
+        attached.rollback(hub).await;
+        return Err(error);
+    }
 
     for update in session_facts(hub, &key).await {
         send_update(cx, &session_id, update)?;
