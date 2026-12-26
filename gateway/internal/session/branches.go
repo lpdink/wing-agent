@@ -66,9 +66,10 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		}
 		snap := st.snapshot(owner.id)
 		snap.Draft = plan.Draft
+		targets := st.chain.BranchTargets()
 		st.publish(Event{Type: "context_stats", SessionID: owner.id, Data: snap},
 			Event{Type: "sync_session", SessionID: owner.id, Data: rewindSyncSnapshot(snap)},
-			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": snap.Targets}})
+			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": targets}})
 		return plan.Draft, nil
 	})
 }

@@ -71,13 +71,11 @@ type Snapshot struct {
 	Questions        []Question
 	Status           string
 	TurnStartedAt    *time.Time
-	SubscriberCount  int
 	Metadata         storage.Metadata
 	Execution        Execution
 	Replay           []conversation.ReplayMessage
 	Events           []conversation.RawRecord
 	Stats            conversation.ContextStats
-	Targets          []conversation.BranchTarget
 	Backend          string
 	Skills           []string
 	SkillsInfo       string
@@ -480,7 +478,7 @@ func (st *state) snapshot(id string) Snapshot {
 		ID: id, Messages: st.chain.Window(), Pending: st.inbox.pending(),
 		Uncommitted:      slices.Clone(st.uncommitted),
 		UncommittedTools: slices.Concat([]PendingTool{}, st.uncommittedTools), ToolTimings: emptyTimings(st.toolTimings), Questions: questions, Status: st.status(),
-		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers),
+		TurnStartedAt: st.startedAt,
 	}
 	if st.managed != nil {
 		pending := make(map[string]bool, len(st.questions))
@@ -496,7 +494,6 @@ func (st *state) snapshot(id string) Snapshot {
 		}
 		snapshot.Execution = st.managed.binding.execution(st.managed)
 		snapshot.Stats = st.chain.ContextStats()
-		snapshot.Targets = st.chain.BranchTargets()
 		snapshot.Backend = st.managed.store.Name()
 		snapshot.SkillsInfo = st.managed.binding.skillsInfo()
 		snapshot.Skills = make([]string, 0)
