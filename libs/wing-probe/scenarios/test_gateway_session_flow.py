@@ -129,7 +129,9 @@ async def test_restart_through_tool_aside_interrupt_and_replay(probe: Probe) -> 
 
         confirmed = (await session.get())["messages"]
         assert confirmed[-1]["turn_result"]["duration_ms"] == result.data["duration_ms"]
-        assert probe.history(SID).metadata()["session_name"] == creation["title"]
+        confirmed_metadata = probe.history(SID).metadata()
+        assert confirmed_metadata is not None
+        assert confirmed_metadata["session_name"] == creation["title"]
     finally:
         await observer.close()
 
@@ -169,7 +171,7 @@ async def test_restart_through_tool_aside_interrupt_and_replay(probe: Probe) -> 
 
     for request_id in ("flow-a", "flow-b"):
         failed = await session.timeline.wait_for(
-            lambda event: event.matches("aside_failed", {"request_id": request_id}),
+            lambda event: event.matches(("aside_failed",), {"request_id": request_id}),
             within=15,
             from_cursor=False,
         )
