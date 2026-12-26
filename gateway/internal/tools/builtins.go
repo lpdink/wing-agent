@@ -96,16 +96,18 @@ func InstallBuiltins(registry *Registry) error {
 		}}, askUser},
 		{Spec{Name: "Bash", Description: "Execute a shell command.\n" +
 			"\n" +
-			"Executed commands see env var `WING_SESSION_ID` = this session's id.\n" +
+			"Executed commands see `WING_SESSION_ID` and, when available, the batch's\n" +
+			"`WING_MODEL_NAME` and `WING_WORKSPACE`.\n" +
 			"\n" +
 			"Args:\n" +
 			"    command: The command to execute.\n" +
-			"    timeout: Maximum wait time in seconds.\n" +
+			"    timeout: Maximum wait time in seconds (default 120). Pass a larger\n" +
+			"        value explicitly for builds, test suites, or large directory scans.\n" +
 			"\n" +
 			"Returns:\n" +
 			"    Command output with exit code.", Params: []Param{
 			{Name: "command", Type: "string"},
-			{Name: "timeout", Type: "integer", Default: json.RawMessage(`30`)},
+			{Name: "timeout", Type: "integer", Default: json.RawMessage(`120`)},
 			{Name: "description", Type: "string", Description: "简要说明本次工具调用的目的，控制在20个字以内", Default: json.RawMessage(`""`)},
 		}}, bash},
 		{Spec{Name: "Edit", Description: `Replace old_string with new_string. Exact match only. replace_all=True replaces all matches.
@@ -180,7 +182,15 @@ Returns:
     Content...
     [... N more lines]  # if truncated
 
-Errors: "read_file: PATH: No such file|Is a directory|Permission denied|Binary file"`, Params: []Param{
+Files larger than 64 MiB are refused (use sed or Grep for a slice instead); a
+single line longer than 1 MiB is cut in place and marked
+` + "`… [line truncated: +N chars over MAX_LINE_BYTES]`" + ` (line count and TOTAL are
+unaffected). Result-level truncation still applies on top: a reply over the
+tool-result budget is reduced to head + tail with the full text saved to a
+temp file. Only the requested window is held in memory, and the scan runs off
+the event loop.
+
+Errors: "read_file: PATH: No such file|Is a directory|Permission denied|Not a regular file|Binary file"`, Params: []Param{
 			{Name: "path", Type: "string"},
 			{Name: "offset", Type: "integer", Default: json.RawMessage(`1`)},
 			{Name: "limit", Type: "integer", Default: json.RawMessage(`2000`)},

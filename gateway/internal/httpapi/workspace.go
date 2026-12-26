@@ -77,7 +77,7 @@ func workspaceList(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
-	listing, err := workspace.List(path, offset, limit)
+	listing, err := workspace.List(r.Context(), path, offset, limit)
 	if err != nil {
 		writeWorkspaceError(w, err)
 		return

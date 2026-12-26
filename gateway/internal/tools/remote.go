@@ -202,11 +202,11 @@ func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.
 	if r.timeout != nil {
 		timeout = r.timeout()
 	}
+	budget, stopBudget := context.WithTimeout(ctx, timeout)
+	defer stopBudget()
 	var idBytes [16]byte
 	_, _ = rand.Read(idBytes[:])
 	callID := hex.EncodeToString(idBytes[:])
-	budget, stopBudget := context.WithTimeout(ctx, timeout)
-	defer stopBudget()
 	deadline, _ := budget.Deadline()
 	call := &pendingCall{ctx: ctx, deadline: deadline, done: make(chan remoteResult, 1)}
 	r.registry.mu.Lock()

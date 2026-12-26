@@ -3,9 +3,13 @@ package workspace
 
 import (
 	"cmp"
+	"container/heap"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"math"
 	"mime"
 	"os"
 	"path/filepath"
@@ -178,7 +182,31 @@ func Stat(raw string) (Entry, error) {
 	return describe(fileName(path), path, info), nil
 }
 
-func List(raw string, offset, limit int) (Listing, error) {
+type candidate struct {
+	name, fold string
+	kind       int
+	info       fs.FileInfo
+}
+
+func compareCandidates(a, b candidate) int {
+	return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.fold, b.fold), cmp.Compare(a.name, b.name))
+}
+
+type candidateHeap []candidate
+
+func (h candidateHeap) Len() int           { return len(h) }
+func (h candidateHeap) Less(i, j int) bool { return compareCandidates(h[i], h[j]) > 0 }
+func (h candidateHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *candidateHeap) Push(value any)    { *h = append(*h, value.(candidate)) }
+func (h *candidateHeap) Pop() any {
+	last := len(*h) - 1
+	item := (*h)[last]
+	(*h)[last] = candidate{}
+	*h = (*h)[:last]
+	return item
+}
+
+func List(ctx context.Context, raw string, offset, limit int) (Listing, error) {
 	if offset < 0 || limit < 1 || limit > MaxListLimit {
 		return Listing{}, &Error{InvalidPagination, "invalid workspace offset or limit"}
 	}
@@ -186,51 +214,62 @@ func List(raw string, offset, limit int) (Listing, error) {
 	if err != nil {
 		return Listing{}, err
 	}
-	scanned, err := os.ReadDir(path)
+	dir, err := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY, 0)
 	if errors.Is(err, unix.ENOTDIR) {
 		return Listing{}, &Error{InvalidPath, "not a directory: " + path}
 	}
 	if err != nil {
 		return Listing{}, classify(err, path, "directory not found", "cannot list directory")
 	}
-	type sortedEntry struct {
-		Entry
-		fold string
-		kind int
+	defer dir.Close()
+	prefix := path
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
 	}
 	fold := cases.Fold()
-	entries := make([]sortedEntry, 0, len(scanned))
-	for _, item := range scanned {
-		name := item.Name()
-		if !utf8.ValidString(name) {
-			continue
+	pageEnd := min(offset, math.MaxInt-limit) + limit
+	var entries candidateHeap
+	total := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return Listing{}, err
 		}
-		info, err := item.Info()
-		if err != nil {
-			continue
+		names, err := dir.Readdirnames(128)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return Listing{}, classify(err, path, "directory not found", "cannot list directory")
 		}
-		fullPath := path + "/" + name
-		if strings.HasSuffix(path, "/") {
-			fullPath = path + name
+		for _, name := range names {
+			if !utf8.ValidString(name) {
+				continue
+			}
+			info, err := os.Lstat(prefix + name)
+			if err != nil {
+				continue
+			}
+			total++
+			item := candidate{name: name, fold: fold.String(name), kind: 1, info: info}
+			if info.IsDir() {
+				item.kind = 0
+			}
+			if len(entries) < pageEnd {
+				heap.Push(&entries, item)
+			} else if compareCandidates(item, entries[0]) < 0 {
+				entries[0] = item
+				heap.Fix(&entries, 0)
+			}
 		}
-		entry := describe(name, fullPath, info)
-		kind := 1
-		if entry.Type == "dir" {
-			kind = 0
+		if errors.Is(err, io.EOF) {
+			break
 		}
-		entries = append(entries, sortedEntry{entry, fold.String(name), kind})
 	}
-	slices.SortFunc(entries, func(a, b sortedEntry) int {
-		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.fold, b.fold), cmp.Compare(a.Name, b.Name))
-	})
-	start := min(offset, len(entries))
-	end := start + min(limit, len(entries)-start)
-	result := Listing{Path: path, Entries: make([]Entry, 0, end-start), Total: len(entries)}
-	for _, entry := range entries[start:end] {
-		result.Entries = append(result.Entries, entry.Entry)
+	slices.SortFunc(entries, compareCandidates)
+	start := min(offset, total)
+	result := Listing{Path: path, Entries: make([]Entry, 0, len(entries)-start), Total: total}
+	for _, item := range entries[start:] {
+		result.Entries = append(result.Entries, describe(item.name, prefix+item.name, item.info))
 	}
-	if end < len(entries) {
-		result.NextOffset = &end
+	if pageEnd < total {
+		result.NextOffset = &pageEnd
 	}
 	return result, nil
 }

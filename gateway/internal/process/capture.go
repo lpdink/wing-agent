@@ -2,7 +2,6 @@ package process
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"os"
 )
@@ -63,10 +62,5 @@ func (b *captureBuffer) close() {
 func capture(src *os.File, dst io.Writer, done chan<- error) {
 	_, err := io.Copy(dst, src)
 	_ = src.Close()
-	// The runner deliberately closes a pipe if an escaped descendant holds it.
-	if err != nil && !errors.Is(err, os.ErrClosed) {
-		done <- err
-	} else {
-		done <- nil
-	}
+	done <- err
 }

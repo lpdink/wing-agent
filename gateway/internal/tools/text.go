@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,94 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 )
-
-const maxReadLines = 2000
-
-func readFile(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, error) {
-	args := struct {
-		Path        string `json:"path"`
-		Offset      int    `json:"offset"`
-		Limit       int    `json:"limit"`
-		LineNumbers bool   `json:"line_numbers"`
-	}{Offset: 1, Limit: maxReadLines}
-	if err := decodeArgs(raw, &args, "path"); err != nil {
-		return Output{}, err
-	}
-	path := resolvePath(inv.CWD, args.Path)
-	if strings.ContainsRune(path, 0) {
-		return Output{}, errors.New("embedded null character in path")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return Output{}, fail("read_file: %s: %s", path, fileReason(err))
-		}
-		return Output{}, err
-	}
-	if info.IsDir() {
-		return Output{}, fail("read_file: %s: Is a directory", path)
-	}
-	data, err := readBytes(ctx, path, -1)
-	if err != nil {
-		var pathErr *os.PathError
-		var errno syscall.Errno
-		if errors.As(err, &pathErr) && pathErr.Op == "open" && errors.As(pathErr.Err, &errno) {
-			reason := errno.Error()
-			reason = strings.ToUpper(reason[:1]) + reason[1:]
-			return Output{}, fail("read_file: %s: [Errno %d] %s: %s", path, int(errno), reason, displayRepr(pathErr.Path))
-		}
-		return Output{}, fail("read_file: %s: %v", path, err)
-	}
-	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
-		kind := binaryMIME(path)
-		hint := ""
-		if isImageMIME(kind) || (inv.Images.Inspect != nil && inv.Images.Inspect(data[:min(len(data), 64)]).MIME != "") {
-			hint = " — use ReadImage to view images"
-		}
-		return Output{}, fail("read_file: %s: Binary file (%s)%s", path, kind, hint)
-	}
-	text, encoding := string(data), "utf-8"
-	if utf8.Valid(data) {
-		text = strings.TrimPrefix(text, "\ufeff")
-	} else {
-		encoding = "latin-1"
-		var decoded strings.Builder
-		for _, b := range data {
-			decoded.WriteRune(rune(b))
-		}
-		text = decoded.String()
-	}
-	lines := splitLines(text)
-	total := len(lines)
-	if total == 0 {
-		return Output{Content: fmt.Sprintf("[file: %s | empty | %s]", path, encoding)}, nil
-	}
-	start := 0
-	switch {
-	case args.Offset < 0:
-		start = max(0, total+args.Offset)
-	case args.Offset > 0:
-		start = min(args.Offset-1, total)
-	}
-	mtime := info.ModTime().Unix()
-	if start >= total {
-		return Output{Content: fmt.Sprintf("[file: %s | offset %d beyond EOF (%d lines) | %s | mtime %d]", path, args.Offset, total, encoding, mtime)}, nil
-	}
-	end := min(start+max(1, min(args.Limit, maxReadLines)), total)
-	selected := lines[start:end]
-	if args.LineNumbers {
-		for i, line := range selected {
-			selected[i] = fmt.Sprintf("%d→%s", start+i+1, line)
-		}
-	}
-	result := fmt.Sprintf("[file: %s | lines %d-%d/%d | %s | mtime %d]\n%s", path, start+1, end, total, encoding, mtime, strings.Join(selected, "\n"))
-	if end < total {
-		result += fmt.Sprintf("\n[... %d more lines]", total-end)
-	}
-	return Output{Content: result}, nil
-}
 
 func binaryMIME(path string) string {
 	ext := strings.ToLower(filepath.Ext(path))
@@ -264,7 +176,7 @@ func (s *builtinState) editFile(ctx context.Context, path, old, replacement stri
 			}
 			pos := start + match
 			lines = append(lines, strconv.Itoa(strings.Count(text[:pos], "\n")+1))
-			start = pos + 1 // Include overlapping occurrences in the diagnostic.
+			start = pos + len(old)
 		}
 		return editResult{}, fail("edit: ambiguous (%d matches) at lines: %s — use replace_all=True", count, strings.Join(lines, ", "))
 	}

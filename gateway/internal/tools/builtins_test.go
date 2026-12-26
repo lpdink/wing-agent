@@ -60,7 +60,7 @@ func TestBuiltinDeclarationsAndResultBoundary(t *testing.T) {
 			t.Fatalf("declarations %+v", decls)
 		}
 	}
-	const bashSchema = `{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","default":30},"description":{"type":"string","description":"简要说明本次工具调用的目的，控制在20个字以内","default":""}},"required":["command"]}`
+	const bashSchema = `{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer","default":120},"description":{"type":"string","description":"简要说明本次工具调用的目的，控制在20个字以内","default":""}},"required":["command"]}`
 	if string(decls[1].Parameters) != bashSchema {
 		t.Fatalf("Bash schema: %s", decls[1].Parameters)
 	}
@@ -152,6 +152,12 @@ func TestReadImageVisionAndStoredContent(t *testing.T) {
 		id, data = key, slices.Clone(contents)
 		return nil
 	})
+	inv.ImageMaxEdge = 122
+	oversize := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
+	if oversize.Success || id != "" || !strings.Contains(oversize.Content, "123x45 exceeds the 122 px long-edge limit") || !strings.Contains(oversize.Content, "sips -Z 122 ") {
+		t.Fatalf("edge gate = %+v, stored=%q", oversize, id)
+	}
+	inv.ImageMaxEdge = 123
 	attached := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
 	if !attached.Success || len(attached.Media) != 1 || attached.Media[0].MIME != "image/png" || attached.Media[0].ID != id || len(id) != 64 || !slices.Equal(source, data) || attached.Content != fmt.Sprintf("png 123x45 | %d bytes", len(source)) {
 		t.Fatalf("image result %+v; bytes=%x", attached, data)
@@ -214,19 +220,22 @@ func TestTruncatePersistsFullUnicodeText(t *testing.T) {
 	}
 }
 
-func TestCanceledFIFOReadAndWrite(t *testing.T) {
+func TestReadRefusesFIFOAndWriteCanBeCanceled(t *testing.T) {
 	s := builtinsForTest(t, "Read", "Write")
 	root := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, call := range []Call{{Name: "Read", Arguments: json.RawMessage(`{"path":"pipe"}`)}, {Name: "Write", Arguments: json.RawMessage(`{"path":"pipe","content":"payload"}`)}} {
-		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Millisecond)
-		_, err := s.Execute(ctx, Invocation{CWD: root}, call)
-		cancel()
-		if err != context.DeadlineExceeded {
-			t.Fatalf("%s: cancellation = %v", call.Name, err)
-		}
+	inv := Invocation{CWD: root}
+	read := execute(t, s, inv, "Read", `{"path":"pipe"}`)
+	if read.Success || !strings.HasSuffix(read.Content, ": Not a regular file") {
+		t.Fatalf("Read: %+v", read)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Millisecond)
+	defer cancel()
+	_, err := s.Execute(ctx, inv, Call{Name: "Write", Arguments: json.RawMessage(`{"path":"pipe","content":"payload"}`)})
+	if err != context.DeadlineExceeded {
+		t.Fatalf("Write: cancellation = %v", err)
 	}
 }
 

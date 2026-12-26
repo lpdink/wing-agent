@@ -54,12 +54,13 @@ func TestUploadValidationAndImageEnvelope(t *testing.T) {
 		{[]byte("garbage"), 100, "x.png", "gif/jpeg/png/webp expected"},
 		{valid[:19], 100, "", "header truncated or corrupt"},
 		{cgbi, 100, "", "Apple CgBI PNG variant"},
+		{valid, 100, "", "4294967295x4294967295 exceeds the 8000 px long-edge limit"},
 	} {
 		if _, err := media.UploadImageRef(test.data, test.limit, test.name); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("wanted %q, got %v", test.want, err)
 		}
 	}
-	ref, err := media.UploadImageRef(valid, 100, "")
+	ref, err := media.UploadImageRefWithLimits(valid, 100, math.MaxUint32, "")
 	if err != nil || ref.Name != nil || media.EstimateImageTokens(ref) != 24595658753492823 || ref.Width != math.MaxUint32 || ref.Height != math.MaxUint32 {
 		t.Fatalf("large image ref %+v estimate=%d err=%v", ref, media.EstimateImageTokens(ref), err)
 	}

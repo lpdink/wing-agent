@@ -17,6 +17,7 @@ type Param struct {
 	Type        string          `json:"type"`
 	Description string          `json:"description,omitempty"`
 	Default     json.RawMessage `json:"default,omitempty"`
+	Required    *bool           `json:"required,omitempty"`
 	Enum        []string        `json:"enum,omitempty"`
 	Items       json.RawMessage `json:"items,omitempty"`
 }
@@ -60,8 +61,14 @@ func (s Spec) declaration() (Declaration, error) {
 			return Declaration{}, fmt.Errorf("invalid parameter type %q", p.Type)
 		}
 		value := property{Type: p.Type, Description: p.Description, Enum: p.Enum, Default: p.Default}
-		if len(p.Default) == 0 || bytes.Equal(bytes.TrimSpace(p.Default), []byte("null")) {
+		isRequired := len(p.Default) == 0 || bytes.Equal(bytes.TrimSpace(p.Default), []byte("null"))
+		if isRequired {
 			value.Default = nil
+		}
+		if p.Required != nil {
+			isRequired = *p.Required
+		}
+		if isRequired {
 			required = append(required, p.Name)
 		}
 		items := bytes.TrimSpace(p.Items)

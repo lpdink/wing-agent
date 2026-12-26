@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/media"
 )
 
 const (
@@ -77,6 +78,14 @@ func readImage(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 			return Output{}, fail("ReadImage: %s: Apple CgBI PNG variant — dimensions cannot be read by this tool (non-standard layout: the CgBI chunk precedes IHDR). Convert it first, e.g.: %s", path, convert)
 		}
 		return Output{}, fail("ReadImage: %s: image header is truncated or corrupt (cannot parse %s dimensions)", path, label)
+	}
+	maxEdge := inv.ImageMaxEdge
+	if maxEdge <= 0 {
+		maxEdge = media.DefaultMaxEdge
+	}
+	if max(w, h) > maxEdge {
+		return Output{}, fail("ReadImage: %s: %s. Downscale it first, then read the smaller file, e.g.: sips -Z %d %s --out %s",
+			path, media.LongEdgePhrase(w, h, maxEdge), min(1568, maxEdge), shellQuote(path), shellQuote(path+".small.png"))
 	}
 	if inv.Media == nil {
 		return Output{}, fail("ReadImage: no media store is mounted for this session — images cannot be attached")
