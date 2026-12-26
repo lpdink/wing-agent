@@ -426,6 +426,10 @@ func (st *state) publishPrepared(events ...Event) {
 		visible := events[:0]
 		for _, event := range events {
 			event.WillRunAgain = st.willRunAgain()
+			// Only reuse the stamped live result after persistence has checked event.wire.
+			if event.Type == "tool_call_result" && !conversation.EventPersists(event.Type) {
+				event.wire = event.Wire()
+			}
 			// An unknown receipt releases the client without recording a turn
 			// outcome in metadata, turn metrics or wake dispatch.
 			if !reportsUnknownPublication(event) {

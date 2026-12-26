@@ -16,10 +16,10 @@ type fields map[string]any
 func frameEvents(frame provider.Frame, providerName string, elapsed time.Duration, cache CacheAttribution) []session.Event {
 	var events []session.Event
 	if frame.Thinking != "" {
-		events = append(events, session.Event{Type: "reasoning", Data: fields{"content": frame.Thinking}})
+		events = append(events, session.Event{Type: "reasoning", Data: frame.Thinking})
 	}
 	if frame.Text != "" {
-		events = append(events, session.Event{Type: "text", Data: fields{"content": frame.Text}})
+		events = append(events, session.Event{Type: "text", Data: frame.Text})
 	}
 	for _, delta := range frame.ToolDeltas {
 		events = append(events, session.Event{Type: "tool_call_stream", Data: fields{
