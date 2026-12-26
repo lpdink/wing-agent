@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 
 import pytest
 
-from wing_probe import Driver, DriverHttpError, Probe, ToolCall, Turn, Usage
+from wing_probe import (
+    Driver,
+    DriverHttpError,
+    Probe,
+    ToolCall,
+    Turn,
+    Usage,
+    read_only_connect,
+)
 
 MODEL = "probe/gateway-session-flow"
 SID = "flow-external-id"
@@ -236,9 +245,15 @@ async def test_creation_payload_is_recoverable_without_a_user_hook(
         )
     assert failure.value.status == 400
     assert probe.history(SID).metadata() is None
+    assert not probe.env.session_dir(SID).exists()
     with pytest.raises(DriverHttpError) as absent:
         await probe.resume(SID)
     assert absent.value.status == 404
+    assert (await http.list_sessions())["sessions"] == []
+    database = probe.env.wing_home / "core" / "wing.db"
+    with closing(read_only_connect(database)) as conn:
+        assert conn.execute("SELECT session_id FROM session_catalog").fetchall() == []
+    assert probe.requests.count() == 0
 
     probe.register(MODEL, Turn.of(text="First answer"))
     await http.request(

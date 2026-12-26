@@ -1,12 +1,33 @@
+# Uses Python before_user_message to hold delta while another input queues.
 scenarios/test_auto_compact.py::test_refresh_leaves_old_subscriber_pending_input_addressable
+# Checks that only actual creation runs a Python hook that mutates the prompt.
+scenarios/test_agent_resolve.py::test_resolve_matches_creation_resources_by_workspace[True]
+# Checks Python hook data across restart and injects a metadata serialization failure.
+scenarios/test_create_immediate_durable.py::test_empty_session_persists_creation_across_restart[with-hook-None]
+scenarios/test_create_immediate_durable.py::test_empty_session_persists_creation_across_restart[with-hook-explicit-empty]
+scenarios/test_create_immediate_durable.py::test_failed_hook_metadata_commit_does_not_leave_an_adoptable_session
+# Observes the initial thinking override inside a Python creation hook on both protocols.
+scenarios/test_first_message_flow.py::test_creation_hook_observes_the_thinking_override_once[False-openai]
+scenarios/test_first_message_flow.py::test_creation_hook_observes_the_thinking_override_once[True-anthropic]
+# Forces Python Path.unlink to fail during pending compaction cleanup.
+scenarios/test_probe_context_compaction_recovery.py::test_failed_manual_compact_cannot_revive_discarded_pending[unlink-failure]
+# Runs Python hook chains, including mutation and broken hook modules.
 scenarios/test_probe_config_resources.py::test_hooks_modify_chain_skip_and_survive_broken_files
+# Injects a system prompt through a Python hook before fork and reload.
 scenarios/test_session_persistence.py::test_hook_injected_append_survives_fork_and_rehydrate
+# Uses Python before_user_message to gate and rewrite batched steering inputs on both protocols.
 scenarios/test_steer.py::test_steer_syncs_batched_input_after_every_tool_result[openai]
 scenarios/test_steer.py::test_steer_syncs_batched_input_after_every_tool_result[anthropic]
+# Holds preparing and queued inputs at a Python hook during cancellation.
 scenarios/test_steer.py::test_cancel_confirms_preparing_and_queued_input[False]
 scenarios/test_steer.py::test_cancel_confirms_preparing_and_queued_input[True]
+# Uses a Python hook to observe request IDs during input preparation.
 scenarios/test_steer.py::test_request_ids_are_bounded_and_unique_per_loaded_session
+# Checks that reloading Python hook modules replaces their registrations.
 scenarios/test_system_reload.py::test_reload_replaces_hook_registrations
+# Injects a Python worker that initially resists cancellation.
 scenarios/test_worker_interrupt_recovery.py::test_interrupt_reports_a_stalled_worker_and_renews_after_late_exit
+# Injects fsync and ftruncate failures inside the Python gateway process.
 scenarios/test_worker_resilience.py::test_indeterminate_append_refreshes_two_subscribers_and_recovers_in_process
+# Verifies Python gateway coverage collected through sitecustomize.
 tests/test_env_coverage.py::test_stop_flushes_coverage_before_killing
