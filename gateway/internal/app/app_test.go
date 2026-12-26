@@ -86,13 +86,10 @@ func TestShutdownDrainsWebSocketBeforeClosingServices(t *testing.T) {
 	if err := os.WriteFile(config, []byte(validDocument+`}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	disconnecting := make(chan struct{})
-	allowDisconnect := make(chan struct{})
 	closed := make(chan struct{})
 	gateway, err := New(t.Context(), Options{WingHome: home, LogOutput: io.Discard,
 		Services: func(context.Context, Dependencies) Services {
 			return Services{
-				Sessions: disconnectingSessions{disconnecting, allowDisconnect},
 				Close: func(context.Context) error {
 					close(closed)
 					return nil
@@ -103,14 +100,18 @@ func TestShutdownDrainsWebSocketBeforeClosingServices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// This test calls Shutdown itself to observe its service ordering.
+	// Block the upgraded handler in a real detach callback during shutdown.
+	detach := newGatedToolDetach(gateway.tools)
+	gateway.wire = httpapi.New(httpapi.Options{RemoteTools: detach})
+	gateway.activeWire.Store(gateway.wire)
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
 	go gateway.Serve(listener)
-	conn, _, err := websocket.DefaultDialer.Dial("ws://"+listener.Addr().String()+"/ws", nil)
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+listener.Addr().String()+"/ws?client_id=reused", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +124,9 @@ func TestShutdownDrainsWebSocketBeforeClosingServices(t *testing.T) {
 	shutdown := make(chan error, 1)
 	go func() { shutdown <- gateway.Shutdown(ctx) }()
 	select {
-	case <-disconnecting:
+	case <-detach.entered:
 	case <-ctx.Done():
-		close(allowDisconnect)
+		close(detach.proceed)
 		t.Fatal("WebSocket handler did not reach disconnect")
 	}
 	select {
@@ -133,7 +134,7 @@ func TestShutdownDrainsWebSocketBeforeClosingServices(t *testing.T) {
 		t.Error("services closed while WebSocket disconnect was still running")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(allowDisconnect)
+	close(detach.proceed)
 	if err := <-shutdown; err != nil {
 		t.Fatal(err)
 	}
@@ -159,21 +160,6 @@ func serveForTest(t *testing.T, gateway *App) string {
 	})
 	go gateway.Serve(listener)
 	return "http://" + listener.Addr().String()
-}
-
-type disconnectingSessions struct {
-	started, proceed chan struct{}
-}
-
-func (disconnectingSessions) Post(context.Context, httpapi.Message) error       { return nil }
-func (disconnectingSessions) CheckMessageSession(context.Context, string) error { return nil }
-func (disconnectingSessions) Subscribe(context.Context, *httpapi.Client, string, bool, []string) error {
-	return nil
-}
-func (disconnectingSessions) Unsubscribe(context.Context, *httpapi.Client, string) {}
-func (s disconnectingSessions) Disconnect(*httpapi.Client) {
-	close(s.started)
-	<-s.proceed
 }
 
 func TestInstanceOwnershipFollowsAliases(t *testing.T) {

@@ -78,7 +78,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		live, err := service.LiveStats(ctx)
 		return metrics.SessionReadout(live), err
 	}
-	adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config, keys: make(map[*httpapi.Client]string)}
+	adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config}
 	var jobs sessionJobs
 	return Services{
 		Sessions: adapter, SessionWorkspace: adapter.workspace, SessionFiles: adapter, SessionList: adapter,

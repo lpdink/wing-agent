@@ -100,7 +100,6 @@ func (s wireSessions) Subscribe(_ context.Context, c *Client, id string, replay 
 func (wireSessions) CheckMessageSession(context.Context, string) error { return nil }
 
 func (wireSessions) Unsubscribe(context.Context, *Client, string) {}
-func (wireSessions) Disconnect(*Client)                           {}
 
 func TestWebSocketSnapshotOrderAndChunking(t *testing.T) {
 	text := strings.Repeat("左🌙\\\"\n\u2028", 690000)

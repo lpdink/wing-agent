@@ -2,11 +2,9 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
@@ -21,8 +19,6 @@ type sessionTransport struct {
 	service         *session.Service
 	config          func() *settings.Config
 	providerOptions func(string) (provider.Options, bool)
-	mu              sync.Mutex
-	keys            map[*httpapi.Client]string
 }
 
 func (s *sessionTransport) CheckMessageSession(ctx context.Context, id string) error {
@@ -47,17 +43,10 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 }
 
 func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client, id string, replay bool, kinds []string) error {
-	s.mu.Lock()
-	key := s.keys[client]
 	if client.Context().Err() != nil || s.ctx.Err() != nil {
-		s.mu.Unlock()
 		return &httpapi.Error{Status: 400, Detail: "client not connected"}
 	}
-	if key == "" {
-		key = rand.Text()
-		s.keys[client] = key
-	}
-	s.mu.Unlock()
+	key := client.WatcherKey(true)
 	err := s.service.Subscribe(ctx, client.Context(), id, key, replay, kinds, func(events ...session.Event) bool {
 		batch := make([]httpapi.Event, 0, len(events))
 		for _, event := range events {
@@ -72,18 +61,9 @@ func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client
 }
 
 func (s *sessionTransport) Unsubscribe(ctx context.Context, client *httpapi.Client, id string) {
-	s.mu.Lock()
-	key := s.keys[client]
-	s.mu.Unlock()
-	if key != "" {
+	if key := client.WatcherKey(false); key != "" && client.Context().Err() == nil {
 		s.service.Unsubscribe(ctx, id, key)
 	}
-}
-
-func (s *sessionTransport) Disconnect(client *httpapi.Client) {
-	s.mu.Lock()
-	delete(s.keys, client)
-	s.mu.Unlock()
 }
 
 func (s *sessionTransport) register(router *httpapi.Router) {

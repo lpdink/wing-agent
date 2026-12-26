@@ -31,9 +31,8 @@ func (r *gatedToolDetach) Detach(client *httpapi.Client) {
 	r.remoteTools.Detach(client)
 }
 
-func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
-	registry := tools.NewRegistry()
-	adapter := &gatedToolDetach{
+func newGatedToolDetach(registry *tools.Registry) *gatedToolDetach {
+	return &gatedToolDetach{
 		remoteTools: &remoteTools{
 			remote: tools.NewRemote(registry, nil),
 			log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -42,8 +41,12 @@ func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
 		entered: make(chan struct{}),
 		proceed: make(chan struct{}),
 	}
-	disconnected := make(chan string, 3)
-	transport := httpapi.New(httpapi.Options{RemoteTools: adapter, Sessions: observedDisconnect{&sessionTransport{}, disconnected}})
+}
+
+func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
+	registry := tools.NewRegistry()
+	adapter := newGatedToolDetach(registry)
+	transport := httpapi.New(httpapi.Options{RemoteTools: adapter})
 	server := httptest.NewServer(transport)
 	t.Cleanup(func() { transport.Close(); server.Close() })
 	release := sync.OnceFunc(func() { close(adapter.proceed) })
@@ -89,6 +92,7 @@ func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
 	}
 
 	old := h.socket(t, "reused")
+	client := transport.Client(old.id)
 	oldCall, settled := startCall(old, register())
 	if err := old.conn.Close(); err != nil {
 		t.Fatal(err)
@@ -111,9 +115,7 @@ func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
 		t.Fatal("old host was withdrawn before the detach gate opened")
 	}
 	release()
-	if id := coverageReceive(t, disconnected); id != "reused" {
-		t.Fatalf("disconnected ID = %q, want reused", id)
-	}
+	coverageReceive(t, client.Detached())
 	got := coverageReceive(t, settled)
 	// The disconnect can win while the sender is still acknowledging the wire write.
 	if got.err != nil || got.Success || (!strings.Contains(got.Content, "aborted: connection closed") &&

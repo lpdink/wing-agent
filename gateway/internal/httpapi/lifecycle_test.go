@@ -106,22 +106,15 @@ func (c *gatedConn) SetWriteDeadline(deadline time.Time) error {
 	return err
 }
 
-type disconnectSignals struct {
-	wireSessions
-	done chan *Client
-}
-
-func (s disconnectSignals) Disconnect(c *Client) { s.done <- c }
-
 func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 	p := testRemote{attached: make(chan *Client, 2), detached: make(chan *Client, 2)}
-	sessions := disconnectSignals{done: make(chan *Client, 2)}
-	s, server, gate := gatedServer(t, Options{RemoteTools: p, Sessions: sessions})
+	s, server, gate := gatedServer(t, Options{RemoteTools: p, Sessions: wireSessions{}})
 	address := server.URL + "/ws?client_id=reused"
 	old := dial(t, address, nil)
 	var hello ConnectResponse
 	readWS(t, old, &hello)
 	c := <-p.attached
+	key := c.WatcherKey(true)
 	gate.armed.Store(true)
 	if !c.Enqueue(
 		Event{"first", map[string]string{"type": "first"}},
@@ -144,8 +137,8 @@ func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 		t.Fatal("a queue overflow was accepted")
 	}
 	select {
-	case got := <-sessions.done:
-		if got != c || s.Client("reused") != nil {
+	case <-c.Detached():
+		if c.Context().Err() == nil || s.Client("reused") != nil {
 			t.Fatal("old adapter retained its connection")
 		}
 	case <-time.After(5 * time.Second):
@@ -157,12 +150,15 @@ func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 			t.Fatal("detached the wrong tool host")
 		}
 	default:
-		t.Fatal("session cleanup ran before tool detach")
+		t.Fatal("connection released before tool detach")
 	}
 	gate.waitDeadline(t)
 	next := dial(t, address, nil)
 	readWS(t, next, &hello)
 	replacement := <-p.attached
+	if key == "" || c.WatcherKey(false) != key || replacement.WatcherKey(false) != "" || replacement.WatcherKey(true) == key {
+		t.Fatal("replacement inherited the draining connection's watcher key")
+	}
 	gate.unblock()
 	var first struct{ Type string }
 	readWS(t, old, &first)
@@ -308,8 +304,7 @@ func (listener constrainedListener) Accept() (net.Conn, error) {
 
 func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 	remote := testRemote{attached: make(chan *Client, 1), detached: make(chan *Client, 1)}
-	sessions := disconnectSignals{done: make(chan *Client, 1)}
-	s := New(Options{RemoteTools: remote, Sessions: sessions})
+	s := New(Options{RemoteTools: remote, Sessions: wireSessions{}})
 	server := httptest.NewUnstartedServer(s)
 	server.Listener = constrainedListener{server.Listener}
 	server.Start()
@@ -329,9 +324,9 @@ func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 		t.Fatalf("blocked RPC error = %v", err)
 	}
 	select {
-	case disconnected := <-sessions.done:
-		if disconnected != client {
-			t.Fatal("session cleanup received the wrong connection")
+	case <-client.Detached():
+		if client.Context().Err() == nil || s.Client(hello.ClientID) != nil {
+			t.Fatal("blocked RPC retained its connection")
 		}
 		select {
 		case detached := <-remote.detached:
@@ -339,7 +334,7 @@ func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 				t.Fatal("detached the wrong tool host")
 			}
 		default:
-			t.Fatal("session cleanup ran before tool detach")
+			t.Fatal("connection released before tool detach")
 		}
 		if stats := s.WebSocketStats(); stats.RecycledWriteTimeout != 1 || stats.Clients != 0 {
 			t.Fatalf("socket was not recycled for its write timeout: %+v", stats)
