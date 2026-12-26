@@ -61,16 +61,15 @@ test:
 gateway:
 	uv run wing-gateway
 
-# 单测并行度：独占时 min(8, 核数)，与另外两组同时跑时降到约 1/3 核数。
+# 单独运行 Python 单测时默认使用 min(8, 核数) 个 worker。
 # `--dist loadfile` 把**整文件**派给一个 worker，所以墙钟 ≈ max(总工作量 / n, 最长
 # 单文件)：12 核本机实测全套 ≈14s 工作量、最长单文件 ≈2s——n=8 已贴到「最长单文件」
 # 那条下界，再加 worker 只多付每进程的启动与导入开销。xdist 每个 worker 是独立进程，
 # 只看本文件内的状态；跨文件的时序耦合由 `--dist loadfile` 挡掉。
 #
-# `WING_TEST_BUDGET_PYTEST`（数值）由 `scripts/collect_output.sh` 在三组并行时导出：
-# 三组各自按"我独占整机"来配并行度时，机器被压到两倍以上超订，**每一组都变慢**；
-# 份额的算法与实测都在那一处（全仓唯一），这里只消费。不导出时按独占算——单独跑
-# 一组的人仍然拿满。
+# `make test` 默认四组并行。Python、Rust、Go 单测各取一份 CPU 预算，
+# Python 和 Go probe 共用一组，依次运行，worker 数由 PROBE_WORKERS 控制。
+# `scripts/collect_output.sh` 计算预算，Make 读取 WING_TEST_BUDGET_PYTEST 设置单测并行度。
 PYTEST_WORKERS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); if [ -n "$(WING_TEST_SERIAL)" ] && [ "$(WING_TEST_SERIAL)" != "0" ]; then echo 1; elif [ -n "$(WING_TEST_BUDGET_PYTEST)" ]; then echo $(WING_TEST_BUDGET_PYTEST); elif [ "$$n" -gt 8 ]; then echo 8; else echo $$n; fi)
 PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PYTEST_WORKERS))
 
@@ -245,7 +244,7 @@ patch-cov-rust:
 # 单测一个套件里。脚本复用 `--no-run` 的产物自己铺开：套件的 libtest 线程数 = 它的
 # 用例份额 × 核数（下界 2），同时在跑的二进制数 = 核数，最长先跑，doctests 与池子并行。
 # RUST_TEST_ARGS 覆盖"本池子认为自己独占几个核"（`--cores <N>`），排查并发干扰时用
-# （或三组一起退化成串行：WING_TEST_SERIAL=1）。规则的离线自检：
+# （用 `WING_TEST_SERIAL=1 make test` 让四组依次运行）。规则的离线自检：
 # `uv run python scripts/test_rust_parallel.py --selftest`。
 #
 # 插桩构建会额外产出一整套 target/llvm-cov-target，并且与普通构建的产物互不通用
@@ -310,6 +309,7 @@ fmt-check-go:
 	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
 
 check-go: fmt-check-go
+	$(GO) -C gateway mod tidy -diff
 	$(GO) -C gateway mod verify
 	$(GO) -C gateway vet -mod=readonly ./...
 	$(GO) -C gateway run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
