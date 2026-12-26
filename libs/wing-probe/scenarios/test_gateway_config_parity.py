@@ -1,12 +1,12 @@
 """Cross-backend coverage for typed settings, YAML preservation and agent previews."""
 
 import json
-from pathlib import Path
 
 import pytest
 import yaml
 
 from wing_probe import DriverHttp, DriverHttpError, Probe
+from wing_probe.disk_snapshot import snapshot_probe_state
 
 
 async def _document(http: DriverHttp) -> tuple[dict, str]:
@@ -156,13 +156,6 @@ async def test_yaml_tuple_pairs_are_reported_without_writes(
     assert path.read_bytes() == before and backup.read_bytes() == b"existing backup"
 
 
-def _snapshot(root: Path) -> dict:
-    return {
-        path.relative_to(root): (path.stat().st_mtime_ns, path.stat().st_size)
-        for path in root.rglob("*")
-    }
-
-
 @pytest.mark.probe_env(
     tools=["Bash", "Read"],
     extra_providers=[
@@ -188,7 +181,7 @@ async def test_resolve_is_read_only_and_uses_workspace_resources(probe: Probe) -
     )
     assert (await _save(http, values, fingerprint))["reload"]["ok"]
 
-    before = _snapshot(probe.env.root)
+    before = snapshot_probe_state(probe.env.root)
     route = "/api/agent/resolve"
     default = await http.request("POST", route, body={})
     assert default["tools"] == ["Bash", "Read"] and default["skills"] == []
@@ -244,6 +237,6 @@ async def test_resolve_is_read_only_and_uses_workspace_resources(probe: Probe) -
         )
     assert invalid_workspace.value.status == 400
     assert "workspace" in invalid_workspace.value.call.response["detail"]
-    assert _snapshot(probe.env.root) == before
+    assert snapshot_probe_state(probe.env.root) == before
     assert (await http.list_sessions())["sessions"] == []
     assert probe.requests.count() == 0
