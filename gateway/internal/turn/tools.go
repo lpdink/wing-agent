@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"regexp"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -38,7 +40,7 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 		launched++
 		go func() {
 			completion := toolCompletion{index: index}
-			completion.result, completion.err = executeTool(ctx, active, binding, call, func(hint string) {
+			completion.result, completion.err = executeTool(ctx, active, binding, call, index, func(hint string) {
 				completion.hint = hint
 				completion.writeStarted = time.Now()
 			})
@@ -83,7 +85,9 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 	return messages
 }
 
-func executeTool(ctx context.Context, active *session.Turn, binding Binding, call conversation.ToolCall, setHint func(string)) (tools.Result, error) {
+var noticeCallID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func executeTool(ctx context.Context, active *session.Turn, binding Binding, call conversation.ToolCall, index int, setHint func(string)) (tools.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return tools.Result{}, err
 	}
@@ -96,16 +100,18 @@ func executeTool(ctx context.Context, active *session.Turn, binding Binding, cal
 	var diffWarning string
 	inv.EmitDiff = func(diff tools.Diff) {
 		err := active.Emit(ctx, "diff_content", diff)
-		if err == nil || ctx.Err() != nil {
+		switch {
+		case err == nil:
 			return
+		case errors.Is(err, session.ErrUncertainHistory):
+			diffWarning = "文件已写入，但变更记录的保存结果未知。"
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return
+		case diffWarning == "":
+			diffWarning = "文件已写入，但变更记录保存失败。"
 		}
 		cmp.Or(binding.Logger, slog.Default()).ErrorContext(ctx, "publish tool diff",
 			"session_id", active.SessionID(), "tool_call_id", call.ID, "error", err)
-		if errors.Is(err, session.ErrUncertainHistory) {
-			diffWarning = "文件已写入，但变更记录的保存结果未知。"
-		} else if diffWarning == "" {
-			diffWarning = "文件已写入，但变更记录保存失败。"
-		}
 	}
 	inv.MeasureBash = func(timeout time.Duration) func() {
 		start := time.Now()
@@ -117,8 +123,13 @@ func executeTool(ctx context.Context, active *session.Turn, binding Binding, cal
 		argumentsError = *call.ArgumentsError
 	}
 	result, err := binding.Tools.Execute(ctx, inv, tools.Call{Name: call.Name, Arguments: call.Arguments, ArgumentsError: argumentsError})
-	if diffWarning != "" && ctx.Err() == nil {
-		_ = active.Emit(ctx, "notice", fields{"level": "warning", "message": diffWarning})
+	if diffWarning != "" {
+		id := call.ID
+		if !noticeCallID.MatchString(id) {
+			id = fmt.Sprintf("#%d", index+1)
+		}
+		message := fmt.Sprintf("%s (%s) %s", call.Name, id, diffWarning)
+		_ = active.Emit(context.WithoutCancel(ctx), "notice", fields{"level": "warning", "message": message})
 	}
 	return result, err
 }
