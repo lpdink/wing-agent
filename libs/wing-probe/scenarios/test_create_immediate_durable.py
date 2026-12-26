@@ -29,26 +29,37 @@ def _catalog_rows(probe: Probe) -> list[dict]:
         ]
 
 
-@pytest.mark.probe_env(models=[MODEL], hooks=["hooks/*.py"])
 @pytest.mark.asyncio
 @pytest.mark.parametrize("explicit_id", [None, "explicit-empty"])
-async def test_empty_session_persists_creation_and_hook_across_restart(
-    probe: Probe, explicit_id: str | None
+@pytest.mark.parametrize(
+    "inject_hook",
+    [
+        pytest.param(False, id="no-hook", marks=pytest.mark.probe_env(models=[MODEL])),
+        pytest.param(
+            True,
+            id="with-hook",
+            marks=pytest.mark.probe_env(models=[MODEL], hooks=["hooks/*.py"]),
+        ),
+    ],
+)
+async def test_empty_session_persists_creation_across_restart(
+    probe: Probe, explicit_id: str | None, inject_hook: bool
 ) -> None:
     root = probe.env.root
-    (root / "hooks").mkdir()
-    (root / "hooks" / "inject.py").write_text(
-        "from pathlib import Path\n"
-        "from wing.hooks import hooks\n"
-        '@hooks.on("before_session_start")\n'
-        "def inject(session, **context):\n"
-        '    session.context_manager.append_to_system_prompt("From creation hook.")\n'
-        '    with Path("create-hook").open("a", encoding="utf-8") as marker:\n'
-        '        marker.write(f"{session.session_id}\\n")\n',
-        encoding="utf-8",
-    )
     driver = probe.driver_required
-    assert (await driver.http.reload())["ok"] is True
+    if inject_hook:
+        (root / "hooks").mkdir()
+        (root / "hooks" / "inject.py").write_text(
+            "from pathlib import Path\n"
+            "from wing.hooks import hooks\n"
+            '@hooks.on("before_session_start")\n'
+            "def inject(session, **context):\n"
+            '    session.context_manager.append_to_system_prompt("From creation hook.")\n'
+            '    with Path("create-hook").open("a", encoding="utf-8") as marker:\n'
+            '        marker.write(f"{session.session_id}\\n")\n',
+            encoding="utf-8",
+        )
+        assert (await driver.http.reload())["ok"] is True
     body = {
         "session_id": explicit_id,
         "workspace": str(probe.workspace),
@@ -68,14 +79,20 @@ async def test_empty_session_persists_creation_and_hook_across_restart(
     assert metadata["workspace"] == str(probe.workspace)
     assert metadata["model_id"] == info["model_id"] == MODEL
     assert metadata["thinking"] is info["thinking"] is True
-    assert metadata["append_system_prompt"] == "From override.\nFrom creation hook."
+    expected_prompt = "From override."
+    if inject_hook:
+        expected_prompt += "\nFrom creation hook."
+    assert metadata["append_system_prompt"] == expected_prompt
     assert metadata["append_system_prompt"] in info["system_prompt"]
     assert "session_name" not in metadata and "last_interaction" not in metadata
     session_dir = probe.env.session_dir(sid)
     assert not (session_dir / _HISTORY).exists()
     assert (await driver.http.list_sessions())["sessions"] == []
     hook_log = root / "create-hook"
-    assert hook_log.read_text(encoding="utf-8").splitlines() == [sid]
+    if inject_hook:
+        assert hook_log.read_text(encoding="utf-8").splitlines() == [sid]
+    else:
+        assert not hook_log.exists()
     (catalog,) = _catalog_rows(probe)
     assert catalog["session_id"] == sid
     assert catalog["created_source"] == "create"
@@ -95,9 +112,12 @@ async def test_empty_session_persists_creation_and_hook_across_restart(
     assert probe.history(sid).metadata() == metadata
     assert not (session_dir / _HISTORY).exists()
     assert (await probe.driver_required.http.list_sessions())["sessions"] == []
-    assert hook_log.read_text(encoding="utf-8").splitlines() == [sid]
+    if inject_hook:
+        assert hook_log.read_text(encoding="utf-8").splitlines() == [sid]
+    else:
+        assert not hook_log.exists()
     assert _catalog_rows(probe) == [catalog]
-    assert probe.requests.count(MODEL) == 0
+    assert probe.requests.count() == 0
 
 
 @pytest.mark.probe_env(models=[MODEL])

@@ -3,12 +3,11 @@ name: PR Title
 # PR 标题门禁：`type(scope): description` + 全英文（禁 CJK）+ ≤72 字符。
 # 判据只有一份实现：`.githooks/commit-msg`（commit message 的首行也在用它）。这里不做
 # 任何复述或重写——把标题喂给同一个脚本，两边就不会分叉。
-# 独立于 ci.yml 的 workflow：标题变更（edited）与代码推送是两条生命周期，互不牵连；
-# 本项也适合单独设为必需检查（分支保护里勾 "Check PR title"）。
+# 每个新提交和标题编辑都重新判定，分支保护可单独要求 "Check PR title"。
 on:
   pull_request:
-    branches: [develop]
-    types: [opened, edited, reopened]
+    branches: [develop, develop-v2]
+    types: [opened, edited, reopened, synchronize]
 
 permissions:
   contents: read

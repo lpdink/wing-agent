@@ -233,7 +233,10 @@ async def test_aside_reuses_the_main_request_prefix(probe: Probe) -> None:
 
     response = await session.aside("why is the build red?", request_id="aside-prefix")
     after = _fingerprint(probe.history(session))
-    # 事件在现场取（此时只可能收到旁路的帧）
+    # HTTP 返回和 WS 消费独立，收到终局帧后再读取这一轮的事件。
+    await session.watch.expect(
+        "aside_done", where={"request_id": "aside-prefix"}, within=15
+    )
     observed = _types_since(session, cursor)
 
     main_first = probe.request(PREFIX_MODEL, 0).body
@@ -391,6 +394,9 @@ async def test_aside_never_executes_tools(probe: Probe) -> None:
 
     assert response["tools_ignored"] == ["Bash"]
     assert response["content"] == "let me look"
+    await session.watch.expect(
+        "aside_done", where={"request_id": "aside-tools"}, within=15
+    )
     observed = _types_since(session, cursor)
     assert not set(observed) & set(TURN_TYPES), f"旁路触发了 turn 机器事件: {observed}"
     assert "aside_done" in observed
@@ -410,7 +416,9 @@ async def test_aside_never_executes_tools(probe: Probe) -> None:
     detail = failure.value.call.response.get("detail", "")
     assert "Bash" in detail, detail
 
-    failed = await session.watch.expect("aside_failed", within=15)
+    failed = await session.watch.expect(
+        "aside_failed", where={"request_id": "aside-tools-2"}, within=15
+    )
     assert failed.get("request_id") == "aside-tools-2"
     assert "Bash" in failed.data["message"]
     # 失败同样零痕迹
@@ -449,7 +457,9 @@ async def test_aside_failure_leaves_no_trace(probe: Probe) -> None:
 
         assert failure.value.status == 500, failure.value
         assert failure.value.call.response["detail"].strip(), "500 必须带原因"
-        failed = await session.watch.expect("aside_failed", within=15)
+        failed = await session.watch.expect(
+            "aside_failed", where={"request_id": request_id}, within=15
+        )
         assert failed.get("request_id") == request_id
         assert failed.data["message"], "失败文案不得为空"
 
@@ -582,6 +592,15 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     assert {first["content"], second["content"]} == {"answer one", "answer two"}
     assert {first["request_id"], second["request_id"]} == {"aside-a", "aside-b"}
 
+    pending = {"aside-a", "aside-b"}
+    while pending:
+        done = await session.watch.expect(
+            "aside_done",
+            where=lambda event: event.get("request_id") in pending,
+            within=15,
+        )
+        pending.remove(done["request_id"])
+
     by_id: dict[str, list[Any]] = {}
     for event in _aside_events(session, cursor):
         by_id.setdefault(event.get("request_id"), []).append(event)
@@ -613,7 +632,9 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     in_flight = asyncio.create_task(
         slow.aside("slow question", request_id="aside-slow")
     )
-    started = await slow.watch.expect("aside_started", within=15)
+    started = await slow.watch.expect(
+        "aside_started", where={"request_id": "aside-slow"}, within=15
+    )
     assert started.get("request_id") == "aside-slow"
 
     await slow.interrupt()
@@ -621,7 +642,9 @@ async def test_concurrent_asides_and_interrupt(probe: Probe) -> None:
     with pytest.raises(DriverHttpError) as failure:
         await in_flight
     assert failure.value.status == 409, failure.value
-    failed = await slow.watch.expect("aside_failed", within=15)
+    failed = await slow.watch.expect(
+        "aside_failed", where={"request_id": "aside-slow"}, within=15
+    )
     assert failed.get("request_id") == "aside-slow"
     assert failed.data["message"] == "interrupted"
     # 取消零痕迹：链上的消息一条都没变；新增的落盘记录只有 interrupt 自己的事实
@@ -681,7 +704,9 @@ async def test_release_is_refused_while_an_aside_is_in_flight(probe: Probe) -> N
     await _chat(session, "alpha")
 
     in_flight = asyncio.create_task(session.aside("slow?", request_id="aside-pin"))
-    await session.watch.expect("aside_started", within=15)
+    await session.watch.expect(
+        "aside_started", where={"request_id": "aside-pin"}, within=15
+    )
 
     with pytest.raises(DriverHttpError) as failure:
         await session.release()

@@ -176,13 +176,21 @@ def describe(rounds: list[Round]) -> tuple[int, dict[str, int]]:
     }
 
 
-def _passed_counts(rounds: list[Round], label: str) -> int | None:
-    """这一组跑过多少条用例（从统计行里取 `N passed`；取不到就 None）。"""
+def _passed_counts(rounds: list[Round], label: str) -> str:
+    """从统计行提取用例数。probe 组分别显示 Python 和 Go。"""
     for rnd in reversed(rounds):
-        match = re.search(r"(\d+) passed", rnd.stats.get(label, ""))
+        stat = rnd.stats.get(label, "")
+        if label == "probe" and stat.startswith("Python: "):
+            counts = []
+            for part in stat.split(" | "):
+                backend, _, summary = part.partition(": ")
+                match = re.search(r"(\d+) passed", summary)
+                counts.append(f"{backend} {match[1] if match else '?'}")
+            return " / ".join(counts)
+        match = re.search(r"(\d+) passed", stat)
         if match:
-            return int(match.group(1))
-    return None
+            return match[1]
+    return "?"
 
 
 def _print_counts(labels: list[str], rounds: dict[str, list[Round]]) -> None:
@@ -194,7 +202,7 @@ def _print_counts(labels: list[str], rounds: dict[str, list[Round]]) -> None:
     print("\n── 用例数（各侧最后一轮的统计行）──")
     for name in labels:
         counts = [
-            f"{label}: {_passed_counts(rounds[name], label) or '?'}"
+            f"{label}: {_passed_counts(rounds[name], label)}"
             for label in sorted(rounds[name][-1].stats) or ["?"]
         ]
         print(f"  {name}: {'、'.join(counts) if counts else '（无统计行）'}")
@@ -243,6 +251,12 @@ def selftest() -> int:
     check("report groups", groups, {"python": 4800, "probe": 17000})
     check("report codes", codes, {"python": 0, "probe": 1})
     check("report stats", stats["probe"], "1 failed")
+    legacy_probe = Round(0, stats={"probe": "1 failed, 99 passed"})
+    check("legacy probe count", _passed_counts([legacy_probe], "probe"), "99")
+    dual_probe = Round(0, stats={"probe": "Python: 4 failed | Go: 97 passed"})
+    check(
+        "dual probe counts", _passed_counts([dual_probe], "probe"), "Python ? / Go 97"
+    )
 
     human = (
         "▶ python make test-python（日志：/tmp/x.log）\n"

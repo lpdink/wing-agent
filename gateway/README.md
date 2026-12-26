@@ -220,3 +220,36 @@ Go 识别 `hooks` 配置并对匹配的 Python 文件给出诊断，但不会导
 - 任何依赖 Python 模块导入副作用的流程，例如装载用户扩展、设置测试门闩或注入文件操作故障，都需要 Python 执行。
 
 这套自检只覆盖合成环境里的启动、回合、停机和回切。长期稳定性、容量和用户数据的双向可写兼容性需要独立验收。试用期间保留 Python 原件与对应版本。
+
+## 工程验证
+
+从仓库根目录按 [开发环境](../AGENTS.md#开发) 准备工具和本树 `.venv`。`develop-v2` 的 CI 接入 `Python Check`、`Rust Check`、`Probe Check`、`Go Check` 和 `Go Probe Check`，PR 另跑 `Check PR title`。
+
+`Go Check` 准备依赖后，通过 `make check-go` 执行 gofmt、`go -C gateway mod tidy -diff`（检查 `go.mod` 和 `go.sum` 漂移）、`go mod verify`、vet 和 staticcheck，再跑带覆盖率的单测和 race。单项复跑用 `make check-go`、`make test-go`、`make test-go-race`，单测可传 `GO_TEST_PACKAGES` 和 `GO_TEST_ARGS` 定位。
+
+### Linux Go 增量覆盖率
+
+PR 以目标分支与检出提交的 merge-base 为基准，按新增侧可执行行合计，门槛为 90%。Linux 构建纳入的 Go 生产文件中，改动行的源代码与 Go profile 中正语句数的区块相交才计入分母，同一行的相关区块须全部命中才算覆盖。`_test.go`、Linux 构建之外的文件、空白、独立注释、仅含花括号的行和无插桩的初始化表达式不计入。纯删除和仅改名不产生新增行。有效 profile 下没有可执行改动行时通过，百分比留空。缺失、无效、无法映射的 profile 或改动文件缺失应有区块均判失败。
+
+在 Linux 上提交改动后，保持检出版本、Go 工具链、架构、CGO 和构建标记一致，再用全量包复跑。`PATCH_BASE` 默认 `origin/develop-v2`，CI 传 `origin/<目标分支>`。
+
+```bash
+make test-go-cov GO_TEST_ARGS=-count=1
+make patch-cov-go
+```
+
+默认报告为 `target/go/coverage-go.out` 和 `target/go/patch-go.json`，可给两条命令传同一个 `GO_OUT`。CI 分别归档为 `go-coverage` 和 `go-patch`，Python/Rust 覆盖率评论另由各自的产物生成。
+
+### 两后端 probe
+
+- 两个门禁都使用本树 `target/debug/wing`，以 `WING_GATEWAY_BIN` 指定网关。`make test-probe` 固定用本树 `.venv/bin/wing-gateway` 跑完整 Python 套件，包含 Python 专属场景。
+- `make test-probe-go GO_PROBE_STRICT=1` 构建并选用 Go 网关（默认 `target/go/wing-gateway`），先跑 runner 自检，再跑全部适用节点。按 [`go-probe-python-nodes.txt`](../scripts/ci/go-probe-python-nodes.txt) 精确排除依赖 Python Hook 或运行时的节点。新增例外须说明绑定原因和替代覆盖。
+- CI 保持 `GO_PROBE_STRICT=1` 并跑完整 Go 分区。严格模式要求每个预期节点执行且通过一次，跳过数必须为零。任何跳过都使门禁失败，禁止靠跳过场景放行。用执行报告定位失败、跳过、缺失、重复或多跑的节点。直接运行时报告默认在 `target/go/probe-go-execution.json`，CI 以 `go-probe-execution` 归档。仅在本地筛选或收集时可用 `GO_PROBE_STRICT=0`，筛选参数用 `GO_PROBE_ARGS`。`make test-probe-go-full` 含 Python 专属节点，供诊断。
+
+### 报告与发布
+
+- `Perf Gateway` 和 `Probe Coverage` 使用 Python 网关。性能归档 `perf-gateway` 含 `perf-gateway.json`、`perf-gateway.md` 和原始数据，集成覆盖率对比归档 `probe-coverage-ab` 含 `probe-coverage-ab.json`。本地 `make test-probe-cov` 写 `coverage-probe.json`，`make test-probe-cov-html` 另写 `target/coverage-probe/`。
+- PR 只有在 `gateway/` 下的 Go 生产文件有变动时才跑基准冒烟（排除 `_test.go`）。`Go Check` 执行 `go -C gateway test -mod=readonly -run '^$' -bench . -benchmem -benchtime=1x -count=1 ./...`。命令成功时允许零样本，执行失败会使检查失败。冒烟无性能阈值。运行后将 `target/go/bench-go.txt` 和 `target/go/bench-go-meta.txt` 归档为 `go-benchmark-<检出提交 SHA>`，保留 30 天，失败时也尝试上传。
+- 本地完整基准用 `make bench-go`（需要 `shasum`），无样本时命令失败。`GO_TEST_PACKAGES`、`GO_BENCH`、`GO_BENCH_COUNT` 默认分别为 `./...`、`.`、`5`。含子基准锚点的正则用单引号括起，例如 `make bench-go GO_BENCH='^BenchmarkExample$/^Small$'`，将示例名称换成实际名称。前后对比使用同一机器、工具链、包、筛选、重复次数和并发设置，为两侧分别指定绝对 `GO_OUT`，保留 `bench-go.txt` 和 `bench-go-meta.txt`（默认目录为 `target/go/`）。
+- 默认分支仍需同步 [`wing-review.yml`](../.github/workflows/wing-review.yml) 的 `pull_request_target` 筛选，使自动审查覆盖 `develop-v2`。
+- `develop-v2` 仅供维护验证。禁止给该分支的提交打 `v*` 发布标签，也禁止选该分支手动运行发布。现有 [发布工作流](../.github/workflows/publish.yml) 仍接受标签和手动触发，发布限制由团队执行。

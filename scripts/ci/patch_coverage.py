@@ -5,16 +5,16 @@
 - diff = ``git diff --unified=0 -M <merge-base(--base, HEAD)> HEAD`` 的新增行；
 - Python = coverage.py JSON 的 ``executed_lines`` / ``missing_lines``（语句行；
   排除行不参与）；Rust = cargo-llvm-cov 的 LCOV（``DA`` 行记录，count 0 = 未执行）；
+- Go = Linux ``go -C gateway test -mod=readonly -coverprofile=/abs/... ./...`` 的语句区块；
+  改动行须与正语句数区块内的源代码相交，同一行的相关区块须全部命中。
 - 覆盖率 = 命中行 / 可执行行（**行级**，与总量统计的语句+分支/区域口径不同）。
 
-**统计面** = 覆盖率产物自己覆盖的文件（Python 是 pyproject 的 ``source``，Rust 是
-workspace crates）——只有面内文件的改动行参与判定。面外的代码（``scripts/``、
-``libs/wing_hooks``、探针等）与**删除行**不判定，但会被点名（``unmeasured`` /
-``removed_tests``）供评论展示：静默豁免会把「这块其实没人管」藏起来。
+**统计面**：Python/Rust 由覆盖率产物决定，面外的代码和删除的测试行分别用
+``unmeasured`` / ``removed_tests`` 点名。Go 用同一构建环境的 ``go list`` 确定 Linux
+生产文件，核对改动文件的插桩区块，覆盖无测试包。Go 产物缺失、无效或路径无法映射均失败。
 
-边界：diff 里没有可执行行（纯文档 / 配置 PR）→ 判过（``percent`` 为空）；覆盖率
-产物缺失 → 不判失败、写 ``skipped`` 由评论说明；git 基线解析失败则**硬失败**
-（配置错误必须可见，不能静默关掉门禁）。
+边界：没有可执行改动行时判过（``percent`` 为空）；Python/Rust 产物缺失写 ``skipped``；
+git 基线解析失败硬失败。
 
 判定与数字都写进 ``--out-json``：CI 评论按它渲染——展示的数字就是门禁用的数字。
 CI 的门禁目标传入 Makefile 的 ``PATCH_COV_MIN``（阈值的唯一来源）。
@@ -24,7 +24,7 @@ CI 的门禁目标传入 Makefile 的 ``PATCH_COV_MIN``（阈值的唯一来源�
         --min 90.0 --out-json patch-python.json
 
 ``--selftest``：离线自检（diff / 两种覆盖率格式的解析、判定与 git 端到端），
-不读仓库状态、不联网。
+不读仓库状态、不联网。``--selftest-go`` 在临时模块生成 Go profile 并验证门禁。
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ class PatchResult:
     percent: float | None = None
     ok: bool = True
     skipped: str | None = None
+    error: str | None = None
     files: list[FilePatch] = field(default_factory=list)
     #: 统计面外的改动（非测试 .py / .rs 文件不在覆盖率产物里）：只点名，不判定。
     unmeasured: list[FileChange] = field(default_factory=list)
@@ -88,13 +89,12 @@ class PatchResult:
 
 
 def _unquote(path: str) -> str:
-    """git 对含空格 / 非 ASCII 的路径输出 C 风格引号（``"b/a b.py"``、八进制转义的
-    UTF-8 字节）——剥引号并解码，否则路径对不上覆盖率产物、整个文件静默逃出门禁。"""
+    """解码 Git 路径的 C 风格引号和八进制 UTF-8 字节。"""
     if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
         raw = path[1:-1]
         try:
             return (
-                raw.encode("latin-1", "backslashreplace")
+                raw.encode("utf-8")
                 .decode("unicode_escape")
                 .encode("latin-1")
                 .decode("utf-8")
@@ -124,6 +124,7 @@ def _strip_prefix(target: str) -> str | None:
 def parse_diff(diff_text: str) -> DiffLines:
     """unified diff（``-U0``）→ 新增行号与删除行数。
 
+    Git 以 LF 分行，文件头路径之后可能附带分隔 TAB。
     hunk 状态机：``@@`` 进入 hunk；hunk 内只按 ``+`` / ``-`` / ``\\`` /
     上下文识别——以 ``++`` / ``--`` 开头的**内容行**（如新增一行 ``++ b/x``
     在 diff 里就是 ``+++ b/x``）因此不会被误当成 ``+++`` 文件头。
@@ -137,7 +138,7 @@ def parse_diff(diff_text: str) -> DiffLines:
     del_path: str | None = None
     cursor: int | None = None
     in_hunk = False
-    for raw in diff_text.splitlines():
+    for raw in diff_text.split("\n"):
         if raw.startswith("@@"):
             matched = _HUNK.match(raw)
             if matched:
@@ -160,9 +161,9 @@ def parse_diff(diff_text: str) -> DiffLines:
                 in_hunk = False  # hunk 结束：后续是文件级元数据
             continue
         if raw.startswith("+++ "):
-            add_path = _strip_prefix(_unquote(raw[4:]))
+            add_path = _strip_prefix(_unquote(raw[4:].removesuffix("\t")))
         elif raw.startswith("--- "):
-            del_path = _strip_prefix(_unquote(raw[4:]))
+            del_path = _strip_prefix(_unquote(raw[4:].removesuffix("\t")))
     return diff
 
 
@@ -255,7 +256,7 @@ def compute_python(
     return files
 
 
-def compute_rust(
+def compute_counts(
     added: dict[str, set[int]],
     coverage: dict[str, dict[int, int]],
 ) -> list[FilePatch]:
@@ -336,9 +337,8 @@ def _git(root: Path, *args: str) -> str:
         ["git", "-C", str(root), *args],
         check=True,
         capture_output=True,
-        text=True,
     )
-    return proc.stdout
+    return proc.stdout.decode("utf-8")
 
 
 def merge_base(root: Path, base: str) -> str:
@@ -356,8 +356,10 @@ def repo_root() -> Path:
     try:
         return Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip() or str(error)
-        raise SystemExit(f"patch-coverage: not inside a git repository ({detail})")
+        detail = (error.stderr or b"").decode(errors="replace").strip()
+        raise SystemExit(
+            f"patch-coverage: not inside a git repository ({detail or error})"
+        )
 
 
 def run_gate(
@@ -369,7 +371,7 @@ def run_gate(
     root: Path,
 ) -> PatchResult:
     result = PatchResult(lang=lang, base=base, merge_base=None, min=min_percent)
-    if not coverage_path.exists():
+    if lang != "go" and not coverage_path.exists():
         result.skipped = f"coverage artifact not found: {coverage_path}"
         return judge(result)
 
@@ -377,10 +379,27 @@ def run_gate(
         mb, diff = diff_lines(root, base)
         result.merge_base = mb
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip() or str(error)
-        raise SystemExit(f"patch-coverage: cannot resolve base {base!r}: {detail}")
+        detail = (error.stderr or b"").decode(errors="replace").strip()
+        raise SystemExit(
+            f"patch-coverage: cannot resolve base {base!r}: {detail or error}"
+        )
 
-    if lang == "python":
+    if lang == "go":
+        from patch_coverage_go import changed_line_counts
+
+        try:
+            if not coverage_path.is_file():
+                raise ValueError(f"coverage artifact not found: {coverage_path}")
+            coverage = changed_line_counts(root.resolve(), coverage_path, diff.added)
+        except (OSError, ValueError) as error:
+            result.error = str(error)
+            result.ok = False
+            return result
+        result.files = compute_counts(diff.added, coverage)
+        result.removed_tests = collect_removed_tests(
+            diff, suffix=".go", is_test=lambda path: path.endswith("_test.go")
+        )
+    elif lang == "python":
         data = json.loads(coverage_path.read_text(encoding="utf-8"))
         coverage = parse_python_json(data, root)
         result.files = compute_python(diff.added, coverage)
@@ -395,7 +414,7 @@ def run_gate(
         )
     else:
         coverage = parse_lcov(coverage_path.read_text(), root)
-        result.files = compute_rust(diff.added, coverage)
+        result.files = compute_counts(diff.added, coverage)
         result.unmeasured = collect_unmeasured(
             diff.added,
             set(coverage),
@@ -416,12 +435,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             "example:\n"
             "  patch_coverage.py --lang rust --coverage coverage-rust.lcov \\\n"
             "      --base origin/develop --min 90.0 --out-json patch-rust.json\n"
-            "  patch_coverage.py --selftest"
+            "  patch_coverage.py --selftest\n"
+            "  patch_coverage.py --selftest-go"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--lang", choices=["python", "rust"], help="coverage format")
-    parser.add_argument("--coverage", metavar="PATH", help="coverage JSON / LCOV")
+    parser.add_argument(
+        "--lang", choices=["python", "rust", "go"], help="coverage format"
+    )
+    parser.add_argument(
+        "--coverage", metavar="PATH", help="coverage JSON / LCOV / Go coverprofile"
+    )
     parser.add_argument(
         "--base", metavar="REF", help="base branch ref (merge-base with HEAD)"
     )
@@ -432,22 +456,31 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--root", metavar="PATH", help="repo root (default: git toplevel)"
     )
-    parser.add_argument(
+    selftests = parser.add_mutually_exclusive_group()
+    selftests.add_argument(
         "--selftest", action="store_true", help="run offline self-checks"
+    )
+    selftests.add_argument(
+        "--selftest-go",
+        action="store_true",
+        help="run Go coverage checks in a temporary module",
     )
     return parser.parse_args(argv)
 
 
 def format_report(result: PatchResult) -> str:
-    lines = [
-        f"patch coverage ({result.lang} vs {result.base} @ "
-        f"{(result.merge_base or 'n/a')[:12]}): "
-        + (
+    if result.error is not None:
+        verdict = f"{result.error} -> FAIL"
+    elif result.percent is not None:
+        verdict = (
             f"{result.percent:.1f}% ({result.covered}/{result.total}), gate >= {result.min:.1f}% "
             f"-> {'PASS' if result.ok else 'FAIL'}"
-            if result.percent is not None
-            else result.skipped or "no coverable changed lines -> pass"
         )
+    else:
+        verdict = result.skipped or "no coverable changed lines -> pass"
+    lines = [
+        f"patch coverage ({result.lang} vs {result.base} @ "
+        f"{(result.merge_base or 'n/a')[:12]}): {verdict}"
     ]
     for file in result.files:
         if file.missing:
@@ -469,6 +502,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.selftest:
         return _run_selftest()
+    if args.selftest_go:
+        from patch_coverage_go_selftest import run_selftest
+
+        return run_selftest()
     missing = [
         name
         for name in ("lang", "coverage", "base", "min")
@@ -490,8 +527,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(format_report(result))
     if args.out_json:
+        payload = asdict(result)
+        if result.error is None:
+            del payload["error"]
         Path(args.out_json).write_text(
-            json.dumps(asdict(result), ensure_ascii=False, indent=1) + "\n",
+            json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
             encoding="utf-8",
         )
     if result.skipped:
@@ -643,7 +683,9 @@ def _run_selftest() -> int:
         files == [FilePatch("x.py", covered=2, total=3, missing=[3])],
         repr(files),
     )
-    files = compute_rust({"src/lib.rs": {1, 2, 3}}, {"src/lib.rs": {1: 1, 2: 0, 99: 1}})
+    files = compute_counts(
+        {"src/lib.rs": {1, 2, 3}}, {"src/lib.rs": {1: 1, 2: 0, 99: 1}}
+    )
     check(
         "rust: count 0 计未命中",
         files == [FilePatch("src/lib.rs", covered=1, total=2, missing=[2])],
@@ -730,17 +772,23 @@ def _run_selftest() -> int:
         _git(repo, "init", "-q")
         _git(repo, "config", "user.email", "selftest@invalid")
         _git(repo, "config", "user.name", "selftest")
-        module = repo / "x.py"
+        module = repo / " 文\t.py "
         module.write_text("a = 1\nb = 2\n", encoding="utf-8")
-        _git(repo, "add", "x.py")
+        _git(repo, "add", module.name)
         _git(repo, "commit", "-q", "-m", "base")
-        module.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
-        _git(repo, "add", "x.py")
+        module.write_text("a = 1\nb = 2  # changed comment\nc = 3\n", encoding="utf-8")
+        _git(repo, "add", module.name)
         _git(repo, "commit", "-q", "-m", "change")
+        _, parsed = diff_lines(repo, "HEAD~1")
+        check(
+            "git e2e: 两侧文件头保留路径空白和转义",
+            parsed == DiffLines({module.name: {2, 3}}, {module.name: 1}),
+            repr(parsed),
+        )
         coverage_file = repo / "cov.json"
         coverage_file.write_text(
             json.dumps(
-                {"files": {"x.py": {"executed_lines": [3], "missing_lines": []}}}
+                {"files": {module.name: {"executed_lines": [3], "missing_lines": []}}}
             ),
             encoding="utf-8",
         )
