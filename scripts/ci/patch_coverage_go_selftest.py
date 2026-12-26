@@ -78,18 +78,22 @@ def _gate(
         capture_output=True,
         text=True,
     )
-    print(
-        f"[selftest-go] {name} (exit {proc.returncode})\n{proc.stdout}{proc.stderr}",
-        end="",
-    )
-    assert proc.returncode == status and output.is_file(), proc
-    result = json.loads(output.read_text(encoding="utf-8"))
-    assert result["ok"] is (status == 0) and result["merge_base"] == base, result
-    assert result["skipped"] is None, result
-    if error:
-        assert error in result.get("error", ""), result
-    else:
-        assert "error" not in result, result
+    try:
+        assert proc.returncode == status and output.is_file(), proc
+        result = json.loads(output.read_text(encoding="utf-8"))
+        assert result["ok"] is (status == 0) and result["merge_base"] == base, result
+        assert result["skipped"] is None, result
+        if error:
+            assert error in result.get("error", ""), result
+        else:
+            assert "error" not in result, result
+    except Exception as failure:
+        failure.add_note(
+            f"[selftest-go] {name} (expected exit {status}, got {proc.returncode})\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        raise
+    print(f"[selftest-go] {name} (expected exit {status})")
     return result
 
 
