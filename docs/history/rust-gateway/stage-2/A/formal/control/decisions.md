@@ -1,0 +1,24 @@
+> 来源 `T/A/formal/control/decisions.md`，原件第 1–22 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+# A2 正式 R1 决策表
+
+正式 R1 `5695c0fa38f0b96e74ddc9826c23ef4f5614b12a`，唯一行为基线 PY `3969411147d84ad89946a90a1cc1a3e16a94dc95`，R0 `a97bd697550c1f79ef5fb9ee933c834252755772`。R1 均取本次实测。PY/R0 列用于说明判据来源，取本组首轮 `A/control` 原件。Rust 路径相对 `crates/wing-gateway/src`，PY 路径相对 `libs/core/wing`。
+
+| ID | Rust 位置和执行链 | 对象、单位、作用域、生命周期 | R0 满载行为 | PY 依据和必要不变量 | 处置 | R1 验证和风险 |
+| --- | --- | --- | --- | --- | --- | --- |
+| F-A2-01 | `session/http/routes.rs:347` → `session/owner/operations.rs:366` → `session/http/wire.rs` 阻塞卸载 | history GET 原四个全局及同 SID 二个工位，到响应体析构 | 独立第五、同 SID 第三均 503 `session response encoder is busy` | `gateway/routes/session.py:655` → `runtime.py:771` 读已确认历史，同 SID 快照不能暴露尚未确认历史 | 移除两层资源工位，保留确认和视图一致性 | `slow-history` 四个零窗口保持时第五条大历史完整 200，`slow-history-same` 两个零窗口保持时第三条完整 200。在两组分别 RST 一条，剩余仍保持零窗口时再读 200，放开后三条及一条分别核正文。固定原用例的 `identity`。 |
+| F-A2-02 | `session/http/routes.rs:45` → `session/owner/mod.rs:496–575` → 文件恢复和 `storage/executor.rs` | 四个全局冷开工位，门内包括历史打开和安装；同 SID 安装锁作用域单独 | 四个文件打开卡住时第五个 resume 503 `too many histories are being opened` | `gateway/routes/session.py:140` 和 `session/manager.py:599` 同步恢复和安装。单 SID 必须复查并只有一个可写实例 | 移除全局阈值，保留按 SID 查重、恢复、安装、generation/写确认 | `cold-open` 四个不同 TID 均先到真实 libc 历史打开包装器，第五个 TID 到达并先放自己的闸。其 `/resume` 及公开历史 GET 均 200，历史 GET 结束才放前四个。五份原字节不变。未注入同 SID 内部冷安装窗口。 |
+| F-A2-03 | `session/http/routes.rs:563` → `session/owner/operations.rs:2467` → `agent/aside.rs:83` | 四个 HTTP mutation 工位、每 SID 8、Agent 全局 64。相同 SID/RID 操作身份到终态 | 外层第五先 503，后两层被遮蔽 | `gateway/routes/session.py:892`、`agent/aside.py:147` 在无挂起区查重、快照和登记；同 RID 不能覆盖旧取消归属 | 移除三个资源门，保留短原子区和 ID 400，Provider 等待保持在区外 | 同 SID 9/9 和跨 SID 65/65 都实际到达 Provider 首正文闸，再批量释放并全部完成；同 SID 重复 400，Started/Done、正文、history/metadata 对账。独立取消一条 409/failed，另一条仍持闸并最后 200/done。 |
+| F-A2-04 | `platform/ws/mod.rs` → `platform/ws/registry.rs:151` → `tools/host/remote.rs:128,315` | 匿名全局 256 连接、具名全局 128 个 host。注册持到断开，工具反馈归属 host 代际 | 匿名第 257 条 503、具名第 129 条收到 101 后在欢迎前 1011 | `gateway/routes/ws.py:84–127,207–220`、`gateway/remote_tools.py:73` 按 ID 原子占位和清除。工具反馈不能错发另一个连接 | 移除计数，保留 ID、会话及 tool 注册代际 | 257/129 均收到欢迎、边界回合前后都有全体唯一 Pong。四个边界回合真实 ACK、提交、正文、终态及公开/物理历史吻合。具名第 129 条真实工具成功并在断开时仅注销自身。 |
+| F-A2-05 | `platform/ws/queue.rs:15` → `registry.rs:89` → `connection.rs:357–383,526–568,581–620` | 128 MiB 每连接待发字节，活动帧及 Close 同一 writer；8 MiB 分片软阈值、16 MiB 硬帧适用 | 原 R0 慢端及大帧 Probe 通过。早期 R1 在实验交错中有回收、无 Close | `gateway/server.py:646–716,785–801`、`gateway/frames.py:35–39`。达到单连接 byte 门后先注销，尽力 `1013 slow consumer`；当前普通帧有安全写入边界。取消的工具帧不允许借后续 flush 泄出 | 保留 PY 按连接的语义和单连接顺序。正式 R1 在原关闭期限内处理已开始普通帧，然后走 Close，守住工具取消的独立边界 | 原慢端场景首次通过，16 次慢端 subscribe 成功，第 17 次预期 400，随后实际读到 1013 和 reason。两个健康 SID 各 120 段合计 360 字符，ACK → 提交 → started → result → done，磁盘六行 parent 链完整，重连与释放后置断言也通过。`probe-audit.json` 对账。 |
+| F-A2-06 | `session/owner/live.rs` Wake 移交 → `services/wake/mod.rs:927` → `services/wake/envelope.rs:9` | 原 handoff 单事件 512 KiB 防线，用户通知摘要另为 2000 字符 | 9,437,212 字节源持久完成，触发 `failed/0`，小源 `done/1` | `wake/service.py:451–538` 按事件和触发器推进，`wake/envelope.py:22–59` 在构造通知时摘要 | 移除单事件资源拒绝，保留源、目标、提交、去重及持久结算 | 大、小源目标各一次，校验摘要、来源、目标 Provider 输入及历史；重启复查两条 `done/1`。该次重启的 `/proc` inode 与映像未在采样间隙捕获，PID、实际监听与后续 200 见原件。 |
+| F-A2-07 | `session/owner/mod.rs:1085–1180` → `session/owner/live.rs:1132`；归档 `operations.rs:1569` | 单 SID ACK、inbox、主回合、终态、归档及写入。跨会话不应共享业务身份 | 原阶段同 SID 的正确性防线通过 | `session/manager.py` 和 `agent/core.py` 的入队、运行、归档所有权；归档前要收口，归档后不能复生式写入 | 保留逐 SID 同步、顺序确认和业务错误。区别瞬态 ACK 与历史终态 | 活跃未订阅的会话归档 409，放闸后持久、退订、移动，后续写 404 `session_archived` 且原字节不变。两个并发模板更新、工作态中途订阅、无效输入先拒且无 ACK、排队取消、断开工具归属和新主回合均通过原版 Probe。 |
+| F-A2-08 | `platform/blocking.rs`、`storage/executor.rs` 和 `session/owner/live.rs` 的任务登记及隔离阻塞 | 内外层叠加与宿主线程、FD 和 PID，限额单位不可混同 | R0 的 history/Aside 拒绝和 cold-open 工位已实测 | 原 PY 同步持锁段及依赖/OS 失败有独立语义。没有 Python 默认依据的 Rust 工作工位不作为产品策略 | 保留真 OS 失败和注册/停止竞态需要的同步，删除或拆开纯资源处置 | 在本批指定组合里看到实际业务跨旧门。受控采样每网关最多 82 线程（跨 SID Aside）、284 FD（匿名 WS），用户 cgroup 最大 317/253487，`pids.events max` 始终 0。只代表采样读数，不代表任何压力下的瞬时峰值或容量。其它输入组合、gzip 和完整 OS 故障树未覆盖。 |
+
+## 容量窗边交叉核对
+
+`window-edge-audit.json` 从 `A/formal/cap-extra/analysis/started-audit.json` 的十条 RID 只读重算，没有运行容量。请求比估算窗口截止早 9.657–29.454 ms，10/10 同流先有 `delivered`。客户端发正常 1000 Close 比估算截止晚 10.911–14.066 ms。10/10 物理历史按 `user_message_accepted → turn_started` 相邻且 parent UUID 相接。九个 started 的创建时间晚于对应客户端发 Close 12.260–19.551 ms。流 4854 的 started 创建早于 Close 2.043 ms，唯一同 RID `queued` 在客户端 Close 包 3982381 之后 2 μs、服务端 Close 回包之前出现在网络；对端应用是否消费无证据。没有任何一条观察到 WS `turn_started` 或同 RID 终帧。
+
+10/10 都在客户端发送 Close 后 37.728–57.500 ms 发出 Provider POST 并收到 200 响应头，原件没有完整 SSE 或磁盘匹配终态。ACK 证明接收，磁盘 started 与上游 POST 证明实际入场。这里保留终态未观察，不能把客户端截止造成的缺帧判为用户可见错序或网关吞终态。也不能据此宣布这些回合已最终完成。4854 缺关闭前服务端分发/应用接收的连续证据，内部停止路径对这些晚到回合的结算留待另有现场。
+
+本次受控、原 Probe 和窗边原件分别给出因果、契约与观察边界。未覆盖早期表中所有相邻资源门。所有正式用例一次执行，命令及文件哈希见 `handoff.md`。

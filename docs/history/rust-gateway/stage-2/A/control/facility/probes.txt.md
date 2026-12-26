@@ -1,0 +1,26 @@
+> 来源 `T/A/control/facility/probes.txt`，原件第 1–20 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+# probes.txt
+
+```text
+test_aside.py::test_aside_works_while_the_turn_is_in_flight
+test_aside.py::test_concurrent_asides_and_interrupt
+test_aside.py::test_release_is_refused_while_an_aside_is_in_flight
+test_message_delivery_ack.py::test_rejected_input_gets_no_delivered_ack
+test_custom_session_id.py::test_custom_id_create_then_adopt_is_one_session
+test_session_state_lock.py::test_concurrent_template_switches_are_serialized
+test_frame_chunking.py::test_oversized_event_is_chunked_and_reassembled
+test_frame_chunking.py::test_oversized_replay_can_be_skipped_on_reconnect
+test_frame_chunking.py::test_slow_connection_is_recycled_while_live_streams_continue
+test_session_archive.py::test_archive_roundtrip_is_a_pure_move_and_freezes
+test_probe_wake_archive_link.py::test_explicit_archive_cancels_triggers_on_both_sides
+test_remote_tools.py::test_remote_tool_roundtrip_registers_and_returns_result
+test_remote_tools.py::test_remote_host_disconnect_aborts_in_flight_and_unregisters
+test_interrupt_tool_phase.py::test_interrupt_collects_each_parallel_call_individually
+test_tool_success_persist.py::test_tool_success_persists_across_release_and_resume
+test_wake_done.py::test_done_wake_reaches_the_parent
+test_wake_done.py::test_interrupt_does_not_wake_the_parent
+test_wake_restart.py::test_restart_compensates_once_and_realigns_recurring
+test_midjoin_sync.py::test_midjoin_before_first_chunk_reports_working
+test_steer.py::test_steer_respects_turn_boundaries[interrupt]
+```

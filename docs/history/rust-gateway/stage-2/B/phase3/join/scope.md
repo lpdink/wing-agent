@@ -1,0 +1,3 @@
+> 来源 `T/B/phase3/join/scope.md`，原件第 1–2 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+你是 B 原专职接线 〔执行身份〕 〔会话标识〕。本轮沿原 SID 补全上轮缺的 C/B 合流与审后返修。只做自己的执行与复验，不再派人或复审。逐字前缀和用户判据始终适用。工作树 〔本地路径〕 已快进 561420da5f8169442d797e7aaa53b6e5924cf6f5，唯一起点为此 SHA，不取其他在途树。T=T，外部写入只在 E=T/B/phase3/join，新设施在此独立 git 冻结，原件一律保留。先读 T/{mission,decisions}.md、T/A/handoff.md、T/B/handoff.md、T/C/handoff.md、T/C/{arch,correctness}/review.md 及 AGENTS.md。唯一 PY 3969411147d84ad89946a90a1cc1a3e16a94dc95，R0 a97bd697550c1f79ef5fb9ee933c834252755772，旧原件保留，按真实合流代码判断何处已解决。禁止询问、push、PR、切分支、动真实数据或在用网关。歧义依证据最窄处置并记录。上游本轮专项原文如下，编排指令仅约束 Scheduler，本次仅你在自己的树内做返修与测试，不得另派。

@@ -1,0 +1,12 @@
+> 来源 `T/D/global/verify/final/ledger.md`，原件第 1–10 行。历史材料仅供参考。 · [总览](../../../../../README.md) · [来源清单](../../../../../SOURCES.md)
+
+# 8654b941 最终终验台账
+
+- 原验证 SID `〔会话标识〕`。组合 `8654b941fb813bc3cf752a667cfbe2bc90ed53e6`，直接父 `577af613db231ad9c7f9c870487549c2d2e97de9`。锁定 PY `3969411147d84ad89946a90a1cc1a3e16a94dc95`。产品增量五个 `services/ops` 文件。独立设施的最终 SHA 见证据文件。 产品与增量（`logs/product-tree.txt`） · 设施（`logs/verification.sha`） · 命令（`verification/FINAL-USAGE.md`）
+- 标准锁定构建的 ELF 在插桩开始前复制并检查 ELF sections。标准阶段结束后才开始 LLVM 编译和库/入口；插桩退出之后才构建观察归档并顺序运行实网。构建 jobs 2，使用独占的网络/PID、HOME/WING_HOME、短 Unix socket；普通 Fleet 私有 `〔本地路径〕` 的真实结果根在外部任务目录。 标准 ELF（`logs/standard-elf.sha256`） · 阶段顺序（`logs/sequence.log`） · 时间（`logs/sequence-times.txt`）
+- 标准 build、严格 Clippy、fmt、diff、注释及自检通过。全包库首轮 1207 过、2 败、5 忽略，入口 4/4。插桩库 1206 过、2 败、5 忽略，原断连设置测试单独通过，插桩入口 4/4。整体 61,515/66,809（92.08%），D 30,510/33,014（92.42%）。两套均保存 steer 1025 原 90 秒期限与归档读移原 30 秒期限的实际失败。 标准门禁（`logs/standard.log`） · 首轮全包（`logs/standard/tests.log`） · 覆盖（`logs/coverage.log`） · 插桩全包（`logs/d-production/tests.log`）
+- 父版全包首败、覆盖首败、Dream 1011 及诊断以 SHA-256 核对。旧完整容量矩阵继续绑定父 SHA。首次独立观察装夹在已复用 Usage 观察 Scope 加入后无法命中旧 Fleet marker，实际网关尚未构建。原目录和异常原件保留。使用正确的已附同一真实 discovery 调用的 Scope 后在新归档构建。 父版原件哈希（`logs/prior-evidence.sha256`） · [父版交接](../handoff.md) · [原诊断](../diagnose/handoff.md) · 装夹首件（`logs/overlay.log`）
+- Usage 个案为组合 7、锁定 PY 6、直接父冻结 3，16 个实际启动并各一次退出 0。运行期间更新后续 Fleet 启动参数时 Bash 已打开原文件，导致 Usage 外层读到变更后的偏移、在 16 条退出之后报语法错误并退出 2。保留原 TSV 和外层退出，未重跑任何用例。独立只读 `python3 -B verification/final-readout.py "$FINAL"` 对实际证据复算退出 0。 逐案首轮退出（`logs/usage.tsv`） · 外层退出（`logs/sequence.log`） · 复算（`logs/final-readout.json`）
+- 实体共享取消与关停、旧 Tokio mixed/services、设置读取/保存/Fleet 保存 7 个均退出 0。标准 ELF 的本地、gated 和 Fleet 上游三个握手组合均退出 0。Fleet 同代/旧代 101、半关闭/全断、1.0 TCP、折行、重复及宽头 8 个均退出 0。命令逐项在 `logs/*.launch.log`，夹具 exit、真实数据和网关日志在 `evidence/`。 共享（`logs/shared.tsv`） · 握手（`logs/handshake.tsv`） · Fleet（`logs/fleet.tsv`）
+- 设施主仓 `8ed11a0bca82275552b34454969f888cd3930f5e`。设置的独立副本 `4f7c4af0f1a53a0c8c11e17d72d8513678d014c7`，从父版独立设施复用两个已经校准的 oracle 替换；实际差异在主仓冻结。旧 Tokio 工具副本由父版证据取独立复制，保留完整源哈希。冻结 Usage ELF 与拥有者原件逐字节一致。 主仓工作状态（`logs/fixture-tree.txt`） · 设置 oracle（`verification/final-settings-oracle.patch`） · 旧工具源哈希（`logs/prior-tools.sha256`） · 一致性复核（`logs/evidence-integrity.log`）
+- 隔离短路径的命令时原名在 `runtime/short-root.txt`，原目录归档至 `runtime/archived-short-root/`，常用记录在 `evidence/`。独占终验 PID 已清空，产品工作树干净。 进程（`logs/process-cleanup.txt`） · 产品 SHA（`logs/final-tree.txt`）

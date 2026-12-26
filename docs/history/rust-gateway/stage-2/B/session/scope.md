@@ -1,0 +1,3 @@
+> 来源 `T/B/session/scope.md`，原件第 1–1 行。历史材料仅供参考。 · [总览](../../../README.md) · [来源清单](../../../SOURCES.md)
+
+步骤 B-session，树 W/rp-B-session，D=T/B/session，审查树 rp-B-session-review。独占 crates/wing-gateway/src/session/http/、session/api.rs、boundary/session.rs。覆盖会话路由、列表传输、Aside 跨请求、多个编码器槽位、每 SID、持有到 body drop、预算/截断、隐式请求限制、订阅绑定、pending、fences、replay、批次和 writer，保留 PY 证实的分帧、顺序、身份、取消、ACK、错误语义和保护真实竞态的同步。session_http_read_admission_precedes_owner_and_survives_until_body_drop 等专测配额用例转可控正向，保留其余有效判据。真实 HTTP、前置仍受控阻塞时后续跨阈值进 owner，覆盖同 SID、重订、慢端、取消及大帧。C 组同步处理 owner，R0 session/owner 使用 http::budget 需分清共享接口，B 的 HTTP 路径必须独立消除配额，列清合流时可删的残留、具体依赖和验证，禁止改 owner、做假接口或临时提额。

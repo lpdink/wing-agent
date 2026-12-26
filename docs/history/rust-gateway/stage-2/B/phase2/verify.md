@@ -1,0 +1,3 @@
+> 来源 `T/B/phase2/verify.md`，原件第 1–2 行。历史材料仅供参考。 · [总览](../../../README.md) · [来源清单](../../../SOURCES.md)
+
+所有前轮原件保留。只在以下指定外部目录 E 留新证据和 E/decisions.md、E/handoff.md，标原审查/逐项表 ID、R0 原始实证与路径、起点和 PY 同输入及最终提交独立复验、命令/日志、逐项处置/风险/待决，设施变更使用 E 里独立 git 冻结。测试隔离 namespace、HOME、WING_HOME、会话目录、端口和编排身份，清空 capabilities，cargo jobs 2。按 mission 做 locked build、gateway 相关测试、fmt --check、clippy、注释和 diff，整组复验与覆盖后由原接线人做。传输变动有真实协议风险，必须覆盖真实 TCP、取消、异常、输入分段、慢端、持久连接、鉴权、协议合法性、实际错误与执行路径。不可提额或旁路，避免重写或第三方整库搬入，能安全分离的本轮立即修，不能安全分离的逐个最小实证交接。严禁改 C/D、用 C 中间产物、动 RetryPolicy、改客户端、改 SSE 或业务协议。若确实需要最小 Cargo 调整，仅限 gateway Cargo.toml 和 Cargo.lock 本任务直接必要差异，不能改变旧客户端依赖。给出具体版本和影响。最终答复交付 SHA、验证和报告、风险待决，勿等其他步骤。

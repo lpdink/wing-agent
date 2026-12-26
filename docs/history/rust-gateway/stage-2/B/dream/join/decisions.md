@@ -1,0 +1,14 @@
+> 来源 `T/B/dream/join/decisions.md`，原件第 1–12 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+# Dream 六轮后 WS 1011 处置
+
+输入全域合流 `431cbc7b27f281bf9551df0f1ecd6971433a4373`，可供 A 独占验收的最终产品 `5695c0fa38f0b96e74ddc9826c23ef4f5614b12a`。D 记录对应审查冻结 `44562e4b166291e3ea8d2415332e04e8a989cde8` 及组合 `577af613db231ad9c7f9c870487549c2d2e97de9`。R0 `a97bd697550c1f79ef5fb9ee933c834252755772` 与 PY `3969411147d84ad89946a90a1cc1a3e16a94dc95` 继续作为专项基线，本轮按任务以 D 原件和输入合流对照。 [D 诊断原件](../../../D/global/verify/diagnose/global-disposition.md) · D 冻结原件（`reference/frozen-ws.log`） · D 组合原件（`reference/background-ws.log`） · D 观察版源错误（`reference/ws-diagnostic-gateway.log`）
+
+|执行链|原始问题和处置|本轮证据|
+|---|---|---|
+|普通 `Bus::publish` → `Hub`|输入版 `aside_done` 无条件进入带结算回执的专用分支。`Bus::publish` 只使用 `Result<()>`，销毁 `AsideTerminal::settle` 后，已登记的 active feed 看到 admission 接收端提前结束。标准网关把真实订阅失败映射到 1011。专用回执分支改为由 `AsideEvents` 明确选用。普通 Bus 的成功终态沿普通事件流，登记后无须调用方接管的写入回执。|原 D `gateway_ws.py`、配置、预加载门字节一致。输入合流标准 ELF 首次执行逐项断言到六轮之后，实际第七个 Provider 200 已完，等通知时收到 **1011 session subscription ended**。修后同原脚本通过。新增 Rust `ordinary_bus_terminal_does_not_abandon_an_admission_receiver` 直接使用真实 Bus 和已激活 Hub，依序收齐 `aside_started`、`aside_done` 和 `notice`。 输入首败（`logs/base-original.log`） · 修后原版（`logs/joined-original.log`） · 直属回归（`logs/joined-owner-stream.log`）|
+|生产 `DreamEvents` → `prepare_aside_done` → `prepare_session_event`|Dream 工作已由原生产任务跟踪。终态选取在瞬时 owner/Hub 区内，原生 worker 在释放锁后生成实际帧并扣物理实例字节。Dream 原任务等待真实准入结果，再发布保存或错误通知。`DreamEvents` 同步转发选取，保留原有弱引用所有权。普通工具事实共享同一原实现。此路径沿物理 FIFO，含同实例重订，不等待实际 writer。|两次派发失败装夹首跑在中间提交上从未进该派发函数，源检查发现生产弱引用包装层走了 trait 默认普通发布。最终加入转发后，实际 `pthread_create` 返回 EAGAIN，Dream 记录错误，受影响真实 WS 仍 1011。独立只订通知端收到同一保存批次并 Pong，实际笔记与普通审计仍可重启读取。 中间装夹结果（`logs/native-contract-admission-fault.log`） · 最终真错误日志（`logs/joined-admission-fault-gateway.log`） · 真实客户端（`logs/joined-admission-fault.log`）|
+|专用 `AsideEvents` → `Core::aside`|交付回执仍由专用 HTTP Aside 的原生 owner 结算，writer 回执仍由原跟踪任务消费。没有 registry 的专用路径也维持原调用归属。成功业务与受影响观察端的关闭保持各自可见。|标准合流后继连接真实发独立 Aside，核 HTTP 正文与 `aside_started → aside_delta → aside_done`。原传输回执失败与等待 writer 的两个直属回归通过。 实网（`logs/joined-subscribed.log`） · 原回执（`logs/joined-owner-stream.log`）|
+|Dream 错误、停止、无观察者|生成失败或取消仍走 `Job::emit` 的普通 `aside_failed`，只有已生成 `aside_done` 走提前准入。无收件人时不创建编码 worker，保存原样。已进入原生准入的结果由现有 Dream 任务等待，不产生额外后台队列。|Provider HTTP 400 有 `aside_failed` 和 warning，取消有 `interrupted`，均保留连接且无 note。实际 SIGTERM 在第七个调用门内得到 1001、标准退出 0、无 note。完全无订阅则仍保存真实 note，重启同 ID。 Provider 错误（`logs/joined-provider-error.log`） · 取消（`logs/joined-cancel.log`） · 关停（`logs/joined-shutdown.log`） · 无订阅（`logs/joined-unsubscribed.log`）|
+
+锁定 PY 的 `agent/dream.py` 仍由同一 agent 发出生成和保存结果。`gateway/server.py::_event_frames` / `_schedule_send` 对每物理实例按实际帧 bytes 使用原 128 MiB 阈值。此次只修 Rust 结算归属，无变动额度、时限、协议、writer 或平台入口。128 MiB 精确与 +1 通过原生产 Registry/TCP 用例，未另构造 128 MiB Dream 模型回复。Dream 本身已实证真实选取进入同一 `Registry::admit_live_event` 路径，以及实际派发失败/可见 1011。 WS 域（`logs/joined-ws-domain.log`）

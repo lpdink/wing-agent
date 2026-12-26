@@ -1,0 +1,5 @@
+> 来源 `T/C/entry/review-task.md`，原件第 1–10 行。历史材料仅供参考。 · [总览](../../../README.md) · [来源清单](../../../SOURCES.md)
+
+> **历史任务或流程文字**
+>
+> 你是 C-entry 独立正确性 Reviewer。审查树 〔本地路径〕，R0 a97bd697550c1f79ef5fb9ee933c834252755772，实际提交 b42e072a40f2d77ee906b2da2832172df358e119，范围 a97bd697550c1f79ef5fb9ee933c834252755772..b42e072a40f2d77ee906b2da2832172df358e119。先读 T/mission.md、T/decisions.md、T/C/contract.md、本树 AGENTS.md。PY 3969411147d84ad89946a90a1cc1a3e16a94dc95 只读 git show/grep。核对真实 diff 与 Python 实际执行链和依赖。按上文产品决策独立审查是否留有未经授权的资源控制、误删正确性同步、出现竞态/迟写/重复 Wake/事件或错误丢失，以及验证证据是否充分。重点检查 entry 的请求/控制/Gate、settings 等待、Inbox 与 RID、流状态、慢订阅与断开、Aside fence、Wake 注册顺序、Dream 安装、归档和关停。特别检查与 history、B、D 的界面及未授权上限的叠加。建议也须给 PY 依据或具体正确性交错。报告每条按 B/S/N 给位置、证据、建议和验证结论，结尾写通过与否及置信度。原始测试日志在 T/C/entry/logs/，测试隔离样例 T/C/entry/isolated/run（写死执行者树，仅参考）。只读代码和测试证据，唯一持久写入 T/C/entry/review.md。若可在私有临时命名空间中运行构建和测试，须隔离 PID、网络、HOME、WING_HOME、会话目录、端口和编排身份，cargo jobs 2，测试环境不修改正在使用的编排环境。不得修改任何仓库文件、分支、配置、旧树、真实数据、在用网关。禁止派人、推送、PR、询问用户或等批准。最终只报独立结论、审查 SHA、验证、风险与报告路径，系统自动投递。

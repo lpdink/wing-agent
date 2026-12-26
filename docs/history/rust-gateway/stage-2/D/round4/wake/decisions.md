@@ -1,0 +1,14 @@
+> 来源 `T/D/round4/wake/decisions.md`，原件第 1–12 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+# Wake 第四批决策
+
+Python `3969411147d84ad89946a90a1cc1a3e16a94dc95`，R0 `a97bd697550c1f79ef5fb9ee933c834252755772`，入场 `e259ae67816dbe5a2f39b8a61be2821a6af67bd5`，交付 `79206a90d772088fc392a8183fb4261471329ef2`。执行器观察设施从 `edfb9e0dfe3de004434ec9c5937f02d4155f7e23` 独立复制并冻结于 `5ddd842e4389feee3838837a91ee10a223457615`。
+
+| 原编号 | Rust 路径、对象与生命周期 | PY 精确归属 | 实证与处置 | 风险或待决 |
+| --- | --- | --- | --- | --- |
+| C 正架 S1、D 正 S3、D-verify-1 | `dispatch.rs::prepare_signal`，从已确认事件生成 session 信封。R0 和入场均进默认 Tokio 阻塞池，闭包到实际结束前持有事件 | `wake/service.py:451–536` 从已确认事件发布 `create_task`，在 `_dispatch_one` 直接渲染，在首个实际投递前无默认池提交。`wake/envelope.py` 的 Done 摘要按字符、Ask 全字段渲染 | 入场真实 `pool-a` Done 已发布并停在 render 前，512 个默认工位均物理占满后放行该事件，仍无共享目标 ACK。PY 的 20 工位满时完成。改用现有 `platform::blocking::spawn`。修后 `pool-b` 的 WS ACK/queued/accepted、原历史、SQLite `done/1` 在闸内完成。放闸后目标 Provider 正文逐字核对并正常终态 | 原序号、认领、目标与端点租约仍决定业务时序。按需原生线程存在调度和系统资源成本。本轮实证覆盖热目标，另用真实冷路径复验前轮同目标顺序 |
+| C 正架 S1、D 正 S3、D-verify-1 | `dispatch.rs::dispatch_timer`，已认领定时 wake 生成含完整 prompt 的信封。R0 和入场在 Tokio 阻塞池等候 | `wake/service.py:390–413` 的 `fire_timer` 直接构造信封后投递，`wake/envelope.py` 无默认池调用 | 同一场真实 timer 到期，入场到达 render 排队点仍无目标 ACK。修后 `pool-cancel` 在闸内获三类 WS 信号、写入历史并 `done/1`，与 `pool-b` 两个独立目标均进展。复用原生执行器时保留 timer 已有的认领及 settle | 渲染本身无写入。关停分别收齐派送和 timer futures。实测内核线程创建 EAGAIN 后，Done 和 timer 均 `failed/0`，无目标 Provider 调用。继续走既有 `fail` 或 `mark_loss_through` |
+| C 正架 S1、D 正 S3、A2-13 | `routes.rs::parse_body`、events 及 registration 解析、create/list 编码。R0 和入场的重操作通过同一 Tokio 阻塞池 | `gateway/routes/wake.py:42–113` 三个 `async` handler。锁定 FastAPI 0.165.0 在 `get_request_handler` 收体并解析，`run_endpoint_function:381` 直接 await coroutine，`serialize_response` coroutine 分支直接 validate/serialize。Starlette 1.10.0 `requests.py:264–268` 直接 JSON 解码。CPython 3.12.13/uvloop 0.23.0 的主机默认 20 个 worker 属 `asyncio.to_thread`，与此三路由无关 | 入场 create/cancel/list 在闸内 0/3。PY 与交付均 3/3。保持 Rust 大文本 CPU 工作在原生工作线程。场景把 458861 字节的实际 Rust JSON 请求解码为 262174 字节的 prompt，创建/列表文字对账。内核实报两次 EAGAIN，经解析和编码路径各返回一次 500，旧有 422 不完整请求体可见，恢复后实际 SQLite 只有一条成功登记 | 每次相关编解码申请一个按需线程，不新增常驻池、并发配额或隐藏队列。Route 闭包只解析或生成响应，断连时未启动的闭包可交还输入，已启动的纯计算不持有 SQLite 写或唤醒控制发送能力 |
+| 正 B1/B10、C 架 B7、A2-06/13、D-verify-1 | 上一批多源同目标发布序号、同源接收顺序、同触发器竞争和关闭确认。R0 旧 9,437,212 字节源的触发器 `failed/0`，小源一次 | PY 直接消费确认终态，并在构造 Done 信封时才做 2000 字符摘要。确认回执后记账，源调度与同目标次序依赖事件循环及无挂起区间 | 本 SHA 的真实 144/144、73/73、同源 Ask、跨源冷读、同触发器、控制 73、原 A 大小源重启、归档与 stock 30 均通过。原 PY 大小源各一次，重新执行原 R0 大源零次、小源一次 | 最新 Provider 准备仍会等同一个 Tokio 池。Wake 两目标在闸内已经 `turn_started`，Provider 调用在解闸后各一次，PY 则在解闸前已到上游。把该前置/后续分界及同输入场景交 Provider 归属与组合门禁 |
+
+源码和依赖 `python-source.log`、`python-framework.log`、`r0-source.log`。主矩阵 `witness-{py,before,after}/wire.jsonl`。产物 SHA-256 及观察接线 `binary-identities.sha256`、`overlay-{before,after}.diff`。真实 OS 失败及断连 `native-{route,dispatch}-failure/{wire.jsonl,gateway.log}`。

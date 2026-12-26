@@ -1,0 +1,3 @@
+> 来源 `T/B/phase3/join/restore-brief.md`，原件第 1–2 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+沿原 SID 恢复第三阶段工作。本轮用户已确认上游 Provider 中断。直接执行者仍为你，保留所有原始证据和未交付提交，不要切分支、重置、丢改动、复审或派人。本轮没有未完成 Reviewer。专属目录 E=T/B/phase3/join，工作树仍 〔本地路径〕，上游 561420da5f8169442d797e7aaa53b6e5924cf6f5，前轮已落盘 c95fafa9a5df41ed30cee5bfcfbea242ad2ac286、64c095daf2c6190666b24067e6b7fef1c2ab9cc4，组树未提前合并。你的前轮 09:44:21 error_during_execution，已核 wait/done。先读 E/task.md 与原任务上下文，检查 Git、旧缓存和临时路径，原 E/logs、E/probe、E/bin 等还在，E 和 probe 尚未见独立 git，按原契约冻结本轮验证设施，别覆盖任何原件或操作旧 PID。旧 delivered-driver.exit 为 101 101 0 101，delivered-clippy.log 提示 session/owner/tests/composed/wire.rs:160 peer.flush() E0599，未完成的继续做完。上游最新原文如下，调度纪律由我处理，本轮你不得再派人。请逐字沿用前缀与用户判据。

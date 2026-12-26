@@ -1,0 +1,55 @@
+> 来源 `T/A/formal/review/correctness.md`，原件第 1–53 行。历史材料仅供参考。 · [总览](../../../../README.md) · [来源清单](../../../../SOURCES.md)
+
+# A 组正式验收 · 独立正确性审查
+
+**R1 未达到正式准入，需返修。** 两项已记录的默认门禁失败仍然有效，插桩 lib 的失败独立成立。容量交接另有一处会高估长流未结算数量的误分类，以及一处遗漏的 mixed 工具帧差异。受控十项、原版二十项、双树计数和覆盖映射复算均得到原件支持。
+
+产品范围是 R1 `5695c0fa38f0b96e74ddc9826c23ef4f5614b12a`，相对 R0 `a97bd697550c1f79ef5fb9ee933c834252755772`。唯一行为基线 PY `3969411147d84ad89946a90a1cc1a3e16a94dc95`。固定 Hook `345fd6f6485181a03d1d3b6dc5c3d57e18dd42ac`。性能参照 Go `f6547f9b11836f45be5dc587d3f43f0ee3a5abcf`。以下原件路径以本报告所在目录的上一级 `formal/` 为根，产品源路径以各提交根为根。
+
+## B · 阻塞
+
+### B1 · Rust 大压缩候选的两个正式 harness 均失败，产品根因待定
+
+- **位置与证据。** `accept/evidence/default-rust-readout/rust.log:1654` 和 `accept/evidence/r1-formal-coverage/unit-lib/stdout.log:1286` 都在 `crates/wing-gateway/src/agent/compact/tests.rs:95–97` 等待 `aux_written.notified()` 时得到 `Elapsed(())`。当前用例 `:4409–4463` 来自 `be2b86c6`，R0 无同名测试。普通包原件 `accept/evidence/r1-formal-default/package.log:679` 同名通过。这里有两次正式红和一次普通通过，无法归为上一轮既有失败，也无法确认 release 产品必现。
+- **具体交错与影响。** `prepare_window_using` 在 `compact/mod.rs:1092–1131` 起后台任务后返回。测试随后开始 10 秒等待。写候选后，`ObservedDisk` 还会回读候选，只有 `pending_compact_write` 删除确认后才 `notify_one()`（`compact/tests.rs:171–216`）。任务可能在生成、编码、写入、测试专用回读或删除期间迟到，也可能提前失败。先发出的 `notify_one()` 可供后续 waiter 消费，现有栈无法证明丢通知。PY `libs/core/wing/context/manager.py:665–721` 在后台结果返回后检查同任务所有权，先保存再发布 `_pending_compact_result`，失败可见。不能据超时取消这些顺序要求。
+- **处置。** 保留默认 Rust 与插桩 lib 首跑退出。沿原两种样本和原 10 秒断言，记录样本分支、后台任务结果、候选写入、测试回读和 guard 删除确认。在有阶段结果前，将其列为本轮新增用例暴露的 Rust 门禁失败，生产原因待证。`92.0341%` 不能替代 lib 退出 101。
+
+### B2 · 默认 Python Wake 仍使 `make test` 失败，首次观察落在正常周期投递之后
+
+- **位置与证据。** `accept/evidence/default-wake-readout/node.json` 记 Python venv 的两次启动，`gateway.log:46–70` 有一次性补偿、周期 `every:5s, #1` 普通投递、随后的客户端连接。`http.jsonl:1` 首次读到周期 `fire_count=1`。创建 `08:16:42.985`，标称到期 `08:16:47.985`，重启发起 `08:16:45.509`，库中首次触发 `08:16:48.033`。原 `libs/wing-probe/scenarios/test_wake_restart.py:125` 要求读取为 0。`git diff PY R1 -- libs/core libs/wing-probe` 为空。
+- **具体交错与影响。** PY `libs/core/wing/wake/service.py:384–447` 的恢复只扫描已经到期者，周期恢复重对齐与正常调度采用不同分支。启动扫描记录了补偿 #1，#2 在其正常到期之后、探针首读之前投递。此处支持默认 Python 原用例的时序依赖，证据未显示周期被错误补发或 Rust Wake 回归。A2 大小源各投递一次是另一条路径，不能替代这项默认断言。
+- **处置。** 保留 `make test` 与子目标的红，且保留初次读取和正常触发的相对顺序。若需进一步定责，按原输入记录恢复扫描时的已到期集合、周期调度首次 `record_fire` 与首个读请求的先后。原 5 秒业务和断言不作为调整项。
+
+## S · 须订正的交叉证据
+
+### S1 · mixed 500 的 500 个无终帧 RID 包含 150 个工具循环
+
+- **位置与证据。** `cap/handoff.md:37` 写作「500 条长流的终帧未见」。按 `cap/runs/primary/all-r1-mixed/request-audit.jsonl` 的 1,536 个 measured RID，以 `provider_calls[].model` 折叠 `capacity/mixed/cycle/s*` 后复算，为 350 条 `stream` 有 WS started、无终帧，1,036 条 `cycle` 有线路和磁盘终态，140 条 `cycle` 有 WS started、无线路及磁盘终态，另 10 条 `cycle` 无 WS started 或终态。最后这十条均包含在 150 条 cycle 中。`cap-extra/analysis/started.tsv` 和 A2 的 `window-edge-audit.json` 证实十条磁盘 10/10 started，Provider POST 晚于客户端发 Close 37.728–57.500 ms。原 PCAP 的流 4854 独立重组得到 ACK 包 3977509、客户端 Close 3982381、同 RID 的 queued 3982383、服务端 Close 3982395。归档事件时间早于客户端 Close 2.043 ms，四个线上事实并不能补出分发或终态。
+- **影响。** 冻结 `run.json` 的 `turns_in_flight=500` 是窗口截点的状态量。把它称为 500 条设计长流会掩盖 150 条普通循环的未观察结算。Go 同主档也是 350 长流加 150 循环缺 WS 终帧，其中 30 条循环缺 WS started。PY 主档则有 76 条长流只在盘上找到终态，另 274 条也有线路终态。各端的客户端截止与磁盘观察范围必须分开读。PY 同一冻结流程 `scripts/capacity/orchestrator.py` 混合两种负载，且 `libs/core/wing/gateway/server.py:750–782` 在断连后清路由和出站队列，客户端断开无法用来推断业务已经结束或永久丢失。
+- **处置。** 订正容量及合并结论，分别列 350 长流、140 循环已在线 started、10 循环仅盘上 started，三组均保留终态未观察。给 140 条保留独立的生命周期行，当前 10 条原包的 Close 解释只覆盖其对应 RID。无需更改冻结输入和排空窗口。
+
+### S2 · mixed 的额外工具终标影响等工作量比较，且源码显示其先于 R1
+
+- **位置与证据。** `cap/runs/interleaved/{06-r1-mixed,11-r1-mixed}/run.json` 各有 1,800 个窗内 `tool_call` 帧、900 对上游/下游配对和 900 个 `unexpected_events:tool_call`。两个 Go 相邻对照各为 900/900/0。主测 R1 mixed 500 又有 928 个 `unexpected_events:tool_call`。独立重组 06 档 PCAP 包 394492 和 394494，确认同一 RID、同一 `call_2_0`，先发 `args_fragment="{\"path\": \"note.txt\"}"`、`is_final=false`，随后发空 `args_fragment`、`is_final=true`。PY 主测可比工具消息包 2209054 只有带参数的帧。PY `libs/core/wing/provider/openai/stream.py:83–119` 只在含工具 delta 且有未发参数时生成流事件，独立 finish SSE 仍会生成最终 ToolCall。R0 `crates/wing-gateway/src/provider/decode.rs:107–118,849–858` 已允许空 final。R1 `provider/decode.rs:77–87,115–125,660–668` 继续发布该帧，`agent/stream.rs:424–434` 直接映射到线路。
+- **影响。** 原始捕获证明额外的是同一次调用的进度终标。没有证据显示工具执行了两次，也没有证据显示 R1 首次引入此差异。R0 高档因更早的门禁没有同档线路样本，分类依据为 R0 实源码。冻结 `scripts/capacity/metrics.py:268–333` 丢弃多出的帧，因而报告的每事件 CPU 是每个**配对事件**的 CPU。R1 对同一上游工具输入多发这些帧，编码、唤醒和写出也属于 mixed 的实际工作。现有观测支持 socket churn 是一项差异，无法把全部 CPU 差归给连接或某把锁。
+- **处置。** 在容量交接保留原 `unexpected_events`、同 RID 原包和 R0 代码证据。按内容、工具参数和空终标列出配对率和实际出站工作量。协议若另立待决，复用同一个分两帧的 OpenAI 输入区分参数增量、终止标记和仅一次最终工具执行，无需调整资源策略或改判原 verdict。
+
+## N · 计量标注与证据边界
+
+- `cap/handoff.md:37` 的 482,612 是冻结驱动 `samples.text_frames` 与 `paired_channels.content` 的计数。按 `all-r1-pure_stream/request-audit.jsonl` 对 500 个 measured RID 求 `text_and_tool_deltas[].frames_by_phase.window` 得 482,613。两者的窗口来源和配对条件不同。正文覆盖 500/500 和终态未观察均成立。将数字标明来源，保留近似窗口的一帧差额。
+- `cap-extra/observer/summarize-passive.py` 的获取/持有统计使用 `cap/observer/trace.py:29–32` 的 nearest rank。按原时点和此口径复算，R1 1,801 次获取 p50/p99 1.360/3.880 µs、持有 1.410/3.160 µs，Go 961 次分别 1.410/3.780 和 1.840/3.730。线性插值下 Go 获取 p99 为 3.624 µs。宜明确百分位算法。硬件断点样本只覆盖归还路径，GDB 全停和 strace 只说明具体阻塞存在，无法还原未插桩全链路耗时或证明池准入造成延迟。
+- 正式容量 106 个 `/proc` 映像全部实采 FD 16384/16384，4 个第一代快速退出保留原观测缺口，补采的八个新映像只验证复现形态。A2 的 33/34 同理，快速 Wake 重启仅由真实监听、命令、健康链和后续 `done/1` 支持。同一批 A1/A2/A3 的三份 release 各有独立 ELF 摘要，交叉归因统一到源码 SHA。实际 `fsync` 的独立 syscall 观测与正常批归档正文来自不同轮次，不能据此给每个正常批 RID 排定 `fsync`、ACK 与线路终帧的时点。
+
+## 核验清单
+
+1. **实提交、输入和设施。** 核对 `git show`、`git log`、`git diff` 与运行收据。R0/R1 工作范围包含实际三路合流，抽查了 WS 快照交接 `d173239d`、共享执行器/Fleet `431cbc7b` 和候选末次 Dream owner 终态准入委托 `5695c0fa`。固定 Hook 从 PY 到 `345fd6f6` 的提交链都在 Probe，末次用真实 sessions 路径障碍替代装配前置。Go 同提交的非 Darwin 路径真实调用 `File.Sync`。早期独立设施 `cap/facility` `99bcd1a203831ea30d5283766c4816a4cc40b96a`、`control/facility` `7d86b00984f066282794ac4807a7eb4855c2722c`、`accept/facility` `50957cfbd63221d231405265a7dff9d0649961ce` 均有实提交。控制早期实跑 `c5edb16a` 到交付只变 README。正式 `cap/observer` `534a18f5` 实跑、`2b058c58`/`213ecff6` 阶段解码、`cdc2ecc124a3a87b9ac00baa365c2a5d4308ee5f` 封存。补证 `cap-extra/observer` 实跑 `61551dfe`、`ee5953be`、`7e3b2ec2`、`348ddb99`、`5c38208b`、`01b33ac5`，封存 `168ce18804f2d7db03eb0e717f172392552f9808`。控制观察器实跑 `23e704ad`、结算 `f5fd9159d80a6f288abd7980eb862d37668b9eac`。验收副本 `0d7514ad6bd3fbf7f2aba5b35dfb6ab345646e15` 只改树绑定，补证至 `730ef0bbede05e26fbd687ee2e0f8b6c50b5de33`，原生环境和结束修订可从 `accept/evidence/supplement-revisions.log` 对上。以 `hashlib.file_digest` 抽验四份交付 20 个清单条目，包括三份大 PCAP、JUnit、锁时点和 LCOV，20/20 相符。
+2. **容量首错、成功前缀与恢复。** 原包抽解 R0 50 档 5119 请求与 5233 完整响应，`POST /api/session/create` 503 `configuration I/O capacity exhausted`。69.223 ms 前后，按 HTTP 路径复算先前成功创建 0、全档 46/50。同一监听端口在 503 前另有 3 个其它 HTTP 200，不能计入创建前缀。正式 300/500 的 256 截断和正式冷恢复 100 的 99 个创建与早期 98 个订阅 503 属不同阶段。R1 首 RST 原包 3121154–3143792 见原 SYN、1,027.911 ms 后同序号 SYN、握手、POST 头和正文、裸 RST，未见响应头。500 个创建和订阅已成功，先有 167 个 Provider 200 头。同 prompt 和网关同 SID/RID 的首尝试日志指向后继流，包 3157296 约 1,006.067 ms 后返回 200 头。主纯流 4、主 mixed 47、交错首档 107，合 158/158 有后继头，保留初次中断和各档 `ListenOverflows`、`SyncookiesFailed`。这证明线路事实和同次默认重试结果，根因只收窄到 Provider 监听压力与 TCP 接续。缺逐 socket accept 和内核分支证据。Go 无历史冷恢复的 404 是有效失败，即便冻结入口退出 0。
+3. **内容、顺序与持续推进。** 以原包自行重组一个 500 档长历史预置连接与一个重启后连接，得到同 RID 的 `delivered → committed → started → result → done`，逐片合成 66,667 个 `y` 和 1 个 `x`，分别与物理 `1.jsonl` 对应 RID 区间相等。两条 SHA 的前缀为 `1495f6b2`、`2d711642`。按全量已解包逐 RID 时间复算冷/长历史 500 各 500 个成功终态，最后一个 started 已在首个结果前，首末完成 207.840/224.089 ms。R1 pure 500 的 500 个请求全有 ACK、started 和正文，线路与归档均未观察到终态。mixed 分拆见 S1。`capture.stats` 抽验档未记录丢包，仍以各捕获截止和 TCP 世代界定观察范围。
+4. **交错、真实等待与性能。** 原排程中 Go/R1 对每种 500 档分别相邻、反序。由四对 `run.json` 原指标独立复算 CPU µs/配对事件，pure R1/Go 为 35.394/26.965 与 35.458/28.281，mixed 为 71.029/58.420 与 72.330/57.358。相邻四对吞吐接近，R1 p99 投递均较小，p99.9 则约 20.4–20.7 ms 对 Go 1.8–6.0 ms。主 mixed 1.176 核超过冻结 0.9 核并标 `capped`，同期仍余约 13.43 个宿主逻辑核，原判另有 `degraded`。组装源码和上游逐流显示两轮 R1 mixed 无连接复用，Go 分别复用 1,739 和 1,681。pure 反序两端都无复用/RST 仍有 CPU 差。补采的 runtime、WS、JSON、阻塞 `fsync` 和 futex 原件支持多条成本路径。没有充分证据给每条路径排定完整因果份额。
+5. **受控实跑与业务交错。** 逐项读 `control/r1-control/summary.json` 和 `wire.jsonl`，十项 10/10、原 Probe JUnit 20/20。独立慢读的四条零窗口见 `slow-history/wire.jsonl:60–63,66–69`，第 65 行第五条已完整 200。同 SID 两条零窗口时第三条同样通过，两组后续各 RST 一条且剩余慢读还可完整排空。`cold-open/wire.jsonl:107–124` 五个不同 TID 真正到达历史文件闸，放第五、先 resume 和 history GET 200、后放前四。同 SID 9 条和跨 SID 65 条均在释放前到 Provider 正文闸，独立取消保留另一条的完成。257 匿名、129 具名在阈值两侧均有 Ping/Pong 和边界回合，具名结尾真实调工具、按连接归属注销。归档 409、归档后写 404 和原字节不变，大 Wake 双目标 `done/1` 重启复读均核过。组内设施只有物理进件/事件证据，未覆盖所有同 SID 双冷开、归档内部移动或真实 OS 故障窗口。
+6. **慢端、ACK 和必要同步。** PY `gateway/server.py:750–821` 先注销再尽力发 1013。`gateway/frames.py` 原 8/16 MiB 语义和 128 MiB 单连接待发字节可在 R1 `platform/ws/{connection,queue}.rs` 对应。早期 `561420da5f8169442d797e7aaa53b6e5924cf6f5` 慢端到预期 HTTP 400 后缺 Close，正式原节点明确通过 `test_frame_chunking.py:292–298` 的 Close 1013/`slow consumer` 断言。慢端 Close 依据原 driver，主 `frames.jsonl` 留健康端。我从 153/155/157/280/281、285/287/289/412/413 附近的原帧独立复算左右健康流 ACK→提交→started→result→done，各 120 片 360 字符，核六条历史与 parent 关系。后置重连、释放仍执行。同 SID 模板更新、替换、取消及空 ACK 反例另见同批原 Probe。交错依据支持保留同 SID 两请求同时见缺席时的二次查询和唯一安装，保留快照切点到 live 交接及取消工具帧的写出边界。A2 的正式绿覆盖这些已触发的交错，未发现抽查入口另加无 PY 依据的配额或以固定批次替代可并发进件。
+7. **双树、Hook、原红和监听。** 原 JUnit 独立计数 BASE 1032/34/1、Hook 1062/4/1，24 份 worker collection 每侧 1067 同序，各有唯一 start。失败集合是相同四条加 BASE 独有 30 条。唯一 skip 是大小写敏感文件系统。对照固定 Hook diff、`hook-disposition-final.tsv` 及定向 JUnit 12/12，FIFO 七例有候选 PID、release 字节和 ack。装配故障有真实障碍解除后同进程恢复。`.py` 日志三条和 `SIGUSR1` 后 −10 而非 Python −9 的一条均在两侧原失败栈中，未扩大 Hook。历史对照来自上一轮 `〔阶段代号〕/S1/handoff13.md:3,34,42–43` 的 R0 相同节点与首断言记录，以及 R0 实源码。历史记录只用于判别既有性质，本轮结论用本轮栈。候选 654/657 条监听由复算行与实际 `execve/bind/listen` 关联，抽查 BASE `trace.〔本地编号〕`/`trace.〔本地编号〕`，端口、socket inode、进程路径一致。邻居端口 4 个拒绝和实例锁 1 个拒绝每侧另计。固定 Python Fleet、显式替身、CLI 和 `ps` 另计。首轮设施审计误判及修证仍同时留档。
+8. **默认、五个 ignored、原生 Fleet。** release、`make check`、普通包测试/clippy 有退出 0。默认 `make test` 退出 2，Python Core/SDK 5919 过、5 跳过，默认 Python Probe 1065/1/1，Rust 5630 过、1 败、11 ignored。B1/B2 的失败类型不同。五个普通 harness 的 `--ignored --exact` 分项日志均 `running 1 test` 且退出 0，分别覆盖历史 256 MiB、九快照、旧 3 GiB 拓扑、17 个 pending、512 blocking 前置。五项未混入 LLVM。原生 `native-r1-01` 两条因 SSH 认证路径环境而红，三别名四秒退避原件为 21 且该项绿。`-02` 两项 JUnit 通过而跟踪超时，不能算全流程通过。`-03` 同 ELF 的 hub/remote 各有实际监听和 SSH 转发，gzip 三态、鉴权、Range、媒体、真实 Provider 往返、PTY 和 Close 1000 核过，pytest/隔离均 0。固定 Python Fleet 的三个节点和 synthetic `/probe/*` 只证明各自原判据。
+9. **LLVM 分母与退出。** 直接按 `capture.json` 的 coverage worktree 路径筛 `replay-unit.lcov` 与真实生产 `production-zero.lcov`，只取 crate tracked `.rs`，按审查过的 cfg 范围取并集再逐行数命中，得到 223 个生产源、61,719/67,061、遗漏 5,342，逐文件对上修证表。89 个仅测试文件排除。32 个重合行复核区间证明与 `cfg(test)`，抽查 blocking 的测试专用参数和 stream 的 `copy_gate`。22/27 份分别属于两套 lib/bin harness。`main.rs` 55/57，入口 9–11 各 1，67 错误支路和 74 `ShutdownReason::Http` 进程收口均为零，独立 release 探针不能回填单测映射。4,338 个未映射 Rust 行单列，全加为 86.4424%。另有 8 个 SQL 文件 150 行。首评分 AST 工具问题由同批 profile 再解给出数值，原采集 0、首评分 1、修证评分 1，根本准入阻塞仍为 lib 101。bin 0。
+
+**置信度。** 对原包首错、两处材料遗漏、受控交错、双树数和覆盖分母为高。对默认 Python 首读的时序归类为高。对大压缩正式失败为高，对其生产根因为低。对 158 次同型 RST 首尝试及后继头为高，对逐连接内核原因和完整性能份额为中低。窗口尾未观察结算、四个容量和一个受控实例的活体映像为明确缺项。审查为只读抽查，未启动或重跑容量、网关、编译和测试。正式准入继续拒绝，B1 和 B2 需按原判据处置，S1 和 S2 需补正合并验收材料。
