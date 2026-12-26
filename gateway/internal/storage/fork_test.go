@@ -210,13 +210,13 @@ func TestMemoryForkStagePublishesOneCompleteSession(t *testing.T) {
 	if _, err := stage.Publish(ctx, id); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled memory publication: %v", err)
 	}
-	if rows, err := store.ListSummaries(); err != nil || len(rows) != 0 {
+	if rows, err := store.ReadSummaries(t.Context(), nil); err != nil || len(rows) != 0 {
 		t.Fatalf("staged memory fork listed: %+v, %v", rows, err)
 	}
 	if _, err := stage.Publish(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := store.ListSummaries()
+	rows, err := store.ReadSummaries(t.Context(), nil)
 	if err != nil || len(rows) != 1 || rows[0].ID != id || (rows[0].FirstUserMessage == nil || *rows[0].FirstUserMessage != "original history") ||
 		rows[0].Metadata.ForkedFrom == nil || *rows[0].Metadata.ForkedFrom != "parent" {
 		t.Fatalf("published memory fork: %+v, %v", rows, err)
@@ -245,7 +245,7 @@ func assertForkAbsent(t *testing.T, store *FileStore, id string) {
 	if key, err := store.ResolveID(id); err != nil || key != "" {
 		t.Fatalf("unpublished fork resolved to %q, %v", key, err)
 	}
-	if rows, err := store.ListSummaries(); err != nil || len(rows) != 0 {
+	if rows, err := store.ReadSummaries(t.Context(), nil); err != nil || len(rows) != 0 {
 		t.Fatalf("unpublished fork listed: %+v, %v", rows, err)
 	}
 	if exists, err := store.Exists(id); err != nil || exists {
@@ -255,7 +255,7 @@ func assertForkAbsent(t *testing.T, store *FileStore, id string) {
 
 func assertCompleteFileFork(t *testing.T, store *FileStore, id string) {
 	t.Helper()
-	rows, err := store.ListSummaries()
+	rows, err := store.ReadSummaries(t.Context(), nil)
 	if err != nil || len(rows) != 1 || rows[0].ID != id || (rows[0].FirstUserMessage == nil || *rows[0].FirstUserMessage != "original history") {
 		t.Fatalf("published file fork: %+v, %v", rows, err)
 	}

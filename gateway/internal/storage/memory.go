@@ -117,17 +117,6 @@ func (s *MemoryStore) RequiresRecovery(id string) (bool, error) {
 	return false, ValidateSessionID(id)
 }
 
-func (s *MemoryStore) ListSummaries() ([]Summary, error) {
-	return s.ReadSummaries(context.Background(), nil)
-}
-
-func (s *MemoryStore) ReadSummariesForIDs(ids []string) ([]Summary, error) {
-	if len(ids) == 0 {
-		return []Summary{}, nil
-	}
-	return s.ReadSummaries(context.Background(), ids)
-}
-
 // ReadSummaries reads all sessions for a nil selection, or only the exact
 // session keys in a non-nil selection.
 func (s *MemoryStore) ReadSummaries(ctx context.Context, ids []string) ([]Summary, error) {
@@ -167,10 +156,6 @@ func (s *MemoryStore) ReadSummaries(ctx context.Context, ids []string) ([]Summar
 func (s *MemoryStore) IsListedSession(id string) (bool, error) {
 	meta, records, err := s.summaryData(id)
 	return len(meta.Tags) != 0 || (meta.SessionName != nil && *meta.SessionName != "") || len(records) != 0, err
-}
-
-func (s *MemoryStore) ReadSummary(id string) (*Summary, error) {
-	return s.readSummary(context.Background(), id)
 }
 
 func (s *MemoryStore) readSummary(ctx context.Context, id string) (*Summary, error) {

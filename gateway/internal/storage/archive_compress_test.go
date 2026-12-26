@@ -230,10 +230,10 @@ func TestLiveGzipImportKeepsHistoryOnFirstWrite(t *testing.T) {
 			if exists, err := store.Exists(id); !exists || err != nil {
 				t.Fatalf("compressed history did not count as a session: %t, %v", exists, err)
 			}
-			row, err := store.ReadSummary(id)
+			rows, err := store.ReadSummaries(t.Context(), []string{id})
 			must(t, err)
-			if row == nil || row.FirstUserMessage == nil || *row.FirstUserMessage != "cold import" {
-				t.Fatalf("missing compressed live title: %+v", row)
+			if len(rows) != 1 || rows[0].FirstUserMessage == nil || *rows[0].FirstUserMessage != "cold import" {
+				t.Fatalf("missing compressed live title: %+v", rows)
 			}
 			msgLog, err := store.OpenLog(id)
 			must(t, err)
