@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 )
 
 func TestInterruptedTurnCannotSteerSuccessor(t *testing.T) {
@@ -134,5 +136,77 @@ func TestSteerCallerCanceledAfterAdmission(t *testing.T) {
 	ok, err := turn.Steer(caller)
 	if ok || !errors.Is(err, context.Canceled) || len(st.inbox.preparing) != 0 || len(st.inbox.queued) != 1 {
 		t.Fatalf("Steer = %v, %v; preparing = %v, queued = %v", ok, err, st.inbox.preparing, st.inbox.queued)
+	}
+}
+
+func TestSteerFailedAppendRestoresBatchBeforeNewInput(t *testing.T) {
+	ctx := testContext(t)
+	steer, appending, reject := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	rejected := errors.New("append rejected")
+	var attempts []string
+	journal := appendFunc(func(_ context.Context, messages []conversation.Message) error {
+		attempts = append(attempts, messages[0].Text())
+		if len(attempts) != 2 {
+			return nil
+		}
+		close(appending)
+		if err := waitClosed(ctx, reject); err != nil {
+			return err
+		}
+		return rejected
+	})
+	s := New(ctx, "retry", journal, nil, func(ctx context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(ctx); err != nil || turn.RequestID != "A" {
+			return Result{Err: err}
+		}
+		if err := waitClosed(ctx, steer); err != nil {
+			return Result{Err: err}
+		}
+		ok, err := turn.Steer(ctx)
+		if ok {
+			t.Error("Steer reported a rejected append as committed")
+		}
+		return Result{Err: err}
+	})
+	events := observe(t, ctx, s, nil)
+	post := func(id string) {
+		t.Helper()
+		if err := s.Post(ctx, Input{RequestID: id, Content: id}); err != nil {
+			t.Fatal(err)
+		}
+		nextEvent(t, ctx, events, "delivered")
+		nextEvent(t, ctx, events, "user_message_queued")
+	}
+	post("A")
+	awaitEvent(t, ctx, events, "turn_started")
+	post("B")
+	close(steer)
+	waitForBarrier(t, ctx, appending, "Steer did not append B")
+	post("C")
+	close(reject)
+
+	result := nextEvent(t, ctx, events, "turn_result")
+	if result.RequestID != "A" || !errors.Is(result.Data.(Result).Err, rejected) {
+		t.Fatalf("expected A to report the rejected append, got %+v", result)
+	}
+	nextEvent(t, ctx, events, "error")
+	nextEvent(t, ctx, events, "done")
+	commit := nextEvent(t, ctx, events, "user_message_committed")
+	if commit.RequestID != "B" || !slices.Equal(commit.Data.(InputCommit).RequestIDs, []string{"B", "C"}) {
+		t.Fatalf("successor commit: %+v", commit)
+	}
+	for _, kind := range []string{"user_message_accepted", "user_message_accepted", "turn_started", "turn_result", "done"} {
+		nextEvent(t, ctx, events, kind)
+	}
+	snap, err := s.Snapshot(ctx)
+	if err != nil || snap.Status != "idle" || len(snap.Pending) != 0 || len(snap.Messages) != 2 ||
+		snap.Messages[0].Text() != "A" || snap.Messages[1].Text() != "B\nC" {
+		t.Fatalf("history after retry: %+v, %v", snap, err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(attempts, []string{"A", "B", "B\nC"}) || len(events) != 0 {
+		t.Fatalf("append attempts = %q, extra events = %d", attempts, len(events))
 	}
 }
