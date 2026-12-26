@@ -192,7 +192,7 @@ func TestExistingV2WakeSurvivesMigrationAndKeepsProvenance(t *testing.T) {
 		if err := conn.QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		if version != 6 {
+		if version != sqlite.SchemaVersion {
 			t.Errorf("schema version = %d", version)
 		}
 		return nil

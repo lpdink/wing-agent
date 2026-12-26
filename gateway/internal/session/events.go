@@ -241,6 +241,9 @@ func (st *state) recordUsage(e Event) {
 	switch e.Type {
 	case "user_message_accepted":
 		usage.UserMessages = addUsage(usage.UserMessages, 1)
+		if input, ok := e.Data.(Input); ok && input.Sender == conversation.SenderUser {
+			usage.HumanMessages = addUsage(usage.HumanMessages, 1)
+		}
 	case "llm_call_metrics":
 		wire = e.Wire()
 		st.recordLLMUsage(number("prompt_tokens"), number("completion_tokens"), number("cached_tokens"), number("duration_ms"))

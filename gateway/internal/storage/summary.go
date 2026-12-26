@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"syscall"
 )
+
+// ErrSessionSummaryRead marks an I/O failure in an existing session entry.
+var ErrSessionSummaryRead = errors.New("could not read session summary")
 
 // Summary holds the storage facts used to build a live session listing.
 type Summary struct {
@@ -249,7 +253,7 @@ func (s *FileStore) readSummaries(ctx context.Context, ids []string, catalog boo
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w %q: %w", ErrSessionSummaryRead, id, err)
 		}
 		if row != nil {
 			rows = append(rows, *row)
@@ -288,11 +292,6 @@ func (s *FileStore) readSummaries(ctx context.Context, ids []string, catalog boo
 	return rows, nil
 }
 
-func summaryEntryUnavailable(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) ||
-		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP)
-}
-
 func summaryDirectories(ctx context.Context, root *os.Root, selection map[string]struct{}) (map[string]fs.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -322,11 +321,11 @@ func summaryDirectories(ctx context.Context, root *os.Root, selection map[string
 				return nil, err
 			}
 			info, err := root.Lstat(id)
-			if summaryEntryUnavailable(err) {
+			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%w %q: %w", ErrSessionSummaryRead, id, err)
 			}
 			if info.IsDir() {
 				entries[id] = info
@@ -366,7 +365,7 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	dir, err := root.OpenRoot(id)
 	if err != nil {
 		current, statErr := root.Lstat(id)
-		if summaryEntryUnavailable(statErr) || (statErr == nil && !os.SameFile(entry, current)) {
+		if errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !os.SameFile(entry, current)) {
 			return nil, nil, 0, nil
 		}
 		return nil, nil, 0, err
@@ -420,7 +419,10 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 		}
 		if history.Mode()&fs.ModeSymlink != 0 {
 			if _, err := dir.Stat(name); err != nil {
-				return nil, nil, 0, nil
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+					return nil, nil, 0, nil
+				}
+				return nil, nil, 0, err
 			}
 		}
 	}

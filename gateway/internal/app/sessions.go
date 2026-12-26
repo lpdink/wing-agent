@@ -211,14 +211,6 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exec, meta := snap.Execution, snap.Metadata
-	var displayName *string
-	if cfg := s.config(); cfg != nil {
-		if provider, ok := cfg.LookupProvider(exec.Model.ProviderName); ok {
-			if model, ok := provider.LookupModel(exec.Model.Name); ok {
-				displayName = model.DisplayName
-			}
-		}
-	}
 	var window, keepRecent int64
 	if exec.Limits != nil {
 		window, keepRecent = exec.Limits.WindowTokens, exec.Limits.KeepRecentTokens
@@ -232,8 +224,8 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		tagMeta = map[string]storage.TagMeta{}
 	}
 	httpapi.WriteJSON(w, 200, map[string]any{
-		"model": exec.Model.Name, "model_id": nonemptyString(exec.Model.ID), "provider_name": exec.Model.ProviderName,
-		"model_display_name": displayName, "api_url": exec.ProviderURL, "tools": snap.AgentInfo()["tools"],
+		"model": exec.Model.Name, "model_id": nonemptyString(exec.Model.ID), "provider_name": nonemptyString(exec.Model.ProviderName),
+		"model_display_name": exec.Model.Spec.DisplayName, "api_url": exec.ProviderURL, "tools": snap.AgentInfo()["tools"],
 		"total_tokens": snap.Stats.Tokens, "context_window_tokens": window,
 		"thinking": exec.EffectiveThinking, "reasoning_effort": exec.EffectiveEffort, "yolo": exec.Yolo,
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,

@@ -58,6 +58,7 @@ type TagMeta struct {
 // SessionUsage is the disk representation of accumulated counters.
 type SessionUsage struct {
 	UserMessages     int64 `json:"user_messages"`
+	HumanMessages    int64 `json:"human_messages"`
 	LLMCalls         int64 `json:"llm_calls"`
 	ToolCalls        int64 `json:"tool_calls"`
 	Turns            int64 `json:"turns"`
@@ -289,8 +290,9 @@ func (usage *SessionUsage) UnmarshalJSON(data []byte) error {
 }
 
 func (usage SessionUsage) MarshalJSON() ([]byte, error) {
-	values := make(map[string]json.Number, 9)
-	for key, value := range usage.fields() {
+	fields := usage.fields()
+	values := make(map[string]json.Number, len(fields))
+	for key, value := range fields {
 		values[key] = storedInteger(*value, usage.exact[key])
 	}
 	return json.Marshal(values)
@@ -298,7 +300,7 @@ func (usage SessionUsage) MarshalJSON() ([]byte, error) {
 
 func (usage *SessionUsage) fields() map[string]*int64 {
 	return map[string]*int64{
-		"user_messages": &usage.UserMessages, "llm_calls": &usage.LLMCalls,
+		"user_messages": &usage.UserMessages, "human_messages": &usage.HumanMessages, "llm_calls": &usage.LLMCalls,
 		"tool_calls": &usage.ToolCalls, "turns": &usage.Turns,
 		"prompt_tokens": &usage.PromptTokens, "completion_tokens": &usage.CompletionTokens,
 		"cached_tokens": &usage.CachedTokens, "llm_time_ms": &usage.LLMTimeMS, "tool_time_ms": &usage.ToolTimeMS,

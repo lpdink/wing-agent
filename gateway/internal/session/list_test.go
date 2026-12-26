@@ -253,3 +253,32 @@ func TestListCancelledColdRequests(t *testing.T) {
 		t.Fatalf("canceled reads called storage %d times", tracked.reads)
 	}
 }
+
+func TestListReportsPermissionFailureOfAnExistingSummary(t *testing.T) {
+	ctx := testContext(t)
+	root := filepath.Join(t.TempDir(), "sessions")
+	service, _ := newListService(t, root)
+	const id = "permission-test"
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id), Title: ptr("visible")}); err != nil {
+		t.Fatal(err)
+	}
+	metadata := filepath.Join(root, id, "metadata.json")
+	if err := os.Chmod(metadata, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(metadata); err == nil {
+		t.Skip("process can read metadata with no permissions")
+	}
+	if _, err := service.List(ctx, ListFilter{}); !errors.Is(err, ErrListUnavailable) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("list fault: %v", err)
+	}
+	if _, err := service.ReadListRow(ctx, id); !errors.Is(err, ErrListUnavailable) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("row fault: %v", err)
+	}
+	if err := os.Chmod(metadata, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := service.List(ctx, ListFilter{}); err != nil || len(rows) != 1 || rows[0].ID != id {
+		t.Fatalf("list after restored permissions: %+v, %v", rows, err)
+	}
+}

@@ -296,9 +296,8 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 				st.reportCompactFailure(request.RequestID, err)
 				return nil
 			}
-			st.pendingCompact = &pending
-			st.compactDecision(nil)
-			if st.pendingCompact == nil {
+			if st.chain.DecideCompaction(nil, &pending, false, nil).DiscardPending {
+				st.compactionOutcome("auto", "discarded")
 				return nil
 			}
 			data, err := conversation.EncodePendingCompact(pending)
@@ -308,6 +307,7 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 			if err != nil {
 				st.managed.service.options.Logger.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
 			}
+			st.pendingCompact = &pending
 			st.compactionFailureNoticed = false
 			return nil
 		})

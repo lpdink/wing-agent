@@ -137,7 +137,8 @@ func (s *Service) UploadMedia(ctx context.Context, id, name string, data []byte)
 	if err != nil {
 		return conversation.MediaRef{}, err
 	}
-	ref, err := media.UploadImageRef(data, int64(cfg.Values().Images.MaxBytes), name)
+	images := cfg.Values().Images
+	ref, err := media.UploadImageRefWithLimits(data, int64(images.MaxBytes), int64(images.MaxEdge), name)
 	if err != nil {
 		return conversation.MediaRef{}, invalidf("%s", err)
 	}
