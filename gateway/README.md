@@ -249,6 +249,7 @@ make patch-cov-go
 ### 报告与发布
 
 - `Perf Gateway` 和 `Probe Coverage` 使用 Python 网关。性能归档 `perf-gateway` 含 `perf-gateway.json`、`perf-gateway.md` 和原始数据，集成覆盖率对比归档 `probe-coverage-ab` 含 `probe-coverage-ab.json`。本地 `make test-probe-cov` 写 `coverage-probe.json`，`make test-probe-cov-html` 另写 `target/coverage-probe/`。
-- Go 基准用 `make bench-go`（需要 `shasum`）。两侧用同一机器、工具链、包和基准筛选、重复次数及并发设置，并给各侧不同的绝对 `GO_OUT`。用 `GO_TEST_PACKAGES`、`GO_BENCH` 和 `GO_BENCH_COUNT` 调整范围和样本数。保留原始样本 `bench-go.txt` 与提交和工具链记录 `bench-go-meta.txt`。无样本时命令失败，保留日志供排查。手动 `Go Benchmark` 归档为 `go-benchmark-<SHA>`，保留 30 天。
-- 默认分支仍需同步 [`wing-review.yml`](../.github/workflows/wing-review.yml) 的 `pull_request_target` 筛选和 [`go-benchmark.yml`](../.github/workflows/go-benchmark.yml)，使自动审查覆盖 `develop-v2` 并注册手动基准入口。
+- PR 只有在 `gateway/` 下的 Go 生产文件有变动时才跑基准冒烟（排除 `_test.go`）。`Go Check` 执行 `go -C gateway test -mod=readonly -run '^$' -bench . -benchmem -benchtime=1x -count=1 ./...`。命令成功时允许零样本，执行失败会使检查失败。冒烟无性能阈值。运行后将 `target/go/bench-go.txt` 和 `target/go/bench-go-meta.txt` 归档为 `go-benchmark-<检出提交 SHA>`，保留 30 天，失败时也尝试上传。
+- 本地完整基准用 `make bench-go`（需要 `shasum`），无样本时命令失败。`GO_TEST_PACKAGES`、`GO_BENCH`、`GO_BENCH_COUNT` 默认分别为 `./...`、`.`、`5`。含子基准锚点的正则用单引号括起，例如 `make bench-go GO_BENCH='^BenchmarkExample$/^Small$'`，将示例名称换成实际名称。前后对比使用同一机器、工具链、包、筛选、重复次数和并发设置，为两侧分别指定绝对 `GO_OUT`，保留 `bench-go.txt` 和 `bench-go-meta.txt`（默认目录为 `target/go/`）。
+- 默认分支仍需同步 [`wing-review.yml`](../.github/workflows/wing-review.yml) 的 `pull_request_target` 筛选，使自动审查覆盖 `develop-v2`。
 - `develop-v2` 仅供维护验证。禁止给该分支的提交打 `v*` 发布标签，也禁止选该分支手动运行发布。现有 [发布工作流](../.github/workflows/publish.yml) 仍接受标签和手动触发，发布限制由团队执行。
