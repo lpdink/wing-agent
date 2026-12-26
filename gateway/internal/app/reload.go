@@ -191,7 +191,7 @@ func (a *App) startProviders(values settings.Values) (map[string]error, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := a.pool.Reset(configs); err == nil {
+	if _, err := a.pool.Initialize(configs); err == nil {
 		return nil, nil
 	}
 	available := make([]provider.Config, 0, len(configs))
@@ -209,7 +209,7 @@ func (a *App) startProviders(values settings.Values) (map[string]error, error) {
 		client.Close()
 		available = append(available, config)
 	}
-	_, err = a.pool.Reset(available)
+	_, err = a.pool.Initialize(available)
 	return failures, err
 }
 

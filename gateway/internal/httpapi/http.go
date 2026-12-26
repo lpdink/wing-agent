@@ -163,10 +163,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveObservedHTTP(w, r)
 }
 
-// Router registers exact public paths. Register routes during construction.
+// Router registers public paths and segment parameters during construction.
 // Application handlers can use the same JSON and error helpers as built-in endpoints.
 type Router struct {
-	routes map[string][]route
+	routes     map[string][]route
+	parameters *http.ServeMux
 }
 
 type route struct {
@@ -188,6 +189,20 @@ func (r *Router) Handle(method, path string, handler http.Handler) {
 		}
 	}
 	r.routes[path] = append(r.routes[path], route{method: method, handler: handler})
+	if len(r.routes[path]) == 1 && strings.Contains(path, "{") {
+		if r.parameters == nil {
+			r.parameters = http.NewServeMux()
+		}
+		r.parameters.HandleFunc(path, func(w http.ResponseWriter, request *http.Request) {
+			methods := r.routes[path]
+			if handler := routeHandler(methods, request.Method); handler != nil {
+				recordHTTPRoute(request, path)
+				handler.ServeHTTP(w, request)
+				return
+			}
+			methodNotAllowed(w, request, path, methods)
+		})
+	}
 }
 
 func (r *Router) HandleFunc(method, path string, handler http.HandlerFunc) {
@@ -210,22 +225,66 @@ func (r *Router) Document(method, path string, operation json.RawMessage) {
 	panic("unregistered OpenAPI operation: " + method + " " + path)
 }
 
+func routeHandler(methods []route, method string) http.Handler {
+	for _, route := range methods {
+		if route.method == method {
+			return route.handler
+		}
+	}
+	return nil
+}
+
+func methodNotAllowed(w http.ResponseWriter, req *http.Request, path string, methods []route) {
+	recordHTTPRoute(req, path)
+	allow := make([]string, 0, len(methods))
+	for _, route := range methods {
+		allow = append(allow, route.method)
+	}
+	w.Header().Set("Allow", strings.Join(allow, ", "))
+	WriteError(w, &Error{Status: 405, Detail: "Method Not Allowed"})
+}
+
+func (r *Router) staticRoutes(path string) []route {
+	if !strings.Contains(path, "{") {
+		return r.routes[path]
+	}
+	return nil
+}
+
+func (r *Router) matchParameters(req *http.Request) (*http.Request, string) {
+	if r.parameters == nil {
+		return req, ""
+	}
+	// Starlette matches the decoded path, so an escaped slash remains a separator.
+	if req.URL.RawPath != "" {
+		url := *req.URL
+		url.RawPath = ""
+		request := *req
+		request.URL = &url
+		req = &request
+	}
+	_, pattern := r.parameters.Handler(req)
+	if !strings.Contains(pattern, "{") || len(r.routes[pattern]) == 0 {
+		return req, ""
+	}
+	return req, pattern
+}
+
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	path := req.URL.Path
-	if methods := r.routes[path]; len(methods) != 0 {
+	exact := r.staticRoutes(path)
+	if handler := routeHandler(exact, req.Method); handler != nil {
 		recordHTTPRoute(req, path)
-		for _, route := range methods {
-			if req.Method == route.method {
-				route.handler.ServeHTTP(w, req)
-				return
-			}
-		}
-		allow := make([]string, 0, len(methods))
-		for _, route := range methods {
-			allow = append(allow, route.method)
-		}
-		w.Header().Set("Allow", strings.Join(allow, ", "))
-		WriteError(w, &Error{Status: 405, Detail: "Method Not Allowed"})
+		handler.ServeHTTP(w, req)
+		return
+	}
+	parameterRequest, pattern := r.matchParameters(req)
+	if pattern != "" && (len(exact) == 0 || routeHandler(r.routes[pattern], req.Method) != nil) {
+		r.parameters.ServeHTTP(w, parameterRequest)
+		return
+	}
+	if len(exact) != 0 {
+		methodNotAllowed(w, req, path, exact)
 		return
 	}
 	if path != "/" {
@@ -233,9 +292,12 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if alternate == path {
 			alternate += "/"
 		}
-		if len(r.routes[alternate]) != 0 {
-			url := *req.URL
-			url.Path, url.RawPath = alternate, ""
+		url := *req.URL
+		url.Path, url.RawPath = alternate, ""
+		alternateRequest := *req
+		alternateRequest.URL = &url
+		_, pattern := r.matchParameters(&alternateRequest)
+		if len(r.staticRoutes(alternate)) != 0 || pattern != "" {
 			http.Redirect(w, req, url.String(), http.StatusTemporaryRedirect)
 			return
 		}

@@ -10,17 +10,19 @@ import (
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 type sessionTransport struct {
-	ctx     context.Context
-	service *session.Service
-	config  func() *settings.Config
-	mu      sync.Mutex
-	keys    map[*httpapi.Client]string
+	ctx             context.Context
+	service         *session.Service
+	config          func() *settings.Config
+	providerOptions func(string) (provider.Options, bool)
+	mu              sync.Mutex
+	keys            map[*httpapi.Client]string
 }
 
 func (s *sessionTransport) CheckMessageSession(ctx context.Context, id string) error {
@@ -211,6 +213,17 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exec, meta := snap.Execution, snap.Metadata
+	if s.providerOptions != nil {
+		if active, ok := s.providerOptions(exec.Model.ProviderName); ok {
+			exec.ProviderURL = active.APIURL
+			if exec.Thinking == nil {
+				exec.EffectiveThinking = active.Thinking
+			}
+			if exec.Effort == nil {
+				exec.EffectiveEffort = nonemptyString(active.ReasoningEffort)
+			}
+		}
+	}
 	var window, keepRecent int64
 	if exec.Limits != nil {
 		window, keepRecent = exec.Limits.WindowTokens, exec.Limits.KeepRecentTokens
