@@ -487,30 +487,49 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     resumed.watch.assert_never("error")
 
 
-@pytest.mark.probe_env(
-    models=[DISCARDED_MODEL],
-    context_window_tokens=CONTEXT_WINDOW,
-    keep_recent_tokens=KEEP_RECENT,
-    hooks=["hooks/*.py"],
+@pytest.mark.parametrize(
+    "fail_unlink",
+    [
+        pytest.param(
+            False,
+            id="normal-cleanup",
+            marks=pytest.mark.probe_env(
+                models=[DISCARDED_MODEL],
+                context_window_tokens=CONTEXT_WINDOW,
+                keep_recent_tokens=KEEP_RECENT,
+            ),
+        ),
+        pytest.param(
+            True,
+            id="unlink-failure",
+            marks=pytest.mark.probe_env(
+                models=[DISCARDED_MODEL],
+                context_window_tokens=CONTEXT_WINDOW,
+                keep_recent_tokens=KEEP_RECENT,
+                hooks=["hooks/*.py"],
+            ),
+        ),
+    ],
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_failed_manual_compact_cannot_revive_discarded_pending(
-    probe: Probe, monkeypatch: pytest.MonkeyPatch
+    probe: Probe, monkeypatch: pytest.MonkeyPatch, fail_unlink: bool
 ) -> None:
-    hooks = probe.env.root / "hooks"
-    hooks.mkdir()
-    (hooks / "fail_pending_unlink.py").write_text(
-        "from pathlib import Path\n"
-        "unlink = Path.unlink\n"
-        "def fail_pending_unlink(path, *args, **kwargs):\n"
-        '    if path.name == "pending_compact.json":\n'
-        '        raise PermissionError("injected pending cleanup failure")\n'
-        "    return unlink(path, *args, **kwargs)\n"
-        "Path.unlink = fail_pending_unlink\n",
-        encoding="utf-8",
-    )
-    assert (await probe.driver_required.http.reload())["ok"] is True
+    if fail_unlink:
+        hooks = probe.env.root / "hooks"
+        hooks.mkdir()
+        (hooks / "fail_pending_unlink.py").write_text(
+            "from pathlib import Path\n"
+            "unlink = Path.unlink\n"
+            "def fail_pending_unlink(path, *args, **kwargs):\n"
+            '    if path.name == "pending_compact.json":\n'
+            '        raise PermissionError("injected pending cleanup failure")\n'
+            "    return unlink(path, *args, **kwargs)\n"
+            "Path.unlink = fail_pending_unlink\n",
+            encoding="utf-8",
+        )
+        assert (await probe.driver_required.http.reload())["ok"] is True
     register_compaction_script(
         probe,
         monkeypatch,
@@ -537,12 +556,20 @@ async def test_failed_manual_compact_cannot_revive_discarded_pending(
     assert "can't extract summary" in str(failure.value)
     after_manual = await compaction_metrics(probe)
     assert _chain_uuid_sequence(probe, session) == window
-    assert probe.history(session).aux("pending_compact") is not None
+    pending_path = probe.history(session).aux_path("pending_compact")
+    if fail_unlink:
+        tombstone = probe.history(session).aux("pending_compact")
+        assert tombstone is not None and tombstone["discarded"]
+        assert "compact_content" not in tombstone
+    else:
+        assert not pending_path.exists()
 
     await probe.env.kill_gateway()
     await probe.restart_gateway()
     resumed = await probe.resume(session.session_id)
     assert _chain_uuid_sequence(probe, resumed) == window
+    if not fail_unlink:
+        assert not pending_path.exists()
     before_input = await compaction_metrics(probe)
     assert (await resumed.chat("delta")).data["result"] == "reply 4"
     after = probe.history(resumed)
