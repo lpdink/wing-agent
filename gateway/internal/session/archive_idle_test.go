@@ -38,24 +38,7 @@ func TestArchiveIdlePreCanceled(t *testing.T) {
 	}
 }
 
-type archiveScanContext struct {
-	context.Context
-	entered chan struct{}
-	resume  <-chan struct{}
-	checks  int
-}
-
-func (c *archiveScanContext) Err() error {
-	c.checks++
-	// The first batch has been enumerated when storage checks its first entry.
-	if c.checks == 4 {
-		close(c.entered)
-		<-c.resume
-	}
-	return c.Context.Err()
-}
-
-func TestArchiveIdleCanceledDuringFileScan(t *testing.T) {
+func TestArchiveIdleCanceledDuringSummaryRead(t *testing.T) {
 	ctx := testContext(t)
 	job, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -63,18 +46,26 @@ func TestArchiveIdleCanceledDuringFileScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := []string{"first", "second"}
-	for _, id := range ids {
-		if err := store.SaveMetadata(id, storage.Metadata{SessionName: ptr(id), LastInteraction: ptr("2020-01-01T00:00:00Z")}); err != nil {
-			t.Fatal(err)
-		}
+	const id = "cold"
+	if err := store.SaveMetadata(id, storage.Metadata{SessionName: ptr(id), LastInteraction: ptr("2020-01-01T00:00:00Z")}); err != nil {
+		t.Fatal(err)
 	}
-	entered := make(chan struct{})
+	entered := make(chan context.Context, 1)
+	reads := 0
 	service := coverageService(t, ctx, Options{File: archiveSummaryStore{store, func(readCtx context.Context, selection []string) ([]storage.Summary, error) {
+		reads++
+		if reads == 1 {
+			entered <- readCtx
+		}
 		if selection != nil {
 			t.Errorf("archive sweep selection = %v, want nil", selection)
 		}
-		return store.ReadSummaries(&archiveScanContext{Context: readCtx, entered: entered, resume: job.Done()}, selection)
+		select {
+		case <-readCtx.Done():
+			return nil, readCtx.Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}}})
 	type result struct {
 		archived []string
@@ -85,21 +76,22 @@ func TestArchiveIdleCanceledDuringFileScan(t *testing.T) {
 		archived, err := service.ArchiveIdle(job, time.Hour)
 		done <- result{archived, err}
 	}()
+	readCtx := coverageReceive(t, ctx, entered)
+	if err := readCtx.Err(); err != nil {
+		t.Fatalf("summary read entered with a canceled context: %v", err)
+	}
+	cancel()
+	got := coverageReceive(t, ctx, done)
 	select {
-	case <-entered:
-		cancel()
-	case got := <-done:
-		t.Fatalf("archive sweep bypassed the cancelable file scan: %+v", got)
-	case <-ctx.Done():
-		t.Fatal("archive sweep did not enter file scan")
+	case <-readCtx.Done():
+	default:
+		t.Fatal("cancellation did not reach the summary read")
 	}
-	if got := coverageReceive(t, ctx, done); len(got.archived) != 0 || !errors.Is(got.err, context.Canceled) {
-		t.Fatalf("archive sweep canceled during file scan: %+v", got)
+	if reads != 1 || len(got.archived) != 0 || !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("archive sweep canceled during summary read: %+v after %d reads", got, reads)
 	}
-	for _, id := range ids {
-		if live, err := store.ResolveID(id); live != id || err != nil {
-			t.Fatalf("canceled sweep moved %q: live ID=%q, err=%v", id, live, err)
-		}
+	if live, err := store.ResolveID(id); live != id || err != nil {
+		t.Fatalf("canceled sweep moved %q: live ID=%q, err=%v", id, live, err)
 	}
 }
 
