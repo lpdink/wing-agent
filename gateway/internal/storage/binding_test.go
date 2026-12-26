@@ -104,7 +104,7 @@ func TestFileBindingCrashRecovery(t *testing.T) {
 				if listed, err := fresh.IsListedSession(bindingTestID); err != nil || listed {
 					t.Fatalf("failed first history became listed: %v, %v", listed, err)
 				}
-				if rows, err := fresh.ListSummaries(); err != nil || len(rows) != 0 {
+				if rows, err := fresh.ReadSummaries(t.Context(), nil); err != nil || len(rows) != 0 {
 					t.Fatalf("failed first history appeared in summaries: %+v, %v", rows, err)
 				}
 			}

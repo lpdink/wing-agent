@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,8 +24,7 @@ type testStore interface {
 	SaveMetadata(string, Metadata) error
 	OpenLog(string) (MessageLog, error)
 	IsListedSession(string) (bool, error)
-	ListSummaries() ([]Summary, error)
-	ReadSummariesForIDs([]string) ([]Summary, error)
+	ReadSummaries(context.Context, []string) ([]Summary, error)
 	WriteMedia(string, string, []byte) error
 	ReadMedia(string, string) ([]byte, error)
 	MediaExists(string, string) (bool, error)
@@ -108,17 +108,22 @@ func TestStoreLifecycle(t *testing.T) {
 			}
 			const image = `{"role":"user","media":[{"id":"1"}]}`
 			appendRecord(t, log, image)
-			items, err := store.ReadSummariesForIDs([]string{id, id, "other"})
+			items, err := store.ReadSummaries(t.Context(), []string{id, id, "other"})
 			must(t, err)
 			if len(items) != 1 || items[0].FirstUserMessage == nil || *items[0].FirstUserMessage != "[image message]" {
 				t.Fatalf("image summary = %+v", items)
 			}
 			title := strings.Repeat("界", 100)
 			appendRecord(t, log, `{"role":"user","content":"`+title+`末"}`)
-			items, err = store.ListSummaries()
+			items, err = store.ReadSummaries(t.Context(), nil)
 			must(t, err)
 			if len(items) != 1 || items[0].FirstUserMessage == nil || *items[0].FirstUserMessage != title {
 				t.Fatalf("text summary = %+v", items)
+			}
+			items, err = store.ReadSummaries(t.Context(), []string{})
+			must(t, err)
+			if items == nil || len(items) != 0 {
+				t.Fatalf("empty selection summary = %#v", items)
 			}
 			must(t, log.WriteAux("pending_compact", json.RawMessage(`{"usage":null}`)))
 			log.Seal()
@@ -418,7 +423,7 @@ func TestDiskAliasesUseTheStoredName(t *testing.T) {
 	log, err := store.OpenLog("team")
 	must(t, err)
 	appendRecord(t, log, `{"role":"user","content":"hello"}`)
-	items, err := store.ReadSummariesForIDs([]string{"team"})
+	items, err := store.ReadSummaries(t.Context(), []string{"team"})
 	must(t, err)
 	if len(items) != 0 {
 		t.Fatal("noncanonical ID matched listing")

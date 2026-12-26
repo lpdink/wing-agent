@@ -167,17 +167,15 @@ func TestLoopDirectoryEntryRejectsClaimAndSkipsListings(t *testing.T) {
 	appendRecord(t, good, `{"role":"user","content":"Healthy title"}`)
 	blank := ""
 	must(t, store.SaveMetadata("Healthy", Metadata{SessionName: &blank}))
-	for _, list := range []func() ([]Summary, error){store.ListSummaries, func() ([]Summary, error) {
-		return store.ReadSummariesForIDs([]string{id, "ordinary-file", "disappeared", "Healthy", "healthy"})
-	}} {
-		rows, err := list()
+	for _, ids := range [][]string{nil, {id, "ordinary-file", "disappeared", "Healthy", "healthy"}} {
+		rows, err := store.ReadSummaries(t.Context(), ids)
 		must(t, err)
 		if len(rows) != 1 || rows[0].ID != "Healthy" || rows[0].FirstUserMessage == nil || *rows[0].FirstUserMessage != "Healthy title" {
 			t.Fatalf("list did not isolate unusable entries or recover the title: %+v", rows)
 		}
 	}
-	if row, err := store.ReadSummary("healthy"); row != nil || err != nil {
-		t.Fatalf("single-row read opened a filesystem alias: %+v %v", row, err)
+	if rows, err := store.ReadSummaries(t.Context(), []string{"healthy"}); len(rows) != 0 || err != nil {
+		t.Fatalf("single-row read opened a filesystem alias: %+v %v", rows, err)
 	}
 }
 

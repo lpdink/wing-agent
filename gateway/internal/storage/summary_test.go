@@ -66,9 +66,9 @@ func TestSummaryDropsRenamedDirectoryOnCaseInsensitiveVolume(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			row, err := store.ReadSummary(newID)
-			if err != nil || row == nil || row.ID != newID {
-				t.Fatalf("renamed summary: %+v, %v", row, err)
+			rows, err := store.ReadSummaries(t.Context(), []string{newID})
+			if err != nil || len(rows) != 1 || rows[0].ID != newID {
+				t.Fatalf("renamed summary: %+v, %v", rows, err)
 			}
 		})
 	}
@@ -110,9 +110,9 @@ func TestSummaryRejectsReplacementDirectory(t *testing.T) {
 	if err != nil || row != nil {
 		t.Fatalf("stale identity read replacement data: %+v, %v", row, err)
 	}
-	row, err = store.ReadSummary(id)
-	if err != nil || row == nil || len(row.Metadata.Tags) != 1 || row.Metadata.Tags[0] != "new" {
-		t.Fatalf("fresh selection missed replacement: %+v, %v", row, err)
+	rows, err := store.ReadSummaries(t.Context(), []string{id})
+	if err != nil || len(rows) != 1 || len(rows[0].Metadata.Tags) != 1 || rows[0].Metadata.Tags[0] != "new" {
+		t.Fatalf("fresh selection missed replacement: %+v, %v", rows, err)
 	}
 }
 
