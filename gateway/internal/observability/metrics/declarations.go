@@ -31,6 +31,7 @@ const (
 	HomeDiskFree           Metric = "wing_home_disk_free_bytes"
 	EventLoopLag           Metric = "wing_event_loop_lag_seconds"
 	EventLoopLagMax        Metric = "wing_event_loop_lag_max_seconds"
+	EventLoopStallDumps    Metric = "wing_event_loop_stall_dumps_total"
 	ScrapeDuration         Metric = "wing_metrics_scrape_duration_seconds"
 	HTTPRequests           Metric = "wing_http_requests_total"
 	HTTPDuration           Metric = "wing_http_request_duration_seconds"
@@ -51,6 +52,8 @@ const (
 	AsideStarted           Metric = "wing_aside_started_total"
 	AsideFinished          Metric = "wing_aside_finished_total"
 	DreamStarted           Metric = "wing_dream_started_total"
+	DreamFinished          Metric = "wing_dream_finished_total"
+	DreamNotes             Metric = "wing_dream_notes_total"
 	AsksSettled            Metric = "wing_asks_settled_total"
 	LLMErrors              Metric = "wing_llm_errors_total"
 	LLMRetries             Metric = "wing_llm_retries_total"
@@ -115,6 +118,7 @@ func declarations() []declaration {
 		readout(HomeDiskFree, "Bytes available to Wing on its home filesystem"),
 		readout(EventLoopLag, "Latest event loop heartbeat delay in seconds"),
 		readout(EventLoopLagMax, "Maximum event loop heartbeat delay since the last scrape"),
+		counter(EventLoopStallDumps, "Event loop stall stack dumps"),
 		gauge(ScrapeDuration, "Time to render the previous scrape in seconds"),
 		counter(HTTPRequests, "HTTP requests by method, route and status", "method", "route", "status"),
 		histogram(HTTPDuration, "HTTP request duration in seconds by route", []float64{.005, .025, .1, .5, 2, 10, 60}, "route"),
@@ -134,7 +138,9 @@ func declarations() []declaration {
 		histogram(ToolDuration, "Duration of executed tool calls", []float64{.05, .2, 1, 5, 15, 60, 300}, "tool"),
 		counter(AsideStarted, "Aside generations started", "purpose"),
 		counter(AsideFinished, "Aside generation outcomes", "purpose", "outcome"),
-		counter(DreamStarted, "Dream generations started"),
+		counter(DreamStarted, "Dream batches admitted"),
+		counter(DreamFinished, "Dream batch outcomes (timeout means the Dream generation deadline expired)", "outcome"),
+		counter(DreamNotes, "Dream candidate note outcomes", "outcome"),
 		counter(AsksSettled, "Ask rounds settled by state", "state"),
 		counter(LLMErrors, "Final LLM failures by class", "class"),
 		counter(LLMRetries, "LLM failures followed by retry backoff", "stage"),

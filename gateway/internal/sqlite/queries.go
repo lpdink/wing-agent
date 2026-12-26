@@ -46,11 +46,19 @@ func (q *Queries) closeRows() {
 }
 
 func (q *Queries) ExecContext(ctx context.Context, statement string, args ...any) (sql.Result, error) {
+	// SQLite can end a transaction immediately on a statement error. Further
+	// statements must not run in autocommit before the callback returns.
+	if q.failed != nil {
+		return nil, q.failed
+	}
 	result, err := q.runner.ExecContext(ctx, statement, args...)
 	return result, q.remember(err)
 }
 
 func (q *Queries) QueryContext(ctx context.Context, statement string, args ...any) (*Rows, error) {
+	if q.failed != nil {
+		return nil, q.failed
+	}
 	rows, err := q.runner.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, q.remember(err)

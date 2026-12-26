@@ -124,7 +124,9 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 	publish := func(kind string, data any) {
 		observer.onEvent(session.Event{Type: kind, SessionID: "session-a", RequestID: "request-a", Data: data})
 	}
-	publish("user_message_accepted", session.Input{OriginSessionID: "parent-a"})
+	publish("user_message_accepted", map[string]any{"sender": "user"})
+	publish("user_message_accepted", map[string]any{"sender": "agent", "origin_session_id": "parent-a"})
+	publish("user_message_accepted", map[string]any{"sender": "user", "tool_call_id": "directed-reply"})
 	publish("llm_call_metrics", map[string]any{"provider": "demo", "model": "demo", "prompt_tokens": int64(1 << 53), "completion_tokens": 7})
 	publish("llm_call_metrics", map[string]any{"provider": "demo", "model": "retired", "prompt_tokens": 3})
 	publish("tool_call_result", map[string]any{"tool_name": "Bash", "tool_success": true, "duration_ms": 0})
@@ -154,7 +156,7 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 	if err := json.Unmarshal(out.Body.Bytes(), &report); out.Code != 200 || err != nil {
 		t.Fatalf("usage returned %d: %s (%v)", out.Code, out.Body, err)
 	}
-	if got, want := report.Totals, (observability.Measures{Sessions: 1, UserMessages: 1, LLMCalls: 2, ToolCalls: 1, PromptTokens: (1 << 53) + 3, CompletionTokens: 7}); got != want {
+	if got, want := report.Totals, (observability.Measures{Sessions: 1, UserMessages: 2, HumanMessages: 1, LLMCalls: 2, ToolCalls: 1, PromptTokens: (1 << 53) + 3, CompletionTokens: 7}); got != want {
 		t.Fatalf("totals = %+v, want %+v", got, want)
 	}
 	out = httptest.NewRecorder()
@@ -204,4 +206,71 @@ func backgroundSuccessSample(scrape string) string {
 		}
 	}
 	return ""
+}
+
+func TestDatabaseMaintenanceResumesAnInterruptedTruncate(t *testing.T) {
+	ctx := t.Context()
+	core := t.TempDir()
+	path := filepath.Join(core, "wing.db")
+	db, err := sqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	gateway := &App{ctx: ctx, path: filepath.Join(core, "config.yaml"), db: db, logger: slog.New(slog.DiscardHandler)}
+	observer := gateway.newMetrics(time.Now(), "", nil)
+	observer.ledger.RecordUserMessage(ctx, observability.UserMessage{SessionID: "saved", At: time.Now()})
+	observer.rebuildUsageRollup(ctx)
+	observer.reclaimDatabase(ctx)
+	if err := db.WithConn(ctx, 0, func(q *sqlite.Queries) error {
+		_, err := q.ExecContext(ctx, `CREATE TABLE bloat (x BLOB);
+			BEGIN;
+			WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<70)
+			INSERT INTO bloat SELECT zeroblob(1048576) FROM n;
+			COMMIT; DROP TABLE bloat;
+			PRAGMA wal_checkpoint(TRUNCATE);`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	reader, err := peer.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	var id string
+	if err := reader.QueryRowContext(ctx, "SELECT session_id FROM audit_user_message").Scan(&id); err != nil || id != "saved" {
+		t.Fatalf("held snapshot session %q: %v", id, err)
+	}
+	observer.reclaimDatabase(ctx)
+	body := observer.registry.Render(metrics.Sources{})
+	for _, sample := range []string{
+		`wing_errors_total{component="db",kind="busy"} 1`,
+		`wing_background_job_failures_total{job="db-reclaim"} 1`,
+		`wing_background_job_last_success_timestamp_seconds{job="usage-rollup"}`,
+	} {
+		if !strings.Contains(body, sample) {
+			t.Errorf("missing %s", sample)
+		}
+	}
+	if err := reader.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.ReclaimFreePages(ctx)
+	if err != nil || result == nil || result.BytesBefore < 70<<20 || result.BytesAfter >= 1<<20 || result.FreePagesBefore != 0 {
+		t.Fatalf("checkpoint-only reclaim: %+v, %v", result, err)
+	}
+	result, err = db.ReclaimFreePages(ctx)
+	if err != nil || result != nil {
+		t.Fatalf("repeat reclaim: %+v, %v", result, err)
+	}
+	report, err := observer.ledger.Report(ctx, observability.UsageQuery{}, nil)
+	if err != nil || report.Totals.UserMessages != 1 {
+		t.Fatalf("usage after reclaim: %+v, %v", report.Totals, err)
+	}
 }

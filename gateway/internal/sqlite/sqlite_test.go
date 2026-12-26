@@ -71,7 +71,7 @@ func TestOpenMigrationsPreserveExistingRows(t *testing.T) {
 				_, err := seed.Exec(`UPDATE audit_user_message SET origin_session_id='sender'`)
 				must(t, err)
 			}
-			if version == 6 {
+			if version >= 6 {
 				_, err := seed.Exec(`INSERT INTO cache_head(session_id,fp,segments) VALUES('session','fp',x'0100ff')`)
 				must(t, err)
 			}
@@ -84,14 +84,14 @@ func TestOpenMigrationsPreserveExistingRows(t *testing.T) {
 					query string
 					want  int
 				}{
-					{"PRAGMA user_version", 6},
+					{"PRAGMA user_version", SchemaVersion},
 					{"PRAGMA synchronous", 1},
 					{"PRAGMA busy_timeout", 5000},
 					{"SELECT count(*) FROM audit_llm_call WHERE model='original'", bit(version >= 1)},
 					{"SELECT count(*) FROM wake_trigger WHERE target_session_id='session'", bit(version >= 2)},
 					{"SELECT count(*) FROM audit_user_message WHERE session_id='session'", bit(version >= 4)},
 					{"SELECT count(*) FROM audit_user_message WHERE origin_session_id='sender'", bit(version >= 5)},
-					{"SELECT count(*) FROM cache_call WHERE fp='fp'", bit(version == 6)},
+					{"SELECT count(*) FROM cache_call WHERE fp='fp'", bit(version >= 6)},
 					{"SELECT count(*) FROM sqlite_schema WHERE name='cache_segment'", 0},
 					{"SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='idx_session_catalog_parent'", 1},
 				}
@@ -108,7 +108,7 @@ func TestOpenMigrationsPreserveExistingRows(t *testing.T) {
 				if err := conn.QueryRowContext(t.Context(), "PRAGMA journal_mode").Scan(&journal); err != nil || journal != "wal" {
 					return fmt.Errorf("journal mode %q: %v", journal, err)
 				}
-				if version == 6 {
+				if version >= 6 {
 					var blob []byte
 					if err := conn.QueryRowContext(t.Context(), "SELECT segments FROM cache_head WHERE fp='fp'").Scan(&blob); err != nil || !bytes.Equal(blob, []byte{1, 0, 255}) {
 						return fmt.Errorf("existing BLOB %x: %v", blob, err)
@@ -133,7 +133,7 @@ func TestFutureVersionAndCorruptFileStayUntouched(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "wing.db")
 			if test == "future" {
 				seed := rawDB(t, path)
-				_, err := seed.Exec("CREATE TABLE future(value); PRAGMA user_version=7; INSERT INTO future VALUES(42)")
+				_, err := seed.Exec("CREATE TABLE future(value); PRAGMA user_version=9; INSERT INTO future VALUES(42)")
 				must(t, err)
 				must(t, seed.Close())
 			} else {
@@ -428,5 +428,71 @@ func TestSchemasMatchPythonMigrationFixture(t *testing.T) {
 		if digest := fmt.Sprintf("%d %x", version, sha256.Sum256([]byte(schema.String()))); digest != expected[version-1] {
 			t.Errorf("SQLite migration digest %q, Python fixture %q", digest, expected[version-1])
 		}
+	}
+}
+
+func TestStatementRollbackPreventsLaterAutocommit(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, filepath.Join(t.TempDir(), "wing.db"))
+	must(t, err)
+	defer db.Close()
+	must(t, db.WithConn(ctx, 0, func(q *Queries) error {
+		_, err := q.ExecContext(ctx, `CREATE TABLE items (n INTEGER);
+			CREATE TRIGGER fail_insert BEFORE INSERT ON items WHEN NEW.n = 2
+			BEGIN SELECT RAISE(ROLLBACK, 'forced'); END;`)
+		return err
+	}))
+	err = db.WithTx(ctx, 0, func(q *Queries) error {
+		for _, n := range []int{1, 2, 3} {
+			_, err := q.ExecContext(ctx, "INSERT INTO items VALUES (?)", n)
+			if (n > 1) != (err != nil) {
+				t.Errorf("insert %d: %v", n, err)
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("rolled back transaction reported a commit")
+	}
+	must(t, db.WithConn(ctx, 0, func(q *Queries) error {
+		var count int
+		if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM items").Scan(&count); err != nil {
+			return err
+		}
+		if count != 0 {
+			t.Errorf("%d rows escaped rollback", count)
+		}
+		return nil
+	}))
+}
+
+func TestUsageMigrationsLeaveNoPartialSchema(t *testing.T) {
+	for _, test := range []struct {
+		oldVersion int
+		conflict   string
+		partial    string
+	}{
+		{6, "ALTER TABLE audit_user_message ADD COLUMN tool_call_id TEXT",
+			"SELECT COUNT(*) FROM pragma_table_info('audit_user_message') WHERE name='sender_kind'"},
+		{7, "CREATE TABLE usage_rollup_meta (conflict TEXT)",
+			"SELECT COUNT(*) FROM sqlite_schema WHERE name='usage_rollup'"},
+	} {
+		t.Run(fmt.Sprintf("v%d", test.oldVersion+1), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "wing.db")
+			seed := rawDB(t, path)
+			stepTo(t, seed, test.oldVersion)
+			_, err := seed.Exec(test.conflict)
+			must(t, err)
+			db, err := Open(t.Context(), path)
+			if err == nil || db != nil {
+				t.Fatalf("conflicting migration returned %v, %v", db, err)
+			}
+			var version, partial int
+			must(t, seed.QueryRow("PRAGMA user_version").Scan(&version))
+			must(t, seed.QueryRow(test.partial).Scan(&partial))
+			if version != test.oldVersion || partial != 0 {
+				t.Fatalf("failed migration left version %d and %d partial changes", version, partial)
+			}
+		})
 	}
 }

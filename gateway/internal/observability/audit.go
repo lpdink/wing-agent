@@ -80,17 +80,21 @@ type UserMessage struct {
 	At              time.Time
 	SessionID       string
 	OriginSessionID *string
+	SenderKind      *string
+	ToolCallID      *string
 }
 
 // RecordLLMCall appends a live llm_call_metrics fact.
 func (l *Ledger) RecordLLMCall(ctx context.Context, call LLMCall) {
 	ms, ts := timestamp(call.At.Local())
-	l.writeDiagnostic(ctx, "llm_call_metrics", `INSERT INTO audit_llm_call (
+	l.writeAudit(ctx, "llm_call_metrics", `INSERT INTO audit_llm_call (
 		ts_ms, ts, session_id, request_id, model, provider, prompt_tokens, completion_tokens,
 		cached_tokens, first_chunk_rt_ms, tokens_per_sec, duration_ms, stop_reason
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ms, ts, call.SessionID, call.RequestID, call.Model, call.Provider, call.PromptTokens,
-		call.CompletionTokens, call.CachedTokens, call.FirstChunkRTMS, call.TokensPerSecond, call.DurationMS, call.StopReason)
+		[]any{ms, ts, call.SessionID, call.RequestID, call.Model, call.Provider, call.PromptTokens,
+			call.CompletionTokens, call.CachedTokens, call.FirstChunkRTMS, call.TokensPerSecond, call.DurationMS, call.StopReason},
+		upsertRollupLLM, ts, call.SessionID, call.Provider, call.Model, call.PromptTokens, call.CompletionTokens,
+		call.CachedTokens, call.DurationMS)
 }
 
 // RecordToolCall skips a synthetic result that has no execution time.
@@ -99,10 +103,11 @@ func (l *Ledger) RecordToolCall(ctx context.Context, call ToolCall) {
 		return
 	}
 	ms, ts := timestamp(call.At.Local())
-	l.writeDiagnostic(ctx, "tool_call_result", `INSERT INTO audit_tool_call (
+	l.writeAudit(ctx, "tool_call_result", `INSERT INTO audit_tool_call (
 		ts_ms, ts, session_id, request_id, tool_name, tool_call_id, success, duration_ms
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, ms, ts, call.SessionID, call.RequestID, call.Name,
-		call.CallID, call.Success, call.DurationMS)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		[]any{ms, ts, call.SessionID, call.RequestID, call.Name, call.CallID, call.Success, call.DurationMS},
+		upsertRollupTool, ts, call.SessionID, call.Name, !call.Success, call.DurationMS)
 }
 
 func (l *Ledger) RecordCompaction(ctx context.Context, event Compaction) {
@@ -120,25 +125,62 @@ func (l *Ledger) RecordUserMessage(ctx context.Context, event UserMessage) {
 		return
 	}
 	ms, ts := timestamp(event.At.Local())
-	l.writeDiagnostic(ctx, "user_message_accepted", `INSERT INTO audit_user_message
-		(ts_ms, ts, session_id, origin_session_id) VALUES (?, ?, ?, ?)`, ms, ts, event.SessionID, event.OriginSessionID)
+	const insert = `INSERT INTO audit_user_message (ts_ms, ts, session_id, origin_session_id, sender_kind, tool_call_id)
+		VALUES (?, ?, ?, ?, ?, ?)`
+	args := []any{ms, ts, event.SessionID, event.OriginSessionID, event.SenderKind, event.ToolCallID}
+	if event.ToolCallID != nil {
+		l.writeDiagnostic(ctx, "record directed Ask reply", insert, args...)
+		return
+	}
+	l.writeAudit(ctx, "user_message_accepted", insert, args, upsertRollupMessage,
+		ts, event.SessionID, event.SenderKind != nil && *event.SenderKind == "user")
 }
 
 const diagnosticWriteBudget = 500 * time.Millisecond
 
-// writeDiagnostic bounds the whole synchronous write, including time spent
-// waiting for the single internal connection. The same deadline also caps
-// SQLite's busy timeout after the lease has been acquired.
 func (l *Ledger) writeDiagnostic(ctx context.Context, operation, query string, args ...any) {
+	l.diagnosticWrite(ctx, operation, func(ctx context.Context) error {
+		return l.db.WithConn(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+			_, err := q.ExecContext(ctx, query, args...)
+			return err
+		})
+	})
+}
+
+func (l *Ledger) writeAudit(ctx context.Context, operation, insert string, args []any, rollup string, rollupArgs ...any) {
+	l.diagnosticWrite(ctx, operation, func(ctx context.Context) error {
+		var statementErr error
+		err := l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+			_, statementErr = q.ExecContext(ctx, insert, args...)
+			if statementErr == nil {
+				_, statementErr = q.ExecContext(ctx, rollup, rollupArgs...)
+			}
+			return statementErr
+		})
+		// A statement failure guarantees rollback. An unconfirmed commit must
+		// never cause a second insert of the same fact.
+		if statementErr == nil || ctx.Err() != nil {
+			return err
+		}
+		l.recordDatabaseFailure(ctx, operation, statementErr)
+		return l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+			if _, err := q.ExecContext(ctx, `UPDATE usage_rollup_meta SET built = 0 WHERE id = 1 AND built <> 0`); err != nil {
+				return err
+			}
+			_, err := q.ExecContext(ctx, insert, args...)
+			return err
+		})
+	})
+}
+
+// The diagnostic budget covers both the connection lease and its SQLite work.
+func (l *Ledger) diagnosticWrite(ctx context.Context, operation string, write func(context.Context) error) {
 	if l.db == nil || ctx.Err() != nil {
 		return
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, diagnosticWriteBudget)
 	defer cancel()
-	err := l.db.WithConn(writeCtx, sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
-		_, err := queries.ExecContext(writeCtx, query, args...)
-		return err
-	})
+	err := write(writeCtx)
 	if err == nil || ctx.Err() != nil {
 		return
 	}
@@ -154,12 +196,8 @@ func (l *Ledger) recordDatabaseFailure(ctx context.Context, operation string, er
 		return
 	}
 	kind := "write_failed"
-	var coded interface{ Code() int }
-	if errors.As(err, &coded) {
-		switch coded.Code() & 0xff {
-		case 5, 6: // SQLITE_BUSY and SQLITE_LOCKED, including their extended codes.
-			kind = "busy"
-		}
+	if sqlite.IsBusy(err) {
+		kind = "busy"
 	}
 	l.reportDatabaseFailure(ctx, operation, kind, err)
 }

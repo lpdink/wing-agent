@@ -360,8 +360,8 @@ func TestUsageDefaultsAndDegradesWithoutFalseNotFound(t *testing.T) {
 			t.Fatalf("degraded response = %s, %v, %v", data, err, marshalErr)
 		}
 	}
-	if strings.Count(logs.String(), "wing.db write failed") != 1 || !reflect.DeepEqual(failures, []string{"write_failed", "write_failed"}) {
-		t.Fatal(logs.String())
+	if strings.Count(logs.String(), "wing.db write failed") != 1 || !reflect.DeepEqual(failures, []string{"write_failed", "usage_rollup_build_failed", "write_failed"}) {
+		t.Fatalf("failure kinds %v, logs %s", failures, logs.String())
 	}
 }
 

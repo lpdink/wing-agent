@@ -20,6 +20,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 	"github.com/lpdink/wing-agent/gateway/internal/turn"
 	"github.com/lpdink/wing-agent/gateway/internal/wake"
@@ -333,7 +334,8 @@ func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
 			CompressedTokens: metricField[int64](wire, "compressed_tokens")})
 	case "user_message_accepted":
 		m.ledger.RecordUserMessage(ctx, observability.UserMessage{At: at, SessionID: event.SessionID,
-			OriginSessionID: metricField[string](wire, "origin_session_id")})
+			OriginSessionID: metricField[string](wire, "origin_session_id"),
+			SenderKind:      metricField[string](wire, "sender"), ToolCallID: metricField[string](wire, "tool_call_id")})
 		m.registry.Add(metrics.UserMessages, 1)
 	case "turn_result":
 		m.registry.RecordTurn(metricValue[string](wire, "subtype"), metricValue[int](wire, "num_turns"),
@@ -519,4 +521,36 @@ func catalogSession(id string, meta storage.Metadata) observability.CatalogSessi
 			initial.CreatedAt, initial.Workspace, initial.TemplateName, initial.ModelID
 	}
 	return result
+}
+
+// rebuildUsageRollup and reclaimDatabase use the caller's supervised job context.
+func (m *gatewayMetrics) rebuildUsageRollup(ctx context.Context) {
+	started := time.Now()
+	err := m.ledger.EnsureUsageRollup(ctx, false)
+	m.observeBackgroundJob(ctx, "usage-rollup", started, err)
+}
+
+func (m *gatewayMetrics) reclaimDatabase(ctx context.Context) {
+	started := time.Now()
+	result, err := m.app.db.ReclaimFreePages(ctx)
+	m.observeBackgroundJob(ctx, "db-reclaim", started, err)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		kind := "reclaim_failed"
+		if errors.Is(err, sqlite.ErrCheckpointBusy) || sqlite.IsBusy(err) {
+			kind = "busy"
+		}
+		m.registry.RecordError("db", kind)
+		m.app.logger.WarnContext(ctx, "wing.db reclaim", "error", err)
+	}
+	if result != nil {
+		attrs := []slog.Attr{slog.Int64("bytes_before", result.BytesBefore), slog.Int64("bytes_after", result.BytesAfter),
+			slog.Int64("freelist_before", result.FreePagesBefore)}
+		if result.FreePagesAfter != nil {
+			attrs = append(attrs, slog.Int64("freelist_after", *result.FreePagesAfter))
+		}
+		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "wing.db reclaimed", attrs...)
+	}
 }

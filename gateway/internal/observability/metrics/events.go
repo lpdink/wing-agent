@@ -85,7 +85,7 @@ func (r *Registry) RecordTurn(subtype string, rounds int, duration *time.Duratio
 
 func (r *Registry) RecordTool(name string, success bool, duration *time.Duration) {
 	switch name {
-	case "Bash", "Read", "Write", "Edit", "Glob", "Grep", "ReadImage", "AskUserQuestion", "TodoWrite":
+	case "Bash", "Read", "Write", "Edit", "Glob", "Grep", "ReadImage", "AskUserQuestion", "TodoWrite", "MemoryWrite", "MemoryQuery":
 	default:
 		name = "other"
 	}
@@ -141,7 +141,7 @@ func (r *Registry) RecordEvent(event string, fanout time.Duration) {
 // CountEvent records a live event before its transport fanout completes.
 func (r *Registry) CountEvent(event string) {
 	switch event {
-	case "assistant_turn", "ask", "ask_settled", "branch_targets", "compact_done", "context_stats",
+	case "aside_delta", "aside_done", "aside_failed", "aside_started", "assistant_turn", "ask", "ask_settled", "branch_targets", "compact_done", "context_stats",
 		"delivered", "diff_content", "done", "error", "interrupted", "llm_call_finished", "llm_call_metrics",
 		"notice", "reasoning", "session_history_refreshed", "session_init", "session_state_changed", "settings_changed",
 		"sync_session", "text", "tool_call", "tool_call_result", "tool_call_stream", "tool_execution_timing",
@@ -164,9 +164,12 @@ func (r *Registry) RecordError(component, kind string) {
 	case "worker":
 		known = kind == "undead" || kind == "died" || kind == "turn_crash"
 	case "store":
-		known = kind == "write_uncertain" || kind == "sealed_drop" || kind == "aux_corrupt"
+		known = kind == "write_uncertain" || kind == "sealed_drop" || kind == "aux_corrupt" || kind == "archive_corrupt"
 	case "db":
-		known = kind == "degraded" || kind == "busy" || kind == "write_failed"
+		switch kind {
+		case "audit_dropped", "audit_unavailable", "degraded", "busy", "write_failed", "reclaim_failed", "usage_rollup_build_failed":
+			known = true
+		}
 	case "wake":
 		known = kind == "write_lost" || kind == "dispatch_failed"
 	case "ws":

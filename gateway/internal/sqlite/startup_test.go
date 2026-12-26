@@ -104,7 +104,7 @@ func TestStartupBusyMigrationRetriesAfterWriterReleases(t *testing.T) {
 		}
 		err := applyMigration(ctx, conn, 6, script)
 		if attempts == 1 {
-			if !isSQLiteLockError(err) {
+			if !IsBusy(err) {
 				return fmt.Errorf("expected real write lock contention, got %v", err)
 			}
 			if _, releaseErr := peer.Exec("COMMIT"); releaseErr != nil {
@@ -174,7 +174,7 @@ func TestStartupUnusablePathFailsWithoutLockRetry(t *testing.T) {
 		_ = db.Close()
 	}
 	var sqliteErr *driverSQLite.Error
-	if db != nil || !errors.As(err, &sqliteErr) || isSQLiteLockError(err) {
+	if db != nil || !errors.As(err, &sqliteErr) || IsBusy(err) {
 		t.Fatalf("directory occupying database path returned %v, %v", db, err)
 	}
 	if duration := time.Since(started); duration >= startupLockBudget {
@@ -248,7 +248,7 @@ func TestStartupPermissionFailureIsTerminal(t *testing.T) {
 	if db != nil {
 		_ = db.Close()
 	}
-	if db != nil || err == nil || isSQLiteLockError(err) || errors.Is(err, context.DeadlineExceeded) {
+	if db != nil || err == nil || IsBusy(err) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("permission failure misclassified: %v, %v", db, err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {

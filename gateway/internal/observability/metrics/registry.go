@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,6 +126,13 @@ func New(options Options) *Registry {
 		r.order = append(r.order, def.name)
 	}
 	r.Set(BuildInfo, 1, options.Version, options.Commit)
+	r.Add(DreamStarted, 0)
+	for _, outcome := range []string{"timeout", "cancelled", "generation_error", "invalid", "empty", "unconfirmed", "partial", "write_error", "saved"} {
+		r.Add(DreamFinished, 0, outcome)
+	}
+	for _, outcome := range []string{"inserted", "failed", "unconfirmed", "skipped"} {
+		r.Add(DreamNotes, 0, outcome)
+	}
 	return r
 }
 
@@ -320,6 +328,7 @@ func number(value float64) string {
 // The application owns this worker's lifetime and starts it once per registry.
 func (r *Registry) RunHeartbeat(ctx context.Context) {
 	deadline := time.Now().Add(time.Second)
+	var nextDump time.Time
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	for {
@@ -327,13 +336,21 @@ func (r *Registry) RunHeartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			lag := max(0, time.Since(deadline))
+			now := time.Now()
+			lag := max(0, now.Sub(deadline))
 			r.mu.Lock()
 			r.lag = lag
 			r.maxLag = max(r.maxLag, lag)
 			r.mu.Unlock()
 			deadline = deadline.Add(lag.Truncate(time.Second) + time.Second)
 			timer.Reset(time.Until(deadline))
+			if lag >= 500*time.Millisecond && !now.Before(nextDump) && ctx.Err() == nil {
+				nextDump = now.Add(3 * time.Second)
+				stack := make([]byte, 32<<10)
+				n := runtime.Stack(stack, true)
+				r.Add(EventLoopStallDumps, 1)
+				r.options.Logger.WarnContext(ctx, "Gateway scheduler heartbeat delayed", "delay", lag, "goroutines", string(stack[:n]))
+			}
 		}
 	}
 }
