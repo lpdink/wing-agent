@@ -210,6 +210,26 @@ func TestPolicyBeforeRoutingAndUpgrade(t *testing.T) {
 	}
 }
 
+func TestWebSocketFailedUpgradeReleasesID(t *testing.T) {
+	s, server := testServer(t, Options{})
+	request := httptest.NewRequest(http.MethodGet, "/ws?client_id=reused", nil)
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Sec-WebSocket-Version", "13")
+	request.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	response := httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError || !strings.Contains(response.Body.String(), "Internal Server Error") {
+		t.Fatalf("non-hijackable upgrade: %d %s", response.Code, response.Body)
+	}
+	socket := dial(t, server.URL+request.URL.String(), nil)
+	var hello ConnectResponse
+	readWS(t, socket, &hello)
+	if hello.Type != "connected" || hello.ClientID != "reused" {
+		t.Fatalf("handshake after failed upgrade: %+v", hello)
+	}
+}
+
 func TestWebSocketObservesEachMalformedFrame(t *testing.T) {
 	observed := make(chan string, 16)
 	posted := make(chan Message, 1)
