@@ -13,12 +13,12 @@ const maxListGeneration = 1<<53 - 1
 const listBatchRows = 8
 const listCoalesce = 25 * time.Millisecond
 
-// SessionListSource returns visible, sorted summaries and a single row by ID.
-// A nil row means removal. Rows are immutable snapshots. Release application
+// SessionListSource returns immutable snapshots. ListRows is sorted. ListChanges
+// follows the requested IDs in order, with nil for removals. Release application
 // locks before notifying Server of a change and do not notify from these reads.
 type SessionListSource interface {
 	ListRows(context.Context) ([]SessionListRow, error)
-	ListRow(context.Context, string) (*SessionListRow, error)
+	ListChanges(context.Context, []string) ([]*SessionListRow, error)
 }
 
 type SessionListRow struct {
@@ -70,6 +70,7 @@ func (s *listState) cancelScan() {
 
 type listWatch struct {
 	mu          sync.Mutex
+	flushes     sync.WaitGroup
 	ctx         context.Context
 	cancel      context.CancelFunc
 	source      SessionListSource
@@ -115,6 +116,14 @@ func (l *listWatch) close() {
 		state.cancelScan()
 	}
 	l.clearPending()
+}
+
+// WaitListFlushes joins all batches, including those canceled by earlier resets.
+// Call after Close, which fences new batches under the list lock.
+func (s *Server) WaitListFlushes() {
+	if s.list != nil {
+		s.list.flushes.Wait()
+	}
 }
 
 func (l *listWatch) clearPending() {
@@ -359,6 +368,8 @@ func (l *listWatch) flush(epoch uint64) {
 		l.mu.Unlock()
 		return
 	}
+	l.flushes.Add(1)
+	defer l.flushes.Done()
 	l.timer = nil
 	ctx, cancel := context.WithCancel(l.ctx)
 	l.flushCancel = cancel
@@ -419,13 +430,19 @@ func (l *listWatch) flush(epoch uint64) {
 func (l *listWatch) projectRows(ctx context.Context, ids []string) ([]SessionListRow, []string, bool) {
 	upsert := make([]SessionListRow, 0, len(ids))
 	remove := make([]string, 0, len(ids))
-	for _, id := range ids {
-		row, err := l.source.ListRow(ctx, id)
-		if err != nil || ctx.Err() != nil || (row != nil && row.ID != id) {
-			return nil, nil, false
-		}
+	if len(ids) == 0 {
+		return upsert, remove, true
+	}
+	rows, err := l.source.ListChanges(ctx, ids)
+	if err != nil || ctx.Err() != nil || len(rows) != len(ids) {
+		return nil, nil, false
+	}
+	for i, row := range rows {
+		id := ids[i]
 		if row == nil {
 			remove = append(remove, id)
+		} else if row.ID != id {
+			return nil, nil, false
 		} else {
 			upsert = append(upsert, normalizeRow(*row))
 		}

@@ -81,16 +81,17 @@ func TestRegisteredRoutesAndOpenAPIOperations(t *testing.T) {
 	}
 	s := New(Options{
 		Sessions: wireSessions{}, SessionFiles: &uploadProbe{},
-		Metrics: mark("metrics"),
 		Register: func(r *Router) {
-			r.RegisterApplication(ApplicationRoutes{
-				SettingsSet: mark("settings"), ListArchivedSessions: mark("archive-list"), ArchiveSession: mark("archive-write"),
-			})
+			r.Handle("GET", "/metrics", mark("metrics"))
+			r.Handle("POST", "/api/session/archive", mark("archive-write"))
+			r.Handle("GET", "/api/session/archive", mark("archive-list"))
+			r.Handle("POST", "/api/settings/set", mark("settings"))
 			r.Handle("GET", "/api/extra", mark("extra"))
 			r.Document("GET", "/api/extra", json.RawMessage(`{"operationId":"extra","responses":{"200":{"description":"Extra"}}}`))
 		},
 	})
 	for _, req := range []struct{ method, path, body string }{
+		{"GET", "/metrics", `{"handler":"metrics"}`},
 		{"GET", "/api/session/archive", `{"handler":"archive-list"}`},
 		{"POST", "/api/session/archive", `{"handler":"archive-write"}`},
 		{"POST", "/api/settings/set", `{"handler":"settings"}`},
@@ -135,7 +136,7 @@ type blockedListSource struct {
 func (b blockedListSource) ListRows(context.Context) ([]SessionListRow, error) {
 	return []SessionListRow{{ID: "s"}}, nil
 }
-func (b blockedListSource) ListRow(ctx context.Context, _ string) (*SessionListRow, error) {
+func (b blockedListSource) ListChanges(ctx context.Context, _ []string) ([]*SessionListRow, error) {
 	close(b.started)
 	<-ctx.Done()
 	b.finished <- ctx.Err()

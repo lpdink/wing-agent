@@ -105,10 +105,10 @@ func (s *testListSource) ListRows(context.Context) ([]SessionListRow, error) {
 	return []SessionListRow{*s.row}, nil
 }
 
-func (s *testListSource) ListRow(context.Context, string) (*SessionListRow, error) {
+func (s *testListSource) ListChanges(context.Context, []string) ([]*SessionListRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.row, nil
+	return []*SessionListRow{s.row}, nil
 }
 
 func TestListWatchGenerationsAndConnectionToken(t *testing.T) {

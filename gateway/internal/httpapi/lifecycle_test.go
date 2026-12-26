@@ -106,9 +106,17 @@ func (c *gatedConn) SetWriteDeadline(deadline time.Time) error {
 	return err
 }
 
+type disconnectSignals struct {
+	wireSessions
+	done chan *Client
+}
+
+func (s disconnectSignals) Disconnect(c *Client) { s.done <- c }
+
 func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 	p := testRemote{attached: make(chan *Client, 2), detached: make(chan *Client, 2)}
-	s, server, gate := gatedServer(t, Options{RemoteTools: p})
+	sessions := disconnectSignals{done: make(chan *Client, 2)}
+	s, server, gate := gatedServer(t, Options{RemoteTools: p, Sessions: sessions})
 	address := server.URL + "/ws?client_id=reused"
 	old := dial(t, address, nil)
 	var hello ConnectResponse
@@ -136,12 +144,20 @@ func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 		t.Fatal("a queue overflow was accepted")
 	}
 	select {
-	case got := <-p.detached:
+	case got := <-sessions.done:
 		if got != c || s.Client("reused") != nil {
 			t.Fatal("old adapter retained its connection")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("detach waited on the socket writer")
+	}
+	select {
+	case got := <-p.detached:
+		if got != c {
+			t.Fatal("detached the wrong tool host")
+		}
+	default:
+		t.Fatal("session cleanup ran before tool detach")
 	}
 	gate.waitDeadline(t)
 	next := dial(t, address, nil)
@@ -292,7 +308,8 @@ func (listener constrainedListener) Accept() (net.Conn, error) {
 
 func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 	remote := testRemote{attached: make(chan *Client, 1), detached: make(chan *Client, 1)}
-	s := New(Options{RemoteTools: remote})
+	sessions := disconnectSignals{done: make(chan *Client, 1)}
+	s := New(Options{RemoteTools: remote, Sessions: sessions})
 	server := httptest.NewUnstartedServer(s)
 	server.Listener = constrainedListener{server.Listener}
 	server.Start()
@@ -312,7 +329,18 @@ func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 		t.Fatalf("blocked RPC error = %v", err)
 	}
 	select {
-	case <-remote.detached:
+	case disconnected := <-sessions.done:
+		if disconnected != client {
+			t.Fatal("session cleanup received the wrong connection")
+		}
+		select {
+		case detached := <-remote.detached:
+			if detached != client {
+				t.Fatal("detached the wrong tool host")
+			}
+		default:
+			t.Fatal("session cleanup ran before tool detach")
+		}
 		if stats := s.WebSocketStats(); stats.RecycledWriteTimeout != 1 || stats.Clients != 0 {
 			t.Fatalf("socket was not recycled for its write timeout: %+v", stats)
 		}

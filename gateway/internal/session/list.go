@@ -42,11 +42,6 @@ type Row struct {
 	SortTime        float64                    `json:"-"`
 }
 
-type listingBackend interface {
-	// A nil selection reads the full snapshot; otherwise only exact keys qualify.
-	ReadSummaries(context.Context, []string) ([]storage.Summary, error)
-}
-
 func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -133,62 +128,84 @@ func (s *Service) ownersByID() map[string]*Session {
 	return owners
 }
 
-// ReadListRow projects the exact key reported by a list change notification.
-// An owner shadows the same key in other backends, even when its row is hidden.
-func (s *Service) ReadListRow(ctx context.Context, id string) (*Row, error) {
-	if err := ctx.Err(); err != nil {
+// ReadListRows returns one slot per exact notification key. Missing and hidden rows are nil.
+func (s *Service) ReadListRows(ctx context.Context, ids []string) ([]*Row, error) {
+	if err := ctx.Err(); err != nil || len(ids) == 0 {
 		return nil, err
 	}
-	if storage.ValidateSessionID(id) != nil {
-		return nil, nil
-	}
+	owners := make([]*Session, len(ids))
 	s.mu.Lock()
-	owner := s.loaded[id]
-	s.mu.Unlock()
-	backends := []Backend{s.options.File, s.memory}
-	if owner != nil {
-		backends = []Backend{owner.managed.store}
+	for i, id := range ids {
+		owners[i] = s.loaded[id]
 	}
-	for _, backend := range backends {
-		summaries, err := readListSummaries(ctx, backend, []string{id})
+	s.mu.Unlock()
+	summaries, err := readListBatch(ctx, ids, owners, s.options.File, s.memory)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]*Row, len(ids))
+	if len(summaries) == 0 {
+		return rows, nil
+	}
+	cfg, err := s.config()
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range ids {
+		summary := summaries[id]
+		if summary == nil {
+			continue
+		}
+		rows[i], err = listRow(ctx, cfg, *summary, owners[i])
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return nil, cancelErr
+		}
 		if err != nil {
 			return nil, err
 		}
-		if len(summaries) != 0 {
-			cfg, err := s.config()
-			if err != nil {
-				return nil, err
+	}
+	return rows, nil
+}
+
+// An owner reserves its key even without a summary. Otherwise the first summary
+// wins before visibility filtering, so a hidden file row still shadows memory.
+func readListBatch(ctx context.Context, ids []string, owners []*Session, file, memory Backend) (map[string]*storage.Summary, error) {
+	byID := make(map[string]*storage.Summary, len(ids))
+	for _, backend := range []Backend{file, memory} {
+		selected := make([]string, 0, len(ids))
+		// Only the service-owned memory pointer is guaranteed comparable.
+		readingMemory := backend == memory
+		for i, id := range ids {
+			if owner := owners[i]; owner != nil && (owner.managed.store == memory) != readingMemory {
+				continue
 			}
-			row, err := listRow(ctx, cfg, summaries[0], owner)
-			if cancelErr := ctx.Err(); cancelErr != nil {
-				return nil, cancelErr
+			if byID[id] == nil && storage.ValidateSessionID(id) == nil {
+				selected = append(selected, id)
 			}
-			return row, err
+		}
+		if len(selected) == 0 {
+			continue
+		}
+		summaries, err := readListSummaries(ctx, backend, selected)
+		if err != nil {
+			return nil, err
+		}
+		for i := range summaries {
+			id := summaries[i].ID
+			if !slices.Contains(selected, id) || byID[id] != nil {
+				return nil, ErrListUnavailable
+			}
+			byID[id] = &summaries[i]
 		}
 	}
-	return nil, nil
+	return byID, nil
 }
 
 func readListSummaries(ctx context.Context, backend Backend, ids []string) ([]storage.Summary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var rows []storage.Summary
-	var err error
-	if reader, ok := backend.(listingBackend); ok {
-		rows, err = reader.ReadSummaries(ctx, ids)
-	} else {
-		rows, err = backend.ListSummaries()
-		if ids != nil && err == nil {
-			filtered := make([]storage.Summary, 0, len(ids))
-			for _, row := range rows {
-				if slices.Contains(ids, row.ID) {
-					filtered = append(filtered, row)
-				}
-			}
-			rows = filtered
-		}
-	}
+	rows, err := backend.ReadSummaries(ctx, ids)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, cancelErr
 	}

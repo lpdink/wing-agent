@@ -301,3 +301,46 @@ func TestDatabaseMaintenanceResumesAnInterruptedTruncate(t *testing.T) {
 		t.Fatalf("usage after reclaim: %+v, %v", report.Totals, err)
 	}
 }
+
+func TestRegisteredArchiveMethodsAndRouteMetrics(t *testing.T) {
+	home := t.TempDir()
+	metricsTestConfig(t, filepath.Join(home, "core", "config.yaml"), "")
+	gateway, err := New(t.Context(), Options{WingHome: home, LogOutput: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := gateway.Shutdown(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}()
+	call := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		gateway.wire.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+	const path = "/api/session/archive"
+	if w := call("GET", path); w.Code != 200 || w.Body.String() != `{"sessions":[]}` {
+		t.Errorf("archive listing: %d %s", w.Code, w.Body)
+	}
+	if w := call("POST", path); w.Code != 422 {
+		t.Errorf("missing archive body: %d %s", w.Code, w.Body)
+	}
+	if w := call("PUT", path); w.Code != 405 || w.Header().Get("Allow") != "POST, GET" {
+		t.Errorf("archive methods: %d %v", w.Code, w.Header())
+	}
+	if w := call("POST", path+"/?q=1"); w.Code != 307 || w.Header().Get("Location") != path+"?q=1" {
+		t.Errorf("archive redirect: %d %v", w.Code, w.Header())
+	}
+	scrape := call("GET", "/metrics").Body.String()
+	for _, sample := range []string{
+		`wing_http_requests_total{method="GET",route="/api/session/archive",status="200"} 1`,
+		`wing_http_requests_total{method="POST",route="/api/session/archive",status="422"} 1`,
+		`wing_http_requests_total{method="PUT",route="/api/session/archive",status="405"} 1`,
+		`wing_http_requests_total{method="POST",route="unmatched",status="307"} 1`,
+	} {
+		if !strings.Contains(scrape, sample+"\n") {
+			t.Errorf("missing %s", sample)
+		}
+	}
+}
