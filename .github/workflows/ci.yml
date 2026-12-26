@@ -233,6 +233,42 @@ jobs:
       - name: Go race detector
         run: make test-go-race GO_TEST_ARGS=-count=1
 
+      - name: Smoke test Go benchmarks on production changes
+        id: go_bench
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          changes=$(git diff --name-only "$BASE_SHA"...HEAD -- 'gateway/*.go' ':!gateway/*_test.go')
+          if [[ -z "$changes" ]]; then
+            echo 'No Go production changes'
+            exit 0
+          fi
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          cmd=(go -C gateway test -mod=readonly -run '^$' -bench . -benchmem -benchtime=1x -count=1 ./...)
+          mkdir -p target/go
+          {
+            echo "$sha"
+            go -C gateway version
+            echo "${cmd[*]}"
+          } > target/go/bench-go-meta.txt
+          "${cmd[@]}" 2>&1 | tee target/go/bench-go.txt
+          awk '/^Benchmark[^[:space:]]*[[:space:]]+[1-9][0-9]*[[:space:]]/ {n++} END {print "Benchmark samples:", n+0}' \
+            target/go/bench-go.txt | tee -a target/go/bench-go-meta.txt
+
+      - name: Upload Go benchmark smoke results
+        if: always() && steps.go_bench.outputs.sha != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-benchmark-${{ steps.go_bench.outputs.sha }}
+          path: |
+            target/go/bench-go.txt
+            target/go/bench-go-meta.txt
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Patch coverage gate (Go)
         if: always() && github.event_name == 'pull_request' && steps.go_unit.outcome != 'skipped'
         env:

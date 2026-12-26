@@ -80,9 +80,11 @@ build-probe-wing:
 \t@echo cli >> "$(TRACE)"
 
 test-probe: build-probe-wing
+\t@printf '%s\\n' '[wing-probe] Python'
 \t@echo 'python probe start' >> "$(TRACE)"
 \t@if [ -n "$$PROBE_READY" ]; then touch "$$PROBE_READY"; fi
 \t@while [ -n "$$WAIT_FOR" ] && [ ! -f "$$WAIT_FOR" ]; do sleep 0.05; done
+\t@printf '%s\\n' ' [wing-probe] Go' '[wing-probe] Go '
 \t@if [ $(PROBE_PY_CODE) -eq 0 ]; then echo '===== 17 passed in 0.01s ====='; fi
 \t@echo 'python probe end' >> "$(TRACE)"
 \t@exit $(PROBE_PY_CODE)
@@ -92,8 +94,10 @@ build-go:
 \t@printf '%s\\n' "$${ROUND_NAME:-single}" > "$(GO_OUT)/wing-gateway"
 
 test-probe-go: build-go build-probe-wing
+\t@printf '%s\\n' '[wing-probe] Go'
 \t@test "$(GO_PROBE_STRICT)" = 1
 \t@echo 'go probe' >> "$(TRACE)"
+\t@if [ $(PROBE_GO_CODE) -eq 2 ]; then exit 2; fi
 \t@printf '{"round":"%s"}\\n' "$$(cat "$(GO_OUT)/wing-gateway")" > "$(GO_OUT)/probe-go-execution.json"
 \t@if [ $(PROBE_GO_CODE) -eq 0 ]; then echo '29 passed, 1 skipped in 0.02s'; \\
 \t    else echo '===== 4 failed, 25 passed, 1 skipped in 0.02s ====='; fi
@@ -261,13 +265,14 @@ def test_test_runs_both_probes_in_one_make_and_reports_both(
         checkout,
         tmp_path,
         Path(tmp_base.name),
-        make_args=("-j4", "-Otarget", f"GO_OUT={default_out}", "GO_PROBE_STRICT=0"),
+        make_args=("-j4", f"GO_OUT={default_out}", "GO_PROBE_STRICT=0"),
         TRACE=str(trace),
         WING_TEST_SERIAL=serial,
         WING_TEST_REPORT=str(report),
         PROBE_READY=str(tmp_path / "probe-ready") if serial == "0" else "",
     )
     assert run.returncode == 0, run.stdout + run.stderr
+    assert "make -k -j1 test-probe test-probe-go " in run.stdout
     assert not default_out.exists()
     run_dir = _run_dir(run.stdout)
     assert run_dir.is_absolute() and run_dir.is_relative_to(tmp_base)
@@ -302,23 +307,24 @@ def test_test_runs_both_probes_in_one_make_and_reports_both(
 
 
 @pytest.mark.parametrize(
-    ("failed_var", "failed_group"),
+    ("failure", "failed_group"),
     [
-        ("GO_CODE", "go"),
-        ("GO_RACE_CODE", "go"),
-        ("PROBE_PY_CODE", "probe"),
-        ("PROBE_GO_CODE", "probe"),
+        ("GO_CODE=1", "go"),
+        ("GO_RACE_CODE=1", "go"),
+        ("PROBE_PY_CODE=1", "probe"),
+        ("PROBE_GO_CODE=1", "probe"),
+        ("PROBE_GO_CODE=2", "probe"),
     ],
 )
 def test_test_retains_each_failure_and_attempts_both_targets(
-    tmp_path: Path, failed_var: str, failed_group: str
+    tmp_path: Path, failure: str, failed_group: str
 ) -> None:
     checkout = _checkout(tmp_path)
     tmp_base = tmp_path / "tmp"
     tmp_base.mkdir()
     trace = tmp_path / "trace"
     run = _run_round(
-        checkout, tmp_path, tmp_base, make_args=(f"{failed_var}=1",), TRACE=str(trace)
+        checkout, tmp_path, tmp_base, make_args=(failure,), TRACE=str(trace)
     )
     assert run.returncode != 0, run.stdout + run.stderr
     assert f"1/4 组未通过（{failed_group}，" in run.stdout
@@ -327,13 +333,12 @@ def test_test_retains_each_failure_and_attempts_both_targets(
     assert events.index("go:2") < events.index("go-race:2")
     assert events.index("python probe end") < events.index("go probe")
     python_stats = (
-        "无 pytest 汇总" if failed_var == "PROBE_PY_CODE" else "17 passed in 0.01s"
+        "无 pytest 汇总" if failure == "PROBE_PY_CODE=1" else "17 passed in 0.01s"
     )
-    go_stats = (
-        "4 failed, 25 passed, 1 skipped in 0.02s"
-        if failed_var == "PROBE_GO_CODE"
-        else "29 passed, 1 skipped in 0.02s"
-    )
+    go_stats = {
+        "PROBE_GO_CODE=1": "4 failed, 25 passed, 1 skipped in 0.02s",
+        "PROBE_GO_CODE=2": "无 pytest 汇总",
+    }.get(failure, "29 passed, 1 skipped in 0.02s")
     assert f"Python: {python_stats} | Go: {go_stats}" in run.stdout
 
 
