@@ -36,7 +36,7 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	}))
 	defer remote.Close()
 	config := Config{Enabled: true, RemotePort: 32523, ProbeInterval: time.Hour, ConnectTimeout: time.Second}
-	s := New(t.Context(), func() Config { return config }, quietLog)
+	s := New(t.Context(), quietLog)
 	defer s.Close()
 	s.sshConfig = filepath.Join(t.TempDir(), "config")
 	writeTestFile(t, s.sshConfig, "Host dev\nHostName dev.example\n")
@@ -50,6 +50,7 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 			return link, nil
 		}
 	}
+	s.Reconcile(config)
 	refresh := func() *Connection {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
@@ -66,6 +67,7 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	}
 	firstTunnel := <-opened
 	config.ProbeInterval = time.Minute
+	s.Reconcile(config)
 	if target := refresh(); target != first {
 		t.Fatal("changing only the interval replaced the tunnel")
 	}
@@ -99,7 +101,7 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	}
 	thirdTunnel := <-opened
 	config.Enabled = false
-	s.Reconcile()
+	s.Reconcile(config)
 	if known, _ := s.Target("dev"); known || len(s.Hosts()) != 0 {
 		t.Fatal("disabling Fleet retained hosts")
 	}

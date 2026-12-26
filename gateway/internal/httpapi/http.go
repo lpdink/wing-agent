@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/fleet"
 	"github.com/lpdink/wing-agent/gateway/internal/terminal"
 )
 
@@ -38,6 +39,7 @@ type Options struct {
 	Sessions         Sessions
 	RemoteTools      RemoteTools
 	SessionList      SessionListSource
+	Fleet            *fleet.Supervisor
 	Terminals        *terminal.Service
 	SessionWorkspace SessionWorkspace
 	SessionFiles     SessionFiles
@@ -89,6 +91,9 @@ func New(options Options) *Server {
 		s.router.HandleFunc(http.MethodGet, "/api/session/media", s.readMedia)
 		s.router.HandleFunc(http.MethodPost, "/api/session/media", s.upload(UploadMedia))
 		s.router.HandleFunc(http.MethodPost, "/api/session/files", s.upload(UploadFile))
+	}
+	if options.Fleet != nil {
+		s.registerFleet()
 	}
 	if options.Terminals != nil {
 		s.registerTerminal()
@@ -149,6 +154,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case r.URL.Path == "/ws/term" && s.options.Terminals != nil:
 			s.serveTerminalWS(w, r)
+			return
+		}
+		if s.options.Fleet != nil && s.serveFleetWebSocket(w, r) {
 			return
 		}
 	}

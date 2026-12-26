@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/commands"
+	"github.com/lpdink/wing-agent/gateway/internal/fleet"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/logging"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
@@ -85,7 +86,6 @@ type App struct {
 	storeErr         error
 	sessionsPath     string
 	coreLock         *instanceLocks
-	sessionLock      *os.File
 	logger           *slog.Logger
 	logSink          *logging.Sink
 	pool             *provider.Pool
@@ -95,6 +95,7 @@ type App struct {
 	services         Services
 	wire             *httpapi.Server
 	activeWire       atomic.Pointer[httpapi.Server]
+	fleet            *fleet.Supervisor
 	terminal         *terminal.Service
 	terminalReapDone chan struct{}
 	server           *http.Server
@@ -213,6 +214,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
 		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock, shutdownDone: make(chan struct{})}
 	a.setSetup(boot.Problems)
+	requestContext, cancelHTTP := context.WithCancel(context.Background())
+	a.cancelHTTP = cancelHTTP
+	a.fleet = fleet.New(requestContext, logger)
 	a.metrics = a.newMetrics(started, options.Commit, store)
 	createServices := options.Services
 	if createServices == nil {
@@ -272,7 +276,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
 		RemoteTools: remoteAdapter, OnWebSocketError: a.metrics.onWebSocketError,
 		OnHTTPRequest: a.metrics.observeHTTP, OnAuthRejection: a.metrics.observeAuthRejection,
-		Terminals: a.terminal, SessionWorkspace: a.services.SessionWorkspace,
+		Fleet: a.fleet, Terminals: a.terminal, SessionWorkspace: a.services.SessionWorkspace,
 		SessionFiles: a.services.SessionFiles, SessionList: a.services.SessionList,
 		Register: func(router *httpapi.Router) {
 			a.register(router)
@@ -288,8 +292,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return stats, stats.Clients
 	}, remoteAdapter)
 	a.metrics.startHeartbeat()
-	requestContext, cancelHTTP := context.WithCancel(context.Background())
-	a.cancelHTTP = cancelHTTP
 	a.startTerminalReap(requestContext)
 	a.server = &http.Server{
 		Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second,
@@ -349,6 +351,7 @@ func (a *App) shutdown(grace context.Context) error {
 	a.terminal.Shutdown()
 	<-a.terminalReapDone
 	<-drained
+	a.fleet.Close()
 	if a.services.Drain != nil {
 		err = errors.Join(err, a.services.Drain(grace))
 	}
@@ -361,7 +364,7 @@ func (a *App) shutdown(grace context.Context) error {
 	if a.logSink != nil {
 		err = errors.Join(err, a.logSink.Close())
 	}
-	return errors.Join(err, closeDirectory(a.sessionLock), a.coreLock.close())
+	return errors.Join(err, a.coreLock.close())
 }
 
 func (a *App) setSetup(problems []settings.Problem) {

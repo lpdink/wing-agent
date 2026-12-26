@@ -89,7 +89,7 @@ func probeTime() float64 { return float64(time.Now().UnixNano()) / float64(time.
 
 type Supervisor struct {
 	ctx       context.Context
-	config    func() Config
+	config    Config
 	log       *slog.Logger
 	sshConfig string
 	open      func(context.Context, hostSpec, time.Duration) (tunnel, error)
@@ -101,7 +101,7 @@ type Supervisor struct {
 	closed    bool
 }
 
-func New(ctx context.Context, config func() Config, log *slog.Logger) *Supervisor {
+func New(ctx context.Context, log *slog.Logger) *Supervisor {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		log.Warn("Could not locate user SSH config", "error", err)
@@ -110,27 +110,33 @@ func New(ctx context.Context, config func() Config, log *slog.Logger) *Superviso
 	if home != "" {
 		filename = filepath.Join(home, ".ssh", "config")
 	}
-	return &Supervisor{ctx: ctx, config: config, log: log, sshConfig: filename, open: openSSH}
+	return &Supervisor{ctx: ctx, log: log, sshConfig: filename, open: openSSH}
 }
 
-func (s *Supervisor) Reconcile() {
+func (s *Supervisor) Reconcile(config Config) {
 	s.reconcile.Lock()
 	defer s.reconcile.Unlock()
 	if s.closed {
 		return
 	}
-	config := s.config()
+	s.config = config
+	s.discover()
+}
+
+// discover runs under reconcile so a refresh cannot reapply an older config.
+func (s *Supervisor) discover() {
 	var specs map[string]hostSpec
-	if config.Enabled && s.sshConfig != "" {
-		specs = discoverHosts(s.sshConfig, config, s.log)
+	if s.config.Enabled && s.sshConfig != "" {
+		specs = discoverHosts(s.sshConfig, s.config, s.log)
 	}
-	s.setHosts(specs, config.ProbeInterval, config.ConnectTimeout)
+	s.setHosts(specs, s.config.ProbeInterval, s.config.ConnectTimeout)
 }
 
 func (s *Supervisor) Close() {
 	s.reconcile.Lock()
 	defer s.reconcile.Unlock()
 	s.closed = true
+	s.config = Config{}
 	s.setHosts(nil, 0, 0)
 }
 
@@ -205,7 +211,12 @@ func (s *Supervisor) Lost(alias string, connection *Connection) {
 }
 
 func (s *Supervisor) Refresh(ctx context.Context) error {
-	s.Reconcile()
+	s.reconcile.Lock()
+	if s.closed {
+		s.reconcile.Unlock()
+		return errDisconnected
+	}
+	s.discover()
 	s.mu.Lock()
 	pending := make([]<-chan struct{}, 0, len(s.hosts))
 	for _, h := range s.hosts {
@@ -216,6 +227,7 @@ func (s *Supervisor) Refresh(ctx context.Context) error {
 		pending = append(pending, h.probe)
 	}
 	s.mu.Unlock()
+	s.reconcile.Unlock()
 	for _, ready := range pending {
 		select {
 		case <-ctx.Done():

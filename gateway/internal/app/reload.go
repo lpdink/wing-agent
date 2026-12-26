@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -65,16 +64,14 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 	if err == nil {
 		err = a.storeErr
 	}
-	var sessionLock *os.File
 	if err == nil {
-		sessionLock, err = lockDirectory(a.sessionsPath, a.coreLock)
+		err = a.coreLock.prepareSessions(a.sessionsPath)
 	}
 	var failures map[string]error
 	if err == nil {
 		failures, err = a.startProviders(values)
 	}
 	if !result.add("runtime", "", err) {
-		_ = closeDirectory(sessionLock)
 		return result
 	}
 	previous := a.state.Load()
@@ -89,10 +86,8 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 	}
 	if !result.add("background jobs", "", err) {
 		a.state.Store(previous)
-		_ = closeDirectory(sessionLock)
 		return result
 	}
-	a.sessionLock = sessionLock
 	var authDetail string
 	if values.Gateway.Auth.Enabled && len(values.Gateway.Auth.Keys) == 0 {
 		authDetail = "gateway.auth.enabled=true but keys list is empty — ALL requests (including /api/system/reload) will be rejected with 401. Edit config.yaml and restart to fix."
@@ -100,6 +95,7 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 	}
 	result.add("auth", authDetail, nil)
 	a.state.Store(next)
+	a.fleet.Reconcile(fleetConfig(config.Fleet()))
 	return result
 }
 
@@ -114,6 +110,7 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 		config = boot.Config
 	}
 	result.add("config.yaml", "", nil)
+	a.fleet.Reconcile(fleetConfig(config.Fleet()))
 	values := config.Values()
 	hookDetail, err := a.inspectHooks(values.Hooks)
 	result.add("hooks", hookDetail, err)
@@ -228,6 +225,7 @@ func (a *App) providerConfigs(values settings.Values) ([]provider.Config, error)
 	for _, value := range values.Providers {
 		config := provider.DefaultConfig()
 		config.OnResponse = a.metrics.onProviderResponse
+		config.Logger = a.logger
 		config.Name = value.Name
 		config.Protocol = provider.Protocol(value.Protocol)
 		config.BaseURL = value.BaseURL

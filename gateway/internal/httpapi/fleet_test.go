@@ -1,10 +1,15 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/lpdink/wing-agent/gateway/internal/fleet"
 )
@@ -66,8 +71,42 @@ func TestFleetHeaderAndRedirectParity(t *testing.T) {
 		"/m/dev/api/health":         false,
 		"/m/dev/api/tools/register": false,
 	} {
-		if got := FleetQueryKeyAllowed(path); got != want {
-			t.Errorf("FleetQueryKeyAllowed(%q) = %t, want %t", path, got, want)
+		if got := fleetQueryKeyAllowed(path); got != want {
+			t.Errorf("fleetQueryKeyAllowed(%q) = %t, want %t", path, got, want)
 		}
+	}
+}
+
+func TestFleetCancelInterruptsUpstreamHandshake(t *testing.T) {
+	entered := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		conn, _, err := dialFleetWebSocket(ctx, websocket.Dialer{HandshakeTimeout: 30 * time.Second},
+			"ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		result <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream handshake did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("cancelled handshake succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancellation left the upstream handshake waiting on the socket")
 	}
 }

@@ -13,8 +13,8 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/fleet"
 )
 
-// RegisterFleet installs Fleet discovery routes during server construction.
-func (s *Server) RegisterFleet(supervisor *fleet.Supervisor) {
+func (s *Server) registerFleet() {
+	supervisor := s.options.Fleet
 	hosts := func(w http.ResponseWriter, _ *http.Request) {
 		health := &fleet.Health{Version: s.options.Version, Uptime: float64(time.Since(s.options.Started) / time.Second)}
 		if s.options.Commit != "" {
@@ -43,8 +43,7 @@ func fleetPath(path string) (alias, suffix string, ok bool) {
 	return alias, "/" + tail, prefixed && separated && alias != ""
 }
 
-// FleetQueryKeyAllowed reports which Fleet byte endpoints accept query API keys.
-func FleetQueryKeyAllowed(path string) bool {
+func fleetQueryKeyAllowed(path string) bool {
 	_, suffix, ok := fleetPath(path)
 	return ok && (suffix == "/api/session/media" || suffix == "/api/workspace/read")
 }
@@ -113,8 +112,8 @@ func fleetRequestContext(r *http.Request, target *fleet.Connection) (context.Con
 	}
 }
 
-// ServeFleetHTTP dispatches the Fleet proxy after the ordinary HTTP policy checks.
-func (s *Server) ServeFleetHTTP(w http.ResponseWriter, r *http.Request, supervisor *fleet.Supervisor) bool {
+func (s *Server) serveFleetHTTP(w http.ResponseWriter, r *http.Request) bool {
+	supervisor := s.options.Fleet
 	alias, suffix, matched := fleetPath(r.URL.Path)
 	if !matched {
 		return false

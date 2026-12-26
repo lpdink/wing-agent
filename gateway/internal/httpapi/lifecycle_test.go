@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
@@ -270,5 +272,51 @@ func TestTerminalLetsOSResolveSymlinkAndParent(t *testing.T) {
 		if !bytes.Contains(output, []byte("right-directory\r\n")) {
 			t.Fatalf("shell in %s lost kernel path resolution: %q", cwd, output)
 		}
+	}
+}
+
+// Constrain the real loopback send buffer so an unread RPC cannot fit in it.
+type constrainedListener struct{ net.Listener }
+
+func (listener constrainedListener) Accept() (net.Conn, error) {
+	conn, err := listener.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.(*net.TCPConn).SetWriteBuffer(4096); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
+	remote := testRemote{attached: make(chan *Client, 1), detached: make(chan *Client, 1)}
+	s := New(Options{RemoteTools: remote})
+	server := httptest.NewUnstartedServer(s)
+	server.Listener = constrainedListener{server.Listener}
+	server.Start()
+	t.Cleanup(func() { s.Close(); server.Close() })
+	socket := dial(t, server.URL+"/ws?client_id=blocked-rpc", nil)
+	var hello ConnectResponse
+	readWS(t, socket, &hello)
+	client := s.Client(hello.ClientID)
+	if client == nil {
+		t.Fatal("tool socket did not become ready")
+	}
+	payload := json.RawMessage(`{"text":"` + strings.Repeat("x", 4<<20) + `"}`)
+	ctx, cancel := context.WithTimeout(t.Context(), 750*time.Millisecond)
+	defer cancel()
+	err := client.SendToolCall(ctx, ToolCallRequest{CallID: "blocked", Name: "test", Arguments: payload})
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errDisconnected) {
+		t.Fatalf("blocked RPC error = %v", err)
+	}
+	select {
+	case <-remote.detached:
+		if stats := s.WebSocketStats(); stats.RecycledWriteTimeout != 1 || stats.Clients != 0 {
+			t.Fatalf("socket was not recycled for its write timeout: %+v", stats)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RPC budget expired while the writer still owned the blocked socket")
 	}
 }

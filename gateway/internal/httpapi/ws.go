@@ -279,7 +279,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	c.ready = true
 	c.mu.Unlock()
-	if err := c.write(conn, mustEncode(hello)); err != nil {
+	if err := writeClientFrame(conn, mustEncode(hello), nil); err != nil {
 		c.cancel()
 		_ = conn.Close()
 		return
@@ -302,8 +302,14 @@ func mustEncode(value any) []byte {
 	return data
 }
 
-func (c *Client) write(conn *websocket.Conn, data []byte) error {
-	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+func writeClientFrame(conn *websocket.Conn, data []byte, budget context.Context) error {
+	deadline := time.Now().Add(writeTimeout)
+	if budget != nil {
+		if expires, ok := budget.Deadline(); ok && expires.Before(deadline) {
+			deadline = expires
+		}
+	}
+	_ = conn.SetWriteDeadline(deadline)
 	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
@@ -331,10 +337,10 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 		c.mu.Unlock()
 		if batch.ctx == nil || batch.ctx.Err() == nil {
 			for _, frame := range batch.frames {
-				if c.ctx.Err() != nil {
+				if c.ctx.Err() != nil || (batch.ctx != nil && batch.ctx.Err() != nil) {
 					break
 				}
-				if err := c.write(conn, frame); err != nil {
+				if err := writeClientFrame(conn, frame, batch.ctx); err != nil {
 					var networkError net.Error
 					if errors.As(err, &networkError) && networkError.Timeout() {
 						c.recycle(&c.stats.recycledWriteTimeout)
@@ -349,7 +355,7 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 					c.stats.outboundBytes.Add(int64(len(frame)))
 				}
 			}
-			if batch.sent != nil && c.ctx.Err() == nil {
+			if batch.sent != nil && c.ctx.Err() == nil && (batch.ctx == nil || batch.ctx.Err() == nil) {
 				close(batch.sent)
 			}
 		}
