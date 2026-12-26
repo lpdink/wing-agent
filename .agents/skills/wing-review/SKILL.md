@@ -19,11 +19,11 @@ tags: [review, headless, quality-gate]
 不改 Git，不向用户提问，不派子会话，不主动唤醒或联系上级或同级。写完报告在最终回复给结论和路径。
 ```
 
-派发者把下方判据及本技能绝对路径交给两人。分别在受审工作树用 `wing run --json --tools "Bash,Read,Write"` 加任务和角色标签、各自的 `-p` 任务书发出。角色标签用 `reviewer-correctness` 和 `reviewer-arch`，报告路径分开。按 [wing-cli](../wing-cli/SKILL.md) 核对默认通知，`wing wait <正确性 SID> <架构 SID> --timeout 1800 --json`，Bash 超时至少 1900 秒。报告缺失或执行失败须显式标注，无法核实的范围不能算通过。
+派发者把下方判据及本技能绝对路径交给两人。分别在受审工作树用 `wing run --json --tools "Bash,Read,Glob,Grep,Write"` 加任务和角色标签、各自的 `-p` 任务书发出。角色标签用 `reviewer-correctness` 和 `reviewer-arch`，报告路径分开。按 [wing-cli](../wing-cli/SKILL.md) 核对默认通知，`wing wait <正确性 SID> <架构 SID> --timeout 1800 --json`，Bash 超时至少 1900 秒。报告缺失或执行失败须显式标注，无法核实的范围不能算通过。
 
 ## 架构审查清单
 
-1. 分层与归属。谁拥有状态，何时提交，取消后谁收尾？是否绕过现有入口或违反分层门禁？
+1. 分层与归属。谁拥有状态，何时提交，取消后谁收尾？是否绕过现有入口或违反分层门禁？在 Wing 中核对 `libs/core/tests/test_layering.py` 的包登记和 `crates/wing/tests/layer_guard.rs`。
 2. 最小改动。删去这段实现会破坏哪项要求？检查无关改动及为假设需求增加的分支。
 3. 重复与复用。优先核对标准库、成熟依赖和仓库机制。不要为表面相似但语义不同的代码强行抽象。
 4. 维护成本。普通需求要改几处？新增执行器、协议实现或跨模块状态机，能否通过收窄共享范围、调整所有权或删除规则避免？
