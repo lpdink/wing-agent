@@ -10,6 +10,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/cacheledger"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
+	"github.com/lpdink/wing-agent/gateway/internal/memory"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
@@ -21,6 +22,8 @@ import (
 
 func newServices(ctx context.Context, deps Dependencies) Services {
 	ledger := cacheledger.New(deps.DB, deps.Logger)
+	library := memory.New(filepath.Join(deps.CorePath, "memory", "memory.db"), observeMemory(deps.Metrics.registry))
+	memoryInstallErr := tools.InstallMemory(deps.Tools, library)
 	runner := turn.New(turn.Dependencies{
 		ObserveRetry: deps.Metrics.observeRetry,
 		ObserveCache: cacheObserver(ledger),
@@ -77,8 +80,12 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			adapter.register(router)
 			wakes.register(router)
 			registerCacheRoutes(router, ledger, service.ResolveSession)
+			registerMemoryRoutes(router, library)
 		},
 		Start: func(ctx context.Context, config *settings.Config) error {
+			if memoryInstallErr != nil {
+				return memoryInstallErr
+			}
 			if _, err := service.ListArchived(ctx); err != nil && ctx.Err() == nil {
 				deps.Logger.WarnContext(ctx, "reconcile archive index", "error", err)
 			}
@@ -87,7 +94,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return nil
 		},
 		Drain:           func(grace context.Context) error { return drainSessionWork(grace, &jobs, wakes) },
-		Close:           service.Close,
+		Close:           func(ctx context.Context) error { return errors.Join(service.Close(ctx), library.Close()) },
 		ReloadResources: func(ctx context.Context, _ *settings.Config) error { return service.ReloadResources(ctx) },
 	}
 }
@@ -110,6 +117,11 @@ func (d Dependencies) resolveTurn(ctx context.Context, current *session.Turn) (t
 		return turn.Binding{}, err
 	}
 	binding := d.turnBinding(current.SessionID(), execution)
+	binding.Tools = binding.Tools.WithMemoryNotices(func(message string) {
+		if err := current.Emit(ctx, "notice", map[string]any{"level": "warning", "message": message}); err != nil && ctx.Err() == nil {
+			d.Logger.WarnContext(ctx, "publish memory tool notice", "error", err)
+		}
+	})
 	binding.Invocation.EmitDiff = func(diff tools.Diff) {
 		if err := current.Emit(ctx, "diff_content", diff); err != nil && ctx.Err() == nil {
 			d.Logger.ErrorContext(ctx, "publish tool diff", "error", err)
