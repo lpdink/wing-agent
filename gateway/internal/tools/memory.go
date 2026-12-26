@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,29 +14,6 @@ import (
 
 const memoryQuery = "MemoryQuery"
 const memoryWrite = "MemoryWrite"
-
-type memoryNoticeKey struct{}
-
-// WithMemoryNotices binds only the memory tools to the active turn's notice sink.
-func (s Snapshot) WithMemoryNotices(emit func(string)) Snapshot {
-	var copied bool
-	for _, name := range []string{memoryQuery, memoryWrite} {
-		binding, ok := s.byName[name]
-		if !ok || binding.entry.Namespace != DefaultNamespace {
-			continue
-		}
-		if !copied {
-			s.byName = maps.Clone(s.byName)
-			copied = true
-		}
-		handler := binding.handler
-		binding.handler = func(ctx context.Context, inv Invocation, args json.RawMessage) (Output, error) {
-			return handler(context.WithValue(ctx, memoryNoticeKey{}, emit), inv, args)
-		}
-		s.byName[name] = binding
-	}
-	return s
-}
 
 func InstallMemory(registry *Registry, store *memory.Store) error {
 	bindings, err := memoryBindings(store)
@@ -95,24 +71,24 @@ func memoryBindings(store *memory.Store) ([]Binding, error) {
 
 type memoryTools struct{ store *memory.Store }
 
-func memoryToolError(ctx context.Context, err error) (Output, error) {
+func memoryToolError(emit func(string), err error) (Output, error) {
 	var coded *memory.Error
 	if errors.As(err, &coded) && coded.Status != 400 && coded.Status != 404 {
-		memoryNotice(ctx, coded.Detail)
+		memoryNotice(emit, coded.Detail)
 	}
 	return Output{}, fail("%s", err)
 }
 
-func memoryNotice(ctx context.Context, text string) {
-	if emit, ok := ctx.Value(memoryNoticeKey{}).(func(string)); ok {
+func memoryNotice(emit func(string), text string) {
+	if emit != nil {
 		emit(text)
 	}
 }
 
-func (m memoryTools) query(ctx context.Context, _ Invocation, raw json.RawMessage) (Output, error) {
+func (m memoryTools) query(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, error) {
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &keys); err != nil {
-		return memoryToolError(ctx, err)
+		return memoryToolError(inv.EmitMemoryNotice, err)
 	}
 	if idValue, hasID := keys["id"]; hasID {
 		if len(keys) != 1 {
@@ -124,23 +100,23 @@ func (m memoryTools) query(ctx context.Context, _ Invocation, raw json.RawMessag
 		}
 		detail, err := m.store.Get(ctx, id)
 		if err != nil {
-			return memoryToolError(ctx, err)
+			return memoryToolError(inv.EmitMemoryNotice, err)
 		}
 		for _, warning := range detail.Warnings {
-			memoryNotice(ctx, warning)
+			memoryNotice(inv.EmitMemoryNotice, warning)
 		}
 		return Output{Content: memoryDetail(detail)}, nil
 	}
 	var args memory.Browse
 	if err := memory.DecodeInput(raw, &args); err != nil {
-		return memoryToolError(ctx, err)
+		return memoryToolError(inv.EmitMemoryNotice, err)
 	}
 	page, err := m.store.Browse(ctx, args)
 	if err != nil {
-		return memoryToolError(ctx, err)
+		return memoryToolError(inv.EmitMemoryNotice, err)
 	}
 	for _, warning := range page.Warnings {
-		memoryNotice(ctx, warning)
+		memoryNotice(inv.EmitMemoryNotice, warning)
 	}
 	return Output{Content: memoryPage(page)}, nil
 }
@@ -152,7 +128,7 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		ID     *int64  `json:"id"`
 	}
 	if err := memory.DecodeInput(raw, &args); err != nil {
-		return memoryToolError(ctx, err)
+		return memoryToolError(inv.EmitMemoryNotice, err)
 	}
 	if args.Action == nil {
 		return Output{}, fail(`Use action="create", "update" or "delete".`)
@@ -172,7 +148,7 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		markMemoryWrite(inv)
 		receipt, err := m.store.Create(ctx, *args.Summary, *args.Content, &origin)
 		if err != nil {
-			return memoryToolError(ctx, err)
+			return memoryToolError(inv.EmitMemoryNotice, err)
 		}
 		return Output{Content: fmt.Sprintf("Created %d", receipt.ID)}, nil
 	case "update":
@@ -182,7 +158,7 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		markMemoryWrite(inv)
 		receipt, err := m.store.Update(ctx, *args.ID, args.Patch)
 		if err != nil {
-			return memoryToolError(ctx, err)
+			return memoryToolError(inv.EmitMemoryNotice, err)
 		}
 		return Output{Content: fmt.Sprintf("Updated %d", receipt.ID)}, nil
 	case "delete":
@@ -191,7 +167,7 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		}
 		markMemoryWrite(inv)
 		if err := m.store.Delete(ctx, *args.ID); err != nil {
-			return memoryToolError(ctx, err)
+			return memoryToolError(inv.EmitMemoryNotice, err)
 		}
 		return Output{Content: fmt.Sprintf("Deleted %d", *args.ID)}, nil
 	default:
