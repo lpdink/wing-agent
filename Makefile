@@ -275,3 +275,58 @@ test-rust-cov:
 # 覆盖率 HTML 报告（本地排查用）
 test-rust-html:
 	cargo llvm-cov --workspace --html --output-dir target/coverage-rust
+
+# ── 可选 Go Gateway ─────────────────────────────────────────────
+
+.PHONY: build-go fmt-check-go check-go test-go test-go-race \
+        test-probe-go test-probe-go-full test-probe-python-contract
+
+GO ?= go
+GOFMT ?= gofmt
+STATICCHECK_VERSION := v0.8.2
+GO_OUT := $(CURDIR)/target/go
+GO_GATEWAY := $(GO_OUT)/wing-gateway
+GO_GATEWAY_VERSION ?= $(shell git describe --tags --always)
+GO_GATEWAY_COMMIT ?= $(shell git rev-parse HEAD | cut -c1-7)
+GO_GATEWAY_LDFLAGS = -ldflags '-X main.version=$(GO_GATEWAY_VERSION) -X main.commit=$(GO_GATEWAY_COMMIT)'
+
+build-go:
+	mkdir -p "$(GO_OUT)"
+	CGO_ENABLED=0 $(GO) -C gateway build -mod=readonly -trimpath $(GO_GATEWAY_LDFLAGS) \
+		-o "$(GO_GATEWAY)" ./cmd/wing-gateway
+
+fmt-check-go:
+	@files=$$($(GOFMT) -l gateway) || exit $$?; \
+	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
+
+check-go: fmt-check-go
+	$(GO) -C gateway mod verify
+	$(GO) -C gateway vet -mod=readonly ./...
+	$(GO) -C gateway run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
+
+GO_TEST_ARGS ?=
+
+test-go:
+	$(GO) -C gateway test -mod=readonly ./... $(GO_TEST_ARGS)
+
+test-go-race:
+	$(GO) -C gateway test -mod=readonly -race ./... $(GO_TEST_ARGS)
+
+GO_PROBE_ARGS ?=
+# 只在本地显式筛选用例或仅收集时关闭全量节点核验。
+GO_PROBE_STRICT ?= 1
+go_probe_report = $(if $(filter 0,$(GO_PROBE_STRICT)),,--execution-report "$(GO_OUT)/probe-$(1)-execution.json")
+GO_PROBE_PYTEST_ARGS = --timeout=120 $(PROBE_WORKER_ARGS) $(GO_PROBE_ARGS)
+GO_PROBE_RUN = WING_BIN="$(PROBE_WING_BIN)" uv run python scripts/ci/go_probe.py
+
+test-probe-go test-probe-go-full: build-go build-probe-wing
+test-probe-python-contract: build-probe-wing
+
+test-probe-go:
+	$(GO_PROBE_RUN) go --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_report,go) -- $(GO_PROBE_PYTEST_ARGS)
+
+test-probe-go-full:
+	$(GO_PROBE_RUN) go-full --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_report,go-full) -- $(GO_PROBE_PYTEST_ARGS)
+
+test-probe-python-contract:
+	$(GO_PROBE_RUN) python $(call go_probe_report,python) -- $(GO_PROBE_PYTEST_ARGS)

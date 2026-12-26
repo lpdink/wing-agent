@@ -1,0 +1,278 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"syscall"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
+)
+
+func (s *Service) Branches(ctx context.Context, id string) ([]conversation.BranchTarget, error) {
+	owner, err := s.hot(id)
+	if err != nil {
+		return nil, err
+	}
+	return invoke(ctx, owner, func(st *state) ([]conversation.BranchTarget, error) {
+		return st.chain.BranchTargets(), nil
+	})
+}
+
+type rewindSyncSnapshot Snapshot
+
+func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error) {
+	owner, err := s.hot(id)
+	if err != nil {
+		return nil, err
+	}
+	return invoke(ctx, owner, func(st *state) (*string, error) {
+		if st.closing {
+			return nil, ErrClosed
+		}
+		if st.compact != nil {
+			return nil, busyf("session is compacting; wait for it to finish before rewinding")
+		}
+		if target != "current" && (st.willRunAgain() || st.replacing || st.writing) {
+			return nil, busyf("wait or interrupt before rewinding")
+		}
+		if target != "current" {
+			node, ok := st.chain.Find(target)
+			if !ok {
+				return nil, invalidf("UUID '%s' not found in history", target)
+			}
+			if node.Event != nil {
+				return nil, invalidf("UUID '%s' is not a message node", target)
+			}
+		}
+		plan, err := st.chain.PlanRewind(target, messageID(), stamp(time.Now()))
+		if err != nil {
+			return nil, invalidf("%s", err)
+		}
+		if target != "current" {
+			if err := st.record(plan.HistoryPlan); err != nil {
+				if errors.Is(err, ErrUncertainHistory) {
+					st.refreshHistory("")
+				}
+				return nil, err
+			}
+			st.compactDecision(nil)
+		}
+		snap := st.snapshot(owner.id)
+		snap.Draft = plan.Draft
+		st.publish(Event{Type: "context_stats", SessionID: owner.id, Data: snap},
+			Event{Type: "sync_session", SessionID: owner.id, Data: rewindSyncSnapshot(snap)},
+			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": snap.Targets}})
+		return plan.Draft, nil
+	})
+}
+
+type ForkResult struct {
+	Session Snapshot
+	Draft   string
+}
+
+type forkStager interface {
+	StageFork(context.Context, storage.ForkContent) (storage.ForkStage, error)
+}
+
+type forkSource struct {
+	plan     conversation.ForkPlan
+	metadata storage.Metadata
+	backend  Backend
+	media    map[string][]byte
+	wait     <-chan struct{}
+}
+
+func (s *Service) Fork(ctx context.Context, id, target string) (ForkResult, error) {
+	owner, err := s.hot(id)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	var source forkSource
+	for {
+		source, err = invoke(ctx, owner, func(st *state) (forkSource, error) { return st.forkSnapshot(ctx, target) })
+		if err != nil {
+			return ForkResult{}, err
+		}
+		if source.wait == nil {
+			break
+		}
+		select {
+		case <-source.wait:
+		case <-ctx.Done():
+			return ForkResult{}, ctx.Err()
+		}
+	}
+	return s.installFork(ctx, source)
+}
+
+func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, error) {
+	if err := ctx.Err(); err != nil {
+		return forkSource{}, err
+	}
+	if st.closing {
+		return forkSource{}, ErrClosed
+	}
+	if st.writeDone != nil {
+		return forkSource{wait: st.writeDone}, nil
+	}
+	m := st.managed
+	var scanErr error
+	plan, err := conversation.PlanFork(func(yield func(json.RawMessage) bool) error {
+		if m.log == nil {
+			return nil
+		}
+		scanErr = m.log.Scan(func(line json.RawMessage) bool {
+			return ctx.Err() == nil && yield(line)
+		})
+		if scanErr == nil {
+			scanErr = ctx.Err()
+		}
+		return scanErr
+	}, target, messageID)
+	if scanErr != nil {
+		return forkSource{}, scanErr
+	}
+	if err != nil {
+		return forkSource{}, fmt.Errorf("%w: %s", ErrNotFound, err)
+	}
+	binding := m.binding.execution(m)
+	meta := storage.Metadata{
+		Workspace: m.metadata.Workspace, ForkedFrom: ptr(m.id), TemplateName: ptr(m.binding.template.Name),
+		ModelID: nonempty(binding.Model.ID), ModelName: ptr(binding.Model.Name), ProviderName: ptr(binding.Model.ProviderName),
+		SystemPrompt: ptr(binding.System.Base), AppendSystemPrompt: nonempty(binding.System.Append), Tools: ptr(binding.Tools.Refs()),
+		Thinking: binding.Thinking, ReasoningEffort: binding.Effort, Yolo: ptr(binding.Yolo), MaxTurns: binding.MaxTurns,
+		LastInteraction: ptr(stamp(time.Now())),
+	}
+	objects := make(map[string][]byte, len(plan.MediaIDs))
+	for _, id := range plan.MediaIDs {
+		if err := ctx.Err(); err != nil {
+			return forkSource{}, err
+		}
+		data, err := m.store.ReadMedia(m.id, id)
+		if err != nil || len(data) == 0 {
+			m.service.options.Logger.Warn("Fork source media is unavailable", "session_id", m.id, "media_id", id, "error", err)
+			continue
+		}
+		objects[id] = data
+	}
+	return forkSource{plan: plan, metadata: meta, backend: m.store, media: objects}, nil
+}
+
+func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResult, error) {
+	store, ok := source.backend.(forkStager)
+	if !ok {
+		return ForkResult{}, fmt.Errorf("%w: backend %q cannot publish a fork", ErrUnsupported, source.backend.Name())
+	}
+	cfg, err := s.config()
+	if err != nil {
+		return ForkResult{}, err
+	}
+	binding, err := s.initialBinding(cfg, &source.metadata, nil, Override{}, true)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	// Python records the child's resolved tools by effective model name.
+	source.metadata.Tools = ptr(binding.tools.RefsByLLMName())
+	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}
+	nodes := make([]conversation.Node, 0, len(source.plan.Records))
+	for _, record := range source.plan.Records {
+		if err := ctx.Err(); err != nil {
+			return ForkResult{}, err
+		}
+		line, err := conversation.EncodeRecord(record)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		// The storage writer drops the line delimiter. EncodeRecord already
+		// compacts nested JSON, so decode the same bytes that will be hydrated.
+		encoded, err := conversation.ParseRecord(line)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		node, err := conversation.DecodeNode(encoded)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		content.Records = append(content.Records, line)
+		nodes = append(nodes, node)
+	}
+	id := generatedID()
+	reservation, err := s.reserveKey(ctx, reservationKey(id))
+	if err != nil {
+		return ForkResult{}, err
+	}
+	defer reservation.release()
+	if err := s.checkForkID(id, source.backend); err != nil {
+		return ForkResult{}, err
+	}
+	stage, err := store.StageFork(ctx, content)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	defer stage.Discard()
+
+	// An admitted fork may finish while Close waits for its reservation.
+	// Once published, its receipt comes from the prepared state, even if
+	// Close has already stopped admitting new hot owners.
+	chain := conversation.NewChain(nodes)
+	initial := state{inbox: newInbox(), chain: chain, managed: &managedSession{
+		service: s, store: source.backend, id: id, metadata: source.metadata,
+		materialized: true, binding: binding,
+	}}
+	created := initial.snapshot(id)
+	if s.isClosing() || s.root.Err() != nil {
+		return ForkResult{}, ErrClosed
+	}
+	log, err := stage.Publish(ctx, id)
+	if err != nil {
+		return ForkResult{}, err
+	}
+	if _, err := reservation.publish(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
+		// Close already owns teardown. The complete cold child is committed.
+		log.Seal()
+	}
+	if s.options.OnMaterialize != nil {
+		s.options.OnMaterialize(id, cloneMetadata(source.metadata))
+	}
+	s.notifyChange(id)
+	return ForkResult{Session: created, Draft: source.plan.Draft}, nil
+}
+
+// checkForkID runs with the canonical key reserved. The stage itself claims
+// the ID exclusively in its backend.
+func (s *Service) checkForkID(id string, target Backend) error {
+	collision := fmt.Errorf("publish fork %q: %w", id, fs.ErrExist)
+	if s.owner(id) != nil {
+		return collision
+	}
+	var other Backend = s.memory
+	if target == s.memory {
+		// Match live resolution when an inaccessible file root is a symlink loop.
+		other = s.options.File
+		if archive, ok := other.(fileArchive); ok {
+			key, err := archive.ResolveArchivedID(id)
+			if err != nil && !errors.Is(err, syscall.ELOOP) {
+				return err
+			}
+			if key != "" {
+				return collision
+			}
+		}
+	}
+	if other != nil {
+		key, err := other.ResolveID(id)
+		if err != nil && !errors.Is(err, syscall.ELOOP) {
+			return err
+		}
+		if key != "" {
+			return collision
+		}
+	}
+	return nil
+}

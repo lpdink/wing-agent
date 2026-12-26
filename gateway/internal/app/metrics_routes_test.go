@@ -1,0 +1,207 @@
+package app
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/observability"
+	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
+)
+
+func TestMetricsAndUsageRoutes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "core", "config.yaml")
+	gateway := &App{ctx: t.Context(), path: path, logger: slog.New(slog.DiscardHandler), version: "test"}
+	gateway.setSetup(nil)
+	observer := gateway.newMetrics(time.Now(), "revision", nil)
+	subscriberReads := 0
+	observer.eventSubscribers = func() int {
+		subscriberReads++
+		return 1
+	}
+	wire := httpapi.New(httpapi.Options{
+		Policy: func() httpapi.Policy { return gateway.state.Load().policy }, Register: observer.register,
+	})
+	call := func(path, key string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.RemoteAddr = "127.0.0.1:9040"
+		r.Header.Set("X-API-Key", key)
+		w := httptest.NewRecorder()
+		wire.ServeHTTP(w, r)
+		return w
+	}
+	w := call("/metrics", "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != metrics.ContentType ||
+		!strings.Contains(w.Body.String(), "wing_gateway_setup_mode 1\n") ||
+		!strings.Contains(w.Body.String(), "wing_event_bus_subscribers 1\n") || subscriberReads != 1 {
+		t.Fatalf("setup scrape returned %d: %s", w.Code, w.Body)
+	}
+	if got := call("/api/usage", ""); got.Code != 503 {
+		t.Fatalf("setup usage returned %d: %s", got.Code, got.Body)
+	}
+	cfg := metricsTestConfig(t, path, `,"gateway":{"auth":{"enabled":true,"keys":[{"key":"admin"},{"key":"tool","role":"tool_runtime"}]}}`)
+	gateway.state.Store(&state{config: cfg, policy: httpapi.Policy{AuthEnabled: true, Keys: []httpapi.APIKey{
+		{Key: "admin"}, {Key: "tool", Role: httpapi.RoleToolRuntime},
+	}}})
+	for _, item := range []struct {
+		path, key string
+		status    int
+	}{
+		{"/metrics", "", 401}, {"/metrics", "tool", 403}, {"/metrics", "admin", 200},
+		{"/api/usage?tree=no&limit=10&limit=2", "admin", 200},
+		{"/api/usage?tree=t", "admin", 400}, {"/api/usage?tree=bogus", "admin", 422},
+		{"/api/usage?limit=0", "admin", 422}, {"/api/usage?limit=201", "admin", 422},
+		{"/api/usage?limit=%2B1_0.000", "admin", 200}, {"/api/usage?limit=1.0_0", "admin", 422},
+		{"/api/usage?limit=200.000000000000000000001", "admin", 422},
+		{"/api/usage?group_by=", "admin", 400}, {"/api/usage?since=", "admin", 400},
+	} {
+		if got := call(item.path, item.key); got.Code != item.status {
+			t.Errorf("%s with key %q returned %d: %s", item.path, item.key, got.Code, got.Body)
+		}
+	}
+	for _, item := range []struct {
+		query  string
+		status int
+		detail string
+	}{
+		{"limit=1;2", 422, "Input should be a valid integer, unable to parse string as an integer"},
+		{"limit=1%3B2", 422, "Input should be a valid integer, unable to parse string as an integer"},
+		{"limit=%GG", 422, "Input should be a valid integer, unable to parse string as an integer"},
+		{"tree=broken&limit=0", 422, "Input should be a valid boolean, unable to interpret input; Input should be greater than or equal to 1"},
+		{"group_by=bad;tree=false", 400, "bad;tree=false"},
+	} {
+		response := call("/api/usage?"+item.query, "admin")
+		var body httpapi.Error
+		err := json.Unmarshal(response.Body.Bytes(), &body)
+		if response.Code != item.status || err != nil || !strings.Contains(body.Detail, item.detail) {
+			t.Errorf("query %q returned %d: %s (%v)", item.query, response.Code, response.Body, err)
+		}
+	}
+	cfg = metricsTestConfig(t, path, `,"gateway":{"metrics":{"enabled":false}}`)
+	gateway.state.Store(&state{config: cfg})
+	if got := call("/metrics", ""); got.Code != 404 || !strings.Contains(got.Body.String(), `"not_found"`) {
+		t.Fatalf("disabled scrape returned %d: %s", got.Code, got.Body)
+	}
+}
+
+func metricsTestConfig(t *testing.T, path, extra string) *settings.Config {
+	t.Helper()
+	var document map[string]any
+	if err := json.Unmarshal([]byte(validDocument+extra+`}`), &document); err != nil {
+		t.Fatal(err)
+	}
+	result, err := settings.NewStore(path).Save(document, nil)
+	if err != nil || !result.OK {
+		t.Fatalf("save config: %+v, %v", result, err)
+	}
+	return result.Config
+}
+
+func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
+	core := t.TempDir()
+	db, err := sqlite.Open(t.Context(), filepath.Join(core, "wing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	path := filepath.Join(core, "config.yaml")
+	gateway := &App{ctx: t.Context(), path: path, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), db: db}
+	gateway.state.Store(&state{config: metricsTestConfig(t, path, "")})
+	observer := gateway.newMetrics(time.Now(), "", nil)
+	publish := func(kind string, data any) {
+		observer.onEvent(session.Event{Type: kind, SessionID: "session-a", RequestID: "request-a", Data: data})
+	}
+	publish("user_message_accepted", session.Input{OriginSessionID: "parent-a"})
+	publish("llm_call_metrics", map[string]any{"provider": "demo", "model": "demo", "prompt_tokens": int64(1 << 53), "completion_tokens": 7})
+	publish("llm_call_metrics", map[string]any{"provider": "demo", "model": "retired", "prompt_tokens": 3})
+	publish("tool_call_result", map[string]any{"tool_name": "Bash", "tool_success": true, "duration_ms": 0})
+	publish("tool_call_result", map[string]any{"tool_name": "Bash"})
+	publish("turn_result", session.Result{Rounds: 2})
+	observer.onEvent(session.Event{Type: "compact_done", SessionID: "session-a", Data: map[string]any{
+		"original_tokens": json.Number("1" + strings.Repeat("0", 309)), "compressed_tokens": 7,
+	}})
+	err = db.WithConn(t.Context(), sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+		var original sql.NullInt64
+		var compressed int64
+		if err := queries.QueryRowContext(t.Context(), "SELECT original_tokens, compressed_tokens FROM audit_compaction").Scan(&original, &compressed); err != nil {
+			return err
+		}
+		if original.Valid || compressed != 7 {
+			t.Errorf("compaction audit tokens = (%+v, %d), want (NULL, 7)", original, compressed)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := httpapi.New(httpapi.Options{Register: observer.register})
+	out := httptest.NewRecorder()
+	wire.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/api/usage?group_by=session", nil))
+	var report observability.UsageReport
+	if err := json.Unmarshal(out.Body.Bytes(), &report); out.Code != 200 || err != nil {
+		t.Fatalf("usage returned %d: %s (%v)", out.Code, out.Body, err)
+	}
+	if got, want := report.Totals, (observability.Measures{Sessions: 1, UserMessages: 1, LLMCalls: 2, ToolCalls: 1, PromptTokens: (1 << 53) + 3, CompletionTokens: 7}); got != want {
+		t.Fatalf("totals = %+v, want %+v", got, want)
+	}
+	out = httptest.NewRecorder()
+	wire.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, row := range []string{
+		`wing_llm_tokens_total{provider="demo",model="demo",kind="prompt"} 9007199254740992`,
+		`wing_llm_calls_total{provider="demo",model="other"} 1`,
+		`wing_tool_calls_total{tool="Bash",outcome="not_executed"} 1`,
+		`wing_tool_calls_total{tool="Bash",outcome="ok"} 1`,
+		`wing_event_bus_events_total{type="turn_result"} 1`,
+	} {
+		if !strings.Contains(out.Body.String(), "\n"+row+"\n") {
+			t.Errorf("missing %s", row)
+		}
+	}
+}
+
+func TestMetricsRecordBackgroundJobCompletion(t *testing.T) {
+	gateway := &App{ctx: t.Context(), logger: slog.New(slog.DiscardHandler)}
+	observer := gateway.newMetrics(time.Now(), "", nil)
+	const job = "session-eviction"
+	started := time.Now().Add(-time.Second)
+	observer.observeBackgroundJob(t.Context(), job, started, nil)
+	first := backgroundSuccessSample(observer.registry.Render(metrics.Sources{}))
+	if first == "" {
+		t.Fatal("successful job did not publish its completion time")
+	}
+	observer.observeBackgroundJob(t.Context(), job, started, errors.New("scan failed"))
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	observer.observeBackgroundJob(canceled, job, started, nil)
+	scrape := observer.registry.Render(metrics.Sources{})
+	if got := backgroundSuccessSample(scrape); got != first {
+		t.Errorf("unsuccessful runs replaced completion reading %q with %q", first, got)
+	}
+	if !strings.Contains(scrape, `wing_background_job_failures_total{job="session-eviction"} 1`+"\n") ||
+		!strings.Contains(scrape, `wing_background_job_duration_seconds{job="session-eviction"} `) {
+		t.Errorf("job duration or failure count missing: %s", scrape)
+	}
+}
+
+func backgroundSuccessSample(scrape string) string {
+	const prefix = `wing_background_job_last_success_timestamp_seconds{job="session-eviction"} `
+	for line := range strings.SplitSeq(scrape, "\n") {
+		if value, ok := strings.CutPrefix(line, prefix); ok {
+			return value
+		}
+	}
+	return ""
+}
