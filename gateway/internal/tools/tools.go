@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ type Invocation struct {
 	MeasureBash            func(time.Duration) func()
 	BashCapture            *BashCaptureLimits
 	EmitDiff               func(Diff)
+	SetInterruptionHint    func(string)
 	Media                  MediaWriter
 	Images                 ImageCodec
 	Model                  string
@@ -139,6 +141,23 @@ func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Resul
 	binding, ok := s.byName[call.Name]
 	if !ok {
 		return Result{Output: Output{Content: fmt.Sprintf("Error: unknown tool: %s, or you don't have permission to use it.", call.Name)}}, nil
+	}
+	if binding.strictArgs != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(args, &fields); err != nil {
+			return Result{}, err
+		}
+		var unknown string
+		found := false
+		for name := range fields {
+			if !slices.Contains(binding.strictArgs, name) && (!found || name < unknown) {
+				unknown, found = name, true
+			}
+		}
+		if found {
+			text := fmt.Sprintf("Unknown argument %s for %s. Use only %s.", displayRepr(unknown), call.Name, strings.Join(binding.strictArgs, ", "))
+			return Result{Output: Output{Content: text}}, nil
+		}
 	}
 	started := time.Now()
 	out, err := binding.handler(ctx, inv, args)
