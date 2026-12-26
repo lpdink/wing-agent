@@ -12,6 +12,7 @@
 //!
 //! | wing 事件 | ACP 输出 |
 //! |-----------|----------|
+//! | `user_message_committed`（外部） | `UserMessageChunk(TextContent)` |
 //! | `text` | `AgentMessageChunk(TextContent)` |
 //! | `reasoning` | `AgentThoughtChunk(TextContent)` |
 //! | `tool_call_stream` | `ToolCall`（创建，status=pending；同 id 只创建一次） |
@@ -348,6 +349,7 @@ impl ToolCards {
 /// 不需要工具卡片记忆的事件映射。
 fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
     match event {
+        WingEvent::UserMessageCommitted { content, .. } => user_chunk(content),
         WingEvent::Text { content, .. } => text_update(content, false),
         WingEvent::Reasoning { content, .. } => text_update(content, true),
         WingEvent::SessionStateChanged {
@@ -363,11 +365,21 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
         other => {
             // 其余事件（delivered / notice / done / llm_call_metrics / compact_done / session_init / unknown …）
             // 不产生 ACP 帧。`session_state_changed{model}` **不在这里**映射：它是会话级事实、与在途 prompt
-            // 无关，而本函数只在轮次里被调用；模型变更的中继在 `super::model::relay_model_change`。
+            // 无关，模型变更的中继在 `session` 模块。
             tracing::debug!(event_type = other.event_type(), "acp: event not mapped");
             Vec::new()
         }
     }
+}
+
+/// user 消息 → `UserMessageChunk`（空内容不产帧，与实时文本映射同口径）。
+pub(super) fn user_chunk(content: &str) -> Vec<SessionUpdate> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
+        ContentBlock::from(content.to_string()),
+    ))]
 }
 
 /// 文本 / 思考分片 → `agent_message_chunk` / `agent_thought_chunk`。

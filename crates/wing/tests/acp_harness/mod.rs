@@ -349,6 +349,7 @@ pub fn sync_session(session_id: &str, messages: Value, events: Value) -> Value {
         session_id,
         json!({
             "type": "sync_session",
+            "agent": {"model_name":"echo-1"},
             "session_id": session_id,
             "status": "idle",
             "messages": messages,
