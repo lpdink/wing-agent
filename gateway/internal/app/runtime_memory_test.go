@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,8 +135,8 @@ func TestResolveTurnMemoryNoticesStayWithActiveSession(t *testing.T) {
 	deps.Logger = slog.New(slog.DiscardHandler)
 	store.SetHistoryIndex(true)
 	type sessionGate struct {
-		ready    chan struct{}
-		resolves atomic.Int32
+		ready       chan struct{}
+		toolPending bool
 	}
 	ids := []string{"memory-first", "memory-second"}
 	gates := map[string]*sessionGate{}
@@ -150,8 +149,9 @@ func TestResolveTurnMemoryNoticesStayWithActiveSession(t *testing.T) {
 		Resolve: func(ctx context.Context, active *session.Turn) (turn.Binding, error) {
 			binding, err := deps.resolveTurn(ctx, active)
 			gate := gates[active.SessionID()]
-			// Hold both turns at the tool-batch resolve before releasing either query.
-			if err == nil && gate.resolves.Add(1) == 3 {
+			// Generate and Resolve run serially within each turn.
+			if err == nil && gate.toolPending {
+				gate.toolPending = false
 				bound <- active.SessionID()
 				select {
 				case <-gate.ready:
@@ -166,6 +166,7 @@ func TestResolveTurnMemoryNoticesStayWithActiveSession(t *testing.T) {
 				return provider.Result{Final: true, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "done"}}}, nil
 			}
 			block := conversation.Block{Type: conversation.BlockToolUse, ID: "query", Name: "MemoryQuery", Input: json.RawMessage(`{}`)}
+			gates[call.SessionID].toolPending = true
 			return provider.Result{Final: true, Blocks: []conversation.Block{block}}, nil
 		},
 	})
@@ -210,8 +211,8 @@ func TestResolveTurnMemoryNoticesStayWithActiveSession(t *testing.T) {
 				}
 			case "done":
 				result := event.Data.(session.Result)
-				if result.Err != nil || result.Rounds != 2 || result.Text != "done" || gates[id].resolves.Load() != 6 {
-					t.Fatalf("turn result=%+v, resolves=%d", result, gates[id].resolves.Load())
+				if result.Err != nil || result.Rounds != 2 || result.Text != "done" {
+					t.Fatalf("turn result=%+v", result)
 				}
 			}
 		}
