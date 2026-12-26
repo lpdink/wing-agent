@@ -187,10 +187,10 @@ func (shutdownListSource) ListRows(context.Context) ([]httpapi.SessionListRow, e
 	return nil, nil
 }
 
-func (s shutdownListSource) ListRow(ctx context.Context, id string) (*httpapi.SessionListRow, error) {
+func (s shutdownListSource) ListChanges(ctx context.Context, ids []string) ([]*httpapi.SessionListRow, error) {
 	s.started <- ctx
 	<-s.release
-	return &httpapi.SessionListRow{ID: id}, nil
+	return []*httpapi.SessionListRow{{ID: ids[0]}}, nil
 }
 
 func TestShutdownJoinsCanceledListReadBeforeDrainingServices(t *testing.T) {

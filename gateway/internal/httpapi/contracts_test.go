@@ -136,7 +136,7 @@ type blockedListSource struct {
 func (b blockedListSource) ListRows(context.Context) ([]SessionListRow, error) {
 	return []SessionListRow{{ID: "s"}}, nil
 }
-func (b blockedListSource) ListRow(ctx context.Context, _ string) (*SessionListRow, error) {
+func (b blockedListSource) ListChanges(ctx context.Context, _ []string) ([]*SessionListRow, error) {
 	close(b.started)
 	<-ctx.Done()
 	b.finished <- ctx.Err()

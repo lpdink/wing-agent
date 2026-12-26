@@ -76,14 +76,9 @@ func TestListKeepsMemoryRowsWhenFileRootIsUnavailable(t *testing.T) {
 				if err != nil || len(rows) != 1 || rows[0].ID != "memory" || rows[0].Status != "idle" {
 					t.Fatalf("filter %+v: %#v, %v", filter, rows, err)
 				}
-				row, err := service.ReadListRow(ctx, "memory")
-				if err != nil || row == nil || !reflect.DeepEqual(*row, rows[0]) {
-					t.Fatalf("memory delta: %#v, %v", row, err)
-				}
-			}
-			for _, id := range []string{"file", "unknown"} {
-				if row, err := service.ReadListRow(ctx, id); err != nil || row != nil {
-					t.Fatalf("missing delta %q: %#v, %v", id, row, err)
+				delta, err := service.ReadListRows(ctx, []string{"file", "memory", "unknown"})
+				if err != nil || !reflect.DeepEqual(delta, []*Row{nil, &rows[0], nil}) {
+					t.Fatalf("unavailable root delta: %#v, %v", delta, err)
 				}
 			}
 			rows, err = service.List(ctx, ListFilter{Statuses: []string{"waiting"}})
@@ -112,12 +107,9 @@ func TestListDeltaUsesExactDirectoryKey(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].ID != alias || rows[0].Status != "inactive" {
 		t.Fatalf("full listing: %#v, %v", rows, err)
 	}
-	row, err := service.ReadListRow(ctx, alias)
-	if err != nil || row == nil || !reflect.DeepEqual(*row, rows[0]) {
-		t.Fatalf("stored key delta: %#v, %v", row, err)
-	}
-	if row, err := service.ReadListRow(ctx, draftID); err != nil || row != nil {
-		t.Fatalf("draft key delta: %#v, %v", row, err)
+	delta, err := service.ReadListRows(ctx, []string{alias, draftID})
+	if err != nil || !reflect.DeepEqual(delta, []*Row{&rows[0], nil}) {
+		t.Fatalf("exact key delta: %#v, %v", delta, err)
 	}
 	if rows, err := service.List(ctx, ListFilter{Statuses: []string{"idle"}}); err != nil || rows == nil || len(rows) != 0 {
 		t.Fatalf("active listing: %#v, %v", rows, err)
@@ -151,8 +143,8 @@ func TestListSortTimeMatchesSingleRows(t *testing.T) {
 		if row := rows[index]; row.ID != facts.id || row.SortTime != facts.key {
 			t.Fatalf("row %d: got %s (%v), want %s (%v)", index, row.ID, row.SortTime, facts.id, facts.key)
 		}
-		row, err := service.ReadListRow(ctx, facts.id)
-		if err != nil || row == nil || !reflect.DeepEqual(*row, rows[index]) {
+		row, err := service.ReadListRows(ctx, []string{facts.id})
+		if err != nil || !reflect.DeepEqual(row, []*Row{&rows[index]}) {
 			t.Fatalf("row %d: got %#v, want %#v, err %v", index, row, rows[index], err)
 		}
 	}
@@ -206,26 +198,21 @@ func TestListPreservesHealthyRowsAlongsideBadHistory(t *testing.T) {
 		if err != nil || len(rows) != 2 || rows[0].ID != "a-healthy" || rows[1].ID != "memory" {
 			t.Fatalf("filter %+v: %#v, %v", filter, rows, err)
 		}
-		for _, want := range rows {
-			got, err := service.ReadListRow(ctx, want.ID)
-			if err != nil || got == nil || !reflect.DeepEqual(*got, want) {
-				t.Fatalf("delta for %s: %#v, %v", want.ID, got, err)
-			}
+		delta, err := service.ReadListRows(ctx, []string{"memory", "z-loop", "a-healthy"})
+		if err != nil || !reflect.DeepEqual(delta, []*Row{&rows[1], nil, &rows[0]}) {
+			t.Fatalf("bad history delta: %#v, %v", delta, err)
 		}
-	}
-	if row, err := service.ReadListRow(ctx, "z-loop"); err != nil || row != nil {
-		t.Fatalf("bad delta: %#v, %v", row, err)
 	}
 }
 
 type trackedSummaryStore struct {
-	*storage.FileStore
-	reads int
+	Backend
+	reads [][]string
 }
 
 func (s *trackedSummaryStore) ReadSummaries(ctx context.Context, ids []string) ([]storage.Summary, error) {
-	s.reads++
-	return s.FileStore.ReadSummaries(ctx, ids)
+	s.reads = append(s.reads, ids)
+	return s.Backend.ReadSummaries(ctx, ids)
 }
 
 func TestListCancelledColdRequests(t *testing.T) {
@@ -238,7 +225,7 @@ func TestListCancelledColdRequests(t *testing.T) {
 	if err := store.SaveMetadata("cold", storage.Metadata{Tags: []string{"cold"}}); err != nil {
 		t.Fatal(err)
 	}
-	tracked := &trackedSummaryStore{FileStore: store}
+	tracked := &trackedSummaryStore{Backend: store}
 	cfg := serviceConfig(t)
 	service := NewService(ctx, Options{File: tracked, Config: func() *settings.Config { return cfg }})
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
@@ -246,11 +233,11 @@ func TestListCancelledColdRequests(t *testing.T) {
 	if rows, err := service.List(ctx, ListFilter{}); !errors.Is(err, context.Canceled) || rows != nil {
 		t.Fatalf("full list: %#v, %v", rows, err)
 	}
-	if row, err := service.ReadListRow(ctx, "cold"); !errors.Is(err, context.Canceled) || row != nil {
+	if row, err := service.ReadListRows(ctx, []string{"cold"}); !errors.Is(err, context.Canceled) || row != nil {
 		t.Fatalf("delta: %#v, %v", row, err)
 	}
-	if tracked.reads != 0 {
-		t.Fatalf("canceled reads called storage %d times", tracked.reads)
+	if len(tracked.reads) != 0 {
+		t.Fatalf("canceled reads called storage %d times", len(tracked.reads))
 	}
 }
 
@@ -272,7 +259,7 @@ func TestListReportsPermissionFailureOfAnExistingSummary(t *testing.T) {
 	if _, err := service.List(ctx, ListFilter{}); !errors.Is(err, ErrListUnavailable) || !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("list fault: %v", err)
 	}
-	if _, err := service.ReadListRow(ctx, id); !errors.Is(err, ErrListUnavailable) || !errors.Is(err, os.ErrPermission) {
+	if _, err := service.ReadListRows(ctx, []string{id}); !errors.Is(err, ErrListUnavailable) || !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("row fault: %v", err)
 	}
 	if err := os.Chmod(metadata, 0o600); err != nil {
@@ -280,5 +267,132 @@ func TestListReportsPermissionFailureOfAnExistingSummary(t *testing.T) {
 	}
 	if rows, err := service.List(ctx, ListFilter{}); err != nil || len(rows) != 1 || rows[0].ID != id {
 		t.Fatalf("list after restored permissions: %+v, %v", rows, err)
+	}
+}
+
+func TestListBatchSelectsEachBackendOnce(t *testing.T) {
+	store, err := storage.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := &trackedSummaryStore{Backend: store}
+	memory := &trackedSummaryStore{Backend: storage.NewMemory()}
+	if err := file.SaveMetadata("hidden", storage.Metadata{Tags: []string{"bad tag"}}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"z", "memory", "hidden", "file", "a", "bad/id"}
+	owners := []*Session{nil, {managed: &managedSession{store: memory}}, nil, {managed: &managedSession{store: file}}, nil, nil}
+	got, err := readListBatch(t.Context(), ids, owners, file, memory)
+	if err != nil || len(got) != 1 || got["hidden"] == nil {
+		t.Fatalf("batch: %+v, %v", got, err)
+	}
+	if !reflect.DeepEqual(file.reads, [][]string{{"z", "hidden", "file", "a"}}) ||
+		!reflect.DeepEqual(memory.reads, [][]string{{"z", "memory", "a"}}) {
+		t.Fatalf("file selections %v, memory selections %v", file.reads, memory.reads)
+	}
+}
+
+func TestListDeltaMixedOwnersAndHiddenRows(t *testing.T) {
+	ctx := testContext(t)
+	file, err := storage.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := coverageService(t, ctx, Options{File: archiveSummaryStore{file, file.ReadSummaries}})
+	for _, backend := range []string{"memory", "file"} {
+		if _, err := s.Create(ctx, CreateOptions{ID: &backend, Backend: &backend}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"memory", "file", "both", "fallback", "hidden"} {
+		if err := s.memory.SaveMetadata(id, storage.Metadata{SessionName: ptr("ram")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"memory", "both"} {
+		if err := file.SaveMetadata(id, storage.Metadata{SessionName: ptr("disk")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.SaveMetadata("hidden", storage.Metadata{Tags: []string{"bad tag"}}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"fallback", "hidden", "both", "memory", "file", "gone", "bad/id", "both"}
+	rows, err := s.ReadListRows(ctx, ids)
+	if err != nil || len(rows) != len(ids) {
+		t.Fatalf("delta: %+v, %v", rows, err)
+	}
+	for i, name := range []string{"ram", "", "disk", "ram", "", "", "", "disk"} {
+		row := rows[i]
+		if name == "" {
+			if row != nil {
+				t.Errorf("%s unexpectedly visible: %+v", ids[i], row)
+			}
+		} else if row == nil || row.ID != ids[i] || value(row.Name) != name || (row.Status == "idle") != (ids[i] == "memory") {
+			t.Errorf("slot %d: %+v, want %s from %s", i, row, ids[i], name)
+		}
+	}
+}
+
+func TestListDeltaNeedsConfigOnlyForSummaries(t *testing.T) {
+	store, err := storage.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := &trackedSummaryStore{Backend: store}
+	s := NewService(t.Context(), Options{File: file})
+	defer s.Close(t.Context())
+	if rows, err := s.ReadListRows(t.Context(), nil); err != nil || len(rows) != 0 || len(file.reads) != 0 {
+		t.Fatalf("empty batch: %v, %v, reads %v", rows, err, file.reads)
+	}
+	if rows, err := s.ReadListRows(t.Context(), []string{"gone"}); err != nil || len(rows) != 1 || rows[0] != nil {
+		t.Fatalf("deleted batch: %v, %v", rows, err)
+	}
+	if err := store.SaveMetadata("found", storage.Metadata{SessionName: ptr("disk")}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.ReadListRows(t.Context(), []string{"gone", "found"}); err == nil || rows != nil {
+		t.Fatalf("unconfigured batch: %v, %v", rows, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := serviceConfig(t)
+	s.options.Config = func() *settings.Config { cancel(); return cfg }
+	if rows, err := s.ReadListRows(ctx, []string{"found"}); !errors.Is(err, context.Canceled) || rows != nil {
+		t.Fatalf("canceled projection: %v, %v", rows, err)
+	}
+}
+
+func TestListDeltaRejectsFailedOrInvalidBatch(t *testing.T) {
+	fault := errors.New("read failure")
+	for _, tc := range []struct {
+		name string
+		rows []storage.Summary
+		err  error
+		want error
+	}{
+		{"failure", []storage.Summary{{ID: "a"}}, fault, fault},
+		{"unknown", []storage.Summary{{ID: "c"}}, nil, ErrListUnavailable},
+		{"duplicate", []storage.Summary{{ID: "a"}, {ID: "a"}}, nil, ErrListUnavailable},
+		{"canceled", nil, fault, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			store := &archiveSummaryStore{read: func(readCtx context.Context, ids []string) ([]storage.Summary, error) {
+				if readCtx != ctx || !reflect.DeepEqual(ids, []string{"a", "b"}) {
+					t.Fatalf("wrong context or selection: %v", ids)
+				}
+				if tc.want == context.Canceled {
+					cancel()
+				}
+				return tc.rows, tc.err
+			}}
+			s := coverageService(t, t.Context(), Options{File: store})
+			rows, err := s.ReadListRows(ctx, []string{"a", "b"})
+			if rows != nil || !errors.Is(err, tc.want) || tc.want != context.Canceled && !errors.Is(err, ErrListUnavailable) {
+				t.Fatalf("failed batch: %v, %v", rows, err)
+			}
+		})
 	}
 }

@@ -16,7 +16,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
-func serviceConfig(t *testing.T) *settings.Config {
+func serviceConfig(t testing.TB) *settings.Config {
 	t.Helper()
 	config, issues := settings.Validate(map[string]any{
 		"providers": []any{map[string]any{"name": "probe", "base_url": "http://127.0.0.1:9", "api_key": "test", "models": []any{map[string]any{"name": "model"}}}},

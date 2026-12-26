@@ -98,13 +98,18 @@ func sessionListError(err error) error {
 	return sessionError(err)
 }
 
-func (s *sessionTransport) ListRow(ctx context.Context, id string) (*httpapi.SessionListRow, error) {
-	row, err := s.service.ReadListRow(ctx, id)
-	if row == nil || err != nil {
+func (s *sessionTransport) ListChanges(ctx context.Context, ids []string) ([]*httpapi.SessionListRow, error) {
+	rows, err := s.service.ReadListRows(ctx, ids)
+	if err != nil {
 		return nil, err
 	}
-	result := watchRow(*row)
-	return &result, nil
+	out := make([]*httpapi.SessionListRow, len(rows))
+	for i, row := range rows {
+		if row != nil {
+			out[i] = new(watchRow(*row))
+		}
+	}
+	return out, nil
 }
 
 func watchRow(row session.Row) httpapi.SessionListRow {
