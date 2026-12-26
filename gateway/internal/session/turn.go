@@ -70,6 +70,13 @@ func (t *Turn) Steer(ctx context.Context) (bool, error) {
 		if len(st.inbox.preparing) != 0 || st.writing {
 			return nil, errCommitInFlight
 		}
+		// An interrupted turn stays active while new inputs queue for its successor.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := t.context.Err(); err != nil {
+			return nil, err
+		}
 		return st.inbox.beginBatch(), nil
 	})
 	if err != nil || len(batch) == 0 {
