@@ -89,13 +89,12 @@ class PatchResult:
 
 
 def _unquote(path: str) -> str:
-    """git 对含空格 / 非 ASCII 的路径输出 C 风格引号（``"b/a b.py"``、八进制转义的
-    UTF-8 字节）——剥引号并解码，否则路径对不上覆盖率产物、整个文件静默逃出门禁。"""
+    """解码 Git 路径的 C 风格引号和八进制 UTF-8 字节。"""
     if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
         raw = path[1:-1]
         try:
             return (
-                raw.encode("latin-1", "backslashreplace")
+                raw.encode("utf-8")
                 .decode("unicode_escape")
                 .encode("latin-1")
                 .decode("utf-8")
@@ -125,6 +124,7 @@ def _strip_prefix(target: str) -> str | None:
 def parse_diff(diff_text: str) -> DiffLines:
     """unified diff（``-U0``）→ 新增行号与删除行数。
 
+    Git 以 LF 分行，文件头路径之后可能附带分隔 TAB。
     hunk 状态机：``@@`` 进入 hunk；hunk 内只按 ``+`` / ``-`` / ``\\`` /
     上下文识别——以 ``++`` / ``--`` 开头的**内容行**（如新增一行 ``++ b/x``
     在 diff 里就是 ``+++ b/x``）因此不会被误当成 ``+++`` 文件头。
@@ -138,7 +138,7 @@ def parse_diff(diff_text: str) -> DiffLines:
     del_path: str | None = None
     cursor: int | None = None
     in_hunk = False
-    for raw in diff_text.splitlines():
+    for raw in diff_text.split("\n"):
         if raw.startswith("@@"):
             matched = _HUNK.match(raw)
             if matched:
@@ -161,9 +161,9 @@ def parse_diff(diff_text: str) -> DiffLines:
                 in_hunk = False  # hunk 结束：后续是文件级元数据
             continue
         if raw.startswith("+++ "):
-            add_path = _strip_prefix(_unquote(raw[4:]))
+            add_path = _strip_prefix(_unquote(raw[4:].removesuffix("\t")))
         elif raw.startswith("--- "):
-            del_path = _strip_prefix(_unquote(raw[4:]))
+            del_path = _strip_prefix(_unquote(raw[4:].removesuffix("\t")))
     return diff
 
 
@@ -337,9 +337,8 @@ def _git(root: Path, *args: str) -> str:
         ["git", "-C", str(root), *args],
         check=True,
         capture_output=True,
-        text=True,
     )
-    return proc.stdout
+    return proc.stdout.decode("utf-8")
 
 
 def merge_base(root: Path, base: str) -> str:
@@ -357,8 +356,10 @@ def repo_root() -> Path:
     try:
         return Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip() or str(error)
-        raise SystemExit(f"patch-coverage: not inside a git repository ({detail})")
+        detail = (error.stderr or b"").decode(errors="replace").strip()
+        raise SystemExit(
+            f"patch-coverage: not inside a git repository ({detail or error})"
+        )
 
 
 def run_gate(
@@ -378,8 +379,10 @@ def run_gate(
         mb, diff = diff_lines(root, base)
         result.merge_base = mb
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or "").strip() or str(error)
-        raise SystemExit(f"patch-coverage: cannot resolve base {base!r}: {detail}")
+        detail = (error.stderr or b"").decode(errors="replace").strip()
+        raise SystemExit(
+            f"patch-coverage: cannot resolve base {base!r}: {detail or error}"
+        )
 
     if lang == "go":
         from patch_coverage_go import changed_line_counts
@@ -769,17 +772,23 @@ def _run_selftest() -> int:
         _git(repo, "init", "-q")
         _git(repo, "config", "user.email", "selftest@invalid")
         _git(repo, "config", "user.name", "selftest")
-        module = repo / "x.py"
+        module = repo / " 文\t.py "
         module.write_text("a = 1\nb = 2\n", encoding="utf-8")
-        _git(repo, "add", "x.py")
+        _git(repo, "add", module.name)
         _git(repo, "commit", "-q", "-m", "base")
-        module.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
-        _git(repo, "add", "x.py")
+        module.write_text("a = 1\nb = 2  # changed comment\nc = 3\n", encoding="utf-8")
+        _git(repo, "add", module.name)
         _git(repo, "commit", "-q", "-m", "change")
+        _, parsed = diff_lines(repo, "HEAD~1")
+        check(
+            "git e2e: 两侧文件头保留路径空白和转义",
+            parsed == DiffLines({module.name: {2, 3}}, {module.name: 1}),
+            repr(parsed),
+        )
         coverage_file = repo / "cov.json"
         coverage_file.write_text(
             json.dumps(
-                {"files": {"x.py": {"executed_lines": [3], "missing_lines": []}}}
+                {"files": {module.name: {"executed_lines": [3], "missing_lines": []}}}
             ),
             encoding="utf-8",
         )

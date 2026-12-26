@@ -167,7 +167,7 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
     _write(
         module,
         {
-            "branch.go": """
+            "branch space.go": """
             package patchgate
             func branch(flag bool) int { if flag { return 1 }; return 2 }
         """,
@@ -177,7 +177,7 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
             func TestBranch(t *testing.T) { if branch(false) != 2 { t.Fatal("wrong branch") } }
         """,
             "untested/worker.go": """
-            package untested
+            package untested // Unicode separator\u2028stays in the same Git line
             func Work() int {
                 n := 3 // code on a line with a comment
                 // comment inside an uncovered block
@@ -187,7 +187,7 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
             }
         """,
             "literal/literal.go": """
-            package literal
+            package literal // bare CR\rstays in the same Git line
             var Value = func() int { return 10 }()
         """,
         },
@@ -200,11 +200,11 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
         repo,
         profile,
         base,
-        "missed same-line block and a package without tests",
+        "uncovered lines after space, Unicode separator and bare CR",
         status=1,
     )
     assert result["files"] == [
-        {"path": "gateway/branch.go", "covered": 0, "total": 1, "missing": [2]},
+        {"path": "gateway/branch space.go", "covered": 0, "total": 1, "missing": [2]},
         {
             "path": "gateway/literal/literal.go",
             "covered": 0,
@@ -222,7 +222,9 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
 
     worker_path = f"{_MODULE}/untested/worker.go:"
     branch_rows = [
-        line for line in text.splitlines() if line.startswith(f"{_MODULE}/branch.go:")
+        line
+        for line in text.splitlines()
+        if line.startswith(f"{_MODULE}/branch space.go:")
     ]
     assert {line.rsplit(" ", 1)[-1] for line in branch_rows} == {"0", "1"}, branch_rows
     branch_line = branch_rows[0]
@@ -238,9 +240,9 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
         (
             "one block missing",
             text.replace(branch_line + "\n", "", 1),
-            "branch.go: missing",
+            "branch space.go: missing",
         ),
-        ("header only", "mode: set\n", "branch.go: missing"),
+        ("header only", "mode: set\n", "branch space.go: missing"),
         (
             "unmapped source",
             text.replace(worker_path, f"{_MODULE}/other/worker.go:"),

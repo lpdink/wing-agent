@@ -154,9 +154,7 @@ for i in "${!LABELS[@]}"; do
       go_out=${go_out//\"/\\\"}
       go_out=${go_out//\`/\\\`}
       go_out=${go_out//\$/\\\$\$}
-      # Use make's target boundary even if a probe never reaches pytest.
-      cmd=(env LANGUAGE=C make -k -j1 --debug=b "$target" test-probe-go
-           "GO_OUT=$go_out" GO_PROBE_STRICT=1)
+      cmd=(make -k -j1 "$target" test-probe-go "GO_OUT=$go_out" GO_PROBE_STRICT=1)
       ;;
     go)
       if [ "$MODE" = "test" ]; then
@@ -214,9 +212,8 @@ done
 # ── 从日志里提取一句统计 ─────────────────────────────────────
 probe_stats() {
   awk '
-    /^[[:space:]]*Must remake target .test-probe.\.$/ { backend = "Python" }
-    /^[[:space:]]*Must remake target .test-probe-go.\.$/ { backend = "Go" }
-    /^[[:space:]]*(Successfully remade|Failed to remake) target file .test-probe(-go)?.\.$/ { backend = "" }
+    $0 == "[wing-probe] Python" { backend = "Python" }
+    $0 == "[wing-probe] Go" { backend = "Go" }
     backend && /^=* *(no tests ran|[0-9]+ (passed|failed|skipped|deselected|xfailed|xpassed|error|warning))/ {
       line = $0
       sub(/^=* */, "", line)
