@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, develop-v2]
   pull_request:
-    branches: [develop]
-    types: [opened, reopened, synchronize]
+    branches: [develop, develop-v2]
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
     inputs:
       ref:
@@ -161,11 +161,8 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Cargo fmt check
-        run: cargo fmt --check
-
-      - name: Cargo clippy
-        run: cargo clippy -- -D warnings
+      - name: Cargo fmt and clippy (all targets)
+        run: make check-rust
 
       # 与本地默认命令不同：这里必须用插桩构建，覆盖率产物供增量门禁与评论复用。
       # 插桩构建落在 target/llvm-cov-target/（独立于普通构建产物，互不失效）。
@@ -195,6 +192,107 @@ jobs:
             coverage-rust.json
             patch-rust.json
           if-no-files-found: warn
+          retention-days: 14
+
+  go-check:
+    name: Go Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Prepare Go test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep build-essential
+          echo "WING_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          go -C gateway mod download
+          git diff --exit-code -- gateway/go.mod gateway/go.sum
+
+      - name: Go format, module verification, vet and staticcheck
+        run: make check-go
+
+      - name: Go patch coverage selftest
+        run: python3 scripts/ci/patch_coverage.py --selftest-go
+
+      - name: Go unit tests with coverage
+        id: go_unit
+        run: make test-go-cov GO_TEST_ARGS=-count=1
+
+      - name: Go race detector
+        run: make test-go-race GO_TEST_ARGS=-count=1
+
+      - name: Patch coverage gate (Go)
+        if: always() && github.event_name == 'pull_request' && steps.go_unit.outcome != 'skipped'
+        env:
+          PATCH_BASE: origin/${{ github.base_ref }}
+        run: make patch-cov-go
+
+      # 保持独立于 coverage-report 下载的 coverage-*，便于核对失败的门禁。
+      - name: Upload Go coverage profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: target/go/coverage-go.out
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Go patch coverage
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-patch
+          path: target/go/patch-go.json
+          if-no-files-found: error
+          retention-days: 14
+
+  go-probe-check:
+    name: Go Probe Check
+    runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv sync --locked --no-install-package wing-cli
+          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
+      - name: Go probe scenarios with execution verification
+        run: make test-probe-go GO_PROBE_STRICT=1
+
+      - name: Upload Go probe execution report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-probe-execution
+          path: target/go/probe-go-execution.json
+          if-no-files-found: error
           retention-days: 14
 
   # ── Coverage: 把两个 job 的覆盖率产物汇成一条 sticky comment ──
