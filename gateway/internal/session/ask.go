@@ -24,7 +24,9 @@ type Answer struct {
 	Question Question
 	State    string
 	Text     *string
-	Input    *Input
+	// Input is present only for an accepted directed reply, including a caller's cancel token.
+	// Wire projects the settlement without the ingress audit metadata.
+	Input *Input
 }
 
 type pendingQuestion struct {

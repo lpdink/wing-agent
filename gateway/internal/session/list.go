@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -203,8 +202,9 @@ func readListSummaries(ctx context.Context, backend Backend, ids []string) ([]st
 }
 
 func listPathUnavailable(backend Backend, err error) bool {
-	return backend.Durable() && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) ||
-		errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP))
+	return backend.Durable() && !errors.Is(err, storage.ErrSessionSummaryRead) &&
+		(errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) ||
+			errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP))
 }
 
 func listRow(ctx context.Context, config *settings.Config, summary storage.Summary, owner *Session) (*Row, error) {
@@ -249,19 +249,15 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 		CreatedAt: createdAt, LastInteraction: meta.LastInteraction, LastTurnEnd: meta.LastTurnEnd, LastTurnSubtype: meta.LastTurnSubtype,
 		Status: status, Tags: tags, TagMeta: cleanTagMeta(meta.TagMeta, tags), ModelID: nonempty(model.ID),
 		ModelName: model.Name, ProviderName: model.ProviderName,
-		DisplayName: ModelDisplayName(config, model.ProviderName, model.Name),
+		DisplayName: modelDisplayName(config, model.ProviderName, model.Name),
 		SortTime:    sessionSortTime(summary.ID, meta.LastInteraction, createdAt),
 	}, nil
 }
 
-// ModelDisplayName resolves the current display declaration for a bound call name.
-func ModelDisplayName(config *settings.Config, providerName, modelName string) *string {
+func modelDisplayName(config *settings.Config, providerName, modelName string) *string {
 	provider, _ := config.LookupProvider(providerName)
 	spec, _ := provider.LookupModel(modelName)
-	if strings.TrimSpace(value(spec.DisplayName)) == "" {
-		return nil
-	}
-	return spec.DisplayName
+	return spec.VisibleDisplayName()
 }
 
 func sessionSortTime(id string, interaction, createdAt *string) float64 {

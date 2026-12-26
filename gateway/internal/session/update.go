@@ -65,8 +65,12 @@ func (s *Service) validateUpdate(cfg *settings.Config, update *UpdateOptions) er
 		}
 	}
 	if update.Agent != nil {
-		if _, ok := cfg.LookupAgent(*update.Agent); !ok {
+		template, ok := cfg.LookupAgent(*update.Agent)
+		if !ok {
 			return fmt.Errorf("%w: template %q not found", ErrNotFound, *update.Agent)
+		}
+		if err := s.validateTemplateTools(template); err != nil {
+			return err
 		}
 	}
 	if update.ModelID != nil {
@@ -206,7 +210,7 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	}
 	fields := map[string]any{}
 	if update.ModelID != nil || update.Agent != nil {
-		fields["model"], fields["model_id"], fields["provider_name"], fields["model_display_name"] = b.model.Name, nonempty(b.model.ID), b.model.ProviderName, b.model.Spec.DisplayName
+		fields["model"], fields["model_id"], fields["provider_name"], fields["model_display_name"] = b.model.Name, nonempty(b.model.ID), b.model.ProviderName, b.model.Spec.VisibleDisplayName()
 	}
 	snapshot := st.snapshot(m.id)
 	if update.Thinking != nil || update.Agent != nil {

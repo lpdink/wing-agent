@@ -305,7 +305,7 @@ func (s *sessionTransport) listArchived(w http.ResponseWriter, r *http.Request) 
 		var displayName *string
 		if row.ModelID != nil {
 			if ref, found := config.LookupModel(*row.ModelID); found {
-				displayName = ref.Spec.DisplayName
+				displayName = ref.Spec.VisibleDisplayName()
 			}
 		}
 		result = append(result, archivedRow{

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -81,19 +80,19 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	if meta.Workspace != nil && !utf8.ValidString(*meta.Workspace) {
 		return binding{}, invalidf("workspace must be UTF-8 encodable")
 	}
-	template := cfg.DefaultAgent()
 	if restore {
 		templateName = meta.TemplateName
 	}
-	if templateName != nil {
-		if selected, ok := cfg.LookupAgent(*templateName); ok {
-			template = selected
-		} else if !restore {
-			names := make([]string, 0)
-			for _, agent := range cfg.Values().Agents {
-				names = append(names, fmt.Sprintf("'%s'", agent.Name))
-			}
-			return binding{}, invalidf("Agent 模板 '%s' 不存在。可用模板: [%s]", *templateName, strings.Join(names, ", "))
+	template, err := cfg.RequireAgent(templateName)
+	if err != nil {
+		if !restore {
+			return binding{}, invalidf("%s", err)
+		}
+		template = cfg.DefaultAgent()
+	}
+	if !restore && override.Tools != nil {
+		if err := s.validateTemplateTools(template); err != nil {
+			return binding{}, err
 		}
 	}
 	meta.TemplateName = ptr(template.Name)
@@ -123,7 +122,18 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	return b, nil
 }
 
+func (s *Service) validateTemplateTools(template settings.AgentConfig) error {
+	bindings, _ := s.options.Tools.ResolveRefs(template.Tools)
+	if _, err := tools.Bind(bindings); err != nil {
+		return invalidf("%s", err)
+	}
+	return nil
+}
+
 func (b *binding) loadResources(workspace string) {
+	if workspace != "" {
+		workspace = b.workspace
+	}
 	b.resources, _ = conversation.LoadResources(conversation.ResourcePatterns{
 		Workspace: workspace, Rules: b.template.Rules, Skills: b.template.Skills,
 	})
@@ -255,17 +265,16 @@ func (b binding) execution(m *managedSession) Execution {
 	effectiveThinking := true
 	effort := copyPtr(m.metadata.ReasoningEffort)
 	providerURL := ""
+	model := b.model
+	model.Spec.DisplayName = nil
 	if cfg, err := m.service.config(); err == nil {
-		if provider, ok := cfg.LookupProvider(b.model.ProviderName); ok {
-			providerURL = provider.BaseURL
+		if provider, ok := cfg.LookupProvider(model.ProviderName); ok {
+			spec, _ := provider.LookupModel(model.Name)
+			model.Spec.DisplayName = spec.VisibleDisplayName()
+			providerURL = provider.APIURL()
+			effectiveThinking = provider.ConfiguredThinking()
 			if effort == nil {
 				effort = provider.ReasoningEffort
-			}
-			if provider.Protocol == "anthropic" {
-				options, _ := provider.ExtraBody["thinking"].(map[string]any)
-				effectiveThinking = options["type"] == "enabled"
-			} else if enabled, ok := provider.ExtraBody["enable_thinking"].(bool); ok {
-				effectiveThinking = enabled
 			}
 		}
 	}
@@ -286,7 +295,7 @@ func (b binding) execution(m *managedSession) Execution {
 		workDir = b.workspace
 	}
 	return Execution{
-		Model: b.model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
+		Model: model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
 		Tools: b.tools, Declarations: b.declarations.Tools(), Workspace: b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
 		Effort: copyPtr(m.metadata.ReasoningEffort), Yolo: b.yolo, MaxTurns: copyPtr(maxTurns), Steer: b.steer,
 		Media: MediaAccess{store: m.store, id: m.id}, Limits: copyPtr(b.limits),
@@ -486,35 +495,5 @@ func cloneMetadata(meta storage.Metadata) storage.Metadata {
 // skillsInfo renders the loaded resource snapshot, using the patterns bound
 // when this agent was installed and any resources loaded since then.
 func (b binding) skillsInfo() string {
-	var lines []string
-	if len(b.template.Skills) > 0 {
-		lines = append(lines, "📚 Skills patterns:")
-		for _, pattern := range b.template.Skills {
-			lines = append(lines, "  - "+pattern)
-		}
-		lines = append(lines, "")
-	}
-	if len(b.resources.Skills) == 0 {
-		lines = append(lines, "暂无已加载的 Skills")
-	} else {
-		lines = append(lines, "已加载的 Skills:")
-		for _, skill := range b.resources.Skills {
-			lines = append(lines, "  "+skill.Name+": "+skill.Description)
-		}
-	}
-	if len(b.template.Rules) > 0 {
-		lines = append(lines, "", "Rules patterns:")
-		for _, pattern := range b.template.Rules {
-			lines = append(lines, "  - "+pattern)
-		}
-		if len(b.resources.Rules) == 0 {
-			lines = append(lines, "暂无已加载的 Rules 文件")
-		} else {
-			lines = append(lines, "已加载的 Rules 文件:")
-			for _, rule := range b.resources.Rules {
-				lines = append(lines, "  "+rule.Source.Path)
-			}
-		}
-	}
-	return strings.Join(lines, "\n")
+	return b.resources.Info(conversation.ResourcePatterns{Rules: b.template.Rules, Skills: b.template.Skills})
 }
