@@ -105,7 +105,7 @@ struct State {
     glob_gate: Mutex<Option<(tokio::sync::mpsc::Sender<()>, CancellationToken)>>,
     cleanup: super::drain::Cleanup,
     #[cfg(test)]
-    cleanup_gate: Mutex<Option<CancellationToken>>,
+    cleanup_gate: Mutex<Option<process::CleanupGate>>,
     files: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     todos: Mutex<todo::Sessions>,
 }

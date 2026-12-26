@@ -32,6 +32,12 @@ pub(super) struct SpawnGate {
     pub(super) pid: oneshot::Sender<i32>,
 }
 
+#[cfg(test)]
+pub(super) struct CleanupGate {
+    pub(super) ready: oneshot::Sender<()>,
+    pub(super) release: CancellationToken,
+}
+
 type Settlement = Result<(End, ExitStatus)>;
 type Launch = io::Result<Settlement>;
 
@@ -109,7 +115,10 @@ impl Process {
         owner: uuid::Uuid,
     ) -> Result<(End, ExitStatus)> {
         #[cfg(test)]
-        let gate = state.cleanup_gate.lock().unwrap().clone();
+        let gate = state.cleanup_gate.lock().unwrap().take().map(|gate| {
+            let _ = gate.ready.send(());
+            gate.release
+        });
         let end = tokio::select! {
             biased;
             _ = cancel.cancelled() => Ok(End::Cancelled),

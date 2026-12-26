@@ -3065,7 +3065,11 @@ async fn bash_drain_retains_the_group_across_failed_cleanup() {
     let rig = Rig::new(json!({}), Ports::default());
     let resume = CancellationToken::new();
     let _resume_on_drop = resume.clone().drop_guard();
-    *rig.tools.state.cleanup_gate.lock().unwrap() = Some(resume.clone());
+    let (ready, installed) = oneshot::channel();
+    *rig.tools.state.cleanup_gate.lock().unwrap() = Some(super::process::CleanupGate {
+        ready,
+        release: resume.clone(),
+    });
     let cancel = CancellationToken::new();
     let call = rig
         .launch(
@@ -3073,12 +3077,25 @@ async fn bash_drain_retains_the_group_across_failed_cleanup() {
             cancel.clone(),
         )
         .await;
-    let ids = pids(&rig).await;
+    // The shell can write its PIDs before the process owner receives the launch result.
+    let (ids, installed) =
+        tokio::join!(pids(&rig), time::timeout(Duration::from_secs(2), installed));
+    installed.unwrap().unwrap();
+    assert!(
+        ids.iter()
+            .all(|&pid| unsafe { libc::getpgid(pid) } == ids[0])
+    );
     cancel.cancel();
     let reported = time::timeout(Duration::from_secs(2), rig.tools.wait_for_pending_cleanup())
         .await
         .unwrap();
     assert_eq!(reported.kind, ErrorKind::Unavailable);
+    assert!(
+        reported
+            .detail
+            .contains("subprocess cleanup temporarily blocked"),
+        "{reported}"
+    );
     assert!(
         !call.is_finished(),
         "invocation released ownership before its process group settled"
@@ -3088,22 +3105,13 @@ async fn bash_drain_retains_the_group_across_failed_cleanup() {
         .unwrap()
         .unwrap_err();
     assert_eq!(pending.kind, ErrorKind::Unavailable);
-    assert!(
-        pending
-            .detail
-            .contains("subprocess cleanup temporarily blocked")
-    );
+    assert_eq!(pending.detail, reported.detail);
     assert!(ids.iter().copied().all(running));
 
     resume.cancel();
     let warning = time::timeout(Duration::from_secs(3), async {
-        loop {
-            match rig.tools.drain().await {
-                Ok(warning) => break warning.unwrap(),
-                Err(error) => assert_eq!(error.kind, ErrorKind::Unavailable),
-            }
-            time::sleep(Duration::from_millis(20)).await;
-        }
+        rig.tools.state.tasks.wait().await;
+        rig.tools.drain().await.unwrap().unwrap()
     })
     .await
     .unwrap();
@@ -3113,7 +3121,12 @@ async fn bash_drain_retains_the_group_across_failed_cleanup() {
             .detail
             .contains("subprocess cleanup temporarily blocked")
     );
-    expect_error(call.await.unwrap(), ErrorKind::Internal);
+    let error = expect_error(call.await.unwrap(), ErrorKind::Internal);
+    assert!(
+        error
+            .detail
+            .contains("subprocess cleanup temporarily blocked")
+    );
     reclaimed(ids, &rig).await;
 }
 
