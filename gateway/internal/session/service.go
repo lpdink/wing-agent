@@ -36,7 +36,8 @@ type Backend interface {
 	OpenLog(string) (storage.MessageLog, error)
 	LoadMetadata(string) (*storage.Metadata, error)
 	SaveMetadata(string, storage.Metadata) error
-	ListSummaries() ([]storage.Summary, error)
+	// A nil selection reads the full snapshot; otherwise only exact keys qualify.
+	ReadSummaries(context.Context, []string) ([]storage.Summary, error)
 	IsListedSession(string) (bool, error)
 	WriteMedia(string, string, []byte) error
 	ReadMedia(string, string) ([]byte, error)
