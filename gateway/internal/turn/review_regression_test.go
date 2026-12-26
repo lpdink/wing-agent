@@ -79,7 +79,7 @@ func TestTransportRetryNoticePreservesInterruptiblePartial(t *testing.T) {
 	}
 	awaitEvent(t, ctx, events, "notice")
 	var snapshot session.Snapshot
-	if err := s.Attach(ctx, "late", func(state session.Snapshot) bool {
+	if err := s.Attach(ctx, "late", true, func(state session.Snapshot) bool {
 		snapshot = state
 		return true
 	}, func(...session.Event) bool { return true }); err != nil {

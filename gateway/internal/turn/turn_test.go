@@ -47,7 +47,7 @@ func localSessionWithJournal(t *testing.T, run session.RunTurn, history []conver
 		}
 	})
 	events := make(chan session.Event, 128)
-	if err := s.Attach(ctx, "test", func(session.Snapshot) bool { return true }, func(batch ...session.Event) bool {
+	if err := s.Attach(ctx, "test", true, func(session.Snapshot) bool { return true }, func(batch ...session.Event) bool {
 		for _, event := range batch {
 			select {
 			case events <- event:

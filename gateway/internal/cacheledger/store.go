@@ -2,6 +2,8 @@ package cacheledger
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
@@ -14,12 +16,25 @@ type record struct {
 	Fork           *ForkRow
 }
 
+func headFingerprint(ctx context.Context, q *sqlite.Queries, id string) (string, error) {
+	var fingerprint string
+	err := q.QueryRowContext(ctx, `SELECT fp FROM cache_head WHERE session_id = ?`, id).Scan(&fingerprint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return fingerprint, err
+}
+
 func recent(ctx context.Context, q *sqlite.Queries, id string) ([]record, error) {
 	rows, err := q.QueryContext(ctx, `
 SELECT ts, fp, purpose, model, prompt, cached, expected, ref_fp, verdict, segment_count, ts_ms,
     fork_kind, fork_index, fork_label, fork_segments_affected, fork_tokens_lost,
     fork_sha_before, fork_sha_after, fork_ref_ts, fork_src_path, fork_src_mtime, fork_src_size
-FROM cache_call WHERE session_id = ? ORDER BY id DESC LIMIT ?`, id, MaxCalls)
+FROM cache_call WHERE session_id = ?1 AND (
+    id >= COALESCE((SELECT id FROM cache_call WHERE session_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2), 0)
+    OR id = (SELECT id FROM cache_call WHERE session_id = ?1 AND purpose NOT LIKE 'aside:%'
+        AND fp = (SELECT fp FROM cache_head WHERE session_id = ?1) ORDER BY id DESC LIMIT 1)
+) ORDER BY id DESC`, id, MaxCalls-1)
 	if err != nil {
 		return nil, err
 	}
@@ -95,6 +110,9 @@ func trimCalls(ctx context.Context, q *sqlite.Queries, id string) error {
 	_, err := q.ExecContext(ctx, `
 DELETE FROM cache_call WHERE session_id = ?1 AND id <= (
     SELECT id FROM cache_call WHERE session_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2
+) AND id NOT IN (
+    SELECT id FROM cache_call WHERE session_id = ?1 AND purpose NOT LIKE 'aside:%'
+        AND fp = (SELECT fp FROM cache_head WHERE session_id = ?1) ORDER BY id DESC LIMIT 1
 )`, id, MaxCalls)
 	return err
 }

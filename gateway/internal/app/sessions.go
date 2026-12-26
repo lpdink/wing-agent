@@ -97,7 +97,7 @@ func (s *sessionTransport) register(router *httpapi.Router) {
 		ForkSession: http.HandlerFunc(s.fork), RewindSession: http.HandlerFunc(s.rewind),
 		SessionBranches: http.HandlerFunc(s.branches), ReleaseSession: http.HandlerFunc(s.release),
 		TagSession: http.HandlerFunc(s.tag), UpdateSession: http.HandlerFunc(s.update),
-		CompactSession: http.HandlerFunc(s.compact),
+		CompactSession: http.HandlerFunc(s.compact), AsideSession: http.HandlerFunc(s.aside),
 	})
 }
 
@@ -282,7 +282,7 @@ func sessionError(err error) error {
 		return &httpapi.Error{Status: 404, Code: "session_archived", Detail: detail}
 	case errors.Is(err, session.ErrNotFound):
 		return &httpapi.Error{Status: 404, Detail: "session not found"}
-	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrUncertainHistory):
+	case errors.Is(err, session.ErrBusy), errors.Is(err, session.ErrUncertainHistory), errors.Is(err, session.ErrAsideInterrupted):
 		return &httpapi.Error{Status: 409, Code: "conflict", Detail: err.Error()}
 	case errors.Is(err, session.ErrInvalidInput), errors.Is(err, session.ErrEmptyInput),
 		errors.Is(err, session.ErrInactiveAsk), errors.Is(err, session.ErrUnsupported), errors.Is(err, session.ErrDuplicateRequest):

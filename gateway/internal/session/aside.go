@@ -1,0 +1,179 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+)
+
+var ErrAsideInterrupted = errors.New("aside interrupted")
+
+// AsideRequest is a frozen input to one read-only model call.
+type AsideRequest struct {
+	SessionID string
+	Purpose   string
+	Tail      conversation.Message
+	Execution Execution
+	History   []conversation.Message
+}
+
+type AsideResult struct {
+	Content       string
+	Reasoning     string
+	StopReason    *string
+	ToolsIgnored  []string
+	ToolAttempted bool
+	Usage         conversation.Usage
+	CacheExpected *int64
+	CacheVerdict  string
+	DurationMS    int64
+	Model         string
+}
+
+type RunAside func(context.Context, AsideRequest, func(kind, text string)) (AsideResult, error)
+
+type asideFlight struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// Aside runs on the caller's stack. The owner freezes the request and settles
+// its events, while the model call and diagnostic accounting run outside it.
+func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail conversation.Message) (AsideResult, error) {
+	if !requestIDPattern.MatchString(requestID) {
+		return AsideResult{}, invalidf("request_id must be 1–64 ASCII letters, digits, underscores or hyphens")
+	}
+	if tail.Role != conversation.RoleUser {
+		return AsideResult{}, invalidf("aside tail must be a user message")
+	}
+	if s.options.RunAside == nil {
+		return AsideResult{}, ErrUnsupported
+	}
+	owner, err := s.ensure(ctx, id)
+	if err != nil {
+		return AsideResult{}, err
+	}
+	work, stop := context.WithCancel(ctx)
+	defer stop()
+	flight := asideFlight{cancel: stop, done: make(chan struct{})}
+	event := func(kind string, fields map[string]any) Event {
+		if fields == nil {
+			fields = make(map[string]any)
+		}
+		fields["purpose"] = purpose
+		return Event{Type: kind, SessionID: owner.id, RequestID: requestID, UUID: messageID(), Data: fields}
+	}
+	request, err := invoke(ctx, owner, func(st *state) (AsideRequest, error) {
+		if st.closing || st.replacing || owner.root.Err() != nil {
+			return AsideRequest{}, ErrBusy
+		}
+		if _, exists := st.asides[requestID]; exists {
+			return AsideRequest{}, invalidf("request_id already in flight for an aside")
+		}
+		if st.managed.binding.pendingPublication != nil {
+			return AsideRequest{}, ErrUncertainHistory
+		}
+		if st.asides == nil {
+			st.asides = make(map[string]asideFlight)
+		}
+		st.asides[requestID] = flight
+		st.publish(event("aside_started", nil))
+		return AsideRequest{owner.id, purpose, tail, st.managed.binding.execution(st.managed), st.chain.Window()}, nil
+	})
+	if err != nil {
+		return AsideResult{}, err
+	}
+	result, runErr := s.options.RunAside(work, request, func(kind, text string) {
+		_ = change(work, owner, func(st *state) error {
+			if work.Err() == nil {
+				st.publish(event("aside_delta", map[string]any{"kind": kind, "content": text}))
+			}
+			return nil
+		})
+	})
+	settleErr := change(context.WithoutCancel(ctx), owner, func(st *state) error {
+		defer close(flight.done)
+		delete(st.asides, requestID)
+		if runErr != nil {
+			message := runErr.Error()
+			if errors.Is(runErr, ErrAsideInterrupted) {
+				message = "interrupted"
+			}
+			st.publish(event("aside_failed", map[string]any{"message": message}))
+		} else {
+			st.publish(event("aside_done", result.eventFields()))
+		}
+		return nil
+	})
+	return result, errors.Join(runErr, settleErr)
+}
+
+func (r AsideResult) eventFields() map[string]any {
+	fields := map[string]any{
+		"content": r.Content, "prompt_tokens": r.Usage.PromptTokenCount(),
+		"completion_tokens": r.Usage.CompletionTokenCount(), "cached_tokens": r.Usage.CachedTokenCount(),
+		"tools_ignored": r.ToolsIgnored, "cache_verdict": r.CacheVerdict,
+		"duration_ms": r.DurationMS, "model": r.Model,
+	}
+	if r.Reasoning != "" {
+		fields["reasoning_content"] = r.Reasoning
+	}
+	if r.StopReason != nil {
+		fields["stop_reason"] = *r.StopReason
+	}
+	if r.CacheExpected != nil {
+		fields["cache_expected_tokens"] = *r.CacheExpected
+	}
+	return fields
+}
+
+func (st *state) cancelAsides() []<-chan struct{} {
+	settled := make([]<-chan struct{}, 0, len(st.asides))
+	for _, flight := range st.asides {
+		flight.cancel()
+		settled = append(settled, flight.done)
+	}
+	return settled
+}
+
+// Match the public interruption budget for aside cleanup. Context cancels once.
+const asideInterruptWait = 15 * time.Second
+
+func (s *Session) waitAsides(ctx context.Context, deadline time.Time, asides []<-chan struct{}) error {
+	if len(asides) == 0 {
+		return nil
+	}
+	wait := time.NewTimer(time.Until(deadline))
+	defer wait.Stop()
+	for index, settled := range asides {
+		select {
+		case <-settled:
+			continue
+		default:
+		}
+		select {
+		case <-settled:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait.C:
+			return change(context.WithoutCancel(ctx), s, func(st *state) error {
+				for _, pending := range asides[index:] {
+					select {
+					case <-pending:
+						continue
+					default:
+					}
+					st.managed.service.options.Logger.WarnContext(ctx, "Aside did not stop after cancellation", "session_id", s.id)
+					st.publish(Event{Type: "notice", SessionID: s.id, Data: map[string]any{
+						"level": "warning", "message": "Aside did not stop after cancellation; session remains loaded",
+					}})
+					break
+				}
+				return nil
+			})
+		}
+	}
+	return nil
+}

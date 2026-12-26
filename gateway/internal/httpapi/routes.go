@@ -6,11 +6,11 @@ import "net/http"
 // configuration and wake services at their public methods and paths. A nil
 // handler leaves that endpoint unregistered.
 type ApplicationRoutes struct {
-	CreateSession, ResumeSession, ForkSession, UpdateSession http.Handler
-	TagSession, CompactSession, InterruptSession             http.Handler
-	ReleaseSession, RewindSession, ArchiveSession            http.Handler
-	ListSessions, GetSession, SessionInfo, SessionBranches   http.Handler
-	SessionCache, ListArchivedSessions                       http.Handler
+	CreateSession, ResumeSession, ForkSession, UpdateSession   http.Handler
+	TagSession, CompactSession, InterruptSession, AsideSession http.Handler
+	ReleaseSession, RewindSession, ArchiveSession              http.Handler
+	ListSessions, GetSession, SessionInfo, SessionBranches     http.Handler
+	SessionCache, ListArchivedSessions                         http.Handler
 
 	Commands, Models, Agents, Tools, Reload http.Handler
 	SettingsSchema, SettingsGet             http.Handler
@@ -30,6 +30,7 @@ func (r *Router) RegisterApplication(a ApplicationRoutes) {
 		{"POST", "/api/session/update", a.UpdateSession},
 		{"POST", "/api/session/tag", a.TagSession},
 		{"POST", "/api/session/compact", a.CompactSession},
+		{"POST", "/api/session/aside", a.AsideSession},
 		{"POST", "/api/session/interrupt", a.InterruptSession},
 		{"POST", "/api/session/release", a.ReleaseSession},
 		{"POST", "/api/session/rewind", a.RewindSession},

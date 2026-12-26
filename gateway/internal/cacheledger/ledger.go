@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
@@ -69,13 +71,21 @@ func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribu
 	if err != nil {
 		return Attribution{}
 	}
-	blob, err := encodeHead(ctx, call.Segments)
-	if err != nil {
-		l.warn(ctx, "encode cache snapshot", call.SessionID, err)
-		return Attribution{}
+	leaf := strings.HasPrefix(call.Purpose, "aside:")
+	var blob []byte
+	if !leaf {
+		blob, err = encodeHead(ctx, call.Segments)
+		if err != nil {
+			l.warn(ctx, "encode cache snapshot", call.SessionID, err)
+			return Attribution{}
+		}
 	}
 	var result Attribution
 	err = l.db.WithTx(ctx, sqlite.DiagnosticBusyTimeout, func(q *sqlite.Queries) error {
+		head, err := headFingerprint(ctx, q, call.SessionID)
+		if err != nil || (leaf && head == "") {
+			return err
+		}
 		calls, err := recent(ctx, q, call.SessionID)
 		if err != nil {
 			return err
@@ -84,11 +94,12 @@ func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribu
 		if err != nil {
 			return err
 		}
-		fork, ref, err := l.findFork(ctx, q, call.SessionID, prefixes, calls, ref)
+		latest := chainTip(calls, head)
+		fork, ref, err := l.findFork(ctx, q, call.SessionID, prefixes, latest, ref, leaf)
 		if err != nil {
 			return err
 		}
-		verdict, expected := decide(ref, fork != nil, call.Cached, len(calls) != 0, now)
+		verdict, expected := decide(ref, fork != nil, call.Cached, latest != nil, now)
 		result = Attribution{Expected: expected, Verdict: verdict}
 		if fork != nil {
 			result.Diverged = fork.Label
@@ -104,8 +115,10 @@ func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribu
 		if err := insertCall(ctx, q, call.SessionID, call.Provider, entry); err != nil {
 			return err
 		}
-		if err := saveHead(ctx, q, call.SessionID, fp, blob); err != nil {
-			return err
+		if !leaf {
+			if err := saveHead(ctx, q, call.SessionID, fp, blob); err != nil {
+				return err
+			}
 		}
 		return trimCalls(ctx, q, call.SessionID)
 	})
@@ -114,6 +127,22 @@ func (l *Ledger) recordAt(ctx context.Context, call Call, now time.Time) Attribu
 		return Attribution{}
 	}
 	return result
+}
+
+func chainTip(calls []record, head string) *record {
+	if len(calls) == 0 {
+		return nil
+	}
+	if head == "" {
+		return &calls[0]
+	}
+	index := slices.IndexFunc(calls, func(call record) bool {
+		return call.Fingerprint == head && !strings.HasPrefix(call.Purpose, "aside:")
+	})
+	if index == -1 {
+		return nil
+	}
+	return &calls[index]
 }
 
 func (l *Ledger) warn(ctx context.Context, message, id string, err error) {

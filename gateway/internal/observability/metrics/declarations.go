@@ -48,6 +48,9 @@ const (
 	CacheExpectedTokens    Metric = "wing_llm_cache_expected_tokens_total"
 	ToolCalls              Metric = "wing_tool_calls_total"
 	ToolDuration           Metric = "wing_tool_duration_seconds"
+	AsideStarted           Metric = "wing_aside_started_total"
+	AsideFinished          Metric = "wing_aside_finished_total"
+	DreamStarted           Metric = "wing_dream_started_total"
 	AsksSettled            Metric = "wing_asks_settled_total"
 	LLMErrors              Metric = "wing_llm_errors_total"
 	LLMRetries             Metric = "wing_llm_retries_total"
@@ -129,6 +132,9 @@ func declarations() []declaration {
 		counter(CacheExpectedTokens, "LLM prompt tokens expected to hit the cache"),
 		counter(ToolCalls, "Tool calls by outcome", "tool", "outcome"),
 		histogram(ToolDuration, "Duration of executed tool calls", []float64{.05, .2, 1, 5, 15, 60, 300}, "tool"),
+		counter(AsideStarted, "Aside generations started", "purpose"),
+		counter(AsideFinished, "Aside generation outcomes", "purpose", "outcome"),
+		counter(DreamStarted, "Dream generations started"),
 		counter(AsksSettled, "Ask rounds settled by state", "state"),
 		counter(LLMErrors, "Final LLM failures by class", "class"),
 		counter(LLMRetries, "LLM failures followed by retry backoff", "stage"),

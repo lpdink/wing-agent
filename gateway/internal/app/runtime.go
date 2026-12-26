@@ -14,6 +14,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 	"github.com/lpdink/wing-agent/gateway/internal/turn"
 )
@@ -36,9 +37,16 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 	})
 	service, wakes := newWakeSessionService(ctx, deps, session.Options{
 		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Logger: deps.Logger,
-		Run:     deps.Metrics.runTurn(runner.Run),
+		Run: deps.Metrics.runTurn(runner.Run),
+		RunAside: deps.Metrics.runAside(func(ctx context.Context, request session.AsideRequest, delta func(string, string)) (session.AsideResult, error) {
+			return runner.Aside(ctx, request, deps.turnBinding(request.SessionID, request.Execution), delta)
+		}),
 		OnEvent: deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
-		OnCreate: deps.Metrics.onCreate, OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
+		OnCreate: func(id string, meta storage.Metadata) {
+			ledger.Clear(ctx, id)
+			deps.Metrics.onCreate(id, meta)
+		},
+		OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
 		OnWorkerStall:       func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
 		OnCompactionOutcome: deps.Metrics.registry.RecordCompaction,
 		ExpandInput: func(input string) (string, error) {

@@ -9,19 +9,21 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
-func (l *Ledger) findFork(ctx context.Context, q *sqlite.Queries, id string, prefixes prefixFingerprints, calls []record, ref *record) (*ForkRow, *record, error) {
-	if len(calls) == 0 {
+func (l *Ledger) findFork(ctx context.Context, q *sqlite.Queries, id string, prefixes prefixFingerprints, latest, ref *record, leaf bool) (*ForkRow, *record, error) {
+	if latest == nil {
 		return nil, ref, nil
 	}
-	latest := calls[0]
 	// The normal append path can decide from the stored fingerprint alone.
 	if latest.Segments >= 0 && latest.Segments <= len(prefixes.segments) &&
-		(ref == nil || latest.Segments >= ref.Segments) {
+		(leaf || ref == nil || latest.Segments >= ref.Segments) {
 		fp, err := prefixes.at(ctx, latest.Segments)
 		if err != nil {
 			return nil, nil, err
 		}
 		if latest.Fingerprint == fp {
+			if leaf && latest.Prompt > 0 {
+				ref = latest
+			}
 			return nil, ref, nil
 		}
 	}

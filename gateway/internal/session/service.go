@@ -53,6 +53,7 @@ type Options struct {
 	Config              func() *settings.Config
 	Tools               *tools.Registry
 	Run                 RunTurn
+	RunAside            RunAside
 	ExpandInput         func(string) (string, error)
 	OnEvent             func(Event)
 	OnCreate            func(string, storage.Metadata)

@@ -115,6 +115,7 @@ type state struct {
 	usageDirty       bool
 	compact          *compactOperation
 	watchers         map[string]Send
+	asides           map[string]asideFlight
 	active           *Turn
 	questions        map[string]*pendingQuestion
 	uncommitted      []conversation.Block
@@ -161,7 +162,7 @@ func (s *Session) loop(st state) {
 			canceled = nil
 			st.close()
 		}
-		if st.closing && st.active == nil && st.compact == nil && st.background == nil {
+		if st.closing && st.active == nil && st.compact == nil && st.background == nil && len(st.asides) == 0 {
 			st.flush()
 			if st.managed != nil && st.managed.log != nil {
 				st.managed.log.Seal()
@@ -180,6 +181,7 @@ func (st *state) close() {
 		st.compact.cancel()
 	}
 	st.cancelBackground()
+	st.cancelAsides()
 	st.inbox.discardQueue()
 	st.interruptQuestions()
 	if st.active != nil {
@@ -465,30 +467,46 @@ func (s *Session) Interrupt(ctx context.Context) error {
 	return s.waitInterrupt(ctx, settled)
 }
 
-func (s *Session) beginInterrupt(ctx context.Context) (<-chan struct{}, error) {
-	return invoke(ctx, s, func(st *state) (<-chan struct{}, error) {
+type interruptReceipt struct {
+	turn   <-chan struct{}
+	asides []<-chan struct{}
+	at     time.Time
+}
+
+func (s *Session) beginInterrupt(ctx context.Context) (interruptReceipt, error) {
+	return invoke(ctx, s, func(st *state) (interruptReceipt, error) {
 		if st.closing || s.root.Err() != nil {
-			return nil, ErrClosed
+			return interruptReceipt{}, ErrClosed
 		}
+		receipt := interruptReceipt{asides: st.cancelAsides(), at: time.Now()}
 		ids := st.inbox.discardQueue()
 		if st.compact != nil {
 			st.compact.cancel()
 			st.publish(Event{Type: "interrupted", SessionID: s.id, Data: ids})
-			return st.compact.done, nil
+			receipt.turn = st.compact.done
+			return receipt, nil
 		}
 		if st.active == nil {
 			st.publish(Event{Type: "interrupted", SessionID: s.id, Data: ids})
-			return nil, nil
+			return receipt, nil
 		}
 		st.interrupted = append(st.interrupted, ids)
 		st.interruptQuestions()
 		st.clearUncommitted()
 		st.active.cancel()
-		return st.active.settled, nil
+		receipt.turn = st.active.settled
+		return receipt, nil
 	})
 }
 
-func (s *Session) waitInterrupt(ctx context.Context, settled <-chan struct{}) error {
+func (s *Session) waitInterrupt(ctx context.Context, receipt interruptReceipt) error {
+	if err := s.waitTurnInterrupt(ctx, receipt.turn); err != nil {
+		return err
+	}
+	return s.waitAsides(ctx, receipt.at.Add(asideInterruptWait), receipt.asides)
+}
+
+func (s *Session) waitTurnInterrupt(ctx context.Context, settled <-chan struct{}) error {
 	if settled == nil {
 		return nil
 	}

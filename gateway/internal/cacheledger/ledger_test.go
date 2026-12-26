@@ -206,3 +206,32 @@ func TestSnapshotProcessingObservesCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestAsidePreservesReferenceBeyondTheRecentWindow(t *testing.T) {
+	ledger := testLedger(t)
+	main := Call{SessionID: "session", Purpose: "main", Prompt: 1000,
+		Segments: []cache.Segment{cache.Text("prefix", "main history", nil)}}
+	leaf := main
+	leaf.Purpose, leaf.Prompt, leaf.Cached = "aside:btw", 1500, 1000
+	leaf.Segments = append(leaf.Segments, cache.Text("tail", "repeated question", nil))
+	if got := ledger.Record(t.Context(), leaf); got != (Attribution{}) {
+		t.Fatalf("first aside should have no attribution: %+v", got)
+	}
+	if got := ledger.Record(t.Context(), main); got.Verdict != cold {
+		t.Fatalf("first main attribution = %+v", got)
+	}
+	for i := range MaxCalls + 2 {
+		if got := ledger.Record(t.Context(), leaf); got.Verdict != hit || got.Expected == nil || *got.Expected != main.Prompt {
+			t.Fatalf("aside %d attributed to the wrong call: %+v", i, got)
+		}
+	}
+	report := ledger.Report(t.Context(), main.SessionID, main.SessionID, MaxCalls)
+	if report.Summary.Calls != MaxCalls+1 || len(report.Calls) != MaxCalls || len(report.Forks) != 0 {
+		t.Fatalf("unexpected cache window: summary=%+v calls=%d forks=%v", report.Summary, len(report.Calls), report.Forks)
+	}
+	main.Segments = append(main.Segments, cache.Text("continuation", "continue the main turn", nil))
+	main.Cached = 1000
+	if got := ledger.Record(t.Context(), main); got.Verdict != hit || got.Expected == nil || *got.Expected != 1000 {
+		t.Fatalf("next main call lost its attribution: %+v", got)
+	}
+}
