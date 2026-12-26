@@ -53,8 +53,10 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			}
 			return result, err
 		}),
-		RunDream: runMemoryDream(memory.NewDreamer(library, deps.Logger, observeDreamNotes(deps.Metrics.registry))),
-		OnEvent:  deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
+		RunDream:        runMemoryDream(memory.NewDreamer(library, deps.Logger, observeDreamNotes(deps.Metrics.registry))),
+		OnDreamStarted:  func() { deps.Metrics.registry.Add(metrics.DreamStarted, 1) },
+		OnDreamFinished: func(outcome string) { deps.Metrics.registry.Add(metrics.DreamFinished, 1, outcome) },
+		OnEvent:         deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
 		OnCreate: func(id string, meta storage.Metadata) {
 			ledger.Clear(ctx, id)
 			deps.Metrics.onCreate(id, meta)
