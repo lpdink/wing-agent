@@ -106,7 +106,7 @@ func TestSummaryRejectsReplacementDirectory(t *testing.T) {
 	must(t, err)
 	must(t, root.Rename(id, "moved"))
 	must(t, store.SaveMetadata(id, Metadata{Tags: []string{"new"}}))
-	row, err := store.readSummary(ctx, root, id, entries[id])
+	row, err := store.readSummary(ctx, root, id, entries[id], false)
 	if err != nil || row != nil {
 		t.Fatalf("stale identity read replacement data: %+v, %v", row, err)
 	}

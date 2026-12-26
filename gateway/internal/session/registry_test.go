@@ -213,3 +213,46 @@ func TestSessionPublicationRequiresLiveMatchingReservation(t *testing.T) {
 		t.Fatal("invalid publication changed the registry")
 	}
 }
+
+type rejectCreationStore struct {
+	Backend
+	fail bool
+}
+
+func (s *rejectCreationStore) SaveMetadata(id string, meta storage.Metadata) error {
+	if s.fail {
+		return os.ErrPermission
+	}
+	return s.Backend.SaveMetadata(id, meta)
+}
+
+func TestCreateDoesNotPublishBeforeMetadataCommit(t *testing.T) {
+	ctx := testContext(t)
+	file, err := storage.NewFile(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &rejectCreationStore{Backend: file, fail: true}
+	config := serviceConfig(t)
+	var creations []storage.Metadata
+	service := NewService(ctx, Options{
+		File: store, Config: func() *settings.Config { return config },
+		OnCreate: func(_ string, meta storage.Metadata) { creations = append(creations, meta) },
+	})
+	closeLifecycleService(t, service)
+	const id = "retry-create"
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id), Title: ptr("Failed")}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("create returned %v", err)
+	}
+	if _, err := service.ResolveSession(ctx, id); !errors.Is(err, ErrNotFound) || len(creations) != 0 {
+		t.Fatalf("failed create was published: resolve=%v catalog=%+v", err, creations)
+	}
+	store.fail = false
+	created, err := service.Create(ctx, CreateOptions{ID: ptr(id), Title: ptr("Recovered")})
+	if err != nil || created.ID != id || value(created.Metadata.SessionName) != "Recovered" || len(creations) != 1 {
+		t.Fatalf("retry did not create a fresh session: %+v catalog=%+v err=%v", created, creations, err)
+	}
+	if actual, err := file.LoadMetadata(id); err != nil || actual == nil || value(actual.SessionName) != "Recovered" {
+		t.Fatalf("retried metadata = %+v, %v", actual, err)
+	}
+}
