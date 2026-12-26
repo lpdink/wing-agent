@@ -125,13 +125,23 @@ func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessag
 	if err != nil {
 		return NotCommitted, err
 	}
+	if info == nil {
+		if _, err := os.Lstat(historyPath); !errors.Is(err, fs.ErrNotExist) {
+			return NotCommitted, fmt.Errorf("inspect missing history %q: %w", historyPath, errors.Join(fs.ErrInvalid, err))
+		}
+		if err := restoreCompressedHistory(dir); err != nil {
+			return NotCommitted, err
+		}
+		info, err = stat(historyPath)
+		if err != nil {
+			return NotCommitted, err
+		}
+	}
 	if info != nil {
 		if !info.Mode().IsRegular() {
 			return NotCommitted, fmt.Errorf("history %q: %w", historyPath, fs.ErrInvalid)
 		}
 		previous = info.Size()
-	} else if _, err := os.Lstat(historyPath); !errors.Is(err, fs.ErrNotExist) {
-		return NotCommitted, fmt.Errorf("inspect missing history %q: %w", historyPath, errors.Join(fs.ErrInvalid, err))
 	}
 	// Fence a prior intent removal before reusing the staging name.
 	if err := s.syncBindingDir(dir); err != nil {

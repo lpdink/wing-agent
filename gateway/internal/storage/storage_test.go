@@ -343,7 +343,7 @@ func TestArchiveMoveAndIndexHealing(t *testing.T) {
 	must(t, os.Remove(index))
 	adopted := pathIn(archive, "adopted")
 	writeAt(t, pathIn(adopted, metadataFile), []byte(`{"session_name":"tracked by tags","tags":["keep"]}`))
-	writeAt(t, pathIn(pathIn(archive, "draft"), metadataFile), []byte(`{"session_name":"unlisted"}`))
+	writeAt(t, pathIn(pathIn(archive, "draft"), metadataFile), []byte(`{"workspace":"/unlisted"}`))
 	writeAt(t, index, []byte(`{"sessions":[{"id":"missing"}, {"id":"live","name":8}, {"id":"../bad"}]}`))
 	entries, err := store.ListArchived()
 	must(t, err)
@@ -616,4 +616,26 @@ func TestFileClaimsAndAtomicMetadataUnderBlockedPaths(t *testing.T) {
 	if meta == nil || meta.SessionName == nil || *meta.SessionName != name {
 		t.Fatalf("failed move changed metadata: %+v", meta)
 	}
+}
+
+func TestWriteFileRequiresAnExistingSessionDirectory(t *testing.T) {
+	store := openFileStore(t)
+	const id = "missing"
+	name := "report.txt"
+	data := []byte("upload")
+	if _, err := store.WriteFile(id, name, data); !errors.Is(err, ErrSessionDirMissing) {
+		t.Fatalf("wrote bytes without a session directory: %v", err)
+	}
+	assertAbsent(t, pathIn(store.root, id))
+	_, err := store.ClaimID(id)
+	must(t, err)
+	file, err := store.WriteFile(id, name, data)
+	must(t, err)
+	must(t, store.Archive(id, time.Now()))
+	if _, err := store.WriteFile(id, name, []byte("late")); !errors.Is(err, ErrArchived) {
+		t.Fatalf("late upload did not preserve archive status: %v", err)
+	}
+	assertAbsent(t, pathIn(store.root, id))
+	must(t, store.Unarchive(id))
+	assertHistoryBytes(t, file.Path, data)
 }

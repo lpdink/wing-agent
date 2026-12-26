@@ -3,6 +3,7 @@ package storage
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -45,7 +46,7 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 		return err
 	}
 	defer file.Close()
-	return scanHistory(file, size, yield)
+	return scanHistorySnapshot(file, size, yield)
 }
 
 func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64, error) {
@@ -77,8 +78,14 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 			offset, recovering = intent.previousSize, true
 		}
 	}
-	return s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
-		return os.Open(pathIn(dir, historyFile))
+	file, size, err := s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
+		return os.OpenFile(pathIn(dir, historyFile), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	})
+	if file != nil || err != nil || recovering {
+		return file, size, err
+	}
+	return compressedHistorySnapshot(func() (*os.File, error) {
+		return os.OpenFile(pathIn(dir, historyGzip), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	})
 }
 
@@ -116,23 +123,64 @@ func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool
 	return f, info.Size(), nil
 }
 
+func compressedHistorySnapshot(open func() (*os.File, error)) (*os.File, int64, error) {
+	file, err := open()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("compressed history is not a regular file")
+	}
+	if err != nil {
+		file.Close()
+		return nil, 0, err
+	}
+	return file, compressedSnapshot, nil
+}
+
+func scanHistorySnapshot(file io.Reader, size int64, yield func(json.RawMessage) bool) error {
+	if size != compressedSnapshot {
+		return scanHistory(file, size, yield)
+	}
+	stream, err := gzip.NewReader(file)
+	if err != nil {
+		return compressedReadError(err)
+	}
+	defer stream.Close()
+	finished, err := scanHistoryLines(stream, nil, yield)
+	if err == nil && !finished {
+		// A title can be found before the gzip trailer. Verify the remaining members too.
+		_, err = io.Copy(io.Discard, stream)
+	}
+	return compressedReadError(err)
+}
+
 func scanHistory(file io.Reader, size int64, yield func(json.RawMessage) bool) error {
 	limited := &io.LimitedReader{R: file, N: size}
-	reader := bufio.NewReader(limited)
+	_, err := scanHistoryLines(limited, &limited.N, yield)
+	return err
+}
+
+func scanHistoryLines(file io.Reader, remaining *int64, yield func(json.RawMessage) bool) (bool, error) {
+	reader := bufio.NewReader(file)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
-			return err
+			return false, err
 		}
-		if errors.Is(err, io.EOF) && limited.N != 0 {
-			return io.ErrUnexpectedEOF
+		if errors.Is(err, io.EOF) && remaining != nil && *remaining != 0 {
+			return false, io.ErrUnexpectedEOF
 		}
 		line = bytes.Trim(line, " \t\r\n")
 		if record := historyObject(line); record != nil && !yield(record) {
-			return nil
+			return errors.Is(err, io.EOF), nil
 		}
 		if errors.Is(err, io.EOF) {
-			return nil
+			return true, nil
 		}
 	}
 }
@@ -178,7 +226,16 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return NotCommitted, err
 		}
-		return s.appendFirstHistory(id, dir, path, prepared, false)
+		if err := restoreCompressedHistory(dir); err != nil {
+			return NotCommitted, err
+		}
+		file, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|syscall.O_NONBLOCK, 0)
+		if errors.Is(err, fs.ErrNotExist) {
+			return s.appendFirstHistory(id, dir, path, prepared, false)
+		}
+		if err != nil {
+			return NotCommitted, err
+		}
 	}
 	defer file.Close()
 	info, err := file.Stat()

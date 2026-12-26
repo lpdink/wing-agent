@@ -20,7 +20,10 @@ func publishFile(path string, write func(*os.File) error, sync func(*os.File) er
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return err
 	}
-	name := pathIn(dir, ".wing-"+rand.Text())
+	return replaceFile(path, pathIn(dir, ".wing-"+rand.Text()), write, sync)
+}
+
+func replaceFile(path, name string, write func(*os.File) error, sync func(*os.File) error) error {
 	if err := stageFile(path, name, write, sync); err != nil {
 		return err
 	}

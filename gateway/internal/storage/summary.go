@@ -116,6 +116,9 @@ func liveHistoryExists(dir string) (bool, error) {
 		return false, err
 	}
 	history, err := stat(pathIn(dir, historyFile))
+	if err == nil && history == nil && intent == nil && appendIntent == nil {
+		history, err = stat(pathIn(dir, historyGzip))
+	}
 	return history != nil, err
 }
 
@@ -134,7 +137,7 @@ func (s *FileStore) liveHistoryExists(id, dir string) (bool, error) {
 }
 
 func isListed(dir string, meta Metadata) (bool, error) {
-	if len(meta.Tags) != 0 {
+	if len(meta.Tags) != 0 || (meta.SessionName != nil && *meta.SessionName != "") {
 		return true, nil
 	}
 	return liveHistoryExists(dir)
@@ -242,7 +245,7 @@ func (s *FileStore) readSummaries(ctx context.Context, ids []string, catalog boo
 			return nil, err
 		}
 		row, err := s.readSummary(ctx, root, id, entries[id], catalog)
-		if summaryEntryUnavailable(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
@@ -343,8 +346,12 @@ func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, e
 	if file != nil {
 		defer file.Close()
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
-			return scanHistory(summaryReader{ctx, file}, size, yield)
+			err = scanHistorySnapshot(summaryReader{ctx, file}, size, yield)
+			return err
 		})
+		if errors.Is(err, ErrArchiveCorrupt) {
+			err = nil
+		}
 	}
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, cancelErr
@@ -373,6 +380,9 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, err
 	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, 0, err
+	}
 	meta := valueMetadata(metadataFromRead(pathIn(dir.Name(), metadataFile), data, err))
 	appendIntent, err := readAppendIntent(dir.OpenFile)
 	if err != nil {
@@ -399,12 +409,17 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 		if recovering && offset == noPreviousHistory {
 			return nil, nil, 0, nil
 		}
-		history, err := dir.Lstat(historyFile)
+		name := historyFile
+		history, err := dir.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) && !recovering {
+			name = historyGzip
+			history, err = dir.Lstat(name)
+		}
 		if err != nil {
 			return nil, nil, 0, err
 		}
 		if history.Mode()&fs.ModeSymlink != 0 {
-			if _, err := dir.Stat(historyFile); err != nil {
+			if _, err := dir.Stat(name); err != nil {
 				return nil, nil, 0, nil
 			}
 		}
@@ -413,10 +428,18 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if meta.SessionName != nil && *meta.SessionName != "" {
 		return summary, nil, 0, nil
 	}
-	file, size, _ := s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
+	file, size, err := s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
 		return dir.OpenFile(historyFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	})
-	return summary, file, size, nil
+	if err != nil {
+		return summary, nil, 0, err
+	}
+	if file == nil && !recovering {
+		file, size, err = compressedHistorySnapshot(func() (*os.File, error) {
+			return dir.OpenFile(historyGzip, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+		})
+	}
+	return summary, file, size, err
 }
 
 func readSummaryMetadata(ctx context.Context, dir *os.Root) ([]byte, error) {
