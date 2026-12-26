@@ -27,6 +27,7 @@ type Spec struct {
 	LLMName     *string `json:"llm_name,omitempty"`
 	Description string  `json:"description"`
 	Params      []Param `json:"params"`
+	StrictArgs  bool    `json:"-"`
 }
 
 // Declaration contains only the schema needed by model and context adapters.
@@ -115,6 +116,9 @@ func (s Spec) declaration() (Declaration, error) {
 	schema.WriteString(`},"required":`)
 	encoded, _ := json.Marshal(required)
 	schema.Write(encoded)
+	if s.StrictArgs {
+		schema.WriteString(`,"additionalProperties":false`)
+	}
 	schema.WriteByte('}')
 	return Declaration{Name: s.EffectiveName(), Description: s.Description, Parameters: schema.Bytes()}, nil
 }
@@ -132,6 +136,7 @@ type Binding struct {
 	entry       Entry
 	declaration Declaration
 	handler     Handler
+	strictArgs  []string
 }
 
 func (b Binding) Entry() Entry { return b.entry }
@@ -145,7 +150,14 @@ func newBinding(namespace string, spec Spec, handler Handler) (Binding, error) {
 	if namespace != DefaultNamespace {
 		ref = namespace + "." + spec.Name
 	}
-	return Binding{Entry{ref, namespace, spec.Name, decl.Name, decl.Description}, decl, handler}, nil
+	var strictArgs []string
+	if spec.StrictArgs {
+		strictArgs = make([]string, 0, len(spec.Params))
+		for _, param := range spec.Params {
+			strictArgs = append(strictArgs, param.Name)
+		}
+	}
+	return Binding{Entry{ref, namespace, spec.Name, decl.Name, decl.Description}, decl, handler, strictArgs}, nil
 }
 
 // Snapshot preserves binding order and remains usable after catalog changes.

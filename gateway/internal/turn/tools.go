@@ -11,14 +11,19 @@ import (
 )
 
 type toolCompletion struct {
-	index  int
-	result tools.Result
-	err    error
+	index        int
+	result       tools.Result
+	err          error
+	hint         string
+	writeStarted time.Time
 }
 
 func executeTools(ctx context.Context, active *session.Turn, model string, binding Binding, calls []conversation.ToolCall) []conversation.Message {
 	completed := make(chan toolCompletion, len(calls))
 	launched := 0
+	cancelled := make(chan time.Time, 1)
+	stopClock := context.AfterFunc(ctx, func() { cancelled <- time.Now() })
+	defer stopClock()
 	for index, call := range calls {
 		if ctx.Err() != nil {
 			break
@@ -29,37 +34,59 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 		}
 		launched++
 		go func() {
-			out, err := executeTool(ctx, active, binding, call)
-			completed <- toolCompletion{index, out, err}
+			completion := toolCompletion{index: index}
+			completion.result, completion.err = executeTool(ctx, active, binding, call, func(hint string) {
+				completion.hint = hint
+				completion.writeStarted = time.Now()
+			})
+			completed <- completion
 		}()
 	}
 	settlement := context.WithoutCancel(ctx)
 	messages := make([]conversation.Message, len(calls))
+	var hints map[int]toolCompletion
 	for range launched {
 		completion := <-completed
 		if completion.err != nil {
+			if completion.hint != "" && ctx.Err() != nil {
+				if hints == nil {
+					hints = make(map[int]toolCompletion)
+				}
+				hints[completion.index] = completion
+			}
 			continue
 		}
 		call := calls[completion.index]
 		emitToolResult(settlement, active, model, call, completion.result, false)
 		messages[completion.index] = toolMessage(call, completion.result, binding.Truncation)
 	}
+	var interruptedAt time.Time
+	if len(hints) != 0 {
+		interruptedAt = <-cancelled
+	}
 	for index, call := range calls {
-		if messages[index].Role == "" {
-			out := interruptedResult()
-			emitToolResult(settlement, active, model, call, out, true)
-			messages[index] = toolMessage(call, out, nil)
+		if messages[index].Role != "" {
+			continue
 		}
+		out := interruptedResult()
+		if completion, ok := hints[index]; ok {
+			out.Content = completion.hint + "\n" + out.Content
+			out.DurationMS = new(max(0, interruptedAt.Sub(completion.writeStarted).Milliseconds()))
+			_ = active.Emit(settlement, "notice", fields{"level": "warning", "message": completion.hint})
+		}
+		emitToolResult(settlement, active, model, call, out, true)
+		messages[index] = toolMessage(call, out, nil)
 	}
 	return messages
 }
 
-func executeTool(ctx context.Context, active *session.Turn, binding Binding, call conversation.ToolCall) (tools.Result, error) {
+func executeTool(ctx context.Context, active *session.Turn, binding Binding, call conversation.ToolCall, setHint func(string)) (tools.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return tools.Result{}, err
 	}
 	inv := binding.Invocation
-	inv.SessionID, inv.CallID, inv.Model = active.SessionID(), call.ID, binding.Model
+	inv.SessionID, inv.CallID = active.SessionID(), call.ID
+	inv.SetInterruptionHint = setHint
 	inv.Ask = askAdapter{active}
 	inv.EmitDiff = func(diff tools.Diff) { _ = active.Emit(ctx, "diff_content", diff) }
 	inv.MeasureBash = func(timeout time.Duration) func() {

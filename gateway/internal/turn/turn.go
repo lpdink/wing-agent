@@ -128,7 +128,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 				return resolveErr
 			}
 			// Model and cwd are the facts captured when this assistant call began.
-			current.Model = binding.Model
+			current.Invocation.Model = binding.Model
 			current.Invocation.CWD = ""
 			if message.Workspace != nil {
 				current.Invocation.CWD = *message.Workspace

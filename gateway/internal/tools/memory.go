@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/memory"
@@ -77,36 +78,24 @@ func memoryBindings(store *memory.Store) ([]Binding, error) {
 	}
 	bindings := make([]Binding, 0, len(definitions))
 	for _, definition := range definitions {
-		binding, err := newBinding(DefaultNamespace, definition.spec, definition.handler)
-		if err != nil {
-			return nil, err
+		spec := definition.spec
+		spec.StrictArgs = true
+		for i, param := range spec.Params {
+			spec.Params[i].Required = new(slices.Contains(definition.required, param.Name))
 		}
-		var schema struct {
-			Type       string          `json:"type"`
-			Properties json.RawMessage `json:"properties"`
-			Required   []string        `json:"required"`
-			Additional bool            `json:"additionalProperties"`
-		}
-		if err := json.Unmarshal(binding.declaration.Parameters, &schema); err != nil {
-			return nil, err
-		}
-		schema.Required = definition.required
-		binding.declaration.Parameters, err = json.Marshal(schema)
+		binding, err := newBinding(DefaultNamespace, spec, definition.handler)
 		if err != nil {
 			return nil, err
 		}
 		bindings = append(bindings, binding)
 	}
+
 	return bindings, nil
 }
 
 type memoryTools struct{ store *memory.Store }
 
 func memoryToolError(ctx context.Context, err error) (Output, error) {
-	var input *memory.InputError
-	if errors.As(err, &input) && strings.HasPrefix(input.Detail, "Extra inputs") {
-		return Output{}, fail("Unknown argument '%s'", input.Field)
-	}
 	var coded *memory.Error
 	if errors.As(err, &coded) && coded.Status != 400 && coded.Status != 404 {
 		memoryNotice(ctx, coded.Detail)
@@ -121,22 +110,19 @@ func memoryNotice(ctx context.Context, text string) {
 }
 
 func (m memoryTools) query(ctx context.Context, _ Invocation, raw json.RawMessage) (Output, error) {
-	var args struct {
-		memory.Browse
-		ID *int64 `json:"id"`
-	}
-	if err := memory.DecodeInput(raw, &args); err != nil {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
 		return memoryToolError(ctx, err)
 	}
-	if args.ID != nil {
-		var keys map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &keys); err != nil {
-			return memoryToolError(ctx, err)
-		}
+	if idValue, hasID := keys["id"]; hasID {
 		if len(keys) != 1 {
 			return Output{}, fail("Use MemoryQuery(id=123) without any other arguments.")
 		}
-		detail, err := m.store.Get(ctx, *args.ID)
+		var id int64
+		if err := json.Unmarshal(idValue, &id); err != nil || id <= 0 {
+			return Output{}, fail("id must be a positive integer up to 9223372036854775807.")
+		}
+		detail, err := m.store.Get(ctx, id)
 		if err != nil {
 			return memoryToolError(ctx, err)
 		}
@@ -145,7 +131,11 @@ func (m memoryTools) query(ctx context.Context, _ Invocation, raw json.RawMessag
 		}
 		return Output{Content: memoryDetail(detail)}, nil
 	}
-	page, err := m.store.Browse(ctx, args.Browse)
+	var args memory.Browse
+	if err := memory.DecodeInput(raw, &args); err != nil {
+		return memoryToolError(ctx, err)
+	}
+	page, err := m.store.Browse(ctx, args)
 	if err != nil {
 		return memoryToolError(ctx, err)
 	}
@@ -179,6 +169,7 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		if origin.SessionID == "" || origin.ModelName == "" {
 			return Output{}, fail("MemoryWrite create requires a tool execution origin.")
 		}
+		markMemoryWrite(inv)
 		receipt, err := m.store.Create(ctx, *args.Summary, *args.Content, &origin)
 		if err != nil {
 			return memoryToolError(ctx, err)
@@ -188,6 +179,7 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		if args.ID == nil {
 			return Output{}, fail(`Use MemoryWrite(action="update", id=123, content="…").`)
 		}
+		markMemoryWrite(inv)
 		receipt, err := m.store.Update(ctx, *args.ID, args.Patch)
 		if err != nil {
 			return memoryToolError(ctx, err)
@@ -197,12 +189,19 @@ func (m memoryTools) write(ctx context.Context, inv Invocation, raw json.RawMess
 		if args.ID == nil || args.Summary != nil || args.Content != nil {
 			return Output{}, fail(`Use MemoryWrite(action="delete", id=123).`)
 		}
+		markMemoryWrite(inv)
 		if err := m.store.Delete(ctx, *args.ID); err != nil {
 			return memoryToolError(ctx, err)
 		}
 		return Output{Content: fmt.Sprintf("Deleted %d", *args.ID)}, nil
 	default:
 		return Output{}, fail(`Use action="create", "update" or "delete".`)
+	}
+}
+
+func markMemoryWrite(inv Invocation) {
+	if inv.SetInterruptionHint != nil {
+		inv.SetInterruptionHint(memory.WriteHint)
 	}
 }
 
