@@ -1,16 +1,11 @@
 """配置预览与真实会话 info 对账，并观测工作集、存储和 hook。"""
 
-import os
-import re
-from datetime import date
-from hashlib import sha256
-from pathlib import Path
-
 import pytest
 import yaml
 from _metrics_helpers import scrape_metrics
 
 from wing_probe import DriverHttpError, Probe
+from wing_probe.disk_snapshot import snapshot_probe_state
 
 RESOLVE = "/api/agent/resolve"
 DEFAULT_MODEL = "probe/default"
@@ -23,82 +18,6 @@ ALT_SPEC = {
     "context_window_tokens": 90_000,
     "keep_recent_tokens": 12_000,
 }
-
-
-_LOG_DIR = Path("wing_home/core/logs")
-_DAILY_LOG = re.compile(r"wing_([0-9]{4}-[0-9]{2}-[0-9]{2})\.log")
-
-
-def _is_runtime_log(relative: Path) -> bool:
-    if relative == Path("gateway.log"):
-        return True
-    if relative.parent != _LOG_DIR:
-        return False
-    if relative.name == "new.log":
-        return True
-    daily = _DAILY_LOG.fullmatch(relative.name)
-    if daily is None:
-        return False
-    try:
-        date.fromisoformat(daily[1])
-    except ValueError:
-        return False
-    return True
-
-
-def _disk_snapshot(root: Path) -> dict[Path, tuple[int, int, str | None] | None]:
-    snapshot = {}
-    for path in root.rglob("*"):
-        relative = path.relative_to(root)
-        if _is_runtime_log(relative):
-            continue
-        if relative == _LOG_DIR and path.is_dir():
-            # Record the directory and its business files even when logs rotate.
-            snapshot[relative] = None
-            continue
-        stat = path.stat()
-        digest = sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-        snapshot[relative] = (stat.st_size, stat.st_mtime_ns, digest)
-    return snapshot
-
-
-def test_resolve_disk_snapshot_keeps_business_file_changes(tmp_path: Path) -> None:
-    logs = tmp_path / _LOG_DIR
-    logs.mkdir(parents=True)
-    gateway_log = tmp_path / "gateway.log"
-    gateway_log.write_text("starting", encoding="utf-8")
-    daily_log = logs / "wing_2026-12-26.log"
-    daily_log.write_text("starting", encoding="utf-8")
-    active_log = logs / "new.log"
-    active_log.symlink_to(daily_log.name)
-    business_files = (
-        tmp_path / "wing_home/core/config.yaml",
-        tmp_path / "sessions/resolved/metadata.json",
-        tmp_path / "selected/gateway.log",
-        tmp_path / "selected/wing_2026-12-26.log",
-        logs / "wing_2026-02-30.log",
-        logs / "wing_business.log",
-        tmp_path / "create-hook-ran",
-    )
-    for path in business_files:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("original", encoding="utf-8")
-
-    before = _disk_snapshot(tmp_path)
-    gateway_log.write_text("started", encoding="utf-8")
-    daily_log.write_text("started", encoding="utf-8")
-    rotated_log = logs / "wing_2026-12-27.log"
-    rotated_log.write_text("rotated", encoding="utf-8")
-    active_log.unlink()
-    active_log.symlink_to(rotated_log.name)
-    assert _disk_snapshot(tmp_path) == before
-
-    for path in business_files:
-        relative = path.relative_to(tmp_path)
-        stat = path.stat()
-        path.write_text("modified", encoding="utf-8")
-        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        assert _disk_snapshot(tmp_path)[relative] != before[relative]
 
 
 @pytest.mark.probe_env(
@@ -127,7 +46,7 @@ async def test_resolve_uses_configuration_without_opening_a_provider(
     }
     before = await scrape_metrics(http)
     assert not any(name == "wing_provider_inflight" for name, _ in before.samples)
-    disk_before = _disk_snapshot(probe.env.root)
+    disk_before = snapshot_probe_state(probe.env.root)
 
     default = await http.request("POST", RESOLVE, body={})
     assert default == {
@@ -223,7 +142,7 @@ async def test_resolve_uses_configuration_without_opening_a_provider(
     assert not any(name == "wing_provider_inflight" for name, _ in after.samples)
     assert (await http.list_sessions())["sessions"] == []
     assert probe.requests.count() == 0
-    assert _disk_snapshot(probe.env.root) == disk_before
+    assert snapshot_probe_state(probe.env.root) == disk_before
 
     for body, expected in (
         ({}, default),
@@ -301,7 +220,7 @@ async def test_resolve_matches_creation_resources_by_workspace(
         "agent": {"system_prompt": "", "append_system_prompt": " Extra ", "tools": []},
     }
     absolute = str(chosen.resolve())
-    before = _disk_snapshot(root)
+    before = snapshot_probe_state(root)
     default = await http.request("POST", RESOLVE, body=body)
     selected = await http.request("POST", RESOLVE, body=body | {"workspace": absolute})
     relative = await http.request(
@@ -337,7 +256,7 @@ async def test_resolve_matches_creation_resources_by_workspace(
         assert rule_path in preview["skills_info"]
         assert preview["skills"] == [skill]
         assert preview["rules"] == [rule_path]
-    assert _disk_snapshot(root) == before
+    assert snapshot_probe_state(root) == before
     assert not hook_log.exists()
     assert (await http.list_sessions())["sessions"] == []
     metrics = await scrape_metrics(http)

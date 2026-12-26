@@ -1,4 +1,4 @@
-# Pauses the Python auto-compaction commit before replacing the live session.
+# Uses Python before_user_message to hold delta while another input queues.
 scenarios/test_auto_compact.py::test_refresh_leaves_old_subscriber_pending_input_addressable
 # Checks that only actual creation runs a Python hook that mutates the prompt.
 scenarios/test_agent_resolve.py::test_resolve_matches_creation_resources_by_workspace[True]
@@ -15,7 +15,7 @@ scenarios/test_probe_context_compaction_recovery.py::test_failed_manual_compact_
 scenarios/test_probe_config_resources.py::test_hooks_modify_chain_skip_and_survive_broken_files
 # Injects a system prompt through a Python hook before fork and reload.
 scenarios/test_session_persistence.py::test_hook_injected_append_survives_fork_and_rehydrate
-# Batches steering inputs via Python tool hooks on both protocols.
+# Uses Python before_user_message to gate and rewrite batched steering inputs on both protocols.
 scenarios/test_steer.py::test_steer_syncs_batched_input_after_every_tool_result[openai]
 scenarios/test_steer.py::test_steer_syncs_batched_input_after_every_tool_result[anthropic]
 # Holds preparing and queued inputs at a Python hook during cancellation.
