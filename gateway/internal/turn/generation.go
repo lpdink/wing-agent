@@ -233,7 +233,7 @@ func commitPartial(ctx context.Context, active *session.Turn, model string, assi
 		return err
 	}
 	for _, call := range calls {
-		emitToolResult(ctx, active, model, call, interruptedResult())
+		emitToolResult(ctx, active, model, call, interruptedResult(), true)
 	}
 	return nil
 }

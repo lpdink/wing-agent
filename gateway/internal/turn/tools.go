@@ -41,13 +41,13 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 			continue
 		}
 		call := calls[completion.index]
-		emitToolResult(settlement, active, model, call, completion.result)
+		emitToolResult(settlement, active, model, call, completion.result, false)
 		messages[completion.index] = toolMessage(call, completion.result, binding.Truncation)
 	}
 	for index, call := range calls {
 		if messages[index].Role == "" {
 			out := interruptedResult()
-			emitToolResult(settlement, active, model, call, out)
+			emitToolResult(settlement, active, model, call, out, true)
 			messages[index] = toolMessage(call, out, nil)
 		}
 	}
@@ -101,7 +101,7 @@ func toolMessage(call conversation.ToolCall, out tools.Result, truncate *Truncat
 	return conversation.Message{Role: conversation.RoleTool, ToolCallID: call.ID, Content: &text, Media: out.Media, ToolSuccess: &out.Success}
 }
 
-func emitToolResult(ctx context.Context, active *session.Turn, model string, call conversation.ToolCall, out tools.Result) {
+func emitToolResult(ctx context.Context, active *session.Turn, model string, call conversation.ToolCall, out tools.Result, interrupted bool) {
 	media := make([]conversation.ReplayMediaRef, 0, len(out.Media))
 	for _, ref := range out.Media {
 		media = append(media, conversation.ReplayMediaRef(ref))
@@ -114,7 +114,11 @@ func emitToolResult(ctx context.Context, active *session.Turn, model string, cal
 		data["duration_ms"] = *out.DurationMS
 	}
 	_ = active.Emit(ctx, "tool_call_result", data)
-	_ = active.Emit(ctx, "tool_result_turn", fields{
+	result := fields{
 		"uuid": eventID(), "tool_use_id": call.ID, "tool_name": call.Name, "content": out.Content, "is_error": !out.Success,
-	})
+	}
+	if interrupted {
+		result["interrupted"] = true
+	}
+	_ = active.Emit(ctx, "tool_result_turn", result)
 }
