@@ -10,9 +10,6 @@ import (
 
 const (
 	minTick          = 10 * time.Millisecond
-	maxDispatch      = 16
-	maxTimerDispatch = maxDispatch / 2
-	maxLiveFacts     = 1024
 	implicitShutdown = 15 * time.Second
 )
 
@@ -31,8 +28,6 @@ type worker struct {
 	stopping   bool           // guarded by Service.mu
 	queue      []observed     // guarded by Service.mu
 	queuedDone map[string]int // guarded by Service.mu
-	facts      int            // guarded by Service.mu
-	rejected   int            // guarded by Service.mu
 }
 
 // Start starts recovery and live dispatch before app publishes events.
@@ -98,13 +93,13 @@ func (s *Service) draining(w *worker) bool {
 }
 
 // ObserveTurnResult accepts live turn_result facts after run-state publication.
-// False indicates admission is closed or the live backlog is full.
+// False indicates admission is closed.
 func (s *Service) ObserveTurnResult(e TurnResult) bool {
 	return s.observe(observed{source: e.SessionID, kind: Done, envelope: doneEnvelope(e), willRunAgain: e.WillRunAgain, requestID: e.RequestID})
 }
 
 // ObserveAsk accepts live asks. Settlement and replay bypass observation.
-// False indicates admission is closed or the live backlog is full.
+// False indicates admission is closed.
 func (s *Service) ObserveAsk(e Ask) bool {
 	return s.observe(observed{source: e.SessionID, kind: "ask", envelope: askEnvelope(e)})
 }
@@ -116,41 +111,18 @@ func (s *Service) observe(events ...observed) bool {
 	if w == nil || w.stopping || w.ctx.Err() != nil {
 		return false
 	}
-	if len(events)+w.facts > maxLiveFacts {
-		w.rejected += len(events)
-		s.notify()
-		return false
-	}
 	for _, e := range events {
 		if e.source == "" {
 			continue
 		}
 		e.sequence = s.sequence.Add(1)
 		w.queue = append(w.queue, e)
-		w.facts++
 		if e.kind == Done && !e.willRunAgain {
 			w.queuedDone[e.source]++
 		}
 	}
 	s.notify()
 	return true
-}
-
-func (s *Service) releaseFact(w *worker) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	w.facts--
-}
-
-func (s *Service) reportRejected(w *worker) {
-	s.mu.Lock()
-	rejected := w.rejected
-	w.rejected = 0
-	s.mu.Unlock()
-	if rejected > 0 {
-		s.counters.dispatchFailed.Add(uint64(rejected))
-		s.log.Warn("wake: live observation backlog full", "rejected", rejected)
-	}
 }
 
 func (s *Service) notify() {
@@ -215,21 +187,19 @@ type deferredDone struct {
 // dispatchQueue belongs to the coordinator. Busy IDs serialize each trigger
 // and a busy fact keeps its subscription fanout in the original ID order.
 type dispatchQueue struct {
-	pending      []attempt
-	activeTimers int
-	busyIDs      map[int64]attempt
-	busyFacts    map[uint64]bool
-	factAttempts map[uint64]int
-	timers       map[int64]struct{}
-	pendingDone  map[string]int
-	deferred     map[string]deferredDone
-	completed    chan completion
+	pending     []attempt
+	busyIDs     map[int64]attempt
+	busyFacts   map[uint64]bool
+	timers      map[int64]struct{}
+	pendingDone map[string]int
+	deferred    map[string]deferredDone
+	completed   chan completion
 }
 
 func newDispatchQueue() *dispatchQueue {
 	return &dispatchQueue{
-		busyIDs: make(map[int64]attempt), busyFacts: make(map[uint64]bool), factAttempts: make(map[uint64]int), timers: make(map[int64]struct{}),
-		pendingDone: make(map[string]int), deferred: make(map[string]deferredDone), completed: make(chan completion, maxDispatch),
+		busyIDs: make(map[int64]attempt), busyFacts: make(map[uint64]bool), timers: make(map[int64]struct{}),
+		pendingDone: make(map[string]int), deferred: make(map[string]deferredDone), completed: make(chan completion),
 	}
 }
 
@@ -237,11 +207,8 @@ func (d *dispatchQueue) add(a attempt) {
 	d.pending = append(d.pending, a)
 	if a.timer {
 		d.timers[a.id] = struct{}{}
-	} else {
-		d.factAttempts[a.event.sequence]++
-		if a.event.kind == Done {
-			d.pendingDone[a.event.source]++
-		}
+	} else if a.event.kind == Done {
+		d.pendingDone[a.event.source]++
 	}
 }
 
@@ -254,10 +221,8 @@ func (d *dispatchQueue) launch(s *Service, w *worker, stopping bool) {
 			delete(d.timers, a.id)
 			continue
 		}
-		kindFull := a.timer && d.activeTimers >= maxTimerDispatch ||
-			!a.timer && len(d.busyIDs)-d.activeTimers >= maxDispatch-maxTimerDispatch
 		_, busy := d.busyIDs[a.id]
-		if kindFull || busy || blockedIDs[a.id] || d.busyFacts[a.event.sequence] || blockedFacts[a.event.sequence] {
+		if busy || blockedIDs[a.id] || d.busyFacts[a.event.sequence] || blockedFacts[a.event.sequence] {
 			blockedIDs[a.id] = true
 			if !a.timer {
 				blockedFacts[a.event.sequence] = true
@@ -268,9 +233,7 @@ func (d *dispatchQueue) launch(s *Service, w *worker, stopping bool) {
 		a.requestID = newRequestID()
 		a.accepted = new(atomic.Bool)
 		d.busyIDs[a.id] = a
-		if a.timer {
-			d.activeTimers++
-		} else {
+		if !a.timer {
 			d.busyFacts[a.event.sequence] = true
 		}
 		go func() {
@@ -281,31 +244,20 @@ func (d *dispatchQueue) launch(s *Service, w *worker, stopping bool) {
 	d.pending = remaining
 }
 
-func (d *dispatchQueue) finish(s *Service, w *worker, c completion) {
+func (d *dispatchQueue) finish(c completion) {
 	a := c.attempt
 	delete(d.busyIDs, a.id)
 	delete(d.busyFacts, a.event.sequence)
 	if a.timer {
-		d.activeTimers--
 		delete(d.timers, a.id)
-	} else {
-		if a.event.kind == Done {
-			decrementPending(d.pendingDone, a.event.source)
-		}
-		sequence := a.event.sequence
-		if d.factAttempts[sequence] <= 1 {
-			delete(d.factAttempts, sequence)
-			s.releaseFact(w)
-		} else {
-			d.factAttempts[sequence]--
-		}
+	} else if a.event.kind == Done {
+		decrementPending(d.pendingDone, a.event.source)
 	}
 	if c.acceptedTarget != "" {
 		for source, held := range d.deferred {
 			if held.upstreamTargets[c.acceptedTarget] && held.event.requestID != a.requestID {
 				// Acceptance will drive the held branch to another settle.
 				delete(d.deferred, source)
-				s.releaseFact(w)
 			}
 		}
 	}
@@ -336,10 +288,9 @@ func (s *Service) runWorker(w *worker, startedAt int64) {
 	var deadline *int64
 	var retryAt time.Time
 	for w.ctx.Err() == nil {
-		s.reportRejected(w)
 		select {
 		case c := <-d.completed:
-			d.finish(s, w, c)
+			d.finish(c)
 			s.noteSettlement(w, c)
 			timerDirty = true
 		default:
@@ -347,8 +298,7 @@ func (s *Service) runWorker(w *worker, startedAt int64) {
 		stopping := s.draining(w)
 		if !stopping && timerDirty && !time.Now().Before(retryAt) {
 			var err error
-			var recoveryFinished bool
-			deadline, recoveryFinished, err = s.scheduleTimers(w.ctx, d, startedAt, recovering)
+			deadline, err = s.scheduleTimers(w.ctx, d, startedAt, recovering)
 			if err != nil {
 				if w.ctx.Err() == nil {
 					s.counters.dispatchFailed.Add(1)
@@ -356,10 +306,8 @@ func (s *Service) runWorker(w *worker, startedAt int64) {
 				}
 				retryAt = time.Now().Add(time.Second)
 			} else {
-				timerDirty = recovering && recoveryFinished
-				if recoveryFinished {
-					recovering = false
-				}
+				timerDirty = recovering
+				recovering = false
 				retryAt = time.Time{}
 			}
 		}
@@ -385,7 +333,7 @@ func (s *Service) runWorker(w *worker, startedAt int64) {
 			}
 		}
 		if c, ok := s.wait(w.ctx, d.completed, delay); ok {
-			d.finish(s, w, c)
+			d.finish(c)
 			s.noteSettlement(w, c)
 		}
 		timerDirty = true
@@ -399,7 +347,7 @@ func (s *Service) runWorker(w *worker, startedAt int64) {
 	}
 	for len(d.busyIDs) > 0 {
 		c := <-d.completed
-		d.finish(s, w, c)
+		d.finish(c)
 		s.noteSettlement(w, c)
 	}
 }
@@ -426,25 +374,21 @@ func (s *Service) readyWorker(w *worker) bool {
 	return false
 }
 
-func (s *Service) scheduleTimers(ctx context.Context, d *dispatchQueue, startedAt int64, recovering bool) (*int64, bool, error) {
-	capacity := maxTimerDispatch - len(d.timers)
-	if capacity == 0 {
-		return nil, false, nil
-	}
+func (s *Service) scheduleTimers(ctx context.Context, d *dispatchQueue, startedAt int64, recovering bool) (*int64, error) {
 	cutoff := s.clock().UnixMilli()
 	if recovering {
 		cutoff = startedAt
 	}
 	excluded := s.stalledSnapshot()
 	maps.Copy(excluded, d.timers)
-	ids, next, err := s.store.timerSchedule(ctx, cutoff, excluded, capacity)
+	ids, next, err := s.store.timerSchedule(ctx, cutoff, excluded)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	for _, id := range ids {
 		d.add(attempt{id: id, cutoff: cutoff, timer: true, recovery: recovering})
 	}
-	return next, len(ids) < capacity, nil
+	return next, nil
 }
 
 func (s *Service) wait(ctx context.Context, done <-chan completion, delay time.Duration) (completion, bool) {

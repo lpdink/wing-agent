@@ -49,7 +49,7 @@ func dreamService(t *testing.T, ctx context.Context, aside RunAside, run RunDrea
 func postDreamTurns(t *testing.T, ctx context.Context, svc *Service, id string, n int, content func(int) string) {
 	t.Helper()
 	events := make(chan Event, 64)
-	if err := svc.Subscribe(ctx, id, "test", false, []string{"done"}, func(batch ...Event) bool {
+	if err := svc.Subscribe(ctx, ctx, id, "test", false, []string{"done"}, func(batch ...Event) bool {
 		for _, event := range batch {
 			if event.Type == "done" {
 				events <- event

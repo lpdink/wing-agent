@@ -28,7 +28,7 @@ func testContext(t *testing.T) context.Context {
 func observe(t *testing.T, ctx context.Context, s *Session, inspect func(Snapshot)) chan Event {
 	t.Helper()
 	events := make(chan Event, 50)
-	err := s.Attach(ctx, "observer", true, func(snapshot Snapshot) bool {
+	err := s.Attach(ctx, ctx, "observer", true, func(snapshot Snapshot) bool {
 		if inspect != nil {
 			inspect(snapshot)
 		}
@@ -161,7 +161,7 @@ func TestUncertainHistoryRefreshesAfterFailureWithoutClaimingDrop(t *testing.T) 
 	})
 	first := observe(t, ctx, s, nil)
 	second := make(chan Event, 10)
-	if err := s.Attach(ctx, "other", true, func(Snapshot) bool { return true }, func(batch ...Event) bool {
+	if err := s.Attach(ctx, ctx, "other", true, func(Snapshot) bool { return true }, func(batch ...Event) bool {
 		for _, event := range batch {
 			second <- event
 		}

@@ -65,7 +65,7 @@ func TestServiceColdResumeContinuesConfirmedHistory(t *testing.T) {
 	subscribe := func(s *Service, replay bool) chan Event {
 		t.Helper()
 		events := make(chan Event, 20)
-		if err := s.Subscribe(ctx, id, "test", replay, nil, func(batch ...Event) bool {
+		if err := s.Subscribe(ctx, ctx, id, "test", replay, nil, func(batch ...Event) bool {
 			for _, e := range batch {
 				events <- e
 			}
@@ -205,9 +205,9 @@ func TestEventSubscriberCountDoesNotIncludeConnections(t *testing.T) {
 	if service.EventSubscriberCount() != 1 {
 		t.Fatal("session observers affected process dispatcher count")
 	}
-	service.Disconnect(ctx, "first")
-	service.Disconnect(ctx, "second")
+	service.Unsubscribe(ctx, "watchable", "first")
+	service.Unsubscribe(ctx, "watchable", "second")
 	if service.EventSubscriberCount() != 1 {
-		t.Fatal("disconnect removed the process dispatcher")
+		t.Fatal("unsubscribing removed the process dispatcher")
 	}
 }

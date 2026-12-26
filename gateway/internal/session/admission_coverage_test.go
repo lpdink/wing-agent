@@ -40,7 +40,7 @@ func coverageService(t *testing.T, ctx context.Context, opts Options) *Service {
 func coverageSubscription(t *testing.T, ctx context.Context, service *Service, id, client string) (Snapshot, chan Event) {
 	t.Helper()
 	events := make(chan Event, 64)
-	if err := service.Subscribe(ctx, id, client, true, nil, func(batch ...Event) bool {
+	if err := service.Subscribe(ctx, ctx, id, client, true, nil, func(batch ...Event) bool {
 		for _, event := range batch {
 			select {
 			case events <- event:

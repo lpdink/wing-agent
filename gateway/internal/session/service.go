@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -547,9 +546,8 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 	return owner.Post(ctx, input)
 }
 
-func subscriptionKey(client, id string) string { return client + "\x00" + id }
-
-func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, kinds []string, send Send) error {
+// Subscribe attaches until the client lifetime ends, independently of the HTTP request.
+func (s *Service) Subscribe(ctx, lifetime context.Context, id, key string, replay bool, kinds []string, send Send) error {
 	filter, err := normalizeKinds(kinds)
 	if err != nil {
 		return err
@@ -558,7 +556,7 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, ki
 	if err != nil {
 		return err
 	}
-	err = owner.Attach(ctx, subscriptionKey(key, owner.id), replay, func(snapshot Snapshot) bool {
+	err = owner.Attach(ctx, lifetime, key, replay, func(snapshot Snapshot) bool {
 		events := make([]Event, 0, 3)
 		if replay {
 			events = append(events, Event{Type: "sync_session", SessionID: owner.id, Data: snapshot})
@@ -575,7 +573,7 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, ki
 
 func (s *Service) Unsubscribe(ctx context.Context, id, key string) {
 	if owner, err := s.findLoaded(id); err == nil {
-		_ = owner.Detach(ctx, subscriptionKey(key, owner.id))
+		_ = owner.Detach(ctx, key)
 	}
 }
 
@@ -583,21 +581,6 @@ func (s *Service) owners() []*Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Collect(maps.Values(s.loaded))
-}
-
-func (s *Service) Disconnect(ctx context.Context, key string) {
-	prefix := key + "\x00"
-	for _, owner := range s.owners() {
-		_ = change(ctx, owner, func(st *state) error {
-			for key := range st.watchers {
-				if strings.HasPrefix(key, prefix) {
-					delete(st.watchers, key)
-					st.lastActive = time.Now()
-				}
-			}
-			return nil
-		})
-	}
 }
 
 func (s *Service) SessionWillRunAgain(ctx context.Context, id string) (bool, error) {

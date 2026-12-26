@@ -41,6 +41,12 @@ type Event struct {
 // the subscriber has closed or no longer has room for an event batch.
 type Send func(...Event) bool
 
+type watcher struct {
+	send Send
+	done <-chan struct{}
+	stop func() bool
+}
+
 // Journal appends one ordered batch. ErrUncertainHistory indicates that some
 // bytes might have reached storage while the prior readable prefix still holds.
 type Journal interface {
@@ -122,7 +128,7 @@ type state struct {
 	lastUsageFlush           time.Time
 	usageDirty               bool
 	compact                  *compactOperation
-	watchers                 map[string]Send
+	watchers                 map[string]*watcher
 	asides                   map[string]asideFlight
 	dream                    dreamState
 	active                   *Turn
@@ -148,13 +154,18 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
 	root, stop := context.WithCancel(ctx)
 	s := &Session{id: id, root: root, stop: stop, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
-	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
+	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]*watcher), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
 	return s
 }
 
 func (s *Session) loop(st state) {
 	defer close(s.done)
 	defer s.stop()
+	defer func() {
+		for key := range st.watchers {
+			st.removeWatcher(key)
+		}
+	}()
 	if st.managed != nil {
 		st.loadPending()
 	}
@@ -307,10 +318,13 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 
 // Attach sends the initial snapshot before registering the same sink for live
 // events. prepare must enqueue its frames without blocking on a network write.
-func (s *Session) Attach(ctx context.Context, key string, replay bool, prepare func(Snapshot) bool, send Send) error {
+func (s *Session) Attach(ctx, lifetime context.Context, key string, replay bool, prepare func(Snapshot) bool, send Send) error {
 	return change(ctx, s, func(st *state) error {
 		if st.closing {
 			return ErrClosed
+		}
+		if lifetime.Err() != nil {
+			return invalidf("client not connected")
 		}
 		var snap Snapshot
 		if replay {
@@ -321,10 +335,20 @@ func (s *Session) Attach(ctx context.Context, key string, replay bool, prepare f
 				snap.Execution = st.managed.binding.execution(st.managed)
 			}
 		}
-		if !prepare(snap) {
+		if !prepare(snap) || lifetime.Err() != nil {
 			return invalidf("client not connected")
 		}
-		st.watchers[key] = send
+		st.removeWatcher(key)
+		entry := &watcher{send: send, done: lifetime.Done()}
+		entry.stop = context.AfterFunc(lifetime, func() {
+			_ = change(s.root, s, func(st *state) error {
+				if st.watchers[key] == entry {
+					st.removeWatcher(key)
+				}
+				return nil
+			})
+		})
+		st.watchers[key] = entry
 		st.lastActive = time.Now()
 		return nil
 	})
@@ -333,10 +357,17 @@ func (s *Session) Attach(ctx context.Context, key string, replay bool, prepare f
 // Detach removes one subscriber while leaving the turn lifetime intact.
 func (s *Session) Detach(ctx context.Context, key string) error {
 	return change(ctx, s, func(st *state) error {
-		delete(st.watchers, key)
-		st.lastActive = time.Now()
+		st.removeWatcher(key)
 		return nil
 	})
+}
+
+func (st *state) removeWatcher(key string) {
+	if entry := st.watchers[key]; entry != nil {
+		entry.stop()
+		delete(st.watchers, key)
+		st.lastActive = time.Now()
+	}
 }
 
 func (st *state) publish(events ...Event) {
@@ -408,9 +439,9 @@ func (st *state) publishPrepared(events ...Event) {
 		return
 	}
 	start := time.Now()
-	for key, send := range st.watchers {
-		if !send(events...) {
-			delete(st.watchers, key)
+	for key, entry := range st.watchers {
+		if !entry.send(events...) {
+			st.removeWatcher(key)
 		}
 	}
 	if st.managed != nil && st.managed.service.options.OnEventFanout != nil {
