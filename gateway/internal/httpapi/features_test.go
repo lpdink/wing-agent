@@ -267,7 +267,7 @@ func TestTerminalAttachReplaceAndExit(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("WING_HOME", filepath.Join(home, "wing"))
-	terms := terminal.New()
+	terms := terminal.New(nil)
 	t.Cleanup(terms.Shutdown)
 	_, server := testServer(t, Options{Terminals: terms, SessionWorkspace: func(_ context.Context, id string) (string, error) {
 		if id != "example" {
@@ -344,7 +344,7 @@ func TestTerminalExplicitCloseReapsBackgroundGroup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("WING_HOME", filepath.Join(home, "wing"))
-	terms := terminal.New()
+	terms := terminal.New(nil)
 	t.Cleanup(terms.Shutdown)
 	_, server, gate := gatedServer(t, Options{Terminals: terms})
 	status, data := post(t, server.URL+"/api/terminal/create", "", `{"cols":80,"rows":24,"shell":"/bin/sh"}`)

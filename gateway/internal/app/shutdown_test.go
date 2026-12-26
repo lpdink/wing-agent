@@ -114,6 +114,14 @@ func TestShutdownJoinsCanceledWakeBeforeClosingItsPorts(t *testing.T) {
 		t.Fatalf("SQLite closed before wake settled: %v", err)
 	}
 
+	second, err := New(t.Context(), Options{WingHome: home, LogOutput: io.Discard})
+	if !errors.Is(err, ErrInstanceLocked) {
+		if second != nil {
+			_ = second.Shutdown(t.Context())
+		}
+		t.Fatalf("startup during an accepted write's shutdown: %v", err)
+	}
+
 	joining, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	joined := make(chan error, 2)

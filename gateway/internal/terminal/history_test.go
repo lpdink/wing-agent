@@ -30,3 +30,18 @@ func TestHistoryEvictsBytesAtUTF8Boundary(t *testing.T) {
 		t.Fatalf("bad UTF-8 cutoff after eviction, %d bytes after prefix", len(replay)-len(prefix))
 	}
 }
+
+func TestHistoryCoalescesAndOwnsSmallReads(t *testing.T) {
+	var h history
+	buffer := []byte("ab")
+	for range historyBlock + 7 {
+		h.append(buffer)
+	}
+	buffer[0] = 'x'
+	if len(h.chunks) != 3 {
+		t.Fatalf("small reads created %d blocks, want 3", len(h.chunks))
+	}
+	if want := resetScreen + strings.Repeat("ab", historyBlock+7); string(h.replay()) != want {
+		t.Fatal("retained history changed when the read buffer was reused")
+	}
+}

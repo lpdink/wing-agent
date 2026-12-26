@@ -169,7 +169,7 @@ func TestTerminalCancelsBlockedViewerWrites(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("WING_HOME", filepath.Join(home, "wing"))
-			terms := terminal.New()
+			terms := terminal.New(nil)
 			t.Cleanup(terms.Shutdown)
 			_, server, gate := gatedServer(t, Options{Terminals: terms})
 			status, body := post(t, server.URL+"/api/terminal/create", "", `{"cols":80,"rows":24,"shell":"/bin/sh"}`)
@@ -241,7 +241,7 @@ func TestTerminalLetsOSResolveSymlinkAndParent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "right", "where"), []byte("right-directory\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	terms := terminal.New()
+	terms := terminal.New(nil)
 	t.Cleanup(terms.Shutdown)
 	_, server := testServer(t, Options{Terminals: terms})
 	for _, cwd := range []string{home + "/left/link/..", "~/left/link/.."} {

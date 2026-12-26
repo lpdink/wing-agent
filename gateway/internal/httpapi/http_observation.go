@@ -74,8 +74,11 @@ func recordHTTPRoute(req *http.Request, route string) {
 func limitWriter(w http.ResponseWriter) http.ResponseWriter {
 	// MaxBytesReader needs the underlying writer to mark an oversized body on
 	// the server connection. It does not follow the ResponseController chain.
-	if observed, ok := w.(*observedResponse); ok {
-		return observed.Unwrap()
+	for {
+		wrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return w
+		}
+		w = wrapper.Unwrap()
 	}
-	return w
 }

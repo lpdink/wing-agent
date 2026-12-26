@@ -5,8 +5,10 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -63,8 +65,17 @@ func extractKey(r *http.Request, queryAllowed bool) string {
 	return ""
 }
 
+func httpQueryKeyAllowed(path string) bool {
+	if rest, proxied := strings.CutPrefix(path, "/m/"); proxied {
+		if alias, suffix, ok := strings.Cut(rest, "/"); ok && alias != "" {
+			path = "/" + suffix
+		}
+	}
+	return path == "/api/session/media" || path == "/api/workspace/read"
+}
+
 func queryLast(r *http.Request, name string) string {
-	values := r.URL.Query()[name]
+	values := ParseQuery(r.URL.RawQuery)[name]
 	if len(values) == 0 {
 		return ""
 	}
@@ -107,7 +118,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if path != "/api/health" {
-		key := extractKey(r, path == "/api/session/media" || path == "/api/workspace/read")
+		key := extractKey(r, httpQueryKeyAllowed(path))
 		role, ok := p.authorize(key)
 		if !ok {
 			reason := "invalid_key"
@@ -124,7 +135,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.router.ServeHTTP(w, r)
+	serveGzip(&s.router, w, r)
 }
 
 func (s *Server) observeAuthRejection(reason string) {
@@ -135,7 +146,7 @@ func (s *Server) observeAuthRejection(reason string) {
 
 var loopbackOrigin = regexp.MustCompile(`^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$`)
 
-const corsMethods = "GET, POST, HEAD, OPTIONS"
+const corsMethods = "GET, POST, PATCH, DELETE, HEAD, OPTIONS"
 const corsHeaders = "Accept, Accept-Language, Authorization, Content-Language, Content-Type, X-API-Key, X-Client-Id"
 
 func (s *Server) cors(w http.ResponseWriter, r *http.Request) bool {
@@ -189,4 +200,46 @@ func (s *Server) cors(w http.ResponseWriter, r *http.Request) bool {
 		_, _ = w.Write([]byte("OK"))
 	}
 	return true
+}
+
+// WebSocketOriginAllowed applies the shared browser policy before upgrading.
+func WebSocketOriginAllowed(r *http.Request, allowed []string) bool {
+	if len(r.Header.Values("Origin")) == 0 {
+		return true
+	}
+	value := r.Header.Get("Origin")
+	if slices.Contains(allowed, "*") || slices.Contains(allowed, value) {
+		return true
+	}
+	origin, err := url.Parse(value)
+	if err != nil || origin.Hostname() == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
+		(origin.Scheme != "http" && origin.Scheme != "https") {
+		return false
+	}
+	if loopback(strings.ToLower(origin.Hostname())) {
+		return true
+	}
+	host, err := url.Parse(origin.Scheme + "://" + r.Host)
+	if err != nil || !strings.EqualFold(origin.Hostname(), host.Hostname()) {
+		return false
+	}
+	originPort, originOK := originPortNumber(origin)
+	hostPort, hostOK := originPortNumber(host)
+	return originOK && hostOK && originPort == hostPort
+}
+
+func originPortNumber(u *url.URL) (int, bool) {
+	if u.Port() == "" {
+		return -1, true
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	return int(port), err == nil
+}
+
+func (s *Server) checkWebSocketOrigin(r *http.Request) bool {
+	if WebSocketOriginAllowed(r, s.options.Origins) {
+		return true
+	}
+	s.options.Logger.Warn("rejected WebSocket handshake", "path", r.URL.Path, "origin", r.Header.Get("Origin"), "host", r.Host)
+	return false
 }

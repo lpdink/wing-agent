@@ -316,3 +316,30 @@ func TestWebSocketStatsCountsLiveConnections(t *testing.T) {
 		t.Fatalf("closing connections still counted: %d", got)
 	}
 }
+
+type busySessions struct{ wireSessions }
+
+func (busySessions) Post(context.Context, Message) error {
+	return &Error{Status: http.StatusConflict, Code: "conflict", Detail: "session is replacing or shutting down its agent"}
+}
+
+func TestWebSocketBusyErrorKeepsRequestIdentity(t *testing.T) {
+	_, server := testServer(t, Options{Sessions: busySessions{}})
+	ws := dial(t, server.URL+"/ws?client_id=front", nil)
+	var hello ConnectResponse
+	readWS(t, ws, &hello)
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"session_id":"busy","request_id":"busy-request","content":"rejected"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var raw json.RawMessage
+	readWS(t, ws, &raw)
+	var event ErrorFrame
+	if err := json.Unmarshal(raw, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Type != "error" || event.Status != http.StatusConflict || event.SessionID != "busy" ||
+		event.RequestID != "busy-request" || event.ErrorCode != "" {
+		t.Fatalf("unexpected busy response: %s", raw)
+	}
+	t.Logf("busy wire %s", raw)
+}

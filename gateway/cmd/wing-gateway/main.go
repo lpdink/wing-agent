@@ -55,7 +55,7 @@ func run(args []string) (int, os.Signal) {
 	buildVersion, buildCommit := identity()
 	options := app.Options{
 		WingHome: os.Getenv("WING_HOME"), SessionsPath: os.Getenv("WING_SESSIONS_PATH"),
-		Version: buildVersion, Commit: buildCommit,
+		Version: buildVersion, Commit: buildCommit, AdjustFDLimit: true,
 	}
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -77,6 +77,9 @@ func run(args []string) (int, os.Signal) {
 	gateway, err := app.New(ctx, options)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "wing-gateway:", err)
+		if errors.Is(err, app.ErrInstanceLocked) {
+			return 75, nil
+		}
 		return 1, nil
 	}
 	address := net.JoinHostPort(gateway.Endpoint.Host, strconv.Itoa(gateway.Endpoint.Port))

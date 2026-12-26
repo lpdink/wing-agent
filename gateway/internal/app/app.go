@@ -71,32 +71,34 @@ type Options struct {
 	Version, Commit        string
 	LogOutput              io.Writer
 	Shutdown               func()
+	AdjustFDLimit          bool
 	Services               func(context.Context, Dependencies) Services
 }
 
 type App struct {
-	Endpoint     settings.Endpoint
-	ctx          context.Context
-	version      string
-	docs         *settings.Store
-	path         string
-	cwd          string
-	storeErr     error
-	sessionsPath string
-	coreLock     *os.File
-	sessionLock  *os.File
-	logger       *slog.Logger
-	logSink      *logging.Sink
-	pool         *provider.Pool
-	tools        *tools.Registry
-	db           *sqlite.DB
-	metrics      *gatewayMetrics
-	services     Services
-	wire         *httpapi.Server
-	activeWire   atomic.Pointer[httpapi.Server]
-	terminal     *terminal.Service
-	server       *http.Server
-	cancelHTTP   context.CancelFunc
+	Endpoint         settings.Endpoint
+	ctx              context.Context
+	version          string
+	docs             *settings.Store
+	path             string
+	cwd              string
+	storeErr         error
+	sessionsPath     string
+	coreLock         *instanceLocks
+	sessionLock      *os.File
+	logger           *slog.Logger
+	logSink          *logging.Sink
+	pool             *provider.Pool
+	tools            *tools.Registry
+	db               *sqlite.DB
+	metrics          *gatewayMetrics
+	services         Services
+	wire             *httpapi.Server
+	activeWire       atomic.Pointer[httpapi.Server]
+	terminal         *terminal.Service
+	terminalReapDone chan struct{}
+	server           *http.Server
+	cancelHTTP       context.CancelFunc
 
 	changes  sync.Mutex
 	requests requestDrain
@@ -127,14 +129,25 @@ func New(ctx context.Context, options Options) (*App, error) {
 		return nil, err
 	}
 	core := filepath.Dir(path)
-	coreLock, err := lockDirectory(core, nil)
+	sessionsPath := options.SessionsPath
+	if sessionsPath == "" {
+		sessionsPath = filepath.Join(core, "sessions")
+	}
+	sessionsPath, err = resourcepath.ExpandUser(sessionsPath)
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(sessionsPath) {
+		sessionsPath = cwd + string(os.PathSeparator) + sessionsPath
+	}
+	coreLock, err := lockInstance(core, sessionsPath)
 	if err != nil {
 		return nil, err
 	}
 	ready := false
 	defer func() {
 		if !ready {
-			_ = coreLock.Close()
+			_ = coreLock.close()
 		}
 	}()
 	boot := settings.Boot(path)
@@ -156,6 +169,13 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if options.Version == "" {
 		options.Version = "dev"
 	}
+	holder := lockHolder{PID: os.Getpid(), Host: endpoint.Host, Port: endpoint.Port, Version: options.Version, StartedAt: started.UTC()}
+	if options.Commit != "" {
+		holder.Commit = &options.Commit
+	}
+	if err := coreLock.identify(holder); err != nil {
+		return nil, err
+	}
 	if options.LogOutput == nil {
 		options.LogOutput = os.Stderr
 	}
@@ -171,18 +191,11 @@ func New(ctx context.Context, options Options) (*App, error) {
 			_ = logSink.Close()
 		}
 	}()
-	sessionsPath := options.SessionsPath
-	if sessionsPath == "" {
-		sessionsPath = filepath.Join(core, "sessions")
+	var fdStatus nofileStatus
+	if options.AdjustFDLimit {
+		fdStatus = adjustNoFile()
 	}
-	sessionsPath, storeErr := resourcepath.ExpandUser(sessionsPath)
-	var store *storage.FileStore
-	if storeErr == nil {
-		store, storeErr = storage.NewFile(sessionsPath)
-	}
-	if storeErr == nil && !filepath.IsAbs(sessionsPath) {
-		sessionsPath = cwd + string(os.PathSeparator) + sessionsPath
-	}
+	store, storeErr := storage.NewFile(sessionsPath)
 
 	registry := tools.NewRegistry()
 	if err := tools.InstallBuiltins(registry); err != nil {
@@ -229,6 +242,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 			a.setSetup([]settings.Problem{setupFailure(result)})
 		}
 	}
+	if options.AdjustFDLimit {
+		fdStatus.log(logger)
+	}
 	snapshot := a.state.Load()
 	var origins []string
 	if snapshot.config == nil {
@@ -240,7 +256,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 	if policyHost == "" {
 		policyHost = "0.0.0.0"
 	}
-	a.terminal = terminal.New()
+	a.terminal = terminal.New(func(id, reason string) {
+		logger.Info("terminal reaped", "id", id, "reason", reason)
+	})
 	remote := tools.NewRemote(registry, func() time.Duration {
 		if cfg := a.state.Load().config; cfg != nil {
 			return seconds(cfg.Gateway().RemoteToolTimeout)
@@ -250,7 +268,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	remoteAdapter := &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)}
 	a.wire = httpapi.New(httpapi.Options{
 		Host: policyHost, Version: options.Version, Commit: options.Commit, Started: started,
-		Origins: origins, Policy: func() httpapi.Policy { return a.state.Load().policy },
+		Origins: origins, Logger: logger, Policy: func() httpapi.Policy { return a.state.Load().policy },
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
 		RemoteTools: remoteAdapter, OnWebSocketError: a.metrics.onWebSocketError,
 		OnHTTPRequest: a.metrics.observeHTTP, OnAuthRejection: a.metrics.observeAuthRejection,
@@ -272,6 +290,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	a.metrics.startHeartbeat()
 	requestContext, cancelHTTP := context.WithCancel(context.Background())
 	a.cancelHTTP = cancelHTTP
+	a.startTerminalReap(requestContext)
 	a.server = &http.Server{
 		Handler: http.HandlerFunc(a.serveRequest), ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return requestContext },
@@ -328,6 +347,7 @@ func (a *App) shutdown(grace context.Context) error {
 	}
 	cancelHTTPGrace()
 	a.terminal.Shutdown()
+	<-a.terminalReapDone
 	<-drained
 	if a.services.Drain != nil {
 		err = errors.Join(err, a.services.Drain(grace))
@@ -341,7 +361,7 @@ func (a *App) shutdown(grace context.Context) error {
 	if a.logSink != nil {
 		err = errors.Join(err, a.logSink.Close())
 	}
-	return errors.Join(err, closeDirectory(a.sessionLock), closeDirectory(a.coreLock))
+	return errors.Join(err, closeDirectory(a.sessionLock), a.coreLock.close())
 }
 
 func (a *App) setSetup(problems []settings.Problem) {

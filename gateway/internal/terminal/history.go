@@ -1,14 +1,16 @@
 package terminal
 
+import "bytes"
+
 const (
 	historyBytes = 8 << 20
 	historyLines = 5000
+	historyBlock = 8 << 10
 	resetScreen  = "\x1b[0m\x1b[2J\x1b[H"
 	truncated    = "\x1b[2m—— 更早的历史已滚出 ——\x1b[0m\r\n"
 )
 
 // history uses absolute offsets to evict bytes and newline positions together.
-// A chunk is immutable and may be shared with the active viewer.
 type history struct {
 	chunks      [][]byte
 	newlines    []int64
@@ -21,11 +23,24 @@ func (h *history) append(data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	h.chunks = append(h.chunks, data)
-	for i, b := range data {
-		if b == '\n' {
-			h.newlines = append(h.newlines, h.end+int64(i))
+	switch last := len(h.chunks) - 1; {
+	case len(data) >= historyBlock:
+		chunk := bytes.Clone(data)
+		h.chunks = append(h.chunks, chunk[:len(chunk):len(chunk)])
+	case last >= 0 && len(h.chunks[last])+len(data) <= cap(h.chunks[last]):
+		h.chunks[last] = append(h.chunks[last], data...)
+	default:
+		block := make([]byte, len(data), historyBlock)
+		copy(block, data)
+		h.chunks = append(h.chunks, block)
+	}
+	for start := 0; start < len(data); {
+		lineEnd := bytes.IndexByte(data[start:], '\n')
+		if lineEnd < 0 {
+			break
 		}
+		h.newlines = append(h.newlines, h.end+int64(start+lineEnd))
+		start += lineEnd + 1
 	}
 	h.end += int64(len(data))
 	start := max(h.start, h.end-historyBytes)
