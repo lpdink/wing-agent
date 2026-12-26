@@ -13,6 +13,7 @@ import pytest
 import yaml
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
+from websockets.typing import Origin
 
 from wing_sdk.http_client import GatewayClient
 
@@ -215,8 +216,9 @@ async def test_gateway_fleet_fake_ssh_lifecycle(
     overrides, log = install_fake_ssh(tmp_path / "fake")
     async with ProbeEnv(tmp_path / "remote", auth=_auth("probe-remote-key")) as remote:
         assert remote.port is not None
+        hub = _Hub(tmp_path / "hub", remote.port, overrides)
         async with (
-            _Hub(tmp_path / "hub", remote.port, overrides) as hub,
+            hub,
             httpx.AsyncClient(
                 base_url=hub.gateway_url,
                 headers={"Authorization": "Bearer probe-hub-key"},
@@ -245,13 +247,15 @@ async def test_gateway_fleet_fake_ssh_lifecycle(
                 + "/m/dev/ws?api_key=probe-hub-key"
             )
             with pytest.raises(InvalidStatus) as denied:
-                async with connect(ws_url, origin="https://foreign.test", proxy=None):
+                async with connect(
+                    ws_url, origin=Origin("https://foreign.test"), proxy=None
+                ):
                     pytest.fail("Foreign origin reached the Fleet upstream")
             assert denied.value.response.status_code == 403
             # The hub accepts its configured origin, while the remote applies its own list.
             with pytest.raises(InvalidStatus) as rejected:
                 async with connect(
-                    ws_url, origin="https://ui.example.test", proxy=None
+                    ws_url, origin=Origin("https://ui.example.test"), proxy=None
                 ):
                     pytest.fail("Remote Gateway accepted a foreign origin")
             assert rejected.value.response.status_code == 403
