@@ -63,7 +63,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 			fields = make(map[string]any)
 		}
 		fields["purpose"] = purpose
-		return Event{Type: kind, SessionID: owner.id, RequestID: requestID, UUID: messageID(), Data: fields}
+		return Event{Type: kind, SessionID: owner.id, RequestID: requestID, Data: fields}
 	}
 	request, err := invoke(ctx, owner, func(st *state) (AsideRequest, error) {
 		if st.closing || st.replacing || owner.root.Err() != nil {
