@@ -42,11 +42,6 @@ type Row struct {
 	SortTime        float64                    `json:"-"`
 }
 
-type listingBackend interface {
-	// A nil selection reads the full snapshot; otherwise only exact keys qualify.
-	ReadSummaries(context.Context, []string) ([]storage.Summary, error)
-}
-
 func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -173,22 +168,7 @@ func readListSummaries(ctx context.Context, backend Backend, ids []string) ([]st
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var rows []storage.Summary
-	var err error
-	if reader, ok := backend.(listingBackend); ok {
-		rows, err = reader.ReadSummaries(ctx, ids)
-	} else {
-		rows, err = backend.ListSummaries()
-		if ids != nil && err == nil {
-			filtered := make([]storage.Summary, 0, len(ids))
-			for _, row := range rows {
-				if slices.Contains(ids, row.ID) {
-					filtered = append(filtered, row)
-				}
-			}
-			rows = filtered
-		}
-	}
+	rows, err := backend.ReadSummaries(ctx, ids)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, cancelErr
 	}

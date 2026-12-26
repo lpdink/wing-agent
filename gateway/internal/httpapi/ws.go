@@ -255,6 +255,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.options.RemoteTools.Attach(c)
 		cleanup = append(cleanup, func() { s.options.RemoteTools.Detach(c) })
 	}
+	cleanup = append(cleanup, func() { s.release(c) })
 	hello := ConnectResponse{Type: "connected", ClientID: c.id}
 	if c.role != RoleToolRuntime && s.list != nil {
 		hello.SessionListWatch = 1
@@ -267,7 +268,6 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	disconnected := make(chan struct{})
 	context.AfterFunc(c.ctx, func() {
 		defer close(disconnected)
-		s.release(c)
 		for _, release := range cleanup {
 			release()
 		}
