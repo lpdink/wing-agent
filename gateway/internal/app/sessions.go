@@ -44,7 +44,7 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 	return sessionError(err)
 }
 
-func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client, id string, replay bool) error {
+func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client, id string, replay bool, kinds []string) error {
 	s.mu.Lock()
 	key := s.keys[client]
 	if client.Context().Err() != nil {
@@ -56,7 +56,7 @@ func (s *sessionTransport) Subscribe(ctx context.Context, client *httpapi.Client
 		s.keys[client] = key
 	}
 	s.mu.Unlock()
-	err := s.service.Subscribe(ctx, id, key, replay, func(events ...session.Event) bool {
+	err := s.service.Subscribe(ctx, id, key, replay, kinds, func(events ...session.Event) bool {
 		batch := make([]httpapi.Event, 0, len(events))
 		for _, event := range events {
 			batch = append(batch, httpapi.Event{Type: event.Type, Value: event.Wire()})

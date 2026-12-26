@@ -513,12 +513,16 @@ func (s *Service) Post(ctx context.Context, id string, input Input) error {
 
 func subscriptionKey(client, id string) string { return client + "\x00" + id }
 
-func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, send Send) error {
+func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, kinds []string, send Send) error {
+	filter, err := normalizeKinds(kinds)
+	if err != nil {
+		return err
+	}
 	owner, err := s.ensure(ctx, id)
 	if err != nil {
 		return err
 	}
-	return owner.Attach(ctx, subscriptionKey(key, id), func(snapshot Snapshot) bool {
+	return owner.Attach(ctx, subscriptionKey(key, id), replay, func(snapshot Snapshot) bool {
 		events := make([]Event, 0, 3)
 		if replay {
 			events = append(events, Event{Type: "sync_session", SessionID: owner.id, Data: snapshot})
@@ -529,7 +533,7 @@ func (s *Service) Subscribe(ctx context.Context, id, key string, replay bool, se
 			events[i] = stampEvent(events[i])
 		}
 		return send(events...)
-	}, send)
+	}, filter.wrap(send))
 }
 
 func (s *Service) Unsubscribe(ctx context.Context, id, key string) {

@@ -65,7 +65,7 @@ func TestServiceColdResumeContinuesConfirmedHistory(t *testing.T) {
 	subscribe := func(s *Service, replay bool) chan Event {
 		t.Helper()
 		events := make(chan Event, 20)
-		if err := s.Subscribe(ctx, id, "test", replay, func(batch ...Event) bool {
+		if err := s.Subscribe(ctx, id, "test", replay, nil, func(batch ...Event) bool {
 			for _, e := range batch {
 				events <- e
 			}

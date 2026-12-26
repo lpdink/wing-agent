@@ -83,7 +83,7 @@ func (s wireSessions) Post(_ context.Context, m Message) error {
 	return &Error{Status: 400, Code: "bad_message", Detail: "test rejection"}
 }
 
-func (s wireSessions) Subscribe(_ context.Context, c *Client, id string, replay bool) error {
+func (s wireSessions) Subscribe(_ context.Context, c *Client, id string, replay bool, _ []string) error {
 	var events []Event
 	if replay {
 		events = append(events, Event{"sync_session", map[string]string{"type": "sync_session", "session_id": id, "test": s.snapshot}})

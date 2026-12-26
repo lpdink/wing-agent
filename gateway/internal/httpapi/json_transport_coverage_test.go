@@ -54,12 +54,12 @@ type replayTransportSessions struct {
 	subscribed []string
 }
 
-func (s *replayTransportSessions) Subscribe(ctx context.Context, client *Client, id string, replay bool) error {
+func (s *replayTransportSessions) Subscribe(ctx context.Context, client *Client, id string, replay bool, kinds []string) error {
 	s.subscribed = append(s.subscribed, id)
 	if id == "missing" {
 		return &Error{Status: http.StatusNotFound, Detail: "session not found"}
 	}
-	return s.wireSessions.Subscribe(ctx, client, id, replay)
+	return s.wireSessions.Subscribe(ctx, client, id, replay, kinds)
 }
 
 func TestCoverageJSONReplaySyntaxControlsLiveSubscription(t *testing.T) {

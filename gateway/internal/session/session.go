@@ -284,12 +284,21 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 
 // Attach sends the initial snapshot before registering the same sink for live
 // events. prepare must enqueue its frames without blocking on a network write.
-func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot) bool, send Send) error {
+func (s *Session) Attach(ctx context.Context, key string, replay bool, prepare func(Snapshot) bool, send Send) error {
 	return change(ctx, s, func(st *state) error {
 		if st.closing {
 			return ErrClosed
 		}
-		if !prepare(st.snapshot(s.id)) {
+		var snap Snapshot
+		if replay {
+			snap = st.snapshot(s.id)
+		} else {
+			snap.Stats = st.chain.ContextStats()
+			if st.managed != nil {
+				snap.Execution = st.managed.binding.execution(st.managed)
+			}
+		}
+		if !prepare(snap) {
 			return invalidf("client not connected")
 		}
 		st.watchers[key] = send

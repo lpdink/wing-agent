@@ -58,7 +58,7 @@ func seedHistory(t *testing.T, root, id, metadata string, records ...string) {
 func serviceWatcher(t *testing.T, ctx context.Context, service *Service, id, key string) chan Event {
 	t.Helper()
 	events := make(chan Event, 50)
-	if err := service.Subscribe(ctx, id, key, false, func(batch ...Event) bool {
+	if err := service.Subscribe(ctx, id, key, false, nil, func(batch ...Event) bool {
 		for _, event := range batch {
 			select {
 			case events <- event:

@@ -21,7 +21,7 @@ type Sessions interface {
 	// CheckMessageSession reports lookup errors before an HTTP send is rejected
 	// for an invalid request ID. It must not mutate session state.
 	CheckMessageSession(context.Context, string) error
-	Subscribe(context.Context, *Client, string, bool) error
+	Subscribe(context.Context, *Client, string, bool, []string) error
 	Unsubscribe(context.Context, *Client, string)
 	Disconnect(*Client)
 }
@@ -214,11 +214,26 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 		var issues validationIssues
 		issues.decode(fields["session_id"], true, invalidString, &sessionID)
 		replay := true
+		var kinds []string
 		if subscribe && fields["replay"] != nil {
 			var issue string
 			replay, issue = decodeModelBoolean(fields["replay"])
 			if issue != "" {
 				issues = append(issues, invalidBoolean)
+			}
+		}
+		if subscribe {
+			var requested []*string
+			issues.decode(fields["kinds"], false, "Input should be a valid list of strings", &requested)
+			if requested != nil {
+				kinds = make([]string, 0, len(requested))
+				for _, name := range requested {
+					if name == nil {
+						issues = append(issues, invalidString)
+					} else {
+						kinds = append(kinds, *name)
+					}
+				}
 			}
 		}
 		if err := issues.err(); err != nil {
@@ -235,7 +250,7 @@ func (s *Server) subscription(subscribe bool) http.HandlerFunc {
 				WriteError(w, &Error{Status: 400, Detail: "client not connected"})
 				return
 			}
-			if err := s.options.Sessions.Subscribe(r.Context(), c, sessionID, replay); err != nil {
+			if err := s.options.Sessions.Subscribe(r.Context(), c, sessionID, replay, kinds); err != nil {
 				WriteError(w, err)
 				return
 			}

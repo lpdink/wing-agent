@@ -73,7 +73,7 @@ func TestTerminalEventsAreConfirmedAtPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.Seal()
-			if err := service.Subscribe(ctx, id, "inspect-during-send", false, func(events ...Event) bool {
+			if err := service.Subscribe(ctx, id, "inspect-during-send", false, nil, func(events ...Event) bool {
 				for _, event := range events {
 					if isTerminalEvent(event.Type) {
 						sender <- capture(event)
@@ -175,7 +175,7 @@ func TestInputLifecycleIsConfirmedBeforeCommitNotification(t *testing.T) {
 	}
 	defer reader.Seal()
 	observed := make(chan error, 1)
-	if err := service.Subscribe(ctx, id, "read-at-input-commit", false, func(events ...Event) bool {
+	if err := service.Subscribe(ctx, id, "read-at-input-commit", false, nil, func(events ...Event) bool {
 		for _, event := range events {
 			if event.Type != "user_message_committed" {
 				continue
