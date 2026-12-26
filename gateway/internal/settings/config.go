@@ -3,6 +3,7 @@ package settings
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -430,7 +431,7 @@ func (c *Config) RequireAgent(name *string) (AgentConfig, error) {
 	for _, agent := range c.values.Agents {
 		names = append(names, fmt.Sprintf("'%s'", agent.Name))
 	}
-	return AgentConfig{}, fmt.Errorf("Agent 模板 '%s' 不存在。可用模板: [%s]", *name, strings.Join(names, ", "))
+	return AgentConfig{}, errors.New("Agent 模板 '" + *name + "' 不存在。可用模板: [" + strings.Join(names, ", ") + "]")
 }
 
 func (c *Config) DefaultAgent() AgentConfig {
