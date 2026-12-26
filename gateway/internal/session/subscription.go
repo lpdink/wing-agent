@@ -3,16 +3,11 @@ package session
 import (
 	"slices"
 	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 )
 
-// The public event vocabulary is shared with Python wing.event.EVENT_TYPES.
-const eventKinds = "aside_delta aside_done aside_failed aside_started ask ask_settled assistant_turn branch_targets " +
-	"compact_done context_stats delivered diff_content done error interrupted llm_call_finished llm_call_metrics notice " +
-	"reasoning session_history_refreshed session_init session_state_changed settings_changed sync_session text tool_call " +
-	"tool_call_result tool_call_stream tool_execution_timing tool_result_turn turn_result turn_started user_message_accepted " +
-	"user_message_committed user_message_queued user_messages_dropped"
-
-var knownEventKinds = strings.Fields(eventKinds)
+var knownEventKinds = conversation.EventKinds()
 
 type kindFilter map[string]struct{}
 

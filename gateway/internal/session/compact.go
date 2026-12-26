@@ -93,7 +93,7 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 		switch {
 		case st.compact != nil:
 			return busyf("compaction already in progress")
-		case st.closing || st.replacing || owner.root.Err() != nil:
+		case st.closing || st.replacing != nil || owner.root.Err() != nil:
 			return busyf("session is shutting down")
 		case st.active != nil:
 			return busyf("session is not idle; interrupt the running turn before compacting")
@@ -102,8 +102,10 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
 		}
-		st.discardPending()
 		st.cancelBackground()
+		if err := st.discardPending(); err != nil {
+			return busyf("could not confirm pending compaction discard; retry")
+		}
 		st.compact = op
 		request := st.compactRequest("manual", "", st.chain.PlanManualCompact(), instruction)
 		go owner.runManualCompact(workCtx, op, request, result)
@@ -139,26 +141,30 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		st.changed()
 	}()
 	if ctx.Err() != nil || st.closing {
+		st.compactionOutcome("manual", "cancelled")
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			st.compactionOutcome("manual", "failed")
+			return compactOutcome{err: context.DeadlineExceeded}
 		}
 		return compactOutcome{err: busyf("compaction interrupted")}
 	}
+	st.recordCompactUsage(request, summary)
 	if workErr != nil {
 		st.compactionOutcome("manual", "failed")
 		return compactOutcome{err: workErr}
 	}
-	st.recordCompactUsage(request, summary)
 	content, err := request.Work.Render(summary.Text)
 	if err != nil {
+		st.compactionOutcome("manual", "failed")
 		return compactOutcome{err: invalidf("%s", err)}
 	}
 	plan, err := st.chain.PlanManualCommit(request.Work, content, messageID(), stamp(time.Now()))
 	if errors.Is(err, conversation.ErrCompactionAborted) {
+		st.compactionOutcome("manual", "discarded")
 		return compactOutcome{err: fmt.Errorf("%w: %w", ErrBusy, err)}
 	}
 	if err == nil {
 		if ctx.Err() != nil || !op.commit.CompareAndSwap(compactUndecided, compactAuthorized) {
+			st.compactionOutcome("manual", "cancelled")
 			return compactOutcome{err: busyf("compaction interrupted")}
 		}
 	}
@@ -240,7 +246,7 @@ func (t *Turn) compactionContextError(ctx context.Context, st *state) error {
 	if err := t.context.Err(); err != nil {
 		return err
 	}
-	if st.closing || st.replacing {
+	if st.closing || st.replacing != nil {
 		return ErrClosed
 	}
 	return nil
@@ -249,7 +255,10 @@ func (t *Turn) compactionContextError(ctx context.Context, st *state) error {
 func (st *state) compactDecision(next *conversation.Message) conversation.CompactDecision {
 	decision := st.chain.DecideCompaction(st.managed.binding.limits, st.pendingCompact, st.background != nil, next)
 	if decision.DiscardPending {
-		st.discardPending()
+		if err := st.discardPending(); err != nil {
+			st.reportCompactFailure("", err)
+			return conversation.CompactDecision{}
+		}
 	}
 	return decision
 }
@@ -267,29 +276,29 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 				return nil
 			}
 			st.background = nil
-			if op.revoked || st.closing {
+			st.recordCompactUsage(request, summary)
+			if workCtx.Err() != nil {
+				st.compactionOutcome("auto", "cancelled")
 				return nil
 			}
-			if workCtx.Err() != nil {
-				if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
-					st.compactionOutcome("auto", "failed")
-				}
+			if op.revoked || st.closing {
+				st.compactionOutcome("auto", "discarded")
 				return nil
 			}
 			if err != nil {
 				st.compactionOutcome("auto", "failed")
-				st.managed.service.options.Logger.Warn("Background compact failed: "+err.Error(), "session_id", owner.id)
+				st.reportCompactFailure(request.RequestID, err)
 				return nil
 			}
-			st.recordCompactUsage(request, summary)
 			pending, err := request.Work.Pending(summary.Text, &summary.Usage, stamp(time.Now()))
 			if err != nil {
 				st.compactionOutcome("auto", "failed")
-				st.managed.service.options.Logger.Warn("Background compaction did not produce a summary", "session_id", owner.id, "error", err)
+				st.reportCompactFailure(request.RequestID, err)
 				return nil
 			}
 			st.pendingCompact = &pending
-			if st.compactDecision(nil).DiscardPending {
+			st.compactDecision(nil)
+			if st.pendingCompact == nil {
 				return nil
 			}
 			data, err := conversation.EncodePendingCompact(pending)
@@ -299,6 +308,7 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 			if err != nil {
 				st.managed.service.options.Logger.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
 			}
+			st.compactionFailureNoticed = false
 			return nil
 		})
 	}()
@@ -312,9 +322,17 @@ func (st *state) loadPending() {
 	if err == nil {
 		var pending conversation.PendingCompact
 		pending, err = conversation.DecodePendingCompact(data)
+		if errors.Is(err, conversation.ErrCompactionDiscarded) {
+			st.clearPending()
+			return
+		}
 		if err == nil {
-			st.pendingCompact = &pending
-			st.compactDecision(nil)
+			if _, applied := st.chain.Find(pending.NodeID()); applied {
+				st.clearPending()
+			} else {
+				st.pendingCompact = &pending
+				st.compactDecision(nil)
+			}
 			return
 		}
 	}
@@ -341,11 +359,32 @@ func (st *state) cancelBackground() {
 	}
 }
 
-func (st *state) discardPending() {
-	if st.pendingCompact != nil {
-		st.compactionOutcome("auto", "discarded")
+func (st *state) discardPending() error {
+	pending := st.pendingCompact
+	if pending == nil {
+		return nil
 	}
-	st.clearPending()
+	log := st.managed.log
+	if err := log.DeleteAux(conversation.PendingCompactKey); err != nil {
+		tombstone, _ := json.Marshal(map[string]string{"discarded": pending.NodeID()})
+		if writeErr := log.WriteAux(conversation.PendingCompactKey, tombstone); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+	}
+	st.pendingCompact = nil
+	st.compactionOutcome("auto", "discarded")
+	return nil
+}
+
+func (st *state) reportCompactFailure(requestID string, err error) {
+	st.managed.service.options.Logger.Warn("Background compact failed", "session_id", st.managed.id, "error", err)
+	if st.compactionFailureNoticed {
+		return
+	}
+	st.compactionFailureNoticed = true
+	st.publish(Event{Type: "notice", SessionID: st.managed.id, RequestID: requestID, Data: map[string]any{
+		"level": "warning", "message": "后台上下文压缩失败，当前上下文已保留。",
+	}})
 }
 
 func (st *state) compactionOutcome(mode, outcome string) {

@@ -231,6 +231,9 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 	}
 	message.UUID, message.UsageBoundaryUUID, message.Timestamp = newUUID, newUUID, timestamp
 	message.emptyUUID, message.emptyBoundary = false, false
+	if message.Usage != nil && message.Usage.Model != "" {
+		message.ModelName = &message.Usage.Model
+	}
 	message.Usage, message.StopReason = nil, nil
 	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &message}}, tip: newUUID, replace: true}
 	return RewindPlan{HistoryPlan: plan, Draft: &draft}, chain.validate(plan)

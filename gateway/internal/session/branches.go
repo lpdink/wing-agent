@@ -37,7 +37,7 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		if st.compact != nil {
 			return nil, busyf("session is compacting; wait for it to finish before rewinding")
 		}
-		if target != "current" && (st.willRunAgain() || st.replacing || st.writing) {
+		if target != "current" && (st.willRunAgain() || st.replacing != nil || st.writing) {
 			return nil, busyf("wait or interrupt before rewinding")
 		}
 		if target != "current" {

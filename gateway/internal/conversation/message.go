@@ -74,6 +74,9 @@ type Message struct {
 	Blocks            []Block
 	Media             []MediaRef
 	OriginSessionID   string
+	Sender            MessageSender
+	ModelName         *string
+	Workspace         *string
 	ToolCallID        string
 	ToolSuccess       *bool
 	Usage             *Usage
@@ -83,6 +86,30 @@ type Message struct {
 	FlatToolCalls []ToolCall
 
 	emptyUUID, emptyParent, emptyUnzip, emptyBoundary, emptyOrigin, emptyToolCall bool
+}
+
+type MessageSender string
+
+const (
+	SenderUser       MessageSender = "user"
+	SenderAgent      MessageSender = "agent"
+	SenderWake       MessageSender = "wake"
+	SenderSystem     MessageSender = "system"
+	SenderCompaction MessageSender = "compaction"
+	SenderMixed      MessageSender = "mixed"
+)
+
+func (s MessageSender) Valid() bool {
+	switch s {
+	case SenderUser, SenderAgent, SenderWake, SenderSystem, SenderCompaction, SenderMixed:
+		return true
+	}
+	return false
+}
+
+// UserText also accepts historical messages whose sender was absent.
+func (s MessageSender) UserText() bool {
+	return s == "" || s == SenderUser || s == SenderAgent
 }
 
 // ToolCall is the flat history projection of a tool use.

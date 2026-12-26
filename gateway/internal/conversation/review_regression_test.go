@@ -142,7 +142,7 @@ func TestPendingRecoveryAndSummaryInheritance(t *testing.T) {
 			}
 		})
 	}
-	chain := NewChain([]Node{typedRow(t, `{"role":"system","uuid":"before"}`), typedRow(t, `{"role":"user","uuid":"root","content":"[Compact] previous\n\n<last-user-message>\n  first\n</last-user-message>\n  last  \n</last-user-message>"}`), typedRow(t, `{"role":"user","uuid":"reminder","parent_uuid":"root","content":"[System Reminder] refreshed"}`)})
+	chain := NewChain([]Node{typedRow(t, `{"role":"system","uuid":"before"}`), typedRow(t, `{"role":"user","uuid":"root","sender":"compaction","content":"[Compact] previous\n\n<last-user-message>\n  first\n</last-user-message>\n  last  \n</last-user-message>"}`), typedRow(t, `{"role":"user","uuid":"reminder","parent_uuid":"root","sender":"system","content":"[System Reminder] refreshed"}`)})
 	work := chain.PlanManualCompact()
 	if got, err := work.Render("<summary> revised </summary>"); err != nil || got != "[Compact] revised\n\n<last-user-message>\n  first\n</last-user-message>\n  last  \n</last-user-message>" {
 		t.Fatalf("inherited summary=%q, %v", got, err)

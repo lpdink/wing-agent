@@ -21,6 +21,7 @@ type Input struct {
 	Content         string
 	Media           []conversation.MediaRef
 	OriginSessionID string
+	Sender          conversation.MessageSender
 	ToolCallID      string
 	Directed        bool
 	OriginProvided  bool
@@ -118,9 +119,14 @@ func (q *inbox) pending() []Input {
 func mergeInput(batch []Input) conversation.Message {
 	texts := make([]string, 0, len(batch))
 	var media []conversation.MediaRef
-	origin := batch[0].OriginSessionID
+	origin, sender := batch[0].OriginSessionID, batch[0].Sender
 	for _, in := range batch {
-		texts = append(texts, in.Content)
+		if in.Content != "" {
+			texts = append(texts, in.Content)
+		}
+		if in.Sender != sender {
+			sender = conversation.SenderMixed
+		}
 		media = append(media, in.Media...)
 		if in.OriginSessionID != origin {
 			origin = ""
@@ -128,6 +134,6 @@ func mergeInput(batch []Input) conversation.Message {
 	}
 	content := strings.Join(texts, "\n")
 	return conversation.Message{
-		Role: conversation.RoleUser, Content: &content, Media: media, OriginSessionID: origin,
+		Role: conversation.RoleUser, Content: &content, Media: media, OriginSessionID: origin, Sender: sender,
 	}
 }

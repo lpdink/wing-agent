@@ -72,7 +72,7 @@ func (declared Declarations) PlanToolChange(window []Message, executable []ToolD
 		"Use ONLY the tools listed in this reminder going forward.",
 		"If you attempt to call a removed tool, you will receive an error.")
 	text := strings.Join(lines, "\n")
-	return declared, &Message{Role: RoleUser, Content: &text}, nil
+	return declared, &Message{Role: RoleUser, Content: &text, Sender: SenderSystem}, nil
 }
 
 type toolIdentity struct{ namespace, name string }

@@ -89,6 +89,7 @@ func (s *sessionTransport) Disconnect(client *httpapi.Client) {
 }
 
 func (s *sessionTransport) register(router *httpapi.Router) {
+	router.HandleFunc(http.MethodGet, "/api/session/status", s.status)
 	router.RegisterApplication(httpapi.ApplicationRoutes{
 		CreateSession: http.HandlerFunc(s.create), ResumeSession: http.HandlerFunc(s.resume),
 		GetSession: http.HandlerFunc(s.get), InterruptSession: http.HandlerFunc(s.interrupt),
@@ -186,6 +187,19 @@ func (s *sessionTransport) get(w http.ResponseWriter, r *http.Request) {
 	}{snap.ID, snap.Metadata.SessionName, snap.Metadata.TemplateName, snap.Metadata.Workspace, snap.Status, snap.Replay, snap.AgentInfo()})
 }
 
+func (s *sessionTransport) status(w http.ResponseWriter, r *http.Request) {
+	if !r.URL.Query().Has("session_id") {
+		httpapi.WriteError(w, requiredSessionField("session_id"))
+		return
+	}
+	status, err := s.service.Status(r.Context(), r.URL.Query().Get("session_id"))
+	if err != nil {
+		httpapi.WriteError(w, sessionError(err))
+		return
+	}
+	httpapi.WriteJSON(w, http.StatusOK, status)
+}
+
 func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 	if !r.URL.Query().Has("session_id") {
 		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
@@ -205,9 +219,9 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	window := int64(0)
+	var window, keepRecent int64
 	if exec.Limits != nil {
-		window = exec.Limits.WindowTokens
+		window, keepRecent = exec.Limits.WindowTokens, exec.Limits.KeepRecentTokens
 	}
 	usage := storage.SessionUsage{}
 	if meta.Usage != nil {
@@ -225,7 +239,8 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,
 		"last_turn_end": meta.LastTurnEnd, "last_turn_subtype": meta.LastTurnSubtype, "status": snap.Status,
 		"context_stats": map[string]any{"message_count": snap.Stats.MessageCount, "total_tokens": snap.Stats.Tokens},
-		"system_prompt": exec.System.Compose().Text(), "skills_info": snap.SkillsInfo,
+		"template_name": meta.TemplateName, "keep_recent_tokens": keepRecent,
+		"system_prompt": exec.System.Compose().Text(), "skills_info": snap.SkillsInfo, "skills": snap.Skills, "rules": snap.Rules,
 		"tags":     append([]string{}, meta.Tags...),
 		"tag_meta": tagMeta, "usage": usage,
 	})

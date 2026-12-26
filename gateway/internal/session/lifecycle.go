@@ -82,7 +82,7 @@ func (st *state) blocker() string {
 		return "aside in flight"
 	case len(st.questions) > 0:
 		return "status=waiting"
-	case st.active != nil || st.replacing:
+	case st.active != nil || st.replacing != nil:
 		return "status=working"
 	case st.compact != nil:
 		return "compacting"

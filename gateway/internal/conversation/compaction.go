@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -15,7 +18,10 @@ const (
 	PendingCompactKey    = "pending_compact"
 )
 
-var ErrCompactionAborted = errors.New("session chain changed during compaction; retry")
+var (
+	ErrCompactionAborted   = errors.New("session chain changed during compaction; retry")
+	ErrCompactionDiscarded = errors.New("pending compaction was discarded")
+)
 
 type CompactLimits struct {
 	WindowTokens     int64
@@ -38,10 +44,17 @@ type PendingCompact struct {
 	Timestamp      string `json:"timestamp"`
 }
 
+func (p PendingCompact) NodeID() string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("wing.compact/"+p.StartUUID+"/"+p.EndUUID+"/"+p.Timestamp)).String()
+}
+
 func DecodePendingCompact(data []byte) (PendingCompact, error) {
 	raw, err := ParseRecord(data)
 	if err != nil {
 		return PendingCompact{}, err
+	}
+	if textField(raw, "discarded") != "" {
+		return PendingCompact{}, ErrCompactionDiscarded
 	}
 	for _, required := range []string{"compact_content", "start_uuid", "end_uuid"} {
 		if absent(raw[required]) {
@@ -93,7 +106,8 @@ func (chain *Chain) DecideCompaction(limits *CompactLimits, pending *PendingComp
 	var decision CompactDecision
 	window := chain.Window()
 	if pending != nil {
-		if pendingEnd(window, *pending) >= 0 {
+		_, applied := chain.Find(pending.NodeID())
+		if !applied && pendingEnd(window, *pending) >= 0 {
 			decision.ApplyPending = limits != nil && chain.contextStats(window, next).Tokens >= limits.WindowTokens
 			return decision
 		}
@@ -171,22 +185,47 @@ func summaryMessage(message Message) Message {
 	marker := ImageMessage
 	return Message{
 		Role: message.Role, Content: &marker, ToolCallID: message.ToolCallID, OriginSessionID: message.OriginSessionID,
-		emptyToolCall: message.emptyToolCall, emptyOrigin: message.emptyOrigin,
+		Sender: message.Sender, emptyToolCall: message.emptyToolCall, emptyOrigin: message.emptyOrigin,
 	}
 }
 
-func (work CompactWork) Render(response string) (string, error) {
-	_, tail, found := strings.Cut(response, "<summary>")
-	summary, _, closed := strings.Cut(tail, "</summary>")
+var (
+	compactTag      = regexp.MustCompile(`</?(?:summary|last-user-message|read-files|modified-files)(?:\s[^<>]*)?/?>`)
+	plainCompactTag = regexp.MustCompile(`</?(?:summary|last-user-message|read-files|modified-files)>`)
+)
+
+func compactSummary(response string) (string, string) {
+	header, tail, found := strings.Cut(trimSpace(response), "<summary>")
+	body, footer, closed := strings.Cut(tail, "</summary>")
 	if !found || !closed {
+		return "", "missing_tags"
+	}
+	summary := trimSpace(plainCompactTag.ReplaceAllString(body, ""))
+	switch {
+	case summary == "":
+		return summary, "empty_summary"
+	case header != "" || footer != "" || compactTag.MatchString(body):
+		return summary, "noncanonical"
+	default:
+		return summary, "valid"
+	}
+}
+
+// CompactOutputFormat describes the final provider response independently of commit.
+func CompactOutputFormat(response string, toolAttempted bool) string {
+	_, format := compactSummary(response)
+	if toolAttempted && (format == "valid" || format == "noncanonical") {
+		return "tool_attempted"
+	}
+	return format
+}
+
+func (work CompactWork) Render(response string) (string, error) {
+	summary, format := compactSummary(response)
+	if format == "missing_tags" {
 		return "", errors.New("can't extract summary")
 	}
-	tags := []string{"summary", "last-user-message", "read-files", "modified-files"}
-	for _, tag := range tags {
-		summary = strings.ReplaceAll(summary, "<"+tag+">", "")
-		summary = strings.ReplaceAll(summary, "</"+tag+">", "")
-	}
-	return renderCompactNode(work.interval, trimSpace(summary)), nil
+	return renderCompactNode(work.interval, summary), nil
 }
 
 func (work CompactWork) Pending(response string, usage *Usage, timestamp string) (PendingCompact, error) {
@@ -209,7 +248,7 @@ func (chain *Chain) PlanManualCommit(work CompactWork, content, newUUID, timesta
 	if len(window) > 0 {
 		end = window[len(window)-1].UUID
 	}
-	root := Message{UUID: newUUID, Role: RoleUser, Timestamp: timestamp, Content: &content, UnzipLastUUID: end, UsageBoundaryUUID: newUUID}
+	root := Message{UUID: newUUID, Role: RoleUser, Sender: SenderCompaction, Timestamp: timestamp, Content: &content, UnzipLastUUID: end, UsageBoundaryUUID: newUUID}
 	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &root}}, tip: newUUID, replace: true}
 	return plan, chain.validate(plan)
 }
@@ -220,7 +259,7 @@ func (chain *Chain) PlanPendingCompact(pending PendingCompact, next *Message, ne
 	if end < 0 {
 		return HistoryPlan{}, ErrCompactionAborted
 	}
-	root := Message{UUID: newID(), Role: RoleUser, Timestamp: timestamp, Content: &pending.CompactContent, UnzipLastUUID: pending.EndUUID}
+	root := Message{UUID: pending.NodeID(), Role: RoleUser, Sender: SenderCompaction, Timestamp: timestamp, Content: &pending.CompactContent, UnzipLastUUID: pending.EndUUID}
 	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &root}}, tip: root.UUID, replace: true}
 	tail := window[end+1:]
 	ids := make(map[string]string, len(tail))
@@ -270,18 +309,15 @@ func compactBlock(tag, body string) string {
 func lastUserText(interval []Message) string {
 	for i := len(interval) - 1; i >= 0; i-- {
 		message := interval[i]
-		if message.Role == RoleUser {
-			text := message.Text()
-			if !strings.HasPrefix(text, CompactPrefix) && !strings.HasPrefix(text, SystemReminderPrefix) && trimSpace(text) != "" {
-				return text
-			}
+		if message.Role == RoleUser && message.Sender.UserText() && trimSpace(message.Text()) != "" {
+			return message.Text()
 		}
 	}
 	for _, message := range interval {
 		if message.Role == RoleSystem {
 			continue
 		}
-		if message.Role == RoleUser && !(Node{Message: &message}).hasParentField() && strings.HasPrefix(message.Text(), CompactPrefix) {
+		if message.Sender == SenderCompaction {
 			_, body, found := strings.Cut(message.Text(), "<last-user-message>\n")
 			if end := strings.LastIndex(body, "\n</last-user-message>"); found && end >= 0 {
 				return body[:end]

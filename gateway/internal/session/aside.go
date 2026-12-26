@@ -66,7 +66,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 		return Event{Type: kind, SessionID: owner.id, RequestID: requestID, Data: fields}
 	}
 	request, err := invoke(ctx, owner, func(st *state) (AsideRequest, error) {
-		if st.closing || st.replacing || owner.root.Err() != nil {
+		if st.closing || st.replacing != nil || owner.root.Err() != nil {
 			return AsideRequest{}, ErrBusy
 		}
 		if _, exists := st.asides[requestID]; exists {

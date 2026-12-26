@@ -28,6 +28,7 @@ var (
 	ErrValidation  = errors.New("invalid wake request body")
 	ErrNotFound    = errors.New("not found")
 	ErrArchived    = errors.New("session archived")
+	ErrCycle       = errors.New("wake cycle")
 	ErrClosing     = errors.New("session service is shutting down")
 	ErrUnsettled   = errors.New("wake delivery could not be durably settled during shutdown")
 	ErrUnavailable = errors.New("wake unavailable")
@@ -64,8 +65,8 @@ type SessionPorts interface {
 	SessionWillRunAgain(ctx context.Context, id string) (bool, error)
 	// Post admits an ordinary user input through the runtime, allowing cold
 	// hydration. Success confirms input acceptance. Return ErrClosing when
-	// process shutdown rejects admission.
-	Post(ctx context.Context, id, content, requestID string) error
+	// process shutdown rejects admission. Timer wakes pass an empty origin.
+	Post(ctx context.Context, id, content, requestID, originID string) error
 }
 
 type Options struct {
@@ -110,6 +111,7 @@ type Registration struct {
 	Kind, TargetSessionID                   string
 	SourceSessionID, OnEvents, Spec, Prompt *string
 	Times                                   *int64
+	CycleGuard                              bool
 }
 
 type Registered struct {

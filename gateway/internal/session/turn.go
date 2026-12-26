@@ -145,6 +145,9 @@ func (t *Turn) append(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if input && st.managed != nil && st.managed.metadata.Workspace != nil {
+			messages[0].Workspace = nonempty(st.managed.binding.workspace)
+		}
 		nodes := make([]conversation.Node, 0, len(messages))
 		for index := range messages {
 			nodes = append(nodes, conversation.Node{Message: &messages[index]})

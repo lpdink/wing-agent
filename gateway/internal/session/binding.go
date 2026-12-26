@@ -315,7 +315,7 @@ func (s *Session) updateBinding(ctx context.Context, override Override, addTags 
 		if st.closing {
 			return Snapshot{}, ErrClosed
 		}
-		if st.replacing {
+		if st.replacing != nil {
 			return Snapshot{}, ErrBusy
 		}
 		if err := st.confirmToolPublication(); err != nil {
@@ -369,12 +369,8 @@ func (st *state) confirmToolPublication() error {
 	pending.meta.Usage = m.metadata.Usage
 	pending.meta.LastTurnEnd = m.metadata.LastTurnEnd
 	pending.meta.LastTurnSubtype = m.metadata.LastTurnSubtype
-	changedAgent := m.binding.template.Name != pending.next.template.Name
 	pending.next.recoveredPublication = true
 	m.metadata, m.binding = pending.meta, pending.next
-	if changedAgent {
-		st.clearPending()
-	}
 	st.refreshHistory("")
 	st.changed()
 	return nil

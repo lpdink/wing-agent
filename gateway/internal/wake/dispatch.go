@@ -254,7 +254,7 @@ func (s *Service) postAndSettle(ctx context.Context, t Trigger, f *flight, done 
 	if t.Kind == Timer {
 		counter = &s.counters.timer
 	}
-	err := s.ports.Post(ctx, t.TargetSessionID, content, done.attempt.requestID)
+	err := s.ports.Post(ctx, t.TargetSessionID, content, done.attempt.requestID, value(t.SourceSessionID))
 	if err == nil {
 		done.attempt.accepted.Store(true)
 		counter.delivered.Add(1)

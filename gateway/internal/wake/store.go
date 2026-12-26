@@ -67,11 +67,16 @@ func (s store) get(ctx context.Context, id int64) (Trigger, error) {
 	return t, err
 }
 
-func (s store) register(ctx context.Context, t Trigger, explicitTimes *int64) (Trigger, bool, error) {
+func (s store) register(ctx context.Context, t Trigger, explicitTimes *int64, cycleGuard bool) (Trigger, bool, error) {
 	var saved Trigger
 	created := false
 	err := s.db.WithTx(ctx, 0, func(tx *sqlite.Queries) error {
 		if t.Kind == Session {
+			if cycleGuard {
+				if err := rejectCycle(ctx, tx, value(t.SourceSessionID), t.TargetSessionID); err != nil {
+					return err
+				}
+			}
 			old, err := scanTrigger(tx.QueryRowContext(ctx, selectTrigger+`WHERE state = 'active'
  AND kind = 'session' AND source_session_id = ? AND target_session_id = ? AND on_events = ?
  ORDER BY id DESC LIMIT 1`, t.SourceSessionID, t.TargetSessionID, t.OnEvents))
@@ -96,6 +101,29 @@ func (s store) register(ctx context.Context, t Trigger, explicitTimes *int64) (T
 		return err
 	})
 	return saved, created, err
+}
+
+// UNION visits each reachable ID once, including in explicitly armed cycles.
+func rejectCycle(ctx context.Context, tx *sqlite.Queries, source, target string) error {
+	const cycle = `WITH RECURSIVE reach(sid) AS (
+ VALUES (?) UNION
+ SELECT w.target_session_id FROM reach AS r CROSS JOIN wake_trigger AS w ON w.source_session_id = r.sid
+ WHERE w.state = 'active' AND w.kind = 'session'
+ ) SELECT EXISTS (SELECT 1 FROM reach WHERE sid = ?), EXISTS (
+ SELECT 1 FROM wake_trigger WHERE state = 'active' AND kind = 'session' AND source_session_id = ? AND target_session_id = ?
+ )`
+	var closesCycle, armed bool
+	if err := tx.QueryRowContext(ctx, cycle, target, source, source, target).Scan(&closesCycle, &armed); err != nil {
+		return err
+	}
+	if !closesCycle {
+		return nil
+	}
+	var suffix string
+	if armed {
+		suffix = "; the existing subscription stays armed"
+	}
+	return errorf(ErrCycle, "active wakes already lead %s back to %s; arming %s → %s would loop them%s", target, source, source, target, suffix)
 }
 
 func (s store) cancel(ctx context.Context, id int64) (bool, error) {

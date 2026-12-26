@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -71,11 +72,13 @@ func (s *wakeSessions) SessionWillRunAgain(ctx context.Context, id string) (bool
 	return pending, wakeSessionError(err)
 }
 
-func (s *wakeSessions) Post(ctx context.Context, id, content, requestID string) error {
+func (s *wakeSessions) Post(ctx context.Context, id, content, requestID, originID string) error {
 	if ctx.Err() != nil {
 		return wake.ErrClosing
 	}
-	return wakeSessionError(s.service.Post(ctx, id, session.Input{Content: content, RequestID: requestID}))
+	return wakeSessionError(s.service.Post(ctx, id, session.Input{
+		Content: content, RequestID: requestID, OriginSessionID: originID, Sender: conversation.SenderWake,
+	}))
 }
 
 func wakeSessionError(err error) error {
@@ -200,6 +203,8 @@ func wakeAPIError(err error) error {
 	switch {
 	case errors.Is(err, wake.ErrValidation):
 		status = http.StatusUnprocessableEntity
+	case errors.Is(err, wake.ErrCycle):
+		return &httpapi.Error{Status: http.StatusConflict, Code: "wake_cycle", Detail: err.Error()}
 	case errors.Is(err, wake.ErrInvalid):
 		status = http.StatusBadRequest
 	case errors.Is(err, wake.ErrNotFound), errors.Is(err, wake.ErrArchived):

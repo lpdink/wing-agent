@@ -4,7 +4,6 @@ import (
 	"context"
 	"regexp"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -44,7 +43,7 @@ func validateInput(in Input) error {
 		if err := validateID(in.OriginSessionID, "origin session id"); err != nil {
 			return err
 		}
-		if strings.ContainsFunc(in.OriginSessionID, func(r rune) bool { return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) }) {
+		if in.Sender != conversation.SenderWake && strings.ContainsFunc(in.OriginSessionID, conversation.OriginRequiresEscape) {
 			return invalidf("invalid origin session id: %q (must stay on one line: no Unicode line/paragraph separator or format character)", in.OriginSessionID)
 		}
 	}

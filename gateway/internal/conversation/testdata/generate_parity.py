@@ -113,7 +113,8 @@ ROWS = [
         "uuid": "m",
         "parent_uuid": "e3",
         "content_blocks": [{"type": "text", "text": "done"}],
-        "usage": {"prompt_tokens": 600},
+        "usage": {"prompt_tokens": 600, "model": "probe-model"},
+        "workspace": "/synthetic/workspace",
     },
     {
         "role": "event",
@@ -130,6 +131,8 @@ ROWS = [
         "content": "",
         "media": [MEDIA],
         "origin_session_id": "sender",
+        "sender": "agent",
+        "workspace": "/synthetic/workspace",
     },
 ]
 for row in ROWS:
@@ -328,4 +331,8 @@ def main() -> dict[str, object]:
 
 
 if __name__ == "__main__":
-    print(json.dumps(main(), ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            main(), ensure_ascii=False, indent=2, default=lambda model: model.model_dump(mode="json")
+        )
+    )
