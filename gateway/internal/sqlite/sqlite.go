@@ -63,10 +63,30 @@ func open(ctx context.Context, path string, scripts fs.FS) (*DB, error) {
 	if err := os.MkdirAll(parent, 0o777); err != nil {
 		return nil, err
 	}
+	db, err := openPool(path, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := initialize(ctx, db, scripts); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open wing.db %q: %w", path, err)
+	}
+	return db, nil
+}
+
+// OpenAuditWriter creates a separate connection pool for an already migrated database.
+// The audit writer owns this pool and closes it after its accepted writes settle.
+func (db *DB) OpenAuditWriter() (*DB, error) {
+	return openPool(db.path, true)
+}
+
+func openPool(path string, existing bool) (*DB, error) {
 	uri := url.URL{Scheme: "file", Path: path}
 	params := uri.Query()
-	// A replacement connection also needs NORMAL. Leave its initial busy
-	// timeout at SQLite's zero default until the caller has leased it.
+	if existing {
+		params.Set("mode", "rw")
+		params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", DefaultBusyTimeout.Milliseconds()))
+	}
 	params.Add("_pragma", "synchronous(NORMAL)")
 	params.Set("_txlock", "immediate")
 	uri.RawQuery = params.Encode()
@@ -76,12 +96,7 @@ func open(ctx context.Context, path string, scripts fs.FS) (*DB, error) {
 	}
 	pool.SetMaxOpenConns(1)
 	pool.SetMaxIdleConns(1)
-	db := &DB{pool: pool, path: path}
-	if err := initialize(ctx, db, scripts); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("open wing.db %q: %w", path, err)
-	}
-	return db, nil
+	return &DB{pool: pool, path: path}, nil
 }
 
 func initialize(ctx context.Context, db *DB, scripts fs.FS) error {

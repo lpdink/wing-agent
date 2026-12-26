@@ -14,12 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/observability"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
+	"github.com/lpdink/wing-agent/gateway/internal/wake"
 )
 
 func TestMetricsAndUsageRoutes(t *testing.T) {
@@ -121,12 +123,18 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 	gateway := &App{ctx: t.Context(), path: path, logger: slog.New(slog.NewTextHandler(io.Discard, nil)), db: db}
 	gateway.state.Store(&state{config: metricsTestConfig(t, path, "")})
 	observer := gateway.newMetrics(time.Now(), "", nil)
+	t.Cleanup(func() { _ = observer.close(context.Background()) })
 	publish := func(kind string, data any) {
 		observer.onEvent(session.Event{Type: kind, SessionID: "session-a", RequestID: "request-a", Data: data})
 	}
 	publish("user_message_accepted", map[string]any{"sender": "user"})
 	publish("user_message_accepted", map[string]any{"sender": "agent", "origin_session_id": "parent-a"})
-	publish("user_message_accepted", map[string]any{"sender": "user", "tool_call_id": "directed-reply"})
+	publish("ask_settled", session.Answer{State: "cancelled", Input: &session.Input{
+		Sender: conversation.SenderAgent, OriginSessionID: "caller", ToolCallID: "directed-reply",
+	}})
+	publish("ask_settled", session.Answer{State: "expired"})
+	observer.observeTerminalReaped("idle")
+	observer.wakeMetrics = func() wake.Metrics { return wake.Metrics{CyclesRejected: 2} }
 	publish("llm_call_metrics", map[string]any{"provider": "demo", "model": "demo", "prompt_tokens": int64(1 << 53), "completion_tokens": 7})
 	publish("llm_call_metrics", map[string]any{"provider": "demo", "model": "retired", "prompt_tokens": 3})
 	publish("tool_call_result", map[string]any{"tool_name": "Bash", "tool_success": true, "duration_ms": 0})
@@ -135,20 +143,7 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 	observer.onEvent(session.Event{Type: "compact_done", SessionID: "session-a", Data: map[string]any{
 		"original_tokens": json.Number("1" + strings.Repeat("0", 309)), "compressed_tokens": 7,
 	}})
-	err = db.WithConn(t.Context(), sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
-		var original sql.NullInt64
-		var compressed int64
-		if err := queries.QueryRowContext(t.Context(), "SELECT original_tokens, compressed_tokens FROM audit_compaction").Scan(&original, &compressed); err != nil {
-			return err
-		}
-		if original.Valid || compressed != 7 {
-			t.Errorf("compaction audit tokens = (%+v, %d), want (NULL, 7)", original, compressed)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	wire := httpapi.New(httpapi.Options{Register: observer.register})
 	out := httptest.NewRecorder()
 	wire.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/api/usage?group_by=session", nil))
@@ -159,6 +154,31 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 	if got, want := report.Totals, (observability.Measures{Sessions: 1, UserMessages: 2, HumanMessages: 1, LLMCalls: 2, ToolCalls: 1, PromptTokens: (1 << 53) + 3, CompletionTokens: 7}); got != want {
 		t.Fatalf("totals = %+v, want %+v", got, want)
 	}
+	err = db.WithConn(t.Context(), sqlite.DiagnosticBusyTimeout, func(queries *sqlite.Queries) error {
+		var original sql.NullInt64
+		var compressed int64
+		if err := queries.QueryRowContext(t.Context(), "SELECT original_tokens, compressed_tokens FROM audit_compaction").Scan(&original, &compressed); err != nil {
+			return err
+		}
+		if original.Valid || compressed != 7 {
+			t.Errorf("compaction audit tokens = (%+v, %d), want (NULL, 7)", original, compressed)
+		}
+		var directed, auditMessages int
+		if err := queries.QueryRowContext(t.Context(), `SELECT count(*) FROM audit_user_message
+			WHERE tool_call_id = 'directed-reply' AND sender_kind = 'agent' AND origin_session_id = 'caller'`).Scan(&directed); err != nil {
+			return err
+		}
+		if err := queries.QueryRowContext(t.Context(), `SELECT count(*) FROM audit_user_message`).Scan(&auditMessages); err != nil {
+			return err
+		}
+		if directed != 1 || auditMessages != 3 {
+			t.Errorf("audit directed replies %d, total rows %d", directed, auditMessages)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	out = httptest.NewRecorder()
 	wire.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	for _, row := range []string{
@@ -167,6 +187,9 @@ func TestMetricsEventAuditPrecedesScrapeAndUsage(t *testing.T) {
 		`wing_tool_calls_total{tool="Bash",outcome="not_executed"} 1`,
 		`wing_tool_calls_total{tool="Bash",outcome="ok"} 1`,
 		`wing_event_bus_events_total{type="turn_result"} 1`,
+		`wing_user_messages_total 2`,
+		`wing_wake_cycles_rejected_total 2`,
+		`wing_terminals_reaped_total{reason="idle"} 1`,
 	} {
 		if !strings.Contains(out.Body.String(), "\n"+row+"\n") {
 			t.Errorf("missing %s", row)
@@ -219,7 +242,11 @@ func TestDatabaseMaintenanceResumesAnInterruptedTruncate(t *testing.T) {
 	defer db.Close()
 	gateway := &App{ctx: ctx, path: filepath.Join(core, "config.yaml"), db: db, logger: slog.New(slog.DiscardHandler)}
 	observer := gateway.newMetrics(time.Now(), "", nil)
+	defer observer.close(context.Background())
 	observer.ledger.RecordUserMessage(ctx, observability.UserMessage{SessionID: "saved", At: time.Now()})
+	if _, err := observer.ledger.Report(ctx, observability.UsageQuery{}, nil); err != nil {
+		t.Fatal(err)
+	}
 	observer.rebuildUsageRollup(ctx)
 	observer.reclaimDatabase(ctx)
 	if err := db.WithConn(ctx, 0, func(q *sqlite.Queries) error {

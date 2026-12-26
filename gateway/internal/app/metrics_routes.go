@@ -49,10 +49,14 @@ func (a *App) newMetrics(started time.Time, commit string, store *storage.FileSt
 		Identity: m.metricIdentity,
 	})
 	m.ledger = observability.NewLedger(a.db, observability.LedgerOptions{
-		Logger: a.logger, DatabaseFailure: func(kind string) { m.registry.RecordError("db", kind) },
+		Logger: a.logger, AsyncAudit: true,
+		DatabaseFailure: func(kind string) { m.registry.RecordError("db", kind) },
 	})
 	if a.db == nil {
 		m.registry.RecordError("db", "degraded")
+	}
+	if store != nil {
+		store.ObserveArchiveCorruption(func() { m.registry.RecordError("store", "archive_corrupt") })
 	}
 	return m
 }
@@ -95,7 +99,7 @@ func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
 		sources.Wake = func() metrics.WakeReadout {
 			wake := m.wakeMetrics()
 			return metrics.WakeReadout{Session: metrics.WakeDeliveryReadout(wake.Session), Timer: metrics.WakeDeliveryReadout(wake.Timer),
-				Held: wake.Held, DispatchFailed: wake.DispatchFailed, WriteLost: wake.WriteLost}
+				Held: wake.Held, CyclesRejected: wake.CyclesRejected, DispatchFailed: wake.DispatchFailed, WriteLost: wake.WriteLost}
 		}
 	}
 	if m.remoteToolHosts != nil {
@@ -135,6 +139,8 @@ func (m *gatewayMetrics) usage(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	switch {
+	case errors.Is(err, observability.ErrAuditUnavailable):
+		httpapi.WriteError(w, &httpapi.Error{Status: http.StatusServiceUnavailable, Detail: err.Error()})
 	case errors.Is(err, observability.ErrUnknownSession):
 		httpapi.WriteError(w, &httpapi.Error{Status: 404, Detail: err.Error()})
 	case errors.Is(err, observability.ErrInvalidUsageQuery):
@@ -262,11 +268,15 @@ func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, req
 	response := &syncProviderResponse{}
 	ctx = context.WithValue(ctx, syncProviderResponse{}, response)
 	m.registry.Add(metrics.CompactionStarted, 1, request.Mode)
+	started := time.Now()
 	reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
 		Binding: binding, Work: request.Work, Instruction: request.Instruction})
-	m.registry.Observe(metrics.CompactionDuration, reply.Duration.Seconds(), request.Mode)
-	if ctx.Err() != nil {
-		m.registry.Add(metrics.CompactionGeneration, 1, request.Mode, "cancelled")
+	m.registry.Observe(metrics.CompactionDuration, time.Since(started).Seconds(), request.Mode)
+	if reply.Generation != "" {
+		m.registry.Add(metrics.CompactionGeneration, 1, request.Mode, reply.Generation)
+	}
+	if reply.OutputFormat != "" {
+		m.registry.Add(metrics.CompactionOutput, 1, request.Mode, reply.OutputFormat)
 	}
 	if err == nil && response.openAI {
 		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "[DONE] openai_compat sync call", logging.OpenAISyncComplete.Attr())
@@ -274,6 +284,7 @@ func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, req
 	summary := session.Summary{Text: reply.Text, DurationMS: reply.Duration.Milliseconds()}
 	if reply.Usage != nil {
 		summary.Usage = *reply.Usage
+		m.registry.RecordCompactionTokens(ctx, request.Mode, summary.Usage.PromptTokenCount(), summary.Usage.CompletionTokenCount())
 	}
 	return summary, err
 }
@@ -284,10 +295,14 @@ func (m *gatewayMetrics) onEvict(id, reason string) {
 	m.app.logger.LogAttrs(ctx, slog.LevelInfo, "Session evicted: "+id+" ("+reason+")", logging.SessionEvicted.Attr())
 }
 
-func (m *gatewayMetrics) onCompact(request session.CompactRequest, summary session.Summary) {
-	ctx := metricsCorrelation(m.app.ctx, request.SessionID, request.RequestID)
-	usage := summary.Usage
-	m.registry.RecordCompactionTokens(ctx, request.Mode, usage.PromptTokens, usage.CompletionTokens, usage.CachedTokens)
+// The runtime still supplies this hook. Summarize records the provider usage.
+func (*gatewayMetrics) onCompact(session.CompactRequest, session.Summary) {}
+
+// observeTerminalReaped is called by the terminal service's reap callback.
+func (m *gatewayMetrics) observeTerminalReaped(reason string) {
+	if reason == "idle" || reason == "exited" {
+		m.registry.Add(metrics.TerminalsReaped, 1, reason)
+	}
 }
 
 func (m *gatewayMetrics) onCreate(id string, meta storage.Metadata) {
@@ -302,9 +317,8 @@ func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
 	m.registry.RecordLLMFailure(retry.Stage, class, retry.Exhausted)
 }
 
-// onEvent is called for live session events before transport fanout. Writes use
-// the application context so cancellation of the original input cannot erase
-// already published facts. The ledger bounds contention with its busy budget.
+// onEvent submits live audit facts before transport fanout. The audit writer
+// settles accepted facts even after the original request is canceled.
 func (m *gatewayMetrics) onEvent(event session.Event) {
 	switch event.Type {
 	case "llm_call_metrics", "llm_call_finished", "tool_call_result", "compact_done", "user_message_accepted", "turn_result", "ask_settled", "interrupted", "turn_started":
@@ -338,13 +352,17 @@ func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
 			CompressedTokens: metricField[int64](wire, "compressed_tokens")})
 	case "user_message_accepted":
 		m.ledger.RecordUserMessage(ctx, observability.UserMessage{At: at, SessionID: event.SessionID,
-			OriginSessionID: metricField[string](wire, "origin_session_id"),
-			SenderKind:      metricField[string](wire, "sender"), ToolCallID: metricField[string](wire, "tool_call_id")})
+			OriginSessionID: metricField[string](wire, "origin_session_id"), SenderKind: metricField[string](wire, "sender")})
 		m.registry.Add(metrics.UserMessages, 1)
 	case "turn_result":
 		m.registry.RecordTurn(metricValue[string](wire, "subtype"), metricValue[int](wire, "num_turns"),
 			metricDuration(metricField[int64](wire, "duration_ms")))
 	case "ask_settled":
+		if answer, ok := event.Data.(session.Answer); ok && answer.Input != nil && answer.Input.ToolCallID != "" {
+			input := answer.Input
+			m.ledger.RecordUserMessage(ctx, observability.UserMessage{At: at, SessionID: event.SessionID,
+				OriginSessionID: metricID(input.OriginSessionID), SenderKind: metricID(string(input.Sender)), ToolCallID: &input.ToolCallID})
+		}
 		state := metricValue[string](wire, "state")
 		switch state {
 		case "answered", "expired", "cancelled", "interrupted":
@@ -420,16 +438,18 @@ func (m *gatewayMetrics) startHeartbeat() {
 }
 
 func (m *gatewayMetrics) close(ctx context.Context) error {
-	if m.stopHeartbeat == nil {
-		return nil
+	if m.stopHeartbeat != nil {
+		m.stopHeartbeat()
 	}
-	m.stopHeartbeat()
-	select {
-	case <-m.heartbeatDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	err := m.ledger.CloseAudit(ctx)
+	if m.heartbeatDone != nil {
+		select {
+		case <-m.heartbeatDone:
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
 	}
+	return err
 }
 
 // backfillCatalog is a supervised startup job in operational mode, after the

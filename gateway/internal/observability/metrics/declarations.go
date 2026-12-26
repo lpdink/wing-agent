@@ -11,6 +11,7 @@ const (
 	WSBacklogMax           Metric = "wing_ws_send_backlog_max_bytes"
 	RemoteToolHosts        Metric = "wing_remote_tool_hosts"
 	Terminals              Metric = "wing_terminals"
+	TerminalsReaped        Metric = "wing_terminals_reaped_total"
 	DBReady                Metric = "wing_db_ready"
 	DBSize                 Metric = "wing_db_size_bytes"
 	SessionsLive           Metric = "wing_sessions_live"
@@ -69,6 +70,7 @@ const (
 	CompactionTokens       Metric = "wing_compaction_tokens_total"
 	WakeDeliveries         Metric = "wing_wake_deliveries_total"
 	WakeHeld               Metric = "wing_wake_held_total"
+	WakeCyclesRejected     Metric = "wing_wake_cycles_rejected_total"
 	AuthRejections         Metric = "wing_auth_rejections_total"
 	EventBusEvents         Metric = "wing_event_bus_events_total"
 	EventBusFanout         Metric = "wing_event_bus_fanout_seconds"
@@ -104,6 +106,7 @@ func declarations() []declaration {
 		readout(WSBacklogMax, "Largest per-client event WebSocket backlog in bytes"),
 		readout(RemoteToolHosts, "Connected remote tool hosts"),
 		readout(Terminals, "Registered terminals"),
+		counter(TerminalsReaped, "Unwatched terminals reaped, by reason", "reason"),
 		readout(DBReady, "Whether the process database is ready"),
 		readout(DBSize, "Database file and WAL size in bytes"),
 		readout(SessionsLive, "In-memory sessions by status", "status"),
@@ -162,6 +165,7 @@ func declarations() []declaration {
 		counter(CompactionTokens, "Tokens used by compaction calls", "mode", "kind"),
 		cumulativeReadout(WakeDeliveries, "Wake message delivery attempts", "kind", "outcome"),
 		cumulativeReadout(WakeHeld, "Done events held by the quiescence check"),
+		cumulativeReadout(WakeCyclesRejected, "Self-directed wake registrations rejected by the cycle guard"),
 		counter(AuthRejections, "HTTP requests rejected by gateway auth", "reason"),
 		counter(EventBusEvents, "Events emitted through the event bus", "type"),
 		histogram(EventBusFanout, "Time spent invoking event bus subscribers for one event", []float64{.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1}),
