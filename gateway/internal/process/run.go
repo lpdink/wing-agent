@@ -28,9 +28,10 @@ type Command struct {
 
 // Result contains captured output, including any output produced before timeout.
 type Result struct {
-	Stdout, Stderr []byte
-	ExitCode       int
-	Elapsed        time.Duration
+	Stdout, Stderr       []byte
+	StdoutCut, StderrCut bool
+	ExitCode             int
+	Elapsed              time.Duration
 }
 
 // ErrTimeout signals that the command exhausted its own budget.
@@ -83,8 +84,17 @@ func Run(ctx context.Context, spec Command) (Result, error) {
 	go capture(stderr, errSink, errDone)
 	drained := make(chan struct{})
 	var captureErr error
+	var stdoutCut, stderrCut bool
 	go func() {
-		captureErr = errors.Join(<-outDone, <-errDone)
+		outErr, errErr := <-outDone, <-errDone
+		stdoutCut, stderrCut = errors.Is(outErr, os.ErrClosed), errors.Is(errErr, os.ErrClosed)
+		if stdoutCut {
+			outErr = nil
+		}
+		if stderrCut {
+			errErr = nil
+		}
+		captureErr = errors.Join(outErr, errErr)
 		close(drained)
 	}()
 
@@ -166,5 +176,5 @@ func Run(ctx context.Context, spec Command) (Result, error) {
 	if err == nil {
 		err = errors.Join(captureErr, outErr, errErr)
 	}
-	return Result{Stdout: outBytes, Stderr: errBytes, ExitCode: exitCode, Elapsed: time.Since(started)}, err
+	return Result{Stdout: outBytes, Stderr: errBytes, StdoutCut: stdoutCut, StderrCut: stderrCut, ExitCode: exitCode, Elapsed: time.Since(started)}, err
 }

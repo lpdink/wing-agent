@@ -31,6 +31,7 @@ type ToolParam struct {
 	Type        string          `json:"type"`
 	Description string          `json:"description"`
 	Default     json.RawMessage `json:"default"`
+	Required    *bool           `json:"required"`
 	Enum        []string        `json:"enum"`
 	Items       json.RawMessage `json:"items"`
 }
@@ -48,7 +49,7 @@ type ToolCallResult struct {
 }
 
 // SendToolCall writes one unchunked RPC frame. A nil result confirms the write,
-// so the call manager can start its result timeout at that point.
+// within the shared dispatch and response deadline.
 func (c *Client) SendToolCall(ctx context.Context, call ToolCallRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -68,6 +69,9 @@ func (c *Client) SendToolCall(ctx context.Context, call ToolCallRequest) error {
 	}
 	if len(data) > HardFrameBytes {
 		return errors.New("tool call exceeds WebSocket frame limit")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	sent := make(chan struct{})
 	if !c.enqueue(outbound{frames: [][]byte{data}, bytes: len(data), sent: sent, ctx: ctx}) {
@@ -156,6 +160,7 @@ func decodeRemoteTool(raw json.RawMessage) (RemoteToolSpec, error) {
 				Type        string          `json:"type"`
 				Description *string         `json:"description"`
 				Default     json.RawMessage `json:"default"`
+				Required    json.RawMessage `json:"required"`
 				Enum        []string        `json:"enum"`
 				Items       json.RawMessage `json:"items"`
 			}
@@ -163,7 +168,16 @@ func decodeRemoteTool(raw json.RawMessage) (RemoteToolSpec, error) {
 			if err := json.Unmarshal(raw, &param); err != nil || param.Name == nil || param.Description == nil {
 				return RemoteToolSpec{}, errors.New("invalid tool parameter: name and non-null description required")
 			}
-			spec.Params = append(spec.Params, ToolParam{*param.Name, param.Type, *param.Description, param.Default, param.Enum, param.Items})
+			var required *bool
+			if len(param.Required) > 0 && !bytes.Equal(param.Required, []byte("null")) {
+				value, detail := decodeModelBoolean(param.Required)
+				if detail != "" {
+					return RemoteToolSpec{}, errors.New(detail)
+				}
+				required = &value
+			}
+			spec.Params = append(spec.Params, ToolParam{Name: *param.Name, Type: param.Type, Description: *param.Description,
+				Default: param.Default, Required: required, Enum: param.Enum, Items: param.Items})
 		}
 	}
 	return spec, spec.validate()

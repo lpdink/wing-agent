@@ -18,6 +18,7 @@ import (
 const (
 	SupportedFormats = "gif/jpeg/png/webp"
 	NameMaxLength    = 255
+	DefaultMaxEdge   = 8000
 	pngSignature     = "\x89PNG\r\n\x1a\n"
 )
 
@@ -175,8 +176,17 @@ func TooLargeMessage(n, limit int64) string {
 	return fmt.Sprintf("image too large: %s exceeds the %s per-image limit (config images.max_bytes)", FormatSize(n), FormatSize(limit))
 }
 
-// UploadImageRef validates uploaded bytes before the caller writes them to storage.
+func LongEdgePhrase(width, height, limit int64) string {
+	return fmt.Sprintf("%dx%d exceeds the %d px long-edge limit (config images.max_edge)", width, height, limit)
+}
+
+// UploadImageRef validates uploads using the standard image edge limit.
 func UploadImageRef(data []byte, maxBytes int64, name string) (conversation.MediaRef, error) {
+	return UploadImageRefWithLimits(data, maxBytes, DefaultMaxEdge, name)
+}
+
+// UploadImageRefWithLimits validates uploaded bytes before the caller writes them to storage.
+func UploadImageRefWithLimits(data []byte, maxBytes, maxEdge int64, name string) (conversation.MediaRef, error) {
 	var ref conversation.MediaRef
 	n := int64(len(data))
 	if n == 0 {
@@ -199,6 +209,9 @@ func UploadImageRef(data []byte, maxBytes int64, name string) (conversation.Medi
 			return ref, fmt.Errorf("Apple CgBI PNG variant — dimensions cannot be read (non-standard layout: the CgBI chunk precedes IHDR; the file itself is valid). Convert it first, e.g.: sips -s format png <file> --out <file>.png")
 		}
 		return ref, fmt.Errorf("cannot read %s image dimensions (header truncated or corrupt)", ImageMIMELabel(mime))
+	}
+	if max(width, height) > maxEdge {
+		return ref, fmt.Errorf("image too large in pixels: %s", LongEdgePhrase(width, height, maxEdge))
 	}
 	ref = conversation.MediaRef{ID: ID(data), MIME: mime, Bytes: n, Width: width, Height: height}
 	if name != "" {

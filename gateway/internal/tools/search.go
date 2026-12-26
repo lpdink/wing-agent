@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,16 +19,109 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/process"
 )
 
-func runRG(ctx context.Context, cwd, tempDir string, args []string) (process.Result, error) {
+const rgLineLimit = 1 << 20
+const rgStderrLimit = 64 << 10
+
+type rgOutput struct {
+	lines     []string
+	stderr    string
+	code      int
+	truncated bool
+}
+
+func runRG(ctx context.Context, cwd string, args []string, limit int) (rgOutput, error) {
 	path, err := exec.LookPath("rg")
 	if err != nil {
-		return process.Result{}, fail("ripgrep (rg) not found. Please install ripgrep.")
+		return rgOutput{}, fail("ripgrep (rg) not found. Please install ripgrep.")
 	}
-	result, err := process.Run(ctx, process.Command{Path: path, Args: args, Dir: cwd, Timeout: 60 * time.Second, TempDir: tempDir})
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	stdout := rgLines{limit: limit, stop: stop}
+	var stderr rgTail
+	result, err := process.Run(runCtx, process.Command{Path: path, Args: args, Dir: cwd,
+		Timeout: 60 * time.Second, Stdout: &stdout, Stderr: &stderr})
+	if ctx.Err() != nil {
+		return rgOutput{}, ctx.Err()
+	}
+	if stdout.tooLong {
+		return rgOutput{}, fail("ripgrep output line exceeded %d bytes", rgLineLimit)
+	}
 	if errors.Is(err, process.ErrTimeout) {
-		return process.Result{}, fail("ripgrep command timed out")
+		return rgOutput{}, fail("ripgrep command timed out")
 	}
-	return result, err
+	if err != nil && !(stdout.truncated && errors.Is(err, context.Canceled)) {
+		return rgOutput{}, err
+	}
+	if !stdout.truncated && len(stdout.pending) > 0 {
+		stdout.addLine(stdout.pending)
+	}
+	return rgOutput{lines: stdout.lines, stderr: strings.TrimSpace(decodeUTF8(stderr.data)),
+		code: result.ExitCode, truncated: stdout.truncated}, nil
+}
+
+type rgLines struct {
+	lines              []string
+	pending            []byte
+	stop               context.CancelFunc
+	limit              int
+	truncated, tooLong bool
+}
+
+func (w *rgLines) Write(p []byte) (int, error) {
+	length := len(p)
+	for len(p) > 0 && !w.truncated && !w.tooLong {
+		line, rest, ended := bytes.Cut(p, []byte{'\n'})
+		if len(w.pending)+len(line) > rgLineLimit {
+			w.tooLong = true
+			w.stop()
+			break
+		}
+		if len(w.pending) != 0 || !ended {
+			w.pending = append(w.pending, line...)
+			line = w.pending
+		}
+		if ended {
+			w.addLine(line)
+			w.pending = w.pending[:0]
+		}
+		p = rest
+	}
+	return length, nil
+}
+
+func (w *rgLines) addLine(data []byte) {
+	data = bytes.TrimRight(data, "\r")
+	if len(data) == 0 {
+		return
+	}
+	if w.limit >= 0 && len(w.lines) == w.limit {
+		w.truncated = true
+		w.stop()
+		return
+	}
+	w.lines = append(w.lines, decodeUTF8(data))
+}
+
+type rgTail struct{ data []byte }
+
+func (w *rgTail) Write(data []byte) (int, error) {
+	n := len(data)
+	if n >= rgStderrLimit {
+		w.data = append(w.data[:0], data[n-rgStderrLimit:]...)
+		return n, nil
+	}
+	if excess := len(w.data) + n - rgStderrLimit; excess > 0 {
+		w.data = w.data[:copy(w.data, w.data[excess:])]
+	}
+	w.data = append(w.data, data...)
+	return n, nil
+}
+
+func (r rgOutput) diagnostic() string {
+	if r.stderr != "" {
+		return r.stderr
+	}
+	return fmt.Sprintf("ripgrep exited with status %d", r.code)
 }
 
 func globFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, error) {
@@ -49,15 +144,17 @@ func globFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 	if !args.RespectIgnore {
 		rgArgs = append(rgArgs, "--no-ignore")
 	}
-	result, err := runRG(ctx, base, inv.TempDir, rgArgs)
+	result, err := runRG(ctx, base, rgArgs, -1)
 	if err != nil {
 		return Output{}, err
 	}
-	stdout := strings.TrimSpace(universalNewlines(decodeUTF8(result.Stdout)))
-	if result.ExitCode != 0 || stdout == "" {
+	if result.code != 0 && result.code != 1 {
+		return Output{}, fail("glob: error: %s", result.diagnostic())
+	}
+	if result.code == 1 || len(result.lines) == 0 {
 		return Output{Content: "glob: no matches found"}, nil
 	}
-	files := strings.Split(stdout, "\n")
+	files := result.lines
 	type fileTime struct {
 		name  string
 		mtime time.Time
@@ -88,15 +185,15 @@ func globFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 
 func grepFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, error) {
 	args := struct {
-		Pattern       string `json:"pattern"`
-		Path          string `json:"path"`
-		Glob          string `json:"glob"`
-		Mode          string `json:"output_mode"`
-		IgnoreCase    bool   `json:"i"`
-		HeadLimit     int    `json:"head_limit"`
-		RespectIgnore bool   `json:"respect_gitignore"`
-		Context       int    `json:"context"`
-	}{Path: ".", Glob: "*", Mode: "files_with_matches", HeadLimit: 100, RespectIgnore: true}
+		Pattern       string          `json:"pattern"`
+		Path          string          `json:"path"`
+		Glob          string          `json:"glob"`
+		Mode          string          `json:"output_mode"`
+		IgnoreCase    bool            `json:"i"`
+		HeadLimit     json.RawMessage `json:"head_limit"`
+		RespectIgnore bool            `json:"respect_gitignore"`
+		Context       int             `json:"context"`
+	}{Path: ".", Glob: "*", Mode: "files_with_matches", HeadLimit: json.RawMessage(`100`), RespectIgnore: true}
 	if err := decodeArgs(raw, &args, "pattern"); err != nil {
 		return Output{}, err
 	}
@@ -139,22 +236,29 @@ func grepFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 		searchTarget = "./-"
 	}
 	rgArgs = append(rgArgs, "-e", args.Pattern, "--", searchTarget)
-	result, err := runRG(ctx, cwd, inv.TempDir, rgArgs)
+	limit, err := grepLimit(args.HeadLimit)
 	if err != nil {
 		return Output{}, err
 	}
-	stdout := strings.TrimSpace(universalNewlines(decodeUTF8(result.Stdout)))
-	stderr := strings.TrimSpace(universalNewlines(decodeUTF8(result.Stderr)))
-	if result.ExitCode == 2 && strings.Contains(strings.ToLower(stderr), "regex") {
-		return Output{}, fail("grep: invalid regex: %s", stderr)
+	result, err := runRG(ctx, cwd, rgArgs, limit)
+	if err != nil {
+		return Output{}, err
 	}
-	if result.ExitCode == 1 || stdout == "" {
+	if result.code == 2 && strings.HasPrefix(result.stderr, "rg: regex parse error:") {
+		return Output{}, fail("grep: invalid regex: %s", result.stderr)
+	}
+	stopped := result.truncated && result.code == -int(syscall.SIGKILL)
+	if (!stopped && result.code != 0 && result.code != 1) || (stopped && result.stderr != "") {
+		return Output{}, fail("grep: error: %s", result.diagnostic())
+	}
+	if result.code == 1 || (len(result.lines) == 0 && !result.truncated) {
 		return Output{Content: "grep: no matches found"}, nil
 	}
-	if result.ExitCode != 0 {
-		return Output{}, fail("grep: error: %s", stderr)
+	lines := result.lines
+	marker := fmt.Sprintf("\n[... truncated at %d results]", limit)
+	if len(lines) == 0 {
+		return Output{Content: marker}, nil
 	}
-	lines := strings.Split(stdout, "\n")
 	switch args.Mode {
 	case "count":
 		if singleFile {
@@ -181,12 +285,31 @@ func grepFiles(ctx context.Context, inv Invocation, raw json.RawMessage) (Output
 			}
 		}
 	}
-	if len(lines) > args.HeadLimit {
-		limit := args.HeadLimit
-		if limit < 0 {
-			limit = max(0, len(lines)+limit)
-		}
-		return Output{Content: strings.Join(lines[:limit], "\n") + fmt.Sprintf("\n[... truncated at %d results]", args.HeadLimit)}, nil
+	text := strings.Join(lines, "\n")
+	if result.truncated {
+		text += marker
 	}
-	return Output{Content: strings.Join(lines, "\n")}, nil
+	return Output{Content: text}, nil
+}
+
+func grepLimit(raw json.RawMessage) (int, error) {
+	value := string(raw)
+	switch value {
+	case "true":
+		return 1, nil
+	case "false":
+		return 0, nil
+	case "null":
+		value = "None"
+	default:
+		n, err := strconv.Atoi(value)
+		if err == nil || errors.Is(err, strconv.ErrRange) {
+			return max(n, 0), nil
+		}
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			value = displayRepr(text)
+		}
+	}
+	return 0, fail("grep: head_limit must be an integer, got %s", value)
 }

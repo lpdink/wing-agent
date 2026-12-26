@@ -24,12 +24,14 @@ type Invocation struct {
 	BashRules              BashRules
 	Ask                    AskPort
 	MeasureBash            func(time.Duration) func()
+	BashCapture            *BashCaptureLimits
 	EmitDiff               func(Diff)
 	Media                  MediaWriter
 	Images                 ImageCodec
 	Model                  string
 	Vision                 bool
 	ImageMaxBytes          int64
+	ImageMaxEdge           int64
 	ModelProviders         []ModelProvider
 }
 
@@ -174,7 +176,7 @@ func decodeArgs(raw json.RawMessage, into any, required ...string) error {
 		if !ok {
 			continue
 		}
-		if string(value) == "null" {
+		if string(value) == "null" && dst.Field(i).Type() != reflect.TypeFor[json.RawMessage]() {
 			return fmt.Errorf("invalid null argument: '%s'", key)
 		}
 		if err := json.Unmarshal(value, dst.Field(i).Addr().Interface()); err != nil {

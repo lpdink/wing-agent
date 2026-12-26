@@ -16,12 +16,13 @@ import (
 )
 
 const confirmHeader = "Dangerous command"
+const defaultBashTimeout = 120
 
 func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, error) {
 	args := struct {
 		Command string `json:"command"`
 		Timeout int64  `json:"timeout"`
-	}{Timeout: 30}
+	}{Timeout: defaultBashTimeout}
 	if err := decodeArgs(raw, &args, "command"); err != nil {
 		return Output{}, err
 	}
@@ -37,17 +38,29 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		}
 	}
 	budget := time.Duration(min(max(0, args.Timeout), math.MaxInt64/int64(time.Second))) * time.Second
+	limits := bashCaptureLimits(inv.BashCapture)
+	out := bashCapture{limits: limits, dir: inv.TempDir}
+	errOut := bashCapture{limits: limits, dir: inv.TempDir}
 	result, err := process.Run(ctx, process.Command{
 		Path: "/bin/sh", Args: []string{"-c", args.Command}, Dir: inv.CWD,
-		Env: append(os.Environ(), "WING_SESSION_ID="+inv.SessionID), Timeout: budget, Measure: inv.MeasureBash, TempDir: inv.TempDir,
+		Env: bashEnvironment(inv), Timeout: budget, Measure: inv.MeasureBash,
+		Stdout: &out, Stderr: &errOut,
 	})
 	if ctx.Err() != nil {
+		out.discard()
+		errOut.discard()
 		return Output{}, ctx.Err()
 	}
-	stdout, stderr := decodeUTF8(result.Stdout), decodeUTF8(result.Stderr)
+	if err != nil && !errors.Is(err, process.ErrTimeout) {
+		out.discard()
+		errOut.discard()
+		return Output{}, fail("[exit code: -1]\nError executing command: %v", err)
+	}
+	stdout, stderr := out.text(result.StdoutCut), errOut.text(result.StderrCut)
 	elapsed := int(result.Elapsed / time.Second)
 	if errors.Is(err, process.ErrTimeout) {
-		text := fmt.Sprintf("[exit code: -1]\nError: Command timed out after %ds", elapsed)
+		text := fmt.Sprintf("[exit code: -1]\nError: Command timed out after %ds (budget %ds).\n"+
+			"The process group was killed. Re-run with a larger `timeout` argument (seconds) if it needs longer, or narrow the command if it scans a large tree.", elapsed, args.Timeout)
 		if stdout != "" {
 			text += "\n\n--- partial stdout ---\n" + stdout
 		}
@@ -55,9 +68,6 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 			text += "\n\n--- partial stderr ---\n" + stderr
 		}
 		return Output{}, ToolError(text)
-	}
-	if err != nil {
-		return Output{}, fail("[exit code: -1]\nError executing command: %v", err)
 	}
 	text := fmt.Sprintf("[exit code: %d | %ds]", result.ExitCode, elapsed)
 	if stdout != "" {
@@ -70,6 +80,26 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 		return Output{}, ToolError(text)
 	}
 	return Output{Content: text}, nil
+}
+
+func bashEnvironment(inv Invocation) []string {
+	env := make([]string, 0)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "WING_SESSION_ID", "WING_MODEL_NAME", "WING_WORKSPACE":
+		default:
+			env = append(env, entry)
+		}
+	}
+	env = append(env, "WING_SESSION_ID="+inv.SessionID)
+	if inv.Model != "" {
+		env = append(env, "WING_MODEL_NAME="+inv.Model)
+	}
+	if inv.CWD != "" {
+		env = append(env, "WING_WORKSPACE="+inv.CWD)
+	}
+	return env
 }
 
 func confirmBash(ctx context.Context, inv Invocation, command string) error {
