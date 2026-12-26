@@ -304,7 +304,10 @@ func TestListDeltaMixedOwnersAndHiddenRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, id := range []string{"memory", "file", "both", "fallback", "hidden"} {
+	if _, err := s.Create(ctx, CreateOptions{ID: ptr("disk-owner"), Title: ptr("titled")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"memory", "file", "both", "fallback", "hidden", "disk-owner"} {
 		if err := s.memory.SaveMetadata(id, storage.Metadata{SessionName: ptr("ram")}); err != nil {
 			t.Fatal(err)
 		}
@@ -317,20 +320,48 @@ func TestListDeltaMixedOwnersAndHiddenRows(t *testing.T) {
 	if err := file.SaveMetadata("hidden", storage.Metadata{Tags: []string{"bad tag"}}); err != nil {
 		t.Fatal(err)
 	}
-	ids := []string{"fallback", "hidden", "both", "memory", "file", "gone", "bad/id", "both"}
+	ids := []string{"fallback", "hidden", "both", "memory", "file", "gone", "bad/id", "both", "disk-owner"}
 	rows, err := s.ReadListRows(ctx, ids)
 	if err != nil || len(rows) != len(ids) {
 		t.Fatalf("delta: %+v, %v", rows, err)
 	}
-	for i, name := range []string{"ram", "", "disk", "ram", "", "", "", "disk"} {
+	visible := make(map[string]*Row)
+	for i, name := range []string{"ram", "", "disk", "ram", "", "", "", "disk", "titled"} {
 		row := rows[i]
 		if name == "" {
 			if row != nil {
 				t.Errorf("%s unexpectedly visible: %+v", ids[i], row)
 			}
-		} else if row == nil || row.ID != ids[i] || value(row.Name) != name || (row.Status == "idle") != (ids[i] == "memory") {
-			t.Errorf("slot %d: %+v, want %s from %s", i, row, ids[i], name)
+			continue
 		}
+		status := "inactive"
+		if ids[i] == "memory" || ids[i] == "disk-owner" {
+			status = "idle"
+		}
+		if row == nil || row.ID != ids[i] || value(row.Name) != name || row.Status != status {
+			t.Fatalf("slot %d: %+v, want %s from %s (%s)", i, row, ids[i], name, status)
+		}
+		visible[row.ID] = row
+	}
+	for _, tc := range []struct {
+		name   string
+		filter ListFilter
+		want   []string
+	}{
+		{"all", ListFilter{}, []string{"disk-owner", "memory", "both", "fallback"}},
+		{"idle", ListFilter{Statuses: []string{"idle"}}, []string{"disk-owner", "memory"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.List(ctx, tc.filter)
+			if err != nil || len(got) != len(tc.want) {
+				t.Fatalf("snapshot: %+v, %v", got, err)
+			}
+			for i, id := range tc.want {
+				if !reflect.DeepEqual(&got[i], visible[id]) {
+					t.Errorf("snapshot row %d: %+v, want delta for %s: %+v", i, got[i], id, visible[id])
+				}
+			}
+		})
 	}
 }
 
