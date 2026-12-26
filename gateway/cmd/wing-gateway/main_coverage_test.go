@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 )
 
@@ -49,5 +52,28 @@ func TestCoverageCommandExitCodes(t *testing.T) {
 	t.Setenv("WING_HOME", blocked)
 	if code, sig := run(nil); code != 1 || sig != nil {
 		t.Fatalf("invalid home = %d, %v, want 1, nil", code, sig)
+	}
+}
+
+func TestListenErrorDiagnostics(t *testing.T) {
+	const port = 43210
+	for _, tc := range []struct {
+		name string
+		err  error
+		hint string
+	}{
+		{"occupied", syscall.EADDRINUSE, "❌ 端口 43210 已被占用，请指定其他端口或释放占用。\n"},
+		{"permission denied", syscall.EACCES, ""},
+		{"unavailable address", syscall.EADDRNOTAVAIL, ""},
+		{"matching text only", errors.New(syscall.EADDRINUSE.Error()), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", tc.err)}
+			var stderr bytes.Buffer
+			reportListenError(&stderr, port, err)
+			if want := tc.hint + "wing-gateway: " + err.Error() + "\n"; stderr.String() != want {
+				t.Fatalf("diagnostic = %q, want %q", stderr.String(), want)
+			}
+		})
 	}
 }

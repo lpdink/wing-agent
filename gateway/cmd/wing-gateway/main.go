@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -85,7 +86,7 @@ func run(args []string) (int, os.Signal) {
 	address := net.JoinHostPort(gateway.Endpoint.Host, strconv.Itoa(gateway.Endpoint.Port))
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "wing-gateway:", err)
+		reportListenError(os.Stderr, gateway.Endpoint.Port, err)
 		stop(gateway)
 		return 1, nil
 	}
@@ -107,6 +108,13 @@ func run(args []string) (int, os.Signal) {
 		return 1, nil
 	}
 	return 0, termination
+}
+
+func reportListenError(w io.Writer, port int, err error) {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		fmt.Fprintf(w, "❌ 端口 %d 已被占用，请指定其他端口或释放占用。\n", port)
+	}
+	fmt.Fprintln(w, "wing-gateway:", err)
 }
 
 func stop(gateway *app.App) {
