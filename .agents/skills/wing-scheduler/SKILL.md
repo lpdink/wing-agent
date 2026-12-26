@@ -1,63 +1,36 @@
 ---
 name: wing-scheduler
-description: 大型任务的无人值守交付编排（scheduler 模式）。拆步骤与波次，在独立 worktree 上并发派 headless 子 agent 执行，执行者交付前自派一轮双视角审查，全部收口后整体审查、集成、单一 PR。用户要求「实施/交付一个大型任务」「拆开并行做掉」「无人值守做完」或任务需要多波次多 worktree 时使用。
+description: 单组多步骤、多工作树并行交付，或在 Manager 下调度一组 Executor。负责任务拆分、派发、长等、验收与集成，所有代码由 Executor 编写。
 category: Workflow
 tags: [orchestration, scheduler, multi-agent, delivery, headless]
 ---
 
-# Wing Scheduler — 大型任务的全自动交付
+# Wing Scheduler
 
-你（scheduler）负责想清楚、拆、派、验收、集成、收口；子 agent 负责执行与自审。命令语义见 [wing-cli](../wing-cli/SKILL.md)，单批小改动审查见 [wing-review](../wing-review/SKILL.md)。
+先确定自己是独立负责，还是 [Manager](../wing-manager/SKILL.md) 下的一组。独立时承担顶层决策、审查与授权交付，组内时沿用总任务书，交回本组提交和证据。调度层只读代码、写仓库外任务文档、运行已有命令、检查提交、做无冲突 Git 集成。**Manager 和 Scheduler 都禁止写代码、脚本、测试、仓库文档或改工作树内容**。即使是简单接线、格式化或冲突，也由 Executor 提交。
 
-## 角色与边界
+## 拆分与派发
 
-| 角色 | 工具集 | 边界 |
-|---|---|---|
-| scheduler（你） | Bash/Read/Write/Edit/Grep/Glob | 唯一与用户对话；唯一 push / 开 PR；任务文档、派发、验收、集成 |
-| executor | Bash,Read,Write,Edit,Grep,Glob | 只改自己的 worktree；只 commit；交付前自派一轮双视角 review |
-| reviewer ×2 | Bash,Read,Glob,Grep,Write,Edit | 只读被审 worktree；只写自己那份报告；不再派发 |
+1. 锁定基准 SHA、验收与交付目标，核实已有设计批准和范围。按可独立验证的业务结果拆分。共享状态和接口先确定唯一写者，有依赖的步骤等待上游样例提交。同一工作树同时只有一个写者。使用仓库的 `scripts/dev/new-worktree.sh` 等现有工具，核对实际起点。
+2. 任务根在仓库外的 `${WING_HOME:-$HOME/.wing}/tasks/<任务名>/`。为每个直属会话准备一份短任务书，给出绝对路径。子会话不会继承你的上下文。每次派发都传入下方契约，包括续派与交接。
+3. 在目标工作树按 [wing-cli](../wing-cli/SKILL.md) 派发，标记 `task=<任务名>` 和角色。默认沿用模板模型，不设 `--max-turns`。台账记步骤、角色、父子 SID、起始时间、工作树、基准、通知回执、结果与 SHA。核对回执和 `wing info` 的工具、工作区。通知异常先查是否已开工，避免重复派发。
+4. 只派自己的直属下级。无其他可推进工作时立即 `wing wait <直属 SID...> --timeout 1800 --json`，Bash 超时至少 1900 秒。保留默认 done/ask。按 CLI 说明逐项处理超时、提问、失败、旧结果和整支静息。禁止子级主动向上发消息、登记唤醒或绕过直属关系。
 
-子 agent 一无所知：全部上下文 = 你写的 prompt + 你指给它的文件（一律绝对路径）。信息缺口是编排失败的第一大原因。`wing run` 的会话一律 yolo——工具集与工作区边界写进 prompt，不靠自觉。
+## 交给 Executor 的契约
 
-## 核心纪律
-
-- **一个 worktree 同一时刻一个 executor**；并行就开 worktree（用仓库的 `scripts/dev/new-worktree.sh` 一类的既有约定，克隆构建缓存）。
-- 任务文档放 `$WING_HOME/tasks/<task>/`（worktree 之外，不污染 diff）；先记 base commit 再派发（review 范围 = `<base>..HEAD`）。
-- 每个派发的 session 当场登记进 `scheduler_log.md` 并 `--tag`（角色 + `task=<name>`）；执行者自派的 reviewer 靠它的回执补记。别信记忆，信日志。
-- 不设 `--max-turns`；不改模板默认模型。子 agent 没有 AskUserQuestion——契约写明「不确定就自行决策并记录假设」。
-- 等子会话只有一条路，而且必须是长等：`wing wait <sid...> --timeout 1800`（Bash timeout 给 1900；`set -e` 脚本用 `|| true` 接住超时退出码）。`subtype=ask_pending` 按 `result` 里那行命令答一句再原样重 wait（wait 会放行提问中的会话）——ask 不是暂态，答不了就停下报上来，别拿它转圈（重 wait 只会毫秒级再返回同一个 `ask_pending`）；`status=timeout` 才是真的还没完，原样重等；不要几十秒一轮的短等。唤醒落在工具结果边界，长 sleep 会压住它。
-- 自己的任务不外包；执行者除那一轮 review 外不再派发；reviewer 一次都不派发。
-
-## 流程
-
-1. **澄清与任务书**：目标/验收（可执行命令）/Out of Scope/交付终态/拆分概览，写 `proposal.md`，用户批准后开工。
-2. **拆分**：一个 step = 一次可独立验证的交付（代码+测试+commit+总结）；按接口切不按文件切；依赖成 DAG，无依赖的并发。每步一份步骤任务书：做什么、怎么算完成、上游产物在哪——**不写实现细节**（那是执行者的 design.md）。
-3. **派发**：`cd <worktree> && wing run --json --tools … --tag executor --tag task=<name> -p "<契约+步骤任务书>"`；核对 `wing info` 的 workdir/tools。
-4. **验收**：task.md 全勾、commit 清晰、worktree 干净、两份自派 review 报告结论通过；抽查 B/S 修复是否真落地。不达标用 `-r` 原 session 退回补齐（保留实现上下文）。
-5. **返修**：B/S 必修（不修给理由）；冲突优先级：用户既定决策 > 正确性 > 架构；**每个 step 只派一轮 review（两个角度），返修后不请复审**；修不动就判阻塞、不拖累无关步骤。
-6. **集成与收口**：你亲自合并各 lane 到集成分支（简单冲突自己解），全量验收，再派一轮**整体**双视角 review（看跨 step 回归与一致性），修完 push、开**单一** PR，写 summary 汇报（结论先行：交付在哪、验证证据、没做的事、风险）。
-
-## 执行者契约（派发时内联）
-
-```
-【角色】执行者，headless，无人在线：不提问，不确定就选最合理解释并记录假设。
-【工作区】<worktree 绝对路径>；【任务根】<$WING_HOME/tasks/<task>/ 绝对路径>
-【必读】总任务书 + 本步骤任务书（绝对路径）
-【流程】先写 design.md（Context/Goals/Non-Goals/Decisions/Assumptions）→ task.md 勾选清单随做随勾
-→ 实施并真实跑验证 → 精确 git add + commit（英文 type(scope)）→ 交付前自派一轮双视角 review：
-写 review_request.md（范围 <base>..HEAD / 验收标准 / 你的总结），按两份审查者契约同一轮并发派
-正确性 + 架构 reviewer，`wing wait <sid...> --timeout 1800` 后读报告修 B/S——只派这一轮，不请复审；最终消息逐条给出 B/S 闭环证据（文件:行 + 改法）。
-【最终消息】做了什么 / 验证命令与真实结果 / 两个 reviewer 回执（视角/sid/结论/报告路径）/ 假设与风险 / commit sha。
-【边界】只改本 worktree 与自己的任务文档；不 push / 不切分支 / 不 rebase；不弱化测试；不留后台进程。
+```text
+你是 Executor，独占 <工作树绝对路径>，基准 <SHA>。读 <总任务书>、<本步任务书>、<已验上游样例>。
+目标与验收 <可观察结果、验证命令>。只改 <归属范围>，保持 <契约>，明确排除 <非目标>。
+遵循既定所有权和接口，优先使用现有机制。常规选择自行决定并记录。需要新跨域机制或改变产品语义时，
+留下具体反例、最简单可行方案及代价，完成独立工作后在最终答复交回待决项。无人值守时不向用户提问。
+实现并自测，保留真实失败，不降低断言。精确暂存并按仓库规范提交。不得推送、切分支、变基或遗留后台任务。
+默认不派下级。只有任务书明确指定你负责某一审查范围时才按 wing-review 单轮派审。
+仅在最终答复给出 SHA、改动、命令和结果、证据路径、假设与风险。保留默认通知，禁止主动唤醒或联系上级、同级。
 ```
 
-## 审查者契约
+## 验收、集成与收口
 
-骨架与七条架构清单见 [wing-review](../wing-review/SKILL.md)（清单只此一份）；正确性视角 = 读 commit 判对错、复现执行者的验证、独立设计额外实验。整体 review 用同一契约，范围换成集成分支全量 diff，重点看跨 step 接缝。
-
-## 产物形状
-
-- 任务书：Why / What Changes / Scope(In/Out) / Verification（可执行）/ Delivery / Plan。
-- 审查报告：B/S/N 分级（每条 文件:行/问题/证据/建议）+ 结论（通过/需返修）+ 已验证清单 + 置信度。
-- scheduler_log：session 台账（sid/角色/step/lane/状态）+ 时间线 + 决策记录。
-- summary：结论 / 交付位置 / 变更清单 / 验证证据 / 未完成与风险。
+- 核对真实 diff、测试对象、失败和未覆盖范围。先验各步，再组合验证跨组路径。涉及同一机制的偏差合并判断。改变团队接口或维护成本显著增加时交 Manager 裁决，独立负责时自行按产品契约裁决。
+- 只集成已核对的干净提交。可快进或无冲突合并。遇冲突中止本次合并，派 Executor 在独立树基于真实双亲集成并验证。缺项用 `wing run -r` 沿原直属 SID 退修，保留原通知和证据。静息后再转交工作树。
+- 默认仅顶层对集成提交派 [一轮双视角审查](../wing-review/SKILL.md)。下属组不重复派审。按处置复验，不请求复审。明确要求的独立范围由任务书指定责任人，每个范围仅一次。
+- 组内交回台账和最终答复即结束。顶层核对整支静息、最终提交、真实验证和交付授权，按约定推送或开单一 PR，报告交付位置、证据、风险及未完成项。停工时依 Manager 的收尾规则处理。
