@@ -223,7 +223,9 @@ Go 识别 `hooks` 配置并对匹配的 Python 文件给出诊断，但不会导
 
 ## 工程验证
 
-从仓库根目录按 [开发环境](../AGENTS.md#开发) 准备工具和本树 `.venv`。`develop-v2` 的 CI 接入 `Python Check`、`Rust Check`、`Probe Check`、`Go Check` 和 `Go Probe Check`，PR 另跑 `Check PR title`。`Go Check` 准备并验证模块依赖，执行 gofmt、vet、staticcheck、带覆盖率的单测和 race。单项复跑用 `make check-go`、`make test-go`、`make test-go-race`，单测可传 `GO_TEST_PACKAGES` 和 `GO_TEST_ARGS` 定位。
+从仓库根目录按 [开发环境](../AGENTS.md#开发) 准备工具和本树 `.venv`。`develop-v2` 的 CI 接入 `Python Check`、`Rust Check`、`Probe Check`、`Go Check` 和 `Go Probe Check`，PR 另跑 `Check PR title`。
+
+`Go Check` 准备依赖后，通过 `make check-go` 执行 gofmt、`go -C gateway mod tidy -diff`（检查 `go.mod` 和 `go.sum` 漂移）、`go mod verify`、vet 和 staticcheck，再跑带覆盖率的单测和 race。单项复跑用 `make check-go`、`make test-go`、`make test-go-race`，单测可传 `GO_TEST_PACKAGES` 和 `GO_TEST_ARGS` 定位。
 
 ### Linux Go 增量覆盖率
 
@@ -242,7 +244,7 @@ make patch-cov-go
 
 - 两个门禁都使用本树 `target/debug/wing`，以 `WING_GATEWAY_BIN` 指定网关。`make test-probe` 固定用本树 `.venv/bin/wing-gateway` 跑完整 Python 套件，包含 Python 专属场景。
 - `make test-probe-go GO_PROBE_STRICT=1` 构建并选用 Go 网关（默认 `target/go/wing-gateway`），先跑 runner 自检，再跑全部适用节点。按 [`go-probe-python-nodes.txt`](../scripts/ci/go-probe-python-nodes.txt) 精确排除依赖 Python Hook 或运行时的节点。新增例外须说明绑定原因和替代覆盖。
-- CI 保持 `GO_PROBE_STRICT=1` 并跑全分区。严格门禁要求预期节点各通过一次，平台跳过须有精确例外。用执行报告定位失败、缺失、重复或多跑的节点。直接运行时报告默认在 `target/go/probe-go-execution.json`，CI 以 `go-probe-execution` 归档。仅在本地筛选或收集时可用 `GO_PROBE_STRICT=0`，筛选参数用 `GO_PROBE_ARGS`。`make test-probe-go-full` 含 Python 专属节点，供诊断。
+- CI 保持 `GO_PROBE_STRICT=1` 并跑完整 Go 分区。严格模式要求每个预期节点执行且通过一次，跳过数必须为零。任何跳过都使门禁失败，禁止靠跳过场景放行。用执行报告定位失败、跳过、缺失、重复或多跑的节点。直接运行时报告默认在 `target/go/probe-go-execution.json`，CI 以 `go-probe-execution` 归档。仅在本地筛选或收集时可用 `GO_PROBE_STRICT=0`，筛选参数用 `GO_PROBE_ARGS`。`make test-probe-go-full` 含 Python 专属节点，供诊断。
 
 ### 报告与发布
 
