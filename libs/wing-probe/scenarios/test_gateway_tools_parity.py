@@ -9,8 +9,6 @@ import httpx
 import pytest
 from _probe_media_images import media_dir, object_names, png, sha256
 from _sdk_helpers import client_for, host_running, schema_by_name
-from wing.gateway.protocol import RegisterToolsRequest
-from wing.schema import Tool
 from wing_sdk import ToolHost
 from wing_sdk.schema import RemoteToolSpec, ToolParam
 
@@ -35,12 +33,6 @@ async def test_sdk_required_overrides_and_empty_feedback_id(probe: Probe) -> Non
             ToolParam("inferred_optional", default="other default"),
         ],
     )
-    registration = RegisterToolsRequest.model_validate({"tools": [spec.to_dict()]})
-    expected = Tool(
-        **registration.tools[0].model_dump(),
-        namespace="tools-contract-host",
-        function=actual_tool,
-    ).to_openai()["function"]
     host = ToolHost("tools-contract-host", probe.env.gateway_url)
     host.register_spec(spec, actual_tool)
     probe.register(
@@ -67,7 +59,20 @@ async def test_sdk_required_overrides_and_empty_feedback_id(probe: Probe) -> Non
         assert rejected.value.response.status_code == 400
         assert not probe.requests_for(MODEL)
         await session.chat("check required parameter schema")
-        assert schema_by_name(probe, MODEL)[spec.name] == expected
+        assert schema_by_name(probe, MODEL)[spec.name] == {
+            "name": spec.name,
+            "description": "",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "optional_without_default": {"type": "string"},
+                    "fallback": {"type": "string", "default": "declared default"},
+                    "inferred_required": {"type": "string"},
+                    "inferred_optional": {"type": "string", "default": "other default"},
+                },
+                "required": ["fallback", "inferred_required"],
+            },
+        }
         (result,) = session.watch.events(
             "tool_call_result", where={"tool_call_id": "required-call"}
         )
