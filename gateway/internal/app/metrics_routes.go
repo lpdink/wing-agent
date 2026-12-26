@@ -261,9 +261,13 @@ func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, req
 	ctx = metricsCorrelation(ctx, request.SessionID, request.RequestID)
 	response := &syncProviderResponse{}
 	ctx = context.WithValue(ctx, syncProviderResponse{}, response)
+	m.registry.Add(metrics.CompactionStarted, 1, request.Mode)
 	reply, err := runner.Summarize(ctx, turn.CompactRequest{SessionID: request.SessionID,
 		Binding: binding, Work: request.Work, Instruction: request.Instruction})
 	m.registry.Observe(metrics.CompactionDuration, reply.Duration.Seconds(), request.Mode)
+	if ctx.Err() != nil {
+		m.registry.Add(metrics.CompactionGeneration, 1, request.Mode, "cancelled")
+	}
 	if err == nil && response.openAI {
 		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "[DONE] openai_compat sync call", logging.OpenAISyncComplete.Attr())
 	}

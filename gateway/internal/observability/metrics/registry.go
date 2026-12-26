@@ -133,6 +133,15 @@ func New(options Options) *Registry {
 	for _, outcome := range []string{"inserted", "failed", "unconfirmed", "skipped"} {
 		r.Add(DreamNotes, 0, outcome)
 	}
+	for _, source := range []string{"explicit", "dream", "trace"} {
+		r.Add(MemoryHits, 0, source)
+		r.Add(MemoryReads, 0, source)
+	}
+	for _, mode := range []string{"manual", "auto"} {
+		for _, format := range []string{"missing_tags", "empty_summary", "tool_attempted", "noncanonical", "valid"} {
+			r.Add(CompactionOutput, 0, mode, format)
+		}
+	}
 	return r
 }
 
