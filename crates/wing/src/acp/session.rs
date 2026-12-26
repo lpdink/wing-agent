@@ -27,6 +27,7 @@
 //! 空闲语义）；[`SessionHub::close_session`] 负责回收条目与卡片记忆（幂等）。
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -168,8 +169,7 @@ struct EntryState {
     /// 有一轮 **prompt** 已 armed：`session/cancel` / `close` 据此决定发不发 interrupt
     /// （挂载窗口没有后端轮次，对空闲会话 interrupt 是多余行为）。
     prompt: Option<Prompt>,
-    /// 有一次**挂载**（`session/load` / `session/resume`）已 armed：同会话 prompt 排队等它，
-    /// `close` 也要等它收口——但它**不是**在途轮次（不发 interrupt）。
+    /// 挂载时先缓冲，切换到实时投影后继续持有 gate，直到挂载响应入队。
     attach_armed: bool,
     /// `close` 已决定回收本条目（仍有在途轮次时还会在表里等它收口）。
     /// 决定先于等待落地：**之后**拿到 gate 的排队者（prompt / 挂载）一律拒绝。
@@ -183,19 +183,48 @@ struct EntryState {
 /// 批处理或 steer 时，整轮的 request_id 可能属于另一条输入。
 struct Prompt {
     origin: String,
-    turn_id: Option<String>,
+    input: Input,
     mixed: bool,
+    cancel_pending: bool,
+}
+
+enum Input {
+    Sent,
+    Queued,
+    Committed(String),
+    Dropped(String),
 }
 
 impl Prompt {
+    fn turn_id(&self) -> Option<&str> {
+        match &self.input {
+            Input::Committed(id) | Input::Dropped(id) => Some(id),
+            Input::Sent | Input::Queued => None,
+        }
+    }
+
     fn owns(&self, event: &WingEvent) -> bool {
         match event {
             WingEvent::Interrupted {
                 dropped_request_ids,
                 ..
-            } => self.turn_id.is_some() || dropped_request_ids.contains(&self.origin),
-            WingEvent::Ask { .. } | WingEvent::TurnResult { .. } | WingEvent::Error { .. } => {
-                event.request_id() == Some(self.turn_id.as_deref().unwrap_or(&self.origin))
+            } => self.turn_id().is_some() || dropped_request_ids.contains(&self.origin),
+            WingEvent::TurnStarted { meta } => {
+                self.turn_id().is_some_and(|id| id != meta.request_id)
+            }
+            WingEvent::SessionHistoryRefreshed(snapshot) => {
+                matches!(self.input, Input::Queued)
+                    && !snapshot
+                        .pending_user_messages
+                        .iter()
+                        .any(|input| input.origin_request_id == self.origin)
+            }
+            WingEvent::SyncSession(snapshot) => snapshot.agent.is_some(),
+            WingEvent::Ask { .. }
+            | WingEvent::AskSettled { .. }
+            | WingEvent::TurnResult { .. }
+            | WingEvent::Error { .. } => {
+                event.request_id() == Some(self.turn_id().unwrap_or(&self.origin))
             }
             _ => false,
         }
@@ -279,19 +308,22 @@ impl SessionEntry {
         let rx = Self::install_events(&mut state);
         state.prompt = Some(Prompt {
             origin,
-            turn_id: None,
+            input: Input::Sent,
             mixed: false,
+            cancel_pending: false,
         });
         Some(rx)
     }
 
     /// interrupt 作用于整个会话。排队时只记取消，等输入真正加入轮次才打断。
-    fn signal_cancel_if_armed(&self) -> bool {
-        let state = self.inner.lock().expect("entry mutex poisoned");
-        state
-            .prompt
-            .as_ref()
-            .is_some_and(|prompt| !self.cancel.send_replace(true) && prompt.turn_id.is_some())
+    fn signal_cancel_if_armed(&self) {
+        let mut state = self.inner.lock().expect("entry mutex poisoned");
+        if let Some(prompt) = &mut state.prompt {
+            prompt.cancel_pending = true;
+            if matches!(prompt.input, Input::Committed(_)) {
+                self.cancel.send_replace(true);
+            }
+        }
     }
 
     /// 落「本条目正在关闭」标记（`close_session` 在有界等待之前调用）。
@@ -336,7 +368,7 @@ impl SessionEntry {
             .is_some()
     }
 
-    /// 是否有 armed 的消费者（轮次或挂载）——`close` 的等待判据。
+    #[cfg(test)]
     fn is_armed(&self) -> bool {
         let state = self.inner.lock().expect("entry mutex poisoned");
         state.events.is_some()
@@ -370,12 +402,18 @@ impl SessionEntry {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
         if state.attach_armed {
             if !self.enqueue(&state, event) {
-                hub.mark_closed();
+                hub.mark_stream_dead();
             }
             return;
         }
         if let Some(prompt) = &mut state.prompt {
             match &event {
+                WingEvent::UserMessageQueued { message, .. } => {
+                    if message.origin_request_id == prompt.origin {
+                        prompt.input = Input::Queued;
+                    }
+                    return;
+                }
                 WingEvent::UserMessageCommitted {
                     origin_request_ids,
                     meta,
@@ -384,9 +422,9 @@ impl SessionEntry {
                     let local = origin_request_ids.contains(&prompt.origin);
                     prompt.mixed = local && origin_request_ids.len() > 1;
                     if local {
-                        prompt.turn_id = Some(meta.request_id.clone());
-                        if *self.cancel.borrow() {
-                            hub.interrupt(&self.id);
+                        prompt.input = Input::Committed(meta.request_id.clone());
+                        if prompt.cancel_pending {
+                            self.cancel.send_replace(true);
                         }
                         return;
                     }
@@ -396,17 +434,20 @@ impl SessionEntry {
                     meta,
                 } if origin_request_ids.contains(&prompt.origin) => {
                     // 提交失败的合批，随后的失败终态沿用首条输入的 request_id。
-                    prompt.turn_id = Some(meta.request_id.clone());
+                    prompt.input = Input::Dropped(meta.request_id.clone());
                 }
                 _ if prompt.owns(&event) => {
-                    if matches!(event, WingEvent::Interrupted { .. }) {
-                        self.cancel.send_replace(true);
-                    }
-                    if !matches!(event, WingEvent::Ask { .. }) {
+                    if matches!(
+                        event,
+                        WingEvent::TurnResult { .. }
+                            | WingEvent::Error { .. }
+                            | WingEvent::SessionHistoryRefreshed(_)
+                            | WingEvent::TurnStarted { .. }
+                    ) {
                         state.prompt = None;
                     }
                     if !self.enqueue(&state, event) {
-                        hub.mark_closed();
+                        hub.mark_stream_dead();
                     }
                     return;
                 }
@@ -417,21 +458,56 @@ impl SessionEntry {
             && let Some(cx) = hub.client_connection()
             && state.publish(&cx, &self.id, &event).is_err()
         {
-            hub.mark_closed();
+            hub.mark_stream_dead();
         }
     }
 
-    /// 模型变更中继的去重/合并协议（见 `model::relay_model_change`）：
+    /// 模型变更中继的去重/合并协议（见 `Self::relay_model_change`）：
     /// 返回 true = 现在没有在途中继，调用方**负责跑一次**；false = 已有在途，
     /// 本次变更被记成「积压」（收尾时由 [`SessionEntry::finish_model_relay`] 再跑一次）。
     fn claim_model_relay(&self) -> bool {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
+        if state.closing {
+            return false;
+        }
         if state.model_relay_in_flight {
             state.model_relay_dirty = true;
             false
         } else {
             state.model_relay_in_flight = true;
             true
+        }
+    }
+
+    /// 中继绑定原条目。挂载尚未完成时先等客户端认识该会话，关闭后不再发送。
+    async fn relay_model_change(&self, hub: &SessionHub) {
+        if self
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .attach_armed
+        {
+            drop(self.gate.lock().await);
+        }
+        loop {
+            if let Some(cx) = hub.client_connection() {
+                match super::model::options_for(hub, &self.id).await {
+                    Ok(options) => {
+                        let state = self.inner.lock().expect("entry mutex poisoned");
+                        if !state.closing
+                            && let Some(update) = super::model::config_option_update(options)
+                        {
+                            let _ = send_update(&cx, &SessionId::new(self.id.as_str()), update);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(session_id = %self.id, error = %err, "acp: model change relay failed")
+                    }
+                }
+            }
+            if !self.finish_model_relay() {
+                return;
+            }
         }
     }
 
@@ -474,7 +550,7 @@ impl SessionEntry {
 /// | 用途 | 用到的入口 |
 /// |------|-----------|
 /// | Ask 能力门控 | [`SessionHub::elicitation_form_supported`] / [`SessionHub::downgrade_elicitation`]；应答经 `Turn::answer_ask`（三径见 `ask.rs`） |
-/// | 模型变更中继 | [`SessionHub::register_client_connection`] / [`SessionHub::client_connection`]（中继的出站）、[`SessionHub::finish_model_relay`]（中继收尾）；模型切换本身走 `http.update_session`，触发点在 [`SessionHub::dispatch`]（**不**经 `Turn::updates_for`） |
+/// | 模型变更中继 | [`SessionHub::register_client_connection`] / [`SessionHub::client_connection`]（中继的出站）；模型切换本身走 `http.update_session`，触发点在 [`SessionHub::dispatch`] |
 /// | load/resume 挂载 + 回收 | [`SessionHub::attach_and_subscribe`] / [`SessionHub::close_session`] |
 /// | 会话查询 | [`SessionHub::knows`]（列表走 `http.list_sessions`） |
 pub struct SessionHub {
@@ -710,6 +786,9 @@ impl SessionHub {
             outbound: self.outbound.clone(),
             rx,
             cancelled,
+            origin: request_id.clone(),
+            interrupt_sent: false,
+            deferred: VecDeque::new(),
             _gate: gate,
         };
         if self
@@ -744,19 +823,7 @@ impl SessionHub {
         // 先置位「已请求取消」（在途 ask 的等待据此收口、丢弃迟到应答）：interrupt
         // 一到后端就会清掉 feedback waiter，等到 HTTP 返回再置位就晚了。检查与置位原子，
         // 且无在途轮次直接忽略（空闲期的 interrupt 会把 `interrupted` 广播留给下一个 prompt）。
-        if entry.signal_cancel_if_armed() {
-            self.interrupt(session_id);
-        }
-    }
-
-    fn interrupt(self: &Arc<Self>, session_id: &str) {
-        let hub = Arc::clone(self);
-        let sid = session_id.to_string();
-        tokio::spawn(async move {
-            if let Err(err) = hub.http.interrupt_session(&sid).await {
-                tracing::warn!(session_id = %sid, error = %err, "acp: interrupt failed");
-            }
-        });
+        entry.signal_cancel_if_armed();
     }
 
     // ============================================================
@@ -795,7 +862,7 @@ impl SessionHub {
                     .map_err(gateway_error)?;
                 let snapshot = attached.read_snapshot(SNAPSHOT_TIMEOUT).await?;
                 attached.history = attached.replay_updates(&snapshot);
-            } else {
+            } else if created {
                 self.http
                     .subscribe_live(session_id, &self.client_id)
                     .await
@@ -806,7 +873,6 @@ impl SessionHub {
         .await;
         if let Err(error) = result {
             if created {
-                self.remove_entry(session_id);
                 if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
                     tracing::warn!(
                         session_id,
@@ -814,13 +880,12 @@ impl SessionHub {
                         "acp: rollback unsubscribe failed; the route self-heals when this process exits",
                     );
                 }
-            } else {
-                tracing::debug!(
-                    session_id,
-                    "acp: re-attach failed to subscribe; keeping the existing entry"
-                );
+                self.remove_entry(session_id);
+            } else if let Some(cx) = self.client_connection() {
+                attached
+                    .start_live(&cx)
+                    .map_err(|err| HubError::Gateway(err.to_string()))?;
             }
-            // 既有条目的回滚 = 仅 disarm（`attached` 随错误返回被 drop 时已经做了）。
             return Err(error);
         }
         Ok(attached)
@@ -862,6 +927,7 @@ impl SessionHub {
             Attached {
                 session_id: session_id.to_string(),
                 entry,
+                prefix: Vec::new(),
                 history: Vec::new(),
                 rx,
                 _gate: gate,
@@ -870,67 +936,31 @@ impl SessionHub {
         ))
     }
 
-    /// 挂载的第二段：订阅（幂等）；网关随即推一份 `sync_session` 快照。
-    ///
-    /// 只由 [`SessionHub::attach_and_subscribe`] 调用（快照要有人接）。
-    /// 关闭会话：视在途轮次为 cancel（有界等待收口）→ 回收会话表条目与卡片记忆
-    /// → unsubscribe + release（幂等，best-effort）。
-    ///
-    /// **幂等成功**：重复 close / close 不认识（或刚被回收）的会话都不报错——与 Zed 的
-    /// 关线程流程兼容。网关侧 release 的失败（忙碌 / 被订阅 / 非持久后端）只记 warn：
-    /// 本进程持有的资源（条目、卡片记忆、订阅）已经释放，网关内存由 reaper 兜底。
-    ///
-    /// HTTP 调用只在「本进程确实持有该会话」时发起——不认识就没有任何资源要退订，
-    /// 也不该去逐出一个自己从未持有的会话。
-    pub async fn close_session(self: &Arc<Self>, session_id: &str) {
-        let known = match self.entry(session_id) {
-            Ok(entry) => {
-                // 先落「正在关闭」标记（`accepts_new_work` 据此拒绝**之后**拿到 gate 的
-                // 排队者）：回收决定必须早于有界等待，否则「排队者先得 gate」的排序会漏。
-                entry.mark_closing();
-                // ACP：close 必须先当作 `session/cancel` 处理，让**在途轮次**以 `cancelled` 收口（而不是被抽掉
-                // 通道、以内部错误收场）；挂载窗口没有后端轮次——不发 interrupt，但仍要等它收口。
-                // （中途被 drop 只会发生在进程收尾：条目带着 `closing` 留表，此后本就不再服务新 prompt。）
-                if entry.has_turn_in_flight() {
-                    self.request_cancel(session_id);
-                }
-                if entry.is_armed() {
-                    // 等 gate 归还 = 轮次 / 挂载已收口（有界；超时则强制 disarm 回收）。
-                    let reclaimed =
-                        tokio::time::timeout(CLOSE_GRACE, Arc::clone(&entry.gate).lock_owned())
-                            .await;
-                    if reclaimed.is_err() {
-                        tracing::warn!(
-                            session_id,
-                            grace_s = CLOSE_GRACE.as_secs(),
-                            "acp: session still busy after the close grace window; reclaiming anyway",
-                        );
-                    }
-                }
-                self.remove_entry(session_id);
-                true
-            }
-            Err(_) => {
-                tracing::debug!(
-                    session_id,
-                    "acp: close for an unknown session; nothing to reclaim"
-                );
-                false
-            }
+    /// 关门后持有同一会话的 gate 直到退订完成。退订失败保留关闭标记，允许重试 close。
+    pub async fn close_session(&self, session_id: &str) -> Result<(), HubError> {
+        let Ok(entry) = self.entry(session_id) else {
+            return Ok(());
         };
-        if !known {
-            return;
+        entry.mark_closing();
+        entry.signal_cancel_if_armed();
+        let _gate = tokio::time::timeout(CLOSE_GRACE, entry.gate.lock())
+            .await
+            .map_err(|_| {
+                HubError::Timeout(format!("session {session_id} still busy; retry close"))
+            })?;
+        if !self.is_current_entry(session_id, &entry) {
+            return Ok(());
         }
-        if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
-            tracing::warn!(session_id, error = %err, "acp: unsubscribe failed during close");
-        }
+        self.http
+            .unsubscribe(session_id, &self.client_id)
+            .await
+            .map_err(gateway_error)?;
+        // 网关有其他订阅者时不能逐出，交给 reaper 即可。
         if let Err(err) = self.http.release_session(session_id).await {
-            tracing::warn!(
-                session_id,
-                error = %err,
-                "acp: release failed during close; the gateway reaper will reclaim it later"
-            );
+            tracing::warn!(session_id, error = %err, "acp: release failed during close");
         }
+        self.remove_entry(session_id);
+        Ok(())
     }
 
     /// 取既有条目；不存在则建一个并入表（挂载路径用，幂等——重复挂载不丢卡片记忆）。
@@ -981,6 +1011,7 @@ impl SessionHub {
             .sessions
             .remove(session_id);
         if let Some(entry) = &entry {
+            entry.mark_closing();
             entry.disarm();
         }
         entry
@@ -1006,12 +1037,6 @@ impl SessionHub {
             );
             return;
         }
-        if matches!(
-            event,
-            WingEvent::UserMessageQueued { .. } | WingEvent::SessionHistoryRefreshed(_)
-        ) {
-            return;
-        }
         let Some(session_id) = event.session_id().map(str::to_string) else {
             // 全局事件（无 session_id）：ACP 侧没有对应物。
             tracing::debug!(event_type = event.event_type(), "acp: global event dropped");
@@ -1030,20 +1055,13 @@ impl SessionHub {
         if let Some(entry) = entry {
             if super::model::is_model_change(&event) && entry.claim_model_relay() {
                 let hub = Arc::clone(self);
-                let session_id = session_id.clone();
+                let relay = Arc::clone(&entry);
                 tokio::spawn(async move {
-                    super::model::relay_model_change(&hub, &session_id).await;
+                    relay.relay_model_change(&hub).await;
                 });
             }
             entry.dispatch(self, event);
         }
-    }
-
-    /// 模型变更中继的收尾（[`SessionEntry::finish_model_relay`]；会话已被回收 → false）。
-    pub fn finish_model_relay(&self, session_id: &str) -> bool {
-        self.entry(session_id)
-            .map(|entry| entry.finish_model_relay())
-            .unwrap_or(false)
     }
 
     /// WS 事件流结束的第一步：让所有在途 prompt 的接收端立刻结束
@@ -1137,7 +1155,10 @@ async fn pump(
             event = ws.recv_event() => {
                 match event {
                     Some(event) => match hub.upgrade() {
-                        Some(hub) => hub.dispatch(event),
+                        Some(hub) => {
+                            hub.dispatch(event);
+                            if hub.stream_dead.load(Ordering::SeqCst) { break; }
+                        }
                         // hub 已释放（进程正在收尾）：停止消费。
                         None => break,
                     },
@@ -1212,6 +1233,7 @@ pub struct NewSessionParams {
 
 /// 挂载期间暂存实时事件。回放后在同一把锁内排空缓存、切换为直接推送。
 pub struct Attached {
+    prefix: Vec<WingEvent>,
     history: Vec<SessionUpdate>,
     session_id: String,
     entry: Arc<SessionEntry>,
@@ -1221,12 +1243,23 @@ pub struct Attached {
 }
 
 impl Attached {
-    pub fn start_live(mut self, cx: &ConnectionTo<Client>) -> Result<(), Error> {
+    pub fn ensure_connected(&self) -> Result<(), Error> {
+        if self.rx.is_closed() {
+            return Err(Error::internal_error().data("session event stream closed during attach"));
+        }
+        Ok(())
+    }
+
+    pub fn start_live(&mut self, cx: &ConnectionTo<Client>) -> Result<(), Error> {
+        self.ensure_connected()?;
         let session_id = SessionId::new(self.session_id.as_str());
         for update in self.history.drain(..) {
             send_update(cx, &session_id, update)?;
         }
         let mut state = self.entry.inner.lock().expect("entry mutex poisoned");
+        for event in self.prefix.drain(..) {
+            state.publish(cx, &self.session_id, &event)?;
+        }
         while let Ok(event) = self.rx.try_recv() {
             state.publish(cx, &self.session_id, &event)?;
         }
@@ -1241,10 +1274,8 @@ impl Attached {
 
     /// 读事件直到 `sync_session` 快照（有界超时）。
     ///
-    /// 返回的必是 `WingEvent::SyncSession`。订阅之后、快照之前可能混进实时帧
-    /// （例如另一进程正在跑轮次）：**丢弃并记 debug**——回放是一次性投影，混入
-    /// 半成品状态正是 `session/load` 要避免的。
-    ///
+    /// 订阅快照带 agent，回退历史的广播不带。只有拿到订阅快照后才能丢掉此前的帧，
+    /// 重挂失败时原订阅还需要它们。
     /// 错误：窗口耗尽 → [`HubError::Timeout`]；事件流终止（WS 断开 / hub 收尾）
     /// → [`HubError::Disconnected`]（快照不会来了，别让客户端干等）。
     pub async fn read_snapshot(&mut self, timeout: Duration) -> Result<WingEvent, HubError> {
@@ -1252,14 +1283,17 @@ impl Attached {
         loop {
             match tokio::time::timeout_at(deadline, self.rx.recv()).await {
                 Ok(Some(event)) => {
-                    if matches!(event, WingEvent::SyncSession(_)) {
+                    if matches!(&event, WingEvent::SyncSession(snapshot) if snapshot.agent.is_some())
+                    {
+                        self.prefix.clear();
                         return Ok(event);
                     }
-                    tracing::debug!(
-                        session_id = %self.session_id,
-                        event_type = event.event_type(),
-                        "acp: frame before the replay snapshot dropped",
-                    );
+                    self.prefix.push(event);
+                    if self.prefix.len() >= EVENT_BUFFER {
+                        return Err(HubError::Gateway(
+                            "too many events before subscription snapshot".into(),
+                        ));
+                    }
                 }
                 Ok(None) => return Err(HubError::Disconnected),
                 Err(_) => {
@@ -1390,6 +1424,9 @@ pub struct Turn {
     rx: mpsc::Receiver<WingEvent>,
     /// 本轮的「已请求取消」信号（见 [`SessionEntry::cancel`]）。
     cancelled: watch::Receiver<bool>,
+    origin: String,
+    interrupt_sent: bool,
+    deferred: VecDeque<WingEvent>,
     /// 持有到轮次结束：同会话第二个 prompt 在 `begin_turn` 里排队等它。
     _gate: OwnedMutexGuard<()>,
 }
@@ -1400,18 +1437,105 @@ impl Turn {
         &self.session_id
     }
 
-    /// 下一条事件；`None` = 事件流已终止（WS 断开 / hub 收尾）。
-    pub async fn next_event(&mut self) -> Option<WingEvent> {
-        self.rx.recv().await
+    /// interrupt 只在持有本轮 gate 的任务内发送。已收到终态时不再对后续轮次发请求。
+    pub async fn next_event(&mut self, hub: &SessionHub) -> Result<WingEvent, HubError> {
+        loop {
+            let event = if let Some(event) = self.deferred.pop_front() {
+                event
+            } else {
+                tokio::select! {
+                    biased;
+                    event = self.rx.recv() => event.ok_or(HubError::Disconnected)?,
+                    _ = async { let _ = self.cancelled.wait_for(|cancelled| *cancelled).await; }, if !self.interrupt_sent => {
+                        self.interrupt_sent = true;
+                        if self.entry.has_turn_in_flight() {
+                            hub.http.interrupt_session(&self.session_id).await.map_err(gateway_error)?;
+                        }
+                        continue;
+                    }
+                }
+            };
+            match &event {
+                WingEvent::Interrupted {
+                    dropped_request_ids,
+                    ..
+                } => {
+                    if !self.interrupt_sent
+                        && !dropped_request_ids.contains(&self.origin)
+                        && self.still_running(hub).await?
+                    {
+                        continue;
+                    }
+                }
+                WingEvent::SessionHistoryRefreshed(_) => {
+                    return Err(HubError::Gateway(
+                        "input left the queue without a confirmed commit; check session history"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
+            return Ok(event);
+        }
     }
 
-    /// 等「本会话已被请求取消」（`session/cancel` 已到）——在途 ask 的收口路径之一。
-    ///
-    /// 命中的语义：interrupt 正在/已经清掉后端的 feedback waiter，迟到的客户端应答
-    /// 必须丢弃；随后 `interrupted` 进入事件通道，由主循环消费并以 `cancelled` 收口。
-    /// `watch` 是「粘性快照 + 可等待」：先查现值再等翻转，不存在丢唤醒。
-    pub async fn cancel_requested(&mut self) {
-        let _ = self.cancelled.wait_for(|requested| *requested).await;
+    /// 外端 interrupt 可能晚于新 worker 的提交。通过同一 WS 的有序快照确认，避免 HTTP 状态抢在终态之前。
+    async fn still_running(&mut self, hub: &SessionHub) -> Result<bool, HubError> {
+        if !self.entry.has_turn_in_flight() {
+            return Ok(true);
+        }
+        hub.http
+            .subscribe(&self.session_id, &hub.client_id)
+            .await
+            .map_err(gateway_error)?;
+        tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
+            while self.deferred.len() < EVENT_BUFFER {
+                let event = self.rx.recv().await.ok_or(HubError::Disconnected)?;
+                match event {
+                    WingEvent::SyncSession(snapshot) => {
+                        return Ok(snapshot.status.turn_in_flight());
+                    }
+                    WingEvent::TurnStarted { .. } => return Ok(false),
+                    WingEvent::TurnResult { .. } | WingEvent::Error { .. } => {
+                        self.deferred.push_front(event);
+                        return Ok(true);
+                    }
+                    other => self.deferred.push_back(other),
+                }
+            }
+            Err(HubError::Gateway("too many pending prompt events".into()))
+        })
+        .await
+        .map_err(|_| HubError::Timeout("missing session snapshot after interrupt".into()))?
+    }
+
+    /// 外端可以先回答权限请求。同轮其他 Ask 保持 FIFO，已经结算的请求不再回写。
+    pub async fn ask_ended(&mut self, id: &str) -> Result<(), HubError> {
+        loop {
+            let event = tokio::select! {
+                _ = self.cancelled.wait_for(|cancelled| *cancelled) => return Ok(()),
+                event = self.rx.recv() => event.ok_or(HubError::Disconnected)?,
+            };
+            match event {
+                WingEvent::AskSettled { tool_call_id, .. } if tool_call_id == id => return Ok(()),
+                WingEvent::AskSettled { tool_call_id, .. } => {
+                    self.deferred.retain(|e| {
+                        !matches!(e, WingEvent::Ask { tool_call_id: pending, .. } if pending == &tool_call_id)
+                    });
+                }
+                // 真正打断工具的网关会先结算 Ask。迟到的会话中断不能关掉新权限卡。
+                WingEvent::Ask { .. } | WingEvent::Interrupted { .. } => {
+                    if self.deferred.len() >= EVENT_BUFFER {
+                        return Err(HubError::Gateway("too many pending prompt events".into()));
+                    }
+                    self.deferred.push_back(event);
+                }
+                _ => {
+                    self.deferred.push_front(event);
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// 应答一个 Ask（经 WS 出站队列，定向 resolve feedback waiter）。
@@ -1467,6 +1591,121 @@ mod tests {
             "message_uuid": "msg", "origin_request_ids": [request],
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_cannot_escape_a_finished_or_uncommitted_turn() {
+        let (hub, mut outbound, lines) = hub_with_recording_http().await;
+        hub.register("s1");
+        for kind in ["user_message_committed", "user_messages_dropped"] {
+            let mut turn = hub.begin_turn("s1", "local").await.unwrap();
+            let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+            hub.dispatch(control(kind, &request_id));
+            hub.request_cancel("s1");
+            hub.dispatch(control("turn_result", &request_id));
+            assert!(matches!(
+                turn.next_event(&hub).await,
+                Ok(WingEvent::TurnResult { .. })
+            ));
+            assert!(lines.lock().unwrap().is_empty());
+        }
+        let (hub, mut outbound) = hub_with_dead_http().await;
+        hub.register("s1");
+        let mut turn = hub.begin_turn("s1", "local").await.unwrap();
+        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        hub.dispatch(control("user_message_committed", &request_id));
+        hub.request_cancel("s1");
+        assert!(matches!(
+            turn.next_event(&hub).await,
+            Err(HubError::Gateway(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn external_settlement_preserves_other_open_questions_and_terminal_order() {
+        let (hub, mut outbound) = test_hub();
+        hub.register("s1");
+        let mut turn = hub.begin_turn("s1", "local").await.unwrap();
+        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        hub.dispatch(control("user_message_committed", &request_id));
+        for (kind, id) in [
+            ("ask", "second"),
+            ("ask", "third"),
+            ("ask_settled", "second"),
+            ("ask_settled", "first"),
+        ] {
+            hub.dispatch(
+                serde_json::from_value(json!({
+                    "type": kind, "session_id":"s1", "request_id":request_id, "created_at":"c",
+                    "tool_call_id":id, "questions":[], "state":"answered", "answer":"yes",
+                }))
+                .unwrap(),
+            );
+        }
+        turn.ask_ended("first").await.unwrap();
+        assert!(
+            matches!(turn.next_event(&hub).await, Ok(WingEvent::Ask { tool_call_id, .. }) if tool_call_id == "third")
+        );
+        turn.answer_ask("third", "yes").await.unwrap();
+        let Outbound::Message { tool_call_id, .. } = outbound.recv().await.unwrap();
+        assert_eq!(tool_call_id.as_deref(), Some("third"));
+        hub.dispatch(control("turn_started", "next"));
+        turn.ask_ended("last").await.unwrap();
+        assert!(matches!(
+            turn.next_event(&hub).await,
+            Ok(WingEvent::TurnStarted { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_batch_fails_only_after_input_disappears_from_the_queue() {
+        let (hub, mut outbound) = test_hub();
+        hub.register("s1");
+        let mut turn = hub.begin_turn("s1", "local").await.unwrap();
+        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        let WingEvent::SyncSession(mut snapshot) = sync_event("s1") else {
+            unreachable!()
+        };
+        let message = crate::protocol::QueuedUserMessage {
+            origin_request_id: request_id,
+            content: "local".into(),
+            media: vec![],
+            sender: None,
+            origin_session_id: None,
+        };
+        hub.dispatch(WingEvent::UserMessageQueued {
+            message: message.clone(),
+            meta: event("s1").meta().unwrap().clone(),
+        });
+        snapshot.pending_user_messages.push(message);
+        hub.dispatch(WingEvent::SessionHistoryRefreshed(snapshot.clone()));
+        hub.dispatch(control("turn_result", "external"));
+        assert!(turn.rx.is_empty());
+        snapshot.pending_user_messages.clear();
+        hub.dispatch(WingEvent::SessionHistoryRefreshed(snapshot));
+        assert!(matches!(
+            turn.next_event(&hub).await,
+            Err(HubError::Gateway(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mount_overflow_enters_the_stream_failure_path_before_exit() {
+        let (hub, _outbound) = test_hub();
+        hub.register("other");
+        let mut turn = hub.begin_turn("other", "prompt").await.unwrap();
+        let (mut attached, _) = hub.attach_session("s1").await.unwrap();
+        for _ in 0..=EVENT_BUFFER {
+            hub.dispatch(event("s1"));
+        }
+        assert!(hub.stream_dead.load(Ordering::SeqCst));
+        assert!(!*hub.closed.borrow());
+        hub.fail_in_flight();
+        assert!(matches!(
+            turn.next_event(&hub).await,
+            Err(HubError::Disconnected)
+        ));
+        assert!(attached.read_snapshot(SNAPSHOT_TIMEOUT).await.is_err());
     }
 
     #[test]
@@ -1634,6 +1873,7 @@ mod tests {
             "status": "idle",
             "messages": [{"role": "user", "content": "hi"}],
             "pending_user_messages": [],
+            "agent": {"model_name": "test"},
             "events": [],
             "created_at": "2026-01-01T00:00:00+00:00",
             "request_id": "req-sync",
@@ -1846,7 +2086,9 @@ mod tests {
         )
         .await;
         drop(turn);
-        closing.await.expect("close task joins");
+        assert!(closing.await.expect("close task joins").is_err());
+        assert!(hub.knows(sid));
+        assert!(hub.close_session(sid).await.is_err());
     }
 
     /// `session/load` 排在 close 之后：挂载一个正在关闭的条目会以「快照超时」收场，
@@ -2044,9 +2286,18 @@ mod tests {
         };
         refresh.messages.clear();
         hub.dispatch(WingEvent::SessionHistoryRefreshed(refresh));
-        assert!(attached.rx.is_empty());
+        assert!(matches!(
+            attached.rx.try_recv(),
+            Ok(WingEvent::SessionHistoryRefreshed(_))
+        ));
 
-        // 快照之前混进来的实时帧：丢弃（debug），不能污染回放。
+        let WingEvent::SyncSession(mut rewind) = initial.clone() else {
+            unreachable!()
+        };
+        rewind.agent = None;
+        rewind.messages.clear();
+        hub.dispatch(WingEvent::SyncSession(rewind));
+        // 快照之前混进来的实时帧不能污染回放。
         entry.deliver(event("s1"));
         hub.dispatch(initial);
 
@@ -2163,6 +2414,14 @@ mod tests {
         hub.dispatch(control("turn_result", "other"));
         assert!(lines.lock().unwrap().is_empty());
         hub.dispatch(control("user_message_committed", &request_id));
+        let mut turn = turn;
+        let poll = turn.next_event(&hub);
+        tokio::pin!(poll);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut poll)
+                .await
+                .is_err()
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while lines.lock().expect("request lines").is_empty() {
             assert!(
@@ -2176,7 +2435,6 @@ mod tests {
             "{:?}",
             lines.lock().expect("request lines")
         );
-        drop(turn);
     }
 
     /// 挂载窗口的 `close` 不发 interrupt——但等挂载收口后
@@ -2196,7 +2454,7 @@ mod tests {
         // 会让这条用例在慢机器上悄悄退化成"close 发生在挂载窗口之后"。
         await_until(|| entry.is_closing(), "close 未在放掉挂载窗口前决定回收").await;
         drop(attached);
-        closer.await.expect("close task");
+        closer.await.expect("close task").expect("unsubscribe");
 
         let lines = lines.lock().expect("request lines").clone();
         assert!(
@@ -2335,14 +2593,14 @@ mod tests {
 
     #[tokio::test]
     async fn close_drops_the_entry_and_releases_the_card_memory() {
-        let (hub, _outbound_rx) = hub_with_dead_http().await;
+        let (hub, _outbound_rx, _lines) = hub_with_recording_http().await;
         let entry = hub.register("s1");
 
         // 先把会话级卡片记忆填上（同一 id 只创建一次 = 记忆已生效）。
         assert_eq!(entry.updates_for(&tool_stream("tc1")).len(), 1);
         assert!(entry.updates_for(&tool_stream("tc1")).is_empty());
 
-        hub.close_session("s1").await;
+        hub.close_session("s1").await.unwrap();
 
         assert!(!hub.knows("s1"), "close 必须回收会话表条目（N6）");
         assert!(!entry.is_armed(), "关闭后的条目不再 arm");
@@ -2358,34 +2616,34 @@ mod tests {
 
     #[tokio::test]
     async fn close_is_idempotent_and_a_noop_for_unknown_sessions() {
-        let (hub, _outbound_rx) = test_hub();
+        let (hub, _outbound_rx, _lines) = hub_with_recording_http().await;
         // 不认识（也从未建过）的会话：不发 HTTP、不报错、不建条目。
-        hub.close_session("ghost").await;
-        hub.close_session("ghost").await;
+        hub.close_session("ghost").await.unwrap();
+        hub.close_session("ghost").await.unwrap();
         assert!(!hub.knows("ghost"));
 
         // 建过再关：第二次是纯 no-op（同样成功）。
         hub.register("s1");
-        hub.close_session("s1").await;
-        hub.close_session("s1").await;
+        hub.close_session("s1").await.unwrap();
+        hub.close_session("s1").await.unwrap();
         assert!(!hub.knows("s1"));
     }
 
     #[tokio::test]
     async fn close_during_an_active_turn_cancels_then_reclaims() {
-        let (hub, _outbound_rx) = hub_with_dead_http().await;
+        let (hub, _outbound_rx, _lines) = hub_with_recording_http().await;
         let entry = hub.register("s1");
         let turn = hub.begin_turn("s1", "hi").await.expect("turn arms");
         assert!(entry.has_turn_in_flight());
 
-        // close 会先按 cancel 语义处理（HTTP interrupt 立刻失败，只记 warn），
+        // close 会先按 cancel 语义处理，
         // 然后有界等 gate 归还——轮次收刀（drop）后回收。
         let closer = {
             let hub = Arc::clone(&hub);
             tokio::spawn(async move { hub.close_session("s1").await })
         };
         drop(turn);
-        closer.await.expect("close task");
+        closer.await.expect("close task").expect("unsubscribe");
 
         assert!(!hub.knows("s1"), "close 在活跃轮次收口后仍要回收条目");
         assert!(!entry.is_armed());
@@ -2449,12 +2707,15 @@ mod tests {
     }
 
     #[test]
-    fn finish_model_relay_is_a_noop_for_unknown_sessions() {
+    fn closed_entry_cannot_relay_into_a_new_mount() {
         let (hub, _outbound_rx) = test_hub();
-        assert!(!hub.finish_model_relay("nope"));
+        let old = hub.register("s1");
+        hub.remove_entry("s1");
+        assert!(!old.claim_model_relay());
+        assert!(hub.register("s1").claim_model_relay());
     }
 
-    /// 未注册客户端连接（`connect_with` 之前）时中继只记日志，但**必须**走收尾：
+    /// 未注册客户端连接（`connect_with` 之前）时中继也必须走收尾：
     /// 否则在途标记永远挂着，此后所有模型变更都只会被合并、再也不播报。
     #[tokio::test]
     async fn relay_model_change_clears_the_in_flight_flag_without_a_client_connection() {
@@ -2463,7 +2724,7 @@ mod tests {
         assert!(hub.client_connection().is_none(), "测试 hub 不注册连接");
 
         assert!(entry.claim_model_relay());
-        super::super::model::relay_model_change(&hub, "s1").await;
+        entry.relay_model_change(&hub).await;
         assert!(
             entry.claim_model_relay(),
             "收尾已执行：后续变更仍能认领（标记没被挂死）"

@@ -25,6 +25,23 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
         Turn.of(tool_calls=[ToolCall("Bash", {"command": "echo ok"})]),
         Turn.of(text="tool reply"),
         Turn.of(text="after close"),
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    "AskUserQuestion",
+                    {
+                        "questions": [
+                            {
+                                "id": "choice",
+                                "header": "Choice",
+                                "question": "Which option?",
+                                "options": [{"label": "one"}, {"label": "two"}],
+                            }
+                        ]
+                    },
+                )
+            ]
+        ),
         Turn.of(text="local reply"),
     )
     env = probe.env.env_vars()
@@ -59,8 +76,14 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
         frame = {"jsonrpc": "2.0", "method": method, "id": i, "params": params}
         writer.write(json.dumps(frame).encode() + b"\n")
         await writer.drain()
-        while (reply := await receive()).get("id") != i:
-            pass
+        while True:
+            reply = await receive()
+            if reply.get("method") == "session/request_permission":
+                # Leave the ACP permission card open while another client answers.
+                ask = await external.watch.expect("ask", within=10)
+                await external.answer(ask, "Choice: one")
+            elif reply.get("id") == i:
+                break
         assert "result" in reply, reply
         return reply["result"]
 
@@ -108,6 +131,7 @@ async def test_acp_live_session_updates(probe: Probe) -> None:
             prompt=[{"type": "text", "text": "same"}],
         )
         assert result["stopReason"] == "end_turn"
+        assert (sid, "completed") in tools
         assert transcript[6:] == [
             (other, user, "use a tool"),
             (other, agent, "tool reply"),

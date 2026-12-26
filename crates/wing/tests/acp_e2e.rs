@@ -1699,6 +1699,7 @@ impl RawAgent {
     fn spawn(home: &TempHome) -> Self {
         use std::process::Stdio;
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_wing"))
+            .kill_on_drop(true)
             .arg("acp")
             .env("WING_HOME", home.path())
             .stdin(Stdio::piped())
@@ -1777,14 +1778,12 @@ impl RawAgent {
     }
 
     async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
-    }
-}
-
-impl Drop for RawAgent {
-    fn drop(&mut self) {
-        // panic 路径也不留子进程（`kill` 需要 await，Drop 里只能发信号）。
-        let _ = self.child.start_kill();
+        drop(self.stdin);
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("ACP did not exit on stdin EOF")
+            .unwrap();
+        assert!(status.success(), "{status}");
     }
 }
 
@@ -1906,6 +1905,35 @@ async fn frame_order_is_pinned_on_the_wire() {
 
     gateway.push(wing_event("s-old", text("resume live")));
     assert_eq!(agent.next_update().await["content"]["text"], "resume live");
+    gateway.push(wing_event(
+        "s-old",
+        session_state_model("echo-1", "echo-1", "fake", None),
+    ));
+    assert_eq!(
+        agent.next_update().await["sessionUpdate"],
+        "config_option_update"
+    );
+
+    // 重新加载时没有收到快照。旧订阅在这个窗口内的增量仍须恰好投递一次。
+    gateway.set_subscription_frames("s-old", vec![text("during reload")]);
+    agent
+        .send(json!({
+            "jsonrpc": "2.0", "id": 5, "method": "session/load",
+            "params": {"sessionId": "s-old", "cwd": workspace, "mcpServers": []},
+        }))
+        .await;
+    assert_eq!(
+        agent.next_update().await["content"]["text"],
+        "during reload"
+    );
+    let failed = agent.next_frame().await;
+    assert_eq!(failed["id"], 5);
+    assert!(failed["error"].to_string().contains("sync_session"));
+    gateway.push(wing_event("s-old", text("still subscribed")));
+    assert_eq!(
+        agent.next_update().await["content"]["text"],
+        "still subscribed"
+    );
     agent.shutdown().await;
     drop(gateway);
 }
@@ -1983,4 +2011,83 @@ async fn idle_updates_and_foreign_turns_do_not_steal_a_prompt() {
     )
     .await
     .expect("跨端推送与 prompt 隔离");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_external_interrupt_needs_an_ordered_idle_snapshot() {
+    let gw = FakeGateway::start();
+    let home = TempHome::new(gw.port());
+    let mut agent = RawAgent::spawn(&home);
+    agent
+        .send(json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{"protocolVersion":1, "clientCapabilities":{}}}))
+        .await;
+    agent.until_response(1).await;
+    agent
+        .send(json!({"jsonrpc":"2.0", "id":2, "method":"session/new",
+        "params":{"cwd":home.path(), "mcpServers":[]}}))
+        .await;
+    let new = agent.next_frame().await;
+    let sid = new["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(
+        agent.next_update().await["sessionUpdate"],
+        "available_commands_update"
+    );
+    let prompt = |id, message| {
+        json!({"jsonrpc":"2.0", "id":id, "method":"session/prompt",
+        "params":{"sessionId":sid, "prompt":[{"type":"text", "text":message}]}})
+    };
+    agent.send(prompt(3, "still running")).await;
+    let inbound = gw
+        .wait_ws_inbound("prompt", |f| f["content"] == "still running")
+        .await;
+    let local = commit_prompt(&gw, sid, &inbound);
+    let mut active = sync_session(
+        sid,
+        json!([{"role":"user", "content":"do not replay"}]),
+        json!([]),
+    );
+    active["status"] = json!("working");
+    gw.set_subscription_frames(sid, vec![active, text("continued")]);
+    gw.push(wing_event(sid, interrupted()));
+    assert_eq!(agent.next_update().await["content"]["text"], "continued");
+
+    // 客户端不回答权限卡。网关收到其他入口的答复后，本轮仍能收口。
+    let ask = single_choice_ask("call", "Bash", "Allow?", &["yes", "no"]);
+    gw.push(local(ask.clone()));
+    let card = agent.next_frame().await;
+    assert_eq!(card["method"], "session/request_permission");
+    gw.push(local(
+        json!({"type":"ask_settled", "tool_call_id":"call", "state":"answered",
+        "questions":ask["questions"], "answer":"Bash: yes"}),
+    ));
+    gw.push(local(turn_result()));
+    let response = agent.next_frame().await;
+    let response = if response["method"] == "$/cancel_request" {
+        assert_eq!(response["params"]["requestId"], card["id"]);
+        agent.next_frame().await
+    } else {
+        response
+    };
+    assert_eq!(response["id"], 3, "{response}");
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+    assert_eq!(gw.ws_inbound().len(), 1);
+
+    agent.send(prompt(4, "interrupted")).await;
+    let inbound = gw
+        .wait_ws_inbound("prompt", |f| f["content"] == "interrupted")
+        .await;
+    let _local = commit_prompt(&gw, sid, &inbound);
+    gw.set_subscription_frames(sid, vec![sync_session(sid, json!([]), json!([]))]);
+    gw.push(wing_event(sid, interrupted()));
+    let response = agent.next_frame().await;
+    assert_eq!(response["id"], 4);
+    assert_eq!(response["result"]["stopReason"], "cancelled");
+    agent
+        .send(
+            json!({"jsonrpc":"2.0", "id":5, "method":"session/close", "params":{"sessionId":sid}}),
+        )
+        .await;
+    assert!(agent.next_frame().await.get("result").is_some());
+    agent.shutdown().await;
 }

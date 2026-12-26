@@ -24,12 +24,8 @@
 //!
 //! # 中继
 //!
-//! 其它前端（TUI / 编排 CLI）改模型时网关广播 `session_state_changed{model_id}`；本模块重新取权威
-//! 状态构造全量 options，以 `config_option_update` 推给客户端。**触发点在
-//! [`super::session::SessionHub::dispatch`] 而不是 prompt 轮次的事件循环**：该事件与「有没有在途
-//! prompt」无关，空闲时会话事件通道没有消费者（分流即丢弃），写在轮次里几乎永不触发。
-
-use std::sync::Arc;
+//! 外端模型变更由会话分流器接收。它通过 [`options_for`] 重新读取权威状态，
+//! 用 [`config_option_update`] 构造通知，并在同一会话条目上合并变更。
 
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::ConfigOptionUpdate;
@@ -38,8 +34,6 @@ use agent_client_protocol::schema::v1::SessionConfigOptionCategory;
 use agent_client_protocol::schema::v1::SessionConfigSelectGroup;
 use agent_client_protocol::schema::v1::SessionConfigSelectOption;
 use agent_client_protocol::schema::v1::SessionConfigSelectOptions;
-use agent_client_protocol::schema::v1::SessionId;
-use agent_client_protocol::schema::v1::SessionNotification;
 use agent_client_protocol::schema::v1::SessionUpdate;
 use agent_client_protocol::schema::v1::SetSessionConfigOptionRequest;
 use wing_api_client::ApiClientError;
@@ -277,52 +271,6 @@ pub async fn set_config_option(
     Ok(build_options(&catalog, &current))
 }
 
-/// 模型变更中继（`session_state_changed{model_id}`）：权威状态 → 全量 options → 通知。
-///
-/// 合并协议（`SessionEntry::claim_model_relay` / [`SessionHub::finish_model_relay`]）：同一会话同时只有
-/// 一次在途中继；期间到达的变更合并成「再跑一次」，而每次重跑都重取权威状态，
-/// 所以合并语义 = **以最新状态为准**。
-pub async fn relay_model_change(hub: &Arc<SessionHub>, session_id: &str) {
-    loop {
-        // 没有连接（`initialize` / `connect_with` 之前）时也**必须**走到收尾：否则在途标记
-        // 会永远挂着，此后所有模型变更都只会被合并、再也不会播报。
-        match hub.client_connection() {
-            Some(client) => match options_for(hub, session_id).await {
-                Ok(options) => match config_option_update(options) {
-                    Some(update) => {
-                        if let Err(err) = client.send_notification(SessionNotification::new(
-                            SessionId::new(session_id),
-                            update,
-                        )) {
-                            tracing::warn!(
-                                session_id,
-                                error = %err,
-                                "acp: failed to relay the model change to the client"
-                            );
-                        }
-                    }
-                    None => tracing::debug!(
-                        session_id,
-                        "acp: no model options to relay (empty catalog / no current model)"
-                    ),
-                },
-                Err(err) => tracing::warn!(
-                    session_id,
-                    error = %err,
-                    "acp: model change relay could not read the session state; skipped"
-                ),
-            },
-            None => tracing::warn!(
-                session_id,
-                "acp: model change received before the client connection was registered; not relayed"
-            ),
-        }
-        if !hub.finish_model_relay(session_id) {
-            return;
-        }
-    }
-}
-
 /// 请求头的校验（不含要 HTTP 的步骤）：config id 必须是我们广告的 `model`，值必须非空。
 ///
 /// 客户端发来的 `value` 有两种线上形状（ACP schema：无 `type` = 值 id；`type: "boolean"` =
@@ -431,6 +379,8 @@ mod tests {
     use super::*;
     use agent_client_protocol::schema::v1::ErrorCode;
     use agent_client_protocol::schema::v1::SessionConfigKind;
+    use agent_client_protocol::schema::v1::SessionId;
+    use agent_client_protocol::schema::v1::SessionNotification;
     use serde_json::json;
 
     /// 目录 fixture（走 JSON，与 `/api/models` 同一形状：对象数组 + id）。

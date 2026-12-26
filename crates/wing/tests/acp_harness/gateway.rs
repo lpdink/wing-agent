@@ -578,6 +578,8 @@ fn route(
                 .unwrap_or_else(|| {
                     vec![json!({
                         "type": "sync_session",
+                        "agent": {"model_name":"echo-1"},
+                        "pending_user_messages": [],
                         "session_id": session_id,
                         "status": "idle",
                         "messages": [],

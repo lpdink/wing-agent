@@ -119,12 +119,13 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         responder: Responder<NewSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let hub = Arc::clone(&hub_new);
+                let pending = hub.pending_reply();
                 let defaults = Arc::clone(&defaults);
                 // `spawn` 自身要借用 `cx`，闭包里用的连接单独克隆一份。
                 let task_cx = cx.clone();
                 cx.spawn(async move {
                     match create_session(&hub, &defaults, request).await {
-                        Ok((attached, response)) => {
+                        Ok((mut attached, response)) => {
                             let session_id = response.session_id.clone();
                             responder.respond(response)?;
                             attached.start_live(&task_cx)?;
@@ -139,6 +140,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         }
                         Err(error) => responder.respond_with_error(error)?,
                     }
+                    drop(pending);
                     Ok(())
                 })?;
                 Ok(())
@@ -228,7 +230,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     )
                     .await;
                     match result {
-                        Ok(()) => {
+                        Ok(_attached) => {
                             // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
                             let options = model_options(&hub, &session_key).await;
                             responder
@@ -265,7 +267,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     )
                     .await;
                     match result {
-                        Ok(()) => {
+                        Ok(_attached) => {
                             // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
                             let options = model_options(&hub, &session_key).await;
                             responder
@@ -309,8 +311,10 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                 let hub = Arc::clone(&hub_close);
                 let pending = hub.pending_reply();
                 cx.spawn(async move {
-                    hub.close_session(&request.session_id.to_string()).await;
-                    responder.respond(CloseSessionResponse::new())?;
+                    match hub.close_session(&request.session_id.to_string()).await {
+                        Ok(()) => responder.respond(CloseSessionResponse::new())?,
+                        Err(error) => responder.respond_with_error(hub_error(error))?,
+                    }
                     drop(pending);
                     Ok(())
                 })?;
@@ -435,6 +439,7 @@ async fn create_session(
     tracing::info!(session_id, "acp: session created");
     // 模型 config options（id=model / category=model / select，值 = 纯 model_id）。
     let options = model_options(hub, session_id).await;
+    attached.ensure_connected()?;
     let session_id = SessionId::new(session_id);
     Ok((
         attached,
@@ -653,9 +658,9 @@ async fn restore_session(
     session_id: SessionId,
     cwd: &std::path::Path,
     replay: HistoryReplay,
-) -> Result<(), Error> {
+) -> Result<Attached, Error> {
     let key = session_id.to_string();
-    let attached = attach_existing(hub, &key, cwd, replay).await?;
+    let mut attached = attach_existing(hub, &key, cwd, replay).await?;
     attached.start_live(cx)?;
 
     for update in session_facts(hub, &key).await {
@@ -669,7 +674,7 @@ async fn restore_session(
         )?;
     }
 
-    Ok(())
+    Ok(attached)
 }
 
 /// resume（校验 + 水合）→ 挂载（arm + subscribe）；返回挂载句柄（持有 gate 与事件接收端）。
@@ -763,7 +768,7 @@ fn log_ignored_request_fields(mcp_servers: usize, additional_directories: usize)
 enum AskReply {
     /// 需要回写这个答案（`None` = 事件不可应答，只记日志）。
     Write(Option<ask::AskOutcome>),
-    /// 本会话已请求取消：不回写（feedback waiter 已被 interrupt 清除）。
+    /// 已由外端作答、取消或收到终态，不回写。
     Abandoned,
 }
 
@@ -784,24 +789,20 @@ async fn run_turn(
         .map_err(hub_error)?;
 
     loop {
-        let Some(event) = turn.next_event().await else {
-            // 事件流终止（WS 断开 / hub 收尾）：报可诊断的错误，让客户端看到原因。
-            return Err(
-                Error::internal_error().data("gateway event stream ended before the turn finished")
-            );
-        };
+        let event = turn.next_event(hub).await.map_err(hub_error)?;
+        if matches!(event, WingEvent::TurnStarted { .. }) {
+            // 被打断的轮次没有 turn_result，后继 worker 已经开始新轮次。
+            return Ok(PromptResponse::new(StopReason::Cancelled));
+        }
 
         // Ask 事件：elicitation 表单（或逐题 permission，见 `ask`）；答案经 WS `ClientRequest` 定向 resolve
         // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时
         // 等事件流终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。
         if let WingEvent::Ask { tool_call_id, .. } = &event {
-            // 三路收口：客户端作答 / 事件流已死（默认答案）/ **本会话已请求取消**——取消让事件循环
-            // 立即恢复消费 `interrupted`，即使客户端仍开着权限卡或表单，`session/prompt` 也以 `cancelled` 收口。
             let reply = tokio::select! {
-                // `biased` + 取消臂在前：取消已置位时优先走取消路——取消后丢弃应答永远
-                // 安全（轮次本来要以 `cancelled` 收口），随机挑臂没有语义收益。
+                // 优先处理网关已结算或取消的 Ask，避免回写迟到的答复。
                 biased;
-                () = turn.cancel_requested() => AskReply::Abandoned,
+                ended = turn.ask_ended(tool_call_id) => { ended.map_err(hub_error)?; AskReply::Abandoned },
                 outcome = ask::resolve(hub, cx, &session_id, &event) => AskReply::Write(outcome),
                 () = hub.stream_dead() => {
                     tracing::warn!(
@@ -831,7 +832,7 @@ async fn run_turn(
                 AskReply::Abandoned => tracing::debug!(
                     session_id = %session_key,
                     tool_call_id = %tool_call_id,
-                    "acp: ask abandoned after cancel; the turn will close as cancelled"
+                    "acp: ask settled elsewhere or cancelled"
                 ),
             }
         }

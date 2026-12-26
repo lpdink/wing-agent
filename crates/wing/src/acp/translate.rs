@@ -365,7 +365,7 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
         other => {
             // 其余事件（delivered / notice / done / llm_call_metrics / compact_done / session_init / unknown …）
             // 不产生 ACP 帧。`session_state_changed{model}` **不在这里**映射：它是会话级事实、与在途 prompt
-            // 无关，模型变更的中继在 `super::model::relay_model_change`。
+            // 无关，模型变更的中继在 `session` 模块。
             tracing::debug!(event_type = other.event_type(), "acp: event not mapped");
             Vec::new()
         }
