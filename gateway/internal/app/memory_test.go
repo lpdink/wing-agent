@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/memory"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
@@ -65,30 +64,27 @@ func TestMemoryIndexJobUsesConfirmedSnapshot(t *testing.T) {
 	}
 }
 
-func TestMemoryDreamUsesDedicatedAsidePurpose(t *testing.T) {
+func TestMemoryDreamPersistsFrozenOrigin(t *testing.T) {
 	library := memory.New(filepath.Join(t.TempDir(), "memory.db"), nil)
 	defer library.Close()
 	registry := metrics.New(metrics.Options{})
-	dreamer := memory.NewDreamer(library, slog.Default(), observeDream(registry))
-	history := []conversation.Message{{Role: conversation.RoleUser, UUID: "first", Content: new("initial input")}}
-	request := session.AsideRequest{SessionID: "source", History: history}
-	var notice string
-	batch := memory.DreamBatch{SessionID: "source", Workspace: "/source", MessageUUID: "first", RequestID: "one", Count: 6,
-		Notice: func(level, message string) {
-			if level == "info" {
-				notice = message
-			}
-		}}
-	run := func(_ context.Context, req session.AsideRequest, _ func(string, string)) (session.AsideResult, error) {
-		if req.Purpose != "dream" || req.SessionID != "source" || len(req.History) != 1 || req.History[0].UUID != "first" ||
-			req.Tail.Role != conversation.RoleUser || !strings.Contains(req.Tail.Text(), "最后约 6 次助手回复") {
-			t.Fatalf("aside request: %+v", req)
+	dreamer := memory.NewDreamer(library, slog.Default(), observeDreamNotes(registry))
+	request := session.DreamRequest{SessionID: "source", Workspace: "/source", MessageUUID: "first", RequestID: "one", Count: 6}
+	var savedNotice string
+	notice := func(level, message string) {
+		if level == "info" {
+			savedNotice = message
+		}
+	}
+	generate := func(_ context.Context, prompt string) (session.AsideResult, error) {
+		if !strings.Contains(prompt, "最后约 6 次助手回复") {
+			t.Fatalf("Dream prompt: %s", prompt)
 		}
 		return session.AsideResult{Model: "model", Content: `[{"summary":"policy","content":"proof"}]`, StopReason: new("stop")}, nil
 	}
-	outcome := runMemoryDream(t.Context(), dreamer, run, request, batch, func(string, string) {})
-	if outcome != "saved" || notice != "记忆整理已保存 1 条。" {
-		t.Fatalf("%s: %s", outcome, notice)
+	outcome := runMemoryDream(dreamer)(t.Context(), request, generate, notice)
+	if outcome != "saved" || savedNotice != "记忆整理已保存 1 条。" {
+		t.Fatalf("%s: %s", outcome, savedNotice)
 	}
 	page, err := library.Browse(t.Context(), memory.Browse{Sources: []string{memory.Dream}})
 	if err != nil || len(page.Items) != 1 || page.Items[0].MessageUUID == nil || *page.Items[0].MessageUUID != "first" {

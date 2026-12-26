@@ -54,12 +54,14 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 			return nil, invalidf("%s", err)
 		}
 		if target != "current" {
+			st.invalidateDream()
 			if err := st.record(plan.HistoryPlan); err != nil {
 				if errors.Is(err, ErrUncertainHistory) {
 					st.refreshHistory("")
 				}
 				return nil, err
 			}
+			st.resetDreamProgress()
 			st.compactDecision(nil)
 		}
 		snap := st.snapshot(owner.id)

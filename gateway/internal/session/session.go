@@ -124,6 +124,7 @@ type state struct {
 	compact                  *compactOperation
 	watchers                 map[string]Send
 	asides                   map[string]asideFlight
+	dream                    dreamState
 	active                   *Turn
 	questions                map[string]*pendingQuestion
 	uncommitted              []conversation.Block
@@ -162,6 +163,8 @@ func (s *Session) loop(st state) {
 		select {
 		case command := <-s.operations:
 			command(&st)
+		case <-st.dreamTick():
+			s.startDream(&st)
 		case <-canceled:
 			canceled = nil
 			st.close()
@@ -170,7 +173,7 @@ func (s *Session) loop(st state) {
 			canceled = nil
 			st.close()
 		}
-		if st.closing && st.active == nil && st.compact == nil && st.background == nil && len(st.asides) == 0 {
+		if st.closing && st.active == nil && st.compact == nil && st.background == nil && len(st.asides) == 0 && st.dream.flight == nil {
 			st.flush()
 			if st.managed != nil && st.managed.log != nil {
 				st.managed.log.Seal()
@@ -180,6 +183,7 @@ func (s *Session) loop(st state) {
 		if !st.closing && st.replacing == nil && st.active == nil && st.compact == nil && len(st.inbox.queued) != 0 {
 			s.startTurn(&st)
 		}
+		st.scheduleDream()
 	}
 }
 
@@ -190,6 +194,7 @@ func (st *state) close() {
 	}
 	st.cancelBackground()
 	st.cancelAsides()
+	st.invalidateDream()
 	st.inbox.discardQueue()
 	st.interruptQuestions()
 	if st.active != nil {
@@ -500,6 +505,9 @@ func (s *Session) beginInterrupt(ctx context.Context) (interruptReceipt, error) 
 			return interruptReceipt{}, ErrClosed
 		}
 		receipt := interruptReceipt{asides: st.cancelAsides(), at: time.Now()}
+		if dream := st.invalidateDream(); dream != nil {
+			receipt.asides = append(receipt.asides, dream)
+		}
 		ids := st.inbox.discardQueue()
 		if st.compact != nil {
 			st.compact.cancel()
@@ -576,6 +584,7 @@ func (s *Session) Close(ctx context.Context) error {
 }
 
 func (s *Session) startTurn(st *state) {
+	st.leaveDreamIdle()
 	batch := st.inbox.beginBatch()
 	ctx, cancel := context.WithCancel(s.root)
 	t := &Turn{session: s, context: ctx, inputs: batch, RequestID: batch[0].RequestID, cancel: cancel, settled: make(chan struct{})}
@@ -606,6 +615,7 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 		events = append(events, t.event("user_messages_dropped", preparing))
 	}
 	uncertain := errors.Is(result.Err, ErrUncertainHistory)
+	completed := false
 	if canceled || len(st.interrupted) != 0 {
 		for index, ids := range st.interrupted {
 			if index == 0 && !uncertain {
@@ -616,12 +626,21 @@ func (st *state) finish(t *Turn, result Result, canceled bool) {
 		events = st.preparePublication(events)
 	} else {
 		events, uncertain = st.settleTurnResult(t, result, events)
+		if !uncertain && result.Err == nil && st.dreamDelay() > 0 {
+			completed = slices.ContainsFunc(events, func(event Event) bool {
+				settled, ok := event.Data.(Result)
+				return event.Type == "turn_result" && ok && settled.Err == nil
+			})
+		}
 	}
 	for _, event := range events {
 		st.publishPrepared(event)
 	}
 	if uncertain {
 		st.publish(t.event("session_history_refreshed", st.snapshot(t.session.id)))
+	}
+	if completed {
+		st.dream.idleSince = time.Now()
 	}
 	st.interrupted = nil
 	st.changed()

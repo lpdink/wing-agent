@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,9 @@ type Options struct {
 	Tools               *tools.Registry
 	Run                 RunTurn
 	RunAside            RunAside
+	RunDream            RunDream
+	OnDreamStarted      func()
+	OnDreamFinished     func(string)
 	ExpandInput         func(string) (string, error)
 	OnEvent             func(Event)
 	OnCreate            func(string, storage.Metadata)
@@ -61,7 +65,6 @@ type Options struct {
 	OnArchive           func(string)
 	OnArchiveChanged    func()
 	Summarize           Summarize
-	OnCompact           func(CompactRequest, Summary)
 	OnCompactionOutcome func(mode, outcome string)
 	OnWorkerStall       func(string)
 	OnEvict             func(id, reason string)
@@ -71,9 +74,11 @@ type Options struct {
 
 // Service owns the registry of loaded sessions and its memory backend.
 type Service struct {
-	root    context.Context
-	options Options
-	memory  *storage.MemoryStore
+	root      context.Context
+	options   Options
+	memory    *storage.MemoryStore
+	dreamIdle atomic.Int64
+	dreamSlot dreamSlot
 
 	mu              sync.Mutex
 	loaded          map[string]*Session

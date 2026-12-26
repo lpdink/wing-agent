@@ -106,6 +106,7 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 		if err := st.discardPending(); err != nil {
 			return busyf("could not confirm pending compaction discard; retry")
 		}
+		st.pauseDreamIdle()
 		st.compact = op
 		request := st.compactRequest("manual", "", st.chain.PlanManualCompact(), instruction)
 		go owner.runManualCompact(workCtx, op, request, result)
@@ -137,6 +138,9 @@ func (s *Session) runManualCompact(ctx context.Context, op *compactOperation, re
 func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, request CompactRequest, summary Summary, workErr error) compactOutcome {
 	defer func() {
 		st.compact = nil
+		if !st.dream.idleSince.IsZero() {
+			st.dream.idleSince = time.Now()
+		}
 		close(op.done)
 		st.changed()
 	}()
@@ -147,7 +151,6 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		}
 		return compactOutcome{err: busyf("compaction interrupted")}
 	}
-	st.recordCompactUsage(request, summary)
 	if workErr != nil {
 		st.compactionOutcome("manual", "failed")
 		return compactOutcome{err: workErr}
@@ -276,7 +279,6 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 				return nil
 			}
 			st.background = nil
-			st.recordCompactUsage(request, summary)
 			if workCtx.Err() != nil {
 				st.compactionOutcome("auto", "cancelled")
 				return nil
@@ -408,10 +410,4 @@ func (st *state) syncDeclarations() {
 func (st *state) refreshHistory(requestID string) {
 	snap := st.snapshot(st.managed.id)
 	st.publish(Event{Type: "session_history_refreshed", SessionID: snap.ID, RequestID: requestID, Data: snap})
-}
-
-func (st *state) recordCompactUsage(request CompactRequest, summary Summary) {
-	if notify := st.managed.service.options.OnCompact; notify != nil {
-		notify(request, summary)
-	}
 }

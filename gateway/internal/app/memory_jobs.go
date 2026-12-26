@@ -5,12 +5,12 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/memory"
+	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 )
 
 // runMemoryIndex is a restart-scoped session job, using the store's confirmed
 // history snapshot and the same job lifecycle as archive and eviction.
 func runMemoryIndex(ctx context.Context, deps Dependencies, library *memory.Store, open memory.OpenHistory) {
-	library.SetHistoryIndex(true)
 	var index *memory.Indexer
 	defer func() {
 		if index != nil {
@@ -24,7 +24,7 @@ func runMemoryIndex(ctx context.Context, deps Dependencies, library *memory.Stor
 		var err error
 		if index == nil {
 			index, err = memory.NewIndexer(library, deps.SessionsPath, open, deps.Logger, func(field string, ratio float64) {
-				deps.Metrics.registry.Set(memoryTraceCoverage, ratio, field)
+				deps.Metrics.registry.Set(metrics.MemoryTraceAttribution, ratio, field)
 			})
 		}
 		if err != nil {

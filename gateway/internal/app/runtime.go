@@ -29,7 +29,12 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		ObserveCache: cacheObserver(ledger),
 		Generate:     deps.Generate,
 		Resolve:      deps.resolveTurn,
-		BeforeModel:  func(ctx context.Context, active *session.Turn) error { return active.PrepareContext(ctx) },
+		MainCallCommitted: func(ctx context.Context, active *session.Turn) {
+			if err := active.MainCallCommitted(ctx); err != nil && ctx.Err() == nil {
+				deps.Logger.WarnContext(ctx, "record Dream-eligible model call", "session_id", active.SessionID(), "error", err)
+			}
+		},
+		BeforeModel: func(ctx context.Context, active *session.Turn) error { return active.PrepareContext(ctx) },
 		PublishStream: func(ctx context.Context, active *session.Turn, update turn.StreamUpdate) error {
 			pending := make([]session.PendingTool, len(update.Pending))
 			for index, tool := range update.Pending {
@@ -42,14 +47,19 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Logger: deps.Logger,
 		Run: deps.Metrics.runTurn(runner.Run),
 		RunAside: deps.Metrics.runAside(func(ctx context.Context, request session.AsideRequest, delta func(string, string)) (session.AsideResult, error) {
-			return runner.Aside(ctx, request, deps.turnBinding(request.SessionID, request.Execution), delta)
+			result, err := runner.Aside(ctx, request, deps.turnBinding(request.SessionID, request.Execution), delta)
+			if ctx.Err() != nil {
+				return session.AsideResult{}, session.ErrAsideInterrupted
+			}
+			return result, err
 		}),
-		OnEvent: deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
+		RunDream: runMemoryDream(memory.NewDreamer(library, deps.Logger, observeDreamNotes(deps.Metrics.registry))),
+		OnEvent:  deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
 		OnCreate: func(id string, meta storage.Metadata) {
 			ledger.Clear(ctx, id)
 			deps.Metrics.onCreate(id, meta)
 		},
-		OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
+		OnEvict:             deps.Metrics.onEvict,
 		OnWorkerStall:       func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
 		OnCompactionOutcome: deps.Metrics.registry.RecordCompaction,
 		ExpandInput: func(input string) (string, error) {
@@ -89,11 +99,17 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			if _, err := service.ListArchived(ctx); err != nil && ctx.Err() == nil {
 				deps.Logger.WarnContext(ctx, "reconcile archive index", "error", err)
 			}
+			if idle := config.Values().Memory.DreamIdleSeconds; idle != nil {
+				service.SetDreamIdle(dreamIdleDuration(*idle))
+			}
 			wakes.Start(ctx)
-			jobs.start(ctx, config, deps, service)
+			jobs.start(ctx, config, deps, service, library)
 			return nil
 		},
-		Drain:           func(grace context.Context) error { return drainSessionWork(grace, &jobs, wakes) },
+		Drain: func(grace context.Context) error {
+			service.StopDreaming(context.WithoutCancel(grace))
+			return drainSessionWork(grace, &jobs, wakes)
+		},
 		Close:           func(ctx context.Context) error { return errors.Join(service.Close(ctx), library.Close()) },
 		ReloadResources: func(ctx context.Context, _ *settings.Config) error { return service.ReloadResources(ctx) },
 	}
@@ -144,6 +160,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		BashRules: d.BashRules(), Media: execution.Media,
 		Images: toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
 		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
+		ImageMaxEdge: int64(values.Images.MaxEdge),
 	}
 	for _, item := range values.Providers {
 		if _, ok := item.LookupModel(model.Name); !ok {
@@ -170,8 +187,11 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 	if config, ok := cfg.LookupProvider(model.ProviderName); ok {
 		binding.GenerationRetry = &turn.RetryPolicy{MaxRetries: config.MaxRetries, MaxDelay: seconds(config.MaxRetryDelay)}
 	}
-	if truncate := values.ToolResultTruncate; truncate.MaxLength != nil {
-		binding.Truncation = &turn.Truncation{TempDir: filepath.Join(d.CorePath, "tmp"),
+	truncate := values.ToolResultTruncate
+	binding.Invocation.BashCapture = &tools.BashCaptureLimits{MaxLength: -1, KeepChars: truncate.KeepChars}
+	if truncate.MaxLength != nil {
+		binding.Invocation.BashCapture.MaxLength = *truncate.MaxLength
+		binding.Truncation = &turn.Truncation{TempDir: invocation.TempDir,
 			MaxLength: *truncate.MaxLength, KeepChars: truncate.KeepChars}
 	}
 	return binding
@@ -194,12 +214,20 @@ type sessionJobs struct {
 	done   chan struct{}
 }
 
-func (j *sessionJobs) start(ctx context.Context, config *settings.Config, deps Dependencies, service *session.Service) {
+func (j *sessionJobs) start(ctx context.Context, config *settings.Config, deps Dependencies, service *session.Service, library *memory.Store) {
 	ctx, j.cancel = context.WithCancel(ctx)
 	j.done = make(chan struct{})
 	boot := config.Values().Sessions
 	var running sync.WaitGroup
-	running.Go(func() { deps.Metrics.backfillCatalog(ctx) })
+	deps.StartStorageJobs(ctx, &running)
+	if config.Values().Memory.IndexHistory {
+		library.SetHistoryIndex(true)
+		running.Go(func() { runMemoryIndex(ctx, deps, library, deps.Storage.OpenHistoryForTrace) })
+	}
+	const daily = 24 * time.Hour
+	running.Go(func() { periodic(ctx, 0, daily, func() { deps.Metrics.backfillCatalog(ctx) }) })
+	running.Go(func() { periodic(ctx, 15*time.Second, daily, func() { deps.Metrics.rebuildUsageRollup(ctx) }) })
+	running.Go(func() { periodic(ctx, 15*time.Second, daily, func() { deps.Metrics.reclaimDatabase(ctx) }) })
 	running.Go(func() {
 		interval := seconds(boot.Eviction.SweepIntervalSeconds)
 		periodic(ctx, interval, interval, func() {

@@ -221,7 +221,7 @@ func TestPrefixResumesAcrossBudgetsAndPythonPendingCursor(t *testing.T) {
 
 func TestDreamDoesNotWriteUnvalidatedOrCancelledCandidates(t *testing.T) {
 	s := newTestStore(t)
-	dreamer := NewDreamer(s, slog.Default(), DreamObserver{})
+	dreamer := NewDreamer(s, slog.Default(), nil)
 	callbacks := 0
 	batch := DreamBatch{SessionID: "one", Workspace: "/workspace", MessageUUID: "u", RequestID: "dream1", Count: 6,
 		Notice: func(level, message string) {

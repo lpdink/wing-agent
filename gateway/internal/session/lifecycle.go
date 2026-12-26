@@ -78,7 +78,7 @@ func (s *Service) evict(ctx context.Context, owner *Session, action string, inac
 
 func (st *state) blocker() string {
 	switch {
-	case len(st.asides) > 0:
+	case len(st.asides) > 0 || st.dream.flight != nil && st.dream.flight.requestID != "":
 		return "aside in flight"
 	case len(st.questions) > 0:
 		return "status=waiting"

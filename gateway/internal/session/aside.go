@@ -58,18 +58,12 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 	work, stop := context.WithCancel(ctx)
 	defer stop()
 	flight := asideFlight{cancel: stop, done: make(chan struct{})}
-	event := func(kind string, fields map[string]any) Event {
-		if fields == nil {
-			fields = make(map[string]any)
-		}
-		fields["purpose"] = purpose
-		return Event{Type: kind, SessionID: owner.id, RequestID: requestID, Data: fields}
-	}
+	events := asideEvents{owner: owner, requestID: requestID, purpose: purpose}
 	request, err := invoke(ctx, owner, func(st *state) (AsideRequest, error) {
 		if st.closing || st.replacing != nil || owner.root.Err() != nil {
 			return AsideRequest{}, ErrBusy
 		}
-		if _, exists := st.asides[requestID]; exists {
+		if _, exists := st.asides[requestID]; exists || st.dream.flight != nil && st.dream.flight.requestID == requestID {
 			return AsideRequest{}, invalidf("request_id already in flight for an aside")
 		}
 		if st.managed.binding.pendingPublication != nil {
@@ -79,35 +73,59 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 			st.asides = make(map[string]asideFlight)
 		}
 		st.asides[requestID] = flight
-		st.publish(event("aside_started", nil))
-		return AsideRequest{owner.id, purpose, tail, st.managed.binding.execution(st.managed), st.chain.Window()}, nil
+		st.publish(events.event("aside_started", nil))
+		return st.asideRequest(purpose, tail), nil
 	})
 	if err != nil {
 		return AsideResult{}, err
 	}
-	result, runErr := s.options.RunAside(work, request, func(kind, text string) {
-		_ = change(work, owner, func(st *state) error {
-			if work.Err() == nil {
-				st.publish(event("aside_delta", map[string]any{"kind": kind, "content": text}))
-			}
-			return nil
-		})
-	})
+	result, runErr := s.options.RunAside(work, request, events.delta(work))
 	settleErr := change(context.WithoutCancel(ctx), owner, func(st *state) error {
 		defer close(flight.done)
 		delete(st.asides, requestID)
-		if runErr != nil {
-			message := runErr.Error()
-			if errors.Is(runErr, ErrAsideInterrupted) {
-				message = "interrupted"
-			}
-			st.publish(event("aside_failed", map[string]any{"message": message}))
-		} else {
-			st.publish(event("aside_done", result.eventFields()))
-		}
+		st.publish(events.terminal(result, runErr))
 		return nil
 	})
 	return result, errors.Join(runErr, settleErr)
+}
+
+func (st *state) asideRequest(purpose string, tail conversation.Message) AsideRequest {
+	return AsideRequest{st.managed.id, purpose, tail, st.managed.binding.execution(st.managed), st.chain.Window()}
+}
+
+type asideEvents struct {
+	owner              *Session
+	requestID, purpose string
+}
+
+func (a asideEvents) event(kind string, fields map[string]any) Event {
+	if fields == nil {
+		fields = make(map[string]any)
+	}
+	fields["purpose"] = a.purpose
+	return Event{Type: kind, SessionID: a.owner.id, RequestID: a.requestID, Data: fields}
+}
+
+func (a asideEvents) delta(ctx context.Context) func(kind, text string) {
+	return func(kind, text string) {
+		_ = change(ctx, a.owner, func(st *state) error {
+			if ctx.Err() == nil {
+				st.publish(a.event("aside_delta", map[string]any{"kind": kind, "content": text}))
+			}
+			return nil
+		})
+	}
+}
+
+func (a asideEvents) terminal(result AsideResult, err error) Event {
+	if err == nil {
+		return a.event("aside_done", result.eventFields())
+	}
+	message := err.Error()
+	if errors.Is(err, ErrAsideInterrupted) {
+		message = "interrupted"
+	}
+	return a.event("aside_failed", map[string]any{"message": message})
 }
 
 func (r AsideResult) eventFields() map[string]any {

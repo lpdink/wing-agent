@@ -79,7 +79,7 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 		}
 	}
 	file, size, err := s.openHistorySnapshot(id, offset, recovering, func() (*os.File, error) {
-		return os.OpenFile(pathIn(dir, historyFile), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		return os.OpenFile(pathIn(dir, historyFile), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	})
 	if file != nil || err != nil || recovering {
 		return file, size, err

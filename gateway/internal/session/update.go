@@ -118,6 +118,7 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 				return admission{previous: st.replacing}, nil
 			}
 			st.replacing = make(chan struct{})
+			st.invalidateDream()
 			st.cancelBackground()
 			ids := st.inbox.discardQueue()
 			if st.active != nil {
@@ -226,6 +227,7 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		fields["title"] = meta.SessionName
 	}
 	if update.Agent != nil {
+		st.resetDreamProgress()
 		fields["agent"] = b.template.Name
 	}
 	st.publish(Event{Type: "session_state_changed", SessionID: m.id, Data: fields})

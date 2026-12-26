@@ -296,8 +296,6 @@ func (m *gatewayMetrics) onEvict(id, reason string) {
 }
 
 // The runtime still supplies this hook. Summarize records the provider usage.
-func (*gatewayMetrics) onCompact(session.CompactRequest, session.Summary) {}
-
 // observeTerminalReaped is called by the terminal service's reap callback.
 func (m *gatewayMetrics) observeTerminalReaped(reason string) {
 	if reason == "idle" || reason == "exited" {
