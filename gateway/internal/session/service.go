@@ -556,7 +556,7 @@ func (s *Service) Subscribe(ctx, lifetime context.Context, id, key string, repla
 	if err != nil {
 		return err
 	}
-	err = owner.Attach(ctx, lifetime, key, replay, func(snapshot Snapshot) bool {
+	err = owner.attach(ctx, lifetime, key, replay, func(snapshot Snapshot) bool {
 		events := make([]Event, 0, 3)
 		if replay {
 			events = append(events, Event{Type: "sync_session", SessionID: owner.id, Data: snapshot})

@@ -318,7 +318,11 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 
 // Attach sends the initial snapshot before registering the same sink for live
 // events. prepare must enqueue its frames without blocking on a network write.
-func (s *Session) Attach(ctx, lifetime context.Context, key string, replay bool, prepare func(Snapshot) bool, send Send) error {
+func (s *Session) Attach(ctx context.Context, key string, replay bool, prepare func(Snapshot) bool, send Send) error {
+	return s.attach(ctx, context.Background(), key, replay, prepare, send)
+}
+
+func (s *Session) attach(ctx, lifetime context.Context, key string, replay bool, prepare func(Snapshot) bool, send Send) error {
 	return change(ctx, s, func(st *state) error {
 		if st.closing {
 			return ErrClosed
@@ -340,14 +344,16 @@ func (s *Session) Attach(ctx, lifetime context.Context, key string, replay bool,
 		}
 		st.removeWatcher(key)
 		entry := &watcher{send: send, done: lifetime.Done()}
-		entry.stop = context.AfterFunc(lifetime, func() {
-			_ = change(s.root, s, func(st *state) error {
-				if st.watchers[key] == entry {
-					st.removeWatcher(key)
-				}
-				return nil
+		if entry.done != nil {
+			entry.stop = context.AfterFunc(lifetime, func() {
+				_ = change(s.root, s, func(st *state) error {
+					if st.watchers[key] == entry {
+						st.removeWatcher(key)
+					}
+					return nil
+				})
 			})
-		})
+		}
 		st.watchers[key] = entry
 		st.lastActive = time.Now()
 		return nil
@@ -364,7 +370,9 @@ func (s *Session) Detach(ctx context.Context, key string) error {
 
 func (st *state) removeWatcher(key string) {
 	if entry := st.watchers[key]; entry != nil {
-		entry.stop()
+		if entry.stop != nil {
+			entry.stop()
+		}
 		delete(st.watchers, key)
 		st.lastActive = time.Now()
 	}

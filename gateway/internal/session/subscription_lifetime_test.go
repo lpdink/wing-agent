@@ -16,7 +16,7 @@ func TestCanceledConnectionCannotLeaveLateWatcher(t *testing.T) {
 	attached := make(chan error, 1)
 	accept := func(...Event) bool { return true }
 	go func() {
-		attached <- owner.Attach(ctx, oldConn, "client", false, func(Snapshot) bool {
+		attached <- owner.attach(ctx, oldConn, "client", false, func(Snapshot) bool {
 			close(prepared)
 			<-resume
 			return true
@@ -50,7 +50,7 @@ func TestCanceledConnectionCannotLeaveLateWatcher(t *testing.T) {
 	replacement, cancelReplacement := context.WithCancel(ctx)
 	defer cancelReplacement()
 	for _, connection := range []context.Context{first, replacement} {
-		if err := owner.Attach(ctx, connection, "client", false, func(Snapshot) bool { return true }, accept); err != nil {
+		if err := owner.attach(ctx, connection, "client", false, func(Snapshot) bool { return true }, accept); err != nil {
 			t.Fatal(err)
 		}
 	}
