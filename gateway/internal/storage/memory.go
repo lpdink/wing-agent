@@ -166,7 +166,7 @@ func (s *MemoryStore) ReadSummaries(ctx context.Context, ids []string) ([]Summar
 
 func (s *MemoryStore) IsListedSession(id string) (bool, error) {
 	meta, records, err := s.summaryData(id)
-	return len(meta.Tags) != 0 || len(records) != 0, err
+	return len(meta.Tags) != 0 || (meta.SessionName != nil && *meta.SessionName != "") || len(records) != 0, err
 }
 
 func (s *MemoryStore) ReadSummary(id string) (*Summary, error) {
@@ -178,7 +178,7 @@ func (s *MemoryStore) readSummary(ctx context.Context, id string) (*Summary, err
 		return nil, err
 	}
 	meta, records, err := s.summaryData(id)
-	if err != nil || (len(meta.Tags) == 0 && len(records) == 0) {
+	if err != nil || (len(meta.Tags) == 0 && (meta.SessionName == nil || *meta.SessionName == "") && len(records) == 0) {
 		return nil, err
 	}
 	summary := &Summary{ID: id, Metadata: meta}

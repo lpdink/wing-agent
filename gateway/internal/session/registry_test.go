@@ -83,9 +83,6 @@ func TestCanonicalHydrationRetriesWhenAliasAppears(t *testing.T) {
 	if _, err := service.Create(ctx, CreateOptions{ID: ptr(canonical)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.EnsureDurable(ctx, canonical); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := service.Release(ctx, canonical); err != nil {
 		t.Fatal(err)
 	}
@@ -189,11 +186,11 @@ func TestSessionPublicationRequiresLiveMatchingReservation(t *testing.T) {
 	ctx := testContext(t)
 	service, file, _ := fileService(t, ctx, Options{})
 	const id = "reserved"
-	reservation, err := service.reserveKey(ctx, reservationKey(id))
+	reservation, err := service.reserveKey(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reservation.publish("different", file, nil, storage.Metadata{}, binding{}, conversation.NewChain(nil), false, false); !errors.Is(err, errSessionKeyChanged) {
+	if _, err := reservation.publish("different", file, nil, storage.Metadata{}, binding{}, conversation.NewChain(nil)); !errors.Is(err, errSessionKeyChanged) {
 		t.Fatalf("wrong key publication: %v", err)
 	}
 	reservation.release()
@@ -201,15 +198,15 @@ func TestSessionPublicationRequiresLiveMatchingReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := service.owner(id)
-	current, err := service.reserveKey(ctx, reservationKey(id))
+	current, err := service.reserveKey(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer current.release()
-	if _, err := reservation.publish(id, file, nil, storage.Metadata{}, binding{}, conversation.NewChain(nil), false, false); !errors.Is(err, errSessionKeyChanged) {
+	if _, err := reservation.publish(id, file, nil, storage.Metadata{}, binding{}, conversation.NewChain(nil)); !errors.Is(err, errSessionKeyChanged) {
 		t.Fatalf("stale reservation published with a newer holder: %v", err)
 	}
-	if _, err := current.publish(id, file, nil, storage.Metadata{}, binding{}, conversation.NewChain(nil), false, false); !errors.Is(err, ErrBusy) {
+	if _, err := current.publish(id, file, nil, storage.Metadata{}, binding{}, conversation.NewChain(nil)); !errors.Is(err, ErrBusy) {
 		t.Fatalf("publication over an existing owner: %v", err)
 	}
 	if service.owner(id) != owner || service.owner("different") != nil {

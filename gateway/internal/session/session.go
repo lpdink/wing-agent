@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -114,7 +115,6 @@ type state struct {
 	usageDirty       bool
 	compact          *compactOperation
 	watchers         map[string]Send
-	aliasWatchers    map[string]struct{}
 	active           *Turn
 	questions        map[string]*pendingQuestion
 	uncommitted      []conversation.Block
@@ -138,14 +138,14 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
 	root, stop := context.WithCancel(ctx)
 	s := &Session{id: id, root: root, stop: stop, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
-	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), aliasWatchers: make(map[string]struct{}), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
+	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]Send), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
 	return s
 }
 
 func (s *Session) loop(st state) {
 	defer close(s.done)
 	defer s.stop()
-	if st.managed != nil && st.managed.materialized {
+	if st.managed != nil {
 		st.loadPending()
 	}
 	canceled := s.root.Done()
@@ -219,15 +219,6 @@ func change(ctx context.Context, s *Session, apply func(*state) error) error {
 // Post reserves an input or delivers a directed answer to a live waiter.
 func (s *Session) Post(ctx context.Context, in Input) error {
 	return change(ctx, s, func(st *state) error {
-		if st.closing {
-			return ErrClosed
-		}
-		if st.replacing {
-			return ErrBusy
-		}
-		if s.run == nil {
-			return ErrUnsupported
-		}
 		if err := st.inbox.checkID(in.RequestID); err != nil {
 			return err
 		}
@@ -241,10 +232,6 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 		if directed && waiting == nil {
 			return ErrInactiveAsk
 		}
-		if !directed && in.Content == "" && len(in.Media) == 0 {
-			return ErrEmptyInput
-		}
-		st.publish(Event{Type: "delivered", SessionID: s.id, RequestID: in.RequestID})
 		if st.managed != nil {
 			if expand := st.managed.service.options.ExpandInput; expand != nil {
 				content, err := expand(in.Content)
@@ -253,9 +240,34 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 				}
 				in.Content = content
 			}
-			if err := st.materialize(true, in.Content); err != nil {
+		}
+		if !directed && in.Content == "" && len(in.Media) == 0 {
+			return ErrEmptyInput
+		}
+		if !utf8.ValidString(in.Content) {
+			return invalidf("message content must be UTF-8 encodable (lone surrogates are not valid UTF-8)")
+		}
+		if st.closing {
+			return ErrClosed
+		}
+		if st.replacing {
+			return ErrBusy
+		}
+		if s.run == nil {
+			return ErrUnsupported
+		}
+		// Delivery acknowledges validation, before the metadata and history writes.
+		st.publish(Event{Type: "delivered", SessionID: s.id, RequestID: in.RequestID})
+		if st.managed != nil {
+			meta := st.managed.metadata
+			if !directed && meta.SessionName == nil {
+				meta.SessionName = storage.TitleLine(in.Content)
+			}
+			meta.LastInteraction = ptr(stamp(time.Now()))
+			if err := st.saveMetadata(meta); err != nil {
 				return err
 			}
+			st.changed()
 		}
 		if directed {
 			st.answer(waiting, in)
@@ -281,7 +293,6 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 			return invalidf("client not connected")
 		}
 		st.watchers[key] = send
-		delete(st.aliasWatchers, key)
 		st.lastActive = time.Now()
 		return nil
 	})
@@ -291,7 +302,6 @@ func (s *Session) Attach(ctx context.Context, key string, prepare func(Snapshot)
 func (s *Session) Detach(ctx context.Context, key string) error {
 	return change(ctx, s, func(st *state) error {
 		delete(st.watchers, key)
-		delete(st.aliasWatchers, key)
 		st.lastActive = time.Now()
 		return nil
 	})
@@ -369,7 +379,6 @@ func (st *state) publishPrepared(events ...Event) {
 	for key, send := range st.watchers {
 		if !send(events...) {
 			delete(st.watchers, key)
-			delete(st.aliasWatchers, key)
 		}
 	}
 	if st.managed != nil && st.managed.service.options.OnEventFanout != nil {
@@ -395,7 +404,7 @@ func (st *state) snapshot(id string) Snapshot {
 		ID: id, Messages: st.chain.Window(), Pending: st.inbox.pending(),
 		Uncommitted:      slices.Clone(st.uncommitted),
 		UncommittedTools: slices.Concat([]PendingTool{}, st.uncommittedTools), ToolTimings: emptyTimings(st.toolTimings), Questions: questions, Status: st.status(),
-		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers) - len(st.aliasWatchers),
+		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers),
 	}
 	if st.managed != nil {
 		pending := make(map[string]bool, len(st.questions))

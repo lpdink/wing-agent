@@ -407,7 +407,7 @@ func TestWakeWireAndValidation(t *testing.T) {
 			}
 		})
 	}
-	if len(ports.durable) != 0 || len(ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes) != 0 {
+	if len(ProjectList(s.List(t.Context(), true), s.clock().Location()).Wakes) != 0 {
 		t.Fatal("invalid request left durable state")
 	}
 	var req CreateRequest

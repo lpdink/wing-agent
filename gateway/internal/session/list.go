@@ -25,6 +25,7 @@ type Row struct {
 	Name            *string                    `json:"name"`
 	Workspace       *string                    `json:"workspace"`
 	ParentSessionID *string                    `json:"parent_session_id"`
+	CreatedAt       *string                    `json:"created_at"`
 	LastInteraction *string                    `json:"last_interaction"`
 	LastTurnEnd     *string                    `json:"last_turn_end"`
 	LastTurnSubtype *string                    `json:"last_turn_subtype"`
@@ -232,9 +233,13 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 			return nil, err
 		}
 	}
+	var createdAt *string
+	if meta.Creation != nil {
+		createdAt = nonempty(meta.Creation.CreatedAt)
+	}
 	return &Row{
 		ID: summary.ID, Name: name, Workspace: meta.Workspace, ParentSessionID: meta.ParentSessionID,
-		LastInteraction: meta.LastInteraction, LastTurnEnd: meta.LastTurnEnd, LastTurnSubtype: meta.LastTurnSubtype,
+		CreatedAt: createdAt, LastInteraction: meta.LastInteraction, LastTurnEnd: meta.LastTurnEnd, LastTurnSubtype: meta.LastTurnSubtype,
 		Status: status, Tags: tags, TagMeta: cleanTagMeta(meta.TagMeta, tags), ModelID: nonempty(model.ID),
 		ModelName: model.Name, ProviderName: model.ProviderName,
 		DisplayName: ModelDisplayName(config, model.ProviderName, model.Name),

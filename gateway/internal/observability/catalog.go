@@ -14,10 +14,11 @@ const insertCatalog = `INSERT OR IGNORE INTO session_catalog (
 	forked_from, workspace, template_name, model_id
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-// CatalogSession captures the binding at materialization or fork.
+// CatalogSession captures the binding at creation or fork.
 // Preserve explicit empty strings separately from unknown values.
 type CatalogSession struct {
 	SessionID       string
+	CreatedAt       string
 	ParentSessionID *string
 	ForkedFrom      *string
 	Workspace       *string
@@ -26,14 +27,20 @@ type CatalogSession struct {
 }
 
 // RecordSessionCreated keeps the first row for a session. Call it after successful
-// materialization or fork, before publishing acceptance of the new session.
+// creation or fork, before publishing acceptance of the new session.
 func (l *Ledger) RecordSessionCreated(ctx context.Context, session CatalogSession) {
 	if l.db == nil {
 		return
 	}
-	ms, ts := timestamp(l.now())
-	l.writeDiagnostic(ctx, "create session catalog row", insertCatalog,
-		catalogArgs(session, catalogStamp{ms: ms, text: ts}, "create")...)
+	now := l.now()
+	ms, ts := timestamp(now)
+	at, ok := parseCatalogTime(session.CreatedAt, now.Location())
+	if !ok {
+		at = catalogStamp{ms: ms, text: ts}
+	} else {
+		at.text = session.CreatedAt
+	}
+	l.writeDiagnostic(ctx, "create session catalog row", insertCatalog, catalogArgs(session, at, "create")...)
 }
 
 // CatalogCandidate is a storage-owned summary. FirstRecord is read lazily for

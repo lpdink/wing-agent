@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -154,7 +153,7 @@ func (s *FileStore) ResolveID(id string) (string, error) {
 	return diskName(s.root, id, fs.ModeDir)
 }
 
-// ClaimID reserves a live directory to resolve aliases before the first write.
+// ClaimID reserves a live directory and returns its canonical spelling.
 func (s *FileStore) ClaimID(id string) (string, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return "", err
@@ -165,14 +164,7 @@ func (s *FileStore) ClaimID(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	claimed, err := s.claim(real)
-	if err != nil {
-		// Claiming is best effort for drafts. The write that materializes
-		// the session reports any continuing filesystem failure.
-		slog.Warn("Could not claim session directory", "id", real, "error", err)
-		return real, nil
-	}
-	return claimed, nil
+	return s.claim(real)
 }
 
 func (s *FileStore) claim(id string) (string, error) {

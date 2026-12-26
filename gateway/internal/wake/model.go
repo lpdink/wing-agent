@@ -59,8 +59,6 @@ type SessionPorts interface {
 	// ResolveSession returns ErrNotFound for a missing or invalid ID and
 	// ErrArchived with the canonical storage ID for a session in the archive.
 	ResolveSession(ctx context.Context, id string) (canonicalID string, err error)
-	// EnsureDurable materializes a live draft using the session's backend.
-	EnsureDurable(ctx context.Context, id string) error
 	// SessionWillRunAgain reports working, waiting or queued input; an unloaded
 	// session reports false.
 	SessionWillRunAgain(ctx context.Context, id string) (bool, error)

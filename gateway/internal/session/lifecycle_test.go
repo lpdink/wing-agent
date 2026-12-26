@@ -379,21 +379,18 @@ func TestStalledInterruptRetainsOwnerUntilWorkerReturns(t *testing.T) {
 	}
 }
 
-func TestDurabilityMaterializesDraftWithoutCreatingATurn(t *testing.T) {
+func TestCreationPersistsWithoutStartingATurn(t *testing.T) {
 	ctx := testContext(t)
 	service, store, _ := fileService(t, ctx, Options{})
 	snap, err := service.Create(ctx, CreateOptions{Override: Override{AppendSystemPrompt: ptr("retained")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exists, err := store.Exists(snap.ID); err != nil || exists {
-		t.Fatalf("untouched draft exists: %v, %v", exists, err)
-	}
-	if err := service.EnsureDurable(ctx, snap.ID); err != nil {
-		t.Fatal(err)
+	if exists, err := store.Exists(snap.ID); err != nil || !exists {
+		t.Fatalf("empty session existence: %v, %v", exists, err)
 	}
 	meta, err := store.LoadMetadata(snap.ID)
-	if err != nil || meta == nil || value(meta.AppendSystemPrompt) != "retained" || meta.LastInteraction != nil {
+	if err != nil || meta == nil || value(meta.AppendSystemPrompt) != "retained" || meta.LastInteraction != nil || meta.Creation == nil {
 		t.Fatalf("durable draft has non-draft state: %+v, %v", meta, err)
 	}
 	if _, err := service.Release(ctx, snap.ID); err != nil {
@@ -600,14 +597,11 @@ func TestArchiveCallbacksResolveCanonicalAliasAndCannotBeOvertakenByRestore(t *t
 	}
 }
 
-func TestSnapshotTagsStayAnArrayWhileDraftMetadataIsSparse(t *testing.T) {
+func TestSnapshotTagsStayAnArrayWhileEmptyMetadataIsSparse(t *testing.T) {
 	ctx := testContext(t)
 	service, store, _ := fileService(t, ctx, Options{})
 	snap, err := service.Create(ctx, CreateOptions{})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.EnsureDurable(ctx, snap.ID); err != nil {
 		t.Fatal(err)
 	}
 	meta, err := store.LoadMetadata(snap.ID)
@@ -620,7 +614,7 @@ func TestSnapshotTagsStayAnArrayWhileDraftMetadataIsSparse(t *testing.T) {
 	}
 }
 
-func TestGeneratedDraftUsesCanonicalWriterAfterExplicitAliasClaim(t *testing.T) {
+func TestGeneratedSessionKeepsCanonicalWriterAfterExplicitAliasCreate(t *testing.T) {
 	ctx := testContext(t)
 	service, store, _ := fileService(t, ctx, Options{})
 	var draft Snapshot
@@ -639,10 +633,11 @@ func TestGeneratedDraftUsesCanonicalWriterAfterExplicitAliasClaim(t *testing.T) 
 		t.Skip("generated IDs have no case variants")
 	}
 	watch := serviceWatcher(t, ctx, service, draft.ID, "original")
-	if _, err := service.Create(ctx, CreateOptions{ID: &alias}); err != nil {
+	adopted, err := service.Create(ctx, CreateOptions{ID: &alias})
+	if err != nil {
 		t.Fatal(err)
 	}
-	actual, err := store.ResolveID(draft.ID)
+	actual, err := store.ResolveID(alias)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,8 +647,15 @@ func TestGeneratedDraftUsesCanonicalWriterAfterExplicitAliasClaim(t *testing.T) 
 	if event := awaitEvent(t, ctx, watch, "done"); event.SessionID != draft.ID {
 		t.Fatalf("original subscription lost its session correlation: %+v", event)
 	}
-	if actual != alias {
-		return // Each spelling is its own durable key on this filesystem.
+	if actual != adopted.ID {
+		t.Fatalf("response ID %q differs from disk ID %q", adopted.ID, actual)
+	}
+	if actual == alias {
+		separate, err := service.Get(ctx, alias)
+		if err != nil || len(separate.Messages) != 0 {
+			t.Fatalf("distinct disk keys share history: %+v, %v", separate.Messages, err)
+		}
+		return
 	}
 	snap, err := service.Get(ctx, alias)
 	if err != nil || len(snap.Messages) != 1 || snap.Messages[0].Text() != "draft turn" {
@@ -665,6 +667,7 @@ func TestGeneratedDraftUsesCanonicalWriterAfterExplicitAliasClaim(t *testing.T) 
 	}
 	awaitEvent(t, ctx, aliasWatch, "done")
 	service.Unsubscribe(ctx, alias, "alias")
+	service.Unsubscribe(ctx, draft.ID, "original")
 	if _, err := service.Release(ctx, alias); err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +677,7 @@ func TestGeneratedDraftUsesCanonicalWriterAfterExplicitAliasClaim(t *testing.T) 
 	}
 }
 
-func TestSymlinkLoopAllowsDraftCreationButRetainsWriteFailure(t *testing.T) {
+func TestSymlinkLoopRejectsCreationAndPreservesPath(t *testing.T) {
 	ctx := testContext(t)
 	service, _, root := fileService(t, ctx, Options{})
 	const id = "loop-key"
@@ -682,28 +685,23 @@ func TestSymlinkLoopAllowsDraftCreationButRetainsWriteFailure(t *testing.T) {
 	if err := os.Symlink(id, path); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := service.Create(ctx, CreateOptions{ID: ptr(id)})
-	if err != nil || snap.ID != id {
-		t.Fatalf("create symlink-loop draft: %+v, %v", snap, err)
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id)}); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("creation did not report the occupied directory entry: %v", err)
 	}
-	if err := service.EnsureDurable(ctx, id); !errors.Is(err, fs.ErrExist) {
-		t.Fatalf("materialization did not report the occupied directory entry: %v", err)
-	}
-	if err := service.Post(ctx, id, Input{RequestID: "rejected", Content: "do not write"}); !errors.Is(err, fs.ErrExist) {
-		t.Fatalf("posting did not report the occupied directory entry: %v", err)
+	if err := service.Post(ctx, id, Input{RequestID: "rejected", Content: "do not write"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed creation admitted input: %v", err)
 	}
 	if target, err := os.Readlink(path); err != nil || target != id {
 		t.Fatalf("session storage replaced the original symlink: %q, %v", target, err)
 	}
-	rejected, err := service.Get(ctx, id)
-	if err != nil || len(rejected.Messages) != 0 || len(rejected.Pending) != 0 || rejected.Status != "idle" {
-		t.Fatalf("rejected write left session activity: %+v, %v", rejected, err)
+	if _, err := service.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rejected create published an owner: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.EnsureDurable(ctx, id); err != nil {
-		t.Fatalf("materialization did not retry the repaired path: %v", err)
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id)}); err != nil {
+		t.Fatalf("cannot create on the repaired path: %v", err)
 	}
 }
 

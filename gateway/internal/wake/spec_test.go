@@ -100,21 +100,21 @@ func TestRecurringTimersUseEarliestRescheduleAndStopAfterQuota(t *testing.T) {
 	noPost(t, ports)
 }
 
-type timedMaterialization struct {
+type timedResolution struct {
 	*fakeSessions
 	clock *testClock
 }
 
-func (p timedMaterialization) EnsureDurable(ctx context.Context, id string) error {
+func (p timedResolution) ResolveSession(ctx context.Context, id string) (string, error) {
 	p.clock.advance(25 * time.Millisecond)
-	return p.fakeSessions.EnsureDurable(ctx, id)
+	return p.fakeSessions.ResolveSession(ctx, id)
 }
 
-func TestTimerCreationAndFirstDeadlineShareClockAcrossMaterialization(t *testing.T) {
+func TestTimerCreationAndFirstDeadlineShareClockAcrossResolution(t *testing.T) {
 	clock := &testClock{}
 	clock.ms.Store(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC).UnixMilli())
 	db := openDB(t, filepath.Join(t.TempDir(), "wing.db"))
-	s := New(db, timedMaterialization{fakeSessions: newSessions("parent"), clock: clock}, quietOptions(clock))
+	s := New(db, timedResolution{fakeSessions: newSessions("parent"), clock: clock}, quietOptions(clock))
 	for _, spec := range []string{"in:90m", "every:90m"} {
 		before := clock.now()
 		wake := create(t, s, timerRequest("parent", spec, "test")).Wake
@@ -128,7 +128,7 @@ func TestTimerCreationAndFirstDeadlineShareClockAcrossMaterialization(t *testing
 			t.Fatal(err)
 		}
 		if !created.Equal(before) || next.Sub(created) != 90*time.Minute || clock.now().Sub(created) != 25*time.Millisecond {
-			t.Fatalf("%s: created=%s next=%s after_materialization=%s", spec, created, next, clock.now())
+			t.Fatalf("%s: created=%s next=%s after_resolution=%s", spec, created, next, clock.now())
 		}
 	}
 }

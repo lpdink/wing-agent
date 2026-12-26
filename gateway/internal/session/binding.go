@@ -425,9 +425,6 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 	if err != nil {
 		return err
 	}
-	if err := m.openLog(); err != nil {
-		return err
-	}
 	committer, ok := m.log.(interface {
 		CommitBinding(storage.Metadata, []json.RawMessage) (storage.WriteResult, error)
 	})

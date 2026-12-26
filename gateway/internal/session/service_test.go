@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"testing"
+	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -174,7 +175,7 @@ func TestCompactReceiptAndLiveEventPreserveJSONIntegerTokens(t *testing.T) {
 }
 
 func TestSessionUsageSaturatesFieldsIndependently(t *testing.T) {
-	st := state{managed: &managedSession{metadata: storage.Metadata{Usage: &storage.SessionUsage{PromptTokens: math.MaxInt64 - 2, CompletionTokens: 3}}}}
+	st := state{lastUsageFlush: time.Now(), managed: &managedSession{metadata: storage.Metadata{Usage: &storage.SessionUsage{PromptTokens: math.MaxInt64 - 2, CompletionTokens: 3}}}}
 	st.recordLLMUsage(7, 7, 0, 0)
 	got := st.managed.metadata.Usage
 	if got.PromptTokens != math.MaxInt64 || got.CompletionTokens != 10 || got.LLMCalls != 1 {

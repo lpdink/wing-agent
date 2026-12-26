@@ -285,8 +285,12 @@ func (m *gatewayMetrics) onCompact(request session.CompactRequest, summary sessi
 	m.registry.RecordCompactionTokens(ctx, request.Mode, usage.PromptTokens, usage.CompletionTokens, usage.CachedTokens)
 }
 
-func (m *gatewayMetrics) onMaterialize(id string, meta storage.Metadata) {
-	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), catalogSession(id, meta))
+func (m *gatewayMetrics) onCreate(id string, meta storage.Metadata) {
+	created := catalogSession(id, meta)
+	if initial := meta.Creation; initial != nil {
+		created.CreatedAt, created.ModelID = initial.CreatedAt, initial.ModelID
+	}
+	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), created)
 }
 
 func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {

@@ -52,7 +52,7 @@ func New(db DB, ports SessionPorts, options Options) *Service {
 	}
 }
 
-// Create validates wake semantics, materializes live drafts, and persists or
+// Create validates wake semantics and persists or
 // refreshes the trigger. The caller supplies the creation provenance.
 func (s *Service) Create(ctx context.Context, req Registration, createdBy string) (Registered, error) {
 	if req.Kind != Session && req.Kind != Timer {
@@ -70,14 +70,6 @@ func (s *Service) Create(ctx context.Context, req Registration, createdBy string
 	t, err := s.validate(ctx, req, createdBy)
 	if err != nil {
 		return Registered{}, err
-	}
-	if err := s.materialize(ctx, t.TargetSessionID, "target_session_id"); err != nil {
-		return Registered{}, err
-	}
-	if t.SourceSessionID != nil {
-		if err := s.materialize(ctx, *t.SourceSessionID, "source_session_id"); err != nil {
-			return Registered{}, err
-		}
 	}
 	return s.register(ctx, t, req.Times, revision)
 }
@@ -194,10 +186,6 @@ func (s *Service) requireSession(ctx context.Context, id, field string) (string,
 	}
 	canonical, err := s.ports.ResolveSession(ctx, id)
 	return canonical, sessionError(err, field, id)
-}
-
-func (s *Service) materialize(ctx context.Context, id, field string) error {
-	return sessionError(s.ports.EnsureDurable(ctx, id), field, id)
 }
 
 func sessionError(err error, field, id string) error {

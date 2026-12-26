@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestLoopDirectoryEntryAllowsDraftAndSkipsListings(t *testing.T) {
+func TestLoopDirectoryEntryRejectsClaimAndSkipsListings(t *testing.T) {
 	store := openFileStore(t)
 	must(t, os.MkdirAll(store.root, 0o755))
 	const id = "loop-key"
@@ -21,12 +21,10 @@ func TestLoopDirectoryEntryAllowsDraftAndSkipsListings(t *testing.T) {
 	if resolved != "" {
 		t.Fatalf("loop resolved as a session: %q", resolved)
 	}
-	claimed, err := store.ClaimID(id)
-	must(t, err)
-	if claimed != id {
-		t.Fatalf("draft lost requested ID: %q", claimed)
+	if claimed, err := store.ClaimID(id); claimed != "" || !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("loop claim = %q, %v", claimed, err)
 	}
-	log, err := store.OpenLog(claimed)
+	log, err := store.OpenLog(id)
 	must(t, err)
 	if exists, err := store.Exists(id); err != nil || exists {
 		t.Fatalf("draft appeared to exist: %t %v", exists, err)
@@ -74,9 +72,10 @@ func TestSessionAndArchiveDirectoryLinksDoNotRedirectIO(t *testing.T) {
 	if real, err := store.ResolveID(id); real != "" || err != nil {
 		t.Fatalf("followed an unowned session link: %q %v", real, err)
 	}
-	claimed, err := store.ClaimID(id)
-	must(t, err)
-	log, err := store.OpenLog(claimed)
+	if claimed, err := store.ClaimID(id); claimed != "" || !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("symlink claim = %q, %v", claimed, err)
+	}
+	log, err := store.OpenLog(id)
 	must(t, err)
 	if raw := readRecords(t, log); len(raw) != 0 {
 		t.Fatal(raw)

@@ -203,7 +203,7 @@ func TestClosedServiceRejectsColdMutations(t *testing.T) {
 		"archive":       func() error { _, err := service.Archive(ctx, id, true); return err },
 		"restore":       func() error { _, err := service.Archive(ctx, "archived", false); return err },
 		"archive sweep": func() error { _, err := service.ArchiveIdle(ctx, time.Hour); return err },
-		"materialize":   func() error { return service.EnsureDurable(ctx, id) },
+		"create":        func() error { _, err := service.Create(ctx, CreateOptions{ID: ptr(id)}); return err },
 		"send":          func() error { return service.Post(ctx, id, Input{RequestID: "late", Content: "late"}) },
 	}
 	for name, operation := range operations {
@@ -243,7 +243,7 @@ func (s *metadataBarrierStore) SaveMetadata(id string, meta storage.Metadata) er
 	return s.Backend.SaveMetadata(id, meta)
 }
 
-func TestFirstDraftWriteDoesNotBlockOtherKeysAndWaitCanCancel(t *testing.T) {
+func TestFirstInputWriteDoesNotBlockOtherKeysAndWaitCanCancel(t *testing.T) {
 	ctx := testContext(t)
 	file, err := storage.NewFile(t.TempDir())
 	if err != nil {
@@ -266,7 +266,7 @@ func TestFirstDraftWriteDoesNotBlockOtherKeysAndWaitCanCancel(t *testing.T) {
 	go func() {
 		posted <- service.Post(ctx, first.ID, Input{RequestID: "first", Content: "blocked first write"})
 	}()
-	waitForBarrier(t, ctx, store.entered, "first draft did not reach SaveMetadata")
+	waitForBarrier(t, ctx, store.entered, "first input did not reach SaveMetadata")
 
 	request, stop := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer stop()
@@ -285,11 +285,10 @@ func TestFirstDraftWriteDoesNotBlockOtherKeysAndWaitCanCancel(t *testing.T) {
 	if err := service.Post(waiting, first.ID, Input{RequestID: "second", Content: "must cancel"}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting post did not honor its deadline: %v", err)
 	}
-	alias := strings.ToUpper(first.ID)
 	claimCtx, cancelClaim := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancelClaim()
-	if _, err := service.Create(claimCtx, CreateOptions{ID: &alias}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("case-variant claim did not respect the pending draft write: %v", err)
+	if _, err := service.Create(claimCtx, CreateOptions{ID: &first.ID}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("same ID create did not respect the pending input write: %v", err)
 	}
 	closeCtx, cancelClose := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancelClose()
@@ -385,7 +384,7 @@ func TestManualCompactCancellationUsesAuthorizationBoundary(t *testing.T) {
 	}
 }
 
-func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
+func TestManualCompactUsesCanonicalOwner(t *testing.T) {
 	ctx := testContext(t)
 	summarized := make(chan CompactRequest, 1)
 	service, store, _ := fileService(t, ctx, Options{Summarize: func(_ context.Context, req CompactRequest) (Summary, error) {
@@ -394,7 +393,7 @@ func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
 	}})
 	var draft Snapshot
 	for range 5 {
-		created, err := service.Create(ctx, CreateOptions{Override: Override{AppendSystemPrompt: ptr("draft override")}})
+		created, err := service.Create(ctx, CreateOptions{Override: Override{AppendSystemPrompt: ptr("canonical override")}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -403,14 +402,11 @@ func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
 			break
 		}
 	}
-	actual := strings.ToUpper(draft.ID)
-	if actual == draft.ID {
+	actual, alias := draft.ID, strings.ToUpper(draft.ID)
+	if alias == actual {
 		t.Skip("generated IDs have no case variants")
 	}
-	if _, err := service.Create(ctx, CreateOptions{ID: &actual, Override: Override{AppendSystemPrompt: ptr("canonical override")}}); err != nil {
-		t.Fatal(err)
-	}
-	if key, err := store.ResolveID(draft.ID); err != nil || key != actual {
+	if key, err := store.ResolveID(alias); err != nil || key != actual {
 		t.Skip("the workspace filesystem uses separate keys for these spellings")
 	}
 	watch := serviceWatcher(t, ctx, service, actual, "watch")
@@ -418,7 +414,7 @@ func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitEvent(t, ctx, watch, "done")
-	if _, err := service.Compact(ctx, draft.ID, ""); err != nil {
+	if _, err := service.Compact(ctx, alias, ""); err != nil {
 		t.Fatal(err)
 	}
 	request := <-summarized
@@ -431,7 +427,7 @@ func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitEvent(t, ctx, watch, "done")
-	warm, err := service.Get(ctx, draft.ID)
+	warm, err := service.Get(ctx, alias)
 	if err != nil || warm.ID != actual || len(warm.Messages) != 2 ||
 		!strings.HasPrefix(warm.Messages[0].Text(), "[Compact] canonical digest") || warm.Messages[1].Text() != "after compact" {
 		t.Fatalf("generated spelling sees an independent chain after compact: %+v, %v", warm.Messages, err)
@@ -440,7 +436,7 @@ func TestManualCompactUsesCanonicalDraftOwner(t *testing.T) {
 	if _, err := service.Release(ctx, actual); err != nil {
 		t.Fatal(err)
 	}
-	cold, err := service.Resume(ctx, draft.ID, Override{})
+	cold, err := service.Resume(ctx, alias, Override{})
 	if err != nil || cold.ID != actual || value(cold.Metadata.AppendSystemPrompt) != "canonical override" ||
 		!slices.EqualFunc(warm.Messages, cold.Messages, func(a, b conversation.Message) bool { return a.UUID == b.UUID }) {
 		t.Fatalf("cold alias lost the compacted chain or override: %+v, %v", cold, err)

@@ -13,9 +13,7 @@ import (
 
 var generatedIDPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[0-9a-fA-F]{8}$`)
 
-// A generated draft has no directory spelling until first write. Its ID is
-// ASCII, so its case variants can share a reservation even before disk lookup
-// can distinguish a real alias from a separate case-sensitive directory.
+// A fork reserves its generated key before publishing the staged directory.
 func reservationKey(id string) string {
 	if generatedIDPattern.MatchString(id) {
 		return strings.ToLower(id)
@@ -62,8 +60,7 @@ func (s *Service) reserveSession(ctx context.Context, id string) (*sessionReserv
 		}
 		target := s.lookupSession(id, key)
 		if errors.Is(target.err, ErrNotFound) && ctx.Err() == nil {
-			// An absent lookup can overlap the first directory claim. Use a
-			// fresh, guarded lookup before returning absence or creating it.
+			// A claim can assign the canonical spelling while an alias is looking it up.
 			target = s.lookupSession(id, key)
 		}
 		if err := ctx.Err(); err != nil {
@@ -128,8 +125,7 @@ func (r *sessionReservation) hot() (*Session, error) {
 }
 
 func (s *Service) keyOnDisk(id string) (string, error) {
-	// Generated IDs use the same reservation before and after the first claim.
-	if generatedIDPattern.MatchString(id) || s.owner(id) != nil {
+	if s.owner(id) != nil {
 		return reservationKey(id), nil
 	}
 	key, err := s.options.File.ResolveID(id)
@@ -167,7 +163,7 @@ func (s *Service) removeOwner(owner *Session) {
 
 // publish verifies the caller's reservation and never replaces a registered
 // owner. A failed publication leaves log cleanup with the caller.
-func (r *sessionReservation) publish(id string, store Backend, log storage.MessageLog, meta storage.Metadata, cfg binding, chain *conversation.Chain, materialized, generated bool) (*Session, error) {
+func (r *sessionReservation) publish(id string, store Backend, log storage.MessageLog, meta storage.Metadata, cfg binding, chain *conversation.Chain) (*Session, error) {
 	s := r.service
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,7 +176,7 @@ func (r *sessionReservation) publish(id string, store Backend, log storage.Messa
 	if s.loaded[id] != nil {
 		return nil, busyf("session %q already has an owner", id)
 	}
-	entry := &managedSession{s, store, log, id, meta, materialized, generated, cfg}
+	entry := &managedSession{s, store, log, id, meta, cfg}
 	owner := startOwner(s.root, id, nil, chain, s.options.Run, entry)
 	s.loaded[id] = owner
 	return owner, nil

@@ -108,6 +108,8 @@ func (s *sessionTransport) create(w http.ResponseWriter, r *http.Request) {
 		Template        *string          `json:"template_name"`
 		Workspace       *string          `json:"workspace"`
 		Backend         *string          `json:"backend"`
+		Title           *string          `json:"title"`
+		Thinking        *bool            `json:"thinking"`
 		Tags            []string         `json:"tags"`
 		Override        session.Override `json:"agent"`
 	}
@@ -118,6 +120,7 @@ func (s *sessionTransport) create(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.service.Create(r.Context(), session.CreateOptions{
 		ID: body.ID, ParentSessionID: body.ParentSessionID, Template: body.Template,
 		Workspace: body.Workspace, Backend: body.Backend, Tags: body.Tags, Override: body.Override,
+		Title: body.Title, Thinking: body.Thinking,
 	})
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
@@ -133,7 +136,8 @@ func (s *sessionTransport) create(w http.ResponseWriter, r *http.Request) {
 		Workspace *string `json:"workspace"`
 		Backend   string  `json:"backend"`
 		ParentID  *string `json:"parent_session_id"`
-	}{snap.ID, template, snap.Metadata.Workspace, snap.Backend, snap.Metadata.ParentSessionID})
+		Title     *string `json:"title"`
+	}{snap.ID, template, snap.Metadata.Workspace, snap.Backend, snap.Metadata.ParentSessionID, snap.Metadata.SessionName})
 }
 
 func (s *sessionTransport) resume(w http.ResponseWriter, r *http.Request) {

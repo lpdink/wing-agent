@@ -36,10 +36,19 @@ type Metadata struct {
 	MaxTurns           *int               `json:"max_turns,omitempty"`
 	Tags               []string           `json:"tags,omitempty"`
 	TagMeta            map[string]TagMeta `json:"tag_meta,omitempty"`
+	Creation           *SessionCreation   `json:"creation,omitempty"`
 	Usage              *SessionUsage      `json:"usage,omitempty"`
 	LastTurnEnd        *string            `json:"last_turn_end,omitempty"`
 	LastTurnSubtype    *string            `json:"last_turn_subtype,omitempty"`
 	maxTurnsExact      string
+}
+
+// SessionCreation records the initial binding and creation time across restarts.
+type SessionCreation struct {
+	CreatedAt    string  `json:"created_at"`
+	Workspace    *string `json:"workspace,omitempty"`
+	TemplateName *string `json:"template_name,omitempty"`
+	ModelID      *string `json:"model_id,omitempty"`
 }
 
 type TagMeta struct {
@@ -122,6 +131,11 @@ func decodeMetadata(data []byte) (Metadata, error) {
 		meta.MaxTurns, meta.maxTurnsExact = &turns, exact
 	}
 	var err error
+	if value := raw["creation"]; present(value) {
+		if err := json.Unmarshal(value, &meta.Creation); err != nil {
+			return Metadata{}, fmt.Errorf("creation: %w", err)
+		}
+	}
 	if value := raw["tools"]; present(value) {
 		tools, err := diskStrings(value)
 		if err != nil {

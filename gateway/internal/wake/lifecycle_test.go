@@ -85,26 +85,27 @@ func TestQueuedUpstreamDoneStillCountsAsWork(t *testing.T) {
 	waitRow(t, s, parent.ID, func(r Trigger) bool { return r.State == Done })
 }
 
-type durabilityBarrier struct {
+type resolutionBarrier struct {
 	*fakeSessions
 	entered, release chan struct{}
 }
 
-func (b durabilityBarrier) EnsureDurable(ctx context.Context, id string) error {
-	if err := b.fakeSessions.EnsureDurable(ctx, id); err != nil {
-		return err
+func (b resolutionBarrier) ResolveSession(ctx context.Context, id string) (string, error) {
+	key, err := b.fakeSessions.ResolveSession(ctx, id)
+	if err != nil {
+		return "", err
 	}
 	close(b.entered)
 	select {
 	case <-b.release:
-		return nil
+		return key, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 }
 
 func TestArchiveRacingRegistrationRevalidatesSession(t *testing.T) {
-	b := durabilityBarrier{newSessions("target"), make(chan struct{}), make(chan struct{})}
+	b := resolutionBarrier{newSessions("target"), make(chan struct{}), make(chan struct{})}
 	s, _, _ := testService(t, b)
 	outcome := make(chan error, 1)
 	go func() {
@@ -114,7 +115,7 @@ func TestArchiveRacingRegistrationRevalidatesSession(t *testing.T) {
 	select {
 	case <-b.entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("registration did not reach materialization barrier")
+		t.Fatal("registration did not reach resolution barrier")
 	}
 	b.mu.Lock()
 	delete(b.live, "target")

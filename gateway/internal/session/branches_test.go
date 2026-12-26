@@ -207,7 +207,7 @@ func TestForkCancellationAndNotificationsFollowPublication(t *testing.T) {
 	notifications := make(chan notification, 16)
 	var file *storage.FileStore
 	ctx, service, store, _ := forkTestService(t, Options{
-		OnMaterialize: func(id string, _ storage.Metadata) {
+		OnCreate: func(id string, _ storage.Metadata) {
 			meta, err := file.LoadMetadata(id)
 			listed, listErr := file.IsListedSession(id)
 			if err != nil || meta == nil || value(meta.ForkedFrom) != forkTestParent || !listed || listErr != nil {

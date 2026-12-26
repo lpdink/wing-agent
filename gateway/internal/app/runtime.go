@@ -38,7 +38,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Logger: deps.Logger,
 		Run:     deps.Metrics.runTurn(runner.Run),
 		OnEvent: deps.Metrics.onEvent, OnEventFanout: deps.Metrics.observeEventFanout,
-		OnMaterialize: deps.Metrics.onMaterialize, OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
+		OnCreate: deps.Metrics.onCreate, OnCompact: deps.Metrics.onCompact, OnEvict: deps.Metrics.onEvict,
 		OnWorkerStall:       func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
 		OnCompactionOutcome: deps.Metrics.registry.RecordCompaction,
 		ExpandInput: func(input string) (string, error) {

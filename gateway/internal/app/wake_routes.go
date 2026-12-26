@@ -66,10 +66,6 @@ func (s *wakeSessions) ResolveSession(ctx context.Context, id string) (string, e
 	return key, wakeSessionError(err)
 }
 
-func (s *wakeSessions) EnsureDurable(ctx context.Context, id string) error {
-	return wakeSessionError(s.service.EnsureDurable(ctx, id))
-}
-
 func (s *wakeSessions) SessionWillRunAgain(ctx context.Context, id string) (bool, error) {
 	pending, err := s.service.SessionWillRunAgain(ctx, id)
 	return pending, wakeSessionError(err)

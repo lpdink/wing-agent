@@ -13,6 +13,24 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
+func validateTitle(title string) error {
+	if !utf8.ValidString(title) {
+		return invalidf("session title must be UTF-8 encodable (lone surrogates are not valid UTF-8)")
+	}
+	if strings.TrimSpace(title) == "" {
+		return invalidf("session title must not be blank")
+	}
+	if utf8.RuneCountInString(title) > 100 {
+		return invalidf("session title must be at most 100 characters")
+	}
+	_, size := utf8.DecodeLastRuneInString(title)
+	if strings.ContainsFunc(title, func(r rune) bool { return r < 0x20 || r == 0x7f }) ||
+		strings.ContainsAny(title[:len(title)-size], "\u0085\u2028\u2029") {
+		return invalidf("session title must be a single line (no line breaks or control characters)")
+	}
+	return nil
+}
+
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func validateInput(in Input) error {

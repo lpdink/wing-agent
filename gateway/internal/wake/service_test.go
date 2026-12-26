@@ -20,7 +20,6 @@ type fakeSessions struct {
 	live     map[string]string
 	archived map[string]bool
 	busy     map[string]bool
-	durable  map[string]int
 	posts    chan message
 	post     func(context.Context, message) error
 	runError error
@@ -33,7 +32,7 @@ type message struct {
 func newSessions(ids ...string) *fakeSessions {
 	f := &fakeSessions{
 		live: make(map[string]string), archived: make(map[string]bool), busy: make(map[string]bool),
-		durable: make(map[string]int), posts: make(chan message, 64),
+		posts: make(chan message, 64),
 	}
 	for _, id := range ids {
 		f.live[id] = id
@@ -54,16 +53,6 @@ func (f *fakeSessions) ResolveSession(ctx context.Context, id string) (string, e
 		return "", ErrArchived
 	}
 	return "", ErrNotFound
-}
-
-func (f *fakeSessions) EnsureDurable(ctx context.Context, id string) error {
-	if _, err := f.ResolveSession(ctx, id); err != nil {
-		return err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.durable[id]++
-	return nil
 }
 
 func (f *fakeSessions) SessionWillRunAgain(_ context.Context, id string) (bool, error) {

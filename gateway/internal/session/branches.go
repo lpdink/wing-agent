@@ -223,7 +223,7 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	chain := conversation.NewChain(nodes)
 	initial := state{inbox: newInbox(), chain: chain, managed: &managedSession{
 		service: s, store: source.backend, id: id, metadata: source.metadata,
-		materialized: true, binding: binding,
+		binding: binding,
 	}}
 	created := initial.snapshot(id)
 	if s.isClosing() || s.root.Err() != nil {
@@ -233,12 +233,12 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	if _, err := reservation.publish(id, source.backend, log, source.metadata, binding, chain, true, false); err != nil {
+	if _, err := reservation.publish(id, source.backend, log, source.metadata, binding, chain); err != nil {
 		// Close already owns teardown. The complete cold child is committed.
 		log.Seal()
 	}
-	if s.options.OnMaterialize != nil {
-		s.options.OnMaterialize(id, cloneMetadata(source.metadata))
+	if s.options.OnCreate != nil {
+		s.options.OnCreate(id, cloneMetadata(source.metadata))
 	}
 	s.notifyChange(id)
 	return ForkResult{Session: created, Draft: source.plan.Draft}, nil

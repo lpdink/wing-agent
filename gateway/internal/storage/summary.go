@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -27,20 +28,16 @@ func firstUserTitle(scan func(func(json.RawMessage) bool) error) *string {
 			Role    string            `json:"role"`
 			Content string            `json:"content"`
 			Media   []json.RawMessage `json:"media"`
+			Sender  string            `json:"sender"`
 		}
 		if json.Unmarshal(raw, &record) != nil || record.Role != "user" {
 			return true
 		}
-		if record.Content != "" {
-			count := 0
-			for offset := range record.Content {
-				if count == 100 {
-					record.Content = record.Content[:offset]
-					break
-				}
-				count++
-			}
-			title = &record.Content
+		switch record.Sender {
+		case "wake", "system", "compaction", "mixed":
+			return true
+		}
+		if title = TitleLine(record.Content); title != nil {
 			return false
 		}
 		imageOnly = imageOnly || len(record.Media) > 0
@@ -54,6 +51,21 @@ func firstUserTitle(scan func(func(json.RawMessage) bool) error) *string {
 		title = &image
 	}
 	return title
+}
+
+// TitleLine takes the first nonblank line, collapses whitespace and caps its length.
+func TitleLine(content string) *string {
+	for line := range strings.FieldsFuncSeq(content, func(r rune) bool {
+		return strings.ContainsRune("\n\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029", r)
+	}) {
+		text := strings.Join(strings.Fields(line), " ")
+		if text != "" {
+			runes := []rune(text)
+			title := string(runes[:min(100, len(runes))])
+			return &title
+		}
+	}
+	return nil
 }
 
 func sessionDirs(root string) ([]string, error) {
@@ -142,7 +154,7 @@ func (s *FileStore) IsListedSession(id string) (bool, error) {
 	if err != nil || !directory {
 		return false, err
 	}
-	if meta := loadMetadata(dir); meta != nil && len(meta.Tags) != 0 {
+	if meta := loadMetadata(dir); meta != nil && (len(meta.Tags) != 0 || (meta.SessionName != nil && *meta.SessionName != "")) {
 		return true, nil
 	}
 	return s.liveHistoryExists(id, dir)
@@ -371,7 +383,7 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if intent != nil && intent.staged {
 		offset, recovering = intent.previousSize, true
 	}
-	if len(meta.Tags) == 0 {
+	if len(meta.Tags) == 0 && (meta.SessionName == nil || *meta.SessionName == "") {
 		if recovering && offset == noPreviousHistory {
 			return nil, nil, 0, nil
 		}

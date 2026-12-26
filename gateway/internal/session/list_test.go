@@ -102,7 +102,7 @@ func TestListDeltaUsesExactDirectoryKey(t *testing.T) {
 	if _, err := service.Create(ctx, CreateOptions{ID: ptr(draftID)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(root, draftID)); err != nil {
+	if err := os.RemoveAll(filepath.Join(root, draftID)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SaveMetadata(alias, storage.Metadata{Tags: []string{"disk"}}); err != nil {

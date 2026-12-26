@@ -83,9 +83,6 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 	}
 	defer reservation.release()
 	owner, err := reservation.hot()
-	if err == nil {
-		owner, err = reservation.writableOwner(ctx, owner)
-	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -104,18 +101,6 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 			return busyf("session has queued input; wait for it to be accepted")
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
-		}
-		// Stick to this spelling across the provider call. The directory claim
-		// does not publish metadata or history, and allows queued inputs once
-		// the admission reservation is released.
-		if st.managed.generated && !st.managed.materialized && st.managed.store.Durable() {
-			key, err := s.claimDraft(ctx, st.managed.store, owner.id)
-			if err != nil {
-				return err
-			}
-			if key != owner.id {
-				return busyf("session directory was claimed by %q", key)
-			}
 		}
 		st.discardPending()
 		st.cancelBackground()
@@ -176,7 +161,6 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		if ctx.Err() != nil || !op.commit.CompareAndSwap(compactUndecided, compactAuthorized) {
 			return compactOutcome{err: busyf("compaction interrupted")}
 		}
-		err = st.materialize(false)
 	}
 	if err == nil {
 		err = st.record(plan)

@@ -584,10 +584,8 @@ func TestFileClaimsAndAtomicMetadataUnderBlockedPaths(t *testing.T) {
 	}
 	blocked := pathIn(store.root, "blocker")
 	writeAt(t, blocked, []byte("ordinary file"))
-	claimed, err := store.ClaimID("blocker")
-	must(t, err)
-	if claimed != "blocker" {
-		t.Fatal(claimed)
+	if claimed, err := store.ClaimID("blocker"); claimed != "" || !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("nondirectory claim = %q, %v", claimed, err)
 	}
 	name := "new title"
 	if err := store.SaveMetadata("blocker", Metadata{SessionName: &name}); err == nil {
