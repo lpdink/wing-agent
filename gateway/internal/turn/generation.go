@@ -26,7 +26,7 @@ var (
 	errCutTool = errors.New("模型本轮有 content 但 tool call 未收敛（流被截断）：content 已提交，未收敛的 tool call 未提交")
 )
 
-func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Binding, turnResult *session.Result) (conversation.Message, error) {
+func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Binding, turnResult *session.Result) (conversation.Message, bool, error) {
 	policy := binding.GenerationRetry
 	if policy == nil {
 		defaults := provider.DefaultConfig()
@@ -38,52 +38,53 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 	for attempt := 1; ; attempt++ {
 		if r.deps.BeforeModel != nil {
 			if err := r.deps.BeforeModel(ctx, active); err != nil {
-				return conversation.Message{}, err
+				return conversation.Message{}, false, err
 			}
 		}
 		window, err := active.History(ctx)
 		if err != nil {
-			return conversation.Message{}, err
+			return conversation.Message{}, false, err
 		}
 		if attempt > 1 || r.deps.BeforeModel != nil {
 			binding, err = r.deps.Resolve(ctx, active)
 			if err != nil {
-				return conversation.Message{}, err
+				return conversation.Message{}, false, err
 			}
 			binding.Model = model
 		}
-		stream, err := r.stream(ctx, active, binding, window)
+		stream, authoritativeStop, err := r.stream(ctx, active, binding, window)
 		message := conversation.Message{Role: conversation.RoleAssistant, Blocks: stream.Blocks, Usage: stream.Usage, StopReason: stream.StopReason}
 		if cause := ctx.Err(); cause != nil {
 			if err := commitPartial(context.WithoutCancel(ctx), active, model, message); err != nil {
-				return conversation.Message{}, err
+				return conversation.Message{}, false, err
 			}
-			return conversation.Message{}, cause
+			return conversation.Message{}, false, cause
 		}
 		if err != nil {
-			return conversation.Message{}, err
+			return conversation.Message{}, false, err
 		}
 		if stream.Final {
 			addUsage(&turnResult.Usage, message.Usage)
 		}
+		hasCalls := len(message.ToolCalls()) != 0
 		switch {
 		case !stream.Final:
 			err = errNoFinal
-		case len(message.ToolCalls()) != 0:
-			return message, nil
+		case hasCalls:
+			return message, confirmedMainCall(stream, authoritativeStop, hasCalls), nil
 		case strings.TrimSpace(message.Text()) == "":
 			err = errEmpty
 		case stream.Unfinished != 0:
 			if err := active.Commit(ctx, []conversation.Message{message}); err != nil {
-				return conversation.Message{}, err
+				return conversation.Message{}, false, err
 			}
 			err = errCutTool
 		default:
-			return message, nil
+			return message, confirmedMainCall(stream, authoritativeStop, hasCalls), nil
 		}
 		err = fmt.Errorf("InvalidGenerationError: %w", err)
 		if resetErr := r.publishStream(ctx, active, StreamUpdate{}); resetErr != nil {
-			return conversation.Message{}, resetErr
+			return conversation.Message{}, false, resetErr
 		}
 		retry := provider.Retry{Stage: "generation", Attempt: attempt, MaxRetries: policy.MaxRetries, Delay: delay, Err: err}
 		if attempt > policy.MaxRetries {
@@ -91,19 +92,35 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 		}
 		r.observeRetry(ctx, retry)
 		if retry.Exhausted {
-			return conversation.Message{}, err
+			return conversation.Message{}, false, err
 		}
 		if err := active.Emit(ctx, "notice", retryEvent("模型生成", attempt, policy.MaxRetries, delay, err)); err != nil {
-			return conversation.Message{}, err
+			return conversation.Message{}, false, err
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return conversation.Message{}, ctx.Err()
+			return conversation.Message{}, false, ctx.Err()
 		case <-timer.C:
 		}
 		delay += min(delay, maxDelay-delay)
+	}
+}
+
+// Dream admits only final-attempt completions with a protocol stop reason.
+func confirmedMainCall(result provider.Result, stopReason *string, hasCalls bool) bool {
+	if !result.Final || stopReason == nil || result.Unfinished != 0 {
+		return false
+	}
+	if hasCalls {
+		return *stopReason == "tool_calls" || *stopReason == "tool_use"
+	}
+	switch *stopReason {
+	case "stop", "end_turn", "stop_sequence":
+		return !result.ToolAttempted
+	default:
+		return false
 	}
 }
 
@@ -125,7 +142,7 @@ func addTokenCounts(left, right json.Number) json.Number {
 	return json.Number(sum.Add(&sum, &addend).String())
 }
 
-func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Binding, window []conversation.Message) (provider.Result, error) {
+func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Binding, window []conversation.Message) (provider.Result, *string, error) {
 	call := binding.call(active.SessionID(), modelWindow(binding.System, window), true)
 	call.Accumulator = new(provider.Accumulator)
 	if r.deps.BeforeModel != nil {
@@ -190,10 +207,10 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 		// Only frames accepted by the active owner can supply interrupted
 		// history. A provider may return new blocks after cancellation.
 		if accepted.Attempt != result.Attempt {
-			return provider.Result{}, errors.Join(err, emitErr)
+			return provider.Result{}, nil, errors.Join(err, emitErr)
 		}
 		accepted.Usage = lastUsage
-		return accepted, errors.Join(err, emitErr)
+		return accepted, nil, errors.Join(err, emitErr)
 	}
 	if lastUsage != nil {
 		result.Usage = lastUsage
@@ -207,10 +224,11 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 		}
 		emitErr = active.Emit(ctx, "llm_call_finished", data)
 	}
+	authoritativeStop := result.StopReason
 	if result.StopReason == nil {
 		result.StopReason = lastStop
 	}
-	return result, errors.Join(err, emitErr)
+	return result, authoritativeStop, errors.Join(err, emitErr)
 }
 
 func nonzeroUsage(usage *conversation.Usage) bool {

@@ -19,15 +19,24 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 	call := binding.call(request.SessionID, window, true)
 	started := time.Now()
 	var toolAttempted bool
+	var lastUsage *conversation.Usage
+	var lastSegments []provider.CacheSegment
+	var lastStop *string
 	response, err := r.deps.Generate(ctx, binding.Provider, call, func(frame provider.Frame) {
 		if retry := frame.Retry; retry != nil {
 			r.observeRetry(ctx, *retry)
 		}
-		toolAttempted = toolAttempted || len(frame.ToolCalls) != 0 || len(frame.ToolDeltas) != 0
-		if frame.Thinking != "" {
+		toolAttempted = toolAttempted || frame.ToolAttempted || len(frame.ToolCalls) != 0 || len(frame.ToolDeltas) != 0
+		if nonzeroUsage(frame.Usage) {
+			lastUsage, lastSegments = frame.Usage, frame.CacheSegments
+		}
+		if frame.Usage != nil && frame.Usage.StopReason != nil {
+			lastStop = frame.Usage.StopReason
+		}
+		if frame.Thinking != "" && delta != nil {
 			delta("reasoning", frame.Thinking)
 		}
-		if frame.Text != "" {
+		if frame.Text != "" && delta != nil {
 			delta("text", frame.Text)
 		}
 	})
@@ -40,11 +49,17 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 		}
 		return session.AsideResult{}, errNoFinal
 	}
+	if response.StopReason == nil {
+		response.StopReason = lastStop
+	}
+	if lastUsage == nil {
+		lastUsage, lastSegments = response.Usage, response.CacheSegments
+	}
 	message := conversation.Message{Role: conversation.RoleAssistant, Blocks: response.Blocks}
 	result := session.AsideResult{
 		Content: message.Text(), Reasoning: message.Reasoning(), StopReason: response.StopReason,
 		Model: binding.Model, DurationMS: time.Since(started).Milliseconds(), ToolsIgnored: []string{},
-		ToolAttempted: toolAttempted || response.Unfinished != 0,
+		ToolAttempted: toolAttempted || response.ToolAttempted || response.Unfinished != 0,
 	}
 	for _, tool := range message.ToolCalls() {
 		result.ToolsIgnored = append(result.ToolsIgnored, tool.Name)
@@ -56,9 +71,9 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 		}
 		return session.AsideResult{}, errors.New("model returned no text")
 	}
-	if nonzeroUsage(response.Usage) {
-		result.Usage = *response.Usage
-		cache := r.observeCache(ctx, request.SessionID, "aside:"+request.Purpose, binding, response.Usage, response.CacheSegments)
+	if nonzeroUsage(lastUsage) {
+		result.Usage = *lastUsage
+		cache := r.observeCache(ctx, request.SessionID, "aside:"+request.Purpose, binding, lastUsage, lastSegments)
 		result.CacheExpected, result.CacheVerdict = cache.Expected, cache.Verdict
 	}
 	return result, nil

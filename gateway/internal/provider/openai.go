@@ -2,7 +2,6 @@ package provider
 
 import (
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -21,14 +20,15 @@ type openAITool struct {
 	ID       string
 	Function struct {
 		Name      string
-		Arguments string
+		Arguments argumentText
 	}
 }
 
 type openAIMessageData struct {
-	Content   string
-	Reasoning string       `json:"reasoning_content"`
-	Tools     []openAITool `json:"tool_calls"`
+	Content      string
+	Reasoning    string          `json:"reasoning_content"`
+	Tools        []openAITool    `json:"tool_calls"`
+	FunctionCall json.RawMessage `json:"function_call"`
 }
 
 type openAIResponseData struct {
@@ -62,6 +62,7 @@ func (s *attemptState) openAIEvent(data []byte) *Frame {
 			return nil
 		}
 		delta := choice.Delta
+		frame.ToolAttempted = len(delta.Tools) != 0 || jsonTruthy(delta.FunctionCall)
 		frame.Text, frame.Thinking = delta.Content, delta.Reasoning
 		s.text.WriteString(delta.Content)
 		s.thinking.WriteString(delta.Reasoning)
@@ -73,7 +74,7 @@ func (s *attemptState) openAIEvent(data []byte) *Frame {
 		}
 		isFinal := value(choice.FinishReason) == "tool_calls"
 		s.openAIToolDeltas(delta.Tools, isFinal, &frame)
-		if frame.Text == "" && frame.Thinking == "" && len(delta.Tools) == 0 && choice.FinishReason == nil && chunk.Usage == (openAIUsage{}) {
+		if frame.Text == "" && frame.Thinking == "" && !frame.ToolAttempted && choice.FinishReason == nil && chunk.Usage == (openAIUsage{}) {
 			return nil
 		}
 	}
@@ -98,7 +99,7 @@ func (s *attemptState) openAIToolDeltas(deltas []openAITool, isFinal bool, frame
 		if delta.Function.Name != "" {
 			call.name = delta.Function.Name
 		}
-		call.args.WriteString(delta.Function.Arguments)
+		call.appendArgs(delta.Function.Arguments)
 	}
 	for _, index := range s.toolOrder {
 		call := s.pending[index]
@@ -106,7 +107,7 @@ func (s *attemptState) openAIToolDeltas(deltas []openAITool, isFinal bool, frame
 			frame.ToolDeltas = append(frame.ToolDeltas, call.delta(isFinal))
 		}
 		if isFinal {
-			frame.ToolCalls = append(frame.ToolCalls, finalizedTool(call.id, call.name, call.args.String()))
+			frame.ToolCalls = append(frame.ToolCalls, call.finalize())
 		}
 	}
 	if isFinal {
@@ -121,27 +122,31 @@ func (s *attemptState) openAIResponse(data []byte, elapsed time.Duration) (Frame
 	if err := json.Unmarshal(data, &response); err != nil {
 		return Frame{}, err
 	}
-	if len(response.Choices) == 0 {
-		return Frame{}, fmt.Errorf("OpenAI response does not contain a choice")
-	}
 	var choice struct {
-		Message      *openAIMessageData
+		Message      json.RawMessage
 		FinishReason *string `json:"finish_reason"`
 	}
-	if err := json.Unmarshal(response.Choices[0], &choice); err != nil {
-		return Frame{}, err
+	if len(response.Choices) > 0 {
+		if err := json.Unmarshal(response.Choices[0], &choice); err != nil {
+			return Frame{}, err
+		}
 	}
-	msg := choice.Message
-	if msg == nil {
-		return Frame{}, fmt.Errorf("OpenAI response choice does not contain a message")
+	var msg openAIMessageData
+	if len(choice.Message) != 0 {
+		if err := json.Unmarshal(choice.Message, &msg); err != nil {
+			return Frame{}, err
+		}
 	}
 	s.stopReason = choice.FinishReason
 	var tools []conversation.Block
 	for _, tool := range msg.Tools {
-		tools = append(tools, finalizedTool(tool.ID, tool.Function.Name, tool.Function.Arguments))
+		tools = append(tools, finalizedToolText(tool.ID, tool.Function.Name, tool.Function.Arguments))
 	}
 	s.final = openAIBlocks(msg.Reasoning, msg.Content, tools)
 	u := response.Usage
 	usage := s.makeUsage(u.Prompt, u.Completion, u.Details.Cached, elapsed, elapsed)
-	return s.publish(Frame{Text: msg.Content, Thinking: msg.Reasoning, ToolCalls: tools, Blocks: s.final, Usage: usage}), nil
+	return s.publish(Frame{
+		Text: msg.Content, Thinking: msg.Reasoning, ToolCalls: tools, Blocks: s.final, Usage: usage,
+		ToolAttempted: len(tools) != 0 || jsonTruthy(msg.FunctionCall), emptyPayload: !jsonTruthy(choice.Message),
+	}), nil
 }

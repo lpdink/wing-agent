@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // Pool shares connections by provider name. Replacement preserves active
@@ -108,6 +109,31 @@ func (p *Pool) resolveLocked(name string) (*poolEntry, error) {
 	}
 	entry.visible = true
 	return entry, nil
+}
+
+// Options contains the read-only defaults from an existing provider instance.
+type Options struct {
+	Thinking        bool
+	ReasoningEffort string
+	MaxRetries      int
+	MaxRetryDelay   time.Duration
+}
+
+// Peek reads the current instance's defaults without binding a provider name.
+func (p *Pool) Peek(name string) (Options, bool) {
+	p.mu.Lock()
+	entry := p.current[name]
+	present := entry != nil && entry.visible
+	p.mu.Unlock()
+	if !present {
+		return Options{}, false
+	}
+	client := entry.client
+	return Options{
+		Thinking:        ConfiguredThinking(client.config.Protocol, client.extra),
+		ReasoningEffort: client.config.ReasoningEffort,
+		MaxRetries:      client.config.MaxRetries, MaxRetryDelay: client.config.MaxRetryDelay,
+	}, true
 }
 
 // Generate acquires and registers the lease atomically against Reset and Close.

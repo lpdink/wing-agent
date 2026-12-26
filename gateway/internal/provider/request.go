@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -66,6 +67,46 @@ func value[T any](ptr *T) (result T) {
 		return *ptr
 	}
 	return result
+}
+
+// jsonTruthy uses the config and wire conventions for optional JSON values.
+func jsonTruthy(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var parsed any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&parsed) != nil {
+		return false
+	}
+	switch v := parsed.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		return v != ""
+	case json.Number:
+		n, _ := v.Float64()
+		return n != 0
+	case []any:
+		return len(v) != 0
+	case map[string]any:
+		return len(v) != 0
+	default:
+		return false
+	}
+}
+
+// ConfiguredThinking reads the effective provider baseline without building a client.
+func ConfiguredThinking(protocol Protocol, extra map[string]json.RawMessage) bool {
+	if protocol == Anthropic {
+		var thinking struct{ Type string }
+		return json.Unmarshal(extra["thinking"], &thinking) == nil && thinking.Type == "enabled"
+	}
+	value, set := extra["enable_thinking"]
+	return !set || jsonTruthy(value)
 }
 
 func textPart(text string) object { return object{"type": "text", "text": text} }
