@@ -302,16 +302,12 @@ func (s *sessionTransport) listArchived(w http.ResponseWriter, r *http.Request) 
 	}
 	result := make([]archivedRow, 0, len(rows))
 	for _, row := range rows {
-		var displayName *string
-		if row.ModelID != nil {
-			if ref, found := config.LookupModel(*row.ModelID); found {
-				displayName = ref.Spec.VisibleDisplayName()
-			}
-		}
+		model := session.ArchivedModel(config, row)
 		result = append(result, archivedRow{
 			ID: row.ID, Name: row.Name, Workspace: row.Workspace, TemplateName: row.TemplateName,
 			LastInteraction: row.LastInteraction, ArchivedAt: row.ArchivedAt, Tags: append([]string{}, row.Tags...),
-			ModelID: row.ModelID, ModelName: row.ModelName, ProviderName: row.ProviderName, DisplayName: displayName,
+			ModelID: nonemptyString(model.ID), ModelName: &model.Name, ProviderName: &model.ProviderName,
+			DisplayName: model.Spec.VisibleDisplayName(),
 		})
 	}
 	httpapi.WriteJSON(w, 200, struct {

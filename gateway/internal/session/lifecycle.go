@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
@@ -227,6 +228,21 @@ func (s *Service) ListArchived(_ context.Context) ([]storage.ArchiveEntry, error
 		return backend.ListArchived()
 	}
 	return []storage.ArchiveEntry{}, nil
+}
+
+// ArchivedModel resolves a frozen index entry against the current configuration.
+func ArchivedModel(config *settings.Config, entry storage.ArchiveEntry) settings.ModelRef {
+	if model, ok := recordedModel(config, storage.Metadata{
+		ModelID: entry.ModelID, ModelName: entry.ModelName, ProviderName: entry.ProviderName,
+	}); ok {
+		return model
+	}
+	template, err := config.RequireAgent(entry.TemplateName)
+	if err != nil {
+		template = config.DefaultAgent()
+	}
+	model, _ := config.LookupModel(template.Model)
+	return model
 }
 
 // EvictIdle applies the reaper's cutoff to the currently loaded sessions.
