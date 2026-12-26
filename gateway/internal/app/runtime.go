@@ -129,14 +129,9 @@ func (d Dependencies) resolveTurn(ctx context.Context, current *session.Turn) (t
 		return turn.Binding{}, err
 	}
 	binding := d.turnBinding(current.SessionID(), execution)
-	binding.Tools = binding.Tools.WithMemoryNotices(func(message string) {
+	binding.Invocation.EmitMemoryNotice = func(message string) {
 		if err := current.Emit(ctx, "notice", map[string]any{"level": "warning", "message": message}); err != nil && ctx.Err() == nil {
 			d.Logger.WarnContext(ctx, "publish memory tool notice", "error", err)
-		}
-	})
-	binding.Invocation.EmitDiff = func(diff tools.Diff) {
-		if err := current.Emit(ctx, "diff_content", diff); err != nil && ctx.Err() == nil {
-			d.Logger.ErrorContext(ctx, "publish tool diff", "error", err)
 		}
 	}
 	binding.Invocation.SetYolo = func(yolo bool) {
@@ -172,7 +167,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 		invocation.ModelProviders = append(invocation.ModelProviders, entry)
 	}
 	binding := turn.Binding{
-		Model: model.Name, Provider: model.ProviderName,
+		Model: model.Name, Provider: model.ProviderName, Logger: d.Logger,
 		Thinking: execution.Thinking, Effort: execution.Effort, System: execution.System, SystemCache: execution.SystemCache,
 		Declarations: execution.Declarations, Tools: execution.Tools, Invocation: invocation,
 		Media: provider.MediaAccess{Read: execution.Media.Read, Path: execution.Media.Path},

@@ -27,6 +27,7 @@ type Invocation struct {
 	MeasureBash            func(time.Duration) func()
 	BashCapture            *BashCaptureLimits
 	EmitDiff               func(Diff)
+	EmitMemoryNotice       func(string)
 	SetInterruptionHint    func(string)
 	Media                  MediaWriter
 	Images                 ImageCodec

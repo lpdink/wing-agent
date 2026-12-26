@@ -1,8 +1,11 @@
 package turn
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -88,7 +91,22 @@ func executeTool(ctx context.Context, active *session.Turn, binding Binding, cal
 	inv.SessionID, inv.CallID = active.SessionID(), call.ID
 	inv.SetInterruptionHint = setHint
 	inv.Ask = askAdapter{active}
-	inv.EmitDiff = func(diff tools.Diff) { _ = active.Emit(ctx, "diff_content", diff) }
+	// Edit publishes one diff per match after writing the file. Report the
+	// least certain outcome once, without changing the tool result.
+	var diffWarning string
+	inv.EmitDiff = func(diff tools.Diff) {
+		err := active.Emit(ctx, "diff_content", diff)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		cmp.Or(binding.Logger, slog.Default()).ErrorContext(ctx, "publish tool diff",
+			"session_id", active.SessionID(), "tool_call_id", call.ID, "error", err)
+		if errors.Is(err, session.ErrUncertainHistory) {
+			diffWarning = "文件已写入，但变更记录的保存结果未知。"
+		} else if diffWarning == "" {
+			diffWarning = "文件已写入，但变更记录保存失败。"
+		}
+	}
 	inv.MeasureBash = func(timeout time.Duration) func() {
 		start := time.Now()
 		toolTiming(ctx, active, call.ID, timeout, 0, true)
@@ -98,7 +116,11 @@ func executeTool(ctx context.Context, active *session.Turn, binding Binding, cal
 	if call.ArgumentsError != nil {
 		argumentsError = *call.ArgumentsError
 	}
-	return binding.Tools.Execute(ctx, inv, tools.Call{Name: call.Name, Arguments: call.Arguments, ArgumentsError: argumentsError})
+	result, err := binding.Tools.Execute(ctx, inv, tools.Call{Name: call.Name, Arguments: call.Arguments, ArgumentsError: argumentsError})
+	if diffWarning != "" && ctx.Err() == nil {
+		_ = active.Emit(ctx, "notice", fields{"level": "warning", "message": diffWarning})
+	}
+	return result, err
 }
 
 func toolTiming(ctx context.Context, active *session.Turn, id string, timeout, elapsed time.Duration, running bool) {
