@@ -125,23 +125,23 @@ func lockedDiagnostic(path string, file *os.File) error {
 }
 
 // Setup activation must use the session root covered by the startup locks.
-func lockDirectory(path string, locks *instanceLocks) (*os.File, error) {
+func (locks *instanceLocks) prepareSessions(path string) error {
 	if locks.sessionsPath == path {
 		if locks.sessionsInfo == nil {
 			if err := os.MkdirAll(path, 0o777); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if locks.sessionsInfo == nil || os.SameFile(locks.sessionsInfo, info) {
 			locks.sessionsInfo = info
-			return nil, nil
+			return nil
 		}
 	}
-	return nil, fmt.Errorf("session storage root changed after startup: %s", path)
+	return fmt.Errorf("session storage root changed after startup: %s", path)
 }
 
 func closeDirectory(file *os.File) error {

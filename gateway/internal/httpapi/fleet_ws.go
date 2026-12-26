@@ -3,17 +3,17 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/lpdink/wing-agent/gateway/internal/fleet"
 )
 
-// ServeFleetWebSocket dispatches Fleet upgrades on the raw response writer.
-func (s *Server) ServeFleetWebSocket(w http.ResponseWriter, r *http.Request, supervisor *fleet.Supervisor, originAllowed func(*http.Request) bool) bool {
+func (s *Server) serveFleetWebSocket(w http.ResponseWriter, r *http.Request) bool {
+	supervisor := s.options.Fleet
 	alias, suffix, matched := fleetPath(r.URL.Path)
 	if !strings.HasPrefix(r.URL.Path, "/m/") {
 		return false
@@ -36,7 +36,7 @@ func (s *Server) ServeFleetWebSocket(w http.ResponseWriter, r *http.Request, sup
 		WriteError(w, &Error{Status: 403})
 		return true
 	}
-	if !originAllowed(r) {
+	if !s.checkWebSocketOrigin(r) {
 		WriteError(w, &Error{Status: 403, Detail: "Origin forbidden"})
 		return true
 	}
@@ -57,7 +57,7 @@ func (s *Server) ServeFleetWebSocket(w http.ResponseWriter, r *http.Request, sup
 	// The remote gateway checks the original Host and Origin while TCP stays on the SSH loopback.
 	headers.Set("Host", r.Host)
 	dialer := websocket.Dialer{HandshakeTimeout: target.Timeout, Subprotocols: websocket.Subprotocols(r)}
-	upstream, response, err := dialer.DialContext(ctx, remote.String(), headers)
+	upstream, response, err := dialFleetWebSocket(ctx, dialer, remote.String(), headers)
 	if response != nil && response.Body != nil {
 		defer response.Body.Close()
 	}
@@ -90,6 +90,28 @@ func (s *Server) ServeFleetWebSocket(w http.ResponseWriter, r *http.Request, sup
 	client.SetReadLimit(HardFrameBytes)
 	relayFleetWebSocket(ctx, client, upstream)
 	return true
+}
+
+func dialFleetWebSocket(ctx context.Context, dialer websocket.Dialer, target string, headers http.Header) (*websocket.Conn, *http.Response, error) {
+	var network net.Dialer
+	var stop func() bool
+	dialer.NetDialContext = func(dialCtx context.Context, networkName, address string) (net.Conn, error) {
+		conn, err := network.DialContext(dialCtx, networkName, address)
+		if err == nil {
+			// Gorilla uses deadlines for the handshake. Cancellation also needs to wake its socket read.
+			stop = context.AfterFunc(ctx, func() { _ = conn.Close() })
+		}
+		return conn, err
+	}
+	conn, response, err := dialer.DialContext(ctx, target, headers)
+	if stop != nil {
+		stop()
+	}
+	if err == nil && ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, response, ctx.Err()
+	}
+	return conn, response, err
 }
 
 type fleetRelayEnd struct {

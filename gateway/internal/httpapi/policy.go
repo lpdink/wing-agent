@@ -65,15 +65,6 @@ func extractKey(r *http.Request, queryAllowed bool) string {
 	return ""
 }
 
-func httpQueryKeyAllowed(path string) bool {
-	if rest, proxied := strings.CutPrefix(path, "/m/"); proxied {
-		if alias, suffix, ok := strings.Cut(rest, "/"); ok && alias != "" {
-			path = "/" + suffix
-		}
-	}
-	return path == "/api/session/media" || path == "/api/workspace/read"
-}
-
 func queryLast(r *http.Request, name string) string {
 	values := ParseQuery(r.URL.RawQuery)[name]
 	if len(values) == 0 {
@@ -118,7 +109,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if path != "/api/health" {
-		key := extractKey(r, httpQueryKeyAllowed(path))
+		key := extractKey(r, path == "/api/session/media" || path == "/api/workspace/read" ||
+			s.options.Fleet != nil && fleetQueryKeyAllowed(path))
 		role, ok := p.authorize(key)
 		if !ok {
 			reason := "invalid_key"
@@ -135,7 +127,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	serveGzip(&s.router, w, r)
+	serveGzip(http.HandlerFunc(s.dispatchHTTP), w, r)
+}
+
+func (s *Server) dispatchHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.options.Fleet != nil && s.serveFleetHTTP(w, r) {
+		return
+	}
+	s.router.ServeHTTP(w, r)
 }
 
 func (s *Server) observeAuthRejection(reason string) {
