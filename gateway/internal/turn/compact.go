@@ -2,10 +2,13 @@ package turn
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
 )
 
 // CompactRequest is an authorized window and its execution binding. Session
@@ -23,6 +26,10 @@ type CompactResult struct {
 	Text     string
 	Usage    *conversation.Usage
 	Duration time.Duration
+	// Generation and OutputFormat describe the provider call. The session owns
+	// the separate disposition of the generated work.
+	Generation   string
+	OutputFormat string
 }
 
 // Summarize executes one non-streaming compaction call. A successful response
@@ -38,23 +45,57 @@ func (r *Runner) Summarize(ctx context.Context, request CompactRequest) (Compact
 		}
 	})
 	result := CompactResult{Usage: upstream.Usage, Duration: time.Since(started)}
-	if err != nil {
+	if upstream.Final {
+		message := conversation.Message{Role: conversation.RoleAssistant, Blocks: upstream.Blocks}
+		result.Text = message.Text()
+		result.OutputFormat = compactOutputFormat(result.Text, upstream.ToolAttempted || len(message.ToolCalls()) > 0)
+	}
+	switch {
+	case ctx.Err() != nil:
+		result.Generation = "cancelled"
+		return result, ctx.Err()
+	case err != nil:
+		result.Generation = "provider_error"
 		return result, err
+	case !upstream.Final:
+		result.Generation = "no_response"
+		return result, compactGenerationError{}
+	case result.OutputFormat == "missing_tags":
+		result.Generation = "missing_tags"
+		return result, compactGenerationError{}
 	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if !upstream.Final {
-		return result, errNoFinal
-	}
-	message := conversation.Message{Role: conversation.RoleAssistant, Blocks: upstream.Blocks}
-	result.Text = message.Text()
-	// Account for the Provider response even if the session rejects its
-	// summary. The cache ledger records only valid summaries.
-	if r.deps.ObserveCache != nil && result.Usage != nil && len(upstream.CacheSegments) != 0 {
-		if _, err := request.Work.Render(result.Text); err == nil {
-			r.observeCache(ctx, request.SessionID, "compact", binding, result.Usage, upstream.CacheSegments)
-		}
+	result.Generation = "generated"
+	if result.Usage != nil && len(upstream.CacheSegments) != 0 {
+		r.observeCache(ctx, request.SessionID, "compact", binding, result.Usage, upstream.CacheSegments)
 	}
 	return result, ctx.Err()
+}
+
+type compactGenerationError struct{}
+
+func (compactGenerationError) Error() string { return "can't extract summary" }
+func (compactGenerationError) Unwrap() error { return session.ErrInvalidInput }
+
+var compactTag = regexp.MustCompile(`</?(?:summary|last-user-message|read-files|modified-files)(?:[\t\n\f\r ][^<>]*)?/?>`)
+var stripCompactTags = strings.NewReplacer(
+	"<summary>", "", "</summary>", "", "<last-user-message>", "", "</last-user-message>", "",
+	"<read-files>", "", "</read-files>", "", "<modified-files>", "", "</modified-files>", "",
+)
+
+func compactOutputFormat(text string, toolAttempted bool) string {
+	text = strings.TrimSpace(text)
+	prefix, rest, opened := strings.Cut(text, "<summary>")
+	body, suffix, closed := strings.Cut(rest, "</summary>")
+	switch {
+	case !opened || !closed:
+		return "missing_tags"
+	case strings.TrimSpace(stripCompactTags.Replace(body)) == "":
+		return "empty_summary"
+	case toolAttempted:
+		return "tool_attempted"
+	case prefix != "" || suffix != "" || compactTag.MatchString(body):
+		return "noncanonical"
+	default:
+		return "valid"
+	}
 }

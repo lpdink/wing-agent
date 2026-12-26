@@ -84,6 +84,8 @@ func (e *TimeoutError) Error() string {
 
 func (e *TimeoutError) Timeout() bool { return true }
 
+func (e *TimeoutError) Unwrap() error { return context.DeadlineExceeded }
+
 // ErrorClass maps provider failures to the LLM telemetry vocabulary.
 func ErrorClass(err error) string {
 	var timeout *TimeoutError
@@ -116,6 +118,10 @@ func ErrorClass(err error) string {
 }
 
 func stopTimeout(cancel context.CancelCauseFunc, timeout time.Duration, class string) func() {
+	if timeout <= 0 {
+		cancel(&TimeoutError{Class: class, Duration: timeout})
+		return func() {}
+	}
 	finished := make(chan struct{})
 	timer := time.AfterFunc(timeout, func() {
 		cancel(&TimeoutError{Class: class, Duration: timeout})
@@ -197,6 +203,9 @@ func (m *Min) exchange(ctx context.Context, call Call, request PreparedRequest, 
 		}
 		frame, err := acc.nonStreaming(body, time.Since(started))
 		if err == nil {
+			if frame.emptyPayload {
+				m.logEmptyPayload(ctx, requestID, body)
+			}
 			emit(frame)
 		}
 		return err
@@ -224,6 +233,9 @@ func (m *Min) exchange(ctx context.Context, call Call, request PreparedRequest, 
 			return err
 		}
 		if frame != nil {
+			if frame.droppedTool != nil {
+				m.config.Logger.WarnContext(ctx, "dropping tool_use block without an id", "name", *frame.droppedTool, "request_id", requestID)
+			}
 			emit(*frame)
 			if frame.Blocks != nil {
 				m.drainTerminalBody(cancel, reader.reader)
@@ -231,6 +243,13 @@ func (m *Min) exchange(ctx context.Context, call Call, request PreparedRequest, 
 			}
 		}
 	}
+}
+
+func (m *Min) logEmptyPayload(ctx context.Context, requestID string, body []byte) {
+	var payload struct{ Error json.RawMessage }
+	_ = json.Unmarshal(body, &payload)
+	m.config.Logger.WarnContext(ctx, "provider response carries no completion", "provider", m.config.Name,
+		"protocol", m.config.Protocol, "request_id", requestID, "error", fmt.Sprintf("%.200s", payload.Error))
 }
 
 // An authoritative response is already published. Drain ordinary HTTP tails

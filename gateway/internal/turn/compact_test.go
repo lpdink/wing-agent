@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
 )
 
 func TestSummaryUsesSameModelBindingAndTextOnlyWindow(t *testing.T) {
@@ -79,7 +81,7 @@ func TestSummaryUsesSameModelBindingAndTextOnlyWindow(t *testing.T) {
 	}
 }
 
-func TestMalformedSummaryRetainsUsageForSessionValidation(t *testing.T) {
+func TestMalformedSummaryRetainsUsageForMetrics(t *testing.T) {
 	usage := conversation.Usage{PromptTokens: 1<<53 + 1, CompletionTokens: 4}
 	response := provider.Result{Final: true, Usage: &usage,
 		Blocks:        []conversation.Block{{Type: conversation.BlockText, Text: "missing summary tags"}},
@@ -95,7 +97,27 @@ func TestMalformedSummaryRetainsUsageForSessionValidation(t *testing.T) {
 		},
 	})
 	got, err := runner.Summarize(t.Context(), CompactRequest{})
-	if err != nil || got.Text != "missing summary tags" || got.Usage != &usage {
+	if !errors.Is(err, session.ErrInvalidInput) || got.Text != "missing summary tags" || got.Usage != &usage ||
+		got.Generation != "missing_tags" || got.OutputFormat != "missing_tags" {
 		t.Fatalf("session must receive the failed summary and its cost: %+v (%v)", got, err)
+	}
+}
+
+func TestCompactGenerationFormats(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		tool bool
+		want string
+	}{
+		{"  <summary>body</summary>\n", false, "valid"},
+		{"no tags", true, "missing_tags"},
+		{"<summary><modified-files></modified-files></summary>", true, "empty_summary"},
+		{"<summary>copy<read-files /></summary>", true, "tool_attempted"},
+		{"<summary>copy<read-files /></summary>", false, "noncanonical"},
+		{"<summary>first</summary><summary>second</summary>", false, "noncanonical"},
+	} {
+		if got := compactOutputFormat(tc.text, tc.tool); got != tc.want {
+			t.Errorf("compactOutputFormat(%q, %t) = %q, want %q", tc.text, tc.tool, got, tc.want)
+		}
 	}
 }

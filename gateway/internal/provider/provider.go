@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,9 +46,13 @@ type Config struct {
 	ExtraBody         json.RawMessage
 	ImageDelivery     ImageDelivery
 	ImageMaxBytes     *int64
+	Logger            *slog.Logger
 	// OnResponse observes each successful response before its body is read.
 	// It runs synchronously with the request context and its streaming flag.
 	OnResponse func(context.Context, Protocol, bool)
+
+	// Timing defaults were supplied before applying the effective settings.
+	timeoutsResolved bool
 }
 
 const DefaultHTTPConnections = 100
@@ -58,7 +63,7 @@ func DefaultConfig() Config {
 		Protocol: OpenAI, UserAgentPreset: "qwen-code", AnthropicVersion: "2023-06-01",
 		TimeoutFirstChunk: 300 * time.Second, TimeoutTotal: 600 * time.Second,
 		StreamIdleTimeout: 120 * time.Second, MaxConnections: 2000,
-		MaxRetries: 10, MaxRetryDelay: 180 * time.Second, MaxTokens: 128000,
+		MaxRetries: 10, MaxRetryDelay: 180 * time.Second, MaxTokens: 128000, timeoutsResolved: true,
 	}
 }
 
@@ -98,10 +103,13 @@ type Frame struct {
 	Thinking      string
 	ToolDeltas    []ToolDelta
 	ToolCalls     []conversation.Block
+	ToolAttempted bool
 	Blocks        []conversation.Block
 	Usage         *conversation.Usage
 	CacheSegments []CacheSegment
 	Retry         *Retry
+	emptyPayload  bool
+	droppedTool   *string
 }
 
 // Result snapshots the most recent attempt, even when Generate is interrupted.
@@ -112,6 +120,7 @@ type Result struct {
 	Final         bool
 	Pending       []PendingTool
 	Unfinished    int
+	ToolAttempted bool
 	Usage         *conversation.Usage
 	StopReason    *string
 	CacheSegments []CacheSegment
@@ -153,13 +162,16 @@ func New(config Config) (*Min, error) {
 	if config.MaxConnections == 0 {
 		config.MaxConnections = defaults.MaxConnections
 	}
+	if config.Logger == nil {
+		config.Logger = slog.Default()
+	}
 	if config.MaxTokens == 0 {
 		config.MaxTokens = defaults.MaxTokens
 	}
-	if config.TimeoutFirstChunk == 0 {
+	if config.TimeoutFirstChunk == 0 && !config.timeoutsResolved {
 		config.TimeoutFirstChunk = defaults.TimeoutFirstChunk
 	}
-	if config.TimeoutTotal == 0 {
+	if config.TimeoutTotal == 0 && !config.timeoutsResolved {
 		config.TimeoutTotal = defaults.TimeoutTotal
 	}
 	if config.StreamIdleTimeout == 0 {

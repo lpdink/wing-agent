@@ -100,7 +100,7 @@ func (s *attemptState) anthropicEvent(event string, data []byte) *Frame {
 			Block anthropicBlockData `json:"content_block"`
 		}
 		if json.Unmarshal(data, &payload) == nil {
-			s.anthropicStart(payload.Index, payload.Block)
+			return s.anthropicStart(payload.Index, payload.Block)
 		}
 	case "content_block_delta":
 		var payload struct {
@@ -139,12 +139,12 @@ func (s *attemptState) anthropicEvent(event string, data []byte) *Frame {
 		}
 	case "message_stop":
 		s.final = s.anthropicBlocks()
-		return &Frame{Blocks: s.final, Usage: s.streamUsage(s.anthroUsage.counts())}
+		return &Frame{Blocks: s.final, Usage: s.streamUsage(s.anthroUsage.counts()), ToolAttempted: s.toolAttempted}
 	}
 	return nil
 }
 
-func (s *attemptState) anthropicStart(index int, raw anthropicBlockData) {
+func (s *attemptState) anthropicStart(index int, raw anthropicBlockData) *Frame {
 	block := &anthropicBlock{}
 	switch raw.Type {
 	case "text":
@@ -154,14 +154,25 @@ func (s *attemptState) anthropicStart(index int, raw anthropicBlockData) {
 	case "redacted_thinking":
 		block.block = conversation.Block{Type: conversation.BlockThinking, Redacted: true, Signature: &raw.Data}
 		s.tick()
+	case "server_tool_use":
+		s.toolAttempted = true
+		return nil
 	case "tool_use":
+		s.toolAttempted = true
+		if raw.ID == "" {
+			return &Frame{ToolAttempted: true, droppedTool: &raw.Name}
+		}
 		block.block = finalizedTool(raw.ID, raw.Name, "")
 		s.pending[index] = &pendingCall{id: raw.ID, name: raw.Name}
 		s.tick()
 	default:
-		return
+		return nil
 	}
 	s.indexed[index] = block
+	if raw.Type == "tool_use" || raw.Type == "redacted_thinking" {
+		return &Frame{ToolAttempted: raw.Type == "tool_use"}
+	}
+	return nil
 }
 
 type anthropicDelta struct {
@@ -169,7 +180,7 @@ type anthropicDelta struct {
 	Text        string
 	Thinking    string
 	Signature   string
-	PartialJSON string `json:"partial_json"`
+	PartialJSON argumentText `json:"partial_json"`
 }
 
 func (s *attemptState) anthropicDelta(index int, delta anthropicDelta) *Frame {
@@ -193,16 +204,18 @@ func (s *attemptState) anthropicDelta(index int, delta anthropicDelta) *Frame {
 		}
 		frame.Thinking = delta.Thinking
 	case "signature_delta":
-		if block != nil && block.block.Type == conversation.BlockThinking && !block.block.Redacted {
+		if delta.Signature != "" && block != nil && block.block.Type == conversation.BlockThinking && !block.block.Redacted {
 			block.signature.WriteString(delta.Signature)
+			return frame
 		}
 		return nil
 	case "input_json_delta":
+		s.toolAttempted = true
 		call := s.pending[index]
 		if call == nil {
 			return nil
 		}
-		call.args.WriteString(delta.PartialJSON)
+		call.appendArgs(delta.PartialJSON)
 		if call.id == "" || call.emitted == call.args.Len() {
 			return nil
 		}
@@ -220,7 +233,7 @@ func (s *attemptState) anthropicStop(index int) *Frame {
 	if call == nil || call.id == "" {
 		return nil
 	}
-	tool := finalizedTool(call.id, call.name, call.args.String())
+	tool := call.finalize()
 	if block := s.indexed[index]; block != nil && block.block.Type == conversation.BlockToolUse {
 		block.block = tool
 	}
@@ -251,8 +264,16 @@ func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Fr
 		case "redacted_thinking":
 			block = conversation.Block{Type: conversation.BlockThinking, Redacted: true, Signature: &raw.Data}
 		case "tool_use":
-			block = finalizedTool(raw.ID, raw.Name, string(raw.Input))
+			s.toolAttempted = true
+			input := string(raw.Input)
+			if input == "null" {
+				input = ""
+			}
+			block = finalizedTool(raw.ID, raw.Name, input)
 			tools = append(tools, block)
+		case "server_tool_use":
+			s.toolAttempted = true
+			continue
 		default:
 			continue
 		}
@@ -263,5 +284,8 @@ func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Fr
 	s.stopReason = response.StopReason
 	prompt, completion, cached := response.Usage.counts()
 	usage := s.makeUsage(prompt, completion, cached, elapsed, elapsed)
-	return s.publish(Frame{Text: text.String(), Thinking: thinking.String(), ToolCalls: tools, Blocks: s.final, Usage: usage}), nil
+	return s.publish(Frame{
+		Text: text.String(), Thinking: thinking.String(), ToolCalls: tools, Blocks: s.final, Usage: usage,
+		ToolAttempted: s.toolAttempted, emptyPayload: len(response.Content) == 0,
+	}), nil
 }

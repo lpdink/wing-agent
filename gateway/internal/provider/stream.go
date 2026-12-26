@@ -20,31 +20,33 @@ type Accumulator struct {
 }
 
 type attemptState struct {
-	attempt     int
-	protocol    Protocol
-	model       string
-	requestID   string
-	segments    []CacheSegment
-	started     time.Time
-	headerTime  time.Duration
-	firstToken  time.Time
-	usage       *conversation.Usage
-	stopReason  *string
-	final       []conversation.Block
-	text        strings.Builder
-	thinking    strings.Builder
-	tools       []conversation.Block
-	indexed     map[int]*anthropicBlock
-	pending     map[int]*pendingCall
-	toolOrder   []int
-	anthroUsage anthropicUsage
+	attempt       int
+	protocol      Protocol
+	model         string
+	requestID     string
+	segments      []CacheSegment
+	started       time.Time
+	headerTime    time.Duration
+	firstToken    time.Time
+	usage         *conversation.Usage
+	stopReason    *string
+	final         []conversation.Block
+	text          strings.Builder
+	thinking      strings.Builder
+	tools         []conversation.Block
+	indexed       map[int]*anthropicBlock
+	pending       map[int]*pendingCall
+	toolOrder     []int
+	toolAttempted bool
+	anthroUsage   anthropicUsage
 }
 
 type pendingCall struct {
-	id      string
-	name    string
-	args    strings.Builder
-	emitted int
+	id          string
+	name        string
+	args        strings.Builder
+	emitted     int
+	invalidUTF8 bool
 }
 
 func (c *pendingCall) delta(final bool) ToolDelta {
@@ -89,7 +91,7 @@ func (a *Accumulator) Snapshot() Result {
 	}
 	result := Result{
 		Attempt: s.attempt, Blocks: cloneBlocks(blocks), Final: s.final != nil,
-		Unfinished: len(s.pending), Usage: cloneUsage(s.usage), StopReason: copyPointer(s.stopReason),
+		Unfinished: len(s.pending), ToolAttempted: s.toolAttempted, Usage: cloneUsage(s.usage), StopReason: copyPointer(s.stopReason),
 		CacheSegments: cloneSegments(s.segments),
 	}
 	for _, index := range slices.Sorted(maps.Keys(s.pending)) {
@@ -136,6 +138,7 @@ func decodeRate(count int64, elapsed time.Duration) float64 {
 
 func (s *attemptState) publish(frame Frame) Frame {
 	frame.Attempt = s.attempt
+	s.toolAttempted = s.toolAttempted || frame.ToolAttempted
 	if frame.Usage != nil {
 		if frame.Usage.HasTokenCounts() || s.usage == nil || !s.usage.HasTokenCounts() {
 			s.usage = frame.Usage
@@ -225,6 +228,9 @@ func (a *Accumulator) finishOpenAI() Frame {
 func (a *Accumulator) nonStreaming(body []byte, elapsed time.Duration) (Frame, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !strings.HasPrefix(strings.TrimSpace(string(body)), "{") {
+		return Frame{}, fmt.Errorf("provider response must be a JSON object")
+	}
 	if a.state.protocol == Anthropic {
 		return a.state.anthropicResponse(body, elapsed)
 	}
@@ -248,6 +254,10 @@ func parseToolInput(raw string) (json.RawMessage, *string) {
 		return json.RawMessage(`{}`), &message
 	}
 	if trimmed[0] == '{' {
+		if !validToolUnicode([]byte(trimmed)) {
+			message := toolUnicodeError
+			return json.RawMessage(`{}`), &message
+		}
 		return json.RawMessage(trimmed), nil
 	}
 	var kind string

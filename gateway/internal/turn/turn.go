@@ -60,6 +60,8 @@ type Dependencies struct {
 	PublishStream func(context.Context, *session.Turn, StreamUpdate) error
 	ObserveCache  func(context.Context, CacheCall) CacheAttribution
 	ObserveRetry  func(context.Context, provider.Retry)
+	// MainCallCommitted reports an authoritative completion with a settled tool batch.
+	MainCallCommitted func(context.Context, *session.Turn)
 }
 
 // StreamUpdate identifies the exact snapshot cut associated with these live
@@ -107,7 +109,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			result.Subtype = "error_max_turns"
 			return maxTurnsError(*limit)
 		}
-		message, err := r.generate(ctx, active, binding, result)
+		message, confirmed, err := r.generate(ctx, active, binding, result)
 		if err != nil {
 			return err
 		}
@@ -136,6 +138,9 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			}
 			return err
 		}
+		if r.deps.MainCallCommitted != nil && confirmed && toolResultsMatch(calls, toolsOut) {
+			r.deps.MainCallCommitted(ctx, active)
+		}
 		if len(calls) != 0 {
 			binding, err = r.deps.Resolve(ctx, active)
 			if err != nil {
@@ -155,6 +160,23 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			return nil
 		}
 	}
+}
+
+func toolResultsMatch(calls []conversation.ToolCall, results []conversation.Message) bool {
+	if len(calls) != len(results) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(calls))
+	for i, call := range calls {
+		if call.ID == "" || results[i].ToolCallID != call.ID {
+			return false
+		}
+		if _, duplicate := seen[call.ID]; duplicate {
+			return false
+		}
+		seen[call.ID] = struct{}{}
+	}
+	return true
 }
 
 func (binding Binding) call(id string, messages []conversation.Message, stream bool) provider.Call {
