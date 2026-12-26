@@ -117,17 +117,18 @@ async def test_named_empty_session_stays_visible_after_removing_its_last_tag(
         assert row["status"] == "inactive"
 
 
-async def test_file_claim_alias_adopts_the_existing_memory_session(
-    probe: Probe,
-) -> None:
+async def test_file_claim_respects_memory_session_aliasing(probe: Probe) -> None:
     probe.register(SOURCE_MODEL, Turn.of(text="in memory"))
     driver = probe.driver_required
     http = driver.http
     sid = "Memory-Alias"
-    probe.env.session_dir(sid).mkdir()
+    session_dir = probe.env.session_dir(sid)
+    session_dir.mkdir()
     alias = sid.lower()
-    if not probe.env.session_dir(alias).is_dir():
-        pytest.skip("requires a case-insensitive filesystem")
+    alias_dir = probe.env.session_dir(alias)
+    aliases = alias_dir.is_dir()
+    if aliases:
+        assert alias_dir.samefile(session_dir)
     created = await http.request(
         "POST",
         "/api/session/create",
@@ -139,25 +140,44 @@ async def test_file_claim_alias_adopts_the_existing_memory_session(
             "agent": {"model_id": SOURCE_MODEL},
         },
     )
+    assert created["session_id"] == sid
     assert created["backend"] == "memory"
     session = await driver.attach(sid)
     assert (await session.chat("original title")).data["result"] == "in memory"
     before = (await session.get())["messages"]
-    adopted = await http.request(
+    claimed = await http.request(
         "POST",
         "/api/session/create",
         body={
             "session_id": alias,
             "backend": "file",
-            "parent_session_id": "ignored-parent",
+            "parent_session_id": "file-parent",
             "tags": ["adopted"],
         },
     )
-    assert adopted["session_id"] == sid
-    assert adopted["backend"] == "memory"
-    assert adopted["parent_session_id"] == "memory-parent"
-    row = require_session_row(await http.list_sessions(), sid)
+    listing = await http.list_sessions()
+    row = require_session_row(listing, sid)
     assert row["name"] == "original title"
-    assert row["tags"] == ["memory-tag", "adopted"]
+    if aliases:
+        assert claimed["session_id"] == sid
+        assert claimed["backend"] == "memory"
+        assert claimed["parent_session_id"] == "memory-parent"
+        assert row["tags"] == ["memory-tag", "adopted"]
+        assert [entry["id"] for entry in listing["sessions"]] == [sid]
+    else:
+        assert claimed["session_id"] == alias
+        assert claimed["backend"] == "file"
+        assert claimed["parent_session_id"] == "file-parent"
+        assert row["tags"] == ["memory-tag"]
+        assert not alias_dir.samefile(session_dir)
+        assert require_session_row(listing, alias)["tags"] == ["adopted"]
+        metadata = probe.history(alias).metadata()
+        assert metadata is not None
+        assert metadata["parent_session_id"] == "file-parent"
+        assert metadata["tags"] == ["adopted"]
+        assert not probe.history(alias).path.exists()
+        separate = await driver.attach(alias)
+        assert (await separate.watch.expect("sync_session")).data["messages"] == []
     assert (await session.get())["messages"] == before
     assert probe.history(sid).metadata() is None
+    assert probe.requests.count() == 1

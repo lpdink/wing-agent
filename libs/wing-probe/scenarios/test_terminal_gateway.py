@@ -181,7 +181,10 @@ async def test_terminal_replays_to_replacement_viewer_and_reports_exit(
                     b"history-line-5098\r\nhistory-line-5099\r\n" + session_line
                     in replay
                 )
-                await first.wait_closed()
+                # Drain pending PTY output so flow control can deliver the close frame.
+                with pytest.raises(ConnectionClosedError):
+                    while True:
+                        await first.recv()
                 assert (first.close_code, first.close_reason) == (4009, "superseded")
 
                 await second.send("not JSON")

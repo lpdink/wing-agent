@@ -1,5 +1,5 @@
 #!/bin/bash
-# pre-commit 只做格式门禁（等价于 CI 的 ruff format --check + cargo fmt --check）。
+# pre-commit 只做格式门禁（等价于 CI 的 ruff format --check + cargo fmt --check + gofmt）。
 # 单测 / lint / 类型检查不在这里跑：提交路径要保持秒级，完整验证交给 make check 与 CI。
 set -e
 

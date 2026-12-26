@@ -40,17 +40,17 @@ install:
 	cargo install --path crates/wing --locked
 	@echo "installed: wing-gateway=$$(command -v wing-gateway || echo MISSING-on-PATH) wing=$$(command -v wing || echo MISSING-on-PATH)"
 
-# ── 统一入口（Python + Rust）─────────────────────────────────
+# ── 统一入口（Python + Rust + Go）─────────────────────────────────
 
 # 职责划分：`check` 只跑静态检查、`test` 只跑测试 —— 两者不重合，可以放心连跑
 # （同一件事不会被跑两遍；组清单见 scripts/collect_output.sh）。
 check:
 	bash scripts/collect_output.sh check
 
-fmt: fmt-python fmt-rust
+fmt: fmt-python fmt-rust fmt-go
 
-# 与 CI 的格式门禁等价（Ruff format check + cargo fmt --check），供 pre-commit 快速拦截
-fmt-check: fmt-check-python fmt-check-rust
+# 与 CI 的格式门禁等价（Ruff format check + cargo fmt --check + gofmt），供 pre-commit 快速拦截
+fmt-check: fmt-check-python fmt-check-rust fmt-check-go
 
 # 只跑测试，不做静态检查（与 `check` 不重合）。
 test:
@@ -61,16 +61,15 @@ test:
 gateway:
 	uv run wing-gateway
 
-# 单测并行度：独占时 min(8, 核数)，与另外两组同时跑时降到约 1/3 核数。
+# 单独运行 Python 单测时默认使用 min(8, 核数) 个 worker。
 # `--dist loadfile` 把**整文件**派给一个 worker，所以墙钟 ≈ max(总工作量 / n, 最长
 # 单文件)：12 核本机实测全套 ≈14s 工作量、最长单文件 ≈2s——n=8 已贴到「最长单文件」
 # 那条下界，再加 worker 只多付每进程的启动与导入开销。xdist 每个 worker 是独立进程，
 # 只看本文件内的状态；跨文件的时序耦合由 `--dist loadfile` 挡掉。
 #
-# `WING_TEST_BUDGET_PYTEST`（数值）由 `scripts/collect_output.sh` 在三组并行时导出：
-# 三组各自按"我独占整机"来配并行度时，机器被压到两倍以上超订，**每一组都变慢**；
-# 份额的算法与实测都在那一处（全仓唯一），这里只消费。不导出时按独占算——单独跑
-# 一组的人仍然拿满。
+# `make test` 默认四组并行。Python、Rust、Go 单测各取一份 CPU 预算，
+# Python 和 Go probe 共用一组，依次运行，worker 数由 PROBE_WORKERS 控制。
+# `scripts/collect_output.sh` 计算预算，Make 读取 WING_TEST_BUDGET_PYTEST 设置单测并行度。
 PYTEST_WORKERS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); if [ -n "$(WING_TEST_SERIAL)" ] && [ "$(WING_TEST_SERIAL)" != "0" ]; then echo 1; elif [ -n "$(WING_TEST_BUDGET_PYTEST)" ]; then echo $(WING_TEST_BUDGET_PYTEST); elif [ "$$n" -gt 8 ]; then echo 8; else echo $$n; fi)
 PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PYTEST_WORKERS))
 
@@ -113,6 +112,8 @@ PROBE_WORKER_ARGS = $(if $(filter 1,$(PROBE_WORKERS)),,--dist loadfile -n $(PROB
 PROBE_PYTEST_ARGS = libs/wing-probe/ --timeout=120 $(PROBE_WORKER_ARGS)
 PROBE_WING_TARGET := $(CURDIR)/target
 PROBE_WING_BIN := $(PROBE_WING_TARGET)/debug/wing
+# 即使调用方导出了试用中的 Go 二进制路径，全量 Python 场景及其覆盖率仍使用本树的网关。
+PYTHON_PROBE_ENV = WING_BIN="$(PROBE_WING_BIN)" WING_GATEWAY_BIN="$(CURDIR)/.venv/bin/wing-gateway"
 
 .PHONY: build-probe-wing
 build-probe-wing:
@@ -122,19 +123,20 @@ build-probe-wing:
 test-probe test-probe-cov test-probe-cov-html: build-probe-wing
 
 test-probe:
-	WING_BIN="$(PROBE_WING_BIN)" uv run pytest $(PROBE_PYTEST_ARGS)
+	@echo '[wing-probe] Python'
+	$(PYTHON_PROBE_ENV) uv run pytest $(PROBE_PYTEST_ARGS)
 
 # 集成覆盖率：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
 # 数据独立于单测覆盖率。采集链路见
 # scripts/ci/probe_coverage.py：引导脚本 + 刷盘信号 + combine → coverage-probe.json。
 # 场景红的 run 也照样导出（覆盖率最需要看的正是"红在哪"）。
 test-probe-cov:
-	WING_BIN="$(PROBE_WING_BIN)" uv run python scripts/ci/probe_coverage.py \
+	$(PYTHON_PROBE_ENV) uv run python scripts/ci/probe_coverage.py \
 		--out-json coverage-probe.json $(PROBE_PYTEST_ARGS)
 
 # 同上的 HTML 报告（本地排查用：哪个网关路径没被场景碰到）→ target/coverage-probe/
 test-probe-cov-html:
-	WING_BIN="$(PROBE_WING_BIN)" uv run python scripts/ci/probe_coverage.py \
+	$(PYTHON_PROBE_ENV) uv run python scripts/ci/probe_coverage.py \
 		--out-json coverage-probe.json --html target/coverage-probe $(PROBE_PYTEST_ARGS)
 
 # 注释块门禁（`scripts/ci/comment_budget.py`）挂在 check-python 里：脚本纯 stdlib（用 python3 直跑，
@@ -196,8 +198,8 @@ fmt-check-rust:
 	cargo fmt --check
 
 # ── 增量（patch）覆盖率门禁 ──────────────────────────────────────
-# PR 的**改动行**必须有测试覆盖（行级：Python 语句行 / Rust 行）。门禁在 CI 的
-# python-check / rust-check 两个 job 里跑 patch-cov-python-json / patch-cov-rust；
+# Python、Rust、Go 分别在各自的 CI job 判定 PR 增量覆盖率。
+# Python 和 Rust 另有 PR 评论，Go 的 profile 和判定 JSON 由 CI 单独归档。
 # 阈值与基线在此声明，被门禁与 PR 评论共同读取（scripts/ci/*.py 按变量名解析）。
 #
 # 依据（2026-10）：总量行级 ~92%（Rust）/ 合并语句+分支 96%（Python），增量门禁
@@ -205,10 +207,10 @@ fmt-check-rust:
 # 整块新代码裸奔。总量覆盖率不再做门禁，只进 PR 评论做参考。
 #
 # `?=` 允许本地/CI 用环境变量覆盖：CI 传 PATCH_BASE=origin/<目标分支> 与目标分支
-# 的 merge-base 对齐；本地默认 origin/develop（先提交再判——diff 只看提交，不看
+# 的 merge-base 对齐；本地默认 origin/develop-v2（先提交再判——diff 只看提交，不看
 # 工作区）。演练门禁失败：PATCH_COV_MIN=99 make patch-cov-python。
 PATCH_COV_MIN ?= 90.0
-PATCH_BASE ?= origin/develop
+PATCH_BASE ?= origin/develop-v2
 
 # Python CI 复用本次导出的 JSON，本地入口先由 .coverage 导出。
 export-cov-python:
@@ -243,7 +245,7 @@ patch-cov-rust:
 # 单测一个套件里。脚本复用 `--no-run` 的产物自己铺开：套件的 libtest 线程数 = 它的
 # 用例份额 × 核数（下界 2），同时在跑的二进制数 = 核数，最长先跑，doctests 与池子并行。
 # RUST_TEST_ARGS 覆盖"本池子认为自己独占几个核"（`--cores <N>`），排查并发干扰时用
-# （或三组一起退化成串行：WING_TEST_SERIAL=1）。规则的离线自检：
+# （用 `WING_TEST_SERIAL=1 make test` 让四组依次运行）。规则的离线自检：
 # `uv run python scripts/test_rust_parallel.py --selftest`。
 #
 # 插桩构建会额外产出一整套 target/llvm-cov-target，并且与普通构建的产物互不通用
@@ -278,13 +280,18 @@ test-rust-html:
 
 # ── 可选 Go Gateway ─────────────────────────────────────────────
 
-.PHONY: build-go fmt-check-go check-go test-go test-go-race \
+.PHONY: build-go fmt-go fmt-check-go check-go require-go-test-deps \
+        test-go test-go-cov patch-cov-go test-go-race bench-go \
         test-probe-go test-probe-go-full test-probe-python-contract
 
 GO ?= go
 GOFMT ?= gofmt
 STATICCHECK_VERSION := v0.8.2
+# go -C 改变工作目录。命令行传入的相对路径也按仓库根解析，保留目录名里的空格。
 GO_OUT := $(CURDIR)/target/go
+ifeq ($(filter /%,$(firstword $(GO_OUT))),)
+override GO_OUT := $(CURDIR)/$(GO_OUT)
+endif
 GO_GATEWAY := $(GO_OUT)/wing-gateway
 GO_GATEWAY_VERSION ?= $(shell git describe --tags --always)
 GO_GATEWAY_COMMIT ?= $(shell git rev-parse HEAD | cut -c1-7)
@@ -295,22 +302,67 @@ build-go:
 	CGO_ENABLED=0 $(GO) -C gateway build -mod=readonly -trimpath $(GO_GATEWAY_LDFLAGS) \
 		-o "$(GO_GATEWAY)" ./cmd/wing-gateway
 
+fmt-go:
+	$(GOFMT) -w gateway
+
 fmt-check-go:
 	@files=$$($(GOFMT) -l gateway) || exit $$?; \
 	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
 
 check-go: fmt-check-go
+	$(GO) -C gateway mod tidy -diff
 	$(GO) -C gateway mod verify
 	$(GO) -C gateway vet -mod=readonly ./...
 	$(GO) -C gateway run honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION) ./...
 
 GO_TEST_ARGS ?=
+GO_TEST_PACKAGES ?= ./...
+WING_TEST_PYTHON ?= $(CURDIR)/.venv/bin/python
+GO_TEST = WING_TEST_PYTHON="$(WING_TEST_PYTHON)" $(GO) -C gateway test -mod=readonly
+
+# 两项对照测试缺依赖会跳过，先让缺失在本地和 CI 都可见。
+require-go-test-deps:
+	@command -v rg >/dev/null || { echo "Go tests require ripgrep (rg)" >&2; exit 1; }
+	@"$(WING_TEST_PYTHON)" -c 'import sys; sys.exit(sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12))' || \
+		{ echo "Set WING_TEST_PYTHON to the absolute path of CPython 3.12" >&2; exit 1; }
+
+test-go test-go-cov test-go-race: require-go-test-deps
 
 test-go:
-	$(GO) -C gateway test -mod=readonly ./... $(GO_TEST_ARGS)
+	$(GO_TEST) $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
 
 test-go-race:
-	$(GO) -C gateway test -mod=readonly -race ./... $(GO_TEST_ARGS)
+	CGO_ENABLED=1 $(GO_TEST) -race $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
+
+GO_COVER_PROFILE = $(GO_OUT)/coverage-go.out
+test-go-cov:
+	mkdir -p "$(GO_OUT)"
+	$(GO_TEST) -coverprofile="$(GO_COVER_PROFILE)" $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
+
+patch-cov-go:
+	python3 scripts/ci/patch_coverage.py --lang go \
+		--coverage "$(GO_COVER_PROFILE)" --base "$(PATCH_BASE)" \
+		--min "$(PATCH_COV_MIN)" --out-json "$(GO_OUT)/patch-go.json"
+
+# 例如 make bench-go GO_BENCH=Session GO_BENCH_COUNT=10 GO_OUT=/tmp/before
+GO_BENCH ?= .
+GO_BENCH_COUNT ?= 5
+# 命令行赋值默认递归展开。原样导出正则，避免 Make 把 $/、$| 等当作变量。
+override GO_BENCH := $(value GO_BENCH)
+export GO_BENCH GO_BENCH_COUNT
+bench-go:
+	mkdir -p "$(GO_OUT)"
+	@set -e; { \
+		git rev-parse HEAD; git describe --always --dirty; $(GO) -C gateway version; \
+		shasum -a 256 "$$($(GO) -C gateway env GOROOT)/bin/go" "$$($(GO) -C gateway env GOTOOLDIR)/compile"; \
+		printf 'packages=%s bench=%s count=%s GOMAXPROCS=%s\n' "$(GO_TEST_PACKAGES)" "$$GO_BENCH" "$$GO_BENCH_COUNT" "$$GOMAXPROCS"; \
+	} > "$(GO_OUT)/bench-go-meta.txt"
+	@out="$(GO_OUT)/bench-go.txt"; \
+	$(GO) -C gateway test -mod=readonly -run '^$$' -bench "$$GO_BENCH" -benchmem -count "$$GO_BENCH_COUNT" \
+		$(GO_TEST_PACKAGES) > "$$out" 2>&1 || { cat "$$out"; exit 1; }; \
+	cat "$$out"; \
+	grep -Eq '^Benchmark[^[:space:]]*[[:space:]]+[1-9][0-9]*[[:space:]]+' "$$out" || \
+		{ echo "No Go benchmark samples for $$GO_BENCH" >&2; exit 1; }
 
 GO_PROBE_ARGS ?=
 # 只在本地显式筛选用例或仅收集时关闭全量节点核验。
@@ -323,6 +375,8 @@ test-probe-go test-probe-go-full: build-go build-probe-wing
 test-probe-python-contract: build-probe-wing
 
 test-probe-go:
+	@echo '[wing-probe] Go'
+	python3 scripts/ci/go_probe.py --selftest
 	$(GO_PROBE_RUN) go --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_report,go) -- $(GO_PROBE_PYTEST_ARGS)
 
 test-probe-go-full:

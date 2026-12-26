@@ -301,9 +301,9 @@ BIG_BYTES = 32 * 1024 * 1024
 BIG_LINES_PER_BLOCK = 512
 READ_ROUNDS = 3
 
-#: B 的流：4 字符一帧、2 ms 一帧 → 600 帧 ≈ 1.2 s，盖住三次 Read 窗口。
-STREAM_TEXT = "x" * 2400
+#: 3000 帧至少持续约 6 s，给 CI 上三次 Read 和轮间调度留足余量。
 STREAM_CHUNK = 4
+STREAM_TEXT = "x" * (3000 * STREAM_CHUNK)
 STREAM_DELAY = 0.002
 
 #: 发第一轮 Read 之前先让 B 流这么久：窗口要落在流的中间，不能踩在流的起点上。

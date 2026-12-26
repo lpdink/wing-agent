@@ -1105,6 +1105,9 @@ class ProbeEnv:
         env["PYTHONUNBUFFERED"] = "1"
         env["NO_PROXY"] = merge_no_proxy(env.get("NO_PROXY"), env.get("no_proxy"))
         env["no_proxy"] = env["NO_PROXY"]
+        # The outer tool shell's session context belongs to a different gateway.
+        for key in ("WING_SESSION_ID", "WING_MODEL_NAME", "WING_WORKSPACE"):
+            env.pop(key, None)
         env.update(self._env_overrides)
         return env
 
