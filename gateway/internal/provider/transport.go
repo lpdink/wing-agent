@@ -137,8 +137,7 @@ func stopTimeout(cancel context.CancelCauseFunc, timeout time.Duration, class st
 	}
 }
 
-func (m *Min) exchange(ctx context.Context, call Call, request PreparedRequest, acc *Accumulator, emit func(Frame)) error {
-	stream := call.Stream
+func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest, acc *Accumulator, emit func(Frame)) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, request.URL, bytes.NewReader(request.Body))
@@ -173,9 +172,6 @@ func (m *Min) exchange(ctx context.Context, call Call, request PreparedRequest, 
 		requestID = resp.Header.Get("request-id")
 	}
 	acc.received(started, time.Since(started), requestID, request.CacheSegments)
-	if call.OnResponse != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		call.OnResponse(req.Context())
-	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 600 {
 		if stream {
 			defer stopTimeout(cancel, fallbackTimeout, "timeout")()

@@ -75,14 +75,20 @@ func (a *App) previewAgent(cfg *settings.Config, req resolveAgentRequest) (resol
 	if err != nil {
 		return resolvedAgent{}, err
 	}
-	provider, _ := cfg.LookupProvider(model.ProviderName)
-	thinking := provider.ConfiguredThinking()
+	declared, _ := cfg.LookupProvider(model.ProviderName)
+	apiURL, thinking, effort := declared.APIURL(), declared.ConfiguredThinking(), declared.ReasoningEffort
+	if active, ok := a.pool.Peek(model.ProviderName); ok {
+		apiURL, thinking = active.APIURL, active.Thinking
+		effort = nil
+		if active.ReasoningEffort != "" {
+			effort = &active.ReasoningEffort
+		}
+	}
 	if req.Thinking != nil {
 		thinking = *req.Thinking
 	}
-	effort := req.Agent.Effort
-	if effort == nil {
-		effort = provider.ReasoningEffort
+	if req.Agent.Effort != nil {
+		effort = req.Agent.Effort
 	}
 	yolo := cfg.Yolo()
 	if template.Yolo != nil {
@@ -120,7 +126,7 @@ func (a *App) previewAgent(cfg *settings.Config, req resolveAgentRequest) (resol
 	}
 	return resolvedAgent{
 		TemplateName: template.Name, Model: model.Name, ModelID: &model.ID, ProviderName: &model.ProviderName,
-		ModelDisplayName: model.Spec.VisibleDisplayName(), APIURL: provider.APIURL(), Thinking: thinking,
+		ModelDisplayName: model.Spec.VisibleDisplayName(), APIURL: apiURL, Thinking: thinking,
 		ReasoningEffort: effort, Yolo: yolo, Tools: toolNames,
 		ContextWindowTokens: model.Spec.ContextWindowTokens, KeepRecentTokens: model.Spec.KeepRecentTokens,
 		SystemPrompt: resources.SystemPrompt(base, appendText).Compose().Text(),

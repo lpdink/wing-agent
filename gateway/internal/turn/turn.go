@@ -127,6 +127,12 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			if resolveErr != nil && ctx.Err() == nil {
 				return resolveErr
 			}
+			// Model and cwd are the facts captured when this assistant call began.
+			current.Model = binding.Model
+			current.Invocation.CWD = ""
+			if message.Workspace != nil {
+				current.Invocation.CWD = *message.Workspace
+			}
 			toolsOut = executeTools(ctx, active, binding.Model, current, calls)
 		}
 		if err := active.Commit(context.WithoutCancel(ctx), append([]conversation.Message{message}, toolsOut...)); err != nil {

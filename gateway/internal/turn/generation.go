@@ -52,8 +52,13 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 			}
 			binding.Model = model
 		}
+		if r.deps.BeforeModel != nil {
+			if err := active.StartPreparedCompaction(ctx); err != nil {
+				return conversation.Message{}, false, err
+			}
+		}
 		stream, authoritativeStop, err := r.stream(ctx, active, binding, window)
-		message := conversation.Message{Role: conversation.RoleAssistant, Blocks: stream.Blocks, Usage: stream.Usage, StopReason: stream.StopReason}
+		message := assistantMessage(binding, stream)
 		if cause := ctx.Err(); cause != nil {
 			if err := commitPartial(context.WithoutCancel(ctx), active, model, message); err != nil {
 				return conversation.Message{}, false, err
@@ -108,6 +113,19 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 	}
 }
 
+func assistantMessage(binding Binding, result provider.Result) conversation.Message {
+	message := conversation.Message{
+		Role: conversation.RoleAssistant, Blocks: result.Blocks, Usage: result.Usage, StopReason: result.StopReason,
+	}
+	if workspace := binding.Invocation.CWD; workspace != "" {
+		message.Workspace = &workspace
+	}
+	if model := binding.Model; model != "" && (result.Usage == nil || result.Usage.Model == "") {
+		message.ModelName = &model
+	}
+	return message
+}
+
 // Dream admits only final-attempt completions with a protocol stop reason.
 func confirmedMainCall(result provider.Result, stopReason *string, hasCalls bool) bool {
 	if !result.Final || stopReason == nil || result.Unfinished != 0 {
@@ -145,12 +163,6 @@ func addTokenCounts(left, right json.Number) json.Number {
 func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Binding, window []conversation.Message) (provider.Result, *string, error) {
 	call := binding.call(active.SessionID(), modelWindow(binding.System, window), true)
 	call.Accumulator = new(provider.Accumulator)
-	if r.deps.BeforeModel != nil {
-		// Headers acknowledge the main request while its body is still streaming.
-		call.OnResponse = func(responseCtx context.Context) {
-			_ = active.StartPreparedCompaction(responseCtx)
-		}
-	}
 	started := time.Now()
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

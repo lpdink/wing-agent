@@ -2,8 +2,6 @@ package turn
 
 import (
 	"context"
-	"regexp"
-	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -48,7 +46,7 @@ func (r *Runner) Summarize(ctx context.Context, request CompactRequest) (Compact
 	if upstream.Final {
 		message := conversation.Message{Role: conversation.RoleAssistant, Blocks: upstream.Blocks}
 		result.Text = message.Text()
-		result.OutputFormat = compactOutputFormat(result.Text, upstream.ToolAttempted || len(message.ToolCalls()) > 0)
+		result.OutputFormat = conversation.CompactOutputFormat(result.Text, upstream.ToolAttempted || len(message.ToolCalls()) > 0)
 	}
 	switch {
 	case ctx.Err() != nil:
@@ -75,27 +73,3 @@ type compactGenerationError struct{}
 
 func (compactGenerationError) Error() string { return "can't extract summary" }
 func (compactGenerationError) Unwrap() error { return session.ErrInvalidInput }
-
-var compactTag = regexp.MustCompile(`</?(?:summary|last-user-message|read-files|modified-files)(?:[\t\n\f\r ][^<>]*)?/?>`)
-var stripCompactTags = strings.NewReplacer(
-	"<summary>", "", "</summary>", "", "<last-user-message>", "", "</last-user-message>", "",
-	"<read-files>", "", "</read-files>", "", "<modified-files>", "", "</modified-files>", "",
-)
-
-func compactOutputFormat(text string, toolAttempted bool) string {
-	text = strings.TrimSpace(text)
-	prefix, rest, opened := strings.Cut(text, "<summary>")
-	body, suffix, closed := strings.Cut(rest, "</summary>")
-	switch {
-	case !opened || !closed:
-		return "missing_tags"
-	case strings.TrimSpace(stripCompactTags.Replace(body)) == "":
-		return "empty_summary"
-	case toolAttempted:
-		return "tool_attempted"
-	case prefix != "" || suffix != "" || compactTag.MatchString(body):
-		return "noncanonical"
-	default:
-		return "valid"
-	}
-}
