@@ -1,20 +1,26 @@
 # wing-agent
 
-Monorepo：Python agent runtime（`libs/core/wing/`，pip 包 `wing-gateway`）+ Rust 前端（`crates/wing/`，`wing` 二进制：TUI / stdio / ACP / 编排 CLI）。FastAPI 网关经 HTTP/WS 驱动 runtime。
+Monorepo 包含 Python agent runtime 和默认 FastAPI 网关（`libs/core/wing/`，pip 包 `wing-gateway`）、Rust 客户端（`crates/wing/`，含 TUI、stdio、ACP 和编排 CLI）以及显式构建、隔离试用的 Go 网关（`gateway/`）。
 
 **代码是唯一事实来源**：目录结构、命令面（`wing --help` / `Makefile`）、协议形状一律直接读代码，不要相信任何文档转述。
 
 ## 开发
 
+开发门禁需要 uv、Rust stable（含 rustfmt 和 clippy）、`gateway/go.mod` 声明的 Go 工具链（最低 1.26.0）、`rg`、CPython 3.12，以及 Go race 所需的 CGO 和 C 编译器。Go 对照测试默认用本树 `.venv/bin/python`，也可用 `WING_TEST_PYTHON` 指定 CPython 3.12 的绝对路径。
+
 ```bash
-uv sync                          # Python 环境
-make test                        # Python + Rust + probe 全部测试
-make check                       # 静态检查（ruff/ty/vulture/fmt/clippy）
-make fmt                         # 格式化
+uv sync --locked --no-install-package wing-cli
+export UV_NO_SYNC=1
+make check                       # Python、Rust 和 Go 静态检查
+make test                        # 三种语言测试、Go race 和两后端 probe
+make fmt                         # 三种语言格式化
+make fmt-check                   # pre-commit 共用的格式检查
 ```
 
-- 改后端行为（`libs/core`）要在 `libs/wing-probe/scenarios/` 加断言场景（真网关 + 假 Provider，经公开 HTTP/WS）。
-- 首次给公开协议字段填非 null 值 = **协议变更**，与新增字段同等审查：值分布变化会激活从未被测过的解码分支。跨语言核对 Python 序列化形状 ↔ Rust 镜像——契约 fixture 由真实 Python 序列化生成（`libs/core/tests/test_wire_contract_fixtures.py`），不许手写 JSON 冒充。
+`make check` 和 `make test` 在末尾给出本轮日志目录。两后端 probe 在同一组内串行运行，共用本树构建的 Rust CLI。Go 执行报告写到本轮日志目录下的 `go/probe-go-execution.json`。排查组间并发可用 `WING_TEST_SERIAL=1`。单项复跑、覆盖率和归档路径见 [Go 网关工程验证](gateway/README.md#工程验证)。
+
+- 改后端行为（`libs/core`、`gateway/`）要在 `libs/wing-probe/scenarios/` 加断言场景（真网关 + 假 Provider，经公开 HTTP/WS）。
+- 首次给公开协议字段填非 null 值 = **协议变更**，与新增字段同等审查：值分布变化会激活从未被测过的解码分支。跨语言核对 Python 序列化形状、Go 编解码和 Rust 镜像。契约 fixture 由真实 Python 序列化生成（`libs/core/tests/test_wire_contract_fixtures.py`），不许手写 JSON 冒充。
 - 失败可见性：订阅 / 取数失败不得静默死路（永久重试而无信号）；用户可见信号不能只藏在默认折叠的 UI 里。
 - **注释块 ≤3 行 × ≤120 显示列**：判据、扫描面与自检都在 `scripts/ci/comment_budget.py`（`make check` 会跑：
   连续纯注释行超 3 行或任一行超宽即红）。扫描面 = `git ls-files` 的全部 `.py` / `.rs`；`///`、`//!` 文档注释与
