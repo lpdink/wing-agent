@@ -35,7 +35,7 @@ PARENT_ACK = "ack"
 async def _wait_message_count(
     probe: Probe, session_id: str, expected: int, *, within: float = 20.0
 ) -> None:
-    """等到落盘链里有 ``expected`` 条消息（投递已进上下文且已收口）。"""
+    """等到落盘链里有 ``expected`` 条消息（投递已进上下文）。"""
     deadline = time.monotonic() + within
     count = 0
     while time.monotonic() < deadline:
@@ -273,6 +273,9 @@ async def test_wake_rehydrates_an_evicted_target(probe: Probe) -> None:
             source_session_id=child.session_id,
         )
     )["wake"]
+
+    # 助手回复可能先于回合收口落盘，逐出前等会话空闲。
+    await _wait_status(probe, parent.session_id, "idle")
 
     released = await parent.release()
     assert released == {"ok": True, "released": True, "detail": "released"}, released
