@@ -3,9 +3,11 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -123,6 +125,12 @@ func diskName(dir, name string, mode fs.FileMode) (string, error) {
 	if err != nil || info.Mode().Type() != mode {
 		return "", err
 	}
+	if mode == fs.ModeDir {
+		if exact, err := exactDirectoryName(dir, name); exact != "" || err != nil {
+			return exact, err
+		}
+	}
+	// Alias lookup keeps the sorted order for candidates sharing an inode.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", err
@@ -142,6 +150,26 @@ func diskName(dir, name string, mode fs.FileMode) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+func exactDirectoryName(dir, name string) (string, error) {
+	root, err := os.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	for {
+		batch, err := root.Readdirnames(128)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if slices.Contains(batch, name) {
+			return name, nil
+		}
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+	}
 }
 
 // ResolveID returns the disk spelling of a live directory, including an empty claim.

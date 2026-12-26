@@ -1,14 +1,135 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestDiskDirectoryNameAcrossBatches(t *testing.T) {
+	root := t.TempDir()
+	for i := range 257 {
+		must(t, os.Mkdir(pathIn(root, fmt.Sprintf("entry-%03d", i)), 0o755))
+	}
+	dir, err := os.Open(root)
+	must(t, err)
+	names, err := dir.Readdirnames(-1)
+	must(t, err)
+	must(t, dir.Close())
+	for _, position := range []int{0, 127, 128, 255, 256} {
+		id := names[position]
+		if got, err := diskName(root, id, fs.ModeDir); got != id || err != nil {
+			t.Fatalf("exact lookup at %d = %q, %v, want %q", position, got, err, id)
+		}
+	}
+
+	// A dot component forces the inode fallback on case-sensitive volumes.
+	if got, err := diskName(root, "./"+names[128], fs.ModeDir); got != names[128] || err != nil {
+		t.Fatalf("alias lookup = %q, %v, want %q", got, err, names[128])
+	}
+	must(t, os.Mkdir(pathIn(root, ".reserved"), 0o755))
+	writeAt(t, pathIn(root, "not-a-directory"), nil)
+	must(t, os.Symlink(names[128], pathIn(root, "linked-directory")))
+	for _, name := range []string{"./.reserved", "not-a-directory", "linked-directory", "absent"} {
+		if got, err := diskName(root, name, fs.ModeDir); got != "" || err != nil {
+			t.Fatalf("lookup of unusable directory %q = %q, %v", name, got, err)
+		}
+	}
+	if got, err := exactDirectoryName(pathIn(root, "not-a-directory"), names[128]); got != "" || !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("directory replaced by file = %q, %v", got, err)
+	}
+}
+
+func TestDiskNamePrefersExactNameThenFirstValidHardLink(t *testing.T) {
+	root := t.TempDir()
+	writeAt(t, pathIn(root, "Zulu"), nil)
+	for _, name := range []string{"Beta", "Alpha", ".hidden"} {
+		must(t, os.Link(pathIn(root, "Zulu"), pathIn(root, name)))
+	}
+	must(t, os.Symlink("Zulu", pathIn(root, "0-link")))
+	for _, tc := range []struct{ name, want string }{{"Zulu", "Zulu"}, {"./Zulu", "Alpha"}} {
+		if got, err := diskName(root, tc.name, 0); got != tc.want || err != nil {
+			t.Fatalf("lookup %q = %q, %v, want %q", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+func TestArchiveWaitsForAppendAfterDirectoryLookup(t *testing.T) {
+	store := openFileStore(t)
+	const id, first, next = "Live-Session", `{"role":"user","content":"first"}`, `{"role":"user","content":"next"}`
+	log, err := store.OpenLog(id)
+	must(t, err)
+	appendRecord(t, log, first)
+
+	syncHistory := store.syncAppendHistory
+	entered := make(chan struct{})
+	paused := make(chan struct{})
+	release := sync.OnceFunc(func() { close(paused) })
+	defer release()
+	store.syncAppendHistory = func(file *os.File) error {
+		close(entered)
+		<-paused
+		return syncHistory(file)
+	}
+	appendDone := make(chan error, 1)
+	go func() {
+		result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(next)})
+		if result != Committed || err != nil {
+			err = fmt.Errorf("append = %v, %v", result, err)
+		}
+		appendDone <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-appendDone:
+		t.Fatalf("append did not reach sync: %v", err)
+	}
+
+	archiveDone := make(chan error, 1)
+	go func() { archiveDone <- store.Archive(id, time.Now()) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for store.layout.TryRLock() {
+		store.layout.RUnlock()
+		select {
+		case err := <-archiveDone:
+			t.Fatalf("archive completed during append: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("archive did not wait for the layout lock: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	release()
+	must(t, <-appendDone)
+	must(t, <-archiveDone)
+	store.syncAppendHistory = syncHistory
+	if live, err := store.ResolveID(id); live != "" || err != nil {
+		t.Fatalf("live ID after archive = %q, %v", live, err)
+	}
+	if archived, err := store.ResolveArchivedID(id); archived != id || err != nil {
+		t.Fatalf("archived ID = %q, %v", archived, err)
+	}
+	must(t, store.Unarchive(id))
+	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(next)}); result != NotCommitted || !errors.Is(err, ErrSealed) {
+		t.Fatalf("stale append after restore = %v, %v", result, err)
+	}
+	restored, err := store.OpenLog(id)
+	must(t, err)
+	if got := readRecords(t, restored); !slices.Equal(got, []string{first, next}) {
+		t.Fatalf("restored history = %v", got)
+	}
+}
 
 func TestLoopDirectoryEntryRejectsClaimAndSkipsListings(t *testing.T) {
 	store := openFileStore(t)
