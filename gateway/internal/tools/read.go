@@ -147,13 +147,15 @@ func scanReadPass(ctx context.Context, file *os.File, start, limit int, latin1 b
 		return 0, nil, fail("read_file: %s: %v", file.Name(), err)
 	}
 	remaining := &io.LimitedReader{R: contextReader{ctx, file}, N: maxReadBytes + 1}
-	reader := bufio.NewReaderSize(remaining, 64<<10)
+	const blockSize = 64 << 10
+	reader := bufio.NewReaderSize(remaining, blockSize)
 	var lines []string
 	var line strings.Builder
 	var total, chars int
 	var pendingCR bool
+	inWindow := func() bool { return total >= start && total-start < limit }
 	finishLine := func() {
-		if total >= start && total-start < limit {
+		if inWindow() {
 			if chars > maxLineChars {
 				fmt.Fprintf(&line, "… [line truncated: +%d chars over MAX_LINE_BYTES]", chars-maxLineChars)
 			}
@@ -169,38 +171,56 @@ func scanReadPass(ctx context.Context, file *os.File, start, limit int, latin1 b
 		}
 	}
 	for {
-		var ch rune
-		var err error
-		if latin1 {
-			var b byte
-			b, err = reader.ReadByte()
-			ch = rune(b)
-		} else {
-			var width int
-			ch, width, err = reader.ReadRune()
-			if ch == utf8.RuneError && width == 1 {
-				return 0, nil, errReadEncoding
+		block, err := reader.Peek(blockSize)
+		chunk := block
+		for len(chunk) > 0 {
+			n := 0
+			for n < len(chunk) && chunk[n] >= ' ' && chunk[n] < utf8.RuneSelf {
+				n++
+			}
+			if n > 0 {
+				if chars < maxLineChars && inWindow() {
+					line.Write(chunk[:min(n, maxLineChars-chars)])
+				}
+				chars += n
+				pendingCR = false
+				chunk = chunk[n:]
+				if len(chunk) == 0 {
+					break
+				}
+			}
+			ch, width := rune(chunk[0]), 1
+			if !latin1 && ch >= utf8.RuneSelf {
+				ch, width = utf8.DecodeRune(chunk)
+				if ch == utf8.RuneError && width == 1 {
+					if err == nil && !utf8.FullRune(chunk) {
+						break // Keep a partial rune in the buffer for the next peek.
+					}
+					return 0, nil, errReadEncoding
+				}
+			}
+			chunk = chunk[width:]
+			skipLF := pendingCR && ch == '\n'
+			pendingCR = ch == '\r'
+			if skipLF {
+				continue
+			}
+			switch ch {
+			case '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
+				finishLine()
+			default:
+				if chars < maxLineChars && inWindow() {
+					line.WriteRune(ch)
+				}
+				chars++
 			}
 		}
+		_, _ = reader.Discard(len(block) - len(chunk))
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return 0, nil, fail("read_file: %s: %v", file.Name(), err)
-		}
-		skipLF := pendingCR && ch == '\n'
-		pendingCR = ch == '\r'
-		if skipLF {
-			continue
-		}
-		switch ch {
-		case '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
-			finishLine()
-		default:
-			if chars < maxLineChars && total >= start && total-start < limit {
-				line.WriteRune(ch)
-			}
-			chars++
 		}
 	}
 	if remaining.N == 0 {
