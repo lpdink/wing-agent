@@ -77,7 +77,7 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 		var ids []string
 		if activeOnly {
 			for id, owner := range owners {
-				if owner.managed.store == backend {
+				if listBackendMatches(owner, backend, s.memory) {
 					ids = append(ids, id)
 				}
 			}
@@ -94,7 +94,7 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 				return nil, err
 			}
 			owner := owners[summary.ID]
-			if seen[summary.ID] || (owner != nil && owner.managed.store != backend) {
+			if seen[summary.ID] || !listBackendMatches(owner, backend, s.memory) {
 				continue
 			}
 			row, err := listRow(ctx, config, summary, owner)
@@ -118,6 +118,12 @@ func (s *Service) List(ctx context.Context, filter ListFilter) ([]Row, error) {
 		return nil, err
 	}
 	return rows, nil
+}
+
+// Only the service-owned memory pointer is guaranteed comparable. Unowned
+// keys may be read from either backend, in file-first order.
+func listBackendMatches(owner *Session, backend, memory Backend) bool {
+	return owner == nil || (owner.managed.store == memory) == (backend == memory)
 }
 
 func (s *Service) ownersByID() map[string]*Session {
@@ -173,10 +179,8 @@ func readListBatch(ctx context.Context, ids []string, owners []*Session, file, m
 	byID := make(map[string]*storage.Summary, len(ids))
 	for _, backend := range []Backend{file, memory} {
 		selected := make([]string, 0, len(ids))
-		// Only the service-owned memory pointer is guaranteed comparable.
-		readingMemory := backend == memory
 		for i, id := range ids {
-			if owner := owners[i]; owner != nil && (owner.managed.store == memory) != readingMemory {
+			if !listBackendMatches(owners[i], backend, memory) {
 				continue
 			}
 			if byID[id] == nil && storage.ValidateSessionID(id) == nil {
