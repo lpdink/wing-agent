@@ -358,6 +358,7 @@ func (a *App) shutdown(grace context.Context) error {
 	a.terminal.Shutdown()
 	<-a.terminalReapDone
 	<-drained
+	a.wire.WaitListFlushes()
 	a.fleet.Close()
 	if a.services.Drain != nil {
 		err = errors.Join(err, a.services.Drain(grace))

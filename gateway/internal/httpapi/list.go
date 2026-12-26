@@ -70,6 +70,7 @@ func (s *listState) cancelScan() {
 
 type listWatch struct {
 	mu          sync.Mutex
+	flushes     sync.WaitGroup
 	ctx         context.Context
 	cancel      context.CancelFunc
 	source      SessionListSource
@@ -115,6 +116,14 @@ func (l *listWatch) close() {
 		state.cancelScan()
 	}
 	l.clearPending()
+}
+
+// WaitListFlushes joins all batches, including those canceled by earlier resets.
+// Call after Close, which fences new batches under the list lock.
+func (s *Server) WaitListFlushes() {
+	if s.list != nil {
+		s.list.flushes.Wait()
+	}
 }
 
 func (l *listWatch) clearPending() {
@@ -359,6 +368,8 @@ func (l *listWatch) flush(epoch uint64) {
 		l.mu.Unlock()
 		return
 	}
+	l.flushes.Add(1)
+	defer l.flushes.Done()
 	l.timer = nil
 	ctx, cancel := context.WithCancel(l.ctx)
 	l.flushCancel = cancel

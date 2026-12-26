@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -67,4 +69,78 @@ func TestFirstListSnapshotDeliversChangesFromItsScan(t *testing.T) {
 		len(frame.Upsert) != 1 || frame.Upsert[0].Status != "working" {
 		t.Fatalf("scans %d, change %+v", source.scans.Load(), frame)
 	}
+}
+
+type listRead struct {
+	ctx     context.Context
+	release chan struct{}
+}
+
+type gatedListReads chan listRead
+
+func (gatedListReads) ListRows(context.Context) ([]SessionListRow, error) { return nil, nil }
+
+func (reads gatedListReads) ListRow(ctx context.Context, id string) (*SessionListRow, error) {
+	read := listRead{ctx, make(chan struct{})}
+	reads <- read
+	<-read.release
+	return &SessionListRow{ID: id}, nil
+}
+
+func TestListShutdownJoinsBatchesAcrossResets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reads := make(gatedListReads)
+		s := &Server{list: newListWatch(reads)}
+		c := &Client{ctx: t.Context(), ready: true, stats: &s.wsStats}
+		token := s.list.attach(c)
+		start := func(generation int64, id string) listRead {
+			t.Helper()
+			if _, err := s.list.subscription(t.Context(), c, generation, token, true); err != nil {
+				t.Fatal(err)
+			}
+			s.SessionChanged(id)
+			return <-reads
+		}
+		first := start(1, "first")
+		s.ResetSessionList()
+		second := start(2, "second")
+		s.ResetSessionList()
+		current := start(3, "current")
+		if first.ctx.Err() == nil || second.ctx.Err() == nil || current.ctx.Err() != nil {
+			t.Error("reset did not isolate batch cancellation")
+		}
+		close(second.release)
+		synctest.Wait()
+		close(current.release)
+		synctest.Wait()
+		var frame SessionListChanged
+		if len(c.out) != 3 || json.Unmarshal(c.out[2].frames[0], &frame) != nil ||
+			frame.Type != "session_list_changed" || frame.Generation != 3 || frame.Seq != 1 ||
+			len(frame.Upsert) != 1 || frame.Upsert[0].ID != "current" {
+			t.Errorf("expected only two resets and the new change, got %d frames, change %+v", len(c.out), frame)
+		}
+		s.SessionChanged("last")
+		last := <-reads
+		s.Close()
+		if last.ctx.Err() == nil {
+			t.Error("Close did not cancel the current batch")
+		}
+		done := make(chan struct{})
+		go func() {
+			s.WaitListFlushes()
+			close(done)
+		}()
+		close(last.release)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Error("shutdown skipped a batch canceled by reset")
+		default:
+		}
+		close(first.release)
+		<-done
+		if len(c.out) != 3 {
+			t.Error("emitted a frame after shutdown")
+		}
+	})
 }
