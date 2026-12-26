@@ -123,6 +123,7 @@ build-probe-wing:
 test-probe test-probe-cov test-probe-cov-html: build-probe-wing
 
 test-probe:
+	@echo '[wing-probe] Python'
 	$(PYTHON_PROBE_ENV) uv run pytest $(PROBE_PYTEST_ARGS)
 
 # 集成覆盖率：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
@@ -316,26 +317,27 @@ check-go: fmt-check-go
 
 GO_TEST_ARGS ?=
 GO_TEST_PACKAGES ?= ./...
-test-go test-go-cov test-go-race require-go-test-deps: export WING_TEST_PYTHON ?= $(CURDIR)/.venv/bin/python
+WING_TEST_PYTHON ?= $(CURDIR)/.venv/bin/python
+GO_TEST = WING_TEST_PYTHON="$(WING_TEST_PYTHON)" $(GO) -C gateway test -mod=readonly
 
 # 两项对照测试缺依赖会跳过，先让缺失在本地和 CI 都可见。
 require-go-test-deps:
 	@command -v rg >/dev/null || { echo "Go tests require ripgrep (rg)" >&2; exit 1; }
-	@"$$WING_TEST_PYTHON" -c 'import sys; sys.exit(sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12))' || \
+	@"$(WING_TEST_PYTHON)" -c 'import sys; sys.exit(sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12))' || \
 		{ echo "Set WING_TEST_PYTHON to the absolute path of CPython 3.12" >&2; exit 1; }
 
 test-go test-go-cov test-go-race: require-go-test-deps
 
 test-go:
-	$(GO) -C gateway test -mod=readonly $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
+	$(GO_TEST) $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
 
 test-go-race:
-	CGO_ENABLED=1 $(GO) -C gateway test -mod=readonly -race $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
+	CGO_ENABLED=1 $(GO_TEST) -race $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
 
 GO_COVER_PROFILE = $(GO_OUT)/coverage-go.out
 test-go-cov:
 	mkdir -p "$(GO_OUT)"
-	$(GO) -C gateway test -mod=readonly -coverprofile="$(GO_COVER_PROFILE)" $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
+	$(GO_TEST) -coverprofile="$(GO_COVER_PROFILE)" $(GO_TEST_PACKAGES) $(GO_TEST_ARGS)
 
 patch-cov-go:
 	python3 scripts/ci/patch_coverage.py --lang go \
@@ -343,8 +345,11 @@ patch-cov-go:
 		--min "$(PATCH_COV_MIN)" --out-json "$(GO_OUT)/patch-go.json"
 
 # 例如 make bench-go GO_BENCH=Session GO_BENCH_COUNT=10 GO_OUT=/tmp/before
-bench-go: export GO_BENCH ?= .
-bench-go: export GO_BENCH_COUNT ?= 5
+GO_BENCH ?= .
+GO_BENCH_COUNT ?= 5
+# 命令行赋值默认递归展开。原样导出正则，避免 Make 把 $/、$| 等当作变量。
+override GO_BENCH := $(value GO_BENCH)
+export GO_BENCH GO_BENCH_COUNT
 bench-go:
 	mkdir -p "$(GO_OUT)"
 	@set -e; { \
@@ -370,6 +375,7 @@ test-probe-go test-probe-go-full: build-go build-probe-wing
 test-probe-python-contract: build-probe-wing
 
 test-probe-go:
+	@echo '[wing-probe] Go'
 	python3 scripts/ci/go_probe.py --selftest
 	$(GO_PROBE_RUN) go --go "$(GO)" --binary "$(GO_GATEWAY)" $(call go_probe_report,go) -- $(GO_PROBE_PYTEST_ARGS)
 
