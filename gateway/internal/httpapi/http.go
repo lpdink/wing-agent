@@ -43,8 +43,6 @@ type Options struct {
 	Terminals        *terminal.Service
 	SessionWorkspace SessionWorkspace
 	SessionFiles     SessionFiles
-	Metrics          http.Handler
-	MetricsEnabled   func() bool
 	Register         func(*Router)
 }
 
@@ -78,15 +76,6 @@ func New(options Options) *Server {
 	s.router.HandleFunc(http.MethodGet, "/api/health", s.health)
 	s.registerWorkspace()
 	s.registerDocs()
-	if options.Metrics != nil {
-		s.router.HandleFunc(http.MethodGet, "/metrics", func(w http.ResponseWriter, r *http.Request) {
-			if !s.policy().Setup && options.MetricsEnabled != nil && !options.MetricsEnabled() {
-				WriteError(w, &Error{Status: 404, Detail: "Not Found"})
-				return
-			}
-			options.Metrics.ServeHTTP(w, r)
-		})
-	}
 	if options.SessionFiles != nil {
 		s.router.HandleFunc(http.MethodGet, "/api/session/media", s.readMedia)
 		s.router.HandleFunc(http.MethodPost, "/api/session/media", s.upload(UploadMedia))
