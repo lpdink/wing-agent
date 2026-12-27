@@ -133,6 +133,7 @@ impl Terminal {
             .env("PATH", home.join("home"))
             .current_dir(home.join("workspace"))
             .stdin(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
             .stdout(slave);
         unsafe {
             command.pre_exec(|| {
@@ -202,7 +203,7 @@ impl Terminal {
             .await
             .expect("TUI did not exit")
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.status.success(), "{output:?}\n{final_output}");
         let unexpected = self.sends.unexpected.lock().unwrap();
         assert!(
             unexpected.is_empty(),

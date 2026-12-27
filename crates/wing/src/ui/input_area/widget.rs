@@ -290,6 +290,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn controls_keep_the_draft_offset_without_occupying_drawn_cells() {
+        let mut input = InputArea::new("");
+        input.set_text("a\tb");
+        let palette = ThemePalette::default();
+        let usage = TurnUsage::default();
+        let area = Rect::new(0, 0, 28, input.height(28));
+        let mut buf = Buffer::empty(area);
+        ComposerWidget::new(&mut input, &palette, None, MetaRail::bare(&usage))
+            .render(area, &mut buf);
+        let (x, y) = input.text_origin();
+        assert_eq!(buf[(x, y)].symbol(), "a");
+        assert_eq!(buf[(x + 1, y)].symbol(), "b");
+        assert_eq!(buf[(x + 2, y)].symbol(), " ");
+        assert_eq!(input.cursor_screen_pos(&area), (x + 2, y));
+        let hit = super::super::pointer::hit(&input, area, x + 1, y).unwrap();
+        assert_eq!((hit.point.col, hit.focus.col), (2, 3));
+        assert_eq!(input.text(), "a\tb");
+    }
+
     /// The caret is the pointer at the place typing lands, so it follows the
     /// draft: `accent` while a draft waits in the card, the frame's own
     /// `tool_result` while the card is still empty (one register for a card
