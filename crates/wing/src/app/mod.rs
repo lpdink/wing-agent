@@ -731,6 +731,12 @@ impl App {
             session_id,
             deadline: tokio::time::Instant::now() + SESSION_SNAPSHOT_TIMEOUT,
         });
+        if self
+            .popup
+            .invalidate_branch_session(popup_state::BRANCH_SYNCING)
+        {
+            self.update_popup();
+        }
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -788,6 +794,13 @@ impl App {
         }
         self.connected = connected;
         self.status.connected = connected;
+        if !connected
+            && self
+                .popup
+                .invalidate_branch_session(popup_state::BRANCH_OFFLINE)
+        {
+            self.update_popup();
+        }
     }
 
     /// Draw the UI.

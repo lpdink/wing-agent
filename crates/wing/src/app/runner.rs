@@ -17,6 +17,7 @@ use crate::app::draft::FirstSend;
 use crate::app::intent::{
     AppIntent, FetchPayload, FetchResult, GatewayDirectory, SendOutcome, SessionUpdate,
 };
+use crate::app::popup_state::{BRANCH_RESELECT, BranchSelection};
 use crate::app::settings::GatewaySaveReport;
 use crate::app::settings::InterfaceSaveReport;
 use crate::app::settings::PendingSettingsSave;
@@ -300,18 +301,35 @@ pub async fn execute_intent(
                 );
             }
         }
-        AppIntent::FetchBranches => {
-            let Some(session_id) = app.session_id().map(str::to_owned) else {
+        AppIntent::FetchBranches {
+            session_id,
+            open_id,
+        } => {
+            if !app.branch_request_is_current(&session_id, open_id) {
+                return;
+            }
+            let Some(t) = transport.as_ref() else {
+                app.handle_fetch_result(FetchResult {
+                    session_id,
+                    payload: FetchPayload::Branches {
+                        open_id,
+                        result: Err("Gateway disconnected".into()),
+                    },
+                });
                 return;
             };
             let request_sid = session_id.clone();
-            spawn_fetch(
-                transport.as_ref(),
+            spawn_fetch_result(
+                t.http.clone(),
                 session_id,
                 fetch_tx,
-                "get branches",
                 move |http| async move { http.get_branches(&request_sid).await },
-                FetchPayload::Branches,
+                move |result| {
+                    Some(FetchPayload::Branches {
+                        open_id,
+                        result: result.map_err(|error| error.to_string()),
+                    })
+                },
             );
         }
         AppIntent::FetchAgents => {
@@ -365,27 +383,26 @@ pub async fn execute_intent(
         } => {
             resume_session(app, transport, target_id).await;
         }
-        AppIntent::ForkSession { target_uuid } => {
-            if app.subscription_target().is_none() {
-                report_no_session(app);
+        AppIntent::ForkSession { selection } => {
+            let Some(t) = branch_transport(app, transport.as_ref(), &selection) else {
                 return;
-            }
-            if let Some(t) = transport.as_ref().filter(|_| app.user_input_ready())
-                && let Some(old_session_id) = app.session_id().map(str::to_owned)
+            };
+            match t
+                .http
+                .fork_session(&selection.session_id, &selection.target_uuid)
+                .await
             {
-                match t.http.fork_session(&old_session_id, &target_uuid).await {
-                    Ok(resp) => {
-                        adopt_new_session(
-                            app,
-                            t,
-                            Some(old_session_id),
-                            resp.session_id,
-                            Switch::Fork,
-                        )
-                        .await;
-                    }
-                    Err(e) => report_switch_failure(app, Switch::Fork, e),
+                Ok(resp) => {
+                    adopt_new_session(
+                        app,
+                        t,
+                        Some(selection.session_id),
+                        resp.session_id,
+                        Switch::Fork,
+                    )
+                    .await;
                 }
+                Err(e) => report_switch_failure(app, Switch::Fork, e),
             }
         }
         AppIntent::SaveSidebarWidth { width } => {
@@ -437,27 +454,26 @@ pub async fn execute_intent(
                 tracing::warn!("interrupt failed: {e}");
             }
         }
-        AppIntent::RewindSession { target_uuid } => {
-            if app.subscription_target().is_none() {
-                report_no_session(app);
+        AppIntent::RewindSession { selection } => {
+            let Some(t) = branch_transport(app, transport.as_ref(), &selection) else {
                 return;
-            }
-            if let Some(t) = transport.as_ref().filter(|_| app.user_input_ready())
-                && let Some(id) = app.session_id()
+            };
+            match t
+                .http
+                .rewind_session(&selection.session_id, &selection.target_uuid)
+                .await
             {
-                match t.http.rewind_session(id, &target_uuid).await {
-                    Ok(_) => {
-                        app.show_toast(Toast::info(
-                            "Session rewound",
-                            std::time::Duration::from_secs(2),
-                        ));
-                    }
-                    Err(e) => {
-                        app.show_toast(Toast::error(
-                            format!("Rewind failed: {e}"),
-                            std::time::Duration::from_secs(3),
-                        ));
-                    }
+                Ok(_) => {
+                    app.show_toast(Toast::info(
+                        "Session rewound",
+                        std::time::Duration::from_secs(2),
+                    ));
+                }
+                Err(e) => {
+                    app.show_toast(Toast::error(
+                        format!("Rewind failed: {e}"),
+                        std::time::Duration::from_secs(3),
+                    ));
                 }
             }
         }
@@ -851,6 +867,22 @@ fn spawn_fetch_result<T, F, Fut>(
                 .await;
         }
     });
+}
+
+fn branch_transport<'a>(
+    app: &mut App,
+    transport: Option<&'a Transport>,
+    selection: &BranchSelection,
+) -> Option<&'a Transport> {
+    if let Some(transport) = transport.filter(|_| app.branch_selection_is_current(selection)) {
+        return Some(transport);
+    }
+    tracing::debug!(
+        open_id = selection.open_id,
+        "discarding expired branch selection"
+    );
+    app.show_branch_feedback(BRANCH_RESELECT);
+    None
 }
 
 pub(super) fn report_no_session(app: &mut App) {

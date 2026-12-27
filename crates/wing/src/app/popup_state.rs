@@ -1,9 +1,76 @@
 //! PopupState — aggregated popup state and candidate cache.
 
+use wing_api_client::models::{BranchTargetInfo, BranchesResponse};
+
+use crate::ui::cells::tool_call::truncate_by_chars;
 use crate::ui::popup::ActivePopup;
 use crate::ui::popup::command::CandidateCache;
 use crate::ui::popup::command::PopupAction;
 use crate::ui::popup::command::SessionQuery;
+
+pub(super) const BRANCH_OFFLINE: &str =
+    "Branch targets unavailable offline — Esc and reopen after reconnecting";
+pub(super) const BRANCH_SYNCING: &str = "Waiting for session history — Esc and reopen when ready";
+pub(super) const BRANCH_NO_SESSION: &str = "Send a message to start a session";
+pub(super) const BRANCH_RESELECT: &str =
+    "Branch selection expired — reopen the picker and select again";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BranchCommand {
+    Fork,
+    Rewind,
+}
+
+impl BranchCommand {
+    pub fn parse(command: &str) -> Option<Self> {
+        match command {
+            "/fork" => Some(Self::Fork),
+            "/rewind" => Some(Self::Rewind),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fork => "/fork",
+            Self::Rewind => "/rewind",
+        }
+    }
+}
+
+/// A confirmed row remains valid after closing the popup, until the session changes or resyncs.
+#[derive(Debug)]
+pub struct BranchSelection {
+    pub(super) session_id: String,
+    pub(super) open_id: u64,
+    pub(super) target_uuid: String,
+    generation: u64,
+}
+
+struct BranchPopup {
+    command: BranchCommand,
+    session_id: Option<String>,
+    open_id: u64,
+    load: BranchLoad,
+}
+
+enum BranchLoad {
+    Loading,
+    Blocked(&'static str),
+    Failed(String),
+    Ready(Vec<(String, String)>),
+}
+
+impl BranchLoad {
+    fn display(&self) -> Result<&[(String, String)], &str> {
+        match self {
+            Self::Loading => Err("Loading branch targets…"),
+            Self::Blocked(status) => Err(status),
+            Self::Failed(status) => Err(status),
+            Self::Ready(rows) => Ok(rows),
+        }
+    }
+}
 
 /// Aggregated popup state: active popup and candidate cache.
 #[derive(Default)]
@@ -14,6 +81,9 @@ pub struct PopupState {
     pub cache: CandidateCache,
     /// 会话面板的层视图状态（从根层逐层进入的路径）。
     pub level_view: LevelView,
+    branch: Option<BranchPopup>,
+    branch_open_id: u64,
+    branch_generation: u64,
 }
 
 impl PopupState {
@@ -21,6 +91,7 @@ impl PopupState {
     ///
     /// Returns the popup action if a candidate fetch is needed.
     pub fn update_from_input(&mut self, text: &str, current: &str) -> Option<PopupAction> {
+        self.branch = None;
         let query = self.level_view.query(current);
         let action = self.active.update_from_input(text, &self.cache, query);
         // 面板不在会话子命令态（关掉了 / 换了个命令）→ 层状态归零：
@@ -32,6 +103,133 @@ impl PopupState {
         action
     }
 
+    pub(super) fn update_branches(
+        &mut self,
+        command: BranchCommand,
+        args: &str,
+        from_input: bool,
+        session: Result<String, &'static str>,
+    ) -> Option<(String, u64)> {
+        let mut request = None;
+        if self
+            .branch
+            .as_ref()
+            .is_none_or(|popup| popup.command != command)
+        {
+            if !from_input {
+                self.close_active();
+                return None;
+            }
+            self.level_view.reset();
+            self.branch_open_id = self.branch_open_id.wrapping_add(1);
+            let open_id = self.branch_open_id;
+            let (session_id, load) = match session {
+                Ok(id) => {
+                    request = Some((id.clone(), open_id));
+                    (Some(id), BranchLoad::Loading)
+                }
+                Err(status) => (None, BranchLoad::Blocked(status)),
+            };
+            self.branch = Some(BranchPopup {
+                command,
+                session_id,
+                open_id,
+                load,
+            });
+        }
+        if let Some(popup) = &self.branch {
+            self.active
+                .show_branch_candidates(command.name(), args, popup.load.display());
+        }
+        request
+    }
+
+    pub(super) fn branch_is_loading(&self, session_id: &str, open_id: u64) -> bool {
+        self.branch.as_ref().is_some_and(|popup| {
+            popup.session_id.as_deref() == Some(session_id)
+                && popup.open_id == open_id
+                && matches!(popup.load, BranchLoad::Loading)
+        })
+    }
+
+    pub(super) fn finish_branch_fetch(
+        &mut self,
+        session_id: &str,
+        open_id: u64,
+        result: Result<BranchesResponse, String>,
+    ) -> bool {
+        if !self.branch_is_loading(session_id, open_id) {
+            return false;
+        }
+        let popup = self.branch.as_mut().expect("matching branch popup");
+        popup.load = match result {
+            Ok(response) => branch_rows(response.targets),
+            Err(error) => {
+                let detail = truncate_by_chars(error.lines().next().unwrap_or_default(), 64);
+                BranchLoad::Failed(format!(
+                    "Branch targets failed — Esc and reopen to retry ({detail})"
+                ))
+            }
+        };
+        true
+    }
+
+    pub(super) fn apply_branch_targets(
+        &mut self,
+        session_id: &str,
+        targets: Vec<BranchTargetInfo>,
+    ) -> bool {
+        let Some(popup) = self.branch.as_mut().filter(|popup| {
+            popup.session_id.as_deref() == Some(session_id)
+                && !matches!(popup.load, BranchLoad::Blocked(_))
+        }) else {
+            return false;
+        };
+        popup.load = branch_rows(targets);
+        true
+    }
+
+    pub(super) fn select_branch(
+        &self,
+        command: BranchCommand,
+        session_id: &str,
+        target_uuid: &str,
+    ) -> Option<BranchSelection> {
+        let popup = self.branch.as_ref()?;
+        if popup.command != command || popup.session_id.as_deref() != Some(session_id) {
+            return None;
+        }
+        let BranchLoad::Ready(rows) = &popup.load else {
+            return None;
+        };
+        if target_uuid.is_empty() || !rows.iter().any(|(uuid, _)| uuid == target_uuid) {
+            return None;
+        }
+        Some(BranchSelection {
+            session_id: session_id.to_owned(),
+            open_id: popup.open_id,
+            target_uuid: target_uuid.to_owned(),
+            generation: self.branch_generation,
+        })
+    }
+
+    pub(super) fn branch_selection_is_current(&self, selection: &BranchSelection) -> bool {
+        selection.generation == self.branch_generation
+    }
+
+    pub(super) fn branch_status(&self) -> Option<&str> {
+        self.branch.as_ref()?.load.display().err()
+    }
+
+    pub(super) fn invalidate_branch_session(&mut self, status: &'static str) -> bool {
+        self.branch_generation = self.branch_generation.wrapping_add(1);
+        if let Some(popup) = &mut self.branch {
+            popup.load = BranchLoad::Blocked(status);
+            return true;
+        }
+        false
+    }
+
     /// Reset all popup state (e.g., on session switch).
     pub fn reset(&mut self) {
         self.cache.clear();
@@ -41,6 +239,7 @@ impl PopupState {
     /// 关掉当前 popup —— 唯一的关闭口：层的状态随面板一起结束。
     pub fn close_active(&mut self) {
         self.active = ActivePopup::None;
+        self.branch = None;
         self.level_view.reset();
     }
 
@@ -48,6 +247,18 @@ impl PopupState {
     pub fn height(&self) -> u16 {
         self.active.height()
     }
+}
+
+fn branch_rows(targets: Vec<BranchTargetInfo>) -> BranchLoad {
+    BranchLoad::Ready(
+        targets
+            .into_iter()
+            .map(|target| {
+                let preview = truncate_by_chars(&target.content, 80);
+                (target.uuid, preview)
+            })
+            .collect(),
+    )
 }
 
 /// 会话面板的层视图状态：从根层逐层进入的**路径**。

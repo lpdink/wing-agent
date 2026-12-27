@@ -20,6 +20,10 @@
 use super::App;
 use super::AppIntent;
 use super::intent::SendOutcome;
+use super::popup_state::{
+    BRANCH_NO_SESSION, BRANCH_OFFLINE, BRANCH_RESELECT, BRANCH_SYNCING, BranchCommand,
+    BranchSelection,
+};
 use super::{LocalSend, LocalSendState};
 use crate::shared::constants::CLEAR_COMMAND;
 use crate::shared::constants::COPY_COMMAND;
@@ -28,7 +32,6 @@ use crate::shared::constants::TIPS_COMMAND;
 use crate::shared::panels::picker::ModelPanel;
 use crate::shared::session_list::{SessionCandidate, session_forest};
 use crate::shared::tips::full_text as tips_full_text;
-use crate::ui::cells::tool_call::truncate_by_chars;
 use crate::ui::chat_view::ChatCell;
 use crate::ui::chat_view::Submission;
 use crate::ui::input_area::ImagePayload;
@@ -556,7 +559,22 @@ impl App {
         // Streaming guard: defer *refreshes* while the agent is busy.
         // 面板身份必须在更新**之前**读：进入（上一次不在面板里）才是边沿。
         let was_session_panel = self.popup.active.session_panel_command().is_some();
-        let text = self.input.text().to_string();
+        let text = self.input.text();
+        if let Some((command, args)) = parse_slash_input(&text)
+            && let Some(command) = BranchCommand::parse(command)
+        {
+            let session = self.branch_session().map(str::to_owned);
+            if let Some((session_id, open_id)) = self
+                .popup
+                .update_branches(command, args, from_input, session)
+            {
+                self.push_intent(AppIntent::FetchBranches {
+                    session_id,
+                    open_id,
+                });
+            }
+            return;
+        }
         // 订阅的失败状态投影进缓存：等待首帧的会话占位据此给「加载中 / 更新失败」。
         self.popup.cache.sessions_sync_failed = self.session_sidebar.watch_failing();
         self.popup.cache.sessions_offline = !self.connected;
@@ -570,21 +588,12 @@ impl App {
         {
             self.apply_watched_session_picker();
         }
-        if let Some(action) = self
+        if let Some(PopupAction::FetchAgents) = self
             .popup
             .update_from_input(&text, self.view.session_id().unwrap_or_default())
         {
-            // 流式守卫**不拦**这一支：`update_from_input` 只在候选缺失时返回 action，所以这条 fetch 就是
-            // **面板的首帧**（判据只能看是不是首帧——等待态画不画得出东西因命令而异）。丢掉它面板永远停在
-            // 占位上：没有路径在 turn 结束时补发。它也不打扰在跑的一轮：intent 是 spawn 出去的只读 GET。
-            match action {
-                PopupAction::FetchBranches => {
-                    self.push_intent(AppIntent::FetchBranches);
-                }
-                PopupAction::FetchAgents => {
-                    self.push_intent(AppIntent::FetchAgents);
-                }
-            }
+            // The first read-only fetch can run while the agent is working.
+            self.push_intent(AppIntent::FetchAgents);
             return;
         }
         // 刚打开面板、或面板还没有行集（且这次是输入路径）→ 用列表订阅的行集填一次
@@ -595,6 +604,31 @@ impl App {
         {
             self.apply_watched_session_picker();
         }
+    }
+
+    pub(super) fn branch_session(&self) -> Result<&str, &'static str> {
+        if !self.connected {
+            return Err(BRANCH_OFFLINE);
+        }
+        if !self.user_input_ready() {
+            return Err(BRANCH_SYNCING);
+        }
+        self.session_id()
+            .filter(|id| !id.is_empty() && Some(*id) == self.subscription_target())
+            .ok_or(BRANCH_NO_SESSION)
+    }
+
+    pub(super) fn branch_request_is_current(&self, session_id: &str, open_id: u64) -> bool {
+        self.branch_session() == Ok(session_id) && self.popup.branch_is_loading(session_id, open_id)
+    }
+
+    pub(super) fn branch_selection_is_current(&self, selection: &BranchSelection) -> bool {
+        self.branch_session() == Ok(selection.session_id.as_str())
+            && self.popup.branch_selection_is_current(selection)
+    }
+
+    pub(super) fn show_branch_feedback(&mut self, message: impl Into<String>) {
+        self.show_toast(Toast::warning(message, std::time::Duration::from_secs(4)));
     }
 
     /// Refresh `/copy` candidate cache from current chat state.
@@ -826,16 +860,12 @@ impl App {
                     // takes priority over the stale fetch result.
                 }
             }
-            FetchPayload::Branches(resp) => {
-                self.popup.cache.branches = resp
-                    .targets
-                    .into_iter()
-                    .map(|t| {
-                        let preview = truncate_by_chars(&t.content, 80);
-                        (t.uuid, preview)
-                    })
-                    .collect();
-                self.update_popup();
+            FetchPayload::Branches { open_id, result } => {
+                if self.branch_session() == Ok(session_id.as_str())
+                    && self.popup.finish_branch_fetch(&session_id, open_id, result)
+                {
+                    self.update_popup();
+                }
             }
             FetchPayload::Directory {
                 directory: GatewayDirectory::Agents(resp),
@@ -1214,35 +1244,26 @@ fn reload_system(app: &mut App, _text: &str) -> bool {
     true
 }
 
-/// `/fork <uuid>` — fork the session at a branch target.
+/// `/fork` opens a picker. Only a confirmed row can queue the operation.
 fn fork_session(app: &mut App, text: &str) -> bool {
-    match parse_string_arg(text, "/fork") {
-        Some(uuid) => {
-            app.push_intent(AppIntent::ForkSession { target_uuid: uuid });
-        }
-        None => {
-            app.show_toast(Toast::warning(
-                "Usage: /fork <uuid>",
-                std::time::Duration::from_secs(3),
-            ));
-        }
-    }
-    true
+    branch_command_feedback(app, text, "/fork", "Usage: /fork <uuid>")
 }
 
-/// `/rewind <uuid>` — rewind the session to a branch target.
+/// `/rewind` opens a picker. Only a confirmed row can queue the operation.
 fn rewind_session(app: &mut App, text: &str) -> bool {
-    match parse_string_arg(text, "/rewind") {
-        Some(uuid) => {
-            app.push_intent(AppIntent::RewindSession { target_uuid: uuid });
-        }
-        None => {
-            app.show_toast(Toast::warning(
-                "Usage: /rewind <uuid>",
-                std::time::Duration::from_secs(3),
-            ));
-        }
-    }
+    branch_command_feedback(app, text, "/rewind", "Usage: /rewind <uuid>")
+}
+
+fn branch_command_feedback(app: &mut App, text: &str, command: &str, usage: &'static str) -> bool {
+    let message = if text
+        .strip_prefix(command)
+        .is_some_and(|arg| arg.trim().is_empty())
+    {
+        usage
+    } else {
+        app.branch_session().err().unwrap_or(BRANCH_RESELECT)
+    };
+    app.show_branch_feedback(message);
     true
 }
 

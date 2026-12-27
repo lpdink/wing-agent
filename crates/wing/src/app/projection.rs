@@ -522,16 +522,13 @@ impl App {
             // ---- Candidate list events (for popup) ----
             // Note: CommandList, ModelList, AgentList, SessionList removed — now via HTTP.
             // BranchTargets is still emitted by /rewind <uuid> after execution.
-            WingEvent::BranchTargets { targets, .. } => {
-                self.popup.cache.branches = targets
-                    .iter()
-                    .map(|t| {
-                        let preview =
-                            crate::ui::cells::tool_call::truncate_by_chars(&t.content, 80);
-                        (t.uuid.clone(), preview)
-                    })
-                    .collect();
-                self.update_popup();
+            WingEvent::BranchTargets { targets, meta } => {
+                if let Some(session_id) = meta.session_id
+                    && self.branch_session() == Ok(session_id.as_str())
+                    && self.popup.apply_branch_targets(&session_id, targets)
+                {
+                    self.update_popup();
+                }
             }
 
             // ---- State events ----
@@ -664,6 +661,8 @@ impl App {
         }
         self.view = super::draft::SessionView::session(session_id);
         self.first_send = None;
+        self.popup
+            .invalidate_branch_session(super::popup_state::BRANCH_RESELECT);
         self.popup.close_active();
         self.draft_recovery_epoch = self.draft_recovery_epoch.wrapping_add(1);
         self.status.pinned = false;

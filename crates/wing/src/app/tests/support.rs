@@ -391,3 +391,57 @@ pub(super) fn frame_text(buf: &ratatui::buffer::Buffer) -> String {
         })
         .collect()
 }
+
+pub(super) fn only_branch_fetch(app: &mut App) -> (String, u64) {
+    use crate::app::AppIntent;
+
+    let intents = app.drain_intents();
+    let [
+        AppIntent::FetchBranches {
+            session_id,
+            open_id,
+        },
+    ] = intents.as_slice()
+    else {
+        panic!("expected one branch query, got {intents:?}");
+    };
+    assert_eq!(app.session_id(), Some(session_id.as_str()));
+    assert!(app.popup.branch_is_loading(session_id, *open_id));
+    (session_id.clone(), *open_id)
+}
+
+pub(super) fn open_branch_popup(
+    app: &mut App,
+    command: &str,
+    rows: &[(&str, &str)],
+    selected: Option<&str>,
+) -> u64 {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use crossterm::event::KeyCode;
+    use wing_api_client::models::{BranchTargetInfo, BranchesResponse};
+
+    assert!(app.input.is_empty());
+    for ch in command.chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let (session_id, open_id) = only_branch_fetch(app);
+    app.handle_fetch_result(FetchResult {
+        session_id,
+        payload: FetchPayload::Branches {
+            open_id,
+            result: Ok(BranchesResponse {
+                targets: rows
+                    .iter()
+                    .map(|&(uuid, content)| BranchTargetInfo {
+                        uuid: uuid.into(),
+                        content: content.into(),
+                        role: "user".into(),
+                    })
+                    .collect(),
+            }),
+        },
+    });
+    assert_eq!(app.popup.active.selected_name(), selected);
+    assert!(app.drain_intents().is_empty());
+    open_id
+}
