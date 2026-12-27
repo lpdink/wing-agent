@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -11,7 +10,10 @@ use tokio::net::TcpStream;
 #[path = "common/e2e.rs"]
 mod e2e;
 
-use e2e::{read_request, request_path, send_json_with_status, start_fake_gateway, wing_command};
+use e2e::{
+    RUN_TIMEOUT, read_request, request_path, send_json_with_status, start_fake_gateway,
+    wing_command,
+};
 
 const HEALTH: &str = "GET /api/health";
 const UPDATE: &str = "POST /api/session/update";
@@ -110,9 +112,13 @@ impl Gateway {
             .env("WING_HOME", &self.home)
             .env("WING_GATEWAY_CMD", self.home.join("disabled-gateway"))
             .current_dir(&self.home);
-        let output = tokio::time::timeout(Duration::from_secs(3), command.output())
+        #[cfg(windows)]
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        let output = tokio::time::timeout(RUN_TIMEOUT, command.output())
             .await
-            .unwrap_or_else(|_| panic!("wing {args:?} timed out"))
+            .unwrap_or_else(|_| panic!("wing {args:?} did not exit in {}s", RUN_TIMEOUT.as_secs()))
             .unwrap();
         (
             output.status.code().expect("wing exited normally"),
