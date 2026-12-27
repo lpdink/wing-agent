@@ -88,8 +88,9 @@ async fn serve(mut stream: TcpStream, (requests, sessions, a_forks): (Requests, 
             ),
             LIST => ("200 OK", json!({"sessions": sessions})),
             CACHE => {
-                let query: Vec<_> = url.query_pairs().collect();
-                let [(sid_key, sid), (limit_key, limit)] = query.as_slice() else {
+                let mut query: Vec<_> = url.query_pairs().collect();
+                query.sort_by(|(left, _), (right, _)| left.cmp(right));
+                let [(limit_key, limit), (sid_key, sid)] = query.as_slice() else {
                     panic!("unexpected cache query: {url}");
                 };
                 assert_eq!(
@@ -237,9 +238,13 @@ async fn missing_timestamp_guides_json_lookup_with_the_same_window() {
         output.contains("no fork matches") && output.contains("21 fork(s)"),
         "{output}"
     );
+    let (_, guidance) = output
+        .split_once("To see the raw timestamps in this window,")
+        .unwrap_or_else(|| panic!("missing JSON follow-up guidance: {output}"));
     assert!(
-        output.contains("pass this session ID")
-            && output.contains("replacing --why and its value with --json"),
+        guidance.contains("this session ID")
+            && guidance.contains("the shown --limit")
+            && guidance.contains("replacing --why and its value with --json"),
         "{output}"
     );
     assert!(!output.contains("`wing cache --json`"), "{output}");
