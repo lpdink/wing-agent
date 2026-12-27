@@ -39,7 +39,8 @@ async def test_audit_survives_failed_projection(probe: Probe) -> None:
         assert live["totals"]["llm_calls"] == 2
         assert live["totals"]["prompt_tokens"] == 100
         assert live["totals"]["user_messages"] == 2
-        assert db.execute("SELECT built FROM usage_rollup_meta").fetchone() == (0,)
+        marker = db.execute("SELECT built FROM usage_rollup_meta").fetchone()
+        assert marker in (None, (0,))
         db.execute("DROP TRIGGER fail_projection")
 
     await probe.restart_gateway()

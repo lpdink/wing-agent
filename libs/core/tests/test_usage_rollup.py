@@ -627,9 +627,9 @@ class TestWriteTransaction:
             )
         ]
 
-    @pytest.mark.parametrize("block_update", [False, True])
+    @pytest.mark.parametrize("marker_failure", [None, "rollback", "ignore"])
     def test_failed_projection_invalidates_built_rollup(
-        self, block_update: bool
+        self, marker_failure: str | None
     ) -> None:
         db = get_database()
         at = local_time(TODAY, 9)
@@ -639,10 +639,16 @@ class TestWriteTransaction:
             "CREATE TRIGGER fail_projection BEFORE INSERT ON usage_rollup "
             "BEGIN SELECT RAISE(ABORT, 'projection unavailable'); END"
         )
-        if block_update:
+        if marker_failure == "rollback":
+            for op in ("UPDATE", "DELETE"):
+                assert db.execute(
+                    f"CREATE TRIGGER fail_{op} BEFORE {op} ON usage_rollup_meta "
+                    "BEGIN SELECT RAISE(ROLLBACK, 'marker unavailable'); END"
+                )
+        elif marker_failure == "ignore":
             assert db.execute(
-                "CREATE TRIGGER fail_update BEFORE UPDATE ON usage_rollup_meta "
-                "BEGIN SELECT RAISE(ROLLBACK, 'cannot update marker'); END"
+                "CREATE TRIGGER ignore_update BEFORE UPDATE ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(IGNORE); END"
             )
 
         seed_llm_call("s1", at, prompt=20)
@@ -650,7 +656,7 @@ class TestWriteTransaction:
             r[0]
             for r in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
         ] == [10, 20]
-        assert _built() != 1
+        assert _built() in (None, 0)
         assert not ensure_usage_rollup()
         assert db.execute("DROP TRIGGER fail_projection")
         assert ensure_usage_rollup()
@@ -659,6 +665,32 @@ class TestWriteTransaction:
             tuple(r)
             for r in db.query("SELECT llm_calls, prompt_tokens FROM usage_rollup")
         ] == [(2, 30)]
+        rebuilt = _dump()
+        assert ensure_usage_rollup(force=True)
+        assert _dump() == rebuilt
+
+    def test_unwritable_marker_preserves_facts_for_forced_rebuild(self) -> None:
+        db = get_database()
+        at = local_time(TODAY, 9)
+        seed_user_message("s1", at)
+        assert ensure_usage_rollup()
+        assert db.execute(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON usage_rollup "
+            "BEGIN SELECT RAISE(ROLLBACK, 'projection unavailable'); END"
+        )
+        for op in ("UPDATE", "DELETE", "INSERT"):
+            assert db.execute(
+                f"CREATE TRIGGER fail_{op} BEFORE {op} ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(ROLLBACK, 'marker unavailable'); END"
+            )
+
+        seed_user_message("s1", at)
+        assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 2
+        assert _built() == 1
+        for op in ("UPDATE", "DELETE", "INSERT", "projection"):
+            assert db.execute(f"DROP TRIGGER fail_{op}")
+        assert ensure_usage_rollup(force=True)
+        assert db.query("SELECT SUM(user_messages) FROM usage_rollup")[0][0] == 2
 
     def test_failed_fact_retry_rolls_back_invalidation(self) -> None:
         db = get_database()

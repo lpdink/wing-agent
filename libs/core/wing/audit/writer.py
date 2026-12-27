@@ -53,21 +53,27 @@ def _retry_fact(db: Database, row: AuditRow) -> None:
         db.execute(row.sql, row.params)
         return
 
-    # 失效与补写必须一起提交，防止并发重建漏掉这条事实。缺表或缺行都表示卷未建。
+    # 只改已建标记，缺行仍表示未建。失效和补写同事务，避免并发重建漏掉事实。
     for invalidate in (
         "UPDATE usage_rollup_meta SET built = 0 WHERE id = 1 AND built = 1",
-        "DELETE FROM usage_rollup_meta WHERE id = 1 AND built = 1",
+        "INSERT OR REPLACE INTO usage_rollup_meta (id, built) "
+        "SELECT id, 0 FROM usage_rollup_meta WHERE id = 1 AND built = 1",
     ):
         with db.transaction() as retry:
             if not retry.live:
                 return
-            if db.query(
-                "SELECT 1 FROM sqlite_schema WHERE name = 'usage_rollup_meta'"
-            ) and not db.execute(invalidate):
+            if not db.execute(invalidate):
                 continue
-            # 只有失效语句失败才换用删除标记，事实写入或提交失败不重放。
-            db.execute(row.sql, row.params)
-            return
+            # 语句可能被触发器忽略，只有确认失效后才在本事务补写。
+            if db.query(
+                "SELECT 1 WHERE NOT EXISTS "
+                "(SELECT 1 FROM usage_rollup_meta WHERE id = 1 AND built = 1)"
+            ):
+                db.execute(row.sql, row.params)
+                return
+
+    # 元表缺失或无法失效，仍保留事实。到这里尚未发出补写，提交失败不会重放。
+    db.execute(row.sql, row.params)
 
 
 class AuditWriter:
