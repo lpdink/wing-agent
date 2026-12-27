@@ -1,9 +1,8 @@
 //! `wing watch` 与 `wing wake` 共用的三形态分发（创建 / 列表 / 取消）。
 //!
 //! 两个子命令是同一组端点（`POST /api/wake/create` · `GET /api/wake/list` ·
-//! `POST /api/wake/cancel`）上的两种登记方式，输出形状也只有一处差别：Create 的
-//! 请求体（会话型 vs 定时型）。形态判定与各自的拒绝文案留在两个子命令里——那是
-//! 用户可见措辞，两边本就不同。
+//! `POST /api/wake/cancel`）上的两种登记方式。会话型登记回执包含新建或刷新动作。
+//! 形态判定与各自的拒绝文案留在两个子命令里。
 
 use anyhow::Result;
 use wing_api_client::GatewayClient as GatewayApiClient;
@@ -26,6 +25,12 @@ pub(crate) enum WakeCall {
     Create(WakeCreateRequest),
     List { all: bool },
     Cancel(i64),
+}
+
+#[derive(serde::Serialize)]
+struct WatchRegistrationOutput {
+    wake: WakeInfo,
+    created: bool,
 }
 
 /// 按形态发请求并输出。
@@ -55,9 +60,20 @@ pub(crate) async fn dispatch(http: &GatewayApiClient, call: WakeCall, json: bool
         WakeCall::Create(request) => {
             let resp = http.create_wake(&request).await?;
             if json {
-                common::print_json_compact(&WakeOutput { wake: resp.wake });
+                if request.kind == "session" {
+                    common::print_json_compact(&WatchRegistrationOutput {
+                        wake: resp.wake,
+                        created: resp.created,
+                    });
+                } else {
+                    common::print_json_compact(&WakeOutput { wake: resp.wake });
+                }
             } else {
                 print!("{}", format_wake_detail(&resp.wake));
+                if request.kind == "session" {
+                    let action = if resp.created { "created" } else { "refreshed" };
+                    println!("action: {action}");
+                }
             }
         }
     }
