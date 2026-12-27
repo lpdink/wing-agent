@@ -1061,6 +1061,15 @@ fn assert_command_popup_newline(
     assert!(app.toast.is_none());
     assert!(app.aside_card().is_none());
 
+    draw(&mut app, &mut terminal);
+    let (x, y, rows) = composer_text(&app);
+    assert!(rows >= 2);
+    assert_eq!(
+        terminal.get_cursor_position().expect("terminal cursor"),
+        ratatui::layout::Position::new(x, y + 1),
+    );
+    assert!(app.drain_intents().is_empty());
+
     app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT));
     assert_eq!(app.input.text(), format!("{draft}\nZ"));
     assert!(app.drain_intents().is_empty());
@@ -1274,12 +1283,11 @@ mod command_popup_newlines {
     #[test]
     fn higher_priority_panels_keep_modified_enter() {
         use crate::app::modal::KeyRoute;
+        use crate::shared::panels::picker::ModelPanel;
         use crate::shared::panels::settings::{SettingsPanel, View};
         use wing_api_client::models::{SettingsGetResponse, SettingsSchemaResponse};
 
         let mut app = app_with_command_popup("/bt why", Some("/btw"), true);
-        app.model_sources = vec![model_group("p", &["m1"])];
-        app.open_model_panel();
         app.register_ask_panel(single_choice_panel("ask", &["yes", "no"]));
         app.settings_panel = Some(SettingsPanel::new(
             &SettingsSchemaResponse {
@@ -1301,23 +1309,38 @@ mod command_popup_newlines {
         ));
         app.drain_intents();
 
-        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
-            let event = KeyEvent::new(KeyCode::Enter, modifiers);
+        let enter = [KeyModifiers::SHIFT, KeyModifiers::ALT]
+            .map(|modifiers| KeyEvent::new(KeyCode::Enter, modifiers));
+        assert!(app.popup.active.is_active());
+        for event in enter {
             assert_eq!(app.route_key(&event), KeyRoute::Settings);
             app.handle_key(event);
             assert_eq!(app.input.text(), "/bt why");
             assert!(app.drain_intents().is_empty());
         }
+
         app.settings_panel = None;
-        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
-            let event = KeyEvent::new(KeyCode::Enter, modifiers);
+        assert!(app.popup.active.is_active());
+        for event in enter {
             assert_eq!(app.route_key(&event), KeyRoute::AskPanel);
         }
+        app.handle_key(enter[0]);
+        assert!(app.ask_panels.front().expect("ask panel").on_confirm_page());
+        assert_eq!(app.input.text(), "/bt why");
         app.clear_ask_state();
-        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
-            let event = KeyEvent::new(KeyCode::Enter, modifiers);
+
+        // A delayed model fetch can present the picker after the user has reopened a command popup.
+        app.present_model_panel(ModelPanel::new(vec![model_group("p", &["m1"])], None));
+        assert!(app.popup.active.is_active());
+        for event in enter {
             assert_eq!(app.route_key(&event), KeyRoute::ModelPicker);
         }
+        app.handle_key(enter[1]);
+        assert_eq!(app.input.text(), "/bt why");
+        assert!(matches!(
+            app.drain_intents().as_slice(),
+            [AppIntent::UpdateSession(update)] if update.model_id.as_deref() == Some("m1")
+        ));
     }
 
     #[test]
