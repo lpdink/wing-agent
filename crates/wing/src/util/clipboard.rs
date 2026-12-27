@@ -240,8 +240,10 @@ fn finish_copy(writer: &mut impl Write, text: &str, probe: Probe) -> Result<Clip
 
 /// Copy `text` to the system clipboard, platform command first.
 ///
-/// Dropping the future terminates its active helper and stops the fallback chain.
-/// The result identifies the channel or reports the OSC52 write error.
+/// The caller owns this future so dropping it terminates the active helper
+/// and stops the fallback chain. OSC52 writes through the caller's terminal
+/// writer, which need not be `Send`. The result identifies the channel or
+/// reports the OSC52 write error.
 pub(crate) async fn copy_best_effort(writer: &mut impl Write, text: &str) -> Result<ClipboardPath> {
     let probe = choose_channel(
         text,
