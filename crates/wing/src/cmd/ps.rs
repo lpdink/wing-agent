@@ -237,11 +237,19 @@ async fn print_info_usage(
             let usage = InfoUsage::from_report(&report, session_id);
             print!("{}", format_usage_block(&usage, ledger));
         }
-        Ok(Err(_)) => eprintln!("wing info: usage unavailable (request failed)"),
-        Err(_) => eprintln!(
-            "wing info: usage unavailable (timed out after {}s)",
-            INFO_USAGE_TIMEOUT.as_secs()
-        ),
+        Ok(Err(_)) => {
+            let _ = writeln!(
+                io::stderr(),
+                "wing info: usage unavailable (request failed)"
+            );
+        }
+        Err(_) => {
+            let _ = writeln!(
+                io::stderr(),
+                "wing info: usage unavailable (timed out after {}s)",
+                INFO_USAGE_TIMEOUT.as_secs()
+            );
+        }
     }
 }
 

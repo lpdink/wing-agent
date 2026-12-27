@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Output;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ enum Reply {
     PartialError,
     Drip,
     Late,
+    Staged,
     Missing,
     Unavailable,
     BadJson,
@@ -64,6 +65,7 @@ struct State {
     requested: Notify,
     release: Notify,
     late_attempt: Notify,
+    started_late_body: AtomicBool,
     drip_chunks: AtomicUsize,
 }
 
@@ -74,17 +76,20 @@ struct Stub {
 
 impl Stub {
     async fn start(reply: Reply) -> Self {
+        static NEXT_STUB_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_STUB_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(State {
             reply,
             requests: Mutex::default(),
             requested: Notify::new(),
             release: Notify::new(),
             late_attempt: Notify::new(),
+            started_late_body: AtomicBool::default(),
             drip_chunks: AtomicUsize::default(),
         });
         let (home, _) = start_fake_gateway(
             "wing-info-deadline",
-            &format!("{reply:?}"),
+            &format!("{reply:?}-{id}"),
             state.clone(),
             handle,
         )
@@ -198,13 +203,21 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) {
                     }
                     return;
                 }
-                Reply::Late => {
+                Reply::Late | Reply::Staged => {
+                    let finish_after = if matches!(state.reply, Reply::Staged) {
+                        // Each stage fits within 2s on its own, but together they exceed it.
+                        sleep_until(arrived + Duration::from_millis(1200)).await;
+                        Duration::from_millis(2650)
+                    } else {
+                        Duration::from_secs(4)
+                    };
                     let body = usage_body(false);
                     if respond(&mut stream, "200 OK", "{", body.len())
                         .await
                         .is_ok()
                     {
-                        sleep_until(arrived + Duration::from_secs(4)).await;
+                        state.started_late_body.store(true, Ordering::Relaxed);
+                        sleep_until(arrived + finish_after).await;
                         let _ = stream.write_all(&body.as_bytes()[1..]).await;
                     }
                     state.late_attempt.notify_one();
@@ -333,6 +346,7 @@ async fn slow_headers_and_bodies_share_one_deadline() {
         Reply::PartialError,
         Reply::Drip,
         Reply::Late,
+        Reply::Staged,
     ] {
         let stub = Stub::start(reply).await;
         let output = stub.output(&["info", "case45"]).await;
@@ -346,7 +360,8 @@ async fn slow_headers_and_bodies_share_one_deadline() {
         if matches!(reply, Reply::Drip) {
             assert!(stub.state.drip_chunks.load(Ordering::Relaxed) >= 3);
         }
-        if matches!(reply, Reply::Late) {
+        if matches!(reply, Reply::Late | Reply::Staged) {
+            assert!(stub.state.started_late_body.load(Ordering::Relaxed));
             timeout(WATCHDOG, stub.state.late_attempt.notified())
                 .await
                 .unwrap();
@@ -424,10 +439,7 @@ async fn closed_stdout_exits_with_sigpipe_before_requesting_usage() {
 #[tokio::test]
 async fn stdout_write_failure_is_reported_without_requesting_usage() {
     let stub = Stub::start(Reply::NoHeaders).await;
-    let full = std::fs::File::options()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
+    let full = full_device();
     let child = stub
         .command(&["info", "case45"])
         .stdout(full)
@@ -445,4 +457,32 @@ async fn stdout_write_failure_is_reported_without_requesting_usage() {
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     stub.assert_requests(&[INFO]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stderr_write_failure_preserves_the_successful_session_details() {
+    for reply in [Reply::Unavailable, Reply::NoHeaders] {
+        let stub = Stub::start(reply).await;
+        let child = stub
+            .command(&["info", "case45"])
+            .stderr(full_device())
+            .spawn()
+            .unwrap();
+        let output = timeout(WATCHDOG, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{reply:?}: {output:?}");
+        assert_eq!(output.stdout, BODY.as_bytes());
+        stub.assert_requests(&[INFO, USAGE]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn full_device() -> std::fs::File {
+    std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .unwrap()
 }
