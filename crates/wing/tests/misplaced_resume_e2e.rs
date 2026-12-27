@@ -169,6 +169,9 @@ async fn run(
         .env("WING_HOME", &home.0)
         .env("WING_GATEWAY_CMD", home.0.join("no-gateway"))
         .current_dir(&home.0);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     if parent {
         command.env("WING_SESSION_ID", PARENT);
     }
@@ -432,6 +435,9 @@ async fn preserves_both_stdio_resume_modes() {
             format!("session_id: {OLD}")
         );
         assert_routing(&requests, OLD, Some(content));
+        let subscription = bodies(&requests, "/api/session/subscribe");
+        assert_eq!(subscription.len(), 1, "{requests:?}");
+        assert_eq!(subscription[0]["session_id"], OLD);
         let stdout = String::from_utf8(output.stdout).unwrap();
         let frames: Vec<Value> = stdout
             .lines()
