@@ -359,6 +359,7 @@ impl App {
             return KeyRoute::EscLadder;
         }
         if self.popup.active.is_active() {
+            // Only KeyCode::Enter can confirm a candidate. Raw CR/LF already reach the composer.
             if key.code == crossterm::event::KeyCode::Enter
                 && has_enter_newline_modifier(key.modifiers)
             {

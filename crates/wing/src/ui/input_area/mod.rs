@@ -31,6 +31,7 @@ pub use image::ImageStage;
 pub use widget::ComposerWidget;
 pub use widget::cursor_screen_pos;
 
+/// Whether the modifiers make an enter-like key insert a newline instead of submitting.
 pub(crate) fn has_enter_newline_modifier(modifiers: KeyModifiers) -> bool {
     modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
 }

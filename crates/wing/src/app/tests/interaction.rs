@@ -1344,6 +1344,44 @@ mod command_popup_newlines {
     }
 
     #[test]
+    fn plain_enter_confirms_a_rewind_candidate_after_a_newline() {
+        let mut app = app_with_command_popup("/rewind ", Some("/rewind uuid-1"), true);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(app.input.text(), "/rewind \n");
+        assert!(app.drain_intents().is_empty());
+        assert_eq!(app.popup.active.selected_name(), Some("uuid-1"));
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.drain_intents().as_slice(),
+            [AppIntent::RewindSession { target_uuid }] if target_uuid == "uuid-1"
+        ));
+        assert_eq!(app.input.text(), "");
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn plain_enter_rejects_a_rewind_argument_split_by_a_newline() {
+        let mut app = app_with_command_popup("/rewind uuid", Some("/rewind uuid-1"), true);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        for c in ['-', '1'] {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let draft = "/rewind uuid\n-1";
+        assert_eq!(app.input.text(), draft);
+        assert!(app.popup.active.is_must_select_empty());
+        assert!(app.drain_intents().is_empty());
+        assert!(app.toast.is_none());
+
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input.text(), draft);
+        assert!(app.drain_intents().is_empty());
+        let toast = app.toast.as_ref().expect("empty selection warning");
+        assert_eq!(toast.kind, ToastKind::Warning);
+        assert!(toast.message.starts_with("No matching candidates"));
+    }
+
+    #[test]
     fn plain_enter_submits_the_completed_multiline_question() {
         let mut app =
             assert_command_popup_newline("/bt why", Some("/btw"), true, KeyModifiers::SHIFT);
