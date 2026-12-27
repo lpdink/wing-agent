@@ -13,7 +13,7 @@ from starlette._utils import get_route_path
 from starlette.requests import ClientDisconnect, HTTPConnection
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import (
@@ -181,6 +181,34 @@ def _rewrite_location(value: bytes, prefix: bytes, origin: httpx.URL) -> bytes:
     return prefix + (suffix if suffix.startswith(b"/") else b"/" + suffix)
 
 
+_PROXY_ABORTED = "wing.fleet.proxy_aborted"
+
+
+class FleetStreamMiddleware:
+    """Keep BaseHTTPMiddleware from completing a failed proxy stream."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not get_route_path(scope).startswith("/m/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def forward(message: Message) -> None:
+            # BaseHTTPMiddleware sends an empty end frame before re-raising the
+            # stream error. Let the error reach the server with the body still open.
+            if (
+                message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+                and scope.get(_PROXY_ABORTED)
+            ):
+                return
+            await send(message)
+
+        await self.app(scope, receive, forward)
+
+
 class _ProxyResponse(StreamingResponse):
     def __init__(
         self, upstream: httpx.Response, alias: str, target: FleetConnection
@@ -200,6 +228,7 @@ class _ProxyResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         except (httpx.NetworkError, httpx.RemoteProtocolError):
+            scope[_PROXY_ABORTED] = True
             self._on_disconnect.set()
             raise
         finally:

@@ -24,6 +24,7 @@ from wing.common.logger import install_loop_exception_logger
 from wing.gateway import metrics as gateway_metrics
 from wing.gateway.auth import AuthMiddleware, LOOPBACK_HOSTS
 from wing.gateway.cors import install_cors
+from wing.gateway.fleet.routes import FleetStreamMiddleware
 from wing.gateway.loop_watchdog import LoopWatchdog
 from wing.gateway.openapi import OPENAPI_METADATA
 from wing.gateway.protocol import error_response
@@ -160,6 +161,7 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
     # CORS 在鉴权外侧应答无凭据预检。鉴权先于 setup 守门检查 loopback。
     app.add_middleware(SetupGuardMiddleware)
     app.add_middleware(AuthMiddleware)
+    app.add_middleware(FleetStreamMiddleware)
     install_cors(app, server.cors_origins, bound_loopback=server.host in LOOPBACK_HOSTS)
     app.add_middleware(gateway_metrics.HttpMetricsMiddleware)
     _register_error_handlers(app)
