@@ -642,6 +642,64 @@ async fn watch_clears_and_redraws_two_frames_for_the_same_day() {
 }
 
 #[tokio::test]
+async fn ps_watch_clears_before_drawing_text() {
+    use std::process::Stdio;
+    use wing::cmd::ps::{TableMode, run_ps};
+
+    const WATCH_CHILD: &str = "WING_TEST_PS_TEXT_WATCH_CHILD";
+    if std::env::var_os(WATCH_CHILD).is_some() {
+        let mut stop = tokio::io::stdin();
+        tokio::select! {
+            result = stop.read_u8() => assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof),
+            code = run_ps(false, &[], None, TableMode::Level, false, true) => panic!("watch exited: {code:?}"),
+        }
+        return;
+    }
+
+    // End the watch by dropping its future so the test process can flush coverage.
+    let stub = Stub::start("ps-text-watch").await;
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ps_watch_clears_before_drawing_text",
+            "--nocapture",
+        ])
+        .env(WATCH_CHILD, "1")
+        .env("HOME", &stub.home)
+        .env("WING_HOME", &stub.home)
+        .env_remove("WING_SESSION_ID")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let frame = tokio::time::timeout(RUN_TIMEOUT, async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("No sessions found.") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await;
+    drop(child.stdin.take());
+    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("text watch test did not stop")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let frame = frame.expect("text watch timed out").expect("no text frame");
+    assert!(
+        frame.ends_with("\x1b[2J\x1b[HNo sessions found."),
+        "{frame:?}"
+    );
+}
+
+#[tokio::test]
 async fn ps_watch_json_recovers_with_one_snapshot_per_success() {
     let args = ["ps", "--json"];
     let (snapshots, requests) = watch_json(&args, "-w").await;
