@@ -13,7 +13,7 @@ from starlette._utils import get_route_path
 from starlette.requests import ClientDisconnect, HTTPConnection
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import (
@@ -181,11 +181,54 @@ def _rewrite_location(value: bytes, prefix: bytes, origin: httpx.URL) -> bytes:
     return prefix + (suffix if suffix.startswith(b"/") else b"/" + suffix)
 
 
+_PROXY_ABORTED = "wing.fleet.proxy_aborted"
+
+
+class FleetStreamMiddleware:
+    """Keep BaseHTTPMiddleware from completing a failed proxy stream."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not get_route_path(scope).startswith("/m/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def forward(message: Message) -> None:
+            # BaseHTTPMiddleware sends an empty end frame before re-raising the
+            # stream error. Let the error reach the server with the body still open.
+            if (
+                message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+                and scope.get(_PROXY_ABORTED)
+            ):
+                return
+            await send(message)
+
+        await self.app(scope, receive, forward)
+
+
 class _ProxyResponse(StreamingResponse):
     def __init__(
-        self, upstream: httpx.Response, alias: str, target: FleetConnection
+        self,
+        upstream: httpx.Response,
+        alias: str,
+        target: FleetConnection,
+        scope: Scope,
     ) -> None:
-        super().__init__(upstream.aiter_raw(), status_code=upstream.status_code)
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream.aiter_raw():
+                    yield chunk
+            except Exception as exc:
+                # A failed read never completes the body. Only transport loss retires the tunnel.
+                scope[_PROXY_ABORTED] = True
+                if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+                    target.lost.set()
+                raise
+
+        super().__init__(body(), status_code=upstream.status_code)
         prefix = f"/m/{alias}".encode("ascii")
         # ASGI requires lowercase response names. HTTPX preserves upstream casing.
         self.raw_headers = []
@@ -195,14 +238,10 @@ class _ProxyResponse(StreamingResponse):
                 value = _rewrite_location(value, prefix, target.client.base_url)
             self.raw_headers.append((name, value))
         self._upstream = upstream
-        self._on_disconnect = target.lost
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
-        except (httpx.NetworkError, httpx.RemoteProtocolError):
-            self._on_disconnect.set()
-            raise
         finally:
             await self._upstream.aclose()
 
@@ -297,7 +336,7 @@ class _HTTPProxy:
         return (
             Response(status_code=499)
             if response is None
-            else _ProxyResponse(response, alias, target)
+            else _ProxyResponse(response, alias, target, request.scope)
         )
 
 
