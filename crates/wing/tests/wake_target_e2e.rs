@@ -115,15 +115,18 @@ async fn rejects_explicit_empty_targets_before_contacting_gateway() {
     for base in CREATE_COMMANDS {
         for mode in [&[][..], &["--json"][..]] {
             for caller in [None, Some("caller")] {
-                for empty in [&["--to", ""][..], &["--to", "   "], &["--to="]] {
+                for empty in [
+                    &["--to", ""][..],
+                    &["--to", "   "],
+                    &["--to="],
+                    &["--to", "\u{2003}\u{3000}"],
+                ] {
                     let args = [*base, empty, mode].concat();
                     assert_empty_target(&gateway, &args, caller).await;
                 }
             }
         }
     }
-    let args = [CREATE_COMMANDS[0], &["--to", "\u{2003}\u{3000}"]].concat();
-    assert_empty_target(&gateway, &args, Some("caller")).await;
 }
 
 async fn assert_empty_target(gateway: &Gateway, args: &[&str], caller: Option<&str>) {
