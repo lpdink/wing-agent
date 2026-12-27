@@ -41,7 +41,7 @@ pub enum SelectionRegion {
 /// A point in the owning region's content coordinates.
 ///
 /// Within one region the derived ordering is row-major (`row` first, then
-/// `col`), which is what [`Selection::bounds`] sorts anchor and focus by.
+/// `col`), which is how [`Selection::bounds`] determines drag direction.
 /// Points of *different* regions are never ordered against each other — that
 /// state is ruled out by construction ([`Selection::bounds`] rejects it and
 /// [`Selection::drag_to`] drops foreign points) — and they could not be
@@ -78,6 +78,26 @@ impl SelectionPoint {
     }
 }
 
+/// A pointer position and the exclusive end of the unit it hit.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionHit {
+    point: SelectionPoint,
+    end: SelectionPoint,
+}
+
+impl SelectionHit {
+    pub fn new(point: SelectionPoint, end: SelectionPoint) -> Self {
+        debug_assert_eq!(point.region, end.region);
+        Self { point, end }
+    }
+}
+
+impl From<SelectionPoint> for SelectionHit {
+    fn from(point: SelectionPoint) -> Self {
+        Self::new(point, point)
+    }
+}
+
 /// One rendered grapheme as it appears in a chat row.
 ///
 /// `col` is the content column of the grapheme's **first** cell; a wide
@@ -108,16 +128,15 @@ pub struct RenderedRow {
 /// Drag selection over one region's content.
 #[derive(Debug, Default, Clone)]
 pub struct Selection {
-    anchor: Option<SelectionPoint>,
-    focus: Option<SelectionPoint>,
+    anchor: Option<SelectionHit>,
+    focus: Option<SelectionHit>,
     /// A left button is down and this selection owns the drag.
     press_active: bool,
     /// The pointer moved since the press (a `Drag` event arrived).
     ///
     /// Distinguishes "dragged back onto the anchor" from a plain click: both
-    /// look like `anchor == focus` in coordinates, but only the click must stay
-    /// zero-width (the release path also snaps the focus onto the character
-    /// under the pointer when the user really dragged).
+    /// have the same pointer position. The chat release includes the hit
+    /// character when a drag event arrived.
     dragged: bool,
     /// Edge auto-scroll direction: -1 up, 0 stopped, 1 down.
     ///
@@ -130,9 +149,10 @@ impl Selection {
     /// Start a selection at `at`. Any previous state is dropped (a new press
     /// always starts from scratch), including the region: the point's region
     /// decides which space this selection lives in.
-    pub fn begin(&mut self, at: SelectionPoint) {
+    pub fn begin(&mut self, at: impl Into<SelectionHit>) {
+        let at = at.into();
         self.anchor = Some(at);
-        self.focus = Some(at);
+        self.focus = Some(at.point.into());
         self.press_active = true;
         self.dragged = false;
         self.auto_scroll = 0;
@@ -142,12 +162,13 @@ impl Selection {
     /// ignored when `at` belongs to another region: the app maps the pointer
     /// into the region the press started in, so a foreign region would be a
     /// bug — dropping it keeps the two coordinate spaces from ever mixing.
-    pub fn drag_to(&mut self, at: SelectionPoint) {
+    pub fn drag_to(&mut self, at: impl Into<SelectionHit>) {
         if !self.press_active {
             return;
         }
+        let at = at.into();
         if let Some(anchor) = self.anchor
-            && anchor.region != at.region
+            && anchor.point.region != at.point.region
         {
             return;
         }
@@ -161,7 +182,10 @@ impl Selection {
     /// Clearing here is what makes "release = no highlight, no residue" true
     /// by construction — nothing can outlive the release, so there is no Esc
     /// interaction and no cross-frame state to maintain.
-    pub fn release(&mut self, at: SelectionPoint) -> Option<(SelectionPoint, SelectionPoint)> {
+    pub fn release(
+        &mut self,
+        at: impl Into<SelectionHit>,
+    ) -> Option<(SelectionPoint, SelectionPoint)> {
         if !self.press_active {
             self.reset();
             return None;
@@ -191,6 +215,7 @@ impl Selection {
         for point in [self.anchor.as_mut(), self.focus.as_mut()]
             .into_iter()
             .flatten()
+            .flat_map(|hit| [&mut hit.point, &mut hit.end])
         {
             if point.region != SelectionRegion::Composer || point.row != row {
                 continue;
@@ -223,7 +248,7 @@ impl Selection {
 
     /// The press position (the fixed end of the selection), if any.
     pub fn anchor(&self) -> Option<SelectionPoint> {
-        self.anchor
+        self.anchor.map(|hit| hit.point)
     }
 
     /// The region this selection is anchored in, if any.
@@ -232,24 +257,26 @@ impl Selection {
     /// highlight and to pick the invalidation rules — one selection, one
     /// region.
     pub fn region(&self) -> Option<SelectionRegion> {
-        self.anchor.map(|anchor| anchor.region)
+        self.anchor().map(|anchor| anchor.region)
     }
 
     /// Ordered selection bounds, or `None` when the selection is empty.
     ///
-    /// A zero-width selection (anchor == focus, i.e. a plain click) yields
-    /// `None`: nothing is highlighted and nothing is copied.
+    /// The earlier hit contributes its position and the later hit its end.
+    /// A plain press or an empty interval yields `None`. Passing raw points
+    /// leaves them as the original half-open boundaries.
     pub fn bounds(&self) -> Option<(SelectionPoint, SelectionPoint)> {
         let anchor = self.anchor?;
         let focus = self.focus?;
-        if anchor == focus || anchor.region != focus.region {
+        if anchor.point.region != focus.point.region {
             return None;
         }
-        Some(if anchor < focus {
-            (anchor, focus)
+        let (start, end) = if anchor.point <= focus.point {
+            (anchor.point, focus.end)
         } else {
-            (focus, anchor)
-        })
+            (focus.point, anchor.end)
+        };
+        (start < end).then_some((start, end))
     }
 
     /// Ordered bounds, but only when the selection lives in `region`.
@@ -281,13 +308,10 @@ impl Selection {
         self.auto_scroll
     }
 
-    /// Current focus (the moving end of the selection), if any.
-    ///
-    /// The edge auto-scroll shifts it by the line the view just scrolled: the
-    /// pointer never moved, so the content under it is the previous focus
-    /// shifted along.
+    /// Current pointer position in content coordinates, before snapping to the end
+    /// of a character. Edge auto-scroll shifts this position with the viewport.
     pub fn focus(&self) -> Option<SelectionPoint> {
-        self.focus
+        self.focus.map(|hit| hit.point)
     }
 }
 

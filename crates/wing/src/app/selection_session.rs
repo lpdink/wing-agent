@@ -33,6 +33,7 @@ use std::time::Instant;
 use crate::ui::input_area::ChipLabelShift;
 use crate::ui::input_area::pointer;
 use crate::ui::selection::Selection;
+use crate::ui::selection::SelectionHit;
 use crate::ui::selection::SelectionPoint;
 use crate::ui::selection::SelectionRegion;
 
@@ -135,7 +136,7 @@ impl SelectionSession {
     ///
     /// A new press always starts from scratch: the previous deadline and any
     /// recorded link are dropped here, so the invariants hold by construction.
-    fn begin(&mut self, at: SelectionPoint, guard: SelectionGuard) {
+    fn begin(&mut self, at: SelectionHit, guard: SelectionGuard) {
         self.selection.begin(at);
         self.guard = Some(guard);
         self.link = None;
@@ -148,7 +149,7 @@ impl SelectionSession {
     }
 
     /// Extend the gesture to `at`.
-    fn drag_to(&mut self, at: SelectionPoint) {
+    fn drag_to(&mut self, at: SelectionHit) {
         self.selection.drag_to(at);
     }
 
@@ -168,7 +169,7 @@ impl SelectionSession {
 
     /// Finish the drag: returns the ordered bounds when the selection is
     /// non-empty, then clears every piece of the session's state.
-    fn release(&mut self, at: SelectionPoint) -> Option<(SelectionPoint, SelectionPoint)> {
+    fn release(&mut self, at: SelectionHit) -> Option<(SelectionPoint, SelectionPoint)> {
         self.guard = None;
         self.link = None;
         self.autoscroll_at = None;
@@ -281,7 +282,7 @@ impl SelectionSession {
         self.selection.bounds()
     }
 
-    /// The moving end of the selection, if any.
+    /// The pointer position before snapping, if any.
     pub(super) fn focus(&self) -> Option<SelectionPoint> {
         self.selection.focus()
     }
@@ -290,6 +291,14 @@ impl SelectionSession {
     pub(super) fn auto_scroll(&self) -> i8 {
         self.selection.auto_scroll()
     }
+}
+
+/// One display cell is enough to include a chat grapheme by intersection.
+fn chat_cell_hit(point: SelectionPoint) -> SelectionHit {
+    SelectionHit::new(
+        point,
+        SelectionPoint::chat(point.row, point.col.saturating_add(1)),
+    )
 }
 
 impl App {
@@ -311,12 +320,12 @@ impl App {
         else {
             return MouseOutcome::Ignored;
         };
-        let point = hit.point;
         // No `chat.unfollow()` here: the composer selection has nothing to do
         // with the chat's follow contract, and no edge auto-scroll either — a
         // composer press even disarms a stale chat deadline (`begin`).
         let guard = self.selection_fingerprint(SelectionRegion::Composer);
-        self.selection.begin(point, guard);
+        self.selection
+            .begin(SelectionHit::new(hit.point, hit.focus), guard);
         MouseOutcome::Immediate
     }
 
@@ -326,11 +335,16 @@ impl App {
         if !self.selection.is_press_active() {
             return false;
         }
-        let Some(point) = pointer::focus(&self.input, self.input.rendered_area(), column, row)
-        else {
+        let Some(hit) = pointer::hit(&self.input, self.input.rendered_area(), column, row) else {
             return false;
         };
-        self.selection.drag_to(point);
+        // Returning to the insertion point keeps the composer gesture a click.
+        let end = if self.selection.anchor() == Some(hit.point) {
+            hit.point
+        } else {
+            hit.focus
+        };
+        self.selection.drag_to(SelectionHit::new(hit.point, end));
         true
     }
 
@@ -356,7 +370,9 @@ impl App {
                 .set_cursor_from_visual(chrome, hit.vis_row, hit.display_col);
             return MouseOutcome::Immediate;
         }
-        let bounds = self.selection.release(hit.focus);
+        let bounds = self
+            .selection
+            .release(SelectionHit::new(hit.point, hit.focus));
         let Some(text) = bounds.and_then(|bounds| pointer::selected_text(&self.input, bounds))
         else {
             return MouseOutcome::Immediate;
@@ -381,7 +397,7 @@ impl App {
         // link selects its text.
         let link = self.chat.link_at(column, row).map(str::to_owned);
         let guard = self.selection_fingerprint(SelectionRegion::Chat);
-        self.selection.begin(point, guard);
+        self.selection.begin(chat_cell_hit(point), guard);
         self.selection.note_link(link);
         // Freeze follow for the duration of the drag: the render pins the viewport to the bottom edge and
         // re-arms `auto_scroll` whenever the offset sits there, so streaming content would yank the view away.
@@ -406,7 +422,8 @@ impl App {
         // The pointer selects the character it rests on (reference behaviour): snap the focus to the right
         // edge of that grapheme so the copy takes it whole. A click never gets here, so "press and release
         // without moving = no selection" holds.
-        self.selection.drag_to(self.chat.snap_focus_right(point));
+        self.selection
+            .drag_to(SelectionHit::new(point, self.chat.snap_focus_right(point)));
         let area = self.chat.geometry().area;
         let direction = if row <= area.y {
             -1
@@ -454,13 +471,12 @@ impl App {
                 // Include the character under the pointer (reference
                 // behaviour) — but only for a real drag: a plain click must
                 // stay zero-width, and snapping it would select one character.
-                let point = if self.selection.is_dragged() || self.selection.anchor() != Some(point)
-                {
-                    self.chat.snap_focus_right(point)
+                let hit = if self.selection.is_dragged() || self.selection.anchor() != Some(point) {
+                    SelectionHit::new(point, self.chat.snap_focus_right(point))
                 } else {
-                    point
+                    point.into()
                 };
-                self.selection.release(point)
+                self.selection.release(hit)
             }
             None => {
                 self.selection.cancel();
@@ -562,7 +578,7 @@ impl App {
                 .saturating_add_signed(direction as isize)
                 .min(self.chat.content_height().saturating_sub(1));
             self.selection
-                .drag_to(SelectionPoint::chat(vrow, focus.col));
+                .drag_to(chat_cell_hit(SelectionPoint::chat(vrow, focus.col)));
         }
         self.selection.arm_next_step();
         true

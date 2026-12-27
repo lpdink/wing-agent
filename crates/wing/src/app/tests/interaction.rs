@@ -504,7 +504,7 @@ fn test_composer_drag_beyond_the_region_clamps_to_the_visible_window() {
     assert_eq!(app.selection.region(), Some(SelectionRegion::Composer));
     app.handle_mouse(release((tx + 1, ty - 8)));
     match app.drain_intents().as_slice() {
-        [AppIntent::CopyToClipboard(text)] => assert_eq!(text, "cdefghijklmnopqrstu"),
+        [AppIntent::CopyToClipboard(text)] => assert_eq!(text, "bcdefghijklmnopqrstuv"),
         other => panic!("expected the clamped draft fragment, got {other:?}"),
     }
 }
