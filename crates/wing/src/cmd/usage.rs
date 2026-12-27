@@ -770,8 +770,8 @@ fn format_detail(
     }
 
     let columns = detail_columns(dim);
-    // 行序（`--tree` 时是血缘树序）+ 每行的渲染前缀，只算一次。
-    let order = ordered_rows(report, plan.tree);
+    // 仅会话明细按血缘排树，其他维度保留网关返回的行序。
+    let order = ordered_rows(report, plan.tree && dim == Dim::Session);
     let mut rows: Vec<Vec<PlainCell>> = Vec::with_capacity(order.len() + 1);
     for (index, prefix) in &order {
         let row = &report.rows[*index];
