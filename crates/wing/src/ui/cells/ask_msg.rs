@@ -259,8 +259,11 @@ fn settled_answers_from_panel(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
                 return None;
             }
             Some(match panel.answer_value(qi) {
-                Some(answer) if answer.trim().is_empty() => Vec::new(),
-                Some(answer) => vec![answer],
+                Some(answer) => python_splitlines(&answer)
+                    .into_iter()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect(),
                 None => vec![UNANSWERED_PLACEHOLDER.to_string()],
             })
         })
@@ -948,6 +951,24 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[test]
+    fn pasted_line_separator_renders_the_same_before_and_after_settlement() {
+        let mut panel = AskPanel::new("tc".into(), vec![question("check", "Check", true, &[])]);
+        panel.insert_paste("API, UI\u{2028}Docs, guides");
+        panel.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        panel.finished = Some(PanelFinish::Submitted);
+        let answer = panel.build_response();
+        assert_eq!(answer, "Check: API, UI\u{2028}Docs, guides");
+        let render = |panel: AskPanel| text(&AskMessage::new(panel).to_lines(&p(), 80));
+        let local = render(panel.clone());
+        assert!(local.contains("  → API, UI\n  → Docs, guides"), "{local}");
+        assert_eq!(local.matches("  → ").count(), 2, "{local}");
+        panel.settle(AskEndState::Answered, Some(answer));
+        assert_eq!(local, render(panel));
+    }
+
     /// A settled ask renders as a Q&A record: tab bar (no Submit), one block per
     /// question (header, question text, the chosen answers), no footer hints.
     #[test]
@@ -1020,7 +1041,7 @@ mod tests {
     /// shift the answers of the questions after it.
     #[test]
     fn empty_answer_lines_keep_their_index() {
-        let mut panel = AskPanel::new(
+        let panel = AskPanel::new(
             "tc".into(),
             vec![
                 question("theme", "配色方案", false, &["浅色", "深色"]),
@@ -1028,17 +1049,17 @@ mod tests {
                 question("name", "名字", false, &[]),
             ],
         );
-        panel.settle(
-            AskEndState::Answered,
-            Some("配色方案: 深色\n\n名字: wing".into()),
-        );
-        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
-        assert!(out.contains("  → 深色"), "{out}");
-        assert!(
-            !out.contains("  → wing\n\n测试项"),
-            "the third answer must not slide onto the second question: {out}"
-        );
-        assert!(out.contains("  → wing"), "{out}");
+        for gap in ["", "   "] {
+            let mut panel = panel.clone();
+            panel.settle(
+                AskEndState::Answered,
+                Some(format!("配色方案: 深色\n{gap}\n名字: wing")),
+            );
+            let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+            assert!(out.contains("theme?\n  → 深色"), "{out}");
+            assert!(out.contains("features?\n\n名字\nname?\n  → wing"), "{out}");
+            assert_eq!(out.matches("  → ").count(), 2, "{out}");
+        }
     }
 
     /// The reply is trimmed before it is split (the backend's `_answer_text`

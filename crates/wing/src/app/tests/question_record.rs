@@ -156,6 +156,7 @@ fn record_rows(app: &mut App, id: &str, width: u16, settled: bool) -> Vec<String
 
 fn assert_short_record(rows: &[String], expected: &[(&str, &str)]) {
     let mut next = 0;
+    let mut arrows = 0;
     for (prompt, answer) in expected {
         assert_eq!(
             rows.iter().filter(|row| *row == prompt).count(),
@@ -166,17 +167,16 @@ fn assert_short_record(rows: &[String], expected: &[(&str, &str)]) {
             .iter()
             .position(|row| row == prompt)
             .unwrap_or_else(|| panic!("prompt {prompt:?} out of order: {rows:?}"));
-        let index = next + offset;
-        assert_eq!(
-            rows.get(index + 1),
-            Some(&format!("→ {answer}")),
-            "{rows:?}"
-        );
-        next = index + 2;
+        next += offset + 1;
+        for line in answer.split('\n') {
+            assert_eq!(rows.get(next), Some(&format!("→ {line}")), "{rows:?}");
+            next += 1;
+            arrows += 1;
+        }
     }
     assert_eq!(
         rows.iter().filter(|row| row.starts_with("→ ")).count(),
-        expected.len(),
+        arrows,
         "{rows:?}"
     );
 }
@@ -283,6 +283,21 @@ fn answers_follow_question_order() {
         [Down, Char(' '), Down, Char(' '), Enter, Down, Enter],
         "Check: API, UI\nMode: Fast",
         &[(CHECK_PROMPT, "API, UI"), (MODE_PROMPT, "Fast")],
+        None,
+    );
+}
+
+#[test]
+fn hard_line_breaks_in_a_choice_each_get_an_answer_arrow() {
+    use KeyCode::{Char, Enter};
+    let answer = "API, UI\nDocs, guides";
+    let questions = [question("Check", CHECK_PROMPT, true, &[answer])];
+    check_short_path(
+        "hard-break",
+        &questions,
+        [Char(' '), Enter],
+        &format!("Check: {answer}"),
+        &[(CHECK_PROMPT, answer)],
         None,
     );
 }
