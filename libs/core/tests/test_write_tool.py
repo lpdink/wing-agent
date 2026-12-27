@@ -220,8 +220,25 @@ class TestTargetSemantics:
         assert link.read_text(encoding="utf-8") == "through link"
 
     @pytest.mark.asyncio
-    async def test_dangling_symlink_creates_the_target_file(self, tmp_path: Path):
-        """悬空链接：目标文件被建出来（就地写顺着链接创建），链接保留。"""
+    @pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+    async def test_dangling_symlink_creates_the_target_file(
+        self, tmp_path: Path, relative: bool
+    ):
+        real = tmp_path / "missing.txt"
+        link = tmp_path / "link.txt"
+        destination = real.name if relative else str(real)
+        link.symlink_to(destination)
+        assert not real.exists()
+
+        await write_file(str(link), "created via link", ctx=_StubCtx())  # type: ignore[arg-type]
+
+        assert link.is_symlink()
+        assert os.readlink(link) == destination
+        assert real.read_text(encoding="utf-8") == "created via link"
+
+    @pytest.mark.asyncio
+    async def test_dangling_symlink_chain_creates_the_target_file(self, tmp_path: Path):
+        """跨目录的两跳悬空链接按内层链接所在目录解析相对目标。"""
         real = tmp_path / "missing.txt"
         link = tmp_path / "link.txt"
         inner = tmp_path / "sub" / "inner"
