@@ -7,6 +7,8 @@ import errno
 import os
 import stat
 import sys
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 from wing.agent import ToolContext, current_tool_call_id
@@ -24,10 +26,16 @@ from wing.tools.internal.write_target import resolve_write_target
 _DARWIN_SELECT = "select$DARWIN_EXTSN$NOCANCEL"
 
 
-async def _wait_darwin_fifo(fd: int) -> None:
-    select = ctypes.CDLL(None, use_errno=True)[_DARWIN_SELECT]
+@cache
+def _load_select(symbol: str) -> Callable[..., int]:
+    select = ctypes.CDLL(None, use_errno=True)[symbol]
     select.argtypes = [ctypes.c_int] + [ctypes.c_void_p] * 4
     select.restype = ctypes.c_int
+    return select
+
+
+async def _wait_darwin_fifo(fd: int) -> None:
+    select = _load_select(_DARWIN_SELECT)
     # On little-endian macOS a uint64 holds two consecutive 32-bit fd masks.
     word, bit = divmod(fd, 64)
     readers = (ctypes.c_uint64 * (word + 1))()
@@ -59,8 +67,10 @@ async def _wait_fifo(fd: int, *, writing: bool = False) -> None:
         unregister(fd)
 
 
+# Concurrent Edits on one FIFO are unsupported: readers can split the input stream.
 async def _read_fifo(fd: int) -> str:
-    # Before the first writer connects, an immediate read also returns b"".
+    # On Linux, a fresh FIFO without writers reads as b"" but isn't ready yet.
+    # A writer that closes without sending data must still count as EOF.
     await _wait_fifo(fd)
     data = bytearray()
     while True:

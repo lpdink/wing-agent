@@ -2,9 +2,7 @@
 
 import asyncio
 import errno
-import fcntl
 import os
-import resource
 import select
 import sys
 from collections.abc import AsyncGenerator
@@ -59,14 +57,17 @@ async def _wait_for_reader_close(pipe: Path) -> None:
         await asyncio.sleep(0.01)
 
 
-@pytest.fixture(params=["native", "darwin-high-fd"])
+@pytest.fixture(params=["native", "libc-high-fd"])
 def fifo_reader(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if request.param == "native":
         return
+    import fcntl
+    import resource
+
     if sys.platform == "linux":
-        # Exercise the variable-sized fd_set with the host's real libc select.
+        # This checks fd_set sizing with Linux readiness, not Darwin FIFO semantics.
         monkeypatch.setattr(edit, "sys", SimpleNamespace(platform="darwin"))
         monkeypatch.setattr(edit, "_DARWIN_SELECT", "select")
     soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -106,6 +107,33 @@ async def test_empty_writer_is_eof(tmp_path: Path) -> None:
         ctx.emit.assert_not_called()
 
 
+async def test_cancel_after_read_before_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipe = tmp_path / "changes"
+    consumed = asyncio.Event()
+    read = os.read
+
+    def observe_read(fd: int, size: int) -> bytes:
+        chunk = read(fd, size)
+        if chunk == b"partial":
+            consumed.set()
+        return chunk
+
+    async with _edit(pipe) as (task, ctx):
+        monkeypatch.setattr(os, "read", observe_read)
+        _feed(pipe, b"partial")
+        # EOF is already available. Edit must yield before draining the next chunk.
+        await consumed.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(OSError) as exc:
+            _feed(pipe, b"late")
+        assert exc.value.errno == errno.ENXIO
+        ctx.emit.assert_not_called()
+
+
 async def test_cancel_waiting_for_consumer(tmp_path: Path) -> None:
     pipe = tmp_path / "changes"
     async with _edit(pipe) as (task, ctx):
@@ -114,6 +142,38 @@ async def test_cancel_waiting_for_consumer(tmp_path: Path) -> None:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            assert os.read(reader, 1) == b""
+        finally:
+            os.close(reader)
+        ctx.emit.assert_not_called()
+
+
+async def _first_byte(reader: int) -> bytes:
+    while True:
+        try:
+            if first := os.read(reader, 1):
+                return first
+        except BlockingIOError:
+            pass
+        await asyncio.sleep(0.01)
+
+
+async def test_consumer_closes_during_write(tmp_path: Path) -> None:
+    pipe = tmp_path / "changes"
+    async with _edit(pipe, "x" * (2 << 20)) as (task, ctx):
+        _feed(pipe, b"old")
+        await _wait_for_reader_close(pipe)
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            assert await _first_byte(reader) == b"x"
+        finally:
+            os.close(reader)
+        with pytest.raises(ToolError, match="edit: write failed") as exc:
+            await task
+        assert isinstance(exc.value.__context__, BrokenPipeError)
+        assert exc.value.__context__.errno == errno.EPIPE
         reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
         try:
             assert os.read(reader, 1) == b""
@@ -131,8 +191,7 @@ async def test_full_fifo_closes_writer(tmp_path: Path, cancel: bool) -> None:
         await _wait_for_reader_close(pipe)
         reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
         try:
-            while not (first := os.read(reader, 1)):
-                await asyncio.sleep(0.01)
+            first = await _first_byte(reader)
             assert first == b"x"
             if cancel:
                 task.cancel()
