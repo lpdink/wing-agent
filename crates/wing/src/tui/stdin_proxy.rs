@@ -845,7 +845,13 @@ mod imp {
             send_sequences(&tx, &mut sequences, sequences_taken);
             if !sequences.is_empty() {
                 // Retain only this read's remaining packets and stop polling the source for input.
-                paused_at.get_or_insert_with(Instant::now);
+                paused_at.get_or_insert_with(|| {
+                    tracing::trace!(
+                        target: "wing::tui::stdin_proxy::clipboard_backpressure",
+                        "stdin proxy: pausing terminal reads for clipboard backpressure"
+                    );
+                    Instant::now()
+                });
             } else if let Some(start) = paused_at.take() {
                 splitter.defer_expiry(start.elapsed());
             }

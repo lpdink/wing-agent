@@ -7,12 +7,24 @@ mod pty;
 use crossterm::event::{KeyCode, KeyEvent};
 use pty::{make_raw, openpty_pair, read_written, write_all};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::mpsc as sync;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::Receiver;
+use tracing_subscriber::{Layer, layer::Context, prelude::*};
 use wing::tui::{self, ClipboardEvent, ClipboardFailure, ClipboardPayload, TermEvent, stdin_proxy};
 
 const LIMIT: Duration = Duration::from_secs(3);
+
+struct Backpressure(sync::Sender<()>);
+
+impl<S: tracing::Subscriber> Layer<S> for Backpressure {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() == "wing::tui::stdin_proxy::clipboard_backpressure" {
+            let _ = self.0.send(());
+        }
+    }
+}
 
 fn packet(fields: &str, encoded: Option<&str>) -> Vec<u8> {
     let payload = encoded.map_or_else(String::new, |data| format!(";{data}"));
@@ -89,6 +101,19 @@ fn await_key_paused(events: &mut Receiver<TermEvent>, code: KeyCode) {
     }
 }
 
+async fn expect_key(events: &mut Receiver<TermEvent>, code: KeyCode) {
+    loop {
+        match events.recv().await.unwrap() {
+            TermEvent::Key(KeyEvent { code: actual, .. }) => {
+                assert_eq!(actual, code);
+                return;
+            }
+            TermEvent::Tick => {}
+            other => panic!("unexpected event in burst: {other:?}"),
+        }
+    }
+}
+
 async fn next_clipboard(events: &mut Receiver<TermEvent>) -> ClipboardEvent {
     loop {
         match events.recv().await.expect("event stream") {
@@ -112,6 +137,10 @@ fn stalled_clipboard_delivers_complete_text_and_image_and_restores_stdin() {
     let saved_output = attach(slave, 1);
     let original_tty = tty_identity(slave);
 
+    let (signal, paused) = sync::channel();
+    tracing_subscriber::registry()
+        .with(Backpressure(signal))
+        .init();
     stdin_proxy::install().unwrap();
     let query = b"\x1b[?5522$p";
     assert!(contains(
@@ -160,25 +189,26 @@ fn stalled_clipboard_delivers_complete_text_and_image_and_restores_stdin() {
         let first = count.min(17);
         let mut burst = payloads[..first].concat();
         burst.push(b'k');
+        assert!(paused.try_recv().is_err());
         write_all(master, &burst);
-        // This key follows the DATA bytes through the pump while the Tokio receiver is unpolled.
-        await_key_paused(&mut events, KeyCode::Char('k'));
+        // The pump can stop before reading the key if the PTY splits this write.
+        if count > 16 {
+            paused
+                .recv_timeout(LIMIT)
+                .expect("clipboard queue did not fill");
+        } else {
+            await_key_paused(&mut events, KeyCode::Char('k'));
+        }
         let result = rt.block_on(async {
             tokio::time::timeout(LIMIT, async {
+                if count > 16 {
+                    expect_key(&mut events, KeyCode::Char('k')).await;
+                }
                 for batch in payloads[first..].chunks(16) {
                     let mut wire = batch.concat();
                     wire.extend_from_slice(b"\x1b[D");
                     write_all(master, &wire);
-                    loop {
-                        match events.recv().await.unwrap() {
-                            TermEvent::Key(KeyEvent {
-                                code: KeyCode::Left,
-                                ..
-                            }) => break,
-                            TermEvent::Tick => {}
-                            other => panic!("unexpected event in burst: {other:?}"),
-                        }
-                    }
+                    expect_key(&mut events, KeyCode::Left).await;
                 }
                 let mut final_packets = packet(&fields, Some("VEFJTA=="));
                 final_packets.extend(packet(&format!("status=DONE:id={id}"), None));
@@ -193,14 +223,17 @@ fn stalled_clipboard_delivers_complete_text_and_image_and_restores_stdin() {
             ClipboardEvent::Delivered(ClipboardPayload::Text(String::from_utf8(expected).unwrap())),
             "fragment count {count}"
         );
+        // Later batches may also have saturated before their keys arrived.
+        while paused.try_recv().is_ok() {}
     }
 
     let id = begin_read(&rt, master, 6, "aW1hZ2UvcG5n");
     let fields = format!("status=DATA:id={id}:mime=aW1hZ2UvcG5n");
-    let mut image = packet(&fields, Some("AAEC/w==")).repeat(32);
-    image.push(b'k');
+    let image = packet(&fields, Some("AAEC/w==")).repeat(32);
     write_all(master, &image);
-    await_key_paused(&mut events, KeyCode::Char('k'));
+    paused
+        .recv_timeout(LIMIT)
+        .expect("image did not fill the queue");
     write_all(master, &packet(&format!("status=DONE:id={id}"), None));
     let result = rt.block_on(async {
         tokio::time::timeout(LIMIT, next_clipboard(&mut events))
@@ -237,12 +270,32 @@ fn stalled_clipboard_delivers_complete_text_and_image_and_restores_stdin() {
         }
     );
 
-    // Keep the runtime paused through teardown, with the sequence queue full behind this key.
-    let mut backlog = packet("status=DONE:id=stale", None).repeat(17);
-    backlog.push(b'q');
+    let next = begin_read(&rt, master, 8, "dGV4dC9wbGFpbg==");
+    let mut recovery = packet(&format!("status=DONE:id={id}"), None);
+    recovery.extend(packet(
+        &format!("status=DATA:id={next}:mime=dGV4dC9wbGFpbg=="),
+        Some("bmV3"),
+    ));
+    recovery.extend(packet(&format!("status=DONE:id={next}"), None));
+    write_all(master, &recovery);
+    let result = rt.block_on(async {
+        tokio::time::timeout(LIMIT, next_clipboard(&mut events))
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        result,
+        ClipboardEvent::Delivered(ClipboardPayload::Text("new".into()))
+    );
+
+    // Keep the runtime paused through teardown, after confirming a packet is waiting to retry.
+    while paused.try_recv().is_ok() {}
+    let backlog = packet("status=DONE:id=stale", None).repeat(17);
     write_all(master, &backlog);
-    await_key_paused(&mut events, KeyCode::Char('q'));
-    let (done, restored) = std::sync::mpsc::channel();
+    paused
+        .recv_timeout(LIMIT)
+        .expect("teardown did not reach a full queue");
+    let (done, restored) = sync::channel();
     let teardown = std::thread::spawn(move || done.send(tui::end_tui_session()).unwrap());
     restored
         .recv_timeout(LIMIT)
