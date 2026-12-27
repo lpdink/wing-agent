@@ -73,6 +73,7 @@ fn local_file_url_body(raw: &str) -> Option<&str> {
     None
 }
 
+// Opening a file requires a lossless path. ACP's URI decoding is for prompt text.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn decode_file_url_path(path: &str) -> std::result::Result<PathBuf, &'static str> {
     if !path.contains('%') {
