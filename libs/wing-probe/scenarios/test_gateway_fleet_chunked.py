@@ -14,6 +14,7 @@ from wing_probe import ProbeEnv
 @pytest.mark.asyncio
 async def test_fleet_chunked_download_interrupted(tmp_path: Path) -> None:
     overrides, log = install_fake_ssh(tmp_path / "fake")
+    # Use the remote gateway's real health payload so discovery stays independent of the hub.
     async with (
         ProbeEnv(tmp_path / "remote") as remote,
         httpx.AsyncClient(trust_env=False) as direct,

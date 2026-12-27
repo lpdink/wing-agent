@@ -181,6 +181,7 @@ def _rewrite_location(value: bytes, prefix: bytes, origin: httpx.URL) -> bytes:
     return prefix + (suffix if suffix.startswith(b"/") else b"/" + suffix)
 
 
+_PROXY_PREFIX = "/m/"
 _PROXY_ABORTED = "wing.fleet.proxy_aborted"
 
 
@@ -191,7 +192,9 @@ class FleetStreamMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not get_route_path(scope).startswith("/m/"):
+        if scope["type"] != "http" or not get_route_path(scope).startswith(
+            _PROXY_PREFIX
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -211,10 +214,25 @@ class FleetStreamMiddleware:
 
 class _ProxyResponse(StreamingResponse):
     def __init__(
-        self, upstream: httpx.Response, alias: str, target: FleetConnection
+        self,
+        upstream: httpx.Response,
+        alias: str,
+        target: FleetConnection,
+        scope: Scope,
     ) -> None:
-        super().__init__(upstream.aiter_raw(), status_code=upstream.status_code)
-        prefix = f"/m/{alias}".encode("ascii")
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream.aiter_raw():
+                    yield chunk
+            except Exception as exc:
+                # A failed read never completes the body. Only transport loss retires the tunnel.
+                scope[_PROXY_ABORTED] = True
+                if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+                    target.lost.set()
+                raise
+
+        super().__init__(body(), status_code=upstream.status_code)
+        prefix = (_PROXY_PREFIX + alias).encode("ascii")
         self.raw_headers = [
             (name, _rewrite_location(value, prefix, target.client.base_url))
             if name.lower() == b"location"
@@ -222,15 +240,10 @@ class _ProxyResponse(StreamingResponse):
             for name, value in _end_to_end(upstream.headers.raw)
         ]
         self._upstream = upstream
-        self._on_disconnect = target.lost
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
-        except (httpx.NetworkError, httpx.RemoteProtocolError):
-            scope[_PROXY_ABORTED] = True
-            self._on_disconnect.set()
-            raise
         finally:
             await self._upstream.aclose()
 
@@ -325,7 +338,7 @@ class _HTTPProxy:
         return (
             Response(status_code=499)
             if response is None
-            else _ProxyResponse(response, alias, target)
+            else _ProxyResponse(response, alias, target, request.scope)
         )
 
 
@@ -387,8 +400,8 @@ async def _pump(ws: WebSocket, upstream: ClientConnection) -> None:
         await asyncio.gather(outgoing, incoming, return_exceptions=True)
 
 
-@router.websocket("/m/{alias}/ws")
-@router.websocket("/m/{alias}/ws/term")
+@router.websocket(_PROXY_PREFIX + "{alias}/ws")
+@router.websocket(_PROXY_PREFIX + "{alias}/ws/term")
 async def proxy_ws(ws: WebSocket) -> None:
     server = ws.app.state.server
     if server.in_setup_mode:
@@ -465,5 +478,7 @@ async def proxy_ws(ws: WebSocket) -> None:
 def register_fleet_routes(app: FastAPI) -> None:
     app.include_router(router)
     app.router.routes.append(
-        Route("/m/{alias}/{path:path}", _HTTPProxy(), include_in_schema=False)
+        Route(
+            _PROXY_PREFIX + "{alias}/{path:path}", _HTTPProxy(), include_in_schema=False
+        )
     )

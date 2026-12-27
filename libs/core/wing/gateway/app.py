@@ -159,6 +159,7 @@ def create_app(server: GatewayServer, terminals: TerminalService) -> FastAPI:
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
     # Starlette 后 add 的在外层。HTTP 计量在最外层，覆盖预检和鉴权拒绝。
     # CORS 在鉴权外侧应答无凭据预检。鉴权先于 setup 守门检查 loopback。
+    # FleetStreamMiddleware 必须在所有 BaseHTTPMiddleware 外侧，才能拦下它们为截断流补发的结束帧。
     app.add_middleware(SetupGuardMiddleware)
     app.add_middleware(AuthMiddleware)
     app.add_middleware(FleetStreamMiddleware)
