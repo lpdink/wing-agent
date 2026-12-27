@@ -205,10 +205,9 @@ fn verdict_color(state: AskEndState, palette: &ThemePalette) -> ratatui::style::
 /// record whose text is empty (or all whitespace) is "answered nothing": every
 /// question renders the unanswered placeholder, exactly as the tool reported to
 /// the model. While no record has landed, the panel's own answers are used.
-/// Multi-select answers are `", "`-joined on the way out, so they split back into
-/// one line per chosen label.
+/// Each nonblank answer line is rendered as text. A comma may belong to a
+/// label or free-text answer, so it cannot identify a choice boundary.
 fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
-    let multi_select = |qi: usize| panel.questions[qi].multi_select;
     match panel.settled {
         Some(AskEndState::Answered) => {
             // `answered` always carries a reply; a null/empty one is "answered
@@ -233,12 +232,9 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
                     }
                     Some(
                         own.iter()
-                            .flat_map(|line| {
-                                split_answer(
-                                    strip_answer_prefix(line, &panel.questions[qi]),
-                                    multi_select(qi),
-                                )
-                            })
+                            .map(|line| strip_answer_prefix(line, &panel.questions[qi]))
+                            .filter(|line| !line.trim().is_empty())
+                            .map(str::to_owned)
                             .collect(),
                     )
                 })
@@ -256,7 +252,6 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
 /// `ask_settled` record has not landed yet — same shape as the record's, so the
 /// card does not jump when the record arrives.
 fn settled_answers_from_panel(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
-    let multi_select = |qi: usize| panel.questions[qi].multi_select;
     let cancelled = panel.finished == Some(PanelFinish::Cancelled);
     (0..panel.questions.len())
         .map(|qi| {
@@ -264,7 +259,8 @@ fn settled_answers_from_panel(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
                 return None;
             }
             Some(match panel.answer_value(qi) {
-                Some(answer) => split_answer(&answer, multi_select(qi)),
+                Some(answer) if answer.trim().is_empty() => Vec::new(),
+                Some(answer) => vec![answer],
                 None => vec![UNANSWERED_PLACEHOLDER.to_string()],
             })
         })
@@ -322,24 +318,6 @@ fn python_splitlines(text: &str) -> Vec<&str> {
 fn strip_answer_prefix<'a>(line: &'a str, question: &AskQuestion) -> &'a str {
     let prefix = format!("{}: ", question.tab_label());
     line.strip_prefix(&prefix).unwrap_or(line)
-}
-
-/// One `→` line per chosen label (multi-select answers are `", "`-joined by the
-/// panel; single answers stay verbatim, commas and all). An empty answer renders
-/// nothing rather than an arrow with no text after it.
-fn split_answer(answer: &str, multi_select: bool) -> Vec<String> {
-    if !multi_select {
-        return if answer.is_empty() {
-            Vec::new()
-        } else {
-            vec![answer.to_string()]
-        };
-    }
-    answer
-        .split(", ")
-        .map(str::to_string)
-        .filter(|part| !part.trim().is_empty())
-        .collect()
 }
 
 // ── Tab bar ──────────────────────────────────────────────────────
@@ -874,6 +852,102 @@ mod tests {
         assert!(!out.contains("Unanswered"), "{out}");
     }
 
+    #[test]
+    fn submitted_and_settled_answer_lines_preserve_the_reply_text() {
+        let repeated = [16, 256, 4096].map(|count| vec!["x"; count].join(", "));
+        // The first three paths encode to the same text. The Docs paths differ by an empty field.
+        let cases = [
+            ("comma label", true, &[0][..], None, "API, UI"),
+            ("two choices", true, &[1, 2][..], None, "API, UI"),
+            ("free text", true, &[][..], Some("API, UI"), "API, UI"),
+            (
+                "Docs with gap",
+                true,
+                &[3][..],
+                Some("x, , y"),
+                "Docs, x, , y",
+            ),
+            (
+                "Docs without gap",
+                true,
+                &[3][..],
+                Some("x, y"),
+                "Docs, x, y",
+            ),
+            (
+                "single-select text",
+                false,
+                &[][..],
+                Some("API, UI"),
+                "API, UI",
+            ),
+            ("unanswered", true, &[][..], None, UNANSWERED_PLACEHOLDER),
+            (
+                "16 joined fields",
+                true,
+                &[][..],
+                Some(repeated[0].as_str()),
+                repeated[0].as_str(),
+            ),
+            (
+                "256 joined fields",
+                true,
+                &[][..],
+                Some(repeated[1].as_str()),
+                repeated[1].as_str(),
+            ),
+            (
+                "4096 joined fields",
+                true,
+                &[][..],
+                Some(repeated[2].as_str()),
+                repeated[2].as_str(),
+            ),
+        ];
+        let palette = p();
+        let mut failures = Vec::new();
+        for (name, multi, choices, custom, expected) in cases {
+            let fresh_panel = || {
+                AskPanel::new(
+                    "tc".into(),
+                    vec![question(
+                        "check",
+                        "Check",
+                        multi,
+                        &["API, UI", "API", "UI", "Docs"],
+                    )],
+                )
+            };
+            let mut local = fresh_panel();
+            for &choice in choices {
+                local.states[0].toggles[choice] = true;
+            }
+            local.states[0].custom = custom.map(str::to_owned);
+            local.finished = Some(PanelFinish::Submitted);
+            let reply = local.build_response();
+            assert_eq!(reply, format!("Check: {expected}"), "{name}");
+
+            let mut live = local.clone();
+            live.settle(AskEndState::Answered, Some(reply.clone()));
+            let mut replay = fresh_panel();
+            replay.settle(AskEndState::Answered, Some(reply));
+            for (phase, panel) in [("local", local), ("live", live), ("replay", replay)] {
+                let out = text(&AskMessage::new(panel).to_lines(&palette, 80));
+                let answers: Vec<_> = out
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("  → "))
+                    .collect();
+                if answers != [expected] {
+                    failures.push(format!(
+                        "{name} {phase}: {} arrows, expected one exact answer",
+                        answers.len()
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// A settled ask renders as a Q&A record: tab bar (no Submit), one block per
     /// question (header, question text, the chosen answers), no footer hints.
     #[test]
@@ -901,8 +975,8 @@ mod tests {
         assert!(out.contains("\n配色方案\ntheme?"), "{out}");
         assert!(out.contains("  → 深色主题"), "{out}");
         assert!(out.contains("\n测试项\nfeatures?"), "{out}");
-        // Multi-select answers are one line per chosen label.
-        assert!(out.contains("  → 多选交互\n  → 代码预览"), "{out}");
+        assert!(out.contains("  → 多选交互, 代码预览"), "{out}");
+        assert_eq!(out.matches("  → ").count(), 2, "{out}");
         assert!(!out.contains("(user did not answer)"), "{out}");
     }
 
@@ -928,7 +1002,8 @@ mod tests {
         let out = text(&msg.to_lines(&p(), 80));
 
         assert!(out.contains("  → 深色"), "{out}");
-        assert!(out.contains("  → 多选\n  → 预览"), "{out}");
+        assert!(out.contains("  → 多选, 预览"), "{out}");
+        assert_eq!(out.matches("  → ").count(), 3, "{out}");
         assert!(
             out.contains("  → (user did not answer)"),
             "a question without an answer line shows the placeholder: {out}"
@@ -1024,15 +1099,22 @@ mod tests {
     /// `\r` / `\u{2028}` breaks pairs the same on both sides.
     #[test]
     fn python_line_breaks_pair_like_the_backend() {
-        let mut panel = multi_panel();
-        panel.settle(
-            AskEndState::Answered,
-            Some("配色方案: 深色\r测试项: 多选, 预览".into()),
-        );
-        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
-        assert!(out.contains("  → 深色"), "{out}");
-        assert!(out.contains("  → 多选"), "{out}");
-        assert!(out.contains("  → 预览"), "{out}");
+        for separator in ["\r", "\r\n", "\u{2028}"] {
+            let mut panel = multi_panel();
+            panel.settle(
+                AskEndState::Answered,
+                Some(format!(
+                    "配色方案: 深色{separator}测试项: 多选, 预览: 开启{separator}末行, 原文"
+                )),
+            );
+            let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+            assert!(out.contains("theme?\n  → 深色"), "{out}");
+            assert!(
+                out.contains("features?\n  → 多选, 预览: 开启\n  → 末行, 原文"),
+                "{out}"
+            );
+            assert_eq!(out.matches("  → ").count(), 3, "{out}");
+        }
     }
 
     /// `answered` with nothing in it is "answered nothing" — the tool reported the
