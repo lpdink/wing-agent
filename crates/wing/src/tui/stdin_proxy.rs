@@ -519,6 +519,13 @@ impl Splitter {
         }
     }
 
+    #[cfg(unix)]
+    fn defer_expiry(&mut self, paused: Duration) {
+        if let Hold::Candidate { since, .. } | Hold::Body { since, .. } = &mut self.hold {
+            *since += paused;
+        }
+    }
+
     /// 下一次需要 [`Splitter::expire`] 的时刻（无持有 = 无需唤醒）。
     pub fn deadline(&self) -> Option<Instant> {
         match &self.hold {
@@ -579,13 +586,17 @@ pub(crate) fn parse_decrmp(params: &[u8]) -> Option<(u32, u8)> {
 #[cfg(unix)]
 mod imp {
     use super::*;
+    use std::collections::VecDeque;
     use std::io;
     use std::io::Write;
     use std::os::fd::RawFd;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
     use tokio::sync::mpsc;
+
+    const SEQUENCE_RETRY_MS: libc::c_int = 5;
 
     struct Proxy {
         /// 真实 tty 的副本：`restore` 用它还原 fd 0。泵线程另有一份自己的 dup。
@@ -595,6 +606,7 @@ mod imp {
         /// 收尾方必须自己留一份（向它写 1 字节，字节走 master→slave 的内核路径）。`-1` = 降级。
         wake_fd: RawFd,
         join: Option<JoinHandle<()>>,
+        sequences_taken: Arc<AtomicBool>,
     }
 
     /// 启动探针的进行态：`install` 登记（查询发出后开始计时），泵线程记录应答。
@@ -696,10 +708,43 @@ mod imp {
         }
     }
 
+    fn send_sequences(
+        tx: &mpsc::Sender<Sequence>,
+        sequences: &mut VecDeque<Sequence>,
+        sequences_taken: &AtomicBool,
+    ) {
+        while let Some(sequence) = sequences.pop_front() {
+            match tx.try_send(sequence) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(sequence)) => {
+                    if sequences_taken.load(Ordering::Acquire) {
+                        sequences.push_front(sequence);
+                        return;
+                    }
+                    tracing::warn!(
+                        "stdin proxy: clipboard sequence dropped (channel full before receiver handoff)"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    sequences.clear();
+                    return;
+                }
+            }
+        }
+    }
+
     /// 泵线程主体：读真实 tty → 分流 → 透传字节写进 pty master、序列投给协议机。
-    fn pump(src: RawFd, master: RawFd, stop_r: RawFd, tx: mpsc::Sender<Sequence>) {
+    fn pump(
+        src: RawFd,
+        master: RawFd,
+        stop_r: RawFd,
+        tx: mpsc::Sender<Sequence>,
+        sequences_taken: &AtomicBool,
+    ) {
         let mut splitter = Splitter::new();
         let mut pending: Vec<u8> = Vec::new();
+        let mut sequences = VecDeque::new();
+        let mut paused_at: Option<Instant> = None;
         let mut buf = [0u8; 4096];
 
         // master 非阻塞：pty 缓冲满时写不完的部分留在 `pending`（背压停读源）。
@@ -712,22 +757,22 @@ mod imp {
 
         loop {
             let now = Instant::now();
-            let timeout_ms = match splitter.deadline() {
-                Some(deadline) if deadline > now => {
-                    (deadline - now).as_millis().min(1000) as libc::c_int
+            let timeout_ms = if paused_at.is_some() {
+                SEQUENCE_RETRY_MS
+            } else {
+                match splitter.deadline() {
+                    Some(deadline) if deadline > now => {
+                        (deadline - now).as_millis().min(1000) as libc::c_int
+                    }
+                    Some(_) => 0,
+                    None => -1,
                 }
-                Some(_) => 0,
-                None => -1,
             };
+            let read_source = paused_at.is_none() && pending.len() < PUMP_PENDING_HIGH_WATER;
             let mut fds = [
                 libc::pollfd {
                     fd: src,
-                    // 内层 pty 积压到上限就先不读源（背压，见 PUMP_PENDING_HIGH_WATER）。
-                    events: if pending.len() < PUMP_PENDING_HIGH_WATER {
-                        libc::POLLIN
-                    } else {
-                        0
-                    },
+                    events: if read_source { libc::POLLIN } else { 0 },
                     revents: 0,
                 },
                 libc::pollfd {
@@ -750,32 +795,35 @@ mod imp {
                 tracing::warn!("stdin proxy: poll failed: {}", io_err());
                 break;
             }
-            if fds[2].revents != 0 {
-                break; // 收工
+            let hup = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+            if fds[2].revents != 0 || fds[1].revents & hup != 0 {
+                break;
+            }
+            if fds[0].revents & libc::POLLNVAL != 0 || (!read_source && fds[0].revents & hup != 0) {
+                break;
             }
 
-            // 超时（或这一轮凑巧有别的就绪）都推进一次持有超时：代价可忽略，杜绝
-            // 「只有 master 可写」这种 rc≥1 的轮次把到期的持有拖住。
-            let mut feed = Feed::default();
-            match splitter.expire(Instant::now()) {
-                Some(Expiry::Flush(bytes)) => feed.passthrough.extend_from_slice(&bytes),
-                Some(Expiry::Drop) => {
-                    tracing::warn!("stdin proxy: dropping unterminated OSC 5522 sequence")
+            // Exclude the pump’s clipboard backpressure from the splitter’s expiry clock.
+            if paused_at.is_none() {
+                match splitter.expire(Instant::now()) {
+                    Some(Expiry::Flush(bytes)) => pending.extend(bytes),
+                    Some(Expiry::Drop) => {
+                        tracing::warn!("stdin proxy: dropping unterminated OSC 5522 sequence")
+                    }
+                    Some(Expiry::DropReport) => {
+                        tracing::warn!("stdin proxy: dropping unterminated DECRPM reply candidate")
+                    }
+                    None => {}
                 }
-                Some(Expiry::DropReport) => {
-                    tracing::warn!("stdin proxy: dropping unterminated DECRPM reply candidate")
-                }
-                None => {}
             }
 
-            if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if read_source && fds[0].revents & (libc::POLLIN | hup) != 0 {
                 let n =
                     unsafe { libc::read(src, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n > 0 {
-                    let n = n as usize;
-                    let part = splitter.feed(&buf[..n], Instant::now());
-                    feed.passthrough.extend_from_slice(&part.passthrough);
-                    feed.sequences.extend(part.sequences);
+                    let part = splitter.feed(&buf[..n as usize], Instant::now());
+                    pending.extend(part.passthrough);
+                    sequences = part.sequences.into();
                     for report in &part.reports {
                         record_report(report);
                     }
@@ -794,16 +842,12 @@ mod imp {
                 }
             }
 
-            pending.extend_from_slice(&feed.passthrough);
-            for seq in feed.sequences {
-                match tx.try_send(seq) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        tracing::warn!("stdin proxy: clipboard sequence dropped (channel full)")
-                    }
-                    // 接收端没了（进程收尾）：静默。
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
+            send_sequences(&tx, &mut sequences, sequences_taken);
+            if !sequences.is_empty() {
+                // Retain only this read's remaining packets and stop polling the source for input.
+                paused_at.get_or_insert_with(Instant::now);
+            } else if let Some(start) = paused_at.take() {
+                splitter.defer_expiry(start.elapsed());
             }
 
             if !pending.is_empty() && fds[1].revents & libc::POLLOUT != 0 {
@@ -931,10 +975,12 @@ mod imp {
         let (stop_r, stop_w) = (pipe_fds[0], pipe_fds[1]);
 
         let (tx, rx) = mpsc::channel(16);
+        let sequences_taken = Arc::new(AtomicBool::new(false));
+        let pump_sequences_taken = Arc::clone(&sequences_taken);
         let remote = is_remote();
         let spawned = std::thread::Builder::new()
             .name("wing-stdin-proxy".into())
-            .spawn(move || pump(src, master, stop_r, tx));
+            .spawn(move || pump(src, master, stop_r, tx, &pump_sequences_taken));
         match spawned {
             Ok(join) => {
                 shared.proxy = Some(Proxy {
@@ -942,6 +988,7 @@ mod imp {
                     stop_w,
                     wake_fd,
                     join: Some(join),
+                    sequences_taken,
                 });
                 shared.seq_rx = Some(rx);
                 // 探针状态先于查询置好（应答可能快到与查询同拍）；重装 = 重新探测。
@@ -1074,7 +1121,147 @@ mod imp {
     }
 
     pub fn take_sequences() -> Option<mpsc::Receiver<Sequence>> {
-        lock().seq_rx.take()
+        let mut shared = lock();
+        let sequences = shared.seq_rx.take()?;
+        if let Some(proxy) = &shared.proxy {
+            proxy.sequences_taken.store(true, Ordering::Release);
+        }
+        Some(sequences)
+    }
+
+    #[cfg(test)]
+    mod pump_tests {
+        use super::*;
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc as sync;
+
+        const WAIT: Duration = Duration::from_secs(2);
+
+        struct Pump {
+            input: UnixStream,
+            source_copy: UnixStream,
+            output: UnixStream,
+            stop: UnixStream,
+            done: sync::Receiver<()>,
+        }
+
+        impl Pump {
+            fn start(tx: mpsc::Sender<Sequence>, active: bool) -> Self {
+                let (input, source) = UnixStream::pair().unwrap();
+                let (output, sink) = UnixStream::pair().unwrap();
+                let (stop, stop_read) = UnixStream::pair().unwrap();
+                let (notify, done) = sync::channel();
+                let source_copy = source.try_clone().unwrap();
+                input.set_write_timeout(Some(WAIT)).unwrap();
+                output.set_read_timeout(Some(WAIT)).unwrap();
+                source_copy.set_read_timeout(Some(WAIT)).unwrap();
+                std::thread::spawn(move || {
+                    pump(
+                        source.into_raw_fd(),
+                        sink.into_raw_fd(),
+                        stop_read.into_raw_fd(),
+                        tx,
+                        &AtomicBool::new(active),
+                    );
+                    let _ = notify.send(());
+                });
+                Self {
+                    input,
+                    source_copy,
+                    output,
+                    stop,
+                    done,
+                }
+            }
+
+            fn expect_keys(&mut self, expected: &[u8]) {
+                let mut actual = vec![0; expected.len()];
+                self.output.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, expected);
+            }
+
+            fn stop(mut self) {
+                self.stop.write_all(b"x").unwrap();
+                self.done.recv_timeout(WAIT).unwrap();
+            }
+        }
+
+        #[test]
+        fn saturated_pump_defers_prefix_expiry_and_keeps_packet_order() {
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(b"already queued".to_vec()).unwrap();
+            let mut pump = Pump::start(tx, true);
+            pump.input
+                .write_all(b"\x1b]5522;first\x07\x1b]5522;second\x07k\x1b]55")
+                .unwrap();
+            pump.expect_keys(b"k");
+            assert_eq!(rx.len(), 1);
+            // Wait past even the remote prefix hold while the receiver still has no room.
+            pump.output
+                .set_read_timeout(Some(SSH_HOLD + PREFIX_HOLD))
+                .unwrap();
+            assert!(matches!(pump.output.read(&mut [0]), Err(err)
+                if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+            pump.output.set_read_timeout(Some(WAIT)).unwrap();
+            pump.input
+                .write_all(b"22;third\x07\x1b[D\x1b[200~text\x1b[201~q")
+                .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(WAIT, async {
+                    for expected in [b"already queued".as_slice(), b"first", b"second", b"third"] {
+                        assert_eq!(rx.recv().await.unwrap(), expected);
+                    }
+                })
+                .await
+                .unwrap();
+            });
+            pump.expect_keys(b"\x1b[D\x1b[200~text\x1b[201~q");
+            pump.stop();
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn untaken_or_closed_receiver_does_not_hold_keys() {
+            for active in [false, true] {
+                let (tx, rx) = mpsc::channel(1);
+                tx.try_send(b"already queued".to_vec()).unwrap();
+                let mut pump = Pump::start(tx, active);
+                pump.input.write_all(b"\x1b]5522;queued\x07k").unwrap();
+                pump.expect_keys(b"k");
+                let rx = if active {
+                    drop(rx);
+                    None
+                } else {
+                    Some(rx)
+                };
+                pump.input.write_all(b"\x1b]5522;next\x07q").unwrap();
+                pump.expect_keys(b"q");
+                pump.stop();
+                drop(rx);
+            }
+        }
+
+        #[test]
+        fn source_hangup_does_not_read_past_a_saturated_batch() {
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(b"already queued".to_vec()).unwrap();
+            let mut pump = Pump::start(tx, true);
+            pump.input.write_all(b"\x1b]5522;queued\x07k").unwrap();
+            pump.expect_keys(b"k");
+            pump.input.write_all(b"unread").unwrap();
+            drop(pump.input);
+            pump.done.recv_timeout(WAIT).unwrap();
+            let mut unread = Vec::new();
+            pump.source_copy.read_to_end(&mut unread).unwrap();
+            assert_eq!(unread, b"unread");
+            assert_eq!(rx.len(), 1);
+        }
     }
 }
 
