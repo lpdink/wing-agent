@@ -10,7 +10,11 @@ import (
 
 func TestBootNumericBooleans(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	text := strings.Replace(validYAML, "vision: true", "vision: 1", 1)
+	const vision = "vision: true"
+	if n := strings.Count(validYAML, vision); n != 1 {
+		t.Fatalf("expected one %q in validYAML, found %d", vision, n)
+	}
+	text := strings.Replace(validYAML, vision, "vision: 1", 1)
 	writeFixture(t, path, text+"fleet: {enabled: 0}\n")
 	boot := Boot(path)
 	if !boot.OK() {

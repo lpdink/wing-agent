@@ -22,6 +22,7 @@ async def test_numeric_vision_boolean(probe: Probe) -> None:
         view = await http.request("GET", "/api/settings/get")
         assert view["problems"] == []
         saved = view["values"]["providers"][0]["models"][0]["capabilities"]
+        # 设置文档保留提交的数字，模型目录反映重载后生效的布尔值。
         assert type(saved["vision"]) is int and saved["vision"] == number
         catalog = await http.get_models()
         model = catalog["providers"][0]["models"][0]
