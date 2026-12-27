@@ -29,6 +29,11 @@ test-eventbus-scale:
 	uv run python scripts/capacity/microbench.py --selftest
 	uv run python scripts/capacity/microbench.py --case eventbus --check
 
+# 只在这项工作流回归中使用 Node，常规 Python/Rust 检查无需安装它。
+.PHONY: test-wing-review
+test-wing-review:
+	node --test scripts/ci/wing_review.test.mjs
+
 run:
 	cargo run
 
