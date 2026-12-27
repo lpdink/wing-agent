@@ -85,3 +85,31 @@ func TestDiscoveryRevisionTracksOnlyEffectiveOptions(t *testing.T) {
 		t.Fatal("global SSH option change was missed")
 	}
 }
+
+func TestDiscoveryMatchesEffectiveHostAndLocalIdentity(t *testing.T) {
+	t.Setenv("LOGNAME", "Builder")
+	root := t.TempDir()
+	file := filepath.Join(root, "config")
+	writeTestFile(t, file, `Include team\ hosts
+Host * !dev-b
+  Tag Build
+Match final
+  User deferred
+Match host *.example localuser Builder tagged Build user Builder
+  User "domain\builder"
+Match all
+  User fallback
+`)
+	writeTestFile(t, filepath.Join(root, "team hosts"), `Host dev-a
+  HostName %h.example
+Host dev-b
+  HostName %h.example
+Host dev-c
+  HostName %h.other
+`)
+	hosts := discoverHosts(file, Config{Include: []string{"dev[-.]*"}}, quietLog)
+	if len(hosts) != 3 || hosts["dev-a"].user != `domain\builder` ||
+		hosts["dev-b"].user != "fallback" || hosts["dev-c"].user != "fallback" {
+		t.Fatalf("static Match ignored effective host, tag or local identity: %+v", hosts)
+	}
+}

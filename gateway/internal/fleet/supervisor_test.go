@@ -96,17 +96,32 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 		t.Fatal("failed health did not retire the tunnel")
 	}
 	unhealthy.Store(false)
-	if target := refresh(); target == nil {
+	third := refresh()
+	if third == nil {
 		t.Fatal("manual refresh waited for automatic retry")
 	}
 	thirdTunnel := <-opened
+	s.Lost("dev", third)
+	if known, target := s.Target("dev"); !known || target != nil || third.Context().Err() == nil {
+		t.Fatal("proxy failure left the target available")
+	}
+	select {
+	case <-thirdTunnel.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy failure did not retire the tunnel")
+	}
+	writeTestFile(t, s.sshConfig, "Host dev\nHostName recovered.example\n")
+	if target := refresh(); target == nil || target == third || s.Hosts()[0].Error != nil {
+		t.Fatal("proxy failure survived reconnection")
+	}
+	recovered := <-opened
 	config.Enabled = false
 	s.Reconcile(config)
 	if known, _ := s.Target("dev"); known || len(s.Hosts()) != 0 {
 		t.Fatal("disabling Fleet retained hosts")
 	}
 	select {
-	case <-thirdTunnel.closed:
+	case <-recovered.closed:
 	default:
 		t.Fatal("disabling Fleet did not join tunnel cleanup")
 	}

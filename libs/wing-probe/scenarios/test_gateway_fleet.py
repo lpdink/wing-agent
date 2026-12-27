@@ -109,12 +109,18 @@ async def main():
         os.write(fd, (json.dumps(event) + '\n').encode())
     finally:
         os.close(fd)
+    fault = os.environ.get('PROBE_FAKE_SSH_FAULT')
     if args[:3] == ['-N', '-T', '-M']:
+        if fault and os.path.exists(fault + '.denied'):
+            print('Access denied\n  for this host', file=sys.stderr)
+            return 255
         await master(control)
         return 0
     assert args[:2] == ['-F', '/dev/null'] and args[args.index('-O')+1] == 'forward'
     local_host, local_port, remote_host, remote_port = args[args.index('-L') + 1].split(':')
     assert local_host == remote_host == '127.0.0.1'
+    if fault and os.path.exists(fault + '.busy'):
+        return 1
     reader, writer = await asyncio.open_unix_connection(control)
     try:
         writer.write(json.dumps([int(local_port), int(remote_port)]).encode() + b'\n')
@@ -197,13 +203,13 @@ def _running(pid: int) -> bool:
     return True
 
 
-async def _until_offline(client: httpx.AsyncClient) -> None:
+async def _until_offline(client: httpx.AsyncClient) -> dict[str, Any]:
     async with asyncio.timeout(5):
         while True:
             hosts = (await client.get("/api/fleet/hosts")).json()["hosts"]
             if hosts[-1]["status"] == "offline":
                 assert hosts[-1]["health"] is None and hosts[-1]["error"]
-                return
+                return hosts[-1]
             await asyncio.sleep(0.01)
 
 
