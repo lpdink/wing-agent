@@ -41,8 +41,10 @@
 //! LRU, failures) and `Images::request` for the dispatch.
 
 mod media;
+#[cfg(test)]
+mod viewport_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -343,19 +345,21 @@ impl Images {
     /// so a path that left the screen keeps no baseline and the two structures
     /// stay the same size.
     pub(crate) fn observe_visible(&mut self, frames: &[FrameImage]) {
-        if self.store.is_none() {
+        let Some(store) = &mut self.store else {
             return;
-        }
+        };
+        store.observe_visible(frames.iter().map(|frame| (&frame.source, frame.target)));
+
         self.watch.clear();
+        let mut seen = HashSet::new();
         for frame in frames {
             if let Some(path) = frame.source.as_file()
-                && !self.watch.iter().any(|seen| seen == path)
+                && seen.insert(path)
             {
                 self.watch.push(path.to_path_buf());
             }
         }
-        let watch = &self.watch;
-        self.stamps.retain(|path, _| watch.contains(path));
+        self.stamps.retain(|path, _| seen.contains(path.as_path()));
         // 媒体图没有文件可 stat（内容寻址 ⇒ 字节不可变），它们走另一条账：
         // 「屏幕上要哪几张」，由 `media_requests` 交给后台去抓。
         self.media
