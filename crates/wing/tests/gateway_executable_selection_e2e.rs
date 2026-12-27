@@ -114,7 +114,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let home = e2e::scratch_home("wing-gateway-selection", tag);
+        let home = std::path::absolute(e2e::scratch_home("wing-gateway-selection", tag)).unwrap();
         fs::create_dir(home.join("home")).unwrap();
         fs::create_dir(home.join("work")).unwrap();
         Self { home }
@@ -211,6 +211,10 @@ impl Fixture {
             .env("TOKIO_WORKER_THREADS", "2")
             .env(FIXTURE_LIFETIME, lifetime.local_addr().unwrap().to_string())
             .env("WING_TEST_SELECTION_BIN", std::env::current_exe().unwrap());
+        // The CLI subprocess writes its own profile when CI instruments it.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         match path {
             CommandPath::Unset => {}
             CommandPath::Literal(raw) => {
