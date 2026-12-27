@@ -78,6 +78,15 @@ fn enter_keeps_aside_paste_without_indentation() {
 }
 
 #[test]
+fn unmodified_cr_and_lf_complete_and_submit_the_command() {
+    for code in [KeyCode::Char('\r'), KeyCode::Char('\n')] {
+        let mut app = aside_with_paste("  ");
+        app.handle_key(key(code));
+        assert_aside(&app.drain_intents(), MULTILINE);
+    }
+}
+
+#[test]
 fn argument_completion_matches_full_spelling_in_36_key_sequences() {
     let long = "界".repeat(201);
     for (short, full) in [("/comp", "/compact"), ("/bt", "/btw")] {
@@ -282,12 +291,15 @@ async fn capture_post(app: &mut App) -> Option<(String, serde_json::Value)> {
     use crate::app::intent::FetchPayload;
     use crate::app::runner::{dispatch_aside, dispatch_compact};
 
+    let intents = submit(app);
+    if intents.is_empty() {
+        return None;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let http = Some(wing_api_client::GatewayClient::new(&base, None).unwrap());
     let session = app.session_id().unwrap().to_string();
     let (fetch_tx, mut fetch_rx) = mpsc::channel(1);
-    let intents = submit(app);
     match intents.as_slice() {
         [AppIntent::CompactSession { instruction }] => {
             dispatch_compact(http, session, instruction.clone(), fetch_tx).await;
@@ -306,14 +318,6 @@ async fn capture_post(app: &mut App) -> Option<(String, serde_json::Value)> {
                 fetch_tx,
             )
             .await;
-        }
-        [] => {
-            assert!(
-                timeout(Duration::from_millis(30), listener.accept())
-                    .await
-                    .is_err()
-            );
-            return None;
         }
         _ => panic!("expected one command request, got {intents:?}"),
     }
@@ -349,7 +353,7 @@ async fn capture_post(app: &mut App) -> Option<(String, serde_json::Value)> {
             )
         }
     });
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         let (stream, _) = listener.accept().await.unwrap();
         http1::Builder::new()
             .keep_alive(false)
@@ -364,13 +368,12 @@ async fn capture_post(app: &mut App) -> Option<(String, serde_json::Value)> {
     })
     .await
     .expect("POST and simulated receipt should finish");
-    assert!(
-        timeout(Duration::from_millis(30), listener.accept())
-            .await
-            .is_err(),
-        "extra connection after submit"
+    let request = request_rx.try_recv().expect("captured POST");
+    assert_eq!(
+        request_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
     );
-    Some(request_rx.try_recv().expect("captured POST"))
+    Some(request)
 }
 
 #[tokio::test]

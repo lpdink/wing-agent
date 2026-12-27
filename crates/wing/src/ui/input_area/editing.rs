@@ -4,11 +4,11 @@ use super::InputArea;
 use super::model::{self, Segment};
 
 impl InputArea {
-    /// Replace text within the first literal segment of a line using a UTF-8 byte offset.
+    /// Replace text after the projected line's leading whitespace if both are in its first literal segment.
     pub(crate) fn replace_leading_text(
         &mut self,
         row: usize,
-        start_byte: usize,
+        prefix: &str,
         expected: &str,
         replacement: &str,
     ) -> bool {
@@ -16,11 +16,14 @@ impl InputArea {
         else {
             return false;
         };
-        let range = start_byte..start_byte + expected.len();
-        if text.get(range.clone()) != Some(expected) {
+        if !prefix.trim().is_empty()
+            || !text
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with(expected))
+        {
             return false;
         }
-        text.replace_range(range, replacement);
+        text.replace_range(prefix.len()..prefix.len() + expected.len(), replacement);
         self.move_draft_end();
         true
     }
