@@ -1278,30 +1278,17 @@ fn a_background_refresh_preserves_the_gateway_editor_and_its_save_base() {
     goto(&mut app, "name");
     press(&mut app, KeyCode::Enter);
     let focus = panel(&app).focus();
-    let mut schema = gateway_schema();
-    schema.version = "updated".into();
-    let mut remote = sample_values();
-    remote["providers"][0]["name"] = json!("remote");
-    let refreshed = gateway_state(remote, "fp-2");
-
-    // A freshly opened editor already belongs to the user.
-    app.handle_settings_fetch(schema.clone(), refreshed.clone());
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-1"));
     assert_eq!(
         panel(&app).edit_state().unwrap().visible_buffer(),
         "default"
     );
-    assert!(panel(&app).is_stale());
-    assert_eq!(app.settings_cache, Some((schema, refreshed)));
 
     press_event(&mut app, ctrl(KeyCode::Char('u')));
     app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-1"));
     let edit = panel(&app).edit_state().unwrap();
     assert_eq!(edit.visible_buffer(), "");
     assert_eq!(edit.cursor(), 0);
-    assert!(
-        panel(&app).is_stale(),
-        "a matching fetch cannot clear a conflict"
-    );
 
     type_text(&mut app, "alpha9");
     press(&mut app, KeyCode::Left);
@@ -1313,14 +1300,35 @@ fn a_background_refresh_preserves_the_gateway_editor_and_its_save_base() {
     assert_eq!(edit.cursor(), 5);
     assert_eq!(panel(&app).focus(), focus);
     assert_eq!(panel(&app).dirty_count(), 0);
-    assert_eq!(panel(&app).fingerprint(), "fp-1");
-
+    assert!(!panel(&app).is_stale());
     press(&mut app, KeyCode::Char('R'));
     assert_eq!(
         panel(&app).edit_state().unwrap().visible_buffer(),
         "alphaR9"
     );
     assert!(app.drain_intents().is_empty());
+
+    app.note_settings_changed("fp-2");
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-1"));
+    assert!(
+        panel(&app).is_stale(),
+        "a matching fetch cannot clear a conflict"
+    );
+
+    let mut schema = gateway_schema();
+    schema.version = "updated".into();
+    let mut remote = sample_values();
+    remote["providers"][0]["name"] = json!("remote");
+    remote["gateway"]["port"] = json!(12345);
+    let refreshed = gateway_state(remote, "fp-2");
+    app.handle_settings_fetch(schema.clone(), refreshed.clone());
+    assert_eq!(app.settings_cache, Some((schema, refreshed)));
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "alphaR9"
+    );
+    assert_eq!(panel(&app).fingerprint(), "fp-1");
+
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('s'));
     let intents = app.drain_intents();

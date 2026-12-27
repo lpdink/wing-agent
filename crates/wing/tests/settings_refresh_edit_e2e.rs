@@ -13,13 +13,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::Message;
 
 use e2e::{
     read_request, request_path, send_connected, send_json, send_json_with_status,
-    start_fake_gateway, upgrade_websocket, wait_for_ws_disconnect, wing_command,
+    start_fake_gateway, upgrade_websocket, wing_command,
 };
 use pty::{openpty_pair, read_written, write_all};
 
@@ -41,6 +43,8 @@ struct Gateway {
     reply: Reply,
     requests: Mutex<Vec<String>>,
     saves: Mutex<Vec<Value>>,
+    ws_messages: Mutex<Vec<Message>>,
+    ws_disconnected: Semaphore,
     refresh_requested: Semaphore,
     release_refresh: Semaphore,
     refresh_sent: Semaphore,
@@ -77,7 +81,12 @@ async fn serve(mut stream: TcpStream, gateway: Arc<Gateway>) {
                 send_connected(&mut ws, "settings-refresh-fixture")
                     .await
                     .unwrap();
-                wait_for_ws_disconnect(ws).await;
+                while let Some(Ok(message)) = ws.next().await {
+                    if message.is_text() || message.is_binary() {
+                        gateway.ws_messages.lock().unwrap().push(message);
+                    }
+                }
+                gateway.ws_disconnected.add_permits(1);
                 return;
             }
             "/api/health" => (
@@ -239,6 +248,8 @@ async fn open_cached(
         reply,
         requests: Mutex::default(),
         saves: Mutex::default(),
+        ws_messages: Mutex::default(),
+        ws_disconnected: Semaphore::new(0),
         refresh_requested: Semaphore::new(0),
         release_refresh: Semaphore::new(0),
         refresh_sent: Semaphore::new(0),
@@ -304,7 +315,7 @@ async fn open_cached(
     (home, terminal, child, gateway)
 }
 
-async fn quit(terminal: Terminal, child: tokio::process::Child) {
+async fn quit(terminal: Terminal, child: tokio::process::Child, gateway: &Gateway) {
     terminal.keys(b"\x03\x03");
     terminal.until("\x1b[?1049l");
     let output = tokio::time::timeout(WAIT, child.wait_with_output())
@@ -316,6 +327,12 @@ async fn quit(terminal: Terminal, child: tokio::process::Child) {
         "{}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
+    );
+    permit(&gateway.ws_disconnected).await;
+    let messages = gateway.ws_messages.lock().unwrap();
+    assert!(
+        messages.is_empty(),
+        "unexpected WebSocket data: {messages:?}"
     );
 }
 
@@ -460,7 +477,7 @@ async fn ordinary_keys_survive_the_cache_refresh() {
             } else {
                 "设置已保存"
             });
-            quit(terminal, child).await;
+            quit(terminal, child, &gateway).await;
             if let Some(name) = saved {
                 let base = if changed && at == ReleaseAt::BeforeEdit {
                     "fp2"
@@ -517,7 +534,7 @@ async fn a_conflicting_save_keeps_the_edit_until_explicit_reload() {
     assert_requests(&gateway, 3, 1);
     terminal.keys(b"s");
     terminal.until(STALE);
-    quit(terminal, child).await;
+    quit(terminal, child, &gateway).await;
     assert_eq!(
         gateway.saves.lock().unwrap()[1],
         json!({"base": "fp2", "document": document("final")})
@@ -538,7 +555,7 @@ async fn a_failed_refresh_is_visible_and_the_editor_can_be_cancelled() {
     terminal.keys(b"\x1b");
     terminal.until("Esc");
     terminal.keys(b"s");
-    quit(terminal, child).await;
+    quit(terminal, child, &gateway).await;
     assert_eq!(home.lines(), 10);
     assert_requests(&gateway, 2, 0);
 }
