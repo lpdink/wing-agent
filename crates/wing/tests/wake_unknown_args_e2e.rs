@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use clap::{Parser, error::ErrorKind};
 use serde_json::{Value, json};
@@ -16,9 +15,9 @@ use wing::stdio::{filter_unknown_args, is_stdio_mode};
 mod e2e;
 
 use e2e::{
-    ScriptedEvents, is_websocket_upgrade, read_request, request_path, send_connected, send_json,
-    send_json_with_status, start_fake_gateway, upgrade_websocket, wait_for_ws_disconnect,
-    wing_command,
+    RUN_TIMEOUT, ScriptedEvents, is_websocket_upgrade, read_request, request_path, send_connected,
+    send_json, send_json_with_status, start_fake_gateway, upgrade_websocket,
+    wait_for_ws_disconnect, wing_command,
 };
 
 const SESSION_ID: &str = "sid-test";
@@ -176,10 +175,10 @@ async fn run(args: &[&str]) -> Run {
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
-    let output = tokio::time::timeout(Duration::from_secs(3), command.output()).await;
+    let output = tokio::time::timeout(RUN_TIMEOUT, command.output()).await;
     std::fs::remove_dir_all(home).unwrap();
     let output = output
-        .unwrap_or_else(|_| panic!("wing {args:?} timed out"))
+        .unwrap_or_else(|_| panic!("wing {args:?} did not exit in {}s", RUN_TIMEOUT.as_secs()))
         .unwrap();
     let requests = std::mem::take(&mut *gateway.requests.lock().unwrap());
     Run {
