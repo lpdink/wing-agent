@@ -544,7 +544,8 @@ fn read_linux(runner: &impl CommandRunner) -> Result<PasteOutcome, PasteFailure>
     let failure = match text {
         Ok(Some(text)) => return Ok(PasteOutcome::Text(text)),
         Ok(None) => image_failure,
-        Err(e @ PasteFailure::TooLarge) => return Err(e),
+        Err(e @ PasteFailure::TooLarge) if wayland_only => return Err(e),
+        // The fallback chain already stops on the cap and retains its existing error precedence.
         Err(e) => image_failure.or(Some(e)),
     };
     settle(failure)?;
@@ -1276,6 +1277,17 @@ mod tests {
     }
 
     #[test]
+    fn wayland_decodes_explicit_text_with_invalid_utf8_lossily() {
+        let runner = FakeRunner::new(|spec| match (spec.program, spec.args.join(" ").as_str()) {
+            ("wl-paste", "--list-types") => Ok(b"text/plain\n".to_vec()),
+            ("wl-paste", "--no-newline --type text") => Ok(b"A\xffB".to_vec()),
+            other => panic!("unexpected command {other:?}"),
+        });
+        assert_eq!(read_linux(&runner), Ok(PasteOutcome::Text("A�B".into())));
+        assert_eq!(runner.called(), ["wl-paste", "wl-paste"]);
+    }
+
+    #[test]
     fn wayland_text_failure_stops_at_the_confirmed_source() {
         for (kind, expected) in [
             (io::ErrorKind::TimedOut, PasteFailure::Timeout),
@@ -1362,6 +1374,20 @@ mod tests {
             runner.called(),
             ["wl-paste", "xclip", "wl-paste"],
             "超限即收场，下一个工具的空结果不能把它掩蔽成 Empty"
+        );
+    }
+
+    #[test]
+    fn linux_text_oversize_retains_the_prior_error_if_neither_tool_can_list_types() {
+        let runner = FakeRunner::new(|spec| match spec.program {
+            "wl-paste" | "xclip" => Err(not_found(spec.program)),
+            "xsel" => Err(io::Error::new(io::ErrorKind::FileTooLarge, "capped")),
+            other => panic!("unexpected command {other}"),
+        });
+        assert_eq!(read_linux(&runner), Err(PasteFailure::Unavailable));
+        assert_eq!(
+            runner.called(),
+            ["wl-paste", "xclip", "wl-paste", "xclip", "xsel"]
         );
     }
 
