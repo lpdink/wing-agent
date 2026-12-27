@@ -137,7 +137,7 @@ pub enum ImageState {
     Pending,
     /// Encoded and cached; paint it with [`super::place::paint`].
     Ready(ReadyImage),
-    /// Nothing to draw, ever (for this target size); keep the existing rendering.
+    /// Keep the existing rendering. A viewport budget miss can recover when space opens.
     Unavailable(Unavailable),
 }
 
@@ -501,8 +501,18 @@ impl ImageStore {
             })
             .collect();
         let visible = self.visible.get_or_insert_with(Visible::default);
-        if !visible.keys.is_subset(&keys) {
-            visible.over_budget = HashSet::new();
+        if !visible.over_budget.is_empty() && !visible.keys.is_subset(&keys) {
+            let freed_space = self
+                .cache
+                .entries
+                .iter()
+                .any(|entry| visible.keys.contains(&entry.key) && !keys.contains(&entry.key));
+            if freed_space {
+                visible.over_budget = HashSet::new();
+            } else {
+                visible.over_budget.retain(|key| keys.contains(key));
+                visible.over_budget.shrink_to(keys.len());
+            }
         }
         visible.keys = keys;
         self.cache.trim(self.limits, Some(visible));
@@ -2170,6 +2180,25 @@ mod tests {
             assert_eq!(store.stats().cached, expected_cached);
             assert_eq!(store.stats().cached_bytes, expected_cached * 1600);
         }
+        if viewport && unique > DEFAULT_CACHE_ENTRIES + 1 {
+            store.observe_visible(sources[1..].iter().map(|source| (source, target)));
+            assert_eq!(store.stats().cached, unique - 1);
+            let index = store
+                .cache
+                .index
+                .as_ref()
+                .expect("dense cache retains its index");
+            for (key, position) in index {
+                assert_eq!(&store.cache.entries[*position].key, key);
+            }
+            for source in &sources[1..] {
+                assert!(matches!(
+                    request_picture(&mut store, source, target, &bytes),
+                    ImageState::Ready(_)
+                ));
+            }
+            drain_completions(&mut store, &wakes, 0);
+        }
         if viewport {
             store.observe_visible([]);
             assert_eq!(store.stats().cached, unique.min(DEFAULT_CACHE_ENTRIES));
@@ -2281,22 +2310,25 @@ mod tests {
         let bytes = png_bytes(16, 16);
         let a = PictureSource::Media("a".into());
         let b = PictureSource::Media("b".into());
-        store.observe_visible([(&a, target), (&b, target)]);
-        for source in [&a, &b] {
+        let c = PictureSource::Media("c".into());
+        store.observe_visible([(&a, target), (&b, target), (&c, target)]);
+        for source in [&a, &b, &c] {
             assert!(matches!(
                 request_picture(&mut store, source, target, &bytes),
                 ImageState::Pending
             ));
         }
-        drain_completions(&mut store, &wakes, 2);
+        drain_completions(&mut store, &wakes, 3);
+        // Moving a caption out of view leaves the same bytes occupied on screen.
+        store.observe_visible([(&a, target), (&c, target)]);
         for _ in 0..32 {
-            store.observe_visible([(&a, target), (&b, target)]);
+            store.observe_visible([(&a, target), (&c, target)]);
             assert!(matches!(
                 request_picture(&mut store, &a, target, &bytes),
                 ImageState::Unavailable(Unavailable::NoSpace)
             ));
             assert!(matches!(
-                request_picture(&mut store, &b, target, &bytes),
+                request_picture(&mut store, &c, target, &bytes),
                 ImageState::Ready(_)
             ));
             assert_eq!(store.stats().cached, 1);
