@@ -148,7 +148,7 @@ fn help_lines(palette: &ThemePalette, width: usize) -> Vec<Line<'static>> {
                 buf.prose(&format!("─ {name}"), section);
             }
             HelpRow::Key(keys, description) if width >= indent + 2 => {
-                let padding = " ".repeat(KEY_COLUMN - display_width(keys));
+                let padding = " ".repeat(KEY_COLUMN.saturating_sub(display_width(keys)));
                 let mut wrapped = wrap_rows(description, width - indent, usize::MAX).into_iter();
                 if let Some(first) = wrapped.next() {
                     buf.push(Line::from(vec![
@@ -220,9 +220,19 @@ mod tests {
             let mut buf = Buffer::empty(area);
             let layout = HelpLayout::new(area, &palette);
             layout.draw(usize::MAX, &palette, &mut buf);
-            if height >= 5 {
-                assert_eq!(buf[(2, 2)].symbol(), "改");
-            }
+            assert_eq!(buf[(2, 2)].symbol() == "改", height >= 5);
+        }
+    }
+
+    #[test]
+    fn narrow_help_titles_keep_a_navigation_and_close_hint() {
+        let palette = fx::palette();
+        for (width, hint) in [(28, "PgUp/PgDn Esc/?"), (18, "Esc/? ↑↓")] {
+            let area = Rect::new(0, 0, width, 12);
+            let mut buf = Buffer::empty(area);
+            HelpLayout::new(area, &palette).draw(0, &palette, &mut buf);
+            let title: String = (0..width).map(|x| buf[(x, 1)].symbol()).collect();
+            assert!(title.contains(hint), "{width}: {title}");
         }
     }
 

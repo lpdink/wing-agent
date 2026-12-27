@@ -1062,7 +1062,11 @@ impl SettingsPanel {
 
     fn handle_help_key(&mut self, key: KeyEvent) -> SettingsAction {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('?') => self.view = self.help_back,
+            KeyCode::Esc | KeyCode::Char('?') => {
+                self.help_scroll = HelpScroll::default();
+                self.view = self.help_back;
+            }
+
             KeyCode::Up
             | KeyCode::Down
             | KeyCode::PageUp
