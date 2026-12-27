@@ -75,6 +75,7 @@ async fn handle_conn(mut stream: TcpStream, replay: Arc<Replay>) {
             ("POST", "/api/session/subscribe") => {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(request["session_id"], SESSION_ID);
+                assert_ne!(request["replay"], false);
                 assert_eq!(header_value(&head, "x-client-id"), Some(WS_TEST_CLIENT_ID));
                 send_json(&mut stream, r#"{"ok":true}"#).await.unwrap();
                 replay.subscribed_at.set(Instant::now()).unwrap();
