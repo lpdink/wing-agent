@@ -121,3 +121,37 @@ func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
 		t.Fatalf("dispatch and tool errors = %v", kinds)
 	}
 }
+
+func TestRemoteCancelledBeforeHostLookup(t *testing.T) {
+	registry := NewRegistry()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var host *Host
+	var remote *Remote
+	remote = NewRemote(registry, func() time.Duration {
+		// The call has passed Execute's first cancellation check.
+		cancel()
+		remote.Drop(host, "disconnected")
+		return time.Second
+	})
+	var err error
+	host, err = remote.Attach("notes", senderFunc(func(context.Context, RemoteRequest) error {
+		t.Fatal("cancelled call sent")
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("notes.Ping")
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := Invocation{OnToolError: func(kind string) { t.Errorf("cancelled call recorded %s", kind) }}
+	if _, err := snapshot.Execute(ctx, inv, Call{Name: "Ping"}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

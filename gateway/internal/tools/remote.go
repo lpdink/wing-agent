@@ -214,7 +214,9 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	host := r.hosts[clientID]
 	if host == nil {
 		r.registry.mu.Unlock()
-		inv.recordError("remote_unavailable")
+		if ctx.Err() == nil {
+			inv.recordError("remote_unavailable")
+		}
 		return Output{}, fail("remote tool '%s' unavailable: client '%s' is not connected", name, clientID)
 	}
 	host.pending[callID] = call

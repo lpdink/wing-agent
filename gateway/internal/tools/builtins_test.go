@@ -477,3 +477,29 @@ func TestTodoRejectedBatchPreservesPendingWorkForRetry(t *testing.T) {
 		t.Fatalf("retry lost pending items: %+v", r)
 	}
 }
+
+func TestToolErrorKindPerCall(t *testing.T) {
+	snapshot := builtinsForTest(t, "Read")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "present"), []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, args, kind string }{
+		{"Read", `[1]`, "invalid_args"},
+		{"Absent", `{}`, "unknown_tool"},
+		{"Read", `{"path":"absent"}`, "error"},
+		{"Read", `{}`, "exception"},
+		{"Read", `{"path":"present"}`, ""},
+	} {
+		var kinds []string
+		inv := Invocation{CWD: root, OnToolError: func(kind string) { kinds = append(kinds, kind) }}
+		result := execute(t, snapshot, inv, tc.name, tc.args)
+		if tc.kind == "" {
+			if !result.Success || len(kinds) != 0 {
+				t.Errorf("success: %+v errors=%v", result, kinds)
+			}
+		} else if result.Success || !slices.Equal(kinds, []string{tc.kind}) {
+			t.Errorf("%s(%s): success=%v errors=%v, want %s", tc.name, tc.args, result.Success, kinds, tc.kind)
+		}
+	}
+}
