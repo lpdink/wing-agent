@@ -1,6 +1,5 @@
 """Live settings and command recovery when files become unreadable."""
 
-import os
 import re
 
 import pytest
@@ -149,9 +148,14 @@ async def test_invalid_override_cannot_steal_alias_and_repair_restores_expansion
     offset = probe.env.log_path.stat().st_size
     mode = override.stat().st_mode
     try:
-        if os.name == "posix" and os.geteuid() != 0:
-            override.chmod(0)
+        override.chmod(0)
+        try:
+            override.read_bytes()
+        except PermissionError:
+            pass
         else:
+            # Some filesystems still allow reads. Force a decoding failure instead.
+            override.chmod(mode)
             override.write_bytes(b"\xff")
         await session.chat("/rv keep this")
         assert probe.context(MODEL, 1).messages[-1].content == "/rv keep this"
