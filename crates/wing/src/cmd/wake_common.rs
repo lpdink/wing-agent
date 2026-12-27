@@ -125,3 +125,55 @@ fn render_wakes(wakes: &[WakeInfo], all: bool) -> String {
     let out = common::TableOutput::detect();
     format_wakes(wakes, all, &palette, &out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::wake::timer_request;
+
+    #[tokio::test]
+    async fn build_and_connect_errors_keep_the_original_diagnostic() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let local = format!("http://{}", socket.local_addr().unwrap());
+        let request = timer_request("every:30m", "synthetic", None, "test-target");
+        for url in ["not a URL", &local] {
+            let client = GatewayApiClient::new(url, None).unwrap();
+            let error = client.create_wake(&request).await.unwrap_err();
+            assert!(matches!(&error, ApiClientError::Transport(e)
+                if !e.is_timeout() && (e.is_builder() || e.is_connect())));
+            let original = error.to_string();
+            assert_eq!(create_error(&request, error).to_string(), original);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_errors_keep_safe_categories_without_response_values() {
+        let marker = "SYNTHETIC_REFLECTED";
+        let request = timer_request("every:30m", marker, None, "test-target");
+        let decode = serde_json::from_str::<()>(&format!("\"{marker}\"")).unwrap_err();
+        let cases = [
+            (ApiClientError::Deserialize(decode), "invalid response body"),
+            (
+                ApiClientError::Connection(marker.into()),
+                "connection interrupted",
+            ),
+            (
+                ApiClientError::UnexpectedStatus {
+                    status: 202,
+                    expected: 200,
+                },
+                "unexpected response status 202",
+            ),
+        ];
+        for (error, reason) in cases {
+            let diagnostic = create_error(&request, error).to_string();
+            assert!(diagnostic.contains(reason), "{diagnostic}");
+            assert!(
+                diagnostic.contains("registration outcome unknown"),
+                "{diagnostic}"
+            );
+            assert!(!diagnostic.contains(marker), "{diagnostic}");
+        }
+    }
+}
