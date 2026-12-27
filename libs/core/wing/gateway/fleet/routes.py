@@ -122,17 +122,16 @@ def _raw_target(client: HTTPConnection, alias: str) -> bytes | None:
 
 
 def _end_to_end(headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
-    named = {
+    # HTTPX preserves wire casing. Starlette's gzip and CORS middleware match
+    # ASGI header names against lowercase bytes exactly, including on replacement.
+    normalized = [(name.lower(), value) for name, value in headers]
+    excluded = _HOP_HEADERS | {
         token.strip().lower()
-        for name, value in headers
-        if name.lower() == b"connection"
+        for name, value in normalized
+        if name == b"connection"
         for token in value.split(b",")
     }
-    return [
-        (name, value)
-        for name, value in headers
-        if name.lower() not in _HOP_HEADERS | named
-    ]
+    return [(name, value) for name, value in normalized if name not in excluded]
 
 
 def _upstream_headers(
@@ -143,7 +142,7 @@ def _upstream_headers(
         result = [
             (name, value)
             for name, value in result
-            if name.lower() not in {b"authorization", b"x-api-key"}
+            if name not in {b"authorization", b"x-api-key"}
         ]
         result.append((b"authorization", f"Bearer {api_key}".encode("ascii")))
     return result
@@ -187,12 +186,11 @@ class _ProxyResponse(StreamingResponse):
     ) -> None:
         super().__init__(upstream.aiter_raw(), status_code=upstream.status_code)
         prefix = f"/m/{alias}".encode("ascii")
-        self.raw_headers = [
-            (name, _rewrite_location(value, prefix, target.client.base_url))
-            if name.lower() == b"location"
-            else (name, value)
-            for name, value in _end_to_end(upstream.headers.raw)
-        ]
+        self.raw_headers = []
+        for name, value in _end_to_end(upstream.headers.raw):
+            if name == b"location":
+                value = _rewrite_location(value, prefix, target.client.base_url)
+            self.raw_headers.append((name, value))
         self._upstream = upstream
         self._on_disconnect = target.lost
 
@@ -238,7 +236,7 @@ async def _send_until_disconnect(
         headers=[
             (name, value)
             for name, value in headers
-            if name.lower() not in {b"host", b"x-forwarded-proto"}
+            if name not in {b"host", b"x-forwarded-proto"}
         ],
         content=body() if has_body else None,
     )
@@ -396,7 +394,7 @@ async def proxy_ws(ws: WebSocket) -> None:
     headers = [
         (name.decode("ascii"), value.decode("latin-1"))
         for name, value in _upstream_headers(ws.headers.raw, target.api_key)
-        if name.lower() not in _WS_HANDSHAKE_HEADERS
+        if name not in _WS_HANDSHAKE_HEADERS
     ]
     # Keep the hub Host and Origin paired for the remote terminal's origin check.
     # The TCP destination is fixed independently of the handshake authority.

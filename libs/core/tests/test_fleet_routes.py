@@ -160,8 +160,8 @@ async def test_http_proxy_preserves_streams_and_filters_each_hop(gateway):
                 ("Connection", "X-Strip"),
                 ("X-Strip", "hop"),
                 ("Set-Cookie", "one=1"),
-                ("Set-Cookie", "two=2"),
                 ("Content-Range", "bytes 0-11/20"),
+                ("sEt-CoOkIe", "two=2"),
             ],
         )
 
@@ -191,6 +191,11 @@ async def test_http_proxy_preserves_streams_and_filters_each_hop(gateway):
     assert response.headers["content-range"] == "bytes 0-11/20"
     assert response.headers.get_list("set-cookie") == ["one=1", "two=2"]
     assert "x-strip" not in response.headers
+    assert response.headers.raw == [
+        (b"set-cookie", b"one=1"),
+        (b"content-range", b"bytes 0-11/20"),
+        (b"set-cookie", b"two=2"),
+    ]
     assert wire.closed
 
 
@@ -218,6 +223,7 @@ async def test_http_proxy_rewrites_only_upstream_redirects(gateway, location, ex
     async with target.client, _hub_client(app) as client:
         response = await client.get("/m/dev/api/redirect")
     assert (response.status_code, response.headers["location"]) == (307, expected)
+    assert (b"location", expected.encode()) in response.headers.raw
 
 
 def test_location_with_invalid_authority_is_not_rewritten():
