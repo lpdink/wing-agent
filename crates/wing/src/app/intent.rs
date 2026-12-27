@@ -51,6 +51,7 @@ pub enum FetchPayload {
     SkillsInfo(String),
     /// Compact session completed (original_tokens, compressed_tokens).
     CompactDone {
+        request_id: String,
         original: i64,
         compressed: i64,
     },
@@ -70,10 +71,8 @@ pub enum FetchPayload {
         message: String,
     },
     /// 手动压缩收口（被拒 / 失败 / 未连上），文案已经面向用户。
-    ///
-    /// 与 `Toast` 分开是因为它还携带**状态**：压缩在飞时发送被拦下，回执一到
-    /// 就必须解除拦截（否则会话永远发不出消息）。因此在会话守卫**之前**分派。
     CompactFailed {
+        request_id: String,
         message: String,
     },
     /// 设置目录 + 稀疏文档快照（`GET schema` + `GET get`，并发一次拿回）。

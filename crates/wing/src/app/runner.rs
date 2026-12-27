@@ -392,18 +392,35 @@ pub async fn execute_intent(
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
         AppIntent::CompactSession { instruction } => {
-            let Some(id) = app.session_id() else {
+            // The loop drains intents before handling another input, so a switch can
+            // invalidate this queued command before another `/compact` is accepted.
+            let Some(super::Compaction::Queued { session_id }) = &app.compaction else {
+                return;
+            };
+            if session_id.as_deref() != app.session_id() {
+                return;
+            }
+            if app.pending_session_snapshot.is_some() {
+                app.finish_compaction();
+                app.show_snapshot_wait();
+                return;
+            }
+            let Some(session_id) = session_id.clone() else {
                 app.finish_compaction();
                 report_no_session(app);
                 return;
             };
-            dispatch_compact(
+            let request_id = dispatch_compact(
                 transport.as_ref().map(|t| t.http.clone()),
-                id.to_owned(),
+                session_id.clone(),
                 instruction,
                 fetch_tx.clone(),
             )
             .await;
+            app.compaction = Some(super::Compaction::InFlight {
+                session_id,
+                request_id,
+            });
         }
         AppIntent::AskAside {
             request_id,
@@ -1072,30 +1089,30 @@ pub(super) async fn dispatch_compact(
     session_id: String,
     instruction: Option<String>,
     fetch_tx: mpsc::Sender<FetchResult>,
-) {
-    let Some(http) = http else {
-        let _ = fetch_tx
-            .send(FetchResult {
-                session_id,
-                payload: FetchPayload::CompactFailed {
-                    message: "Compact failed: not connected".into(),
-                },
-            })
-            .await;
-        return;
-    };
+) -> String {
+    let request_id = crate::protocol::generate_request_id();
+    let receipt_id = request_id.clone();
     tokio::spawn(async move {
-        let payload = match http
-            .compact_session(&session_id, instruction.as_deref())
-            .await
-        {
-            Ok(resp) => FetchPayload::CompactDone {
-                original: resp.original_tokens,
-                compressed: resp.compressed_tokens,
-            },
-            Err(e) => FetchPayload::CompactFailed {
-                message: compact_failure_message(&e),
-            },
+        let payload = if let Some(http) = http {
+            match http
+                .compact_session(&session_id, instruction.as_deref())
+                .await
+            {
+                Ok(resp) => FetchPayload::CompactDone {
+                    request_id: receipt_id,
+                    original: resp.original_tokens,
+                    compressed: resp.compressed_tokens,
+                },
+                Err(e) => FetchPayload::CompactFailed {
+                    request_id: receipt_id,
+                    message: compact_failure_message(&e),
+                },
+            }
+        } else {
+            FetchPayload::CompactFailed {
+                request_id: receipt_id,
+                message: "Compact failed: not connected".into(),
+            }
         };
         let _ = fetch_tx
             .send(FetchResult {
@@ -1104,6 +1121,7 @@ pub(super) async fn dispatch_compact(
             })
             .await;
     });
+    request_id
 }
 
 /// `AppIntent::AskAside` 的落地：无连接直接回失败，有连接把往返挪进后台任务。

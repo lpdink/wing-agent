@@ -297,7 +297,7 @@ impl App {
         // 手动压缩在飞：这一条不发出去——后端也会把它留在 inbox 里直到压缩收口，
         // 但用户此刻最需要的是"知道为什么没发出去"，而不是一条悬着的 pending 气泡。
         // 草稿已经被 composer 清空，这里把整份提交产物（正文 + 图片 chip）原样还回去。
-        if self.compacting {
+        if self.compaction.is_some() {
             self.restore_draft(Submission::new(payload.text, images));
             // 持久提示：压缩可能还有几十秒，这条同时是"为什么发不出去"的解释。
             self.show_toast(Toast::persistent(
@@ -487,12 +487,25 @@ impl App {
     /// 「Connection lost — reconnecting…」同样是持久的，顺手抹掉会让断着线的用户
     /// 看不到任何提示（它只在断线那一刻挂一次，不会自己回来）。
     pub(super) fn finish_compaction(&mut self) {
-        self.compacting = false;
+        self.compaction = None;
         if self.toast.as_ref().is_some_and(|toast| {
             toast.deadline().is_none() && toast.message.starts_with(COMPACT_TOAST_PREFIX)
         }) {
             self.clear_toast();
         }
+    }
+
+    fn claim_compaction(&mut self, session_id: &str, request_id: &str) -> bool {
+        if matches!(&self.compaction, Some(super::Compaction::InFlight {
+            session_id: expected_session,
+            request_id: expected_request,
+        }) if expected_session == session_id && expected_request == request_id)
+        {
+            self.finish_compaction();
+            return true;
+        }
+        tracing::debug!(%request_id, "discarding a stale compaction receipt");
+        false
     }
 
     /// 把一份提交产物放回草稿：文本 + 图片 chip。
@@ -677,23 +690,24 @@ impl App {
             return;
         }
 
-        // 压缩回执也在守卫**之前**：它清的是"压缩在飞"这个本地标记，不给它一条
-        // 生路，用户之后每条消息都只能留在草稿里（`/compact` 也会一直被拒）。
-        // toast 只在同一个会话里说——否则那句话描述的是别的会话的上下文。
-        if let FetchPayload::CompactFailed { message } = payload {
-            self.finish_compaction();
-            if session_id == self.session_id().unwrap_or_default() {
+        // Only the in-flight operation can release its send guard, even after A → B → A.
+        if let FetchPayload::CompactFailed {
+            request_id,
+            message,
+        } = payload
+        {
+            if self.claim_compaction(&session_id, &request_id) {
                 self.show_toast(Toast::error(message, std::time::Duration::from_secs(3)));
             }
             return;
         }
         if let FetchPayload::CompactDone {
+            request_id,
             original,
             compressed,
         } = payload
         {
-            self.finish_compaction();
-            if session_id == self.session_id().unwrap_or_default() {
+            if self.claim_compaction(&session_id, &request_id) {
                 self.show_toast(Toast::info(
                     format!("Compact done: {original} → {compressed} tokens"),
                     std::time::Duration::from_secs(3),
@@ -1122,7 +1136,11 @@ const COMPACT_TOAST_PREFIX: &str = "Compacting context";
 /// 本地判据：turn 在飞（含等用户回答 ask）/ 还有没被接受的消息 / 已经有一次压缩
 /// 在飞。拒绝时给原因，不静默吞掉命令。
 fn compact_session(app: &mut App, text: &str) -> bool {
-    if app.compacting {
+    if app.pending_session_snapshot.is_some() {
+        app.show_snapshot_wait();
+        return true;
+    }
+    if app.compaction.is_some() {
         app.show_toast(Toast::info(
             "Compaction already in progress",
             std::time::Duration::from_secs(3),
@@ -1157,7 +1175,9 @@ fn compact_session(app: &mut App, text: &str) -> bool {
     } else {
         Some(args.to_string())
     };
-    app.compacting = true;
+    app.compaction = Some(super::Compaction::Queued {
+        session_id: app.session_id().map(str::to_owned),
+    });
     // 持久 toast：压缩可能跑几十秒，这段时间用户需要一直看得见"发生了什么"
     // （同时他发的消息会被拦下——见 `submit_message`）。
     app.show_toast(Toast::persistent(

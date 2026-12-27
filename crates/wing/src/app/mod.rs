@@ -39,6 +39,16 @@ mod settings;
 
 pub use intent::AppIntent;
 
+enum Compaction {
+    Queued {
+        session_id: Option<String>,
+    },
+    InFlight {
+        session_id: String,
+        request_id: String,
+    },
+}
+
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -206,12 +216,8 @@ pub struct App {
     last_tick: std::time::Instant,
     /// Active notification, cleared on expiry or before the next draw.
     toast: Option<Toast>,
-    /// 手动压缩在飞（`/compact` 的 HTTP 回执还没到）。
-    ///
-    /// 会话级独占操作：压缩期间不发消息（草稿原样留在 composer），也不接受第二次
-    /// `/compact`。后端另有权威判据（非 idle 一律 409）——这里只管"用户看得见、
-    /// 不会白等"的交互面。
-    compacting: bool,
+    /// Blocks sends and repeated `/compact` commands until the local operation ends.
+    compaction: Option<Compaction>,
     /// `/btw` 的旁路卡片（`None` = 没有卡片，不占版面的任何一行）。
     ///
     /// 卡片不持久：`sync_session` / 切会话 / `/clear` 直接丢（见 [`aside`]）；
@@ -376,7 +382,7 @@ impl App {
             program_status: Reporter::from_env(),
             last_tick: std::time::Instant::now(),
             toast: None,
-            compacting: false,
+            compaction: None,
             aside: None,
             ask_panels: std::collections::VecDeque::new(),
             model_panel: None,

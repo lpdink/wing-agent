@@ -1,5 +1,7 @@
 //! Drive composer and session actions through the production intent dispatcher.
 
+mod compaction;
+
 use crossterm::event::KeyCode;
 use serde_json::{Value, json};
 
@@ -293,7 +295,7 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
     );
     runner.command("/compact focus notes").await;
     runner.receive().await;
-    assert!(!runner.app.compacting);
+    assert!(runner.app.compaction.is_none());
     assert!(
         runner
             .app
@@ -392,7 +394,7 @@ async fn unresolved_or_disconnected_draft_keeps_submissions_and_session_commands
                 .contains("Send a message to start a session")
         );
     }
-    assert!(!runner.app.compacting);
+    assert!(runner.app.compaction.is_none());
     runner.app.handle_key(key(KeyCode::Esc));
     assert!(
         !runner
