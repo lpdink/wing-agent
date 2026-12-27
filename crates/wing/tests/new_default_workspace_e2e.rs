@@ -5,7 +5,6 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -94,7 +93,7 @@ async fn run(
     let child = child.wait_with_output();
     tokio::pin!(child);
     let mut requests = Vec::new();
-    let output = tokio::time::timeout(Duration::from_secs(5), async {
+    let output = tokio::time::timeout(e2e::RUN_TIMEOUT, async {
         loop {
             // Drain pending connections before collecting the child result.
             let mut stream = tokio::select! {

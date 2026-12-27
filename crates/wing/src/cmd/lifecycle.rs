@@ -2,9 +2,9 @@
 //!
 //! `wing new` creates an **empty** session and prints its id — the building
 //! block for "make me a session, I will drive it myself" (`wing update` to
-//! shape it, `wing run -r` to prompt it). Its workspace defaults to the
-//! current directory, exactly like every other creation path (`wing run`,
-//! the TUI, stdio).
+//! shape it, `wing run -r` to prompt it). Without `--workspace`, `wing new`
+//! uses the current directory. It fails before connecting if the directory
+//! cannot be read or represented as UTF-8.
 //!
 //! The empty session is a **draft**: nothing hits the disk until the first
 //! user message, so the id is only
