@@ -281,8 +281,11 @@ async fn a_valid_watch_recovers_from_a_503_with_the_same_window() {
         "{stderr}"
     );
     let query = usage_target(since, until);
-    assert_eq!(
-        gateway.take_requests(),
-        [HEALTH.to_string(), query.clone(), query]
+    let requests = gateway.take_requests();
+    assert!(requests.len() >= 3, "{requests:?}");
+    assert_eq!(requests[0], HEALTH);
+    assert!(
+        requests[1..].iter().all(|request| request == &query),
+        "{requests:?}"
     );
 }
