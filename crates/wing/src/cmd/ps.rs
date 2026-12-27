@@ -42,6 +42,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -162,12 +163,10 @@ async fn run_ps_watch(
     }
 }
 
-/// Entry point for `wing info`.
-///
-/// The human view appends a `usage:` block read from the audit flow (one
-/// `/api/usage` request). It is **optional by design**: a failed request or a
-/// session without readings never breaks the main output — the block is omitted
-/// (or degrades to the ledger line), never a row of zeros.
+const INFO_USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Entry point for `wing info`. Text details are flushed before the optional
+/// audit usage request. JSON only needs the primary session response.
 pub async fn run_info(session_id: &str, json: bool) -> ExitCode {
     let http = match common::connect().await {
         Ok(client) => client,
@@ -178,8 +177,13 @@ pub async fn run_info(session_id: &str, json: bool) -> ExitCode {
             if json {
                 common::print_json_compact(&info);
             } else {
-                let usage = fetch_usage_block(&http, session_id).await;
-                print_session_info(&info, usage.as_ref());
+                if let Err(error) = print_session_info(&info) {
+                    return common::fail(
+                        "info",
+                        format_args!("could not write session details: {error}"),
+                    );
+                }
+                print_info_usage(&http, session_id, info.usage.as_ref()).await;
             }
             ExitCode::SUCCESS
         }
@@ -214,8 +218,12 @@ impl InfoUsage {
     }
 }
 
-/// 一次 `since=all` 的会话作用域查询；取不到就返回 `None`（整块省略）。
-async fn fetch_usage_block(http: &GatewayApiClient, session_id: &str) -> Option<InfoUsage> {
+/// Append audit usage, with one budget for both response headers and body.
+async fn print_info_usage(
+    http: &GatewayApiClient,
+    session_id: &str,
+    ledger: Option<&SessionUsage>,
+) {
     let query = UsageQuery {
         since: Some("all".to_string()),
         until: None,
@@ -224,8 +232,17 @@ async fn fetch_usage_block(http: &GatewayApiClient, session_id: &str) -> Option<
         tree: true,
         limit: Some(usage::MAX_LIMIT),
     };
-    let report = http.get_usage(&query).await.ok()?;
-    Some(InfoUsage::from_report(&report, session_id))
+    match tokio::time::timeout(INFO_USAGE_TIMEOUT, http.get_usage(&query)).await {
+        Ok(Ok(report)) => {
+            let usage = InfoUsage::from_report(&report, session_id);
+            print!("{}", format_usage_block(&usage, ledger));
+        }
+        Ok(Err(_)) => eprintln!("wing info: usage unavailable (request failed)"),
+        Err(_) => eprintln!(
+            "wing info: usage unavailable (timed out after {}s)",
+            INFO_USAGE_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// The table's inks, `auto` preset included.
@@ -867,38 +884,49 @@ fn format_age(at: NaiveDateTime, now: NaiveDateTime) -> String {
     }
 }
 
-fn print_session_info(info: &SessionInfoResponse, usage: Option<&InfoUsage>) {
-    println!("model:               {}", info.model);
-    println!("api_url:             {}", info.api_url);
-    println!("status:              {}", info.status);
-    println!("thinking:            {}", info.thinking);
+fn print_session_info(info: &SessionInfoResponse) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "model:               {}", info.model)?;
+    writeln!(stdout, "api_url:             {}", info.api_url)?;
+    writeln!(stdout, "status:              {}", info.status)?;
+    writeln!(stdout, "thinking:            {}", info.thinking)?;
     if let Some(ref effort) = info.reasoning_effort {
-        println!("reasoning_effort:    {effort}");
+        writeln!(stdout, "reasoning_effort:    {effort}")?;
     }
-    println!("yolo:                {}", info.yolo);
+    writeln!(stdout, "yolo:                {}", info.yolo)?;
     if let Some(ref name) = info.session_name {
         // 历史数据里还有多行标题（自动标题收成一行之前落盘的，老会话不重写盘）：
         // 键值表不能被一个换行撑成两行。`wing ps` 表体与侧边栏本来就折叠过。
-        println!("session_name:        {}", common::single_line(name));
+        writeln!(stdout, "session_name:        {}", common::single_line(name))?;
     }
     if let Some(ref parent) = info.parent_session_id {
-        println!("parent:              {parent}");
+        writeln!(stdout, "parent:              {parent}")?;
     }
     if !info.tags.is_empty() {
-        println!("tags:                {}", info.tags.join(", "));
+        writeln!(stdout, "tags:                {}", info.tags.join(", "))?;
     }
     if let Some(ref wd) = info.workdir {
-        println!("workdir:             {wd}");
+        writeln!(stdout, "workdir:             {wd}")?;
     }
-    println!("tools:               {}", info.tools.join(", "));
-    println!();
-    println!("context:");
-    println!("  messages:           {}", info.context_stats.message_count);
-    println!("  total_tokens:       {}", info.context_stats.total_tokens);
-    println!("  context_window:     {}", info.context_window_tokens);
-    if let Some(block) = usage {
-        print!("{}", format_usage_block(block, info.usage.as_ref()));
-    }
+    writeln!(stdout, "tools:               {}", info.tools.join(", "))?;
+    writeln!(stdout)?;
+    writeln!(stdout, "context:")?;
+    writeln!(
+        stdout,
+        "  messages:           {}",
+        info.context_stats.message_count
+    )?;
+    writeln!(
+        stdout,
+        "  total_tokens:       {}",
+        info.context_stats.total_tokens
+    )?;
+    writeln!(
+        stdout,
+        "  context_window:     {}",
+        info.context_window_tokens
+    )?;
+    stdout.flush()
 }
 
 /// `usage:` 块（与 `wing usage --session <sid>` 同源：都是同一个端点的同一份度量）。
