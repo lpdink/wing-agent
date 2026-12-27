@@ -22,6 +22,7 @@ use crate::render::markdown::Profile;
 use crate::render::markdown::resolve_image_path;
 use crate::render::markdown::stream::StreamingRender;
 use crate::render::renderable::CellContext;
+use crate::ui::cells::diff_view::DiffView;
 use crate::ui::chat_view::ChatCell;
 
 /// A ChatCell wrapper with cached lines and width-aware height.
@@ -105,8 +106,8 @@ struct CachedLines {
     rows: usize,
     /// Cumulative screen-row ends for the Paragraph path when a source line wraps.
     wrapped_ends: Vec<usize>,
-    /// Whether every line fits the width its renderer wraps at — the blit
-    /// path's precondition (see [`CachedCell::is_prewrapped`]).
+    /// Whether every line can be blitted at its render width. Diff spans
+    /// also need matching string and cell widths for direct positioning.
     ///
     /// Measured at `content_width` (the cell width minus a user bubble's text
     /// inset; see where it is computed), while the `width` above is the cell's
@@ -815,13 +816,21 @@ impl CachedCell {
             // The row arithmetic is what the link hit boxes and the image anchors depend on: a line wider than
             // the render area wraps into two screen rows, and the links/anchors after it land on the wrong
             // text (markdown pre-wraps prose, but code blocks are exempt — `wrap::is_prose_line`).
-            let fits = composed.rows_are_exact(content_width);
+            let diff = matches!(&self.cell, ChatCell::Diff(_));
+            let fits = composed.rows_are_exact(content_width)
+                && (!diff || DiffView::spans_match_cell_widths(composed.lines()));
             let rows_exact = !composed.has_spans() || fits;
             let (rows, wrapped_ends) = measure_rows(
                 composed.lines(),
                 content_width,
                 self.cell.is_user_bubble() || !fits,
             );
+            // Diff rows drawn by Paragraph also use its wrapped height for the viewport.
+            let rows = if diff {
+                wrapped_ends.last().copied().unwrap_or(rows)
+            } else {
+                rows
+            };
             // The pictures' own row arithmetic: an over-wide line above an anchor wraps into extra rows and pushes it
             // down, and `Paragraph` scroll counts rows — so the anchor's screen row is the wrapped one, not its line
             // index. Only the inexact case needs the walk; when every line fits, the index *is* the row.
@@ -1091,6 +1100,25 @@ mod tests {
                 "width = {width}（最宽行 {widest} 列）"
             );
         }
+    }
+
+    #[test]
+    fn diff_grapheme_narrow_height_uses_paragraph_rows_when_span_widths_disagree() {
+        let palette = ThemePalette::default();
+        let layout = LayoutConfig::default();
+        let ctx = test_ctx(&palette, &layout);
+        let diff = DiffView::new("data.zzzq".into(), None, "aaaaaｶﾞｶﾞｶﾞX".into(), 1, 1);
+        let width = 19;
+        let lines = diff.to_lines(&palette, width);
+        assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+        let height = Paragraph::new(lines.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        assert!(height > lines.len());
+
+        let mut cell = CachedCell::new(ChatCell::Diff(diff));
+        assert_eq!(cell.compute_height(width, &ctx), height);
+        assert!(!cell.is_prewrapped(width, &ctx));
     }
 
     /// 缓存的 `rows` 必须与 `Paragraph::line_count` 逐宽度相等 —— 高度现在读它，

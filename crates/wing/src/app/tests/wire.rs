@@ -71,13 +71,31 @@ fn diff_grapheme_frames_match_live_and_replay_after_resize() {
     let b = "a".repeat(29);
     let b_edge = format!("{b}⚠️");
     let b_full = format!("{b_edge}X");
+    let katakana_emoji = format!("{}ｶﾞｶﾞ👩‍💻", "a".repeat(23));
+    let katakana_emoji_full = format!("{katakana_emoji}   ");
+    let katakana_ascii = format!("{}ｶﾞX", "a".repeat(26));
+    let katakana_ascii_full = format!("{katakana_ascii}  ");
     for (text, narrow, one_wider) in [
         (
             &a_full,
-            [a_edge.clone(), "b".repeat(29)],
-            [format!("{a_edge}b"), "b".repeat(28)],
+            vec![a_edge.clone(), "b".repeat(29)],
+            vec![format!("{a_edge}b"), "b".repeat(28)],
         ),
-        (&b_full, [b, format!("{EMOJI}X")], [b_edge, "X".into()]),
+        (
+            &b_full,
+            vec![b, format!("{EMOJI}X")],
+            vec![b_edge, "X".into()],
+        ),
+        (
+            &katakana_emoji_full,
+            vec![katakana_emoji.clone()],
+            vec![katakana_emoji],
+        ),
+        (
+            &katakana_ascii_full,
+            vec![katakana_ascii],
+            vec![katakana_ascii_full.clone()],
+        ),
     ] {
         let mut live = test_app();
         live.clear_welcome();

@@ -196,6 +196,15 @@ impl DiffView {
         lines
     }
 
+    /// Direct drawing advances to the next span by its string width. Use Paragraph
+    /// when that would disagree with the cell width used within the span.
+    pub(crate) fn spans_match_cell_widths(lines: &[Line<'_>]) -> bool {
+        lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.width() == text_width(&span.content))
+    }
+
     /// The plan for `syntax`, built on first use and reused until the palette
     /// changes its syntax theme.
     fn plan(&self, syntax: crate::config::SyntaxTheme) -> std::cell::RefMut<'_, Plan> {
@@ -1307,7 +1316,11 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                assert_eq!(row.width(), width as usize, "{width} columns: {row}");
+                let used: usize = row
+                    .styled_graphemes(Style::default())
+                    .map(|grapheme| usize::from(grapheme.symbol.cell_width()))
+                    .sum();
+                assert_eq!(used, width as usize, "{width} columns: {row}");
                 assert_eq!(
                     Paragraph::new(vec![row.clone()])
                         .wrap(Wrap { trim: false })
@@ -1376,6 +1389,17 @@ mod tests {
                 assert_diff_grapheme_rows(&diff, (limit + 10) as u16, &text, glyph);
             }
         }
+    }
+
+    #[test]
+    fn diff_grapheme_halfwidth_katakana_uses_two_columns() {
+        let prefix = "a".repeat(29);
+        let text = format!("{prefix}ｶﾞX");
+        let diff = DiffView::new("data.zzzq".into(), None, text.clone(), 1, 1);
+        assert_eq!(
+            assert_diff_grapheme_rows(&diff, 40, &text, "ｶﾞ"),
+            [prefix, "ｶﾞX".into()]
+        );
     }
 
     #[test]
@@ -1481,6 +1505,21 @@ mod tests {
                 .map(|range| &body[range])
                 .collect();
             assert_eq!(rows, expected);
+        }
+    }
+
+    #[test]
+    fn diff_grapheme_keeps_indentation_when_first_glyph_fits() {
+        for glyph in ["⚠️", "汉"] {
+            let text = format!("         {glyph}X");
+            let rows = |limit| {
+                wrap_ranges(&text, limit)
+                    .into_iter()
+                    .map(|range| &text[range])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(10), [format!("{glyph}X")]);
+            assert_eq!(rows(11), [format!("         {glyph}"), "X".into()]);
         }
     }
 
