@@ -167,9 +167,15 @@ class Harness:
     service: MemoryService
     clock_offset: float = 0
 
-    async def until(self, predicate: Callable[[], bool]) -> None:
-        # sleep(0) 忙轮询会拖慢线程池中的缓存记账，推迟完成事件。
-        await wait_until_async(predicate, timeout=2)
+    async def until(
+        self, predicate: Callable[[], bool], *, msg: str = "条件未满足"
+    ) -> None:
+        # PR #500：基线中 sleep(0) 在 2 秒内轮询超 16 万次仍未等到完成事件。
+        # 降低轮询频率，保留原 2 秒上限，避免放宽测试判据。
+        timeout = 2
+        await wait_until_async(
+            predicate, timeout=timeout, msg=f"Dream 测试等待超时（{timeout}s），{msg}"
+        )
 
     async def advance(self, seconds: float) -> None:
         self.clock_offset += seconds
@@ -188,14 +194,16 @@ class Harness:
                         and event.session_id == session.session_id
                         for event in self.events[cursor:]
                     )
-                )
+                ),
+                msg="等待会话空闲并收到本轮 TurnResultEvent",
             )
 
     async def completed(self, count: int) -> None:
         await self.until(
             lambda: (
                 sum(isinstance(event, AsideDoneEvent) for event in self.events) >= count
-            )
+            ),
+            msg=f"等待至少 {count} 个 AsideDoneEvent",
         )
         await self.advance(0)
 
