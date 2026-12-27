@@ -1,8 +1,7 @@
 //! 设置面板的浮层 overlay（v2：VS Code 式的居中卡片 + 双栏）。
 //!
-//! 渲染层**零状态**：这里只有 `&SettingsPanel`、`&SettingNode` 与 `&ThemePalette` ——
-//! 不持有面板、不调用它的任何 `&mut self` 方法、不发请求、不读盘。本层负责
-//! 算出卡片矩形（[`card_area`]）与渲染本 widget；按键喂给状态机是调用方的事。
+//! 渲染层负责卡片几何和绘制。帮助页在同一帧把视口大小同步给面板状态机。
+//! 按键和请求由调用方处理。
 //!
 //! ```text
 //!        ┌─ ⚙ Settings ── ~/.wing/core/config.yaml ── 2 unsaved ─ valid ─┐
@@ -32,11 +31,12 @@
 //! # 接线契约（调用方照这份签名接）
 //!
 //! ```ignore
-//! if let Some(panel) = &self.settings_panel {
+//! if let Some(panel) = &mut self.settings_panel {
 //!     let card = ui::settings::card_area(frame.area());
 //!     panel.set_viewport_rows(ui::settings::tree_viewport_rows(panel, card) as usize);
 //!     panel.set_anchor_viewport_rows(ui::settings::anchors_viewport_rows(panel, card) as usize);
-//!     ui::settings::SettingsOverlay::new(panel, catalogs, &palette).render(card, frame.buffer_mut());
+//!     panel.set_anchors_visible(ui::settings::has_anchor_column(panel, card));
+//!     ui::settings::SettingsOverlay::render_frame(panel, catalogs, &palette, card, frame.buffer_mut());
 //! }
 //! ```
 //!
@@ -178,6 +178,7 @@ pub struct SettingsOverlay<'a> {
 }
 
 impl<'a> SettingsOverlay<'a> {
+    /// 从当前面板状态绘制只读快照。交互界面每帧使用 [`Self::render_frame`]。
     pub fn new(
         panel: &'a SettingsPanel,
         catalogs: SettingsCatalogs<'a>,
@@ -464,7 +465,8 @@ impl<'a> SettingsOverlay<'a> {
         }
     }
 
-    pub(crate) fn render_frame(
+    /// 交互入口。绘制当前帧并同步帮助页翻页所需的实际行数。
+    pub fn render_frame(
         panel: &'a mut SettingsPanel,
         catalogs: SettingsCatalogs<'a>,
         palette: &'a ThemePalette,

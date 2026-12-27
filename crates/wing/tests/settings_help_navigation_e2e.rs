@@ -8,6 +8,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use regex::Regex;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use unicode_width::UnicodeWidthChar;
 
 mod common;
@@ -22,6 +23,7 @@ use common::pty::{openpty_pair, read_written, write_all};
 struct Fixture {
     setup: bool,
     requests: Arc<Mutex<Vec<String>>>,
+    websocket_closed: Arc<Notify>,
 }
 
 async fn serve(mut tcp: TcpStream, fixture: Fixture) {
@@ -46,6 +48,7 @@ async fn serve(mut tcp: TcpStream, fixture: Fixture) {
                         fixture.requests.lock().unwrap().push("WS application message".into());
                     }
                 }
+                fixture.websocket_closed.notify_one();
                 return;
             }
             "/api/settings/status" => format!(
@@ -166,12 +169,14 @@ impl Pty {
 async fn help_navigation_in_setup_and_session_settings_has_no_outbound_actions() {
     for setup in [true, false] {
         let trace = Arc::default();
+        let websocket_closed = Arc::<Notify>::default();
         let (home, port) = start_fake_gateway(
             "wing-settings-help",
             if setup { "setup" } else { "session" },
             Fixture {
                 setup,
                 requests: Arc::clone(&trace),
+                websocket_closed: Arc::clone(&websocket_closed),
             },
             serve,
         )
@@ -210,8 +215,18 @@ async fn help_navigation_in_setup_and_session_settings_has_no_outbound_actions()
         if setup {
             command.env("SSH_TTY", "fixture");
         }
+        // crossterm can open /dev/tty when asking for the terminal size.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let child = command.spawn().unwrap();
-        let master = tokio::task::spawn_blocking(move || {
+        let live_trace = Arc::clone(&trace);
+        let (master, mut expected) = tokio::task::spawn_blocking(move || {
             let mut pty = Pty {
                 master,
                 output: Vec::new(),
@@ -221,7 +236,7 @@ async fn help_navigation_in_setup_and_session_settings_has_no_outbound_actions()
                 pty.send(b"/settings\r");
             }
             pty.wait_for(|frame| frame.iter().any(|row| row.contains("Settings ── fixture")));
-            let before = trace.lock().unwrap().clone();
+            let before = live_trace.lock().unwrap().clone();
             let bottom = |frame: &[String]| {
                 help_rows(frame, setup).is_some_and(|rows| {
                     rows[0].contains("-35/35")
@@ -240,21 +255,39 @@ async fn help_navigation_in_setup_and_session_settings_has_no_outbound_actions()
             pty.wait_for(bottom);
             pty.send(b"\x1b[H");
             pty.wait_for(top);
-            pty.send(b"sdR\r\x1b[6~\x1b[6~");
+            let middle = |frame: &[String], range: &str| {
+                help_rows(frame, setup).is_some_and(|rows| {
+                    rows[0].contains(range) && rows.iter().any(|row| row.contains("双击退出 TUI"))
+                })
+            };
+            pty.send(b"sdR\r\x1b[6~");
+            if !setup {
+                pty.wait_for(|frame| middle(frame, "16-30/35"));
+                pty.send(b"\x1b[6~");
+            }
             pty.wait_for(bottom);
-            pty.send(b"\x1b[5~\x1b[5~");
+            pty.send(b"\x1b[5~");
+            if !setup {
+                pty.wait_for(|frame| middle(frame, "6-20/35"));
+                pty.send(b"\x1b[5~");
+            }
             pty.wait_for(top);
             pty.send(b"?");
             pty.wait_for(|frame| {
                 help_rows(frame, setup).is_none()
                     && frame.iter().any(|row| row.contains("Settings ── fixture"))
             });
-            assert_eq!(*trace.lock().unwrap(), before);
-            pty.send(b"\x03\x03");
-            read_written(pty.master.as_raw_fd(), Duration::from_secs(5), |data| {
-                data.windows(8).any(|window| window == b"\x1b[?1049l")
-            });
-            pty.master
+            assert_eq!(*live_trace.lock().unwrap(), before);
+            pty.send(b"?\x03\x03");
+            let left_alt_screen =
+                |data: &[u8]| data.windows(8).any(|window| window == b"\x1b[?1049l");
+            let output = read_written(
+                pty.master.as_raw_fd(),
+                Duration::from_secs(5),
+                left_alt_screen,
+            );
+            assert!(left_alt_screen(&output), "TUI did not restore the terminal");
+            (pty.master, before)
         })
         .await
         .unwrap();
@@ -268,6 +301,14 @@ async fn help_navigation_in_setup_and_session_settings_has_no_outbound_actions()
             String::from_utf8_lossy(&output.stderr)
         );
         drop(master);
+        if setup {
+            expected.push("GET /api/settings/get HTTP/1.1".into());
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), websocket_closed.notified())
+                .await
+                .expect("fake gateway did not finish reading the session socket");
+        }
+        assert_eq!(*trace.lock().unwrap(), expected);
     }
 }
 
