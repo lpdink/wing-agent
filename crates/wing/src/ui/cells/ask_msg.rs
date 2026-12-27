@@ -4,8 +4,8 @@
 //! panel (tab bar + confirm page, one question at a time, single/multi-select,
 //! a free-form row with an inline editor, and a footer with the key hints).
 //!
-//! No synthetic identifiers are ever added to options: labels render verbatim
-//! and a chosen option is sent back verbatim.
+//! Option labels render verbatim. Replies preserve them, with line breaks folded
+//! to spaces when the reply contains multiple questions.
 
 use crate::config::ThemePalette;
 use crate::protocol::AskEndState;

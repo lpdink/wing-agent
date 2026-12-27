@@ -123,6 +123,39 @@ pub struct AskPanel {
     pub answer: Option<String>,
 }
 
+// The ask tool uses Python's str.splitlines() to assign one line to each question.
+fn is_reply_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r'
+            | '\u{0b}'
+            | '\u{0c}'
+            | '\u{1c}'
+            | '\u{1d}'
+            | '\u{1e}'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+fn fold_reply_field(text: &str) -> String {
+    let Some(first_break) = text.find(is_reply_line_break) else {
+        return text.to_owned();
+    };
+    let (head, tail) = text.split_at(first_break);
+    let mut folded = String::with_capacity(text.len());
+    folded.push_str(head);
+    let mut chars = tail.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+        }
+        folded.push(if is_reply_line_break(c) { ' ' } else { c });
+    }
+    folded
+}
+
 impl AskPanel {
     /// The **single construction entry**: live projection and replay both build
     /// a panel from the wire's `questions[]` here.
@@ -203,17 +236,29 @@ impl AskPanel {
     pub fn answer_value(&self, qi: usize) -> Option<String> {
         let q = &self.questions[qi];
         let st = &self.states[qi];
-        let custom = st.custom.as_deref().filter(|s| !s.trim().is_empty());
+        let reply_field = |text: &str| {
+            if self.questions.len() > 1 {
+                fold_reply_field(text)
+            } else {
+                text.to_owned()
+            }
+        };
+        let custom = || {
+            st.custom
+                .as_deref()
+                .map(reply_field)
+                .filter(|text| !text.trim().is_empty())
+        };
         if q.multi_select {
             let mut parts: Vec<String> = q
                 .options
                 .iter()
                 .zip(st.toggles.iter())
                 .filter(|(_, on)| **on)
-                .map(|(o, _)| o.label.clone())
+                .map(|(o, _)| reply_field(&o.label))
                 .collect();
-            if let Some(text) = custom {
-                parts.push(text.to_string());
+            if let Some(text) = custom() {
+                parts.push(text);
             }
             if parts.is_empty() {
                 None
@@ -223,8 +268,8 @@ impl AskPanel {
         } else {
             st.selected
                 .and_then(|i| q.options.get(i))
-                .map(|o| o.label.clone())
-                .or_else(|| custom.map(|s| s.to_string()))
+                .map(|o| reply_field(&o.label))
+                .or_else(custom)
         }
     }
 
@@ -248,7 +293,8 @@ impl AskPanel {
             .collect()
     }
 
-    /// Final reply text: `header: answer` lines, newline-separated.
+    /// Final reply text: `header: answer` lines, newline-separated. In a multi-question
+    /// reply, a tab label containing a line break is omitted from its answer line.
     ///
     /// Unanswered questions contribute the `(user did not answer)` placeholder
     /// (the user may submit deliberately with gaps — the confirm page warns).
@@ -260,7 +306,12 @@ impl AskPanel {
                 let answer = self
                     .answer_value(qi)
                     .unwrap_or_else(|| UNANSWERED_PLACEHOLDER.to_string());
-                format!("{}: {}", q.tab_label(), answer)
+                let label = q.tab_label();
+                if self.questions.len() > 1 && label.contains(is_reply_line_break) {
+                    answer
+                } else {
+                    format!("{label}: {answer}")
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")
