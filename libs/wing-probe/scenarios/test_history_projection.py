@@ -4,7 +4,7 @@ import json
 
 import pytest
 from _compact_metrics import register_compaction_script
-from _log_helpers import wait_for_log
+from _log_helpers import is_python_gateway, wait_for_log
 from _probe_media_images import png
 from _session_helpers import evict, midjoin_snapshot
 
@@ -355,7 +355,19 @@ async def test_cold_candidate_applies_with_input_only_on_its_original_branch(
     aux.mkdir()
     try:
         await child.chat("on child")
-        await wait_for_log(probe, f"{child.session_id}/{aux.name}")
+        if is_python_gateway(probe):
+            await wait_for_log(probe, f"{child.session_id}/{aux.name}")
+        else:
+            logs = await wait_for_log(
+                probe, f'"session_id"="{child.session_id}" "operation"="save_pending"'
+            )
+            for session, operation in (
+                (parent, "delete_pending"),
+                (child, "save_pending"),
+            ):
+                expected = f'"session_id"="{session.session_id}" "operation"="{operation}" "kind"="storage_error"'
+                assert logs.count(expected) == 1
+                assert f"{session.session_id}/{aux.name}" not in logs
     finally:
         aux.rmdir()
     assert (await child.chat(addition)).data["result"] == "final"
