@@ -28,6 +28,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use ratatui::style::Style;
 use serde::Serialize;
+use wing_api_client::ApiClientError;
 use wing_api_client::models::BranchTargetInfo;
 use wing_api_client::models::BranchesResponse;
 
@@ -163,15 +164,66 @@ async fn fork_inner(session_id: &str, target_uuid: &str) -> Result<ForkOutput> {
         &http,
         session_id,
         || http.fork_session(session_id, target_uuid),
-        |e| common::session_failed(session_id, &e),
+        |e| match unconfirmed_fork_reason(&e) {
+            Some(reason) => fork_outcome_unknown(session_id, target_uuid, &reason),
+            None => common::session_failed(session_id, &e),
+        },
     )
     .await?;
+    if resp.session_id.is_empty() {
+        return Err(fork_outcome_unknown(
+            session_id,
+            target_uuid,
+            "the gateway returned an empty session ID",
+        ));
+    }
+    if resp.session_id == session_id {
+        return Err(fork_outcome_unknown(
+            session_id,
+            target_uuid,
+            "the gateway returned the source session ID",
+        ));
+    }
     Ok(ForkOutput {
         session_id: resp.session_id,
         source_session_id: session_id.to_string(),
         target_uuid: target_uuid.to_string(),
         draft: resp.draft,
     })
+}
+
+fn unconfirmed_fork_reason(error: &ApiClientError) -> Option<String> {
+    if error.is_setup_mode() {
+        return None;
+    }
+    let reason = match error {
+        ApiClientError::Transport(error) if error.is_timeout() => "the HTTP request timed out",
+        ApiClientError::Transport(error) if error.is_body() || error.is_decode() => {
+            "the HTTP response could not be read or decoded"
+        }
+        ApiClientError::Transport(error) if !error.is_builder() && !error.is_connect() => {
+            "the HTTP request failed before a receipt was confirmed"
+        }
+        ApiClientError::Api {
+            status: status @ (300..=399 | 408 | 500..=599),
+            ..
+        }
+        | ApiClientError::UnexpectedStatus { status, .. } => return Some(format!("HTTP {status}")),
+        ApiClientError::Deserialize(_) | ApiClientError::TooLarge { .. } => {
+            "the HTTP response could not be read or decoded"
+        }
+        _ => return None,
+    };
+    Some(reason.to_owned())
+}
+
+fn fork_outcome_unknown(session_id: &str, target_uuid: &str, reason: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "fork outcome unknown for source {session_id:?} with --at {target_uuid:?} ({reason}). \
+         A new session may already have been created. A retry can create another copy. \
+         Before retrying, use `wing ps --all --json` to check candidates by creation time and working directory. \
+         Treat the list as candidate evidence only."
+    )
 }
 
 fn print_fork(output: &ForkOutput) {
