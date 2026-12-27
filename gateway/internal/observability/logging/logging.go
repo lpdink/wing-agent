@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 )
@@ -225,7 +226,7 @@ var correlationEscapes = strings.NewReplacer("[", `\x5b`, "]", `\x5d`)
 
 func oneLine(text string) string {
 	for _, r := range text {
-		if r == '[' || r == ']' || r == '"' || r == '\\' || !unicode.IsGraphic(r) {
+		if r == '[' || r == ']' || r == '"' || r == '\\' || r == utf8.RuneError || !unicode.IsGraphic(r) {
 			quoted := strconv.QuoteToGraphic(text)
 			return correlationEscapes.Replace(quoted[1 : len(quoted)-1])
 		}

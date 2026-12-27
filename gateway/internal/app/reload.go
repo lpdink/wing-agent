@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -120,6 +121,7 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 	result.add("provider", fmt.Sprintf("rebuilt %d provider(s)", count), err)
 	var failures map[string]error
 	if err != nil {
+		a.logProviderFailure("provider reload failed", "reload", err)
 		failures = a.state.Load().providerFailures
 	}
 	// Publish the valid config even when one of the independent resource steps fails.
@@ -175,6 +177,14 @@ func (a *App) setLogLevel(value string) error {
 	return nil
 }
 
+func (a *App) logProviderFailure(message, operation string, err error) {
+	name, kind := "other", "provider_configuration"
+	if failure, ok := errors.AsType[*provider.ConfigError](err); ok {
+		name, kind = logIdentity(failure.Name), failure.Kind
+	}
+	a.logger.Warn(message, "provider", name, "operation", operation, "kind", kind)
+}
+
 func (a *App) resetProviders(values settings.Values) (int, error) {
 	configs, err := a.providerConfigs(values)
 	if err != nil {
@@ -203,7 +213,7 @@ func (a *App) startProviders(values settings.Values) (map[string]error, error) {
 				err = fmt.Errorf("InvalidURL: %w", err)
 			}
 			failures[config.Name] = err
-			a.logger.Warn("provider unavailable", "provider", logIdentity(config.Name), "kind", fmt.Sprintf("%T", err))
+			a.logProviderFailure("provider unavailable", "startup", err)
 			continue
 		}
 		client.Close()

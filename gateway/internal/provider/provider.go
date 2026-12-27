@@ -147,16 +147,27 @@ type Min struct {
 	close         context.CancelCauseFunc
 }
 
+// ConfigError carries a bounded diagnostic alongside the original client error.
+type ConfigError struct {
+	Name, Kind string
+	error
+}
+
+func (e *ConfigError) Unwrap() error { return e.error }
+
 func New(config Config) (*Min, error) {
+	invalid := func(kind string, err error) (*Min, error) {
+		return nil, &ConfigError{Name: config.Name, Kind: kind, error: err}
+	}
 	defaults := DefaultConfig()
 	if config.Protocol == "" {
 		config.Protocol = defaults.Protocol
 	}
 	if config.Protocol != OpenAI && config.Protocol != Anthropic {
-		return nil, fmt.Errorf("unknown provider protocol %q", config.Protocol)
+		return invalid("invalid_protocol", fmt.Errorf("unknown provider protocol %q", config.Protocol))
 	}
 	if config.MaxConnections < 0 || config.MaxRetries < 0 || config.MaxRetryDelay < 0 {
-		return nil, fmt.Errorf("provider connection and retry limits must be nonnegative")
+		return invalid("invalid_limits", fmt.Errorf("provider connection and retry limits must be nonnegative"))
 	}
 	if config.MaxConnections == 0 {
 		config.MaxConnections = defaults.MaxConnections
@@ -189,20 +200,20 @@ func New(config Config) (*Min, error) {
 		}
 	}
 	if config.ImageDelivery != Inline && config.ImageDelivery != Followup {
-		return nil, fmt.Errorf("unknown image delivery %q", config.ImageDelivery)
+		return invalid("invalid_image_delivery", fmt.Errorf("unknown image delivery %q", config.ImageDelivery))
 	}
 	config.ImageMaxBytes = copyPointer(config.ImageMaxBytes)
 	endpoint, err := modelEndpoint(config.BaseURL, config.Protocol)
 	if err != nil {
-		return nil, err
+		return invalid("invalid_base_url", err)
 	}
 	extra := make(map[string]json.RawMessage)
 	if len(config.ExtraBody) > 0 {
 		if err := json.Unmarshal(config.ExtraBody, &extra); err != nil {
-			return nil, fmt.Errorf("invalid provider extra body: %w", err)
+			return invalid("invalid_extra_body", fmt.Errorf("invalid provider extra body: %w", err))
 		}
 		if extra == nil {
-			return nil, fmt.Errorf("provider extra body must be a JSON object")
+			return invalid("invalid_extra_body", fmt.Errorf("provider extra body must be a JSON object"))
 		}
 	}
 	explicitCache := config.ExplicitCacheMode == nil || *config.ExplicitCacheMode
@@ -217,7 +228,7 @@ func New(config Config) (*Min, error) {
 		headers.Set("User-Agent", "python-httpx/0.29.0")
 	} else {
 		if err := setUserAgent(headers, config.UserAgentPreset); err != nil {
-			return nil, err
+			return invalid("invalid_user_agent", err)
 		}
 		headers.Set("Authorization", "Bearer "+config.APIKey)
 		for _, name := range []string{"enable_thinking", "preserve_thinking"} {
@@ -228,7 +239,7 @@ func New(config Config) (*Min, error) {
 	}
 	proxy, err := proxyForClient()
 	if err != nil {
-		return nil, err
+		return invalid("proxy_configuration", err)
 	}
 	transport := &http.Transport{
 		Proxy:                 proxy,

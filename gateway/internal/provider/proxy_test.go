@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -204,6 +205,8 @@ func TestInvalidProxyReloadKeepsOriginalPool(t *testing.T) {
 		t.Setenv("http_proxy", proxy)
 		if count, err := pool.Reset([]Config{cfg}); err == nil || count != 0 {
 			t.Fatalf("accepted %q: count=%d err=%v", proxy, count, err)
+		} else if failure, ok := errors.AsType[*ConfigError](err); !ok || failure.Name != cfg.Name || failure.Kind != "proxy_configuration" {
+			t.Fatalf("unclassified proxy failure: %v", err)
 		}
 	}
 	result, err := pool.Generate(t.Context(), cfg.Name, Call{}, nil)
