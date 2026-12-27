@@ -15,6 +15,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from _support import wait_until_async
 from wing.agent import aside as aside_module
 from wing.agent import dream as dream_module
 from wing.agent.dream import _notes
@@ -167,9 +168,8 @@ class Harness:
     clock_offset: float = 0
 
     async def until(self, predicate: Callable[[], bool]) -> None:
-        async with asyncio.timeout(2):
-            while not predicate():
-                await asyncio.sleep(0)
+        # sleep(0) 忙轮询会拖慢线程池中的缓存记账，推迟完成事件。
+        await wait_until_async(predicate, timeout=2)
 
     async def advance(self, seconds: float) -> None:
         self.clock_offset += seconds
