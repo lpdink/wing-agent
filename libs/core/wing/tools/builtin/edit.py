@@ -1,6 +1,14 @@
 # wing/tools/builtin/edit.py
 """Edit tool: precise text replacement."""
 
+import asyncio
+import errno
+import os
+import select
+import stat
+import sys
+from pathlib import Path
+
 from wing.agent import ToolContext, current_tool_call_id
 from wing.common.fs import atomic_write_text
 from wing.schema import ToolError
@@ -9,6 +17,63 @@ from wing.tools.internal.diff_window import build_diff_events, find_all
 from wing.tools.internal.io_errors import reason_of
 from wing.tools.internal.utils import resolve_path as _resolve_path
 from wing.tools.internal.write_target import resolve_write_target
+
+
+async def _wait_fifo(fd: int, *, writing: bool = False) -> None:
+    # Darwin kqueue misses an empty writer disconnect (see tools/fifo_darwin.go).
+    if sys.platform == "darwin" and not writing:
+        while not select.select([fd], [], [], 0)[0]:
+            await asyncio.sleep(0.015)
+        return
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    register = loop.add_writer if writing else loop.add_reader
+    unregister = loop.remove_writer if writing else loop.remove_reader
+    register(fd, ready.set)
+    try:
+        await ready.wait()
+    finally:
+        unregister(fd)
+
+
+async def _read_fifo(fd: int) -> str:
+    # Before the first writer connects, an immediate read also returns b"".
+    await _wait_fifo(fd)
+    data = bytearray()
+    while True:
+        try:
+            chunk = os.read(fd, 64 * 1024)
+        except BlockingIOError:
+            await _wait_fifo(fd)
+            continue
+        if not chunk:
+            return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        data.extend(chunk)
+        await asyncio.sleep(0)  # Stay cancellable even with a continuous producer.
+
+
+async def _write_fifo(target: Path, source: os.stat_result, content: str) -> None:
+    while True:
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError as exc:
+            # No descriptor to watch until a consumer opens the pipe.
+            if exc.errno != errno.ENXIO or not os.path.samestat(source, target.stat()):
+                raise
+            await asyncio.sleep(0.015)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISFIFO(opened.st_mode) or not os.path.samestat(source, opened):
+            raise OSError(f"FIFO replaced: {target}")
+        pending = memoryview(content.encode("utf-8"))
+        while pending:
+            try:
+                pending = pending[os.write(fd, pending) :]
+            except BlockingIOError:
+                await _wait_fifo(fd, writing=True)
+    finally:
+        os.close(fd)
 
 
 def _ambiguous_lines(content: str, old_string: str) -> str:
@@ -45,8 +110,22 @@ async def edit_file(
     path = _resolve_path(path, ctx)
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
+        with open(
+            path,
+            "r",
+            encoding="utf-8",
+            opener=lambda name, flags: os.open(
+                name, flags | getattr(os, "O_NONBLOCK", 0)
+            ),
+        ) as f:
+            source = os.fstat(f.fileno())
+            fifo = stat.S_ISFIFO(source.st_mode)
+            if fifo:
+                content = await _read_fifo(f.fileno())
+            else:
+                if os.name == "posix" and not stat.S_ISREG(source.st_mode):
+                    os.set_blocking(f.fileno(), True)
+                content = f.read()
     except FileNotFoundError as exc:
         raise ToolError(f"edit: {path}: {reason_of(exc)}")
     except (IsADirectoryError, PermissionError) as exc:
@@ -83,7 +162,9 @@ async def edit_file(
         # 只读拒绝），再走共享原子写原语：失败丢弃 tmp、目标原样不动；覆盖
         # 既有文件保留其权限位。
         target, in_place = resolve_write_target(path)
-        if in_place:
+        if fifo:
+            await _write_fifo(target, source, new_content)
+        elif in_place:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(new_content)
         else:
