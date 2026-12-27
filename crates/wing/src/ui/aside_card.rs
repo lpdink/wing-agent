@@ -391,7 +391,7 @@ pub fn render(
     }
 }
 
-/// 标题行：`BTW` 强调色、提示 dim、边框与填充用卡片墨。
+/// 失败标题优先显示完整分类，放得下时加品牌和装饰，最后考虑提示。
 ///
 /// 提示恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）；`scrollable`
 /// （正文滚得动）时多带一段 `wheel` —— 点名真实手势：卡片只认滚轮 / 触摸板，键盘
@@ -406,29 +406,36 @@ fn title_row(width: u16, scrollable: bool, phase: Phase, palette: &ThemePalette)
         Phase::Failed(FailureKind::Cancelled) => Some("Cancelled"),
     };
     let width = width as usize;
-    const BRAND: &str = " BTW ";
-    // 两个边角、品牌前的横线、品牌、状态前的分隔线和状态两侧的空格。
-    let show_brand = status.is_none_or(|label| width >= 2 + 1 + BRAND.len() + 3 + label.len());
+    let danger = Style::default().fg(palette.danger);
+    let brand_spans = [Span::styled("─", ink), Span::styled(" BTW ", brand)];
+    let status_spans = status.map(|label| {
+        [
+            Span::styled("─", ink),
+            Span::styled(format!(" {label} "), danger),
+        ]
+    });
+    let decorated_width = brand_spans
+        .iter()
+        .chain(status_spans.iter().flatten())
+        .map(Span::width)
+        .sum::<usize>();
+
     let mut spans = vec![Span::styled("╭", ink)];
-    if show_brand {
-        spans.push(Span::styled("─", ink));
-        spans.push(Span::styled(BRAND, brand));
-    }
-    if let Some(label) = status {
-        let danger = Style::default().fg(palette.danger);
-        if show_brand {
-            spans.push(Span::styled("─", ink));
-            spans.push(Span::styled(format!(" {label} "), danger));
-        } else {
-            spans.push(Span::styled(label, danger));
-        }
+    let mut used = 2; // 两侧边角
+    if width >= used + decorated_width {
+        spans.extend(brand_spans);
+        spans.extend(status_spans.into_iter().flatten());
+        used += decorated_width;
+    } else if let Some(label) = status {
+        let compact = Span::styled(label, danger);
+        used += compact.width();
+        spans.push(compact);
     }
     let hint_text = if scrollable {
         " Esc close · wheel "
     } else {
         " Esc close "
     };
-    let mut used = spans.iter().map(Span::width).sum::<usize>() + 1; // + 右角
     let hint_span = Span::styled(hint_text, hint);
     let hint_width = 1 + hint_span.width();
     if width >= used + hint_width {
@@ -533,6 +540,36 @@ mod tests {
             assert!(!row.contains("Esc"), "{row}");
             assert!(!row.contains("wheel"), "{row}");
             assert_eq!(unicode_width_of(&row), 12);
+        }
+    }
+
+    #[test]
+    fn failed_titles_keep_the_whole_status_and_borders_at_every_width() {
+        let palette = palette();
+        for (kind, label, brand_at, escape_at, wheel_at) in [
+            (FailureKind::Error, "Failed", 17, 29, 37),
+            (FailureKind::Cancelled, "Cancelled", 20, 32, 40),
+        ] {
+            for width in MIN_CARD_WIDTH..=78 {
+                for scrollable in [false, true] {
+                    let row = title_row(width, scrollable, Phase::Failed(kind), &palette);
+                    let text = text_of(&row);
+                    assert!(text.contains(label), "{width}: {text}");
+                    assert!(
+                        text.starts_with('╭') && text.ends_with('╮'),
+                        "{width}: {text}"
+                    );
+                    assert_eq!(row.width(), width as usize, "{text}");
+                    assert_eq!(text.contains("BTW"), width >= brand_at, "{text}");
+                    let hint_at = if scrollable { wheel_at } else { escape_at };
+                    assert_eq!(text.contains("Esc close"), width >= hint_at, "{text}");
+                    assert_eq!(
+                        text.contains("wheel"),
+                        scrollable && width >= wheel_at,
+                        "{text}"
+                    );
+                }
+            }
         }
     }
 
