@@ -346,3 +346,49 @@ fn replay_diff_runs_match_single_inserts_on_sync_and_refresh() {
     );
     assert!(app.ask_panels.is_empty());
 }
+
+#[test]
+fn replay_diff_runs_warn_once_for_a_malformed_boundary() {
+    use std::io::Read as _;
+
+    let messages = [assistant(
+        "",
+        vec![tool("a", "Edit", json!({"path": "f.txt"}))],
+    )];
+    let events = [
+        diff("a", 1),
+        diff("a", 2),
+        json!({"type": "diff_content", "tool_call_id": "a", "uuid": "broken-diff"}),
+        diff("a", 3),
+        diff("a", 4),
+        json!({"type": "future_replay_event", "uuid": "future-event"}),
+    ];
+    let mut chat = ChatView::new();
+    let mut anchors = AskAnchors::default();
+    replay_messages(&mut chat, &messages, &mut anchors);
+
+    let (mut log, writer) = std::io::pipe().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        replay_events(&mut chat, &events, &mut anchors);
+    });
+    let mut output = String::new();
+    log.read_to_string(&mut output).unwrap();
+    assert_eq!(output.lines().count(), 1, "{output}");
+    assert!(
+        output.contains("history record skipped (unreadable replay event)"),
+        "{output}"
+    );
+    assert!(
+        output.contains("broken-diff") && output.contains("diff_content"),
+        "{output}"
+    );
+    for i in 3..=4 {
+        assert_diff(chat.cells[i].cell(), &diff("a", i));
+    }
+}
