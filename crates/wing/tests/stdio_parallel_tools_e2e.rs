@@ -333,7 +333,8 @@ fn read_blocks(frames: &[Value], serial: bool) -> (String, Vec<Block>) {
 
 fn assert_snapshot(
     frames: &[Value],
-    content: &[Value],
+    snapshot_content: &[Value],
+    preview_content: &[Value],
     expected_fragments: &[Vec<String>],
     partial: bool,
 ) {
@@ -342,7 +343,7 @@ fn assert_snapshot(
         .position(|f| f["type"] == "assistant")
         .unwrap();
     let snapshot = &frames[snapshot_index]["message"];
-    assert_eq!(snapshot["content"], json!(content));
+    assert_eq!(snapshot["content"], json!(snapshot_content));
     assert_eq!(
         frames.iter().filter(|f| f["type"] == "assistant").count(),
         1
@@ -355,7 +356,10 @@ fn assert_snapshot(
             .iter()
             .filter(|f| f["type"] == "user")
             .count(),
-        content.iter().filter(|b| b["type"] == "tool_use").count()
+        snapshot_content
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .count()
     );
     if !partial {
         assert_eq!(events(frames).count(), 0);
@@ -365,8 +369,11 @@ fn assert_snapshot(
     for serial in [true, false] {
         let (id, blocks) = read_blocks(&frames[..snapshot_index], serial);
         assert_eq!(snapshot["id"], id);
-        assert_eq!(blocks.len(), content.len(), "{blocks:?}");
-        for ((actual, expected), fragments) in blocks.iter().zip(content).zip(expected_fragments) {
+        assert_eq!(blocks.len(), preview_content.len(), "{blocks:?}");
+        let mut preview = Vec::new();
+        for ((actual, expected), fragments) in
+            blocks.iter().zip(preview_content).zip(expected_fragments)
+        {
             assert_eq!(&actual.fragments, fragments);
             let mut decoded = actual.start.clone();
             let raw = actual.fragments.concat();
@@ -379,13 +386,18 @@ fn assert_snapshot(
                 _ => {}
             }
             assert_eq!(&decoded, expected);
+            preview.push(decoded);
         }
-        let mut messages = BTreeMap::from([(id, json!(content))]);
-        messages.insert(
+        let mut messages = BTreeMap::from([(id, json!(preview))]);
+        let replaced = messages.insert(
             snapshot["id"].as_str().unwrap().into(),
             snapshot["content"].clone(),
         );
-        assert_eq!(messages.len(), 1);
+        assert!(replaced.is_some());
+        assert_eq!(
+            messages.into_values().collect::<Vec<_>>(),
+            [json!(snapshot_content)]
+        );
     }
 }
 
@@ -553,11 +565,21 @@ async fn replay_parallel_tool_arguments() {
         for event in script {
             replay.emit(event).await;
         }
-        snapshot(&mut replay, &content).await;
+        let mut snapshot_content = content.clone();
+        if case.prose {
+            snapshot_content.swap(0, 1);
+        }
+        snapshot(&mut replay, &snapshot_content).await;
         let (frames, exit, stderr) = replay.finish().await;
         assert_eq!(exit, 0, "{name}: {stderr}");
         assert!(!stderr.contains("preview"), "{name}: {stderr}");
-        assert_snapshot(&frames, &content, &fragments, !case.no_partial);
+        assert_snapshot(
+            &frames,
+            &snapshot_content,
+            &content,
+            &fragments,
+            !case.no_partial,
+        );
     }
 }
 
@@ -602,6 +624,7 @@ async fn first_tool_is_live_and_later_tools_wait_in_both_entry_points() {
         assert_eq!(exit, 0, "{stderr}");
         assert_snapshot(
             &frames,
+            &[block("A"), block("B")],
             &[block("A"), block("B")],
             &[vec![FIRST.into(), tail("A")], vec![FIRST.into(), tail("B")]],
             true,
@@ -684,7 +707,7 @@ async fn resident_new_turn_closes_a_pending_message_and_can_reuse_its_id() {
     let first_id = assert_partial_close(first);
     let (second_id, _) = read_blocks(second, true);
     assert_ne!(first_id, second_id);
-    assert_snapshot(second, &[block("A")], &[vec![whole]], true);
+    assert_snapshot(second, &[block("A")], &[block("A")], &[vec![whole]], true);
 }
 
 #[tokio::test]
@@ -714,6 +737,11 @@ async fn overflow_warns_once_preserves_fragments_and_resets_after_snapshot() {
         .emit(json!({"type":"reasoning", "content":"thinking"}))
         .await;
     replay.emit(tool("A", &tail("A"), true)).await;
+    let long_id = "x".repeat(1024 * 1024 + 1);
+    replay.emit(tool(&long_id, "long ID fragment", false)).await;
+    replay
+        .read_until(|f| f["event"]["index"] == 5 && f["event"]["type"] == "content_block_stop")
+        .await;
     snapshot(&mut replay, &[block("A"), block("B")]).await;
     replay.read_until(|f| f["type"] == "result").await;
     let first_len = replay.frames.len();
@@ -734,12 +762,14 @@ async fn overflow_warns_once_preserves_fragments_and_resets_after_snapshot() {
     assert!(!stderr.contains("trigger"));
     let (first, second) = frames.split_at(first_len);
     let (first_id, blocks) = read_blocks(first, true);
-    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks.len(), 6);
     assert_eq!(blocks[0].fragments, [FIRST]);
     assert!(blocks[1].fragments == [large]);
     assert_eq!(blocks[2].fragments, ["trigger"]);
     assert_eq!(blocks[3].fragments, ["thinking"]);
     assert_eq!(blocks[4].fragments, [tail("A")]);
+    assert_eq!(blocks[5].start["id"], long_id.as_str());
+    assert_eq!(blocks[5].fragments, ["long ID fragment"]);
     let first_snapshot = first.iter().find(|f| f["type"] == "assistant").unwrap();
     assert_eq!(first_snapshot["message"]["id"], first_id);
     assert_eq!(
@@ -748,5 +778,5 @@ async fn overflow_warns_once_preserves_fragments_and_resets_after_snapshot() {
     );
     let (second_id, _) = read_blocks(second, true);
     assert_ne!(first_id, second_id);
-    assert_snapshot(second, &[block("B")], &[vec![whole]], true);
+    assert_snapshot(second, &[block("B")], &[block("B")], &[vec![whole]], true);
 }

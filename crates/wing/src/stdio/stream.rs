@@ -65,7 +65,7 @@ struct OpenBlock {
 enum BlockKind {
     Prose(Prose),
     Tool {
-        id: Arc<str>,
+        id: Option<Arc<str>>,
         boundary: ObjectBoundary,
     },
 }
@@ -195,7 +195,7 @@ impl OpenMessage {
 
     fn has_tool(&self, tool_id: &str) -> bool {
         matches!(self.open_block.as_ref().map(|b| &b.kind),
-            Some(BlockKind::Tool { id, .. }) if id.as_ref() == tool_id)
+            Some(BlockKind::Tool { id: Some(id), .. }) if id.as_ref() == tool_id)
     }
 
     fn prose(&mut self, kind: Prose, fragment: &str, events: &mut Vec<Value>) {
@@ -305,6 +305,20 @@ impl OpenMessage {
         is_final: bool,
         events: &mut Vec<Value>,
     ) {
+        if id.len() > MAX_DEFERRED_BYTES {
+            // 超长 ID 只随这一片的开始帧发出，不跨事件持有。
+            self.start_block(
+                BlockKind::Tool {
+                    id: None,
+                    boundary: ObjectBoundary::default(),
+                },
+                tool_content(id, name),
+                events,
+            );
+            self.emit_tool(fragment, events);
+            self.stop_block(events);
+            return;
+        }
         if !self.has_tool(id) {
             self.start_tool(Arc::from(id), name, events);
         }
@@ -325,14 +339,11 @@ impl OpenMessage {
             match block {
                 PendingBlock::Prose(kind, fragments) => {
                     deferred.release(&fragments, 0);
-                    let continues = deferred.queue.is_empty() && deferred.prose_run;
                     self.start_prose(kind, events);
                     for fragment in fragments {
                         self.emit_prose(kind, fragment, events);
                     }
-                    if !continues {
-                        self.stop_block(events);
-                    }
+                    self.stop_block(events);
                 }
                 PendingBlock::Tool(id) => {
                     let tool = deferred.tools.get_mut(&id).unwrap().take().unwrap();
@@ -370,10 +381,10 @@ impl OpenMessage {
     }
 
     fn start_tool(&mut self, id: Arc<str>, name: &str, events: &mut Vec<Value>) {
-        let content = json!({"type": "tool_use", "id": id.as_ref(), "name": name, "input": {}});
+        let content = tool_content(&id, name);
         self.start_block(
             BlockKind::Tool {
-                id,
+                id: Some(id),
                 boundary: ObjectBoundary::default(),
             },
             content,
@@ -418,6 +429,10 @@ impl OpenMessage {
         }
         events.push(block.delta("input_json_delta", "partial_json", fragment.into()));
     }
+}
+
+fn tool_content(id: &str, name: &str) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": {}})
 }
 
 impl OpenBlock {
@@ -1013,6 +1028,57 @@ mod tests {
         assert_eq!(events[0]["type"], "content_block_stop");
         assert_eq!(events[0]["index"], 0);
         assert!(state.open.as_ref().unwrap().deferred.is_none());
+    }
+
+    #[test]
+    fn exact_limit_tool_id_can_stay_open() {
+        let mut state = StreamState::new();
+        let id = "x".repeat(MAX_DEFERRED_BYTES);
+        let events = state.tool_call(&id, "Read", "{", false);
+        assert_eq!(
+            types(&events),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta"
+            ]
+        );
+        drop(events);
+        assert_eq!(deferred(&state).bytes, MAX_DEFERRED_BYTES);
+        let events = state.tool_call(&id, "Read", "}", true);
+        assert_eq!(
+            types(&events),
+            ["content_block_delta", "content_block_stop"]
+        );
+    }
+
+    #[test]
+    fn oversized_tool_id_never_survives_its_fragment_in_degraded_mode() {
+        let mut state = StreamState::new();
+        let id = "x".repeat(MAX_DEFERRED_BYTES + 1);
+        for (index, fragment) in ["{", "}"].into_iter().enumerate() {
+            let events = state.tool_call(&id, "Read", fragment, false);
+            let block_events = if index == 0 {
+                &events[1..]
+            } else {
+                &events[..]
+            };
+            assert_eq!(
+                types(block_events),
+                [
+                    "content_block_start",
+                    "content_block_delta",
+                    "content_block_stop"
+                ]
+            );
+            assert_eq!(block_events[0]["index"], index);
+            assert_eq!(block_events[0]["content_block"]["id"], id.as_str());
+            assert_eq!(delta_fragments(block_events, "partial_json"), [fragment]);
+            drop(events);
+            let message = state.open.as_ref().unwrap();
+            assert!(message.deferred.is_none());
+            assert!(message.open_block.is_none());
+        }
     }
 
     // ---- 收口 ----
