@@ -231,7 +231,7 @@ impl<'a> Forest<'a> {
             group.sort_by(|&a, &b| cmp(a, b));
         }
 
-        let tree = place_tree(&roots, &children, &depth);
+        let tree = place_tree(&roots, &children);
 
         Self {
             index_of,
@@ -395,18 +395,18 @@ fn resolve_parents(parent: &mut [Option<usize>]) -> Vec<usize> {
 }
 
 /// Place sorted sibling groups in preorder, keeping one remaining slice per open level.
-fn place_tree(roots: &[usize], children: &[Vec<usize>], depth: &[usize]) -> Vec<TreeEntry> {
+fn place_tree(roots: &[usize], children: &[Vec<usize>]) -> Vec<TreeEntry> {
     let mut tree = Vec::with_capacity(children.len());
     let mut levels = vec![roots];
     let mut guide = Vec::new();
-    while let Some(siblings) = levels.last_mut() {
+    while let Some((siblings, ancestor_levels)) = levels.split_last_mut() {
+        let row_depth = ancestor_levels.len();
         let Some((&index, remaining)) = siblings.split_first() else {
             levels.pop();
             continue;
         };
         *siblings = remaining;
         let is_last = remaining.is_empty();
-        let row_depth = depth[index];
         // Drop the guide slots from the subtree just left. Roots never occupy a slot.
         guide.truncate(row_depth.saturating_sub(1));
         let mut prefix = String::new();
