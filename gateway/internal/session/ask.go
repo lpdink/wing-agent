@@ -69,6 +69,11 @@ func (t *Turn) Ask(ctx context.Context, callID string, questions json.RawMessage
 	var result askResult
 	select {
 	case result = <-waiting.result:
+		// interruptQuestions settles waiters before the owner cancels the turn.
+		// Tools must see that cancellation to distinguish it from a handler error.
+		if result.err == context.Canceled {
+			<-t.context.Done()
+		}
 	case <-timer.C:
 		result = t.endWaiting(waiting, "expired", context.DeadlineExceeded)
 	case <-ctx.Done():
