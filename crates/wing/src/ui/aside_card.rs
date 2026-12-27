@@ -22,15 +22,15 @@
 //! 状态与渲染同住一个类型（同 `ui::cells` 的惯例）：[`AsideCard`] 是卡片的样子与当前相，
 //! 状态机（认领事件 / 转相 / 清空）在 `app::aside`。
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
 
 use crate::config::ThemePalette;
-use crate::render::markdown::render_markdown_with_width;
 use crate::render::markdown::wrap::wrap_plain_text;
+use crate::render::markdown::{MarkdownLine, SegmentKind, render_markdown_lines};
 use crate::util::format;
 
 /// 卡片比这更窄就不画：两条竖边加两格空气与一格正文，再窄只是一根竖线。
@@ -232,11 +232,9 @@ impl AsideCard {
             }
             _ => {
                 lines.push(Line::default());
-                lines.extend(render_markdown_with_width(
-                    &self.answer,
-                    Some(width),
-                    palette,
-                ));
+                for line in render_markdown_lines(&self.answer, Some(width), palette) {
+                    append_answer_line(&mut lines, line, usize::from(width));
+                }
             }
         }
         if !self.note.is_empty() {
@@ -282,6 +280,79 @@ impl AsideCard {
             rows.drain(..rows.len() - 2);
         }
         rows
+    }
+}
+
+fn append_answer_line(lines: &mut Vec<Line<'static>>, line: MarkdownLine, width: usize) {
+    if !line
+        .segments
+        .iter()
+        .any(|seg| seg.kind == SegmentKind::CodeBlock)
+    {
+        lines.push(Line::from(line));
+        return;
+    }
+
+    // Segment boundaries can run through a grapheme, so measure the joined text as well.
+    let text = Span::raw(line.to_plain());
+    let graphemes = || text.styled_graphemes(Style::default());
+    if line.width() <= width
+        && graphemes()
+            .map(|g| usize::from(g.symbol.cell_width()))
+            .sum::<usize>()
+            <= width
+    {
+        lines.push(Line::from(line));
+        return;
+    }
+
+    let mut styles = line.segments.iter().scan(0, |end, segment| {
+        *end += segment.text.len();
+        Some((*end, segment.style))
+    });
+    let (mut style_end, mut style) = (0, Style::default());
+    let mut row = Vec::new();
+    let mut remaining = width;
+    let mut previous_end = 0;
+    for grapheme in graphemes() {
+        let offset = grapheme.symbol.as_ptr().addr() - text.content.as_ptr().addr();
+        while offset >= style_end {
+            (style_end, style) = styles
+                .next()
+                .expect("grapheme starts inside a source segment");
+        }
+
+        // Keep bytes filtered from painting (e.g. tabs) in their original text order.
+        push_code_span(&mut row, &text.content[previous_end..offset], style);
+        previous_end = offset + grapheme.symbol.len();
+
+        let columns = usize::from(grapheme.symbol.cell_width());
+        let (symbol, columns) = if columns > width {
+            ("�", 1)
+        } else {
+            (grapheme.symbol, columns)
+        };
+        if columns > remaining {
+            lines.push(Line::from(std::mem::take(&mut row)));
+            remaining = width;
+        }
+        push_code_span(&mut row, symbol, style);
+        remaining -= columns;
+    }
+    push_code_span(&mut row, &text.content[previous_end..], style);
+    lines.push(Line::from(row));
+}
+
+fn push_code_span(row: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = row.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push_str(text);
+    } else {
+        row.push(Span::styled(text.to_owned(), style));
     }
 }
 
@@ -1001,5 +1072,87 @@ mod tests {
 
     fn unicode_width_of(text: &str) -> usize {
         unicode_width::UnicodeWidthStr::width(text)
+    }
+}
+
+#[cfg(test)]
+mod code_wrap_tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    #[test]
+    fn a_grapheme_crossing_styles_keeps_its_first_style() {
+        let blue = Style::new().fg(Color::Blue);
+        let red = Style::new().fg(Color::Red);
+        let green = Style::new().fg(Color::Green);
+        let mut line = MarkdownLine::default();
+        line.push_segment(SegmentKind::Border, blue, "│ ");
+        line.push_segment(SegmentKind::CodeBlock, red, "12345⚠");
+        line.push_segment(SegmentKind::CodeBlock, green, "\u{fe0f} e");
+        line.push_segment(SegmentKind::CodeBlock, red, "\u{301} 👩");
+        line.push_segment(SegmentKind::CodeBlock, green, "\u{200d}💻中  Z");
+
+        let mut rows = Vec::new();
+        append_answer_line(&mut rows, line, 8);
+        assert_eq!(
+            rows,
+            [
+                Line::from(vec![Span::styled("│ ", blue), Span::styled("12345", red)]),
+                Line::from(vec![
+                    Span::styled("⚠️", red),
+                    Span::styled(" e\u{301}", green),
+                    Span::styled(" 👩‍💻", red)
+                ]),
+                Line::from(Span::styled("中  Z", green)),
+            ]
+        );
+
+        let mut frame = Buffer::empty(Rect::new(0, 0, 8, 3));
+        for (y, row) in rows.iter().enumerate() {
+            frame.set_line(0, y as u16, row, 8);
+        }
+        assert_eq!(frame[(0, 1)].symbol(), "⚠️");
+        assert_eq!(frame[(3, 1)].symbol(), "e\u{301}");
+        assert_eq!(frame[(5, 1)].symbol(), "👩‍💻");
+        assert_eq!(frame[(0, 2)].symbol(), "中");
+    }
+
+    #[test]
+    fn measuring_styles_separately_can_miss_an_overflow() {
+        let red = Style::new().fg(Color::Red);
+        let green = Style::new().fg(Color::Green);
+        let mut line = MarkdownLine::default();
+        line.push_segment(SegmentKind::CodeBlock, red, "abc⚠");
+        line.push_segment(SegmentKind::CodeBlock, green, "\u{fe0f}");
+        assert_eq!(line.width(), 4);
+
+        let mut rows = Vec::new();
+        append_answer_line(&mut rows, line, 4);
+        assert_eq!(
+            rows,
+            [
+                Line::from(Span::styled("abc", red)),
+                Line::from(Span::styled("⚠️", red))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_grapheme_wider_than_the_line_leaves_the_following_text_drawable() {
+        let mut line = MarkdownLine::default();
+        line.push_segment(SegmentKind::CodeBlock, Style::default(), "中文A");
+        let mut rows = Vec::new();
+        append_answer_line(&mut rows, line, 1);
+        assert_eq!(rows, [Line::raw("�"), Line::raw("�"), Line::raw("A")]);
+    }
+
+    #[test]
+    fn folding_keeps_invisible_control_bytes_in_order() {
+        let mut line = MarkdownLine::default();
+        let source = "\tab c\td\t";
+        line.push_segment(SegmentKind::CodeBlock, Style::default(), source);
+        let mut rows = Vec::new();
+        append_answer_line(&mut rows, line, 3);
+        assert_eq!(rows, [Line::raw("\tab "), Line::raw("c\td\t")]);
     }
 }
