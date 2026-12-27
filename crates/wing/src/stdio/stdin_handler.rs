@@ -38,9 +38,8 @@ const INTERRUPT_ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// `set_model` 触发后等网关回话的上限。
 ///
-/// pump 是串行的（读一行、处理完再读下一行），一次慢更新会顶住后续 stdin——
-/// 包括用户 prompt 的投递。与 [`INTERRUPT_ACK_WAIT`] 同一考虑：有界等待，
-/// 超时如实回 error（编排器能看到"这次切模型没做成"，不会静默错位）。
+/// 模型更新完成前暂缓后续输入，仅常驻模式的相邻异 ID 中断可并行。
+/// 超时如实回 error，让编排器知道切换未获确认。
 const MODEL_SWITCH_ACK_WAIT: Duration = Duration::from_secs(15);
 
 /// 收尾时等 pump 把进行中的工作做完的上限。
@@ -494,7 +493,7 @@ async fn pump_loop(
 ) -> Result<()> {
     // 是否已投递过 `user` 消息（`MessageDelivery::FirstOnly` 的判据）。
     let mut delivered_first = false;
-    loop {
+    'pump: loop {
         // 收尾信号与下一行二选一。`biased` + 读优先：已经到达的控制帧先处理完，再执行收尾（`interrupt` 的应答
         // 可能正好排在这一行）。`changed()` 只看版本号——信号即便在上一轮到达也不会丢；万一 stdin 一直有数据、
         // 收尾信号迟迟读不到，`finish()` 的有界等待兜底。
@@ -507,20 +506,23 @@ async fn pump_loop(
             _ = shutdown.changed() => break,
         };
 
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let Some(mut message) = parse_stdin_line(&line) else {
             continue;
+        };
+        while let (MessageDelivery::All, StdinMessage::ControlRequest(req)) =
+            (ctx.delivery, &message)
+        {
+            if req.subtype() != "set_model" {
+                break;
+            }
+            match switch_with_lookahead(req, ctx, &mut lines).await {
+                SwitchLookahead::Complete => continue 'pump,
+                SwitchLookahead::Buffered(next) => message = next,
+                SwitchLookahead::Closed => break 'pump,
+            }
         }
 
-        let value: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::debug!(error = %e, line = %trimmed, "skipping non-JSON stdin line");
-                continue;
-            }
-        };
-
-        match StdinMessage::from_value(value) {
+        match message {
             StdinMessage::ControlRequest(req) => handle_control_request(&req, ctx).await,
             StdinMessage::MalformedControlRequest { request_id, error } => {
                 // 「必有应答」不变量的兜底：解析失败的控制请求同样要有出口，
@@ -586,6 +588,62 @@ async fn pump_loop(
     // EOF / 收尾：返回即 drop 消息出口 → 驱动侧 `next_message()` 得到 `None`
     // （若首条 prompt 还没投递，`wait_prompt` 在那里明确报错）。
     Ok(())
+}
+
+fn parse_stdin_line(line: &str) -> Option<StdinMessage> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match serde_json::from_str(trimmed) {
+        Ok(value) => Some(StdinMessage::from_value(value)),
+        Err(e) => {
+            tracing::debug!(error = %e, line = %trimmed, "skipping non-JSON stdin line");
+            None
+        }
+    }
+}
+
+enum SwitchLookahead {
+    Complete,
+    Buffered(StdinMessage),
+    Closed,
+}
+
+/// While a resident model switch is pending, consider only the next actionable frame.
+/// After pairing one interrupt, finish both controls before consuming any more input.
+async fn switch_with_lookahead(
+    req: &ControlRequest,
+    ctx: &StdinPumpContext,
+    lines: &mut mpsc::UnboundedReceiver<String>,
+) -> SwitchLookahead {
+    let switch = handle_control_request(req, ctx);
+    tokio::pin!(switch);
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = &mut switch => return SwitchLookahead::Complete,
+            line = lines.recv() => line,
+        };
+        let Some(line) = line else {
+            switch.await;
+            return SwitchLookahead::Closed;
+        };
+        match parse_stdin_line(&line) {
+            None => continue,
+            Some(StdinMessage::KeepAlive) => tracing::debug!("ignoring keep_alive"),
+            Some(StdinMessage::ControlRequest(interrupt))
+                if interrupt.subtype() == "interrupt" && interrupt.request_id != req.request_id =>
+            {
+                tokio::join!(switch, handle_control_request(&interrupt, ctx));
+                return SwitchLookahead::Complete;
+            }
+            Some(next) => {
+                switch.await;
+                return SwitchLookahead::Buffered(next);
+            }
+        }
+    }
 }
 
 /// 处理一条 `control_request`：**凡是被 await 的请求都要有应答**。
@@ -1878,5 +1936,228 @@ mod tests {
             1,
             "失败路径同样只发一个请求"
         );
+    }
+
+    type GatedUpdate = (String, tokio::sync::oneshot::Sender<()>);
+
+    struct GatedSwitcher(mpsc::UnboundedSender<GatedUpdate>);
+
+    impl ModelSwitcher for GatedSwitcher {
+        fn set_model(&self, model_id: String) -> ModelSwitchFuture {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            self.0.send((model_id, release)).unwrap();
+            Box::pin(async move { Ok(wait.await?) })
+        }
+    }
+
+    fn gated_context(
+        capture: &CaptureSink,
+        delivery: MessageDelivery,
+    ) -> (
+        StdinPumpContext,
+        Arc<FakeInterruptor>,
+        mpsc::UnboundedReceiver<GatedUpdate>,
+    ) {
+        let (updates, requests) = mpsc::unbounded_channel();
+        let interruptor = Arc::new(FakeInterruptor::default());
+        let ctx = StdinPumpContext {
+            interruptor: interruptor.clone(),
+            model_switcher: Arc::new(GatedSwitcher(updates)),
+            out: capture.sink(),
+            delivery,
+        };
+        (ctx, interruptor, requests)
+    }
+
+    const SWITCH_A: &str = r#"{"type":"control_request","request_id":"m","request":{"subtype":"set_model","model":"a"}}"#;
+    const SWITCH_B: &str = r#"{"type":"control_request","request_id":"m2","request":{"subtype":"set_model","model":"b"}}"#;
+
+    fn response_order(capture: &CaptureSink) -> Vec<(serde_json::Value, String)> {
+        capture
+            .text()
+            .lines()
+            .map(|line| {
+                let mut frame: serde_json::Value = serde_json::from_str(line).unwrap();
+                let response = &mut frame["response"];
+                (
+                    response["request_id"].take(),
+                    response["subtype"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn resident_switch_does_not_pass_user_or_control_barriers() {
+        let user = r#"{"type":"user","message":{"role":"user","content":"next"}}"#;
+        let malformed =
+            r#"{"type":"control_request","request_id":3,"request":{"subtype":"interrupt"}}"#;
+        let same_id =
+            r#"{"type":"control_request","request_id":"m","request":{"subtype":"interrupt"}}"#;
+        for (barrier, prompt, extra_response, interrupts) in [
+            (user, Some("next"), None, 1),
+            (malformed, None, Some((serde_json::json!(3), "error")), 1),
+            (same_id, None, Some((serde_json::json!("m"), "success")), 2),
+            (
+                INITIALIZE,
+                None,
+                Some((serde_json::json!("init-1"), "success")),
+                1,
+            ),
+            (r#"{"type":"unknown"}"#, None, None, 1),
+        ] {
+            let capture = CaptureSink::default();
+            let (ctx, interruptor, mut requests) = gated_context(&capture, MessageDelivery::All);
+            let (lines, rx) = mpsc::unbounded_channel();
+            let (messages, mut prompts) = mpsc::unbounded_channel();
+            let (_shutdown, shutdown_rx) = watch::channel(false);
+            for line in [SWITCH_A, barrier, INTERRUPT] {
+                lines.send(line.to_owned()).unwrap();
+            }
+            drop(lines);
+            let pump = pump_loop(rx, &ctx, messages, shutdown_rx);
+            tokio::pin!(pump);
+
+            assert!(futures_util::poll!(&mut pump).is_pending());
+            let (model, release) = requests.try_recv().unwrap();
+            assert_eq!(model, "a");
+            assert!(prompts.try_recv().is_err(), "forwarded input before switch");
+            assert_eq!(interruptor.calls(), 0, "passed barrier {barrier}");
+            assert!(response_order(&capture).is_empty());
+            release.send(()).unwrap();
+            pump.await.unwrap();
+
+            assert_eq!(prompts.recv().await.as_deref(), prompt);
+            assert_eq!(prompts.recv().await, None);
+            assert_eq!(interruptor.calls(), interrupts);
+            assert!(requests.try_recv().is_err());
+            let mut expected = vec![(serde_json::json!("m"), "success".to_owned())];
+            if let Some((id, subtype)) = extra_response {
+                expected.push((id, subtype.to_owned()));
+            }
+            expected.push((serde_json::json!("int-1"), "success".to_owned()));
+            assert_eq!(response_order(&capture), expected, "{barrier}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resident_switches_are_serial_and_each_pairs_at_most_one_interrupt() {
+        let capture = CaptureSink::default();
+        let (ctx, interruptor, mut requests) = gated_context(&capture, MessageDelivery::All);
+        let (lines, rx) = mpsc::unbounded_channel();
+        let (messages, _prompts) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let again =
+            r#"{"type":"control_request","request_id":"again","request":{"subtype":"interrupt"}}"#;
+        for line in [
+            SWITCH_A,
+            SWITCH_B,
+            "   ",
+            "not json",
+            r#"{"type":"keep_alive"}"#,
+            INTERRUPT,
+            again,
+        ] {
+            lines.send(line.to_owned()).unwrap();
+        }
+        drop(lines);
+        let pump = pump_loop(rx, &ctx, messages, shutdown_rx);
+        tokio::pin!(pump);
+
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        let (model, release) = requests.try_recv().unwrap();
+        assert_eq!(model, "a");
+        assert!(requests.try_recv().is_err());
+        assert_eq!(interruptor.calls(), 0);
+        release.send(()).unwrap();
+
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        let (model, release) = requests.try_recv().unwrap();
+        assert_eq!(model, "b");
+        assert_eq!(interruptor.calls(), 1);
+        let ready = response_order(&capture);
+        assert_eq!(
+            ready,
+            [
+                (serde_json::json!("m"), "success".to_owned()),
+                (serde_json::json!("int-1"), "success".to_owned())
+            ]
+        );
+        release.send(()).unwrap();
+        pump.await.unwrap();
+        assert!(requests.try_recv().is_err());
+        assert_eq!(interruptor.calls(), 2);
+        assert_eq!(
+            response_order(&capture)[2..],
+            [
+                (serde_json::json!("m2"), "success".to_owned()),
+                (serde_json::json!("again"), "success".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resident_switch_finishes_when_idle_or_when_interrupt_arrives_at_the_same_time() {
+        for simultaneous in [false, true] {
+            let capture = CaptureSink::default();
+            let (ctx, interruptor, mut requests) = gated_context(&capture, MessageDelivery::All);
+            let (lines, rx) = mpsc::unbounded_channel();
+            let (messages, _prompts) = mpsc::unbounded_channel();
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            lines.send(SWITCH_A.to_owned()).unwrap();
+            let pump = pump_loop(rx, &ctx, messages, shutdown_rx);
+            tokio::pin!(pump);
+
+            assert!(futures_util::poll!(&mut pump).is_pending());
+            let (_, release) = requests.try_recv().unwrap();
+            release.send(()).unwrap();
+            if simultaneous {
+                lines.send(INTERRUPT.to_owned()).unwrap();
+            }
+            assert!(futures_util::poll!(&mut pump).is_pending());
+            let responses = response_order(&capture);
+            assert_eq!(responses[0], (serde_json::json!("m"), "success".to_owned()));
+            assert_eq!(responses.len(), if simultaneous { 2 } else { 1 });
+            if simultaneous {
+                assert_eq!(
+                    responses[1],
+                    (serde_json::json!("int-1"), "success".to_owned())
+                );
+            }
+            assert_eq!(interruptor.calls(), usize::from(simultaneous));
+            shutdown.send(true).unwrap();
+            pump.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_switch_keeps_interrupt_serial() {
+        for delivery in [MessageDelivery::FirstOnly, MessageDelivery::Ignore] {
+            let capture = CaptureSink::default();
+            let (ctx, interruptor, mut requests) = gated_context(&capture, delivery);
+            let (lines, rx) = mpsc::unbounded_channel();
+            let (messages, _prompts) = mpsc::unbounded_channel();
+            let (_shutdown, shutdown_rx) = watch::channel(false);
+            lines.send(SWITCH_A.to_owned()).unwrap();
+            lines.send(INTERRUPT.to_owned()).unwrap();
+            drop(lines);
+            let pump = pump_loop(rx, &ctx, messages, shutdown_rx);
+            tokio::pin!(pump);
+
+            assert!(futures_util::poll!(&mut pump).is_pending());
+            assert!(response_order(&capture).is_empty());
+            assert_eq!(interruptor.calls(), 0);
+            let (_, release) = requests.try_recv().unwrap();
+            release.send(()).unwrap();
+            pump.await.unwrap();
+            assert_eq!(interruptor.calls(), 1);
+            assert_eq!(
+                response_order(&capture),
+                [
+                    (serde_json::json!("m"), "success".to_owned()),
+                    (serde_json::json!("int-1"), "success".to_owned())
+                ]
+            );
+        }
     }
 }
