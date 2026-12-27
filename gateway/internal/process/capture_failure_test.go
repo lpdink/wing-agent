@@ -15,7 +15,10 @@ import (
 
 func TestRunReportsSpillFailureAndRecovers(t *testing.T) {
 	root := t.TempDir()
-	payload := bytes.Repeat([]byte("a"), captureMemoryLimit+1)
+	payload := make([]byte, captureMemoryLimit+1)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
 	path := filepath.Join(root, "input")
 	if err := os.WriteFile(path, payload, 0o600); err != nil {
 		t.Fatal(err)
@@ -26,8 +29,9 @@ func TestRunReportsSpillFailureAndRecovers(t *testing.T) {
 	if !errors.As(err, &pathErr) || pathErr.Path != path {
 		t.Fatalf("spill failure = %v", err)
 	}
-	if string(result.Stdout) != "ready" || len(result.Stderr) >= len(payload) || !bytes.HasPrefix(payload, result.Stderr) {
-		t.Fatalf("failed capture: stdout=%q stderr length=%d", result.Stdout, len(result.Stderr))
+	n := len(result.Stderr)
+	if string(result.Stdout) != "ready" || n == 0 || n >= len(payload) || !bytes.Equal(result.Stderr, payload[:n]) {
+		t.Fatalf("expected a nonempty partial prefix: stdout=%q stderr length=%d", result.Stdout, n)
 	}
 	cmd.TempDir = filepath.Join(root, "scratch")
 	result, err = Run(t.Context(), cmd)
@@ -62,7 +66,8 @@ func TestRunCutsOffPipesStillHeldAfterExit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		// A queued datagram holds the writers past group exit without leaving a detached process.
+		// Queued SCM_RIGHTS keeps the pipe writers open past group exit on Linux.
+		// This descriptor lifetime has not been verified on Darwin.
 		if _, _, err := conn.WriteMsgUnix([]byte("hold"), syscall.UnixRights(1, 2), address); err != nil {
 			t.Fatal(err)
 		}

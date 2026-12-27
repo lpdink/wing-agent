@@ -243,6 +243,10 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 
 func TestInterruptedToolReceiptWaitsForConfirmedAppend(t *testing.T) {
 	journal := testJournal(func(batch []conversation.Message) error {
+		if len(batch) == 0 {
+			t.Error("empty journal batch")
+			return session.ErrUncertainHistory
+		}
 		if batch[0].Role == conversation.RoleUser {
 			return nil
 		}

@@ -244,7 +244,11 @@ func TestTimeoutPhasesAndHTTPError(t *testing.T) {
 					t.Fatalf("timeout classification lost: %v", err)
 				}
 				phase := map[string]string{"header_timeout": "response header", "stream_idle": "SSE line", "total_timeout": "request timeout"}
-				if !strings.Contains(err.Error(), phase[test.class]) {
+				want := phase[test.class]
+				if want == "" {
+					t.Fatalf("missing timeout phase expectation for %s", test.class)
+				}
+				if !strings.Contains(err.Error(), want) {
 					t.Errorf("missing %s context: %v", test.class, err)
 				}
 			}

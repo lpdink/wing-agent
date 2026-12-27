@@ -24,7 +24,9 @@ func TestCanonicalObjectsAndLabels(t *testing.T) {
 }
 
 func TestOrderedPrefixMatchesPythonCacheLedger(t *testing.T) {
-	// Reference values from wing.schema.cache.CachePart and fingerprint.
+	// uv run python -c 'import wing.schema.cache as c; a = c.CachePart.text(c.SYSTEM_BASE, "基\n🙂")
+	// b = c.CachePart.obj(c.tools_label("Read"), dict(required=["path"], strict=True, default=None))
+	// print(a.chars, b.chars, c.fingerprint([a, b]))'
 	base := cache.Text(cache.SystemBase, "基\n🙂", nil)
 	tool, err := cache.Object(cache.ToolLabel("Read"), json.RawMessage(`{"required":["path"],"strict":true,"default":null}`))
 	if err != nil || base.Chars != 3 || tool.Chars != 50 {

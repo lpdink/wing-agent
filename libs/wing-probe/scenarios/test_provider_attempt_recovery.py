@@ -357,12 +357,16 @@ async def test_interrupt_during_backoff_preserves_only_accepted_content(
         interrupted = Turn.of(text="discarded draft", truncated=True)
     probe.register(MODEL, interrupted, Turn.of(text="fresh"))
     session = await probe.session(model=MODEL)
-    await session.send("start")
-    await session.watch.expect("text")
+    # Finish send before releasing the draft and failure. Both first backoffs cap at 3s.
+    with probe.provider.hold_first_content(MODEL) as gate:
+        await session.send("start")
+        await asyncio.wait_for(gate.wait(), timeout=session.watch.default_within)
     notice = await session.watch.expect("notice")
-    assert notice.data["retry_in_s"] > 0
     await session.interrupt()
     await session.watch.expect("interrupted")
+    assert notice.data["retry_in_s"] == 3
+    (draft,) = session.watch.events("text")
+    assert draft.index < notice.index and draft.data["content"] == interrupted.text
     assert probe.requests.count(MODEL) == 1
     messages = probe.history(session).messages()
     if stage == "transport":
@@ -372,7 +376,9 @@ async def test_interrupt_during_backoff_preserves_only_accepted_content(
     else:
         assert [m["role"] for m in messages] == ["user"]
     assert (await session.chat("continue")).data["result"] == "fresh"
+    assert probe.requests.count(MODEL) == 2
     replay = probe.requests.last(MODEL).body["messages"]
+    assert "discarded draft" not in str(replay)
     assistants = [m for m in replay if m["role"] == "assistant"]
     if stage == "transport":
         assert (
