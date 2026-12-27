@@ -36,7 +36,12 @@ fn wrapped_segments_and_cloned_spans_share_one_destination() {
         let targets: Vec<_> = lines
             .iter()
             .flat_map(|line| &line.segments)
-            .filter_map(|segment| segment.link_target.as_ref())
+            .map(|segment| {
+                segment
+                    .link_target
+                    .as_ref()
+                    .expect("every fragment of the link should carry its destination")
+            })
             .collect();
         let links: Vec<_> = lines.iter().map(line_link_spans).collect();
         let cloned_links = links.clone();
