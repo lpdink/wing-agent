@@ -86,7 +86,7 @@ fn incremental_and_finalized_output_each_share_the_full_destination() {
 
             stream.finalize(width, &palette);
             let finalized = stream.composed(width, &palette);
-            let expected = full_render(&markdown, width, profile, &palette, &ImageOpts::off());
+            let expected = full_render(&markdown, width, profile, &palette, ImageOpts::off());
             assert_eq!(finalized.lines, expected.lines());
             assert_eq!(finalized.links, expected.links());
             assert!(linked_rows(finalized.links) > 40);
@@ -148,7 +148,7 @@ fn image_fallback_keeps_its_target_while_an_anchor_has_no_link() {
             RenderOpts::new(Profile::Content, true).with_images(images),
         )
     };
-    let off = render(&ImageOpts::off());
+    let off = render(ImageOpts::off());
     assert!(off[0].image.is_none());
     let links = line_link_spans(&off[0]);
     assert_eq!(links.len(), 1);
