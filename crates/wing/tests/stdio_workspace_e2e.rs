@@ -193,6 +193,10 @@ async fn wait_for_ws_close(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream
 }
 
 fn command(args: &[&str], home: &Scratch, cwd: &Path, deleted: bool) -> Command {
+    assert!(
+        home.0.is_absolute(),
+        "fixture HOME must survive the cwd change"
+    );
     let mut cmd = wing_command(args, &home.0);
     cmd.env_clear()
         .env("HOME", &home.0)
@@ -252,7 +256,7 @@ async fn start_gateway(tag: &str, root: &Scratch, id: &'static str) -> (Scratch,
         sent: Notify::new(),
     });
     let (home, _) = start_fake_gateway(PREFIX, tag, Arc::clone(&gateway), handle_connection).await;
-    (Scratch(home), gateway)
+    (Scratch(home.canonicalize().unwrap()), gateway)
 }
 
 async fn assert_forwarded(
