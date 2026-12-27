@@ -349,8 +349,8 @@ func asBool(raw any) (bool, bool) {
 	case []byte:
 		return asBool(string(value))
 	default:
-		value, ok := asFloat(value)
-		return value == 1, ok && (value == 0 || value == 1)
+		number, ok := asFloat(value)
+		return number == 1, ok && (number == 0 || number == 1)
 	}
 	return false, false
 }
