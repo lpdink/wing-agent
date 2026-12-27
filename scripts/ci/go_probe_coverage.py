@@ -44,21 +44,29 @@ def prepare_module(source: Path, scratch: Path) -> Path:
     return module
 
 
-def build_gateway(module: Path, binary: Path, commit: str) -> None:
+def go_env() -> dict[str, str]:
+    return dict(os.environ, CGO_ENABLED="0")
+
+
+def build_gateway(
+    module: Path, binary: Path, commit: str, *, version: str = ""
+) -> None:
     subprocess.run(
         [
             "go",
             "build",
             "-mod=readonly",
+            "-trimpath",
             "-cover",
             "-covermode=atomic",
             "-buildvcs=false",
-            f"-ldflags=-X=main.commit={commit}",
+            f"-ldflags=-X main.version={version} -X main.commit={commit}",
             "-o",
             binary,
             "./cmd/wing-gateway",
         ],
         cwd=module,
+        env=go_env(),
         check=True,
     )
 
@@ -120,6 +128,7 @@ def convert_profile(scratch: Path, output: Path) -> None:
     result = subprocess.run(
         ["go", "tool", "covdata", "textfmt", "-i=../counters", f"-o={profile}"],
         cwd=scratch / "gateway",
+        env=go_env(),
         stderr=subprocess.PIPE,
         text=True,
         check=False,
@@ -138,13 +147,20 @@ def collect(tree: Path, out: Path, scratch: Path, workers: int) -> None:
     out_profile = out / "coverage-go.out"
     report = out / "probe-go-execution.json"
     module = prepare_module(tree / "gateway", scratch)
-    revision = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=tree, text=True
-    ).strip()
+    version = os.environ.get("GO_GATEWAY_VERSION")
+    if version is None:
+        version = subprocess.check_output(
+            ["git", "describe", "--tags", "--always"], cwd=tree, text=True
+        ).strip()
+    commit = os.environ.get("GO_GATEWAY_COMMIT")
+    if commit is None:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=tree, text=True
+        ).strip()[:7]
     subprocess.run(["make", "build-probe-wing"], cwd=tree, check=True)
     wing = executable("WING_BIN", tree / "target" / "debug" / "wing")
     binary = scratch / "wing-gateway"
-    build_gateway(module, binary, revision[:8])
+    build_gateway(module, binary, commit, version=version)
     (scratch / "counters").mkdir()
     (scratch / "spawns").mkdir()
     subprocess.run(
