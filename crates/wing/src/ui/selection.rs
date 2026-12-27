@@ -86,15 +86,24 @@ pub struct SelectionHit {
 }
 
 impl SelectionHit {
-    pub fn new(point: SelectionPoint, end: SelectionPoint) -> Self {
-        debug_assert_eq!(point.region, end.region);
-        Self { point, end }
+    pub fn new(point: SelectionPoint, end_col: u16) -> Self {
+        Self {
+            point,
+            end: SelectionPoint {
+                col: end_col,
+                ..point
+            },
+        }
+    }
+
+    pub(crate) fn point(self) -> SelectionPoint {
+        self.point
     }
 }
 
 impl From<SelectionPoint> for SelectionHit {
     fn from(point: SelectionPoint) -> Self {
-        Self::new(point, point)
+        Self::new(point, point.col)
     }
 }
 
@@ -311,7 +320,11 @@ impl Selection {
     /// Current pointer position in content coordinates, before snapping to the end
     /// of a character. Edge auto-scroll shifts this position with the viewport.
     pub fn focus(&self) -> Option<SelectionPoint> {
-        self.focus.map(|hit| hit.point)
+        self.focus.map(SelectionHit::point)
+    }
+
+    pub(crate) fn focus_hit(&self) -> Option<SelectionHit> {
+        self.focus
     }
 }
 

@@ -1152,3 +1152,72 @@ fn test_edge_scroll_keeps_the_original_pointer_column_in_both_directions() {
         assert!(reversed_cells(&terminal).is_empty());
     }
 }
+
+#[test]
+fn test_composer_selection_click_keeps_its_position_when_the_label_grows() {
+    use crate::tui::ClipboardEvent;
+
+    for redraw in [false, true] {
+        let mut app = app_with_draft("aa ");
+        app.handle_clipboard(ClipboardEvent::ImageReadStarted {
+            mime: "image/png".into(),
+        });
+        app.input.insert_str("z");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y, _) = composer_text(&app);
+        let at = (x + "aa [Image #1 ⠋]".chars().count() as u16, y);
+        app.handle_mouse(press(at));
+        app.handle_clipboard(ClipboardEvent::ReadProgress {
+            received: 256 * 1024,
+        });
+        if redraw {
+            draw(&mut app, &mut terminal);
+            assert!(reversed_cells(&terminal).is_empty());
+        }
+        app.handle_mouse(release(at));
+        let intents = app.drain_intents();
+        assert!(intents.is_empty(), "a stationary click emitted {intents:?}");
+        assert_eq!(
+            app.input.cursor_col,
+            "aa [Image #1 ⠋ ↓256KB]".chars().count()
+        );
+        assert!(!app.selection.is_press_active());
+    }
+}
+
+#[test]
+fn test_composer_selection_release_at_the_same_cell_copies_the_shifted_highlight() {
+    use crate::tui::ClipboardEvent;
+
+    for redraw in [false, true] {
+        let mut app = app_with_draft("aa ");
+        app.handle_clipboard(ClipboardEvent::ImageReadStarted {
+            mime: "image/png".into(),
+        });
+        app.input.insert_str(" zz");
+        let mut terminal = test_terminal(40, 12);
+        draw(&mut app, &mut terminal);
+        let (x, y, _) = composer_text(&app);
+        let first_z = x + "aa [Image #1 ⠋] ".chars().count() as u16;
+        app.handle_mouse(press((first_z + 1, y)));
+        app.handle_mouse(drag((first_z, y)));
+        app.handle_clipboard(ClipboardEvent::ReadProgress {
+            received: 256 * 1024,
+        });
+        if redraw {
+            draw(&mut app, &mut terminal);
+            app.handle_mouse(drag((first_z, y)));
+            draw(&mut app, &mut terminal);
+            let shifted_z = x + "aa [Image #1 ⠋ ↓256KB] ".chars().count() as u16;
+            assert_eq!(
+                reversed_cells(&terminal),
+                [(shifted_z, y), (shifted_z + 1, y)]
+            );
+        }
+        app.handle_mouse(release((first_z, y)));
+        assert_single_copy(&mut app, "zz");
+        draw(&mut app, &mut terminal);
+        assert!(reversed_cells(&terminal).is_empty());
+    }
+}
