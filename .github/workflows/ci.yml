@@ -59,6 +59,8 @@ jobs:
         run: make check-python
 
       - name: Wing review workflow regression
+        # 手动指定的历史 ref 可能早于这项回归。
+        if: ${{ !inputs.ref || hashFiles('scripts/ci/wing_review.test.mjs') != '' }}
         run: uv run node --test scripts/ci/wing_review.test.mjs
 
       - name: EventBus scale regression

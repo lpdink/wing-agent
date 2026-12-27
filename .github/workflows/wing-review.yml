@@ -23,7 +23,12 @@ jobs:
        github.event.pull_request.head.repo.id == github.event.repository.id)
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pr-info.outputs.number }}
+      base_ref: ${{ steps.pr-info.outputs.base_ref }}
+      head_sha: ${{ steps.pr-info.outputs.head_sha }}
+      draft: ${{ steps.wing.outputs.draft }}
 
     steps:
       - name: Resolve trusted PR base
@@ -63,21 +68,44 @@ jobs:
           ref: ${{ steps.pr-info.outputs.base_sha }}
           persist-credentials: false
 
+      # wing-action v1 总会签发 App token。直接运行同一 CLI，模型只拿本 job 的只读 token。
+      - name: Install Wing
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install wing-agent
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Wing
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          MODEL: ${{ vars.LLM_MODEL || 'gpt-4o' }}
+        run: |
+          : "${LLM_BASE_URL:?LLM_BASE_URL is required}" "${LLM_API_KEY:?LLM_API_KEY is required}"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/wing/core"
+          python -I - <<'PY' > "$RUNNER_TEMP/wing/core/config.yaml"
+          import os, sys, yaml
+          model = os.environ['MODEL']
+          yaml.safe_dump({
+              'providers': [{'name': 'default', 'protocol': 'openai', 'models': [{'name': model}],
+                             'base_url': os.environ['LLM_BASE_URL'], 'api_key': os.environ['LLM_API_KEY']}],
+              'agents': [{'name': 'default', 'model': model, 'tools': ['Bash', 'Read', 'Write']}],
+          }, sys.stdout)
+          PY
+
       - name: Run Wing Code Review
-        uses: lpdink/wing-action@v1
+        id: wing
         timeout-minutes: 60
-        with:
-          app_id: ${{ vars.WING_APP_ID }}
-          app_private_key: ${{ secrets.WING_APP_PRIVATE_KEY }}
-          llm_api_key: ${{ secrets.LLM_API_KEY }}
-          llm_base_url: ${{ vars.LLM_BASE_URL }}
-          model: ${{ vars.LLM_MODEL }}
-          prompt: |
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WING_HOME: ${{ runner.temp }}/wing
+          PROMPT: |
             审查 PR #${{ steps.pr-info.outputs.number }}（仓库 ${{ github.repository }}）。
 
             GITHUB_REPOSITORY: ${{ github.repository }}
             PR_NUMBER: ${{ steps.pr-info.outputs.number }}
-          append_system_prompt: |
+          SYSTEM_PROMPT: |
             你是一名独立代码审查者（reviewer），以资深技术负责人（Senior Tech Lead）的标准，对 Pull Request 执行**自动化对抗式代码审查**。
 
             立场：**默认这个 PR 有问题，用证据说话**。没有人类在线——不要提问、不要请求澄清；遇到不确定处自行决策，并在结论中标注不确定性。
@@ -130,23 +158,44 @@ jobs:
             - 数组元素格式：`{"path":"相对文件路径","line":42,"side":"RIGHT","body":"🟡 [S] ……"}`。
             - GitHub 只读，禁止自行发表评审、评论或修改仓库。工作流负责一次性提交总结和行内评论。
             - 不泄漏环境变量、token、API key 或运行环境内部信息。
+        run: |
+          wing -p "$PROMPT" --append-system-prompt "$SYSTEM_PROMPT" --yolo --max-turns 500
+          python -I -c 'import json, sys; print("draft=" + json.dumps(json.load(sys.stdin), ensure_ascii=False))' \
+            < "$RUNNER_TEMP/wing-review.json" >> "$GITHUB_OUTPUT"
 
+  publish:
+    needs: wing-review
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
       - name: Publish and verify Wing review
         uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ needs.wing-review.outputs.number }}
+          BASE_REF: ${{ needs.wing-review.outputs.base_ref }}
+          HEAD_SHA: ${{ needs.wing-review.outputs.head_sha }}
+          DRAFT: ${{ needs.wing-review.outputs.draft }}
         with:
           script: |
-            const draft = JSON.parse(require('fs').readFileSync('${{ runner.temp }}/wing-review.json', 'utf8'));
+            const draft = JSON.parse(process.env.DRAFT);
             if (typeof draft.body !== 'string' || !/\p{Script=Han}/u.test(draft.body) || !Array.isArray(draft.comments)) {
               throw new Error('Expected a Chinese review summary and an array of inline comments');
             }
-            const comments = draft.comments.map(({ path, line, body }) => ({ path, line, body, side: 'RIGHT' }));
-            const target = { ...context.repo, pull_number: Number('${{ steps.pr-info.outputs.number }}') };
-            const head = '${{ steps.pr-info.outputs.head_sha }}';
+            const comments = draft.comments.map(({ path, line, body }) => {
+              if (typeof path !== 'string' || !path.trim() || !Number.isSafeInteger(line) || line < 1 ||
+                  typeof body !== 'string' || !/^(🔴 \[B\]|🟡 \[S\]|🔵 \[N\])/.test(body) || !/\p{Script=Han}/u.test(body)) {
+                throw new Error('Invalid inline review comment');
+              }
+              return { path, line, body, side: 'RIGHT' };
+            });
+            const target = { ...context.repo, pull_number: Number(process.env.PR_NUMBER) };
+            const head = process.env.HEAD_SHA;
             const pulls = github.rest.pulls;
             async function checkTarget() {
               const { data: pr } = await pulls.get(target);
-              if (pr.state !== 'open' || pr.base.ref !== '${{ steps.pr-info.outputs.base_ref }}' || pr.head.sha !== head) {
-                throw new Error('PR closed, retargeted or updated. Re-run from the default branch for an open PR.');
+              if (pr.state !== 'open' || pr.base.ref !== process.env.BASE_REF || pr.head.sha !== head) {
+                throw new Error('PR closed, retargeted or updated since the snapshot.');
               }
             }
             function publish(body, comments) {
@@ -168,10 +217,15 @@ jobs:
 
             // 只回读本次 POST 返回的评审，历史评审即使同一 head 也不能作证。
             const id = created.data.id;
-            const { data: review } = await pulls.getReview({ ...target, review_id: id });
-            if (review.id !== id || review.user?.login !== 'github-actions[bot]' || review.user.type !== 'Bot' ||
-                review.state !== 'COMMENTED' || !review.submitted_at || review.commit_id !== head ||
-                review.body?.replaceAll('\r\n', '\n') !== body.replaceAll('\r\n', '\n')) {
-              throw new Error(`Could not confirm Wing review ${id} on ${head}`);
+            if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Missing review ID after POST');
+            try {
+              const { data: review } = await pulls.getReview({ ...target, review_id: id });
+              if (review.id !== id || review.user?.login !== 'github-actions[bot]' || review.user.type !== 'Bot' ||
+                  review.state !== 'COMMENTED' || !review.submitted_at || review.commit_id !== head ||
+                  review.body?.replaceAll('\r\n', '\n') !== body.replaceAll('\r\n', '\n')) {
+                throw new Error('Unexpected review receipt');
+              }
+              await checkTarget();
+            } catch (error) {
+              throw new Error(`Posted review ${id} on ${head}, but verification failed: ${error.message}`);
             }
-            await checkTarget();

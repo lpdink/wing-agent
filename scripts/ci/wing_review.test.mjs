@@ -10,7 +10,10 @@ with open('.github/workflows/wing-review.yml') as f:
     print(json.dumps(yaml.load(f, Loader=yaml.BaseLoader)))
 `]));
 const job = workflow.jobs['wing-review'];
-const [resolve, checkout, wing, publish] = job.steps;
+const [resolve, checkout] = job.steps;
+const wing = job.steps.find(step => step.id === 'wing');
+const { publish: publisher } = workflow.jobs;
+const [publish] = publisher.steps;
 const AsyncFunction = (async () => {}).constructor;
 const repo = { owner: 'org', repo: 'project' };
 const repository = { id: 1, default_branch: 'develop' };
@@ -34,11 +37,23 @@ async function snapshot(pull = pr, number, ref = 'refs/heads/develop') {
 
 test('both branches use a pinned base and read head files by SHA', async () => {
   assert.deepEqual(workflow.on.pull_request_target, { types: ['opened', 'reopened'], branches: ['develop', 'develop-v2'] });
-  assert.deepEqual(job.permissions, { contents: 'read', 'pull-requests': 'write' });
+  assert.deepEqual(job.permissions, { contents: 'read', 'pull-requests': 'read' });
+  assert.equal(wing.env.GH_TOKEN, '${{ github.token }}');
+  assert.doesNotMatch(JSON.stringify(job), /WING_APP_PRIVATE_KEY|wing-action@/);
+  assert.equal(publisher.needs, 'wing-review');
+  assert.deepEqual(publisher.permissions, { 'pull-requests': 'write' });
+  assert.deepEqual(publish.env, {
+    PR_NUMBER: '${{ needs.wing-review.outputs.number }}', BASE_REF: '${{ needs.wing-review.outputs.base_ref }}',
+    HEAD_SHA: '${{ needs.wing-review.outputs.head_sha }}', DRAFT: '${{ needs.wing-review.outputs.draft }}',
+  });
+  for (const key of ['number', 'base_ref', 'head_sha']) {
+    assert.equal(job.outputs[key], '${{ steps.pr-info.outputs.' + key + ' }}');
+  }
+  assert.equal(job.outputs.draft, '${{ steps.wing.outputs.draft }}');
   assert.equal(checkout.with.ref, '${{ steps.pr-info.outputs.base_sha }}');
   assert.equal(checkout.with['persist-credentials'], 'false');
-  assert.ok(wing.with.append_system_prompt.includes('contents/<path>?ref=${{ steps.pr-info.outputs.head_sha }}'));
-  assert.doesNotMatch(wing.with.append_system_prompt, /baseRefOid/);
+  assert.ok(wing.env.SYSTEM_PROMPT.includes('contents/<path>?ref=${{ steps.pr-info.outputs.head_sha }}'));
+  assert.doesNotMatch(wing.env.SYSTEM_PROMPT, /baseRefOid/);
   for (const ref of workflow.on.pull_request_target.branches) {
     const pull = { ...pr, base: { ...pr.base, ref } };
     for (const number of [undefined, '7']) {
@@ -66,15 +81,14 @@ test('reject untrusted events and dispatches before Wing', async () => {
 });
 
 const outputs = await snapshot();
-const script = publish.with.script.replaceAll(/\$\{\{ steps.pr-info.outputs.(\w+) \}\}/g, (_, key) => outputs[key]);
-const run = new AsyncFunction('context', 'github', 'require', script);
+const run = new AsyncFunction('context', 'github', 'process', publish.with.script);
 const draft = { body: '可以合并。', comments: [] };
 const bot = { type: 'Bot', login: 'github-actions[bot]' };
 
-function review({ current = pr, receipt = {}, input = draft, status } = {}) {
+function review({ current = pr, after = current, receipt = {}, input = draft, status } = {}) {
   const posts = [];
   const pulls = {
-    get(params) { assert.deepEqual(params, target); return { data: current }; },
+    get(params) { assert.deepEqual(params, target); return { data: posts.length ? after : current }; },
     createReview(params) {
       posts.push(params);
       if (status && posts.length === 1) throw Object.assign(new Error('POST failed'), { status });
@@ -82,15 +96,13 @@ function review({ current = pr, receipt = {}, input = draft, status } = {}) {
     },
     getReview(params) {
       assert.deepEqual(params, { ...target, review_id: 83 });
+      if (!receipt) throw new Error('GET failed');
       return { data: { id: 83, state: 'COMMENTED', user: bot, commit_id: pr.head.sha,
         submitted_at: '2026-01-01T00:00:00Z', body: posts.at(-1).body, ...receipt } };
     },
   };
-  const fs = { readFileSync(path) {
-    assert.ok(wing.with.append_system_prompt.includes(path));
-    return JSON.stringify(input);
-  } };
-  return { posts, result: run({ repo }, { rest: { pulls } }, () => fs) };
+  const env = { DRAFT: JSON.stringify(input), PR_NUMBER: outputs.number, BASE_REF: outputs.base_ref, HEAD_SHA: outputs.head_sha };
+  return { posts, result: run({ repo }, { rest: { pulls } }, { env }) };
 }
 
 test('base tip may advance, only the workflow chooses the review target and event', async () => {
@@ -115,16 +127,33 @@ test('reject stale, foreign, unsubmitted or empty reviews', async () => {
   for (const receipt of [
     { id: 82 }, { user: { ...bot, login: 'other[bot]' } }, { user: { ...bot, type: 'User' } },
     { state: 'APPROVED' }, { submitted_at: null }, { commit_id: pr.base.sha }, { body: ' ' },
-  ]) await assert.rejects(review({ receipt }).result, /Could not confirm/);
+  ]) await assert.rejects(review({ receipt }).result, /Unexpected review receipt/);
+});
+
+test('report the posted ID when verification fails or the PR changes during publication', async () => {
+  for (const options of [{ after: { ...pr, state: 'closed' } }, { receipt: null }]) {
+    const { result, posts } = review(options);
+    await assert.rejects(result, new RegExp(`Posted review 83 on ${pr.head.sha}.*(PR closed|GET failed)`));
+    assert.equal(posts.length, 1);
+  }
+});
+
+test('reject malformed inline comments before POST', async () => {
+  for (const body of [undefined, ' ', '🟡 [S] English', '无级别']) {
+    const { result, posts } = review({ input: { ...draft, comments: [{ path: 'f', line: 4, body }] } });
+    await assert.rejects(result, /Invalid inline/);
+    assert.equal(posts.length, 0);
+  }
 });
 
 test('fold rejected anchors into the summary, never retry an ambiguous POST', async () => {
-  const input = { ...draft, comments: [{ path: 'f', line: 4, body: '建议修改' }] };
+  const input = { ...draft, comments: [{ path: 'f', line: 4, body: '🟡 [S] 建议修改' }] };
   const { result, posts } = review({ input, status: 422 });
   await result;
   assert.equal(posts.length, 2);
+  assert.deepEqual(posts[0].comments, [{ ...input.comments[0], side: 'RIGHT' }]);
   assert.deepEqual(posts[1].comments, []);
-  assert.match(posts[1].body, /f:4 — 建议修改/);
+  assert.match(posts[1].body, /f:4 — 🟡 \[S\] 建议修改/);
   const failed = review({ input, status: 500 });
   await assert.rejects(failed.result, /POST failed/);
   assert.equal(failed.posts.length, 1);
