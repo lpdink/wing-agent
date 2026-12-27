@@ -14,7 +14,7 @@ use serde::Serialize;
 use super::MessageSender;
 use super::media::tool_media_refs;
 use wing_api_client::models::SessionUsage;
-use wing_api_client::models::{MediaRef, SessionListDelta};
+use wing_api_client::models::{MediaRef, SessionListDelta, StreamCursor};
 
 // HTTP and WS share these nested payloads.
 pub use wing_api_client::models::{AgentInfo, BranchTargetInfo, CommandInfo};
@@ -54,6 +54,14 @@ pub struct EventMeta {
     pub session_id: Option<String>,
     /// Unique request correlation id.
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<StreamCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_cursor: Option<StreamCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 /// Session runtime status — mirror of `wing/event/base.py::SessionStatus`.
@@ -813,6 +821,8 @@ pub enum WingEvent {
         permission_mode: String,
         #[serde(default)]
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_complete: Option<bool>,
         #[serde(flatten)]
         meta: EventMeta,
     },
@@ -905,6 +915,17 @@ impl WingEvent {
             Self::SessionListReset { .. } => "session_list_reset",
             Self::Unknown => "unknown",
         }
+    }
+
+    /// Whether this session-init frame closes a cursor recovery batch.
+    pub fn recovery_complete(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionInit {
+                recovery_complete: Some(true),
+                ..
+            }
+        )
     }
 
     /// Returns a reference to the event metadata, if this is a known variant.

@@ -174,3 +174,4 @@ class SessionInitEvent(WingEvent):
     model: str = ""
     permission_mode: str = "default"
     cwd: str = ""
+    recovery_complete: bool | None = None

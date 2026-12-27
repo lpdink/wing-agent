@@ -1037,6 +1037,10 @@ fn rejected_send_preserves_line_endings_from_a_rewound_draft() {
             created_at: "2026-01-01T00:00:00Z".into(),
             session_id: Some("test-session".into()),
             request_id,
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     assert!(app.chat.pending.is_empty());

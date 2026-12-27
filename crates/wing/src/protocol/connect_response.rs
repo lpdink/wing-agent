@@ -16,6 +16,9 @@ pub struct ConnectResponse {
     /// Protocol version 1 enables list subscriptions on this connection.
     pub session_list_watch: Option<u64>,
     pub session_list_token: Option<String>,
+    /// Epoch of the gateway's in-memory session event recovery window.
+    #[serde(default)]
+    pub event_epoch: Option<String>,
 }
 
 fn default_type() -> String {

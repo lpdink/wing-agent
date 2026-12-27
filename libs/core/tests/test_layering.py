@@ -120,6 +120,7 @@ FAMILY_RULES: tuple[tuple[str, str], ...] = (
     ("wing.store", "store"),
     ("wing.event", "event"),
     ("wing.event_bus", "event"),
+    ("wing.event_stream", "event"),
     ("wing.hooks", "hooks"),
     ("wing.request_context", "request_context"),
     ("wing.tool_registry", "tool_registry"),

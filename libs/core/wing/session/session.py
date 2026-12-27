@@ -843,7 +843,17 @@ class Session:
             tool_execution_timings=agent.tool_execution_timings(),
             pending_user_messages=agent.pending_user_messages(),
             events=[
-                wire_dump(e)
+                {
+                    key: value
+                    for key, value in wire_dump(e).items()
+                    if key
+                    not in {
+                        "cursor",
+                        "baseline_cursor",
+                        "bootstrap_id",
+                        "fallback_reason",
+                    }
+                }
                 for e in cm.get_active_events(pending_ask_ids=agent.pending_ask_ids())
             ],
             status=self.status,
@@ -858,9 +868,7 @@ class Session:
         )
 
     def _publish_history_refresh(self) -> None:
-        # 判据是「有没有人订阅这条会话」（逐出钉住的同一份关系），不是「谁的 kinds 白名单收了 sync_session /
-        # session_history_refreshed」：过滤只发生在 EventBus.emit 选收件人那一步，这份快照（含 serialize_messages）
-        # 照旧会被造出来再被筛掉。触发点只有压缩落盘那几条路径，量小，先不为它扩表。
+        # 有订阅者时广播完整刷新帧。没有订阅者时仍推进本地 stream generation。
         if event_bus.subscribers_of(self.session_id):
             self.agent.emit(
                 self.sync_event(
@@ -869,6 +877,8 @@ class Session:
                     refresh=True,
                 )
             )
+        else:
+            event_bus.reset_stream_generation(self.session_id)
 
     @property
     def last_interaction(self) -> str | None:

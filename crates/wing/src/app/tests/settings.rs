@@ -1182,6 +1182,10 @@ fn our_own_save_does_not_raise_the_stale_banner() {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: None,
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     assert!(!panel(&app).is_stale(), "自己的保存不触发横幅");
@@ -1199,6 +1203,10 @@ fn another_clients_change_raises_the_banner() {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: None,
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     assert!(panel(&app).is_stale(), "别人的改动亮横幅");
@@ -1220,6 +1228,10 @@ fn a_settings_changed_with_the_panel_closed_drops_the_cache() {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: None,
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     assert!(

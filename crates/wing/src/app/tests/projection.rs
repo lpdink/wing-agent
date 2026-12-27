@@ -21,6 +21,16 @@ fn utc_ago(secs: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339()
 }
 
+// ── recovery state ──
+
+#[test]
+fn recovery_completion_clears_pending_snapshot() {
+    let mut app = test_app();
+    app.await_session_snapshot("test-session".into());
+    app.complete_session_recovery("test-session");
+    assert!(app.user_input_ready());
+}
+
 // ── notice events: warn without faking end-of-turn ──
 
 fn notice_event(level: Option<&str>, message: &str) -> WingEvent {
@@ -34,6 +44,10 @@ fn notice_event(level: Option<&str>, message: &str) -> WingEvent {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: Some("test-session".into()),
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     }
 }
@@ -44,6 +58,10 @@ fn turn_started_event() -> WingEvent {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: Some("test-session".into()),
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     }
 }
@@ -117,6 +135,10 @@ fn test_notice_without_retry_fields_renders_message_only() {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: Some("test-session".into()),
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     match app.chat.cells.last().map(|c| c.cell()) {
@@ -140,6 +162,10 @@ fn test_error_still_finishes_turn() {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: Some("test-session".into()),
             request_id: "r".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     assert!(!app.turn.working, "error still finishes the turn");
@@ -718,6 +744,10 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
         created_at: "2026-01-01T00:00:00+00:00".into(),
         session_id: Some("test-session".into()),
         request_id: "r".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
 
     // New gateway: label travels with the model.
@@ -787,6 +817,10 @@ fn test_session_state_changed_falls_back_to_the_local_label_when_omitted() {
         created_at: "2026-01-01T00:00:00+00:00".into(),
         session_id: Some("test-session".into()),
         request_id: "r".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
 
     app.handle_event(WingEvent::SessionStateChanged {
@@ -929,6 +963,10 @@ fn test_direct_diff_event_renders_window_with_absolute_lines() {
             created_at: "2026-01-01T00:00:00".into(),
             session_id: None,
             request_id: "r1".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
 
@@ -961,6 +999,10 @@ fn test_direct_diff_event_repeats_anchor_under_one_tool_call() {
             created_at: "2026-01-01T00:00:00".into(),
             session_id: None,
             request_id: "r0".into(),
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
     for (i, line) in [10usize, 20, 30].into_iter().enumerate() {
@@ -975,6 +1017,10 @@ fn test_direct_diff_event_repeats_anchor_under_one_tool_call() {
                 created_at: "2026-01-01T00:00:00".into(),
                 session_id: None,
                 request_id: format!("r{}", i + 1),
+                cursor: None,
+                baseline_cursor: None,
+                bootstrap_id: None,
+                fallback_reason: None,
             },
         });
     }
@@ -1047,6 +1093,10 @@ fn test_replay_matches_live_cell_sequence_across_two_rounds() {
         created_at: "2026-01-01T00:00:00".into(),
         session_id: None,
         request_id: "r".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
 
     let mut live = test_app();
@@ -1136,6 +1186,10 @@ fn test_replay_matches_live_cell_sequence_after_an_anchored_diff() {
         created_at: "2026-01-01T00:00:00".into(),
         session_id: None,
         request_id: "r".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
 
     // Live: tool call → its diff → the next round's reasoning + text.
@@ -1343,6 +1397,10 @@ fn event_meta() -> crate::protocol::EventMeta {
         created_at: "2025-01-01T00:00:00".into(),
         session_id: Some("test-session".into()),
         request_id: "evt-req".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     }
 }
 
@@ -1429,6 +1487,10 @@ fn test_rejected_send_returns_to_the_draft_and_is_never_promoted() {
             created_at: "2026-01-01T00:00:00+00:00".into(),
             session_id: Some("test-session".into()),
             request_id: pending_id,
+            cursor: None,
+            baseline_cursor: None,
+            bootstrap_id: None,
+            fallback_reason: None,
         },
     });
 

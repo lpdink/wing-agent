@@ -13,6 +13,7 @@ from wing.event import (
     WingEvent,
 )
 from wing.event_bus import EventBus, normalize_event_kinds
+from wing.event_stream import EventStreamRegistry
 from wing.request_context import (
     reset_request_context,
     set_request_context,
@@ -27,6 +28,12 @@ def bus():
 
 class TestRoutingTable:
     """路由表操作：route_attach / route_detach / route_detach_client."""
+
+    def test_reset_stream_generation_for_attached_registry(self, bus: EventBus):
+        registry = EventStreamRegistry()
+        bus.attach_stream_registry(registry)
+        bus.reset_stream_generation("session-1")
+        assert registry.current_cursor("session-1").generation == 1
 
     def test_route_attach(self, bus: EventBus):
         """route_attach 后，路由表记录 client → session 关联."""

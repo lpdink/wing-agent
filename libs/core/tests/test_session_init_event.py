@@ -6,12 +6,21 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
-from wing.event import SessionInitEvent
+from wing.event import (
+    EventTarget,
+    SessionInitEvent,
+    StreamCursor,
+    TextEvent,
+    wire_dump,
+)
 from wing.event_bus import event_bus
+from wing.event_stream import EventStreamRegistry
+from wing.common.utils import InvalidInputError
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
 
@@ -112,3 +121,121 @@ class TestSessionInitEvent:
         assert data["model"] == "gpt-4o"
         assert data["permission_mode"] == "bypassPermissions"
         assert data["cwd"] == "/home/user"
+
+    @pytest.mark.asyncio
+    async def test_sync_projection_drops_transport_cursor_metadata(self, runtime: Any):
+        session = runtime.create_session()
+        event = TextEvent(
+            session_id=session.session_id,
+            content="live",
+            cursor=StreamCursor(
+                epoch="e1", session_id=session.session_id, generation=0, seq=1
+            ),
+        )
+        session.context_manager.get_active_events = lambda **_: [event]
+
+        snapshot = session.sync_event()
+        assert "cursor" not in snapshot.events[0]
+        assert "baseline_cursor" not in snapshot.events[0]
+        assert "bootstrap_id" not in snapshot.events[0]
+        assert "fallback_reason" not in snapshot.events[0]
+
+    @pytest.mark.asyncio
+    async def test_runtime_replays_events_and_emits_completion(self, runtime: Any):
+        session = runtime.create_session()
+        stream = EventStreamRegistry()
+        sent: list[tuple[str, str, str]] = []
+        received: list = []
+        event_bus.subscribe(received.append)
+        runtime.configure_event_stream(
+            stream,
+            lambda client, payload, kind: sent.append((client, payload, kind)) or True,
+        )
+        event = TextEvent(
+            session_id=session.session_id,
+            content="gap",
+            target=EventTarget(scope="session"),
+        )
+        stream.observe(event)
+
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            replay=True,
+            after=StreamCursor(
+                epoch=stream.epoch,
+                session_id=session.session_id,
+                generation=0,
+                seq=0,
+            ),
+        )
+        assert any(kind == "text" for _, _, kind in sent)
+        assert any(
+            wire_dump(event)["cursor"]
+            == StreamCursor.model_validate(json.loads(payload)["cursor"]).model_dump(
+                mode="json"
+            )
+            for _, payload, kind in sent
+            if kind == "text"
+        )
+        assert any(
+            isinstance(item, SessionInitEvent) and item.recovery_complete
+            for item in received
+        )
+
+    @pytest.mark.asyncio
+    async def test_after_replay_disabled_uses_live_only_snapshot(self, runtime: Any):
+        session = runtime.create_session()
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            replay=False,
+            after=StreamCursor(
+                epoch="epoch",
+                session_id=session.session_id,
+                generation=0,
+                seq=0,
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_invalid_after_with_stream_falls_back_to_snapshot(self, runtime: Any):
+        session = runtime.create_session()
+        runtime.configure_event_stream(EventStreamRegistry(), lambda *_: True)
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            after={"epoch": "missing-fields"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_after_without_stream_falls_back_to_internal_snapshot(
+        self, runtime: Any
+    ):
+        session = runtime.create_session()
+        runtime.subscribe(
+            "client",
+            session.session_id,
+            after=StreamCursor(
+                epoch="epoch",
+                session_id=session.session_id,
+                generation=0,
+                seq=0,
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_cursor_recovery_rejects_kinds_filter(self, runtime: Any):
+        session = runtime.create_session()
+        with pytest.raises(InvalidInputError, match="after cannot"):
+            runtime.subscribe(
+                "client",
+                session.session_id,
+                kinds=["text"],
+                after={
+                    "epoch": "e1",
+                    "session_id": session.session_id,
+                    "generation": 0,
+                    "seq": 0,
+                },
+            )

@@ -241,7 +241,15 @@ pub struct ForkSessionRequest {
 // 订阅管理 — Request
 // ============================================================
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCursor {
+    pub epoch: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscribeRequest {
     pub session_id: String,
     /// Absent uses the gateway default. `false` subscribes to live events only.
@@ -255,6 +263,9 @@ pub struct SubscribeRequest {
     /// a 400 from the gateway, never silently dropped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<String>>,
+    /// Last cursor whose event projection completed in the application.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<StreamCursor>,
 }
 
 #[derive(Debug, Clone, Serialize)]

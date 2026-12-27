@@ -120,6 +120,7 @@ async def test_answered_ask_leaves_a_self_contained_settlement(probe: Probe) -> 
         "request_id",
         "session_id",
         "uuid",
+        "cursor",
     }, "提问记录只有地址 + 问题（结算长在另一个类型上）"
 
     # 挂起态：中途订阅者看到那一条 ask（可答的活卡）。

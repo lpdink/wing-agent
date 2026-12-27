@@ -916,6 +916,10 @@ mod tests {
                 created_at: "2026-01-01T00:00:00+00:00".into(),
                 session_id: Some(sid.into()),
                 request_id: "r".into(),
+                cursor: None,
+                baseline_cursor: None,
+                bootstrap_id: None,
+                fallback_reason: None,
             },
         }
     }
@@ -993,6 +997,10 @@ mod tests {
                 created_at: "2026-01-01T00:00:00+00:00".into(),
                 session_id: Some("s1".into()),
                 request_id: "r".into(),
+                cursor: None,
+                baseline_cursor: None,
+                bootstrap_id: None,
+                fallback_reason: None,
             },
         };
         handle_wait_event(Some(event), &mut pending, &mut results, None).unwrap();

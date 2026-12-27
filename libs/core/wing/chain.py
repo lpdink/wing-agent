@@ -110,6 +110,8 @@ class TrackedList(Generic[T]):
             else item.model_dump(mode="json", exclude_none=True)
         )
         entry.pop("target", None)
+        for key in ("cursor", "baseline_cursor", "bootstrap_id", "fallback_reason"):
+            entry.pop(key, None)
         disk_exclude = getattr(item, "disk_exclude", None)
         if disk_exclude:
             for key in disk_exclude:

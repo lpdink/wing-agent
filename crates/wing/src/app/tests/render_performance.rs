@@ -100,6 +100,10 @@ fn render_performance() {
         created_at: "2026-01-01T00:00:00Z".into(),
         session_id: Some("test-session".into()),
         request_id: "render-benchmark".into(),
+        cursor: None,
+        baseline_cursor: None,
+        bootstrap_id: None,
+        fallback_reason: None,
     };
     let selection = std::env::var("WING_RENDER_SCENARIO").ok();
     let images = std::env::var_os("WING_RENDER_IMAGES").is_some();
