@@ -148,8 +148,9 @@ func TestColdSessionResumeKeepsCreationSettingsAndRebindsTools(t *testing.T) {
 	h.json(t, "POST", "/api/session/resume", coverageFields{"agent": agent}, "", 422)
 	h.json(t, "POST", "/api/session/resume", coverageFields{"session_id": id, "agent": []any{agent}}, "", 422)
 	h.json(t, "POST", "/api/session/resume", coverageFields{"session_id": id, "agent": bad}, "", 400)
-	// Tool validation can fail after the session has already been loaded.
-	h.post(t, "release", target)
+	if got := h.post(t, "release", target); got["released"] != true {
+		t.Fatalf("expected a loaded session after tool validation failed: %v", got)
+	}
 	if got := read("status", 404); got["error"] != "not_found" {
 		t.Fatalf("expected a cold session before applying overrides: %v", got)
 	}

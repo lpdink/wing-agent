@@ -57,7 +57,7 @@ type closedStream struct{ *httptest.ResponseRecorder }
 
 func (closedStream) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
-func TestCompressedStreamReportsDisconnectWhenFlushingBufferedPrefix(t *testing.T) {
+func TestCompressedStreamReturnsWriteErrorWhenFlushingBufferedPrefix(t *testing.T) {
 	s := New(Options{Register: func(r *Router) {
 		r.HandleFunc("GET", "/stream", func(w http.ResponseWriter, r *http.Request) {
 			if _, err := io.WriteString(w, "first line\n"); err != nil {

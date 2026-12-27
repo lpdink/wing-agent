@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -168,9 +169,10 @@ func TestRemoteRegistrationRejectsPartialSchemaBeforeDispatch(t *testing.T) {
 
 func TestListEncodingFailureResetsOnlyOlderSnapshot(t *testing.T) {
 	started, resume := make(chan struct{}), make(chan struct{})
+	signalStart := sync.OnceFunc(func() { close(started) })
 	s, server := testServer(t, Options{SessionList: listChangesFunc(func(ids []string) ([]*SessionListRow, error) {
 		if ids[0] == "bad" {
-			close(started)
+			signalStart()
 			<-resume
 			return []*SessionListRow{{ID: "bad", SortTime: math.NaN()}}, nil
 		}

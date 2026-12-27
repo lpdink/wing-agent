@@ -64,7 +64,8 @@ async def test_spill_quota_recovers_after_failed_sweep(tmp_path: Path) -> None:
     oldest.write_bytes(b"x")
     older = time.time() - 3600
     os.utime(oldest, (older, older))
-    # One byte over the logical quota. Neither survivor may be evicted at equality.
+    # wing.background.spill_retention.MAX_BYTES and Go storage.spillMaxSize are 256 MiB.
+    # The oldest byte puts us over quota. Both survivors must remain at equality.
     survivors = [directory / f"wing_truncated_{name}.txt" for name in ("a", "b")]
     for path in survivors:
         with path.open("wb") as file:
