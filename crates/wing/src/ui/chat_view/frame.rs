@@ -297,7 +297,6 @@ impl ChatView {
     }
 
     /// Text of the selected content range, taken from the last snapshot.
-    #[cfg(test)]
     ///
     /// # Precondition
     ///
@@ -317,17 +316,16 @@ pub(super) struct PendingFrame {
 }
 
 impl PendingFrame {
-    fn covers(&self, mut row: usize, pending: &[PendingMessage], heights: &[usize]) -> bool {
-        for (((id, height), pending), measured) in self.cells.iter().zip(pending).zip(heights) {
-            if id != &pending.request_id || height != measured {
-                return false;
-            }
-            if row < *height {
-                return true;
-            }
-            row -= height;
-        }
-        false
+    fn matching_rows(&self, pending: &[PendingMessage], heights: &[usize]) -> usize {
+        self.cells
+            .iter()
+            .zip(pending)
+            .zip(heights)
+            .take_while(|(((id, height), pending), measured)| {
+                id == &pending.request_id && height == *measured
+            })
+            .map(|(((_, height), _), _)| *height)
+            .sum()
     }
 
     fn capture(pending: &[PendingMessage], heights: &[usize], mut row: usize) -> Self {
@@ -383,6 +381,9 @@ impl ChatView {
         bounds: (SelectionPoint, SelectionPoint),
     ) -> Result<Option<String>, ()> {
         let retained = self.retained_selection.take().ok_or(())?;
+        if self.snapshot.is_empty() && self.frame_covers(bounds.0.row, bounds.1.row) {
+            return Ok(None);
+        }
         retained.text(std::mem::take(&mut self.snapshot), bounds)
     }
 
@@ -411,33 +412,27 @@ impl ChatView {
             .retained_selection
             .as_ref()
             .and_then(RetainedSelection::last_row);
-        let last = retained_last
+        let old_screen_last = self.geometry.scroll_offset + usize::from(previous_area.height) - 1;
+        let reused_last = retained_last
             .into_iter()
             .chain(
                 self.retained_selection
                     .as_ref()
                     .and_then(|selection| selection.drawn_end),
             )
-            .fold(last, usize::max);
+            .fold(last.min(old_screen_last), usize::max);
+        let last = last.max(reused_last);
         let committed_end = header.checked_add(self.cell_heights.total())?;
-        let pending_row = last
+        let pending_row = reused_last
             .checked_sub(committed_end)
-            .filter(|_| last < self.last_total);
+            .filter(|_| reused_last < self.last_total);
+        let mut stable_until = self.stable_pending_end(committed_end);
         if last >= self.last_total.max(1)
-            || pending_row.is_some_and(|row| {
-                !self
-                    .pending_frame
-                    .covers(row, &self.pending, &self.pending_heights)
-            })
+            || pending_row.is_some_and(|_| reused_last >= stable_until)
         {
             return None;
         }
         let mut single_frame = false;
-        let mut stable_until = if pending_row.is_some() {
-            last.checked_add(1)?
-        } else {
-            committed_end
-        };
         if let Some(index) = self.cell_heights.first_unstable_cell(self.cells.len()) {
             let changed =
                 header.checked_add(self.cell_heights.start(index.min(self.cell_heights.len())))?;
@@ -478,20 +473,26 @@ impl ChatView {
 
     pub(crate) fn finish_selection_frame(&mut self, check: SelectionFrameCheck) -> bool {
         let committed_end = self.header_lines.len() + self.cell_heights.total();
+        let pending_end = self.stable_pending_end(committed_end);
         let valid = self.geometry.area == check.area
             && check.header == self.header_lines.len()
             && check.last < self.last_total.max(1)
-            && (!check.single_frame || self.frame_covers(check.first, check.last))
+            && (!check.single_frame
+                || (check.last < committed_end && self.frame_covers(check.first, check.last)))
             && check.pending_row.is_none_or(|row| {
-                committed_end == check.committed_end
-                    && self
-                        .pending_frame
-                        .covers(row, &self.pending, &self.pending_heights)
+                committed_end == check.committed_end && row < pending_end - committed_end
             });
         if valid && let Some(retained) = &mut self.retained_selection {
-            retained.stable_until = check.stable_until;
+            retained.stable_until = check.stable_until.min(pending_end);
         }
         valid
+    }
+
+    fn stable_pending_end(&self, committed_end: usize) -> usize {
+        committed_end
+            + self
+                .pending_frame
+                .matching_rows(&self.pending, &self.pending_heights)
     }
 
     pub(crate) fn record_selection_frame(&mut self, selection_end: Option<usize>) {
@@ -520,9 +521,10 @@ impl ChatView {
             self.pending_frame = PendingFrame::default();
             return;
         };
-        if !self
-            .pending_frame
-            .covers(row, &self.pending, &self.pending_heights)
+        if row
+            >= self
+                .pending_frame
+                .matching_rows(&self.pending, &self.pending_heights)
         {
             self.pending_frame = PendingFrame::capture(&self.pending, &self.pending_heights, row);
         }

@@ -448,3 +448,208 @@ fn copies_wide_graphemes_indentation_and_interior_blank_rows_across_frames() {
     app.handle_mouse(release(stop));
     assert_copy(&mut app, &lines, 73, 88);
 }
+
+#[test]
+fn keeps_selecting_across_the_committed_and_pending_boundaries() {
+    let lines = numbered_lines(100);
+    let mut app = test_app();
+    app.clear_welcome();
+    app.chat
+        .push(ChatCell::UserMessage(lines[..60].join("\n").into()));
+    app.chat
+        .push_pending("first".into(), Submission::text(lines[60..70].join("\n")));
+    app.chat
+        .push_pending("second".into(), Submission::text(lines[70..].join("\n")));
+    let mut terminal = test_terminal(60, 16);
+    draw(&mut app, &mut terminal);
+    app.chat.scroll_up(app.chat.scroll_position() - 49);
+    draw(&mut app, &mut terminal);
+    assert_eq!(numbered_rows(&app, &terminal)[0].0, 48);
+    let band = app.chat.geometry().area;
+    let edge = (band.right() - 1, band.bottom() - 1);
+    app.handle_mouse(press((band.x, band.y)));
+    app.handle_mouse(drag(edge));
+    draw(&mut app, &mut terminal);
+    for _ in 0..25 {
+        assert!(app.tick_selection_autoscroll());
+        draw(&mut app, &mut terminal);
+        assert!(app.selection.is_press_active());
+    }
+    let endpoint = numbered_rows(&app, &terminal)
+        .into_iter()
+        .find(|&(_, y)| y == edge.1)
+        .unwrap()
+        .0;
+    app.handle_mouse(release(edge));
+    match app.drain_intents().as_slice() {
+        [AppIntent::CopyToClipboard(text)] => {
+            let expected = [
+                lines[48..60].join("\n"),
+                lines[60..70].join("\n"),
+                lines[70..=endpoint].join("\n"),
+            ]
+            .join("\n\n\n");
+            assert_eq!(text, &expected);
+        }
+        other => panic!("expected one complete copy, got {other:?}"),
+    }
+    assert!(app.toast.is_none());
+    assert_finished(&app);
+}
+
+#[test]
+fn retains_already_drawn_pending_rows_when_a_wheel_step_passes_the_focus() {
+    let lines = numbered_lines(100);
+    let mut app = test_app();
+    app.clear_welcome();
+    app.chat
+        .push_pending("queued".into(), Submission::text(lines.join("\n")));
+    let mut terminal = test_terminal(60, 16);
+    scroll_to_first(&mut app, &mut terminal, 73);
+    let band = app.chat.geometry().area;
+    app.handle_mouse(press((band.x, band.y)));
+    app.handle_mouse(drag((band.right() - 1, band.y + 1)));
+    draw(&mut app, &mut terminal);
+    app.handle_mouse(crossterm::event::MouseEvent {
+        column: band.x + 3,
+        row: band.y + 3,
+        ..wheel_down()
+    });
+    draw(&mut app, &mut terminal);
+    assert_eq!(numbered_rows(&app, &terminal)[0].0, 76);
+    let stop = (band.right() - 1, band.y + 4);
+    app.handle_mouse(drag(stop));
+    app.handle_mouse(release(stop));
+    assert_copy(&mut app, &lines, 73, 80);
+}
+
+#[test]
+fn a_streaming_cell_shrinking_into_queued_rows_cancels_before_copy() {
+    use crate::protocol::WingEvent;
+
+    let mut app = test_app();
+    app.clear_welcome();
+    app.handle_event(WingEvent::Text {
+        content: format!("[file](./{}", "fixture/".repeat(35)),
+        meta: fixture_meta(),
+    });
+    app.chat.push_pending(
+        "pending".into(),
+        Submission::text("queued text must not be copied"),
+    );
+    let mut terminal = test_terminal(60, 24);
+    draw(&mut app, &mut terminal);
+    let band = app.chat.geometry().area;
+    let start = (band.x + 2, band.y + 3);
+    let stop = (band.x + 23, start.1);
+    let before = app.chat.content_height();
+    app.handle_mouse(press(start));
+    app.handle_mouse(drag(stop));
+    draw(&mut app, &mut terminal);
+    assert!(app.selection.is_press_active());
+    app.handle_event(WingEvent::Text {
+        content: ")".into(),
+        meta: fixture_meta(),
+    });
+    draw(&mut app, &mut terminal);
+    assert!(app.chat.content_height() + 2 < before);
+    assert_cancelled(&mut app, &mut terminal, stop);
+}
+
+#[test]
+fn a_press_after_a_same_screen_stream_delta_still_copies_the_drawn_text() {
+    use crate::protocol::WingEvent;
+
+    let mut app = test_app();
+    app.clear_welcome();
+    app.handle_event(WingEvent::Text {
+        content: "stable prefix\n\nTail".into(),
+        meta: fixture_meta(),
+    });
+    let mut terminal = test_terminal(60, 16);
+    draw(&mut app, &mut terminal);
+    let band = app.chat.geometry().area;
+    app.handle_event(WingEvent::Text {
+        content: " some text".into(),
+        meta: fixture_meta(),
+    });
+    let stop = (band.right() - 1, band.y);
+    app.handle_mouse(press((band.x, band.y)));
+    app.handle_mouse(drag(stop));
+    draw(&mut app, &mut terminal);
+    app.handle_mouse(release(stop));
+    match app.drain_intents().as_slice() {
+        [AppIntent::CopyToClipboard(text)] => assert!(text.contains("stable prefix")),
+        other => panic!("expected one copy, got {other:?}"),
+    }
+    assert!(app.toast.is_none());
+    assert_finished(&app);
+}
+
+#[test]
+fn a_narrow_terminal_draws_the_incomplete_copy_notice_once() {
+    let lines = numbered_lines(100);
+    let mut app = fixture(&lines, &[]);
+    let mut terminal = test_terminal(19, 16);
+    scroll_to_first(&mut app, &mut terminal, 40);
+    let band = app.chat.geometry().area;
+    let stop = (band.right() - 1, band.bottom() - 1);
+    app.handle_mouse(press((band.x, band.y)));
+    app.chat.set_selection_budget(1, usize::MAX);
+    app.handle_mouse(drag(stop));
+    draw(&mut app, &mut terminal);
+    for _ in 0..3 {
+        assert!(app.tick_selection_autoscroll());
+        draw(&mut app, &mut terminal);
+    }
+    app.handle_mouse(release(stop));
+    let expires = app.toast.as_ref().expect("copy failure toast").deadline();
+    draw(&mut app, &mut terminal);
+    let buffer = terminal.backend().buffer();
+    assert!((0..buffer.area.height).any(|y| {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .contains("Not copied")
+    }));
+    app.handle_mouse(release(stop));
+    assert_eq!(app.toast.as_ref().unwrap().deadline(), expires);
+    assert!(app.drain_intents().is_empty());
+    assert_finished(&app);
+}
+
+#[test]
+fn a_stream_update_inside_the_archived_cell_cannot_mix_frames() {
+    use crate::protocol::WingEvent;
+
+    let lines = numbered_lines(100);
+    for redraw in [false, true] {
+        let mut app = test_app();
+        app.clear_welcome();
+        app.handle_event(WingEvent::Text {
+            content: lines.join("\n\n"),
+            meta: fixture_meta(),
+        });
+        let mut terminal = test_terminal(60, 16);
+        draw(&mut app, &mut terminal);
+        app.chat.scroll_up(40);
+        draw(&mut app, &mut terminal);
+        let band = app.chat.geometry().area;
+        let edge = (band.right() - 1, band.bottom() - 1);
+        app.handle_mouse(press((band.x, band.y)));
+        app.handle_mouse(drag(edge));
+        draw(&mut app, &mut terminal);
+        assert!(app.tick_selection_autoscroll());
+        draw(&mut app, &mut terminal);
+        assert_eq!(app.chat.retained_selection_usage().0, 1);
+        app.handle_event(WingEvent::Text {
+            content: " active tail".into(),
+            meta: fixture_meta(),
+        });
+        if redraw {
+            draw(&mut app, &mut terminal);
+        }
+        app.handle_mouse(release(edge));
+        assert_cancelled(&mut app, &mut terminal, edge);
+    }
+}

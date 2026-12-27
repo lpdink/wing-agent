@@ -394,7 +394,7 @@ impl App {
         self.chat.unfollow();
         self.chat.begin_selection_rows(point.row);
         if self
-            .chat_selection_frame_check(self.chat.geometry().area, None, false)
+            .chat_selection_frame_check(self.chat.geometry().area, None, true)
             .is_none()
         {
             self.cancel_changed_chat_selection();
@@ -489,10 +489,9 @@ impl App {
             match self.chat.take_selection_text(bounds) {
                 Ok(Some(text)) => self.push_intent(AppIntent::CopyToClipboard(text)),
                 Ok(None) => {}
-                Err(()) => self.show_toast(Toast::warning(
-                    "Selection incomplete. Nothing copied. Try selecting smaller sections.",
-                    Duration::from_secs(4),
-                )),
+                Err(()) => {
+                    self.show_selection_copy_failure("Nothing copied. Select a smaller range.")
+                }
             }
         }
         self.chat.clear_selection_rows();
@@ -518,10 +517,13 @@ impl App {
 
     fn cancel_changed_chat_selection(&mut self) {
         self.cancel_selection();
-        self.show_toast(Toast::warning(
-            "Chat layout changed. Nothing copied. Select the text again.",
-            Duration::from_secs(4),
-        ));
+        self.show_selection_copy_failure("Nothing copied. Layout changed. Select again.");
+    }
+
+    fn show_selection_copy_failure(&mut self, message: &str) {
+        self.show_toast(
+            Toast::warning(message, Duration::from_secs(4)).with_compact_text("Not copied"),
+        );
     }
 
     fn chat_selection_rows(&self, release: Option<SelectionPoint>) -> Option<(usize, usize)> {
