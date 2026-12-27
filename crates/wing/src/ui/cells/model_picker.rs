@@ -57,6 +57,10 @@
 //! the `●` current marker, `dim` all chrome — no other color is spent here, so
 //! the card holds up on the `terminal` preset too.
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::ops::Range;
+
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -100,6 +104,7 @@ const POS_WIDTH: usize = 7;
 const MARK_LEFT: &str = "‹";
 const MARK_RIGHT: &str = "›";
 const MARKER_WIDTH: usize = 1;
+const TAB_GAP: usize = 4;
 /// The card's right margin inside the cell.
 const RIGHT_MARGIN: usize = 2;
 
@@ -375,18 +380,14 @@ fn tab_strip_need(panel: &ModelPanel) -> usize {
 }
 
 /// Width of one visible window of the strip, markers included.
-fn strip_width(sources: &[ProviderModels], range: std::ops::Range<usize>) -> usize {
-    let mut widths: Vec<usize> = Vec::new();
-    if range.start > 0 {
-        widths.push(MARKER_WIDTH);
-    }
-    for group in &sources[range.clone()] {
-        widths.push(group.provider.width());
-    }
-    if range.end < sources.len() {
-        widths.push(MARKER_WIDTH);
-    }
-    widths.iter().sum::<usize>() + Strip::SEP * widths.len().saturating_sub(1)
+fn strip_width(sources: &[ProviderModels], range: Range<usize>) -> usize {
+    let markers = usize::from(range.start > 0) + usize::from(range.end < sources.len());
+    let gaps = (range.len() + markers).saturating_sub(1);
+    let names: usize = sources[range]
+        .iter()
+        .map(|group| group.provider.width())
+        .sum();
+    names + markers * MARKER_WIDTH + gaps * TAB_GAP
 }
 
 /// Width reserved for the footer's position counter: the widest `N / N` any
@@ -495,76 +496,74 @@ fn bottom_line(inner: usize, palette: &ThemePalette) -> Line<'static> {
     ])
 }
 
-/// One visible tab of the strip.
-struct Tab {
-    text: String,
-    active: bool,
+struct TabStrip<'a> {
+    range: Range<usize>,
+    left: bool,
+    right: bool,
+    gap: usize,
+    active_name: Cow<'a, str>,
+    ordinal: String,
 }
 
-/// The provider strip (windowed, clipped to `budget`) plus the active label's
-/// column range inside it. Offsets are in **plain display columns**, so the
-/// styled row and the underline row are two projections of one walk.
-struct Strip {
-    tabs: Vec<Tab>,
-    active_start: usize,
-    active_width: usize,
-}
-
-impl Strip {
-    /// Columns painted between two tabs.
-    const SEP: usize = 4;
-}
-
-/// Walk the visible providers once, keeping whatever fits `budget` and
-/// remembering where the active label sits. `‹` / `›` appear only when the
-/// strip actually scrolls (an indicator that is always there tells nothing);
-/// the trailing one is reserved for up front, so a squeezed strip still shows
-/// that more providers wait to the right.
-fn tab_segments(panel: &ModelPanel, budget: usize) -> Strip {
+fn tab_strip(panel: &ModelPanel, budget: usize) -> Option<TabStrip<'_>> {
     let sources = panel.sources();
-    let range = window_range(panel.current_page(), sources.len(), PANEL_WINDOW);
     let current = panel.current_page();
+    let name = sources.get(current)?.provider.as_str();
+    let window = window_range(current, sources.len(), PANEL_WINDOW);
+    // Keep the largest fitting slice around the active provider, with balanced neighbors.
+    let range = (window.start..=current)
+        .flat_map(|start| (current + 1..=window.end).map(move |end| start..end))
+        .filter(|range| strip_width(sources, range.clone()) <= budget)
+        .max_by_key(|range| {
+            let imbalance = (current - range.start).abs_diff(range.end - current - 1);
+            (range.len(), Reverse(imbalance), Reverse(range.start))
+        });
+    if let Some(range) = range {
+        return Some(TabStrip {
+            left: range.start > 0,
+            right: range.end < sources.len(),
+            range,
+            gap: TAB_GAP,
+            active_name: Cow::Borrowed(name),
+            ordinal: String::new(),
+        });
+    }
 
-    let mut candidates: Vec<(String, bool)> = Vec::new();
-    if range.start > 0 {
-        candidates.push((MARK_LEFT.to_string(), false));
-    }
-    for (i, group) in sources.iter().enumerate().take(range.end).skip(range.start) {
-        candidates.push((group.provider.clone(), i == current));
-    }
-    let tail_marker = range.end < sources.len();
-
-    let reserve = if tail_marker { Strip::SEP + 1 } else { 0 };
-    let mut tabs: Vec<Tab> = Vec::new();
-    let mut width = 0usize;
-    let mut active_start = 0;
-    let mut active_width = 0;
-    for (text, active) in candidates {
-        let gap = if tabs.is_empty() { 0 } else { Strip::SEP };
-        if width + gap + text.width() + reserve > budget {
-            break;
-        }
-        if active {
-            active_start = width + gap;
-            active_width = text.width();
-        }
-        width += gap + text.width();
-        tabs.push(Tab { text, active });
-    }
-    if tail_marker {
-        let gap = if tabs.is_empty() { 0 } else { Strip::SEP };
-        if width + gap < budget {
-            tabs.push(Tab {
-                text: MARK_RIGHT.to_string(),
-                active: false,
-            });
-        }
-    }
-    Strip {
-        tabs,
-        active_start,
-        active_width,
-    }
+    let clipped = name.width() > budget;
+    let ordinal = if clipped {
+        format!(" {}/{}", current + 1, sources.len())
+    } else {
+        String::new()
+    };
+    // A clipped name needs at least the ellipsis as well as the page ordinal.
+    let reserved = if clipped {
+        ordinal.len() + 1
+    } else {
+        name.width()
+    };
+    let marker_budget = budget.saturating_sub(reserved);
+    let left = current > 0 && marker_budget >= MARKER_WIDTH;
+    let right =
+        current + 1 < sources.len() && marker_budget >= (usize::from(left) + 1) * MARKER_WIDTH;
+    let markers = usize::from(left) + usize::from(right);
+    let gap = ((marker_budget - markers * MARKER_WIDTH) / markers.max(1)).min(if clipped {
+        1
+    } else {
+        TAB_GAP
+    });
+    let name_budget = budget.saturating_sub(ordinal.len() + markers * (MARKER_WIDTH + gap));
+    Some(TabStrip {
+        range: current..current + 1,
+        left,
+        right,
+        gap,
+        active_name: if clipped {
+            Cow::Owned(elide_to_display_width(name, name_budget))
+        } else {
+            Cow::Borrowed(name)
+        },
+        ordinal,
+    })
 }
 
 /// Tab strip + the `▔` underline row.
@@ -573,15 +572,34 @@ fn tab_rows(panel: &ModelPanel, inner: usize, palette: &ThemePalette) -> Vec<Lin
     let accent = Style::default()
         .fg(palette.accent)
         .add_modifier(Modifier::BOLD);
-    let strip = tab_segments(panel, inner - 2 * PAD);
-
     let mut tabs = Row::new();
-    tabs.push(" ".repeat(PAD), Style::default());
-    for (i, tab) in strip.tabs.iter().enumerate() {
-        if i > 0 {
-            tabs.push(" ".repeat(Strip::SEP), Style::default());
+    let mut underline = Row::new();
+    tabs.fill(PAD);
+    if let Some(strip) = tab_strip(panel, inner - 2 * PAD) {
+        if strip.left {
+            tabs.push(MARK_LEFT, dim);
+            tabs.fill(tabs.width + strip.gap);
         }
-        tabs.push(tab.text.clone(), if tab.active { accent } else { dim });
+        for index in strip.range.clone() {
+            if index > strip.range.start {
+                tabs.fill(tabs.width + strip.gap);
+            }
+            if index == panel.current_page() {
+                underline.fill(tabs.width);
+                tabs.push(strip.active_name.as_ref(), accent);
+                underline.push(
+                    "▔".repeat(tabs.width - underline.width),
+                    Style::default().fg(palette.accent),
+                );
+                tabs.push(strip.ordinal.as_str(), dim);
+            } else {
+                tabs.push(panel.sources()[index].provider.as_str(), dim);
+            }
+        }
+        if strip.right {
+            tabs.fill(tabs.width + strip.gap);
+            tabs.push(MARK_RIGHT, dim);
+        }
     }
     let count = count_text(panel.models().len());
     let count_width = count.width();
@@ -590,14 +608,6 @@ fn tab_rows(panel: &ModelPanel, inner: usize, palette: &ThemePalette) -> Vec<Lin
         tabs.push(count, dim);
     }
 
-    let mut underline = Row::new();
-    underline.push(" ".repeat(PAD + strip.active_start), Style::default());
-    if strip.active_width > 0 {
-        underline.push(
-            "▔".repeat(strip.active_width),
-            Style::default().fg(palette.accent),
-        );
-    }
     vec![
         tabs.finish(inner, false, palette),
         underline.finish(inner, false, palette),
@@ -1253,6 +1263,145 @@ mod tests {
             column_of(tabs, "p5"),
             "underline under the active tab: {out}"
         );
+    }
+
+    fn provider_panel(names: &[String], current: usize) -> ModelPanel {
+        let sources = names
+            .iter()
+            .enumerate()
+            .map(|(index, provider)| ProviderModels {
+                provider: provider.clone(),
+                models: if index == 6 {
+                    Vec::new()
+                } else {
+                    vec![model(
+                        &format!("id{index}"),
+                        Some("Ultra"),
+                        None,
+                        None,
+                        false,
+                    )]
+                },
+            })
+            .collect();
+        ModelPanel::new(sources, Some(&format!("id{current}")))
+    }
+
+    #[test]
+    fn the_active_window_shrinks_at_display_column_boundaries() {
+        let names: Vec<_> = (0..5).map(|index| format!("p{index}")).collect();
+        let panel = provider_panel(&names, 2);
+        for (budget, expected) in [(26, 0..5), (25, 0..4), (24, 1..4)] {
+            let strip = tab_strip(&panel, budget).unwrap();
+            assert_eq!(strip.range, expected);
+            assert_eq!(strip.left, expected.start != 0);
+            assert_eq!(strip.right, expected.end != names.len());
+        }
+    }
+
+    #[test]
+    fn the_full_name_keeps_priority_over_overflow_markers() {
+        let names = ["first".into(), "界".repeat(17), "last".into()];
+        let panel = provider_panel(&names, 1);
+        for (budget, left, right) in [(34, false, false), (35, true, false), (36, true, true)] {
+            let lines = tab_rows(&panel, budget + 2 * PAD, &palette());
+            let tabs = lines[0].to_string();
+            let underline = lines[1].to_string();
+            assert_eq!(tabs.contains(MARK_LEFT), left, "{tabs}");
+            assert_eq!(tabs.contains(MARK_RIGHT), right, "{tabs}");
+            assert_eq!(tabs.width(), budget + 2 * PAD + 2, "{tabs}");
+            assert_eq!(column_of(&tabs, &names[1]), column_of(&underline, "▔"));
+            assert_eq!(underline.matches('▔').count(), 34, "{underline}");
+        }
+    }
+
+    #[test]
+    fn bordered_cards_show_one_underlined_provider_across_widths_and_pages() {
+        let names = [
+            vec!["single".into()],
+            (0..5)
+                .map(|index| format!("endpoint-region-0{index}"))
+                .collect(),
+            (0..7)
+                .map(|index| format!("{}-{index}", "common-prefix-".repeat(10)))
+                .collect(),
+            [
+                vec!["a".repeat(100)],
+                (1..7).map(|index| format!("p{index}")).collect(),
+            ]
+            .concat(),
+            Vec::new(),
+        ];
+        for names in names {
+            for start in [0, names.len() / 2, names.len().saturating_sub(2)] {
+                let mut panel = provider_panel(&names, start);
+                for _ in 0..names.len().max(1) {
+                    let current = panel.current_page();
+                    for width in 1..=128 {
+                        let lines = model_picker_lines(&panel, width, &palette());
+                        assert!(lines.iter().all(|line| line.width() <= width as usize));
+                        if usize::from(width) < RAIL_MAX_WIDTH {
+                            assert!(!lines.iter().any(|line| line.to_string().contains('▔')));
+                            continue;
+                        }
+                        let tabs = &lines[2];
+                        let underline = lines[3].to_string();
+                        let active: Vec<_> = tabs
+                            .spans
+                            .iter()
+                            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+                            .collect();
+                        let Some(name) = names.get(current) else {
+                            assert!(active.is_empty() && !underline.contains('▔'));
+                            continue;
+                        };
+                        assert_eq!(active.len(), 1, "width {width}, page {current} {tabs}");
+                        let active = active[0].content.as_ref();
+                        let tabs = tabs.to_string();
+                        let budget = tabs.width() - 2 - 2 * PAD;
+                        if name.width() <= budget {
+                            assert_eq!(active, name, "width {width}, page {current}");
+                        } else {
+                            assert!(active.ends_with('…'), "{tabs}");
+                            assert!(
+                                tabs.contains(&format!(" {}/{}", current + 1, names.len())),
+                                "{tabs}"
+                            );
+                        }
+                        assert_eq!(column_of(&tabs, active), column_of(&underline, "▔"));
+                        assert_eq!(
+                            underline.matches('▔').count(),
+                            active.width(),
+                            "{underline}"
+                        );
+                        let visible: Vec<_> = names
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, name)| {
+                                (index == current || tabs.contains(name)).then_some(index)
+                            })
+                            .collect();
+                        if name.width() + 2 * (MARKER_WIDTH + TAB_GAP) <= budget
+                            || name.width() > budget
+                        {
+                            assert_eq!(tabs.contains(MARK_LEFT), visible[0] > 0, "{tabs}");
+                            assert_eq!(
+                                tabs.contains(MARK_RIGHT),
+                                visible.last() != Some(&(names.len() - 1)),
+                                "{tabs}"
+                            );
+                        }
+                        assert!(
+                            lines
+                                .iter()
+                                .filter(|line| line.width() > 0)
+                                .all(|line| line.width() == tabs.width())
+                        );
+                    }
+                    right(&mut panel, 1);
+                }
+            }
+        }
     }
 
     /// Every line fits the cell at every width — a wrapped border would be a
