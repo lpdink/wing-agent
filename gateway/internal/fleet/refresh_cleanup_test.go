@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -161,4 +163,45 @@ func TestRefreshDuringTunnelCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRefreshSkipsBackoffAfterLostTunnelTakesWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		s := New(ctx, quietLog)
+		defer s.Close()
+		s.sshConfig = filepath.Join(t.TempDir(), "config")
+		writeTestFile(t, s.sshConfig, "Host dev\nHostName dev.example\n")
+		retryErr := errors.New("replacement dial failed")
+		var consumed time.Time
+		s.open = func(ctx context.Context, spec hostSpec, _ time.Duration) (tunnel, error) {
+			if !consumed.IsZero() {
+				if delay := time.Since(consumed); delay != 0 {
+					t.Errorf("manual refresh delayed redial by %v", delay)
+				}
+				return nil, retryErr
+			}
+			// Model the old loop taking the refresh wakeup after Lost published offline.
+			s.mu.Lock()
+			h := s.hosts[spec.alias]
+			h.setOffline(errDisconnected.Error())
+			s.mu.Unlock()
+			select {
+			case <-h.requested:
+				consumed = time.Now()
+				return nil, errDisconnected
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		s.Reconcile(Config{Enabled: true, ProbeInterval: time.Hour, ConnectTimeout: time.Second})
+		synctest.Wait()
+		if err := s.Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if h := s.Hosts()[0]; h.Error == nil || *h.Error != retryErr.Error() {
+			t.Fatalf("refresh did not report the replacement dial: %+v", h)
+		}
+	})
 }
