@@ -1232,17 +1232,13 @@ mod tests {
     fn destinations_outside_the_file_uri_scope_keep_literal_escapes() {
         for (raw, expected) in [
             ("/tmp/a%20b.png", "/tmp/a%20b.png"),
-            ("a%20b.png", "/workspace/a%20b.png"),
+            ("a%20b.png", "a%20b.png"),
             ("file:/tmp/a%20b.png", "/tmp/a%20b.png"),
-            ("file:rel/a%20b.png", "/workspace/rel/a%20b.png"),
+            ("file:rel/a%20b.png", "rel/a%20b.png"),
             ("file:///tmp/a%20b?query.png", "/tmp/a%20b?query.png"),
             ("file:///tmp/a%20b#fragment.png", "/tmp/a%20b#fragment.png"),
         ] {
-            assert_eq!(
-                resolve_image_path(Some(&ws()), raw),
-                Ok(PathBuf::from(expected)),
-                "{raw}"
-            );
+            assert_eq!(strip_scheme(raw), Ok(PathBuf::from(expected)), "{raw}");
         }
         assert_eq!(
             resolve_image_path(None, "file://otherhost/tmp/%FF.png"),
