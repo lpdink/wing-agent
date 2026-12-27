@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
+import signal
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -21,6 +23,7 @@ from test_memory_trace import (
 )
 
 from wing_probe import DriverHttpError, Probe
+from wing_probe.env import DEFAULT_SHUTDOWN_WAIT
 
 pytestmark = pytest.mark.asyncio
 
@@ -75,6 +78,13 @@ async def test_pending_trace_checks_unsaved_suffix_before_resuming(
             item for item in anchors if item["session_id"] != "split-source"
         ]
         assert not (await _search(probe, "--tail-fake"))["items"]
+
+        # Keep the fault in place through shutdown so only the next process can replay.
+        process = probe.env.process
+        assert process is not None
+        await probe.driver_required.http.request("POST", "/api/shutdown", body={})
+        code = await asyncio.to_thread(process.wait, timeout=DEFAULT_SHUTDOWN_WAIT)
+        assert code in (0, -signal.SIGTERM)
         db.execute("DROP TRIGGER reject_tail")
     _replace(path, original)
     # Restart with a backlog larger than the discovery page and reader pool.
