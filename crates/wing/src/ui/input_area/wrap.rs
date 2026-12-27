@@ -9,12 +9,15 @@
 //! unit — the alternative, breaking inside the label, would tear apart the one
 //! thing the chip has to say).
 
-use unicode_width::UnicodeWidthChar;
+use std::convert::Infallible;
+use std::ops::{ControlFlow, Range};
 
-use super::model;
-use super::model::Chips;
-use super::model::Line;
-use super::model::Segment;
+use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::Span;
+
+use super::helpers::char_to_byte;
+use super::model::{Chips, Line, Segment};
 
 /// A visual row — one screen line produced by wrapping a logical line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,96 +38,92 @@ pub struct VisualRow {
 pub fn build_visual_rows(lines: &[Line], chips: &Chips, available_width: usize) -> Vec<VisualRow> {
     let mut result = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        if available_width == 0 {
-            // Zero-width: emit as single visual row.
-            let flat = model::flat(line, chips);
-            let w: usize = flat.chars().map(|c| c.width().unwrap_or(0)).sum();
-            result.push(VisualRow {
-                logical_line: i,
-                char_start: 0,
-                char_end: flat.chars().count(),
-                display_width: w,
-            });
-            continue;
-        }
         wrap_line(line, chips, i, available_width, &mut result);
     }
     result
 }
 
-/// Wrap a single logical line into visual rows.
+/// Visit the display units in a range whose edges are already display unit boundaries.
+/// Each text segment is a separate Ratatui span. Chips are single units even if clipped.
+fn visit_units<B>(
+    line: &[Segment],
+    chips: &Chips,
+    range: Range<usize>,
+    mut visit: impl FnMut(Range<usize>, usize, bool) -> ControlFlow<B>,
+) -> ControlFlow<B, usize> {
+    let mut segment_start = 0;
+    for segment in line {
+        if segment_start >= range.end {
+            break;
+        }
+        let label = chips.segment_label(segment);
+        let segment_end = segment_start + label.chars().count();
+        let start = range.start.max(segment_start);
+        let end = range.end.min(segment_end);
+        if start < end {
+            if matches!(segment, Segment::Text(_)) {
+                let from = char_to_byte(label, start - segment_start);
+                let to = if end == segment_end {
+                    label.len()
+                } else {
+                    char_to_byte(label, end - segment_start)
+                };
+                let mut col = start;
+                // Ratatui omits controls. Count them separately so model indices still include them.
+                for part in label[from..to].split_inclusive(char::is_control) {
+                    let span = Span::raw(part);
+                    for grapheme in span.styled_graphemes(Style::default()) {
+                        let next = col + grapheme.symbol.chars().count();
+                        visit(col..next, grapheme.symbol.cell_width().into(), false)?;
+                        col = next;
+                    }
+                    col += usize::from(part.ends_with(char::is_control));
+                }
+            } else {
+                let span = Span::raw(label);
+                let width = span
+                    .styled_graphemes(Style::default())
+                    .map(|g| usize::from(g.symbol.cell_width()))
+                    .sum();
+                visit(segment_start..segment_end, width, true)?;
+            }
+        }
+        segment_start = segment_end;
+    }
+    ControlFlow::Continue(segment_start.min(range.end))
+}
+
 fn wrap_line(
     line: &[Segment],
     chips: &Chips,
-    logical_idx: usize,
+    logical_line: usize,
     max_width: usize,
     out: &mut Vec<VisualRow>,
 ) {
-    let flat = model::flat(line, chips);
-    let chars: Vec<char> = flat.chars().collect();
-    if chars.is_empty() {
-        out.push(VisualRow {
-            logical_line: logical_idx,
-            char_start: 0,
-            char_end: 0,
-            display_width: 0,
-        });
-        return;
-    }
-
-    let chips = model::chip_spans(line, chips);
-    let mut next_chip = 0;
     let mut char_start = 0;
-    let mut row_width = 0;
-    let mut i = 0;
-
-    while i < chars.len() {
-        // A chip is atomic: it never breaks, the row breaks before it.
-        if let Some((span, _)) = chips.get(next_chip).filter(|(span, _)| span.start == i) {
-            let width: usize = chars[span.start..span.end]
-                .iter()
-                .map(|c| c.width().unwrap_or(0))
-                .sum();
-            if row_width > 0 && row_width + width > max_width {
+    let mut display_width = 0;
+    let ControlFlow::Continue(char_end) =
+        visit_units::<Infallible>(line, chips, 0..usize::MAX, |chars, width, _| {
+            // Even an over-wide unit gets a row; zero columns keep the line unwrapped.
+            if max_width > 0 && display_width > 0 && width > 0 && display_width + width > max_width
+            {
                 out.push(VisualRow {
-                    logical_line: logical_idx,
+                    logical_line,
                     char_start,
-                    char_end: i,
-                    display_width: row_width,
+                    char_end: chars.start,
+                    display_width,
                 });
-                char_start = i;
-                row_width = 0;
-                continue;
+                char_start = chars.start;
+                display_width = 0;
             }
-            row_width += width;
-            i = span.end;
-            next_chip += 1;
-            continue;
-        }
-
-        let cw = chars[i].width().unwrap_or(0);
-
-        // If this character would exceed the width, close the current visual row.
-        if row_width + cw > max_width && i > char_start {
-            out.push(VisualRow {
-                logical_line: logical_idx,
-                char_start,
-                char_end: i,
-                display_width: row_width,
-            });
-            char_start = i;
-            row_width = 0;
-        }
-
-        row_width += cw;
-        i += 1;
-    }
-
+            display_width += width;
+            ControlFlow::Continue(())
+        });
     out.push(VisualRow {
-        logical_line: logical_idx,
+        logical_line,
         char_start,
-        char_end: chars.len(),
-        display_width: row_width,
+        char_end,
+        display_width,
     });
 }
 
@@ -153,58 +152,81 @@ pub fn logical_to_visual(vis_rows: &[VisualRow], log_row: usize, log_col: usize)
     (best_vis_row, best_vis_col)
 }
 
-/// Char index (absolute within `line`) for a *display column* inside `vr`.
-///
-/// This is the pointer-facing inverse of [`char_display_offset`]: the column is
-/// measured from the row's first cell (`0` is the row's first character), which
-/// is exactly what a mouse column gives after subtracting the area origin and
-/// the text area's inset.
-///
-/// The result is the insertion point **at or before** the character whose cells
-/// cover `display_col` — a char index has no half-cell precision, so landing on
-/// a wide character (either cell) resolves to before it. A column past the
-/// row's text resolves to the row's end (`char_end`), which is also the next
-/// visual row's start when the logical line soft-wrapped there.
-///
-/// This is the *character* rule; the composer adds the chip rule on top of it
-/// (`model::column_point`), which turns a column on a chip into the whole chip.
-pub fn display_col_to_char(line: &str, vr: &VisualRow, display_col: usize) -> usize {
-    let mut acc = 0usize;
-    for (index, ch) in line
-        .chars()
-        .enumerate()
-        .skip(vr.char_start)
-        .take(vr.char_end.saturating_sub(vr.char_start))
-    {
-        let width = ch.width().unwrap_or(0);
-        if display_col < acc + width {
-            return index;
-        }
-        acc += width;
+/// The whole display unit under a column, using absolute char indices in the line.
+/// Padding and the hidden part of an over-wide row have no hit.
+pub(super) fn unit_at_column(
+    line: &[Segment],
+    chips: &Chips,
+    row: &VisualRow,
+    display_col: usize,
+    visible_cols: usize,
+) -> Option<Range<usize>> {
+    if display_col >= visible_cols {
+        return None;
     }
-    vr.char_end
+    let mut col = 0;
+    let hit = visit_units(
+        line,
+        chips,
+        row.char_start..row.char_end,
+        |chars, width, chip| {
+            col += width;
+            if display_col < col {
+                // A clipped chip still draws its leading cells, but a partial grapheme is omitted.
+                ControlFlow::Break((chip || col <= visible_cols).then_some(chars))
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    hit.break_value().flatten()
 }
 
-/// Display column of `char_col` (absolute char index within `line`) inside
-/// `vr`, measured from the row's first cell.
-///
-/// The inverse of [`display_col_to_char`], used to turn a selected char range
-/// back into the cell span the highlight has to paint. Values outside the row's
-/// char range clamp to its ends.
-pub fn char_display_offset(line: &str, vr: &VisualRow, char_col: usize) -> usize {
-    let char_end = char_col.min(vr.char_end);
-    let char_start = vr.char_start.min(char_end);
-    line.chars()
-        .skip(char_start)
-        .take(char_end - char_start)
-        .map(|ch| ch.width().unwrap_or(0))
-        .sum()
+/// Display column for an absolute char index. An index inside a unit sits at its leading edge.
+pub(super) fn char_display_offset(
+    line: &[Segment],
+    chips: &Chips,
+    row: &VisualRow,
+    char_col: usize,
+) -> usize {
+    if char_col >= row.char_end {
+        return row.display_width;
+    }
+    let mut col = 0;
+    let _ = visit_units(
+        line,
+        chips,
+        row.char_start..row.char_end,
+        |chars, width, _| {
+            if chars.end > char_col {
+                return ControlFlow::Break(());
+            }
+            col += width;
+            ControlFlow::Continue(())
+        },
+    );
+    col
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::input_area::model::Chips;
+    use crate::ui::input_area::model;
+
+    fn display_col_to_char(text: &str, row: &VisualRow, col: usize) -> usize {
+        unit_at_column(
+            &model::text_line(text),
+            &Chips::default(),
+            row,
+            col,
+            usize::MAX,
+        )
+        .map_or(row.char_end, |unit| unit.start)
+    }
+
+    fn char_offset(text: &str, row: &VisualRow, col: usize) -> usize {
+        char_display_offset(&model::text_line(text), &Chips::default(), row, col)
+    }
 
     fn lines(texts: &[&str]) -> Vec<Line> {
         texts.iter().map(|s| model::text_line(s)).collect()
@@ -273,6 +295,35 @@ mod tests {
         assert_eq!(vis[0].display_width, 4);
         assert_eq!(vis[1].char_start, 2);
         assert_eq!(vis[1].char_end, 4); // "世界" = 4 display width
+    }
+
+    #[test]
+    fn graphemes_keep_flat_offsets_at_zero_and_one_column() {
+        let lines = lines(&["\u{200b}\t⚠️Z", "e\u{301}"]);
+        let chips = Chips::default();
+        let zero = build_visual_rows(&lines, &chips, 0);
+        assert_eq!(zero.len(), 2);
+        assert_eq!(
+            (zero[0].char_start, zero[0].char_end, zero[0].display_width),
+            (0, 5, 3)
+        );
+        assert_eq!((zero[1].char_end, zero[1].display_width), (2, 1));
+        assert_eq!(unit_at_column(&lines[0], &chips, &zero[0], 0, 0), None);
+        assert_eq!(
+            unit_at_column(&lines[0], &chips, &zero[0], 0, 3),
+            Some(2..4)
+        );
+
+        let one = build_visual_rows(&lines, &chips, 1);
+        assert_eq!(one.len(), 3);
+        assert_eq!(
+            (one[0].char_start, one[0].char_end, one[0].display_width),
+            (0, 4, 2)
+        );
+        assert_eq!(unit_at_column(&lines[0], &chips, &one[0], 0, 1), None);
+        assert_eq!(unit_at_column(&lines[0], &chips, &one[1], 0, 1), Some(4..5));
+        assert_eq!(one[2].logical_line, 1);
+        assert_eq!(unit_at_column(&lines[1], &chips, &one[2], 0, 1), Some(0..2));
     }
 
     #[test]
@@ -473,14 +524,16 @@ mod tests {
         assert_eq!(display_col_to_char("", &vis[0], 0), 0);
         assert_eq!(display_col_to_char("", &vis[0], 5), 0);
 
-        // A chip row maps its cells to the chip's characters (the composer
-        // turns that into the whole chip — see `model::column_point`).
+        // Every drawn cell of a chip points to the whole chip.
         let chips = chips(4, 1);
         let chip = chip(&chips, 1);
         let ls: Vec<Line> = vec![vec![model::Segment::Paste(1)]];
         let vis = build_visual_rows(&ls, &chips, 40);
         assert_eq!(vis.len(), 1);
-        assert_eq!(display_col_to_char(chip, &vis[0], 3), 3);
+        assert_eq!(
+            unit_at_column(&ls[0], &chips, &vis[0], 3, 40),
+            Some(0..chip.chars().count())
+        );
     }
 
     #[test]
@@ -490,14 +543,14 @@ mod tests {
         let vis = build_visual_rows(&ls, &Chips::default(), 6);
         assert_eq!(vis.len(), 2);
         assert_eq!(vis[0].char_end, 3);
-        assert_eq!(char_display_offset("你好a好你", &vis[0], 0), 0);
-        assert_eq!(char_display_offset("你好a好你", &vis[0], 1), 2);
-        assert_eq!(char_display_offset("你好a好你", &vis[0], 2), 4);
-        assert_eq!(char_display_offset("你好a好你", &vis[0], 3), 5, "row end");
-        assert_eq!(char_display_offset("你好a好你", &vis[0], 99), 5, "clamped");
-        assert_eq!(char_display_offset("你好a好你", &vis[1], 3), 0);
-        assert_eq!(char_display_offset("你好a好你", &vis[1], 4), 2);
-        assert_eq!(char_display_offset("你好a好你", &vis[1], 5), 4);
+        assert_eq!(char_offset("你好a好你", &vis[0], 0), 0);
+        assert_eq!(char_offset("你好a好你", &vis[0], 1), 2);
+        assert_eq!(char_offset("你好a好你", &vis[0], 2), 4);
+        assert_eq!(char_offset("你好a好你", &vis[0], 3), 5, "row end");
+        assert_eq!(char_offset("你好a好你", &vis[0], 99), 5, "clamped");
+        assert_eq!(char_offset("你好a好你", &vis[1], 3), 0);
+        assert_eq!(char_offset("你好a好你", &vis[1], 4), 2);
+        assert_eq!(char_offset("你好a好你", &vis[1], 5), 4);
     }
 
     #[test]
@@ -506,7 +559,7 @@ mod tests {
         let vis = build_visual_rows(&ls, &Chips::default(), 6);
         for (index, vr) in vis.iter().enumerate() {
             for char_col in vr.char_start..vr.char_end {
-                let display = char_display_offset("你好a好你", vr, char_col);
+                let display = char_offset("你好a好你", vr, char_col);
                 assert_eq!(
                     display_col_to_char("你好a好你", &vis[index], display),
                     char_col,

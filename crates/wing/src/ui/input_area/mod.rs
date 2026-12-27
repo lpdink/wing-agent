@@ -15,7 +15,6 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use ratatui::layout::Rect;
-use unicode_width::UnicodeWidthChar;
 
 use chrome::Chrome;
 use model::Chips;
@@ -459,10 +458,8 @@ impl InputArea {
     /// the widget rendered with ([`Self::chrome`]), so the wrapping matches the
     /// screen exactly.
     ///
-    /// The mapping is char-granular: a pointer on a wide character resolves to
-    /// the position *before* it ([`wrap::display_col_to_char`]), and one on a
-    /// paste chip to the position before the whole chip
-    /// ([`model::column_point`]) — the same unit-snapping the hit test reports.
+    /// A pointer on any cell of a grapheme or chip resolves to its leading
+    /// edge, like the hit test ([`model::column_point`]).
     pub fn set_cursor_from_visual(&mut self, chrome: Chrome, vis_row: usize, vis_col: u16) {
         let text_width = chrome.text_width as usize;
         let vis_rows = wrap::build_visual_rows(&self.lines, &self.chips, text_width.max(1));
@@ -502,15 +499,13 @@ impl InputArea {
         (vis_row, vis_col): (usize, usize),
     ) -> (u16, u16) {
         let chrome = Chrome::of(area);
-        // Compute display width of the visual column portion.
-        let line = model::flat(&self.lines[self.cursor_row], &self.chips);
         let vr = &vis_rows[vis_row.min(vis_rows.len() - 1)];
-        let col_display: usize = line
-            .chars()
-            .skip(vr.char_start)
-            .take(vis_col)
-            .map(|c| c.width().unwrap_or(0))
-            .sum();
+        let col_display = wrap::char_display_offset(
+            &self.lines[vr.logical_line],
+            &self.chips,
+            vr,
+            vr.char_start + vis_col,
+        );
 
         // The cursor lives in the text area: right of the frame's chrome and inside it — a draft cell can never land
         // on a border. The one column past the text (the card's right padding) is allowed: a cursor at the end of a
@@ -1551,6 +1546,22 @@ mod tests {
         let mut input = InputArea::new("");
         input.set_text("abcdefghijklmno"); // 15 chars → 2 visual rows
         assert_eq!(input.height(16), 2 + chrome::BORDER_ROWS);
+    }
+
+    #[test]
+    fn a_character_cursor_inside_a_grapheme_draws_at_its_leading_edge() {
+        let mut input = InputArea::new("");
+        let area = Rect::new(0, 0, 30, 3);
+        let text_x = Chrome::of(area).text_x;
+        input.set_text("Ae\u{301}");
+        input.move_left();
+        assert_eq!(input.cursor_col, 2);
+        assert_eq!(input.cursor_screen_pos(&area).0, text_x + 1);
+        input.move_right();
+        assert_eq!(input.cursor_col, 3);
+        assert_eq!(input.cursor_screen_pos(&area).0, text_x + 2);
+        input.handle_key(key(KeyCode::Backspace), Chrome::of(area));
+        assert_eq!(input.text(), "Ae");
     }
 
     // ── Click-to-place-cursor mapping ──────────────────────

@@ -49,9 +49,9 @@ impl InputArea {
             return desired;
         }
         let (vis_row, _) = wrap::logical_to_visual(vis_rows, self.cursor_row, self.cursor_col);
-        let flat = model::flat(&self.lines[self.cursor_row], &self.chips);
         wrap::char_display_offset(
-            &flat,
+            &self.lines[self.cursor_row],
+            &self.chips,
             &vis_rows[vis_row.min(vis_rows.len() - 1)],
             self.cursor_col,
         )

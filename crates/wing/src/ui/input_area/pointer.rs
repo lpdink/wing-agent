@@ -168,7 +168,7 @@ pub(crate) fn paint_selection_with_rows(
         if row.logical_line < start.row || row.logical_line > end.row {
             continue;
         }
-        let line = model::flat(&input.lines[row.logical_line], &input.chips);
+        let line = &input.lines[row.logical_line];
         // The selected char range, intersected with this visual row.
         let from = if row.logical_line == start.row {
             (start.col as usize).max(row.char_start)
@@ -186,11 +186,11 @@ pub(crate) fn paint_selection_with_rows(
         let from_x = area
             .x
             .saturating_add(chrome.text_x)
-            .saturating_add(wrap::char_display_offset(&line, row, from) as u16);
+            .saturating_add(wrap::char_display_offset(line, &input.chips, row, from) as u16);
         let to_x = area
             .x
             .saturating_add(chrome.text_x)
-            .saturating_add(wrap::char_display_offset(&line, row, to) as u16);
+            .saturating_add(wrap::char_display_offset(line, &input.chips, row, to) as u16);
         for x in from_x..to_x.min(area.right().saturating_sub(u16::from(chrome.card))) {
             buf[(x, screen_row)].set_style(Style::default().add_modifier(Modifier::REVERSED));
         }
@@ -463,6 +463,34 @@ mod tests {
         paint_selection(&mut buf, &input, area, &selection);
         assert!(reversed_columns(&buf, TEXT_Y).is_empty());
         assert_eq!(reversed_columns(&buf, TEXT_Y + 1), vec![4, 5]);
+    }
+
+    #[test]
+    fn forward_drag_includes_each_grapheme_and_all_its_cells() {
+        for (symbol, width) in [("e\u{301}", 1), ("⚠️", 2), ("👩‍💻", 2)] {
+            let mut input = InputArea::new("");
+            input.set_text(&format!("A{symbol}Z"));
+            let area = composer_area(24, 1);
+            for col in TEXT_X + 1..TEXT_X + 1 + width {
+                let mut buf = render(&mut input, area);
+                let mut selection = Selection::default();
+                selection.begin(point(&input, area, TEXT_X, TEXT_Y).unwrap());
+                let endpoint = hit(&input, area, col, TEXT_Y).unwrap();
+                assert_eq!(endpoint.point, SelectionPoint::composer(0, 1));
+                assert_eq!(
+                    endpoint.focus,
+                    SelectionPoint::composer(0, 1 + symbol.chars().count() as u16)
+                );
+                selection.drag_to(endpoint.focus);
+                let bounds = selection.bounds_in(SelectionRegion::Composer).unwrap();
+                assert_eq!(selected_text(&input, bounds), Some(format!("A{symbol}")));
+                paint_selection(&mut buf, &input, area, &selection);
+                assert_eq!(
+                    reversed_columns(&buf, TEXT_Y),
+                    (TEXT_X..TEXT_X + 1 + width).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]
