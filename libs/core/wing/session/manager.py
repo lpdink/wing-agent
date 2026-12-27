@@ -139,6 +139,32 @@ def _warn_alias(requested: str, resolved: str) -> None:
     )
 
 
+def _validate_override(override: AgentOverride) -> None:
+    validate_override_utf8(override)
+    if override.tools is not None:
+        validate_tool_refs(override.tools)
+    if override.model_id is not None:
+        get_config().require_model(override.model_id)
+
+
+def _validate_tag_merge(existing: Iterable[str] | None, *, add: Iterable[str]) -> None:
+    """按实际合并规则校验，不修改会话或写盘。"""
+    apply_tag_ops(existing, add=add)
+
+
+def _load_metadata_for_tag_merge(
+    store: SessionStore, session_id: str
+) -> SessionMetadata | None:
+    for _ in range(2):
+        metadata = store.load_metadata(session_id)
+        if metadata is not None and metadata.model_fields_set:
+            return metadata
+    # 仅有历史、合法空对象和读失败都可能走到这里。文件存储的摘要读取会传出持续的 I/O 错误，
+    # 且任何带标签的会话都有摘要。不能把读失败当成空标签集写回。
+    summary = store.read_summary(session_id)
+    return summary.metadata if summary is not None else None
+
+
 def _session_epoch(
     session_id: str, last_interaction: str | None, created_at: datetime | None = None
 ) -> float | None:
@@ -403,11 +429,7 @@ class SessionManager:
         # `apply_agent_override`（认领之后）才 raise 会留下一个空会话目录。
         initial_tags = apply_tag_ops([], add=tags or ())
         if agent_override is not None:
-            validate_override_utf8(agent_override)
-            if agent_override.tools is not None:
-                validate_tool_refs(agent_override.tools)
-            if agent_override.model_id is not None:
-                get_config().require_model(agent_override.model_id)
+            _validate_override(agent_override)
         if workspace is not None:
             require_utf8(workspace, field="workspace")
 
@@ -637,10 +659,16 @@ class SessionManager:
         agent_override: AgentOverride | None,
         tags: Iterable[str] | None = None,
     ) -> Session:
+        """恢复已定位的会话，在应用覆盖之前校验收养时的标签合并。
+
+        冷会话构造时可能对齐模型记录并写盘，先按存储中的标签拦截超限。
+        构造会独立读取元数据，覆盖和注册前还要按实际会话再校验一次。
+        无标签恢复沿用普通读取，读失败时模板和工作目录仍可能回落到默认值。
+        """
         existing = self._sessions.get(resolved)
         if existing is not None:
             if tags:
-                apply_tag_ops(existing.tags, add=tags)
+                _validate_tag_merge(existing.tags, add=tags)
             # 已在内存的早退路径同样要应用覆盖——否则"刚被逐出的会话 resume
             # 时覆盖生效、未逐出的会话覆盖丢失"会成为一个静默分叉。
             if agent_override is not None:
@@ -648,12 +676,20 @@ class SessionManager:
             return existing
 
         started = time.perf_counter()
-        metadata = store.load_metadata(resolved)
         if tags:
-            # 首读失败可能降级为缺失或空记录。构造时可能对齐模型记录，先用可读的标签拒绝超限。
-            if metadata is None or not metadata.model_fields_set:
-                metadata = store.load_metadata(resolved)
-            apply_tag_ops(metadata.tags if metadata is not None else None, add=tags)
+            try:
+                metadata = _load_metadata_for_tag_merge(store, resolved)
+            except OSError:
+                # 保留原有请求错误的优先级，读取失败不能掩盖非法标签或覆盖。
+                _validate_tag_merge(None, add=tags)
+                if agent_override is not None:
+                    _validate_override(agent_override)
+                raise
+            _validate_tag_merge(
+                metadata.tags if metadata is not None else None, add=tags
+            )
+        else:
+            metadata = store.load_metadata(resolved)
 
         # metadata 是模板的唯一来源：template_name > 默认
         tpl = self._template_or_default(
@@ -676,9 +712,8 @@ class SessionManager:
             workspace=metadata.workspace if metadata is not None else None,
         )
         try:
-            # 构造时独立加载元数据。覆盖和注册前以实际参与合并的会话为准。
             if tags:
-                apply_tag_ops(session.tags, add=tags)
+                _validate_tag_merge(session.tags, add=tags)
             if agent_override is not None:
                 session.apply_resume_override(agent_override)
         except BaseException:
@@ -704,7 +739,7 @@ class SessionManager:
         语义 = :meth:`resume_session` + 覆盖子集 + tags 并入：
         - 模板 / workspace 来自 metadata（"创建"参数对既有会话无意义）；
         - `agent_override` 走 resume 子集（model_id/effort/tools）；
-        - `tags` 按 add 语义并入（幂等；非法标签在此 ValueError，零写盘）；
+        - `tags` 由 `_resume_resolved` 在覆盖前校验，覆盖成功后按 add 语义幂等并入；
         - `title` / `parent_session_id` 被忽略并记 warning（名字 / 血缘都是创建时
           写一次的事实；改名走 `wing update --title`）；
         - **不触发 `before_session_start`**：session id 未变，这是"恢复既有
