@@ -33,6 +33,7 @@ func TestSummaryRevalidatesBatchAfterReadingFirstRow(t *testing.T) {
 				defer close(done)
 				rows, err = store.ReadSummaries(ctx, nil)
 			}()
+			waitForPublicationOnCleanup(t, done)
 			awaitSummaryLock(t, ctx, store, "last")
 			path := pathIn(store.root, "last")
 			if change == "root" {
@@ -130,14 +131,19 @@ func TestMediaRemovedBeforeWriteMustPassContentCheckAgain(t *testing.T) {
 	store.layout.RLock()
 	unlock := sync.OnceFunc(store.lockCanonical(id))
 	defer unlock()
-	done := make(chan error, 1)
-	go func() { done <- store.WriteMedia(id, key, []byte("wrong")) }()
+	done := make(chan struct{})
+	var writeErr error
+	go func() {
+		defer close(done)
+		writeErr = store.WriteMedia(id, key, []byte("wrong"))
+	}()
+	waitForPublicationOnCleanup(t, done)
 	awaitSummaryLock(t, ctx, store, id)
 	must(t, os.Remove(path))
 	unlock()
 	select {
-	case err := <-done:
-		if err == nil {
+	case <-done:
+		if writeErr == nil {
 			t.Fatal("installed unverified replacement")
 		}
 	case <-ctx.Done():
