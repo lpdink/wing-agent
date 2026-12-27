@@ -1649,6 +1649,10 @@ mod gateway_lifecycle {
 
     impl DaemonFixture {
         fn new(tag: &str) -> Self {
+            Self::with_listener(tag).0
+        }
+
+        fn with_listener(tag: &str) -> (Self, std::net::TcpListener) {
             let home = scratch_home("wing-control-plane", tag);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port().to_string();
@@ -1664,7 +1668,7 @@ mod gateway_lifecycle {
             )
             .unwrap();
             std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Self { home, port }
+            (Self { home, port }, listener)
         }
 
         fn configure(&self, command: &mut tokio::process::Command) {
@@ -1953,10 +1957,8 @@ fi
 
     #[tokio::test]
     async fn autostart_times_out_before_spawning_on_an_unresponsive_endpoint() {
-        let daemon = DaemonFixture::new("daemon-stalled-discovery");
-        let _listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", daemon.port))
-            .await
-            .unwrap();
+        // Keep the configured socket listening without ever answering discovery.
+        let (daemon, _listener) = DaemonFixture::with_listener("daemon-stalled-discovery");
         let reply = daemon.invoke_with_start_budget(&["ps", "--json"]).await;
         assert!(
             !reply.status.success() && reply.stdout.is_empty(),
