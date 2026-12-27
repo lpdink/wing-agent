@@ -1,10 +1,14 @@
+use chrono::{Days, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::layout::Position;
 use serde_json::json;
 use tokio::time::Instant;
 use wing_api_client::models::{SessionInfo, SessionListDelta, SessionListRow, SessionListSnapshot};
 
 use super::support::*;
+use crate::app::images::Images;
 use crate::app::mouse::PointerOwner;
 use crate::app::{App, AppIntent, MouseOutcome};
 use crate::config::{AppConfig, SidebarSide};
@@ -248,6 +252,218 @@ fn wheel_routing_and_press_identity_survive_refreshes() {
     app.set_connected(false);
     assert_eq!(click(&mut app, at), MouseOutcome::Ignored);
     assert!(app.drain_intents().is_empty());
+}
+
+const SIDEBAR_IDS: [&str; 8] = [
+    "session-A",
+    "session-B",
+    "session-C",
+    "session-D",
+    "session-E",
+    "session-F",
+    "session-G",
+    "session-H",
+];
+
+fn sidebar_draft(side: SidebarSide) -> App {
+    let mut config = AppConfig::default();
+    config.layout.session_sidebar.default_open = true;
+    config.layout.session_sidebar.side = side;
+    let mut app = App::with_images(None, config, None, Images::disabled());
+    app.set_connected(true);
+    app.clear_welcome();
+    app.input.set_text("keep this draft");
+    app
+}
+
+fn grouped_sessions(boundaries: u8) -> Vec<SessionInfo> {
+    let today = Local::now().date_naive();
+    let mut group = 0;
+    SIDEBAR_IDS
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            if index > 0 && boundaries & (1 << (index - 1)) != 0 {
+                group += 1;
+            }
+            let date = today - Days::new([0, 1, 2, 20][group]);
+            row(id, None, "idle", &format!("{date}T12:00:{:02}", 59 - index))
+        })
+        .collect()
+}
+
+fn sidebar_wheel(app: &mut App, down: bool) -> MouseOutcome {
+    let area = app.session_sidebar.frame.area;
+    let mut event = if down { wheel_down() } else { wheel_up() };
+    event.column = area.x + 5;
+    event.row = area.y + 2;
+    app.handle_mouse(event)
+}
+
+fn draw_sidebar_page(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Vec<String> {
+    draw(app, terminal);
+    let frame = &app.session_sidebar.frame;
+    let column = frame.area.x + 5;
+    let mut ids = Vec::new();
+    for y in frame.area.y..frame.area.bottom() {
+        if let Some((id, RowAction::Open)) = frame.hit(Position::new(column, y))
+            && ids.last().is_none_or(|previous| previous != id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    let text = frame_text(terminal.backend().buffer());
+    for id in &ids {
+        assert!(
+            text.contains(id),
+            "hit for {id} lacked a visible title: {text}"
+        );
+    }
+    ids
+}
+
+#[test]
+fn sidebar_wheel_covers_320_grouped_layouts_in_each_direction() {
+    for height in [8, 9, 10, 11, 14] {
+        for boundaries in (0_u8..128).filter(|mask| mask.count_ones() <= 3) {
+            let context = format!("height={height}, boundaries={boundaries:07b}");
+            let mut app = sidebar_draft(SidebarSide::Left);
+            let mut terminal = test_terminal(104, height);
+            feed(&mut app, grouped_sessions(boundaries));
+            let mut page = draw_sidebar_page(&mut app, &mut terminal);
+            for down in [true, false] {
+                let mut seen = [false; SIDEBAR_IDS.len()];
+                for _ in 0..SIDEBAR_IDS.len() {
+                    let first = SIDEBAR_IDS.iter().position(|id| *id == page[0]).unwrap();
+                    let end = first + page.len();
+                    assert_eq!(page, SIDEBAR_IDS[first..end], "{context}");
+                    assert!(
+                        frame_text(terminal.backend().buffer()).contains(&format!(
+                            "{}–{end}/{}",
+                            first + 1,
+                            SIDEBAR_IDS.len()
+                        )),
+                        "{context}"
+                    );
+                    seen[first..end].fill(true);
+                    let at_edge = if down {
+                        end == SIDEBAR_IDS.len()
+                    } else {
+                        first == 0
+                    };
+                    let outcome = sidebar_wheel(&mut app, down);
+                    let next = draw_sidebar_page(&mut app, &mut terminal);
+                    if at_edge {
+                        assert_eq!(outcome, MouseOutcome::Ignored, "{context}");
+                        assert_eq!(next, page, "{context}");
+                        break;
+                    }
+                    assert_eq!(outcome, MouseOutcome::Immediate, "{context}");
+                    let next_first = SIDEBAR_IDS.iter().position(|id| *id == next[0]).unwrap();
+                    let step = if down {
+                        next_first.saturating_sub(first)
+                    } else {
+                        first.saturating_sub(next_first)
+                    };
+                    assert!(
+                        (1..=3).contains(&step),
+                        "{context}, down={down}, {page:?} → {next:?}"
+                    );
+                    page = next;
+                }
+                assert_eq!(seen, [true; SIDEBAR_IDS.len()], "{context}, down={down}");
+            }
+            assert!(app.drain_intents().is_empty());
+        }
+    }
+}
+
+#[test]
+fn sidebar_wheel_makes_skipped_sessions_clickable_on_both_sides() {
+    for side in [SidebarSide::Left, SidebarSide::Right] {
+        for (target, second_line, scrolls) in [("session-C", 0, 1), ("session-F", 1, 2)] {
+            let mut app = sidebar_draft(side);
+            app.chat
+                .push(ChatCell::AssistantMessage("history\n".repeat(80)));
+            let mut terminal = test_terminal(104, 8);
+            feed(&mut app, grouped_sessions(0));
+            assert_eq!(draw_sidebar_page(&mut app, &mut terminal), SIDEBAR_IDS[..2]);
+            let chat = app.chat.scroll_position();
+            for _ in 0..scrolls {
+                assert_eq!(sidebar_wheel(&mut app, true), MouseOutcome::Immediate);
+                draw(&mut app, &mut terminal);
+            }
+            assert_eq!(app.chat.scroll_position(), chat);
+            assert_eq!(app.input.text(), "keep this draft");
+            assert!(app.session_id().is_none());
+            assert!(app.drain_intents().is_empty());
+            let frame = &app.session_sidebar.frame;
+            let group_label = (frame.area.x + 5, frame.area.y + 1);
+            assert_eq!(frame.hit(Position::new(group_label.0, group_label.1)), None);
+            assert_eq!(click(&mut app, group_label), MouseOutcome::Ignored);
+            let (x, y) = visible_hit(&app, target, RowAction::Open).unwrap();
+            assert_eq!(
+                click(&mut app, (x, y + second_line)),
+                MouseOutcome::Immediate
+            );
+            assert!(matches!(app.drain_intents().as_slice(),
+                [AppIntent::ResumeSession { session_id }] if session_id == target));
+        }
+    }
+}
+
+#[test]
+fn sidebar_wheel_uses_the_new_offset_before_the_next_frame() {
+    let mut app = sidebar_draft(SidebarSide::Right);
+    let mut terminal = test_terminal(104, 9);
+    feed(&mut app, grouped_sessions(0b10));
+    assert_eq!(draw_sidebar_page(&mut app, &mut terminal), SIDEBAR_IDS[..2]);
+    for _ in 0..2 {
+        assert_eq!(sidebar_wheel(&mut app, true), MouseOutcome::Immediate);
+    }
+    assert_eq!(draw_sidebar_page(&mut app, &mut terminal), SIDEBAR_IDS[5..]);
+    for _ in 0..2 {
+        assert_eq!(sidebar_wheel(&mut app, false), MouseOutcome::Immediate);
+    }
+    assert_eq!(draw_sidebar_page(&mut app, &mut terminal), SIDEBAR_IDS[..2]);
+}
+
+#[test]
+fn sidebar_wheel_handles_short_lists_expanded_rows_and_resize() {
+    let mut app = sidebar_draft(SidebarSide::Left);
+    let mut short = test_terminal(104, 8);
+    assert!(draw_sidebar_page(&mut app, &mut short).is_empty());
+    for down in [true, false] {
+        assert_eq!(sidebar_wheel(&mut app, down), MouseOutcome::Ignored);
+    }
+    let mut sessions = grouped_sessions(0);
+    feed(&mut app, sessions[..1].to_vec());
+    assert_eq!(draw_sidebar_page(&mut app, &mut short), SIDEBAR_IDS[..1]);
+    for down in [true, false] {
+        assert_eq!(sidebar_wheel(&mut app, down), MouseOutcome::Ignored);
+    }
+
+    sessions[2].parent_session_id = Some(SIDEBAR_IDS[1].into());
+    feed(&mut app, sessions);
+    assert_eq!(draw_sidebar_page(&mut app, &mut short), SIDEBAR_IDS[..2]);
+    let disclosure = visible_hit(&app, SIDEBAR_IDS[1], RowAction::ToggleChildren).unwrap();
+    assert_eq!(click(&mut app, disclosure), MouseOutcome::Immediate);
+    draw(&mut app, &mut short);
+    for start in [2, 4, 6] {
+        assert_eq!(sidebar_wheel(&mut app, true), MouseOutcome::Immediate);
+        assert_eq!(
+            draw_sidebar_page(&mut app, &mut short),
+            SIDEBAR_IDS[start..start + 2]
+        );
+    }
+    let mut tall = test_terminal(104, 14);
+    assert_eq!(draw_sidebar_page(&mut app, &mut tall), SIDEBAR_IDS[3..]);
+    assert_eq!(sidebar_wheel(&mut app, false), MouseOutcome::Immediate);
+    assert_eq!(draw_sidebar_page(&mut app, &mut tall), SIDEBAR_IDS[..5]);
+    let mut hidden = test_terminal(104, 7);
+    assert!(draw_sidebar_page(&mut app, &mut hidden).is_empty());
+    assert!(app.session_sidebar.frame.area.is_empty());
+    assert_eq!(draw_sidebar_page(&mut app, &mut short), SIDEBAR_IDS[..2]);
 }
 
 #[test]

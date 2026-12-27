@@ -28,7 +28,7 @@ use crate::ui::toast::Toast;
 const MIN_MAIN_WIDTH: u16 = 64;
 const MIN_TERMINAL_WIDTH: u16 = MIN_MAIN_WIDTH + SessionSidebarConfig::MIN_WIDTH;
 const MIN_HEIGHT: u16 = 8;
-const WHEEL_SCROLL_SESSIONS: isize = 3;
+const WHEEL_SCROLL_SESSIONS: usize = 3;
 fn split(area: Rect, open: bool, side: SidebarSide, preferred_width: u16) -> (Rect, Option<Rect>) {
     if !open || session_sidebar_too_small(area) {
         return (area, None);
@@ -505,13 +505,17 @@ impl SessionSidebar {
 
     pub fn scroll(&mut self, down: bool) -> MouseOutcome {
         let previous = self.offset;
-        let step = if down {
-            WHEEL_SCROLL_SESSIONS
+        let area = self.frame.area;
+        let (before, after) = self.rows.split_at(previous);
+        self.offset = if down {
+            let page = after.iter().take(WHEEL_SCROLL_SESSIONS);
+            previous + ui::fitting_rows(area, page.map(|row| row.group))
         } else {
-            -WHEEL_SCROLL_SESSIONS
+            // Counting groups in reverse preserves the height of the preceding page.
+            let page = before.iter().rev().take(WHEEL_SCROLL_SESSIONS);
+            previous - ui::fitting_rows(area, page.map(|row| row.group))
         };
-        self.offset = self.offset.saturating_add_signed(step);
-        self.clamp_offset(self.frame.area);
+        self.clamp_offset(area);
         if previous != self.offset {
             MouseOutcome::Immediate
         } else {
