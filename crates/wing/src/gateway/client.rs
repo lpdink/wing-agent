@@ -520,6 +520,13 @@ impl RequestSender {
         self.close_reason.get().is_none() && !self.tx.is_closed()
     }
 
+    /// Wait for connection shutdown without taking events from the reader.
+    pub(crate) async fn closed(&self) {
+        if self.is_open() {
+            self.tx.closed().await;
+        }
+    }
+
     /// 发送一条用户消息（语义见 [`GatewayClient::send_message`]）。
     pub async fn send_message(
         &self,

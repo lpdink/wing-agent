@@ -5,6 +5,7 @@
 // stderr 承载诊断（`wing error: …` / session_id 提示）；stdout 已被 stdio 协议占用。
 #![allow(clippy::print_stderr)]
 
+mod first_prompt;
 pub mod ndjson;
 pub mod renderer;
 pub mod stdin_handler;
@@ -787,42 +788,49 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         }));
     }
 
-    // Resolve prompt: CLI arg > stdin (stream-json) > error.
-    let prompt = if !args.prompt.is_empty() {
-        args.prompt.clone()
-    } else if let Some(pump) = pump.as_mut() {
-        // 这里的错误 = stdin 在首条 `user` 之前关闭（见 `wait_prompt` 语义：
-        // 通道关闭且没有缓冲消息），无需再 finish。
-        pump.wait_prompt().await?
-    } else {
-        anyhow::bail!("no prompt provided");
-    };
-
-    // Send prompt（首轮）。常驻模式下空文本 prompt 不发：后端对空 content 不起轮（`run_turn` 直接 return、
-    // 不发任何终态帧），发了就等于挂在这里等一个永不发生的终态。跳过它，后续消息照常成轮；一次性路径不变。
-    let prompt_sent = if resident && prompt.is_empty() {
-        tracing::warn!("empty prompt in resident mode: skipping the initial send");
-        false
-    } else {
-        // agent shell 里声明发送方（与 `wing run` 同一条规则：精确 ID、
-        // 单行闸门拒绝的值省略并告警）；人类 shell 没有这个环境变量，origin 缺席。
-        if let Err(e) = http
-            .send_message(
-                &session_id,
-                &prompt,
-                args.tool_call_id.clone(),
-                crate::cmd::common::plan_attribution(crate::cmd::common::session_id_from_env()),
+    let from_stdin = args.prompt.is_empty();
+    let connection = gateway.request_sender();
+    let disconnected = || first_prompt::disconnect_error(gateway.close_reason());
+    let initial_send = async {
+        let prompt = if !from_stdin {
+            args.prompt
+        } else if let Some(pump) = pump.as_mut() {
+            first_prompt::wait(
+                pump.wait_prompt(),
+                connection.closed(),
+                || connection.is_open(),
+                disconnected,
             )
+            .await?
+        } else {
+            anyhow::bail!("no prompt provided");
+        };
+
+        // Empty resident messages do not start a turn, so there would be no terminal event.
+        if resident && prompt.is_empty() {
+            tracing::warn!("empty prompt in resident mode: skipping the initial send");
+            return Ok(false);
+        }
+
+        let origin =
+            crate::cmd::common::plan_attribution(crate::cmd::common::session_id_from_env());
+        let send = || http.send_message(&session_id, &prompt, args.tool_call_id, origin);
+        // Check again at the HTTP boundary, before starting the request.
+        first_prompt::while_connected(|| !from_stdin || connection.is_open(), disconnected, send)?
             .await
-        {
-            // 收尾纪律：还没进事件循环就退出——先把 pump 收干净，别把半收尾的
-            // 任务 detach 到运行时回收。
+            .map_err(|e| anyhow::anyhow!("Failed to send message: {e}"))?;
+        Ok(true)
+    }
+    .await;
+
+    let prompt_sent = match initial_send {
+        Ok(sent) => sent,
+        Err(error) => {
             if let Some(pump) = pump.take() {
                 pump.finish().await;
             }
-            return Err(anyhow::anyhow!("Failed to send message: {e}"));
+            return Err(error);
         }
-        true
     };
 
     if resident {
