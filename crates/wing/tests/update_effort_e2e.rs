@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 #[allow(dead_code)]
@@ -11,10 +12,11 @@ use tokio::net::TcpStream;
 mod e2e;
 
 use e2e::{
-    RUN_TIMEOUT, read_request, request_target, send_json_with_status, start_fake_gateway,
-    wing_command,
+    RUN_TIMEOUT, read_head, read_request, request_target, send_json_with_status,
+    start_fake_gateway, wing_command,
 };
 
+const ACCEPT_FENCE: &str = "/test/accept-fence";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const INVALID: [&str; 6] = ["", " ", "hihg", "turbo", "HIGH", "high "];
 const MODES: [Mode; 4] = [
@@ -106,6 +108,12 @@ async fn serve(mut stream: TcpStream, session: Arc<Mutex<Session>>) {
     while let Some((head, body)) = read_request(&mut stream, &mut buffer).await {
         let method = head.split_whitespace().next().unwrap();
         let path = request_target(&head);
+        if path == ACCEPT_FENCE {
+            send_json_with_status(&mut stream, "200 OK", "{}")
+                .await
+                .unwrap();
+            return;
+        }
         let (status, reply) = {
             let mut session = session.lock().unwrap();
             let reply = match (method, path) {
@@ -157,13 +165,14 @@ async fn serve(mut stream: TcpStream, session: Arc<Mutex<Session>>) {
 
 struct Gateway {
     home: PathBuf,
+    port: u16,
     session: Arc<Mutex<Session>>,
 }
 
 impl Gateway {
     async fn start(tag: &str) -> Self {
         let session = Arc::new(Mutex::new(Session::new(true)));
-        let (home, _) = start_fake_gateway(
+        let (home, port) = start_fake_gateway(
             "wing-update-effort",
             tag,
             session.clone(),
@@ -173,7 +182,34 @@ impl Gateway {
             },
         )
         .await;
-        Self { home, session }
+        Self {
+            home,
+            port,
+            session,
+        }
+    }
+
+    async fn assert_no_cli_traffic(&self, args: &[&str]) {
+        // A response on this connection means the listener accepted earlier queued connections.
+        let head = tokio::time::timeout(RUN_TIMEOUT, async {
+            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+            let request = format!("GET {ACCEPT_FENCE} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            read_head(&mut stream, &mut Vec::new()).await.unwrap()
+        })
+        .await
+        .expect("accept fence timed out");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        let session = self.session.lock().unwrap();
+        assert_eq!(
+            session.connections, 1,
+            "{args:?}: only the test fence may connect"
+        );
+        assert!(
+            session.requests.is_empty(),
+            "{args:?}: {:?}",
+            session.requests
+        );
     }
 
     fn reset(&self, loaded: bool) {
@@ -224,13 +260,8 @@ async fn invalid_effort_rejects_the_whole_update_before_network_io() {
             let args = mode.args(Some(value), &joined);
             let (code, stdout, stderr) = run(&args, &gateway.home).await;
             assert_invalid(&args, code, &stdout, &stderr);
+            gateway.assert_no_cli_traffic(&args).await;
             let session = gateway.session.lock().unwrap();
-            assert_eq!(session.connections, 0, "{args:?}");
-            assert!(
-                session.requests.is_empty(),
-                "{args:?}: {:?}",
-                session.requests
-            );
             assert_eq!(session.loaded, mode.loaded, "{args:?}");
             assert_eq!(session.updates, 0, "{args:?}");
             assert_eq!(session.fields, original_fields(), "{args:?}");
@@ -342,7 +373,9 @@ async fn help_empty_update_and_template_note_keep_their_contracts() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("no update fields given"), "{stderr}");
-    assert_eq!(gateway.session.lock().unwrap().connections, 0);
+    gateway
+        .assert_no_cli_traffic(&["update --help", "update s1"])
+        .await;
 
     let (code, stdout, stderr) = run(
         &["update", "s1", "--agent", "demo", "--json"],
