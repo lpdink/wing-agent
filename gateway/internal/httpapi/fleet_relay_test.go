@@ -46,33 +46,44 @@ read -r status < "$HOME/ready"
 	if err := os.WriteFile(filepath.Join(root, "ssh"), []byte(ssh), 0700); err != nil {
 		t.Fatal(err)
 	}
-	fifo := func(name string) *os.File {
-		path := filepath.Join(root, name)
-		if err := syscall.Mkfifo(path, 0600); err != nil {
-			t.Fatal(err)
-		}
-		f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { f.Close() })
-		return f
+	address := filepath.Join(root, "address")
+	readyPath := filepath.Join(root, "ready")
+	if err := syscall.Mkfifo(readyPath, 0600); err != nil {
+		t.Fatal(err)
 	}
-	address, ready := fifo("address"), fifo("ready")
+	ready, err := os.OpenFile(readyPath, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ready.Close() })
 	supervisor := fleet.New(t.Context(), slog.Default())
 	t.Cleanup(supervisor.Close)
 	supervisor.Reconcile(fleet.Config{Enabled: true, RemotePort: 4321, ProbeInterval: time.Hour, ConnectTimeout: 5 * time.Second,
 		Hosts: map[string]fleet.HostConfig{"dev": {APIKey: "remote"}}})
-	if err := address.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	// Darwin FIFOs do not support read deadlines. Consume each complete address
+	// before acknowledging it, so a bind retry cannot reuse the previous port.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
 	var listener net.Listener
 	for listener == nil {
-		var addr string
-		if _, err := fmt.Fscanln(address, &addr); err != nil {
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for fake SSH forward address")
+		case <-ticker.C:
+		}
+		data, err := os.ReadFile(address)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
-		var err error
+		addr, complete := strings.CutSuffix(string(data), "\n")
+		if !complete {
+			continue
+		}
+		if err := os.Remove(address); err != nil {
+			t.Fatal(err)
+		}
 		listener, err = net.Listen("tcp4", addr)
 		if errors.Is(err, syscall.EADDRINUSE) {
 			if _, err := fmt.Fprintln(ready, "busy"); err != nil {

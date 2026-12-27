@@ -71,6 +71,13 @@ async def _browser_access(client: httpx.AsyncClient, ws_url: str) -> None:
     preflight = await client.send(request)
     assert preflight.status_code == 200
     assert preflight.headers.get_list("access-control-allow-origin") == [_ORIGIN]
+    allowed = preflight.headers.get_list(
+        "access-control-allow-headers", split_commas=True
+    )
+    assert {"authorization", "x-client-id"} <= {name.lower() for name in allowed}
+    assert "GET" in preflight.headers.get_list(
+        "access-control-allow-methods", split_commas=True
+    )
     response = await client.get(path, headers={"Origin": _ORIGIN})
     assert response.status_code == 200, response.text
     assert response.headers.get_list("access-control-allow-origin") == [_ORIGIN]
@@ -198,9 +205,11 @@ async def test_fleet_truncated_download_only_retires_its_own_tunnel(
         httpx.AsyncClient(trust_env=False) as direct,
     ):
         health = (await direct.get(remote.gateway_url + "/api/health")).json()
-        broken = True
+        broken = False
 
         async def report(_request: web.Request) -> web.Response:
+            if broken:
+                return web.Response(status=503)
             return web.json_response(health)
 
         async def download(request: web.Request) -> web.StreamResponse:
@@ -270,6 +279,8 @@ async def test_fleet_truncated_download_only_retires_its_own_tunnel(
                         1011,
                         "Upstream connection lost",
                     )
+                # Keep retries unhealthy until the offline snapshot has been observed.
+                broken = True
                 path = "/m/unstable/download"
                 async with client.stream("GET", path) as response:
                     assert response.status_code == 200

@@ -94,15 +94,37 @@ func TestSharedRefreshDuringBackoff(t *testing.T) {
 			!strings.Contains(logs.String(), "still unreachable") {
 			t.Fatalf("persistent timeouts not reported: %+v, %s", h, logs.String())
 		}
+		canceled := make(chan error, 1)
 		results := make(chan error, 2)
 		caller, abandon := context.WithCancel(parent)
-		go func() { results <- s.Refresh(caller) }()
-		go func() { results <- s.Refresh(t.Context()) }()
+		go func() { canceled <- s.Refresh(caller) }()
+		for range 2 {
+			go func() { results <- s.Refresh(t.Context()) }()
+		}
 		synctest.Wait()
 		abandon()
 		synctest.Wait()
-		if len(results) != 1 || !errors.Is(<-results, context.Canceled) || attempts != failureStreak+2 {
+		if len(canceled) != 1 || !errors.Is(<-canceled, context.Canceled) {
+			t.Fatal("abandoned refresh did not return cancellation")
+		}
+		if len(results) != 0 || attempts != failureStreak+2 {
 			t.Fatalf("refreshes did not share an immediate retry: %d attempts", attempts)
+		}
+		fail <- struct{}{}
+		synctest.Wait()
+		if len(results) != 2 || attempts != failureStreak+2 {
+			t.Fatalf("shared retry completed %d waiters after %d attempts", len(results), attempts)
+		}
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatalf("unaffected refresh failed: %v", err)
+			}
+		}
+
+		go func() { results <- s.Refresh(t.Context()) }()
+		synctest.Wait()
+		if len(results) != 0 || attempts != failureStreak+3 {
+			t.Fatal("next refresh did not wait for a new dial")
 		}
 		stop()
 		synctest.Wait()
