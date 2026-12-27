@@ -92,11 +92,11 @@ async def test_cancel_one_of_two_unconfirmed_timers_before_restart(
                 break
             await asyncio.sleep(0.05)
     before, after = target.watch.events("user_message_accepted")
-    assert [m["content"] for m in messages if m["role"] == "user"] == [
-        before.data["content"],
-        after.data["content"],
-        after.data["content"],
-    ]
+    # Known limitation (#497): lost fire accounting leaves the uncanceled timer due again on restart.
+    expected = [before.data["content"], after.data["content"], after.data["content"]]
+    assert [m["content"] for m in messages if m["role"] == "user"] == expected
+    assert probe.requests.count(TARGET) == 3
+    assert probe.last_request(TARGET).context().texts("user") == expected
 
 
 @pytest.mark.probe_env(models=[TARGET, CHILD, ROOT])

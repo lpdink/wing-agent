@@ -201,7 +201,8 @@ async def test_done_passes_a_damaged_cold_source_without_reloading_it(
     reports = (await _link(child, parent, times=2))["wake"]
     assert (await leaf.release())["released"] is True
 
-    # Simulate an incomplete restore with only a torn history append marker.
+    # This leaf has no history. Without metadata, Python sees a missing session and ignores the marker.
+    # Go reads the torn append witness during lookup and delivers despite the quiescence error.
     metadata = leaf.session_dir / "metadata.json"
     saved = metadata.rename(metadata.with_suffix(".saved"))
     marker = leaf.session_dir / ".wing-history-append"
@@ -214,6 +215,7 @@ async def test_done_passes_a_damaged_cold_source_without_reloading_it(
         marker.unlink()
         saved.rename(metadata)
 
+    assert (await leaf.release())["released"] is False
     await child.chat("report again")
     assert (await parent.watch.expect("turn_result")).data["result"] == "confirmed"
     rows = await _settled(probe, reports["id"])

@@ -114,12 +114,9 @@ async def test_broken_parent_separates_replay_but_fork_recovers_the_suffix(
         assert replay["events"][0]["dropped_request_ids"] == ["queued"]
         assert replay["events"][0]["created_at"] == "2026-01-05T01:02:03Z"
         assert "turn_result" not in replay["messages"][1]
-    estimate = sum(
-        int(len(f"Message({role} content={body!r})") * 0.3)
-        for role, body in [("user", text), ("assistant", "partial"), ("user", "again")]
-    )
     stats = (await http.get_session_info(sid))["context_stats"]
-    assert stats["total_tokens"] == estimate
+    # Python TokenCounter.estimate_message scores each Message.__repr__ in replay order.
+    assert stats["total_tokens"] == 16 + 10 + 8
     fork = await http.fork_session(sid, "draft")
     assert fork["draft"] == "again"
     child = await probe.driver_required.attach(fork["session_id"])
@@ -131,7 +128,8 @@ async def test_broken_parent_separates_replay_but_fork_recovers_the_suffix(
     old, kept, _, stop, late = child.history.records
     assert old["content"] == "detached" and "parent_uuid" not in kept
     assert kept["usage_boundary_uuid"] == late["uuid"]
-    assert sync["events"][0]["uuid"] == stop["uuid"] != "stop"
+    assert stop["uuid"] != "stop"
+    assert sync["events"][0]["uuid"] == stop["uuid"]
     assert (await child.chat(fork["draft"])).data["result"] == "fresh reply"
     assert [m.content for m in probe.last_request(DEFAULT).context().messages] == [
         "[wing] comes from wing session: worker\\xad\\U000e0001\n\n" + text,
@@ -170,9 +168,8 @@ async def test_rewind_restores_flat_call_facts_without_promoting_invalid_records
     assert [r["content"] for r in child.history.records] == ["inspect", "draft"]
     messages = (await child.watch.expect("sync_session")).data["messages"]
     assert messages[0]["tool_calls"] == [call]
-    expected = f"Message(user content='inspect' tool_calls=[Read({json.dumps(call['arguments'])})])"
-    score = int(len(expected) * 0.3) + int(len("Message(user content='draft')") * 0.3)
-    assert (await child.info())["context_stats"]["total_tokens"] == score
+    # Python TokenCounter.estimate_message includes the escaped Read arguments in Message.__repr__.
+    assert (await child.info())["context_stats"]["total_tokens"] == 29 + 8
     assert (await child.rewind(messages[1]["uuid"]))["draft"] == "draft"
     (restored,) = (await child.watch.expect("sync_session")).data["messages"]
     assert restored["uuid"] != messages[0]["uuid"]
