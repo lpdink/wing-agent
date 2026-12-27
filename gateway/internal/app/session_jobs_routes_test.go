@@ -100,10 +100,14 @@ func TestSessionSweepRecoversWhenTheLockedVolumeReturns(t *testing.T) {
 	watcher := h.socket(t, "pin")
 	h.subscribe(t, watcher, pinned)
 	cold := h.create(t, "eligible", coverageFields{})
-	metricsTestConfig(t, path, fmt.Sprintf(config, true))
-	if got := h.json(t, "POST", "/api/system/reload", coverageFields{}, "", 200); got["ok"] != true {
-		t.Fatal(got)
+	reloadEviction := func(enabled bool) {
+		t.Helper()
+		metricsTestConfig(t, path, fmt.Sprintf(config, enabled))
+		if got := h.json(t, "POST", "/api/system/reload", coverageFields{}, "", 200); got["ok"] != true {
+			t.Fatal(got)
+		}
 	}
+	reloadEviction(true)
 	waitFor("idle eviction after reload", func() bool {
 		return strings.Contains(string(h.request(t, "GET", "/metrics", nil, "", "", 200)), `wing_sessions_evicted_total{reason="idle"} 1`+"\n")
 	})
@@ -113,6 +117,16 @@ func TestSessionSweepRecoversWhenTheLockedVolumeReturns(t *testing.T) {
 	if got := h.json(t, "GET", "/api/session/status?session_id="+cold, nil, "", 404); got["error"] != "not_found" {
 		t.Fatal(got)
 	}
+	// A sweep that read the old configuration must finish before hydration and attachment.
+	reloadEviction(false)
+	lastSweep := func() string {
+		return backgroundSuccessSample(string(h.request(t, "GET", "/metrics", nil, "", "", 200)))
+	}
+	before := lastSweep()
+	waitFor("eviction sweep completion after disabling eviction", func() bool {
+		after := lastSweep()
+		return after != "" && after != before
+	})
 	if frame := h.subscribe(t, watcher, cold); frame["session_id"] != cold {
 		t.Fatal(frame)
 	}
