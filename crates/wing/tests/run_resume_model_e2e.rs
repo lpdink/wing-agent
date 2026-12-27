@@ -5,7 +5,7 @@
 mod e2e;
 
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -73,7 +73,7 @@ impl Reply {
     }
 }
 
-async fn run(args: &[&str], home: &Path) -> Output {
+async fn run(args: &[&str], home: &Path, stderr: Option<Stdio>) -> Output {
     let mut command = e2e::wing_command(args, home);
     command
         .env_clear()
@@ -81,6 +81,12 @@ async fn run(args: &[&str], home: &Path) -> Output {
         .env("WING_HOME", home)
         .env("WING_GATEWAY_CMD", home.join("disabled-gateway-autostart"))
         .current_dir(home);
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
+    if let Some(stderr) = stderr {
+        command.stderr(stderr);
+    }
     let child = command.spawn().unwrap();
     tokio::time::timeout(e2e::RUN_TIMEOUT, child.wait_with_output())
         .await
@@ -89,6 +95,15 @@ async fn run(args: &[&str], home: &Path) -> Output {
 }
 
 async fn dispatch(tag: &str, args: &[&str], reply: Reply) -> (Output, Vec<Request>) {
+    dispatch_with_stderr(tag, args, reply, None).await
+}
+
+async fn dispatch_with_stderr(
+    tag: &str,
+    args: &[&str],
+    reply: Reply,
+    stderr: Option<Stdio>,
+) -> (Output, Vec<Request>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let (home, _) = e2e::start_fake_gateway(
         "wing-run-resume-model",
@@ -117,7 +132,7 @@ async fn dispatch(tag: &str, args: &[&str], reply: Reply) -> (Output, Vec<Reques
     )
     .await;
     let home = TestHome(home);
-    let output = run(args, &home.0).await;
+    let output = run(args, &home.0, stderr).await;
     let requests = std::mem::take(&mut *requests.lock().unwrap());
     (output, requests)
 }
@@ -167,7 +182,7 @@ fn assert_ignored(stderr: &str) {
 
 fn assert_info_unavailable(stderr: &str) {
     assert_eq!(stderr.matches(ACCEPTED).count(), 1, "{stderr}");
-    assert!(stderr.contains("wing info s1"), "{stderr}");
+    assert!(stderr.contains("wing info <sid>"), "{stderr}");
 }
 
 #[tokio::test]
@@ -312,14 +327,37 @@ async fn resume_and_send_errors_do_not_report_acceptance() {
         assert!(output.stdout.is_empty(), "{output:?}");
         let stderr = std::str::from_utf8(&output.stderr).unwrap();
         assert!(stderr.contains("wing run error:"), "{stderr}");
+        assert_ignored(stderr);
         assert!(!stderr.contains(ACCEPTED), "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_succeeds_when_stderr_is_closed() {
+    for (tag, model_flag) in [
+        ("closed-stderr-with-model", &["-m", "unused-id"][..]),
+        ("closed-stderr-without-model", &[][..]),
+    ] {
+        let mut args = vec!["run", "-r", "s1", "-p", "ping", "--json"];
+        args.extend_from_slice(model_flag);
+        let (output, requests) = dispatch_with_stderr(
+            tag,
+            &args,
+            Reply::InfoUnavailable,
+            Some(e2e::closed_stdout()),
+        )
+        .await;
+        let (stdout, _) = receipt(&output);
+        assert_resumed(&requests);
+        assert_model(&serde_json::from_str(stdout).unwrap(), "", None);
     }
 }
 
 #[tokio::test]
 async fn run_help_documents_model_override_scope() {
     let home = TestHome(e2e::scratch_home("wing-run-resume-model", "help"));
-    let output = run(&["run", "--help"], &home.0).await;
+    let output = run(&["run", "--help"], &home.0, None).await;
     let (stdout, _) = receipt(&output);
     let model_help = stdout.split_once("--model <MODEL>").unwrap().1;
     let (model_help, _) = model_help.split_once("--agent <AGENT>").unwrap();

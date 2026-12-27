@@ -69,6 +69,8 @@ use wing_api_client::ApiClientError;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::{AgentOverride, CreateSessionRequest, WakeCreateRequest};
 
+use crate::util::sigpipe;
+
 use super::args::RunArgs;
 use super::common;
 use super::wake;
@@ -206,6 +208,13 @@ fn ignored_on_resume_warnings(agent: Option<&str>, title: Option<&str>) -> Vec<&
     warnings
 }
 
+fn warn_resume(message: &str) {
+    // Diagnostics must not interrupt dispatch or a successful receipt when stderr closes.
+    sigpipe::ignore();
+    let _ = writeln!(std::io::stderr(), "wing run warning: {message}");
+    sigpipe::restore_default();
+}
+
 /// Entry point for `wing run`.
 pub async fn run(args: RunArgs, json: bool) -> ExitCode {
     match run_inner(args).await {
@@ -246,10 +255,9 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             }
             submitted_model_id = None;
             if args.model.is_some() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "wing run warning: --model is ignored on resume \
-                         (switch models before sending with `wing update <sid> --model <id>`)"
+                warn_resume(
+                    "--model is ignored on resume \
+                         (switch models before sending with `wing update <sid> --model <id>`)",
                 );
             }
             // 恢复失败（含"已归档"）走统一的会话错误文案：`wing run -r <归档 id>`
@@ -392,10 +400,9 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             Err(e) => {
                 tracing::warn!("Failed to get session info: {e}");
                 if resume_info_unavailable {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "wing run warning: prompt was accepted, but session details are unavailable \
-                         (check with `wing info {session_id}`)"
+                    warn_resume(
+                        "prompt was accepted, but session details are unavailable \
+                         (use the receipt's session ID with `wing info <sid>`)",
                     );
                 }
                 (
