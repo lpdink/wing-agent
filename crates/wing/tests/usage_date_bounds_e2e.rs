@@ -48,6 +48,7 @@ impl Gateway {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = wing_command(args, &self.home);
+        // Keep gateway discovery away from the caller's settings and auto-start binaries.
         command
             .env_clear()
             .env("HOME", &self.home)
@@ -120,14 +121,20 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     }
 }
 
-async fn assert_rejected(gateway: &Gateway, mode: &[&str], field: &str, raw: &str) {
+async fn assert_rejected(
+    gateway: &Gateway,
+    mode: &[&str],
+    field: &str,
+    raw: &str,
+    deadline: Duration,
+) {
     let mut args = vec!["usage"];
     args.extend_from_slice(mode);
     if field == "--until" {
         args.extend(["--since", "all"]);
     }
     args.extend([field, raw]);
-    let output = gateway.run(&args, Duration::from_secs(2)).await;
+    let output = gateway.run(&args, deadline).await;
     let requests = gateway.take_requests();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(requests.is_empty(), "{args:?} contacted {requests:?}");
@@ -160,18 +167,25 @@ async fn invalid_dates_exit_before_any_gateway_requests() {
         "2026-02-29",
     ] {
         for field in ["--since", "--until"] {
-            assert_rejected(&gateway, &["--json"], field, raw).await;
+            assert_rejected(&gateway, &["--json"], field, raw, RUN_TIMEOUT).await;
         }
     }
-    assert_rejected(&gateway, &["--json", "--watch"], "--since", "3000y").await;
+    assert_rejected(
+        &gateway,
+        &["--json", "--watch"],
+        "--since",
+        "3000y",
+        Duration::from_secs(2),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn invalid_dates_also_gate_text_dashboard_and_model_detail() {
     let gateway = Gateway::start("text", false).await;
     for mode in [&[][..], &["--by", "model"][..]] {
-        assert_rejected(&gateway, mode, "--since", "106751991168d").await;
-        assert_rejected(&gateway, mode, "--until", "0000-01-01").await;
+        assert_rejected(&gateway, mode, "--since", "106751991168d", RUN_TIMEOUT).await;
+        assert_rejected(&gateway, mode, "--until", "0000-01-01", RUN_TIMEOUT).await;
     }
 }
 

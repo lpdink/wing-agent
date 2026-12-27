@@ -27,7 +27,6 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Datelike;
 use chrono::Days;
 use chrono::Local;
 use chrono::NaiveDate;
@@ -432,12 +431,15 @@ enum When {
     Day(NaiveDate),
 }
 
+// The gateway's _parse_day in libs/core/wing/metrics/report.py uses Python datetime.
+const GATEWAY_MIN_DATE: NaiveDate = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+const GATEWAY_MAX_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+
 /// 人类写法 → 网关日期。时长写法相对**本地今天**往回减（`7d` = 今天往前 7 天）。
 fn parse_when(raw: &str, today: NaiveDate, field: &str) -> Result<When> {
     let text = raw.trim();
     let lower = text.to_ascii_lowercase();
     let days_before_today = |days| today.checked_sub_days(Days::new(days));
-    let date_range = "0001-01-01 to 9999-12-31";
     let day = match lower.as_str() {
         "" => anyhow::bail!("--{field} needs a value: {WHEN_FORMS}"),
         "all" => return Ok(When::All),
@@ -448,15 +450,17 @@ fn parse_when(raw: &str, today: NaiveDate, field: &str) -> Result<When> {
             Err(_) => match parse_span(&lower) {
                 Some(days) => u64::try_from(days).ok().and_then(days_before_today),
                 None => anyhow::bail!(
-                    "invalid --{field}: {raw:?} (expect {WHEN_FORMS} with dates in {date_range})"
+                    "invalid --{field}: {raw:?} (expect {WHEN_FORMS} with dates in {GATEWAY_MIN_DATE} to {GATEWAY_MAX_DATE})"
                 ),
             },
         },
     };
     let day = day
-        .filter(|day| (1..=9999).contains(&day.year()))
+        .filter(|day| (GATEWAY_MIN_DATE..=GATEWAY_MAX_DATE).contains(day))
         .ok_or_else(|| {
-            anyhow::anyhow!("invalid --{field}: {raw:?} (date must be in {date_range})")
+            anyhow::anyhow!(
+                "invalid --{field}: {raw:?} (date must be in {GATEWAY_MIN_DATE} to {GATEWAY_MAX_DATE})"
+            )
         })?;
     Ok(When::Day(day))
 }
@@ -1354,11 +1358,12 @@ mod tests {
             };
             for (field, bounds) in [("since", since), ("until", until)] {
                 let error = Plan::resolve_at(&bounds, anchor).unwrap_err().to_string();
-                assert!(
-                    error.starts_with(&format!("invalid --{field}: {raw:?}")),
-                    "{error}"
+                assert_eq!(
+                    error,
+                    format!(
+                        "invalid --{field}: {raw:?} (date must be in 0001-01-01 to 9999-12-31)"
+                    )
                 );
-                assert!(error.contains("0001-01-01 to 9999-12-31"), "{error}");
             }
         }
     }
