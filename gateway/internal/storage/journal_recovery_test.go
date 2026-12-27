@@ -100,6 +100,39 @@ func TestBindingWaitsForDurableAppendRollback(t *testing.T) {
 	requireBinding(t, store, log, []string{"Write"}, oldRecord, laterRecord)
 }
 
+func TestColdBindingRollsBackTornHistory(t *testing.T) {
+	for _, interrupted := range []string{"append", "binding"} {
+		t.Run(interrupted, func(t *testing.T) {
+			store := openFileStore(t)
+			must(t, store.SaveMetadata(bindingTestID, bindingMetadata("Read")))
+			dir := pathIn(store.root, bindingTestID)
+			path := pathIn(dir, historyFile)
+			prefix := oldRecord + "\n"
+			// Match the on-disk witnesses injected by test_history_write_recovery.py.
+			intent, err := json.Marshal(map[string]int{"previous_size": len(prefix)})
+			must(t, err)
+			if interrupted == "binding" {
+				writeAt(t, pathIn(dir, ".wing-binding-intent"), intent)
+				writeAt(t, pathIn(dir, ".wing-binding-metadata"), []byte(`{"tools":["Bash"]}`))
+			} else {
+				writeAt(t, pathIn(dir, ".wing-history-append"), intent)
+			}
+			// The uncommitted batch includes a complete record before its torn tail.
+			writeAt(t, path, []byte(prefix+newRecord+"\n"+`{"role":"user","content":"abandoned`))
+			fresh, err := NewFile(store.root)
+			must(t, err)
+			log, err := fresh.OpenLog(bindingTestID)
+			must(t, err)
+			requireBinding(t, fresh, log, []string{"Read"}, oldRecord)
+			if result, err := commitTestBinding(log, bindingMetadata("Read", "Write"), laterRecord); result != Committed || err != nil {
+				t.Fatalf("binding after restart: %v, %v", result, err)
+			}
+			assertHistoryBytes(t, path, []byte(prefix+laterRecord+"\n"))
+			requireBinding(t, fresh, log, []string{"Read", "Write"}, oldRecord, laterRecord)
+		})
+	}
+}
+
 func TestColdWriterMustConfirmPublishedBindingBeforeAppending(t *testing.T) {
 	store := openFileStore(t)
 	log, err := store.OpenLog(bindingTestID)
@@ -229,8 +262,9 @@ func TestObstructedHistoryRejectsBothWritersBeforePublication(t *testing.T) {
 	path := pathIn(pathIn(store.root, bindingTestID), historyFile)
 	must(t, os.Rename(path, path+".saved"))
 	must(t, os.Mkdir(path, 0o700))
-	if err := log.Scan(func(json.RawMessage) bool { t.Fatal("unexpected record"); return false }); err == nil {
-		t.Fatal("unreadable history treated as empty")
+	err = log.Scan(func(json.RawMessage) bool { t.Fatal("unexpected record"); return false })
+	if err == nil || errors.Is(err, ErrRecoveryRequired) || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("scan of history directory: %v", err)
 	}
 	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(laterRecord)}); result != NotCommitted || !errors.Is(err, syscall.EISDIR) {
 		t.Fatalf("ordinary append: %v, %v", result, err)

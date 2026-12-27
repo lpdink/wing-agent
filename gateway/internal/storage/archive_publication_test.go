@@ -10,8 +10,15 @@ import (
 	"time"
 )
 
-// Pause when the compressor starts reading its open files outside the archive lock.
 func pauseArchiveRead(t *testing.T, store *FileStore, id, witness string) func() (int64, error) {
+	t.Helper()
+	return pauseCompression(t, witness, func(ctx context.Context) (int64, error) {
+		return store.compressArchive(ctx, pathIn(store.root, archiveDir), id)
+	})
+}
+
+// Pause when the compressor starts reading its open files outside the archive lock.
+func pauseCompression(t *testing.T, witness string, run func(context.Context) (int64, error)) func() (int64, error) {
 	t.Helper()
 	deadline, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	ctx := pausedCompression{deadline, witness, make(chan struct{}), make(chan struct{})}
@@ -20,7 +27,7 @@ func pauseArchiveRead(t *testing.T, store *FileStore, id, witness string) func()
 	var err error
 	go func() {
 		defer close(done)
-		n, err = store.compressArchive(ctx, pathIn(store.root, archiveDir), id)
+		n, err = run(ctx)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -80,10 +87,16 @@ func TestCompressionRefusesHistoryGrowthAndRetriesFromNewSize(t *testing.T) {
 	stage := archiveStage(root, id)
 	plain := bytes.Repeat([]byte(oldRecord+"\n"), archiveMinBytes/len(oldRecord)+1)
 	writeAt(t, pathIn(dir, historyFile), plain)
-	resume := pauseArchiveRead(t, store, id, stage)
+	resume := pauseCompression(t, stage, func(ctx context.Context) (int64, error) {
+		count, err := store.CompressArchived(ctx, 1)
+		return int64(count), err
+	})
+	file, err := os.OpenFile(pathIn(dir, historyFile), os.O_WRONLY|os.O_APPEND, 0)
+	must(t, err)
+	_, err = file.WriteString(laterRecord + "\n")
+	must(t, errors.Join(err, file.Close()))
 	updated := append(plain, []byte(laterRecord+"\n")...)
-	writeAt(t, pathIn(dir, historyFile), updated)
-	if n, err := resume(); n != 0 || !errors.Is(err, ErrArchiveCorrupt) {
+	if n, err := resume(); n != 0 || err != nil {
 		t.Fatalf("changed source published: %d, %v", n, err)
 	}
 	assertAbsent(t, stage)
@@ -92,6 +105,8 @@ func TestCompressionRefusesHistoryGrowthAndRetriesFromNewSize(t *testing.T) {
 	if n, err := store.CompressArchived(t.Context(), 1); err != nil || n != 1 {
 		t.Fatalf("compression retry: %d, %v", n, err)
 	}
+	assertAbsent(t, stage)
+	assertAbsent(t, pathIn(dir, historyFile))
 	must(t, store.Unarchive(id))
 	assertHistoryBytes(t, pathIn(pathIn(store.root, id), historyFile), updated)
 }

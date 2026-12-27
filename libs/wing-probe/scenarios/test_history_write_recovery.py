@@ -32,17 +32,19 @@ async def test_tool_change_after_interrupted_history_write(
     metadata = json.loads((directory / "metadata.json").read_bytes())
     usage = metadata["usage"]
     assert usage["turns"] == 1
-    # Python skips a torn JSONL record. Go also has a durable boundary and, for a
-    # binding, a proposed metadata replacement that must never become visible.
+    # Only Go consumes these witnesses (TestColdBindingRollsBackTornHistory).
+    # Python skips the torn line: incomplete JSON for append, split UTF-8 for binding.
     intent = json.dumps({"previous_size": len(prefix)})
     if interrupted == "binding":
         (directory / ".wing-binding-intent").write_text(intent)
         (directory / ".wing-binding-metadata").write_text(
             json.dumps({**metadata, "tools": ["Bash"]})
         )
+        torn = b'{"role":"user","sender":"system","content":"Added: Bash \xe2\x80'
     else:
         (directory / ".wing-history-append").write_text(intent)
-    path.write_bytes(prefix + b'{"role":"user","content":"abandoned')
+        torn = b'{"role":"user","content":"abandoned'
+    path.write_bytes(prefix + torn)
     await probe.restart_gateway()
     (row,) = (await probe.driver_required.http.list_sessions())["sessions"]
     assert row["id"] == sid and row["name"] == "original request"
@@ -56,7 +58,10 @@ async def test_tool_change_after_interrupted_history_write(
     assert (await resumed.get())["agent"]["tools"] == ["Read"]
     assert (await resumed.info())["usage"] == usage
     assert (await resumed.set_tools(["Read", "Write"]))["ok"]
-    assert path.read_bytes().startswith(prefix)
+    written = path.read_bytes()
+    assert written.startswith(prefix) and written.endswith(b"\n")
+    saved = json.loads(written[len(prefix) :].splitlines()[-1])
+    assert saved["parent_uuid"] == json.loads(prefix.splitlines()[-1])["uuid"]
 
     await probe.restart_gateway()
     recovered = await probe.resume(sid)
@@ -64,6 +69,8 @@ async def test_tool_change_after_interrupted_history_write(
     assert state["agent"]["tools"] == ["Read", "Write"]
     first, second, reminder = state["messages"]
     assert [first["uuid"], second["uuid"]] == [m["uuid"] for m in sync.data["messages"]]
+    assert reminder["uuid"] == saved["uuid"]
+    assert reminder["content"] == saved["content"]
     assert "Added: Write (namespace: default)" in reminder["content"]
     assert (await recovered.chat("continue")).data["result"] == "after recovery"
     context = probe.context(MODEL, 1)
