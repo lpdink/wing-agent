@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing, contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -656,7 +657,7 @@ class TestWriteTransaction:
             r[0]
             for r in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
         ] == [10, 20]
-        assert _built() in (None, 0)
+        assert _built() == 0
         assert not ensure_usage_rollup()
         assert db.execute("DROP TRIGGER fail_projection")
         assert ensure_usage_rollup()
@@ -668,6 +669,89 @@ class TestWriteTransaction:
         rebuilt = _dump()
         assert ensure_usage_rollup(force=True)
         assert _dump() == rebuilt
+
+    @pytest.mark.parametrize(
+        "blocked",
+        [{1}, {1, 2}, {2}, {2, 3}, {3}],
+        ids=["batch", "batch-twice", "retry", "retry-twice", "replace"],
+    )
+    def test_begin_failure_preserves_fact(
+        self, monkeypatch: pytest.MonkeyPatch, blocked: set[int]
+    ) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        assert db.execute("DROP TABLE usage_rollup")
+        if blocked == {3}:
+            assert db.execute(
+                "CREATE TRIGGER ignore_update BEFORE UPDATE ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(IGNORE); END"
+            )
+        transaction = db.transaction
+        missed = set()
+        attempts = 0
+
+        @contextmanager
+        def contend():
+            nonlocal attempts
+            attempts += 1
+            with closing(sqlite3.connect(db.path, isolation_level=None)) as blocker:
+                if attempts in blocked:
+                    blocker.execute("BEGIN IMMEDIATE")
+                with transaction(busy_timeout_ms=0) as txn:
+                    if not txn.live:
+                        missed.add(attempts)
+                    yield txn
+
+        monkeypatch.setattr(db, "transaction", contend)
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=20)
+        assert missed == blocked
+        assert [r[0] for r in db.query("SELECT prompt_tokens FROM audit_llm_call")] == [
+            20
+        ]
+        if len(blocked) == 1:
+            assert _built() == 0
+
+    @pytest.mark.parametrize("fail_projection", [False, True])
+    def test_unconfirmed_commit_never_replays_fact(
+        self, monkeypatch: pytest.MonkeyPatch, fail_projection: bool
+    ) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        if fail_projection:
+            assert db.execute("DROP TABLE usage_rollup")
+        transaction = db.transaction
+        commits = 0
+
+        @contextmanager
+        def lose_confirmation():
+            nonlocal commits
+            with transaction() as txn:
+                yield txn
+            if txn.committed:
+                commits += 1
+                txn.committed = False
+
+        monkeypatch.setattr(db, "transaction", lose_confirmation)
+        seed_user_message("s1", local_time(TODAY, 9))
+        assert commits == 1
+        assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 1
+        assert _built() == (0 if fail_projection else 1)
+
+    def test_marker_fallback_does_not_reset_extra_columns(self) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        assert db.execute("DROP TABLE usage_rollup")
+        assert db.execute(
+            "ALTER TABLE usage_rollup_meta ADD generation INTEGER DEFAULT 0"
+        )
+        assert db.execute("UPDATE usage_rollup_meta SET generation = 42")
+        assert db.execute(
+            "CREATE TRIGGER ignore_update BEFORE UPDATE ON usage_rollup_meta "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+        seed_user_message("s1", local_time(TODAY, 9))
+        assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 1
+        assert db.query("SELECT generation FROM usage_rollup_meta")[0][0] == 42
 
     def test_unwritable_marker_preserves_facts_for_forced_rebuild(self) -> None:
         db = get_database()
@@ -742,6 +826,7 @@ class TestWriteTransaction:
         seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
 
         assert len(db.query("SELECT * FROM audit_llm_call")) == 1
+        assert _built() is None
 
         # 表回来了（等价于重新迁移）：重建把这条流水补进卷，数值与审计行一致
         assert db.execute(
