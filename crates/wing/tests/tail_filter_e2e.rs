@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -282,7 +282,7 @@ async fn query_history(home: &std::path::Path, direction: &str, options: &[&str]
     stdout
 }
 
-fn assert_tool_result_lines(stdout: &str, results: &[Value], labels: &[&str]) {
+fn assert_tool_result_lines(stdout: &str, results: &[&Value], labels: &[&str]) {
     let mut lines = stdout.lines();
     for (result, label) in results.iter().zip(labels) {
         let uuid = result["uuid"].as_str().unwrap();
@@ -324,15 +324,26 @@ async fn head_and_tail_preserve_tool_result_status() {
         .find(|event| event["type"] == "sync_session")
         .unwrap();
     let messages = &snapshot["messages"];
-    let results = &messages.as_array().unwrap()[2..];
+    let results: Vec<_> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
     let labels = ["failed", "success", "unknown"];
     assert_eq!(results.len(), labels.len());
     let projected: Vec<_> = results
         .iter()
         .map(|message| {
-            let mut record = message.as_object().unwrap().clone();
-            record.remove("role");
-            Value::Object(record)
+            let mut record = json!({
+                "uuid": message["uuid"],
+                "tool_call_id": message["tool_call_id"],
+                "content": message["content"],
+            });
+            if let Some(success) = message["tool_success"].as_bool() {
+                record["tool_success"] = json!(success);
+            }
+            record
         })
         .collect();
     let (home, _) = start_fake_gateway(
@@ -347,9 +358,9 @@ async fn head_and_tail_preserve_tool_result_status() {
         let raw = query_history(&home, direction, &["--json"]).await;
         assert_eq!(&serde_json::from_str::<Value>(&raw).unwrap(), messages);
         let default = query_history(&home, direction, &[]).await;
-        assert_tool_result_lines(&default, results, &labels);
+        assert_tool_result_lines(&default, &results, &labels);
         let filtered = query_history(&home, direction, &["-t", "tool_result"]).await;
-        assert_tool_result_lines(&filtered, results, &labels);
+        assert_tool_result_lines(&filtered, &results, &labels);
         let json = query_history(&home, direction, &["-t", "tool_result", "--json"]).await;
         assert_eq!(
             serde_json::from_str::<Vec<Value>>(&json).unwrap(),
