@@ -22,7 +22,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::WebSocketStream;
 
 mod common;
@@ -70,6 +70,8 @@ enum Scenario {
     /// 每收到一条 send 就推一轮（turn_started → assistant → result），
     /// result 文本 = `turn-{seq}`。
     Turns,
+    /// 第一条 send 正常，第二条等待测试放行后返回 HTTP 500。
+    RejectSecondSend,
     /// 第一条 send 先推 turn_started + assistant，收到放行信号再推 result。
     HoldFirstTurn,
     /// 第一条 send：只推 turn_started + assistant；收到 interrupt 后推
@@ -94,6 +96,7 @@ struct FakeGateway {
     subscriptions: Mutex<Vec<Value>>,
     /// interrupt 请求计数。
     interrupts: AtomicUsize,
+    reject_send: Notify,
     /// HTTP → WS 的通知口（WS 升级后由 WS 任务取走）。
     notify: Mutex<Option<mpsc::UnboundedSender<HttpEvent>>>,
     /// 通知口的接收端（WS 升级时一次性取走；一个测试一个客户端连接）。
@@ -115,14 +118,10 @@ impl FakeGateway {
         }
     }
 
-    /// 记一条 send 并唤醒 WS 侧。
-    fn on_send(&self, content: String) {
-        let seq = {
-            let mut sends = self.sends.lock().unwrap();
-            sends.push(content);
-            sends.len()
-        };
-        self.notify(HttpEvent::Send { seq });
+    fn record_send(&self, content: String) -> usize {
+        let mut sends = self.sends.lock().unwrap();
+        sends.push(content);
+        sends.len()
     }
 }
 
@@ -167,7 +166,15 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                     .ok()
                     .and_then(|v| v["content"].as_str().map(str::to_string))
                     .unwrap_or_default();
-                gateway.on_send(content);
+                let seq = gateway.record_send(content);
+                if matches!(gateway.scenario, Scenario::RejectSecondSend) && seq == 2 {
+                    gateway.reject_send.notified().await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                    return;
+                }
+                gateway.notify(HttpEvent::Send { seq });
                 r#"{"ok":true,"request_id":"fake-req"}"#.to_string()
             }
             "/api/session/interrupt" => {
@@ -205,7 +212,7 @@ async fn drive_ws(
                 let subscription = gateway.subscriptions.lock().unwrap().last().cloned();
                 let mut output = ScriptedEvents { ws: &mut ws, subscription: subscription.as_ref() };
                 match (gateway.scenario, event) {
-                    (Scenario::Turns, HttpEvent::Send { seq }) => {
+                    (Scenario::Turns | Scenario::RejectSecondSend, HttpEvent::Send { seq }) => {
                         emit_turn(&mut output, seq).await;
                     }
                     (Scenario::HoldFirstTurn, HttpEvent::Send { seq: 1 }) => {
@@ -463,9 +470,7 @@ impl WingProcess {
         ];
         args.extend_from_slice(extra);
         let mut child = wing_command(&args, home)
-            .env_clear()
             .env("HOME", home)
-            .env("WING_HOME", home)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -671,6 +676,7 @@ async fn start_gateway(scenario: Scenario, tag: &str) -> (PathBuf, Arc<FakeGatew
         sends: Mutex::new(Vec::new()),
         subscriptions: Mutex::default(),
         interrupts: AtomicUsize::new(0),
+        reject_send: Notify::new(),
         notify: Mutex::new(Some(notify_tx)),
         events: Mutex::new(Some(notify_rx)),
     });
@@ -797,6 +803,45 @@ async fn resident_read_error_waits_for_the_in_flight_turn() {
     stderr.push_str(&wing.expect_exit(1).await);
     assert_stdin_read_error(&stderr);
     assert_eq!(gateway.sends(), ["first"]);
+    wing.assert_successful_results(&["turn-1"]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_reports_read_error_when_forwarding_also_fails() {
+    let (home, gateway, _port) =
+        start_gateway(Scenario::RejectSecondSend, "resident-send-error").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("first result", is_result).await;
+
+    let mut input = format!("{}\n", user_frame("second")).into_bytes();
+    input.extend_from_slice(b"\xff\n");
+    wing.write_bytes(&input).await;
+
+    // Release the failed HTTP response only after the reader has recorded the stdin error.
+    let logs = home.join("tui/logs");
+    tokio::time::timeout(READ_TIMEOUT, async {
+        loop {
+            if std::fs::read_dir(&logs).unwrap().flatten().any(|file| {
+                std::fs::read_to_string(file.path())
+                    .unwrap_or_default()
+                    .contains("reading stdin failed")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reader should record the stdin error while the HTTP response is withheld");
+    gateway.reject_send.notify_one();
+
+    let stderr = wing.expect_exit(1).await;
+    assert_stdin_read_error(&stderr);
+    assert!(stderr.contains("Failed to send message"), "{stderr}");
+    assert!(stderr.contains("500"), "{stderr}");
+    assert_eq!(gateway.sends(), ["first", "second"]);
     wing.assert_successful_results(&["turn-1"]);
     cleanup(&home);
 }

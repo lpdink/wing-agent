@@ -397,7 +397,8 @@ impl StdinPump {
         self.messages.recv().await
     }
 
-    /// Read only after `next_message()` returns `None`, once buffered input has been processed.
+    /// During normal draining, read only after `next_message()` returns `None`.
+    /// A caller already exiting on gateway failure can check the recorded error before exit.
     pub(super) fn read_failure(&self) -> Option<anyhow::Error> {
         self.read_error
             .get()
@@ -471,9 +472,9 @@ fn spawn_stdin_reader(read_error: Arc<OnceLock<io::Error>>) -> mpsc::UnboundedRe
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "reading stdin failed");
                     // Publish the cause before closing the line channel.
-                    let _ = read_error.set(e);
+                    let error = read_error.get_or_init(|| e);
+                    tracing::warn!(%error, "reading stdin failed");
                     break;
                 }
             }
@@ -1600,16 +1601,15 @@ mod tests {
         );
         assert_eq!(pump.wait_prompt().await.unwrap(), "first");
         assert_eq!(pump.next_message().await.as_deref(), Some("second"));
+        let response: serde_json::Value = serde_json::from_str(&capture.text()).unwrap();
+        assert_eq!(response["type"], "control_response");
+        assert_eq!(response["response"]["request_id"], "init-1");
+        assert_eq!(response["response"]["subtype"], "success");
         assert_eq!(pump.next_message().await, None);
         assert_eq!(
             pump.read_failure().unwrap().to_string(),
             "failed to read stdin (BrokenPipe): synthetic read error"
         );
-        let lines = wait_lines(&capture, 1).await;
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["type"], "control_response");
-        assert_eq!(lines[0]["response"]["request_id"], "init-1");
-        assert_eq!(lines[0]["response"]["subtype"], "success");
         pump.finish().await;
     }
 

@@ -611,7 +611,7 @@ async fn run_resident_loop(
     let mut pump_open = true;
     let mut stdin_failed = false;
 
-    loop {
+    let outcome = loop {
         tokio::select! {
             event = gateway.recv_event() => match event {
                 Some(event) => {
@@ -619,12 +619,12 @@ async fn run_resident_loop(
                     // = 本轮结束。兜底帧（`done` 补的那条）在这里就等于「后端把这一轮
                     // 丢掉了」：stdin 已关闭时按失败码收口（响亮失败）。
                     if renderer.handle_event(&event) && policy.on_terminal() {
-                        break;
+                        break Ok(renderer.exit_code());
                     }
                 }
                 None => {
                     tracing::warn!("gateway event stream closed before stdin closed");
-                    return Ok(ExitCode::FAILURE);
+                    break Ok(ExitCode::FAILURE);
                 }
             },
             message = pump.next_message(), if pump_open => match message {
@@ -636,7 +636,7 @@ async fn run_resident_loop(
                 Some(text) => {
                     // 转发：网关 inbox 决定 steer（轮到当前）还是排队（成新轮）。
                     // 没有 tool_call_id（这是普通输入）；agent shell 里照常声明发送方。
-                    http.send_message(
+                    if let Err(error) = http.send_message(
                         session_id,
                         &text,
                         None,
@@ -645,7 +645,9 @@ async fn run_resident_loop(
                         ),
                     )
                     .await
-                    .map_err(|e| anyhow::anyhow!("Failed to send message: {e}"))?;
+                    {
+                        break Err(anyhow::anyhow!("Failed to send message: {error}"));
+                    }
                     policy.on_message();
                 }
                 None => {
@@ -655,17 +657,25 @@ async fn run_resident_loop(
                         stdin_failed = true;
                     }
                     if policy.on_eof() {
-                        break;
+                        break Ok(renderer.exit_code());
                     }
                 }
             },
         }
+    };
+
+    // A gateway failure can end the loop before it observes the closed pump.
+    if pump_open && let Some(error) = pump.read_failure() {
+        eprintln!("wing error: {error}");
+        stdin_failed = true;
     }
 
-    Ok(if stdin_failed {
-        ExitCode::FAILURE
-    } else {
-        renderer.exit_code()
+    outcome.map(|code| {
+        if stdin_failed {
+            ExitCode::FAILURE
+        } else {
+            code
+        }
     })
 }
 
