@@ -34,29 +34,19 @@ impl InputArea {
     /// Insert text verbatim at the cursor, including CR and trailing whitespace.
     /// Text beyond the inline size or line budget is preserved in a paste chip.
     pub(crate) fn insert_literal(&mut self, text: &str) {
-        let parts: Vec<&str> = text.split('\n').collect();
-        let char_count = text.chars().count();
-
-        // Leave a chip for large pastes — and for ones the draft has no room
-        // for.
-        let fits = parts.len() - 1 <= self.max_lines.saturating_sub(self.lines.len());
-        if parts.len() > 2 || char_count > 200 || !fits {
+        if text.chars().nth(200).is_some() {
             self.insert_paste(text.to_owned());
             return;
         }
 
-        if parts.len() == 1 {
-            // Single-line paste: insert into the current line.
-            model::insert_text(
-                &mut self.lines[self.cursor_row],
-                &self.chips,
-                self.cursor_col,
-                parts[0],
-            );
-            self.cursor_col += parts[0].chars().count();
-        } else {
-            // Multi-line paste: split the current line and splice the parts
-            // in; the text that followed the cursor closes the last one.
+        if let Some((first, second)) = text.split_once('\n') {
+            let remaining_lines = self.max_lines.saturating_sub(self.lines.len());
+            if remaining_lines == 0 || second.contains('\n') {
+                self.insert_paste(text.to_owned());
+                return;
+            }
+
+            // Move the old suffix to the second line, after the pasted text.
             let tail = model::split_off(
                 &mut self.lines[self.cursor_row],
                 &self.chips,
@@ -66,24 +56,23 @@ impl InputArea {
                 &mut self.lines[self.cursor_row],
                 &self.chips,
                 self.cursor_col,
-                parts[0],
+                first,
             );
 
-            let mut new_lines: Vec<model::Line> = parts[1..]
-                .iter()
-                .map(|part| model::text_line(part))
-                .collect();
-            if let Some(last) = new_lines.last_mut() {
-                last.extend(tail);
-                model::coalesce(last);
-            }
-            for (i, line) in new_lines.into_iter().enumerate() {
-                self.lines.insert(self.cursor_row + 1 + i, line);
-            }
-
-            // Move cursor to end of last inserted line (before the tail text).
-            self.cursor_row += parts.len() - 1;
-            self.cursor_col = parts.last().unwrap().chars().count();
+            let mut line = model::text_line(second);
+            line.extend(tail);
+            model::coalesce(&mut line);
+            self.lines.insert(self.cursor_row + 1, line);
+            self.cursor_row += 1;
+            self.cursor_col = second.chars().count();
+        } else {
+            model::insert_text(
+                &mut self.lines[self.cursor_row],
+                &self.chips,
+                self.cursor_col,
+                text,
+            );
+            self.cursor_col += text.chars().count();
         }
 
         self.clear_desired_col();
@@ -130,6 +119,53 @@ impl InputArea {
 #[cfg(test)]
 mod tests {
     use super::InputArea;
+
+    #[test]
+    fn paste_counts_unicode_characters_for_the_inline_limit() {
+        for (count, folds) in [(200, false), (201, true)] {
+            let text = "字".repeat(count);
+            let mut input = InputArea::new("");
+            input.insert_str(&text);
+            let displayed = if folds { "[Pasted text #1]" } else { &text };
+            assert_eq!(input.text(), displayed);
+            assert_eq!(input.expand_and_get_text(), text);
+        }
+    }
+
+    #[test]
+    fn two_line_paste_splices_only_when_one_more_line_fits() {
+        let mut input = InputArea::with_max_lines(String::new(), 3);
+        input.set_text("first\n前后");
+        input.move_left();
+        input.insert_str("X\nY\n");
+        assert_eq!(input.lines(), ["first", "前X", "Y后"]);
+        assert_eq!((input.cursor_row, input.cursor_col), (2, 1));
+
+        input.insert_str("字");
+        input.insert_str("A\nB");
+        assert_eq!(
+            input.lines(),
+            ["first", "前X", "Y字[Pasted text #1 +1 lines]后"]
+        );
+        assert_eq!(input.expand_and_get_text(), "first\n前X\nY字A\nB后");
+        input.backspace();
+        assert_eq!(input.lines(), ["first", "前X", "Y字后"]);
+        assert_eq!((input.cursor_row, input.cursor_col), (2, 2));
+    }
+
+    #[test]
+    fn literal_paste_keeps_empty_end_segments_and_carriage_returns() {
+        let mut input = InputArea::new("");
+        input.set_text("前后");
+        input.move_left();
+        input.insert_literal("\nA\r ");
+        assert_eq!(input.lines(), ["前", "A\r 后"]);
+        assert_eq!((input.cursor_row, input.cursor_col), (1, 3));
+
+        input.insert_literal("B\n");
+        assert_eq!(input.lines(), ["前", "A\r B", "后"]);
+        assert_eq!((input.cursor_row, input.cursor_col), (2, 0));
+    }
 
     #[test]
     fn paste_normalizes_line_endings_before_folding() {
