@@ -454,10 +454,7 @@ class SessionManager:
                 title=title,
             )
         except BaseException:
-            session.detach()
-            # 同步调用可能没有运行中的事件循环，此时封写后保留原始异常。
-            with suppress(RuntimeError):
-                self._schedule_teardown(session)
+            self._discard_unregistered(session)
             raise
 
         self._record_session_catalog(session, creation)
@@ -465,6 +462,12 @@ class SessionManager:
 
         log.info(f"Session created: {sid} (template={template.name})")
         return session
+
+    def _discard_unregistered(self, session: Session) -> None:
+        session.detach()
+        # 同步调用可能没有运行中的事件循环，此时封写后保留原始异常。
+        with suppress(RuntimeError):
+            self._schedule_teardown(session)
 
     def _register(self, session: Session) -> None:
         """把会话接入工作集，直播事件依此索引投递给在场会话。"""
@@ -624,10 +627,20 @@ class SessionManager:
         result = self._resolve_with_store(session_id)
         if result is None:
             raise self.missing_session_error(session_id)
-        resolved, store = result
+        return self._resume_resolved(*result, agent_override=agent_override)
 
+    def _resume_resolved(
+        self,
+        resolved: str,
+        store: SessionStore,
+        *,
+        agent_override: AgentOverride | None,
+        tags: Iterable[str] | None = None,
+    ) -> Session:
         existing = self._sessions.get(resolved)
         if existing is not None:
+            if tags:
+                apply_tag_ops(existing.tags, add=tags)
             # 已在内存的早退路径同样要应用覆盖——否则"刚被逐出的会话 resume
             # 时覆盖生效、未逐出的会话覆盖丢失"会成为一个静默分叉。
             if agent_override is not None:
@@ -636,6 +649,11 @@ class SessionManager:
 
         started = time.perf_counter()
         metadata = store.load_metadata(resolved)
+        if tags:
+            # 首读失败可能降级为缺失或空记录。构造时可能对齐模型记录，先用可读的标签拒绝超限。
+            if metadata is None or not metadata.model_fields_set:
+                metadata = store.load_metadata(resolved)
+            apply_tag_ops(metadata.tags if metadata is not None else None, add=tags)
 
         # metadata 是模板的唯一来源：template_name > 默认
         tpl = self._template_or_default(
@@ -657,8 +675,15 @@ class SessionManager:
             store=store,
             workspace=metadata.workspace if metadata is not None else None,
         )
-        if agent_override is not None:
-            session.apply_resume_override(agent_override)
+        try:
+            # 构造时独立加载元数据。覆盖和注册前以实际参与合并的会话为准。
+            if tags:
+                apply_tag_ops(session.tags, add=tags)
+            if agent_override is not None:
+                session.apply_resume_override(agent_override)
+        except BaseException:
+            self._discard_unregistered(session)
+            raise
         self._register(session)
         _session_hydration.observe(time.perf_counter() - started)
         _session_hydrations.inc()
@@ -698,12 +723,9 @@ class SessionManager:
             if self._archived_store(session_id) is not None:
                 raise SessionArchivedError(session_id)
             return None
-        # 上限按合并后去重的标签计算，必须在 resume 写入覆盖前校验。
-        if tags:
-            canonical, store = resolved
-            current = self.get_session(canonical) or store.load_metadata(canonical)
-            apply_tag_ops(current.tags if current is not None else None, add=tags)
-        session = self.resume_session(session_id, agent_override=agent_override)
+        session = self._resume_resolved(
+            *resolved, agent_override=agent_override, tags=tags
+        )
         if tags:
             session.apply_tag_ops(add=tags)
         if parent_session_id is not None:
