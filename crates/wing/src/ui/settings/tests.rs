@@ -7,6 +7,7 @@
 //! ② **密文红线**：编辑密钥时屏幕缓冲里不含明文子串；
 //! ③ 帧断言写**具体屏幕内容**，不只是「不 panic」。
 
+use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use ratatui::Terminal;
@@ -14,6 +15,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::widgets::Widget;
 
 use crate::config::ThemePalette;
@@ -380,6 +382,104 @@ fn editor_row_shows_the_cursor_block_and_the_error_line() {
     let buf = harness.buffer(100, 24);
     assert!(find_row(&buf, "↳ 需要一个整数").is_some());
     assert!(find_row(&buf, "[abc").is_some(), "编辑器行还在");
+}
+
+#[test]
+fn long_value_editor_tracks_movement_and_resize_in_both_layouts() {
+    let value = format!("https://fixture.invalid/{}/v1", "0123456789".repeat(12));
+    for in_session in [false, true] {
+        let mut harness = Harness::new();
+        let mut document = fx::sample_values();
+        document["providers"][0]["base_url"] = value.clone().into();
+        harness.panel = SettingsPanel::new(
+            &fx::schema(&harness.gateway),
+            fx::state(document.clone()),
+            None,
+            View::Tree,
+        );
+        let render_cursor = |harness: &Harness, width, expected, neighbor: &str| {
+            let buf = if in_session {
+                let (buf, card) = render_card(&harness.panel, harness.catalogs(), width, 30);
+                assert_outside_untouched(&buf, card, "session settings editor");
+                buf
+            } else {
+                harness.buffer(width, 30)
+            };
+            let cursors: Vec<_> = (0..buf.area.height)
+                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+                .filter(|&position| buf[position].modifier.contains(Modifier::REVERSED))
+                .collect();
+            let [(x, y)] = cursors.as_slice() else {
+                panic!("{in_session}, {width}: expected one edit cursor, found {cursors:?}");
+            };
+            let text = row_text(&buf, *y);
+            assert!(text.contains("base_url"), "{in_session}, {width}: {text}");
+            let cursor = buf[(*x, *y)].symbol();
+            assert_eq!(cursor, expected, "{in_session}, {width}: {text}");
+            assert!(text.contains(neighbor), "{in_session}, {width}: {text}");
+        };
+
+        fx::open_editor(&mut harness.panel, "base_url");
+        render_cursor(&harness, 120, " ", "/v1");
+        let mut cursor = value.len();
+        for (key, steps) in [(KeyCode::Left, 70), (KeyCode::Right, 22)] {
+            for _ in 0..steps {
+                fx::press(&mut harness.panel, key);
+                cursor = if key == KeyCode::Left {
+                    cursor - 1
+                } else {
+                    cursor + 1
+                };
+                render_cursor(
+                    &harness,
+                    120,
+                    &value[cursor..cursor + 1],
+                    &value[cursor..cursor + 1],
+                );
+            }
+        }
+        for width in [120, 80, 120] {
+            render_cursor(
+                &harness,
+                width,
+                &value[cursor..cursor + 1],
+                &value[cursor - 1..cursor + 2],
+            );
+        }
+        fx::press(&mut harness.panel, KeyCode::Home);
+        render_cursor(&harness, 80, "h", "https://");
+        fx::press(&mut harness.panel, KeyCode::End);
+        render_cursor(&harness, 80, " ", "/v1");
+        fx::press(&mut harness.panel, KeyCode::Left);
+        render_cursor(&harness, 80, "1", "/v1");
+        fx::type_text(&mut harness.panel, "Z");
+        render_cursor(&harness, 80, "1", "/vZ1");
+        fx::press(&mut harness.panel, KeyCode::Backspace);
+        render_cursor(&harness, 80, "1", "/v1");
+        fx::type_text(&mut harness.panel, "Z");
+        fx::press(&mut harness.panel, KeyCode::Esc);
+        assert!(harness.panel.edit_state().is_none());
+        assert_eq!(harness.panel.dirty_count(), 0);
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(harness.panel.handle_key(save), SettingsAction::None);
+
+        fx::open_editor(&mut harness.panel, "base_url");
+        render_cursor(&harness, 120, " ", "/v1");
+        fx::press(&mut harness.panel, KeyCode::Left);
+        fx::type_text(&mut harness.panel, "Z");
+        render_cursor(&harness, 120, "1", "/vZ1");
+        fx::press(&mut harness.panel, KeyCode::Enter);
+        document["providers"][0]["base_url"] = format!("{}Z1", &value[..value.len() - 1]).into();
+        let SettingsAction::Save {
+            gateway,
+            gateway_dirty: true,
+            ..
+        } = harness.panel.handle_key(save)
+        else {
+            panic!("the edited document should be ready to save");
+        };
+        assert_eq!(gateway, document);
+    }
 }
 
 /// 红线：编辑密钥时，屏幕上不许出现明文密钥（文档里真的存了明文）。
