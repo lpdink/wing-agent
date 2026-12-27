@@ -2306,7 +2306,7 @@ fn hard_wrap_lines_with_links(
     let mut out_links = Vec::with_capacity(lines.len());
     let mut out_images = Vec::with_capacity(lines.len());
     for ((line, line_links), line_image) in lines.into_iter().zip(links).zip(images) {
-        if line_width(&line) <= width {
+        if fits_hard_wrap_width(&line, width) {
             out.push(line);
             out_links.push(line_links);
             out_images.push(line_image);
@@ -2321,6 +2321,20 @@ fn hard_wrap_lines_with_links(
     debug_assert_eq!(out.len(), out_links.len());
     debug_assert_eq!(out.len(), out_images.len());
     (out, out_links, out_images)
+}
+
+fn fits_hard_wrap_width(line: &Line<'_>, width: usize) -> bool {
+    let Some(remaining) = width.checked_sub(line_width(line)) else {
+        return false;
+    };
+    // CellWidth reserves a separate cell for each halfwidth kana sound mark.
+    let sound_marks: usize = line
+        .spans
+        .iter()
+        .filter(|span| !span.content.is_ascii())
+        .map(|span| span.content.matches(['\u{ff9e}', '\u{ff9f}']).count())
+        .sum();
+    sound_marks <= remaining
 }
 
 fn for_each_wrapped_row(line: Line<'static>, width: usize, mut emit: impl FnMut(Line<'static>)) {
@@ -2348,10 +2362,13 @@ fn for_each_wrapped_row(line: Line<'static>, width: usize, mut emit: impl FnMut(
         }
     };
 
+    let mut end = 0;
     for grapheme in text.styled_graphemes(Style::default()) {
         let symbol = grapheme.symbol;
-        // Ratatui borrows each symbol from the joined text.
-        let start = symbol.as_ptr().addr() - text.content.as_ptr().addr();
+        // styled_graphemes skips control characters, which still occupy source bytes.
+        let remainder = text.content[end..].trim_start_matches(char::is_control);
+        let start = text.content.len() - remainder.len();
+        end = start + symbol.len();
         if start >= span_end {
             push_chunk(&mut row, &mut chunk, span.style);
             // A grapheme crossing a style boundary takes its first byte's style.
@@ -2377,7 +2394,7 @@ fn for_each_wrapped_row(line: Line<'static>, width: usize, mut emit: impl FnMut(
         if chunk.start == chunk.end {
             chunk.start = start;
         }
-        chunk.end = start + symbol.len();
+        chunk.end = end;
         columns += cells;
     }
     push_chunk(&mut row, &mut chunk, span.style);
@@ -2645,6 +2662,35 @@ mod tests {
                     .all(|span| span.style == next_style)
             );
         }
+    }
+
+    #[test]
+    fn hard_wrap_counts_sound_marks_before_the_fit_check() {
+        for cluster in ["ｶﾞ", "ﾊﾟ"] {
+            let original = Line::from(format!("a{cluster}!"));
+            assert_eq!(line_width(&original), 3);
+            let rows = hard_wrap_lines(vec![original.clone()], 3);
+            assert_eq!(
+                rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+                [format!("a{cluster}"), "!".into()]
+            );
+            assert!(rows.iter().all(|row| cell_columns(row) <= 3));
+            assert_eq!(hard_wrap_lines(vec![original.clone()], 4), [original]);
+        }
+    }
+
+    #[test]
+    fn hard_wrap_tracks_source_styles_after_controls() {
+        let style = Style::default().bold();
+        let line = Line::from(vec![Span::raw("a\t"), Span::styled("⚠️!", style)]);
+        assert_eq!(
+            hard_wrap_lines(vec![line], 2),
+            [
+                Line::from("a"),
+                Line::from(Span::styled("⚠️", style)),
+                Line::from(Span::styled("!", style))
+            ]
+        );
     }
 
     #[test]
