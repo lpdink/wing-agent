@@ -140,16 +140,24 @@ pub(super) async fn execute_write<B: SettingsApi>(
             let (code, message) = api_failure(&error, http_base, "未收到可确认的保存回执");
             let message = match &error {
                 ApiClientError::Transport(error) if error.is_timeout() => {
-                    "wing config error: 等待保存回执超时"
+                    "wing config error: 等待保存回执超时".to_owned()
                 }
-                ApiClientError::Transport(_) => "wing config error: 未收到可确认的保存回执",
-                _ => &message,
+                ApiClientError::Transport(_) | ApiClientError::Deserialize(_) => {
+                    "wing config error: 未收到可确认的保存回执".to_owned()
+                }
+                ApiClientError::Api { status, detail, .. }
+                    if save_detail_contains_value(detail, &current.values)
+                        || save_detail_contains_value(detail, &request.document) =>
+                {
+                    format!("wing config error: 未收到可确认的保存回执（HTTP {status}）")
+                }
+                _ => message,
             };
-            let lookup = save_lookup_command(&op, &schema.root);
+            let (lookup, what) = save_lookup_command(&op, &schema.root);
             Outcome::failure(
                 code,
                 format!(
-                    "{message}\n保存结果未知，配置可能已写入。请先用 `{lookup}` 核对当前配置，再决定是否重试。\n"
+                    "{message}\n保存结果未知，配置可能已写入。请先用 `{lookup}` 核对{what}，再决定是否重试。\n"
                 ),
             )
         }
@@ -180,7 +188,29 @@ fn save_result_unknown(error: &ApiClientError) -> bool {
     }
 }
 
-fn save_lookup_command(op: &WriteOp, root: &SettingNode) -> String {
+// HTTP error details can include the submitted document or the value it replaced.
+fn save_detail_contains_value(detail: &str, value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .values()
+            .any(|value| save_detail_contains_value(detail, value)),
+        Value::Array(items) => items
+            .iter()
+            .any(|value| save_detail_contains_value(detail, value)),
+        Value::String(value) => {
+            !value.is_empty()
+                && (detail.contains(value) || {
+                    let escaped = json_string(value);
+                    detail.contains(&escaped[1..escaped.len() - 1])
+                })
+        }
+        Value::Bool(value) => detail.contains(if *value { "true" } else { "false" }),
+        Value::Number(value) => detail.contains(&value.to_string()),
+        Value::Null => false,
+    }
+}
+
+fn save_lookup_command(op: &WriteOp, root: &SettingNode) -> (String, &'static str) {
     let path = match op {
         WriteOp::Set { path, .. }
         | WriteOp::Unset { path }
@@ -189,17 +219,15 @@ fn save_lookup_command(op: &WriteOp, root: &SettingNode) -> String {
         | WriteOp::Move { path, .. } => path,
     };
     let Ok(steps) = plan_steps(root, path) else {
-        return "wing config list".to_owned();
+        return ("wing config list".to_owned(), "当前配置");
     };
-    let steps = match (op, steps.split_last()) {
-        (
-            WriteOp::Set { .. } | WriteOp::Remove { .. } | WriteOp::Move { .. },
-            Some((PathStep::Index(_), parents)),
-        ) => parents,
-        _ => &steps,
+    let (steps, what) = match (op, steps.split_last()) {
+        (WriteOp::Add { .. }, _) => (&steps[..], "当前列表和下标"),
+        (_, Some((PathStep::Index(_), parents))) => (parents, "当前列表和下标"),
+        _ => (&steps[..], "当前配置"),
     };
     if steps.is_empty() || root.strip_root_prefix(steps) != steps {
-        return "wing config list".to_owned();
+        return ("wing config list".to_owned(), what);
     }
     let path = doc_edit::format_path(steps);
     let argument = if steps.iter().all(|step| matches!(step, PathStep::Key(_))) {
@@ -207,7 +235,7 @@ fn save_lookup_command(op: &WriteOp, root: &SettingNode) -> String {
     } else {
         format!("'{}'", path.replace('\'', "'\\''"))
     };
-    format!("wing config get {argument} --json")
+    (format!("wing config get {argument} --json"), what)
 }
 
 /// `--json` 输出形状：写命令（`noop` 短路与成功/被拒共用）。
@@ -551,6 +579,20 @@ mod tests {
     use wing_api_client::models::{ReloadResponse, ReloadResultItem};
 
     #[test]
+    fn save_error_details_detect_nested_and_escaped_values() {
+        let values = json!({"fixture": [r#"sentinel-"quoted""#, 12345, true, null, ""]});
+        for echo in [
+            r#"write error: sentinel-"quoted""#,
+            r#"write error: sentinel-\"quoted\""#,
+            "write error: 12345",
+            "write error: true",
+        ] {
+            assert!(save_detail_contains_value(echo, &values), "{echo}");
+        }
+        assert!(!save_detail_contains_value("fixture write error", &values));
+    }
+
+    #[test]
     fn save_lookup_uses_the_normalized_list_or_field() {
         let root = catalog();
         let remove = WriteOp::Remove {
@@ -558,7 +600,10 @@ mod tests {
         };
         assert_eq!(
             save_lookup_command(&remove, &root),
-            "wing config get 'providers[0].models' --json"
+            (
+                "wing config get 'providers[0].models' --json".to_owned(),
+                "当前列表和下标"
+            )
         );
         let field = WriteOp::Set {
             path: r#"config.providers[00].extra_body["owner's key"]"#.to_owned(),
@@ -567,12 +612,18 @@ mod tests {
         };
         assert_eq!(
             save_lookup_command(&field, &root),
-            r#"wing config get 'providers[0].extra_body["owner'\''s key"]' --json"#
+            (
+                r#"wing config get 'providers[0].extra_body["owner'\''s key"]' --json"#.to_owned(),
+                "当前配置"
+            )
         );
         let root_only = WriteOp::Unset {
             path: "config".to_owned(),
         };
-        assert_eq!(save_lookup_command(&root_only, &root), "wing config list");
+        assert_eq!(
+            save_lookup_command(&root_only, &root),
+            ("wing config list".to_owned(), "当前配置")
+        );
     }
 
     // ------------------------------------------------------------

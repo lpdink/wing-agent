@@ -191,6 +191,9 @@ async fn config(home: &Path, args: &[&str], json: bool) -> (i32, String, String)
         .env("HOME", home)
         .env("WING_HOME", home)
         .current_dir(home);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     let output = tokio::time::timeout(Duration::from_secs(5), command.output())
         .await
         .unwrap_or_else(|_| panic!("wing {full_args:?} timed out"))
@@ -210,6 +213,9 @@ fn unknown_receipt(stderr: &str, lookup: &str) -> bool {
         && !stderr.contains("未写盘")
         && !stderr.contains("wing start")
         && !stderr.contains("sentinel-")
+        && !["新增项", "已移除", "已移动"]
+            .iter()
+            .any(|note| stderr.contains(note))
 }
 
 #[tokio::test]
@@ -229,6 +235,7 @@ async fn every_write_reports_an_unknown_receipt_in_both_output_modes() {
             json!([NEW_VALUE, "b/*.md", "c/*.md"]),
         ),
         (&["unset", "commands.paths"], Value::Null),
+        (&["unset", "config.commands.paths[00]"], json!(REMAINING)),
     ];
     let mut failures = Vec::new();
     for json in [false, true] {
@@ -239,7 +246,10 @@ async fn every_write_reports_an_unknown_receipt_in_both_output_modes() {
             assert!(stdout.is_empty(), "{args:?}: {stdout}");
             gateway.assert_calls(&[SCHEMA, GET, SET]);
             gateway.assert_write(expected);
-            if !unknown_receipt(&stderr, "wing config get commands.paths --json") {
+            let checks_list = args[1] != "commands.paths" || args[0] == "add";
+            if !unknown_receipt(&stderr, "wing config get commands.paths --json")
+                || (checks_list && !stderr.contains("核对当前列表和下标"))
+            {
                 failures.push(format!("{args:?}, json={json}: {stderr}"));
             }
         }
@@ -325,6 +335,42 @@ async fn malformed_and_ambiguous_http_receipts_keep_failure_codes() {
             "{reply:?}: {stderr}"
         );
         assert!(stderr.contains(detail), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_http_receipts_do_not_echo_setting_values() {
+    for json in [false, true] {
+        for (args, body, expected) in [
+            (
+                &["set", "commands.paths[0]", NEW_VALUE][..],
+                r#"{"error":"write_failed","detail":"write error: sentinel-input/*.md"}"#,
+                json!([NEW_VALUE, "b/*.md", "c/*.md"]),
+            ),
+            (
+                &["add", "commands.paths", NEW_VALUE][..],
+                "write error: sentinel-input/*.md",
+                json!([INITIAL[0], "b/*.md", "c/*.md", NEW_VALUE]),
+            ),
+            (
+                REMOVE,
+                "write error: sentinel-removed/*.md",
+                json!(REMAINING),
+            ),
+        ] {
+            let reply = Reply::HttpError("500 Internal Server Error", body);
+            let gateway = Gateway::start(reply, None).await;
+            let (code, stdout, stderr) = config(&gateway.home, args, json).await;
+            assert_eq!(code, 1, "{stderr}");
+            assert!(stdout.is_empty(), "{stdout}");
+            gateway.assert_calls(&[SCHEMA, GET, SET]);
+            gateway.assert_write(&expected);
+            assert!(
+                unknown_receipt(&stderr, "wing config get commands.paths --json"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("500"), "{stderr}");
+        }
     }
 }
 
