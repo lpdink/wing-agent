@@ -88,12 +88,11 @@ def _readable_records(records: list[dict]) -> list[dict]:
     rejected = RejectedToolCalls(fork=True)
     for record in records:
         role = record.get("role")
-        if rejected.skip_result(record):
-            continue
         try:
             if role == "event":
                 event_cls = EVENT_TYPES.get(record.get("type", ""))
                 if event_cls is None:
+                    rejected.observe(record, None)
                     # 与下面 ValidationError 同一归宿，但失败原因不同：先留一行
                     # 可 grep 的 WARN，别让「未知 type」静默消失。
                     log.warning(
@@ -105,16 +104,16 @@ def _readable_records(records: list[dict]) -> list[dict]:
             else:
                 Message.model_validate(record)
         except Exception as e:
-            rejected.observe_assistant(record, readable=False)
+            rejected.observe(record, None)
             log.warning(
                 f"history record skipped during fork (unreadable):"
                 f" role={role!r} uuid={record.get('uuid')!r}:"
                 f" {str(e).splitlines()[0]}"
             )
             continue
-        rejected.observe_assistant(record, readable=True)
+        rejected.observe(record, len(kept))
         kept.append(record)
-    return kept
+    return rejected.retained(kept)
 
 
 def _remap_record_uuids(records: list[dict]) -> list[dict]:

@@ -1,8 +1,10 @@
 from copy import deepcopy
 
+import pytest
+
 from wing.chain import TrackedList
 from wing.schema import Message
-from wing.session.fork import _remap_record_uuids
+from wing.session.fork import _fork_slice, _remap_record_uuids
 from wing.store.memory import MemoryMessageLog
 
 
@@ -67,3 +69,53 @@ def test_rejected_tool_calls_are_local_to_their_branch():
     assert keep["parent_uuid"] == event["uuid"]
     assert last["parent_uuid"] == after["uuid"]
     assert rows == original
+
+
+@pytest.mark.parametrize("order", ["after-final", "after-result", "after-event"])
+def test_late_readable_assistant_restores_results_in_selected_prefix(order):
+    assistant = {
+        "role": "assistant",
+        "uuid": "a",
+        "parent_uuid": "u",
+        "content_blocks": [{"type": "tool_use", "id": "x", "name": "Read"}],
+    }
+    user = {"role": "user", "uuid": "u", "content": "question"}
+    bad = dict(assistant, usage={"model": []})
+    event = {"role": "event", "type": "done", "uuid": "e", "parent_uuid": "a"}
+    tool = {
+        "role": "tool",
+        "uuid": "t",
+        "parent_uuid": "e" if order == "after-event" else "a",
+        "tool_call_id": "x",
+        "content": "result",
+    }
+    final = {
+        "role": "assistant",
+        "uuid": "f",
+        "parent_uuid": "t",
+        "content_blocks": [{"type": "text", "text": "found"}],
+    }
+    rows = {
+        "after-final": [user, bad, tool, final, assistant],
+        "after-result": [user, bad, tool, assistant, final],
+        "after-event": [user, bad, event, assistant, tool, final],
+    }[order]
+    prefix, _ = _fork_slice(iter(rows), "f")
+    assert any(r["role"] == "tool" for r in _remap_record_uuids(prefix)) == (
+        order != "after-final"
+    )
+    copies = _remap_record_uuids(rows)
+    assert [r["role"] for r in copies] == [r["role"] for r in rows if r is not bad]
+    for group in (rows, copies):
+        log = MemoryMessageLog()
+        log.append(group)
+        chain = TrackedList.load(log, Message)
+        assert [node.role for node in chain] == [
+            "user",
+            "assistant",
+            *(["event"] if order == "after-event" else []),
+            "tool",
+            "assistant",
+        ]
+        assert chain[-2].content == "result"
+        assert chain[-1].content == "found"
