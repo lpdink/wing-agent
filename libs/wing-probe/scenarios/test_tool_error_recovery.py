@@ -24,6 +24,12 @@ def _result(session: Session, call_id: str, *, success: bool) -> str:
     return str(event.data["tool_result"])
 
 
+def _assert_retry_context(probe: Probe, expected: dict[str, str]) -> None:
+    messages = probe.context(MODEL, 1).messages_of("tool")
+    assert len(messages) == len(expected), messages
+    assert {m.tool_call_id: m.content for m in messages} == expected
+
+
 async def test_remote_error_is_isolated_from_parallel_call_and_retry(
     probe: Probe,
 ) -> None:
@@ -62,6 +68,7 @@ async def test_remote_error_is_isolated_from_parallel_call_and_retry(
         }
         for call_id, text in expected.items():
             assert _result(session, call_id, success=call_id != "bad") == text
+        _assert_retry_context(probe, {"bad": expected["bad"], "good": expected["good"]})
         assert len(host.calls) == len(host.sent_results) == 3
         by_key = {
             call.arguments["key"]: call.call_id for call in host.calls_named("lookup")
@@ -87,6 +94,9 @@ async def test_remote_error_is_isolated_from_parallel_call_and_retry(
         await host.close()
 
 
+@pytest.mark.probe_env(
+    models=[MODEL], env_overrides={"RIPGREP_CONFIG_PATH": os.devnull}
+)
 async def test_grep_bad_limits_and_zero_window_allow_a_bounded_retry(
     probe: Probe,
 ) -> None:
@@ -107,12 +117,14 @@ async def test_grep_bad_limits_and_zero_window_allow_a_bounded_retry(
     )
     session = await probe.session(model=MODEL, tools=["Grep"])
     assert (await session.chat("search with a limit")).data["subtype"] == "success"
-    for key, value in [("text", "'all'"), ("null", "None")]:
-        assert (
-            _result(session, key, success=False)
-            == f"grep: head_limit must be an integer, got {value}"
-        )
-    assert _result(session, "zero", success=True) == "\n[... truncated at 0 results]"
+    expected = {
+        "text": "grep: head_limit must be an integer, got 'all'",
+        "null": "grep: head_limit must be an integer, got None",
+        "zero": "\n[... truncated at 0 results]",
+    }
+    for key, text in expected.items():
+        assert _result(session, key, success=key == "zero") == text
+    _assert_retry_context(probe, expected)
     assert (
         _result(session, "retry", success=True)
         == "report.txt:1:match one\n[... truncated at 1 results]"
@@ -158,10 +170,11 @@ async def test_fifo_edit_miss_leaves_pipe_intact_and_regular_edit_can_follow(
         tasks.create_task(feed_reader())
         result = await session.chat("edit stream then note")
         assert result.data["subtype"] == "success", result.data
+    failure = _result(session, "pipe", success=False)
     assert (
-        _result(session, "pipe", success=False)
-        == "edit: old_string not found in 1 lines\nfile starts with:\nno match"
+        failure == "edit: old_string not found in 1 lines\nfile starts with:\nno match"
     )
+    _assert_retry_context(probe, {"pipe": failure})
     assert pipe.is_fifo()
     assert _result(session, "retry", success=True).startswith("edit: ok @ line 1")
     (diff,) = session.watch.events("diff_content")
@@ -208,7 +221,9 @@ async def test_bash_only_auto_approves_quoted_log_reads(probe: Probe) -> None:
     finished = await session.watch.expect("turn_result", within=20)
     assert finished.data["subtype"] == "success", finished.data
     assert len(session.watch.events("ask")) == 1
-    assert _result(session, "redirect", success=False) == "❌ Command rejected by user."
+    rejected = _result(session, "redirect", success=False)
+    assert rejected == "❌ Command rejected by user."
+    _assert_retry_context(probe, {"redirect": rejected})
     probe.files.assert_missing("copy")
     output = _result(session, "read", success=True)
     assert output.partition("\n")[2] == raw.decode("utf-8", errors="replace")
@@ -219,19 +234,18 @@ async def test_bash_only_auto_approves_quoted_log_reads(probe: Probe) -> None:
 async def test_interrupt_discards_both_bash_spills_before_retry(probe: Probe) -> None:
     spills = probe.env.wing_home / "core" / "tmp"
     (probe.workspace / "large").write_bytes(b"x" * 128_000)
-    os.mkfifo(probe.workspace / "hold")
+    hold = probe.workspace / "hold"
+    # The shell may outlive the gateway and its timeout if the probe fails early.
+    command = (
+        "cat large; cat large >&2; i=0; "
+        'while [ -f hold ] && [ "$i" -lt 400 ]; '
+        "do i=$((i+1)); sleep 0.05; done"
+    )
     probe.register(
         MODEL,
         Turn.of(
             tool_calls=[
-                ToolCall(
-                    "Bash",
-                    {
-                        "command": "cat large; cat large >&2; read line <hold",
-                        "timeout": 30,
-                    },
-                    id="blocked",
-                )
+                ToolCall("Bash", {"command": command, "timeout": 30}, id="blocked")
             ]
         ),
         Turn.of(
@@ -240,15 +254,19 @@ async def test_interrupt_discards_both_bash_spills_before_retry(probe: Probe) ->
         Turn.of(text="done"),
     )
     session = await probe.session(model=MODEL, tools=["Bash"], yolo=True)
-    await session.send("capture the streams")
-    await session.watch.expect("tool_call", within=15)
-    async with asyncio.timeout(15):
-        delay = 0.001
-        while len(list(spills.glob("wing_truncated_*.txt"))) < 2:
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 0.1)
-    assert (await session.interrupt())["ok"] is True
-    await session.watch.expect("interrupted", within=15)
+    hold.touch()
+    try:
+        await session.send("capture the streams")
+        await session.watch.expect("tool_call", within=15)
+        async with asyncio.timeout(15):
+            delay = 0.001
+            while len(list(spills.glob("wing_truncated_*.txt"))) < 2:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 0.1)
+        assert (await session.interrupt())["ok"] is True
+        await session.watch.expect("interrupted", within=15)
+    finally:
+        hold.unlink(missing_ok=True)
     assert (
         _result(session, "blocked", success=False) == "Tool call interrupted by user."
     )

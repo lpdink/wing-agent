@@ -8,6 +8,7 @@ import (
 )
 
 func TestSearchRejectsUnboundedRequestsAndResumesWithLimits(t *testing.T) {
+	t.Setenv("RIPGREP_CONFIG_PATH", os.DevNull)
 	s := builtinsForTest(t, "Grep")
 	inv := Invocation{CWD: t.TempDir()}
 	for name, content := range map[string]string{".ignore": "a:b.txt\n", "a:b.txt": "hit\r\ncontext\r\nHIT\r\n", "other.md": "hit"} {
