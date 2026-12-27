@@ -35,7 +35,10 @@
 //! for fast TurnResult (and Ask) notification (live events only, narrowed to
 //! the `turn_result` + `ask` kinds), and polls HTTP `/api/session/status`
 //! every 1 second as a safety net (prevents starvation if the WS event is
-//! missed due to subscription timing).
+//! missed due to subscription timing). The HTTP probes are serial: a slow
+//! status or history request can delay later probes until that request ends
+//! (the HTTP client allows up to 60 s per request) or the wait budget expires.
+//! Live events keep flowing during that delay.
 //!
 //! The poll asks the **lightweight** endpoint: it only ever reads `status`,
 //! and `/api/session/info` rebuilds the whole 45-field snapshot (system
@@ -86,7 +89,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde::Serialize;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use wing_api_client::ApiClientError;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::SessionStatusResponse;
@@ -277,7 +280,7 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     let mut last = LastSeen::default();
     let mut to_check: VecDeque<String> = session_ids.iter().cloned().collect();
     let mut probe = None;
-    let mut poll_timer = None;
+    let mut phase = ProbePhase::Initial;
     let mut fatal = None;
 
     while !pending.is_empty() && Instant::now() < deadline {
@@ -290,12 +293,12 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                     let request = Box::pin(async move { probe_session(http, &request_sid).await });
                     (sid, request)
                 });
-            if probe.is_none() && poll_timer.is_none() {
+            if probe.is_none() && matches!(phase, ProbePhase::Initial) {
                 // Start after the initial sweep and skip the immediate tick. Delay avoids catch-up bursts.
                 let period = Duration::from_secs(1);
                 let mut timer = interval_at(Instant::now() + period, period);
                 timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                poll_timer = Some(timer);
+                phase = ProbePhase::Polling(timer);
             }
         }
 
@@ -303,11 +306,10 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
             if let Some((_, request)) = &mut probe {
                 Some(request.await)
             } else {
-                poll_timer
-                    .as_mut()
-                    .expect("poll timer is ready")
-                    .tick()
-                    .await;
+                let ProbePhase::Polling(timer) = &mut phase else {
+                    unreachable!("the initial sweep runs before the first tick");
+                };
+                timer.tick().await;
                 None
             }
         };
@@ -341,7 +343,8 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                         last.saw_status(&sid, &status);
                         continue;
                     }
-                    ProbeObservation::Failed(error) if poll_timer.is_none() => {
+                    // Initial failures, including 404, use the initial status error verdict.
+                    ProbeObservation::Failed(error) if matches!(phase, ProbePhase::Initial) => {
                         initial_error_result(&sid, &error)
                     }
                     ProbeObservation::Failed(error) if error.is_not_found() => {
@@ -403,6 +406,11 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     }
 
     Ok(WaitOutput { results: ordered })
+}
+
+enum ProbePhase {
+    Initial,
+    Polling(Interval),
 }
 
 enum WaitSignal<E, T> {
@@ -1396,8 +1404,7 @@ mod tests {
         assert_eq!(ids, ["s1", "s2"]);
     }
 
-    /// The loop top, the deadline arm and the post-loop sweep all end here, so
-    /// the second call must be a no-op (no duplicate rows for one session).
+    /// Draining pending sessions twice adds only one row per session.
     #[test]
     fn mark_timeouts_is_idempotent() {
         let mut pending = pending_of(&["s1"]);
@@ -1430,64 +1437,24 @@ mod tests {
         assert_eq!(s2.subtype, "timeout");
     }
 
-    /// The state a `timeout_at` drop actually leaves behind: the sweep recorded
-    /// one session and was dropped mid-way through the next one. Every id is
-    /// still in exactly one of `pending` / `results`, so `mark_timeouts`
-    /// completes the output without losing or duplicating a row.
     #[tokio::test]
-    async fn a_sweep_dropped_mid_way_leaves_every_session_accounted_for() {
-        let mut pending = pending_of(&["s1", "s2"]);
-        let mut results: Vec<SessionResult> = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-
-        let _ = tokio::time::timeout_at(deadline, async {
-            // s1: the probe answered idle — compute then write, synchronously.
-            results.push(idle_row("s1"));
-            pending.remove("s1");
-            // s2: this probe never answers; the deadline drops it here.
-            std::future::pending::<()>().await;
-        })
+    async fn deadline_ends_the_wait_with_an_event_and_probe_still_pending() {
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let signal = next_wait_signal(
+            deadline,
+            std::future::pending::<()>(),
+            std::future::pending::<()>(),
+        )
         .await;
-
-        // The drop left s1 recorded and s2 still pending — never both, never
-        // neither.
-        assert_eq!(pending, pending_of(&["s2"]));
-        assert_eq!(results.len(), 1);
-
-        mark_timeouts(&mut pending, &mut results, 2, &LastSeen::default());
-
-        let mut ids: Vec<&str> = results.iter().map(|r| r.session_id.as_str()).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, ["s1", "s2"], "one row per requested session");
+        assert!(matches!(signal, WaitSignal::Deadline));
+        assert!(Instant::now() >= deadline);
     }
 
-    /// `--timeout 0` is a budget that is already spent: the deadline is past
-    /// before the initial probe can answer, so the wait never runs a poll round
-    /// and every session lands in `mark_timeouts`. (The loop top's
-    /// `remaining.is_zero()` and the `sleep_until` arm agree on this;
-    /// `sleep_until` on an elapsed deadline completes at once.)
     #[tokio::test]
-    async fn zero_timeout_is_already_spent() {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(0);
-        assert!(
-            deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .is_zero(),
-            "a 0s budget leaves no time to probe"
-        );
-        // A probe under that deadline never gets to answer.
-        assert!(
-            tokio::time::timeout_at(deadline, std::future::pending::<()>())
-                .await
-                .is_err(),
-            "an elapsed deadline must fire immediately"
-        );
-
-        let mut pending = pending_of(&["s1", "s2"]);
-        let mut results = Vec::new();
-        mark_timeouts(&mut pending, &mut results, 0, &LastSeen::default());
-        assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|r| r.subtype == "timeout"));
-        assert!(results[0].result.contains("after 0s"));
+    async fn zero_budget_does_not_poll_either_future() {
+        let event = std::future::poll_fn::<(), _>(|_| panic!("event polled after the deadline"));
+        let probe = std::future::poll_fn::<(), _>(|_| panic!("probe polled after the deadline"));
+        let signal = next_wait_signal(Instant::now(), event, probe).await;
+        assert!(matches!(signal, WaitSignal::Deadline));
     }
 }

@@ -342,8 +342,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 assert_session_id_query(&head);
                 gateway.get_calls.fetch_add(1, Ordering::Relaxed);
                 if matches!(gateway.scenario, Scenario::IdleThenSlowGet) {
-                    // Hangs past the deadline: the idle exit reads this inside
-                    // the same `timeout_at(deadline, …)` budget as the probe.
+                    // The wait drops the probe at the deadline while history is still in flight.
                     tokio::time::sleep(SLOW_HTTP).await;
                 }
                 ("200 OK", session_get_payload(SESSION_ID))
@@ -1034,13 +1033,8 @@ async fn slow_status_probe_cannot_outrun_the_timeout() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The poll arm's **cancel point**: the session turns `idle` while the 1 Hz
-/// sweep is running, and the idle exit's `GET /api/session/get` hangs past the
-/// deadline. The sweep runs inside `timeout_at(deadline, …)`, so that future is
-/// dropped mid-`idle_result` — and the session must still show up in `results`:
-/// the id only leaves `pending` *after* the await, so `mark_timeouts` still sees
-/// it. Writing `pending.remove` before the await would drop the session from the
-/// output entirely.
+/// When the history request hangs, the deadline drops the probe before
+/// settlement. The pending session must still appear in the timeout results.
 #[tokio::test]
 async fn idle_exit_dropped_at_the_deadline_still_accounts_for_the_session() {
     let (home, _port, gateway) =
@@ -1079,10 +1073,7 @@ async fn idle_exit_dropped_at_the_deadline_still_accounts_for_the_session() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// `--timeout 0` is a budget that is already spent: the wait answers `timeout`
-/// for every session instead of running the loop (the loop top and the
-/// `sleep_until` arm both see an elapsed deadline), and still accounts for all
-/// of them.
+/// An already spent budget accounts for every session without a status probe.
 #[tokio::test]
 async fn zero_timeout_answers_timeout_without_polling() {
     let (home, _port, gateway) = start_gateway(Scenario::NeverFinishes, "wait-zero-timeout").await;
@@ -1099,11 +1090,10 @@ async fn zero_timeout_answers_timeout_without_polling() {
     assert_eq!(result["subtype"], "timeout", "{stdout}");
     assert_eq!(result["is_error"], true, "{stdout}");
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
-    // At most the probe `timeout_at` polls once before noticing the elapsed
-    // deadline — never a 1 Hz poll loop.
-    assert!(
-        gateway.status_calls.load(Ordering::Relaxed) <= 1,
-        "a spent budget must not start polling"
+    assert_eq!(
+        gateway.status_calls.load(Ordering::Relaxed),
+        0,
+        "a spent budget must not start a probe"
     );
     assert!(
         elapsed <= Duration::from_secs(2),
@@ -1787,4 +1777,25 @@ async fn live_turn_failure_survives_a_close_after_settlement() {
     assert_eq!(row["subtype"], "error_during_execution");
     assert_eq!(row["result"], "turn failed");
     assert_eq!(row["is_error"], true);
+}
+
+#[tokio::test]
+async fn history_timeout_keeps_a_session_already_settled_by_http() {
+    let sids = [SESSION_ID, OTHER_SESSION];
+    let mut race = ProbeRace::start(&sids, "2", true).await;
+    race.status(SESSION_ID).await.status("idle");
+    race.history(SESSION_ID).await;
+    race.status(OTHER_SESSION).await.status("idle");
+    let held = race.request("/api/session/get").await;
+    assert_eq!(held.sid, OTHER_SESSION);
+    let (code, stdout, stderr) = race.finish(&sids).await;
+    assert_eq!(code, 1);
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &sids, &stdout);
+    let rows = response["results"].as_array().unwrap();
+    assert_eq!(rows[0]["session_id"], SESSION_ID);
+    assert_eq!(rows[0]["subtype"], "success");
+    assert_eq!(rows[0]["result"], "the last closed turn");
+    assert_eq!(rows[1]["session_id"], OTHER_SESSION);
+    assert_eq!(rows[1]["subtype"], "timeout");
 }
