@@ -209,6 +209,10 @@ async fn invoke(home: &Path, args: &[&str], stdin: Option<&str>) -> Output {
         .env("WING_HOME", home)
         .env("WING_GATEWAY_CMD", home.join("fake-gateway"))
         .current_dir(home);
+    // Instrumented CLI children need the runner's profile path outside the scratch directory.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     }
