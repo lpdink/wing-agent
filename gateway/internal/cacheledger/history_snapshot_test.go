@@ -53,7 +53,7 @@ func TestDamagedSnapshotDisqualifiesOlderPrefixAfterRewind(t *testing.T) {
 			if got.Verdict != underdelivery || got.Expected == nil || *got.Expected != 1600 {
 				t.Fatalf("repaired reference = %+v", got)
 			}
-			// Only the last call incurs debt, 1000 of 5800 prompt tokens.
+			// Only the last call incurs debt: 1000/5800 rounded to six decimal places.
 			report := ledger.Report(ctx, call.SessionID, call.SessionID, MaxCalls)
 			if len(report.Forks) != 1 || report.Forks[0].Blame != "composition" || report.Forks[0].Detail.Path != nil ||
 				report.Summary.ExpectedTokens != "1600" || report.Summary.ProviderDebtRate == nil || *report.Summary.ProviderDebtRate != 0.172414 {

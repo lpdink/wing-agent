@@ -2,13 +2,14 @@
 
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from _log_helpers import wait_for_log
 from _metrics_helpers import scrape_metrics
 from _session_helpers import evict
 
-from wing_probe import Probe, Turn, Usage
+from wing_probe import Probe, Turn, Usage, read_only_connect
 
 MODEL = "probe/telemetry-storage"
 pytestmark = [pytest.mark.asyncio, pytest.mark.probe_env(models=[MODEL])]
@@ -18,8 +19,22 @@ def _turn(prompt: int, cached: int = 0) -> Turn:
     return Turn.of(text="done", usage=Usage(prompt, 7, cached))
 
 
-def _database(probe: Probe) -> sqlite3.Connection:
-    return sqlite3.connect(probe.env.wing_home / "core/wing.db", autocommit=True)
+def _db_path(probe: Probe) -> Path:
+    return probe.env.wing_home / "core/wing.db"
+
+
+def _fault_connection(probe: Probe) -> sqlite3.Connection:
+    return sqlite3.connect(
+        f"{_db_path(probe).as_uri()}?mode=rw", uri=True, autocommit=True
+    )
+
+
+def _assert_rollup_schema(db: sqlite3.Connection, version: int, *tables: str) -> None:
+    assert db.execute("PRAGMA user_version").fetchone()[0] == version
+    objects = db.execute(
+        "SELECT name, type FROM sqlite_schema WHERE name LIKE 'usage_rollup%' ORDER BY name"
+    )
+    assert [tuple(row) for row in objects] == [(name, "table") for name in tables]
 
 
 async def _cache(probe: Probe, sid: str) -> dict:
@@ -41,9 +56,13 @@ async def test_failed_migration_keeps_live_counts_and_preserves_prior_usage(
     )
     assert initial["totals"]["prompt_tokens"] == 101
     await probe.env.kill_gateway()
-    # Simulate a partial v8 restore. The marker table conflicts after the first DDL.
-    with closing(_database(probe)) as db:
+    # v8 creates the rollup first, then the marker. Leave the latter to reject the second DDL.
+    with closing(read_only_connect(_db_path(probe))) as db:
+        _assert_rollup_schema(db, 8, "usage_rollup", "usage_rollup_meta")
+    with closing(_fault_connection(probe)) as db:
         db.executescript("DROP TABLE usage_rollup; PRAGMA user_version=7;")
+    with closing(read_only_connect(_db_path(probe))) as db:
+        _assert_rollup_schema(db, 7, "usage_rollup_meta")
 
     await probe.restart_gateway()
     await wait_for_log(probe, "usage_rollup_meta")
@@ -74,21 +93,17 @@ async def test_failed_migration_keeps_live_counts_and_preserves_prior_usage(
     assert (await _cache(probe, sid))["calls"] == []
 
     await probe.env.kill_gateway()
-    with closing(_database(probe)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (7,)
-        assert (
-            db.execute(
-                "SELECT name FROM sqlite_schema WHERE name='usage_rollup'"
-            ).fetchone()
-            is None
-        )
-        assert db.execute("SELECT prompt_tokens FROM audit_llm_call").fetchall() == [
-            (101,)
-        ]
+    with closing(read_only_connect(_db_path(probe))) as db:
+        _assert_rollup_schema(db, 7, "usage_rollup_meta")
+        calls = db.execute("SELECT prompt_tokens FROM audit_llm_call")
+        assert [row[0] for row in calls] == [101]
+    with closing(_fault_connection(probe)) as db:
         db.execute("DROP TABLE usage_rollup_meta")
     await probe.restart_gateway()
     http = probe.driver_required.http
     assert (await scrape_metrics(http)).value("wing_db_ready") == 1
+    with closing(read_only_connect(_db_path(probe))) as db:
+        _assert_rollup_schema(db, 8, "usage_rollup", "usage_rollup_meta")
     restored = await http.request("GET", "/api/usage", params=params)
     assert (
         restored["rows"] == initial["rows"] and restored["totals"] == initial["totals"]
@@ -129,7 +144,7 @@ async def test_tool_fork_is_charged_only_when_the_wire_declaration_changes(
     assert live["cache_diverged"] == fork["label"] == "tools:Bash"
 
     # Restoring an expired prefix gives a real diff but no avoidable loss or provider debt.
-    with closing(_database(probe)) as db:
+    with closing(_fault_connection(probe)) as db:
         assert (
             db.execute(
                 "UPDATE cache_call SET ts_ms=0 WHERE session_id=? AND prompt<=1200",
@@ -181,7 +196,7 @@ async def test_rewind_with_an_unusable_cache_tip_keeps_only_verified_credit(
         assert (await session.chat(text)).data["subtype"] == "success"
     base, _, discarded, _ = probe.history(session).messages()
     # The tip still exists, but a malformed count rules its call out as a reference.
-    with closing(_database(probe)) as db:
+    with closing(_fault_connection(probe)) as db:
         assert (
             db.execute(
                 "UPDATE cache_call SET prompt='bad' WHERE session_id=? AND prompt=51000",
@@ -199,7 +214,7 @@ async def test_rewind_with_an_unusable_cache_tip_keeps_only_verified_credit(
     assert report["forks"] == [] and report["summary"]["prompt_tokens"] == 113_000
 
     # A lost snapshot and a new root leave neither a prefix nor evidence for blame.
-    with closing(_database(probe)) as db:
+    with closing(_fault_connection(probe)) as db:
         assert (
             db.execute("DELETE FROM cache_head WHERE session_id=?", (sid,)).rowcount
             == 1
@@ -243,7 +258,7 @@ async def test_origin_report_cannot_mix_totals_with_unreadable_session_catalog(
         (("component", "db"), ("kind", "write_failed")),
     )
     before = (await scrape_metrics(http)).samples.get(write_failed)
-    with closing(_database(probe)) as db:
+    with closing(_fault_connection(probe)) as db:
         db.execute("ALTER TABLE session_catalog RENAME TO offline_catalog")
         try:
             unavailable = await http.request("GET", "/api/usage", params=params)
@@ -271,7 +286,9 @@ async def test_gateway_leaves_a_peer_upgrade_and_its_newer_schema_untouched(
     probe: Probe,
 ) -> None:
     await probe.env.kill_gateway()
-    with closing(_database(probe)) as peer:
+    with closing(read_only_connect(_db_path(probe))) as db:
+        _assert_rollup_schema(db, 8, "usage_rollup", "usage_rollup_meta")
+    with closing(_fault_connection(probe)) as peer:
         # Another process holds the migration lock while the gateway still sees v7.
         peer.executescript("""
             DROP TABLE usage_rollup;
@@ -282,26 +299,24 @@ async def test_gateway_leaves_a_peer_upgrade_and_its_newer_schema_untouched(
             INSERT INTO future_usage VALUES (317);
             PRAGMA user_version=100000;
         """)
+        with closing(read_only_connect(_db_path(probe))) as db:
+            _assert_rollup_schema(db, 7)
         await probe.restart_gateway()
         locked = await scrape_metrics(probe.driver_required.http)
         assert locked.value("wing_db_ready") == 0
         await wait_for_log(probe, "database is locked")
         peer.execute("COMMIT")
 
-        await probe.restart_gateway()
-        await wait_for_log(probe, "user_version=100000")
-        probe.register(MODEL, _turn(193))
-        session = await probe.session(model=MODEL)
-        assert (await session.chat("keep newer data")).data["subtype"] == "success"
-        http = probe.driver_required.http
-        assert (await scrape_metrics(http)).value("wing_db_ready") == 0
-        assert (await http.request("GET", "/api/usage"))["totals"]["llm_calls"] == 0
-        assert peer.execute("PRAGMA user_version").fetchone() == (100000,)
-        assert peer.execute("SELECT tokens FROM future_usage").fetchall() == [(317,)]
-        assert peer.execute("SELECT count(*) FROM audit_llm_call").fetchone() == (0,)
-        assert (
-            peer.execute(
-                "SELECT name FROM sqlite_schema WHERE name LIKE 'usage_rollup%'"
-            ).fetchall()
-            == []
-        )
+    await probe.restart_gateway()
+    await wait_for_log(probe, "user_version=100000")
+    probe.register(MODEL, _turn(193))
+    session = await probe.session(model=MODEL)
+    assert (await session.chat("keep newer data")).data["subtype"] == "success"
+    http = probe.driver_required.http
+    assert (await scrape_metrics(http)).value("wing_db_ready") == 0
+    assert (await http.request("GET", "/api/usage"))["totals"]["llm_calls"] == 0
+    with closing(read_only_connect(_db_path(probe))) as db:
+        _assert_rollup_schema(db, 100000)
+        future = db.execute("SELECT tokens FROM future_usage")
+        assert [row[0] for row in future] == [317]
+        assert db.execute("SELECT count(*) FROM audit_llm_call").fetchone()[0] == 0

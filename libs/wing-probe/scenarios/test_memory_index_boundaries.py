@@ -82,9 +82,13 @@ async def test_pending_trace_checks_unsaved_suffix_before_resuming(
         # Keep the fault in place through shutdown so only the next process can replay.
         process = probe.env.process
         assert process is not None
-        await probe.driver_required.http.request("POST", "/api/shutdown", body={})
-        code = await asyncio.to_thread(process.wait, timeout=DEFAULT_SHUTDOWN_WAIT)
-        assert code in (0, -signal.SIGTERM)
+        try:
+            await probe.driver_required.http.request("POST", "/api/shutdown", body={})
+            code = await asyncio.to_thread(process.wait, timeout=DEFAULT_SHUTDOWN_WAIT)
+            assert code in (0, -signal.SIGTERM)
+        finally:
+            # Reap a stalled gateway or clear the exited process before repairing the index.
+            await probe.env.kill_gateway()
         db.execute("DROP TRIGGER reject_tail")
     _replace(path, original)
     # Restart with a backlog larger than the discovery page and reader pool.

@@ -36,14 +36,15 @@ func TestUnreadableCatalogCannotPublishPartialUsageOrLoseOriginalBinding(t *test
 	if !slices.Equal(failures, []string{"write_failed"}) {
 		t.Fatalf("catalog failures = %v", failures)
 	}
+	failures = nil
 	// The total can be read without the join. Neither that total nor the date may leak into an incomplete breakdown.
 	empty, err := ledger.Report(ctx, query, nil)
 	if err != nil || empty.Range.DataSince != nil || empty.Totals != (Measures{}) ||
 		!reflect.DeepEqual(empty.Rows, []UsageRow{{Key: "me"}, {Key: "agents"}}) {
 		t.Fatalf("partial report = %+v, %v", empty, err)
 	}
-	if len(failures) == 1 {
-		t.Fatal("origin lookup failure was silent")
+	if !slices.Contains(failures, "write_failed") {
+		t.Fatalf("origin lookup failures = %v, want write_failed", failures)
 	}
 	failures = nil
 	query.SessionID = ptr("child")
