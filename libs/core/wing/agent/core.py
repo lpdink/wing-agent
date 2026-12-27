@@ -457,14 +457,15 @@ class WingAgent:
         """设置工具集——唯一变更入口。
 
         经 registry 重新解析为未绑定工具（不沿用旧实例的绑定闭包）。
+        热切换提醒追加失败时，内存中的声明集和可执行集均保持不变。
+        若抛出 HistoryWriteUncertain，重启后仍可能读到未生效的工具变更提醒。
         """
         from wing.tool_registry import tool_registry
 
-        self._tools = self._bind_tools(
-            [tool_registry.require(ref) for ref in tool_names]
-        )
-        self._executor.set_tools(self._tools)
-        self.context_manager.on_tools_changed(self.tools)
+        tools = self._bind_tools([tool_registry.require(ref) for ref in tool_names])
+        self.context_manager.on_tools_changed(list(tools.values()))
+        self._tools = tools
+        self._executor.set_tools(tools)
         log.info(f"set_tools: {len(self._tools)} tools")
 
     def set_max_turns(self, max_turns: int | None) -> None:

@@ -4,7 +4,7 @@
 - 冷切换（空 chain）：CM 声明集同步更新，无 reminder
 - 热切换（非空 chain）：CM 声明集冻结，reminder 写入 chain
 - Reminder 内容格式：含 namespace、完整 schema、<tools> 标签
-- set_tools 原子性：无效工具名时整体不切换
+- set_tools 原子性：无效工具名时整体不切换，提醒追加失败时保留上一次成功的可执行集
 - GET /api/tools 端点（registry 层验证）
 - POST /api/session/update tools 字段
 """
@@ -15,7 +15,7 @@ import pytest
 
 from _support import make_tool
 from wing.agent import WingAgent
-from wing.schema import Message, TextBlock, Tool
+from wing.schema import Message, TextBlock, Tool, ToolCall
 from wing.tool_registry import tool_registry
 
 pytestmark = pytest.mark.usefixtures("cleanup_event_bus")
@@ -176,6 +176,42 @@ class TestReminderFormat:
 
 class TestAtomicity:
     """set_tools 原子性。"""
+
+    @pytest.mark.asyncio
+    async def test_failed_reminder_keeps_last_executable_tools(
+        self, runtime, register_test_tools: list[Tool], monkeypatch: pytest.MonkeyPatch
+    ):
+        agent = runtime.create_session().agent
+        cm = agent.context_manager
+        agent.set_tools(["Alpha"])
+        cm.add_message(Message(role="user", content="hello"))
+        agent.set_tools(["Beta"])
+        before = cm.get_context_window()
+
+        def fail_append(message: Message) -> None:
+            assert "Added: Gamma" in (message.content or "")
+            raise OSError("reminder append failed")
+
+        monkeypatch.setattr(cm, "add_message", fail_append)
+        with pytest.raises(OSError, match="reminder append failed"):
+            agent.set_tools(["Gamma"])
+
+        assert [t.effective_llm_name for t in agent.tools] == ["Beta"]
+        assert await _request_tool_names(agent) == {"Alpha"}
+        assert cm.get_context_window() == before
+
+        alpha, beta, gamma = await agent._executor.execute(
+            [
+                ToolCall(id=name, name=name, arguments={})
+                for name in ("Alpha", "Beta", "Gamma")
+            ],
+            agent.model,
+        )
+        assert beta.tool_success is True
+        assert beta.content == "Beta-result"
+        for name, result in (("Alpha", alpha), ("Gamma", gamma)):
+            assert result.tool_success is False
+            assert f"unknown tool: {name}" in (result.content or "")
 
     @pytest.mark.asyncio
     async def test_invalid_tool_name_no_switch(
