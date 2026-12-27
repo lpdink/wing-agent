@@ -26,11 +26,13 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
+use wing_api_client::ApiClientError;
 use wing_api_client::models::CreateSessionRequest;
 
 use super::common;
@@ -184,8 +186,8 @@ struct ResumeOutput {
     model: String,
     /// Reference word of the bound model (null when unresolvable).
     model_id: Option<String>,
-    message_count: i64,
-    total_tokens: i64,
+    message_count: Option<i64>,
+    total_tokens: Option<i64>,
 }
 
 /// Entry point for `wing resume`.
@@ -218,12 +220,12 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
                 info.status,
                 info.model,
                 info.model_id,
-                info.context_stats.message_count,
-                info.context_stats.total_tokens,
+                Some(info.context_stats.message_count),
+                Some(info.context_stats.total_tokens),
             ),
-            Err(e) => {
-                tracing::warn!("resume: session info unavailable: {e}");
-                (String::new(), String::new(), None, 0, 0)
+            Err(error) => {
+                warn_resume_summary(session_id, &error);
+                (String::new(), String::new(), None, None, None)
             }
         };
 
@@ -237,6 +239,25 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
         message_count,
         total_tokens,
     })
+}
+
+fn warn_resume_summary(session_id: &str, error: &ApiClientError) {
+    let reason = match error {
+        ApiClientError::Api { status, .. } => format!("HTTP {status}"),
+        ApiClientError::Transport(error) if error.is_decode() => {
+            "unreadable gateway response".into()
+        }
+        ApiClientError::Deserialize(_) => "unreadable gateway response".into(),
+        _ => "gateway request failed".into(),
+    };
+
+    // A closed stderr pipe must not interrupt the successful receipt on stdout.
+    crate::util::sigpipe::ignore();
+    let _ = writeln!(
+        io::stderr(),
+        "wing resume warning: session restored, but summary unavailable ({reason}). Run `wing info {session_id}` for details."
+    );
+    crate::util::sigpipe::restore_default();
 }
 
 fn print_resume(output: &ResumeOutput) {
@@ -263,8 +284,16 @@ fn format_resume(output: &ResumeOutput) -> String {
     if let Some(workspace) = &output.workspace {
         text.push_str(&format!("workspace:   {workspace}\n"));
     }
-    text.push_str(&format!("messages:    {}\n", output.message_count));
-    text.push_str(&format!("tokens:      {}\n", output.total_tokens));
+    let display_count =
+        |count: Option<i64>| count.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    text.push_str(&format!(
+        "messages:    {}\n",
+        display_count(output.message_count)
+    ));
+    text.push_str(&format!(
+        "tokens:      {}\n",
+        display_count(output.total_tokens)
+    ));
     text
 }
 
@@ -281,8 +310,8 @@ mod tests {
             status: "idle".into(),
             model: "dfmodel-2026".into(),
             model_id: Some("ds-flash".into()),
-            message_count: 12,
-            total_tokens: 3456,
+            message_count: Some(12),
+            total_tokens: Some(3456),
         };
         let text = format_resume(&output);
         assert!(text.contains("session_id:  s1"), "{text}");
@@ -294,7 +323,6 @@ mod tests {
         assert!(text.contains("messages:    12"), "{text}");
         assert!(text.contains("tokens:      3456"), "{text}");
 
-        // info 读失败的降级形态：status / model 行不出现，可确认的部分照常。
         let bare = ResumeOutput {
             session_id: "s1".into(),
             template_name: None,
@@ -302,13 +330,15 @@ mod tests {
             status: String::new(),
             model: String::new(),
             model_id: None,
-            message_count: 0,
-            total_tokens: 0,
+            message_count: None,
+            total_tokens: None,
         };
         let text = format_resume(&bare);
         assert!(!text.contains("status:"), "{text}");
+        assert!(text.contains("model:       -"), "{text}");
         assert!(text.contains("session_id:  s1"), "{text}");
-        assert!(text.contains("messages:    0"), "{text}");
+        assert!(text.contains("messages:    unknown"), "{text}");
+        assert!(text.contains("tokens:      unknown"), "{text}");
     }
 
     /// `wing new` 的文本回执带读回的标题（`title:` 那一行只在有名字时出现）。
