@@ -408,19 +408,33 @@ fn answer_lines(
     let single_line = questions.len() > 1;
     questions
         .iter()
-        .map(|question| {
+        .enumerate()
+        .map(|(index, question)| {
             let value = content.and_then(|content| content.get(&question.id));
             let answer = answer_text(value, single_line);
             let label = question.tab_label();
             if single_line && label.contains(answer_line_break) {
                 // The consumer accepts an unprefixed answer and cannot strip a rewritten label.
-                answer
+                unprefixed_answer(answer, index, questions.len())
             } else {
                 format!("{label}: {answer}")
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn unprefixed_answer(mut answer: String, index: usize, question_count: usize) -> String {
+    // Python strips the entire reply before splitting, including U+001F at its edges.
+    let edge = index == 0 || index + 1 == question_count;
+    if edge && answer.chars().all(|c| c.is_whitespace() || c == '\u{1f}') {
+        return UNANSWERED_PLACEHOLDER.to_string();
+    }
+    if index == 0 && answer.starts_with('/') {
+        // Gateways expand commands before the consumer strips leading whitespace.
+        answer.insert(0, ' ');
+    }
+    answer
 }
 
 // Match Python's str.splitlines(), which assigns reply lines to questions.
@@ -1133,6 +1147,33 @@ mod tests {
         assert_eq!(
             elicitation_answer(&questions, &response),
             "深 色\n预览 模式\n名字: (user did not answer)\n补充: (user did not answer)"
+        );
+    }
+
+    #[test]
+    fn elicitation_preserves_unprefixed_content_through_reply_boundary_handling() {
+        let event = questions_ask();
+        let mut questions = questions_of(&event).to_vec();
+        for question in &mut questions {
+            question.header = "Line\nLabel".to_string();
+        }
+        let response = accepted(&[
+            ("theme", json!("/first")),
+            ("features", json!("\u{1f}")),
+            ("name", json!("a\u{1f}b")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            " /first\n\u{1f}\na\u{1f}b"
+        );
+        let response = accepted(&[
+            ("theme", json!("\u{1f} \u{1f}")),
+            ("features", json!("/middle")),
+            ("name", json!("\u{1f}")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            "(user did not answer)\n/middle\n(user did not answer)"
         );
     }
 

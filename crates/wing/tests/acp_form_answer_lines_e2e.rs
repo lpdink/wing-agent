@@ -90,6 +90,23 @@ fn rounds() -> Vec<Round> {
     multi.questions[1]["multiSelect"] = json!(true);
     multi.questions[1]["options"] = json!([{"label": "green\r\nlight"}, {"label": "blue, deep"}]);
     rounds.push(multi);
+    let mut slash = notes_round(
+        "unprefixed slash answers",
+        json!({"q1": "/review", "q2": "/next", "q3": "Li"}),
+        " /review\n/next\nOwner: Li",
+    );
+    slash.questions[0]["header"] = json!("Line\nNotes");
+    slash.questions[1]["header"] = json!("Line\nColor");
+    slash.questions[1]["options"] = json!([]);
+    rounds.push(slash);
+    let mut blank = notes_round(
+        "unprefixed blank edges",
+        json!({"q1": "\u{1f} \u{1f}", "q2": "blue", "q3": "\u{1f}"}),
+        "(user did not answer)\nColor: blue\n(user did not answer)",
+    );
+    blank.questions[0]["header"] = json!("Line\nNotes");
+    blank.questions[2]["header"] = json!("Line\nOwner");
+    rounds.push(blank);
     let mut cancel = notes_round("cancel", json!({}), "__wing_ask_cancelled__");
     cancel.reply = json!({"action": "cancel"});
     rounds.push(cancel);
