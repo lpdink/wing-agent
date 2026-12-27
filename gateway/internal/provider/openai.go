@@ -58,7 +58,7 @@ func (s *attemptState) openAIEvent(data []byte) (*Frame, error) {
 			Delta        openAIMessageData
 			FinishReason *string `json:"finish_reason"`
 		}
-		if err := json.Unmarshal(chunk.Choices[0], &choice); err != nil {
+		if json.Unmarshal(chunk.Choices[0], &choice) != nil {
 			// Skipping a tool delta could finalize an earlier fragment as a complete call.
 			var raw struct {
 				Delta struct {
@@ -66,7 +66,8 @@ func (s *attemptState) openAIEvent(data []byte) (*Frame, error) {
 				}
 			}
 			if json.Unmarshal(chunk.Choices[0], &raw) == nil && jsonTruthy(raw.Delta.Tools) {
-				return nil, &StreamError{Data: data, Message: "invalid OpenAI tool_calls delta: " + err.Error()}
+				// Only upstream error events carry Data. This frame may contain tool arguments.
+				return nil, &StreamError{Message: "cannot decode OpenAI choice containing delta.tool_calls"}
 			}
 			return nil, nil
 		}

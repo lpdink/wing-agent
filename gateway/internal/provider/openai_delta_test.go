@@ -1,9 +1,9 @@
 package provider_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
@@ -36,8 +36,15 @@ func TestOpenAIMalformedToolDeltaStopsBeforeFinalization(t *testing.T) {
 			if provider.ErrorClass(err) != "stream_error" {
 				t.Fatalf("expected stream error, got %v", err)
 			}
-			if !strings.Contains(err.Error(), "tool_calls") || strings.Contains(err.Error(), "private") {
-				t.Fatalf("unexpected stream error: %v", err)
+			var stream *provider.StreamError
+			if !errors.As(err, &stream) {
+				t.Fatalf("expected StreamError, got %T", err)
+			}
+			if stream.Data != nil {
+				t.Errorf("local decode error retained %d bytes of the upstream frame", len(stream.Data))
+			}
+			if err.Error() != "LLM stream error: cannot decode OpenAI choice containing delta.tool_calls" {
+				t.Errorf("unexpected stream error: %v", err)
 			}
 			if result.Final || result.Unfinished != 1 || retry == nil || retry.Stage != "transport" || !retry.Exhausted {
 				t.Fatalf("result=%+v retry=%+v", result, retry)
