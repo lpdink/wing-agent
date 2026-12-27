@@ -55,6 +55,8 @@ async def test_bash_stops_at_broken_rule_then_honors_repair_and_revocation(
     build.mkdir(parents=True)
     draft = build / "demo.draft.INI"
     copy = "cp examples/api/demo.draft.INI build/api/demo.draft.INI"
+    # Keep the destination the same length so the backreference must compare names.
+    mismatch = "cp examples/api/demo.INI build/api/data.INI"
 
     def bash(call_id: str, command: str) -> Turn:
         return Turn.of(tool_calls=[ToolCall("Bash", {"command": command}, id=call_id)])
@@ -67,6 +69,7 @@ async def test_bash_stops_at_broken_rule_then_honors_repair_and_revocation(
         bash("fixed", copy),
         Turn.of(text="staged"),
         bash("published", "cp examples/api/demo.INI build/api/demo.INI"),
+        bash("mismatch", mismatch),
         bash("revoked", copy),
         Turn.of(text="declined"),
     )
@@ -87,21 +90,35 @@ async def test_bash_stops_at_broken_rule_then_honors_repair_and_revocation(
     draft.unlink()
 
     await set_rules(read_logs, published_only)
-    await session.send("stage both versions")
+    await session.send("stage both versions and an extra copy")
+    ask = await session.watch.expect("ask", within=15)
+    assert ask.data["tool_call_id"] == "mismatch"
+    assert mismatch in ask.data["questions"][0]["question"]
+    assert _result(session, "published", success=True).startswith("[exit code: 0")
+    assert (build / "demo.INI").read_bytes() == b"published"
+    assert not (build / "data.INI").exists()
+    await session.answer(ask, "n")
+
     ask = await session.watch.expect("ask", within=15)
     assert ask.data["tool_call_id"] == "revoked"
     assert copy in ask.data["questions"][0]["question"]
-    assert _result(session, "published", success=True).startswith("[exit code: 0")
-    assert (build / "demo.INI").read_bytes() == b"published"
+    rejected = "❌ Command rejected by user."
+    assert _result(session, "mismatch", success=False) == rejected
+    assert not (build / "data.INI").exists()
     assert not draft.exists()
     await session.answer(ask, "n")
     finished = await session.watch.expect("turn_result", within=15)
     assert finished.data["subtype"] == "success", finished.data
-    rejected = _result(session, "revoked", success=False)
-    assert rejected == "❌ Command rejected by user."
-    assert probe.last_request(MODEL).context().texts("tool")[-1] == rejected
-    assert len(session.watch.events("ask")) == 1
+    assert _result(session, "revoked", success=False) == rejected
+    receipts = probe.last_request(MODEL).context().messages_of("tool")[-2:]
+    assert [(m.tool_call_id, m.content) for m in receipts] == [
+        ("mismatch", rejected),
+        ("revoked", rejected),
+    ]
+    assert len(session.watch.events("ask")) == 2
     assert not draft.exists()
+    assert not (build / "data.INI").exists()
+    assert (build / "demo.INI").read_bytes() == b"published"
     session.watch.assert_never("error")
 
 
