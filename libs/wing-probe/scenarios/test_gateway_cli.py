@@ -65,7 +65,7 @@ async def _reap_daemons(root: Path) -> None:
             if not _locked(marker):
                 break
             with suppress(ProcessLookupError):
-                if sys.platform == "linux":
+                if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
                     # Pin the process before the final check so PID reuse cannot redirect the signal.
                     fd = os.pidfd_open(pid)
                     try:
@@ -212,8 +212,7 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
             listing = await wing("ps", "--all", "--json")
             assert "cli-history" in [row["id"] for row in json.loads(listing.stdout)]
             assert await owned_pid() == third
-            assert (await wing("stop")).stdout.strip() == "Gateway stopped"
-            await _wait_unlocked(env.root / f"daemon-{third}")
+            # Leave the last replacement live to exercise the same cleanup used on assertion failure.
         finally:
             await _reap_daemons(env.root)
             await _wait_unlocked(lock)
