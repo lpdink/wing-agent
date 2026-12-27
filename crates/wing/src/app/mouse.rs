@@ -20,6 +20,7 @@
 //! the modal lane's [`App::composer_pointer_blocked`] / [`App::background_pointer_blocked`] guards (it
 //! does not re-derive "is a modal up?" on its own).
 
+use crate::ui::aside_card;
 use crate::ui::scrollbar;
 use crate::ui::scrollbar::ScrollbarGeometry;
 use crate::ui::selection::SelectionRegion;
@@ -336,7 +337,7 @@ impl App {
         MouseOutcome::Ignored
     }
 
-    /// 滚轮落在 `/btw` 卡片上：只滚卡片正文（[`WHEEL_SCROLL_LINES`](super::WHEEL_SCROLL_LINES) 行）。
+    /// 滚轮落在 `/btw` 卡片上：只滚卡片正文，最多滚当前可见的行数。
     ///
     /// 视图真的动了才 `Immediate`（一次直接的滚轮动作要立刻出帧，与聊天 / 侧栏同一条
     /// 口径）；内容不够滚 / 已经到头 → `Ignored`（没变化，不重绘）——两种情况都不把
@@ -346,7 +347,7 @@ impl App {
         let Some(card) = self.aside.as_mut() else {
             return MouseOutcome::Ignored;
         };
-        let rows = super::WHEEL_SCROLL_LINES;
+        let rows = super::WHEEL_SCROLL_LINES.min(aside_card::visible_rows(geom.rect.height));
         let moved = if down {
             card.scroll_down(rows, geom.total_lines, geom.rect.height)
         } else {

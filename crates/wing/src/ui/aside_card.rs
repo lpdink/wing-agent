@@ -293,19 +293,8 @@ fn append_answer_line(lines: &mut Vec<Line<'static>>, line: MarkdownLine, width:
         return;
     }
 
-    // Segment boundaries can run through a grapheme, so measure the joined text as well.
+    // Ratatui paints graphemes within spans, so join first to find clusters crossing a style.
     let text = Span::raw(line.to_plain());
-    let graphemes = || text.styled_graphemes(Style::default());
-    if line.width() <= width
-        && graphemes()
-            .map(|g| usize::from(g.symbol.cell_width()))
-            .sum::<usize>()
-            <= width
-    {
-        lines.push(Line::from(line));
-        return;
-    }
-
     let mut styles = line.segments.iter().scan(0, |end, segment| {
         *end += segment.text.len();
         Some((*end, segment.style))
@@ -314,7 +303,8 @@ fn append_answer_line(lines: &mut Vec<Line<'static>>, line: MarkdownLine, width:
     let mut row = Vec::new();
     let mut remaining = width;
     let mut previous_end = 0;
-    for grapheme in graphemes() {
+    let mut reflowed = false;
+    for grapheme in text.styled_graphemes(Style::default()) {
         let offset = grapheme.symbol.as_ptr().addr() - text.content.as_ptr().addr();
         while offset >= style_end {
             (style_end, style) = styles
@@ -327,6 +317,7 @@ fn append_answer_line(lines: &mut Vec<Line<'static>>, line: MarkdownLine, width:
         previous_end = offset + grapheme.symbol.len();
 
         let columns = usize::from(grapheme.symbol.cell_width());
+        reflowed |= previous_end > style_end || columns > remaining;
         let (symbol, columns) = if columns > width {
             ("�", 1)
         } else {
@@ -339,8 +330,12 @@ fn append_answer_line(lines: &mut Vec<Line<'static>>, line: MarkdownLine, width:
         push_code_span(&mut row, symbol, style);
         remaining -= columns;
     }
-    push_code_span(&mut row, &text.content[previous_end..], style);
-    lines.push(Line::from(row));
+    if reflowed {
+        push_code_span(&mut row, &text.content[previous_end..], style);
+        lines.push(Line::from(row));
+    } else {
+        lines.push(Line::from(line));
+    }
 }
 
 fn push_code_span(row: &mut Vec<Span<'static>>, text: &str, style: Style) {
@@ -380,7 +375,7 @@ pub fn fits(width: u16) -> bool {
 }
 
 /// 正文的可见行数：卡片总高减掉一行标题。
-fn visible_rows(card_height: u16) -> usize {
+pub(crate) fn visible_rows(card_height: u16) -> usize {
     card_height.saturating_sub(1) as usize
 }
 

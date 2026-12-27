@@ -1327,6 +1327,44 @@ fn test_the_wheel_over_the_card_scrolls_the_card_not_the_chat() {
     }
 }
 
+#[test]
+fn test_the_wheel_reaches_all_wrapped_rows_in_a_short_card() {
+    for (height, visible) in [(9, 1), (10, 2), (12, 3)] {
+        let mut app = app_with_aside("q");
+        let request_id = aside_id(&app);
+        let answer = format!(
+            "```\n#{}\ncargo test --no-run\necho three\necho four\n```",
+            "A".repeat(72)
+        );
+        app.handle_event(aside_done(&request_id, &answer));
+        let mut terminal = test_terminal(80, height);
+        draw(&mut app, &mut terminal);
+        let geom = app.geometry.aside().expect("the card was drawn");
+        assert_eq!(usize::from(geom.rect.height) - 1, visible);
+        let tail = geom.total_lines - visible;
+        let at = (geom.rect.x + 2, geom.rect.y + 1);
+        let lines = app.aside_card().unwrap().lines(74, &app.palette());
+
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            let mut seen = vec![false; lines.len()];
+            loop {
+                let top = app.aside_card().unwrap().scroll_top().unwrap_or(tail);
+                for (i, line) in lines[top..top + visible].iter().enumerate() {
+                    let row = row_text(terminal.backend().buffer(), geom.rect.y + 1 + i as u16);
+                    assert_eq!(painted(&row), painted(&line_text(line)));
+                    seen[top + i] = true;
+                }
+                if app.handle_mouse(mouse_at(kind, at)) == MouseOutcome::Ignored {
+                    break;
+                }
+                draw(&mut app, &mut terminal);
+            }
+            assert!(seen.iter().all(|row| *row), "height={height}, {kind:?}");
+        }
+        assert_eq!(app.aside_card().unwrap().scroll_top(), None);
+    }
+}
+
 /// 指针在卡片外（聊天带上）滚轮：只滚聊天，卡片的滚动状态不动。
 #[test]
 fn test_the_wheel_off_the_card_still_scrolls_the_chat() {

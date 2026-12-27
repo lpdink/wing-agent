@@ -97,3 +97,38 @@ fn short_and_non_code_answers_use_the_existing_card_layout() {
     card.answer.clear();
     assert_eq!(card.lines(34, &palette)[1].to_string(), "(no answer)");
 }
+
+#[test]
+fn a_fitting_highlighted_row_keeps_its_complete_emoji_and_option() {
+    use wing::config::{ColorPreset, ColorsConfig};
+
+    let answer = format!(
+        r"```sh
+echo ｶﾞ {}\👩‍💻 --no-run
+```",
+        "A".repeat(46)
+    );
+    for preset in [ColorPreset::Dark, ColorPreset::Light] {
+        let palette = ThemePalette::from_config(&ColorsConfig {
+            preset,
+            ..ColorsConfig::default()
+        });
+        let mut card = AsideCard::new("fixture", "q");
+        card.push_delta(&answer);
+        for (width, row_count) in [(74, 1), (73, 1), (72, 2)] {
+            let lines = card.lines(width, &palette);
+            let body = &lines[3..lines.len() - 1];
+            assert_eq!(body.len(), row_count, "width={width}");
+            let cells: Vec<_> = body
+                .iter()
+                .flat_map(|line| paint_line(line, width))
+                .collect();
+            assert!(
+                cells.iter().any(|cell| cell.symbol() == "👩‍💻"),
+                "width={width}"
+            );
+            let option: String = cells[cells.len() - 8..].iter().map(Cell::symbol).collect();
+            assert_eq!(option, "--no-run", "width={width}");
+        }
+    }
+}
