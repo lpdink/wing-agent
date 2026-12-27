@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 /// Find the `wing-gateway` executable.
 ///
 /// Search order:
-/// 1. `$WING_GATEWAY_CMD` environment variable
+/// 1. `$WING_GATEWAY_CMD` environment variable. On Unix it must be an absolute
+///    path or a relative path with a directory, such as `./wing-gateway`.
 /// 2. `~/.wing/venv/bin/wing-gateway`
 /// 3. `$PATH`
 pub fn find_gateway_executable() -> anyhow::Result<PathBuf> {
