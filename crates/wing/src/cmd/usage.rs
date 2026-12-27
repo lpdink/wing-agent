@@ -100,8 +100,7 @@ async fn run_inner(opts: UsageOpts, json: bool, watch: bool) -> Result<ExitCode>
     let out = TableOutput::detect();
 
     loop {
-        // 每轮先清屏再画（与 `wing ps -w` 同形）：反过来会把刚画出来的帧立刻抹掉。
-        if watch {
+        if watch && !json {
             print!("\x1b[2J\x1b[H");
         }
         match emit_once(&http, &plan, &palette, &out, json).await {
