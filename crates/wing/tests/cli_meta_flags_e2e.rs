@@ -56,6 +56,7 @@ async fn invoke(tag: &str, args: &[&str]) -> Invocation {
     let cwd = wing_home.join("work");
     std::fs::create_dir(&home).unwrap();
     std::fs::create_dir(&cwd).unwrap();
+    // Clear inherited gateway, proxy, and output settings so both invocations use the same fixture.
     let result = timeout(
         RUN_TIMEOUT,
         e2e::wing_command(args, &wing_home)

@@ -390,6 +390,9 @@ pub fn is_stdio_mode(args: &[String]) -> bool {
 ///   Otherwise the flag and its value are both dropped.
 /// - **Positional / value arguments**: always kept.
 ///
+/// Clap's automatic help and version flags are kept. When clap displays help or version,
+/// it writes to stdout and exits before stdio dispatch, including with stream-json input.
+///
 /// This lets wing accept arbitrary SDK-injected flags (e.g. `--verbose`,
 /// `--permission-mode bypassPermissions`) without maintaining a manual
 /// whitelist of external flags.
