@@ -82,6 +82,8 @@ use crate::ui::welcome::{ART_GAP, ART_TERM_ROWS, PERCHED_TOP_PAD};
 /// `sysexits.h` 的 `EX_CONFIG`：让编排器判别"这是配置问题不是网络问题"。
 pub(crate) const EX_CONFIG: u8 = 78;
 
+const PREFLIGHT_PATH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// `s` 成功后停留多久再交还启动链（让用户看见 `✓ 配置就绪，正在启动…`）。
 const READY_DWELL: Duration = Duration::from_millis(800);
 
@@ -160,11 +162,11 @@ pub(crate) async fn preflight_or_report(
     match preflight_config(http).await {
         Preflight::Ready => None,
         Preflight::Unusable { problems } => {
-            // 出路提示里的路径取后端权威值（status 不带 config_path）；拿不到就省略。
-            let config_path = http
-                .settings_get()
+            // 只给可选路径留短预算，避免推迟已确定的配置失败报告。
+            let config_path = tokio::time::timeout(PREFLIGHT_PATH_TIMEOUT, http.settings_get())
                 .await
                 .ok()
+                .and_then(Result::ok)
                 .map(|state| state.config_path);
             Some(report_unusable(&problems, config_path.as_deref()))
         }
