@@ -28,6 +28,60 @@ from wing.store import MessageLog, canonical_record
 T = TypeVar("T", bound=ChainNode)
 
 
+def _call_ids(record: dict, field: str) -> set[str]:
+    entries = record.get(field)
+    if not isinstance(entries, list):
+        return set()
+    return {
+        entry["id"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and (field == "tool_calls" or entry.get("type") == "tool_use")
+        and isinstance(entry.get("id"), str)
+        and entry["id"]
+    }
+
+
+class RejectedToolCalls:
+    """沿父链跟踪不可读助手的调用，避免跨分支或跨轮次按 id 误删。"""
+
+    def __init__(self, *, fork: bool = False) -> None:
+        self._by_parent: dict[str, set[str] | None] = {}
+        self._fork = fork
+        self._flat: set[str] | None = None
+
+    def observe_assistant(self, record: dict, *, readable: bool) -> None:
+        if record.get("role") != "assistant":
+            return
+        uuid = record.get("uuid")
+        if readable:
+            # 同 uuid 以最后一条可读记录为准，坏副本不能遮住合法调用。
+            if isinstance(uuid, str) and uuid:
+                self._by_parent[uuid] = None
+            return
+        flat = _call_ids(record, "tool_calls")
+        if self._fork:
+            self._flat = flat
+        if isinstance(uuid, str) and uuid and uuid not in self._by_parent:
+            self._by_parent[uuid] = flat | _call_ids(record, "content_blocks")
+
+    def skip_result(self, record: dict) -> bool:
+        role = record.get("role")
+        if role not in ("tool", "event"):
+            self._flat = None
+            return False
+        parent = record.get("parent_uuid")
+        # 分叉时旧扁平调用可能没有父链接，只匹配紧随的这组结果。
+        ids = self._by_parent.get(parent) if isinstance(parent, str) else self._flat
+        if not ids:
+            return False
+        uuid = record.get("uuid")
+        if isinstance(uuid, str) and uuid:
+            self._by_parent[uuid] = ids
+        call_id = record.get("tool_call_id")
+        return role == "tool" and isinstance(call_id, str) and call_id in ids
+
+
 class TrackedList(Generic[T]):
     """链拓扑引擎 + 可空 MessageLog 委托。log=None 时为纯内存列表。
 
@@ -187,7 +241,10 @@ class TrackedList(Generic[T]):
 
         tl = cls(log)
 
+        rejected = RejectedToolCalls()
         for record in log.iter_all():
+            if rejected.skip_result(record):
+                continue
             try:
                 if record.get("role") == "event":
                     event_cls = EVENT_TYPES.get(record.get("type", ""))
@@ -197,6 +254,7 @@ class TrackedList(Generic[T]):
                 else:
                     item = item_type.model_validate(record)
             except Exception as e:
+                rejected.observe_assistant(record, readable=False)
                 # 读不回来的记录会切断它之前的链前缀（重放缺一片），所以留一行可
                 # grep 的 WARN；未知事件 type 走上面的静默跳过（前向容忍）。
                 kind = (
@@ -210,6 +268,7 @@ class TrackedList(Generic[T]):
                     f" {str(e).splitlines()[0]}"
                 )
                 continue
+            rejected.observe_assistant(record, readable=True)
             # 恢复路径把事件与消息混排进同一条链（T 在此退化为 ChainNode）
             tl._update_memory(item)  # ty: ignore[invalid-argument-type]
 

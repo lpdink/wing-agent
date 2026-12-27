@@ -14,11 +14,12 @@ import (
 
 func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, error) {
 	var nodes []conversation.Node
+	var decoder conversation.HistoryDecoder
 	err := log.Scan(func(line json.RawMessage) bool {
 		raw, err := conversation.ParseRecord(line)
 		if err == nil {
 			var node conversation.Node
-			node, err = conversation.DecodeNode(raw)
+			node, err = decoder.Decode(raw)
 			if err == nil {
 				nodes = append(nodes, node)
 			}

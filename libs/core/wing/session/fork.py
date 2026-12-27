@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from uuid import uuid4
 
+from wing.chain import RejectedToolCalls
 from wing.common.logger import log
 from wing.event import EVENT_TYPES
 from wing.schema import Message
@@ -80,16 +81,14 @@ def _record_draft(record: dict) -> str:
 def _readable_records(records: list[dict]) -> list[dict]:
     """与 ``TrackedList.load`` 同判据：读不回来的记录不复制，并丢掉配对 tool。
 
-    旧扁平 assistant 记录（没有 ``content_blocks``）在加载路径会被拒绝；fork 若直接
-    ``canonical_record`` 会把它们压成「合法但内容全空」的记录写进子会话。这里先按
-    同一模型校验，失败就 WARN + 跳过；assistant 的 ``tool_calls`` 同时记下来，配对
-    的 tool 记录一起跳过，避免子会话出现孤儿 tool 结果。
+    在规范化前校验，避免把旧扁平 assistant 复制成空壳。不可读助手声明的
+    工具调用随助手一起失效，配对结果按加载时的规则过滤。
     """
     kept: list[dict] = []
-    dropped_tool_ids: set[str] = set()
+    rejected = RejectedToolCalls(fork=True)
     for record in records:
         role = record.get("role")
-        if role == "tool" and record.get("tool_call_id") in dropped_tool_ids:
+        if rejected.skip_result(record):
             continue
         try:
             if role == "event":
@@ -106,16 +105,14 @@ def _readable_records(records: list[dict]) -> list[dict]:
             else:
                 Message.model_validate(record)
         except Exception as e:
-            if role == "assistant":
-                for call in record.get("tool_calls") or []:
-                    if isinstance(call, dict) and isinstance(call.get("id"), str):
-                        dropped_tool_ids.add(call["id"])
+            rejected.observe_assistant(record, readable=False)
             log.warning(
                 f"history record skipped during fork (unreadable):"
                 f" role={role!r} uuid={record.get('uuid')!r}:"
                 f" {str(e).splitlines()[0]}"
             )
             continue
+        rejected.observe_assistant(record, readable=True)
         kept.append(record)
     return kept
 
