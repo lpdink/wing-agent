@@ -85,7 +85,7 @@ fn create_error(request: &WakeCreateRequest, error: ApiClientError) -> anyhow::E
         ApiClientError::Transport(_) => "HTTP request or response was interrupted".into(),
         ApiClientError::Api { .. } if error.is_setup_mode() => return error.into(),
         ApiClientError::Api {
-            status: 400 | 401 | 403 | 404 | 409 | 422,
+            status: 400 | 401 | 403 | 404 | 405 | 409 | 422,
             ..
         }
         | ApiClientError::InvalidApiKey(_) => return error.into(),
@@ -102,7 +102,7 @@ fn create_error(request: &WakeCreateRequest, error: ApiClientError) -> anyhow::E
         let events = request.on_events.as_deref().unwrap_or("done,ask");
         (
             format!("watch from {source:?} to {target:?} on {events:?}"),
-            "the watch may have been created or refreshed, and retrying may reset an explicit delivery limit or prompt",
+            "the watch may have been created or refreshed. Retrying may reset the delivery limit or prompt if you pass those options again",
             "wing watch --list --all --json",
         )
     } else {

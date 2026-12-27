@@ -27,6 +27,7 @@ enum Receipt {
     Truncated,
     Unconfirmed(&'static str),
     Rejected(&'static str),
+    MethodNotAllowed,
     SetupMode,
     Confirmed,
 }
@@ -67,8 +68,12 @@ impl Gateway {
             })
             .flatten();
         if let Some(row) = existing {
-            row.data["prompt"] = request["prompt"].clone();
-            row.remaining = request["times"].as_i64().unwrap_or(1);
+            if let Some(prompt) = request.get("prompt") {
+                row.data["prompt"] = prompt.clone();
+            }
+            if let Some(times) = request["times"].as_i64() {
+                row.remaining = times;
+            }
             return json!({"wake": row.data, "created": false});
         }
         let one_shot = request["spec"]
@@ -105,13 +110,13 @@ impl Gateway {
             ),
             ("POST", "/api/wake/create") => {
                 let request: Value = serde_json::from_slice(body).unwrap();
-                assert_eq!(request["prompt"], PROMPT);
                 return self.create(&request);
             }
             ("GET", "/api/wake/list" | "/api/wake/list?all=true") if !self.fail_list_and_cancel => {
                 let rows: Vec<&Value> = self
                     .rows
                     .iter()
+                    .rev()
                     .filter(|row| target.ends_with("all=true") || row.data["state"] == "active")
                     .map(|row| &row.data)
                     .collect();
@@ -132,6 +137,12 @@ impl Gateway {
             CloseBeforeWrite => return Reply::Close,
             Rejected(status) => {
                 return Reply::Json(status, json!({"detail": "synthetic rejection"}));
+            }
+            MethodNotAllowed => {
+                return Reply::Json(
+                    "405 Method Not Allowed",
+                    json!({"error": "method_not_allowed", "detail": "synthetic method rejection"}),
+                );
             }
             SetupMode => {
                 return Reply::Json(
@@ -191,6 +202,9 @@ async fn run(args: &[&str], home: &Path) -> (i32, String, String) {
         .env("HOME", home)
         .env("WING_HOME", home)
         .current_dir(home);
+    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile_file);
+    }
     let output = tokio::time::timeout(Duration::from_secs(5), command.output())
         .await
         .expect("isolated CLI hung")
@@ -243,7 +257,7 @@ fn assert_unknown(command: &str, stderr: &str, context: &str) {
             "{stderr}"
         );
         assert!(
-            stderr.contains("reset an explicit delivery limit or prompt"),
+            stderr.contains("reset the delivery limit or prompt if you pass those options again"),
             "{stderr}"
         );
     }
@@ -267,6 +281,7 @@ async fn registration_receipt_matrix() {
         ),
         (Rejected("400 Bad Request"), None),
         (Rejected("404 Not Found"), None),
+        (MethodNotAllowed, None),
         (SetupMode, None),
         (Confirmed, None),
         (Rejected("409 Conflict"), None),
@@ -326,6 +341,7 @@ async fn registration_receipt_matrix() {
                             Rejected(status) => {
                                 (&status[..3], r#"{"detail":"synthetic rejection"}"#)
                             }
+                            MethodNotAllowed => ("405", "synthetic method rejection"),
                             SetupMode => ("503", "synthetic setup rejection"),
                             _ => unreachable!(),
                         };
@@ -367,7 +383,7 @@ async fn explicit_follow_up_can_see_finished_timer_and_new_watch() {
     let (home, _) =
         start_fake_gateway("wing-wake-receipt", "follow-up", state.clone(), handle).await;
     let timer = ["wake", "--in", "1m", "--to", TARGET, "-p", PROMPT];
-    let watch = ["watch", SOURCE, "--to", TARGET, "-p", PROMPT];
+    let watch = ["watch", SOURCE, "--to", TARGET];
     for (args, context) in [(timer.as_slice(), "in:1m"), (watch.as_slice(), "done,ask")] {
         let (code, stdout, stderr) = run(args, &home).await;
         assert_eq!((code, stdout.as_str()), (1, ""));
@@ -390,10 +406,10 @@ async fn explicit_follow_up_can_see_finished_timer_and_new_watch() {
         assert_eq!((code, stderr.as_str()), (0, ""));
         let all: Vec<Value> = serde_json::from_str(&stdout).unwrap();
         assert_eq!(all.len(), 2);
-        assert_eq!(all[0]["state"], "done");
-        assert_eq!(all[0]["fire_count"], 1);
-        assert_eq!(all[0]["id"], 1);
-        assert_eq!(all[1]["id"], 2);
+        let finished = all.iter().find(|row| row["id"] == 1).unwrap();
+        assert_eq!(finished["state"], "done");
+        assert_eq!(finished["fire_count"], 1);
+        assert!(all.iter().any(|row| row["id"] == 2));
     }
     assert_eq!(
         state
@@ -416,9 +432,33 @@ async fn explicit_follow_up_can_see_finished_timer_and_new_watch() {
         all.iter()
             .filter(|row| row["kind"] == "timer")
             .map(|row| row["id"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
-        [1, 3]
+            .collect::<std::collections::BTreeSet<_>>(),
+        [1, 3].into_iter().collect()
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn default_watch_refresh_preserves_existing_options() {
+    let mut gateway = Gateway::new(Receipt::CloseAfterWrite);
+    gateway.persist(&json!({
+        "kind": "session", "source_session_id": SOURCE, "target_session_id": TARGET,
+        "prompt": PROMPT, "times": 4,
+    }));
+    let state = Arc::new(Mutex::new(gateway));
+    let (home, _) =
+        start_fake_gateway("wing-wake-receipt", "default-watch", state.clone(), handle).await;
+    let (code, stdout, stderr) = run(&["watch", SOURCE, "--to", TARGET], &home).await;
+    assert_eq!((code, stdout.as_str()), (1, ""));
+    assert_unknown("watch", &stderr, "done,ask");
+    let gateway = state.lock().unwrap();
+    assert_eq!(
+        gateway.requests,
+        ["GET /api/health", "POST /api/wake/create"]
+    );
+    assert_eq!(gateway.rows.len(), 1);
+    assert_eq!(gateway.rows[0].remaining, 4);
+    assert_eq!(gateway.rows[0].data["prompt"], PROMPT);
     std::fs::remove_dir_all(home).unwrap();
 }
 
