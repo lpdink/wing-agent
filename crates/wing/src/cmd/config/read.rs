@@ -1,6 +1,7 @@
 //! `wing config list` / `get`：目录寻址、行构建、密文脱敏与两种输出形态。
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -59,7 +60,10 @@ pub(super) async fn execute_list<B: SettingsApi>(
         };
         Outcome::ok(format!("{}\n", json_string(&output)))
     } else {
-        Outcome::ok(render_list_text(&rows))
+        Outcome::ok(with_document_problem_notice(
+            document_problem_count(&current.problems),
+            render_list_text(&rows),
+        ))
     }
 }
 
@@ -109,12 +113,40 @@ pub(super) async fn execute_get<B: SettingsApi>(
         .into_iter()
         .find(|p| p.path.as_deref() == Some(canonical.as_str()))
         .cloned();
-    let output = GetOutput::new(&canonical, node, value, secret, problem);
+    let output = GetOutput::new(
+        &canonical,
+        node,
+        value,
+        secret,
+        problem,
+        document_problem_count(&current.problems),
+    );
 
     if json {
         Outcome::ok(format!("{}\n", json_string(&output)))
     } else {
-        Outcome::ok(output.render_text())
+        Outcome::ok(with_document_problem_notice(
+            output.document_problem_count,
+            output.render_text(),
+        ))
+    }
+}
+
+fn document_problem_count(problems: &[SettingProblem]) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(
+        problems
+            .iter()
+            .filter(|problem| problem.path.is_none())
+            .count(),
+    )
+}
+
+fn with_document_problem_notice(count: Option<NonZeroUsize>, text: String) -> String {
+    match count {
+        Some(count) => format!(
+            "配置有 {count} 个文档级问题，无法据此确认生效值或是否存在覆盖项。请运行 `wing config doctor`。\n{text}"
+        ),
+        None => text,
     }
 }
 
@@ -131,6 +163,8 @@ pub(super) struct GetOutput {
     pub(super) default: Option<Value>,
     pub(super) secret: Option<SecretState>,
     pub(super) problem: Option<SettingProblem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_problem_count: Option<NonZeroUsize>,
     /// 目录节点全量（协议类型原样；零映射零漂移）。
     pub(super) node: SettingNode,
 }
@@ -142,6 +176,7 @@ impl GetOutput {
         value: Option<Value>,
         secret: Option<SecretState>,
         problem: Option<SettingProblem>,
+        document_problem_count: Option<NonZeroUsize>,
     ) -> Self {
         let overridden = value.is_some();
         // 防线：即便上游没有掩码，密文也不会经本 CLI 的任一输出流出。
@@ -158,6 +193,7 @@ impl GetOutput {
             default,
             secret,
             problem,
+            document_problem_count,
             node: redact_node_defaults(node),
         }
     }
@@ -455,6 +491,43 @@ mod tests {
     // 渲染
     // ------------------------------------------------------------
 
+    #[tokio::test]
+    async fn document_problems_are_counted_independently_of_field_problems_and_rows() {
+        let mut backend = FakeBackend::healthy(catalog(), json!({}));
+        backend.get.as_mut().unwrap().problems = vec![
+            problem(Some("gateway.port"), "invalid_value", "field", None),
+            problem(Some(""), "invalid_value", "empty path", None),
+            problem(None, "invalid_value", "document", None),
+            problem(None, "future", "another document problem", None),
+        ];
+        let get = ConfigCommand::Get {
+            path: "gateway.port".into(),
+        };
+        let (code, stdout, stderr) = run_cmd(&backend, get, true).await;
+        assert_eq!(code, 0, "{stderr}");
+        let result: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(result["document_problem_count"], 2);
+        assert_eq!(result["problem"]["message"], "field");
+
+        let get = ConfigCommand::Get {
+            path: "gateway.port".into(),
+        };
+        let (code, stdout, stderr) = run_cmd(&backend, get, false).await;
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.lines().next().unwrap().contains("2 个文档级问题"));
+        assert!(stdout.contains("! invalid_value: field"));
+
+        let list = ConfigCommand::List {
+            section: None,
+            only_overridden: true,
+        };
+        let (code, stdout, stderr) = run_cmd(&backend, list, false).await;
+        assert_eq!(code, 0, "{stderr}");
+        let (notice, body) = stdout.split_once('\n').unwrap();
+        assert!(notice.contains("2 个文档级问题"));
+        assert_eq!(body, "（没有匹配的设置项）\n");
+    }
+
     #[test]
     fn render_list_text_shows_sections_tree_flags_and_problem_marker() {
         let mut secrets = HashMap::new();
@@ -602,7 +675,7 @@ mod tests {
         let doc = json!({"gateway": {"port": 8080}});
 
         let node = resolve_node(&root, &doc, &steps("gateway.port")).unwrap();
-        let output = GetOutput::new("gateway.port", node, Some(json!(8080)), None, None);
+        let output = GetOutput::new("gateway.port", node, Some(json!(8080)), None, None, None);
         assert!(output.overridden);
         assert_eq!(output.value, Some(json!(8080)));
         let text = output.render_text();
@@ -613,7 +686,7 @@ mod tests {
 
         // 未覆盖 → 值回落默认。
         let node = resolve_node(&root, &doc, &steps("gateway.host")).unwrap();
-        let output = GetOutput::new("gateway.host", node, None, None, None);
+        let output = GetOutput::new("gateway.host", node, None, None, None, None);
         assert!(!output.overridden);
         assert_eq!(output.value, Some(json!("127.0.0.1")));
         assert!(
@@ -624,7 +697,7 @@ mod tests {
 
         // 必填但没有默认值 → 未设置。
         let node = resolve_node(&root, &doc, &steps("providers[0].base_url")).unwrap();
-        let output = GetOutput::new("providers[0].base_url", node, None, None, None);
+        let output = GetOutput::new("providers[0].base_url", node, None, None, None, None);
         assert_eq!(output.value, None);
         let text = output.render_text();
         assert!(text.contains("(未设置)"), "{text}");
@@ -644,7 +717,7 @@ mod tests {
         let node = root.node_at(path).unwrap();
         assert!(node.has_default && node.nullable);
         assert_eq!(node.default, None);
-        let output = GetOutput::new(path, node, None, None, None);
+        let output = GetOutput::new(path, node, None, None, None, None);
         let text = output.render_text();
         assert!(
             text.starts_with("memory.dream_idle_seconds = null\n"),
@@ -849,6 +922,7 @@ mod tests {
         ] {
             assert!(parsed.get(field).is_some(), "缺少字段 {field}：{parsed}");
         }
+        assert!(parsed.get("document_problem_count").is_none());
         assert_eq!(parsed["path"], json!("providers[0]"));
         assert_eq!(parsed["kind"], json!("object"));
         assert_eq!(parsed["node"]["key"], json!("[]"));
@@ -883,7 +957,14 @@ mod tests {
         let long = "x".repeat(VALUE_MAX_CHARS + 20);
         doc["providers"][0]["base_url"] = json!(long);
         let node = resolve_node(&root, &doc, &steps("providers[0].base_url")).unwrap();
-        let output = GetOutput::new("providers[0].base_url", node, Some(json!(long)), None, None);
+        let output = GetOutput::new(
+            "providers[0].base_url",
+            node,
+            Some(json!(long)),
+            None,
+            None,
+            None,
+        );
         let text = output.render_text();
         assert!(text.contains("..."), "{text}");
         assert!(text.contains("已截断，完整值用 --json 取"), "{text}");
@@ -892,6 +973,7 @@ mod tests {
             "providers[0].base_url",
             node,
             Some(json!("https://example.com/v1")),
+            None,
             None,
             None,
         );
