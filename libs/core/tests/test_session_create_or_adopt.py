@@ -27,6 +27,7 @@ from wing.hooks import hooks
 from wing.session import AgentOverride, SessionManager, tool_refs
 from wing.session.override import non_utf8_override_fields
 from wing.session.session import ignored_override_fields
+from wing.session.tags import MAX_TAGS_PER_SESSION
 from wing.store import (
     FileSessionStore,
     MemorySessionStore,
@@ -210,6 +211,55 @@ class TestAdoptExistingSession:
         adopted = sm.create_session(session_id=CUSTOM_ID, tags=["favorite", "task=x"])
         assert adopted is created
         assert adopted.tags == ["favorite", "task=x"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cold", [False, True], ids=["loaded", "cold"])
+    async def test_tag_overflow_rejects_override_before_any_write(
+        self,
+        sm: SessionManager,
+        root: Path,
+        cold: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        tags = [f"tag{i}" for i in range(MAX_TAGS_PER_SESSION)]
+        created = sm.create_session(
+            session_id=CUSTOM_ID,
+            tags=tags,
+            agent_override=AgentOverride(model_id="gpt-4", effort="low"),
+        )
+        before = created.store.load_metadata(CUSTOM_ID)
+        assert before is not None
+        if cold:
+            sm = _restart(root)
+        override = AgentOverride(model_id="gpt-4o-mini", effort="high")
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                FileSessionStore,
+                "save_metadata",
+                lambda *_: pytest.fail("invalid adoption wrote metadata"),
+            )
+            with pytest.raises(ValueError, match="too many tags"):
+                sm.create_session(
+                    session_id=CUSTOM_ID, agent_override=override, tags=[tags[0], "new"]
+                )
+
+        assert sm.get_session(CUSTOM_ID) is (None if cold else created)
+        assert created.store.load_metadata(CUSTOM_ID) == before
+        if not cold:
+            assert created.agent.model == "gpt-4"
+            assert created.agent.reasoning_effort == "low"
+            assert created.tags == tags
+            assert created.tag_meta == before.tag_meta
+
+        # 已满时重复添加仍可收养，且不刷新打标时间。
+        adopted = sm.create_session(
+            session_id=CUSTOM_ID, agent_override=override, tags=[tags[0], tags[0]]
+        )
+        assert adopted.agent.model == "gpt-4o-mini"
+        assert adopted.agent.reasoning_effort == "high"
+        assert adopted.tags == tags
+        assert adopted.tag_meta == before.tag_meta
+        assert _restart(root).resume_session(CUSTOM_ID).agent.model == "gpt-4o-mini"
 
     @pytest.mark.asyncio
     async def test_memory_backend_create_or_adopt(self):

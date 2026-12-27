@@ -693,13 +693,16 @@ class SessionManager:
                 没有例外路径；要接着用先显式 unarchive），也绝不因此新建一个
                 同 id 的 live 会话（两个区同 id 是数据分裂）。
         """
-        if self._resolve_with_store(session_id) is None:
+        resolved = self._resolve_with_store(session_id)
+        if resolved is None:
             if self._archived_store(session_id) is not None:
                 raise SessionArchivedError(session_id)
             return None
-        # 标签先纯校验：非法标签不得留下"覆盖已应用"的半截状态。
+        # 上限按合并后去重的标签计算，必须在 resume 写入覆盖前校验。
         if tags:
-            apply_tag_ops([], add=tags)
+            canonical, store = resolved
+            current = self.get_session(canonical) or store.load_metadata(canonical)
+            apply_tag_ops(current.tags if current is not None else None, add=tags)
         session = self.resume_session(session_id, agent_override=agent_override)
         if tags:
             session.apply_tag_ops(add=tags)
