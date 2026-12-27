@@ -51,7 +51,7 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use serde::Serialize;
 
-use super::settings_api::SettingsApi;
+use super::settings_api::{BatchSettingsApi, SettingsApi};
 use super::{backend_config, common};
 
 mod catalog;
@@ -213,7 +213,7 @@ pub async fn run(command: ConfigCommand, json: bool) -> ExitCode {
 }
 
 /// 与 [`run`] 相同，但请求层可注入（单测的全部入口）。
-async fn run_with<B: SettingsApi>(
+async fn run_with<B: BatchSettingsApi>(
     command: ConfigCommand,
     json: bool,
     backend: &B,
@@ -283,7 +283,7 @@ impl Outcome {
 }
 
 /// 执行一条命令（产出文本，不打印）。
-async fn execute<B: SettingsApi>(
+async fn execute<B: BatchSettingsApi>(
     command: ConfigCommand,
     json: bool,
     backend: &B,

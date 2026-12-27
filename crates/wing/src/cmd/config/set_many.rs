@@ -9,7 +9,7 @@ use wing_api_client::models::{ApplyScope, PathStep, SettingKind, SettingNode, Se
 use super::catalog::fetch_catalog_once;
 use super::path::{coerce_value, normalize_steps, require_node, write_steps};
 use super::write::format_write_response;
-use super::{Outcome, SettingsApi, api_failure};
+use super::{BatchSettingsApi, Outcome, api_failure};
 use crate::shared::doc_edit::{self, Policy};
 
 struct Assignment {
@@ -18,7 +18,7 @@ struct Assignment {
     value: Value,
 }
 
-pub(super) async fn execute<B: SettingsApi>(
+pub(super) async fn execute<B: BatchSettingsApi>(
     backend: &B,
     json: bool,
     http_base: &str,

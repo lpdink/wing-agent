@@ -14,9 +14,9 @@ use wing_api_client::models::{
 use wing_api_client::ApiClientError;
 
 use super::Outcome;
-use super::SettingsApi;
 use super::api_failure;
 use super::path::element_target;
+use super::{BatchSettingsApi, SettingsApi};
 
 /// 读 schema + get（两条 GET）；失败已映射成（退出码 + stderr 文案）。
 pub(super) async fn fetch_catalog<B: SettingsApi>(
@@ -26,7 +26,7 @@ pub(super) async fn fetch_catalog<B: SettingsApi>(
     fetch_settings(backend.schema(), backend.get(), http_base).await
 }
 
-pub(super) async fn fetch_catalog_once<B: SettingsApi>(
+pub(super) async fn fetch_catalog_once<B: BatchSettingsApi>(
     backend: &B,
     http_base: &str,
 ) -> Result<(SettingsSchemaResponse, SettingsGetResponse), Outcome> {
