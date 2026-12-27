@@ -160,7 +160,9 @@ async def test_http_proxy_preserves_streams_and_filters_each_hop(gateway):
                 ("Connection", "X-Strip"),
                 ("X-Strip", "hop"),
                 ("Set-Cookie", "one=1"),
-                ("Set-Cookie", "two=2"),
+                ("sEt-CoOkIe", "two=2"),
+                ("Date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+                ("Server", "FleetOrigin/7.1"),
                 ("Content-Range", "bytes 0-11/20"),
             ],
         )
@@ -190,6 +192,9 @@ async def test_http_proxy_preserves_streams_and_filters_each_hop(gateway):
     assert response.content == b"first\x00\xfflast"
     assert response.headers["content-range"] == "bytes 0-11/20"
     assert response.headers.get_list("set-cookie") == ["one=1", "two=2"]
+    # ASGITransport sees the proxy's headers before the HTTP server adds defaults.
+    assert response.headers.get_list("date") == ["Sun, 06 Nov 1994 08:49:37 GMT"]
+    assert response.headers.get_list("server") == ["FleetOrigin/7.1"]
     assert all(name == name.lower() for name, _ in response.headers.raw)
     assert "x-strip" not in response.headers
     assert wire.closed
