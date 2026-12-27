@@ -609,6 +609,7 @@ async fn run_resident_loop(
     // EOF 之后 pump 通道会立刻反复返回 `None`——关掉这个 select 分支，否则
     // select 每次都被它唤醒、空转烧 CPU（与 `wait_fail_fast_e2e` 事故同型）。
     let mut pump_open = true;
+    let mut stdin_failed = false;
 
     loop {
         tokio::select! {
@@ -618,7 +619,7 @@ async fn run_resident_loop(
                     // = 本轮结束。兜底帧（`done` 补的那条）在这里就等于「后端把这一轮
                     // 丢掉了」：stdin 已关闭时按失败码收口（响亮失败）。
                     if renderer.handle_event(&event) && policy.on_terminal() {
-                        return Ok(renderer.exit_code());
+                        break;
                     }
                 }
                 None => {
@@ -649,13 +650,23 @@ async fn run_resident_loop(
                 }
                 None => {
                     pump_open = false;
+                    if let Some(error) = pump.read_failure() {
+                        eprintln!("wing error: {error}");
+                        stdin_failed = true;
+                    }
                     if policy.on_eof() {
-                        return Ok(renderer.exit_code());
+                        break;
                     }
                 }
             },
         }
     }
+
+    Ok(if stdin_failed {
+        ExitCode::FAILURE
+    } else {
+        renderer.exit_code()
+    })
 }
 
 async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {

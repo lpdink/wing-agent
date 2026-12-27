@@ -47,6 +47,7 @@ const STREAM_KINDS: &[&str] = &[
 /// 单条 stdout 帧 / 进程退出的等待上限（远小于 CI 超时，失败时快速失败）。
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+const STDIN_READ_ERROR: &str = "failed to read stdin";
 
 // ============================================================
 // 假网关：场景与共享状态
@@ -462,6 +463,9 @@ impl WingProcess {
         ];
         args.extend_from_slice(extra);
         let mut child = wing_command(&args, home)
+            .env_clear()
+            .env("HOME", home)
+            .env("WING_HOME", home)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -479,9 +483,12 @@ impl WingProcess {
 
     /// 投一条 stdin NDJSON 帧。
     async fn write_line(&mut self, line: &str) {
+        self.write_bytes(format!("{line}\n").as_bytes()).await;
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("stdin still open");
-        stdin.write_all(line.as_bytes()).await.unwrap();
-        stdin.write_all(b"\n").await.unwrap();
+        stdin.write_all(bytes).await.unwrap();
         stdin.flush().await.unwrap();
     }
 
@@ -540,21 +547,61 @@ impl WingProcess {
         stderr
     }
 
-    /// 等进程退出并断言退出码（stdin 已被幂等关闭）。
-    async fn expect_exit(&mut self, code: i32) {
-        self.stdin = None;
-        let status = tokio::time::timeout(EXIT_TIMEOUT, self.child.wait())
-            .await
-            .unwrap_or_else(|_| panic!("process did not exit; frames so far: {:?}", self.frames))
-            .unwrap();
+    async fn wait_for_stdin_read_error(&mut self) -> String {
+        let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+        let mut stderr = String::new();
+        loop {
+            let start = stderr.len();
+            let read = tokio::time::timeout_at(deadline, self.stderr.read_line(&mut stderr))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for stdin read error: {stderr}"))
+                .unwrap();
+            assert_ne!(
+                read, 0,
+                "stderr closed before the stdin read error: {stderr}"
+            );
+            if stderr[start..].contains(STDIN_READ_ERROR) {
+                return stderr;
+            }
+        }
+    }
 
-        let stderr = self.drain_stderr().await;
+    /// 等进程退出，收齐 stdout 帧并保留 stderr 供诊断断言。
+    async fn expect_exit(&mut self, code: i32) -> String {
+        self.close_stdin();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let (status, _, _) = tokio::time::timeout(EXIT_TIMEOUT, async {
+            tokio::try_join!(
+                self.child.wait(),
+                self.stdout.read_to_string(&mut stdout),
+                self.stderr.read_to_string(&mut stderr),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("process did not exit; frames so far: {:?}", self.frames))
+        .unwrap();
+        self.frames.extend(stdout.lines().map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("non-JSON stdout line ({e}): {line}"))
+        }));
         assert_eq!(
             status.code(),
             Some(code),
             "unexpected exit code\nstderr: {stderr}\nframes: {:?}",
             self.frames
         );
+        stderr
+    }
+
+    fn assert_successful_results(&self, expected: &[&str]) {
+        let results: Vec<_> = self.frames.iter().filter(|f| is_result(f)).collect();
+        assert_eq!(results.len(), expected.len(), "{:?}", self.frames);
+        for (result, text) in results.into_iter().zip(expected) {
+            assert_eq!(result["subtype"], "success");
+            assert_eq!(result["is_error"], false);
+            assert_eq!(result["result"], *text);
+        }
     }
 }
 
@@ -667,7 +714,9 @@ async fn resident_serves_multiple_turns_and_exits_on_eof() {
 
     // EOF 收尾：退出码 = 最后一轮（成功 = 0）。
     wing.close_stdin();
-    wing.expect_exit(0).await;
+    let stderr = wing.expect_exit(0).await;
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    wing.assert_successful_results(&["turn-1", "turn-2"]);
     cleanup(&home);
     assert_live_subscription(
         &gateway.subscriptions.lock().unwrap(),
@@ -702,8 +751,103 @@ async fn resident_eof_waits_for_the_in_flight_turn() {
     assert_eq!(result["result"], "turn-1");
     assert_eq!(result["subtype"], "success");
 
-    wing.expect_exit(0).await;
+    let stderr = wing.expect_exit(0).await;
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    assert_eq!(gateway.sends(), ["slow"]);
+    wing.assert_successful_results(&["turn-1"]);
     cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_read_error_after_success_fails_the_process() {
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-stdin-error").await;
+    let mut wing = WingProcess::spawn(&home).await;
+
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("first result", is_result).await;
+
+    let mut input = b"\xff\n".to_vec();
+    input.extend(format!("{}\n", user_frame("second")).bytes());
+    wing.write_bytes(&input).await;
+
+    let stderr = wing.expect_exit(1).await;
+    assert_stdin_read_error(&stderr);
+    assert_eq!(gateway.sends(), ["first"]);
+    wing.assert_successful_results(&["turn-1"]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_read_error_waits_for_the_in_flight_turn() {
+    let (home, gateway, _port) =
+        start_gateway(Scenario::HoldFirstTurn, "resident-stdin-in-flight").await;
+    let mut wing = WingProcess::spawn(&home).await;
+
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("assistant frame", |f| f["type"] == "assistant")
+        .await;
+    wing.write_bytes(b"\xff\n").await;
+    let mut stderr = wing.wait_for_stdin_read_error().await;
+    assert!(
+        wing.is_running(),
+        "resident exited before the in-flight result"
+    );
+
+    gateway.notify(HttpEvent::FinishFirstTurn);
+    stderr.push_str(&wing.expect_exit(1).await);
+    assert_stdin_read_error(&stderr);
+    assert_eq!(gateway.sends(), ["first"]);
+    wing.assert_successful_results(&["turn-1"]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_distinguishes_read_error_from_eof_before_first_prompt() {
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-stdin-no-prompt").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    wing.write_bytes(b"\xff\n").await;
+    let stderr = wing.expect_exit(1).await;
+    assert_stdin_read_error(&stderr);
+    assert!(
+        !stderr.contains("stdin closed before receiving user message"),
+        "{stderr}"
+    );
+    assert!(gateway.sends().is_empty());
+    wing.assert_successful_results(&[]);
+    cleanup(&home);
+
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-stdin-empty-eof").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    let stderr = wing.expect_exit(1).await;
+    assert!(
+        stderr.contains("stdin closed before receiving user message"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    assert!(gateway.sends().is_empty());
+    wing.assert_successful_results(&[]);
+    cleanup(&home);
+}
+
+#[tokio::test]
+async fn resident_skips_invalid_json_without_failing_eof() {
+    let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-invalid-json").await;
+    let mut wing = WingProcess::spawn(&home).await;
+    wing.write_line(&user_frame("first")).await;
+    wing.read_frame("first result", is_result).await;
+    wing.write_line("{").await;
+    wing.write_line(&user_frame("second")).await;
+
+    let stderr = wing.expect_exit(0).await;
+    assert!(!stderr.contains(STDIN_READ_ERROR), "{stderr}");
+    assert_eq!(gateway.sends(), ["first", "second"]);
+    wing.assert_successful_results(&["turn-1", "turn-2"]);
+    cleanup(&home);
+}
+
+fn assert_stdin_read_error(stderr: &str) {
+    assert_eq!(stderr.matches(STDIN_READ_ERROR).count(), 1, "{stderr}");
+    assert!(stderr.contains("InvalidData"), "{stderr}");
 }
 
 /// c) 中断形状（CloudCLI）：interrupt → interrupted → 合成终态帧 +

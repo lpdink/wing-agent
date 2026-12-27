@@ -17,8 +17,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -382,6 +383,7 @@ pub enum MessageDelivery {
 pub struct StdinPump {
     /// pump 投递的 `user` 消息（按 stdin 到达顺序；通道关闭 = stdin 关闭）。
     messages: mpsc::UnboundedReceiver<String>,
+    read_error: Arc<OnceLock<io::Error>>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -395,14 +397,22 @@ impl StdinPump {
         self.messages.recv().await
     }
 
+    /// Read only after `next_message()` returns `None`, once buffered input has been processed.
+    pub(super) fn read_failure(&self) -> Option<anyhow::Error> {
+        self.read_error
+            .get()
+            .map(|error| anyhow::anyhow!("failed to read stdin ({:?}): {error}", error.kind()))
+    }
+
     /// 等首条 `user` 消息（仅用于 prompt 要从 stdin 来的流程）。
     ///
     /// stdin 在消息到达前关闭 → 明确报错，而不是让 turn 驱动永远等下去。
     pub async fn wait_prompt(&mut self) -> Result<String> {
         match self.next_message().await {
             Some(prompt) => Ok(prompt),
-            // 通道关闭且没有缓冲消息 = stdin 在首条消息之前就没了。
-            None => anyhow::bail!("stdin closed before receiving user message"),
+            None => Err(self
+                .read_failure()
+                .unwrap_or_else(|| anyhow::anyhow!("stdin closed before receiving user message"))),
         }
     }
 
@@ -417,6 +427,7 @@ impl StdinPump {
             messages,
             shutdown,
             mut task,
+            ..
         } = self;
         // 先丢掉消息出口：pump 下一次投递会失败并自行结束（不必再读 stdin）。
         drop(messages);
@@ -433,7 +444,9 @@ impl StdinPump {
 
 /// 起一个常驻 pump，读真实 stdin。
 pub fn spawn(ctx: StdinPumpContext) -> StdinPump {
-    spawn_with(spawn_stdin_reader(), ctx)
+    let read_error = Arc::new(OnceLock::new());
+    let lines = spawn_stdin_reader(Arc::clone(&read_error));
+    spawn_with(lines, ctx, read_error)
 }
 
 /// stdin 行来源：**独立 std 线程**上的阻塞读 + 通道。
@@ -444,7 +457,7 @@ pub fn spawn(ctx: StdinPumpContext) -> StdinPump {
 /// result 之后才 release stdin，退出不能依赖它。std 线程不受运行时管理（进程退出
 /// 即被杀），pump 侧只从通道收行；EOF / 读错误 / 消费端消失 = 线程结束 → drop
 /// 发送端 → 收端看到 `None`。
-fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
+fn spawn_stdin_reader(read_error: Arc<OnceLock<io::Error>>) -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader as StdBufReader};
@@ -459,6 +472,8 @@ fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "reading stdin failed");
+                    // Publish the cause before closing the line channel.
+                    let _ = read_error.set(e);
                     break;
                 }
             }
@@ -468,7 +483,11 @@ fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
 }
 
 /// [`spawn`] 的注入版：行从通道来（单测直接喂行 / drop 发送端模拟 stdin 关闭）。
-fn spawn_with(rx: mpsc::UnboundedReceiver<String>, ctx: StdinPumpContext) -> StdinPump {
+fn spawn_with(
+    rx: mpsc::UnboundedReceiver<String>,
+    ctx: StdinPumpContext,
+    read_error: Arc<OnceLock<io::Error>>,
+) -> StdinPump {
     let (messages_tx, messages_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -480,6 +499,7 @@ fn spawn_with(rx: mpsc::UnboundedReceiver<String>, ctx: StdinPumpContext) -> Std
 
     StdinPump {
         messages: messages_rx,
+        read_error,
         shutdown: shutdown_tx,
         task,
     }
@@ -502,7 +522,7 @@ async fn pump_loop(
             biased;
             line = lines.recv() => match line {
                 Some(line) => line,
-                None => break, // stdin EOF（读线程结束）
+                None => break, // 读线程结束（EOF 或读错）
             },
             _ = shutdown.changed() => break,
         };
@@ -1117,7 +1137,11 @@ mod tests {
             tx.send(line.to_string()).unwrap();
         }
         drop(tx);
-        spawn_with(rx, context(Arc::clone(interruptor), capture, delivery))
+        spawn_with(
+            rx,
+            context(Arc::clone(interruptor), capture, delivery),
+            Arc::default(),
+        )
     }
 
     #[tokio::test]
@@ -1256,6 +1280,7 @@ mod tests {
                 capture,
                 MessageDelivery::FirstOnly,
             ),
+            Arc::default(),
         )
     }
 
@@ -1549,6 +1574,45 @@ mod tests {
         assert_eq!(capture.text(), "", "user 消息不产生 stdout 输出");
     }
 
+    #[tokio::test]
+    async fn read_failure_drains_buffered_messages_and_control_requests() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(r#"{"type":"user","message":{"role":"user","content":"first"}}"#.into())
+            .unwrap();
+        tx.send(INITIALIZE.into()).unwrap();
+        tx.send(r#"{"type":"user","message":{"role":"user","content":"second"}}"#.into())
+            .unwrap();
+        let read_error = Arc::new(OnceLock::from(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "synthetic read error",
+        )));
+        drop(tx);
+
+        let capture = CaptureSink::default();
+        let mut pump = spawn_with(
+            rx,
+            context(
+                Arc::new(FakeInterruptor::default()),
+                &capture,
+                MessageDelivery::All,
+            ),
+            read_error,
+        );
+        assert_eq!(pump.wait_prompt().await.unwrap(), "first");
+        assert_eq!(pump.next_message().await.as_deref(), Some("second"));
+        assert_eq!(pump.next_message().await, None);
+        assert_eq!(
+            pump.read_failure().unwrap().to_string(),
+            "failed to read stdin (BrokenPipe): synthetic read error"
+        );
+        let lines = wait_lines(&capture, 1).await;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "control_response");
+        assert_eq!(lines[0]["response"]["request_id"], "init-1");
+        assert_eq!(lines[0]["response"]["subtype"], "success");
+        pump.finish().await;
+    }
+
     /// 常驻通道是**活流**：stdin 不关，消息陆续到达即投递（轮间/轮中投递的
     /// 关键行为）。
     #[tokio::test]
@@ -1559,6 +1623,7 @@ mod tests {
         let mut pump = spawn_with(
             rx,
             context(Arc::clone(&interruptor), &capture, MessageDelivery::All),
+            Arc::default(),
         );
 
         sdk.send(r#"{"type":"user","message":{"role":"user","content":"one"}}"#.to_string())
@@ -1619,6 +1684,7 @@ mod tests {
                 &capture,
                 MessageDelivery::FirstOnly,
             ),
+            Arc::default(),
         );
 
         sdk.send(INITIALIZE.to_string()).unwrap();
@@ -1657,6 +1723,7 @@ mod tests {
                 &capture,
                 MessageDelivery::FirstOnly,
             ),
+            Arc::default(),
         );
 
         tokio::time::timeout(Duration::from_secs(2), pump.finish())
@@ -1678,6 +1745,7 @@ mod tests {
                 &capture,
                 MessageDelivery::FirstOnly,
             ),
+            Arc::default(),
         );
 
         drop(sdk); // EOF
@@ -1713,6 +1781,7 @@ mod tests {
                 out,
                 delivery: MessageDelivery::Ignore,
             },
+            Arc::default(),
         );
 
         sdk.send(INTERRUPT.to_string()).unwrap();
