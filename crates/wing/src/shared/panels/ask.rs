@@ -365,9 +365,20 @@ impl AskPanel {
             }
             self.start_editing();
         }
-        for c in text.chars() {
-            self.edit_insert_char(if c == '\n' || c == '\r' { ' ' } else { c });
+        if text.is_empty() {
+            return;
         }
+        let single_line;
+        let text = if text.contains(['\r', '\n']) {
+            single_line = text.replace(['\r', '\n'], " ");
+            single_line.as_str()
+        } else {
+            text
+        };
+        let st = &mut self.states[self.current];
+        let byte = text_edit::char_to_byte(&st.draft, st.edit_cursor);
+        st.draft.insert_str(byte, text);
+        st.edit_cursor += text.chars().count();
     }
 
     // ── Key handling ────────────────────────────────────────────
@@ -937,11 +948,61 @@ mod tests {
     }
 
     #[test]
+    fn paste_matches_single_char_edits_and_reply() {
+        for position in [KeyCode::Home, KeyCode::Left, KeyCode::End] {
+            let mut panel = AskPanel::new("tc".into(), vec![question("q", "H", true, &["A"])]);
+            panel.handle_key(key(KeyCode::Tab));
+            panel.handle_key(key(KeyCode::Down));
+            panel.insert_paste("");
+            assert!(panel.editing());
+            assert!(panel.states[0].draft.is_empty());
+            assert_eq!(panel.states[0].edit_cursor, 0);
+            for c in ['左', '右'] {
+                panel.handle_key(ch(c));
+            }
+            panel.handle_key(key(position));
+            let mut single_char = panel.clone();
+
+            for text in ["汉e\u{301}😀", "\rA\nB\r\nC  ", ""] {
+                panel.insert_paste(text);
+                for c in text.chars() {
+                    single_char.edit_insert_char(if matches!(c, '\r' | '\n') { ' ' } else { c });
+                }
+                assert!(panel.editing());
+                assert_eq!(panel.states[0].draft, single_char.states[0].draft);
+                assert_eq!(
+                    panel.states[0].edit_cursor,
+                    single_char.states[0].edit_cursor
+                );
+                assert_eq!(panel.answer_value(0).as_deref(), Some("A"));
+            }
+            for code in [KeyCode::Backspace, KeyCode::Enter, KeyCode::Enter] {
+                assert_eq!(
+                    panel.handle_key(key(code)),
+                    single_char.handle_key(key(code))
+                );
+                assert_eq!(panel.states[0].draft, single_char.states[0].draft);
+                assert_eq!(
+                    panel.states[0].edit_cursor,
+                    single_char.states[0].edit_cursor
+                );
+            }
+            assert_eq!(panel.finished, Some(PanelFinish::Submitted));
+        }
+    }
+
+    #[test]
     fn paste_outside_custom_row_is_ignored() {
         let mut p = two_question_panel();
         p.insert_paste("hello");
         assert_eq!(p.states[0].draft, "");
         assert!(!p.states[0].editing);
+
+        p.handle_key(key(KeyCode::Left));
+        assert!(p.on_confirm_page());
+        p.insert_paste("hello");
+        assert!(p.on_confirm_page());
+        assert!(p.states.iter().all(|st| st.draft.is_empty() && !st.editing));
     }
 
     #[test]
