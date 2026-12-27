@@ -1835,6 +1835,49 @@ mod gateway_lifecycle {
     }
 
     #[tokio::test]
+    async fn start_retries_only_temporary_instance_lock_failures() {
+        let daemon = DaemonFixture::new("daemon-lock");
+        let launcher = daemon.home.join("gateway-fixture");
+        let original = std::fs::read_to_string(&launcher).unwrap();
+        let attempts = daemon.home.join("attempts");
+        for exit in [2, 75] {
+            std::fs::write(
+                &launcher,
+                format!(
+                    r#"#!/bin/sh
+if [ ! -f "$WING_HOME/attempts" ]; then
+    echo busy > "$WING_HOME/attempts"
+    exit {exit}
+fi
+{original}"#
+                ),
+            )
+            .unwrap();
+            let reply = daemon.invoke(&["start"], false).await;
+            assert_eq!(reply.status.success(), exit == 75, "{reply:?}");
+            std::fs::remove_file(&attempts).unwrap();
+        }
+        assert!(daemon.healthy().await);
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
+    async fn persistent_instance_lock_fails_after_bounded_retries() {
+        let daemon = DaemonFixture::new("daemon-busy");
+        std::fs::write(
+            daemon.home.join("gateway-fixture"),
+            "#!/bin/sh\necho busy >> \"$WING_HOME/attempts\"\nexit 75\n",
+        )
+        .unwrap();
+        let reply = daemon.invoke(&["restart", "--json"], false).await;
+        assert!(!reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("75"));
+        let attempts = std::fs::read_to_string(daemon.home.join("attempts")).unwrap();
+        assert!(attempts.lines().count() > 1);
+        assert!(!daemon.healthy().await);
+    }
+
+    #[tokio::test]
     async fn start_reports_a_daemon_that_outlives_its_health_wait() {
         let daemon = DaemonFixture::new("daemon-delayed-health");
         std::fs::write(daemon.home.join("delay-health"), []).unwrap();

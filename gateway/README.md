@@ -2,6 +2,8 @@
 
 Go Gateway 是单机实验候选。默认安装和启动仍使用 Python，`make gateway` 仍运行 Python 网关。试用时显式指定 Go 可执行文件，继续使用现有 `wing` 客户端。下面在 Linux 本机的回环地址上，用假 Provider 和合成会话演练 Python → Go → Python。试用目录应放在本地文件系统上，与日常网关、配置、工作区和数据隔离。
 
+已有 `wing` 客户端也可以[直接管理 Go 网关](#用-wing-管理网关)。
+
 ## 准备隔离环境
 
 从仓库根目录在一个专用 Bash shell 中依次执行。需要 Go 1.26 或更新版本、`make`、`uv`、Python 3.12 或更新版本、`curl`、`gzip`、`flock` 和当前版本的 `wing` 客户端。
@@ -200,6 +202,39 @@ stop_gateway() {
    ```
 
    从 `pre-go` 恢复只带回冷备时已有的数据。此后产生的历史、配置改动、记忆、用量和归档变化留在移走的副本中。网关不会自动合并两个目录里的改动。直接用 Python 打开 Go 写过的副本时，按实际历史、归档、记忆及索引结果判断该副本是否可继续使用。
+
+## 用 `wing` 管理网关
+
+在上面的演练中，`wing_trial` 禁用了自启。要单独验证 CLI 接管，请在停写、冷备和回切演练完成、两把锁已释放、假 Provider 仍在运行时，沿用同一试用目录和端口执行以下可选步骤。不要与上面的 `start_gateway` 混用。
+
+```bash
+wing_auto() {
+  (cd "$trial/workspace" && "${trial_env[@]}" "WING_GATEWAY_CMD=$1" "$wing_bin" "${@:2}")
+}
+wing_auto "$go_gateway" start
+wing_auto "$go_gateway" status
+wing_auto "$go_gateway" restart --json
+wing_auto "$go_gateway" stop
+wing_auto "$go_gateway" stop
+# 端点空闲时，ps 会自行启动所选网关。启动提示写到 stderr。
+wing_auto "$go_gateway" ps --all --json
+wing_auto "$go_gateway" stop
+flock -w 10 "$wing_home/core/gateway.lock" flock -w 10 "$sessions/.gateway.lock" true
+wing_auto "$py_gateway" start
+wing_auto "$py_gateway" status
+wing_auto "$py_gateway" stop
+flock -w 10 "$wing_home/core/gateway.lock" flock -w 10 "$sessions/.gateway.lock" true
+```
+
+`wing` 从 `$WING_HOME/core/config.yaml` 读取 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动同名 `wing-gateway`。请先核对配置可读且端口正确，缺失或解析失败时 CLI 会使用默认端点。`start` 和 `restart` 的 `--host`、`--port` 只影响本次命令，`status`、`stop` 和后续自启仍读文件。`restart --json` 在同一端点先停后启，检查 `ok`、`stop` 和 `status`，并核对启动提示中的新 PID。若进程已启动但 5 秒内仍不可达，请检查 `$WING_HOME/core/logs/gateway.log`。`stop` 按端点不可达判断停机，旧进程可能仍在收尾。遇到实例锁退出码 75，CLI 在 5 秒窗口内退避重试，持续冲突会报错。换后端前仍须按上文确认原进程退出并完成冷备。
+
+在已隔离好 `HOME`、`WING_HOME` 和 `WING_SESSIONS_PATH` 的普通 shell 中，按以下方式选择下一次启动的程序。端点上已有健康网关时，`start` 和自动启动命令会复用它。`status` 和 `stop` 不自启。
+
+- **临时切换**用 `WING_GATEWAY_CMD="$go_gateway" wing start`。单次赋值不影响下一条命令，重启或自启时需要再次指定。该变量接受可执行文件路径，建议用绝对路径，不能附带参数。指定无效路径会报错。
+- **持久选择**可在专用试用环境的启动脚本里 `export WING_GATEWAY_CMD=/绝对路径/wing-gateway`，指向保留在固定位置的 Go 二进制。未设置时先查 `$WING_HOME/venv/bin/wing-gateway`，再按 `PATH` 顺序查找同名可执行文件。因此只要没有前两项覆盖，`PATH` 中原有位置的同名链接指向 Go 就能生效。无需替换默认安装。
+- **回切 Python** 时，完成停写和备份后，从启动脚本移除覆盖并 `unset WING_GATEWAY_CMD`，确认 venv 或 `PATH` 中首先命中的程序已恢复为 Python。若同名链接仍指向 Go，可显式 `export WING_GATEWAY_CMD="$py_gateway"` 后再 `wing start`。新旧进程务必使用预期的数据根。
+
+`wing --version` 显示客户端构建。`wing status` 的 `Version` 和 `Commit` 来自运行中网关的 `/api/health`。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位；直接 `go build` 可从 VCS 元数据取前 7 位，缺版本时显示 `dev`。双方提交都可用且不同时，`status` 在 stderr 提醒构建差异，退出仍成功。缺失提交显示 `unknown`。版本字符串不能单独证明后端类型，核验时可在 Linux 上用 `readlink /proc/<新PID>/exe` 检查实际程序。
 
 演练完成后停止假 Provider。日志、工作副本和冷备都留在 `$trial`，供核对。
 
