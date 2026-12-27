@@ -24,6 +24,8 @@
 //! be confused (they carry different ids), and the provider is only the tab
 //! grouping / display dimension.
 
+use std::collections::HashMap;
+
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 
@@ -71,55 +73,64 @@ impl ModelPanel {
         panel
     }
 
-    /// In-place refresh: replace the sources, keeping the active page, cursor
-    /// and mark where they are still valid.  Cursor and committed mark are
-    /// re-resolved by **model id** (not index), so re-ordering or insertion in
-    /// the catalog never shifts the selection to a different model — and since
-    /// ids are globally unique, a provider reshuffle cannot collide either.
-    /// An empty update is ignored so the last good data stays on screen.
+    /// Refresh by model id, following the active cursor and current mark across providers.
+    /// Other cursors stay with their provider. An empty update leaves the last good catalog visible.
     pub fn set_sources(&mut self, sources: Vec<ProviderModels>) {
         if sources.is_empty() {
             return;
         }
-        // Snapshot cursor/committed by model id (identity), plus the active page.
-        let prev: Vec<(String, Option<String>, Option<String>)> = self
+        let active_id = self.model_at(self.cursor()).map(|model| model.id.as_str());
+        let marked_id = self.sources.iter().enumerate().find_map(|(page, group)| {
+            let model = group.models.get(self.committed_at(page)?)?;
+            Some(model.id.as_str())
+        });
+        let remembered: HashMap<_, _> = self
             .sources
             .iter()
             .enumerate()
-            .map(|(i, g)| {
-                let row = self.cursor_at(i);
-                let cursor = g.models.get(row).map(|m| m.id.clone());
-                let committed = self
-                    .committed_at(i)
-                    .and_then(|r| g.models.get(r).map(|m| m.id.clone()));
-                (g.provider.clone(), cursor, committed)
+            .filter_map(|(page, group)| {
+                let model = group.models.get(self.cursor_at(page))?;
+                Some((group.provider.as_str(), model.id.as_str()))
             })
             .collect();
-        let prev_active_name: Option<String> = self
-            .sources
-            .get(self.current_page())
-            .map(|g| g.provider.clone());
+        let mut cursors: Vec<_> = sources
+            .iter()
+            .map(|group| {
+                remembered
+                    .get(group.provider.as_str())
+                    .and_then(|id| group.models.iter().position(|model| model.id == *id))
+                    .unwrap_or(0)
+            })
+            .collect();
+        let mut committed = vec![None; sources.len()];
+        if let Some((page, row)) = marked_id.and_then(|id| Self::find_model(&sources, id)) {
+            committed[page] = Some(row);
+        }
+        let current =
+            if let Some((page, row)) = active_id.and_then(|id| Self::find_model(&sources, id)) {
+                cursors[page] = row;
+                page
+            } else {
+                sources
+                    .iter()
+                    .position(|group| group.provider == self.provider())
+                    .unwrap_or(0)
+            };
 
         self.sources = sources;
-        self.cursors = vec![0; self.sources.len()];
-        self.committed = vec![None; self.sources.len()];
-        self.current = 0;
+        self.cursors = cursors;
+        self.committed = committed;
+        self.current = current;
+    }
 
-        for (i, group) in self.sources.iter().enumerate() {
-            if let Some((_, cursor, committed)) = prev.iter().find(|(p, _, _)| *p == group.provider)
-            {
-                if let Some(id) = cursor {
-                    self.cursors[i] = group.models.iter().position(|m| &m.id == id).unwrap_or(0);
-                }
-                if let Some(id) = committed {
-                    self.committed[i] = group.models.iter().position(|m| &m.id == id);
-                }
-            }
-            // Restore the active page by provider name.
-            if prev_active_name.as_deref() == Some(group.provider.as_str()) {
-                self.current = i;
-            }
-        }
+    fn find_model(sources: &[ProviderModels], id: &str) -> Option<(usize, usize)> {
+        sources.iter().enumerate().find_map(|(page, group)| {
+            group
+                .models
+                .iter()
+                .position(|model| model.id == id)
+                .map(|row| (page, row))
+        })
     }
 
     /// Preselect the session's current model id: provider page, model row and
@@ -129,13 +140,7 @@ impl ModelPanel {
         let Some(model_id) = model_id.filter(|id| !id.trim().is_empty()) else {
             return;
         };
-        let Some((page, row)) = self.sources.iter().enumerate().find_map(|(page, group)| {
-            group
-                .models
-                .iter()
-                .position(|detail| detail.id == model_id)
-                .map(|row| (page, row))
-        }) else {
+        let Some((page, row)) = Self::find_model(&self.sources, model_id) else {
             return;
         };
         self.current = page;
@@ -641,6 +646,145 @@ mod tests {
         panel.set_sources(vec![group("p", &["new", "a", "b", "c"])]);
         assert_eq!(panel.cursor(), 1, "cursor follows a's new row");
         assert_eq!(panel.committed_at(0), Some(3), "the mark follows the c id");
+    }
+
+    #[test]
+    fn refresh_restores_highlight_and_mark_before_rendering() {
+        use crate::config::ThemePalette;
+        use crate::ui::cells::model_picker::model_picker_lines;
+
+        let mut panel = ModelPanel::new(
+            vec![
+                group("alpha", &["M-base", "T-goal"]),
+                group("beta", &["B-other"]),
+            ],
+            Some("M-base"),
+        );
+        panel.handle_key(key(KeyCode::Down));
+        panel.set_sources(vec![
+            group("alpha", &["A-alt"]),
+            group("beta", &["B-other", "M-base", "T-goal"]),
+        ]);
+        assert_eq!(panel.provider(), "beta");
+        assert_eq!(panel.cursor(), 2);
+        assert_eq!(panel.committed, vec![None, Some(1)]);
+        for width in [56, 100] {
+            let rows: Vec<_> = model_picker_lines(&panel, width, &ThemePalette::default())
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| span.content)
+                        .collect::<String>()
+                })
+                .collect();
+            let row_marks: Vec<_> = rows
+                .iter()
+                .filter(|line| line.contains('●') && !line.contains("Model"))
+                .collect();
+            assert_eq!(row_marks.len(), 1, "{rows:?}");
+            assert!(row_marks[0].contains("M-base"), "{rows:?}");
+            assert!(
+                rows.iter()
+                    .any(|line| line.contains("❯ T-goal") && !line.contains('●')),
+                "{rows:?}"
+            );
+        }
+        panel.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            panel.handle_key(key(KeyCode::Enter)),
+            ModelPanelAction::Apply {
+                model_id: "M-base".into()
+            }
+        );
+    }
+
+    #[test]
+    fn refresh_moves_the_mark_without_stealing_the_highlight() {
+        let mut panel = ModelPanel::new(
+            vec![
+                group("alpha", &["M-base", "T-goal"]),
+                group("beta", &["B-other"]),
+            ],
+            Some("M-base"),
+        );
+        panel.handle_key(key(KeyCode::Down));
+        panel.set_sources(vec![
+            group("alpha", &["T-goal"]),
+            group("beta", &["B-other", "M-base"]),
+        ]);
+        assert_eq!(panel.provider(), "alpha");
+        assert_eq!(panel.cursor(), 0);
+        assert_eq!(panel.committed, vec![None, Some(1)]);
+        assert_eq!(panel.current_mark(), Some(("M-base", "beta")));
+        panel.handle_key(key(KeyCode::Right));
+        assert_eq!(panel.cursor(), 0);
+        assert_eq!(panel.committed_at(panel.current_page()), Some(1));
+    }
+
+    #[test]
+    fn refresh_follows_exact_id_through_consecutive_moves() {
+        let mut panel = ModelPanel::new(
+            vec![
+                group("first", &["a", "b"]),
+                group("second", &["c", "d"]),
+                group("origin", &["goal"]),
+            ],
+            Some("goal"),
+        );
+        for _ in 0..2 {
+            panel.handle_key(key(KeyCode::Left));
+            panel.handle_key(key(KeyCode::Down));
+        }
+        panel.handle_key(key(KeyCode::Right));
+        panel.handle_key(key(KeyCode::Right));
+        panel.set_sources(vec![
+            group("first", &["b", "a"]),
+            group("second", &["c", "d", "goal"]),
+            ProviderModels {
+                provider: "origin".into(),
+                models: vec![detail("other-id", "goal")],
+            },
+        ]);
+        assert_eq!(panel.provider(), "second");
+        assert_eq!(panel.cursor(), 2);
+        assert_eq!(panel.cursor_at(0), 0);
+        assert_eq!(panel.committed, vec![None, Some(2), None]);
+
+        panel.set_sources(vec![
+            group("first", &["a", "b"]),
+            group("second", &["d"]),
+            group("third", &["e"]),
+            group("fourth", &["f"]),
+            group("fifth", &["g"]),
+            group("sixth", &["h"]),
+            group("new", &["goal"]),
+        ]);
+        panel.set_sources(Vec::new());
+        assert_eq!(panel.current_page(), 6);
+        assert_eq!(panel.cursor_at(0), 1);
+        assert_eq!(
+            panel.committed,
+            vec![None, None, None, None, None, None, Some(0)]
+        );
+        assert_eq!(
+            panel.handle_key(key(KeyCode::Enter)),
+            ModelPanelAction::Apply {
+                model_id: "goal".into()
+            }
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_an_empty_active_page_when_the_highlight_is_deleted() {
+        let mut panel = ModelPanel::new(vec![group("p", &["gone"])], Some("gone"));
+        panel.set_sources(vec![group("other", &["a"]), group("p", &[])]);
+        assert_eq!(panel.provider(), "p");
+        assert_eq!(panel.committed, vec![None, None]);
+        assert_eq!(
+            panel.handle_key(key(KeyCode::Enter)),
+            ModelPanelAction::None
+        );
     }
 
     #[test]
