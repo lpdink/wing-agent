@@ -936,7 +936,7 @@ mod tests {
                     2
                 );
                 assert_eq!(output.matches(&format!("fallback={fallback}")).count(), 2);
-                assert!(output.contains(file.to_str().unwrap()), "{output}");
+                assert!(output.contains(&format!("{file:?}")), "{output}");
             } else {
                 assert!(output.is_empty(), "{limit:?}: {output}");
             }
