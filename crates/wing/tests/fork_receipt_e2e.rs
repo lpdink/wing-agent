@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[allow(dead_code)]
 mod e2e;
 
-use e2e::{read_request, request_path, request_target, send_json, send_json_with_status};
+use e2e::{read_request, request_path, request_target};
 
 const SOURCE: &str = "src-合成-000000000000000073";
 const NODE: &str = "9af63471-2b82-4239-bbc5-123456789abc";
@@ -25,6 +25,9 @@ const UNKNOWN: &str = "fork outcome unknown";
 const REVIEW_COMMAND: &str = "wing ps --all --json";
 const FORK: &str = "POST /api/session/fork";
 const RESUME: &str = "POST /api/session/resume";
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(4);
+const CREATED_AT: &str = "2026-07-06T12:00:00";
+const WORKSPACE: &str = "/synthetic";
 
 #[derive(Clone, Copy)]
 enum Reply {
@@ -106,7 +109,7 @@ async fn run(args: &[&str], home: &Path) -> Output {
         command.env("LLVM_PROFILE_FILE", profile);
     }
     let child = command.spawn().unwrap();
-    tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
+    tokio::time::timeout(PROCESS_TIMEOUT, child.wait_with_output())
         .await
         .unwrap_or_else(|_| panic!("wing {args:?} timed out"))
         .unwrap()
@@ -143,15 +146,14 @@ async fn serve(mut stream: TcpStream, script: Arc<Mutex<Script>>) {
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         }
-        Some(Reply::Http(status, body)) => {
-            send_json_with_status(&mut stream, status, body)
-                .await
-                .unwrap();
-        }
+        Some(Reply::Http(status, body)) => respond(&mut stream, status, body).await,
         Some(Reply::Resume) => {
-            send_json(&mut stream, &json!({"session_id": SOURCE}).to_string())
-                .await
-                .unwrap();
+            respond(
+                &mut stream,
+                "200 OK",
+                &json!({"session_id": SOURCE}).to_string(),
+            )
+            .await;
         }
         Some(Reply::Fork(id, draft)) => send_receipt(&mut stream, id, draft).await,
         Some(Reply::NewCandidate { disconnect }) => {
@@ -173,36 +175,44 @@ async fn serve(mut stream: TcpStream, script: Arc<Mutex<Script>>) {
                 .iter()
                 .map(String::as_str)
                 .chain([SOURCE, "unrelated-root"])
-                .map(|id| {
-                    json!({"id": id, "created_at": "2026-07-06T12:00:00", "workspace": "/synthetic"})
-                })
+                .map(|id| json!({"id": id, "created_at": CREATED_AT, "workspace": WORKSPACE}))
                 .collect();
-            send_json(&mut stream, &json!({"sessions": sessions}).to_string())
-                .await
-                .unwrap();
+            respond(
+                &mut stream,
+                "200 OK",
+                &json!({"sessions": sessions}).to_string(),
+            )
+            .await;
         }
-        None => send_json_with_status(&mut stream, "400 Bad Request", "unexpected request")
-            .await
-            .unwrap(),
+        None => respond(&mut stream, "400 Bad Request", "unexpected request").await,
     }
 }
 
+async fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+}
+
 async fn send_health(stream: &mut TcpStream) {
-    send_json(
+    respond(
         stream,
+        "200 OK",
         r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#,
     )
-    .await
-    .unwrap();
+    .await;
 }
 
 async fn send_receipt(stream: &mut TcpStream, id: &str, draft: Option<&str>) {
-    send_json(
+    respond(
         stream,
+        "200 OK",
         &json!({"session_id": id, "draft": draft}).to_string(),
     )
-    .await
-    .unwrap();
+    .await;
 }
 
 fn fork_request(node: &str) -> (&'static str, Value) {
@@ -256,6 +266,7 @@ fn is_unknown(output: &Output, node: &str, reason: &str) -> bool {
         && stderr.contains("retry can create another copy")
         && stderr.contains("creation time and working directory")
         && stderr.contains(REVIEW_COMMAND)
+        && stderr.contains("candidate evidence only")
         && !stderr.contains("--parent")
         && !stderr.contains(DRAFT)
 }
@@ -445,7 +456,7 @@ async fn refused_fork_connection_keeps_the_transport_error() {
             format!("gateway:\n  host: 127.0.0.1\n  port: {port}\n"),
         )
         .unwrap();
-        let health = tokio::spawn(async move {
+        let mut health = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let (head, _) = read_request(&mut stream, &mut Vec::new()).await.unwrap();
             assert_eq!(request_target(&head), "/api/health");
@@ -453,7 +464,13 @@ async fn refused_fork_connection_keeps_the_transport_error() {
             send_health(&mut stream).await;
         });
         let output = gateway.fork(NODE, json).await;
-        health.await.unwrap();
+        match tokio::time::timeout(PROCESS_TIMEOUT, &mut health).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                health.abort();
+                panic!("fake gateway did not serve the health probe: {output:?}");
+            }
+        }
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -490,6 +507,10 @@ async fn explicit_repeat_can_create_another_candidate() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        for row in &rows {
+            assert_eq!(row["created_at"], CREATED_AT);
+            assert_eq!(row["workspace"], WORKSPACE);
+        }
         let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
         assert_eq!(ids, expected);
     }
