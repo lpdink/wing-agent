@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -183,5 +184,30 @@ func TestProxySourcePrecedence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInvalidProxyReloadKeepsOriginalPool(t *testing.T) {
+	isolateProxyEnv(t)
+	t.Setenv("no_proxy", "127.0.0.1")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"original"}}]}`)
+	}))
+	defer upstream.Close()
+	cfg := Config{Name: "model", BaseURL: upstream.URL}
+	pool, err := NewPool([]Config{cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for _, proxy := range []string{"http://[", "unsupported://127.0.0.1"} {
+		t.Setenv("http_proxy", proxy)
+		if count, err := pool.Reset([]Config{cfg}); err == nil || count != 0 {
+			t.Fatalf("accepted %q: count=%d err=%v", proxy, count, err)
+		}
+	}
+	result, err := pool.Generate(t.Context(), cfg.Name, Call{}, nil)
+	if err != nil || !result.Final || len(result.Blocks) != 1 || result.Blocks[0].Text != "original" {
+		t.Fatalf("original client unavailable: %+v err=%v", result, err)
 	}
 }

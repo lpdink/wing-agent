@@ -1,0 +1,118 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestRemoteRejectsInvalidBatchBeforePublishingAliases(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	sender := senderFunc(func(context.Context, RemoteRequest) error { return errors.New("unexpected dispatch") })
+	host, err := remote.Attach("catalog", sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Drop(host, "done")
+	if _, err := remote.Attach(DefaultNamespace, sender); err == nil {
+		t.Fatal("host claimed the builtin namespace")
+	}
+	if _, err := remote.Attach("catalog", sender); err == nil {
+		t.Fatal("duplicate attachment displaced live host")
+	}
+	alias := "Lookup"
+	first := Spec{
+		Name: "lookup records", LLMName: &alias,
+		Params: []Param{{Name: "keys", Type: "array", Items: json.RawMessage(`"string"`)}},
+	}
+	if err := ValidateRemoteSpec(first); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []Spec{
+		{Name: "other.ref", LLMName: &alias},
+		{Name: "Lookup", Params: []Param{{Name: "keys", Type: "array", Items: json.RawMessage(`"unknown"`)}}},
+	} {
+		if err := ValidateRemoteSpec(invalid); err == nil {
+			t.Fatalf("accepted invalid spec %+v", invalid)
+		}
+		if _, err := remote.RegisterBatch(host, []Spec{first, invalid}); err == nil || len(registry.List()) != 0 {
+			t.Fatalf("invalid batch: %v, catalog=%v", err, registry.List())
+		}
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{first, first}); err == nil || len(registry.List()) != 0 {
+		t.Fatalf("duplicate batch: %v, catalog=%v", err, registry.List())
+	}
+	refs, err := remote.RegisterBatch(host, []Spec{first, {Name: "Lookup"}, {Name: "Clear"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, missing := registry.ResolveRefs(append(refs, "catalog.unknown"))
+	if !slices.Equal(missing, []string{"catalog.unknown"}) || len(bindings) != 3 {
+		t.Fatalf("refs=%v missing=%v", refs, missing)
+	}
+	if _, err := Bind(bindings); err == nil || !strings.Contains(err.Error(), "catalog.lookup records") || !strings.Contains(err.Error(), "catalog.Lookup") {
+		t.Fatalf("alias collision = %v", err)
+	}
+	snapshot, err := Bind([]Binding{bindings[0], bindings[2]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot.RefsByLLMName(); !slices.Equal(got, []string{"catalog.Clear", "catalog.lookup records"}) {
+		t.Fatalf("model order = %v", got)
+	}
+	if decl := snapshot.Declarations()[1]; decl.Name != alias || !strings.Contains(string(decl.Parameters), `"items":{"type":"string"}`) {
+		t.Fatalf("aliased schema = %s %s", decl.Name, decl.Parameters)
+	}
+}
+
+func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, func() time.Duration { return 3 * time.Second })
+	var host *Host
+	var calls []string
+	sender := senderFunc(func(_ context.Context, req RemoteRequest) error {
+		calls = append(calls, req.CallID)
+		switch len(calls) {
+		case 2:
+			if !remote.Resolve(host, req.CallID, "", true) {
+				t.Fatal("error reply rejected")
+			}
+		case 3:
+			if !remote.Resolve(host, req.CallID, "recovered", false) {
+				t.Fatal("success reply rejected")
+			}
+		}
+		return errors.New("writer closed")
+	})
+	var err error
+	host, err = remote.Attach("notes", sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, ok := registry.Resolve("notes.Ping")
+	if !ok {
+		t.Fatal("missing binding")
+	}
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"failed to dispatch: connection error: writer closed", "remote tool error", "recovered"} {
+		result := execute(t, snapshot, Invocation{}, "Ping", "")
+		if result.Success != (i == 2) || !strings.Contains(result.Content, want) || len(calls) != i+1 || remote.Resolve(host, calls[i], "late", false) {
+			t.Fatalf("call %d: %+v, ids=%v", i, result, calls)
+		}
+	}
+	remote.Drop(host, "done")
+	if result := execute(t, snapshot, Invocation{}, "Ping", ""); result.Success || !strings.Contains(result.Content, "is not connected") || len(calls) != 3 {
+		t.Fatalf("disconnect: %+v, ids=%v", result, calls)
+	}
+}
