@@ -15,6 +15,8 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer as LoopbackServer
 from test_gateway_fleet import install_fake_ssh
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
@@ -22,7 +24,7 @@ from websockets.typing import Origin
 
 from wing_probe import ProbeEnv, Script, Turn
 from wing_probe.driver.session import Driver
-from wing_probe.env import reserve_port, resolve_gateway_bin
+from wing_probe.env import resolve_gateway_bin
 
 _HUB_HEADERS = {"Authorization": "Bearer fleet-hub-key"}
 _HUB_AUTH = {
@@ -363,13 +365,53 @@ def _upstream_launcher(tmp_path: Path) -> Path:
 @pytest.mark.asyncio
 async def test_fleet_gateway(tmp_path: Path) -> None:
     remote = _FleetUpstream(tmp_path / "remote", _upstream_launcher(tmp_path))
-    async with remote:
-        assert remote.port is not None
-        async with _Hub(tmp_path / "hub", remote.port, reserve_port()) as hub:
+    working_probe: float | None = None
+    failed = asyncio.Event()
+
+    async def report(_request: web.Request) -> web.Response:
+        if working_probe is None:
+            return web.json_response(health)
+        # Fail last so dead cannot redial while refresh waits for working.
+        async with asyncio.timeout(2):
+            while not failed.is_set():
+                _, _, working = (await observer.get("/api/fleet/hosts")).json()["hosts"]
+                if working["last_probe"] != working_probe:
+                    failed.set()
+                    break
+                await asyncio.sleep(0.01)
+        return web.Response(status=503)
+
+    app = web.Application()
+    app.router.add_get("/api/health", report)
+    async with remote, LoopbackServer(app, host="127.0.0.1") as peer:
+        assert remote.port is not None and peer.port is not None
+        async with httpx.AsyncClient(trust_env=False) as direct:
+            health = (await direct.get(remote.gateway_url + "/api/health")).json()
+        async with (
+            _Hub(tmp_path / "hub", remote.port, peer.port) as hub,
+            httpx.AsyncClient(
+                base_url=hub.gateway_url,
+                headers=_HUB_HEADERS,
+                trust_env=False,
+                timeout=10,
+            ) as observer,
+            asyncio.timeout(35),
+        ):
             assert remote.fleet_upstream_fixture is True
             assert not getattr(type(hub), "fleet_upstream_fixture", False)
             assert hub.gateway_bin == resolve_gateway_bin()
+            # Let both startup probes finish before requesting a fresh probe.
+            while True:
+                _, dead, working = (await observer.get("/api/fleet/hosts")).json()[
+                    "hosts"
+                ]
+                if dead["status"] == working["status"] == "online":
+                    break
+                await asyncio.sleep(0.01)
+            working_probe = working["last_probe"]
+            assert isinstance(working_probe, float)
             await _check_fleet(hub, remote)
+            assert failed.is_set()
 
 
 @pytest.mark.asyncio
@@ -517,12 +559,9 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
 
 
 async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
-    async with (
-        httpx.AsyncClient(
-            base_url=hub.gateway_url, headers=_HUB_HEADERS, trust_env=False, timeout=10
-        ) as client,
-        asyncio.timeout(35),
-    ):
+    async with httpx.AsyncClient(
+        base_url=hub.gateway_url, headers=_HUB_HEADERS, trust_env=False, timeout=10
+    ) as client:
         local = (await client.get("/api/health")).json()
         result = await client.post("/api/fleet/refresh")
         assert result.status_code == 200, result.text
@@ -552,7 +591,7 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
             "offline",
             None,
         )
-        assert dead["error"] and isinstance(dead["last_probe"], float)
+        assert "503" in dead["error"] and isinstance(dead["last_probe"], float)
         listed = await client.get("/api/fleet/hosts")
         assert listed.status_code == 200, listed.text
         assert [
