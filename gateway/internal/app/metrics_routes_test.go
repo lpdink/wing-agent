@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -357,6 +358,15 @@ func TestCompactFailureDiagnosticsExcludeProviderPayloads(t *testing.T) {
 	h := startCoverageGateway(t, upstream.URL, provider.OpenAI, nil)
 	id := h.create(t, "empty-summary", coverageFields{})
 	h.json(t, "POST", "/api/session/compact", coverageFields{"session_id": id}, "", http.StatusBadRequest)
+	text := h.dailyLog(t)
+	if strings.Count(text, "Model call failed") != 1 || !strings.Contains(text, `"class"="invalid_generation"`) ||
+		strings.Contains(text, marker) || strings.Contains(text, upstream.URL) {
+		t.Fatal("missing, repeated or unsafe compact failure diagnostic")
+	}
+}
+
+func (h coverageGateway) dailyLog(t *testing.T) string {
+	t.Helper()
 	paths, err := filepath.Glob(filepath.Join(filepath.Dir(h.app.path), "logs", "wing_*.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -369,9 +379,80 @@ func TestCompactFailureDiagnosticsExcludeProviderPayloads(t *testing.T) {
 		}
 		logs.Write(data)
 	}
-	text := logs.String()
-	if strings.Count(text, "Model call failed") != 1 || !strings.Contains(text, `"class"="invalid_generation"`) ||
-		strings.Contains(text, marker) || strings.Contains(text, upstream.URL) {
-		t.Fatal("missing, repeated or unsafe compact failure diagnostic")
+	return logs.String()
+}
+
+func TestAnthropicDropDiagnosticIsBoundedAndPrivate(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("request-id", "PRIVATE-HEADER")
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := range 2 {
+			fmt.Fprintf(w, "data: "+`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","name":"PRIVATE-QUESTION"}}`+"\n\n", i)
+		}
+		fmt.Fprint(w, "data: "+`{"type":"message_stop"}`+"\n\n")
+	}))
+	defer upstream.Close()
+	h := startCoverageGateway(t, upstream.URL, provider.Anthropic, nil)
+	id := h.create(t, "malformed", coverageFields{})
+	h.json(t, "POST", "/api/session/aside", coverageMessage(id, "side", "PRIVATE-QUESTION"), "", 500)
+	text := h.dailyLog(t)
+	if strings.Contains(text, "PRIVATE-") || strings.Count(text, "dropping tool_use block without an id") != 1 || strings.Count(text, "Model call failed") != 1 {
+		t.Fatalf("unexpected diagnostics:\n%s", text)
+	}
+}
+
+func TestCompactDeadlineDuringProviderBackoff(t *testing.T) {
+	for _, timeout := range []bool{true, false} {
+		t.Run(fmt.Sprintf("timeout=%t", timeout), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+			}))
+			defer upstream.Close()
+			h := startCoverageGateway(t, upstream.URL, provider.OpenAI, nil)
+			id := h.create(t, "slow", coverageFields{})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, "POST", "/api/session/compact", strings.NewReader(`{"session_id":"`+id+`"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.RemoteAddr = "127.0.0.1:9999"
+			response := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); h.app.wire.ServeHTTP(response, req) }()
+			deadline := time.Now().Add(5 * time.Second)
+			for !strings.Contains(h.dailyLog(t), "Model call retry") {
+				if time.Now().After(deadline) {
+					t.Fatal("no retry observed")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			status, failures := 504, 1
+			if !timeout {
+				cancel()
+				status, failures = 409, 0
+			}
+			<-done
+			if response.Code != status {
+				t.Fatalf("response=%d %s", response.Code, response.Body.String())
+			}
+			for !strings.Contains(string(h.request(t, "GET", "/metrics", nil, "", "", 200)), `wing_compactions_total{mode="manual",outcome="cancelled"} 1`) {
+				if time.Now().After(deadline) {
+					t.Fatal("compact not settled")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			text := h.dailyLog(t)
+			if strings.Count(text, "Model call retry") != 1 || strings.Count(text, "Model call failed") != failures {
+				t.Fatalf("wrong failure count:\n%s", text)
+			}
+			for line := range strings.SplitSeq(text, "\n") {
+				if !strings.Contains(line, "Model call failed") {
+					continue
+				}
+				if !strings.Contains(line, `"class"="compact_timeout"`) || strings.Contains(line, `"status"=`) ||
+					!strings.Contains(line, `"operation"="compact"`) || !strings.Contains(line, "[slow]") {
+					t.Fatal(line)
+				}
+			}
+		})
 	}
 }

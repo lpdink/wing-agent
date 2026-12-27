@@ -37,7 +37,7 @@ func (r *Runner) Summarize(ctx context.Context, request CompactRequest) (Compact
 	messages := request.Work.Request(binding.System.Compose(), request.Instruction)
 	call := binding.call(request.SessionID, messages, false)
 	started := time.Now()
-	upstream, err := r.callProvider(ctx, &binding, "compact", call, func(frame provider.Frame) {
+	upstream, err := r.deps.Generate(ctx, binding.Provider, call, func(frame provider.Frame) {
 		if frame.Retry != nil {
 			r.observeRetry(ctx, &binding, "compact", *frame.Retry)
 		}
@@ -50,9 +50,15 @@ func (r *Runner) Summarize(ctx context.Context, request CompactRequest) (Compact
 	}
 	switch {
 	case ctx.Err() != nil:
+		// The compaction budget covers transport and backoff. A prior HTTP
+		// response cannot describe why the operation itself timed out.
+		if ctx.Err() == context.DeadlineExceeded {
+			r.logFailure(context.WithoutCancel(ctx), &binding, "compact", "operation", max(1, upstream.Attempt), false, ctx.Err())
+		}
 		result.Generation = "cancelled"
 		return result, ctx.Err()
 	case err != nil:
+		r.logFailure(ctx, &binding, "compact", "transport", max(1, upstream.Attempt), false, err)
 		result.Generation = "provider_error"
 		return result, err
 	case !upstream.Final:

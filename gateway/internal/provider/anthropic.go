@@ -160,7 +160,7 @@ func (s *attemptState) anthropicStart(index int, raw anthropicBlockData) *Frame 
 	case "tool_use":
 		s.toolAttempted = true
 		if raw.ID == "" {
-			return &Frame{ToolAttempted: true, droppedTool: &raw.Name}
+			return &Frame{ToolAttempted: true, droppedTool: true}
 		}
 		block.block = finalizedTool(raw.ID, raw.Name, "")
 		s.pending[index] = &pendingCall{id: raw.ID, name: raw.Name}

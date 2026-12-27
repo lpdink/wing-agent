@@ -204,6 +204,7 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 		return err
 	}
 	reader := sseReader{reader: bufio.NewReader(resp.Body)}
+	warnedMissingID := false
 	for {
 		data, err := reader.next(ctx, cancel, m.config.StreamIdleTimeout)
 		if cause := context.Cause(ctx); cause != nil {
@@ -226,8 +227,9 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 			return err
 		}
 		if frame != nil {
-			if frame.droppedTool != nil {
-				m.config.Logger.WarnContext(ctx, "dropping tool_use block without an id", "name", *frame.droppedTool, "request_id", requestID)
+			if frame.droppedTool && !warnedMissingID {
+				warnedMissingID = true
+				m.config.Logger.WarnContext(ctx, "dropping tool_use block without an id")
 			}
 			emit(*frame)
 			if frame.Blocks != nil {

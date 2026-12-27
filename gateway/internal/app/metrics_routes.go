@@ -336,9 +336,13 @@ func (m *gatewayMetrics) logModelFailure(ctx context.Context, failure turn.Model
 	}
 	// A resumed model can come from arbitrary history. Only use bounded catalog identities.
 	name, model := m.metricIdentity(failure.Provider, failure.Model)
+	class := failureClass(failure.Stage, failure.Err)
+	if failure.Operation == "compact" && failure.Stage == "operation" {
+		class = "compact_timeout"
+	}
 	attrs := []slog.Attr{
 		slog.String("operation", failure.Operation), slog.String("provider", logIdentity(name)), slog.String("model", logIdentity(model)),
-		slog.String("stage", failure.Stage), slog.String("class", failureClass(failure.Stage, failure.Err)), slog.Int("attempt", failure.Attempt),
+		slog.String("stage", failure.Stage), slog.String("class", class), slog.Int("attempt", failure.Attempt),
 	}
 	var upstream *provider.HTTPError
 	if errors.As(failure.Err, &upstream) {

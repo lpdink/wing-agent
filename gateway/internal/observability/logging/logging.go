@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/mattn/go-isatty"
 )
@@ -164,10 +165,11 @@ func (h handler) Handle(ctx context.Context, record slog.Record) error {
 	var correlation string
 	if ids.SessionID != "" || ids.RequestID != "" {
 		// Do not trim the ID itself. Whitespace can be part of a valid session ID.
-		correlation = oneLine(ids.SessionID + ids.RequestID)
+		separator := ""
 		if ids.SessionID != "" && ids.RequestID != "" {
-			correlation = oneLine(ids.SessionID) + " " + oneLine(ids.RequestID)
+			separator = " "
 		}
+		correlation = oneLine(ids.SessionID) + separator + oneLine(ids.RequestID)
 		correlation = "[" + correlation + "] - "
 	}
 	level := levelName(record.Level)
@@ -219,10 +221,16 @@ func writeAttr(out *strings.Builder, group string, attr slog.Attr) {
 	out.WriteString(" " + strconv.QuoteToGraphic(group+attr.Key) + "=" + strconv.QuoteToGraphic(value.String()))
 }
 
-var singleLineEscapes = strings.NewReplacer("\r", `\r`, "\n", `\n`, "\x1b", `\x1b`)
+var correlationEscapes = strings.NewReplacer("[", `\x5b`, "]", `\x5d`)
 
 func oneLine(text string) string {
-	return singleLineEscapes.Replace(strings.ToValidUTF8(text, "�"))
+	for _, r := range text {
+		if r == '[' || r == ']' || r == '"' || r == '\\' || !unicode.IsGraphic(r) {
+			quoted := strconv.QuoteToGraphic(text)
+			return correlationEscapes.Replace(quoted[1 : len(quoted)-1])
+		}
+	}
+	return text
 }
 
 func goSource(pc uintptr) string {

@@ -108,7 +108,7 @@ type Frame struct {
 	Usage         *conversation.Usage
 	CacheSegments []CacheSegment
 	Retry         *Retry
-	droppedTool   *string
+	droppedTool   bool
 }
 
 // Result snapshots the most recent attempt, even when Generate is interrupted.

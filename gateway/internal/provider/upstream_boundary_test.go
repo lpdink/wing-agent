@@ -59,8 +59,14 @@ func TestTerminalRejectionEndsRetriesAndClosedClientRejectsReuse(t *testing.T) {
 }
 
 func TestDroppedAnthropicToolDoesNotCorruptSignedReplay(t *testing.T) {
+	var attempts atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("request-id", "signed-request")
+		if attempts.Add(1) == 1 {
+			const bad = `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"Read"}}`
+			writeEvents(w, bad, bad, `{"type":"error","error":{"message":"busy"}}`)
+			return
+		}
 		writeEvents(w,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
@@ -77,7 +83,7 @@ func TestDroppedAnthropicToolDoesNotCorruptSignedReplay(t *testing.T) {
 	}))
 	defer upstream.Close()
 	var log bytes.Buffer
-	client := newClient(t, provider.Config{BaseURL: upstream.URL, Protocol: provider.Anthropic, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	client := newClient(t, provider.Config{BaseURL: upstream.URL, Protocol: provider.Anthropic, MaxRetries: 1, Logger: slog.New(slog.NewTextHandler(&log, nil))})
 	var thinking string
 	result, err := client.Generate(t.Context(), provider.Call{Stream: true}, func(frame provider.Frame) {
 		thinking += frame.Thinking
@@ -89,8 +95,9 @@ func TestDroppedAnthropicToolDoesNotCorruptSignedReplay(t *testing.T) {
 		thinking != "plan" || result.Usage == nil || result.Usage.RequestID != "signed-request" {
 		t.Fatalf("result=%+v thinking=%q error=%v", result, thinking, err)
 	}
-	if !strings.Contains(log.String(), "signed-request") || !strings.Contains(log.String(), "Read") {
-		t.Fatalf("missing drop attribution: %s", &log)
+	if attempts.Load() != 2 || strings.Count(log.String(), "dropping tool_use block without an id") != 2 ||
+		strings.Contains(log.String(), "signed-request") || strings.Contains(log.String(), "Read") {
+		t.Fatalf("missing or unsafe drop diagnostic: %s", &log)
 	}
 	request := prepare(t, client, provider.Call{Messages: []conversation.Message{
 		{Role: conversation.RoleAssistant, Blocks: result.Blocks}, {Role: conversation.RoleUser, Content: new("continue")},

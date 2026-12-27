@@ -140,3 +140,37 @@ async def test_recovery_and_interrupt_do_not_log_terminal_failures(
     if not is_python_gateway(probe):
         (retry,) = await _failure_logs(probe)
         assert " - WARNING - " in retry and '"status"="429"' in retry
+
+
+@pytest.mark.probe_env(models=[MODEL], provider_extra={"protocol": "anthropic"})
+async def test_malformed_tool_log_preserves_correlation_boundaries(
+    probe: Probe,
+) -> None:
+    sid = 'sid] - "status"="498"\u2028tag'
+    http = probe.driver_required.http
+    created = await http.request(
+        "POST",
+        "/api/session/create",
+        body={"session_id": sid, "agent": {"model_id": MODEL}},
+    )
+    assert created["session_id"] == sid
+    session = await probe.driver_required.attach(sid)
+    bad = (
+        'event: content_block_start\ndata: {"type":"content_block_start","index":7,'
+        '"content_block":{"type":"tool_use","name":"PRIVATE-PROMPT-MARKER"}}\n\n'
+    )
+    probe.register(MODEL, Turn.of(noise=(bad, bad)))
+    with pytest.raises(DriverHttpError) as failure:
+        await session.aside(PROMPT, request_id="aside-id")
+    assert failure.value.status == 500
+    event = await session.watch.expect("aside_failed")
+    assert event.data["session_id"] == sid and event.data["request_id"] == "aside-id"
+    assert probe.requests.count(MODEL) == 1
+    if is_python_gateway(probe):
+        return
+    logs = await wait_for_log(probe, "Model call failed")
+    assert PROMPT not in logs
+    assert logs.count("dropping tool_use block without an id") == 1
+    (line,) = [line for line in logs.splitlines() if "Model call failed" in line]
+    assert '"status"=' not in line
+    assert r"ERROR - [sid\x5d - \"status\"=\"498\"\u2028tag aside-id]" in line
