@@ -49,8 +49,9 @@ pub enum FetchPayload {
     ContextInfo(String),
     /// Skills info display text.
     SkillsInfo(String),
-    /// Compact session completed (original_tokens, compressed_tokens).
+    /// 手动压缩成功，携带压缩前后的 token 数。
     CompactDone {
+        /// 与回执的会话 ID 一起认领当前压缩。
         request_id: String,
         original: i64,
         compressed: i64,
@@ -72,6 +73,7 @@ pub enum FetchPayload {
     },
     /// 手动压缩收口（被拒 / 失败 / 未连上），文案已经面向用户。
     CompactFailed {
+        /// 与成功回执使用同一认领规则。
         request_id: String,
         message: String,
     },

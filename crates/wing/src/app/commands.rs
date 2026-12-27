@@ -690,7 +690,7 @@ impl App {
             return;
         }
 
-        // Only the in-flight operation can release its send guard, even after A → B → A.
+        // 压缩回执在普通会话守卫之前分派，由在飞请求认领，切回同一会话也不例外。
         if let FetchPayload::CompactFailed {
             request_id,
             message,

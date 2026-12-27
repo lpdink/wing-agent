@@ -40,9 +40,9 @@ mod settings;
 pub use intent::AppIntent;
 
 enum Compaction {
-    Queued {
-        session_id: Option<String>,
-    },
+    /// 命令已获准，派发前复核提交时的会话。
+    Queued { session_id: Option<String> },
+    /// 只有会话和本地请求 ID 都匹配的回执才能解除拦截。
     InFlight {
         session_id: String,
         request_id: String,
@@ -216,7 +216,7 @@ pub struct App {
     last_tick: std::time::Instant,
     /// Active notification, cleared on expiry or before the next draw.
     toast: Option<Toast>,
-    /// Blocks sends and repeated `/compact` commands until the local operation ends.
+    /// 本地拦截普通发送与重复 `/compact`。网关仍按自己的会话状态决定是否接受压缩。
     compaction: Option<Compaction>,
     /// `/btw` 的旁路卡片（`None` = 没有卡片，不占版面的任何一行）。
     ///

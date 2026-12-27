@@ -298,3 +298,17 @@ async fn a_snapshot_wait_that_starts_after_queueing_prevents_dispatch() {
     assert!(runner.app.compaction.is_none());
     assert!(compact_requests(&gateway).is_empty());
 }
+
+#[tokio::test]
+async fn a_mismatched_queued_session_is_discarded_without_leaving_a_guard() {
+    let gateway = gateway().await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    assert!(runner.app.try_frontend_command("/compact never-dispatched"));
+    let queued = runner.app.drain_intents().pop().unwrap();
+    // Simulate an identity change before dispatch that bypassed the normal cleanup.
+    runner.app.view = crate::app::draft::SessionView::session(TARGET.into());
+    assert_no_fetch(&mut runner, queued).await;
+    assert!(compact_requests(&gateway).is_empty());
+    assert!(runner.app.compaction.is_none());
+    assert!(runner.app.toast.is_none());
+}

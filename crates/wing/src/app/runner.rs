@@ -392,12 +392,14 @@ pub async fn execute_intent(
             app.finish_sidebar_width_save(save_sidebar_width(width));
         }
         AppIntent::CompactSession { instruction } => {
-            // The loop drains intents before handling another input, so a switch can
-            // invalidate this queued command before another `/compact` is accepted.
+            // 主循环先执行完本批意图再读下一次输入。切换可以作废这条命令，
+            // 下一条 `/compact` 此时还不能入队。
             let Some(super::Compaction::Queued { session_id }) = &app.compaction else {
                 return;
             };
             if session_id.as_deref() != app.session_id() {
+                tracing::debug!("discarding a queued compaction after its session changed");
+                app.finish_compaction();
                 return;
             }
             if app.pending_session_snapshot.is_some() {
