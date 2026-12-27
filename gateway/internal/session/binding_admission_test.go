@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -73,7 +74,22 @@ func TestUnconfirmedBindingFencesActiveTurnUntilResume(t *testing.T) {
 		t.Fatalf("overtaking title: %v", err)
 	}
 	close(gate)
-	failed := awaitEvent(t, ctx, events, "done").Data.(Result)
+	result := awaitEvent(t, ctx, events, "turn_result").Wire()
+	if string(result["request_id"]) != `"before"` || string(result["is_error"]) != "true" ||
+		string(result["subtype"]) != `"error_during_execution"` {
+		t.Fatalf("unconfirmed binding turn_result: %s", result)
+	}
+	fault := nextEvent(t, ctx, events, "error").Wire()
+	var message string
+	if err := json.Unmarshal(fault["message"], &message); err != nil || strings.TrimSpace(message) == "" ||
+		string(fault["request_id"]) != `"before"` {
+		t.Fatalf("unconfirmed binding error: %s, %v", fault, err)
+	}
+	done := nextEvent(t, ctx, events, "done")
+	if wire := done.Wire(); string(wire["request_id"]) != `"before"` {
+		t.Fatalf("unconfirmed binding done: %s", wire)
+	}
+	failed := done.Data.(Result)
 	if !errors.Is(failed.Err, ErrUncertainHistory) || !errors.Is(failed.Err, storage.ErrBindingUnconfirmed) {
 		t.Fatalf("execution during publication: %v", failed.Err)
 	}
