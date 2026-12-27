@@ -460,11 +460,11 @@ class WingAgent:
         """
         from wing.tool_registry import tool_registry
 
-        self._tools = self._bind_tools(
-            [tool_registry.require(ref) for ref in tool_names]
-        )
-        self._executor.set_tools(self._tools)
-        self.context_manager.on_tools_changed(self.tools)
+        tools = self._bind_tools([tool_registry.require(ref) for ref in tool_names])
+        # 热切换的提醒可能写入失败，成功后才能替换可执行集。
+        self.context_manager.on_tools_changed(list(tools.values()))
+        self._tools = tools
+        self._executor.set_tools(tools)
         log.info(f"set_tools: {len(self._tools)} tools")
 
     def set_max_turns(self, max_turns: int | None) -> None:

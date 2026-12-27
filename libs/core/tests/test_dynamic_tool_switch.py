@@ -178,6 +178,29 @@ class TestAtomicity:
     """set_tools 原子性。"""
 
     @pytest.mark.asyncio
+    async def test_failed_reminder_keeps_last_executable_tools(
+        self, runtime, register_test_tools: list[Tool], monkeypatch: pytest.MonkeyPatch
+    ):
+        agent = runtime.create_session().agent
+        cm = agent.context_manager
+        agent.set_tools(["Alpha"])
+        cm.add_message(Message(role="user", content="hello"))
+        agent.set_tools(["Beta"])
+        before = cm.get_context_window()
+
+        def fail_append(message: Message) -> None:
+            assert "Added: Gamma" in (message.content or "")
+            raise OSError("reminder append failed")
+
+        monkeypatch.setattr(cm, "add_message", fail_append)
+        with pytest.raises(OSError, match="reminder append failed"):
+            agent.set_tools(["Gamma"])
+
+        assert [t.effective_llm_name for t in agent.tools] == ["Beta"]
+        assert await _request_tool_names(agent) == {"Alpha"}
+        assert cm.get_context_window() == before
+
+    @pytest.mark.asyncio
     async def test_invalid_tool_name_no_switch(
         self, runtime, register_test_tools: list[Tool]
     ):
