@@ -128,13 +128,14 @@ pub fn render_toast(
     }
 
     let max_width = MAX_WIDTH.min(area.width - EDGE_PADDING);
-    let toast_width = toast
-        .message
-        .width()
-        .saturating_add(4)
-        .min(usize::from(max_width)) as u16;
-    let inner_width = toast_width - 2;
     let message = toast.message.as_str();
+    let content_width = message
+        .lines()
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0);
+    let toast_width = content_width.saturating_add(4).min(usize::from(max_width)) as u16;
+    let inner_width = toast_width - 2;
     let text = if message.is_ascii() {
         Text::raw(message)
     } else {
@@ -324,6 +325,20 @@ mod tests {
         let painted = render_toast(&toast, buf.area, &mut buf, &p()).unwrap();
         assert_eq!(painted, Rect::new(63, 1, 16, 3));
         assert_eq!(body_rows(&buf, painted), ["Chat cleared"]);
+    }
+
+    #[test]
+    fn render_sizes_hard_lines_by_the_longest_and_clips_to_the_height_cap() {
+        let toast = Toast::persistent("Messages: 5\nTokens: 1200", ToastKind::Info);
+        let mut full = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let painted = render_toast(&toast, full.area, &mut full, &p()).unwrap();
+        assert_eq!(painted, Rect::new(63, 1, 16, 4));
+        assert_eq!(body_rows(&full, painted), ["Messages: 5", "Tokens: 1200"]);
+
+        let mut short = Buffer::empty(Rect::new(0, 0, 80, 5));
+        let painted = render_toast(&toast, short.area, &mut short, &p()).unwrap();
+        assert_eq!(painted, Rect::new(63, 1, 16, 3));
+        assert_eq!(body_rows(&short, painted), ["Messages: 5"]);
     }
 
     #[test]
