@@ -64,7 +64,7 @@ pub(crate) fn tree_lines(
     let rows = panel.rows();
     if rows.is_empty() {
         if let Some(state) = panel.edit_state() {
-            return vec![orphan_editor_line(state, width, palette)];
+            return orphan_editor_lines(state, width, height, palette);
         }
         // 空目录 / 空搜索：一行 dim 占位，而不是一片空白（那看起来像渲染失败）。
         return vec![Line::from(Span::styled(
@@ -111,8 +111,9 @@ pub(crate) fn tree_lines(
     if let Some(state) = edit
         && !editor_drawn
     {
-        lines.truncate(height - 1);
-        lines.push(orphan_editor_line(state, width, palette));
+        let fallback = orphan_editor_lines(state, width, height, palette);
+        lines.truncate(height - fallback.len());
+        lines.extend(fallback);
     }
     lines.truncate(height);
     lines
@@ -438,6 +439,21 @@ fn fit_editor_heading(spans: &[Span<'_>], remaining: &mut usize) -> Vec<Span<'st
         .collect()
 }
 
+fn orphan_editor_lines(
+    state: &EditState,
+    width: usize,
+    height: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![orphan_editor_line(state, width, palette)];
+    if height > 1
+        && let Some(error) = state.error()
+    {
+        lines.push(editor::error_line(error, 0, width, palette));
+    }
+    lines
+}
+
 /// 编辑器行不在窗口里时的兜底行（路径当 label，后跟编辑器）。
 fn orphan_editor_line(state: &EditState, width: usize, palette: &ThemePalette) -> Line<'static> {
     let prefix = vec![cursor_span(false, palette)];
@@ -536,12 +552,29 @@ mod tests {
                 if width >= 12 {
                     let text = line.to_string();
                     assert!(
-                        text.contains('字') && text.contains("/v1Z ]"),
+                        text.contains('字') && text.contains("/v1Z "),
                         "{width}: {text}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_fallback_keeps_the_error_visible_when_there_is_a_second_row() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let mut panel = fx::panel();
+        fx::open_editor(&mut panel, "gateway.port");
+        fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        fx::type_text(&mut panel, "abc");
+        fx::press(&mut panel, KeyCode::Enter);
+        let edit = panel.edit_state().unwrap();
+        let palette = palette();
+        let lines = orphan_editor_lines(edit, 36, 2, &palette);
+        assert!(lines[0].to_string().contains("[abc ]"));
+        assert!(lines[1].to_string().contains("↳ 需要一个整数"));
+        assert_eq!(orphan_editor_lines(edit, 36, 1, &palette), lines[..1]);
     }
 
     #[test]

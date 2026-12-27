@@ -41,10 +41,16 @@ pub(crate) fn value_spans(
     };
     let current = current.filter(|ch| (1..=width).contains(&char_width(*ch)));
     let cursor_width = current.map_or(1, char_width);
-    let left_width = left.chars().map(char_width).sum::<usize>();
-    // Keep the brackets when the value fits or there is room for two wide neighbors.
-    let bracketed = width >= cursor_width + 6
-        || width >= left_width + cursor_width + right.chars().map(char_width).sum::<usize>() + 2;
+    // Leave three wide context cells before adding brackets to a clipped value.
+    let bracketed = width >= cursor_width + 8
+        || width
+            >= cursor_width
+                + left
+                    .chars()
+                    .chain(right.chars())
+                    .map(char_width)
+                    .sum::<usize>()
+                + 2;
     let context_width = width - cursor_width - 2 * usize::from(bracketed);
     let mut spans = Vec::new();
     if bracketed {
@@ -58,8 +64,7 @@ pub(crate) fn value_spans(
             spans.push(Span::styled(hint, dim));
         }
     } else {
-        // Let the block move through the middle columns even across identical characters.
-        let left_target = context_width / 4 + left_width % (context_width / 2).max(1);
+        let left_target = left_context_budget(left, right, state.cursor(), context_width);
         let mut left_remaining = left_target;
         let mut left_bytes = fit_context(left.chars().rev(), &mut left_remaining);
         let mut remaining = context_width - (left_target - left_remaining);
@@ -80,6 +85,29 @@ pub(crate) fn value_spans(
         spans.push(Span::styled("]", dim));
     }
     spans
+}
+
+fn left_context_budget(left: &str, right: &str, cursor: usize, width: usize) -> usize {
+    let left_neighbor = neighbor_width(left.chars().rev());
+    let right_neighbor = neighbor_width(right.chars());
+    let min_left = if left_neighbor <= width {
+        left_neighbor
+    } else {
+        0
+    };
+    // Keep the nearest left character when there is room for only one side.
+    let max_left = width.saturating_sub(right_neighbor).max(min_left);
+    // Shift by whole character positions so repeated wide characters still show movement.
+    let step = left_neighbor.max(1);
+    let steps = (max_left - min_left) / step;
+    let moving_steps = (steps / 2).max(1).min(steps);
+    let start = steps / 4;
+    let phase = cursor.saturating_sub(start + 1) % (moving_steps + 1);
+    min_left + (start + phase) * step
+}
+
+fn neighbor_width(chars: impl Iterator<Item = char>) -> usize {
+    chars.map(char_width).find(|&width| width > 0).unwrap_or(0)
 }
 
 fn char_width(ch: char) -> usize {
@@ -238,7 +266,7 @@ mod tests {
         let state = panel.edit_state().unwrap();
         let spans = value_spans(state, 8, &palette);
         assert_eq!(text_of(&spans), "[中e 末]");
-        assert_eq!(text_of(&value_spans(state, 7, &palette)), "[e 末]");
+        assert_eq!(text_of(&value_spans(state, 7, &palette)), "中e 末");
         assert!(spans.iter().any(
             |span| span.content == " " && span.style.add_modifier.contains(Modifier::REVERSED)
         ));
@@ -249,28 +277,66 @@ mod tests {
         assert_eq!(text_of(&value_spans(state, 6, &palette)), "中e末 ");
     }
 
+    fn draw_cursor(
+        panel: &crate::shared::panels::settings::SettingsPanel,
+        width: u16,
+    ) -> (u16, ratatui::buffer::Buffer) {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let palette = fx::palette();
+        let spans = value_spans(panel.edit_state().unwrap(), usize::from(width), &palette);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, 1));
+        buf.set_line(0, 0, &Line::from(spans), width);
+        let cursors: Vec<_> = (0..width)
+            .filter(|&x| buf[(x, 0)].modifier.contains(Modifier::REVERSED))
+            .collect();
+        let [cursor] = cursors.as_slice() else {
+            panic!("expected one edit cursor, found {cursors:?}");
+        };
+        (*cursor, buf)
+    }
+
     #[test]
-    fn a_long_repeated_value_moves_the_rendered_cursor() {
+    fn a_narrow_window_shows_wide_characters_inserted_before_the_cursor() {
         let mut panel = fx::panel();
         fx::open_editor(&mut panel, "base_url");
-        fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        fx::type_text(&mut panel, &"x".repeat(80));
-        let palette = fx::palette();
-        let mut previous = None;
-        for step in 1..50 {
-            fx::press(&mut panel, KeyCode::Left);
-            if step < 14 {
-                continue;
+        fx::press(&mut panel, KeyCode::Home);
+        for ch in ['中', '文'] {
+            fx::press(&mut panel, KeyCode::Char(ch));
+            let (cursor, buf) = draw_cursor(&panel, 8);
+            assert_eq!(buf[(cursor, 0)].symbol(), "h");
+            assert!(
+                cursor >= 2,
+                "the inserted character should be visible: {buf:?}"
+            );
+            assert_eq!(buf[(cursor - 2, 0)].symbol(), ch.to_string());
+            assert_eq!(buf[(cursor + 1, 0)].symbol(), "t");
+        }
+    }
+
+    #[test]
+    fn a_long_repeated_value_moves_the_rendered_cursor() {
+        for (letter, width, cell_width) in [("x", 12, 1), ("中", 8, 2)] {
+            let mut panel = fx::panel();
+            fx::open_editor(&mut panel, "base_url");
+            fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            fx::type_text(&mut panel, &letter.repeat(80));
+            fx::press(&mut panel, KeyCode::Home);
+            let (mut previous, buf) = draw_cursor(&panel, width);
+            assert_eq!(buf[(previous, 0)].symbol(), letter);
+            for (key, steps) in [(KeyCode::Right, 42), (KeyCode::Left, 20)] {
+                for _ in 0..steps {
+                    fx::press(&mut panel, key);
+                    let (cursor, buf) = draw_cursor(&panel, width);
+                    assert_ne!(cursor, previous, "{letter} {key:?}: {buf:?}");
+                    assert!(cursor >= cell_width, "expected left neighbor: {buf:?}");
+                    assert_eq!(buf[(cursor - cell_width, 0)].symbol(), letter);
+                    assert_eq!(buf[(cursor, 0)].symbol(), letter);
+                    assert_eq!(buf[(cursor + cell_width, 0)].symbol(), letter);
+                    previous = cursor;
+                }
             }
-            let spans = value_spans(panel.edit_state().unwrap(), 12, &palette);
-            let cursor = spans
-                .iter()
-                .position(|span| span.style.add_modifier.contains(Modifier::REVERSED))
-                .unwrap();
-            assert_eq!(text_of(&spans), "[xxxxxxxxxx]");
-            assert!((2..10).contains(&cursor));
-            assert_ne!(previous, Some(cursor), "step {step}");
-            previous = Some(cursor);
         }
     }
 

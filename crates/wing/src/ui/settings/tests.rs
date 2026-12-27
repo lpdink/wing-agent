@@ -397,7 +397,7 @@ fn long_value_editor_tracks_movement_and_resize_in_both_layouts() {
             None,
             View::Tree,
         );
-        let render_cursor = |harness: &Harness, width, expected, neighbor: &str| {
+        let render_cursor = |harness: &Harness, width, value: &str, index: usize| {
             let buf = if in_session {
                 let (buf, card) = render_card(&harness.panel, harness.catalogs(), width, 30);
                 assert_outside_untouched(&buf, card, "session settings editor");
@@ -405,23 +405,40 @@ fn long_value_editor_tracks_movement_and_resize_in_both_layouts() {
             } else {
                 harness.buffer(width, 30)
             };
-            let cursors: Vec<_> = (0..buf.area.height)
-                .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-                .filter(|&position| buf[position].modifier.contains(Modifier::REVERSED))
+            let row = (0..buf.area.height)
+                .find(|&y| {
+                    let text = row_text(&buf, y);
+                    text.contains('❯') && text.contains("base_url")
+                })
+                .expect("selected base_url editor row");
+            let cursors: Vec<_> = (0..buf.area.width)
+                .filter(|&x| buf[(x, row)].modifier.contains(Modifier::REVERSED))
                 .collect();
-            let [(x, y)] = cursors.as_slice() else {
+            let [x] = cursors.as_slice() else {
                 panic!("{in_session}, {width}: expected one edit cursor, found {cursors:?}");
             };
-            let text = row_text(&buf, *y);
-            assert!(text.contains("base_url"), "{in_session}, {width}: {text}");
-            let cursor = buf[(*x, *y)].symbol();
-            assert_eq!(cursor, expected, "{in_session}, {width}: {text}");
-            assert!(text.contains(neighbor), "{in_session}, {width}: {text}");
+            let text = row_text(&buf, row);
+            let bytes = value.as_bytes();
+            assert_eq!(
+                buf[(*x, row)].symbol().as_bytes(),
+                &[bytes.get(index).copied().unwrap_or(b' ')],
+                "{text}"
+            );
+            if let Some(before) = index.checked_sub(1) {
+                assert_eq!(
+                    buf[(x - 1, row)].symbol().as_bytes(),
+                    &[bytes[before]],
+                    "{text}"
+                );
+            }
+            if let Some(after) = bytes.get(index + 1) {
+                assert_eq!(buf[(x + 1, row)].symbol().as_bytes(), &[*after], "{text}");
+            }
         };
 
         fx::open_editor(&mut harness.panel, "base_url");
-        render_cursor(&harness, 120, " ", "/v1");
         let mut cursor = value.len();
+        render_cursor(&harness, 120, &value, cursor);
         for (key, steps) in [(KeyCode::Left, 70), (KeyCode::Right, 22)] {
             for _ in 0..steps {
                 fx::press(&mut harness.panel, key);
@@ -430,32 +447,24 @@ fn long_value_editor_tracks_movement_and_resize_in_both_layouts() {
                 } else {
                     cursor + 1
                 };
-                render_cursor(
-                    &harness,
-                    120,
-                    &value[cursor..cursor + 1],
-                    &value[cursor..cursor + 1],
-                );
+                render_cursor(&harness, 120, &value, cursor);
             }
         }
         for width in [120, 80, 120] {
-            render_cursor(
-                &harness,
-                width,
-                &value[cursor..cursor + 1],
-                &value[cursor - 1..cursor + 2],
-            );
+            render_cursor(&harness, width, &value, cursor);
         }
         fx::press(&mut harness.panel, KeyCode::Home);
-        render_cursor(&harness, 80, "h", "https://");
+        render_cursor(&harness, 80, &value, 0);
         fx::press(&mut harness.panel, KeyCode::End);
-        render_cursor(&harness, 80, " ", "/v1");
+        render_cursor(&harness, 80, &value, value.len());
         fx::press(&mut harness.panel, KeyCode::Left);
-        render_cursor(&harness, 80, "1", "/v1");
+        render_cursor(&harness, 80, &value, value.len() - 1);
+        let mut updated = value.clone();
+        updated.insert(value.len() - 1, 'Z');
         fx::type_text(&mut harness.panel, "Z");
-        render_cursor(&harness, 80, "1", "/vZ1");
+        render_cursor(&harness, 80, &updated, value.len());
         fx::press(&mut harness.panel, KeyCode::Backspace);
-        render_cursor(&harness, 80, "1", "/v1");
+        render_cursor(&harness, 80, &value, value.len() - 1);
         fx::type_text(&mut harness.panel, "Z");
         fx::press(&mut harness.panel, KeyCode::Esc);
         assert!(harness.panel.edit_state().is_none());
@@ -464,12 +473,12 @@ fn long_value_editor_tracks_movement_and_resize_in_both_layouts() {
         assert_eq!(harness.panel.handle_key(save), SettingsAction::None);
 
         fx::open_editor(&mut harness.panel, "base_url");
-        render_cursor(&harness, 120, " ", "/v1");
+        render_cursor(&harness, 120, &value, value.len());
         fx::press(&mut harness.panel, KeyCode::Left);
         fx::type_text(&mut harness.panel, "Z");
-        render_cursor(&harness, 120, "1", "/vZ1");
+        render_cursor(&harness, 120, &updated, value.len());
         fx::press(&mut harness.panel, KeyCode::Enter);
-        document["providers"][0]["base_url"] = format!("{}Z1", &value[..value.len() - 1]).into();
+        document["providers"][0]["base_url"] = updated.into();
         let SettingsAction::Save {
             gateway,
             gateway_dirty: true,
