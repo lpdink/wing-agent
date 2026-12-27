@@ -24,17 +24,33 @@ import (
 )
 
 func TestAsideDiscardsTruncatedAnswerAndAttributesOnlyCompletedCall(t *testing.T) {
+	t.Setenv("no_proxy", "*")
 	var requests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if requests.Add(1) == 1 {
-			fmt.Fprint(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}`+"\n\n",
+			fmt.Fprint(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":99}}}`+"\n\n",
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n",
 				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cut"}}`+"\n\n")
 			return
 		}
-		fmt.Fprint(w, `data: {"type":"content_block_start","index":3,"content_block":{"type":"thinking"}}`+"\n\n",
-			`data: {"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"plan"}}`+"\n\n")
-		fixtureSSE(w, provider.Anthropic, true)
+		for _, event := range []string{
+			`{"type":"message_start","message":{"usage":{"input_tokens":10}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signature"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"reading"}}`,
+			`{"type":"content_block_stop","index":1}`,
+			`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"read-1","name":"Read","input":{}}}`,
+			`{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"note.txt\"}"}}`,
+			`{"type":"content_block_stop","index":2}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}`,
+			`{"type":"message_stop"}`,
+		} {
+			fmt.Fprintf(w, "data: %s\n\n", event)
+		}
 	}))
 	defer upstream.Close()
 	pool, err := provider.NewPool([]provider.Config{{Name: "fixture", Protocol: provider.Anthropic, BaseURL: upstream.URL}})
@@ -63,7 +79,8 @@ func TestAsideDiscardsTruncatedAnswerAndAttributesOnlyCompletedCall(t *testing.T
 		t.Fatalf("answer %+v, deltas %v, err %v", answer, deltas, err)
 	}
 	if len(ledger) != 1 || ledger[0].Purpose != "aside:check" || ledger[0].SessionID != "s" ||
-		ledger[0].Usage.PromptTokens != 10 || answer.Usage.CompletionTokens != 2 || answer.CacheVerdict != "cold" {
+		ledger[0].Usage.PromptTokens != 10 || ledger[0].Usage.CompletionTokens != 2 ||
+		answer.Usage.PromptTokens != 10 || answer.Usage.CompletionTokens != 2 || answer.CacheVerdict != "cold" {
 		t.Fatalf("cache %+v, answer %+v", ledger, answer)
 	}
 }
@@ -105,18 +122,29 @@ func TestSummaryRejectsIncompleteResponseAndReportsProviderFailures(t *testing.T
 	}
 }
 
-type failingDiffStore struct{ *storage.MemoryStore }
-type failingDiffLog struct{ storage.MessageLog }
+type failingDiffStore struct {
+	*storage.MemoryStore
+	onDiff func(tools.Diff)
+}
+
+type failingDiffLog struct {
+	storage.MessageLog
+	onDiff func(tools.Diff)
+}
 
 func (store failingDiffStore) OpenLog(id string) (storage.MessageLog, error) {
 	log, err := store.MemoryStore.OpenLog(id)
-	return failingDiffLog{log}, err
+	return failingDiffLog{log, store.onDiff}, err
 }
 
 func (log failingDiffLog) AppendBatch(records []json.RawMessage) (storage.WriteResult, error) {
 	for _, raw := range records {
-		var record struct{ Type string }
+		var record struct {
+			Type string
+			tools.Diff
+		}
 		if json.Unmarshal(raw, &record) == nil && record.Type == "diff_content" {
+			log.onDiff(record.Diff)
 			return storage.NotCommitted, errors.New("diff log unavailable")
 		}
 	}
@@ -127,7 +155,16 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 	workspace := t.TempDir()
 	bound, _ := fixtureTool(t, "Write")
 	const callID = "unsafe\nlabel"
-	var rounds atomic.Int32
+	var rounds, receipts atomic.Int32
+	var creationSeen atomic.Bool
+	store := failingDiffStore{storage.NewMemory(), func(diff tools.Diff) {
+		// A log retry repeats the creation diff. A second Write sees the existing file.
+		if diff.CallID != callID || diff.Path != filepath.Join(workspace, "note") || diff.NewText != "saved" || diff.OldText != nil {
+			t.Errorf("expected only the initial file creation, got %+v", diff)
+			return
+		}
+		creationSeen.Store(true)
+	}}
 	runner := New(Dependencies{
 		Resolve: func(context.Context, *session.Turn) (Binding, error) {
 			return Binding{Tools: bound, Model: "fixture", Invocation: tools.Invocation{CWD: workspace, Yolo: true}}, nil
@@ -150,13 +187,19 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 	defer cancel()
 	events := make(chan session.Event, 32)
 	svc := session.NewService(ctx, session.Options{
-		File:   failingDiffStore{storage.NewMemory()},
+		File:   store,
 		Config: func() *settings.Config { return &settings.Config{} },
 		Run:    runner.Run,
 		OnEvent: func(event session.Event) {
 			switch event.Type {
 			case "diff_content":
 				t.Error("unconfirmed diff published")
+			case "tool_call_result":
+				receipt := event.Data.(fields)
+				if receipt["tool_call_id"] != callID || receipt["tool_success"] != true {
+					t.Errorf("unexpected write receipt: %+v", receipt)
+				}
+				receipts.Add(1)
 			case "notice", "done":
 				select {
 				case events <- event:
@@ -185,6 +228,9 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 		t.Fatalf("warning %+v", notice)
 	}
 	awaitEvent(t, ctx, events, "done")
+	if !creationSeen.Load() || receipts.Load() != 1 {
+		t.Fatalf("creation diff seen=%t, tool receipts=%d", creationSeen.Load(), receipts.Load())
+	}
 	settled, err := svc.Get(ctx, snap.ID)
 	if err != nil || len(settled.Messages) != 4 || settled.Messages[3].Text() != "done" {
 		t.Fatalf("write round did not settle: %+v err=%v", settled.Messages, err)
