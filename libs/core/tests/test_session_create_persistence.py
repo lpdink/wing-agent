@@ -130,6 +130,7 @@ class TestCreation:
         self, sm: SessionManager, root: Path
     ) -> None:
         attempts: list[str] = []
+        staged: list[tuple[str | None, bool]] = []
 
         def reenter(session: Session, **_: object) -> None:
             assert attempts == []
@@ -143,6 +144,9 @@ class TestCreation:
                     title=None,
                 )
             session.set_title("Title from the original hook")
+            staged.append(
+                (session.session_name, session.store.exists(session.session_id))
+            )
 
         hooks.on("before_session_start")(reenter)
         try:
@@ -154,6 +158,7 @@ class TestCreation:
 
         sid = session.session_id
         assert attempts == [sid]
+        assert staged == [("Title from the original hook", False)]
         original = _raw(root, sid)
         assert original["parent_session_id"] == "original-parent"
         assert original["thinking"] is False
@@ -298,6 +303,7 @@ class TestWriteFailures:
         assert not runtime.session_exists(sid)
         assert _catalog_rows() == []
         session.set_title("Late title after failed creation")
+        assert session.session_name == "Late title after failed creation"
         assert session.store.load_metadata(sid) is None
 
     @pytest.mark.asyncio
@@ -362,6 +368,59 @@ class TestWriteFailures:
         assert _raw(root, sid)["tags"] == ["crew"]
         assert _raw(root, sid)["thinking"] is True
         assert [row["session_id"] for row in _catalog_rows()] == [sid]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("original", [None, "original"])
+    async def test_failed_title_update_does_not_leak_into_tags(
+        self,
+        sm: SessionManager,
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        original: str | None,
+    ) -> None:
+        session = sm.create_session(title=original)
+        sid = session.session_id
+        changes: list[str] = []
+        session.on_list_change = changes.append
+
+        def fail(session_id: str, metadata: SessionMetadata) -> None:
+            assert metadata.session_name == "retry"
+            assert session.session_name == original
+            raise OSError("simulated disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session.store, "save_metadata", fail)
+            with pytest.raises(OSError, match="disk full"):
+                session.set_title("retry")
+
+        assert changes == []
+        assert session.session_name == original
+        assert _raw(root, sid).get("session_name") == original
+        sm.set_session_tags(sid, add=["kept"])
+        assert _raw(root, sid).get("session_name") == original
+        session.set_title("retry")
+        assert session.session_name == "retry"
+        saved = _raw(root, sid)
+        assert saved["session_name"] == "retry"
+        assert saved["tags"] == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_list_notification_failure_keeps_saved_title(
+        self, sm: SessionManager, root: Path
+    ) -> None:
+        session = sm.create_session(title="original")
+
+        def fail(session_id: str) -> None:
+            assert session.session_name == "saved"
+            assert _raw(root, session_id)["session_name"] == "saved"
+            raise OSError("notification failed")
+
+        # 通知异常要让调用方看到，但通知发生在提交之后，不能撤销改名。
+        session.on_list_change = fail
+        with pytest.raises(OSError, match="notification failed"):
+            session.set_title("saved")
+        assert session.session_name == "saved"
+        assert _raw(root, session.session_id)["session_name"] == "saved"
 
     @pytest.mark.asyncio
     async def test_failed_tag_update_can_retry(
