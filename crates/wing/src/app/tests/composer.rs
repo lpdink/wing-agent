@@ -649,6 +649,116 @@ fn test_same_width_composer_frames_use_the_current_draft_and_chip() {
     );
 }
 
+fn draw_and_check_cursor(
+    app: &mut App,
+    terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    (col, row): (u16, u16),
+) {
+    draw(app, terminal);
+    let (x, y, _) = composer_text(app);
+    assert_eq!(
+        terminal.get_cursor_position().unwrap(),
+        ratatui::layout::Position::new(x + col, y + row),
+        "{}",
+        frame_text(terminal.backend().buffer())
+    );
+}
+
+#[test]
+fn up_at_a_soft_wrap_edits_the_previous_rendered_row() {
+    use crossterm::event::KeyCode;
+
+    let draft = "a".repeat(44);
+    let mut app = app_with_draft(&draft);
+    let mut terminal = test_terminal(30, 14);
+    draw_and_check_cursor(&mut app, &mut terminal, (22, 1));
+    assert_eq!(app.input.chrome().text_width, 22);
+
+    app.handle_key(key(KeyCode::Up));
+    draw_and_check_cursor(&mut app, &mut terminal, (21, 0));
+    app.handle_key(key(KeyCode::Char('X')));
+    draw_and_check_cursor(&mut app, &mut terminal, (0, 1));
+    assert_eq!(
+        app.input.text(),
+        format!("{}X{}", "a".repeat(21), "a".repeat(23))
+    );
+
+    app.input.set_text(&draft);
+    draw_and_check_cursor(&mut app, &mut terminal, (22, 1));
+    app.handle_key(key(KeyCode::Up));
+    draw_and_check_cursor(&mut app, &mut terminal, (21, 0));
+    app.handle_key(key(KeyCode::Down));
+    draw_and_check_cursor(&mut app, &mut terminal, (22, 1));
+}
+
+#[test]
+fn down_at_a_hard_line_end_visits_each_rendered_row() {
+    use crossterm::event::KeyCode;
+
+    let mut app = app_with_draft(&format!("{}\n{}", "a".repeat(22), "b".repeat(23)));
+    let mut terminal = test_terminal(30, 14);
+    draw_and_check_cursor(&mut app, &mut terminal, (1, 2));
+    for col in (0..23).rev() {
+        app.handle_key(key(KeyCode::Left));
+        draw_and_check_cursor(&mut app, &mut terminal, (col % 22, 1 + col / 22));
+    }
+    app.handle_key(key(KeyCode::Left));
+    draw_and_check_cursor(&mut app, &mut terminal, (22, 0));
+    app.handle_key(key(KeyCode::Down));
+    draw_and_check_cursor(&mut app, &mut terminal, (21, 1));
+    app.handle_key(key(KeyCode::Down));
+    draw_and_check_cursor(&mut app, &mut terminal, (1, 2));
+}
+
+#[test]
+fn vertical_movement_around_a_paste_chip_preserves_the_payload() {
+    use crossterm::event::KeyCode;
+
+    let paste = "1\n2\n3\n4";
+    for width in [24, 36] {
+        let mut app = app_with_draft("see ");
+        app.input.insert_str(paste);
+        let chip_width = (app.input.text().len() - "see ".len()) as u16;
+        let after_chip = chip_width.min(width - 8);
+        let mut terminal = test_terminal(width, 14);
+        draw_and_check_cursor(&mut app, &mut terminal, (after_chip, 1));
+        app.handle_key(key(KeyCode::Up));
+        draw_and_check_cursor(&mut app, &mut terminal, (3, 0));
+        app.handle_key(key(KeyCode::Down));
+        draw_and_check_cursor(&mut app, &mut terminal, (after_chip, 1));
+        assert_eq!(app.input.expand_and_get_text(), format!("see {paste}"));
+    }
+}
+
+#[test]
+fn vertical_movement_scrolls_the_paste_chip_into_and_out_of_view() {
+    use crossterm::event::KeyCode;
+
+    let mut app = app_with_draft("see ");
+    app.input.max_lines = 1;
+    let paste = "1\n2\n3\n4";
+    app.input.insert_str(paste);
+    let mut terminal = test_terminal(24, 14);
+    for (key_code, col, row_text) in [
+        (None, 16, "[Pasted text #1"),
+        (Some(KeyCode::Up), 3, "see "),
+        (Some(KeyCode::Down), 16, "[Pasted text #1"),
+    ] {
+        if let Some(code) = key_code {
+            app.handle_key(key(code));
+        }
+        draw_and_check_cursor(&mut app, &mut terminal, (col, 0));
+        let (x, y, rows) = composer_text(&app);
+        assert_eq!(rows, 1);
+        let buf = terminal.backend().buffer();
+        let text: String = (x..x + app.input.chrome().text_width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect();
+        assert!(text.starts_with(row_text), "{text:?}");
+    }
+    assert_eq!(app.input.expand_and_get_text(), format!("see {paste}"));
+}
+
 /// A squeezed composer (the terminal is too short for the whole layout) gets
 /// fewer rows than the height request asked for, so the card degrades to a
 /// bare text area — and the editor must wrap at *those* columns. The chrome
