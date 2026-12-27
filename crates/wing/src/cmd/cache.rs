@@ -477,8 +477,9 @@ fn select_fork<'a>(forks: &[&'a CacheFork], raw: &str) -> Result<(usize, &'a Cac
             match hits.as_slice() {
                 [] => anyhow::bail!(
                     "no fork matches --why {needle} (the table lists {} fork(s)). \
-                     To see the raw timestamps in this window, pass this session ID and the shown \
-                     --limit to `wing cache`, replacing --why and its value with --json",
+                     To see the raw timestamps in this window, pass this session ID (shown quoted \
+                     and escaped) and the shown --limit to `wing cache`, replacing --why and its \
+                     value with --json",
                     forks.len()
                 ),
                 [index] => Ok((index + 1, forks[*index])),

@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::{NaiveDateTime, TimeDelta};
 use serde_json::{Value, json};
@@ -14,7 +13,10 @@ use wing_api_client::models::{CacheFork, CacheReportResponse};
 #[path = "common/e2e.rs"]
 #[allow(dead_code)]
 mod e2e;
-use e2e::{read_request, request_target, send_json_with_status, start_fake_gateway, wing_command};
+use e2e::{
+    RUN_TIMEOUT, read_request, request_target, send_json_with_status, start_fake_gateway,
+    wing_command,
+};
 
 const SESSION_A: &str = "20261018-154102-aaaa1111";
 const SESSION_B: &str = "20261018-154102-bbbb2222";
@@ -59,9 +61,14 @@ impl Gateway {
             .current_dir(&self.home)
             .spawn()
             .unwrap();
-        let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
             .await
-            .unwrap_or_else(|_| panic!("wing {all_args:?} timed out"))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "wing {all_args:?} did not exit in {}s",
+                    RUN_TIMEOUT.as_secs()
+                )
+            })
             .unwrap();
         let requests = std::mem::take(&mut *self.requests.lock().unwrap());
         assert_eq!(requests, expected, "wing {all_args:?}: {output:?}");
@@ -242,7 +249,7 @@ async fn missing_timestamp_guides_json_lookup_with_the_same_window() {
         .split_once("To see the raw timestamps in this window,")
         .unwrap_or_else(|| panic!("missing JSON follow-up guidance: {output}"));
     assert!(
-        guidance.contains("this session ID")
+        guidance.contains("this session ID (shown quoted and escaped)")
             && guidance.contains("the shown --limit")
             && guidance.contains("replacing --why and its value with --json"),
         "{output}"
