@@ -185,14 +185,21 @@ future:
         "fallback": routing,
     }
     future = written["future"]
-    assert future["revision"] == 2**64
-    assert future["labels"] == {True: "enabled", False: "disabled", 2.0: "numeric"}
+    assert type(future["revision"]) is int and future["revision"] == 2**64
+    assert {(type(k), k): v for k, v in future["labels"].items()} == {
+        (bool, True): "enabled",
+        (bool, False): "disabled",
+        (float, 2.0): "numeric",
+    }
+    assert type(future["team"]["timeout"]) is int
+    assert type(future["local"]["timeout"]) is int
     assert future["team"] == {"timeout": 90, "rate": -62.5, "mode": "local"}
     assert future["local"] == {"timeout": 42, "mode": "shared"}
     assert future["created"] == datetime.datetime.fromisoformat(
         "2026-01-02T03:04:05.120000-04:00"
     )
     assert future["encoded"] == b"abc"
+    assert all(type(value) is float for value in future["bounds"])
     assert math.isnan(future["bounds"][0]) and future["bounds"][1:] == [
         math.inf,
         -math.inf,

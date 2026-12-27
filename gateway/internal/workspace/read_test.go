@@ -92,15 +92,24 @@ func TestWorkspaceRootsAndListingRecovery(t *testing.T) {
 	_, err := List(t.Context(), dir, -1, 1)
 	requireKind(t, err, InvalidPagination)
 	bad := filepath.Join(dir, "\xff.md")
-	if err := os.WriteFile(bad, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	_, err = Stat(bad)
 	requireKind(t, err, InvalidPath)
+	if !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("invalid encoding = %v", err)
+	}
 	for _, name := range []string{"one.xml.gz", "two.md"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Only the directory-entry filter needs a filesystem that can store this name.
+	if err := os.WriteFile(bad, nil, 0o600); err != nil {
+		var pathErr *os.PathError
+		if !errors.As(err, &pathErr) || pathErr.Op != "open" ||
+			(!errors.Is(err, unix.EILSEQ) && !errors.Is(err, unix.EINVAL)) {
+			t.Fatal(err)
+		}
+		t.Logf("filesystem rejected non-UTF-8 filename: %v", pathErr.Err)
 	}
 	page, err := List(t.Context(), "/"+dir+"/./", 0, 1)
 	if err != nil || page.Path != "/"+dir || page.Total != 2 || len(page.Entries) != 1 || page.NextOffset == nil ||
@@ -110,6 +119,11 @@ func TestWorkspaceRootsAndListingRecovery(t *testing.T) {
 	entry := page.Entries[0]
 	if entry.Path != page.Path+"/one.xml.gz" || entry.MIME == nil || *entry.MIME != "application/xml" {
 		t.Fatalf("compressed entry = %+v", entry)
+	}
+	last, err := List(t.Context(), page.Path, *page.NextOffset, 1)
+	if err != nil || last.Total != 2 || last.NextOffset != nil || len(last.Entries) != 1 ||
+		last.Entries[0].Path != page.Path+"/two.md" {
+		t.Fatalf("last page = %+v, %v", last, err)
 	}
 	_, err = List(t.Context(), entry.Path, 0, 1)
 	requireKind(t, err, InvalidPath)
