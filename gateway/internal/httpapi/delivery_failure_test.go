@@ -140,13 +140,15 @@ func TestMediaRetryOnlyCachesSuccessfulRead(t *testing.T) {
 	}
 	failure := read()
 	requireJSONTransportError(t, failure, 503, "read unavailable")
-	if failure.Header().Get("ETag") != "" || failure.Header().Get("Cache-Control") != "" {
-		t.Fatalf("cacheable failure: %v", failure.Header())
+	failedHeaders := failure.Result().Header
+	if failedHeaders.Get("ETag") != "" || failedHeaders.Get("Cache-Control") != "" {
+		t.Fatalf("cacheable failure: %v", failedHeaders)
 	}
 	result := read()
-	if result.Code != 200 || result.Body.String() != "data" || result.Header().Get("ETag") != `"`+files.id+`"` ||
-		!strings.Contains(result.Header().Get("Cache-Control"), "immutable") {
-		t.Fatalf("retry: %d %v %s", result.Code, result.Header(), result.Body)
+	headers := result.Result().Header
+	if result.Code != 200 || result.Body.String() != "data" || headers.Get("ETag") != `"`+files.id+`"` ||
+		!strings.Contains(headers.Get("Cache-Control"), "immutable") {
+		t.Fatalf("retry: %d %v %s", result.Code, headers, result.Body)
 	}
 }
 

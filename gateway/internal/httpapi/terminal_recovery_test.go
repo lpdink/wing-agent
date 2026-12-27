@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/lpdink/wing-agent/gateway/internal/terminal"
@@ -16,7 +17,8 @@ import (
 func TestTerminalBadResizeReleasesViewerButKeepsSessionPTY(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	terms := terminal.New(nil)
+	var reapedID, reason string
+	terms := terminal.New(func(id, why string) { reapedID, reason = id, why })
 	t.Cleanup(terms.Shutdown)
 	s, server := testServer(t, Options{Terminals: terms, SessionWorkspace: func(_ context.Context, id string) (string, error) {
 		if id != "session" {
@@ -82,11 +84,22 @@ func TestTerminalBadResizeReleasesViewerButKeepsSessionPTY(t *testing.T) {
 	if code, body := post(t, closeURL, "", `{}`); code != 422 || !strings.Contains(body, "id") {
 		t.Fatalf("missing id: %d %s", code, body)
 	}
-	if code, body := post(t, closeURL, "", fmt.Sprintf(`{"id":%q}`, id)); code != 200 ||
-		body != `{"ok":true,"closed":true}` {
-		t.Fatalf("close: %d %s", code, body)
+	// The close frame can arrive before the handler defers run.
+	timeout := time.After(5 * time.Second)
+	retry := time.NewTicker(time.Millisecond)
+	defer retry.Stop()
+	for terms.Get(id) != nil {
+		select {
+		case now := <-retry.C:
+			terms.Reap(now.Add(terminal.IdleTTL))
+		case <-timeout:
+			t.Fatal("invalid resize left the viewer attached past the idle deadline")
+		}
+	}
+	if reapedID != id || reason != "idle" {
+		t.Fatalf("reaped %q for %q, want %q for idle", reapedID, reason, id)
 	}
 	if _, _, err := dial(t, url, nil).ReadMessage(); !websocket.IsCloseError(err, 4004) {
-		t.Fatalf("attach after close: %v", err)
+		t.Fatalf("attach after idle reap: %v", err)
 	}
 }

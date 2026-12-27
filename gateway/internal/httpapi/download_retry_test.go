@@ -37,8 +37,9 @@ func TestWorkspaceRetryKeepsLiteralPercentAndDecodedFilename(t *testing.T) {
 		t.Fatalf("retry stat: %d %s", stat.Code, stat.Body)
 	}
 	read := get("read")
+	headers := read.Result().Header
 	if read.Code != 200 || read.Body.String() != "ready" ||
-		read.Header().Get("Content-Disposition") != "inline; filename*=utf-8''75%25%20ready%20%E5%9B%BE.txt" {
-		t.Fatalf("retry content: %d %v %s", read.Code, read.Header(), read.Body)
+		headers.Get("Content-Disposition") != "inline; filename*=utf-8''75%25%20ready%20%E5%9B%BE.txt" {
+		t.Fatalf("retry content: %d %v %s", read.Code, headers, read.Body)
 	}
 }

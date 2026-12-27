@@ -54,25 +54,25 @@ async def test_reconnect_during_turn_replaces_live_filter(probe: Probe) -> None:
                 await reached.wait()
 
             # A close handshake can finish before the server releases the client ID.
-            async with asyncio.timeout(5):
-                while True:
-                    try:
-                        await http.request(
-                            "POST",
-                            "/api/session/list/unsubscribe",
-                            headers=headers,
-                            body={
-                                "generation": 1,
-                                "token": hello["session_list_token"],
-                            },
-                        )
-                    except DriverHttpError as detached:
-                        assert (
-                            detached.status == 400
-                            and "not connected" in detached.call.response["detail"]
-                        )
-                        break
-            new = await stack.enter_async_context(connect(url, proxy=None))
+            last_rejection = None
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            new = await stack.enter_async_context(
+                                connect(url, proxy=None)
+                            )
+                            break
+                        except InvalidStatus as exc:
+                            if exc.response.status_code != 403:
+                                raise
+                            last_rejection = str(exc)
+            except TimeoutError as exc:
+                if last_rejection is not None:
+                    exc.add_note(
+                        f"Last handshake rejection for {client_id}: {last_rejection}"
+                    )
+                raise
             fresh = json.loads(await new.recv())
             assert fresh["client_id"] == client_id
             assert fresh["session_list_token"] != hello["session_list_token"]
