@@ -47,10 +47,10 @@ func openAIBlocks(thinking, text string, tools []conversation.Block) []conversat
 	return append(blocks, tools...)
 }
 
-func (s *attemptState) openAIEvent(data []byte) *Frame {
+func (s *attemptState) openAIEvent(data []byte) (*Frame, error) {
 	var chunk openAIResponseData
 	if json.Unmarshal(data, &chunk) != nil {
-		return nil
+		return nil, nil
 	}
 	frame := Frame{}
 	if len(chunk.Choices) > 0 {
@@ -58,8 +58,17 @@ func (s *attemptState) openAIEvent(data []byte) *Frame {
 			Delta        openAIMessageData
 			FinishReason *string `json:"finish_reason"`
 		}
-		if json.Unmarshal(chunk.Choices[0], &choice) != nil {
-			return nil
+		if err := json.Unmarshal(chunk.Choices[0], &choice); err != nil {
+			// Skipping a tool delta could finalize an earlier fragment as a complete call.
+			var raw struct {
+				Delta struct {
+					Tools json.RawMessage `json:"tool_calls"`
+				}
+			}
+			if json.Unmarshal(chunk.Choices[0], &raw) == nil && jsonTruthy(raw.Delta.Tools) {
+				return nil, &StreamError{Data: data, Message: "invalid OpenAI tool_calls delta: " + err.Error()}
+			}
+			return nil, nil
 		}
 		delta := choice.Delta
 		frame.ToolAttempted = len(delta.Tools) != 0 || jsonTruthy(delta.FunctionCall)
@@ -75,11 +84,11 @@ func (s *attemptState) openAIEvent(data []byte) *Frame {
 		isFinal := value(choice.FinishReason) == "tool_calls"
 		s.openAIToolDeltas(delta.Tools, isFinal, &frame)
 		if frame.Text == "" && frame.Thinking == "" && !frame.ToolAttempted && choice.FinishReason == nil && chunk.Usage == (openAIUsage{}) {
-			return nil
+			return nil, nil
 		}
 	}
 	frame.Usage = s.streamUsage(chunk.Usage.Prompt, chunk.Usage.Completion, chunk.Usage.Details.Cached)
-	return &frame
+	return &frame, nil
 }
 
 func (s *attemptState) openAIToolDeltas(deltas []openAITool, isFinal bool, frame *Frame) {

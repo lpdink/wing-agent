@@ -223,7 +223,11 @@ func (a *Accumulator) stream(data string) (*Frame, error) {
 	if s.protocol == Anthropic {
 		frame = s.anthropicEvent(event.Type, []byte(data))
 	} else {
-		frame = s.openAIEvent([]byte(data))
+		var err error
+		frame, err = s.openAIEvent([]byte(data))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if frame == nil {
 		return nil, nil
