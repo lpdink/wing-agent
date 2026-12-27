@@ -13,6 +13,8 @@ mod e2e;
 
 use e2e::{RUN_TIMEOUT, read_request, request_target, start_fake_gateway, wing_command};
 
+const FAKE_GATEWAY_ERROR: &str = "P29_STOP";
+
 #[derive(Debug)]
 struct Request {
     method: String,
@@ -67,7 +69,7 @@ async fn record_request(mut stream: TcpStream, gateway: Gateway) {
         ),
         _ => (
             "503 Service Unavailable",
-            json!({"error": "P29_STOP", "detail": "P29_STOP"}).to_string(),
+            json!({"error": FAKE_GATEWAY_ERROR, "detail": FAKE_GATEWAY_ERROR}).to_string(),
         ),
     };
     let response = format!(
@@ -138,7 +140,7 @@ async fn invalid_durations_fail_before_any_gateway_request() {
                 assert!(stderr.contains(text), "{case}: {stderr}");
                 assert!(stderr.contains(diagnostic), "{case}: {stderr}");
                 assert!(!stderr.contains("panicked"), "{case}: {stderr}");
-                assert!(!stderr.contains("P29_STOP"), "{case}: {stderr}");
+                assert!(!stderr.contains(FAKE_GATEWAY_ERROR), "{case}: {stderr}");
             }
         }
     }
@@ -146,11 +148,12 @@ async fn invalid_durations_fail_before_any_gateway_request() {
 
 #[tokio::test]
 async fn valid_durations_send_the_original_spec_once() {
-    for (flag, spec) in [("--in", "in:1h30m"), ("--every", "every:1h30m")] {
+    for (flag, schedule) in [("--in", "in"), ("--every", "every")] {
         for json in [false, true] {
-            for succeeds in [false, true] {
-                let (output, requests) = wake(flag, "1h30m", json, succeeds).await;
-                let case = format!("{flag} (json={json}, success={succeeds})");
+            for (text, succeeds) in [("1h30m", false), ("1h30m", true), ("90m", true)] {
+                let spec = format!("{schedule}:{text}");
+                let (output, requests) = wake(flag, text, json, succeeds).await;
+                let case = format!("{flag} {text} (json={json}, success={succeeds})");
                 let stdout = String::from_utf8(output.stdout).unwrap();
                 let stderr = String::from_utf8(output.stderr).unwrap();
                 let routes: Vec<_> = requests
@@ -187,7 +190,7 @@ async fn valid_durations_send_the_original_spec_once() {
                     assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
                     assert!(stdout.is_empty(), "{case}: {stdout}");
                     assert!(stderr.contains("API error (503)"), "{case}: {stderr}");
-                    assert!(stderr.contains("P29_STOP"), "{case}: {stderr}");
+                    assert!(stderr.contains(FAKE_GATEWAY_ERROR), "{case}: {stderr}");
                 }
             }
         }
