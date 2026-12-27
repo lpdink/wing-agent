@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -57,11 +59,13 @@ async def test_collects_real_counters_from_each_exit_path(
         f"module {GATEWAY_PACKAGE.rsplit('/cmd/', 1)[0]}\n\ngo 1.26.0\n"
     )
     main = command / "main.go"
-    main.write_text(SOURCE)
+    pure_go_source = "//go:build !cgo\n\n" + SOURCE
+    main.write_text(pure_go_source)
     module = prepare_module(source, tmp_path)
     binary = tmp_path / "wing-gateway"
+    monkeypatch.setenv("CGO_ENABLED", "0")
     build_gateway(module, binary, "01234567")
-    assert main.read_text() == SOURCE
+    assert main.read_text() == pure_go_source
     (tmp_path / "spawns").mkdir()
     (tmp_path / "counters").mkdir()
     monkeypatch.delenv("GOCOVERDIR", raising=False)
@@ -101,7 +105,10 @@ async def test_collects_real_counters_from_each_exit_path(
         "gateways": {NODE: [["gateway", str(binary)]]},
     }
     (tmp_path / ab.EXECUTION).write_text(json.dumps(strict))
-    summary, counts = ab.load_measurement(source.parent, tmp_path)
+    with monkeypatch.context() as profile_env:
+        profile_env.setenv("CGO_ENABLED", "1")
+        summary, counts = ab.load_measurement(source.parent, tmp_path)
+        assert os.environ["CGO_ENABLED"] == "1"
     assert 0 < summary["covered"] < summary["total"]
     assert counts.keys() == {"gateway/cmd/wing-gateway/main.go"}
     assert HOOK_NAME not in profile.read_text()
@@ -380,6 +387,22 @@ func stableScenario() {
     assert "掉了的覆盖" not in partial
 
 
+def test_lf_alignment_keeps_regressions_after_bare_cr(tmp_path: Path) -> None:
+    repo = git_fixture(tmp_path / "repo")
+    source = repo / "gateway/example.go"
+    source.parent.mkdir()
+    original = (
+        b'package main\nfunc main() {\n// old\nprintln("start")\nprintln("kept")\n}\n'
+    )
+    source.write_bytes(original)
+    base = commit(repo, "base")
+    source.write_bytes(original.replace(b"// old", b"// new text\r@@ -5 +5 @@"))
+    head = commit(repo, "bare CR")
+    path = "gateway/example.go"
+    changes = ab.compare(repo, base, head, {path: {5: 0}}, {path: {5: 1}})["changes"]
+    assert changes["regressed"] == [{"path": path, "lines": [5]}]
+
+
 @pytest.mark.parametrize(
     ("payload", "download", "message"),
     [
@@ -417,11 +440,13 @@ def test_report_failure_has_a_publishable_body(
     assert message in body.read_text()
 
 
+def workflow_config() -> dict[str, Any]:
+    path = Path(__file__).resolve().parents[2] / ".github/workflows/probe-coverage.yml"
+    return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+
+
 def test_workflow_dispatch_and_pr_routing(tmp_path: Path) -> None:
-    workflow = (
-        Path(__file__).resolve().parents[2] / ".github/workflows/probe-coverage.yml"
-    )
-    config = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+    config = workflow_config()
     assert config["on"]["pull_request"]["branches"] == ["develop", "develop-v2"]
     assert "paths" not in config["on"]["pull_request"]
     assert "edited" in config["on"]["pull_request"]["types"]
@@ -435,10 +460,25 @@ def test_workflow_dispatch_and_pr_routing(tmp_path: Path) -> None:
         == "${{ needs.resolve.outputs.base_sha }}"
     )
     script = jobs["resolve"]["steps"][0]["with"]["script"]
+    cache_inputs = [
+        step["with"][key]
+        for prefix, key in (
+            ("astral-sh/setup-uv@", "enable-cache"),
+            ("actions/setup-go@", "cache"),
+        )
+        for step in jobs["measure"]["steps"]
+        if step.get("uses", "").startswith(prefix)
+    ]
+    assert len(cache_inputs) == 2
     node = """
-    const {script, cases} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const {script, cases, group, cache} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const assert = require('node:assert/strict');
     const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     const resolve = new AsyncFunction('context', 'core', 'github', script);
+    const format = (pattern, number) => pattern.replace('{0}', number);
+    const compile = expression => new Function('github', 'inputs', 'needs', 'format',
+      'return (' + expression.split('${{')[1].split('}}')[0] + ')');
+    const concurrency = compile(group);
     (async () => {
       for (const [eventName, target, action, retarget, fork, expected] of cases) {
         const pr = {number: 42, state: 'open', draft: eventName === 'workflow_dispatch',
@@ -451,10 +491,19 @@ def test_workflow_dispatch_and_pr_routing(tmp_path: Path) -> None:
         const outputs = {};
         await resolve(context, {setOutput: (k, v) => outputs[k] = v,
           setFailed: () => outputs.failed = true}, {rest: {pulls: {get: async () => ({data: pr})}}});
-        const assert = require('node:assert/strict');
         assert.equal(outputs.backend ?? (outputs.failed ? 'failed' : 'skip'), expected);
         if (outputs.backend) assert.deepEqual(outputs, {backend: expected, pr_number: '42',
-          head_sha: 'head', base_sha: 'base', is_fork: String(fork)});
+          head_sha: 'head', base_sha: 'base', base_ref: target, is_fork: String(fork)});
+        const event = {pull_request: {}, ...context.payload,
+          changes: {base: {ref: retarget ? {from: 'previous'} : {}}}};
+        const gh = {event, run_id: 'run'};
+        const dispatch = eventName === 'workflow_dispatch';
+        assert.equal(concurrency(gh, {pr_number: '42'}, {}, format),
+          action === 'edited' && !retarget ? 'ignored-run' : dispatch ? '42' : 42);
+        if (dispatch && outputs.backend) {
+          const needs = {resolve: {outputs}};
+          for (const expression of cache) assert.equal(compile(expression)(gh, {}, needs, format), !fork);
+        }
       }
     })().catch(e => { console.error(e); process.exitCode = 1; });
     """
@@ -465,12 +514,21 @@ def test_workflow_dispatch_and_pr_routing(tmp_path: Path) -> None:
         ["pull_request", "develop-v2", "edited", False, False, "skip"],
         ["pull_request", "develop", "edited", True, False, "skip"],
         ["workflow_dispatch", "develop-v2", "", False, True, "go"],
+        ["workflow_dispatch", "develop-v2", "", False, False, "go"],
+        ["workflow_dispatch", "develop", "", False, True, "python"],
         ["workflow_dispatch", "develop", "", False, False, "python"],
         ["workflow_dispatch", "other", "", False, False, "failed"],
     ]
     subprocess.run(
         ["node", "-e", node],
-        input=json.dumps({"script": script, "cases": cases}),
+        input=json.dumps(
+            {
+                "script": script,
+                "cases": cases,
+                "group": config["concurrency"]["group"],
+                "cache": cache_inputs,
+            }
+        ),
         text=True,
         check=True,
     )
@@ -546,3 +604,198 @@ def test_load_measurement_rejects_absent_empty_or_non_go_evidence(
     profile.write_text("mode: atomic\n")
     with pytest.raises(ValueError, match="empty Go coverage profile"):
         ab.load_measurement(tmp_path, tmp_path)
+
+
+def test_publish_rechecks_live_pr_before_using_sticky_client() -> None:
+    steps = workflow_config()["jobs"]["publish"]["steps"]
+    guard, upsert = steps[-2:]
+    assert guard["id"] == "current"
+    assert upsert["if"] == "steps.current.outputs.current == 'true'"
+    node = """
+    const script = require('node:fs').readFileSync(0, 'utf8');
+    const assert = require('node:assert/strict');
+    const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+    const verify = new AsyncFunction('context', 'core', 'github', script);
+    const repo = {full_name: 'base/repo'};
+    const fork = {full_name: 'fork/repo'};
+    const pr = {state: 'open', draft: false, base: {ref: 'develop-v2', repo}, head: {sha: 'head', repo}};
+    const cases = [
+      ['pull_request', {}, true],
+      ['pull_request', {base: {ref: 'develop', repo}}, false],
+      ['pull_request', {base: {ref: 'another-branch', repo}}, false],
+      ['pull_request', {head: {sha: 'updated', repo}}, false],
+      ['pull_request', {head: {sha: 'head', repo: fork}}, false],
+      ['pull_request', {base: {ref: 'develop-v2', repo: fork}}, false],
+      ['pull_request', {state: 'closed'}, false],
+      ['pull_request', {draft: true}, false],
+      ['workflow_dispatch', {draft: true}, true],
+    ];
+    (async () => {
+      for (const [eventName, changes, expected] of cases) {
+        const context = {eventName, repo: {owner: 'base', repo: 'repo'}};
+        const result = {};
+        const core = {setOutput: (key, value) => result[key] = value, notice: () => {}};
+        const github = {rest: {pulls: {get: async input => {
+          assert.deepEqual(input, {owner: 'base', repo: 'repo', pull_number: 42});
+          return {data: {...pr, ...changes}};
+        }}}};
+        await verify(context, core, github);
+        assert.deepEqual(result, {current: String(expected)});
+      }
+      process.env.BASE_REF = 'develop';
+      const context = {eventName: 'workflow_dispatch', repo: {owner: 'base', repo: 'repo'}};
+      const core = {setOutput: (key, value) => assert.equal(value, 'true')};
+      const github = {rest: {pulls: {get: async () => ({data: {...pr, base: {ref: 'develop', repo}}})}}};
+      await verify(context, core, github);
+    })().catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    subprocess.run(
+        ["node", "-e", node],
+        input=guard["with"]["script"],
+        text=True,
+        check=True,
+        env=dict(os.environ, PR_NUMBER="42", BASE_REF="develop-v2", HEAD_SHA="head"),
+    )
+
+
+def test_workflow_measures_older_head_using_sibling_tool_tree(tmp_path: Path) -> None:
+    job = workflow_config()["jobs"]["measure"]
+    checkout, tools_checkout = [
+        step for step in job["steps"] if step.get("uses") == "actions/checkout@v4"
+    ]
+    assert checkout["with"]["ref"] == "${{ needs.resolve.outputs.head_sha }}"
+    assert tools_checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+    head_path = checkout["with"]["path"]
+    tools_path = tools_checkout["with"]["path"]
+    assert head_path != tools_path
+    assert job["defaults"]["run"]["working-directory"] == head_path
+    selftest = next(
+        step
+        for step in job["steps"]
+        if step.get("name", "").startswith("Selftests (strict Go")
+    )
+    assert selftest["working-directory"] == tools_path
+    measure = next(
+        step for step in job["steps"] if step.get("name") == "Measure both sides"
+    )
+
+    repo = git_fixture(tmp_path / head_path)
+    legacy = repo / "scripts/ci"
+    legacy.mkdir(parents=True)
+    (legacy / "probe_coverage_ab.py").write_text("""\
+import json, sys
+from pathlib import Path
+assert '--backend' not in sys.argv
+output = Path(sys.argv[sys.argv.index('--out-json') + 1])
+output.parent.mkdir(parents=True, exist_ok=True)
+output.write_text(json.dumps({'head': {'sha': 'old-python', 'files': {'core/wing/a.py': {}}}}))
+""")
+    gateway = repo / "gateway"
+    gateway.mkdir()
+    (gateway / "go.mod").write_text("module selftest.invalid/gateway\n\ngo 1.26.0\n")
+    (gateway / "main.go").write_text(
+        "package gateway\nfunc tested() int { return 1 }\n"
+    )
+    (gateway / "main_test.go").write_text(
+        'package gateway\nimport "testing"\nfunc TestGateway(t *testing.T) { tested() }\n'
+    )
+    base = commit(repo, "old base")
+    (gateway / "main.go").write_text(
+        "package gateway\nfunc tested() int { return 2 }\n"
+    )
+    head = commit(repo, "old head")
+
+    tools = tmp_path / tools_path
+    scripts = tools / "scripts/ci"
+    shutil.copytree(
+        Path(__file__).resolve().parent,
+        scripts,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    (scripts / "go_probe_coverage.py").write_text("""\
+import argparse, json, subprocess
+from pathlib import Path
+parser = argparse.ArgumentParser()
+parser.add_argument('--tree', type=Path)
+parser.add_argument('--out-dir', type=Path)
+args = parser.parse_args()
+assert Path.cwd() == args.tree and not (args.tree / 'scripts/ci/go_probe_coverage.py').exists()
+node = 'scenarios/test_fixture.py::test_gateway'
+binary = '/synthetic-go'
+profile = args.out_dir / 'coverage-go.out'
+subprocess.run(['go', '-C', args.tree / 'gateway', 'test', '-covermode=atomic',
+                f'-coverprofile={profile}', './...'], check=True)
+(args.out_dir / 'probe-go-execution.json').write_text(json.dumps(dict(
+    target='go', binary=binary, pytest_exit=0, expected=[node], collected=[node],
+    observed=[dict(nodeid=node, phase='call', outcome='passed')], gateways={node: [['gateway', binary]]}
+)))
+""")
+    uv = tmp_path / "uv"
+    uv.write_text("""\
+#!/bin/sh
+set -eu
+test "$*" = 'sync --locked --no-install-package wing-cli'
+printf '%s\n' "$PWD" >> "$SYNC_LOG"
+""")
+    uv.chmod(0o755)
+    tool_python = tools / ".venv/bin/python"
+    tool_python.parent.mkdir(parents=True)
+    tool_python.write_text("""\
+#!/bin/sh
+set -eu
+test "$1 $2" = '-m pytest'
+test -f scripts/ci/go_probe_coverage_selftest.py
+""")
+    tool_python.chmod(0o755)
+
+    scratch = tmp_path / "run"
+    scratch.mkdir()
+    sync = tmp_path / "sync.log"
+    env = dict(
+        os.environ,
+        PATH=f"{tmp_path}:{os.environ['PATH']}",
+        GITHUB_WORKSPACE=str(tmp_path),
+        BASE_SHA=base,
+        HEAD_SHA=head,
+        BACKEND="go",
+        SCRATCH=str(scratch),
+        SYNC_LOG=str(sync),
+    )
+    subprocess.run(["bash", "-c", selftest["run"]], cwd=tools, env=env, check=True)
+    subprocess.run(["bash", "-c", measure["run"]], cwd=repo, env=env, check=True)
+    evidence = scratch / "ab"
+    result = json.loads((evidence / "probe-coverage-ab.json").read_text())
+    assert result["merge_base"] == result["base"]["sha"] == base
+    assert result["head_sha"] == result["head"]["sha"] == head
+    assert (
+        result["base"]["totals"]["covered"] == result["head"]["totals"]["covered"] == 1
+    )
+    assert sync.read_text().splitlines() == [
+        str(tools),
+        str(evidence / "base"),
+        str(repo),
+    ]
+    assert ab.git(repo, "status", "--porcelain") == ""
+
+    python_scratch = tmp_path / "python-run"
+    subprocess.run(
+        ["bash", "-c", measure["run"]],
+        cwd=repo,
+        env=dict(env, BACKEND="python", SCRATCH=str(python_scratch)),
+        check=True,
+    )
+    body = tmp_path / "python-comment.md"
+    assert (
+        report_main(
+            [
+                "--json",
+                str(python_scratch / "ab/probe-coverage-ab.json"),
+                "--backend",
+                "python",
+                "--out-md",
+                str(body),
+            ]
+        )
+        == 0
+    )
+    assert "统计网关 `wing` 和参与场景的 `wing_sdk`" in body.read_text()

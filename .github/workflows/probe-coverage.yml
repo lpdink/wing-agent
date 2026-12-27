@@ -19,7 +19,7 @@ permissions:
 concurrency:
   group: >-
     probe-coverage-${{ (github.event.action == 'edited' &&
-    (github.event.pull_request.base.ref != 'develop-v2' || !github.event.changes.base.ref.from) &&
+    !github.event.changes.base.ref.from &&
     format('ignored-{0}', github.run_id)) || github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
@@ -35,6 +35,7 @@ jobs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
       backend: ${{ steps.pr.outputs.backend }}
       is_fork: ${{ steps.pr.outputs.is_fork }}
     steps:
@@ -76,6 +77,7 @@ jobs:
             core.setOutput('pr_number', String(pr.number));
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('base_ref', pr.base.ref);
             core.setOutput('backend', backend);
             core.setOutput('is_fork', String(pr.head.repo?.full_name !== repoFullName));
 
@@ -88,6 +90,9 @@ jobs:
     outputs:
       eligible: ${{ steps.scope.outputs.eligible }}
       comparison_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: head
     env:
       UV_NO_SYNC: '1'
       BACKEND: ${{ needs.resolve.outputs.backend }}
@@ -99,6 +104,7 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
           fetch-depth: 0
+          path: head
           persist-credentials: false
 
       - name: Resolve merge-base and Python path scope
@@ -122,11 +128,19 @@ jobs:
           fi
           echo 'eligible=true' >> "$GITHUB_OUTPUT"
 
+      - name: Checkout Go coverage tools at the workflow revision
+        if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: tools
+          persist-credentials: false
+
       - name: Install uv
         if: steps.scope.outputs.eligible == 'true'
         uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
 
       - name: Install ripgrep
         if: steps.scope.outputs.eligible == 'true'
@@ -138,8 +152,9 @@ jobs:
       - uses: actions/setup-go@v6
         if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
         with:
-          go-version-file: gateway/go.mod
-          cache-dependency-path: gateway/go.sum
+          go-version-file: tools/gateway/go.mod
+          cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
+          cache-dependency-path: tools/gateway/go.sum
 
       - uses: actions/setup-python@v6
         if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
@@ -164,6 +179,7 @@ jobs:
 
       - name: Selftests (strict Go collection, A/B and rendering)
         if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
+        working-directory: tools
         env:
           TMPDIR: ${{ steps.scratch.outputs.path }}/t
         run: |
@@ -178,13 +194,15 @@ jobs:
           TMPDIR: ${{ steps.scratch.outputs.path }}/t
         run: |
           set -euo pipefail
+          driver=scripts/ci/probe_coverage_ab.py
           args=()
           if [[ "$BACKEND" == go ]]; then
+            driver="$GITHUB_WORKSPACE/tools/$driver"
             args+=(--backend go)
           fi
-          python3 scripts/ci/probe_coverage_ab.py "${args[@]}" \
+          python3 "$driver" "${args[@]}" \
             --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" \
-            --head-worktree "$GITHUB_WORKSPACE" --workdir "$SCRATCH/ab" \
+            --head-worktree "$PWD" --workdir "$SCRATCH/ab" \
             --out-json "$SCRATCH/ab/probe-coverage-ab.json"
 
       - name: Upload comparison and Go collection evidence
@@ -292,7 +310,32 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Verify that the PR still matches the measured revision
+        id: current
+        uses: actions/github-script@v8
+        env:
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        with:
+          script: |
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+            const {data: pr} = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            const current = pr.state === 'open' &&
+              (!pr.draft || context.eventName === 'workflow_dispatch') &&
+              pr.base.ref === process.env.BASE_REF &&
+              pr.head.sha === process.env.HEAD_SHA &&
+              pr.base.repo?.full_name === repoFullName &&
+              pr.head.repo?.full_name === repoFullName;
+            core.setOutput('current', String(current));
+            if (!current) core.notice('PR changed since resolution. Skipping the stale coverage comment.');
+
       - name: Upsert sticky PR comment
+        if: steps.current.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}

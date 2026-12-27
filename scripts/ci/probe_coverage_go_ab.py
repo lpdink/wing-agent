@@ -25,11 +25,13 @@ LineCounts = dict[str, dict[int, int]]
 
 def git(tree: Path, *args: str) -> str:
     result = subprocess.run(
-        ["git", "-C", str(tree), *args], capture_output=True, text=True, check=False
+        ["git", "-C", str(tree), *args], capture_output=True, check=False
     )
     if result.returncode:
-        raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
-    return result.stdout
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"git {args[0]} failed: {detail}")
+    # Git delimits hunks with LF and can emit literal CR bytes inside source lines.
+    return result.stdout.decode("utf-8")
 
 
 def load_measurement(tree: Path, evidence: Path) -> tuple[dict[str, int], LineCounts]:
@@ -48,7 +50,16 @@ def load_measurement(tree: Path, evidence: Path) -> tuple[dict[str, int], LineCo
     with profile.open(encoding="utf-8") as stream:
         if stream.readline() != "mode: atomic\n":
             raise ValueError(f"{PROFILE}: expected atomic Go coverage")
-    counts = profile_line_counts(tree, profile)
+    # Match the gateway build's file selection when go list resolves profile paths.
+    cgo = os.environ.get("CGO_ENABLED")
+    os.environ["CGO_ENABLED"] = "0"
+    try:
+        counts = profile_line_counts(tree, profile)
+    finally:
+        if cgo is None:
+            del os.environ["CGO_ENABLED"]
+        else:
+            os.environ["CGO_ENABLED"] = cgo
     covered = sum(count > 0 for lines in counts.values() for count in lines.values())
     if not covered:
         raise ValueError(f"{PROFILE}: no executed Go lines")
