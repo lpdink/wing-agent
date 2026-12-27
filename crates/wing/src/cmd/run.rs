@@ -151,7 +151,10 @@ fn plan_notify(
             "off (answering an ask: the dispatch-time trigger is still armed)".to_string(),
         );
     }
-    if let Some(target) = notify_to.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(target) = notify_to.map(str::trim) {
+        if target.is_empty() {
+            return NotifyPlan::Off("off (empty --notify-to, registration skipped)".to_string());
+        }
         return NotifyPlan::Register {
             // `--notify-to $WING_SESSION_ID` 与缺省写法是同一条边：同样防环，
             // 否则等价形状的显式写法一步绕过防环，把环原样建回来。
@@ -611,16 +614,23 @@ mod tests {
     }
 
     #[test]
-    fn no_target_means_silently_off() {
+    fn omitting_the_target_without_a_parent_is_off() {
         assert_eq!(
             plan_notify(false, false, None, None),
             NotifyPlan::Off("off (no parent session)".into())
         );
-        // 显式 --notify-to 的空白值视作没给；parent 缺席 → off。
-        assert_eq!(
-            plan_notify(false, false, Some("   "), None),
-            NotifyPlan::Off("off (no parent session)".into())
-        );
+    }
+
+    #[test]
+    fn an_explicit_blank_target_turns_registration_off() {
+        for target in ["", " \t ", "\u{3000}"] {
+            for parent in [None, Some("parent-1")] {
+                assert_eq!(
+                    plan_notify(false, false, Some(target), parent),
+                    NotifyPlan::Off("off (empty --notify-to, registration skipped)".into())
+                );
+            }
+        }
     }
 
     #[test]
