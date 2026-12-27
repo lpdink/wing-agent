@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -12,7 +11,7 @@ use tokio::net::TcpStream;
 #[path = "common/e2e.rs"]
 mod e2e;
 
-use e2e::{read_request, send_json_with_status, start_fake_gateway, wing_command};
+use e2e::{RUN_TIMEOUT, read_request, send_json_with_status, start_fake_gateway, wing_command};
 
 const SCHEMA_REQUEST: &str = "GET /api/settings/schema";
 const GET_REQUEST: &str = "GET /api/settings/get";
@@ -105,7 +104,7 @@ impl ConfigCli {
             .env("NO_COLOR", "1")
             .env("WING_GATEWAY_CMD", self.home.join("no-gateway-launcher"))
             .current_dir(&self.home);
-        let output = tokio::time::timeout(Duration::from_secs(3), command.output())
+        let output = tokio::time::timeout(RUN_TIMEOUT, command.output())
             .await
             .expect("config query timed out")
             .expect("run wing config");
