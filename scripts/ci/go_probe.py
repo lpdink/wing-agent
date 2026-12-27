@@ -43,11 +43,13 @@ def read_results(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def collect_nodes(env: dict[str, str], output: Path | None = None) -> set[str]:
+def collect_nodes(
+    env: dict[str, str], output: Path | None = None, *, probe: Path = PROBE
+) -> set[str]:
     path = Path(env["HOME"]).parent / "collection.json"
     result = subprocess.run(
         [sys.executable, "-m", "pytest", *PLUGIN, "--collect-only", "-q", "."],
-        cwd=PROBE,
+        cwd=probe,
         env=dict(env, WING_PROBE_EXECUTION_REPORT=str(path)),
         stdout=subprocess.PIPE,
         text=True,
@@ -309,9 +311,15 @@ def main() -> int:
     parser.add_argument("target", choices=["go", "python", "go-full"])
     parser.add_argument("--binary", type=Path, help="built Go gateway")
     parser.add_argument("--go", default="go")
+    parser.add_argument("--tree", type=Path, default=ROOT)
+    parser.add_argument("--coverage-dir", type=Path)
     parser.add_argument("--execution-report", type=Path)
     args, pytest_args = parser.parse_known_args()
     report = args.execution_report.resolve() if args.execution_report else None
+    if args.coverage_dir and (args.target != "go" or not report):
+        parser.error("--coverage-dir requires strict Go execution")
+    tree = args.tree.resolve()
+    probe = tree / "libs" / "wing-probe"
     if report:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.unlink(missing_ok=True)
@@ -334,8 +342,8 @@ def main() -> int:
         env["WING_GATEWAY_BIN"] = str(python_gateway())
         if report:
             check_environment(env, binary)
-        nodes = python_nodes()
-        collected = collect_nodes(env, report)
+        nodes = python_nodes(tree / "scripts" / "ci" / PYTHON_NODES.name)
+        collected = collect_nodes(env, report, probe=probe)
         match_python_nodes(nodes, collected)
         expected, selected = {
             "go": (
@@ -347,6 +355,8 @@ def main() -> int:
         }[args.target]
 
         env["WING_GATEWAY_BIN"] = str(binary)
+        if args.coverage_dir:
+            env["WING_GO_PROBE_COVERAGE_DIR"] = str(args.coverage_dir.resolve())
         observed = directory / "observed.json"
         plugin = []
         if report:
@@ -362,7 +372,7 @@ def main() -> int:
                 *selected,
                 *pytest_args[separator:],
             ],
-            cwd=PROBE,
+            cwd=probe,
             env=env,
         )
         if report:
