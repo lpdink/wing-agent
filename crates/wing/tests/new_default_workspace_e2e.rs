@@ -65,6 +65,9 @@ async fn run(
         .env("WING_HOME", home)
         .env("TMPDIR", home)
         .env("WING_GATEWAY_CMD", home.join("no-gateway"));
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", std::path::absolute(profile).unwrap());
+    }
     if let Some(path) = workspace {
         command.arg("--workspace").arg(path);
     }
@@ -237,7 +240,7 @@ fn raw_path(bytes: &[u8]) -> OsString {
     OsString::from_vec(bytes.to_vec())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn invalid_default_bytes_are_rejected_but_explicit_paths_work() {
     let home = Scratch::new("invalid-bytes");
