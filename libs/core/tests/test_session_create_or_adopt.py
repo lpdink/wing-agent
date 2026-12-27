@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import json
 from pathlib import Path
 
@@ -27,6 +29,7 @@ from wing.hooks import hooks
 from wing.session import AgentOverride, SessionManager, tool_refs
 from wing.session.override import non_utf8_override_fields
 from wing.session.session import ignored_override_fields
+from wing.session.tags import MAX_TAGS_PER_SESSION
 from wing.store import (
     FileSessionStore,
     MemorySessionStore,
@@ -210,6 +213,187 @@ class TestAdoptExistingSession:
         adopted = sm.create_session(session_id=CUSTOM_ID, tags=["favorite", "task=x"])
         assert adopted is created
         assert adopted.tags == ["favorite", "task=x"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("cold", "read_errors", "stale_model"),
+        [
+            pytest.param(False, (), False, id="loaded"),
+            pytest.param(True, (), False, id="cold"),
+            pytest.param(True, (errno.EIO,), False, id="cold-read-error"),
+            pytest.param(True, (errno.ENOENT,), False, id="cold-missing"),
+            pytest.param(True, (errno.EIO,) * 2, False, id="cold-recovered-on-load"),
+            pytest.param(True, (errno.EIO,) * 2, True, id="cold-stale-model"),
+            pytest.param(
+                True, (errno.ENOENT,) * 3, False, id="cold-missing-until-hydration"
+            ),
+        ],
+    )
+    async def test_tag_overflow_rejects_override_before_any_write(
+        self,
+        sm: SessionManager,
+        root: Path,
+        cold: bool,
+        read_errors: tuple[int, ...],
+        stale_model: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        tags = [f"tag{i}" for i in range(MAX_TAGS_PER_SESSION)]
+        created = sm.create_session(
+            session_id=CUSTOM_ID,
+            tags=tags,
+            agent_override=AgentOverride(model_id="gpt-4", effort="low"),
+        )
+        before = created.store.load_metadata(CUSTOM_ID)
+        assert before is not None
+        if stale_model:
+            # 模型调用名已变，构造会话时会主动对齐快照。
+            before.model_name = "old-name"
+            created.store.save_metadata(CUSTOM_ID, before)
+        if cold:
+            sm = _restart(root)
+        override = AgentOverride(model_id="gpt-4o-mini", effort="high")
+        metadata_path = root / CUSTOM_ID / "metadata.json"
+        original = metadata_path.read_bytes()
+        read_text = Path.read_text
+        errors = list(read_errors)
+
+        def transient_read(path, *args, **kwargs):
+            if path == metadata_path and errors:
+                raise OSError(errors.pop(0), "transient metadata read failure")
+            return read_text(path, *args, **kwargs)
+
+        pending = asyncio.all_tasks()
+        with monkeypatch.context() as patch:
+            if errors:
+                patch.setattr(Path, "read_text", transient_read)
+            patch.setattr(
+                FileSessionStore,
+                "save_metadata",
+                lambda *_: pytest.fail("invalid adoption wrote metadata"),
+            )
+            with pytest.raises(ValueError, match="too many tags"):
+                sm.create_session(
+                    session_id=CUSTOM_ID, agent_override=override, tags=[tags[0], "new"]
+                )
+
+            started = asyncio.all_tasks() - pending
+            await sm.wait_teardowns()
+
+        assert not errors
+        assert all(task.done() for task in started)
+        assert sm.get_session(CUSTOM_ID) is (None if cold else created)
+        assert metadata_path.read_bytes() == original
+        assert created.store.load_metadata(CUSTOM_ID) == before
+        if not cold:
+            assert created.agent.model == "gpt-4"
+            assert created.agent.reasoning_effort == "low"
+            assert created.tags == tags
+            assert created.tag_meta == before.tag_meta
+
+        # 已满时重复添加仍可收养，且不刷新打标时间。
+        adopted = sm.create_session(
+            session_id=CUSTOM_ID, agent_override=override, tags=[tags[0], tags[0]]
+        )
+        assert adopted.agent.model == "gpt-4o-mini"
+        assert adopted.agent.reasoning_effort == "high"
+        assert adopted.tags == tags
+        assert adopted.tag_meta == before.tag_meta
+        assert _restart(root).resume_session(CUSTOM_ID).agent.model == "gpt-4o-mini"
+
+    @pytest.mark.asyncio
+    async def test_unreadable_metadata_blocks_tag_merge_until_recovery(
+        self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        created = sm.create_session(
+            session_id=CUSTOM_ID, tags=["old"], title="keep", parent_session_id="parent"
+        )
+        path = root / CUSTOM_ID / "metadata.json"
+        original = path.read_bytes()
+        read_text = Path.read_text
+        restarted = _restart(root)
+        override = AgentOverride(model_id="gpt-4o-mini", effort="high")
+
+        def unreadable(target, *args, **kwargs):
+            if target == path:
+                raise OSError(errno.EIO, "persistent metadata read failure")
+            return read_text(target, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", unreadable)
+            patch.setattr(
+                FileSessionStore,
+                "save_metadata",
+                lambda *_: pytest.fail("unreadable metadata was overwritten"),
+            )
+            with pytest.raises(ValueError, match="invalid tag"):
+                restarted.create_session(session_id=CUSTOM_ID, tags=["bad tag"])
+            with pytest.raises(ValueError, match="unknown model id"):
+                restarted.create_session(
+                    session_id=CUSTOM_ID,
+                    tags=["new"],
+                    agent_override=AgentOverride(model_id="unknown"),
+                )
+            for candidate in (None, override):
+                with pytest.raises(OSError, match="persistent metadata read failure"):
+                    restarted.create_session(
+                        session_id=CUSTOM_ID, tags=["new"], agent_override=candidate
+                    )
+
+        assert restarted.get_session(CUSTOM_ID) is None
+        assert path.read_bytes() == original
+        adopted = restarted.create_session(
+            session_id=CUSTOM_ID, tags=["new"], agent_override=override
+        )
+        assert adopted.tags == ["old", "new"]
+        assert adopted.tag_meta["old"] == created.tag_meta["old"]
+        restored = _restart(root).resume_session(CUSTOM_ID)
+        assert restored.tags == adopted.tags
+        assert restored.session_name == "keep"
+        assert restored.parent_session_id == "parent"
+        assert restored.agent.model == "gpt-4o-mini"
+        assert restored.agent.reasoning_effort == "high"
+
+    @pytest.mark.asyncio
+    async def test_empty_metadata_can_add_tags(self, sm: SessionManager, root: Path):
+        sm.create_session(session_id=CUSTOM_ID)
+        (root / CUSTOM_ID / "metadata.json").write_text("{}", encoding="utf-8")
+        adopted = _restart(root).create_session(session_id=CUSTOM_ID, tags=["new"])
+        assert adopted.tags == ["new"]
+        assert _restart(root).resume_session(CUSTOM_ID).tags == ["new"]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_tags_at_limit_need_no_write(
+        self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        tags = [f"tag{i}" for i in range(MAX_TAGS_PER_SESSION)]
+        created = sm.create_session(session_id=CUSTOM_ID, tags=tags)
+        before = created.tag_meta
+        restarted = _restart(root)
+        monkeypatch.setattr(
+            FileSessionStore,
+            "save_metadata",
+            lambda *_: pytest.fail("duplicate tags wrote metadata"),
+        )
+        for manager in (sm, restarted):
+            adopted = manager.create_session(
+                session_id=CUSTOM_ID, tags=[*tags, tags[0]]
+            )
+            assert adopted.tags == tags
+            assert adopted.tag_meta == before
+
+    @pytest.mark.asyncio
+    async def test_adopt_history_without_metadata_can_add_tags(
+        self, sm: SessionManager, root: Path
+    ):
+        created = sm.create_session(session_id=CUSTOM_ID)
+        seed_messages(created, "hello")
+        (root / CUSTOM_ID / "metadata.json").unlink()
+
+        adopted = _restart(root).create_session(session_id=CUSTOM_ID, tags=["new"])
+        assert _roles(adopted) == ["user"]
+        assert adopted.tags == ["new"]
+        assert _restart(root).resume_session(CUSTOM_ID).tags == ["new"]
 
     @pytest.mark.asyncio
     async def test_memory_backend_create_or_adopt(self):
