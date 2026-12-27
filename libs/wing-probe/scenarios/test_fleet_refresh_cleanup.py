@@ -1,6 +1,7 @@
 """A single manual refresh recovers a Fleet target after proxy transport loss."""
 
 import asyncio
+import sys
 from pathlib import Path
 
 import httpx
@@ -58,11 +59,18 @@ async def test_fleet_refresh_after_proxy_loss(tmp_path: Path) -> None:
             refreshed.raise_for_status()
             dev = refreshed.json()["hosts"][-1]
             assert dev["error"] is None, dev
-            # Python can publish the new health after returning the refresh response.
-            async with asyncio.timeout(5):
-                while dev["status"] != "online":
-                    await asyncio.sleep(0.01)
-                    dev = (await client.get("/api/fleet/hosts")).json()["hosts"][-1]
+            # Python releases waiters after cleanup and can already be reconnecting.
+            # Go must return the replacement probe result in the refresh response.
+            python_gateway = Path(sys.executable).with_name("wing-gateway")
+            if hub.gateway_bin == python_gateway.resolve():
+                async with asyncio.timeout(5):
+                    while dev["status"] == "connecting":
+                        assert dev["health"] is None and dev["error"] is None, dev
+                        await asyncio.sleep(0.01)
+                        hosts = await client.get("/api/fleet/hosts")
+                        hosts.raise_for_status()
+                        dev = hosts.json()["hosts"][-1]
+            assert dev["status"] == "online" and dev["error"] is None, dev
             assert probes > before and dev["health"]["version"] == f"probe-{probes}"
             assert len(_masters(log)) == 2
             proxied = await client.get(

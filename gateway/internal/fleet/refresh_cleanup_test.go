@@ -175,12 +175,25 @@ func TestRefreshSkipsBackoffAfterLostTunnelTakesWakeup(t *testing.T) {
 		writeTestFile(t, s.sshConfig, "Host dev\nHostName dev.example\n")
 		retryErr := errors.New("replacement dial failed")
 		var consumed time.Time
+		var dials atomic.Int32
+		failRetry := make(chan struct{})
 		s.open = func(ctx context.Context, spec hostSpec, _ time.Duration) (tunnel, error) {
-			if !consumed.IsZero() {
+			dial := dials.Add(1)
+			if dial > 2 {
+				// Hold the automatic retry so even a lost backoff cannot spin the test.
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if dial == 2 {
 				if delay := time.Since(consumed); delay != 0 {
 					t.Errorf("manual refresh delayed redial by %v", delay)
 				}
-				return nil, retryErr
+				select {
+				case <-failRetry:
+					return nil, retryErr
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 			// Model the old loop taking the refresh wakeup after Lost published offline.
 			s.mu.Lock()
@@ -197,11 +210,30 @@ func TestRefreshSkipsBackoffAfterLostTunnelTakesWakeup(t *testing.T) {
 		}
 		s.Reconcile(Config{Enabled: true, ProbeInterval: time.Hour, ConnectTimeout: time.Second})
 		synctest.Wait()
-		if err := s.Refresh(ctx); err != nil {
+		refresh := startRefresh(t, s, ctx)
+		synctest.Wait()
+		select {
+		case err := <-refresh:
+			t.Fatalf("refresh returned before the replacement dial finished: %v", err)
+		default:
+		}
+		close(failRetry)
+		if err := <-refresh; err != nil {
 			t.Fatal(err)
 		}
-		if h := s.Hosts()[0]; h.Error == nil || *h.Error != retryErr.Error() {
+		if h := s.Hosts()[0]; h.Status != "offline" || h.Error == nil || *h.Error != retryErr.Error() {
 			t.Fatalf("refresh did not report the replacement dial: %+v", h)
+		}
+		// The manual wakeup skipped the first delay. The next backoff is two seconds.
+		time.Sleep(2*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("got %d dials before automatic retry was due, want 2", got)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := dials.Load(); got != 3 {
+			t.Fatalf("got %d dials at automatic retry, want 3", got)
 		}
 	})
 }

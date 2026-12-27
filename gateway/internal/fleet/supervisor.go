@@ -91,6 +91,7 @@ func (h *host) requestProbe() {
 func (h *host) setOffline(detail string) {
 	// Existing waiters join cleanup. Refreshes after publication need a new probe.
 	if h.snapshot.Status != "offline" {
+		// The sole watcher clears retiring before leaving offline for the next dial.
 		h.retiring, h.probe = h.probe, nil
 	}
 	now := probeTime()
