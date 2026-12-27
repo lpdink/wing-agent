@@ -305,6 +305,14 @@ impl SettingsApi for FakeBackend {
         self.get.clone().map_err(FakeError::to_api_error)
     }
 
+    async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+        self.schema().await
+    }
+
+    async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        self.get().await
+    }
+
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {
         self.status.clone().map_err(FakeError::to_api_error)
     }

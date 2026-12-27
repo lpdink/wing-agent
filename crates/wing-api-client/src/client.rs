@@ -722,6 +722,14 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
+    /// Read the settings catalog without redirects, retries or idle connection reuse.
+    pub async fn settings_schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+        let request = self
+            .single_attempt_request(Method::GET, "/api/settings/schema")
+            .await?;
+        Self::send_json(request).await
+    }
+
     /// 读当前配置：稀疏文档（密文叶子 = `null`）+ 指纹 + 密文状态 + 问题。
     ///
     /// **回传契约**：密文的 `null` 必须原样带回 [`Self::settings_set`]（`null` = 保留磁盘现值；
@@ -731,6 +739,18 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/settings/get"));
         Self::send_json(request).await
+    }
+
+    /// Read the snapshot once and reject numbers that a full-document save would change.
+    pub async fn settings_get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        let request = self
+            .single_attempt_request(Method::GET, "/api/settings/get")
+            .await?;
+        let bytes = Self::send_checked(request).await?.bytes().await?;
+        let snapshot: SettingsGetResponse = serde_json::from_slice(&bytes)?;
+        let raw: RawSettingsDocument<'_> = serde_json::from_slice(&bytes)?;
+        check_settings_numbers(raw.values, &snapshot.values)?;
+        Ok(snapshot)
     }
 
     /// 极简健康判定（启动路径的预检：`valid=false` ⇒ 网关处于 setup mode，走修复流程）。
@@ -762,7 +782,18 @@ impl GatewayClient {
             .single_attempt_request(Method::POST, "/api/settings/set")
             .await?;
         let response = Self::send_with_expected_status(request.json(req), StatusCode::OK).await?;
-        Ok(serde_json::from_slice(&response.bytes().await?)?)
+        let bytes = response.bytes().await?;
+        if bytes
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return Err(ApiClientError::Deserialize(serde::de::Error::custom(
+                "expected a settings receipt object",
+            )));
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     // ============================================================
@@ -1047,6 +1078,48 @@ impl GatewayClient {
     ) -> Result<T, ApiClientError> {
         Ok(Self::send_checked(request).await?.json().await?)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RawSettingsDocument<'a> {
+    #[serde(borrow)]
+    values: &'a serde_json::value::RawValue,
+}
+
+fn check_settings_numbers(
+    raw: &serde_json::value::RawValue,
+    parsed: &serde_json::Value,
+) -> Result<(), serde_json::Error> {
+    use serde_json::{Value, value::RawValue};
+
+    match parsed {
+        Value::Object(values) => {
+            let fields: std::collections::HashMap<String, &RawValue> =
+                serde_json::from_str(raw.get())?;
+            for (key, value) in values {
+                check_settings_numbers(fields[key], value)?;
+            }
+        }
+        Value::Array(values) => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw.get())?;
+            for (item, value) in items.into_iter().zip(values) {
+                check_settings_numbers(item, value)?;
+            }
+        }
+        Value::Number(number) if number.is_f64() => {
+            let text = raw.get();
+            let integer = !text.contains(['.', 'e', 'E']);
+            let wide_integer =
+                integer && text.parse::<i64>().is_err() && text.parse::<u64>().is_err();
+            if wide_integer || text.parse::<f64>().ok() != number.as_f64() {
+                return Err(serde::de::Error::custom(
+                    "a number in the settings snapshot cannot be represented exactly",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn check_memory_id(actual: i64, expected: Option<i64>) -> Result<(), ApiClientError> {

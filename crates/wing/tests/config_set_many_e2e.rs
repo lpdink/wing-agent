@@ -1,6 +1,8 @@
 //! Exercise the CLI request and receipt boundaries using a loopback stub.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -40,15 +42,16 @@ enum Reply {
     Disconnect,
     Redirect(u16),
     Http(&'static str, Value),
-    InvalidJson,
+    Raw(&'static str),
 }
 
 struct State {
     schema: Value,
     snapshot: Value,
-    schema_unavailable: bool,
+    read_override: Option<(&'static str, Reply)>,
     reply: Reply,
-    requests: Mutex<Vec<String>>,
+    connections: AtomicUsize,
+    requests: Mutex<Vec<(String, usize)>>,
     posts: Mutex<Vec<Value>>,
 }
 
@@ -79,8 +82,9 @@ fn fixture(reply: Reply) -> State {
             },
             "fingerprint": "original", "config_path": "test.yaml",
         }),
-        schema_unavailable: false,
+        read_override: None,
         reply,
+        connections: AtomicUsize::new(0),
         requests: Mutex::new(Vec::new()),
         posts: Mutex::new(Vec::new()),
     }
@@ -112,13 +116,16 @@ impl Gateway {
         if json_mode {
             cli_args.push("--json");
         }
-        let child = wing_command(&cli_args, &self.home)
+        let mut command = wing_command(&cli_args, &self.home);
+        command
             .env_clear()
             .env("HOME", &self.home)
             .env("WING_HOME", &self.home)
-            .current_dir(&self.home)
-            .spawn()
-            .unwrap();
+            .current_dir(&self.home);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let child = command.spawn().unwrap();
         let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
             .await
             .expect("config command timed out")
@@ -131,7 +138,15 @@ impl Gateway {
     }
 
     fn assert_requests(&self, expected: &[&str]) {
-        assert_eq!(*self.state.requests.lock().unwrap(), expected);
+        let requests = self.state.requests.lock().unwrap();
+        let lines: Vec<_> = requests.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(lines, expected);
+        let connections: HashSet<_> = requests.iter().map(|(_, connection)| *connection).collect();
+        assert_eq!(
+            connections.len(),
+            expected.len(),
+            "batch reused an HTTP connection"
+        );
         assert_eq!(
             self.state.posts.lock().unwrap().len(),
             expected.iter().filter(|&&req| req == SET).count()
@@ -146,15 +161,26 @@ impl Drop for Gateway {
 }
 
 async fn handle_conn(mut stream: TcpStream, state: Arc<State>) {
+    let connection = state.connections.fetch_add(1, Ordering::Relaxed);
     let mut buffer = Vec::new();
     while let Some((head, body)) = read_request(&mut stream, &mut buffer).await {
         let mut request_line = head.split_whitespace();
         let method = request_line.next().unwrap();
         let path = request_line.next().unwrap();
         let request = format!("{method} {path}");
-        state.requests.lock().unwrap().push(request.clone());
+        state
+            .requests
+            .lock()
+            .unwrap()
+            .push((request.clone(), connection));
         let reply = match request.as_str() {
-            SCHEMA if state.schema_unavailable => Reply::Http("503 Service Unavailable", json!({})),
+            line if state
+                .read_override
+                .as_ref()
+                .is_some_and(|(target, _)| *target == line) =>
+            {
+                state.read_override.as_ref().unwrap().1.clone()
+            }
             SCHEMA => Reply::Http("200 OK", state.schema.clone()),
             GET => Reply::Http("200 OK", state.snapshot.clone()),
             SET => {
@@ -178,7 +204,7 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<State>) {
             Reply::Http(status, body) => {
                 send_json_with_status(&mut stream, status, &body.to_string()).await
             }
-            Reply::InvalidJson => send_json_with_status(&mut stream, "200 OK", "{").await,
+            Reply::Raw(body) => send_json_with_status(&mut stream, "200 OK", body).await,
         };
         if result.is_err() {
             return;
@@ -212,11 +238,10 @@ fn assert_unknown(stderr: &str, paths: &[&str]) {
 async fn sends_one_snapshot_and_keeps_the_saved_receipt_and_reload_warning() {
     for json_mode in [false, true] {
         let receipt = successful_receipt();
-        let gateway = Gateway::start(
-            &format!("save-{json_mode}"),
-            fixture(Reply::Http("200 OK", receipt.clone())),
-        )
-        .await;
+        let mut state = fixture(Reply::Http("200 OK", receipt.clone()));
+        state.snapshot["values"]["providers"][0]["extra_body"] =
+            json!({"numbers": [u64::MAX, i64::MIN, 0.125]});
+        let gateway = Gateway::start(&format!("save-{json_mode}"), state).await;
         let (code, stdout, stderr) = gateway.run(BATCH, json_mode).await;
         assert_eq!((code, stderr.as_str()), (0, ""));
         gateway.assert_requests(SAVE);
@@ -345,7 +370,7 @@ async fn rejects_document_and_catalog_drift_without_a_save() {
     assert!(stderr.contains("wing config doctor"));
     gateway.assert_requests(READS);
     let mut state = fixture(Reply::Disconnect);
-    state.schema_unavailable = true;
+    state.read_override = Some((SCHEMA, Reply::Http("503 Service Unavailable", json!({}))));
     let gateway = Gateway::start("unavailable-schema", state).await;
     let (code, stdout, stderr) = gateway.run(BATCH, true).await;
     assert_eq!((code, stdout.as_str()), (1, ""));
@@ -356,6 +381,10 @@ async fn rejects_document_and_catalog_drift_without_a_save() {
 #[tokio::test]
 async fn redirects_and_uncertain_receipts_never_repeat_the_request() {
     let cases = [
+        (
+            Reply::Raw(r#"[true,"saved",[],[],[],null,false,null,[]]"#),
+            1,
+        ),
         (Reply::Disconnect, 2),
         (Reply::Redirect(307), 1),
         (Reply::Redirect(308), 1),
@@ -367,7 +396,7 @@ async fn redirects_and_uncertain_receipts_never_repeat_the_request() {
             ),
             1,
         ),
-        (Reply::InvalidJson, 1),
+        (Reply::Raw("{"), 1),
     ];
     for (index, (reply, expected)) in cases.into_iter().enumerate() {
         for json_mode in [false, true] {
@@ -380,6 +409,85 @@ async fn redirects_and_uncertain_receipts_never_repeat_the_request() {
             assert_eq!((code, stdout.as_str()), (expected, ""), "{stderr}");
             assert_unknown(&stderr, PATHS);
             gateway.assert_requests(SAVE);
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_redirects_stop_before_saving() {
+    for (target, requests) in [(SCHEMA, &READS[..1]), (GET, READS)] {
+        for status in [307, 308] {
+            let mut state = fixture(Reply::Disconnect);
+            state.read_override = Some((target, Reply::Redirect(status)));
+            let gateway = Gateway::start(
+                &format!("read-redirect-{target}-{status}").replace('/', "-"),
+                state,
+            )
+            .await;
+            let (code, stdout, stderr) = gateway.run(BATCH, true).await;
+            assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
+            assert!(
+                stderr.contains(&status.to_string()) && !stderr.contains("可能已写入"),
+                "{stderr}"
+            );
+            gateway.assert_requests(requests);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_snapshot_that_would_lose_an_unselected_number() {
+    let mut state = fixture(Reply::Http("200 OK", successful_receipt()));
+    state.read_override = Some((
+        GET,
+        Reply::Raw(
+            r#"{
+        "values": {"images": {"max_bytes": 500}, "providers": [{"extra_body": {"wide": [18446744073709551617]}}]},
+        "fingerprint": "original", "config_path": "test.yaml"
+    }"#,
+        ),
+    ));
+    let gateway = Gateway::start("lossy-snapshot", state).await;
+    let (code, stdout, stderr) = gateway
+        .run(&["--set", "images.max_bytes", "2000"], true)
+        .await;
+    assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
+    assert!(
+        stderr.contains("cannot be represented exactly")
+            && !stderr.contains("18446744073709551617"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("可能已写入"), "{stderr}");
+    gateway.assert_requests(READS);
+}
+
+#[tokio::test]
+async fn a_business_refusal_is_reported_on_stdout() {
+    let response = json!({"ok": false, "fingerprint": "original", "warnings": [], "problems": [{
+        "path": "agents[0].model", "kind": "unknown_reference", "message": "unknown ID", "hint": "set every reference",
+    }]});
+    for json_mode in [false, true] {
+        let gateway = Gateway::start(
+            &format!("business-refusal-{json_mode}"),
+            fixture(Reply::Http("200 OK", response.clone())),
+        )
+        .await;
+        let (code, stdout, stderr) = gateway.run(&BATCH[..3], json_mode).await;
+        assert_eq!((code, stderr.as_str()), (1, ""));
+        gateway.assert_requests(SAVE);
+        if json_mode {
+            let output: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(output["ok"], false);
+            assert_eq!(output["response"]["problems"], response["problems"]);
+        } else {
+            for notice in [
+                "未写盘",
+                "agents[0].model",
+                "unknown ID",
+                "set every reference",
+            ] {
+                assert!(stdout.contains(notice), "{stdout}");
+            }
         }
     }
 }

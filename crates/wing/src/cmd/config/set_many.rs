@@ -6,7 +6,7 @@ use serde_json::Value;
 use wing_api_client::ApiClientError;
 use wing_api_client::models::{ApplyScope, PathStep, SettingKind, SettingNode, SettingsSetRequest};
 
-use super::catalog::fetch_catalog;
+use super::catalog::fetch_catalog_once;
 use super::path::{coerce_value, normalize_steps, require_node, write_steps};
 use super::write::format_write_response;
 use super::{Outcome, SettingsApi, api_failure};
@@ -28,7 +28,7 @@ pub(super) async fn execute<B: SettingsApi>(
         Ok(parsed) => parsed,
         Err(message) => return Outcome::usage(&message),
     };
-    let (schema, mut current) = match fetch_catalog(backend, http_base).await {
+    let (schema, mut current) = match fetch_catalog_once(backend, http_base).await {
         Ok(pair) => pair,
         Err(outcome) => return outcome,
     };

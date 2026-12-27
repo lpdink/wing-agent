@@ -2,12 +2,16 @@
 //!
 //! doctor / read / write 三家都依赖这些；它们住在这里，那三个模块之间因此没有边。
 
+use std::future::Future;
+
 use serde::Serialize;
 use serde_json::Value;
 use wing_api_client::models::{
     SecretState, SettingKind, SettingNode, SettingProblem, SettingsGetResponse,
     SettingsSchemaResponse,
 };
+
+use wing_api_client::ApiClientError;
 
 use super::Outcome;
 use super::SettingsApi;
@@ -19,14 +23,29 @@ pub(super) async fn fetch_catalog<B: SettingsApi>(
     backend: &B,
     http_base: &str,
 ) -> Result<(SettingsSchemaResponse, SettingsGetResponse), Outcome> {
-    let schema = match backend.schema().await {
+    fetch_settings(backend.schema(), backend.get(), http_base).await
+}
+
+pub(super) async fn fetch_catalog_once<B: SettingsApi>(
+    backend: &B,
+    http_base: &str,
+) -> Result<(SettingsSchemaResponse, SettingsGetResponse), Outcome> {
+    fetch_settings(backend.schema_once(), backend.get_once(), http_base).await
+}
+
+async fn fetch_settings(
+    schema: impl Future<Output = Result<SettingsSchemaResponse, ApiClientError>>,
+    current: impl Future<Output = Result<SettingsGetResponse, ApiClientError>>,
+    http_base: &str,
+) -> Result<(SettingsSchemaResponse, SettingsGetResponse), Outcome> {
+    let schema = match schema.await {
         Ok(schema) => schema,
         Err(e) => {
             let (code, message) = api_failure(&e, http_base, "读取设置目录失败");
             return Err(Outcome::failure(code, format!("{message}\n")));
         }
     };
-    let values = match backend.get().await {
+    let values = match current.await {
         Ok(values) => values,
         Err(e) => {
             let (code, message) = api_failure(&e, http_base, "读取配置失败");

@@ -16,6 +16,10 @@ pub(super) trait SettingsApi {
     async fn schema(&self) -> Result<SettingsSchemaResponse, ApiClientError>;
     /// `GET /api/settings/get`
     async fn get(&self) -> Result<SettingsGetResponse, ApiClientError>;
+    /// Single-attempt `GET /api/settings/schema` for a batch.
+    async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError>;
+    /// Single-attempt `GET /api/settings/get` for a batch.
+    async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError>;
     /// `GET /api/settings/status`
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError>;
     /// `POST /api/settings/set`
@@ -34,6 +38,14 @@ impl SettingsApi for GatewayApiClient {
 
     async fn get(&self) -> Result<SettingsGetResponse, ApiClientError> {
         self.settings_get().await
+    }
+
+    async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+        self.settings_schema_once().await
+    }
+
+    async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        self.settings_get_once().await
     }
 
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {

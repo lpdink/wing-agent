@@ -1099,6 +1099,14 @@ mod tests {
             Ok(self.state.clone())
         }
 
+        async fn schema_once(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+            self.schema().await
+        }
+
+        async fn get_once(&self) -> Result<SettingsGetResponse, ApiClientError> {
+            self.get().await
+        }
+
         async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {
             Ok(self.status.clone())
         }
