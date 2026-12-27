@@ -67,7 +67,7 @@ pub struct WakeArgs {
     #[arg(long, value_name = "N")]
     pub times: Option<i64>,
 
-    /// Target session (default: `WING_SESSION_ID`).
+    /// Target session (uses `WING_SESSION_ID` only when --to is omitted).
     #[arg(long, value_name = "SID")]
     pub to: Option<String>,
 
@@ -289,7 +289,13 @@ pub(crate) const NO_TARGET: &str = "no target session: set WING_SESSION_ID or pa
 
 /// Explicit-command target resolution: `--to`, else `WING_SESSION_ID`.
 pub(crate) fn resolve_target(explicit: Option<&str>) -> Result<String> {
-    if let Some(value) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(value) = explicit {
+        let value = value.trim();
+        if value.is_empty() {
+            bail!(
+                "--to must not be empty; pass a non-empty session ID or omit --to to use WING_SESSION_ID"
+            );
+        }
         return Ok(value.to_string());
     }
     match common::session_id_from_env() {
