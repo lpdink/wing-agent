@@ -13,15 +13,11 @@ import (
 )
 
 func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, error) {
-	var nodes []conversation.Node
+	var decoder conversation.HistoryDecoder
 	err := log.Scan(func(line json.RawMessage) bool {
 		raw, err := conversation.ParseRecord(line)
 		if err == nil {
-			var node conversation.Node
-			node, err = conversation.DecodeNode(raw)
-			if err == nil {
-				nodes = append(nodes, node)
-			}
+			err = decoder.Append(raw)
 		}
 		if err != nil {
 			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
@@ -31,7 +27,7 @@ func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*convers
 	if err != nil {
 		return nil, err
 	}
-	return conversation.NewChain(nodes), nil
+	return decoder.Chain(), nil
 }
 
 func appendPlan(log storage.MessageLog, plan conversation.HistoryPlan) error {

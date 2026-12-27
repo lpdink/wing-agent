@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from uuid import uuid4
 
+from wing.chain import RejectedToolCalls
 from wing.common.logger import log
 from wing.event import EVENT_TYPES
 from wing.schema import Message
@@ -78,23 +79,19 @@ def _record_draft(record: dict) -> str:
 
 
 def _readable_records(records: list[dict]) -> list[dict]:
-    """与 ``TrackedList.load`` 同判据：读不回来的记录不复制，并丢掉配对 tool。
+    """规范化前先校验，和加载一样沿父链过滤不可读助手的配对结果。
 
-    旧扁平 assistant 记录（没有 ``content_blocks``）在加载路径会被拒绝；fork 若直接
-    ``canonical_record`` 会把它们压成「合法但内容全空」的记录写进子会话。这里先按
-    同一模型校验，失败就 WARN + 跳过；assistant 的 ``tool_calls`` 同时记下来，配对
-    的 tool 记录一起跳过，避免子会话出现孤儿 tool 结果。
+    仅分叉还会用被拒助手的 ``tool_calls`` 排除紧随其后、缺少父引用的同 ID 结果。
+    非法父引用不算缺失。选中前缀内有同 UUID 可读助手时保留结果。
     """
-    kept: list[dict] = []
-    dropped_tool_ids: set[str] = set()
+    rejected = RejectedToolCalls[dict](fork=True)
     for record in records:
         role = record.get("role")
-        if role == "tool" and record.get("tool_call_id") in dropped_tool_ids:
-            continue
         try:
             if role == "event":
                 event_cls = EVENT_TYPES.get(record.get("type", ""))
                 if event_cls is None:
+                    rejected.observe(record, None)
                     # 与下面 ValidationError 同一归宿，但失败原因不同：先留一行
                     # 可 grep 的 WARN，别让「未知 type」静默消失。
                     log.warning(
@@ -106,18 +103,15 @@ def _readable_records(records: list[dict]) -> list[dict]:
             else:
                 Message.model_validate(record)
         except Exception as e:
-            if role == "assistant":
-                for call in record.get("tool_calls") or []:
-                    if isinstance(call, dict) and isinstance(call.get("id"), str):
-                        dropped_tool_ids.add(call["id"])
+            rejected.observe(record, None)
             log.warning(
                 f"history record skipped during fork (unreadable):"
                 f" role={role!r} uuid={record.get('uuid')!r}:"
                 f" {str(e).splitlines()[0]}"
             )
             continue
-        kept.append(record)
-    return kept
+        rejected.observe(record, record)
+    return rejected.retained()
 
 
 def _remap_record_uuids(records: list[dict]) -> list[dict]:
