@@ -103,10 +103,9 @@ fn unconsumed_keys(ty: &str) -> &'static [&'static str] {
         // while this event only settles the local echo / pushes the bubble.
         "user_message_committed" => &["ts"],
         // Chain-node `uuid`: the gateway appends to the session chain **before** broadcasting (that append mints the
-        // uuid), so every live frame carries one. No client consumes node identity (cells / ask card anchor by
-        // `tool_call_id`, turn results by type); `sync_session.events[]` ships the same nodes. Grow a `uuid` → delete.
-        "ask"
-        | "ask_settled"
+        // uuid). `ask` consumes it to identify an open round across live delivery and `sync_session.events[]`.
+        // The types listed here do not consume node identity. Grow a `uuid` → delete the corresponding entry.
+        "ask_settled"
         | "compact_done"
         | "diff_content"
         | "done"
@@ -299,6 +298,7 @@ fn turn_result_decode() {
 #[test]
 fn ask_questions_decode_with_camel_case_multi_select() {
     let WingEvent::Ask {
+        uuid,
         tool_call_id,
         questions,
         meta,
@@ -306,6 +306,7 @@ fn ask_questions_decode_with_camel_case_multi_select() {
     else {
         panic!("ask frame decoded to the wrong variant");
     };
+    assert_eq!(uuid.as_deref(), Some("c0de0000000000000000000000000002"));
     assert_eq!(tool_call_id, "tc-contract-1");
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].id, "q1");

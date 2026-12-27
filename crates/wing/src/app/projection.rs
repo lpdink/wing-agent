@@ -13,6 +13,8 @@
 //! field unpacking: the card's state machine lives in [`super::aside`], which owns the claim key
 //! (`request_id`) and the terminal-state rules.
 
+use std::collections::{HashMap, VecDeque};
+
 use super::App;
 use super::AppIntent;
 use super::replay;
@@ -461,6 +463,7 @@ impl App {
 
             // ---- Ask events ----
             WingEvent::Ask {
+                uuid,
                 tool_call_id,
                 questions,
                 ..
@@ -484,7 +487,7 @@ impl App {
                 }
                 // Build the panel once through the same entry as replay, so the
                 // cell rendering and the answerable state cannot disagree.
-                let panel = AskPanel::new(tool_call_id, questions);
+                let panel = AskPanel::new(tool_call_id, questions).with_event_uuid(uuid);
                 let notify_text = panel.notify_text();
                 self.chat
                     .push(ChatCell::Ask(AskMessage::new(panel.clone())));
@@ -809,10 +812,9 @@ impl App {
         self.status.session_completion_tokens = usage.completion_tokens;
         self.status.session_cached_tokens = usage.cached_tokens;
 
-        // Ask flows are session-scoped interactive state, not rendered history: without this, a reconnect while an
-        // ask is pending would leave the live-registered flow in the deque AND re-register it from the replayed
-        // pending ask — the stale front entry would later swallow the answer of a subsequent ask.
-        self.clear_ask_state();
+        // Every snapshot replaces the queue. Only open rounds in the same session can recover local progress.
+        let previous_asks = std::mem::take(&mut self.ask_panels);
+        self.refresh_ask_placeholder();
         // The model panel targets the previous session (preselect +
         // apply go to its session_id) — a sync means the session
         // changed, so the panel must not survive it.
@@ -897,7 +899,11 @@ impl App {
         // 4. Durable fact events (diff anchored onto cells above; ask rendered as an answerable card).
         //    replay_events builds the ask cells through the same constructor as the live path, so
         //    registering them makes a resumed pending ask answerable through the same channel.
-        for panel in replay::replay_events(&mut self.chat, &events, &mut ask_anchors) {
+        let mut asks = replay::replay_events(&mut self.chat, &events, &mut ask_anchors);
+        if !switched {
+            self.restore_ask_progress(&mut asks, previous_asks);
+        }
+        for panel in asks {
             self.register_ask_panel(panel);
         }
 
@@ -953,6 +959,26 @@ impl App {
             .settle_ask(tool_call_id, questions, state, answer, None);
         if self.retire_ask_panel(tool_call_id) {
             self.sync_program_status();
+        }
+    }
+
+    fn restore_ask_progress(&mut self, asks: &mut [AskPanel], mut previous: VecDeque<AskPanel>) {
+        if previous.is_empty() || asks.is_empty() {
+            return;
+        }
+        let old_rounds = unique_open_ask_rounds(previous.make_contiguous());
+        let matching: Vec<_> = unique_open_ask_rounds(asks)
+            .into_iter()
+            .filter_map(|(round, index)| Some((index, *old_rounds.get(&round)?)))
+            .collect();
+        for (index, old_index) in matching {
+            let panel = &mut asks[index];
+            let old = &mut previous[old_index];
+            if panel.questions == old.questions {
+                panel.swap_progress(old);
+                self.chat
+                    .update_ask_panel(&panel.tool_call_id, panel.clone());
+            }
         }
     }
 
@@ -1012,4 +1038,31 @@ impl App {
             self.chat.push(ChatCell::ToolCall(block));
         }
     }
+}
+
+/// Match both wire identifiers, each of which must independently identify one panel.
+fn unique_open_ask_rounds(panels: &[AskPanel]) -> HashMap<(&str, &str), usize> {
+    let mut call_counts = HashMap::new();
+    let mut event_counts = HashMap::new();
+    for panel in panels {
+        *call_counts.entry(panel.tool_call_id.as_str()).or_insert(0) += 1;
+        if let Some(uuid) = panel.event_uuid.as_deref() {
+            *event_counts.entry(uuid).or_insert(0) += 1;
+        }
+    }
+    panels
+        .iter()
+        .enumerate()
+        .filter_map(|(index, panel)| {
+            let call_id = panel.tool_call_id.as_str();
+            let uuid = panel.event_uuid.as_deref()?;
+            (!call_id.trim().is_empty()
+                && !uuid.trim().is_empty()
+                && call_counts[call_id] == 1
+                && event_counts[uuid] == 1
+                && panel.finished.is_none()
+                && !panel.is_settled())
+            .then_some(((call_id, uuid), index))
+        })
+        .collect()
 }

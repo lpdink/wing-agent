@@ -131,6 +131,7 @@ pub fn replay_events(
                 }
             }
             WingEvent::Ask {
+                uuid,
                 tool_call_id,
                 questions,
                 ..
@@ -147,7 +148,7 @@ pub fn replay_events(
                 }
                 // Same construction entry as the live path, so the cell
                 // rendering and the registered reply state cannot disagree.
-                let panel = AskPanel::new(tool_call_id, questions);
+                let panel = AskPanel::new(tool_call_id, questions).with_event_uuid(uuid);
                 let at = anchors.position(&panel.tool_call_id);
                 let index = chat.place_ask(panel.clone(), at);
                 anchors.shift(index);
@@ -177,6 +178,11 @@ pub fn replay_events(
                     chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
                 {
                     anchors.shift(index);
+                } else if let Some(index) = asks
+                    .iter()
+                    .position(|panel| panel.tool_call_id == tool_call_id)
+                {
+                    asks.remove(index);
                 }
             }
             // No renderer for this type → skip (forward tolerant).
