@@ -7,8 +7,10 @@ import json
 import signal
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 from go_probe_coverage import (
     GATEWAY_PACKAGE,
@@ -20,6 +22,8 @@ from go_probe_coverage import (
     verify_counters,
 )
 from go_probe_execution import track_coverage_processes
+import probe_coverage_go_ab as ab
+from probe_coverage_report import main as report_main
 
 NODE = "scenarios/test_capture.py::test_gateway"
 SOURCE = """\
@@ -46,7 +50,7 @@ func main() {
 async def test_collects_real_counters_from_each_exit_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = tmp_path / "source"
+    source = tmp_path / "tree" / "gateway"
     command = source / "cmd" / "wing-gateway"
     command.mkdir(parents=True)
     (source / "go.mod").write_text(
@@ -85,8 +89,21 @@ async def test_collects_real_counters_from_each_exit_path(
     report = tmp_path / "report.json"
     report.write_text(json.dumps({"gateways": {NODE: [["gateway", str(binary)]] * 2}}))
     assert verify_counters(tmp_path, report) == 3
-    profile = tmp_path / "published.out"
+    profile = tmp_path / ab.PROFILE
     convert_profile(tmp_path, profile)
+    strict = {
+        "target": "go",
+        "binary": str(binary),
+        "pytest_exit": 0,
+        "expected": [NODE],
+        "collected": [NODE],
+        "observed": [{"nodeid": NODE, "phase": "call", "outcome": "passed"}],
+        "gateways": {NODE: [["gateway", str(binary)]]},
+    }
+    (tmp_path / ab.EXECUTION).write_text(json.dumps(strict))
+    summary, counts = ab.load_measurement(source.parent, tmp_path)
+    assert 0 < summary["covered"] < summary["total"]
+    assert counts.keys() == {"gateway/cmd/wing-gateway/main.go"}
     assert HOOK_NAME not in profile.read_text()
     totals = subprocess.check_output(
         ["go", "tool", "cover", f"-func={profile}"], cwd=source, text=True
@@ -139,3 +156,393 @@ def test_rejects_a_profile_without_executed_gateway_blocks(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="no executed gateway blocks"):
         save_profile(raw, output)
     assert not output.exists()
+
+
+def git_fixture(path: Path) -> Path:
+    path.mkdir()
+    ab.git(path, "init", "-q")
+    ab.git(path, "config", "user.name", "Selftest")
+    ab.git(path, "config", "user.email", "selftest@invalid")
+    return path
+
+
+def commit(tree: Path, label: str) -> str:
+    ab.git(tree, "add", "--all")
+    ab.git(tree, "commit", "-qm", label)
+    return ab.git(tree, "rev-parse", "HEAD").strip()
+
+
+def test_go_ab_uses_pinned_git_history_and_renders_all_buckets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = git_fixture(tmp_path / "repo")
+    gateway = repo / "gateway"
+    gateway.mkdir()
+    original = """\
+package p
+
+func stableScenario() {
+    formerlyCoveredOperation()
+    formerlyMissedOperation()
+    deleted()
+    unchangedLongOperation()
+}
+"""
+    (gateway / "original.go").write_text(original)
+    (gateway / "pure.go").write_text("package p\nfunc pure() { stable() }\n")
+    (gateway / "deleted.go").write_text("package p\nfunc removed() { stable() }\n")
+    (gateway / "unlinked.go").write_text("package z\n")
+    (gateway / "now_linked.go").write_text("package z\nfunc work() { helper() }\n")
+    base_sha = commit(repo, "base")
+    target_sha = ab.git(
+        repo, "commit-tree", "HEAD^{tree}", "-p", base_sha, "-m", "target tip"
+    ).strip()
+    (gateway / "original.go").unlink()
+    (gateway / "renamed.go").write_text(
+        original.replace("    deleted()\n", "")
+        .replace(
+            "    formerlyCoveredOperation()",
+            "    hit()\n    formerlyCoveredOperation()",
+        )
+        .replace(
+            "    unchangedLongOperation()", "    unchangedLongOperation()\n    miss()"
+        )
+    )
+    (gateway / "pure.go").rename(gateway / "pure moved.go")
+    (gateway / "deleted.go").unlink()
+    (gateway / "added.go").write_text("package p\nfunc added() { newCall() }\n")
+    (gateway / "unlinked.go").write_text("package z\nfunc outside() { work() }\n")
+    (gateway / "runner_test.go").write_text("package p\n")
+    head_sha = commit(repo, "head")
+    base_counts = {
+        "gateway/original.go": {4: 1, 5: 0, 6: 1, 7: 1},
+        "gateway/pure.go": {2: 1},
+        "gateway/deleted.go": {2: 1},
+    }
+    head_counts = {
+        "gateway/renamed.go": {4: 1, 5: 0, 6: 1, 7: 1, 8: 0},
+        "gateway/pure moved.go": {2: 1},
+        "gateway/added.go": {2: 1},
+        "gateway/now_linked.go": {2: 1},
+    }
+    calls = []
+    base_tree = tmp_path / "base-tree"
+
+    def measure(
+        tree: Path, evidence: Path, sha: str
+    ) -> tuple[dict[str, Any], ab.LineCounts]:
+        assert ab.git(tree, "rev-parse", "HEAD").strip() == sha
+        calls.append((tree, sha))
+        counts = base_counts if sha == base_sha else head_counts
+        totals = {
+            "covered": sum(
+                count > 0 for lines in counts.values() for count in lines.values()
+            ),
+            "total": sum(map(len, counts.values())),
+            "files": len(counts),
+            "nodes": 7,
+            "scenarios": 5,
+        }
+        return {"sha": sha, "totals": totals, "evidence": evidence.name}, counts
+
+    monkeypatch.setattr(ab, "measure", measure)
+    from probe_coverage_ab import main as ab_main
+
+    path = tmp_path / "comparison.json"
+    args = [
+        "--backend",
+        "go",
+        "--head-worktree",
+        str(repo),
+        "--head-ref",
+        head_sha,
+        "--base-worktree",
+        str(base_tree),
+    ]
+    assert (
+        ab_main(
+            [
+                *args,
+                "--base-ref",
+                target_sha,
+                "--workdir",
+                str(tmp_path / "run"),
+                "--out-json",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    assert calls == [(base_tree, base_sha), (repo, head_sha)]
+    assert not base_tree.exists()
+    payload = json.loads(path.read_text())
+    assert payload["target_sha"] == target_sha
+    assert payload["merge_base"] == base_sha
+    assert payload["head_sha"] == head_sha
+    assert payload["changes"] == {
+        "new_uncovered": [{"path": "gateway/renamed.go", "lines": [8]}],
+        "regressed": [{"path": "gateway/renamed.go", "lines": [5]}],
+        "gained": [
+            {"path": "gateway/renamed.go", "lines": [4, 6]},
+            {"path": "gateway/added.go", "lines": [2]},
+        ],
+        "head_only_measured": [
+            {"path": "gateway/added.go"},
+            {"path": "gateway/now_linked.go"},
+        ],
+        "base_only_measured": [{"path": "gateway/deleted.go"}],
+    }
+    assert (payload["patch"]["covered"], payload["patch"]["total"]) == (2, 3)
+    assert payload["patch"]["unmeasured"] == [
+        {"path": "gateway/unlinked.go", "lines": 1}
+    ]
+    body = tmp_path / "comment.md"
+    assert (
+        report_main(["--json", str(path), "--out-md", str(body), "--backend", "go"])
+        == 0
+    )
+    for text in (
+        "<!-- wing-probe-coverage -->",
+        "Go 集成覆盖率",
+        "5 / 6",
+        "6 / 8",
+        "-8.33",
+        "2 / 3",
+        "未覆盖的改动行</b>：1 行 / 1 个文件",
+        "新增未覆盖行",
+        "掉了的覆盖",
+        "新增覆盖",
+        "gateway/unlinked.go",
+    ):
+        assert text in body.read_text()
+
+    calls.clear()
+    same_path = tmp_path / "same.json"
+    assert (
+        ab_main(
+            [
+                *args,
+                "--base-ref",
+                head_sha,
+                "--workdir",
+                str(tmp_path / "same"),
+                "--out-json",
+                str(same_path),
+            ]
+        )
+        == 0
+    )
+    assert calls == [(repo, head_sha)]
+    same = json.loads(same_path.read_text())
+    assert same["base"] == same["head"]
+    assert same["patch"]["total"] == 0
+
+    def fail_base(
+        tree: Path, evidence: Path, sha: str
+    ) -> tuple[dict[str, Any], ab.LineCounts]:
+        if sha == base_sha:
+            return {"sha": sha, "error": "missing coverage-go.out"}, {}
+        return measure(tree, evidence, sha)
+
+    monkeypatch.setattr(ab, "measure", fail_base)
+    failed_path = tmp_path / "failed.json"
+    assert (
+        ab_main(
+            [
+                *args,
+                "--base-ref",
+                target_sha,
+                "--workdir",
+                str(tmp_path / "failed"),
+                "--out-json",
+                str(failed_path),
+            ]
+        )
+        == 1
+    )
+    assert (
+        report_main(
+            [
+                "--json",
+                str(failed_path),
+                "--out-md",
+                str(tmp_path / "partial.md"),
+                "--backend",
+                "go",
+                "--measure-result",
+                "failure",
+            ]
+        )
+        == 1
+    )
+    partial = (tmp_path / "partial.md").read_text()
+    assert "missing coverage-go.out" in partial and "2 / 3" in partial
+    assert "掉了的覆盖" not in partial
+
+
+@pytest.mark.parametrize(
+    ("payload", "download", "message"),
+    [
+        (None, "failure", "对比归档下载结果"),
+        (None, "skipped", "没有上传对比归档"),
+        (None, "success", "对比数据读取失败"),
+        ("{}", "success", "对比数据为空"),
+        ("broken", "success", "对比数据读取失败"),
+        ('{"backend":"python"}', "success", "网关类型与本轮不符"),
+    ],
+)
+def test_report_failure_has_a_publishable_body(
+    tmp_path: Path, payload: str | None, download: str, message: str
+) -> None:
+    path = tmp_path / "comparison.json"
+    if payload is not None:
+        path.write_text(payload)
+    body = tmp_path / "comment.md"
+    assert (
+        report_main(
+            [
+                "--json",
+                str(path),
+                "--out-md",
+                str(body),
+                "--backend",
+                "go",
+                "--download-result",
+                download,
+            ]
+        )
+        == 1
+    )
+    assert body.read_text().startswith("<!-- wing-probe-coverage -->\n")
+    assert message in body.read_text()
+
+
+def test_workflow_dispatch_and_pr_routing(tmp_path: Path) -> None:
+    workflow = (
+        Path(__file__).resolve().parents[2] / ".github/workflows/probe-coverage.yml"
+    )
+    config = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
+    assert config["on"]["pull_request"]["branches"] == ["develop", "develop-v2"]
+    assert "paths" not in config["on"]["pull_request"]
+    assert "edited" in config["on"]["pull_request"]["types"]
+    jobs = config["jobs"]
+    assert "!github.event.pull_request.draft" in jobs["resolve"]["if"]
+    assert config["permissions"] == {"contents": "read"}
+    assert all("permissions" not in jobs[job] for job in ("measure", "report"))
+    assert "needs.resolve.outputs.is_fork == 'false'" in jobs["publish"]["if"]
+    assert (
+        jobs["publish"]["steps"][0]["with"]["ref"]
+        == "${{ needs.resolve.outputs.base_sha }}"
+    )
+    script = jobs["resolve"]["steps"][0]["with"]["script"]
+    node = """
+    const {script, cases} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+    const resolve = new AsyncFunction('context', 'core', 'github', script);
+    (async () => {
+      for (const [eventName, target, action, retarget, fork, expected] of cases) {
+        const pr = {number: 42, state: 'open', draft: eventName === 'workflow_dispatch',
+          base: {ref: target, sha: 'base'},
+          head: {sha: 'head', repo: {full_name: fork ? 'fork/repo' : 'base/repo'}}};
+        const context = {eventName, repo: {owner: 'base', repo: 'repo'}, payload: {
+          action, changes: retarget ? {base: {ref: {from: 'previous'}}} : {title: {from: 'old'}},
+          ...(eventName === 'pull_request' ? {pull_request: pr} : {inputs: {pr_number: '42'}})
+        }};
+        const outputs = {};
+        await resolve(context, {setOutput: (k, v) => outputs[k] = v,
+          setFailed: () => outputs.failed = true}, {rest: {pulls: {get: async () => ({data: pr})}}});
+        const assert = require('node:assert/strict');
+        assert.equal(outputs.backend ?? (outputs.failed ? 'failed' : 'skip'), expected);
+        if (outputs.backend) assert.deepEqual(outputs, {backend: expected, pr_number: '42',
+          head_sha: 'head', base_sha: 'base', is_fork: String(fork)});
+      }
+    })().catch(e => { console.error(e); process.exitCode = 1; });
+    """
+    cases = [
+        ["pull_request", "develop", "opened", False, False, "python"],
+        ["pull_request", "develop-v2", "ready_for_review", False, True, "go"],
+        ["pull_request", "develop-v2", "edited", True, False, "go"],
+        ["pull_request", "develop-v2", "edited", False, False, "skip"],
+        ["pull_request", "develop", "edited", True, False, "skip"],
+        ["workflow_dispatch", "develop-v2", "", False, True, "go"],
+        ["workflow_dispatch", "develop", "", False, False, "python"],
+        ["workflow_dispatch", "other", "", False, False, "failed"],
+    ]
+    subprocess.run(
+        ["node", "-e", node],
+        input=json.dumps({"script": script, "cases": cases}),
+        text=True,
+        check=True,
+    )
+
+    scope = next(
+        step["run"] for step in jobs["measure"]["steps"] if step.get("id") == "scope"
+    )
+    repo = git_fixture(tmp_path / "repo")
+    (repo / "README.md").touch()
+    base = commit(repo, "base")
+    (repo / "README.md").write_text("documentation only\n")
+    docs = commit(repo, "docs")
+    (repo / "Makefile").touch()
+    code = commit(repo, "scope")
+    out = tmp_path / "outputs"
+    for backend, event, head, eligible in (
+        ("python", "pull_request", docs, "false"),
+        ("python", "pull_request", code, "true"),
+        ("python", "workflow_dispatch", docs, "true"),
+        ("go", "pull_request", docs, "true"),
+    ):
+        out.write_text("")
+        subprocess.run(
+            ["bash", "-c", scope],
+            cwd=repo,
+            check=True,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "GITHUB_OUTPUT": str(out),
+                "HOME": str(tmp_path),
+                "BASE_SHA": base,
+                "HEAD_SHA": head,
+                "GITHUB_EVENT_NAME": event,
+                "BACKEND": backend,
+            },
+        )
+        assert out.read_text() == f"eligible={eligible}\n"
+
+
+def test_load_measurement_rejects_absent_empty_or_non_go_evidence(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(FileNotFoundError, match=ab.EXECUTION):
+        ab.load_measurement(tmp_path, tmp_path)
+    path = tmp_path / ab.EXECUTION
+    strict = {
+        "target": "go",
+        "binary": "/go",
+        "pytest_exit": 0,
+        "expected": [NODE],
+        "collected": [NODE],
+        "observed": [{"nodeid": NODE, "phase": "call", "outcome": "passed"}],
+        "gateways": {NODE: [["gateway", "/go"]]},
+    }
+    path.write_text(json.dumps(strict | {"target": "python"}))
+    with pytest.raises(ValueError, match="expected go exit 0"):
+        ab.load_measurement(tmp_path, tmp_path)
+    path.write_text(json.dumps(strict | {"gateways": {}}))
+    with pytest.raises(ValueError, match="expected /go"):
+        ab.load_measurement(tmp_path, tmp_path)
+    path.write_text(json.dumps(strict))
+    with pytest.raises(FileNotFoundError, match=ab.PROFILE):
+        ab.load_measurement(tmp_path, tmp_path)
+    profile = tmp_path / ab.PROFILE
+    profile.touch()
+    with pytest.raises(ValueError, match="expected atomic"):
+        ab.load_measurement(tmp_path, tmp_path)
+    (tmp_path / "gateway").mkdir()
+    (tmp_path / "gateway/go.mod").write_text(
+        "module selftest.invalid/gateway\n\ngo 1.26.0\n"
+    )
+    (tmp_path / "gateway/main.go").write_text("package main\nfunc main() {}\n")
+    profile.write_text("mode: atomic\n")
+    with pytest.raises(ValueError, match="empty Go coverage profile"):
+        ab.load_measurement(tmp_path, tmp_path)

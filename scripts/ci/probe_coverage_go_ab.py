@@ -1,0 +1,287 @@
+"""Compare line coverage from two verified, strict Go gateway probe runs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from go_probe import report_errors
+from patch_coverage import PatchResult, compute_counts, diff_lines, judge
+from patch_coverage_go import profile_line_counts
+
+COLLECTOR = Path(__file__).with_name("go_probe_coverage.py").resolve()
+PROFILE = "coverage-go.out"
+EXECUTION = "probe-go-execution.json"
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+LineCounts = dict[str, dict[int, int]]
+
+
+def git(tree: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(tree), *args], capture_output=True, text=True, check=False
+    )
+    if result.returncode:
+        raise ValueError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def load_measurement(tree: Path, evidence: Path) -> tuple[dict[str, int], LineCounts]:
+    report = json.loads((evidence / EXECUTION).read_text(encoding="utf-8"))
+    try:
+        expected = set(report["expected"])
+        errors = list(report_errors(report, "go", expected))
+        scenarios = sum(node.startswith("scenarios/") for node in expected)
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"malformed {EXECUTION}: {error}") from error
+    if errors or not scenarios:
+        raise ValueError(
+            f"invalid {EXECUTION}: {'; '.join(errors[:3]) or 'no Go scenarios'}"
+        )
+    profile = evidence / PROFILE
+    with profile.open(encoding="utf-8") as stream:
+        if stream.readline() != "mode: atomic\n":
+            raise ValueError(f"{PROFILE}: expected atomic Go coverage")
+    counts = profile_line_counts(tree, profile)
+    covered = sum(count > 0 for lines in counts.values() for count in lines.values())
+    if not covered:
+        raise ValueError(f"{PROFILE}: no executed Go lines")
+    return {
+        "covered": covered,
+        "total": sum(map(len, counts.values())),
+        "files": len(counts),
+        "nodes": len(expected),
+        "scenarios": scenarios,
+    }, counts
+
+
+def measure(tree: Path, evidence: Path, sha: str) -> tuple[dict[str, Any], LineCounts]:
+    side: dict[str, Any] = {"sha": sha, "evidence": evidence.name}
+    try:
+        evidence.mkdir()
+        with (evidence / "collection.log").open("w", encoding="utf-8") as log:
+            for cmd in (
+                ["uv", "sync", "--locked", "--no-install-package", "wing-cli"],
+                [
+                    sys.executable,
+                    str(COLLECTOR),
+                    "--tree",
+                    str(tree),
+                    "--out-dir",
+                    str(evidence),
+                ],
+            ):
+                print(f"[{evidence.name} {sha}] {' '.join(cmd)}", file=log, flush=True)
+                result = subprocess.run(
+                    cmd,
+                    cwd=tree,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=dict(os.environ, UV_NO_SYNC="1", GO_PROBE_STRICT="1"),
+                )
+                if result.returncode:
+                    raise ValueError(
+                        f"{Path(cmd[0]).name} {cmd[1]} exited {result.returncode}"
+                    )
+            totals, counts = load_measurement(tree, evidence)
+            print(f"Verified {totals}", file=log)
+    except (OSError, ValueError) as error:
+        side["error"] = str(error)
+        print(f"[probe-ab] {evidence.name} {sha}: {error}", file=sys.stderr)
+        return side, {}
+    side["totals"] = totals
+    return side, counts
+
+
+def source_changes(
+    tree: Path, merge_base: str, head: str
+) -> list[tuple[str, str, str]]:
+    fields = iter(
+        git(tree, "diff", "--name-status", "-z", "-M", merge_base, head).split("\0")
+    )
+    changes = []
+    for status in fields:
+        if not status:
+            break
+        path = next(fields)
+        previous = path
+        if status.startswith("R"):
+            path = next(fields)
+        changes.append((status[0], previous, path))
+    return changes
+
+
+def align(before: dict[int, int], diff: str) -> dict[int, int]:
+    """Project unchanged base lines onto head line numbers using zero-context hunks."""
+    aligned = {}
+    base_cursor = head_cursor = 1
+    for match in HUNK.finditer(diff):
+        old, old_count, new, new_count = (
+            int(value) if value is not None else 1 for value in match.groups()
+        )
+        old += old_count == 0
+        new += new_count == 0
+        for line in range(base_cursor, old):
+            if line in before:
+                aligned[head_cursor + line - base_cursor] = before[line]
+        base_cursor, head_cursor = old + old_count, new + new_count
+    aligned.update(
+        (head_cursor + line - base_cursor, count)
+        for line, count in before.items()
+        if line >= base_cursor
+    )
+    return aligned
+
+
+def gateway_source(path: str) -> bool:
+    return (
+        path.startswith("gateway/")
+        and path.endswith(".go")
+        and not path.endswith("_test.go")
+    )
+
+
+def compare(
+    tree: Path,
+    merge_base: str,
+    head_sha: str,
+    head: LineCounts,
+    base: LineCounts | None,
+) -> dict[str, Any]:
+    _, diff = diff_lines(tree, merge_base)
+    changes = source_changes(tree, merge_base, head_sha)
+    patch = judge(
+        PatchResult(
+            lang="go",
+            base=merge_base,
+            merge_base=merge_base,
+            min=0,
+            files=compute_counts(diff.added, head),
+        )
+    )
+    unmeasured = [
+        {"path": path, "lines": len(diff.added.get(path, ()))}
+        for kind, _, path in changes
+        if kind != "D" and gateway_source(path) and path not in head
+    ]
+    result: dict[str, Any] = {"patch": asdict(patch) | {"unmeasured": unmeasured}}
+    if base is None:
+        return result
+
+    renames = {path: old for kind, old, path in changes if kind == "R"}
+    modified = {path for kind, _, path in changes if kind not in {"A", "D"}}
+    added = {path for kind, _, path in changes if kind == "A"}
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "new_uncovered": [],
+        "regressed": [],
+        "gained": [],
+        "head_only_measured": [],
+        "base_only_measured": [],
+    }
+    paired_base = set()
+    for path, after in sorted(head.items()):
+        old = renames.get(path, path)
+        before = base.get(old, {}) if path not in added else {}
+        if before:
+            paired_base.add(old)
+            if path in modified:
+                text = git(
+                    tree,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--unified=0",
+                    f"{merge_base}:{old}",
+                    f"{head_sha}:{path}",
+                )
+                before = align(before, text)
+        else:
+            buckets["head_only_measured"].append({"path": path})
+
+        new = after.keys() & diff.added.get(path, set())
+        comparable = (before.keys() & after.keys()) - new
+        for bucket, lines in (
+            ("new_uncovered", {line for line in new if after[line] == 0}),
+            (
+                "regressed",
+                {line for line in comparable if before[line] > 0 and after[line] == 0},
+            ),
+            (
+                "gained",
+                {line for line in comparable if before[line] == 0 and after[line] > 0}
+                | {line for line in new if after[line] > 0},
+            ),
+        ):
+            if lines:
+                buckets[bucket].append({"path": path, "lines": sorted(lines)})
+    buckets["base_only_measured"] = [
+        {"path": path} for path in sorted(base.keys() - paired_base)
+    ]
+    for bucket in ("new_uncovered", "regressed", "gained"):
+        buckets[bucket].sort(key=lambda entry: (-len(entry["lines"]), entry["path"]))
+    return result | {"changes": buckets}
+
+
+def run(args: argparse.Namespace) -> int:
+    tree = Path(args.head_worktree).resolve()
+    work = Path(args.workdir).resolve()
+    evidence = work / "evidence"
+    base_tree = (
+        Path(args.base_worktree).resolve() if args.base_worktree else work / "base"
+    )
+    payload: dict[str, Any] = {"backend": "go", "errors": []}
+    try:
+        evidence.mkdir(parents=True)
+        target = git(
+            tree, "rev-parse", "--verify", f"{args.base_ref}^{{commit}}"
+        ).strip()
+        head = git(tree, "rev-parse", "--verify", f"{args.head_ref}^{{commit}}").strip()
+        merge_base = git(tree, "merge-base", target, head).strip()
+        payload.update(target_sha=target, head_sha=head, merge_base=merge_base)
+        if git(tree, "rev-parse", "HEAD").strip() != head or git(
+            tree, "status", "--porcelain"
+        ):
+            raise ValueError(
+                "Go probe A/B requires a clean worktree checked out at --head-ref"
+            )
+
+        if merge_base == head:
+            payload["head"], head_counts = measure(tree, evidence / "head", head)
+            payload["base"], base_counts = payload["head"], head_counts
+        else:
+            base_counts = {}
+            try:
+                if base_tree.exists():
+                    raise ValueError(f"base worktree path already exists: {base_tree}")
+                git(tree, "worktree", "add", "--detach", str(base_tree), merge_base)
+                try:
+                    payload["base"], base_counts = measure(
+                        base_tree, evidence / "base", merge_base
+                    )
+                finally:
+                    git(tree, "worktree", "remove", "--force", str(base_tree))
+            except (OSError, ValueError) as error:
+                payload["errors"].append(f"base worktree: {error}")
+            payload["head"], head_counts = measure(tree, evidence / "head", head)
+        for name in ("base", "head"):
+            if error := payload.get(name, {}).get("error"):
+                payload["errors"].append(f"{name}: {error}")
+        if head_counts:
+            payload.update(
+                compare(tree, merge_base, head, head_counts, base_counts or None)
+            )
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        payload["errors"].append(str(error))
+    Path(args.out_json).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
+    for error in payload["errors"]:
+        print(f"[probe-ab] {error}", file=sys.stderr)
+    return int(bool(payload["errors"]))
