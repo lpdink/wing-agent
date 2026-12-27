@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python / Rust 覆盖率数据 → PR 评论 markdown。
+"""Go、Python 和 Rust 覆盖率数据 → PR 评论 markdown。
 
 CI 的各语言 check job 产出机器可读覆盖率和增量门禁的 patch JSON。本脚本按
 PR 目标分支选取 Python + Rust 或 Go + Rust，合成一条 `<!-- wing-coverage -->`
@@ -35,6 +35,15 @@ MAX_MISSING_ENTRIES = 20
 
 #: 未覆盖行的折叠块最多列出的文件数（超出只计数，避免大 PR 把评论撑爆）。
 MAX_MISSING_FILES = 30
+
+# Shared display guidance for small differences. Never adjust a coverage gate.
+FLAT_PT = 0.2
+
+
+def go_noise_note(delta: float) -> str:
+    if delta and round(abs(delta), 2) < FLAT_PT:
+        return f"（变化小于 {FLAT_PT} 个百分点，可能是测量噪声）"
+    return ""
 
 
 def _read_json(path: str) -> dict[str, Any] | None:
@@ -360,7 +369,8 @@ def _go_totals(go: GoUnitReport) -> tuple[list[str], list[str]]:
         )
     diff = "—"
     if current_pct is not None and baseline_pct is not None:
-        diff = f"{current_pct - baseline_pct:+.2f} pp"
+        delta = current_pct - baseline_pct
+        diff = f"{delta:+.2f} pp{go_noise_note(delta)}"
     if baseline_pct is not None and baseline.get("reused") is True:
         baseline_text += "（复用本轮）"
     out = [

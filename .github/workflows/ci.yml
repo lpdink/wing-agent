@@ -291,7 +291,10 @@ jobs:
           # The PR base is the parent of the tested merge commit. The gate judges the PR delta.
           if [[ "$BASE_REF" == develop-v2 ]]; then
             : "${BASE_SHA:?missing PR base SHA}"
-            git merge-base --is-ancestor "$BASE_SHA" HEAD || exit 1
+            if ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+              echo "::error::Go patch coverage requires PR base $BASE_SHA to be an ancestor of $(git rev-parse HEAD)."
+              exit 1
+            fi
             export PATCH_BASE="$BASE_SHA"
           fi
           make patch-cov-go

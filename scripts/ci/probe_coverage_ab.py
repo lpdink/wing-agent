@@ -238,9 +238,14 @@ def measure(side_dir: Path, artifact: Path) -> dict[str, Any]:
 
 def materialize_worktree(repo: Path, path: Path, sha: str) -> None:
     """``--detach`` 摆一份基线代码（与 ``scripts/perf/ab.py`` 同一套做法）。"""
-    if path.exists():
+    if (path / ".git").is_file():
         git(repo, "worktree", "remove", "--force", str(path))
-    git(repo, "worktree", "add", "--detach", str(path), sha)
+    elif path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise SystemExit(
+            f"Refusing to remove unregistered path {path}. Choose a fresh --workdir."
+        )
+    # A previous interrupted run may have left just the Git registration or an empty directory.
+    git(repo, "worktree", "add", "--detach", "--force", str(path), sha)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -38,6 +38,27 @@ def _totals(root: Path, profile: Path) -> dict[str, int]:
     }
 
 
+def _can_reuse(root: Path, merge_base: str, current: str) -> bool:
+    changed = _git(
+        root,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        merge_base,
+        current,
+        "--",
+        "gateway",
+    )
+    if changed != b"gateway/README.md\0":
+        return not changed
+    # Only a package at the module root can embed the root README, including via a glob.
+    return not any(
+        b"//go:embed" in source.read_bytes()
+        for source in (root / "gateway").glob("*.go")
+    )
+
+
 def _baseline(root: Path, merge_base: str) -> dict[str, int]:
     with tempfile.TemporaryDirectory(prefix="wing-go-unit-base-") as tmp:
         baseline = Path(tmp)
@@ -75,9 +96,7 @@ def measure(root: Path, profile: Path, merge_base: str) -> dict[str, Any]:
         report["baseline"] = {"error": "无法解析本轮 PR 的 merge-base"}
         return report
     try:
-        if _git(root, "rev-parse", f"{merge_base}:gateway") == _git(
-            root, "rev-parse", "HEAD:gateway"
-        ):
+        if _can_reuse(root, merge_base, current_sha):
             report["baseline"] = {**current, "reused": True}
         else:
             report["baseline"] = _baseline(root, merge_base)

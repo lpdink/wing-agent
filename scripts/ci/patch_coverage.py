@@ -338,7 +338,8 @@ def _git(root: Path, *args: str) -> str:
         check=True,
         capture_output=True,
     )
-    return proc.stdout.decode("utf-8")
+    # Diff bodies may contain arbitrary bytes. Only headers and LF boundaries matter.
+    return proc.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def merge_base(root: Path, base: str) -> str:

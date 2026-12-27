@@ -231,7 +231,7 @@ Go 识别 `hooks` 配置并对匹配的 Python 文件给出诊断，但不会导
 
 PR 以目标分支与检出提交的 merge-base 为基准，按新增侧可执行行合计，门槛为 90%。Linux 构建纳入的 Go 生产文件中，改动行的源代码与 Go profile 中正语句数的区块相交才计入分母，同一行的相关区块须全部命中才算覆盖。`_test.go`、Linux 构建之外的文件、空白、独立注释、仅含花括号的行和无插桩的初始化表达式不计入。纯删除和仅改名不产生新增行。有效 profile 下没有可执行改动行时通过，百分比留空。缺失、无效、无法映射的 profile 或改动文件缺失应有区块均判失败。
 
-在 Linux 上提交改动后，保持检出版本、Go 工具链、架构、CGO 和构建标记一致，再用全量包复跑。`PATCH_BASE` 默认 `origin/develop-v2`，CI 传 `origin/<目标分支>`。
+在 Linux 上提交改动后，保持检出版本、Go 工具链、架构、CGO 和构建标记一致，再用全量包复跑。`PATCH_BASE` 默认 `origin/develop-v2`。`develop-v2` PR 的 CI 对事件合并提交运行门禁，`PATCH_BASE` 固定为事件的目标提交 SHA。
 
 ```bash
 make test-go-cov GO_TEST_ARGS=-count=1
@@ -239,6 +239,8 @@ make patch-cov-go
 ```
 
 默认报告为 `target/go/coverage-go.out` 和 `target/go/patch-go.json`，可给两条命令传同一个 `GO_OUT`。CI 分别归档为 `go-coverage` 和 `go-patch`。`develop-v2` PR 的主覆盖率评论包含 Go 单测总量的 merge-base 对比、Go 增量门禁与 Rust 覆盖率。
+
+单测总量的基线是 PR head 与事件目标提交的 merge-base。`gateway/` 无变化时复用本轮总量。仅 `gateway/README.md` 变化且模块根包没有 `go:embed` 指令时也可复用。其他网关改动均运行基线单测，包括测试、模块依赖、嵌入资源和测试数据。基线不可用时仍显示本轮有效数字。
 
 ### 两后端 probe
 
@@ -249,8 +251,9 @@ make patch-cov-go
 ### 报告与发布
 
 - `Perf Gateway` 使用 Python 网关，归档 `perf-gateway` 含 `perf-gateway.json`、`perf-gateway.md` 和原始数据。
-- `Probe Coverage` 按 PR 目标分流。`develop` 在原有路径范围内跑 Python probe。本地 `make test-probe-cov` 写 `coverage-probe.json`，`make test-probe-cov-html` 另写 `target/coverage-probe/`。`develop-v2` 的非 draft PR 用实际 Go 网关跑严格 probe，基线取事件 `base.sha` 与 `head.sha` 的 merge-base。同一提交复用一次采集。Go 采集工具取自工作流提交，两侧分别跑各自的场景集，并验证进程覆盖率完整落盘。
+- `Probe Coverage` 按 PR 目标分流。`develop` 在原有路径范围内跑 Python probe。本地 `make test-probe-cov` 写 `coverage-probe.json`，`make test-probe-cov-html` 另写 `target/coverage-probe/`。`develop-v2` 的非 draft PR 用实际 Go 网关跑严格 probe，基线取事件 `base.sha` 与 `head.sha` 的 merge-base。同一提交复用一次采集。两侧分别跑各自的场景集，并验证进程覆盖率完整落盘。Go 采集工具单独检出 `github.workflow_sha`。在 PR 事件下，工作流版本可能包含该 PR 对采集脚本的修改。
 - Go 集成覆盖率按已插桩的可执行代码行汇总。报告列出总量与差值、改动行命中和逐行新增未覆盖、覆盖掉落及新增覆盖，改名与移动行号按 Git diff 对齐。改动的未测文件另外点名。`probe-coverage-ab` 归档包含比较 JSON 和两侧 profile、严格执行报告及采集日志。Fork PR 的报告在 `probe-coverage-comment` 归档和运行摘要中查看，依赖安装使用本轮 runner 的本地缓存。同仓评论发布前核对 PR 当前目标分支、head 和状态。集成报告独立于单测门禁。
+- Go 单测与集成报告保留总量差值，变化小于 0.2 个百分点时提示可能存在测量噪声。集成报告对 1 至 15 行的逐行变化也提示可能存在时序噪声。提示不改变统计、行号或门禁。
 - PR 只有在 `gateway/` 下的 Go 生产文件有变动时才跑基准冒烟（排除 `_test.go`）。`Go Check` 执行 `go -C gateway test -mod=readonly -run '^$' -bench . -benchmem -benchtime=1x -count=1 ./...`。命令成功时允许零样本，执行失败会使检查失败。冒烟无性能阈值。运行后将 `target/go/bench-go.txt` 和 `target/go/bench-go-meta.txt` 归档为 `go-benchmark-<检出提交 SHA>`，保留 30 天，失败时也尝试上传。
 - 本地完整基准用 `make bench-go`（需要 `shasum`），无样本时命令失败。`GO_TEST_PACKAGES`、`GO_BENCH`、`GO_BENCH_COUNT` 默认分别为 `./...`、`.`、`5`。含子基准锚点的正则用单引号括起，例如 `make bench-go GO_BENCH='^BenchmarkExample$/^Small$'`，将示例名称换成实际名称。前后对比使用同一机器、工具链、包、筛选、重复次数和并发设置，为两侧分别指定绝对 `GO_OUT`，保留 `bench-go.txt` 和 `bench-go-meta.txt`（默认目录为 `target/go/`）。
 - 默认分支仍需同步 [`wing-review.yml`](../.github/workflows/wing-review.yml) 的 `pull_request_target` 筛选，使自动审查覆盖 `develop-v2`。

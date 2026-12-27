@@ -25,7 +25,7 @@ from go_probe_coverage import (
 )
 from go_probe_execution import track_coverage_processes
 import probe_coverage_go_ab as ab
-from probe_coverage_report import main as report_main
+from probe_coverage_report import NOISE_LINES, main as report_main, render_go
 
 NODE = "scenarios/test_capture.py::test_gateway"
 SOURCE = """\
@@ -70,7 +70,9 @@ async def test_collects_real_counters_from_each_exit_path(
     (tmp_path / "counters").mkdir()
     monkeypatch.delenv("GOCOVERDIR", raising=False)
     monkeypatch.setenv("WING_GO_PROBE_COVERAGE_DIR", str(tmp_path))
-    monkeypatch.setenv("WING_GATEWAY_BIN", str(binary))
+    link = tmp_path / "gateway-link"
+    link.symlink_to(binary)
+    monkeypatch.setenv("WING_GATEWAY_BIN", str(link))
 
     with monkeypatch.context() as patch:
         track_coverage_processes(patch, NODE)
@@ -323,6 +325,10 @@ func stableScenario() {
     ):
         assert text in body.read_text()
 
+    assert body.read_text().count("可能含时序噪声") == 3
+    assert "测量噪声" not in body.read_text()
+    assert "`gateway/renamed.go` | 5" in body.read_text()
+
     calls.clear()
     same_path = tmp_path / "same.json"
     assert (
@@ -387,6 +393,48 @@ func stableScenario() {
     assert "掉了的覆盖" not in partial
 
 
+def test_noise_notes_preserve_small_deltas_and_all_line_buckets() -> None:
+    stats = dict(total=10000, covered=5000, files=1, nodes=4, scenarios=3)
+    payload = {
+        "merge_base": "base",
+        "head_sha": "head",
+        "base": {"totals": stats},
+        "head": {"totals": stats | {"covered": 5003}},
+        "changes": {
+            "regressed": [{"path": "a.go", "lines": list(range(1, NOISE_LINES + 1))}],
+            "gained": [{"path": "b.go", "lines": list(range(1, NOISE_LINES + 2))}],
+            "new_uncovered": [],
+            "base_only_measured": [],
+            "head_only_measured": [],
+        },
+    }
+    body = "\n".join(render_go(payload, []))
+    assert "+0.03 个百分点" in body and "测量噪声" in body
+    assert "覆盖行 +3，可执行行 +0" in body
+    assert body.count("可能含时序噪声") == 1
+    assert "15 行 / 1 个文件" in body and "`a.go` | 1-15" in body
+    assert "16 行 / 1 个文件" in body and "`b.go` | 1-16" in body
+
+
+def test_python_scratch_preserves_unregistered_files(tmp_path: Path) -> None:
+    from probe_coverage_ab import materialize_worktree
+
+    repo = git_fixture(tmp_path / "repo")
+    (repo / "README.md").write_text("test")
+    sha = commit(repo, "base")
+    scratch = tmp_path / "base"
+    scratch.mkdir()
+    marker = scratch / "keep"
+    marker.write_text("unrelated")
+    with pytest.raises(SystemExit, match="fresh --workdir"):
+        materialize_worktree(repo, scratch, sha)
+    assert marker.read_text() == "unrelated"
+    marker.unlink()
+    materialize_worktree(repo, scratch, sha)
+    assert (scratch / "README.md").read_text() == "test"
+    ab.git(repo, "worktree", "remove", str(scratch))
+
+
 def test_lf_alignment_keeps_regressions_after_bare_cr(tmp_path: Path) -> None:
     repo = git_fixture(tmp_path / "repo")
     source = repo / "gateway/example.go"
@@ -396,7 +444,7 @@ def test_lf_alignment_keeps_regressions_after_bare_cr(tmp_path: Path) -> None:
     )
     source.write_bytes(original)
     base = commit(repo, "base")
-    source.write_bytes(original.replace(b"// old", b"// new text\r@@ -5 +5 @@"))
+    source.write_bytes(original.replace(b"// old", b"// new text\xff\r@@ -5 +5 @@"))
     head = commit(repo, "bare CR")
     path = "gateway/example.go"
     changes = ab.compare(repo, base, head, {path: {5: 0}}, {path: {5: 1}})["changes"]

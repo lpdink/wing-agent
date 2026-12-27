@@ -7,8 +7,7 @@
 
 报告的骨架是**三个桶**而不是一个百分比：总量只说明"整体没塌"，真正的信号在
 「哪些行是 head 才有且没被跑到的」「哪些行以前跑到、现在不跑了」。抖动阈值
-``FLAT_PT`` 之内的总量变化标 `持平`，不制造假涨跌（覆盖率对同一套场景近确定性，
-残余抖动来自时序相关场景）。
+``FLAT_PT`` 之内的总量变化在 Python 报告中标 `持平`，Go 保留差值并提示可能的噪声。
 
     python3 scripts/ci/probe_coverage_report.py --json probe-coverage-ab.json \\
         --out-md comment.md --run-url https://github.com/.../actions/runs/123
@@ -23,11 +22,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from coverage_report import FLAT_PT, go_noise_note
+
 #: 评论唯一标识（与主覆盖率评论分开，见模块 docstring）。
 MARKER = "<!-- wing-probe-coverage -->"
 
-#: 总量变化在 ±该值（百分点）以内视为持平。
-FLAT_PT = 0.2
 #: 同 rev 校准下来的**行级抖动**（两侧跑同一份代码时三个桶的大小）：时序相关场景（唤醒 / 逐出 / 中断 / 帧扇出）会让
 #: 一两次运行覆盖到不同的分支。两次校准实测 0~15 行，取上界。阈值内的行差异不作结论——这也是它还不能当门禁的原因。
 NOISE_LINES = 15
@@ -340,7 +339,12 @@ def _go_buckets(changes: dict[str, Any]) -> list[str]:
     for key, title, _ in BUCKETS:
         entries = changes[key]
         total = sum(len(entry["lines"]) for entry in entries)
-        out += ["", f"**{title}**（{total} 行 / {len(entries)} 个文件）"]
+        note = (
+            f"（≤ {NOISE_LINES} 行，可能含时序噪声）"
+            if 0 < total <= NOISE_LINES
+            else ""
+        )
+        out += ["", f"**{title}**（{total} 行 / {len(entries)} 个文件）{note}"]
         if entries:
             out += ["", "| 文件 | 行 |", "| --- | --- |"]
             out += [
@@ -400,7 +404,7 @@ def render_go(payload: dict[str, Any], issues: list[str]) -> list[str]:
         )
         out += [
             "",
-            f"变化 **{delta:+.2f} 个百分点**，覆盖行 {covered:+d}，可执行行 {total:+d}。",
+            f"变化 **{delta:+.2f} 个百分点**{go_noise_note(delta)}，覆盖行 {covered:+d}，可执行行 {total:+d}。",
         ]
         if payload["merge_base"] == payload["head_sha"]:
             out += ["", "merge-base 与 PR head 相同，两侧复用同一次严格测量。"]

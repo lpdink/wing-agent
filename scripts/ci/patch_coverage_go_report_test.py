@@ -5,14 +5,17 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import coverage_report
-from patch_coverage_go_unit import measure, resolve_merge_base
+from patch_coverage_go_unit import _can_reuse, measure, resolve_merge_base
 
 
 class ReportTest(unittest.TestCase):
@@ -121,6 +124,22 @@ class ReportTest(unittest.TestCase):
         for sha in ("fork", "merge", "head", "base"):
             self.assertIn(f"`{sha}`", current)
 
+    def test_small_delta_keeps_exact_counts_and_gate_verdict(self) -> None:
+        self.go.update(
+            baseline={"covered": 18404, "total": 23489},
+            current={"covered": 18396, "total": 23489},
+        )
+        body = self.report("develop-v2")
+        self.assertIn("-0.03 pp", body)
+        self.assertIn("18396 / 23489", body)
+        self.assertIn("测量噪声", body)
+        self.assertIn("50.0% | 1 / 2 | ≥ 90.0% | ❌", body)
+        self.go["baseline"] = {**self.go["current"], "reused": True}
+        reused = self.report("develop-v2")
+        self.assertIn("复用本轮", reused)
+        self.assertIn("+0.00 pp", reused)
+        self.assertNotIn("测量噪声", reused)
+
     def test_missing_artifacts_and_failed_tests_are_visible(self) -> None:
         self.go = self.gate = None
         current = self.report(
@@ -212,7 +231,12 @@ class RevisionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_merge_base(self.root, self.base, self.head, self.head)
 
-    def test_same_gateway_tree_reuses_current_totals(self) -> None:
+    def test_only_readme_or_unchanged_gateway_reuses_current_totals(self) -> None:
+        (self.root / "gateway/README.md").write_text("docs\n")
+        self.git("add", "gateway")
+        docs = self.git("commit-tree", self.git("write-tree"), "-m", "docs")
+        self.assertTrue(_can_reuse(self.root, self.fork, self.merge))
+        self.git("update-ref", "HEAD", docs)
         numbers = {"total": 100, "covered": 60}
         with patch("patch_coverage_go_unit._totals", return_value=numbers) as totals:
             report = measure(self.root, self.root / "profile", self.fork)
@@ -232,26 +256,88 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(report["merge_base"], "")
         self.assertIn("无法解析本轮 PR 的 merge-base", report["baseline"]["error"])
 
-    def test_failing_baseline_has_no_totals(self) -> None:
-        (self.root / "gateway/go.mod").write_text(
-            "module example.invalid/other\n", encoding="utf-8"
-        )
-        self.git("add", "gateway/go.mod")
-        tree = self.git("write-tree")
-        baseline = self.git("commit-tree", tree, "-m", "different gateway")
-        numbers = {"total": 100, "covered": 60}
-        with (
-            patch("patch_coverage_go_unit._totals", return_value=numbers),
-            patch(
-                "patch_coverage_go_unit._baseline",
-                side_effect=subprocess.CalledProcessError(1, "make"),
-            ),
-            contextlib.redirect_stdout(io.StringIO()),
+    def test_non_documentation_inputs_force_baseline(self) -> None:
+        for name in (
+            "go.mod",
+            "go.sum",
+            "code.go",
+            "code_test.go",
+            "v1.sql",
+            "testdata/x.json",
         ):
-            report = measure(self.root, self.root / "profile", baseline)
-        self.assertEqual(report["current"], numbers)
-        self.assertIn("基线测试未通过", report["baseline"]["error"])
-        self.assertNotIn("total", report["baseline"])
+            with self.subTest(name=name):
+                self.git("read-tree", self.fork)
+                path = self.root / "gateway" / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("changed\n")
+                self.git("add", str(path))
+                sha = self.git("commit-tree", self.git("write-tree"), "-m", name)
+                self.assertFalse(_can_reuse(self.root, self.fork, sha))
+
+    def test_real_archive_make_and_embedded_readme(self) -> None:
+        repo = Path(__file__).resolve().parents[2]
+        shutil.copyfile(repo / "Makefile", self.root / "Makefile")
+        gateway = self.root / "gateway"
+        (gateway / "code.go").write_text(
+            'package unit\nimport _ "embed"\n//go:embed *.md\nvar doc string\n'
+            'func Read() string {\n if doc == "old" {\n  result := "ok"\n  return result\n }\n return doc\n}\n'
+        )
+        (gateway / "code_test.go").write_text(
+            'package unit\nimport "testing"\n'
+            'func TestRead(t *testing.T) { if Read() != "ok" { t.Fatal("bad doc") } }\n'
+        )
+        revisions = {}
+        for content in ("old", "bad", "ok"):
+            (gateway / "README.md").write_text(content)
+            self.git("add", "gateway")
+            revisions[content] = self.git(
+                "commit-tree", self.git("write-tree"), "-m", content
+            )
+        self.git("update-ref", "HEAD", revisions["ok"])
+        profile = self.root / "current.out"
+        subprocess.run(
+            ["go", "test", "-count=1", f"-coverprofile={profile}", "./..."],
+            cwd=gateway,
+            check=True,
+        )
+        env = os.environ.copy()
+        env.setdefault(
+            "WING_TEST_PYTHON",
+            sys.executable
+            if sys.version_info[:2] == (3, 12)
+            else str(repo / ".venv/bin/python"),
+        )
+        for version in ("old", "bad"):
+            output = self.root / "report.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo / "scripts/ci/patch_coverage_go_unit.py"),
+                    "measure",
+                    "--profile",
+                    str(profile),
+                    "--merge-base",
+                    revisions[version],
+                    "--out-json",
+                    str(output),
+                ],
+                cwd=self.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            report = json.loads(output.read_text())
+            self.assertGreater(report["current"]["covered"], 0)
+            baseline = report["baseline"]
+            if version == "old":
+                self.assertNotIn("error", baseline, result.stdout + result.stderr)
+                self.assertNotIn("reused", baseline)
+                self.assertNotEqual(baseline["covered"], report["current"]["covered"])
+            else:
+                self.assertIn("bad doc", result.stdout)
+                self.assertIn("基线测试未通过", baseline["error"])
+                self.assertNotIn("total", baseline)
 
 
 if __name__ == "__main__":

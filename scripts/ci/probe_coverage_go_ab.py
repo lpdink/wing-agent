@@ -31,7 +31,7 @@ def git(tree: Path, *args: str) -> str:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"git {args[0]} failed: {detail}")
     # Git delimits hunks with LF and can emit literal CR bytes inside source lines.
-    return result.stdout.decode("utf-8")
+    return result.stdout.decode("utf-8", errors="surrogateescape")
 
 
 def load_measurement(tree: Path, evidence: Path) -> tuple[dict[str, int], LineCounts]:

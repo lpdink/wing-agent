@@ -16,7 +16,7 @@ def track_coverage_processes(patch: pytest.MonkeyPatch, nodeid: str) -> None:
     if not (directory := os.environ.get("WING_GO_PROBE_COVERAGE_DIR")):
         return
     root = Path(directory)
-    binary = Path(os.environ["WING_GATEWAY_BIN"])
+    binary = Path(os.environ["WING_GATEWAY_BIN"]).resolve()
     original = subprocess.Popen.__init__
 
     def start(
