@@ -74,6 +74,12 @@ pub(super) struct ReplayedAsks {
     pub(super) repeated_uuids: HashSet<String>,
 }
 
+impl ReplayedAsks {
+    pub(super) fn into_pending(self) -> impl Iterator<Item = AskPanel> {
+        self.panels.into_iter().filter(|panel| !panel.is_settled())
+    }
+}
+
 /// Replay durable fact-event nodes onto the message-rendered chat view.
 ///
 /// Capability dispatch — render the types that have a renderer, skip the rest
@@ -90,14 +96,24 @@ pub(super) struct ReplayedAsks {
 /// compacted away) falls back to append, mirroring the live-path DiffContent
 /// handler.
 ///
-/// Returns the ask panels it rendered, including any settled in this replay,
-/// and the identities of any duplicate rounds it skipped.
+/// Returns the rendered ask panels that can still accept answers.
 ///
 /// Closes the replay assembly by dropping the separators this two-pass order
 /// made stale ([`ChatView::drop_stale_separators`]): the events pass anchors
 /// derived cells (diffs) *behind* the separator the message pass inserted, a
 /// position live can never produce.
-pub(super) fn replay_events(
+pub fn replay_events(
+    chat: &mut ChatView,
+    events: &[serde_json::Value],
+    anchors: &mut AskAnchors,
+) -> Vec<AskPanel> {
+    replay_events_with_asks(chat, events, anchors)
+        .into_pending()
+        .collect()
+}
+
+/// Keep round identity evidence from replay until the app restores progress.
+pub(super) fn replay_events_with_asks(
     chat: &mut ChatView,
     events: &[serde_json::Value],
     anchors: &mut AskAnchors,
@@ -691,7 +707,7 @@ mod tests {
         replay_messages(&mut chat, &empty, &mut AskAnchors::default());
         let asks = replay_events(&mut chat, &empty, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
-        assert!(asks.panels.is_empty());
+        assert!(asks.is_empty());
     }
 
     #[test]
@@ -973,7 +989,7 @@ mod tests {
         replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1, "types without a renderer are skipped");
-        assert!(asks.panels.is_empty());
+        assert!(asks.is_empty());
     }
 
     #[test]
@@ -1023,15 +1039,15 @@ mod tests {
         })];
         let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
-        assert_eq!(asks.panels.len(), 1);
-        assert_eq!(asks.panels[0].tool_call_id, "ask-meta");
-        assert_eq!(asks.panels[0].questions[0].options.len(), 2);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].tool_call_id, "ask-meta");
+        assert_eq!(asks[0].questions[0].options.len(), 2);
 
         events[0].as_object_mut().unwrap().remove("request_id");
         let mut chat = ChatView::new();
         let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0, "payload-only records no longer decode");
-        assert_eq!(asks.panels.len(), 0);
+        assert_eq!(asks.len(), 0);
     }
 
     #[test]
@@ -1061,7 +1077,7 @@ mod tests {
         assert!(matches!(chat.cells[0].cell(), ChatCell::ToolCall(_)));
         assert!(matches!(chat.cells[1].cell(), ChatCell::Diff(_)));
         assert!(matches!(chat.cells[2].cell(), ChatCell::Ask(_)));
-        assert_eq!(asks.panels.len(), 1);
+        assert_eq!(asks.len(), 1);
     }
 
     #[test]

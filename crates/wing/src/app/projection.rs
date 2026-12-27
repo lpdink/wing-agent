@@ -899,11 +899,11 @@ impl App {
         // 4. Durable fact events (diff anchored onto cells above; ask rendered as an answerable card).
         //    replay_events builds the ask cells through the same constructor as the live path, so
         //    registering them makes a resumed pending ask answerable through the same channel.
-        let mut asks = replay::replay_events(&mut self.chat, &events, &mut ask_anchors);
+        let mut asks = replay::replay_events_with_asks(&mut self.chat, &events, &mut ask_anchors);
         if !switched {
             self.restore_ask_progress(&mut asks, previous_asks);
         }
-        for panel in asks.panels.into_iter().filter(|panel| !panel.is_settled()) {
+        for panel in asks.into_pending() {
             self.register_ask_panel(panel);
         }
 
