@@ -99,7 +99,19 @@ func TestPendingMigrationRechecksPeerVersionUnderWriteLock(t *testing.T) {
 	defer conn.Close()
 	current, err := version(ctx, conn)
 	must(t, err)
-	_, err = peer.Exec(`PRAGMA user_version=100000`)
+	script, err := migrations.ReadFile("v6.sql")
+	must(t, err)
+	_, err = peer.Exec(`PRAGMA user_version=100000; BEGIN IMMEDIATE`)
+	must(t, err)
+	must(t, setBusyTimeout(ctx, conn, 0))
+	// The future version is readable, but migration must first acquire the write lock.
+	if _, err := version(ctx, conn); !errors.Is(err, ErrSchemaTooNew) {
+		t.Fatalf("version visible during peer write = %v", err)
+	}
+	if err := applyMigration(ctx, conn, current+1, script); !IsBusy(err) {
+		t.Fatalf("migration under peer write lock returned %v, want busy", err)
+	}
+	_, err = peer.Exec(`ROLLBACK`)
 	must(t, err)
 	if err := migrate(ctx, conn, migrations, current+1); !errors.Is(err, ErrSchemaTooNew) {
 		t.Fatalf("stale migration plan returned %v", err)

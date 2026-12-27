@@ -238,6 +238,11 @@ async def test_origin_report_cannot_mix_totals_with_unreadable_session_catalog(
     assert (
         initial["rows"][0]["prompt_tokens"] == initial["totals"]["prompt_tokens"] == 431
     )
+    write_failed = (
+        "wing_errors_total",
+        (("component", "db"), ("kind", "write_failed")),
+    )
+    before = (await scrape_metrics(http)).samples.get(write_failed)
     with closing(_database(probe)) as db:
         db.execute("ALTER TABLE session_catalog RENAME TO offline_catalog")
         try:
@@ -247,15 +252,15 @@ async def test_origin_report_cannot_mix_totals_with_unreadable_session_catalog(
                 ("agents", 0),
             ]
             assert not any(unavailable["totals"].values())
-            metrics = await scrape_metrics(http)
-            assert (
-                metrics.value("wing_errors_total", component="db", kind="write_failed")
-                >= 1
-            )
+            after = (await scrape_metrics(http)).samples[write_failed]
+            assert after.value > (before.value if before is not None else 0)
             by_model = await http.request(
                 "GET", "/api/usage", params={"group_by": "model", "since": "all"}
             )
             assert by_model["totals"] == initial["totals"]
+            (model,) = by_model["rows"]
+            assert model["key"] == f"probe/{MODEL}"
+            assert model["llm_calls"] == 1 and model["prompt_tokens"] == 431
         finally:
             db.execute("ALTER TABLE offline_catalog RENAME TO session_catalog")
     params["until"] = initial["range"]["until"]
