@@ -10,15 +10,8 @@ import (
 	"time"
 )
 
-func pauseArchiveRead(t *testing.T, store *FileStore, id, witness string) func() (int64, error) {
-	t.Helper()
-	return pauseCompression(t, witness, func(ctx context.Context) (int64, error) {
-		return store.compressArchive(ctx, pathIn(store.root, archiveDir), id)
-	})
-}
-
 // Pause when the compressor starts reading its open files outside the archive lock.
-func pauseCompression(t *testing.T, witness string, run func(context.Context) (int64, error)) func() (int64, error) {
+func pauseArchiveRead(t *testing.T, store *FileStore, id, witness string) func() (int64, error) {
 	t.Helper()
 	deadline, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	ctx := pausedCompression{deadline, witness, make(chan struct{}), make(chan struct{})}
@@ -27,7 +20,7 @@ func pauseCompression(t *testing.T, witness string, run func(context.Context) (i
 	var err error
 	go func() {
 		defer close(done)
-		n, err = run(ctx)
+		n, err = store.compressArchive(ctx, pathIn(store.root, archiveDir), id)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -87,17 +80,14 @@ func TestCompressionRefusesHistoryGrowthAndRetriesFromNewSize(t *testing.T) {
 	stage := archiveStage(root, id)
 	plain := bytes.Repeat([]byte(oldRecord+"\n"), archiveMinBytes/len(oldRecord)+1)
 	writeAt(t, pathIn(dir, historyFile), plain)
-	resume := pauseCompression(t, stage, func(ctx context.Context) (int64, error) {
-		count, err := store.CompressArchived(ctx, 1)
-		return int64(count), err
-	})
+	resume := pauseArchiveRead(t, store, id, stage)
 	file, err := os.OpenFile(pathIn(dir, historyFile), os.O_WRONLY|os.O_APPEND, 0)
 	must(t, err)
 	_, err = file.WriteString(laterRecord + "\n")
 	must(t, errors.Join(err, file.Close()))
 	updated := append(plain, []byte(laterRecord+"\n")...)
-	if n, err := resume(); n != 0 || err != nil {
-		t.Fatalf("changed source published: %d, %v", n, err)
+	if n, err := resume(); n != 0 || !errors.Is(err, ErrArchiveCorrupt) {
+		t.Fatalf("changed source: got %d, %v; want 0, ErrArchiveCorrupt", n, err)
 	}
 	assertAbsent(t, stage)
 	assertAbsent(t, pathIn(dir, historyGzip))
