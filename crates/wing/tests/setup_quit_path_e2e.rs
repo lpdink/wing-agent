@@ -225,7 +225,8 @@ async fn check_exit(
     path: &'static str,
     default_entry: bool,
 ) {
-    let tag = format!("{key:?}-{extra_get:?}-{reload:?}-{default_entry}");
+    let path_kind = if path.is_empty() { "empty" } else { "loaded" };
+    let tag = format!("{key:?}-{extra_get:?}-{reload:?}-{path_kind}-{default_entry}");
     let requests = Arc::default();
     let (home, port) = start_fake_gateway(
         "wing-setup-quit",
