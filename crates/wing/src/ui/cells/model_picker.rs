@@ -368,7 +368,13 @@ fn column_plan(panel: &ModelPanel, avail: usize, badge: usize) -> (Columns, usiz
 fn tab_strip_need(panel: &ModelPanel) -> usize {
     let sources = panel.sources();
     let widest_window = (0..sources.len().max(1))
-        .map(|page| strip_width(sources, window_range(page, sources.len(), PANEL_WINDOW)))
+        .map(|page| {
+            strip_width(
+                sources,
+                window_range(page, sources.len(), PANEL_WINDOW),
+                TAB_GAP,
+            )
+        })
         .max()
         .unwrap_or(0);
     let widest_count = sources
@@ -380,14 +386,18 @@ fn tab_strip_need(panel: &ModelPanel) -> usize {
 }
 
 /// Width of one visible window of the strip, markers included.
-fn strip_width(sources: &[ProviderModels], range: Range<usize>) -> usize {
-    let markers = usize::from(range.start > 0) + usize::from(range.end < sources.len());
-    let gaps = (range.len() + markers).saturating_sub(1);
+fn strip_width(sources: &[ProviderModels], range: Range<usize>, marker_gap: usize) -> usize {
+    let markers = overflow_markers(&range, sources.len());
+    let gaps = range.len().saturating_sub(1);
     let names: usize = sources[range]
         .iter()
         .map(|group| group.provider.width())
         .sum();
-    names + markers * MARKER_WIDTH + gaps * TAB_GAP
+    names + markers * (MARKER_WIDTH + marker_gap) + gaps * TAB_GAP
+}
+
+fn overflow_markers(range: &Range<usize>, total: usize) -> usize {
+    usize::from(range.start > 0) + usize::from(range.end < total)
 }
 
 /// Width reserved for the footer's position counter: the widest `N / N` any
@@ -500,7 +510,7 @@ struct TabStrip<'a> {
     range: Range<usize>,
     left: bool,
     right: bool,
-    gap: usize,
+    marker_gap: usize,
     active_name: Cow<'a, str>,
     ordinal: String,
 }
@@ -513,17 +523,22 @@ fn tab_strip(panel: &ModelPanel, budget: usize) -> Option<TabStrip<'_>> {
     // Keep the largest fitting slice around the active provider, with balanced neighbors.
     let range = (window.start..=current)
         .flat_map(|start| (current + 1..=window.end).map(move |end| start..end))
-        .filter(|range| strip_width(sources, range.clone()) <= budget)
-        .max_by_key(|range| {
+        .filter_map(|range| {
+            let minimum = strip_width(sources, range.clone(), 0);
+            let spare = budget.checked_sub(minimum)?;
+            let markers = overflow_markers(&range, sources.len());
+            Some((range, (spare / markers.max(1)).min(TAB_GAP)))
+        })
+        .max_by_key(|(range, _)| {
             let imbalance = (current - range.start).abs_diff(range.end - current - 1);
             (range.len(), Reverse(imbalance), Reverse(range.start))
         });
-    if let Some(range) = range {
+    if let Some((range, marker_gap)) = range {
         return Some(TabStrip {
             left: range.start > 0,
             right: range.end < sources.len(),
             range,
-            gap: TAB_GAP,
+            marker_gap,
             active_name: Cow::Borrowed(name),
             ordinal: String::new(),
         });
@@ -546,17 +561,17 @@ fn tab_strip(panel: &ModelPanel, budget: usize) -> Option<TabStrip<'_>> {
     let right =
         current + 1 < sources.len() && marker_budget >= (usize::from(left) + 1) * MARKER_WIDTH;
     let markers = usize::from(left) + usize::from(right);
-    let gap = ((marker_budget - markers * MARKER_WIDTH) / markers.max(1)).min(if clipped {
+    let marker_gap = ((marker_budget - markers * MARKER_WIDTH) / markers.max(1)).min(if clipped {
         1
     } else {
         TAB_GAP
     });
-    let name_budget = budget.saturating_sub(ordinal.len() + markers * (MARKER_WIDTH + gap));
+    let name_budget = budget.saturating_sub(ordinal.len() + markers * (MARKER_WIDTH + marker_gap));
     Some(TabStrip {
         range: current..current + 1,
         left,
         right,
-        gap,
+        marker_gap,
         active_name: if clipped {
             Cow::Owned(elide_to_display_width(name, name_budget))
         } else {
@@ -578,11 +593,11 @@ fn tab_rows(panel: &ModelPanel, inner: usize, palette: &ThemePalette) -> Vec<Lin
     if let Some(strip) = tab_strip(panel, inner - 2 * PAD) {
         if strip.left {
             tabs.push(MARK_LEFT, dim);
-            tabs.fill(tabs.width + strip.gap);
+            tabs.fill(tabs.width + strip.marker_gap);
         }
         for index in strip.range.clone() {
             if index > strip.range.start {
-                tabs.fill(tabs.width + strip.gap);
+                tabs.fill(tabs.width + TAB_GAP);
             }
             if index == panel.current_page() {
                 underline.fill(tabs.width);
@@ -597,7 +612,7 @@ fn tab_rows(panel: &ModelPanel, inner: usize, palette: &ThemePalette) -> Vec<Lin
             }
         }
         if strip.right {
-            tabs.fill(tabs.width + strip.gap);
+            tabs.fill(tabs.width + strip.marker_gap);
             tabs.push(MARK_RIGHT, dim);
         }
     }
@@ -1291,11 +1306,33 @@ mod tests {
     fn the_active_window_shrinks_at_display_column_boundaries() {
         let names: Vec<_> = (0..5).map(|index| format!("p{index}")).collect();
         let panel = provider_panel(&names, 2);
-        for (budget, expected) in [(26, 0..5), (25, 0..4), (24, 1..4)] {
+        for (budget, expected) in [(26, 0..5), (25, 0..4), (24, 0..4), (21, 0..4), (20, 1..4)] {
             let strip = tab_strip(&panel, budget).unwrap();
             assert_eq!(strip.range, expected);
             assert_eq!(strip.left, expected.start != 0);
             assert_eq!(strip.right, expected.end != names.len());
+        }
+    }
+
+    #[test]
+    fn narrowing_marker_gaps_preserves_more_neighbors_and_a_centered_tab() {
+        let names: Vec<_> = (0..5)
+            .map(|index| format!("endpoint-region-0{index}"))
+            .collect();
+        let panel = provider_panel(&names, 2);
+        for (budget, expected) in [
+            (44, "‹ endpoint-region-01    endpoint-region-02 ›"),
+            (
+                70,
+                "‹   endpoint-region-01    endpoint-region-02    endpoint-region-03   ›",
+            ),
+        ] {
+            let lines = tab_rows(&panel, budget + 2 * PAD, &palette());
+            let tabs = lines[0].to_string();
+            let underline = lines[1].to_string();
+            assert_eq!(tabs, format!("│  {expected}  │"));
+            assert_eq!(column_of(&tabs, &names[2]), column_of(&underline, "▔"));
+            assert_eq!(underline.matches('▔').count(), 18);
         }
     }
 

@@ -50,6 +50,8 @@ struct Gateway {
     case: Case,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     subscribed: Arc<Notify>,
+    applied: Arc<Notify>,
+    ws_closed: Arc<Notify>,
 }
 
 async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
@@ -82,7 +84,10 @@ async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
                 .unwrap();
                 tokio::select! {
                     () = gateway.subscribed.notified() => {},
-                    () = record_ws_requests(&mut ws, &gateway) => return,
+                    () = record_ws_requests(&mut ws, &gateway) => {
+                        gateway.ws_closed.notify_one();
+                        return;
+                    },
                 }
                 let snapshot = json!({
                     "type": "sync_session", "session_id": SESSION, "status": "idle",
@@ -95,6 +100,7 @@ async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
                     .await
                     .unwrap();
                 record_ws_requests(&mut ws, &gateway).await;
+                gateway.ws_closed.notify_one();
                 return;
             }
             "/api/health" => {
@@ -145,6 +151,11 @@ async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
         };
         if send_json(&mut stream, &response.to_string()).await.is_err() {
             return;
+        }
+        if path == "/api/session/update"
+            || (path == "/api/agent/resolve" && !body["agent"]["model_id"].is_null())
+        {
+            gateway.applied.notify_one();
         }
     }
 }
@@ -214,15 +225,28 @@ struct Card {
     title: String,
     tabs: String,
     underline: String,
+    selection: Option<String>,
 }
 
 impl Card {
     fn read(frame: &[String]) -> Option<Self> {
         let start = frame.iter().position(|row| row.contains("╭─ Model"))?;
+        let title = frame[start].trim();
+        let body = frame.get(start + 1..)?;
+        let bottom = body
+            .iter()
+            .position(|row| row.trim_start().starts_with('╰'))?;
+        if bottom < 3 || body[bottom].trim().width() != title.width() {
+            return None;
+        }
         Some(Self {
-            title: frame[start].trim().into(),
-            tabs: frame.get(start + 2)?.trim_end().into(),
-            underline: frame.get(start + 3)?.trim_end().into(),
+            title: title.into(),
+            tabs: body[1].trim_end().into(),
+            underline: body[2].trim_end().into(),
+            selection: body[3..bottom]
+                .iter()
+                .find(|row| row.contains('❯'))
+                .map(|row| row.trim().into()),
         })
     }
 
@@ -251,6 +275,10 @@ impl Terminal {
     }
 
     fn wait(&mut self, budget: Duration, ready: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let previous = screen(&self.wire, self.width);
+        if ready(&previous) {
+            return previous;
+        }
         let output = read_written(self.master.as_raw_fd(), budget, |output| {
             let wire = [self.wire.as_slice(), output].concat();
             ready(&screen(&wire, self.width))
@@ -304,6 +332,8 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
         case,
         requests: Arc::default(),
         subscribed: Arc::default(),
+        applied: Arc::default(),
+        ws_closed: Arc::default(),
     };
     let (home, _) = start_fake_gateway(
         "wing-model-picker",
@@ -385,7 +415,7 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
                 b"\x1b[D"
             };
             terminal.send(keys);
-            cards.push((case.width, page, read_card(&mut terminal, case, page)));
+            cards.push((case.width, page, read_card(&mut terminal, case, page, None)));
             previous = page;
         }
         if case.resize {
@@ -394,17 +424,8 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
                 if width != terminal.width {
                     terminal.resize(width);
                 }
-                let selected = |rows: &[String]| {
-                    rows.iter()
-                        .any(|row| row.contains(&format!("❯ {RESIZE_MODEL}")))
-                };
-                let frame = terminal.wait(FRAME_TIMEOUT, selected);
-                assert!(
-                    selected(&frame),
-                    "selected row at width {width}: {}",
-                    frame.join("\n")
-                );
-                cards.push((width, previous, read_card(&mut terminal, case, previous)));
+                let card = read_card(&mut terminal, case, previous, Some(RESIZE_MODEL));
+                cards.push((width, previous, card));
             }
         }
         assert_eq!(
@@ -421,21 +442,37 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
             "navigation must not apply a model: {case:?}"
         );
         terminal.send(if case.apply { b"\r" } else { b"\x1b" });
-        let closed = |rows: &[String]| Card::read(rows).is_none();
+        let closed = |rows: &[String]| !rows.iter().any(|row| row.contains("╭─ Model"));
         assert!(
             closed(&terminal.wait(FRAME_TIMEOUT, closed)),
             "picker did not close: {case:?}"
         );
-        terminal.send(b"\x03\x03");
+        if !case.apply {
+            terminal.send(b"cancel-check");
+            let editing = |rows: &[String]| rows.iter().any(|row| row.contains("cancel-check"));
+            assert!(
+                editing(&terminal.wait(FRAME_TIMEOUT, editing)),
+                "cancel: {case:?}"
+            );
+        }
         (terminal, cards)
     })
     .await
     .unwrap();
+    if case.apply {
+        tokio::time::timeout(FRAME_TIMEOUT, gateway.applied.notified())
+            .await
+            .expect("confirmation did not reach the fake gateway");
+    }
+    terminal.send(b"\x03\x03");
     let output = tokio::time::timeout(FRAME_TIMEOUT, child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
     drop(terminal);
+    tokio::time::timeout(FRAME_TIMEOUT, gateway.ws_closed.notified())
+        .await
+        .expect("TUI websocket did not close");
     assert!(
         output.status.success(),
         "{case:?}: {}",
@@ -487,13 +524,31 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
     cards
 }
 
-fn read_card(terminal: &mut Terminal, case: Case, page: usize) -> Card {
+fn read_card(terminal: &mut Terminal, case: Case, page: usize, selected: Option<&str>) -> Card {
     let label = provider(case.short, page);
+    let width = terminal.width;
+    let expected_width = (width - 4).min(88);
+    let matches = |card: &Card| {
+        (case.short || card.title.width() == expected_width)
+            && card.underlines(&label)
+            && selected.is_none_or(|model| {
+                card.selection
+                    .as_ref()
+                    .is_some_and(|row| row.contains(&format!("❯ {model}")))
+            })
+    };
     let frame = terminal.wait(FRAME_TIMEOUT, |rows| {
-        Card::read(rows).is_some_and(|card| card.underlines(&label))
+        Card::read(rows).is_some_and(|card| matches(&card))
     });
-    Card::read(&frame)
-        .unwrap_or_else(|| panic!("missing model card: {case:?}\n{}", frame.join("\n")))
+    let card = Card::read(&frame)
+        .unwrap_or_else(|| panic!("missing model card: {case:?}\n{}", frame.join("\n")));
+    if selected.is_some() {
+        assert!(
+            matches(&card),
+            "resize selection at width {width}, page {page}: {card:?}"
+        );
+    }
+    card
 }
 
 const ALL_PAGES: &[usize] = &[0, 1, 2, 3, 4];
