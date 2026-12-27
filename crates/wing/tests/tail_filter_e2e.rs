@@ -282,38 +282,26 @@ async fn query_history(home: &std::path::Path, direction: &str, options: &[&str]
     stdout
 }
 
-fn assert_tool_result_lines(stdout: &str, results: &[&Value], labels: &[&str]) {
-    let mut lines = stdout.lines();
-    for (result, label) in results.iter().zip(labels) {
-        let uuid = result["uuid"].as_str().unwrap();
-        let id = result["tool_call_id"].as_str().unwrap();
-        let content = result["content"].as_str().unwrap();
-        let header = format!("[tool] {uuid}");
-        assert_eq!(
-            lines.by_ref().find(|line| line.starts_with("[tool] ")),
-            Some(header.as_str()),
-            "{stdout}"
-        );
-        assert_eq!(lines.next(), Some(""), "{stdout}");
-        assert_eq!(
-            lines.next(),
-            Some(format!("  ← {id} [{label}]").as_str()),
-            "{stdout}"
-        );
-        assert_eq!(
-            lines.next(),
-            Some(format!("  {content}").as_str()),
-            "{stdout}"
-        );
-    }
-    assert_eq!(
-        stdout
-            .lines()
-            .filter(|line| line.starts_with("  ← "))
-            .count(),
-        results.len(),
-        "{stdout}"
-    );
+fn text_rows(stdout: &str) -> impl Iterator<Item = &str> {
+    const DIVIDER: &str = "─────────────────────────────────────────────\n";
+    stdout
+        .strip_prefix(DIVIDER)
+        .and_then(|stdout| stdout.strip_suffix(DIVIDER))
+        .unwrap_or_else(|| panic!("missing history dividers: {stdout}"))
+        .split(DIVIDER)
+}
+
+fn expected_tool_rows(results: &[&Value], labels: &[&str]) -> Vec<String> {
+    results
+        .iter()
+        .zip(labels)
+        .map(|(result, label)| {
+            let uuid = result["uuid"].as_str().unwrap();
+            let id = result["tool_call_id"].as_str().unwrap();
+            let content = result["content"].as_str().unwrap();
+            format!("[tool] {uuid}\n\n  ← {id} [{label}]\n  {content}\n")
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -332,6 +320,7 @@ async fn head_and_tail_preserve_tool_result_status() {
         .collect();
     let labels = ["failed", "success", "unknown"];
     assert_eq!(results.len(), labels.len());
+    let expected = expected_tool_rows(&results, &labels);
     let projected: Vec<_> = results
         .iter()
         .map(|message| {
@@ -358,9 +347,23 @@ async fn head_and_tail_preserve_tool_result_status() {
         let raw = query_history(&home, direction, &["--json"]).await;
         assert_eq!(&serde_json::from_str::<Value>(&raw).unwrap(), messages);
         let default = query_history(&home, direction, &[]).await;
-        assert_tool_result_lines(&default, &results, &labels);
+        let default_rows: Vec<_> = text_rows(&default).collect();
+        assert_eq!(
+            default_rows.len(),
+            messages.as_array().unwrap().len(),
+            "{default}"
+        );
+        let default_tools: Vec<_> = default_rows
+            .into_iter()
+            .filter(|row| row.starts_with("[tool] "))
+            .collect();
+        assert_eq!(default_tools, expected, "{default}");
         let filtered = query_history(&home, direction, &["-t", "tool_result"]).await;
-        assert_tool_result_lines(&filtered, &results, &labels);
+        assert_eq!(
+            text_rows(&filtered).collect::<Vec<_>>(),
+            expected,
+            "{filtered}"
+        );
         let json = query_history(&home, direction, &["-t", "tool_result", "--json"]).await;
         assert_eq!(
             serde_json::from_str::<Vec<Value>>(&json).unwrap(),
@@ -379,7 +382,11 @@ async fn head_and_tail_preserve_tool_result_status() {
     }
 
     let tail = query_history(&home, "tail", &["-n", "2", "-t", "tool_result"]).await;
-    assert_tool_result_lines(&tail, &results[1..], &labels[1..]);
+    assert_eq!(
+        text_rows(&tail).collect::<Vec<_>>(),
+        expected[1..],
+        "{tail}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
