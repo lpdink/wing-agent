@@ -667,6 +667,17 @@ class TestSessionDimension:
         assert [row["key"] for row in report["rows"]] == ["quiet-1"]
         assert all(report["rows"][0][name] == 0 for name in MEASURE_FIELDS)
 
+    def test_idle_root_does_not_inherit_child_usage(self) -> None:
+        record_session_created("root")
+        record_session_created("child", parent_session_id="root")
+        seed_llm_call("child", local_time(YESTERDAY), prompt=41)
+
+        report = _report(group_by="session", session_id="root", tree=True)
+
+        assert report["totals"]["prompt_tokens"] == 41
+        assert _row_by_key(report, "child")["prompt_tokens"] == 41
+        assert _row_by_key(report, "root")["prompt_tokens"] == 0
+
     def test_self_row_survives_limit(self) -> None:
         """自身行是 scope 的锚点：被排行挤出 `limit` 后仍出现在结果里。"""
         record_session_created("root-1")
@@ -892,22 +903,50 @@ class TestDegradedDatabase:
         assert any("session_catalog" in message for message in wing_warnings)
         scoped = _report(group_by="session", session_id="audited")
         assert scoped["totals"] == expected["totals"]
+        row = _row_by_key(scoped, "audited")
+        assert {name: row[name] for name in MEASURE_FIELDS} == expected["totals"]
 
     def test_unreadable_audit_table_keeps_catalog_and_rollup_facts(self) -> None:
         record_session_created("idle")
         seed_tool_call("active", local_time(YESTERDAY))
         db = get_database()
         store = MetricsStore(db)
-        assert store.has_usage_record("idle")
-        assert store.has_usage_record("active")
+        assert store.usage_record_status("idle") is True
+        assert store.usage_record_status("active") is True
+        assert store.usage_record_status("unknown") is False
         assert store.rollup_ready()
         assert db.execute("ALTER TABLE audit_tool_call RENAME TO offline_tools")
 
+        assert store.usage_record_status("active") is None
+        assert store.usage_record_status("unknown") is None
         idle = _report(group_by="session", session_id="idle")
         assert _row_by_key(idle, "idle")["tool_calls"] == 0
         active = _report(group_by="session", session_id="active")
         assert active["totals"]["tool_calls"] == 1
         assert _row_by_key(active, "active")["tool_calls"] == 1
+
+    def test_failed_rollup_keeps_readable_live_model_usage(self) -> None:
+        seed_llm_call("audited", local_time(YESTERDAY), prompt=41)
+        seed_llm_call("other", local_time(YESTERDAY), prompt=90)
+        db = get_database()
+        assert db.execute("DELETE FROM usage_rollup")
+        assert db.execute("DELETE FROM usage_rollup_meta")
+        assert db.execute("ALTER TABLE audit_tool_call RENAME TO offline_tools")
+        store = MetricsStore(db)
+        assert not store.rollup_ready()
+        assert store.usage_record_status("audited") is None
+
+        # 显式窗口不依赖三表最早日期；模型行只需仍可读的 LLM 流水。
+        live = _report(group_by="model", session_id="audited")
+        assert _row_by_key(live, "default/gpt-4")["prompt_tokens"] == 41
+        assert _report(group_by="model", session_id="unknown")["rows"] == []
+
+        assert db.execute("ALTER TABLE offline_tools RENAME TO audit_tool_call")
+        restored = _report(group_by="model", session_id="audited")
+        assert restored["rows"] == live["rows"]
+        assert restored["totals"]["prompt_tokens"] == 41
+        with pytest.raises(LookupError, match="session not found"):
+            _report(session_id="unknown")
 
     def test_closed_database_returns_zeros(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -947,7 +986,7 @@ class TestDegradedDatabase:
         store = MetricsStore(Database(blocked))
 
         assert store.earliest_day() is None
-        assert store.has_usage_record("anything") is False
+        assert store.usage_record_status("anything") is None
         assert store.by_day(_window()) == {}
         assert store.by_session(_window()) == []
 

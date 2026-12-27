@@ -69,7 +69,7 @@ def usage_report(
     Raises:
         ValueError: 参数语义非法（未知维度 / 日期格式 / ``since > until`` /
             ``tree`` 没配 ``session_id`` / ``limit`` 越界 / 会话 id 词法非法）。
-        LookupError: ``session_id`` 在库里没有任何痕迹（目录行与审计行都没有）。
+        LookupError: 查询成功且 ``session_id`` 没有目录行或审计行。读失败时仍按原范围聚合。
     """
     if group_by not in GROUP_BY_VALUES:
         raise ValueError(
@@ -86,13 +86,7 @@ def usage_report(
     # **一次请求只问一次**（`MetricsStore.rollup_ready()` 记住答案）；不看返回值——建不起来时每次读都自己回退现算源。
     metrics.rollup_ready()
     window = _resolve_window(since, until, scope=scope, tree=tree, metrics=metrics)
-    if (
-        scope is not None
-        and metrics.is_available()
-        and metrics._usage_record_status(scope) is False
-    ):
-        # 0 是一个读数，「打错了 id」不是——静默给全 0 会让调用方以为这个会话没花钱。
-        # 存在性查询失败时继续聚合，保留仍可读的用量。
+    if scope is not None and metrics.usage_record_status(scope) is False:
         raise LookupError(f"session not found: {scope!r}")
 
     if group_by == "origin":
@@ -101,6 +95,9 @@ def usage_report(
             Row(key, measures) for key, measures in zip(ORIGIN_VALUES, (me, agents))
         ]
         truncated = False
+    elif group_by == "session":
+        totals = metrics.totals(window)
+        rows, truncated = _session_rows(metrics, window, limit, totals)
     else:
         rows, truncated = _rows(metrics, window, group_by, limit)
         totals = None
@@ -171,15 +168,13 @@ def _rows(
         return _cut(_rank(_model_rows(metrics, window), by_tokens=True), limit)
     if group_by == "tool":
         return _cut(_rank(_tool_rows(metrics, window), by_tokens=False), limit)
-    if group_by == "session":
-        return _session_rows(metrics, window, limit)
     if group_by in ("workspace", "agent"):
         dimension: Literal["workspace", "agent"] = (
             "workspace" if group_by == "workspace" else "agent"
         )
         rows = _key_rows(metrics, window, dimension)
         return _cut(_rank(rows, by_tokens=True), limit)
-    # `origin` 在 usage_report 中同时取明细和总计。这里投影其余维度的明细。
+    # `origin` 和 `session` 在 usage_report 中同时处理明细和总计。
     raise AssertionError(f"unhandled group_by: {group_by!r}")
 
 
@@ -192,7 +187,7 @@ def _day_rows(metrics: MetricsStore, window: Window) -> list[Row]:
 
 
 def _session_rows(
-    metrics: MetricsStore, window: Window, limit: int
+    metrics: MetricsStore, window: Window, limit: int, totals: Measures
 ) -> tuple[list[Row], bool]:
     """按会话排行（token 降序）；作用域的自身行**不参与截断**（它是锚点）。"""
     rows = [
@@ -207,7 +202,8 @@ def _session_rows(
     if window.session_id is not None and all(r.key != window.session_id for r in kept):
         anchor = next(
             (row for row in rows if row.key == window.session_id),
-            Row(key=window.session_id, measures=Measures()),
+            # 目录连接失败时，单会话的总量仍可读。树范围的总量可能来自子孙，不能归给根。
+            Row(key=window.session_id, measures=Measures() if window.tree else totals),
         )
         kept.append(anchor)
     return kept, truncated
