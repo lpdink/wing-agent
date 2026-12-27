@@ -77,16 +77,14 @@ func (m *gatewayMetrics) metricIdentity(provider, model string) (string, string)
 	if cfg == nil {
 		return "other", "other"
 	}
-	p, ok := cfg.LookupProvider(provider)
-	if !ok {
+	knownProvider, knownModel := cfg.MatchModel(provider, model)
+	if !knownProvider {
 		return "other", "other"
 	}
-	for _, spec := range p.Models {
-		if model == spec.Name || model == spec.EffectiveID() {
-			return provider, model
-		}
+	if !knownModel {
+		return provider, "other"
 	}
-	return provider, "other"
+	return provider, model
 }
 
 func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
