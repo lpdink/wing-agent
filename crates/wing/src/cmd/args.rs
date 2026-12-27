@@ -13,6 +13,9 @@ pub struct RunArgs {
     pub prompt: String,
 
     /// Override model id (references `providers[].models` in the gateway config).
+    ///
+    /// Create-time only: with `-r` the resumed session keeps its model. To switch
+    /// models before sending, use `wing update <sid> --model <id>`.
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
 

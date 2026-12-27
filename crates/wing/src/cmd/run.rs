@@ -60,6 +60,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -92,6 +93,8 @@ struct RunOutput {
     provider: Option<String>,
     /// 声明的展示名（未声明 / 不可用时 None）。
     model_display_name: Option<String>,
+    #[serde(skip)]
+    resume_info_unavailable: bool,
     tools: Vec<String>,
     /// Resulting tags reported by session info (on `-r`: existing + newly
     /// added); falls back to the requested `--tag` list if info is unavailable.
@@ -231,6 +234,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
 
     let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
+    let submitted_model_id;
     let (session_id, template_name, resolved_workspace, created_parent, created_title) =
         if let Some(ref resume_id) = args.resume {
             // `--agent` / `--title` 只作用在创建路径：resume 的会话保持自己的
@@ -239,6 +243,14 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             for warning in ignored_on_resume_warnings(args.agent.as_deref(), args.title.as_deref())
             {
                 tracing::warn!("{warning}");
+            }
+            submitted_model_id = None;
+            if args.model.is_some() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "wing run warning: --model is ignored on resume \
+                         (switch models before sending with `wing update <sid> --model <id>`)"
+                );
             }
             // 恢复失败（含"已归档"）走统一的会话错误文案：`wing run -r <归档 id>`
             // 拿到的是一句可行动的提示，不是裸的网关 detail。
@@ -298,6 +310,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             );
             // 标题同样读回：请求了却没带回来就是"失败可见"的那只眼。
             common::warn_if_title_dropped(args.title.as_deref(), resp.title.as_deref());
+            submitted_model_id = create_req.agent.and_then(|agent| agent.model_id);
             (
                 resp.session_id,
                 resp.template_name,
@@ -362,8 +375,10 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
     // 4. Fetch session info for model/tools/tags display (resulting state — on `-r` this includes tags the
     //    session already had). The model identity comes from the session itself (`model_id` + call name +
     //    provider fact + declared label).
+    let info = http.get_session_info(&session_id).await;
+    let resume_info_unavailable = args.resume.is_some() && info.is_err();
     let (model, model_id, provider, model_display_name, tools_list, tags, info_parent, info_title) =
-        match http.get_session_info(&session_id).await {
+        match info {
             Ok(info) => (
                 info.model,
                 info.model_id,
@@ -375,13 +390,17 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
                 info.session_name,
             ),
             Err(e) => {
-                // Non-fatal: the session was created and the prompt was sent; we just couldn't get display metadata.
-                // The requested `--model` is the best available identity here (it is what was sent as `model_id`).
                 tracing::warn!("Failed to get session info: {e}");
-                let requested = args.model.clone();
+                if resume_info_unavailable {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "wing run warning: prompt was accepted, but session details are unavailable \
+                         (check with `wing info {session_id}`)"
+                    );
+                }
                 (
-                    requested.clone().unwrap_or_default(),
-                    requested,
+                    submitted_model_id.clone().unwrap_or_default(),
+                    submitted_model_id,
                     None,
                     None,
                     vec![],
@@ -407,6 +426,7 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         model_id,
         provider,
         model_display_name,
+        resume_info_unavailable,
         tools: tools_list,
         tags,
         workspace: resolved_workspace,
@@ -469,7 +489,11 @@ fn print_text(output: &RunOutput) {
     if let Some(ref title) = output.title {
         println!("title:       {title}");
     }
-    println!("model:       {}", output.model);
+    if output.resume_info_unavailable {
+        println!("model:       unknown");
+    } else {
+        println!("model:       {}", output.model);
+    }
     if let Some(ref id) = output.model_id {
         println!("model_id:    {id}");
     }
@@ -697,6 +721,7 @@ mod tests {
             model_id: None,
             provider: None,
             model_display_name: None,
+            resume_info_unavailable: false,
             tools: Vec::new(),
             tags: Vec::new(),
             workspace: None,
