@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseC
 mod e2e;
 
 use e2e::{
-    ScriptedEvents, is_websocket_upgrade, read_request, request_path, send_connected, send_json,
+    ScriptedEvents, is_websocket_upgrade, read_request, request_path, send_connected,
     send_json_with_status, start_fake_gateway, upgrade_websocket, wait_for_ws_disconnect,
     wing_command,
 };
@@ -31,6 +31,7 @@ const SESSION: &str = "20260101-000000-beforeprompt";
 const FORMATS: [&str; 3] = ["text", "json", "stream-json"];
 const CLOSE_EXIT: Duration = Duration::from_secs(2);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+const HELD_SEND_ERROR: &str = "synthetic HTTP send failure after WebSocket shutdown";
 const UNSENT: &str = "first user message was not sent";
 const USER: &[u8] = b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"A\"}}\n";
 
@@ -50,6 +51,8 @@ struct Gateway {
     sends: Mutex<Vec<Value>>,
     subscribed: Notify,
     send_acknowledged: Notify,
+    held_send_received: Notify,
+    hold_send: Mutex<Option<oneshot::Receiver<()>>>,
     update_started: Notify,
     release_update: Notify,
     disconnected: Notify,
@@ -67,6 +70,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<Gateway>) {
             }
             return;
         }
+        let mut status = "200 OK";
         let (payload, signal) = match request_path(&head) {
             "/api/health" => (
                 json!({"service":"wing-gateway", "status":"ok", "version":"test", "uptime":1}),
@@ -100,10 +104,18 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<Gateway>) {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_slice(&body).unwrap());
-                (
-                    json!({"ok":true, "request_id":"fake"}),
-                    Some(&gateway.send_acknowledged),
-                )
+                let hold = gateway.hold_send.lock().unwrap().take();
+                if let Some(release) = hold {
+                    gateway.held_send_received.notify_one();
+                    release.await.unwrap();
+                    status = "502 Bad Gateway";
+                    (json!({"detail":HELD_SEND_ERROR}), None)
+                } else {
+                    (
+                        json!({"ok":true, "request_id":"fake"}),
+                        Some(&gateway.send_acknowledged),
+                    )
+                }
             }
             "/api/session/update" => {
                 let request: Value = serde_json::from_slice(&body).unwrap();
@@ -118,7 +130,10 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<Gateway>) {
                 continue;
             }
         };
-        if send_json(&mut stream, &payload.to_string()).await.is_err() {
+        if send_json_with_status(&mut stream, status, &payload.to_string())
+            .await
+            .is_err()
+        {
             return;
         }
         if let Some(signal) = signal {
@@ -200,6 +215,8 @@ impl Fixture {
             sends: Mutex::new(Vec::new()),
             subscribed: Notify::new(),
             send_acknowledged: Notify::new(),
+            held_send_received: Notify::new(),
+            hold_send: Mutex::new(None),
             update_started: Notify::new(),
             release_update: Notify::new(),
             disconnected: Notify::new(),
@@ -498,4 +515,28 @@ async fn disconnect_after_http_send_does_not_claim_the_message_was_unsent() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn disconnect_while_the_http_response_is_pending_preserves_the_send_error() {
+    let mut test = Fixture::start("stream-json", "send-pending").await;
+    let (release, hold) = oneshot::channel();
+    *test.gateway.hold_send.lock().unwrap() = Some(hold);
+    test.write(USER).await;
+    within(
+        "held send request",
+        test.gateway.held_send_received.notified(),
+    )
+    .await;
+    test.disconnect(Disconnect::CloseFrame);
+    within("WebSocket disconnect", test.gateway.disconnected.notified()).await;
+    release.send(()).unwrap();
+
+    let output = within("exit after HTTP send failure", test.output()).await;
+    let error = failure_diagnostic(&output);
+    assert!(error.contains("Failed to send message"), "{error}");
+    assert!(error.contains(HELD_SEND_ERROR), "{error}");
+    assert!(!error.contains(UNSENT), "{error}");
+    test.assert_sends(&["A"]);
+    assert_only_controls(&output, &["init"]);
 }
