@@ -289,6 +289,26 @@ class TestTempFileHardening:
 
 class TestSymlinkEdgeCases:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("destination", ["loop", "loop/../keep.txt"])
+    async def test_symlink_loop_refused_before_replace(
+        self, tmp_path: Path, destination: str
+    ):
+        """解析遇到循环即失败，不能把未解开的链接或其后经 .. 归一化的路径当成目标。"""
+        link = tmp_path / "loop"
+        link.symlink_to(destination)
+        keep = tmp_path / "keep.txt"
+        keep.write_text("original", encoding="utf-8")
+        ctx = _StubCtx()
+
+        with pytest.raises(ToolError) as error:
+            await write_file(str(link), "new", ctx=ctx)  # type: ignore[arg-type]
+
+        assert os.strerror(errno.ELOOP) in str(error.value)
+        assert os.readlink(link) == destination
+        assert keep.read_text(encoding="utf-8") == "original"
+        assert ctx.events == []
+
+    @pytest.mark.asyncio
     async def test_dangling_link_to_missing_dir_fails_like_in_place_write(
         self, tmp_path: Path
     ):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import os
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -30,6 +31,9 @@ def resolve_write_target(path: str) -> tuple[Path, bool]:
     """
     target = Path(path)
     if target.is_symlink():
+        # 非严格 realpath 会吞掉 ELOOP，甚至用后续的 .. 消去循环。先让内核跟随原链接，允许末端缺失。
+        with suppress(FileNotFoundError):
+            target.stat()
         target = Path(os.path.realpath(target))
         if not target.parent.exists():
             raise FileNotFoundError(
