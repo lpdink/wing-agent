@@ -71,6 +71,9 @@ def measure(root: Path, profile: Path, merge_base: str) -> dict[str, Any]:
         report["baseline"] = {"error": "本轮总量不可用，已跳过基线测试"}
         return report
     report["current"] = current
+    if not merge_base:
+        report["baseline"] = {"error": "无法解析本轮 PR 的 merge-base"}
+        return report
     try:
         if _git(root, "rev-parse", f"{merge_base}:gateway") == _git(
             root, "rev-parse", "HEAD:gateway"
