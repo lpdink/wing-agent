@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import errno
 import os
-from contextlib import suppress
 from pathlib import Path
 
 
@@ -30,15 +29,16 @@ def resolve_write_target(path: str) -> tuple[Path, bool]:
     目标上原子替换会改变节点语义）；其余情况交给 ``atomic_write_text``。
     """
     target = Path(path)
-    if target.is_symlink():
-        # 非严格 realpath 会吞掉 ELOOP，甚至用后续的 .. 消去循环。先让内核跟随原链接，允许末端缺失。
-        with suppress(FileNotFoundError):
-            target.stat()
-        target = Path(os.path.realpath(target))
-        if not target.parent.exists():
-            raise FileNotFoundError(
-                errno.ENOENT, "No such file or directory", str(path)
-            )
+    while target.is_symlink():
+        try:
+            target.stat()  # 先让内核跟随原链接，保留 ELOOP。
+        except FileNotFoundError:
+            # 只有末端可以缺失。逐跳检查原始父路径，避免 realpath 折叠 missing/.. 后写错文件。
+            parent, name = os.path.split(os.readlink(target))
+            target = (target.parent / parent).resolve(strict=True) / name
+        else:
+            target = Path(os.path.realpath(target))
+            break
 
     if target.exists() and not target.is_file() and not target.is_dir():
         return target, True

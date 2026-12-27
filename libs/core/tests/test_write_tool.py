@@ -224,12 +224,16 @@ class TestTargetSemantics:
         """悬空链接：目标文件被建出来（就地写顺着链接创建），链接保留。"""
         real = tmp_path / "missing.txt"
         link = tmp_path / "link.txt"
-        link.symlink_to(real)
+        inner = tmp_path / "sub" / "inner"
+        inner.parent.mkdir()
+        inner.symlink_to("../missing.txt")
+        link.symlink_to(inner)
         assert not real.exists()
 
         await write_file(str(link), "created via link", ctx=_StubCtx())  # type: ignore[arg-type]
 
-        assert link.is_symlink()
+        assert link.readlink() == inner
+        assert os.readlink(inner) == "../missing.txt"
         assert real.read_text(encoding="utf-8") == "created via link"
 
     @pytest.mark.asyncio
@@ -305,6 +309,32 @@ class TestSymlinkEdgeCases:
 
         assert os.strerror(errno.ELOOP) in str(error.value)
         assert os.readlink(link) == destination
+        assert keep.read_text(encoding="utf-8") == "original"
+        assert ctx.events == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "links",
+        [
+            {"a": "missing/../a"},
+            {"a": "missing/../b/../keep", "b": "b"},
+            {"a": "b", "b": "missing/../keep"},
+        ],
+    )
+    async def test_missing_link_parent_cannot_be_skipped_by_dotdot(
+        self, tmp_path: Path, links: dict[str, str]
+    ):
+        for name, destination in links.items():
+            (tmp_path / name).symlink_to(destination)
+        keep = tmp_path / "keep"
+        keep.write_text("original", encoding="utf-8")
+        ctx = _StubCtx()
+
+        with pytest.raises(ToolError, match=os.strerror(errno.ENOENT)):
+            await write_file(str(tmp_path / "a"), "new", ctx=ctx)  # type: ignore[arg-type]
+
+        assert not (tmp_path / "missing").exists()
+        assert {name: os.readlink(tmp_path / name) for name in links} == links
         assert keep.read_text(encoding="utf-8") == "original"
         assert ctx.events == []
 

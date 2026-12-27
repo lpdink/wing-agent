@@ -1,4 +1,4 @@
-"""A cyclic link has no writable target. A failed Write must leave both links intact."""
+"""Write must preserve every link and report the first path resolution error."""
 
 import errno
 import os
@@ -12,10 +12,18 @@ MODEL = "probe/write-symlink-cycle"
 
 @pytest.mark.probe_env(models=[MODEL])
 @pytest.mark.asyncio
-async def test_write_preserves_cyclic_symlinks(probe: Probe) -> None:
-    a, b = probe.workspace / "a", probe.workspace / "b"
-    a.symlink_to("b")
-    b.symlink_to("a")
+@pytest.mark.parametrize(
+    ("links", "reason"),
+    [
+        ({"a": "b", "b": "a"}, errno.ELOOP),
+        ({"a": "missing/../b", "b": "c", "c": "b"}, errno.ENOENT),
+    ],
+)
+async def test_write_preserves_cyclic_symlinks(
+    probe: Probe, links: dict[str, str], reason: int
+) -> None:
+    for name, destination in links.items():
+        (probe.workspace / name).symlink_to(destination)
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall("Write", {"path": "a", "content": "payload"})]),
@@ -25,7 +33,6 @@ async def test_write_preserves_cyclic_symlinks(probe: Probe) -> None:
     assert (await session.chat("write the file")).data["subtype"] == "success"
     (event,) = session.watch.events("tool_call_result")
     assert event.data["tool_success"] is False, event.data
-    assert os.strerror(errno.ELOOP).lower() in event.data["tool_result"].lower()
+    assert os.strerror(reason).lower() in event.data["tool_result"].lower()
     session.watch.assert_never("diff_content")
-    assert os.readlink(a) == "b"
-    assert os.readlink(b) == "a"
+    assert {p.name: os.readlink(p) for p in probe.workspace.iterdir()} == links
