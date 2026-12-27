@@ -898,9 +898,10 @@ impl App {
             let popup_h = if splash || self.popup.active.session_panel_command().is_some() {
                 self.popup.height()
             } else {
+                // Keep the selection visible when the layout must squeeze its other bands.
                 self.popup
                     .active
-                    .height_in(optional_band_room(main, composer_h))
+                    .height_in(optional_band_room(main, composer_h).max(1))
             };
             let bands = frame_layout(main, splash, hero_rows, composer_h, aside_h, popup_h);
 

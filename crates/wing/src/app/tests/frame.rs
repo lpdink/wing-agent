@@ -396,19 +396,49 @@ fn popup_config_pages_from_the_reselected_id_after_refresh() {
     open_session_popup(&mut app, 12);
     app.handle_key(session_page_key('d'));
     let anchor = app.popup.active.selected_name().unwrap().to_owned();
-    let mut candidates = app.popup.cache.sessions.clone();
-    candidates
-        .iter_mut()
-        .find(|row| row.id == anchor)
-        .unwrap()
-        .pinned = true;
-    app.apply_popup_sessions(&candidates);
+    let sessions = (0..12)
+        .map(|i| {
+            let tags = if i == 11 {
+                vec![crate::shared::pinning::PIN_TAG]
+            } else {
+                vec![]
+            };
+            wing_api_client::models::SessionListRow {
+                info: serde_json::from_value(serde_json::json!({
+                    "id": format!("sess-{i:02}"),
+                    "name": format!("session-{i:02}"),
+                    "workspace": "/ws/wing",
+                    "status": "idle",
+                    "last_interaction": "2026-01-01T00:00:00",
+                    "tags": tags,
+                }))
+                .unwrap(),
+                sort_time: 0.0,
+            }
+        })
+        .collect();
+    let generation = app.session_sidebar.watch_action(true).unwrap();
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::SessionListWatch {
+            generation,
+            result: Ok(wing_api_client::models::SessionListSnapshot {
+                generation,
+                seq: 0,
+                sessions,
+            }),
+        },
+    });
     let (rows, state, ..) = app.popup.active.render_data().unwrap();
-    assert_eq!(state.selected, 0, "pinning changed the anchor's position");
+    assert_eq!(rows[0].name, "sess-11");
+    assert_eq!(state.selected, 3, "the pinned row moved the anchor down");
     assert_eq!(rows[state.selected].name, anchor);
-    let next = rows[2].name.clone();
+    let next = rows[5].name.clone();
     app.handle_key(session_page_key('d'));
     assert_eq!(app.popup.active.selected_name(), Some(next.as_str()));
+    let mut terminal = test_terminal(100, 40);
+    draw(&mut app, &mut terminal);
+    assert_popup_highlight(&app, &terminal);
     assert!(app.drain_intents().is_empty());
 }
 
@@ -535,16 +565,50 @@ fn popup_config_caps_commands_to_available_room() {
 }
 
 #[test]
+fn popup_config_keeps_the_command_selection_visible_on_a_seven_row_screen() {
+    let mut app = app_with_popup_limit(None);
+    let mut terminal = test_terminal(100, 7);
+    app.handle_key(key(KeyCode::Char('/')));
+    for expected in ["/agents", "/btw", "/clear"] {
+        draw(&mut app, &mut terminal);
+        let (x, y, _) = composer_text(&app);
+        assert_eq!(
+            terminal.backend().buffer()[(x, y)].symbol(),
+            "/",
+            "{}",
+            frame_text(terminal.backend().buffer())
+        );
+        assert_eq!(app.popup.active.selected_name(), Some(expected));
+        assert_popup_highlight(&app, &terminal);
+        app.handle_key(key(KeyCode::Down));
+    }
+    assert!(app.drain_intents().is_empty());
+}
+
+#[test]
 fn popup_config_keeps_a_complete_selected_session_on_a_short_screen() {
     let mut app = app_with_popup_limit(Some(2));
     open_session_popup(&mut app, 12);
-    app.handle_key(key(KeyCode::Up));
+    let (rows, ..) = app.popup.active.render_data().unwrap();
+    let first = rows[0].name.clone();
+    let third = rows[2].name.clone();
     let mut terminal = test_terminal(100, 8);
-    draw(&mut app, &mut terminal);
-    let lines = popup_lines(&app, &terminal);
-    assert_eq!(lines.len(), 2, "one complete double-line candidate");
-    assert!(lines[0].1.contains("/ws/wing"));
-    assert_popup_highlight(&app, &terminal);
+    for (key, expected) in [
+        (None, first.as_str()),
+        (Some('d'), third.as_str()),
+        (Some('u'), first.as_str()),
+    ] {
+        if let Some(key) = key {
+            app.handle_key(session_page_key(key));
+        }
+        draw(&mut app, &mut terminal);
+        let lines = popup_lines(&app, &terminal);
+        assert_eq!(lines.len(), 2, "one complete double-line candidate");
+        assert!(lines[0].1.contains("/ws/wing"));
+        assert_eq!(app.popup.active.selected_name(), Some(expected));
+        assert_popup_highlight(&app, &terminal);
+    }
+    assert!(app.drain_intents().is_empty());
 }
 
 #[test]
