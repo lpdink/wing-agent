@@ -55,7 +55,7 @@ jobs:
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               ...context.repo, pull_number: pr.number, per_page: 100,
             });
-            core.setOutput('review_ids', reviews.map(r => r.id));
+            core.setOutput('review_ids', JSON.stringify(reviews.map(r => r.id)));
             core.setOutput('marker', '<!-- wing-review:${{ github.run_id }}:${{ github.run_attempt }} -->');
             core.setOutput('number', String(pr.number));
             core.setOutput('base_ref', pr.base.ref);
@@ -168,9 +168,12 @@ jobs:
             if (pr.state !== 'open' || pr.base.ref !== '${{ steps.pr-info.outputs.base_ref }}' || pr.head.sha !== head) {
               throw new Error('PR closed, retargeted or updated during review. Check the PR before rerunning.');
             }
-            // 排除旧评审及同一 head 上的并发运行。机器人账号见 #470、#471。
+            if (!process.env.PREVIOUS_IDS || !process.env.REVIEW_MARKER) {
+              throw new Error('Missing review ID snapshot or run marker');
+            }
             const previous = new Set(JSON.parse(process.env.PREVIOUS_IDS));
             const reviews = await github.paginate(github.rest.pulls.listReviews, { ...target, per_page: 100 });
+            // App 重建后用 gh api 'users/wing-agent%5Bbot%5D' --jq '{id,type}' 重新核对机器人账号。
             const receipt = reviews.find(r =>
               Number.isSafeInteger(r.id) && !previous.has(r.id) && r.commit_id === head &&
               r.user?.id === 304038511 && r.user.type === 'Bot' && r.state === 'COMMENTED' && r.submitted_at &&

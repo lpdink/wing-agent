@@ -1,10 +1,10 @@
-// uv run node --test scripts/ci/wing_review.test.mjs
+// make test-wing-review
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 
 // 直接执行工作流中的 github-script，仅模拟 PR、评审和 Actions 上下文。
-const workflow = JSON.parse(execFileSync('python', ['-c', `
+const workflow = JSON.parse(execFileSync('uv', ['run', '--no-sync', '--with', 'pyyaml==6.0.4', 'python', '-I', '-c', `
 import json, yaml
 with open('.github/workflows/wing-review.yml') as f:
     print(json.dumps(yaml.load(f, Loader=yaml.BaseLoader)))
@@ -24,17 +24,17 @@ const bot = { type: 'Bot', id: 304038511 };
 const review = { id: 11, user: bot, state: 'COMMENTED', commit_id: pr.head.sha,
   submitted_at: '2026-01-01T00:00:00Z', body: `可以合并。\n\n${marker}` };
 
-async function run({ pull = pr, number, ref = 'refs/heads/develop', current = pull, reviews = [review] } = {}) {
+async function run({ pull = pr, number, ref = 'refs/heads/develop', current = pull, previous = [10], reviews = [review] } = {}) {
   const context = number === undefined
     ? { eventName: 'pull_request_target', payload: { repository, pull_request: pull } }
     : { eventName: 'workflow_dispatch', ref, payload: { repository, inputs: { pr_number: number } } };
   const outputs = {};
-  const core = { setOutput: (key, value) => outputs[key] = typeof value === 'string' ? value : JSON.stringify(value), info() {} };
+  const core = { setOutput(key, value) { outputs[key] = value; }, info() {} };
   const pulls = { listReviews() {}, get(params) { assert.deepEqual(params, target); return { data: current }; } };
   const github = { rest: { pulls }, paginate(method, params) {
     assert.equal(method, pulls.listReviews);
     assert.deepEqual(params, { ...target, per_page: 100 });
-    return outputs.number ? reviews : [{ ...review, id: 10 }];
+    return outputs.number ? reviews : previous.map(id => ({ ...review, id }));
   } };
   const render = text => text.replaceAll('${{ github.run_id }}', '42').replaceAll('${{ github.run_attempt }}', '2')
     .replaceAll(/\$\{\{ steps.pr-info.outputs\.(\w+) \}\}/g, (_, key) => outputs[key]);
@@ -42,9 +42,13 @@ async function run({ pull = pr, number, ref = 'refs/heads/develop', current = pu
   const execute = (step, env) => new AsyncFunction('context', 'github', 'core', 'process', render(step.with.script))(
     { ...context, repo }, github, core, { env });
   await execute(resolve);
+  assert.equal(outputs.review_ids, JSON.stringify(previous));
   const prompt = render(wing.with.append_system_prompt);
   assert.ok(prompt.includes(`compare/${pr.base.sha}...${pr.head.sha}`));
-  assert.ok(prompt.includes(`contents/<path>?ref=${pr.head.sha}`) && prompt.includes(marker));
+  assert.ok(prompt.includes(`contents/<path>?ref=${pr.head.sha}`));
+  assert.match(prompt, /正文末行必须原样保留下面示例中的本次运行标记（含重试）/);
+  const example = JSON.parse(prompt.match(/<<'JSON'\n([\s\S]+?)\nJSON/)[1]);
+  assert.equal(example.body.split('\n').at(-1), marker);
   assert.doesNotMatch(prompt, /baseRefOid|\.base\.sha/);
   await execute(verify, Object.fromEntries(Object.entries(verify.env).map(([k, v]) => [k, render(v)])));
 }
@@ -58,7 +62,7 @@ test('both entry points keep the Wing App, fixed snapshot and read-only verifica
   for (const ref of workflow.on.pull_request_target.branches) {
     const pull = { ...pr, base: { ...pr.base, ref } };
     await run({ pull, current: { ...pull, base: { ...pull.base, sha: 'c'.repeat(40) } } });
-    await run({ pull, number: '7' });
+    await run({ pull, number: '7', previous: [] });
   }
 });
 
