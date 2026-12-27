@@ -14,21 +14,47 @@ func TestShutdownWaitsForShellIgnoringHangup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	shell := filepath.Join(home, "reader")
-	// A FIFO keeps the shell blocked even after its PTY reaches EOF.
-	if err := unix.Mkfifo(filepath.Join(home, "input"), 0o600); err != nil {
+	fifo := filepath.Join(home, "input")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\ntrap '' HUP\nprintf 'ready\\n'\nread -r line <input\n"
+	// Holding both ends lets cleanup queue a line even before the shell opens its reader.
+	input, err := os.OpenFile(fifo, os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	script := `#!/bin/sh
+exec 3<input
+trap '' HUP
+printf 'ready\n'
+read -r line <&3
+exit 42
+`
 	if err := os.WriteFile(shell, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	s := New(nil)
-	t.Cleanup(s.Shutdown)
 	info, err := s.Create(CreateOptions{Shell: &shell, Cols: 80, Rows: 24})
 	if err != nil {
 		t.Fatal(err)
 	}
 	term := s.Get(info.ID)
+	defer func() {
+		select {
+		case <-term.pumped:
+			return
+		default:
+		}
+		if _, err := input.WriteString("\n"); err != nil {
+			t.Errorf("release shell: %v", err)
+		}
+		select {
+		case <-term.pumped:
+		case <-time.After(5 * time.Second):
+			t.Error("shell did not exit after FIFO release")
+		}
+	}()
 	viewer, _, replay, err := term.Attach(80, 24)
 	if err != nil {
 		t.Fatal(err)
@@ -48,15 +74,24 @@ func TestShutdownWaitsForShellIgnoringHangup(t *testing.T) {
 			t.Fatalf("shell did not become ready: %q", output.Bytes())
 		}
 	}
-	s.Shutdown()
-	state := term.snapshot()
-	if state.Alive || state.Exit == nil || state.Exit.Code != nil ||
-		state.Exit.Signal == nil || *state.Exit.Signal != int(unix.SIGTERM) {
-		t.Fatalf("expected SIGTERM exit after ignored hangup: %+v", state.Exit)
+	stopped := make(chan struct{})
+	go func() {
+		s.Shutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not terminate the shell")
 	}
 	select {
 	case <-term.pumped:
 	default:
 		t.Fatal("shutdown returned before final PTY read")
+	}
+	state := term.snapshot()
+	if state.Alive || state.Exit == nil || state.Exit.Code != nil ||
+		state.Exit.Signal == nil || *state.Exit.Signal != int(unix.SIGTERM) {
+		t.Fatalf("expected SIGTERM exit after ignored hangup: %+v", state.Exit)
 	}
 }
