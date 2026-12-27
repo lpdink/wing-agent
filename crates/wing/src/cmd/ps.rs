@@ -246,7 +246,7 @@ async fn print_info_usage(
         Err(_) => {
             let _ = writeln!(
                 io::stderr(),
-                "wing info: usage unavailable (timed out after {}s)",
+                "wing info: usage unavailable (timed out after {}s). See `wing usage`.",
                 INFO_USAGE_TIMEOUT.as_secs()
             );
         }

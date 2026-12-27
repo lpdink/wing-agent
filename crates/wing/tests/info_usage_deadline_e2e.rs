@@ -38,7 +38,7 @@ const BODY: &str = concat!(
     "  total_tokens:       1234\n",
     "  context_window:     128000\n",
 );
-const TIMED_OUT: &str = "wing info: usage unavailable (timed out after 2s)\n";
+const TIMED_OUT: &str = "wing info: usage unavailable (timed out after 2s). See `wing usage`.\n";
 const REQUEST_FAILED: &str = "wing info: usage unavailable (request failed)\n";
 const ERROR_BODY: &str = r#"{"detail":"synthetic gateway marker"}"#;
 
