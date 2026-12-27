@@ -316,7 +316,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	}
 	appendIntent, err := liveAppendIntent(dir)
 	if err != nil {
-		return true, errors.Join(ErrRecoveryRequired, err)
+		return true, intentRecoveryError(err)
 	}
 	if _, recovering, err := s.appendBoundary(id, dir, appendIntent, true); err != nil || recovering {
 		return true, err

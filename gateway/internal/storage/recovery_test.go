@@ -286,6 +286,7 @@ func TestAppendObservesOnlyCommittedJSONLBytes(t *testing.T) {
 }
 
 func TestSealedFileRejectsWritesWithoutCountingDeletes(t *testing.T) {
+	// Python FileMessageLog.delete_aux rejects a sealed delete without recording a dropped write.
 	store := openFileStore(t)
 	var kinds []string
 	store.ObserveErrors(func(kind string) { kinds = append(kinds, kind) })

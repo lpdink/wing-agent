@@ -304,3 +304,25 @@ func TestAppendCompletionFailureSettlesBeforeNextWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestArchiveBindingRecoveryEvidence(t *testing.T) {
+	store := openFileStore(t)
+	var kinds []string
+	store.ObserveErrors(func(kind string) { kinds = append(kinds, kind) })
+	must(t, store.SaveMetadata(bindingTestID, bindingMetadata("Read")))
+	path := pathIn(pathIn(store.root, bindingTestID), bindingIntentFile)
+	must(t, os.Symlink("unreadable", path))
+	if err := store.Archive(bindingTestID, time.Now()); !errors.Is(err, syscall.ELOOP) || len(kinds) != 0 {
+		t.Fatalf("read failure: %v, %v", err, kinds)
+	}
+	must(t, os.Remove(path))
+	writeAt(t, path, []byte(`{`))
+	if err := store.Archive(bindingTestID, time.Now()); !errors.Is(err, ErrInvalidRecord) || !slices.Equal(kinds, []string{"write_uncertain"}) {
+		t.Fatalf("invalid witness: %v, %v", err, kinds)
+	}
+	writeAt(t, path, []byte(`{"previous_size":0}`))
+	store.syncBindingDir = func(string) error { return fs.ErrPermission }
+	if err := store.Archive(bindingTestID, time.Now()); !errors.Is(err, fs.ErrPermission) || !slices.Equal(kinds, []string{"write_uncertain", "write_uncertain"}) {
+		t.Fatalf("unconfirmed publication: %v, %v", err, kinds)
+	}
+}

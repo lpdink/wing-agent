@@ -775,14 +775,35 @@ func TestArchiveBlockedByRecoveryReportsOnce(t *testing.T) {
 	report := func(component, kind string) { kinds = append(kinds, component+"/"+kind) }
 	service, store, root := fileService(t, ctx, Options{OnArchiveRecovery: func() { report("store", "write_uncertain") }})
 	store.ObserveErrors(func(kind string) { report("store", kind) })
-	seedHistory(t, root, "pending", `{"session_name":"pending"}`, `{"uuid":"first","role":"user","content":"seed"}`)
-	if err := os.WriteFile(filepath.Join(root, "pending", ".wing-history-append"), []byte(`{"previous_size":0}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if result, err := service.Archive(ctx, "pending", true); result.Changed || !errors.Is(err, ErrBusy) {
-		t.Fatalf("blocked archive: %+v %v", result, err)
-	}
-	if !slices.Equal(kinds, []string{"store/write_uncertain"}) {
-		t.Fatal(kinds)
+	for _, tc := range []struct {
+		id, metadata, intent, data string
+		want                       error
+	}{
+		{"pending", `{"session_name":"pending"}`, ".wing-history-append", `{"previous_size":0}`, ErrBusy},
+		{"listed", `{"session_name":"listed"}`, ".wing-binding-intent", `{`, ErrBusy},
+		{"untitled", `{}`, ".wing-binding-intent", `{`, storage.ErrInvalidRecord},
+		{"missing-meta", ``, ".wing-binding-intent", `{`, storage.ErrInvalidRecord},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			kinds = nil
+			seedHistory(t, root, tc.id, tc.metadata, `{"uuid":"first","role":"user","content":"seed"}`)
+			if tc.metadata == "" {
+				if err := os.Remove(filepath.Join(root, tc.id, "metadata.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(root, tc.id, tc.intent), []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.RequiresRecovery(tc.id); len(kinds) != 0 {
+				t.Fatalf("query counted %v: %v", err, kinds)
+			}
+			if result, err := service.Archive(ctx, tc.id, true); result.Changed || !errors.Is(err, tc.want) {
+				t.Fatalf("blocked archive: %+v %v", result, err)
+			}
+			if !slices.Equal(kinds, []string{"store/write_uncertain"}) {
+				t.Fatal(kinds)
+			}
+		})
 	}
 }

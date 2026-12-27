@@ -132,7 +132,7 @@ func (s *FileStore) liveHistoryExists(id, dir string) (bool, error) {
 	}
 	state, err := liveAppendIntent(dir)
 	if err != nil {
-		return false, errors.Join(ErrRecoveryRequired, err)
+		return false, intentRecoveryError(err)
 	}
 	if _, _, err := s.appendBoundary(id, dir, state, true); err != nil {
 		return false, err

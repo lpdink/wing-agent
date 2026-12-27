@@ -384,21 +384,23 @@ func TestFileBindingColdPublicationRequiresSync(t *testing.T) {
 }
 
 func TestSealedBindingCountsOnlyAfterColdConfirmation(t *testing.T) {
-	for _, via := range []string{"read", "write", "archive", "missing intent"} {
+	for _, via := range []string{"read", "write", "archive", "missing intent", "no observer"} {
 		t.Run(via, func(t *testing.T) {
 			store := openFileStore(t)
 			log, err := store.OpenLog(bindingTestID)
 			must(t, err)
 			appendRecord(t, log, oldRecord)
 			var batches []int64
-			store.ObserveAppend(func(_ time.Duration, n int64) {
-				if !store.layout.TryLock() {
-					t.Error("cold observer ran under the layout lock")
-				} else {
-					store.layout.Unlock()
-				}
-				batches = append(batches, n)
-			})
+			if via != "no observer" {
+				store.ObserveAppend(func(_ time.Duration, n int64) {
+					if !store.layout.TryLock() {
+						t.Error("cold observer ran under the layout lock")
+					} else {
+						store.layout.Unlock()
+					}
+					batches = append(batches, n)
+				})
+			}
 			store.syncBindingDir = func(dir string) error {
 				state, err := liveBindingState(dir)
 				if err != nil {
@@ -417,6 +419,9 @@ func TestSealedBindingCountsOnlyAfterColdConfirmation(t *testing.T) {
 			other, err := store.OpenLog(bindingTestID)
 			must(t, err)
 			other.Seal()
+			if pub := store.bindingPublication(bindingTestID); pub.owner != nil || pub.batch.bytes != int64(len(newRecord)+1) {
+				t.Errorf("sealed binding lost its batch or retained its owner: %+v", pub)
+			}
 			confirm := func() error {
 				switch via {
 				case "write":
@@ -444,7 +449,7 @@ func TestSealedBindingCountsOnlyAfterColdConfirmation(t *testing.T) {
 				must(t, err)
 			}
 			store.unlinkBindingIntent = os.Remove
-			if via != "missing intent" && len(batches) != 1 {
+			if via != "missing intent" && via != "no observer" && len(batches) != 1 {
 				t.Errorf("sync did not count before cleanup retry: %v", batches)
 			}
 			must(t, confirm())
@@ -454,7 +459,7 @@ func TestSealedBindingCountsOnlyAfterColdConfirmation(t *testing.T) {
 			if _, exists := store.bindingPublish.Load(bindingTestID); exists {
 				t.Error("stale publication after settlement")
 			}
-			if via == "missing intent" {
+			if via == "missing intent" || via == "no observer" {
 				if len(batches) != 0 {
 					t.Fatalf("counted without witness: %v", batches)
 				}

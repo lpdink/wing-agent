@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,30 +157,75 @@ func TestManualCompactionCanRetryAfterCanceledGeneration(t *testing.T) {
 func TestArchiveRecoveryMetricAcrossPreflightPaths(t *testing.T) {
 	upstream, _ := coverageProvider(t, provider.OpenAI, false)
 	h := startCoverageGateway(t, upstream, provider.OpenAI, nil)
-	for _, tc := range []struct {
-		id, title     string
-		status, count int
-	}{{"untitled", "", 500, 1}, {"named", "title", 409, 2}, {"ordinary", "", 500, 2}} {
-		body := coverageFields{"session_id": tc.id}
-		if tc.title != "" {
-			body["title"] = tc.title
-		}
-		h.post(t, "create", body)
-		dir := filepath.Join(h.sessions, tc.id)
-		if err := os.WriteFile(filepath.Join(dir, "history.jsonl"), []byte(`{"role":"user","content":"seed","uuid":"u"}`+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if tc.id == "ordinary" {
-			if err := os.Mkdir(filepath.Join(dir, ".wing-binding-intent"), 0700); err != nil {
-				t.Fatal(err)
+	const appendIntent, bindingIntent = ".wing-history-append", ".wing-binding-intent"
+	count := func(t *testing.T) int {
+		t.Helper()
+		const prefix = `wing_errors_total{component="store",kind="write_uncertain"} `
+		for line := range strings.SplitSeq(string(h.request(t, "GET", "/metrics", nil, "", "", 200)), "\n") {
+			if raw, ok := strings.CutPrefix(line, prefix); ok {
+				n, err := strconv.Atoi(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return n
 			}
-		} else if err := os.WriteFile(filepath.Join(dir, ".wing-history-append"), []byte("{"), 0600); err != nil {
-			t.Fatal(err)
 		}
-		h.request(t, "POST", "/api/session/archive", coverageJSON(t, coverageFields{"session_id": tc.id}), "application/json", "", tc.status)
-		scrape := string(h.request(t, "GET", "/metrics", nil, "", "", 200))
-		if !strings.Contains(scrape, fmt.Sprintf("wing_errors_total{component=\"store\",kind=\"write_uncertain\"} %d\n", tc.count)) {
-			t.Errorf("%s: want %d uncertain archives", tc.id, tc.count)
+		return 0
+	}
+	for _, tc := range []struct {
+		name, intent, damage string
+	}{
+		{"append", appendIntent, "json"}, {"binding", bindingIntent, "json"},
+		{"binding-dir", bindingIntent, "directory"},
+		{"io", bindingIntent, "unreadable"}, {"io-append", appendIntent, "unreadable"},
+	} {
+		for _, named := range []bool{false, true} {
+			id := tc.name
+			if named {
+				id += "-named"
+			}
+			t.Run(id, func(t *testing.T) {
+				body := coverageFields{"session_id": id}
+				status := 500
+				if named {
+					body["title"] = "title"
+					status = 409
+				}
+				h.post(t, "create", body)
+				dir := filepath.Join(h.sessions, id)
+				if err := os.WriteFile(filepath.Join(dir, "history.jsonl"), []byte(`{"role":"user","content":"seed","uuid":"u"}`+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, tc.intent)
+				switch tc.damage {
+				case "directory":
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Fatal(err)
+					}
+				case "unreadable":
+					if err := os.WriteFile(path, []byte(`{"previous_size":0}`), 0); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := os.ReadFile(path); err == nil {
+						t.Skip("file permissions do not restrict this user")
+					} else if !errors.Is(err, os.ErrPermission) {
+						t.Fatal(err)
+					}
+				default:
+					if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := 1
+				if tc.damage == "unreadable" {
+					want = 0
+				}
+				before := count(t)
+				h.request(t, "POST", "/api/session/archive", coverageJSON(t, coverageFields{"session_id": id}), "application/json", "", status)
+				if delta := count(t) - before; delta != want {
+					t.Errorf("uncertain archive delta = %d, want %d", delta, want)
+				}
+			})
 		}
 	}
 }

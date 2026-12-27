@@ -324,7 +324,7 @@ func (s *FileStore) settleBinding(id, dir string, confirmed *historyBatch) error
 	}
 	state, err := liveBindingState(dir)
 	if err != nil {
-		return errors.Join(ErrRecoveryRequired, err)
+		return intentRecoveryError(err)
 	}
 	if err := s.confirmColdBinding(id, dir, state, publication, confirmed); err != nil {
 		return err

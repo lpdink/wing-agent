@@ -59,7 +59,7 @@ func (l *fileLog) Seal() {
 	defer l.mu.Unlock()
 	l.sealed = true
 	if pending := l.store.bindingPublication(l.id); pending.owner == l {
-		if l.store.onAppend == nil {
+		if pending.batch.bytes == 0 {
 			l.store.bindingPublish.CompareAndDelete(l.id, pending)
 		} else {
 			l.store.bindingPublish.CompareAndSwap(l.id, pending, bindingPublication{batch: pending.batch})

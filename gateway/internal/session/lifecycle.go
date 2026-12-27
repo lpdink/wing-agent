@@ -139,12 +139,19 @@ func (s *Service) notifyArchive(result ArchiveResult, automatic bool) {
 	}
 }
 
+func (s *Service) reportArchiveRecovery(pending bool, err error) {
+	if report := s.options.OnArchiveRecovery; report != nil && storage.ArchiveRecoveryBlocked(pending, err) {
+		report()
+	}
+}
+
 func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, automatic bool) (ArchiveResult, error) {
 	key, store, err := target.id, target.store, target.err
 	if errors.Is(err, ErrArchived) {
 		return ArchiveResult{Archived: true, Detail: "already archived"}, nil
 	}
 	if err != nil {
+		s.reportArchiveRecovery(false, err)
 		return ArchiveResult{}, err
 	}
 	if !store.Durable() {
@@ -156,9 +163,7 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 	}
 	listed, err := backend.IsListedSession(key)
 	if err != nil {
-		if errors.Is(err, storage.ErrRecoveryRequired) && s.options.OnArchiveRecovery != nil {
-			s.options.OnArchiveRecovery()
-		}
+		s.reportArchiveRecovery(false, err)
 		return ArchiveResult{}, err
 	}
 	if !listed {
@@ -172,9 +177,7 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 		return ArchiveResult{}, busyf("session '%s' exists in both live and archive dirs", key)
 	}
 	if pending, err := backend.RequiresRecovery(key); err != nil || pending {
-		if pending && s.options.OnArchiveRecovery != nil {
-			s.options.OnArchiveRecovery()
-		}
+		s.reportArchiveRecovery(pending, err)
 		return ArchiveResult{}, fmt.Errorf("%w: %w", ErrBusy, errors.Join(storage.ErrRecoveryRequired, err))
 	}
 	evictedID := ""
