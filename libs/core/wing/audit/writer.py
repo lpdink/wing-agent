@@ -42,11 +42,32 @@ def write_batch(db: Database, rows: list[AuditRow]) -> None:
     if txn.committed:
         return
     if len(rows) == 1:
-        # 卷失败时优先保存事实，卷可由流水重建。
-        db.execute(rows[0].sql, rows[0].params)
+        _retry_fact(db, rows[0])
     else:
         for row in rows:
             write_batch(db, [row])
+
+
+def _retry_fact(db: Database, row: AuditRow) -> None:
+    if row.rollup is None:
+        db.execute(row.sql, row.params)
+        return
+
+    # 失效与补写必须一起提交，防止并发重建漏掉这条事实。缺表或缺行都表示卷未建。
+    for invalidate in (
+        "UPDATE usage_rollup_meta SET built = 0 WHERE id = 1 AND built = 1",
+        "DELETE FROM usage_rollup_meta WHERE id = 1 AND built = 1",
+    ):
+        with db.transaction() as retry:
+            if not retry.live:
+                return
+            if db.query(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'usage_rollup_meta'"
+            ) and not db.execute(invalidate):
+                continue
+            # 只有失效语句失败才换用删除标记，事实写入或提交失败不重放。
+            db.execute(row.sql, row.params)
+            return
 
 
 class AuditWriter:

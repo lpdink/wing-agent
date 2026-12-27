@@ -627,6 +627,78 @@ class TestWriteTransaction:
             )
         ]
 
+    @pytest.mark.parametrize("block_update", [False, True])
+    def test_failed_projection_invalidates_built_rollup(
+        self, block_update: bool
+    ) -> None:
+        db = get_database()
+        at = local_time(TODAY, 9)
+        seed_llm_call("s1", at, prompt=10)
+        assert ensure_usage_rollup()
+        assert db.execute(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON usage_rollup "
+            "BEGIN SELECT RAISE(ABORT, 'projection unavailable'); END"
+        )
+        if block_update:
+            assert db.execute(
+                "CREATE TRIGGER fail_update BEFORE UPDATE ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(ROLLBACK, 'cannot update marker'); END"
+            )
+
+        seed_llm_call("s1", at, prompt=20)
+        assert [
+            r[0]
+            for r in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
+        ] == [10, 20]
+        assert _built() != 1
+        assert not ensure_usage_rollup()
+        assert db.execute("DROP TRIGGER fail_projection")
+        assert ensure_usage_rollup()
+        assert _built() == 1
+        assert [
+            tuple(r)
+            for r in db.query("SELECT llm_calls, prompt_tokens FROM usage_rollup")
+        ] == [(2, 30)]
+
+    def test_failed_fact_retry_rolls_back_invalidation(self) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        assert db.execute(
+            "CREATE TRIGGER fail_fact BEFORE INSERT ON audit_llm_call "
+            "BEGIN SELECT RAISE(ROLLBACK, 'fact unavailable'); END"
+        )
+        seed_llm_call("s1", local_time(TODAY, 9))
+        assert _built() == 1
+        assert db.query("SELECT * FROM audit_llm_call") == []
+
+    def test_unprojected_retry_leaves_built_rollup_alone(self) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        attempts = iter([1, 2])
+        assert db._conn is not None
+        db._conn.create_function("attempt", 0, lambda: next(attempts))
+        assert db.execute(
+            "CREATE TRIGGER fail_once BEFORE INSERT ON audit_user_message "
+            "WHEN attempt() = 1 BEGIN SELECT RAISE(ROLLBACK, 'retry'); END"
+        )
+        AuditRecorder(db).record_user_message(
+            "s1",
+            created_at=local_time(TODAY, 9),
+            origin_session_id=None,
+            sender="user",
+            tool_call_id="ask",
+        )
+        assert db.query("SELECT tool_call_id FROM audit_user_message")[0][0] == "ask"
+        assert _built() == 1
+        assert _dump() == []
+
+    def test_missing_projection_tables_still_allow_audit_facts(self) -> None:
+        db = get_database()
+        assert db.execute("DROP TABLE usage_rollup")
+        assert db.execute("DROP TABLE usage_rollup_meta")
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=10)
+        assert db.query("SELECT prompt_tokens FROM audit_llm_call")[0][0] == 10
+
     def test_a_broken_rollup_never_costs_the_audit_row(self) -> None:
         """卷表缺失（投影坏了）→ 审计行**照样落**（回退成只写审计行），卷格没有。
 
