@@ -749,7 +749,7 @@ impl GatewayClient {
         let bytes = Self::send_checked(request).await?.bytes().await?;
         let snapshot: SettingsGetResponse = serde_json::from_slice(&bytes)?;
         let raw: RawSettingsDocument<'_> = serde_json::from_slice(&bytes)?;
-        check_settings_numbers(raw.values, &snapshot.values)?;
+        check_settings_numbers(raw.values, &snapshot.values, &mut Vec::new())?;
         Ok(snapshot)
     }
 
@@ -1089,6 +1089,7 @@ struct RawSettingsDocument<'a> {
 fn check_settings_numbers(
     raw: &serde_json::value::RawValue,
     parsed: &serde_json::Value,
+    path: &mut Vec<String>,
 ) -> Result<(), serde_json::Error> {
     use serde_json::{Value, value::RawValue};
 
@@ -1097,13 +1098,22 @@ fn check_settings_numbers(
             let fields: std::collections::HashMap<String, &RawValue> =
                 serde_json::from_str(raw.get())?;
             for (key, value) in values {
-                check_settings_numbers(fields[key], value)?;
+                let Some(field) = fields.get(key) else {
+                    return Err(serde::de::Error::custom(
+                        "settings snapshot field is missing",
+                    ));
+                };
+                path.push(key.clone());
+                check_settings_numbers(field, value, path)?;
+                path.pop();
             }
         }
         Value::Array(values) => {
             let items: Vec<&RawValue> = serde_json::from_str(raw.get())?;
-            for (item, value) in items.into_iter().zip(values) {
-                check_settings_numbers(item, value)?;
+            for (index, (item, value)) in items.into_iter().zip(values).enumerate() {
+                path.push(index.to_string());
+                check_settings_numbers(item, value, path)?;
+                path.pop();
             }
         }
         Value::Number(number) if number.is_f64() => {
@@ -1111,10 +1121,16 @@ fn check_settings_numbers(
             let integer = !text.contains(['.', 'e', 'E']);
             let wide_integer =
                 integer && text.parse::<i64>().is_err() && text.parse::<u64>().is_err();
+            // serde_json without float_roundtrip can round a decimal differently from f64::from_str.
             if wide_integer || text.parse::<f64>().ok() != number.as_f64() {
-                return Err(serde::de::Error::custom(
-                    "a number in the settings snapshot cannot be represented exactly",
-                ));
+                let segments: Vec<_> = path
+                    .iter()
+                    .map(|key| key.replace('~', "~0").replace('/', "~1"))
+                    .collect();
+                let pointer = format!("/{}", segments.join("/"));
+                return Err(serde::de::Error::custom(format_args!(
+                    "a number in the settings snapshot cannot be represented exactly at {pointer:?}. Check this field before saving"
+                )));
             }
         }
         _ => {}

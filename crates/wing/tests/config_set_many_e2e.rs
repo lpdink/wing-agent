@@ -322,7 +322,6 @@ async fn rejects_invalid_batches_without_a_save() {
     let invalid = [
         ("agents[3].model", "x"),
         ("providers[0].models[3].id", "x"),
-        ("config.agents[00].model", "x"),
         ("images.max_bytes", "bad-int"),
         ("agents[0]", "{}"),
         ("providers[0].name", "synth"),
@@ -341,6 +340,30 @@ async fn rejects_invalid_batches_without_a_save() {
         assert!(stderr.contains("第 2 项"), "{stderr}");
         gateway.assert_requests(READS);
     }
+}
+
+#[tokio::test]
+async fn rejects_duplicate_paths_after_normalizing_root_and_index() {
+    let gateway = Gateway::start("duplicate-paths", fixture(Reply::Disconnect)).await;
+    let (code, stdout, stderr) = gateway
+        .run(
+            &[
+                "--set",
+                "agents[0].model",
+                "new",
+                "--set",
+                "config.agents[00].model",
+                "other",
+            ],
+            true,
+        )
+        .await;
+    assert_eq!((code, stdout.as_str()), (4, ""), "{stderr}");
+    assert!(
+        stderr.contains("第 2 项 `agents[0].model`") && stderr.contains("与第 1 项重复"),
+        "{stderr}"
+    );
+    gateway.assert_requests(READS);
 }
 
 #[tokio::test]
@@ -454,6 +477,7 @@ async fn refuses_a_snapshot_that_would_lose_an_unselected_number() {
     assert_eq!((code, stdout.as_str()), (1, ""), "{stderr}");
     assert!(
         stderr.contains("cannot be represented exactly")
+            && stderr.contains("/providers/0/extra_body/wide/0")
             && !stderr.contains("18446744073709551617"),
         "{stderr}"
     );
