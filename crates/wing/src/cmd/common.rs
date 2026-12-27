@@ -116,14 +116,7 @@ pub fn render_table(
 /// Checks the health endpoint first and starts the gateway if needed.
 pub async fn ensure_gateway() -> Result<(String, u16)> {
     let config = super::backend_config::read_backend_gateway_config();
-    let http_base = format!("http://{}:{}", config.host, config.port);
-    let already_running = match GatewayApiClient::new(&http_base, None) {
-        Ok(client) => matches!(client.health().await, Ok(h) if h.service == "wing-gateway"),
-        Err(_) => false,
-    };
-    if !already_running {
-        super::start::start_gateway(&config.host, config.port).await?;
-    }
+    super::start::auto_start_gateway(&config.host, config.port).await?;
     Ok((config.host, config.port))
 }
 

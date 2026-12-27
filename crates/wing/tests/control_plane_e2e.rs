@@ -1697,6 +1697,13 @@ mod gateway_lifecycle {
                 .unwrap()
         }
 
+        async fn invoke_with_start_budget(&self, args: &[&str]) -> Output {
+            // Allow scheduler slack on top of the five-second launch budget.
+            tokio::time::timeout(Duration::from_millis(6500), self.invoke(args, false))
+                .await
+                .expect("gateway startup exceeded its shared deadline")
+        }
+
         async fn healthy(&self) -> bool {
             wing_api_client::GatewayClient::new(format!("http://127.0.0.1:{}", self.port), None)
                 .unwrap()
@@ -1741,6 +1748,9 @@ mod gateway_lifecycle {
                 return;
             }
             assert!(head.starts_with("GET /api/health "), "{head}");
+            if pid_file.with_file_name("stall-health").exists() {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
             send_json(
                 &mut stream,
                 r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#,
@@ -1832,6 +1842,147 @@ mod gateway_lifecycle {
         let reply = daemon.invoke(&["stop"], false).await;
         assert!(reply.status.success(), "{reply:?}");
         assert_eq!(reply.stdout, b"Gateway stopped\n");
+    }
+
+    #[tokio::test]
+    async fn start_retries_only_temporary_instance_lock_failures() {
+        let daemon = DaemonFixture::new("daemon-lock");
+        let launcher = daemon.home.join("gateway-fixture");
+        let original = std::fs::read_to_string(&launcher).unwrap();
+        let attempts = daemon.home.join("attempts");
+        for exit in [2, 75] {
+            std::fs::write(
+                &launcher,
+                format!(
+                    r#"#!/bin/sh
+if [ ! -f "$WING_HOME/attempts" ]; then
+    echo busy > "$WING_HOME/attempts"
+    exit {exit}
+fi
+{original}"#
+                ),
+            )
+            .unwrap();
+            let reply = daemon.invoke(&["start"], false).await;
+            assert_eq!(reply.status.success(), exit == 75, "{reply:?}");
+            std::fs::remove_file(&attempts).unwrap();
+        }
+        assert!(daemon.healthy().await);
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
+    async fn concurrent_gateway_is_reused_without_claiming_a_failed_pid() {
+        let daemon = DaemonFixture::new("daemon-handoff");
+        let attempts = daemon.home.join("attempts");
+        std::fs::write(
+            daemon.home.join("gateway-fixture"),
+            "#!/bin/sh\necho busy >> \"$WING_HOME/attempts\"\nexit 75\n",
+        )
+        .unwrap();
+        let winner = async {
+            while !attempts.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", daemon.port))
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream, &mut Vec::new()).await.unwrap();
+            send_json(
+                &mut stream,
+                r#"{"service":"wing-gateway","status":"ok","version":"winner","uptime":1}"#,
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, result) = tokio::join!(
+            daemon.invoke(&["start"], false),
+            tokio::time::timeout(RUN_TIMEOUT, winner)
+        );
+        result.expect("winner never received a health request");
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(reply.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("already running") && !stderr.contains("PID"),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(attempts).unwrap(), "busy\n");
+    }
+
+    #[tokio::test]
+    async fn health_response_cannot_outlive_the_startup_budget() {
+        let daemon = DaemonFixture::new("daemon-stalled-health");
+        std::fs::write(daemon.home.join("stall-health"), []).unwrap();
+        let reply = daemon.invoke_with_start_budget(&["start"]).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not yet reachable after 5s"));
+        // The fixture's Drop kills the unresponsive daemon.
+    }
+
+    #[tokio::test]
+    async fn retry_and_autostart_readiness_share_one_budget() {
+        let daemon = DaemonFixture::new("daemon-retry-budget");
+        let launcher = daemon.home.join("gateway-fixture");
+        let original = std::fs::read_to_string(&launcher).unwrap();
+        std::fs::write(
+            launcher,
+            format!(
+                r#"#!/bin/sh
+if [ ! -f "$WING_HOME/stall-health" ]; then
+    touch "$WING_HOME/stall-health"
+    sleep 2
+    exit 75
+fi
+{original}"#
+            ),
+        )
+        .unwrap();
+        let reply = daemon.invoke_with_start_budget(&["tools", "--json"]).await;
+        assert!(
+            !reply.status.success() && reply.stdout.is_empty(),
+            "{reply:?}"
+        );
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("PID {}", daemon.pid())),
+            "{stderr}"
+        );
+        assert!(stderr.contains("not yet reachable after 5s"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn autostart_times_out_before_spawning_on_an_unresponsive_endpoint() {
+        let daemon = DaemonFixture::new("daemon-stalled-discovery");
+        let _listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", daemon.port))
+            .await
+            .unwrap();
+        let reply = daemon.invoke_with_start_budget(&["ps", "--json"]).await;
+        assert!(
+            !reply.status.success() && reply.stdout.is_empty(),
+            "{reply:?}"
+        );
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(stderr.contains("timed out after 5s"), "{stderr}");
+        assert!(!daemon.home.join("gateway.pid").exists());
+    }
+
+    #[tokio::test]
+    async fn persistent_instance_lock_fails_after_bounded_retries() {
+        let daemon = DaemonFixture::new("daemon-busy");
+        std::fs::write(
+            daemon.home.join("gateway-fixture"),
+            "#!/bin/sh\necho busy >> \"$WING_HOME/attempts\"\nexit 75\n",
+        )
+        .unwrap();
+        let reply = daemon
+            .invoke_with_start_budget(&["restart", "--json"])
+            .await;
+        assert!(!reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("75"));
+        let attempts = std::fs::read_to_string(daemon.home.join("attempts")).unwrap();
+        assert!((2..=7).contains(&attempts.lines().count()), "{attempts}");
+        assert!(!daemon.healthy().await);
     }
 
     #[tokio::test]

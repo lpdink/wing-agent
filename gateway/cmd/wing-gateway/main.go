@@ -137,13 +137,18 @@ func identity() (string, string) {
 			currentVersion = info.Main.Version
 		}
 		if currentCommit == "" {
-			for _, setting := range info.Settings {
-				if setting.Key == "vcs.revision" {
-					currentCommit = setting.Value[:min(8, len(setting.Value))]
-					break
-				}
-			}
+			currentCommit = vcsCommit(info.Settings)
 		}
 	}
 	return currentVersion, currentCommit
+}
+
+// Match the CLI, Python gateway and make build-go when no commit was injected.
+func vcsCommit(settings []debug.BuildSetting) string {
+	for _, setting := range settings {
+		if setting.Key == "vcs.revision" {
+			return setting.Value[:min(7, len(setting.Value))]
+		}
+	}
+	return ""
 }
