@@ -122,10 +122,11 @@ async def test_partial_dream_keeps_other_notes_and_reviews_the_failed_window(
     await session.watch.expect(
         "notice", where={"level": "info", "message": "记忆整理已保存 1 条。"}, within=10
     )
-    assert (
-        "最后约 12 次助手回复"
-        in probe.requests_for(MODEL)[-1].context().all_messages[-1].content
-    )
+    retry = probe.requests_for(MODEL)[-1].context().all_messages
+    assert "最后约 12 次助手回复" in retry[-1].content
+    assert [m.content for m in retry[:-1] if m.role == "assistant"] == [
+        f"answer {i}" for i in range(12)
+    ]
     async with asyncio.timeout(5):
         while (metrics := await scrape_metrics(http)).value(
             "wing_dream_finished_total", outcome="saved"

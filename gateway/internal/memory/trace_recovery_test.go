@@ -39,6 +39,13 @@ func traceIndex(t *testing.T, s *Store, root string, coverage func(string, float
 	return must(t, idx, err)
 }
 
+func closeTraceIndex(t *testing.T, idx *Indexer) {
+	t.Helper()
+	if err := idx.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func advanceTrace(t *testing.T, idx *Indexer, steps int) {
 	t.Helper()
 	for range steps {
@@ -55,14 +62,26 @@ func TestPendingSegmentsSurviveRestartAndVerifyTheUnsavedTail(t *testing.T) {
 	raw, err := json.Marshal(map[string]string{"role": "user", "uuid": "message", "content": body})
 	original := string(must(t, raw, err)) + "\n"
 	replaceHistory(t, root, "source", original)
-	idx := traceIndex(t, s, root, nil)
-	advanceTrace(t, idx, 1)
 	query := Browse{Sources: []string{Trace}, MessageUUID: new("message"), Limit: new(int64(100))}
-	first := memoryPage(t, s, query)
-	if len(first.Items) == 0 || len(first.Items) >= 34 || !slices.Contains(first.Warnings, LaggingWarning) {
-		t.Fatalf("partial page: %d %v", len(first.Items), first.Warnings)
-	}
-	if err := errors.Join(idx.Close(), s.Close()); err != nil {
+	published := func() map[int64]int64 {
+		idx := traceIndex(t, s, root, nil)
+		defer closeTraceIndex(t, idx)
+		advanceTrace(t, idx, 1)
+		first := memoryPage(t, s, query)
+		if len(first.Items) == 0 || len(first.Items) >= 34 || !slices.Contains(first.Warnings, LaggingWarning) {
+			t.Fatalf("partial page: %d %v", len(first.Items), first.Warnings)
+		}
+		ids := make(map[int64]int64, len(first.Items))
+		for _, h := range first.Items {
+			d, err := s.Get(t.Context(), h.ID)
+			if err != nil || d.Segment == nil || ids[*d.Segment] != 0 {
+				t.Fatalf("initial segment for ID %d: %+v %v", h.ID, d, err)
+			}
+			ids[*d.Segment] = h.ID
+		}
+		return ids
+	}()
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	cold := New(s.path, nil)
@@ -86,13 +105,19 @@ func TestPendingSegmentsSurviveRestartAndVerifyTheUnsavedTail(t *testing.T) {
 		if err != nil || d.Segment == nil || *d.Segment < 1 || *d.Segment > 34 {
 			t.Fatalf("detail: %+v %v", d, err)
 		}
+		if id, ok := published[*d.Segment]; ok {
+			if h.ID != id {
+				t.Fatalf("segment %d changed ID from %d to %d", *d.Segment, id, h.ID)
+			}
+			delete(published, *d.Segment)
+		}
 		_, segments[*d.Segment-1], _ = strings.Cut(d.Content, "\n")
 	}
 	if strings.Join(segments, "") != body {
 		t.Fatal("replayed segments lost or duplicated content")
 	}
-	if d, err := cold.Get(t.Context(), first.Items[0].ID); err != nil || !strings.Contains(d.Content, "--checkpoint") {
-		t.Fatalf("original segment ID lost: %v", err)
+	if len(published) != 0 {
+		t.Fatalf("published segments missing after replay: %v", published)
 	}
 }
 
@@ -275,38 +300,56 @@ func TestOversizedToolGroupRetriesAfterReplacement(t *testing.T) {
 
 func TestOfflineResetAfterTraceConflictIsAtomic(t *testing.T) {
 	ctx, root, s := t.Context(), t.TempDir(), newTestStore(t)
-	idx := traceIndex(t, s, root, nil)
-
 	const prior = `{"role":"user","uuid":"one","content":"--original"}` + "\n"
 	const tentative = `{"role":"user","uuid":"two","content":"--tentative"}` + "\n"
 	const conflict = `{"role":"user","uuid":"one","content":"--conflict"}` + "\n"
-	replaceHistory(t, root, "source", prior)
-	advanceTrace(t, idx, 2)
-	before := memoryPage(t, s, Browse{})
-	if len(before.Items) != 1 {
-		t.Fatalf("prior: %+v", before)
-	}
-	replaceHistory(t, root, "source", prior+tentative+conflict)
-	advanceTrace(t, idx, 1)
-	if p := memoryPage(t, s, Browse{}); len(p.Items) != 0 || !slices.Contains(p.Warnings, pausedWarning) {
-		t.Fatalf("conflict: %+v", p)
-	}
-	if _, err := s.Get(ctx, before.Items[0].ID); err == nil || !strings.Contains(err.Error(), pausedWarning) {
-		t.Fatalf("hidden detail: %v", err)
-	}
-	if err := idx.Close(); err != nil {
+	originalID := func() int64 {
+		idx := traceIndex(t, s, root, nil)
+		defer closeTraceIndex(t, idx)
+		replaceHistory(t, root, "source", prior)
+		advanceTrace(t, idx, 2)
+		before := memoryPage(t, s, Browse{})
+		if len(before.Items) != 1 {
+			t.Fatalf("prior: %+v", before)
+		}
+		replaceHistory(t, root, "source", prior+tentative+conflict)
+		advanceTrace(t, idx, 1)
+		if p := memoryPage(t, s, Browse{}); len(p.Items) != 0 || !slices.Contains(p.Warnings, pausedWarning) {
+			t.Fatalf("conflict: %+v", p)
+		}
+		if _, err := s.Get(ctx, before.Items[0].ID); err == nil || !strings.Contains(err.Error(), pausedWarning) {
+			t.Fatalf("hidden detail: %v", err)
+		}
+		return before.Items[0].ID
+	}()
+	db := s.pools.Load().writer
+	stages, err := searchStages("--original")
+	if err != nil {
 		t.Fatal(err)
 	}
-	db := s.pools.Load().writer
-	memorySQL(t, db, `CREATE TRIGGER reject_reset BEFORE DELETE ON memory_documents
-        WHEN OLD.source='trace' BEGIN SELECT RAISE(ABORT,'injected'); END`)
-	if err := s.ResetTrace(ctx, root, "source"); !errors.Is(err, errUnavailable) {
-		t.Fatalf("reset: %v", err)
+	for _, target := range []string{
+		"memory_documents WHEN OLD.source='trace'",
+		`trace_cursors WHEN OLD.session_id='source' AND NOT EXISTS (
+            SELECT 1 FROM memory_documents WHERE session_id=OLD.session_id)`,
+	} {
+		memorySQL(t, db, `CREATE TRIGGER reject_reset BEFORE DELETE ON `+target+`
+            BEGIN SELECT RAISE(ABORT,'injected'); END`)
+		if err := s.ResetTrace(ctx, root, "source"); !errors.Is(err, errUnavailable) {
+			t.Fatalf("reset at %s: %v", target, err)
+		}
+		if p := memoryPage(t, s, Browse{}); len(p.Items) != 0 || !slices.Contains(p.Warnings, pausedWarning) {
+			t.Fatalf("failed reset unpaused the source: %+v", p)
+		}
+		// Paused rows are hidden by the public API even if the rollback succeeded.
+		var content string
+		err = db.QueryRowContext(ctx, `SELECT d.content FROM memory_documents AS d
+        JOIN memory_fts ON memory_fts.rowid = d.id WHERE d.id = ? AND memory_fts MATCH ?`,
+			originalID, stages[0].expression).Scan(&content)
+		if err != nil || content != "User\n--original" {
+			t.Fatalf("reset at %s lost document or posting for ID %d: %q %v", target, originalID, content, err)
+		}
+		memorySQL(t, db, `DROP TRIGGER reject_reset`)
 	}
-	if p := memoryPage(t, s, Browse{}); len(p.Items) != 0 || !slices.Contains(p.Warnings, pausedWarning) {
-		t.Fatalf("failed reset unpaused the source: %+v", p)
-	}
-	memorySQL(t, db, `DROP TRIGGER reject_reset`)
 	if err := s.ResetTrace(ctx, root, "source"); err != nil {
 		t.Fatal(err)
 	}
@@ -315,10 +358,10 @@ func TestOfflineResetAfterTraceConflictIsAtomic(t *testing.T) {
 	defer rebuilt.Close()
 	advanceTrace(t, rebuilt, 2)
 	p := memoryPage(t, s, Browse{})
-	if len(p.Items) != 1 || len(p.Warnings) != 0 || p.Items[0].ID == before.Items[0].ID || !strings.Contains(p.Items[0].Summary, "--conflict") {
+	if len(p.Items) != 1 || len(p.Warnings) != 0 || p.Items[0].ID == originalID || !strings.Contains(p.Items[0].Summary, "--conflict") {
 		t.Fatalf("rebuilt: %+v", p)
 	}
-	if _, err := s.Get(ctx, before.Items[0].ID); !errors.Is(err, errNotFound) {
+	if _, err := s.Get(ctx, originalID); !errors.Is(err, errNotFound) {
 		t.Fatalf("old ID: %v", err)
 	}
 }
