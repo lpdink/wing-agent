@@ -201,6 +201,8 @@ jobs:
       unit_result: ${{ steps.go_unit.outcome }}
       gate_result: ${{ steps.go_patch.outcome }}
       merge_base: ${{ steps.go_revisions.outputs.merge_base }}
+      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
+      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -228,9 +230,11 @@ jobs:
         run: make check-go
 
       - name: Go patch coverage selftest
-        run: |
-          python3 scripts/ci/patch_coverage.py --selftest-go
-          python3 scripts/ci/patch_coverage_go_report_test.py
+        run: python3 scripts/ci/patch_coverage.py --selftest-go
+
+      - name: Go unit coverage report selftest
+        if: github.event_name == 'pull_request' && github.base_ref == 'develop-v2'
+        run: python3 scripts/ci/patch_coverage_go_report_test.py
 
       - name: Go unit tests with coverage
         id: go_unit
@@ -269,24 +273,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: go-benchmark-${{ steps.go_bench.outputs.sha }}
+          overwrite: true
           path: |
             target/go/bench-go.txt
             target/go/bench-go-meta.txt
           if-no-files-found: error
           retention-days: 30
-
-      - name: Resolve Go coverage merge-base
-        id: go_revisions
-        if: always() && !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'develop-v2'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          # Tests and gate use the event's merge commit. The fork point uses the two PR parents.
-          merge_base=$(python3 scripts/ci/patch_coverage_go_unit.py resolve \
-            --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --current-sha "$GITHUB_SHA")
-          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
 
       - name: Patch coverage gate (Go)
         id: go_patch
@@ -304,29 +296,46 @@ jobs:
           fi
           make patch-cov-go
 
-      # 保持独立于 coverage-report 下载的 coverage-*，便于核对失败的门禁。
+      # 原始 profile 单独归档，便于核对失败的门禁。
       - name: Upload Go coverage profile
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: go-coverage
+          overwrite: true
           path: target/go/coverage-go.out
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Go patch coverage
+        id: upload_go_patch
         if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: go-patch
+          overwrite: true
           path: target/go/patch-go.json
           if-no-files-found: error
           retention-days: 14
 
+      - name: Resolve Go coverage merge-base
+        id: go_revisions
+        if: always() && !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'develop-v2'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Tests and gate use the event's merge commit. The fork point uses the two PR parents.
+          merge_base=$(python3 scripts/ci/patch_coverage_go_unit.py resolve \
+            --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --current-sha "$GITHUB_SHA")
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
       - name: Measure Go unit totals against the merge-base
         id: go_unit_totals
         if: >-
-          always() && !cancelled() && steps.go_revisions.outcome == 'success' &&
+          always() && !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'develop-v2' &&
           steps.go_unit.outcome == 'success'
         continue-on-error: true
         env:
@@ -336,11 +345,13 @@ jobs:
             --merge-base "$MERGE_BASE" --out-json coverage-go-unit.json
 
       - name: Upload Go unit totals
+        id: upload_go_totals
         if: always() && !cancelled() && steps.go_unit_totals.outcome == 'success'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: coverage-go-unit
+          overwrite: true
           path: coverage-go-unit.json
           if-no-files-found: warn
           retention-days: 14
@@ -407,22 +418,37 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - name: Download coverage data
+      - name: Download Python coverage data
+        if: github.base_ref == 'develop'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-python
+          path: coverage
+          merge-multiple: true
+
+      - name: Download Rust coverage data
         continue-on-error: ${{ github.base_ref == 'develop-v2' }}
         uses: actions/download-artifact@v4
         with:
-          pattern: coverage-*
+          pattern: coverage-rust
           path: coverage
           merge-multiple: true
 
       - name: Download Go patch coverage
-        if: github.base_ref == 'develop-v2'
+        if: github.base_ref == 'develop-v2' && needs.go-check.outputs.patch_artifact_id != ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: go-patch
-          path: coverage
-          merge-multiple: true
+          artifact-ids: ${{ needs.go-check.outputs.patch_artifact_id }}
+          path: coverage/go-patch
+
+      - name: Download Go unit totals
+        if: github.base_ref == 'develop-v2' && needs.go-check.outputs.totals_artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.go-check.outputs.totals_artifact_id }}
+          path: coverage/go-unit
 
       - name: Compose the comment body
         env:
@@ -440,7 +466,7 @@ jobs:
           set -euo pipefail
           args=()
           if [[ "$BASE_REF" == develop-v2 ]]; then
-            args+=(--go-json coverage/coverage-go-unit.json --patch-go coverage/patch-go.json
+            args+=(--go-json coverage/go-unit/coverage-go-unit.json --patch-go coverage/go-patch/patch-go.json
               --go-result "$GO_RESULT" --go-unit-result "$GO_UNIT_RESULT" --go-gate-result "$GO_GATE_RESULT"
               --merge-base "$GO_MERGE_BASE" --current-sha "$GITHUB_SHA"
               --pr-head-sha "$PR_HEAD_SHA" --base-sha "$BASE_SHA")

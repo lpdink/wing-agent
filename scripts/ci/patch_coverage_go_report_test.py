@@ -41,7 +41,12 @@ class ReportTest(unittest.TestCase):
         }
 
     def report(
-        self, target: str, *, unit_result: str = "success", gate_result: str = "failure"
+        self,
+        target: str,
+        *,
+        unit_result: str = "success",
+        gate_result: str = "failure",
+        merge_base: str = "fork",
     ) -> str:
         for name, data in (
             ("go", self.go),
@@ -83,7 +88,7 @@ class ReportTest(unittest.TestCase):
                     "--out-md",
                     str(output),
                     "--merge-base",
-                    "fork",
+                    merge_base,
                     "--current-sha",
                     "merge",
                     "--pr-head-sha",
@@ -146,6 +151,15 @@ class ReportTest(unittest.TestCase):
         self.assertIn("| — | 13 / 20（65.00%） | — |", current)
         self.assertIn("基线测试未通过", current)
 
+    def test_unresolved_merge_base_preserves_patch_and_current_total(self) -> None:
+        self.go.update(
+            merge_base="", baseline={"error": "无法解析本轮 PR 的 merge-base"}
+        )
+        current = self.report("develop-v2", merge_base="")
+        self.assertIn("50.0% | 1 / 2 | ≥ 90.0% | ❌", current)
+        self.assertIn("| — | 13 / 20（65.00%） | — |", current)
+        self.assertIn("无法解析本轮 PR 的 merge-base", current)
+
     def test_mismatched_artifact_shas_are_rejected(self) -> None:
         self.go["current_sha"] = "other"
         self.gate["merge_base"] = "other"
@@ -205,6 +219,18 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(report["current"], numbers)
         self.assertEqual(report["baseline"], {**numbers, "reused": True})
         totals.assert_called_once()
+
+    def test_unresolved_merge_base_skips_baseline_test(self) -> None:
+        numbers = {"total": 100, "covered": 60}
+        with (
+            patch("patch_coverage_go_unit._totals", return_value=numbers),
+            patch("patch_coverage_go_unit._baseline") as baseline,
+        ):
+            report = measure(self.root, self.root / "profile", "")
+        baseline.assert_not_called()
+        self.assertEqual(report["current"], numbers)
+        self.assertEqual(report["merge_base"], "")
+        self.assertIn("无法解析本轮 PR 的 merge-base", report["baseline"]["error"])
 
     def test_failing_baseline_has_no_totals(self) -> None:
         (self.root / "gateway/go.mod").write_text(

@@ -353,7 +353,7 @@ def _go_totals(go: GoUnitReport) -> tuple[list[str], list[str]]:
         if isinstance(current, dict) and current.get("error"):
             error = escape(str(current["error"]).split("\n", 1)[0][:400])
             notes[-1] += f" <code>{error}</code>"
-    if baseline_pct is None and data:
+    if baseline_pct is None and data and go.merge_base:
         reason = baseline.get("error") if isinstance(baseline, dict) else None
         notes.append(
             f"- **Go**：{escape(str(reason or '基线覆盖率不可用，见 Go Check 日志'))}。"
