@@ -244,11 +244,23 @@ fn cleared_draft_cannot_reuse_old_compression_even_when_image_number_matches() {
         }
         press(&mut app, KeyCode::Esc);
         assert!(app.input.text().is_empty());
-        app.input.set_text("look");
-        let new_png = png(10);
+        paste_local(&mut app, png(10));
+        assert_eq!(queued_numbers(&app), [1]);
+        let abandoned = app.pending_clipboard_images()[0].target;
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.input.text().is_empty());
+        app.input.insert_str("look");
+        let new_png = png(11);
         paste_local(&mut app, new_png.clone());
+        assert_eq!(queued_numbers(&app), [1]);
         assert!(app.drain_intents().is_empty());
         assert!(app.toast.is_none());
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.drain_intents().is_empty());
+        let waiting = app.toast.as_ref().unwrap().message.clone();
+        assert!(waiting.contains("delete the chip"));
 
         let result = if old_succeeds {
             Ok(compress_image(&bytes, &options).unwrap())
@@ -258,10 +270,12 @@ fn cleared_draft_cannot_reuse_old_compression_even_when_image_number_matches() {
         let draft = app.input.text().to_string();
         complete(&mut app, old, result);
         assert_eq!(app.input.text(), draft);
-        assert!(app.toast.is_none());
+        assert_eq!(app.toast.as_ref().unwrap().message, waiting);
         let (new, bytes, options) = take_compression(&mut app);
-        assert_eq!(old.number, new.number);
-        assert_ne!(old.epoch, new.epoch);
+        assert_eq!(new.number, old.number);
+        assert_eq!(new.number, abandoned.number);
+        assert_ne!(new.epoch, old.epoch);
+        assert_ne!(new.epoch, abandoned.epoch);
         assert_eq!(bytes, new_png);
         let image = compress_image(&bytes, &options).unwrap();
         let expected = vec![image.bytes.clone()];
