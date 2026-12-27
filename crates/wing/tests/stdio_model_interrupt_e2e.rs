@@ -1,4 +1,7 @@
 //! Real resident stdio process against a gated, loopback-only gateway.
+//!
+//! The fixture owns the split response body and update/interrupt gates. It uses the common
+//! process launcher and HTTP/WS helpers, with a cancel-safe stdout reader for gated assertions.
 
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -44,7 +47,7 @@ enum Request {
 enum Turn {
     Start,
     Interrupted,
-    Finish,
+    Finish(oneshot::Sender<bool>),
 }
 
 struct Gateway {
@@ -174,14 +177,19 @@ async fn serve_ws(stream: TcpStream, head: &str, gateway: &Gateway) {
                 active = false;
                 vec![json!({"type":"interrupted","dropped_request_ids":[]})]
             }
-            Turn::Finish if active => {
-                active = false;
-                vec![
-                    json!({"type":"turn_result","uuid":"r-1","subtype":"success","is_error":false,"num_turns":1,"result":"done"}),
-                    json!({"type":"done"}),
-                ]
+            Turn::Finish(settled) => {
+                settled.send(active).unwrap();
+                if active {
+                    active = false;
+                    vec![
+                        json!({"type":"turn_result","uuid":"r-1","subtype":"success","is_error":false,"num_turns":1,"result":"done"}),
+                        json!({"type":"done"}),
+                    ]
+                } else {
+                    vec![]
+                }
             }
-            Turn::Interrupted | Turn::Finish => vec![],
+            Turn::Interrupted => vec![],
         };
         for mut event in events {
             event["session_id"] = json!(SESSION);
@@ -245,7 +253,9 @@ impl Fixture {
         fixture
             .read_until(STARTUP, "assistant", |f| f["type"] == "assistant")
             .await;
-        assert!(matches!(fixture.request().await, Request::Send(text) if text == "first"));
+        assert!(
+            matches!(fixture.request("first user message").await, Request::Send(text) if text == "first")
+        );
         fixture
     }
 
@@ -258,10 +268,19 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn request(&mut self) -> Request {
+    async fn request(&mut self, what: &str) -> Request {
         timeout(GATE, self.requests.recv())
             .await
-            .expect("gateway did not receive the expected request while model response was held")
+            .unwrap_or_else(|_| panic!("gateway did not receive {what}"))
+            .expect("gateway observation channel closed")
+    }
+
+    async fn attempt_natural_finish(&self) -> bool {
+        let (settled, result) = oneshot::channel();
+        self.turns.send(Turn::Finish(settled)).unwrap();
+        timeout(GATE, result)
+            .await
+            .expect("gateway did not process natural completion")
             .unwrap()
     }
 
@@ -271,7 +290,7 @@ impl Fixture {
             json!({"subtype": "set_model", "model": MODEL}),
         ))
         .await;
-        let Request::Update(release) = self.request().await else {
+        let Request::Update(release) = self.request("model update").await else {
             panic!("expected model update");
         };
         release
@@ -305,7 +324,11 @@ impl Fixture {
     }
 
     async fn observed_interrupt(&mut self, has_event: bool) {
-        assert!(matches!(self.request().await, Request::Interrupt));
+        assert!(matches!(
+            self.request("interrupt while update response was held")
+                .await,
+            Request::Interrupt
+        ));
         self.read_until(GATE, "interrupt acknowledgement", |f| response_to(f, "i"))
             .await;
         assert_eq!(self.response("i")["subtype"], "success");
@@ -429,24 +452,18 @@ async fn interrupt_completes_before_update_error() {
 }
 
 #[tokio::test]
-async fn interrupt_beats_natural_completion() {
+async fn interrupted_turn_cannot_complete_naturally_before_update_releases() {
     let mut f = Fixture::start("natural", UpdateReply::Success, false).await;
-    let natural_turn = f.turns.clone();
-    let natural = async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        natural_turn.send(Turn::Finish).unwrap();
-    };
-    let interrupt = async {
-        let release = f.start_switch().await;
-        f.interrupt().await;
-        f.observed_interrupt(true).await;
-        release.send(()).unwrap();
-        f.read_until(GATE, "model response", |frame| response_to(frame, "m"))
-            .await;
-    };
-    tokio::join!(natural, interrupt);
-
+    let release = f.start_switch().await;
+    f.interrupt().await;
+    f.observed_interrupt(true).await;
+    assert!(
+        !f.attempt_natural_finish().await,
+        "interrupted turn was still active"
+    );
+    release.send(()).unwrap();
     f.finish().await;
+
     f.assert_result("aborted_streaming");
     assert_eq!(f.response("m")["subtype"], "success");
 }
@@ -460,14 +477,15 @@ async fn next_turn_still_completes_after_interrupt_and_model_responses() {
     release.send(()).unwrap();
     f.read_until(GATE, "model response", |frame| response_to(frame, "m"))
         .await;
-    f.turns.send(Turn::Finish).unwrap();
     f.write(user("second")).await;
-    assert!(matches!(f.request().await, Request::Send(text) if text == "second"));
+    assert!(
+        matches!(f.request("second user message").await, Request::Send(text) if text == "second")
+    );
     f.read_until(GATE, "second assistant", |frame| {
         frame["type"] == "assistant"
     })
     .await;
-    f.turns.send(Turn::Finish).unwrap();
+    assert!(f.attempt_natural_finish().await);
     f.finish().await;
 
     let results: Vec<_> = f.frames.iter().filter(|frame| is_result(frame)).collect();
@@ -526,7 +544,10 @@ async fn continuous_keep_alives_do_not_extend_the_update_deadline() {
     drop(held);
     f.stdin = Some(stdin);
     f.interrupt().await;
-    assert!(matches!(f.request().await, Request::Interrupt));
+    assert!(matches!(
+        f.request("interrupt after model timeout").await,
+        Request::Interrupt
+    ));
     f.finish().await;
     assert_eq!(f.response("i")["subtype"], "success");
     f.assert_result("aborted_streaming");
@@ -542,7 +563,7 @@ async fn slow_interrupt_acknowledges_at_its_deadline_without_a_terminal_event() 
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert!(!f.frames.iter().any(is_result), "{:?}", f.frames);
     release.send(()).unwrap();
-    f.turns.send(Turn::Finish).unwrap();
+    assert!(f.attempt_natural_finish().await);
     f.finish().await;
 
     let results: Vec<_> = f.frames.iter().filter(|frame| is_result(frame)).collect();

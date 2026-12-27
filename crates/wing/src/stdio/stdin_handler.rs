@@ -359,7 +359,7 @@ pub struct StdinPumpContext {
     pub delivery: MessageDelivery,
 }
 
-/// pump 对 stdin `user` 消息的投递策略。
+/// 驱动侧传给 stdin pump 的模式。它决定 `user` 投递与控制请求的并发边界。
 ///
 /// 驱动侧按模式选一种（`crate::stdio::message_delivery`）：
 /// - 常驻多轮：每条消息都要转发 → [`MessageDelivery::All`]；
@@ -369,12 +369,18 @@ pub struct StdinPumpContext {
 ///   （[`MessageDelivery::Ignore`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageDelivery {
-    /// 全部投递（常驻多轮）。
+    /// 常驻多轮。全部投递，并允许模型切换与相邻异 ID 中断并行。
     All,
     /// 只投递首条（一次性流程里的 prompt）。
     FirstOnly,
     /// 一条都不投递（一次性流程且 prompt 已由 CLI 参数给出）。
     Ignore,
+}
+
+impl MessageDelivery {
+    fn pairs_interrupts(self) -> bool {
+        self == Self::All
+    }
 }
 
 /// 常驻 stdin pump 的把手（turn 驱动侧持有）。
@@ -509,12 +515,10 @@ async fn pump_loop(
         let Some(mut message) = parse_stdin_line(&line) else {
             continue;
         };
-        while let (MessageDelivery::All, StdinMessage::ControlRequest(req)) =
-            (ctx.delivery, &message)
+        while let StdinMessage::ControlRequest(req) = &message
+            && req.subtype() == "set_model"
+            && ctx.delivery.pairs_interrupts()
         {
-            if req.subtype() != "set_model" {
-                break;
-            }
             match switch_with_lookahead(req, ctx, &mut lines).await {
                 SwitchLookahead::Complete => continue 'pump,
                 SwitchLookahead::Buffered(next) => message = next,
@@ -590,6 +594,7 @@ async fn pump_loop(
     Ok(())
 }
 
+/// 按输入行的既有规则分类。空行与非 JSON 行可跳过。
 fn parse_stdin_line(line: &str) -> Option<StdinMessage> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -605,13 +610,15 @@ fn parse_stdin_line(line: &str) -> Option<StdinMessage> {
 }
 
 enum SwitchLookahead {
+    /// 在途控制已完成，可以继续读取。
     Complete,
+    /// 切换完成，从暂存帧继续分派。
     Buffered(StdinMessage),
+    /// 切换完成，行接收端已排空并关闭。
     Closed,
 }
 
-/// While a resident model switch is pending, consider only the next actionable frame.
-/// After pairing one interrupt, finish both controls before consuming any more input.
+/// 常驻切换期间只观察下一条有效输入。若与中断配对，两条控制均完成后才继续读取。
 async fn switch_with_lookahead(
     req: &ControlRequest,
     ctx: &StdinPumpContext,
