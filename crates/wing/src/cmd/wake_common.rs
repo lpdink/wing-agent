@@ -72,6 +72,7 @@ fn create_error(request: &WakeCreateRequest, error: ApiClientError) -> anyhow::E
     // A lost receipt may follow a write. Response details can echo the
     // prompt, so unknown outcomes use only the status or error category.
     let reason = match &error {
+        // Treat timeouts as inconclusive even if the transport also marks them as connect errors.
         ApiClientError::Transport(error) if error.is_timeout() => "request timed out".into(),
         ApiClientError::Transport(transport)
             if transport.is_builder() || transport.is_connect() =>

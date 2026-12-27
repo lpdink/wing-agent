@@ -2,7 +2,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -12,7 +11,10 @@ use tokio::net::TcpStream;
 #[path = "common/e2e.rs"]
 mod e2e;
 
-use e2e::{read_request, request_target, send_json_with_status, start_fake_gateway, wing_command};
+use e2e::{
+    RUN_TIMEOUT, read_request, request_target, send_json_with_status, start_fake_gateway,
+    wing_command,
+};
 
 const PROMPT: &str = "SYNTH-MARK";
 const TARGET: &str = "target-synth";
@@ -205,12 +207,12 @@ async fn run(args: &[&str], home: &Path) -> (i32, String, String) {
     if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile_file);
     }
-    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+    let output = tokio::time::timeout(RUN_TIMEOUT, command.output())
         .await
-        .expect("isolated CLI hung")
+        .unwrap_or_else(|_| panic!("`wing {args:?}` did not exit in {}s", RUN_TIMEOUT.as_secs()))
         .unwrap();
     (
-        output.status.code().unwrap(),
+        output.status.code().unwrap_or(-1),
         String::from_utf8(output.stdout).unwrap(),
         String::from_utf8(output.stderr).unwrap(),
     )
