@@ -138,8 +138,21 @@ impl PopupState {
             });
         }
         if let Some(popup) = &self.branch {
+            let selected = match &self.active {
+                ActivePopup::SubCommand {
+                    command: name,
+                    filter,
+                    ..
+                } if !from_input && name == command.name() && filter == args => {
+                    self.active.selected_name().map(str::to_owned)
+                }
+                _ => None,
+            };
             self.active
                 .show_branch_candidates(command.name(), args, popup.load.display());
+            if let Some(selected) = selected {
+                self.active.reselect(&selected);
+            }
         }
         request
     }

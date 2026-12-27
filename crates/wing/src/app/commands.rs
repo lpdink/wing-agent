@@ -551,17 +551,10 @@ impl App {
     }
 
     fn update_popup_inner(&mut self, from_input: bool) {
-        // The modal model panel owns keyboard input — no popup while open.
-        if self.model_panel.is_some() {
-            return;
-        }
-
-        // Streaming guard: defer *refreshes* while the agent is busy.
-        // 面板身份必须在更新**之前**读：进入（上一次不在面板里）才是边沿。
-        let was_session_panel = self.popup.active.session_panel_command().is_some();
         let text = self.input.text();
         if let Some((command, args)) = parse_slash_input(&text)
             && let Some(command) = BranchCommand::parse(command)
+            && (!from_input || self.model_panel.is_none())
         {
             let session = self.branch_session().map(str::to_owned);
             if let Some((session_id, open_id)) = self
@@ -573,8 +566,18 @@ impl App {
                     open_id,
                 });
             }
+            // A background result may change the meaning of Enter. Draw it before taking another key.
+            self.input_dirty |= !from_input;
             return;
         }
+        // The modal model panel owns keyboard input.
+        if self.model_panel.is_some() {
+            return;
+        }
+
+        // Streaming guard: defer *refreshes* while the agent is busy.
+        // 面板身份必须在更新**之前**读：进入（上一次不在面板里）才是边沿。
+        let was_session_panel = self.popup.active.session_panel_command().is_some();
         // 订阅的失败状态投影进缓存：等待首帧的会话占位据此给「加载中 / 更新失败」。
         self.popup.cache.sessions_sync_failed = self.session_sidebar.watch_failing();
         self.popup.cache.sessions_offline = !self.connected;
