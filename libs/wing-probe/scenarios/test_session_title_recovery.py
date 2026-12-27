@@ -1,9 +1,12 @@
 """标题写入失败后，后续打标不能把失败的标题带到磁盘。"""
 
+from contextlib import ExitStack
+from pathlib import Path
+
 import pytest
 from _session_helpers import evict
 
-from wing_probe import DriverHttp, DriverHttpError, Probe
+from wing_probe import DriverHttpError, Probe
 
 MODEL = "probe/session-title-recovery"
 
@@ -12,30 +15,39 @@ MODEL = "probe/session-title-recovery"
 @pytest.mark.asyncio
 async def test_failed_rename_preserves_title_across_tag_and_resume(
     probe: Probe,
+    tmp_path: Path,
 ) -> None:
     http = probe.driver_required.http
     session = await probe.session(model=MODEL)
     sid = session.session_id
     await http.update_session(sid, title="original")
 
-    # 让原子替换撞上目录。单独连接承接 500，避免复用已被网关关闭的连接。
     metadata = session.session_dir / "metadata.json"
-    saved = metadata.rename(metadata.with_suffix(".saved"))
-    metadata.mkdir()
-    try:
-        async with DriverHttp(probe.env.gateway_url) as writer:
-            with pytest.raises(DriverHttpError) as error:
-                await writer.update_session(sid, title="new")
-        assert error.value.status == 500, error.value
-    finally:
-        metadata.rmdir()
-        saved.rename(metadata)
+    obstacle = tmp_path / "obstacle"
+    with ExitStack() as restore:
+        # 让原子替换撞上目录。先登记恢复操作，退出时将障碍目录移交给 tmp_path 清理。
+        saved = metadata.rename(tmp_path / "metadata.saved")
+        restore.callback(saved.rename, metadata)
+        metadata.mkdir()
+        restore.callback(metadata.rename, obstacle)
 
+        # Python 网关的未处理异常会在 500 响应后断开连接，禁止连接池复用这条连接。
+        with pytest.raises(DriverHttpError) as error:
+            await http.request(
+                "POST",
+                "/api/session/update",
+                body={"session_id": sid, "title": "new"},
+                headers={"Connection": "close"},
+            )
+        assert error.value.status == 500, error.value
+
+    assert not list(obstacle.iterdir())
     live = (await session.get())["name"]
     result = await http.request(
         "POST", "/api/session/tag", body={"session_id": sid, "add": ["kept"]}
     )
     assert result["added"] == ["kept"]
+    assert (await session.get())["name"] == "original"
     disk = session.history.metadata()
     assert disk is not None and disk["tags"] == ["kept"]
     assert (live, disk["session_name"]) == ("original", "original")

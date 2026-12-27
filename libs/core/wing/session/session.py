@@ -1046,13 +1046,18 @@ class Session:
     def _save_metadata(
         self, *, list_changed: bool = True, title: str | None = None
     ) -> None:
-        """将当前 metadata 模型保存到 store（摘除后跳过）。"""
+        """保存元数据。title 为 None 时保留原标题，否则先保存候选副本再更新内存。
+
+        创建钩子中仅暂存标题，初始化结束时统一保存。摘除后仅更新本对象。
+        这两种情况下都不在此处通知列表。
+        """
         if self._detached:
             log.warning(
                 f"Session {self._session_id}: metadata write skipped (detached)"
             )
-        # 创建 hook 可调用常规 setter。初始化结束时通过一次写入提交其结果。
-        persist = not self._detached and not self._initializing_metadata
+            persist = False
+        else:
+            persist = not self._initializing_metadata
         if persist:
             metadata = self._metadata
             if title is not None:
@@ -1070,6 +1075,9 @@ class Session:
 
     def set_title(self, title: str) -> None:
         """设置并保存 session 标题。
+
+        保存失败时保留原标题。列表通知在提交后执行，回调异常会传给调用方，
+        此时更新请求可能报错，但已写入并发布的标题不会回滚。
 
         Raises:
             ValueError: 标题不可编码为 UTF-8（落盘就会炸，且失败路径不留半份记录）
