@@ -85,6 +85,28 @@ fn assert_no_send(runner: &Runner, gateway: &FakeGateway) {
     assert!(gateway.frames().is_empty());
 }
 
+async fn assert_no_fetch(runner: &mut Runner, intent: AppIntent) {
+    let (tx, mut rx) = mpsc::channel(1);
+    execute_intent(
+        &mut runner.app,
+        &mut runner.transport,
+        &mut runner.endpoint,
+        &mut runner.writer,
+        intent,
+        &tx,
+        &mut runner.sends,
+    )
+    .await;
+    drop(tx);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the intent must not leave a background fetch running")
+            .is_none(),
+        "the intent must not produce a fetch receipt"
+    );
+}
+
 #[tokio::test]
 async fn stale_compaction_receipts_keep_the_current_image_draft_local() {
     for target in [TARGET, ORIGINAL] {
@@ -109,12 +131,13 @@ async fn stale_compaction_receipts_keep_the_current_image_draft_local() {
             runner.enter("/compact current-success").await;
             let current = wait_for_receipt(&mut runner.rx).await;
             assert_eq!(toast(&runner), "Compacting context…");
-            apply(&mut runner, old_receipt);
-            assert_eq!(toast(&runner), "Compacting context…");
-
             runner.app.input.set_text("draft77");
             let picture = image(0x77, 12);
             runner.app.input.insert_image(picture.clone());
+            apply(&mut runner, old_receipt);
+            assert_eq!(toast(&runner), "Compacting context…");
+            assert_eq!(runner.app.input.text(), "draft77[Image #1 8×8 12B]");
+
             runner.app.handle_key(key(KeyCode::Enter));
             assert!(runner.app.drain_intents().is_empty());
             assert_no_send(&runner, &gateway);
@@ -208,8 +231,13 @@ async fn current_compaction_failures_release_the_guard_and_are_visible() {
         }
         runner.command(&format!("/compact {instruction}")).await;
         assert!(runner.app.compaction.is_some());
+        runner.app.input.set_text("draft77");
+        runner.app.input.insert_image(image(0x77, 12));
+        runner.app.handle_key(key(KeyCode::Enter));
+        assert!(runner.app.drain_intents().is_empty());
         runner.receive().await;
         assert!(runner.app.compaction.is_none());
+        assert_eq!(runner.app.input.text(), "draft77[Image #1 8×8 12B]");
         assert_eq!(runner.app.toast.as_ref().unwrap().kind, ToastKind::Error);
         assert!(runner.redraw().await.contains(expected));
         assert_no_send(&runner, &gateway);
@@ -241,7 +269,7 @@ async fn resetting_to_draft_invalidates_queued_work_and_in_flight_receipts() {
     assert!(runner.app.try_frontend_command("/compact never-dispatched"));
     let queued = runner.app.drain_intents().pop().unwrap();
     runner.app.reset_to_draft();
-    runner.execute(queued).await;
+    assert_no_fetch(&mut runner, queued).await;
     assert!(compact_requests(&gateway).is_empty());
     assert!(runner.app.compaction.is_none());
 
@@ -264,7 +292,8 @@ async fn a_snapshot_wait_that_starts_after_queueing_prevents_dispatch() {
     let mut runner = Runner::connect(&gateway, test_app()).await;
     assert!(runner.app.try_frontend_command("/compact never-dispatched"));
     runner.app.await_session_snapshot(ORIGINAL.into());
-    runner.flush().await;
+    let queued = runner.app.drain_intents().pop().unwrap();
+    assert_no_fetch(&mut runner, queued).await;
     assert_eq!(toast(&runner), "Waiting for session sync");
     assert!(runner.app.compaction.is_none());
     assert!(compact_requests(&gateway).is_empty());

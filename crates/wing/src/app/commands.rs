@@ -1132,9 +1132,7 @@ const COMPACT_TOAST_PREFIX: &str = "Compacting context";
 
 /// `/compact [instruction]` — compact the context, with an optional focus.
 ///
-/// 手动压缩是会话级**独占**操作（后端在非 idle 时 409 拒绝），所以这里先做三层
-/// 本地判据：turn 在飞（含等用户回答 ask）/ 还有没被接受的消息 / 已经有一次压缩
-/// 在飞。拒绝时给原因，不静默吞掉命令。
+/// 会话快照同步后才可手动压缩。会话忙碌、有未确认消息或已有压缩时，显示拒绝原因。
 fn compact_session(app: &mut App, text: &str) -> bool {
     if app.pending_session_snapshot.is_some() {
         app.show_snapshot_wait();
