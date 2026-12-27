@@ -17,7 +17,7 @@
 //! 正文（`app::mouse` 路由）：上滚钉住**顶行**（流式追加不漂移），滚回底边恢复 tail-follow。
 //! **只有滚轮 / 触摸板这一条入口**：键盘不滚卡片（`PageUp` / `PageDown` 归聊天），也没有
 //! 滚动条可拖 —— 所以标题提示点名的是手势本身（`wheel`），不写一句键盘做不到的话。
-//! 标题恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）。
+//! 标题优先显示失败或取消状态，宽度足够时提示 `Esc close`（见 `app::modal` 的阶梯）。
 //!
 //! 状态与渲染同住一个类型（同 `ui::cells` 的惯例）：[`AsideCard`] 是卡片的样子与当前相，
 //! 状态机（认领事件 / 转相 / 清空）在 `app::aside`。
@@ -56,7 +56,13 @@ pub enum Phase {
     /// 拿到权威全文（`aside_done` 或 HTTP 200）。
     Done,
     /// 失败可见（上游错误 / 空响应 / 被 interrupt 取消）。
-    Failed,
+    Failed(FailureKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Error,
+    Cancelled,
 }
 
 /// 一张侧答案卡片：问题 / 答案 / 相 / 注脚 / 思考预览 / 滚动锚点。
@@ -138,13 +144,13 @@ impl AsideCard {
     ///
     /// **终局单调**：`Done` 是终态，迟到的失败（`aside_done` 先到、HTTP 往返随后
     /// 超时 / 409）不得把用户正在读的答案换成错误——丢的不是状态，是内容。
-    pub fn fail(&mut self, message: impl Into<String>) {
+    pub fn fail(&mut self, kind: FailureKind, message: impl Into<String>) {
         if self.phase == Phase::Done {
             return;
         }
         self.answer = message.into();
         self.note.clear();
-        self.phase = Phase::Failed;
+        self.phase = Phase::Failed(kind);
     }
 
     /// 正文顶行的钉住位置（`None` = tail-follow）—— [`render`] 读它画窗口、滚轮读它算步长。
@@ -198,7 +204,7 @@ impl AsideCard {
         let mut lines = self.question_lines(width, palette);
         match self.phase {
             // 失败文案是给用户读的一句话（不是 markdown）——整段 error 色。
-            Phase::Failed => {
+            Phase::Failed(_) => {
                 lines.push(Line::default());
                 for row in wrap_plain_text(&self.answer, width as usize) {
                     lines.push(Line::from(Span::styled(
@@ -353,6 +359,7 @@ pub fn render(
     area: Rect,
     lines: &[Line<'static>],
     scroll_top: Option<usize>,
+    phase: Phase,
     palette: &ThemePalette,
 ) {
     if !fits(area.width) || area.height == 0 {
@@ -362,11 +369,11 @@ pub fn render(
     let visible = visible_rows(area.height);
     let start = first_row(lines.len(), area.height, scroll_top);
 
-    // 标题行（上边框）：`╭─ BTW ─ Esc close ─…─╮`（正文滚得动时多一段 `wheel`）。
+    let scrollable = max_start(lines.len(), area.height) > 0;
     buf.set_line(
         area.x,
         area.y,
-        &title_row(area.width, max_start(lines.len(), area.height) > 0, palette),
+        &title_row(area.width, scrollable, phase, palette),
         area.width,
     );
 
@@ -389,30 +396,47 @@ pub fn render(
 /// 提示恒为 `Esc close`（有卡片就先关卡，见 `app::modal` 的阶梯）；`scrollable`
 /// （正文滚得动）时多带一段 `wheel` —— 点名真实手势：卡片只认滚轮 / 触摸板，键盘
 /// 不滚卡片（见模块注记）。
-fn title_row(width: u16, scrollable: bool, palette: &ThemePalette) -> Line<'static> {
+fn title_row(width: u16, scrollable: bool, phase: Phase, palette: &ThemePalette) -> Line<'static> {
     let ink = Style::default().fg(palette.tool_result);
     let hint = Style::default().fg(palette.dim);
     let brand = Style::default().fg(palette.accent);
-    let mut spans = vec![
-        Span::styled("╭", ink),
-        Span::styled("─", ink),
-        Span::styled(" BTW ", brand),
-    ];
-    // `─` + 提示 + `╭─` + ` BTW ` + 右角：窄卡片放不下时整块丢掉，只留 ` BTW `。
+    let status = match phase {
+        Phase::Running | Phase::Done => None,
+        Phase::Failed(FailureKind::Error) => Some("Failed"),
+        Phase::Failed(FailureKind::Cancelled) => Some("Cancelled"),
+    };
+    let width = width as usize;
+    const BRAND: &str = " BTW ";
+    // 两个边角、品牌前的横线、品牌、状态前的分隔线和状态两侧的空格。
+    let show_brand = status.is_none_or(|label| width >= 2 + 1 + BRAND.len() + 3 + label.len());
+    let mut spans = vec![Span::styled("╭", ink)];
+    if show_brand {
+        spans.push(Span::styled("─", ink));
+        spans.push(Span::styled(BRAND, brand));
+    }
+    if let Some(label) = status {
+        let danger = Style::default().fg(palette.danger);
+        if show_brand {
+            spans.push(Span::styled("─", ink));
+            spans.push(Span::styled(format!(" {label} "), danger));
+        } else {
+            spans.push(Span::styled(label, danger));
+        }
+    }
     let hint_text = if scrollable {
         " Esc close · wheel "
     } else {
         " Esc close "
     };
-    const FIXED: usize = 2 + 5 + 1; // `╭─` + ` BTW ` + 右角
-    // 提示的宽度按**显示列**算（`·` 两字节一列），与下面 `Span::width` 的填充
-    // 算术同一个口径。
-    if (width as usize) >= FIXED + 1 + unicode_width::UnicodeWidthStr::width(hint_text) {
+    let mut used = spans.iter().map(Span::width).sum::<usize>() + 1; // + 右角
+    let hint_span = Span::styled(hint_text, hint);
+    let hint_width = 1 + hint_span.width();
+    if width >= used + hint_width {
         spans.push(Span::styled("─", ink));
-        spans.push(Span::styled(hint_text, hint));
+        spans.push(hint_span);
+        used += hint_width;
     }
-    let used: usize = spans.iter().map(Span::width).sum::<usize>() + 1; // + 右角
-    let fill = (width as usize).saturating_sub(used);
+    let fill = width.saturating_sub(used);
     spans.push(Span::styled("─".repeat(fill), ink));
     spans.push(Span::styled("╮", ink));
     Line::from(spans)
@@ -476,7 +500,7 @@ mod tests {
 
     #[test]
     fn the_title_row_states_the_brand_and_the_escape() {
-        let row = text_of(&title_row(60, false, &palette()));
+        let row = text_of(&title_row(60, false, Phase::Running, &palette()));
         assert!(row.starts_with("╭─ BTW ─ Esc close "), "{row}");
         assert!(row.ends_with('╮'), "{row}");
         assert_eq!(unicode_width_of(&row), 60, "the border fills its width");
@@ -489,11 +513,11 @@ mod tests {
     /// （阶梯在 `app::modal`），`Esc interrupt` 这一档不存在。
     #[test]
     fn the_hint_names_the_wheel_only_when_the_body_overflows() {
-        let overflowing = text_of(&title_row(60, true, &palette()));
+        let overflowing = text_of(&title_row(60, true, Phase::Running, &palette()));
         assert!(overflowing.contains(" Esc close · wheel "), "{overflowing}");
         assert_eq!(unicode_width_of(&overflowing), 60);
 
-        let fitting = text_of(&title_row(60, false, &palette()));
+        let fitting = text_of(&title_row(60, false, Phase::Running, &palette()));
         assert!(fitting.contains(" Esc close "), "{fitting}");
         assert!(!fitting.contains("wheel"), "{fitting}");
         assert!(!fitting.contains("interrupt"), "{fitting}");
@@ -504,7 +528,7 @@ mod tests {
         // 12 列：`╭─ BTW ─╮` 放得下，提示放不下 —— 提示整块消失，不留半截
         // （带 `wheel` 的那一份更长，同样整块丢）。
         for scrollable in [false, true] {
-            let row = text_of(&title_row(12, scrollable, &palette()));
+            let row = text_of(&title_row(12, scrollable, Phase::Running, &palette()));
             assert!(row.starts_with("╭─ BTW "), "{row}");
             assert!(!row.contains("Esc"), "{row}");
             assert!(!row.contains("wheel"), "{row}");
@@ -525,6 +549,7 @@ mod tests {
             area,
             &card.lines(content_width(area.width), &palette()),
             None,
+            card.phase,
             &palette(),
         );
         // 一个格子都没写（早退）。
@@ -637,7 +662,7 @@ mod tests {
     #[test]
     fn a_failed_card_shows_its_message_in_the_error_ink() {
         let mut card = AsideCard::new("req-1", "why?");
-        card.fail("Aside failed: model returned no text");
+        card.fail(FailureKind::Error, "Aside failed: model returned no text");
         let palette = palette();
         let lines = card.lines(content_width(40), &palette);
         let failure = lines
@@ -658,7 +683,10 @@ mod tests {
         let note = card.note.clone();
         assert_eq!(card.phase, Phase::Done);
 
-        card.fail("Aside failed: HTTP request failed: timed out");
+        card.fail(
+            FailureKind::Error,
+            "Aside failed: HTTP request failed: timed out",
+        );
 
         assert_eq!(card.phase, Phase::Done, "Done 是终态");
         assert_eq!(card.answer, "the lockfile drifted");
@@ -702,7 +730,7 @@ mod tests {
         let width = content_width(area.width);
         let lines = card.lines(width, &palette());
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &lines, None, &palette());
+        render(&mut buf, area, &lines, None, card.phase, &palette());
 
         // 上边框 + 左右竖边；最后一行没有下边框（与输入卡相连）。
         let row = |y: u16| -> String {
@@ -917,7 +945,7 @@ mod tests {
 
         // 钉在第 2 行：卡片正文三行画的就是 lines[2..5]。
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &lines, Some(2), &palette);
+        render(&mut buf, area, &lines, Some(2), Phase::Running, &palette);
         let drawn: Vec<String> = (1..4)
             .map(|y| {
                 (0..area.width)
@@ -942,7 +970,14 @@ mod tests {
 
         // 越界的锚点夹到底边：画的是尾部（与 tail-follow 一致）。
         let mut buf = Buffer::empty(area);
-        render(&mut buf, area, &lines, Some(lines.len() + 99), &palette);
+        render(
+            &mut buf,
+            area,
+            &lines,
+            Some(lines.len() + 99),
+            Phase::Running,
+            &palette,
+        );
         let last: String = (0..area.width)
             .map(|x| buf[(x, 3)].symbol().to_owned())
             .collect();
@@ -963,7 +998,7 @@ mod tests {
         let lines = card.lines(content_width(area.width), &palette);
         let mut buf = Buffer::empty(area);
         // 会在越界时 panic（缓冲区只有这一行）。
-        render(&mut buf, area, &lines, Some(3), &palette);
+        render(&mut buf, area, &lines, Some(3), Phase::Running, &palette);
         let title: String = (0..area.width)
             .map(|x| buf[(x, 0)].symbol().to_owned())
             .collect();
@@ -984,7 +1019,7 @@ mod tests {
             let lines: Vec<Line<'static>> =
                 (0..count).map(|n| Line::from(format!("row {n}"))).collect();
             let mut buf = Buffer::empty(area);
-            render(&mut buf, area, &lines, None, &palette);
+            render(&mut buf, area, &lines, None, Phase::Running, &palette);
             (0..area.width)
                 .map(|x| buf[(x, 0)].symbol().to_owned())
                 .collect()

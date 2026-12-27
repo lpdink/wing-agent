@@ -984,6 +984,7 @@ impl App {
                     card_area,
                     lines,
                     card.scroll_top(),
+                    card.phase,
                     &palette,
                 );
                 // 「记了 = 画了」：带高 ≥ 1 且宽度过了 `fits`（`aside_h` 只在卡片可绘时

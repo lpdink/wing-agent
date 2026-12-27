@@ -9,7 +9,7 @@ use crate::app::*;
 use crate::protocol::AsideDeltaKind;
 use crate::protocol::EventMeta;
 use crate::protocol::WingEvent;
-use crate::ui::aside_card::Phase;
+use crate::ui::aside_card::{FailureKind, Phase};
 use crate::ui::chat_view::ChatCell;
 use crate::ui::input_area::SubmitPayload;
 use crossterm::event::KeyCode;
@@ -418,7 +418,7 @@ fn test_aside_failed_shows_the_message() {
         meta: meta(&request_id),
     });
     let card = app.aside_card().unwrap();
-    assert_eq!(card.phase, Phase::Failed);
+    assert_eq!(card.phase, Phase::Failed(FailureKind::Error));
     assert_eq!(card.answer, "Aside failed: model returned no text");
     assert!(!app.aside_running(), "失败的卡片不再拦下一次 /btw");
 }
@@ -499,7 +499,7 @@ fn test_the_http_failure_receipt_fails_the_card() {
         },
     });
     let card = app.aside_card().unwrap();
-    assert_eq!(card.phase, Phase::Failed);
+    assert_eq!(card.phase, Phase::Failed(FailureKind::Cancelled));
     assert_eq!(card.answer, "Aside cancelled: interrupted");
 }
 
@@ -525,7 +525,7 @@ fn test_late_deltas_leave_http_receipts_intact_until_aside_done() {
                         request_id: request_id.clone(),
                         message: timeout.into(),
                     },
-                    Phase::Failed,
+                    Phase::Failed(FailureKind::Error),
                     timeout,
                 )
             } else {
@@ -1552,4 +1552,205 @@ fn test_a_shorter_answer_reclamps_the_pinned_anchor() {
     );
     let text = frame_text(terminal.backend().buffer());
     assert!(text.contains("short"), "新正文画出来了:\n{text}");
+}
+
+fn aside_failure(app: &mut App, request_id: &str, message: &str) {
+    app.handle_fetch_result(crate::app::intent::FetchResult {
+        session_id: "test-session".into(),
+        payload: crate::app::intent::FetchPayload::AsideFailed {
+            request_id: request_id.into(),
+            message: message.into(),
+        },
+    });
+}
+
+fn aside_failed(request_id: &str, purpose: &str, message: &str) -> WingEvent {
+    WingEvent::AsideFailed {
+        purpose: purpose.into(),
+        message: message.into(),
+        meta: meta(request_id),
+    }
+}
+
+#[test]
+fn pinned_aside_frames_show_the_latest_failure_without_moving_either_window() {
+    let question = "Q01\nQ02\nQ03\nQ04\nQ05\nQ06\nQ07\nQ08\nQ09\nQ10";
+    for http_first in [false, true] {
+        let mut app = app_with_aside(question);
+        app.chat.push(ChatCell::UserMessage(tall_chat().into()));
+        let request_id = aside_id(&app);
+        let mut terminal = test_terminal(80, 24);
+        draw(&mut app, &mut terminal);
+        let rect = app.geometry.aside().unwrap().rect;
+        let at = (rect.x + 2, rect.y + 2);
+        let chat_position = app.chat.scroll_position();
+        assert!(chat_position > 0);
+        for _ in 0..2 {
+            assert_eq!(
+                app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)),
+                MouseOutcome::Immediate
+            );
+        }
+        draw(&mut app, &mut terminal);
+        let buf = terminal.backend().buffer();
+        let body: Vec<_> = (rect.y + 1..rect.bottom())
+            .map(|y| row_text(buf, y))
+            .collect();
+        assert_eq!(body.len(), 7);
+        assert_eq!(painted(&body[0]), "Q: Q01");
+        assert_eq!(painted(&body[6]), "Q07");
+        assert!(!row_text(buf, rect.y).contains("Failed"));
+        assert!(!row_text(buf, rect.y).contains("Cancelled"));
+
+        for http in [http_first, !http_first] {
+            let (status, reason) = if http {
+                aside_failure(&mut app, &request_id, "Aside cancelled: aside interrupted");
+                ("Cancelled", "Aside cancelled: interrupted")
+            } else {
+                app.handle_event(aside_failed(&request_id, "btw", "model returned no text"));
+                ("Failed", "Aside failed: model returned no text")
+            };
+            draw(&mut app, &mut terminal);
+            let buf = terminal.backend().buffer();
+            let title = row_text(buf, rect.y);
+            assert!(
+                title.contains(&format!("BTW ─ {status} ─ Esc close · wheel")),
+                "{title}"
+            );
+            assert_eq!(app.geometry.aside().unwrap().rect, rect);
+            assert_eq!(app.aside_card().unwrap().scroll_top(), Some(0));
+            assert_eq!(app.chat.scroll_position(), chat_position);
+            for (y, expected) in (rect.y + 1..rect.bottom()).zip(&body) {
+                assert_eq!(row_text(buf, y), *expected);
+            }
+            assert_eq!(app.aside_card().unwrap().answer, reason);
+        }
+
+        for _ in 0..2 {
+            app.handle_mouse(mouse_at(MouseEventKind::ScrollDown, at));
+        }
+        draw(&mut app, &mut terminal);
+        assert_eq!(app.aside_card().unwrap().scroll_top(), None);
+        assert_eq!(app.chat.scroll_position(), chat_position);
+        let buf = terminal.backend().buffer();
+        assert_eq!(
+            painted(&row_text(buf, rect.bottom() - 1)),
+            app.aside_card().unwrap().answer
+        );
+    }
+}
+
+#[test]
+fn aside_failure_titles_follow_card_ownership_and_success() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+
+    let mut app = app_with_aside("original question");
+    let request_id = aside_id(&app);
+    let mut terminal = test_terminal(80, 24);
+    draw(&mut app, &mut terminal);
+    let title_y = app.geometry.aside().unwrap().rect.y;
+    let waiting = row_text(terminal.backend().buffer(), title_y);
+
+    aside_failure(&mut app, "other-request", "Aside cancelled: interrupted");
+    app.handle_event(aside_failed("other-request", "btw", "interrupted"));
+    app.handle_event(aside_failed(&request_id, "dream", "interrupted"));
+    draw(&mut app, &mut terminal);
+    assert_eq!(row_text(terminal.backend().buffer(), title_y), waiting);
+
+    app.handle_event(aside_failed(&request_id, "btw", "interrupted"));
+    draw(&mut app, &mut terminal);
+    let rect = app.geometry.aside().unwrap().rect;
+    assert!(row_text(terminal.backend().buffer(), rect.y).contains("Cancelled"));
+
+    app.handle_fetch_result(FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::AsideDone {
+            request_id: request_id.clone(),
+            response: aside_response(&request_id, "authoritative answer"),
+        },
+    });
+    draw(&mut app, &mut terminal);
+    let success = frame_text(terminal.backend().buffer());
+    assert!(success.contains("authoritative answer"));
+    assert!(!success.contains("Cancelled") && !success.contains("Failed"));
+    aside_failure(&mut app, &request_id, "Aside failed: late timeout");
+    app.handle_event(aside_failed(&request_id, "btw", "interrupted"));
+    draw(&mut app, &mut terminal);
+    assert_eq!(frame_text(terminal.backend().buffer()), success);
+
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_event(aside_failed(&request_id, "btw", "interrupted"));
+    aside_failure(&mut app, &request_id, "Aside failed: late timeout");
+    draw(&mut app, &mut terminal);
+    assert!(app.geometry.aside().is_none());
+    assert!(app.try_frontend_command("/btw next question"));
+    assert_ne!(aside_id(&app), request_id);
+    app.handle_event(aside_failed(&request_id, "btw", "interrupted"));
+    aside_failure(&mut app, &request_id, "Aside failed: late timeout");
+    draw(&mut app, &mut terminal);
+    let next = frame_text(terminal.backend().buffer());
+    assert!(next.contains("Waiting for answer…") && next.contains("next question"));
+    assert!(!next.contains("Failed") && !next.contains("Cancelled"));
+}
+
+#[test]
+fn aside_status_fits_the_smallest_frame_and_long_reasons_remain_scrollable() {
+    let mut app = app_with_aside("日志检查记录 确认请求是否完成");
+    let request_id = aside_id(&app);
+    let details: Vec<_> = (1..=30).map(|n| format!("details line {n:02}")).collect();
+    let reason = details.join("\n");
+    let mut terminal = test_terminal(80, 24);
+    for (failure, status) in [("Aside failed", "Failed"), ("Aside cancelled", "Cancelled")] {
+        aside_failure(&mut app, &request_id, &format!("{failure}: {reason}"));
+        for (width, height, card_width, card_height) in [
+            (80, 24, 78, 8),
+            (14, 24, 12, 8),
+            (14, 8, 12, 1),
+            (80, 8, 78, 1),
+        ] {
+            terminal.backend_mut().resize(width, height);
+            draw(&mut app, &mut terminal);
+            let rect = app.geometry.aside().unwrap().rect;
+            assert_eq!((rect.width, rect.height), (card_width, card_height));
+            let title = row_text(terminal.backend().buffer(), rect.y);
+            let painted = title.trim();
+            assert!(
+                painted.contains(status) && painted.starts_with('╭') && painted.ends_with('╮'),
+                "{title}"
+            );
+            if card_width == 12 {
+                assert!(!title.contains("BTW") && !title.contains("Esc"), "{title}");
+            }
+            assert_eq!(title.contains("wheel"), card_width == 78 && card_height > 1);
+        }
+        terminal.backend_mut().resize(13, 24);
+        draw(&mut app, &mut terminal);
+        assert!(app.geometry.aside().is_none());
+    }
+
+    terminal.backend_mut().resize(80, 24);
+    draw(&mut app, &mut terminal);
+    let rect = app.geometry.aside().unwrap().rect;
+    let at = (rect.x + 2, rect.y + 2);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..=details.len() {
+        let buf = terminal.backend().buffer();
+        assert!(row_text(buf, rect.y).contains("Cancelled"));
+        for y in rect.y + 1..rect.bottom() {
+            seen.insert(painted(&row_text(buf, y)).to_owned());
+        }
+        if app.handle_mouse(mouse_at(MouseEventKind::ScrollUp, at)) != MouseOutcome::Immediate {
+            break;
+        }
+        draw(&mut app, &mut terminal);
+    }
+    assert_eq!(app.aside_card().unwrap().scroll_top(), Some(0));
+    assert!(
+        seen.contains("Q: 日 志 检 查 记 录  确 认 请 求 是 否 完 成"),
+        "{seen:?}"
+    );
+    assert!(seen.contains("Aside cancelled: details line 01"));
+    for detail in &details[1..] {
+        assert!(seen.contains(detail), "missing reason row: {detail}");
+    }
 }
