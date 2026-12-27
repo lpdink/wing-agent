@@ -1,9 +1,30 @@
 //! Core editing operations for InputArea.
 
 use super::InputArea;
-use super::model;
+use super::model::{self, Segment};
 
 impl InputArea {
+    /// Replace text within the first literal segment of a line using a UTF-8 byte offset.
+    pub(crate) fn replace_leading_text(
+        &mut self,
+        row: usize,
+        start_byte: usize,
+        expected: &str,
+        replacement: &str,
+    ) -> bool {
+        let Some(Segment::Text(text)) = self.lines.get_mut(row).and_then(|line| line.first_mut())
+        else {
+            return false;
+        };
+        let range = start_byte..start_byte + expected.len();
+        if text.get(range.clone()) != Some(expected) {
+            return false;
+        }
+        text.replace_range(range, replacement);
+        self.move_draft_end();
+        true
+    }
+
     /// Insert a character at the current cursor position.
     pub(crate) fn insert_char(&mut self, c: char) {
         self.clear_desired_col();

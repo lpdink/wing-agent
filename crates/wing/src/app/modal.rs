@@ -753,8 +753,38 @@ impl App {
 
     /// Handle popup navigation keys. Returns `true` if the key was consumed.
     fn handle_popup_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+
         if !self.popup.active.is_active() || !self.popup.active.has_items() {
             return false;
+        }
+        if (key.code == KeyCode::Tab || (key.code == KeyCode::Enter && key.modifiers.is_empty()))
+            && let ActivePopup::Command {
+                rows,
+                state,
+                filter,
+            } = &self.popup.active
+            && self.popup.active.should_submit()
+            && let Some(row) = rows.get(state.selected)
+            && !is_must_select_command(&row.name)
+            && frontend_command(&row.name).is_some_and(|route| route.takes_args)
+        {
+            let draft = self.input.text();
+            let leading = &draft[..draft.len() - draft.trim_start().len()];
+            let mut lines = leading.rsplit('\n');
+            let prefix = lines.next().unwrap_or_default();
+            let line = lines.count();
+            let replaced = parse_slash_input(&draft).is_some_and(|(typed, _)| {
+                typed.strip_prefix('/') == Some(filter.as_str())
+                    && self
+                        .input
+                        .replace_leading_text(line, prefix.len(), typed, &row.name)
+            });
+            self.update_popup_from_input();
+            if replaced && key.code == KeyCode::Enter {
+                self.handle_composer_key(key);
+            }
+            return true;
         }
         match key.code {
             crossterm::event::KeyCode::Up => {
