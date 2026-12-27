@@ -253,10 +253,10 @@ type ForkPlan struct {
 type HistoryDecoder struct {
 	nodes      []Node
 	readable   map[string]bool
-	byParent   map[string]rejectedCalls
-	candidates map[int]string
+	byParent   map[string]*rejectedCalls
+	candidates map[*Message]*rejectedCalls
 	fork       bool
-	flat       rejectedCalls
+	unlinked   *rejectedCalls
 }
 
 type rejectedCalls struct {
@@ -295,60 +295,64 @@ func (d *HistoryDecoder) observeAssistant(row RawRecord, readable bool) {
 		return
 	}
 	if d.byParent == nil {
-		d.byParent = make(map[string]rejectedCalls)
+		d.byParent = make(map[string]*rejectedCalls)
 	}
 	flat := rejectedCallIDs(row, "tool_calls")
-	if d.fork {
-		// Fork also handles unlinked results immediately following flat calls.
-		d.flat = rejectedCalls{ids: flat}
+	if d.fork && len(flat) > 0 {
+		// Only forks infer ownership for adjacent results without a parent.
+		// Keep the owner so a readable copy can still rescue the result.
+		d.unlinked = &rejectedCalls{owner: uuid, ids: flat}
 	}
 	if _, seen := d.byParent[uuid]; uuid != "" && !seen {
 		ids := rejectedCallIDs(row, "content_blocks")
 		maps.Copy(ids, flat)
-		d.byParent[uuid] = rejectedCalls{owner: uuid, ids: ids}
+		d.byParent[uuid] = &rejectedCalls{owner: uuid, ids: ids}
 	}
 }
 
-func (d *HistoryDecoder) decode(row RawRecord, index int) (Node, error) {
+func (d *HistoryDecoder) decode(row RawRecord) (Node, *rejectedCalls, error) {
 	node, err := DecodeNode(row)
 	role := textField(row, "role")
 	if role != string(RoleTool) && role != "event" {
-		d.flat = rejectedCalls{}
+		d.unlinked = nil
 		if role == string(RoleAssistant) {
 			d.observeAssistant(row, err == nil)
 		}
-		return node, err
+		return node, nil, err
 	}
 	group := d.byParent[textField(row, "parent_uuid")]
 	if absent(row["parent_uuid"]) {
-		group = d.flat
+		group = d.unlinked
 	}
-	if len(group.ids) > 0 {
+	if group != nil && len(group.ids) > 0 {
 		if uuid := textField(row, "uuid"); uuid != "" {
 			d.byParent[uuid] = group
 		}
 		if err == nil && role == string(RoleTool) && group.ids[node.Message.ToolCallID] {
-			if d.candidates == nil {
-				d.candidates = make(map[int]string)
-			}
-			d.candidates[index] = group.owner
+			return node, group, nil
 		}
 	}
-	return node, err
+	return node, nil, err
 }
 
 // A readable copy may follow the result. Decide only at the end of the selected prefix.
-func (d *HistoryDecoder) orphan(index int) bool {
-	owner, candidate := d.candidates[index]
-	return candidate && !d.readable[owner]
+func (d *HistoryDecoder) orphan(group *rejectedCalls) bool {
+	return group != nil && !d.readable[group.owner]
 }
 
 func (d *HistoryDecoder) Append(row RawRecord) error {
-	node, err := d.decode(row, len(d.nodes))
-	if err == nil {
-		d.nodes = append(d.nodes, node)
+	node, group, err := d.decode(row)
+	if err != nil {
+		return err
 	}
-	return err
+	if group != nil {
+		if d.candidates == nil {
+			d.candidates = make(map[*Message]*rejectedCalls)
+		}
+		d.candidates[node.Message] = group
+	}
+	d.nodes = append(d.nodes, node)
+	return nil
 }
 
 func (d *HistoryDecoder) Chain() *Chain {
@@ -356,8 +360,8 @@ func (d *HistoryDecoder) Chain() *Chain {
 		return NewChain(d.nodes)
 	}
 	kept := make([]Node, 0, len(d.nodes))
-	for i, node := range d.nodes {
-		if !d.orphan(i) {
+	for _, node := range d.nodes {
+		if !d.orphan(d.candidates[node.Message]) {
 			kept = append(kept, node)
 		}
 	}
@@ -367,11 +371,16 @@ func (d *HistoryDecoder) Chain() *Chain {
 // PlanFork consumes a readable prefix using the same callback shape as the
 // history store. A read error invalidates the whole prefix.
 func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
-	plan := ForkPlan{Records: make([]RawRecord, 0)}
+	var plan ForkPlan
 	found := target == "current"
 	var targetErr error
 	decoder := HistoryDecoder{fork: true}
-	media := make(map[int][]MediaRef)
+	type forkRecord struct {
+		row       RawRecord
+		media     []MediaRef
+		candidate *rejectedCalls
+	}
+	var pending []forkRecord
 	err := scan(func(line json.RawMessage) bool {
 		row, err := ParseRecord(line)
 		if err != nil {
@@ -387,15 +396,15 @@ func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID 
 			}
 			return false
 		}
-		index := len(plan.Records)
-		node, err := decoder.decode(row, index)
+		node, group, err := decoder.decode(row)
 		if err != nil {
 			return true
 		}
-		plan.Records = append(plan.Records, canonicalRecord(row))
-		if node.Message != nil && len(node.Message.Media) > 0 {
-			media[index] = node.Message.Media
+		entry := forkRecord{row: canonicalRecord(row), candidate: group}
+		if node.Message != nil {
+			entry.media = node.Message.Media
 		}
+		pending = append(pending, entry)
 		return true
 	})
 	if err != nil {
@@ -408,20 +417,19 @@ func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID 
 		return ForkPlan{}, fmt.Errorf("UUID %q not found in history", target)
 	}
 	seenMedia := make(map[string]bool)
-	kept := plan.Records[:0]
-	for i, row := range plan.Records {
-		if decoder.orphan(i) {
+	plan.Records = make([]RawRecord, 0, len(pending))
+	for _, entry := range pending {
+		if decoder.orphan(entry.candidate) {
 			continue
 		}
-		kept = append(kept, row)
-		for _, ref := range media[i] {
+		plan.Records = append(plan.Records, entry.row)
+		for _, ref := range entry.media {
 			if !seenMedia[ref.ID] {
 				plan.MediaIDs = append(plan.MediaIDs, ref.ID)
 				seenMedia[ref.ID] = true
 			}
 		}
 	}
-	plan.Records = kept
 	if err := remapFork(plan.Records, newID); err != nil {
 		return ForkPlan{}, err
 	}

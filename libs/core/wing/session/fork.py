@@ -79,13 +79,12 @@ def _record_draft(record: dict) -> str:
 
 
 def _readable_records(records: list[dict]) -> list[dict]:
-    """与 ``TrackedList.load`` 同判据：读不回来的记录不复制，并丢掉配对 tool。
+    """规范化前先校验，和加载一样沿父链过滤不可读助手的配对结果。
 
-    在规范化前校验，避免把旧扁平 assistant 复制成空壳。不可读助手声明的
-    工具调用随助手一起失效，配对结果按加载时的规则过滤。
+    仅分叉还会用被拒助手的 ``tool_calls`` 排除紧随其后、缺少父引用的同 ID 结果。
+    非法父引用不算缺失。选中前缀内有同 UUID 可读助手时保留结果。
     """
-    kept: list[dict] = []
-    rejected = RejectedToolCalls(fork=True)
+    rejected = RejectedToolCalls[dict](fork=True)
     for record in records:
         role = record.get("role")
         try:
@@ -111,9 +110,8 @@ def _readable_records(records: list[dict]) -> list[dict]:
                 f" {str(e).splitlines()[0]}"
             )
             continue
-        rejected.observe(record, len(kept))
-        kept.append(record)
-    return rejected.retained(kept)
+        rejected.observe(record, record)
+    return rejected.retained()
 
 
 def _remap_record_uuids(records: list[dict]) -> list[dict]:

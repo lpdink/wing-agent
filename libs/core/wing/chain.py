@@ -42,63 +42,72 @@ def _call_ids(record: dict, field: str) -> set[str]:
     }
 
 
-class RejectedToolCalls:
+class RejectedToolCalls[Item]:
     """沿父链跟踪不可读助手的调用，避免跨分支或跨轮次按 id 误删。"""
 
     def __init__(self, *, fork: bool = False) -> None:
         self._readable: set[str] = set()
         self._by_parent: dict[str, tuple[str, set[str]]] = {}
+        self._items: list[Item] = []
         self._candidates: dict[int, str] = {}
         self._fork = fork
-        self._flat: tuple[str, set[str]] | None = None
+        self._unlinked: tuple[str, set[str]] | None = None
 
-    def observe(self, record: dict, index: int | None) -> None:
-        """index 是可读记录的位置，校验失败时为 None。"""
+    def observe(self, record: dict, item: Item | None) -> None:
+        """校验失败时传 None，只传递归属信息，不保留该记录。"""
+        owner = self._owner(record, readable=item is not None)
+        if item is not None:
+            if owner is not None:
+                self._candidates[len(self._items)] = owner
+            self._items.append(item)
+
+    def _owner(self, record: dict, *, readable: bool) -> str | None:
         role = record.get("role")
         uuid = record.get("uuid")
         if role not in ("tool", "event"):
-            self._flat = None
+            self._unlinked = None
             if role != "assistant":
-                return
-            if index is not None:
+                return None
+            if readable:
                 if isinstance(uuid, str) and uuid:
                     self._readable.add(uuid)
-                return
+                return None
             flat = _call_ids(record, "tool_calls")
             if self._fork and flat:
-                # 旧扁平调用的无父链接结果只在分叉时按相邻组匹配。
-                self._flat = ("", flat)
+                # 只用被拒记录中的派生 ID 排除相邻孤儿，保留 UUID 以便可读副本纠正归属。
+                self._unlinked = (uuid if isinstance(uuid, str) else "", flat)
             if isinstance(uuid, str) and uuid and uuid not in self._by_parent:
                 self._by_parent[uuid] = (
                     uuid,
                     flat | _call_ids(record, "content_blocks"),
                 )
-            return
+            return None
 
         parent = record.get("parent_uuid")
-        group = self._by_parent.get(parent) if isinstance(parent, str) else self._flat
+        if parent is None:
+            group = self._unlinked
+        elif isinstance(parent, str):
+            group = self._by_parent.get(parent)
+        else:
+            return None
         if group is None:
-            return
+            return None
         if isinstance(uuid, str) and uuid:
             self._by_parent[uuid] = group
         owner, ids = group
         call_id = record.get("tool_call_id")
-        if (
-            role == "tool"
-            and index is not None
-            and isinstance(call_id, str)
-            and call_id in ids
-        ):
-            self._candidates[index] = owner
+        if role == "tool" and isinstance(call_id, str) and call_id in ids:
+            return owner
+        return None
 
-    def retained[Item](self, items: list[Item]) -> list[Item]:
+    def retained(self) -> list[Item]:
         # 可读副本可能晚于结果，须在选中前缀读完后再判定。
         dropped = {
             i for i, owner in self._candidates.items() if owner not in self._readable
         }
         if not dropped:
-            return items
-        return [item for i, item in enumerate(items) if i not in dropped]
+            return self._items
+        return [item for i, item in enumerate(self._items) if i not in dropped]
 
 
 class TrackedList(Generic[T]):
@@ -260,8 +269,7 @@ class TrackedList(Generic[T]):
 
         tl = cls(log)
 
-        rejected = RejectedToolCalls()
-        items: list[ChainNode] = []
+        rejected = RejectedToolCalls[ChainNode]()
         for record in log.iter_all():
             try:
                 if record.get("role") == "event":
@@ -287,10 +295,9 @@ class TrackedList(Generic[T]):
                     f" {str(e).splitlines()[0]}"
                 )
                 continue
-            rejected.observe(record, len(items))
-            items.append(item)
+            rejected.observe(record, item)
 
-        for item in rejected.retained(items):
+        for item in rejected.retained():
             # 恢复路径把事件与消息混排进同一条链（T 在此退化为 ChainNode）
             tl._update_memory(item)  # ty: ignore[invalid-argument-type]
 

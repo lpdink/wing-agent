@@ -29,13 +29,19 @@ func TestForkRejectedToolCallsStayOnTheirBranch(t *testing.T) {
 		lines = append(lines, json.RawMessage(row))
 	}
 	chain := restoreDamagedHistory(t, lines)
-	for _, uuid := range []string{"lost", "lost2"} {
+	for _, uuid := range []string{"bad", "lost", "lost2"} {
 		if _, found := chain.Find(uuid); found {
-			t.Fatalf("orphan result %q survived", uuid)
+			t.Fatalf("rejected node %q survived", uuid)
 		}
 	}
-	if chain.Tip() != "last" || len(chain.Window()) != 3 {
-		t.Fatalf("restored branch = %+v", chain.Window())
+	for _, uuid := range []string{"root", "before", "first", "event", "keep", "after", "retry", "last"} {
+		if _, found := chain.Find(uuid); !found {
+			t.Fatalf("readable node %q missing", uuid)
+		}
+	}
+	window := chain.Window()
+	if chain.Tip() != "last" || len(window) != 3 || window[0].UUID != "root" || window[1].UUID != "after" || window[2].UUID != "last" {
+		t.Fatalf("restored branch = %+v", window)
 	}
 	plan, err := PlanFork(scanRows(lines), "current", fixtureIDs("fork"))
 	if err != nil {
@@ -119,5 +125,44 @@ func TestForkLateReadableAssistant(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestForkRejectedCallsWithBrokenLinks(t *testing.T) {
+	rows := []json.RawMessage{
+		json.RawMessage(`{"role":"assistant","uuid":"bad","tool_calls":[{"id":"x"}]}`),
+		json.RawMessage(`{"role":"event","uuid":"omitted","type":"unknown","parent_uuid":"bad"}`),
+		json.RawMessage(`{"role":"tool","uuid":"lost","tool_call_id":"x","parent_uuid":"omitted"}`),
+		json.RawMessage(`{"role":"tool","uuid":"unlinked","tool_call_id":"x","parent_uuid":null}`),
+		json.RawMessage(`{"role":"tool","uuid":"invalid","tool_call_id":"x","parent_uuid":[]}`),
+		json.RawMessage(`{"role":"event","uuid":"broken","type":"done","parent_uuid":[]}`),
+		json.RawMessage(`{"role":"tool","uuid":"safe","tool_call_id":"x","parent_uuid":"broken","content":"safe"}`),
+		json.RawMessage(`{"role":"assistant","uuid":"a","tool_calls":[{"id":"x"}]}`),
+		json.RawMessage(`{"role":"tool","uuid":"keep","tool_call_id":"x","content":"keep"}`),
+		json.RawMessage(`{"role":"assistant","uuid":"a","content_blocks":[{"type":"tool_use","id":"x","name":"Read"}]}`),
+	}
+	chain := restoreDamagedHistory(t, rows)
+	for _, id := range []string{"bad", "omitted", "lost", "invalid", "broken"} {
+		if _, ok := chain.Find(id); ok {
+			t.Fatalf("load retained rejected node %q", id)
+		}
+	}
+	for _, id := range []string{"unlinked", "safe", "keep", "a"} {
+		if _, ok := chain.Find(id); !ok {
+			t.Fatalf("load lost %q", id)
+		}
+	}
+	plan, err := PlanFork(scanRows(rows), "current", fixtureIDs("fork"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []string
+	for _, row := range plan.Records {
+		if textField(row, "role") == "tool" {
+			results = append(results, textField(row, "content"))
+		}
+	}
+	if !slices.Equal(results, []string{"safe", "keep"}) {
+		t.Fatalf("tool results = %q", results)
 	}
 }

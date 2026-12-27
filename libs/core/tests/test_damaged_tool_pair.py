@@ -119,3 +119,36 @@ def test_late_readable_assistant_restores_results_in_selected_prefix(order):
         ]
         assert chain[-2].content == "result"
         assert chain[-1].content == "found"
+
+
+def test_fork_rejected_calls_with_broken_links():
+    bad = {"role": "assistant", "uuid": "bad", "tool_calls": [{"id": "x"}]}
+    tool = {"role": "tool", "tool_call_id": "x"}
+    rows: list[dict] = [
+        bad,
+        {"role": "event", "uuid": "omitted", "type": "unknown", "parent_uuid": "bad"},
+        dict(tool, uuid="lost", parent_uuid="omitted"),
+        dict(tool, uuid="unlinked", parent_uuid=None),
+        dict(tool, uuid="invalid", parent_uuid=[]),
+        {"role": "event", "uuid": "broken", "type": "done", "parent_uuid": []},
+        dict(tool, uuid="safe", parent_uuid="broken", content="safe"),
+        dict(bad, uuid="a"),
+        dict(tool, uuid="keep", content="keep"),
+        {
+            "role": "assistant",
+            "uuid": "a",
+            "content_blocks": [{"type": "tool_use", "id": "x", "name": "Read"}],
+        },
+    ]
+    log = MemoryMessageLog()
+    log.append(rows)
+    history = TrackedList.load(log, Message)
+    assert [row["uuid"] for row in rows if history.find(row["uuid"]) is None] == [
+        "bad",
+        "omitted",
+        "lost",
+        "invalid",
+        "broken",
+    ]
+    copies = _remap_record_uuids(rows)
+    assert [r["content"] for r in copies if r["role"] == "tool"] == ["safe", "keep"]
