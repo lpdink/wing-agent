@@ -340,6 +340,9 @@ impl<'a> DiffHunk<'a> {
             return None;
         }
         let old_range = fields.next()?.strip_prefix('-')?;
+        if !old_range.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return None;
+        }
         let new_range = fields.next().and_then(|range| range.strip_prefix('+'));
         let remaining = if fields.next() == Some("@@") {
             range_count(old_range).zip(new_range.and_then(range_count))
@@ -407,8 +410,9 @@ fn group_diff_by_file<'a>(source_lines: &[&'a str]) -> Vec<DiffFileBlock<'a>> {
             });
             hunk = None;
             continue;
-        } else if let Some(next) = DiffHunk::from_header(src_line, trimmed) {
-            hunk = (next.remaining != Some((0, 0))).then_some(next);
+        } else if trimmed.starts_with("@@") {
+            hunk = DiffHunk::from_header(src_line, trimmed)
+                .filter(|next| next.remaining != Some((0, 0)));
             DiffRow::Hunk(trimmed)
         } else if hunk.is_some() {
             DiffRow::Plain(src_line)
@@ -459,9 +463,6 @@ fn split_marker(line: &str) -> Option<(DiffSide, &str)> {
 
 fn loose_diff_row(line: &str) -> DiffRow<'_> {
     let trimmed = line.trim_start();
-    if trimmed.starts_with("@@") {
-        return DiffRow::Hunk(trimmed);
-    }
     let marker_line = if trimmed.starts_with(['+', '-']) {
         trimmed
     } else {
@@ -568,19 +569,17 @@ mod tests {
 
     #[test]
     fn loose_diff_row_markers() {
-        use DiffRow::{Code, Hunk, Plain};
+        use DiffRow::{Code, Plain};
         use DiffSide::{Context, Delete, Insert};
 
         for (source, expected) in [
             ("+added", Code(Insert, "added")),
             ("-gone", Code(Delete, "gone")),
             (" ctx", Code(Context, "ctx")),
-            ("@@ -1,3 +1,3 @@", Hunk("@@ -1,3 +1,3 @@")),
             (" @pytest.fixture", Code(Context, "@pytest.fixture")),
             ("@pytest.fixture", Plain("@pytest.fixture")),
             ("    +  added", Code(Insert, "  added")),
             ("    -gone", Code(Delete, "gone")),
-            ("    @@ -1 +1 @@", Hunk("@@ -1 +1 @@")),
             ("     let x = 1;", Code(Context, "    let x = 1;")),
             (
                 "\\ No newline at end of file",
@@ -596,16 +595,43 @@ mod tests {
         use DiffRow::{Code, Hunk};
         use DiffSide::{Delete, Insert};
 
-        let blocks = group_diff_by_file(&["@@ updates @@", "    -old", "    +new"]);
-        assert_eq!(
-            blocks[0].lines,
-            [
-                Hunk("@@ updates @@"),
-                Code(Delete, "old"),
-                Code(Insert, "new"),
-            ]
-        );
-        assert_eq!((blocks[0].additions, blocks[0].deletions), (1, 1));
+        for label in ["@@ updates @@", "@@ --- updates --- @@", "@@ - updates @@"] {
+            let blocks = group_diff_by_file(&[label, "    -old", "    +new"]);
+            assert_eq!(
+                blocks[0].lines,
+                [Hunk(label), Code(Delete, "old"), Code(Insert, "new"),]
+            );
+            assert_eq!((blocks[0].additions, blocks[0].deletions), (1, 1));
+        }
+    }
+
+    #[test]
+    fn hand_written_hunk_labels_end_the_previous_hunk() {
+        use DiffRow::{Code, Hunk};
+        use DiffSide::{Delete, Insert};
+
+        for header in ["@@ -1,5 +1,5 @@", "@@ -1,no +1 @@"] {
+            let blocks = group_diff_by_file(&[
+                header,
+                "-one",
+                "+two",
+                "@@ updates @@",
+                "    -old",
+                "    +new",
+            ]);
+            assert_eq!(
+                blocks[0].lines,
+                [
+                    Hunk(header),
+                    Code(Delete, "one"),
+                    Code(Insert, "two"),
+                    Hunk("@@ updates @@"),
+                    Code(Delete, "old"),
+                    Code(Insert, "new"),
+                ]
+            );
+            assert_eq!((blocks[0].additions, blocks[0].deletions), (2, 2));
+        }
     }
 
     #[test]

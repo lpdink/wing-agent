@@ -125,8 +125,9 @@ fn fenced_patch_rows_keep_their_text_and_side_across_chat_frames() {
         let context: Vec<_> = context.iter().map(|text| format!("│   {text}")).collect();
         let mut expected = vec![(summary.as_str(), None), (&begin, None)];
         expected.extend(context.iter().map(|row| (row.as_str(), None)));
+        expected.push((deleted.as_str(), Some(palette.diff_del_bg)));
+        let through_delete = expected.len();
         expected.extend([
-            (deleted.as_str(), Some(palette.diff_del_bg)),
             (added.as_str(), Some(palette.diff_add_bg)),
             (end.as_str(), None),
             ("AFTER_PATCH", None),
@@ -147,7 +148,10 @@ fn fenced_patch_rows_keep_their_text_and_side_across_chat_frames() {
             ];
             for cut in cuts.windows(2) {
                 live.append_to_last_assistant(&body[cut[0]..cut[1]]);
-                draw(&mut live, &palette, width);
+                let frame = draw(&mut live, &palette, width);
+                if cut[1] == add_start + 1 {
+                    assert_diff_frame(&frame, &palette, &expected[1..through_delete], &label);
+                }
             }
             let unclosed = draw(&mut live, &palette, width);
             assert_diff_frame(&unclosed, &palette, &expected[..expected.len() - 1], &label);
