@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 
 import pytest
 from _metrics_helpers import scrape_metrics
 from test_memory_dream import _enable_dream
 
-from wing_probe import DriverHttpError, Probe, Turn
+from wing_probe import DriverHttpError, Probe, Turn, read_only_connect
 
 MEMORY = "/api/memory"
 DATABASE = "core/memory/memory.db"
@@ -65,7 +67,12 @@ async def test_failed_edit_preserves_ranked_pages_and_retries_after_repair(
     with closing(sqlite3.connect(path, autocommit=True)) as db:
         db.execute("DROP TRIGGER reject_edit")
     updated = await http.request("PATCH", first, body=patch)
-    assert updated == {**receipts[0], "updated_at": updated["updated_at"]}
+    with closing(read_only_connect(path)) as reader:
+        (edited_at,) = reader.execute(
+            "SELECT updated_at FROM memory_documents WHERE id=?", (receipts[0]["id"],)
+        ).fetchone()
+    assert datetime.fromisoformat(edited_at) > datetime.fromisoformat(receipts[0]["ts"])
+    assert updated == {**receipts[0], "updated_at": edited_at}
     assert await http.request("POST", search, body={"text": "history.jsonl.gz"}) == {
         "items": []
     }
@@ -110,6 +117,7 @@ async def test_partial_dream_keeps_other_notes_and_reviews_the_failed_window(
             within=10,
         )
         first = probe.history(session).messages()[-1]["uuid"]
+        first_prompt = probe.requests_for(MODEL)[-1].context().all_messages[-1].content
         page = await http.request("POST", f"{MEMORY}/list", body={"sources": ["dream"]})
         assert sorted(item["summary"] for item in page["items"]) == ["amber", "onyx"]
         assert all(item["message_uuid"] == first for item in page["items"])
@@ -123,10 +131,17 @@ async def test_partial_dream_keeps_other_notes_and_reviews_the_failed_window(
         "notice", where={"level": "info", "message": "记忆整理已保存 1 条。"}, within=10
     )
     retry = probe.requests_for(MODEL)[-1].context().all_messages
-    assert "最后约 12 次助手回复" in retry[-1].content
     assert [m.content for m in retry[:-1] if m.role == "assistant"] == [
         f"answer {i}" for i in range(12)
     ]
+    # Both requests carry history. Only the requested review window should grow.
+    assert retry[-1].role == "user"
+    counts = zip(
+        re.findall(r"\d+", first_prompt),
+        re.findall(r"\d+", retry[-1].content),
+        strict=True,
+    )
+    assert [(a, b) for a, b in counts if a != b] == [("6", "12")]
     async with asyncio.timeout(5):
         while (metrics := await scrape_metrics(http)).value(
             "wing_dream_finished_total", outcome="saved"

@@ -14,7 +14,8 @@ func TestReclaimRetriesCheckpointAfterReaderReleasesSnapshot(t *testing.T) {
 	must(t, err)
 	defer db.Close()
 	peer := rawDB(t, path)
-	// Checkpoint the large file before holding an old read snapshot across VACUUM.
+	// Free 65 MiB to exceed reclaimMinBytes (64 MiB) and the 25% free-page threshold.
+	// Checkpoint before holding an old read snapshot across VACUUM.
 	_, err = peer.ExecContext(ctx, `CREATE TABLE payload(data BLOB);
 		WITH RECURSIVE sizes(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sizes WHERE n<65)
 		INSERT INTO payload SELECT zeroblob(1048576) FROM sizes;

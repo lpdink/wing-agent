@@ -1,9 +1,12 @@
 package observability
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -137,8 +140,14 @@ func TestCatalogRetryAfterInterruptedArchiveRead(t *testing.T) {
 		t.Fatalf("interrupted batch = %d, %v", count, err)
 	}
 	requireRows(t, path, `SELECT COUNT(*) FROM session_catalog`, [][]any{{int64(0)}})
+	var warnings bytes.Buffer
+	ledger.log = slog.New(slog.NewTextHandler(&warnings, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	if count, err := ledger.BackfillCatalog(t.Context(), entries); count != 1 || err != nil {
 		t.Fatalf("damaged archive = %d, %v", count, err)
+	}
+	if log := warnings.String(); !strings.Contains(log, "session_catalog: cannot read session metadata") ||
+		!strings.Contains(log, "session_id=disk-id") || !strings.Contains(log, "damaged metadata") {
+		t.Fatalf("missing archive warning: %q", log)
 	}
 	requireRows(t, path, `SELECT session_id FROM session_catalog`, [][]any{{"live"}})
 	if count, err := ledger.BackfillCatalog(t.Context(), entries); count != 1 || err != nil {

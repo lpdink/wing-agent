@@ -1,4 +1,4 @@
-"""Startup recovers usage scopes and their original timestamps from old stores."""
+"""Startup rebuilds usage scopes and timestamps from incomplete session data."""
 
 import json
 import sqlite3
@@ -19,7 +19,7 @@ ZONE = "America/Los_Angeles"
 @pytest.mark.probe_env(
     models=[MODEL], env_overrides={"TZ": ZONE}, sessions={"archive": {"idle_days": 0}}
 )
-async def test_usage_tree_recovers_legacy_live_and_archived_sessions(
+async def test_usage_tree_recovers_live_and_archived_sessions_without_creation(
     probe: Probe,
 ) -> None:
     probe.register(MODEL, Turn.of(text="archived", usage=Usage(prompt_tokens=91)))
@@ -48,7 +48,7 @@ async def test_usage_tree_recovers_legacy_live_and_archived_sessions(
     ] == 91
     await probe.env.kill_gateway()
 
-    # Model a restored pre-creation store with only audit facts left in wing.db.
+    # Lose the derived catalog row while retaining the audit facts.
     db = probe.env.wing_home / "core/wing.db"
     with closing(sqlite3.connect(db, isolation_level=None)) as conn:
         assert (
@@ -59,23 +59,27 @@ async def test_usage_tree_recovers_legacy_live_and_archived_sessions(
         )
     archive = probe.env.sessions_path / ".archive" / child / "metadata.json"
     metadata = json.loads(archive.read_bytes())
+    # Simulate a partial restore of the archive. Creation is optional on disk.
+    assert metadata["creation"]["created_at"]
     del metadata["creation"]
     archive.write_text(json.dumps(metadata), encoding="utf-8")
 
+    # Message.ts is a string. Use a valid ISO week date with a fractional offset.
     from_log = "2020W537T233000,125-033015.5"
+    from_event = "2026-01-05T10:30:00.125000"
     from_meta = "2026-11-01T01:30:00"
-    for sid, clock in ((root, from_log), ("old-local", "2026-11-01T25:00")):
+    # A damaged event timestamp falls back to created_at, then to last_interaction.
+    event = {"role": "event", "type": "turn_started", "ts": "2021-W53-1"}
+    for sid, first in (
+        (root, {"role": "user", "content": "imported", "ts": from_log}),
+        ("event-clock", {**event, "created_at": from_event}),
+        ("bad-clocks", {**event, "created_at": "2026-11-01T25:00"}),
+    ):
         folder = probe.env.session_dir(sid)
         folder.mkdir()
         (folder / "metadata.json").write_text(
             json.dumps({"last_interaction": from_meta}), encoding="utf-8"
         )
-        first = {
-            "role": "user",
-            "content": "imported",
-            "ts": "2021-W53-1",
-            "created_at": clock,
-        }
         (folder / "history.jsonl").write_text(
             json.dumps(first) + "\n", encoding="utf-8"
         )
@@ -106,7 +110,8 @@ async def test_usage_tree_recovers_legacy_live_and_archived_sessions(
     for sid, source, raw in (
         (root, "log", from_log),
         (child, "id", "2026-03-08T02:30:00"),
-        ("old-local", "meta", from_meta),
+        ("event-clock", "log", from_event),
+        ("bad-clocks", "meta", from_meta),
     ):
         stamp = datetime.fromisoformat(raw)
         instant = stamp if stamp.tzinfo else stamp.replace(tzinfo=ZoneInfo(ZONE))

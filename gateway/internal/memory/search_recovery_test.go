@@ -97,10 +97,13 @@ func TestFailedEditRollsBackPostingsAndAllowsRetry(t *testing.T) {
 		}
 	}
 	check("--retained", "--revised", original)
+	// busy_timeout is connection-local. Delete must use the writer configured here.
+	db.SetMaxOpenConns(1)
 	memorySQL(t, db, `DROP TRIGGER block_edit; PRAGMA busy_timeout=0`)
 	locker, err := sql.Open("sqlite", s.path)
 	must(t, locker, err)
 	defer locker.Close()
+	locker.SetMaxOpenConns(1)
 	memorySQL(t, locker, "BEGIN IMMEDIATE")
 	var problem *Error
 	err = s.Delete(ctx, original.ID)
