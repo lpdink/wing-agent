@@ -1,7 +1,7 @@
 //! `wing start` — spawn gateway daemon.
 
 use std::borrow::Cow;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
@@ -87,11 +87,7 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
     let log_dir = core_logs_dir();
     std::fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join("gateway.log");
-    let log_out = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
-    let log_reader = open_log_reader(&log_path, &log_out);
+    let (log_out, log_reader) = open_gateway_log(&log_path)?;
 
     let mut cmd = std::process::Command::new(gateway_bin);
     cmd.args(["-H", host, "-p", &port.to_string()])
@@ -104,17 +100,18 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
         // SAFETY: the child setup only calls async-signal-safe functions.
         unsafe { cmd.pre_exec(detach_from_terminal) };
     }
-    let mut spawn = || -> anyhow::Result<_> {
-        if Instant::now() >= deadline {
-            anyhow::bail!("Gateway startup at {host}:{port} timed out after 5s");
-        }
+    let mut spawn = || -> anyhow::Result<Option<_>> {
         let log_start = log_out.metadata().map(|metadata| metadata.len());
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
         let child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?;
-        Ok((child, log_start))
+        Ok(Some((child, log_start)))
     };
-    let (mut child, mut log_start) = spawn()?;
+    let (mut child, mut log_start) = spawn()?
+        .ok_or_else(|| anyhow::anyhow!("Gateway startup at {host}:{port} timed out after 5s"))?;
     let poll_interval = Duration::from_millis(100);
     let mut retries = LOCK_RETRY_MS.into_iter().map(Duration::from_millis);
 
@@ -138,8 +135,11 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
             {
                 sleep_until(deadline.min(Instant::now() + delay)).await;
                 running = healthy(&client, deadline).await;
-                if running.is_none() && Instant::now() < deadline {
-                    (child, log_start) = spawn()?;
+                if running.is_none()
+                    && Instant::now() < deadline
+                    && let Some(attempt) = spawn()?
+                {
+                    (child, log_start) = attempt;
                     continue;
                 }
             }
@@ -178,37 +178,56 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_log_reader(path: &Path, writer: &File) -> io::Result<File> {
+fn open_gateway_log(path: &Path) -> io::Result<(File, io::Result<File>)> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.create(true).append(true);
+    #[cfg(not(unix))]
+    let reader = match options.clone().read(true).open(path) {
+        Ok(writer) => {
+            // Cloning pins the reader to the writer's file even if the path is replaced.
+            let reader = writer.try_clone().and_then(|reader| {
+                regular_log_metadata(&reader)?;
+                Ok(reader)
+            });
+            return Ok((writer, reader));
+        }
+        Err(error) => Err(error),
+    };
+    let writer = options.open(path)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A replacement FIFO must not block a startup that already opened the writer.
-        options.custom_flags(libc::O_NONBLOCK);
+    let reader = open_log_reader(path, &writer);
+    Ok((writer, reader))
+}
+
+#[cfg(unix)]
+fn open_log_reader(path: &Path, writer: &File) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // A replacement FIFO must not block a startup that already opened the writer.
+    let reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = regular_log_metadata(&reader)?;
+    let writer = writer.metadata()?;
+    if (metadata.dev(), metadata.ino()) != (writer.dev(), writer.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "log file changed while opening",
+        ));
     }
-    let reader = options.open(path)?;
-    let metadata = reader.metadata()?;
+    Ok(reader)
+}
+
+fn regular_log_metadata(file: &File) -> io::Result<Metadata> {
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a regular file",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let writer = writer.metadata()?;
-        if (metadata.dev(), metadata.ino()) != (writer.dev(), writer.ino()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "log file changed while opening",
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = writer;
-    Ok(reader)
+    Ok(metadata)
 }
 
 fn failure_log_excerpt(reader: io::Result<File>, begin: io::Result<u64>) -> String {
@@ -248,7 +267,7 @@ fn read_log_excerpt(reader: &mut (impl Read + Seek), begin: u64, end: u64) -> io
         excerpt.push_str("[Invalid UTF-8 replaced]\n");
     }
     let tail = last_lines.join("\n");
-    if tail.trim().is_empty() {
+    if tail.chars().all(|c| c.is_whitespace() || c.is_control()) {
         excerpt.push_str("No displayable text in the log excerpt.");
     } else {
         excerpt.push_str(&tail);
@@ -351,7 +370,7 @@ mod tests {
         assert!(excerpt.ends_with("\nLAST"));
         assert!(!excerpt.contains('\r'));
         assert_eq!(
-            read_log_excerpt(&mut Cursor::new(b" \r\n"), 0, 3).unwrap(),
+            read_log_excerpt(&mut Cursor::new(b" \x00\t\r\n"), 0, 5).unwrap(),
             "No displayable text in the log excerpt.",
         );
     }
@@ -396,6 +415,29 @@ mod tests {
         }
         let excerpt = failure_log_excerpt(Err(io::Error::other("reader unavailable")), Ok(1));
         assert_eq!(excerpt, "Log excerpt unavailable: reader unavailable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_read_handle_opened_after_a_path_replacement() {
+        use std::fs;
+
+        let directory =
+            std::env::temp_dir().join(format!("wing-log-reader-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let result = (|| {
+            let path = directory.join("gateway.log");
+            let writer = File::create(&path)?;
+            fs::rename(&path, directory.join("old.log"))?;
+            fs::write(&path, b"OTHER\n")?;
+            let changed = open_log_reader(&path, &writer).unwrap_err();
+            let directory_error = open_log_reader(&directory, &writer).unwrap_err();
+            Ok::<_, io::Error>((changed.to_string(), directory_error.to_string()))
+        })();
+        fs::remove_dir_all(&directory).unwrap();
+        let (changed, directory_error) = result.unwrap();
+        assert_eq!(changed, "log file changed while opening");
+        assert_eq!(directory_error, "not a regular file");
     }
 
     #[cfg(unix)]

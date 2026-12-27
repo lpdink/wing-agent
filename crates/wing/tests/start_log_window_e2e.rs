@@ -29,7 +29,7 @@ impl Fixture {
             let socket = TcpSocket::new_v4().unwrap();
             socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let port = socket.local_addr().unwrap().port();
-            if ![32523, 38423].contains(&port) {
+            if port != 32523 {
                 break (socket, port);
             }
         };
@@ -66,6 +66,9 @@ impl Fixture {
             .env("WING_GATEWAY_CMD", self.home.join("fake-gateway"))
             .env("TOKIO_WORKER_THREADS", "2")
             .current_dir(&self.home);
+        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile_file);
+        }
         let output = tokio::time::timeout(budget, command.output())
             .await
             .expect("CLI exceeded its startup budget with scheduler allowance")
@@ -146,6 +149,35 @@ async fn explicit_and_automatic_start_show_only_the_current_log_tail() {
             fixture.assert_log_and_attempts(&[history, output].concat(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn default_tui_and_acp_report_start_failure_before_writing_stdout() {
+    for (tag, args) in [("tui", &[][..]), ("acp", &["acp"][..])] {
+        let fixture = Fixture::new(
+            tag,
+            b"OLD\n",
+            b"FINAL\n",
+            "/bin/cat \"$HOME/output\" >&2\nexit 2",
+        );
+        assert_eq!(fixture.run(args, 2, Duration::from_secs(4)).await, "FINAL");
+        fixture.assert_log_and_attempts(b"OLD\nFINAL\n", 1);
+    }
+}
+
+#[tokio::test]
+async fn a_nonempty_log_window_with_only_control_bytes_explains_the_empty_excerpt() {
+    let fixture = Fixture::new(
+        "control-bytes",
+        b"OLD\n",
+        b"\x00\t\n",
+        "/bin/cat \"$HOME/output\" >&2\nexit 2",
+    );
+    assert_eq!(
+        fixture.run(&["start"], 2, Duration::from_secs(4)).await,
+        "No displayable text in the log excerpt.",
+    );
+    fixture.assert_log_and_attempts(b"OLD\n\x00\t\n", 1);
 }
 
 #[tokio::test]
