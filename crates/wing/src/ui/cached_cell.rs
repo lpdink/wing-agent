@@ -267,6 +267,8 @@ pub struct CellFrame<'a> {
 impl CellFrame<'_> {
     /// Source lines intersecting a paragraph viewport, and the scroll within its first line.
     /// Paragraph reflows each input line independently, so offscreen lines can be omitted.
+    /// Local offsets above `u16::MAX` are clamped. The viewport can repeat earlier rows
+    /// until its start reaches the next source line.
     pub(crate) fn paragraph_window(&self, skip: usize, visible: u16) -> (&[Line<'static>], u16) {
         if visible == 0 {
             return (&[], 0);
@@ -284,7 +286,6 @@ impl CellFrame<'_> {
             .checked_sub(1)
             .map_or(0, |index| self.wrapped_ends[index]);
         let end = last.saturating_add(1).min(self.lines.len());
-        // A single source line can wrap beyond Paragraph's local scroll range.
         let scroll = u16::try_from(skip - start).unwrap_or(u16::MAX);
         (&self.lines[first..end], scroll)
     }

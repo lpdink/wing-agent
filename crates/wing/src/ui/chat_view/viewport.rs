@@ -1072,33 +1072,46 @@ mod tests {
     }
 
     #[test]
-    fn paragraph_window_saturates_scroll_inside_one_oversized_source_line() {
-        use crate::ui::cached_cell::CachedCell;
-
-        let (palette, layout) = test_ctx();
-        let ctx = make_ctx(&palette, &layout);
+    fn oversized_source_line_keeps_the_bubble_frame_at_the_scroll_limit() {
         let max_scroll = usize::from(u16::MAX);
         let wide = format!("{}ABCZ", "x".repeat(max_scroll));
-        let mut cell = CachedCell::new(ChatCell::UserMessage(format!("{wide}\nT").into()));
         let width = super::super::media::TEXT_WIDTH_SUB + 1;
-        let frame = cell.compute_cell_frame(width, &ctx);
-        let (lines, scroll) = frame.paragraph_window(max_scroll + 2, 2);
-        assert_eq!(lines, &frame.lines[..1]);
-        assert_eq!(scroll, u16::MAX);
-        let area = Rect::new(0, 0, 1, 2);
-        let mut buf = Buffer::empty(area);
-        Paragraph::new(lines.to_vec())
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .render(area, &mut buf);
-        assert_eq!(buffer_text(&buf), "A\nB\n");
+        let mut view = ChatView::new();
+        view.push_committed_user_message(None, format!("{wide}\nT").into());
+        render_view(&mut view, width, 2);
 
+        let (palette, layout) = test_ctx();
+        let frame = view.cells[0].compute_cell_frame(width, &make_ctx(&palette, &layout));
+        assert_eq!(
+            frame.paragraph_window(max_scroll + 2, 2),
+            (&frame.lines[..1], u16::MAX)
+        );
         assert_eq!(
             frame.paragraph_window(max_scroll + 4, 1),
             (&frame.lines[1..], 0)
         );
         assert!(frame.paragraph_window(usize::MAX, 2).0.is_empty());
         assert!(frame.paragraph_window(max_scroll + 2, 0).0.is_empty());
+
+        // Offsets count the bubble's top padding. At max_scroll + 3 the exact rows
+        // would be C and Z, but the local scroll limit keeps A and B visible.
+        for offset in [max_scroll + 1, max_scroll + 3] {
+            view.scroll_to(offset, 2);
+            let buf = render_view(&mut view, width, 2);
+            assert_eq!(view.geometry().scroll_offset, offset);
+            assert_eq!(
+                buffer_text(&buf).lines().map(str::trim).collect::<Vec<_>>(),
+                ["A", "B"]
+            );
+        }
+
+        view.jump_bottom();
+        let buf = render_view(&mut view, width, 2);
+        assert_eq!(view.geometry().scroll_offset, max_scroll + 5);
+        assert_eq!(
+            buffer_text(&buf).lines().map(str::trim).collect::<Vec<_>>(),
+            ["T", ""]
+        );
     }
 
     #[test]
