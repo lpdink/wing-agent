@@ -9,10 +9,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::symbols::border;
+use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::ThemePalette;
+use crate::render::markdown::wrap::wrap_plain_text;
 
 /// Semantic type of a toast message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,11 +133,31 @@ pub fn render_toast(
         .width()
         .saturating_add(4)
         .min(usize::from(max_width)) as u16;
-    let paragraph = Paragraph::new(toast.message.as_str())
+    let inner_width = toast_width - 2;
+    let message = toast.message.as_str();
+    let text = if message.is_ascii() {
+        Text::raw(message)
+    } else {
+        let mut lines = Vec::new();
+        for line in message.lines() {
+            if !line.is_ascii() && line.width() > usize::from(inner_width) {
+                // Ratatui 0.30 can wrap a wide glyph across the right border.
+                lines.extend(
+                    wrap_plain_text(line, usize::from(inner_width))
+                        .into_iter()
+                        .map(Line::raw),
+                );
+            } else {
+                lines.push(Line::raw(line));
+            }
+        }
+        Text::from(lines)
+    };
+    let paragraph = Paragraph::new(text)
         .style(Style::default().fg(palette.text))
         .wrap(Wrap { trim: false });
     let toast_height = paragraph
-        .line_count(toast_width - 2)
+        .line_count(inner_width)
         .saturating_add(2)
         .min(usize::from(available_height)) as u16;
 
@@ -326,6 +348,26 @@ mod tests {
         assert_eq!(rows[0].replace(' ', ""), first);
         assert_eq!(rows[1], "尾");
         assert_eq!(rows[2..], ["x".repeat(34), "xxxxx".into(), "END".into()]);
+    }
+
+    #[test]
+    fn render_wraps_wide_graphemes_before_the_border() {
+        let toast = Toast::persistent(format!("title: {}", "界".repeat(21)), ToastKind::Info);
+        let before = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let mut buf = before.clone();
+        let painted = render_toast(&toast, buf.area, &mut buf, &p()).unwrap();
+        let updates = before.diff(&buf);
+        for row in 2..4 {
+            assert!(
+                updates
+                    .iter()
+                    .any(|&(x, y, cell)| { (x, y) == (78, row) && cell.symbol() == "│" }),
+                "missing right border update on row {row}: {painted:?}"
+            );
+        }
+        assert_eq!(painted, Rect::new(29, 1, 50, 4));
+        let rows = body_rows(&buf, painted);
+        assert_eq!(rows.join("").matches('界').count(), 21);
     }
 
     #[test]
