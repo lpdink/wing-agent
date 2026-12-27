@@ -20,16 +20,17 @@
 //! rest are decided on the HTTP side.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 mod common;
 
@@ -210,9 +211,9 @@ fn session_status_payload(scenario: Scenario, call: usize) -> String {
 
 /// `/api/session/get` stub: the idle exits call it to pick a best-effort
 /// `result` (the last assistant message with text).
-fn session_get_payload() -> String {
+fn session_get_payload(sid: &str) -> String {
     format!(
-        r#"{{"session_id":"{SESSION_ID}","name":null,"template_name":null,"workspace":null,"status":"idle","messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":"the last closed turn"}}],"agent":null}}"#
+        r#"{{"session_id":"{sid}","name":null,"template_name":null,"workspace":null,"status":"idle","messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":"the last closed turn"}}],"agent":null}}"#
     )
 }
 
@@ -345,7 +346,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                     // the same `timeout_at(deadline, …)` budget as the probe.
                     tokio::time::sleep(SLOW_HTTP).await;
                 }
-                ("200 OK", session_get_payload())
+                ("200 OK", session_get_payload(SESSION_ID))
             }
             _ => ("200 OK", "{}".to_string()),
         };
@@ -1367,4 +1368,417 @@ async fn the_poll_safety_net_stops_on_waiting_and_backfills_the_ask() {
     );
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+const OTHER_SESSION: &str = "20260101-000001-testtest";
+const RACE_CAP: Duration = Duration::from_secs(3);
+static RACE_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct ProbeRequest {
+    path: String,
+    sid: String,
+    response: oneshot::Sender<String>,
+}
+
+impl ProbeRequest {
+    fn release_if_quick(self, release: bool) -> Option<Self> {
+        if release {
+            self.status("working");
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    fn status(self, status: &str) {
+        self.response
+            .send(format!(
+                r#"{{"session_id":"{}","status":"{status}"{OPEN_TURN}}}"#,
+                self.sid
+            ))
+            .unwrap();
+    }
+}
+
+struct RaceGateway {
+    socket: mpsc::Sender<WebSocketStream<TcpStream>>,
+    probes: mpsc::UnboundedSender<ProbeRequest>,
+    subscribed: AtomicUsize,
+    unsubscribed: Mutex<Vec<String>>,
+}
+
+async fn handle_race_conn(mut stream: TcpStream, gateway: Arc<RaceGateway>) {
+    let mut buf = Vec::new();
+    while let Some((head, body)) = read_request(&mut stream, &mut buf).await {
+        let path = request_path(&head);
+        let response = match path {
+            "/ws" => {
+                let mut ws = upgrade_websocket(stream, &head).await.unwrap();
+                send_connected(&mut ws, "fake").await.unwrap();
+                gateway.socket.send(ws).await.unwrap();
+                return;
+            }
+            "/api/health" => {
+                r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#.to_owned()
+            }
+            "/api/session/subscribe" => {
+                gateway.subscribed.fetch_add(1, Ordering::Relaxed);
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["replay"], false, "unexpected replay: {request}");
+                assert_eq!(request["kinds"], serde_json::json!(["turn_result", "ask"]));
+                "{}".to_owned()
+            }
+            "/api/session/unsubscribe" => {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                gateway
+                    .unsubscribed
+                    .lock()
+                    .unwrap()
+                    .push(request["session_id"].as_str().unwrap().to_owned());
+                "{}".to_owned()
+            }
+            path => {
+                // The test owns the reply while it drives the concurrently open socket.
+                let (_, query) = request_target(&head).split_once('?').unwrap_or_default();
+                let sid = url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, _)| key == "session_id")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                let (response, reply) = oneshot::channel();
+                gateway
+                    .probes
+                    .send(ProbeRequest {
+                        path: path.to_owned(),
+                        sid,
+                        response,
+                    })
+                    .unwrap();
+                let Ok(payload) = reply.await else { return };
+                payload
+            }
+        };
+        if send_response(&mut stream, "200 OK", &response)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+struct ProbeRace {
+    home: PathBuf,
+    child: Option<tokio::process::Child>,
+    gateway: Arc<RaceGateway>,
+    ws: WebSocketStream<TcpStream>,
+    probes: mpsc::UnboundedReceiver<ProbeRequest>,
+}
+
+impl ProbeRace {
+    async fn start(sids: &[&str], timeout: &str, json: bool) -> Self {
+        let (socket, mut sockets) = mpsc::channel(1);
+        let (sender, probes) = mpsc::unbounded_channel();
+        let gateway = Arc::new(RaceGateway {
+            socket,
+            probes: sender,
+            subscribed: AtomicUsize::new(0),
+            unsubscribed: Mutex::default(),
+        });
+        let tag = format!("wait-race-{}", RACE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let (home, _) =
+            start_fake_gateway("wing-e2e", &tag, gateway.clone(), handle_race_conn).await;
+        let mut args = vec!["wait"];
+        args.extend_from_slice(sids);
+        args.extend(["--timeout", timeout]);
+        if json {
+            args.push("--json");
+        }
+        let child = wing_command(&args, &home)
+            .env_clear()
+            .env("HOME", &home)
+            .env("WING_HOME", &home)
+            .env("WING_GATEWAY_CMD", home.join("disabled"))
+            .current_dir(&home)
+            .spawn()
+            .unwrap();
+        let ws = tokio::time::timeout(RACE_CAP, sockets.recv())
+            .await
+            .expect("wait did not connect to the fake gateway")
+            .unwrap();
+        Self {
+            home,
+            child: Some(child),
+            gateway,
+            ws,
+            probes,
+        }
+    }
+
+    async fn request(&mut self, path: &str) -> ProbeRequest {
+        let request = tokio::time::timeout(RACE_CAP, self.probes.recv())
+            .await
+            .unwrap_or_else(|_| panic!("wait did not request {path}"))
+            .unwrap();
+        assert_eq!(request.path, path, "request for {}", request.sid);
+        request
+    }
+
+    async fn status(&mut self, sid: &str) -> ProbeRequest {
+        let request = self.request("/api/session/status").await;
+        assert_eq!(request.sid, sid);
+        request
+    }
+
+    async fn turn(&mut self, sid: &str, subtype: &str, content: &str) {
+        let event = serde_json::json!({
+            "type": "turn_result", "subtype": subtype, "is_error": subtype != "success",
+            "result": content, "num_turns": 1, "duration_ms": 12, "session_id": sid,
+            "created_at": "2026-01-01T00:00:00+00:00", "request_id": "r"
+        });
+        self.ws
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn first_session_poll(&mut self) -> ProbeRequest {
+        self.status(SESSION_ID).await.status("working");
+        self.status(OTHER_SESSION).await.status("working");
+        let first_poll = self.request("/api/session/status").await;
+        if first_poll.sid == OTHER_SESSION {
+            first_poll.status("working");
+            self.status(SESSION_ID).await
+        } else {
+            assert_eq!(first_poll.sid, SESSION_ID);
+            first_poll
+        }
+    }
+
+    async fn history(&mut self, sid: &str) {
+        let history = self.request("/api/session/get").await;
+        assert_eq!(history.sid, sid);
+        history.response.send(session_get_payload(sid)).unwrap();
+    }
+
+    async fn confirm_frames_read(&mut self) {
+        let payload = b"wait-race".to_vec();
+        self.ws
+            .send(Message::Ping(payload.clone().into()))
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(RACE_CAP, self.ws.next()).await;
+        assert!(matches!(pong, Ok(Some(Ok(Message::Pong(data)))) if data == payload));
+    }
+
+    async fn close(&mut self) {
+        self.ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "p22-end".into(),
+            }))
+            .await
+            .unwrap();
+    }
+
+    async fn finish(mut self, sids: &[&str]) -> (i32, String, String) {
+        let output = tokio::time::timeout(RACE_CAP, self.child.take().unwrap().wait_with_output())
+            .await
+            .expect("wait must exit within 3s of the signal with a probe still held")
+            .unwrap();
+        if let Ok(request) = self.probes.try_recv() {
+            panic!("unexpected {} for {}", request.path, request.sid);
+        }
+        assert_eq!(self.gateway.subscribed.load(Ordering::Relaxed), sids.len());
+        let mut expected = sids.to_vec();
+        expected.sort_unstable();
+        let mut actual = self.gateway.unsubscribed.lock().unwrap().clone();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        (
+            output.status.code().unwrap(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+}
+
+impl Drop for ProbeRace {
+    fn drop(&mut self) {
+        drop(self.child.take());
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn assert_live_success(output: (i32, String, String), content: &str) {
+    let (code, stdout, stderr) = output;
+    assert_eq!(code, 0, "stdout={stdout}, stderr={stderr}");
+    let response = wait_output(&stdout, &stderr);
+    let row = &response["results"][0];
+    assert_eq!(row["status"], "idle");
+    assert_eq!(row["subtype"], "success");
+    assert_eq!(row["result"], content);
+    assert_eq!(response["results"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn live_success_during_initial_status() {
+    let mut race = ProbeRace::start(&[SESSION_ID], "2", true).await;
+    let _held = race.status(SESSION_ID).await;
+    race.turn(SESSION_ID, "success", "all good").await;
+    assert_live_success(race.finish(&[SESSION_ID]).await, "all good");
+}
+
+#[tokio::test]
+async fn live_success_during_polled_status() {
+    for (timeout, quick) in [("2", false), ("10", false), ("2", true)] {
+        let mut race = ProbeRace::start(&[SESSION_ID], timeout, true).await;
+        race.status(SESSION_ID).await.status("working");
+        let probe = race.status(SESSION_ID).await;
+        race.turn(SESSION_ID, "success", "all good").await;
+        let _held = probe.release_if_quick(quick);
+        assert_live_success(race.finish(&[SESSION_ID]).await, "all good");
+    }
+}
+
+#[tokio::test]
+async fn live_success_during_polled_history() {
+    let mut race = ProbeRace::start(&[SESSION_ID], "2", true).await;
+    race.status(SESSION_ID).await.status("working");
+    race.status(SESSION_ID).await.status("idle");
+    let held = race.request("/api/session/get").await;
+    assert_eq!(held.sid, SESSION_ID);
+    race.turn(SESSION_ID, "success", "all good").await;
+    assert_live_success(race.finish(&[SESSION_ID]).await, "all good");
+}
+
+#[tokio::test]
+async fn live_ask_during_polled_status() {
+    for (timeout, json, quick) in [
+        ("2", true, false),
+        ("10", true, false),
+        ("10", false, false),
+        ("2", true, true),
+    ] {
+        let mut race = ProbeRace::start(&[SESSION_ID], timeout, json).await;
+        race.status(SESSION_ID).await.status("working");
+        let probe = race.status(SESSION_ID).await;
+        race.ws
+            .send(Message::Text(ask_event_json("call_ask").into()))
+            .await
+            .unwrap();
+        let _held = probe.release_if_quick(quick);
+        let (code, stdout, stderr) = race.finish(&[SESSION_ID]).await;
+        assert_eq!(code, 1, "stdout={stdout}, stderr={stderr}");
+        if json {
+            let response = wait_output(&stdout, &stderr);
+            let row = &response["results"][0];
+            assert_eq!(row["status"], "waiting", "{response}");
+            assert_eq!(row["subtype"], "ask_pending");
+            assert_eq!(row["pending_asks"][0]["tool_call_id"], "call_ask");
+            assert_eq!(
+                row["pending_asks"][0]["questions"][0]["question"],
+                "Which flavor?"
+            );
+        } else {
+            assert!(stdout.contains("call_ask"), "{stdout}");
+            assert!(stdout.contains("Which flavor?"), "{stdout}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_close_during_polled_status() {
+    for (timeout, json, quick) in [
+        ("2", true, false),
+        ("10", true, false),
+        ("10", false, false),
+        ("2", true, true),
+    ] {
+        let mut race = ProbeRace::start(&[SESSION_ID], timeout, json).await;
+        race.status(SESSION_ID).await.status("working");
+        let probe = race.status(SESSION_ID).await;
+        race.close().await;
+        let _held = probe.release_if_quick(quick);
+        let (code, stdout, stderr) = race.finish(&[SESSION_ID]).await;
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("p22-end"), "{stderr}");
+        assert!(stderr.contains(SESSION_ID), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn live_success_for_another_session_during_polled_status() {
+    for quick in [false, true] {
+        let mut race = ProbeRace::start(&[SESSION_ID, OTHER_SESSION], "2", true).await;
+        let held = race.first_session_poll().await;
+        race.turn(OTHER_SESSION, "success", "B complete").await;
+        race.confirm_frames_read().await;
+        let _held = held.release_if_quick(quick);
+        let (code, stdout, stderr) = race.finish(&[SESSION_ID, OTHER_SESSION]).await;
+        assert_eq!(code, 1);
+        let response = wait_output(&stdout, &stderr);
+        assert_every_session_accounted_for(&response, &[SESSION_ID, OTHER_SESSION], &stdout);
+        assert_eq!(response["results"][0]["session_id"], SESSION_ID);
+        assert_eq!(response["results"][0]["status"], "timeout");
+        assert_eq!(response["results"][1]["session_id"], OTHER_SESSION);
+        assert_eq!(response["results"][1]["status"], "idle", "{response}");
+        assert_eq!(response["results"][1]["subtype"], "success");
+        assert_eq!(response["results"][1]["result"], "B complete");
+    }
+}
+
+#[tokio::test]
+async fn live_duplicate_does_not_restart_another_sessions_probe() {
+    let mut race = ProbeRace::start(&[SESSION_ID, OTHER_SESSION], "10", true).await;
+    let held = race.first_session_poll().await;
+    race.turn(OTHER_SESSION, "success", "B complete").await;
+    race.turn(OTHER_SESSION, "error_during_execution", "duplicate B")
+        .await;
+    race.confirm_frames_read().await;
+    held.status("idle");
+    race.history(SESSION_ID).await;
+    let (code, stdout, stderr) = race.finish(&[SESSION_ID, OTHER_SESSION]).await;
+    assert_eq!(code, 0, "stdout={stdout}, stderr={stderr}");
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID, OTHER_SESSION], &stdout);
+    assert_eq!(response["results"][0]["session_id"], SESSION_ID);
+    assert_eq!(response["results"][0]["result"], "the last closed turn");
+    assert_eq!(response["results"][1]["session_id"], OTHER_SESSION);
+    assert_eq!(response["results"][1]["result"], "B complete");
+}
+
+#[tokio::test]
+async fn live_current_session_result_unblocks_the_next_http_probe() {
+    let mut race = ProbeRace::start(&[SESSION_ID, OTHER_SESSION], "10", true).await;
+    let _held = race.status(SESSION_ID).await;
+    race.turn(SESSION_ID, "success", "A complete").await;
+    race.status(OTHER_SESSION).await.status("idle");
+    race.history(OTHER_SESSION).await;
+    let (code, stdout, stderr) = race.finish(&[SESSION_ID, OTHER_SESSION]).await;
+    assert_eq!(code, 0, "stdout={stdout}, stderr={stderr}");
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID, OTHER_SESSION], &stdout);
+    assert_eq!(response["results"][0]["result"], "A complete");
+    assert_eq!(response["results"][1]["result"], "the last closed turn");
+}
+
+#[tokio::test]
+async fn live_turn_failure_survives_a_close_after_settlement() {
+    let mut race = ProbeRace::start(&[SESSION_ID], "10", true).await;
+    race.status(SESSION_ID).await.status("working");
+    let _held = race.status(SESSION_ID).await;
+    race.turn(SESSION_ID, "error_during_execution", "turn failed")
+        .await;
+    race.close().await;
+    let (code, stdout, stderr) = race.finish(&[SESSION_ID]).await;
+    assert_eq!(code, 1);
+    assert!(stderr.is_empty(), "{stderr}");
+    let response = wait_output(&stdout, &stderr);
+    assert_every_session_accounted_for(&response, &[SESSION_ID], &stdout);
+    let row = &response["results"][0];
+    assert_eq!(row["status"], "idle");
+    assert_eq!(row["subtype"], "error_during_execution");
+    assert_eq!(row["result"], "turn failed");
+    assert_eq!(row["is_error"], true);
 }
