@@ -116,7 +116,7 @@ read -r status < "$HOME/ready"
 func TestFleetRelayAbortsPartialResponseAndRetiresTarget(t *testing.T) {
 	supervisor, hub := fleetRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer remote" {
-			http.Error(w, "missing remote key", 401)
+			http.Error(w, "missing remote key", http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -179,7 +179,7 @@ func TestFleetRelayAbortsPartialResponseAndRetiresTarget(t *testing.T) {
 func TestFleetWebSocketNegotiationAndDisconnect(t *testing.T) {
 	supervisor, hub := fleetRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("reject") {
-			http.Error(w, "unavailable", 429)
+			http.Error(w, "unavailable", http.StatusTooManyRequests)
 			return
 		}
 		protocol := "events.v2"
@@ -187,7 +187,7 @@ func TestFleetWebSocketNegotiationAndDisconnect(t *testing.T) {
 			protocol = "unoffered"
 		}
 		if r.Header.Get("Authorization") != "Bearer remote" {
-			http.Error(w, "missing remote key", 401)
+			http.Error(w, "missing remote key", http.StatusUnauthorized)
 			return
 		}
 		var accept websocket.Upgrader

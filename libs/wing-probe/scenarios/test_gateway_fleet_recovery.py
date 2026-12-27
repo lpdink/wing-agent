@@ -216,7 +216,7 @@ async def test_fleet_truncated_download_only_retires_its_own_tunnel(
             if not broken:
                 return web.Response(body=b"complete")
             response = web.StreamResponse()
-            response.content_length = len(b"complete")
+            response.headers["Content-Length"] = str(len(b"complete"))
             await response.prepare(request)
             await response.write(b"part")
             assert request.transport is not None
@@ -284,6 +284,7 @@ async def test_fleet_truncated_download_only_retires_its_own_tunnel(
                 path = "/m/unstable/download"
                 async with client.stream("GET", path) as response:
                     assert response.status_code == 200
+                    assert response.headers["Content-Length"] == str(len(b"complete"))
                     body = bytearray()
                     with pytest.raises(httpx.RemoteProtocolError):
                         async for chunk in response.aiter_raw():
