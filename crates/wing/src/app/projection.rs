@@ -903,7 +903,7 @@ impl App {
         if !switched {
             self.restore_ask_progress(&mut asks, previous_asks);
         }
-        for panel in asks {
+        for panel in asks.panels.into_iter().filter(|panel| !panel.is_settled()) {
             self.register_ask_panel(panel);
         }
 
@@ -962,17 +962,22 @@ impl App {
         }
     }
 
-    fn restore_ask_progress(&mut self, asks: &mut [AskPanel], mut previous: VecDeque<AskPanel>) {
-        if previous.is_empty() || asks.is_empty() {
+    fn restore_ask_progress(
+        &mut self,
+        asks: &mut replay::ReplayedAsks,
+        mut previous: VecDeque<AskPanel>,
+    ) {
+        if previous.is_empty() || asks.panels.is_empty() {
             return;
         }
         let old_rounds = unique_open_ask_rounds(previous.make_contiguous());
-        let matching: Vec<_> = unique_open_ask_rounds(asks)
+        let matching: Vec<_> = unique_open_ask_rounds(&asks.panels)
             .into_iter()
+            .filter(|((_, uuid), _)| !asks.repeated_uuids.contains(*uuid))
             .filter_map(|(round, index)| Some((index, *old_rounds.get(&round)?)))
             .collect();
         for (index, old_index) in matching {
-            let panel = &mut asks[index];
+            let panel = &mut asks.panels[index];
             let old = &mut previous[old_index];
             if panel.questions == old.questions {
                 panel.swap_progress(old);

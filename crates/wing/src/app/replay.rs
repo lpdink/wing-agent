@@ -68,6 +68,12 @@ impl AskAnchors {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ReplayedAsks {
+    pub(super) panels: Vec<AskPanel>,
+    pub(super) repeated_uuids: HashSet<String>,
+}
+
 /// Replay durable fact-event nodes onto the message-rendered chat view.
 ///
 /// Capability dispatch — render the types that have a renderer, skip the rest
@@ -84,19 +90,20 @@ impl AskAnchors {
 /// compacted away) falls back to append, mirroring the live-path DiffContent
 /// handler.
 ///
-/// Returns the normalized ask panels it rendered so the caller can register
-/// their answerable flows.
+/// Returns the ask panels it rendered, including any settled in this replay,
+/// and the identities of any duplicate rounds it skipped.
 ///
 /// Closes the replay assembly by dropping the separators this two-pass order
 /// made stale ([`ChatView::drop_stale_separators`]): the events pass anchors
 /// derived cells (diffs) *behind* the separator the message pass inserted, a
 /// position live can never produce.
-pub fn replay_events(
+pub(super) fn replay_events(
     chat: &mut ChatView,
     events: &[serde_json::Value],
     anchors: &mut AskAnchors,
-) -> Vec<AskPanel> {
-    let mut asks: Vec<AskPanel> = Vec::new();
+) -> ReplayedAsks {
+    let mut asks = ReplayedAsks::default();
+    let mut seen_rounds = HashSet::new();
     for ev_val in events {
         // Decoded through the shared WingEvent mirror — the event types the
         // frontend does not know fall back to `Unknown` via `#[serde(other)]`.
@@ -146,13 +153,21 @@ pub fn replay_events(
                     );
                     continue;
                 }
+                if let Some(uuid) = uuid.as_deref().filter(|uuid| !uuid.trim().is_empty())
+                    && !tool_call_id.trim().is_empty()
+                    && !seen_rounds.insert((tool_call_id.clone(), uuid.to_owned()))
+                {
+                    asks.repeated_uuids.insert(uuid.to_owned());
+                    tracing::warn!(%tool_call_id, uuid, "duplicate ask round in session history");
+                    continue;
+                }
                 // Same construction entry as the live path, so the cell
                 // rendering and the registered reply state cannot disagree.
                 let panel = AskPanel::new(tool_call_id, questions).with_event_uuid(uuid);
                 let at = anchors.position(&panel.tool_call_id);
                 let index = chat.place_ask(panel.clone(), at);
                 anchors.shift(index);
-                asks.push(panel);
+                asks.panels.push(panel);
             }
             WingEvent::AskSettled {
                 tool_call_id,
@@ -164,7 +179,11 @@ pub fn replay_events(
                 // The finished half of an ask round: rendered as a read-only card through the very entry the live lane
                 // uses, so live and resume cannot disagree. Nothing is registered (it was never answerable); the anchor
                 // keeps the card where live drew it.
-                if questions.is_empty() {
+                let pending = asks
+                    .panels
+                    .iter_mut()
+                    .find(|panel| panel.tool_call_id == tool_call_id && !panel.is_settled());
+                if questions.is_empty() && pending.is_none() {
                     // Live answered this one cancelled on the spot and left this
                     // line; the record must leave the same one (nothing else can
                     // render it — an empty card has no questions to draw).
@@ -178,11 +197,8 @@ pub fn replay_events(
                     chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
                 {
                     anchors.shift(index);
-                } else if let Some(index) = asks
-                    .iter()
-                    .position(|panel| panel.tool_call_id == tool_call_id)
-                {
-                    asks.remove(index);
+                } else if let Some(panel) = pending {
+                    panel.settle(state, answer);
                 }
             }
             // No renderer for this type → skip (forward tolerant).
@@ -675,7 +691,7 @@ mod tests {
         replay_messages(&mut chat, &empty, &mut AskAnchors::default());
         let asks = replay_events(&mut chat, &empty, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0);
-        assert!(asks.is_empty());
+        assert!(asks.panels.is_empty());
     }
 
     #[test]
@@ -957,7 +973,7 @@ mod tests {
         replay_messages(&mut chat, &messages, &mut AskAnchors::default());
         let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1, "types without a renderer are skipped");
-        assert!(asks.is_empty());
+        assert!(asks.panels.is_empty());
     }
 
     #[test]
@@ -1007,15 +1023,15 @@ mod tests {
         })];
         let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 1);
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].tool_call_id, "ask-meta");
-        assert_eq!(asks[0].questions[0].options.len(), 2);
+        assert_eq!(asks.panels.len(), 1);
+        assert_eq!(asks.panels[0].tool_call_id, "ask-meta");
+        assert_eq!(asks.panels[0].questions[0].options.len(), 2);
 
         events[0].as_object_mut().unwrap().remove("request_id");
         let mut chat = ChatView::new();
         let asks = replay_events(&mut chat, &events, &mut AskAnchors::default());
         assert_eq!(chat.len(), 0, "payload-only records no longer decode");
-        assert_eq!(asks.len(), 0);
+        assert_eq!(asks.panels.len(), 0);
     }
 
     #[test]
@@ -1045,7 +1061,7 @@ mod tests {
         assert!(matches!(chat.cells[0].cell(), ChatCell::ToolCall(_)));
         assert!(matches!(chat.cells[1].cell(), ChatCell::Diff(_)));
         assert!(matches!(chat.cells[2].cell(), ChatCell::Ask(_)));
-        assert_eq!(asks.len(), 1);
+        assert_eq!(asks.panels.len(), 1);
     }
 
     #[test]

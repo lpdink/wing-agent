@@ -69,8 +69,13 @@ fn successive_snapshots_keep_the_committed_choice_and_the_visible_editor_cursor(
     press(&mut app, KeyCode::Left);
 
     let mut terminal = test_terminal(100, 36);
-    for _ in 0..2 {
-        app.handle_event(snapshot(vec![event.clone()]));
+    let sync = snapshot(vec![event]);
+    let WingEvent::SyncSession(ref history) = sync else {
+        unreachable!()
+    };
+    let refresh = WingEvent::SessionHistoryRefreshed(history.clone());
+    for event in [sync, refresh] {
+        app.handle_event(event);
         draw(&mut app, &mut terminal);
         let frame = terminal.backend().buffer();
         let text = frame_text(frame);
@@ -183,11 +188,6 @@ fn ambiguous_or_changed_rounds_start_without_local_input() {
             "new shared UUID",
             vec![open.clone()],
             vec![open.clone(), same_uuid],
-        ),
-        (
-            "duplicate pair",
-            vec![open.clone()],
-            vec![open.clone(), open.clone()],
         ),
     ] {
         let mut app = test_app();
@@ -310,20 +310,42 @@ fn snapshot_reorders_queued_rounds_and_keeps_earlier_settled_cards() {
 }
 
 #[test]
-fn an_ask_settled_in_the_same_snapshot_cannot_reclaim_its_draft() {
+fn an_identical_replayed_node_is_registered_once_without_its_previous_progress() {
     let event = ask("call", Some("round"));
     let mut app = test_app();
     app.handle_event(snapshot(vec![event.clone()]));
     app.handle_paste("discard me");
-    app.handle_event(snapshot(vec![
-        event.clone(),
-        settlement(&event, "expired", None),
-    ]));
-    assert!(app.ask_panels.is_empty());
-    let ChatCell::Ask(card) = app.chat.cells[0].cell() else {
-        panic!("missing history card")
-    };
-    assert_eq!(card.panel.settled, Some(AskEndState::Expired));
-    assert!(card.panel.states[0].draft.is_empty());
+    app.handle_event(snapshot(vec![event.clone(), event]));
+    assert_eq!(app.ask_panels.len(), 1);
+    assert_eq!(cell_kinds(&app), ["ask"]);
+    assert!(app.ask_panels[0].states[0].draft.is_empty());
     assert!(replies(&mut app).is_empty());
+}
+
+#[test]
+fn an_ask_settled_in_the_same_snapshot_cannot_reclaim_its_draft() {
+    let event = ask("call", Some("round"));
+    let expired = settlement(&event, "expired", None);
+    let mut empty_settlement = expired.clone();
+    empty_settlement["questions"] = json!([]);
+    for events in [
+        vec![event.clone(), expired.clone()],
+        vec![event.clone(), event.clone(), expired.clone()],
+        vec![event.clone(), expired, event.clone()],
+        vec![event.clone(), empty_settlement],
+    ] {
+        let mut app = test_app();
+        app.handle_event(snapshot(vec![event.clone()]));
+        app.handle_paste("discard me");
+        press(&mut app, KeyCode::Enter);
+        app.handle_event(snapshot(events));
+        assert!(app.ask_panels.is_empty());
+        assert_eq!(cell_kinds(&app), ["ask"]);
+        let ChatCell::Ask(card) = app.chat.cells[0].cell() else {
+            panic!("missing history card")
+        };
+        assert_eq!(card.panel.settled, Some(AskEndState::Expired));
+        assert!(card.panel.states[0].draft.is_empty());
+        assert!(replies(&mut app).is_empty());
+    }
 }
