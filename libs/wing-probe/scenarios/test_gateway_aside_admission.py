@@ -57,8 +57,13 @@ async def test_rejected_questions_leave_the_next_aside_correlatable(
     assert (await session.get())["messages"] == before
     assert (await session.info())["usage"] == usage
     with pytest.raises(DriverHttpError) as invalid_window:
-        await http.request("GET", "/api/session/cache", params={"limit": 0})
+        await http.request(
+            "GET", "/api/session/cache", params={"session_id": sid, "limit": 0}
+        )
     assert invalid_window.value.status == 422
+    with pytest.raises(DriverHttpError) as missing_session:
+        await http.request("GET", "/api/session/cache", params={"limit": 2})
+    assert missing_session.value.status == 422
     ledger = await http.request(
         "GET", "/api/session/cache", params={"session_id": sid, "limit": 2}
     )

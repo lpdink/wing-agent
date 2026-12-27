@@ -60,7 +60,20 @@ async def test_restart_after_bind_conflict_reclaims_both_locks(
     assert history.read_bytes() == original
     resumed = await probe.resume(session.session_id)
     assert (await resumed.chat("after restart")).data["result"] == "continued"
-    assert history.read_bytes().startswith(original)
+    await resumed.watch.expect("done")
+    expected = [
+        ("user", "before restart"),
+        ("assistant", "first"),
+        ("user", "after restart"),
+    ]
+    request = probe.context(MODEL, 1)
+    assert [(m.role, m.content) for m in request.messages] == expected
+    updated = history.read_bytes()
+    assert updated.startswith(original) and len(updated) > len(original)
+    assert [(m["role"], m["content"]) for m in resumed.history.messages()] == [
+        *expected,
+        ("assistant", "continued"),
+    ]
 
 
 async def _wait_for_catalog(probe: Probe) -> None:
