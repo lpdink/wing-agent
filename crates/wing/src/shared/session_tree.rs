@@ -432,6 +432,8 @@ fn place_tree(roots: &[usize], children: &[Vec<usize>], depth: &[usize]) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     fn row<'a>(id: &'a str, parent: Option<&'a str>) -> TreeRow<'a> {
@@ -827,31 +829,23 @@ mod tests {
     }
 
     #[test]
-    fn deep_chains_stop_widening_at_the_cap() {
-        // 20 层链：最深处的 prefix 宽度被 MAX_INDENT_DEPTH 封顶。
+    fn a_deep_branch_keeps_the_most_recent_guide_slots() {
         let ids: Vec<String> = (0..20).map(|i| format!("n{i}")).collect();
-        let rows: Vec<TreeRow<'_>> = ids
+        let mut rows: Vec<_> = ids
             .iter()
             .enumerate()
-            .map(|(i, id)| {
-                let parent = if i == 0 {
-                    None
-                } else {
-                    Some(ids[i - 1].as_str())
-                };
-                row(id, parent)
-            })
+            .map(|(i, id)| row(id, i.checked_sub(1).map(|parent| ids[parent].as_str())))
             .collect();
+        rows.push(row("z-depth-2", Some(&ids[1])));
+        rows.push(row("z-depth-3", Some(&ids[2])));
         let out = build_forest(&rows);
-        let deepest = out.last().expect("chain placed");
-        assert_eq!(deepest.depth, 19);
-        // 每层最多 3 列（`│  ` / `   `）+ 2 列连接符（`└─` + 空格）→ 封顶宽度。
-        assert!(
-            deepest.prefix.chars().count() <= MAX_INDENT_DEPTH * 3 + 3,
-            "prefix not capped: {:?}",
-            deepest.prefix
-        );
-        assert!(deepest.prefix.ends_with("└─ "));
+        for (index, visible_guides) in [(18, 2), (19, 1)] {
+            let entry = out.iter().find(|entry| entry.index == index).unwrap();
+            assert_eq!(entry.depth, index);
+            let lines = "│  ".repeat(visible_guides);
+            let blanks = "   ".repeat(MAX_INDENT_DEPTH - visible_guides);
+            assert_eq!(entry.prefix, format!("{lines}{blanks}└─ "));
+        }
     }
 
     // ── 排序：子树注意力 ──────────────────────────────────────────
