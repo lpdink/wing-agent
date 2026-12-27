@@ -94,7 +94,7 @@ pub async fn run_asks(session_id: &str, wait_secs: u64, json: bool) -> ExitCode 
 
 async fn asks_inner(session_id: &str, wait_secs: u64) -> Result<(AsksOutput, bool)> {
     let (host, port) = common::ensure_gateway().await?;
-    let ws_url = format!("ws://{host}:{port}/ws");
+    let ws_url = common::gateway_ws_url(&host, port);
     let api_key = common::load_api_key();
     let mut gateway = GatewayClient::connect(&ws_url, api_key.as_deref())
         .await

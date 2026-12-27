@@ -1,6 +1,7 @@
 //! `wing status` — show gateway daemon status via HTTP.
 
 use super::backend_config::read_backend_gateway_config;
+use super::common;
 
 /// The commit this binary was built from (`build.rs` injects it).
 const CLI_COMMIT: &str = env!("WING_COMMIT_HASH");
@@ -14,7 +15,10 @@ const NO_HASH: &str = "unknown";
 /// Display gateway daemon status by querying the health endpoint.
 pub async fn show_status() {
     let config = read_backend_gateway_config();
-    let http_base = format!("http://{}:{}", config.host, config.port);
+    let http_base = format!(
+        "http://{}",
+        common::format_host_port(&config.host, config.port)
+    );
 
     let client = match wing_api_client::GatewayClient::new(&http_base, None) {
         Ok(c) => c,
@@ -27,7 +31,10 @@ pub async fn show_status() {
     match client.health().await {
         Ok(health) if health.service == "wing-gateway" => {
             println!("Gateway is running");
-            println!("  Endpoint: ws://{}:{}/ws", config.host, config.port);
+            println!(
+                "  Endpoint: {}",
+                common::gateway_ws_url(&config.host, config.port)
+            );
             println!("  Version:  {}", health.version);
             println!(
                 "  Commit:   {}",

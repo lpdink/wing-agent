@@ -189,7 +189,7 @@ pub async fn run(command: ConfigCommand, json: bool) -> ExitCode {
     }
     // 只从后端配置读 host:port —— **不**走 `common::ensure_gateway()`（那个会拉起网关）。
     let gw = backend_config::read_backend_gateway_config();
-    let http_base = format!("http://{}:{}", gw.host, gw.port);
+    let http_base = format!("http://{}", common::format_host_port(&gw.host, gw.port));
     let client = match common::create_api_client(&gw.host, gw.port) {
         Ok(client) => client,
         Err(e) => {

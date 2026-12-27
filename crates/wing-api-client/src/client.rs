@@ -1,5 +1,6 @@
 //! [`GatewayClient`] — Wing Gateway 的 HTTP API 客户端。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -793,18 +794,25 @@ impl GatewayClient {
         Self::send_json(request).await
     }
 
-    /// 优雅关闭 Gateway。
-    pub async fn shutdown(&self) -> Result<(), ApiClientError> {
-        let resp = self
-            .http
-            .post(format!("{}{}", self.base_url, "/api/shutdown"))
-            .send()
-            .await?;
+    /// 优雅关闭 Gateway，并保留成功响应实际连接到的对端。
+    pub async fn shutdown_with_peer(&self) -> Result<Option<SocketAddr>, ApiClientError> {
+        let request_url = format!("{}{}", self.base_url, "/api/shutdown");
+        let resp = self.http.post(&request_url).send().await?;
 
         if !resp.status().is_success() {
             return Err(extract_api_error(resp).await);
         }
-        Ok(())
+
+        let same_url = reqwest::Url::parse(&request_url).is_ok_and(|url| url == resp.url().clone());
+        let expected_port = resp.url().port_or_known_default();
+        Ok(resp
+            .remote_addr()
+            .filter(|peer| same_url && Some(peer.port()) == expected_port))
+    }
+
+    /// 优雅关闭 Gateway。
+    pub async fn shutdown(&self) -> Result<(), ApiClientError> {
+        self.shutdown_with_peer().await.map(|_| ())
     }
 
     // ============================================================
@@ -1505,6 +1513,48 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_peer_returns_the_actual_response_peer() {
+        let server = MockGateway::start(vec![("/api/shutdown", 200, "{}")]).await;
+        let normalized_scheme = server.url.replacen("http://", "HTTP://", 1);
+        let client = GatewayClient::new(normalized_scheme, None).unwrap();
+
+        let peer = client.shutdown_with_peer().await.unwrap().unwrap();
+        let expected_port = server
+            .url
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .parse::<u16>()
+            .unwrap();
+        assert_eq!(peer.ip().to_string(), "127.0.0.1");
+        assert_eq!(peer.port(), expected_port);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_peer_rejects_a_redirected_response_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = MockGateway::start(vec![("/api/shutdown", 200, "{}")]).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let redirect_url = format!("{}/api/shutdown", target.url);
+        let redirect = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_url}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = GatewayClient::new(format!("http://127.0.0.1:{port}"), None).unwrap();
+
+        assert!(client.shutdown_with_peer().await.unwrap().is_none());
+        redirect.await.unwrap();
     }
 
     #[tokio::test]

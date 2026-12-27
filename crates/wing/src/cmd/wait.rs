@@ -247,8 +247,8 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
 
     // 1. Ensure gateway is running.
     let (host, port) = common::ensure_gateway().await?;
-    let ws_url = format!("ws://{host}:{port}/ws");
-    let http_base = format!("http://{host}:{port}");
+    let ws_url = common::gateway_ws_url(&host, port);
+    let http_base = format!("http://{}", common::format_host_port(&host, port));
     let api_key = common::load_api_key();
     let api_key_ref = api_key.as_deref();
 
