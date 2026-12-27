@@ -7,7 +7,7 @@
   派生投影，一格 = 日 × 会话 × 模型/工具/消息）。正常路径：按 ``day`` 范围扫 5.7k 行，
   成本与库龄无关；
 - **现算源**（``_live_sources``）：三张 ``audit_*`` 摊平成一条贡献流。卷没建起来
-  （库降级 / 拿不到写锁 / 事务回滚）时的**回退**——任何情况下都不返回全零；它同时是
+  （库降级 / 拿不到写锁 / 事务回滚）时的**回退**。查询依赖的表也不可读时仍可缺数。它同时是
   对拍单测的参照实现（两条源在 7 个维度 × 11 个度量的 ``totals`` 与 ``rows`` 逐值相同）。
 
 两条源的**列形状逐列相同**，每条聚合查询都使用对应的源子查询。语义对齐的每一条都
@@ -222,7 +222,7 @@ _SCOPE_TABLES: tuple[str, ...] = (
     "audit_user_message",
 )
 
-_SCOPE_EXISTS = "SELECT 1 FROM ({}) LIMIT 1".format(
+_SCOPE_EXISTS = "SELECT EXISTS ({}) AS found".format(
     " UNION ALL ".join(
         f"SELECT 1 FROM {table} WHERE session_id = ?" for table in _SCOPE_TABLES
     )
@@ -389,7 +389,7 @@ def _rollup_sources(window: Window) -> _Sources:
 def _live_sources(window: Window) -> _Sources:
     """现算源（卷没建起来时的回退，也是**对拍单测**的参照实现）。
 
-    任何情况下都不返回全零：``ensure_usage_rollup()`` 为 False 时读的是这条路径。
+    总量依赖三张审计表，模型和工具分组各自只依赖一张。
     """
     where, params = _audit_predicate(window)
     return _Sources(
@@ -413,13 +413,6 @@ class MetricsStore:
         """本仓储读的那条连接（``database`` 参数只给测试 / 显式装配用）。"""
         return self._database
 
-    def is_available(self) -> bool:
-        """库可用吗（``wing.db`` 打不开时整条读路径降级为全零）。
-
-        404 判据要用它：库降级时「读不到」不等于「不存在」，不能据此回 ``not_found``。
-        """
-        return self._database.ready
-
     def _rows(self, sql: str, params: list[Any] | tuple[Any, ...]) -> list[sqlite3.Row]:
         return self.database().query(
             sql, params, busy_timeout_ms=DIAGNOSTIC_BUSY_TIMEOUT_MS
@@ -429,7 +422,7 @@ class MetricsStore:
         """卷可用吗（本实例内只问一次）。
 
         端点路径上唯一会写库的一次调用：卷没建好就现建一次。建不起来返回 ``False``，
-        此后本实例的每次读都走现算源（``_live_sources``）——不会静默返回全零。
+        此后本实例的每次读都走现算源（``_live_sources``）。
         """
         if self._rollup_ready is None:
             self._rollup_ready = ensure_usage_rollup(self._database)
@@ -525,12 +518,11 @@ class MetricsStore:
         rows = self._rows(sql, ())
         return _text(rows[0]["day"]) if rows else None
 
-    def has_usage_record(self, session_id: str) -> bool:
-        """该 id 在统计口径上是否有任何痕迹（目录行**或**审计行）—— 404 判据。
+    def usage_record_status(self, session_id: str) -> bool | None:
+        """查询该 id 是否有目录行或审计行，不水合会话。
 
-        与 ``SessionManager.session_exists`` **不是同一个判据**：那边回答「这个会话
-        现在能不能用」（内存 + 各 store + id 形状），这里回答「统计认识这个 id 吗」
-        （只读库、不水合）。两边在归档会话与空会话上故意给出不同答案。
+        ``EXISTS`` 成功时总有一行，只有明确查无记录（``False``）才可判 404。
+        库不可用或查询失败时没有结果行，返回 ``None``，无法判定是否存在。
         """
         rows = self._rows(_SCOPE_EXISTS, (session_id,) * len(_SCOPE_TABLES))
-        return bool(rows)
+        return bool(rows[0]["found"]) if rows else None
