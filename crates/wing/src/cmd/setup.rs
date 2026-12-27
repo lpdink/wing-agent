@@ -1590,7 +1590,7 @@ mod tests {
 
     #[tokio::test]
     async fn esc_through_the_ladder_quits() {
-        // The three Esc presses leave Problems, focus the left column, and close the panel.
+        // Esc 依次回到树和左栏，第三次关闭面板。向导只有面板，关闭即退出。
         let backend = FakeBackend::first_run();
         let mut events = script([
             key(KeyCode::Esc),

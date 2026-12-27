@@ -1,6 +1,8 @@
 //! Exercise setup exits in a real terminal with a loopback settings server.
 #![cfg(unix)]
 
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,8 @@ const FIRST_FRAME: &[u8] = b"setup mode";
 const LEAVE_SCREEN: &[u8] = b"\x1b[?1049l";
 const EXIT_BUDGET: Duration = Duration::from_secs(2);
 const FRAME_BUDGET: Duration = Duration::from_secs(5);
+// 裸 Esc 单独分批写入，让终端输入解析器有时间消费它。
+const ESC_GAP: Duration = Duration::from_millis(110);
 
 #[derive(Clone, Copy, Debug)]
 enum ExitKey {
@@ -46,6 +50,12 @@ enum Reload {
     Ok,
     GetFails,
     SchemaFails,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HintOutput {
+    StderrPipe,
+    Terminal,
 }
 
 #[derive(Clone)]
@@ -170,15 +180,27 @@ fn contains(output: &[u8], marker: &[u8]) -> bool {
     output.windows(marker.len()).any(|window| window == marker)
 }
 
-fn wait_for_frame(fd: RawFd, marker: &[u8], budget: Duration) -> Vec<u8> {
-    let output = read_written(fd, budget, |bytes| contains(bytes, marker));
-    assert!(
-        contains(&output, marker),
-        "missing {:?} in {:?}",
-        String::from_utf8_lossy(marker),
-        String::from_utf8_lossy(&output)
-    );
-    output
+fn wait_for_frame(fd: RawFd, marker: &[u8]) -> Result<Vec<u8>, String> {
+    let output = read_written(fd, FRAME_BUDGET, |bytes| contains(bytes, marker));
+    if !contains(&output, marker) {
+        return Err(format!(
+            "missing terminal marker {:?} after reading {} bytes",
+            String::from_utf8_lossy(marker),
+            output.len(),
+        ));
+    }
+    Ok(output)
+}
+
+fn drain_terminal(master: OwnedFd, output: &mut Vec<u8>) -> io::Result<()> {
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match File::from(master).read_to_end(output) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn pty() -> (OwnedFd, OwnedFd) {
@@ -198,6 +220,9 @@ fn pty() -> (OwnedFd, OwnedFd) {
             ws_ypixel: 0,
         };
         assert_eq!(libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &size), 0);
+        let mut attrs = termios(&slave);
+        attrs.c_oflag |= libc::OPOST | libc::ONLCR;
+        assert_eq!(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &attrs), 0);
         (master, slave)
     }
 }
@@ -224,9 +249,11 @@ async fn check_exit(
     reload: Option<Reload>,
     path: &'static str,
     default_entry: bool,
+    hint_output: HintOutput,
 ) {
     let path_kind = if path.is_empty() { "empty" } else { "loaded" };
-    let tag = format!("{key:?}-{extra_get:?}-{reload:?}-{path_kind}-{default_entry}");
+    let tag =
+        format!("{key:?}-{extra_get:?}-{reload:?}-{path_kind}-{default_entry}-{hint_output:?}");
     let requests = Arc::default();
     let (home, port) = start_fake_gateway(
         "wing-setup-quit",
@@ -264,6 +291,9 @@ async fn check_exit(
         .env("WING_HOME", &home.0)
         .env("TERM", "xterm-256color")
         .current_dir(&home.0);
+    if matches!(hint_output, HintOutput::Terminal) {
+        command.stderr(slave.try_clone().unwrap());
+    }
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -277,18 +307,19 @@ async fn check_exit(
         .stdout(slave.try_clone().unwrap())
         .spawn()
         .unwrap();
+    drop(command);
     let requests_before_exit = Arc::clone(&requests);
     let pty_result = tokio::task::spawn_blocking(move || {
         let fd = master.as_raw_fd();
-        let mut terminal_output = wait_for_frame(fd, FIRST_FRAME, FRAME_BUDGET);
+        let mut terminal_output = wait_for_frame(fd, FIRST_FRAME)?;
         if let Some(reload) = reload {
             write_all(fd, b"R");
-            // The terminal diff may omit the unchanged leading slash or split CJK glyphs.
+            // 终端增量绘制可能跳过未变的斜线，或分开输出双宽字。
             let marker = match reload {
                 Reload::Ok => b"reloaded/B".as_slice(),
                 Reload::GetFails | Reload::SchemaFails => "败".as_bytes(),
             };
-            terminal_output.extend(wait_for_frame(fd, marker, FRAME_BUDGET));
+            terminal_output.extend(wait_for_frame(fd, marker)?);
         }
         let keys = match key {
             ExitKey::Q => b"q".as_slice(),
@@ -296,13 +327,11 @@ async fn check_exit(
             ExitKey::Esc => {
                 for _ in 0..2 {
                     write_all(fd, b"\x1b");
-                    let output = read_written(fd, Duration::from_millis(110), |bytes| {
-                        contains(bytes, LEAVE_SCREEN)
-                    });
-                    assert!(
-                        !contains(&output, LEAVE_SCREEN),
-                        "Esc closed the wizard early"
-                    );
+                    let output = read_written(fd, ESC_GAP, |bytes| contains(bytes, LEAVE_SCREEN));
+                    if contains(&output, LEAVE_SCREEN) {
+                        return Err("Esc closed the wizard early".to_owned());
+                    }
+                    terminal_output.extend(output);
                 }
                 b"\x1b"
             }
@@ -310,11 +339,16 @@ async fn check_exit(
         let before_exit = requests_before_exit.lock().unwrap().clone();
         let deadline = Instant::now() + EXIT_BUDGET;
         write_all(fd, keys);
-        terminal_output.extend(wait_for_frame(fd, LEAVE_SCREEN, EXIT_BUDGET));
-        (master, deadline, terminal_output, before_exit)
+        terminal_output.extend(read_written(
+            fd,
+            deadline.saturating_duration_since(Instant::now()),
+            |bytes| contains(bytes, LEAVE_SCREEN),
+        ));
+        Ok((master, deadline, terminal_output, before_exit))
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| panic!("{tag}: terminal driver failed: {error}"))
+    .unwrap_or_else(|error| panic!("{tag}: {error}; requests: {:?}", requests.lock().unwrap()));
     let (live_master, deadline, mut terminal_output, before_exit) = pty_result;
     let output = timeout_at(deadline, child.wait_with_output())
         .await
@@ -328,15 +362,16 @@ async fn check_exit(
 
     assert_eq!(output.status.code(), Some(0), "{tag}: {output:?}");
     assert_restored(&before, &termios(&slave));
-    terminal_output.extend(read_written(
-        live_master.as_raw_fd(),
-        Duration::from_millis(20),
-        |_| false,
-    ));
-    assert!(
-        !contains(&terminal_output, b"wing config doctor"),
-        "{tag}: hint was sent to the terminal screen"
-    );
+    drain_terminal(live_master, &mut terminal_output).unwrap();
+    let leave_at = terminal_output
+        .windows(LEAVE_SCREEN.len())
+        .position(|window| window == LEAVE_SCREEN)
+        .unwrap_or_else(|| {
+            panic!(
+                "{tag}: alternate screen not restored; requests: {:?}",
+                requests.lock().unwrap()
+            )
+        });
     let mut actual_requests = requests.lock().unwrap().clone();
     assert_eq!(actual_requests, before_exit, "{tag}: requests during exit");
     let mut expected_requests = vec![
@@ -362,11 +397,29 @@ async fn check_exit(
     if !expected_path.is_empty() {
         expected_hint.push_str(&format!("，或直接编辑 {expected_path}"));
     }
-    assert_eq!(
-        String::from_utf8(output.stderr).unwrap(),
-        format!("{expected_hint}\n"),
-        "{tag}"
-    );
+    match hint_output {
+        HintOutput::StderrPipe => {
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                format!("{expected_hint}\n"),
+                "{tag}"
+            );
+            assert!(
+                !contains(&terminal_output, b"wing config doctor"),
+                "{tag}: hint was also sent to stdout"
+            );
+        }
+        HintOutput::Terminal => {
+            // 退出 raw mode 后恢复 ONLCR，终端会把提示行的 LF 转成 CRLF。
+            assert!(
+                contains(
+                    &terminal_output[leave_at + LEAVE_SCREEN.len()..],
+                    format!("{expected_hint}\r\n").as_bytes(),
+                ),
+                "{tag}: expected the hint after restoring the screen and terminal output processing"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -378,10 +431,18 @@ async fn quitting_never_fetches_the_path_again() {
         ExtraGet::NoHeaders,
     ] {
         for key in [ExitKey::Q, ExitKey::CtrlC, ExitKey::Esc] {
-            check_exit(key, extra_get, None, PATH_A, false).await;
+            check_exit(key, extra_get, None, PATH_A, false, HintOutput::StderrPipe).await;
         }
     }
-    check_exit(ExitKey::Q, ExtraGet::TruncatedBody, None, PATH_A, false).await;
+    check_exit(
+        ExitKey::Q,
+        ExtraGet::TruncatedBody,
+        None,
+        PATH_A,
+        false,
+        HintOutput::StderrPipe,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -393,6 +454,7 @@ async fn quitting_uses_the_last_successfully_loaded_panel_path() {
             Some(reload),
             PATH_A,
             false,
+            HintOutput::StderrPipe,
         )
         .await;
     }
@@ -400,10 +462,39 @@ async fn quitting_uses_the_last_successfully_loaded_panel_path() {
 
 #[tokio::test]
 async fn quitting_with_no_panel_path_only_suggests_doctor() {
-    check_exit(ExitKey::Q, ExtraGet::Unavailable, None, "", false).await;
+    check_exit(
+        ExitKey::Q,
+        ExtraGet::Unavailable,
+        None,
+        "",
+        false,
+        HintOutput::StderrPipe,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn default_wing_entry_quits_without_fetching_the_path_again() {
-    check_exit(ExitKey::Q, ExtraGet::NoHeaders, None, PATH_A, true).await;
+    check_exit(
+        ExitKey::Q,
+        ExtraGet::NoHeaders,
+        None,
+        PATH_A,
+        true,
+        HintOutput::StderrPipe,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quitting_prints_the_hint_after_restoring_terminal_output_processing() {
+    check_exit(
+        ExitKey::Q,
+        ExtraGet::Ok,
+        None,
+        PATH_A,
+        false,
+        HintOutput::Terminal,
+    )
+    .await;
 }
