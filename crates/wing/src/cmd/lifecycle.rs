@@ -182,11 +182,13 @@ struct ResumeOutput {
     /// Runtime state after hydration (idle / working / waiting); empty when
     /// the info read failed (the hydrate itself succeeded).
     status: String,
-    /// Call name of the bound model.
+    /// Call name of the bound model. Empty when the info read failed.
     model: String,
     /// Reference word of the bound model (null when unresolvable).
     model_id: Option<String>,
+    /// Message count from the summary. Null when the summary is unavailable.
     message_count: Option<i64>,
+    /// Token count from the summary. Null when the summary is unavailable.
     total_tokens: Option<i64>,
 }
 
@@ -224,7 +226,7 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
                 Some(info.context_stats.total_tokens),
             ),
             Err(error) => {
-                warn_resume_summary(&error);
+                warn_resume_summary(error);
                 (String::new(), String::new(), None, None, None)
             }
         };
@@ -241,24 +243,51 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
     })
 }
 
-fn warn_resume_summary(error: &ApiClientError) {
-    let reason = match error {
-        ApiClientError::Api { status, .. } => format!("HTTP {status}"),
-        ApiClientError::Transport(error) if error.is_decode() => {
-            "unreadable gateway response".into()
+fn warn_resume_summary(error: ApiClientError) {
+    let (reason, transport_error) = match error {
+        ApiClientError::Api { status, .. } => (format!("HTTP {status}"), None),
+        ApiClientError::Transport(error) => {
+            let reason = if error.is_decode() {
+                "unreadable gateway response"
+            } else {
+                "gateway request failed"
+            };
+            (reason.to_owned(), Some(error.without_url()))
         }
-        ApiClientError::Deserialize(_) => "unreadable gateway response".into(),
-        _ => "gateway request failed".into(),
+        ApiClientError::Deserialize(_) => ("unreadable gateway response".into(), None),
+        _ => ("gateway request failed".into(), None),
     };
+    tracing::warn!(%reason, ?transport_error, "resume: session info unavailable");
 
-    // A closed stderr pipe must not interrupt the successful receipt on stdout.
-    crate::util::sigpipe::ignore();
+    #[cfg(unix)]
+    let _sigpipe = ResumeWarningSigpipe::ignore();
     let _ = writeln!(
         io::stderr(),
         "wing resume warning: session restored, but summary unavailable ({reason}). \
          For details, run `wing info <SID>` with the session ID from the receipt."
     );
-    crate::util::sigpipe::restore_default();
+}
+
+/// Keep a closed stderr pipe from interrupting the later receipt on stdout.
+#[cfg(unix)]
+struct ResumeWarningSigpipe(libc::sighandler_t);
+
+#[cfg(unix)]
+impl ResumeWarningSigpipe {
+    fn ignore() -> Self {
+        // SAFETY: SIG_IGN installs no callback. This guard is held only during a synchronous CLI write.
+        Self(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ResumeWarningSigpipe {
+    fn drop(&mut self) {
+        if self.0 != libc::SIG_ERR {
+            // SAFETY: Restore the valid previous disposition returned by signal for this signal.
+            unsafe { libc::signal(libc::SIGPIPE, self.0) };
+        }
+    }
 }
 
 fn print_resume(output: &ResumeOutput) {

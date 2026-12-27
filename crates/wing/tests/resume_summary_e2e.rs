@@ -4,10 +4,12 @@
 #[path = "common/e2e.rs"]
 mod e2e;
 
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use e2e::{
-    read_request, request_target, run_wing_with_env, send_json_with_status, start_fake_gateway,
+    RUN_TIMEOUT, read_request, request_target, send_json_with_status, start_fake_gateway,
+    wing_command,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -64,6 +66,7 @@ async fn run_resume(
     case: &str,
     info: Option<(&'static str, Value)>,
     json_mode: bool,
+    stderr: Stdio,
 ) -> (i32, String, String) {
     let restored = info.is_some();
     let stub = Stub {
@@ -85,7 +88,15 @@ async fn run_resume(
         ("NO_PROXY", "127.0.0.1"),
         ("no_proxy", "127.0.0.1"),
     ];
-    let output = run_wing_with_env(&args, &home, &env).await;
+    let child = wing_command(&args, &home)
+        .envs(env)
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("resume timed out")
+        .unwrap();
     std::fs::remove_dir_all(home).unwrap();
 
     let requests = stub.requests.lock().unwrap();
@@ -103,7 +114,11 @@ async fn run_resume(
         serde_json::from_slice::<Value>(&requests[1].body).unwrap(),
         json!({"session_id": SESSION_ID})
     );
-    output
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
 }
 
 fn session_info(status: Option<&str>, messages: i64, tokens: i64) -> Value {
@@ -180,8 +195,13 @@ async fn failed_info_warns_and_keeps_the_successful_resume_receipt() {
         ),
     ] {
         for json_mode in [false, true] {
-            let (code, stdout, stderr) =
-                run_resume(case, Some((status, body.clone())), json_mode).await;
+            let (code, stdout, stderr) = run_resume(
+                case,
+                Some((status, body.clone())),
+                json_mode,
+                Stdio::piped(),
+            )
+            .await;
             assert_eq!(code, 0, "{stderr}");
             assert_summary(&stdout, json_mode, None, None);
             assert_eq!(stderr.lines().count(), 1, "{stderr}");
@@ -196,6 +216,20 @@ async fn failed_info_warns_and_keeps_the_successful_resume_receipt() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_stderr_does_not_interrupt_the_successful_receipt() {
+    let (code, stdout, _) = run_resume(
+        "closed-stderr",
+        Some(("503 Service Unavailable", json!({"detail": ERROR_DETAIL}))),
+        true,
+        e2e::closed_stdout(),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_summary(&stdout, true, None, None);
+}
+
 #[tokio::test]
 async fn known_counts_are_integers_even_for_zero_or_missing_status() {
     for (case, status, messages, tokens) in [
@@ -205,8 +239,13 @@ async fn known_counts_are_integers_even_for_zero_or_missing_status() {
     ] {
         let info = session_info(status, messages, tokens);
         for json_mode in [false, true] {
-            let (code, stdout, stderr) =
-                run_resume(case, Some(("200 OK", info.clone())), json_mode).await;
+            let (code, stdout, stderr) = run_resume(
+                case,
+                Some(("200 OK", info.clone())),
+                json_mode,
+                Stdio::piped(),
+            )
+            .await;
             assert_eq!(code, 0, "{stderr}");
             assert!(stderr.is_empty(), "{stderr}");
             assert_summary(&stdout, json_mode, status, Some((messages, tokens)));
@@ -217,7 +256,8 @@ async fn known_counts_are_integers_even_for_zero_or_missing_status() {
 #[tokio::test]
 async fn failed_resume_exits_before_fetching_info() {
     for json_mode in [false, true] {
-        let (code, stdout, stderr) = run_resume("resume-error", None, json_mode).await;
+        let (code, stdout, stderr) =
+            run_resume("resume-error", None, json_mode, Stdio::piped()).await;
         assert_eq!(code, 1, "{stderr}");
         assert!(stdout.is_empty(), "{stdout}");
         assert!(stderr.contains("session s-test not found"), "{stderr}");
