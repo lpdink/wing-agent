@@ -3,9 +3,10 @@
 //! 四列（树 / 编辑器 / 问题清单 / 选择项）在 76 列的浮层里放不下，因此按**用途分组**
 //! 重排 —— 键位一个不少，只是同一行的归属从「列」变成「节」。
 //!
-//! 第一行是 `改动只在按 s 保存后才落盘。`：浮层在极矮终端会从底部截断，
-//! 这句话是唯一一句「不知道会误解整个面板」的话，所以它必须活下来。
+//! 保存提示固定在第一行，正文按实际宽度折行后翻阅。
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -14,7 +15,9 @@ use ratatui::text::Span;
 use crate::config::ThemePalette;
 
 use super::text::LineBuf;
-use super::text::display_width;
+use super::text::{centered_box, display_width, draw_box, wrap_rows};
+
+const SAVE_NOTE: &str = "改动只在按 s 保存后才落盘。";
 
 /// 浮层宽度上限（再宽也读不动；更窄的终端按可用宽度缩）。
 pub(crate) const HELP_WIDTH: u16 = 76;
@@ -65,43 +68,103 @@ const TABLE: &[HelpRow] = &[
     HelpRow::Key("← Esc", "返回（不选）"),
 ];
 
-/// 帮助浮层的内容行：`改动只在按 s 保存后才落盘。` + 全表。
-///
-/// 宽度与高度都由调用方给定（浮层盒子的 inner），超出按行截断。
-pub(crate) fn help_lines(
-    palette: &ThemePalette,
-    width: usize,
-    height: usize,
-) -> Vec<Line<'static>> {
-    let mut buf = LineBuf::new(width, height);
-    if width == 0 || height == 0 {
-        return buf.take();
+/// 同一份折行结果用于同步翻页窗口与绘制正文。
+pub(super) struct HelpLayout {
+    area: Rect,
+    content: Rect,
+    rows: Vec<Line<'static>>,
+}
+
+impl HelpLayout {
+    pub(super) fn new(panel_area: Rect, palette: &ThemePalette) -> Self {
+        let inner = panel_area.inner(Margin::new(1, 1));
+        let area = centered_box(inner, HELP_WIDTH + 2, inner.height);
+        let content = area.inner(Margin::new(1, 1));
+        let width = content.width.saturating_sub(1) as usize;
+        Self {
+            area,
+            content,
+            rows: help_lines(palette, width),
+        }
     }
-    let note = Style::default().fg(palette.warning);
+
+    pub(super) fn visible_rows(&self) -> usize {
+        self.content.height.saturating_sub(1) as usize
+    }
+
+    pub(super) fn total_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn draw(&self, offset: usize, palette: &ThemePalette, buf: &mut Buffer) {
+        let visible = self.visible_rows();
+        let start = offset.min(self.total_rows().saturating_sub(visible));
+        let end = (start + visible).min(self.total_rows());
+        let title = if visible > 0 && self.total_rows() > visible {
+            let position = format!(
+                "帮助 PgUp/PgDn Esc/? {}-{end}/{}",
+                start + 1,
+                self.total_rows()
+            );
+            let width = self.content.width.saturating_sub(2) as usize;
+            if display_width(&position) <= width {
+                position
+            } else if width >= display_width("帮助 PgUp/PgDn Esc/?") {
+                "帮助 PgUp/PgDn Esc/?".into()
+            } else {
+                "Esc/? ↑↓".into()
+            }
+        } else {
+            "帮助 Esc/?".into()
+        };
+        let content = draw_box(self.area, &title, buf, palette);
+        if content.is_empty() {
+            return;
+        }
+        let width = content.width.saturating_sub(1);
+        let note = Line::styled(SAVE_NOTE, Style::default().fg(palette.warning));
+        buf.set_line(content.x, content.y, &note, width);
+        for (index, line) in self.rows[start..end].iter().enumerate() {
+            buf.set_line(content.x, content.y + 1 + index as u16, line, width);
+        }
+    }
+}
+
+fn help_lines(palette: &ThemePalette, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut buf = LineBuf::new(width, usize::MAX);
     let section = Style::default()
         .fg(palette.dim)
         .add_modifier(Modifier::BOLD);
     let key = Style::default().fg(palette.accent);
     let text = Style::default().fg(palette.text);
-
-    buf.push(Line::from(Span::styled(
-        "改动只在按 s 保存后才落盘。".to_string(),
-        note,
-    )));
+    let indent = 2 + KEY_COLUMN;
     for row in TABLE {
         match row {
             HelpRow::Section(name) => {
                 buf.blank();
-                buf.text(&format!("─ {name}"), section);
+                buf.prose(&format!("─ {name}"), section);
+            }
+            HelpRow::Key(keys, description) if width >= indent + 2 => {
+                let padding = " ".repeat(KEY_COLUMN - display_width(keys));
+                let mut wrapped = wrap_rows(description, width - indent, usize::MAX).into_iter();
+                if let Some(first) = wrapped.next() {
+                    buf.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(*keys, key),
+                        Span::raw(padding),
+                        Span::styled(first, text),
+                    ]));
+                }
+                for line in wrapped {
+                    buf.text(&format!("{:indent$}{line}", ""), text);
+                }
             }
             HelpRow::Key(keys, description) => {
-                let pad = KEY_COLUMN.saturating_sub(display_width(keys));
-                buf.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(keys.to_string(), key),
-                    Span::raw(" ".repeat(pad)),
-                    Span::styled(description.to_string(), text),
-                ]));
+                buf.prose(keys, key);
+                buf.prose(description, text);
             }
         }
     }
@@ -119,7 +182,8 @@ mod tests {
 
     #[test]
     fn the_help_lists_every_key_from_the_design_table() {
-        let lines = help_lines(&fx::palette(), 72, 200);
+        let lines = help_lines(&fx::palette(), 72);
+        assert_eq!(lines.len(), 35);
         let joined = texts(&lines).join("\n");
         for key in [
             "↑ ↓",
@@ -143,32 +207,56 @@ mod tests {
         ] {
             assert!(joined.contains(key), "缺少键位 {key}：\n{joined}");
         }
-        assert!(joined.contains("改动只在按 s 保存后才落盘。"), "{joined}");
         assert!(joined.contains("折叠 / 展开"), "{joined}");
         assert!(joined.contains("切栏"), "两栏的 Tab 语义：{joined}");
         assert!(joined.contains("回左栏"), "Esc 阶梯的第一级：{joined}");
     }
 
     #[test]
-    fn the_save_note_survives_a_tiny_overlay() {
-        let lines = help_lines(&fx::palette(), 40, 1);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].to_string().contains("按 s 保存"), "{:?}", lines[0]);
+    fn tiny_help_boxes_keep_the_save_note_when_it_fits() {
+        let palette = fx::palette();
+        for height in 4..=6 {
+            let area = Rect::new(0, 0, 40, height);
+            let mut buf = Buffer::empty(area);
+            let layout = HelpLayout::new(area, &palette);
+            layout.draw(usize::MAX, &palette, &mut buf);
+            if height >= 5 {
+                assert_eq!(buf[(2, 2)].symbol(), "改");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_rows_keep_each_key_and_description_in_order() {
+        let lines = help_lines(&fx::palette(), 35);
+        assert!(lines.len() > 35);
+        let drawn: String = texts(&lines).concat();
+        let mut expected = String::new();
+        for row in TABLE {
+            match row {
+                HelpRow::Section(title) => {
+                    expected.push('─');
+                    expected.push_str(title);
+                }
+                HelpRow::Key(keys, description) => {
+                    expected.push_str(keys);
+                    expected.push_str(description);
+                }
+            }
+        }
+        let compact = |text: &str| {
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        assert_eq!(compact(&drawn), compact(&expected));
     }
 
     #[test]
     fn the_help_never_exceeds_its_box() {
-        for width in [16usize, 24, 40, 72] {
-            for height in [4usize, 12, 40] {
-                let lines = help_lines(&fx::palette(), width, height);
-                assert!(lines.len() <= height, "h {height}: {}", lines.len());
-                for line in &lines {
-                    let text = line.to_string();
-                    assert!(
-                        unicode_width::UnicodeWidthStr::width(text.as_str()) <= width,
-                        "w {width}: {text:?}"
-                    );
-                }
+        for width in [1usize, 2, 8, 16, 24, 35, 72] {
+            for text in texts(&help_lines(&fx::palette(), width)) {
+                assert!(display_width(&text) <= width, "w {width}: {text:?}");
             }
         }
     }

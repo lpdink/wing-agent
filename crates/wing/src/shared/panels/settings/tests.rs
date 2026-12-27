@@ -717,6 +717,92 @@ fn esc_ladder_level_4_closes_help() {
 }
 
 #[test]
+fn help_navigation_preserves_dirty_values_and_the_underlying_view() {
+    let problems = ["gateway.port", "providers[0].id"]
+        .map(|path| SettingProblem {
+            path: Some(path.into()),
+            kind: "fixture".into(),
+            message: format!("Problem with {path}"),
+            hint: None,
+        })
+        .to_vec();
+    let mut panel = SettingsPanel::new(
+        &schema(),
+        state_with(fx::sample_gateway_doc(), problems),
+        None,
+        View::Tree,
+    );
+    edit_port(&mut panel, "8123");
+    let rows = panel.rows().iter().map(|row| (&row.path, &row.value));
+    let rows: Vec<_> = rows
+        .map(|(path, value)| (path.clone(), value.clone()))
+        .collect();
+    let dirty = panel.dirty_count();
+    assert!(dirty > 0);
+
+    for (view, close) in [
+        (View::Tree, KeyCode::Esc),
+        (View::Problems, KeyCode::Char('?')),
+    ] {
+        if view == View::Problems {
+            press(&mut panel, ch('p'));
+            press_code(&mut panel, KeyCode::Down);
+            assert_eq!(panel.problem_cursor(), 1);
+        }
+        assert_eq!(panel.view(), view);
+        let (focus, group, cursor, problem) = (
+            panel.focus(),
+            panel.group_cursor(),
+            panel.cursor(),
+            panel.problem_cursor(),
+        );
+        press(&mut panel, ch('?'));
+        assert_eq!(panel.view(), View::Help);
+        for code in [
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::Down,
+            KeyCode::Char('s'),
+            KeyCode::Char('d'),
+            KeyCode::Char('R'),
+            KeyCode::Enter,
+        ] {
+            assert!(matches!(press_code(&mut panel, code), SettingsAction::None));
+        }
+        panel.set_help_viewport(35, 15);
+        assert_eq!(panel.help_offset(), 6);
+        panel.set_help_viewport(35, 35);
+        assert_eq!(panel.help_offset(), 0);
+        press_code(&mut panel, close);
+        assert_eq!(panel.view(), view);
+        assert_eq!(
+            (
+                panel.focus(),
+                panel.group_cursor(),
+                panel.cursor(),
+                panel.problem_cursor()
+            ),
+            (focus, group, cursor, problem)
+        );
+        assert_eq!(panel.dirty_count(), dirty);
+        assert_eq!(
+            panel
+                .rows()
+                .iter()
+                .map(|row| (row.path.clone(), row.value.clone()))
+                .collect::<Vec<_>>(),
+            rows
+        );
+    }
+    press_code(&mut panel, KeyCode::Tab);
+    assert_eq!(panel.focus(), Focus::Groups);
+    press(&mut panel, ch('?'));
+    panel.set_anchors_visible(false);
+    press_code(&mut panel, KeyCode::Esc);
+    assert_eq!(panel.focus(), Focus::Items);
+}
+
+#[test]
 fn esc_ladder_level_5_folds_the_choice_block() {
     let mut panel = panel();
     goto(&mut panel, "providers");

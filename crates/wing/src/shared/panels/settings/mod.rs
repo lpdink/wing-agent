@@ -287,6 +287,40 @@ enum DiscardIntent {
     Restart,
 }
 
+#[derive(Default)]
+struct HelpScroll {
+    offset: usize,
+    viewport: Option<(usize, usize)>,
+    before_first_frame: Vec<KeyCode>,
+}
+
+impl HelpScroll {
+    fn set_viewport(&mut self, total: usize, visible: usize) {
+        self.viewport = Some((total, visible));
+        self.offset = self.offset.min(total.saturating_sub(visible));
+        for key in std::mem::take(&mut self.before_first_frame) {
+            self.navigate(key);
+        }
+    }
+
+    fn navigate(&mut self, key: KeyCode) {
+        let Some((total, visible)) = self.viewport else {
+            self.before_first_frame.push(key);
+            return;
+        };
+        let end = total.saturating_sub(visible);
+        self.offset = match key {
+            KeyCode::Up => self.offset.saturating_sub(1),
+            KeyCode::Down => self.offset.saturating_add(1).min(end),
+            KeyCode::PageUp => self.offset.saturating_sub(visible),
+            KeyCode::PageDown => self.offset.saturating_add(visible).min(end),
+            KeyCode::Home => 0,
+            KeyCode::End => end,
+            _ => return,
+        };
+    }
+}
+
 /// 设置面板状态机。
 pub struct SettingsPanel {
     gateway_catalog: SettingNode,
@@ -315,6 +349,7 @@ pub struct SettingsPanel {
     cursor: usize,
     view: View,
     help_back: View,
+    help_scroll: HelpScroll,
     problem_cursor: usize,
     config_path: String,
     setup_mode: bool,
@@ -384,6 +419,7 @@ impl SettingsPanel {
             cursor: 0,
             view: initial_view,
             help_back: View::Tree,
+            help_scroll: HelpScroll::default(),
             problem_cursor: 0,
             config_path: schema.config_path.clone(),
             setup_mode: state.setup_mode,
@@ -679,6 +715,15 @@ impl SettingsPanel {
     /// 按 overlay 的实际高度传入。
     pub fn visible_range(&self, visible_rows: usize) -> std::ops::Range<usize> {
         super::window_range(self.cursor, self.rows.len(), visible_rows)
+    }
+
+    /// 帮助正文的首行。保存提示占独立一行，不计入正文。
+    pub(crate) fn help_offset(&self) -> usize {
+        self.help_scroll.offset
+    }
+
+    pub(crate) fn set_help_viewport(&mut self, total: usize, visible: usize) {
+        self.help_scroll.set_viewport(total, visible);
     }
 
     /// 08 每帧告知可见行数（`PageUp` / `PageDown` 的步长）。
@@ -1016,14 +1061,24 @@ impl SettingsPanel {
     // ── 按键：帮助 / 搜索 / 问题清单 ─────────────────────────
 
     fn handle_help_key(&mut self, key: KeyEvent) -> SettingsAction {
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('?')) {
-            self.view = self.help_back;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') => self.view = self.help_back,
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
+                self.help_scroll.navigate(key.code);
+            }
+            _ => {}
         }
         SettingsAction::None
     }
 
     fn open_help(&mut self) {
         self.help_back = self.view;
+        self.help_scroll = HelpScroll::default();
         self.view = View::Help;
     }
 

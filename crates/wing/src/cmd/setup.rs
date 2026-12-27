@@ -645,7 +645,13 @@ fn draw_setup_frame<B: Backend>(
             panel.set_anchors_visible(has_anchor_column(panel, panel_area));
             frame.render_widget(Clear, panel_area);
             let catalogs = SettingsCatalogs::new(&schema.root, interface_catalog);
-            frame.render_widget(SettingsOverlay::new(panel, catalogs, &palette), panel_area);
+            SettingsOverlay::render_frame(
+                panel,
+                catalogs,
+                &palette,
+                panel_area,
+                frame.buffer_mut(),
+            );
         } else {
             // 面板已关（就绪帧）：显式清掉那一块，否则 ratatui 的 diff 会留着上一帧的面板。
             frame.render_widget(Clear, panel_area);

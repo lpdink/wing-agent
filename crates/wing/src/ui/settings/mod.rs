@@ -446,8 +446,8 @@ impl<'a> SettingsOverlay<'a> {
         self.panel.rows().get(self.panel.cursor())
     }
 
-    /// 帮助 / 模态提示浮层：居中、自带 `Clear`、按可用区域钳制。
-    fn draw_overlays(&self, inner: Rect, buf: &mut Buffer) {
+    /// 居中的模态提示浮层。
+    fn draw_prompt(&self, inner: Rect, buf: &mut Buffer) {
         if inner.width < 6 || inner.height < 3 {
             return;
         }
@@ -462,22 +462,23 @@ impl<'a> SettingsOverlay<'a> {
             );
             draw_lines(buf, content, &lines);
         }
-        if self.panel.view() == View::Help {
-            let width = inner.width.clamp(4, help::HELP_WIDTH + 2);
-            let rect = text::centered_box(inner, width, inner.height);
-            let content = text::draw_box(rect, "帮助", buf, self.palette);
-            let lines = help::help_lines(
-                self.palette,
-                content.width.saturating_sub(1) as usize,
-                content.height as usize,
-            );
-            draw_lines(buf, content, &lines);
-        }
     }
-}
 
-impl Widget for SettingsOverlay<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
+    pub(crate) fn render_frame(
+        panel: &'a mut SettingsPanel,
+        catalogs: SettingsCatalogs<'a>,
+        palette: &'a ThemePalette,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
+        let help = (panel.view() == View::Help).then(|| help::HelpLayout::new(area, palette));
+        if let Some(layout) = &help {
+            panel.set_help_viewport(layout.total_rows(), layout.visible_rows());
+        }
+        Self::new(panel, catalogs, palette).render_with_help(area, buf, help);
+    }
+
+    fn render_with_help(self, area: Rect, buf: &mut Buffer, help: Option<help::HelpLayout>) {
         if area.width < 2 || area.height < 2 {
             return;
         }
@@ -546,7 +547,18 @@ impl Widget for SettingsOverlay<'_> {
             draw_lines(buf, regions.hints, &lines);
         }
 
-        self.draw_overlays(regions.inner, buf);
+        self.draw_prompt(regions.inner, buf);
+        if let Some(help) = help {
+            help.draw(self.panel.help_offset(), self.palette, buf);
+        }
+    }
+}
+
+impl Widget for SettingsOverlay<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let help =
+            (self.panel.view() == View::Help).then(|| help::HelpLayout::new(area, self.palette));
+        self.render_with_help(area, buf, help);
     }
 }
 
