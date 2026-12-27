@@ -187,12 +187,13 @@ class _ProxyResponse(StreamingResponse):
     ) -> None:
         super().__init__(upstream.aiter_raw(), status_code=upstream.status_code)
         prefix = f"/m/{alias}".encode("ascii")
-        self.raw_headers = [
-            (name, _rewrite_location(value, prefix, target.client.base_url))
-            if name.lower() == b"location"
-            else (name, value)
-            for name, value in _end_to_end(upstream.headers.raw)
-        ]
+        # HTTPX preserves wire casing, but ASGI requires lowercase response header names.
+        self.raw_headers = []
+        for name, value in _end_to_end(upstream.headers.raw):
+            name = name.lower()
+            if name == b"location":
+                value = _rewrite_location(value, prefix, target.client.base_url)
+            self.raw_headers.append((name, value))
         self._upstream = upstream
         self._on_disconnect = target.lost
 

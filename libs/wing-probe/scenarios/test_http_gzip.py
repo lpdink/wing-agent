@@ -60,6 +60,8 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import pytest
 import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from wing_probe import Probe, ProbeEnv
 
@@ -293,17 +295,81 @@ class _Hub(ProbeEnv):
         return yaml.safe_dump(document, sort_keys=False)
 
 
-@pytest.mark.timeout(120)
-@pytest.mark.asyncio
-async def test_fleet_proxy_gzip(tmp_path: Path) -> None:
-    """经 ``/m/{alias}`` 取回：协商 gzip 透传 / hub 边收边压 / 不协商就不压。"""
+def _gateway_launcher(tmp_path: Path) -> Path:
     entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
     launcher = tmp_path / "gateway"
     launcher.write_text(
         f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
     )
     launcher.chmod(0o700)
+    return launcher
 
+
+@pytest.mark.asyncio
+async def test_fleet_proxy_title_case_gzip(probe: Probe, tmp_path: Path) -> None:
+    """用独立 HTTP 上游以 Go 风格的字段名返回真实网关的大 JSON 响应。"""
+    path = "/api/settings/schema"
+    health = await raw_get(probe.env.gateway_url, "/api/health")
+    plain = await raw_get(probe.env.gateway_url, path, accept_encoding="identity")
+    assert health.status == plain.status == 200
+    packed = gzip.compress(plain.body, mtime=0)
+    assert len(plain.body) > len(packed) > 1024
+
+    async def get_health(_: web.Request) -> web.Response:
+        return web.Response(body=health.body, content_type="application/json")
+
+    async def get_schema(request: web.Request) -> web.Response:
+        if request.headers.get("Accept-Encoding") == "gzip":
+            return web.Response(
+                body=packed,
+                content_type="application/json",
+                headers={"Content-Encoding": "gzip"},
+            )
+        return web.Response(body=plain.body, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_get("/api/health", get_health)
+    app.router.add_get(path, get_schema)
+    async with TestServer(app) as upstream:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            direct = await client.get(
+                str(upstream.make_url(path)), headers={"Accept-Encoding": "gzip"}
+            )
+        assert (b"Content-Encoding", b"gzip") in direct.headers.raw
+        assert (b"Content-Length", str(len(packed)).encode()) in direct.headers.raw
+        assert direct.content == plain.body
+
+        assert upstream.port is not None
+        async with _Hub(
+            tmp_path / "hub", upstream.port, _gateway_launcher(tmp_path)
+        ) as hub:
+            await _wait_for_fleet_host(hub)
+            proxied = "/m/working" + path
+            encoded = await raw_get(hub.gateway_url, proxied, accept_encoding="gzip")
+            assert encoded.status == 200, encoded.describe()
+            assert encoded.values("content-encoding") == ["gzip"], encoded.describe()
+            assert encoded.values("content-length") == [str(len(packed))], (
+                encoded.describe()
+            )
+            assert encoded.body == packed
+            assert gzip.decompress(encoded.body) == plain.body
+
+            identity = await raw_get(
+                hub.gateway_url, proxied, accept_encoding="identity"
+            )
+            assert identity.status == 200, identity.describe()
+            assert not identity.values("content-encoding"), identity.describe()
+            assert identity.values("content-length") == [str(len(plain.body))], (
+                identity.describe()
+            )
+            assert identity.body == plain.body
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_fleet_proxy_gzip(tmp_path: Path) -> None:
+    """经 ``/m/{alias}`` 取回：协商 gzip 透传 / hub 边收边压 / 不协商就不压。"""
+    launcher = _gateway_launcher(tmp_path)
     async with ProbeEnv(tmp_path / "remote", gateway_bin=launcher) as remote:
         assert remote.port is not None
         async with _Hub(tmp_path / "hub", remote.port, launcher) as hub:
