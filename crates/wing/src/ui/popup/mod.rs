@@ -16,10 +16,11 @@ use command::is_session_command;
 use command::parse_slash_input;
 use command::session_panel;
 use selection::LevelHeader;
+use selection::MAX_VISIBLE_RICH_ROWS;
 use selection::SelectionRow;
 use selection::SelectionState;
 use selection::popup_height;
-use selection::rich_max_visible;
+use selection::popup_window;
 
 /// Active popup state.
 #[derive(Debug, Clone, Default)]
@@ -110,7 +111,7 @@ impl ActivePopup {
                 let panel = session_panel(candidates, args, query);
                 let count = panel.rows.len();
                 let filter = args.to_string();
-                let mut state = SelectionState::with_max_visible(count, rich_max_visible());
+                let mut state = SelectionState::with_max_visible(count, MAX_VISIBLE_RICH_ROWS);
                 select_exact_match(&panel.rows, args, &mut state);
                 *self = Self::SubCommand {
                     command: cmd.to_string(),
@@ -232,12 +233,25 @@ impl ActivePopup {
         None
     }
 
-    /// Get the popup height (0 if no popup).
-    ///
-    /// 层标题行算在里面：它占 popup 的顶上一行，
-    /// 排版按这个高度给矩形，渲染侧再从矩形里扣掉。
-    pub fn height(&self) -> u16 {
+    /// Recompute the logical window for the active candidate list.
+    pub fn sync_window(&mut self, configured: usize) {
+        let rich = self.session_panel_command().is_some();
         match self {
+            Self::Command { state, .. } | Self::SubCommand { state, .. } => {
+                state.set_max_visible(popup_window(configured, rich));
+            }
+            Self::None => {}
+        }
+    }
+
+    /// Get the popup height, including the optional non-selectable header.
+    pub fn height(&self) -> u16 {
+        self.height_in(u16::MAX)
+    }
+
+    /// Limit the requested height to the available terminal lines.
+    pub fn height_in(&self, room: u16) -> u16 {
+        let height = match self {
             Self::None => 0,
             Self::Command { rows, state, .. } => popup_height(rows, state.max_visible),
             Self::SubCommand {
@@ -245,8 +259,9 @@ impl ActivePopup {
                 state,
                 header,
                 ..
-            } => popup_height(rows, state.max_visible) + header.height(),
-        }
+            } => popup_height(rows, state.max_visible) + usize::from(header.height()),
+        };
+        height.min(usize::from(room)) as u16
     }
 
     /// Whether a popup is active.
@@ -311,11 +326,11 @@ impl ActivePopup {
 
     /// 光标上 / 下移一屏（`Ctrl+U` / `Ctrl+D`）。钳在两端，不环绕——翻页是「跳到视野
     /// 的另一头」，绕着环回到刚才那一头只会让人以为自己没按下去。
-    pub fn move_page(&mut self, down: bool) {
+    pub fn move_page(&mut self, down: bool, configured: usize) {
+        self.sync_window(configured);
         match self {
             Self::Command { state, .. } | Self::SubCommand { state, .. } => {
-                let page = state.max_visible;
-                let page = page as isize;
+                let page = state.max_visible as isize;
                 state.move_by(if down { page } else { -page });
             }
             Self::None => {}
@@ -777,7 +792,7 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(rows[0].rich.is_some());
             // Rich popup uses the smaller visible-item window.
-            assert_eq!(state.max_visible, rich_max_visible());
+            assert_eq!(state.max_visible, MAX_VISIBLE_RICH_ROWS);
         } else {
             panic!("expected SubCommand popup");
         }

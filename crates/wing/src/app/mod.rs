@@ -894,14 +894,15 @@ impl App {
                     0
                 }
             });
-            let bands = frame_layout(
-                main,
-                splash,
-                hero_rows,
-                composer_h,
-                aside_h,
-                self.popup.height(),
-            );
+            self.popup.active.sync_window(layout.max_popup_rows);
+            let popup_h = if splash || self.popup.active.session_panel_command().is_some() {
+                self.popup.height()
+            } else {
+                self.popup
+                    .active
+                    .height_in(optional_band_room(main, composer_h))
+            };
+            let bands = frame_layout(main, splash, hero_rows, composer_h, aside_h, popup_h);
 
             // Status bar (model top-left, cumulative usage, connection) — plus the session identity tail (id +
             // pin star), the two pointer targets the bar itself declares. The regions the widget really drew are
@@ -1020,7 +1021,7 @@ impl App {
                 crate::ui::input_area::chrome::card_area(bands.composer)
             };
             let popup_rect = if splash {
-                splash_popup(input_rect, self.popup.height(), main)
+                splash_popup(input_rect, popup_h, main)
             } else {
                 bands.popup
             };
@@ -1229,7 +1230,16 @@ struct FrameLayout {
     popup: Option<Rect>,
 }
 
-/// 排这一帧的版面（见 [`FrameLayout`]）。`hero_rows == 0` = 会话版式。
+const MIN_CHAT_ROWS: u16 = 3;
+
+/// Rows left for optional bands after the status bar, composer and minimum chat.
+fn optional_band_room(area: Rect, composer_h: u16) -> u16 {
+    area.height
+        .saturating_sub(composer_h)
+        .saturating_sub(1 + MIN_CHAT_ROWS)
+}
+
+/// 排这一帧的版面（见 [`FrameLayout`]）。
 fn frame_layout(
     area: Rect,
     splash: bool,
@@ -1239,14 +1249,11 @@ fn frame_layout(
     popup_h: u16,
 ) -> FrameLayout {
     if !splash {
-        // 矮终端：先保住 chat 的 min 3（历史比旁路答案重要），剩下的才给旁路卡片。
-        // 这一处夹紧是**唯一**的压缩规则：约束总和因此不可能超出屏高（超了 ratatui
-        // 会去挤 chat 的 `Min`，最后一行聊天被整行裁掉）。
-        let fixed = 1 + composer_h + popup_h;
-        let aside_h = aside_h.min(area.height.saturating_sub(fixed + 3));
+        // 旁路卡片只拿保留聊天和弹层后的余量。
+        let aside_h = aside_h.min(optional_band_room(area, composer_h).saturating_sub(popup_h));
         let mut constraints = vec![
             Constraint::Length(1),          // status bar
-            Constraint::Min(3),             // chat view (min 3 rows)
+            Constraint::Min(MIN_CHAT_ROWS), // chat view
             Constraint::Length(aside_h),    // `/btw` card (0 = absent)
             Constraint::Length(composer_h), // composer card
         ];
@@ -1285,7 +1292,6 @@ fn frame_layout(
 
     // 开屏的弹层是**浮层**，位置由 draw 按输入卡的真实矩形算（见
     // [`splash_popup`]）：它不占排版空间，所以不推动任何东西。
-    let _ = popup_h;
     // 开屏没有会话，`/btw` 在命令层就被拒了 —— 卡片带不存在（也不许占行）。
     let _ = aside_h;
     FrameLayout {

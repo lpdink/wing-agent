@@ -17,6 +17,8 @@ use crate::app::*;
 use crate::ui::chat_view::ChatCell;
 use crate::ui::scrollbar;
 use crate::ui::selection::SelectionRegion;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{Terminal, backend::TestBackend};
 
 /// A frame with every region at once: a chat that overflows (so the overlay
 /// scrollbar exists) and a draft in the composer.
@@ -244,6 +246,319 @@ fn test_a_squeezed_popup_row_still_draws_the_selected_item() {
         body.contains(&label),
         "选中的「{label}」要画得出来：\n{body}"
     );
+}
+
+fn app_with_popup_limit(limit: Option<usize>) -> App {
+    let dir = super::images::TempDir::new("popup-config");
+    let path = dir.path().join("config.yaml");
+    let yaml = limit.map_or_else(
+        || "{}".to_string(),
+        |n| format!("layout: {{max_popup_rows: {n}}}"),
+    );
+    std::fs::write(&path, yaml).unwrap();
+    let config = crate::config::AppConfig::load_from_path(&path);
+    assert_eq!(config.layout.max_popup_rows, limit.unwrap_or(8));
+    let mut app = App::new("test-session".into(), config, None);
+    app.clear_welcome();
+    app.chat.push(ChatCell::AssistantMessage(
+        (0..100)
+            .map(|i| format!("msg {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ));
+    app
+}
+
+fn popup_lines(app: &App, terminal: &Terminal<TestBackend>) -> Vec<(u16, String)> {
+    let buf = terminal.backend().buffer();
+    (app.geometry.composer_rect().bottom()..buf.area.bottom())
+        .filter_map(|y| {
+            let line: String = (buf.area.x..buf.area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            (!line.trim().is_empty()).then_some((y, line))
+        })
+        .collect()
+}
+
+fn assert_popup_highlight(app: &App, terminal: &Terminal<TestBackend>) {
+    let label = popup_selection_label(app);
+    let lines = popup_lines(app, terminal);
+    let (y, _) = lines
+        .iter()
+        .find(|(_, text)| text.contains(&label))
+        .unwrap_or_else(|| panic!("selection {label:?} missing from {lines:?}"));
+    let x = app.geometry.composer_rect().x;
+    assert_eq!(
+        terminal.backend().buffer()[(x, *y)].bg,
+        app.palette.selection_band()
+    );
+}
+
+fn session_page_key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+#[test]
+fn popup_config_sets_candidate_rows_and_chat_space() {
+    let chat_lines = |terminal: &Terminal<TestBackend>| {
+        frame_text(terminal.backend().buffer())
+            .matches("msg ")
+            .count()
+    };
+    let mut default = None;
+    let mut terminal = test_terminal(100, 40);
+    for (limit, command_rows, session_rows) in [
+        (None, 8, 12),
+        (Some(8), 8, 12),
+        (Some(1), 1, 2),
+        (Some(2), 2, 4),
+        (Some(10), 10, 12),
+    ] {
+        let mut command = app_with_popup_limit(limit);
+        command.handle_key(key(KeyCode::Char('/')));
+        draw(&mut command, &mut terminal);
+        let commands = popup_lines(&command, &terminal);
+        assert_eq!(commands.len(), command_rows, "command rows at {limit:?}");
+        assert!(commands[0].1.contains("/agents"));
+        if command_rows > 1 {
+            assert!(commands[1].1.contains("/btw"));
+        }
+        let command_chat = usize::from(command.geometry.chat_band().height);
+        let command_messages = chat_lines(&terminal);
+
+        let mut session = app_with_popup_limit(limit);
+        open_session_popup(&mut session, 12);
+        draw(&mut session, &mut terminal);
+        let sessions = popup_lines(&session, &terminal);
+        assert_eq!(sessions.len(), session_rows, "session rows at {limit:?}");
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|(_, line)| line.contains("session-"))
+                .count(),
+            session_rows / 2
+        );
+        let session_chat = usize::from(session.geometry.chat_band().height);
+        let session_messages = chat_lines(&terminal);
+
+        let baseline = default.get_or_insert((
+            command_chat,
+            command_messages,
+            session_chat,
+            session_messages,
+        ));
+        assert_eq!(
+            (command_chat + command_rows, command_messages + command_rows),
+            (baseline.0 + 8, baseline.1 + 8)
+        );
+        assert_eq!(
+            (session_chat + session_rows, session_messages + session_rows),
+            (baseline.2 + 12, baseline.3 + 12)
+        );
+    }
+}
+
+#[test]
+fn popup_config_pages_with_or_without_a_frame_between_keys() {
+    for (draw_first, draw_between) in [(true, true), (true, false), (false, false)] {
+        let mut app = app_with_popup_limit(Some(2));
+        open_session_popup(&mut app, 12);
+        let (rows, state, ..) = app.popup.active.render_data().unwrap();
+        assert_eq!((rows.len(), state.selected), (12, 0));
+        let ids: Vec<_> = rows.iter().map(|row| row.name.clone()).collect();
+        let mut terminal = test_terminal(100, 40);
+        if draw_first {
+            draw(&mut app, &mut terminal);
+            assert_popup_highlight(&app, &terminal);
+        }
+        assert!(app.drain_intents().is_empty());
+        for (c, selected) in [('d', 2), ('d', 4), ('u', 2)] {
+            app.handle_key(session_page_key(c));
+            assert_eq!(
+                app.popup.active.selected_name(),
+                Some(ids[selected].as_str())
+            );
+            if draw_between {
+                draw(&mut app, &mut terminal);
+                assert_popup_highlight(&app, &terminal);
+            }
+        }
+        draw(&mut app, &mut terminal);
+        assert_popup_highlight(&app, &terminal);
+        assert!(app.drain_intents().is_empty());
+    }
+}
+
+#[test]
+fn popup_config_pages_from_the_reselected_id_after_refresh() {
+    let mut app = app_with_popup_limit(Some(2));
+    open_session_popup(&mut app, 12);
+    app.handle_key(session_page_key('d'));
+    let anchor = app.popup.active.selected_name().unwrap().to_owned();
+    let mut candidates = app.popup.cache.sessions.clone();
+    candidates
+        .iter_mut()
+        .find(|row| row.id == anchor)
+        .unwrap()
+        .pinned = true;
+    app.apply_popup_sessions(&candidates);
+    let (rows, state, ..) = app.popup.active.render_data().unwrap();
+    assert_eq!(state.selected, 0, "pinning changed the anchor's position");
+    assert_eq!(rows[state.selected].name, anchor);
+    let next = rows[2].name.clone();
+    app.handle_key(session_page_key('d'));
+    assert_eq!(app.popup.active.selected_name(), Some(next.as_str()));
+    assert!(app.drain_intents().is_empty());
+}
+
+#[test]
+fn popup_config_preview_and_discard_keep_the_selection() {
+    let mut app = app_with_popup_limit(None);
+    app.handle_key(key(KeyCode::Char('/')));
+    app.config_snapshot = Some(app.config.clone());
+    let mut terminal = test_terminal(100, 40);
+    draw(&mut app, &mut terminal);
+    assert_eq!(popup_lines(&app, &terminal).len(), 8);
+    app.handle_key(key(KeyCode::Up));
+    let last = app.popup.active.selected_name().unwrap().to_owned();
+    assert_ne!(last, "/agents");
+    app.apply_settings_preview(&serde_json::json!({"layout": {"max_popup_rows": 2}}));
+    draw(&mut app, &mut terminal);
+    assert_eq!(popup_lines(&app, &terminal).len(), 2);
+    assert_eq!(app.popup.active.selected_name(), Some(last.as_str()));
+    assert_popup_highlight(&app, &terminal);
+    for (code, expected) in [
+        (KeyCode::Down, "/agents"),
+        (KeyCode::Down, "/btw"),
+        (KeyCode::Down, "/clear"),
+        (KeyCode::Up, "/btw"),
+        (KeyCode::Up, "/agents"),
+        (KeyCode::Up, last.as_str()),
+    ] {
+        app.handle_key(key(code));
+        draw(&mut app, &mut terminal);
+        assert_eq!(popup_lines(&app, &terminal).len(), 2);
+        assert_eq!(app.popup.active.selected_name(), Some(expected));
+        assert_popup_highlight(&app, &terminal);
+    }
+    app.restore_config_snapshot();
+    draw(&mut app, &mut terminal);
+    assert_eq!(popup_lines(&app, &terminal).len(), 8);
+    assert_eq!(app.popup.active.selected_name(), Some(last.as_str()));
+    assert_popup_highlight(&app, &terminal);
+    assert!(app.drain_intents().is_empty());
+}
+
+#[test]
+fn popup_config_applies_to_copy_candidates_and_keeps_the_newest_selected() {
+    let mut app = app_with_popup_limit(Some(2));
+    app.chat.clear();
+    for i in 1..=5 {
+        app.chat
+            .push(ChatCell::AssistantMessage(format!("reply {i:02}")));
+    }
+    app.refresh_copy_candidates();
+    app.input.set_text("/copy ");
+    app.update_popup_from_input();
+    let mut terminal = test_terminal(100, 40);
+    draw(&mut app, &mut terminal);
+    let lines = popup_lines(&app, &terminal);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].1.contains("reply 04"));
+    assert!(lines[1].1.contains("reply 05"));
+    assert_eq!(app.popup.active.selected_name(), Some("5"));
+    assert_popup_highlight(&app, &terminal);
+    assert!(app.drain_intents().is_empty());
+}
+
+#[test]
+fn popup_config_keeps_session_headers_and_limits_search_results() {
+    let mut app = app_with_popup_limit(Some(2));
+    open_session_popup(&mut app, 12);
+    for session in &mut app.popup.cache.sessions[1..] {
+        session.parent = Some("sess-00".into());
+    }
+    app.update_popup_from_input();
+    app.handle_key(key(KeyCode::Right));
+    let mut terminal = test_terminal(100, 40);
+    draw(&mut app, &mut terminal);
+    let titled = popup_lines(&app, &terminal);
+    assert_eq!(titled.len(), 5);
+    assert!(titled[0].1.contains("session-00 · ← back"));
+    assert_popup_highlight(&app, &terminal);
+
+    app.input.set_text("/ss session");
+    app.update_popup_from_input();
+    draw(&mut app, &mut terminal);
+    assert_eq!(popup_lines(&app, &terminal).len(), 4);
+    app.input.set_text("/ss nonmatching");
+    app.update_popup_from_input();
+    draw(&mut app, &mut terminal);
+    assert!(popup_lines(&app, &terminal).is_empty());
+    assert!(app.drain_intents().is_empty());
+}
+
+#[test]
+fn popup_config_preserves_first_snapshot_status_rows() {
+    let mut app = app_with_popup_limit(Some(1));
+    let mut terminal = test_terminal(100, 40);
+    app.input.set_text("/ss");
+    let mut assert_status = |app: &mut App, expected: &str| {
+        app.update_popup_from_input();
+        draw(app, &mut terminal);
+        let lines = popup_lines(app, &terminal);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].1.replace(' ', "").contains(expected), "{lines:?}");
+    };
+    let generation = app.session_sidebar.watch_action(true).unwrap();
+    assert_status(&mut app, "会话列表加载中");
+    app.session_sidebar
+        .finish_watch(generation, Err("synthetic list failure".into()));
+    assert_status(&mut app, "会话列表更新失败");
+    app.set_connected(false);
+    assert_status(&mut app, "离线，等待重连");
+    assert!(app.drain_intents().is_empty());
+}
+
+#[test]
+fn popup_config_caps_commands_to_available_room() {
+    let mut app = app_with_popup_limit(Some(usize::MAX));
+    app.handle_key(key(KeyCode::Char('/')));
+    app.handle_key(key(KeyCode::Up));
+    let mut terminal = test_terminal(100, 14);
+    draw(&mut app, &mut terminal);
+    let room = 14 - 1 - 3 - app.geometry.composer_rect().height;
+    assert_eq!(app.geometry.chat_band().height, 3);
+    assert_eq!(popup_lines(&app, &terminal).len(), usize::from(room));
+    assert_popup_highlight(&app, &terminal);
+}
+
+#[test]
+fn popup_config_keeps_a_complete_selected_session_on_a_short_screen() {
+    let mut app = app_with_popup_limit(Some(2));
+    open_session_popup(&mut app, 12);
+    app.handle_key(key(KeyCode::Up));
+    let mut terminal = test_terminal(100, 8);
+    draw(&mut app, &mut terminal);
+    let lines = popup_lines(&app, &terminal);
+    assert_eq!(lines.len(), 2, "one complete double-line candidate");
+    assert!(lines[0].1.contains("/ws/wing"));
+    assert_popup_highlight(&app, &terminal);
+}
+
+#[test]
+fn popup_config_caps_the_splash_without_moving_it() {
+    let mut app = test_app();
+    let mut terminal = test_terminal(100, 30);
+    draw(&mut app, &mut terminal);
+    let before = app.geometry.composer_rect();
+    app.config.layout.max_popup_rows = 2;
+    app.handle_key(key(KeyCode::Char('/')));
+    draw(&mut app, &mut terminal);
+    assert_eq!(app.geometry.composer_rect(), before);
+    assert_eq!(popup_lines(&app, &terminal).len(), 2);
+    assert_popup_highlight(&app, &terminal);
 }
 
 #[test]
