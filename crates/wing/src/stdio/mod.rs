@@ -394,7 +394,9 @@ pub fn is_stdio_mode(args: &[String]) -> bool {
 /// `--permission-mode bypassPermissions`) without maintaining a manual
 /// whitelist of external flags.
 pub fn filter_unknown_args(args: Vec<String>) -> Vec<String> {
-    let known = KnownFlags::from_command(&Cli::command());
+    let mut command = Cli::command();
+    command.build(); // Materialize clap's automatic help and version flags.
+    let known = KnownFlags::from_command(&command);
     let mut result = Vec::new();
     let mut i = 0;
 
@@ -1242,7 +1244,9 @@ mod tests {
     #[test]
     fn the_filter_keeps_every_flag_the_parser_declares() {
         use clap::CommandFactory;
-        let flags = declared_flags(&Cli::command());
+        let mut command = Cli::command();
+        command.build();
+        let flags = declared_flags(&command);
         assert!(flags.len() > 20, "旗标面取少了：{} 条", flags.len());
         // 两个「静默丢弃最致命」的已知点各钉一条（子命令旗标 + 顶层旗标）。
         assert!(
@@ -1273,6 +1277,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn building_the_command_only_adds_help_and_version_flags() {
+        let mut command = Cli::command();
+        let mut expected = KnownFlags::from_command(&command);
+        for flag in ["--help", "--version"] {
+            assert_eq!(expected.long.insert(flag.to_string(), false), None);
+        }
+        for flag in ['h', 'V'] {
+            assert_eq!(expected.short.insert(flag, false), None);
+        }
+
+        command.build();
+        let built = KnownFlags::from_command(&command);
+        assert_eq!(built.long, expected.long);
+        assert_eq!(built.short, expected.short);
+    }
+
+    #[test]
+    fn meta_flags_keep_their_position_and_clap_action() {
+        use clap::{Parser, error::ErrorKind};
+
+        let cases: &[(&[&str], ErrorKind)] = &[
+            (&["--help", "run", "-p", "probe"], ErrorKind::DisplayHelp),
+            (&["run", "-p", "probe", "-h"], ErrorKind::DisplayHelp),
+            (&["--version", "-p", "probe"], ErrorKind::DisplayVersion),
+            (&["-p", "probe", "-V"], ErrorKind::DisplayVersion),
+            (
+                &["run", "-p", "probe", "--version"],
+                ErrorKind::UnknownArgument,
+            ),
+            (&["run", "-p", "probe", "-V"], ErrorKind::UnknownArgument),
+        ];
+        for &(args, kind) in cases {
+            let kept = filtered(args);
+            assert_eq!(kept, args);
+            let error =
+                Cli::try_parse_from(std::iter::once("wing").chain(kept.iter().map(String::as_str)))
+                    .unwrap_err();
+            assert_eq!(error.kind(), kind, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn meta_flag_spellings_remain_prompt_values_alongside_sdk_flags() {
+        use clap::Parser;
+
+        for value in ["--help", "-h", "--version", "-V"] {
+            let prompt = format!("--prompt={value}");
+            let kept = filtered(&[
+                "--verbose",
+                "--permission-mode",
+                "bypassPermissions",
+                &prompt,
+                "--unknown=value",
+            ]);
+            assert_eq!(kept, [prompt]);
+            let cli = Cli::try_parse_from(["wing", &kept[0]]).unwrap();
+            assert_eq!(cli.prompt.as_deref(), Some(value));
+        }
+    }
+
     /// 子命令旗标写在 stdio 调用里：过滤器把它送进 clap（不吞），clap 显式拒绝。
     ///
     /// 这是「静默丢弃」与「响亮拒绝」的分界：丢掉的旗标会让调用方以为它生效了，而
@@ -1284,7 +1349,8 @@ mod tests {
             let kept = filtered(&["-p", "hi", flag]);
             assert!(kept.contains(&flag.to_string()), "`{flag}` 被静默扔掉了");
             assert!(
-                Cli::try_parse_from(kept.iter().map(String::as_str)).is_err(),
+                Cli::try_parse_from(std::iter::once("wing").chain(kept.iter().map(String::as_str)))
+                    .is_err(),
                 "`{flag}` 送到 clap 之后必须被显式拒绝（exit 2 的用法错误）"
             );
         }
