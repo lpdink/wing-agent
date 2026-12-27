@@ -1353,6 +1353,22 @@ mod tests {
     }
 
     #[test]
+    fn full_names_distinguish_pages_even_without_overflow_markers_or_a_border() {
+        let names = [
+            format!("{}a", "x".repeat(33)),
+            format!("{}b", "x".repeat(33)),
+        ];
+        for (page, name) in names.iter().enumerate() {
+            let panel = provider_panel(&names, page);
+            let card = render(&panel, 42);
+            let tabs = card.lines().nth(2).unwrap();
+            assert_eq!(tabs, format!("│  {name}  │"));
+            let rail = render(&panel, 41);
+            assert!(rail.lines().next().unwrap().contains(name), "{rail}");
+        }
+    }
+
+    #[test]
     fn bordered_cards_show_one_underlined_provider_across_widths_and_pages() {
         let names = [
             vec!["single".into()],

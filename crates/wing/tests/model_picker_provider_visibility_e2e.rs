@@ -23,7 +23,8 @@ mod e2e;
 mod pty;
 
 use e2e::{
-    read_request, request_path, send_json, start_fake_gateway, upgrade_websocket, wing_command,
+    read_request, request_path, send_json, send_json_with_status, start_fake_gateway,
+    upgrade_websocket, wing_command,
 };
 use pty::{openpty_pair, read_written, write_all};
 
@@ -52,6 +53,7 @@ struct Gateway {
     subscribed: Arc<Notify>,
     applied: Arc<Notify>,
     ws_closed: Arc<Notify>,
+    unexpected: Arc<Mutex<Vec<String>>>,
 }
 
 async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
@@ -147,7 +149,20 @@ async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
                 "context_window_tokens": 128000, "thinking": false, "yolo": false,
                 "context_stats": {"message_count": 1, "total_tokens": 0}, "status": "idle"
             }),
-            _ => json!({"unexpected_path": path}),
+            _ => {
+                gateway.unexpected.lock().unwrap().push(path.into());
+                if send_json_with_status(
+                    &mut stream,
+                    "404 Not Found",
+                    r#"{"error":"unexpected_fixture_request"}"#,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
         };
         if send_json(&mut stream, &response.to_string()).await.is_err() {
             return;
@@ -195,8 +210,29 @@ fn screen(bytes: &[u8], width: usize) -> Vec<String> {
                 }
                 "G" => col = positions.next().unwrap_or(0),
                 "J" if params == "2" => cells.iter_mut().for_each(|line| line.fill(' ')),
-                "K" if row < HEIGHT && col <= width => cells[row][col..].fill(' '),
-                _ => {}
+                "K" if params.is_empty() || params == "0" => {
+                    if let Some(line) = cells.get_mut(row).and_then(|line| line.get_mut(col..)) {
+                        line.fill(' ');
+                    }
+                }
+                "m" => {}                       // Style changes do not move or erase cells.
+                "p" if params == "?5522$" => {} // Clipboard capability query.
+                "h" | "l"
+                    if matches!(
+                        params,
+                        "?25"
+                            | "?1000"
+                            | "?1002"
+                            | "?1003"
+                            | "?1004"
+                            | "?1006"
+                            | "?1049"
+                            | "?2004"
+                            | "?5522"
+                    ) => {}
+
+                "u" if params.starts_with(['>', '<']) => {} // Keyboard protocol stack.
+                _ => panic!("unhandled CSI in model picker fixture: {token:?}"),
             }
         } else if !token.starts_with('\x1b') {
             let ch = token.chars().next().unwrap();
@@ -218,6 +254,12 @@ fn screen(bytes: &[u8], width: usize) -> Vec<String> {
         .into_iter()
         .map(|row| row.into_iter().collect())
         .collect()
+}
+
+#[test]
+#[should_panic(expected = "unhandled CSI in model picker fixture")]
+fn replay_rejects_unsupported_cursor_motion() {
+    screen(b"\x1b[1A", 54);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -334,6 +376,7 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
         subscribed: Arc::default(),
         applied: Arc::default(),
         ws_closed: Arc::default(),
+        unexpected: Arc::default(),
     };
     let (home, _) = start_fake_gateway(
         "wing-model-picker",
@@ -477,6 +520,11 @@ async fn run_case(case: Case, tag: usize) -> Vec<(usize, usize, Card)> {
         output.status.success(),
         "{case:?}: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    let unexpected = gateway.unexpected.lock().unwrap();
+    assert!(
+        unexpected.is_empty(),
+        "{case:?}: unexpected requests {unexpected:?}"
     );
     let requests = gateway.requests.lock().unwrap();
     let bodies = |path: &str| -> Vec<&Value> {
