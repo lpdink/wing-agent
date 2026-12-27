@@ -220,16 +220,37 @@ class TestTargetSemantics:
         assert link.read_text(encoding="utf-8") == "through link"
 
     @pytest.mark.asyncio
-    async def test_dangling_symlink_creates_the_target_file(self, tmp_path: Path):
-        """悬空链接：目标文件被建出来（就地写顺着链接创建），链接保留。"""
+    @pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+    async def test_dangling_symlink_creates_the_target_file(
+        self, tmp_path: Path, relative: bool
+    ):
         real = tmp_path / "missing.txt"
         link = tmp_path / "link.txt"
-        link.symlink_to(real)
+        destination = real.name if relative else str(real)
+        link.symlink_to(destination)
         assert not real.exists()
 
         await write_file(str(link), "created via link", ctx=_StubCtx())  # type: ignore[arg-type]
 
         assert link.is_symlink()
+        assert os.readlink(link) == destination
+        assert real.read_text(encoding="utf-8") == "created via link"
+
+    @pytest.mark.asyncio
+    async def test_dangling_symlink_chain_creates_the_target_file(self, tmp_path: Path):
+        """跨目录的两跳悬空链接按内层链接所在目录解析相对目标。"""
+        real = tmp_path / "missing.txt"
+        link = tmp_path / "link.txt"
+        inner = tmp_path / "sub" / "inner"
+        inner.parent.mkdir()
+        inner.symlink_to("../missing.txt")
+        link.symlink_to(inner)
+        assert not real.exists()
+
+        await write_file(str(link), "created via link", ctx=_StubCtx())  # type: ignore[arg-type]
+
+        assert link.readlink() == inner
+        assert os.readlink(inner) == "../missing.txt"
         assert real.read_text(encoding="utf-8") == "created via link"
 
     @pytest.mark.asyncio
@@ -288,6 +309,52 @@ class TestTempFileHardening:
 
 
 class TestSymlinkEdgeCases:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("destination", ["loop", "loop/../keep.txt"])
+    async def test_symlink_loop_refused_before_replace(
+        self, tmp_path: Path, destination: str
+    ):
+        """解析遇到循环即失败，不能把未解开的链接或其后经 .. 归一化的路径当成目标。"""
+        link = tmp_path / "loop"
+        link.symlink_to(destination)
+        keep = tmp_path / "keep.txt"
+        keep.write_text("original", encoding="utf-8")
+        ctx = _StubCtx()
+
+        with pytest.raises(ToolError) as error:
+            await write_file(str(link), "new", ctx=ctx)  # type: ignore[arg-type]
+
+        assert os.strerror(errno.ELOOP) in str(error.value)
+        assert os.readlink(link) == destination
+        assert keep.read_text(encoding="utf-8") == "original"
+        assert ctx.events == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "links",
+        [
+            {"a": "missing/../a"},
+            {"a": "missing/../b/../keep", "b": "b"},
+            {"a": "b", "b": "missing/../keep"},
+        ],
+    )
+    async def test_missing_link_parent_cannot_be_skipped_by_dotdot(
+        self, tmp_path: Path, links: dict[str, str]
+    ):
+        for name, destination in links.items():
+            (tmp_path / name).symlink_to(destination)
+        keep = tmp_path / "keep"
+        keep.write_text("original", encoding="utf-8")
+        ctx = _StubCtx()
+
+        with pytest.raises(ToolError, match=os.strerror(errno.ENOENT)):
+            await write_file(str(tmp_path / "a"), "new", ctx=ctx)  # type: ignore[arg-type]
+
+        assert not (tmp_path / "missing").exists()
+        assert {name: os.readlink(tmp_path / name) for name in links} == links
+        assert keep.read_text(encoding="utf-8") == "original"
+        assert ctx.events == []
+
     @pytest.mark.asyncio
     async def test_dangling_link_to_missing_dir_fails_like_in_place_write(
         self, tmp_path: Path

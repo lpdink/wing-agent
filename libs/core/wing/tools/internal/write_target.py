@@ -15,11 +15,10 @@ from pathlib import Path
 def resolve_write_target(path: str) -> tuple[Path, bool]:
     """把调用方给的路径解析成 ``(写入目标, 是否就地写)``。
 
-    - **符号链接**：解析到真实目标——原子替换会把链接本身换成普通文件，真实
-      目标静默留着旧内容（写"去哪了"与模型的理解错位）；就地写时代是"穿过
-      链接写真实目标"。链接目标处的目录**不**自动创建（时代语义：``open()``
-      顺链接打开，父目录不存在即 ENOENT），否则会在链接指向的位置凭空建出
-      目录树。
+    - **末端符号链接**：跟随链接写入真实目标，保留链接本身。只有 ``stat``
+      抛出 ``FileNotFoundError`` 时才逐跳检查父目录，允许创建缺失的末端文件。
+      父目录缺失即报 ENOENT，不能用后续的 ``..`` 跳过。链接环（ELOOP）、
+      ENOTDIR、EACCES 等其他解析错误原样上抛，在替换前终止写入。
     - **FIFO / 设备节点等非常规文件**：就地写——rename 会把节点本身换掉，
       消费者（如 FIFO 读端）永远收不到字节。
     - **既有但不可写的常规文件**：``PermissionError``——rename 只需要目录写
@@ -29,12 +28,16 @@ def resolve_write_target(path: str) -> tuple[Path, bool]:
     目标上原子替换会改变节点语义）；其余情况交给 ``atomic_write_text``。
     """
     target = Path(path)
-    if target.is_symlink():
-        target = Path(os.path.realpath(target))
-        if not target.parent.exists():
-            raise FileNotFoundError(
-                errno.ENOENT, "No such file or directory", str(path)
-            )
+    while target.is_symlink():
+        try:
+            target.stat()  # 先让内核跟随原链接，保留 ELOOP。
+        except FileNotFoundError:
+            # 只有末端可以缺失。逐跳检查原始父路径，避免 realpath 折叠 missing/.. 后写错文件。
+            parent, name = os.path.split(os.readlink(target))
+            target = (target.parent / parent).resolve(strict=True) / name
+        else:
+            target = Path(os.path.realpath(target))
+            break
 
     if target.exists() and not target.is_file() and not target.is_dir():
         return target, True
