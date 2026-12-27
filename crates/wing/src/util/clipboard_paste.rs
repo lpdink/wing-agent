@@ -17,7 +17,8 @@
 //!   file, which is the "no picture" signal), then `pbpaste` reads the text.
 //! - Linux: `wl-paste` (Wayland) then `xclip` / `xsel` (X11); the picture branch
 //!   first reads the advertised types (`--list-types` / `TARGETS`) and picks one
-//!   from [`KNOWN_IMAGE_MIMES`].
+//!   from [`KNOWN_IMAGE_MIMES`]. Once Wayland lists its types, only that
+//!   source is used, including the fallback to an explicit text request.
 //!
 //! Every child runs with piped stdio and a deadline (text ~1 s, pictures ~5 s)
 //! through an injectable runner, so the candidate order, the fall-through and
@@ -249,19 +250,12 @@ impl LinuxImageTool {
             }
         }
     }
-
-    fn program(self) -> &'static str {
-        match self {
-            Self::WlPaste => "wl-paste",
-            Self::Xclip => "xclip",
-        }
-    }
 }
 
 /// Linux 的文本读取命令，优先级：Wayland → X11（xclip → xsel）。
 fn linux_text_specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::stdout("wl-paste", &["--no-newline"]),
+        LinuxImageTool::WlPaste.read_spec("text"),
         CommandSpec::stdout("xclip", &["-selection", "clipboard", "-o"]),
         CommandSpec::stdout("xsel", &["--clipboard", "--output"]),
     ]
@@ -529,58 +523,65 @@ fn read_macos_image(runner: &impl CommandRunner) -> Result<Option<Vec<u8>>, Past
     }
 }
 
-/// Linux：`wl-paste` / `xclip` 图片 → `wl-paste` / `xclip` / `xsel` 文本。
+/// Linux: a successful Wayland listing fixes the source for both representations.
 fn read_linux(runner: &impl CommandRunner) -> Result<PasteOutcome, PasteFailure> {
-    let mut failure: Option<PasteFailure> = None;
-    match read_linux_image(runner) {
+    let wayland = LinuxImageTool::WlPaste;
+    let (image, wayland_only) = match runner.run(&wayland.list_spec(), IMAGE_TIMEOUT) {
+        Ok(listing) => (read_linux_image(runner, wayland, &listing), true),
+        Err(error) => (read_xclip_image(runner, classify_io(error)), false),
+    };
+    let image_failure = match image {
         Ok(Some((mime, bytes))) => return Ok(PasteOutcome::Image { bytes, mime }),
-        Ok(None) => {}
+        Ok(None) => None,
         Err(e @ PasteFailure::TooLarge) => return Err(e),
-        Err(e) => failure = Some(e),
-    }
-    match read_linux_text(runner) {
+        Err(e) => Some(e),
+    };
+    let text = if wayland_only {
+        read_text(runner, &wayland.read_spec("text"))
+    } else {
+        read_linux_text(runner)
+    };
+    let failure = match text {
         Ok(Some(text)) => return Ok(PasteOutcome::Text(text)),
-        Ok(None) => {}
-        Err(e) => failure = failure.or(Some(e)),
-    }
+        Ok(None) => image_failure,
+        Err(e @ PasteFailure::TooLarge) => return Err(e),
+        Err(e) => image_failure.or(Some(e)),
+    };
     settle(failure)?;
     Ok(PasteOutcome::Empty)
 }
 
-/// 图片：`wl-paste`（Wayland）→ `xclip`（X11）。
-///
-/// 「第一个跑成功的工具是权威的」：它列出的类型就是用户会话里真实的剪贴板，
-/// 空清单是「这个会话没有图片」，而不是「换一个显示协议再问一遍」（两个显示协议
-/// 同时活跃时 Wayland 侧才是主剪贴板）。工具没装 / 超时才落到下一档并记账；普通
-/// 非零退出归「没有图片」（空剪贴板与类型不可用都是这种退出），全部如此收场时就是
-/// 干净的 `Ok(None)`，不是失败。
-fn read_linux_image(
+/// X11 keeps its existing fallback order and error precedence when Wayland cannot list types.
+fn read_xclip_image(
     runner: &impl CommandRunner,
+    wayland_failure: PasteFailure,
 ) -> Result<Option<(String, Vec<u8>)>, PasteFailure> {
-    let mut failure: Option<PasteFailure> = None;
-    for tool in [LinuxImageTool::WlPaste, LinuxImageTool::Xclip] {
-        match image_via_linux_tool(runner, tool) {
-            Ok(found) => return Ok(found),
-            Err(e @ PasteFailure::TooLarge) => return Err(e),
-            Err(e) => {
-                tracing::debug!(tool = tool.program(), error = %e, "picture reader unavailable");
-                failure = failure.or(Some(e));
-            }
+    if wayland_failure == PasteFailure::TooLarge {
+        return Err(wayland_failure);
+    }
+    tracing::debug!(error = %wayland_failure, "Wayland type listing unavailable");
+    let xclip = LinuxImageTool::Xclip;
+    let image = runner
+        .run(&xclip.list_spec(), IMAGE_TIMEOUT)
+        .map_err(classify_io)
+        .and_then(|listing| read_linux_image(runner, xclip, &listing));
+    match image {
+        Ok(found) => Ok(found),
+        Err(e @ PasteFailure::TooLarge) => Err(e),
+        Err(e) => {
+            tracing::debug!(error = %e, "X11 picture reader unavailable");
+            settle(Some(wayland_failure))?;
+            Ok(None)
         }
     }
-    settle(failure)?;
-    Ok(None)
 }
 
-/// 一个 Linux 图片工具的一趟：列类型 → 选已知 MIME → 取字节。
-fn image_via_linux_tool(
+fn read_linux_image(
     runner: &impl CommandRunner,
     tool: LinuxImageTool,
+    listing: &[u8],
 ) -> Result<Option<(String, Vec<u8>)>, PasteFailure> {
-    let listing = runner
-        .run(&tool.list_spec(), IMAGE_TIMEOUT)
-        .map_err(classify_io)?;
-    let types: Vec<String> = String::from_utf8_lossy(&listing)
+    let types: Vec<String> = String::from_utf8_lossy(listing)
         .split_ascii_whitespace()
         .map(str::to_string)
         .collect();
@@ -591,13 +592,17 @@ fn image_via_linux_tool(
         Ok(bytes) if bytes.is_empty() => Ok(None),
         Ok(bytes) if bytes.len() > MAX_PAYLOAD => Err(PasteFailure::TooLarge),
         Ok(bytes) => Ok(Some((mime, bytes))),
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(PasteFailure::Timeout),
-        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Err(PasteFailure::TooLarge),
-        // 清单里有、读却失败：最可能是表示在两次调用之间消失（剪贴板易主）——
-        // 按「没有图片」处理，文本照常继续。
         Err(e) => {
-            tracing::debug!(tool = tool.program(), error = %e, "picture read found no data");
-            Ok(None)
+            let failure = classify_io(e);
+            match failure {
+                PasteFailure::Timeout | PasteFailure::TooLarge => Err(failure),
+                PasteFailure::NoRepresentation => Ok(None),
+                _ if tool == LinuxImageTool::Xclip => {
+                    tracing::debug!(error = %failure, "xclip picture read found no data");
+                    Ok(None)
+                }
+                _ => Err(failure),
+            }
         }
     }
 }
@@ -628,8 +633,8 @@ fn read_linux_text(runner: &impl CommandRunner) -> Result<Option<String>, PasteF
 /// （与 OSC 5522 通道的文本口径一致）。
 ///
 /// 普通非零退出**不是**通道失败：读取器用它表示「这个剪贴板没有文本表示」
-/// （`wl-paste` 在空剪贴板 / 无选中时就是 `Nothing is copied` + exit 1），所以链条
-/// 要继续试下一个工具，但也不该把它升级成定向失败 —— 由 [`settle`] 统一收场。
+/// （`wl-paste` 在空剪贴板 / 无选中时就是 `Nothing is copied` + exit 1）。
+/// 是否还有备用工具由调用方决定，最终由 [`settle`] 归类。
 ///
 /// 上限判在**返回之前**：超限文本一旦返回，上游会整段插进 composer（5522 通道对
 /// 同一份内容给的是 `TooLarge` toast，两条通道对同一手势必须一致）。
@@ -1138,7 +1143,7 @@ mod tests {
             ("wl-paste", ref args) if args == "--list-types" => {
                 Ok(b"image/avif\nimage/heic\ntext/plain\n".to_vec())
             }
-            ("wl-paste", ref args) if args == "--no-newline" => Ok(b"hi".to_vec()),
+            ("wl-paste", ref args) if args == "--no-newline --type text" => Ok(b"hi".to_vec()),
             other => panic!("unexpected command {other:?}"),
         });
         assert_eq!(
@@ -1195,7 +1200,7 @@ mod tests {
     fn linux_reports_empty_when_all_readers_agree_there_is_nothing() {
         let runner = FakeRunner::new(|spec| match (spec.program, spec.args.join(" ")) {
             ("wl-paste", ref args) if args == "--list-types" => Ok(Vec::new()),
-            ("wl-paste", ref args) if args == "--no-newline" => Ok(Vec::new()),
+            ("wl-paste", ref args) if args == "--no-newline --type text" => Ok(Vec::new()),
             other => panic!("unexpected command {other:?}"),
         });
         assert_eq!(
@@ -1213,7 +1218,9 @@ mod tests {
             ("wl-paste", ref args) if args == "--no-newline --type image/png" => {
                 Err(plain_exit("wl-paste"))
             }
-            ("wl-paste", ref args) if args == "--no-newline" => Ok(b"text wins".to_vec()),
+            ("wl-paste", ref args) if args == "--no-newline --type text" => {
+                Ok(b"text wins".to_vec())
+            }
             other => panic!("unexpected command {other:?}"),
         });
         assert_eq!(
@@ -1225,6 +1232,89 @@ mod tests {
             ["wl-paste", "wl-paste", "wl-paste"],
             "list → read（失败）→ 文本；不落到 xclip"
         );
+    }
+
+    #[test]
+    fn wayland_listing_keeps_an_empty_selection_on_the_same_source() {
+        let runner = FakeRunner::new(|spec| match (spec.program, spec.args.join(" ").as_str()) {
+            ("wl-paste", "--list-types") => Ok(b"application/octet-stream\n".to_vec()),
+            ("wl-paste", "--no-newline --type text") => Err(plain_exit("wl-paste")),
+            ("xclip", _) => Ok(b"other clipboard".to_vec()),
+            other => panic!("unexpected command {other:?}"),
+        });
+        assert_eq!(read_linux(&runner), Ok(PasteOutcome::Empty));
+        assert_eq!(runner.called(), ["wl-paste", "wl-paste"]);
+    }
+
+    #[test]
+    fn wayland_picture_failure_remains_visible_when_text_is_unavailable() {
+        for (kind, expected) in [
+            (io::ErrorKind::TimedOut, PasteFailure::Timeout),
+            (
+                io::ErrorKind::PermissionDenied,
+                PasteFailure::Failed("picture read failed".to_string()),
+            ),
+        ] {
+            for text_exits in [false, true] {
+                let runner = FakeRunner::new(move |spec| {
+                    match (spec.program, spec.args.join(" ").as_str()) {
+                        ("wl-paste", "--list-types") => Ok(b"image/png\n".to_vec()),
+                        ("wl-paste", "--no-newline --type image/png") => {
+                            Err(io::Error::new(kind, "picture read failed"))
+                        }
+                        ("wl-paste", "--no-newline --type text") if text_exits => {
+                            Err(plain_exit("wl-paste"))
+                        }
+                        ("wl-paste", "--no-newline --type text") => Ok(Vec::new()),
+                        other => panic!("unexpected command {other:?}"),
+                    }
+                });
+                assert_eq!(read_linux(&runner), Err(expected.clone()));
+                assert_eq!(runner.called(), ["wl-paste", "wl-paste", "wl-paste"]);
+            }
+        }
+    }
+
+    #[test]
+    fn wayland_text_failure_stops_at_the_confirmed_source() {
+        for (kind, expected) in [
+            (io::ErrorKind::TimedOut, PasteFailure::Timeout),
+            (io::ErrorKind::FileTooLarge, PasteFailure::TooLarge),
+            (io::ErrorKind::NotFound, PasteFailure::Unavailable),
+            (
+                io::ErrorKind::PermissionDenied,
+                PasteFailure::Failed("text read failed".to_string()),
+            ),
+        ] {
+            let runner =
+                FakeRunner::new(
+                    move |spec| match (spec.program, spec.args.join(" ").as_str()) {
+                        ("wl-paste", "--list-types") => Ok(b"text/plain\n".to_vec()),
+                        ("wl-paste", "--no-newline --type text") => {
+                            Err(io::Error::new(kind, "text read failed"))
+                        }
+                        other => panic!("unexpected command {other:?}"),
+                    },
+                );
+            assert_eq!(read_linux(&runner), Err(expected));
+            assert_eq!(runner.called(), ["wl-paste", "wl-paste"]);
+        }
+    }
+
+    #[test]
+    fn oversized_wayland_text_takes_precedence_over_a_picture_failure() {
+        let runner = FakeRunner::new(|spec| match (spec.program, spec.args.join(" ").as_str()) {
+            ("wl-paste", "--list-types") => Ok(b"image/png\ntext/plain\n".to_vec()),
+            ("wl-paste", "--no-newline --type image/png") => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "picture timed out"))
+            }
+            ("wl-paste", "--no-newline --type text") => {
+                Err(io::Error::new(io::ErrorKind::FileTooLarge, "capped"))
+            }
+            other => panic!("unexpected command {other:?}"),
+        });
+        assert_eq!(read_linux(&runner), Err(PasteFailure::TooLarge));
+        assert_eq!(runner.called(), ["wl-paste", "wl-paste", "wl-paste"]);
     }
 
     /// Linux 图片读取超限（runner 的 `FileTooLarge`）是**硬拒绝**：与 macOS 临时文件
@@ -1256,8 +1346,9 @@ mod tests {
     #[test]
     fn linux_text_oversize_is_not_masked_by_a_later_empty_tool() {
         let runner = FakeRunner::new(|spec| match (spec.program, spec.args.join(" ")) {
-            ("wl-paste", ref args) if args == "--list-types" => Ok(Vec::new()),
-            ("wl-paste", ref args) if args == "--no-newline" => {
+            ("wl-paste", ref args) if args == "--list-types" => Err(plain_exit("wl-paste")),
+            ("xclip", ref args) if args == "-selection clipboard -t TARGETS -o" => Ok(Vec::new()),
+            ("wl-paste", ref args) if args == "--no-newline --type text" => {
                 Err(io::Error::new(io::ErrorKind::FileTooLarge, "capped"))
             }
             ("xclip", ref args) if args == "-selection clipboard -o" => Ok(Vec::new()),
@@ -1269,7 +1360,7 @@ mod tests {
         );
         assert_eq!(
             runner.called(),
-            ["wl-paste", "wl-paste"],
+            ["wl-paste", "xclip", "wl-paste"],
             "超限即收场，下一个工具的空结果不能把它掩蔽成 Empty"
         );
     }
@@ -1475,7 +1566,6 @@ mod tests {
             LinuxImageTool::WlPaste.read_spec("image/tiff").args,
             ["--no-newline", "--type", "image/tiff"]
         );
-        assert_eq!(LinuxImageTool::WlPaste.program(), "wl-paste");
         assert_eq!(
             LinuxImageTool::Xclip.list_spec().args,
             ["-selection", "clipboard", "-t", "TARGETS", "-o"]
@@ -1487,7 +1577,7 @@ mod tests {
         let texts = linux_text_specs();
         let programs: Vec<&str> = texts.iter().map(|spec| spec.program).collect();
         assert_eq!(programs, ["wl-paste", "xclip", "xsel"]);
-        assert_eq!(texts[0].args, ["--no-newline"]);
+        assert_eq!(texts[0].args, ["--no-newline", "--type", "text"]);
         assert_eq!(texts[2].args, ["--clipboard", "--output"]);
     }
 
