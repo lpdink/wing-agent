@@ -898,13 +898,18 @@ fn result_line(text: &str, prefix: &str, palette: &ThemePalette) -> Line<'static
 }
 
 /// Flatten line breaks and retain complete graphemes within the scalar budgets.
+/// Unicode previews are rescanned when rebuilt, including when the chat width changes.
 fn failed_result_preview(result: &str) -> String {
+    if result.is_ascii() {
+        return ascii_failed_result_preview(result);
+    }
+
     let mut preview = String::new();
     let mut head_end = 0;
     let mut head_before_grapheme = 0;
-    let mut previous = "";
-    let mut tail = VecDeque::with_capacity(FAILED_RESULT_KEEP_CHARS + 1);
-    let mut tail_chars = 0;
+    let mut previous_scalar = None;
+    let mut previous_was_marker = false;
+    let mut tail = VecDeque::with_capacity(FAILED_RESULT_KEEP_CHARS);
     let mut total_chars = 0;
 
     // Ratatui filters out control characters when segmenting a span. Handle them separately
@@ -920,17 +925,16 @@ fn failed_result_preview(result: &str) -> String {
         let span = Span::raw(text);
         let graphemes = span
             .styled_graphemes(Style::default())
-            .scan(text, |remaining, grapheme| {
-                let (symbol, rest) = remaining.split_at(grapheme.symbol.len());
-                *remaining = rest;
-                Some(symbol)
-            })
+            .map(|grapheme| grapheme.symbol)
             .chain(Some(separator).filter(|separator| !separator.is_empty()));
         for grapheme in graphemes {
-            let continues = (previous == FAILED_RESULT_LINE_BREAK
-                || grapheme == FAILED_RESULT_LINE_BREAK)
-                && joined_across_line_break_marker(previous, grapheme);
-            previous = grapheme;
+            let is_marker = grapheme == FAILED_RESULT_LINE_BREAK;
+            let continues = (previous_was_marker || is_marker)
+                && previous_scalar
+                    .zip(grapheme.chars().next())
+                    .is_some_and(|(left, right)| joined_across_line_break_marker(left, right));
+            previous_scalar = grapheme.chars().next_back();
+            previous_was_marker = is_marker;
             if !continues {
                 head_before_grapheme = head_end;
             }
@@ -946,12 +950,17 @@ fn failed_result_preview(result: &str) -> String {
                 head_end = head_before_grapheme;
             }
 
-            tail.push_back((grapheme, chars, continues));
-            tail_chars += chars;
-            while tail_chars > FAILED_RESULT_KEEP_CHARS
-                && let Some((_, removed, _)) = tail.pop_front()
-            {
-                tail_chars -= removed;
+            if chars > FAILED_RESULT_KEEP_CHARS {
+                tail.clear();
+            } else {
+                let excess = (tail.len() + chars).saturating_sub(FAILED_RESULT_KEEP_CHARS);
+                tail.drain(..excess);
+                tail.extend(
+                    grapheme
+                        .chars()
+                        .enumerate()
+                        .map(|(index, ch)| (ch, continues || index > 0)),
+                );
             }
         }
     }
@@ -959,17 +968,42 @@ fn failed_result_preview(result: &str) -> String {
     if total_chars > FAILED_RESULT_MAX_CHARS {
         preview.truncate(head_end);
         preview.push_str(FAILED_RESULT_ELLIPSIS);
-        for (grapheme, _, _) in tail.into_iter().skip_while(|&(_, _, continues)| continues) {
-            preview.push_str(grapheme);
+        for (ch, _) in tail.into_iter().skip_while(|&(_, continues)| continues) {
+            preview.push(ch);
         }
     }
     preview
 }
 
-fn joined_across_line_break_marker(left: &str, right: &str) -> bool {
-    let (Some(left), Some(right)) = (left.chars().next_back(), right.chars().next()) else {
-        return false;
-    };
+fn ascii_failed_result_preview(result: &str) -> String {
+    // The normalized ASCII input has no multi-scalar clusters, so only its ends need decoding.
+    let chars = result
+        .bytes()
+        .enumerate()
+        .filter_map(|(index, byte)| match byte {
+            b'\r' if result.as_bytes().get(index + 1) == Some(&b'\n') => None,
+            b'\r' | b'\n' => Some('↵'),
+            byte => Some(char::from(byte)),
+        });
+    let mut head = chars.clone();
+    let mut preview: String = head.by_ref().take(FAILED_RESULT_MAX_CHARS).collect();
+    if head.next().is_some() {
+        let (end, _) = preview
+            .char_indices()
+            .nth(FAILED_RESULT_KEEP_CHARS)
+            .expect("full preview");
+        preview.truncate(end);
+        preview.push_str(FAILED_RESULT_ELLIPSIS);
+        let mut tail = ['\0'; FAILED_RESULT_KEEP_CHARS];
+        for (slot, ch) in tail.iter_mut().rev().zip(chars.rev()) {
+            *slot = ch;
+        }
+        preview.extend(tail);
+    }
+    preview
+}
+
+fn joined_across_line_break_marker(left: char, right: char) -> bool {
     // The marker has Unicode grapheme class Other, so its boundary only depends on its neighbor.
     let mut pair = [0; 8];
     let mid = left.encode_utf8(&mut pair).len();
@@ -1379,6 +1413,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_ascii_preview_counts_line_breaks_at_both_cuts() {
+        for middle_len in [3, 4, 5, 60] {
+            let head = "a".repeat(46);
+            let middle = "x".repeat(middle_len);
+            let tail = "z".repeat(46);
+            let ascii = format!("{head}\r\n{middle}\r\n{tail}");
+            let normalized = format!("{head}↵{middle}↵{tail}");
+            let expected = if normalized.chars().count() <= 97 {
+                normalized.clone()
+            } else {
+                format!("{head}↵...↵{tail}")
+            };
+            assert_eq!(failed_result_preview(&ascii), expected);
+            assert_eq!(failed_result_preview(&normalized), expected);
+        }
+    }
+
+    #[test]
     fn failed_preview_excludes_graphemes_that_cross_a_cut() {
         for cluster in ["e\u{301}", "👩‍💻"] {
             let head = "甲".repeat(46);
@@ -1419,7 +1471,7 @@ mod tests {
     fn failed_preview_handles_megabyte_results_without_copying_the_middle() {
         let head = "start".repeat(10);
         let tail = "final".repeat(10);
-        for body in ["xxxx", "x\r\n\n"] {
+        for body in ["xxxx", "x\r\n\n", "é\r\n"] {
             let original = format!("{head}{}{tail}", body.repeat((1 << 20) / body.len()));
             let preview = failed_result_preview(&original);
             assert_eq!(preview, format!("{}...{}", &head[..47], &tail[3..]));
