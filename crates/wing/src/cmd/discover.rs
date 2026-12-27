@@ -10,12 +10,22 @@ use std::path::{Path, PathBuf};
 /// 3. `$PATH`
 pub fn find_gateway_executable() -> anyhow::Result<PathBuf> {
     // 1. Environment override.
-    if let Ok(cmd) = std::env::var("WING_GATEWAY_CMD") {
-        let path = PathBuf::from(&cmd);
+    if let Some(cmd) = std::env::var_os("WING_GATEWAY_CMD") {
+        if cmd.is_empty() {
+            anyhow::bail!("$WING_GATEWAY_CMD is empty; set it to an executable file path");
+        }
+        #[cfg(unix)]
+        if !cmd.as_encoded_bytes().contains(&b'/') {
+            anyhow::bail!(
+                "WING_GATEWAY_CMD requires a path with a directory. \
+                 Use a relative path such as ./wing-gateway or an absolute path."
+            );
+        }
+        let path = PathBuf::from(cmd);
         if is_executable(&path) {
             return Ok(path);
         }
-        anyhow::bail!("$WING_GATEWAY_CMD set to '{cmd}' but not an executable file");
+        anyhow::bail!("$WING_GATEWAY_CMD set to {path:?} but not an executable file");
     }
 
     // 2. Standard install path.
@@ -28,8 +38,15 @@ pub fn find_gateway_executable() -> anyhow::Result<PathBuf> {
     }
 
     // 3. Search $PATH.
-    if let Ok(path_var) = std::env::var("PATH") {
+    if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            // An empty PATH item selects the current directory. Keep it explicit for Command.
+            #[cfg(unix)]
+            let dir = if dir.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                dir
+            };
             let candidate = dir.join("wing-gateway");
             if is_executable(&candidate) {
                 return Ok(candidate);
