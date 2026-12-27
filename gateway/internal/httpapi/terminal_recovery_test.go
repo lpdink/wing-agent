@@ -77,6 +77,7 @@ func TestTerminalBadResizeReleasesViewerButKeepsSessionPTY(t *testing.T) {
 	if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &state) != nil || len(state.Terminals) != 1 {
 		t.Fatalf("list: %d %s", list.Code, list.Body)
 	}
+	// Check the list snapshot after consecutive resize frames. The reattach probe verifies the PTY with stty.
 	if got := state.Terminals[0]; got.ID != id || !got.Alive || got.Cols != 96 || got.Rows != 32 {
 		t.Fatalf("last good resize lost: %+v", got)
 	}

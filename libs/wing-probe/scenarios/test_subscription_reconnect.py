@@ -67,6 +67,7 @@ async def test_reconnect_during_turn_replaces_live_filter(probe: Probe) -> None:
                             if exc.response.status_code != 403:
                                 raise
                             last_rejection = str(exc)
+                            await asyncio.sleep(0.05)
             except TimeoutError as exc:
                 if last_rejection is not None:
                     exc.add_note(

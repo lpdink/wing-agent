@@ -94,7 +94,9 @@ read -r status < "$HOME/ready"
 		}
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/api/health", New(Options{Version: "upstream"}))
+	upstreamServer := New(Options{Version: "upstream"})
+	t.Cleanup(upstreamServer.Close)
+	mux.Handle("/api/health", upstreamServer)
 	mux.Handle("/", upstream)
 	remote := &http.Server{Handler: mux}
 	t.Cleanup(func() { remote.Close() })

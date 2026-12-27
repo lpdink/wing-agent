@@ -152,6 +152,7 @@ async def test_fleet_recovers_from_busy_forward_and_remote_restart(
                 await session.chat("first request")
                 sid = session.session_id
 
+            previous_port = remote.port
             await remote.kill_gateway()
             with pytest.raises(InvalidStatus) as denied:
                 async with connect(ws_url, origin=_ORIGIN, proxy=None):
@@ -160,6 +161,7 @@ async def test_fleet_recovers_from_busy_forward_and_remote_restart(
             assert (
                 json.loads(denied.value.response.body)["error"] == "fleet_host_offline"
             )
+            assert fault.with_suffix(".refused").read_text() == str(previous_port)
             await _until_offline(client)
             await remote.restart_gateway()
             document = yaml.safe_load(hub.config_path.read_text())

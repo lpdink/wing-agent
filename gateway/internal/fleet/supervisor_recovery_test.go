@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,9 +18,14 @@ import (
 func TestRefreshCancellationDuringHealthProbe(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	var probes atomic.Int32
 	entered := make(chan struct{})
 	disconnected := make(chan struct{})
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n := probes.Add(1); n != 1 {
+			t.Errorf("health request %d while the first probe should be shared", n)
+			return
+		}
 		close(entered)
 		select {
 		case <-r.Context().Done():
@@ -94,6 +100,9 @@ func TestSharedRefreshDuringBackoff(t *testing.T) {
 			!strings.Contains(logs.String(), "still unreachable") {
 			t.Fatalf("persistent timeouts not reported: %+v, %s", h, logs.String())
 		}
+		// testing/synctest returns from Wait before advancing to the next timer.
+		// Both manual refreshes must start without waiting out a backoff.
+		started := time.Now()
 		canceled := make(chan error, 1)
 		results := make(chan error, 2)
 		caller, abandon := context.WithCancel(parent)
@@ -125,6 +134,9 @@ func TestSharedRefreshDuringBackoff(t *testing.T) {
 		synctest.Wait()
 		if len(results) != 0 || attempts != failureStreak+3 {
 			t.Fatal("next refresh did not wait for a new dial")
+		}
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("manual refreshes consumed %v of virtual time", elapsed)
 		}
 		stop()
 		synctest.Wait()

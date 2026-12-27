@@ -39,7 +39,18 @@ async def relay(reader, writer):
 async def forward(reader, writer, remote_port):
     remote_writer = None
     try:
-        remote_reader, remote_writer = await asyncio.open_connection('127.0.0.1', remote_port)
+        try:
+            remote_reader, remote_writer = await asyncio.open_connection('127.0.0.1', remote_port)
+        except ConnectionRefusedError:
+            fault = os.environ.get('PROBE_FAKE_SSH_FAULT')
+            if fault:
+                # Deliver EOF after the hub sends its upgrade, even on an immediate refusal.
+                async with asyncio.timeout(2):
+                    headers = await reader.readuntil(b'\r\n\r\n')
+                if b'\r\nupgrade: websocket\r\n' in headers.lower():
+                    with open(fault + '.refused', 'w') as marker:
+                        marker.write(str(remote_port))
+            return
         pipes = (asyncio.create_task(relay(reader, remote_writer)),
                  asyncio.create_task(relay(remote_reader, writer)))
         try:
@@ -48,7 +59,7 @@ async def forward(reader, writer, remote_port):
             for pipe in pipes:
                 pipe.cancel()
             await asyncio.gather(*pipes, return_exceptions=True)
-    except OSError:
+    except (OSError, asyncio.IncompleteReadError):
         pass
     finally:
         writer.close()
