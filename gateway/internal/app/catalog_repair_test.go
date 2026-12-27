@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -18,11 +19,26 @@ import (
 
 func TestCatalogBackfillRetriesLiveAndArchivedRowsAsOneBatch(t *testing.T) {
 	ctx := t.Context()
-	core := t.TempDir()
-	store, err := storage.NewFile(filepath.Join(core, "sessions"))
+	home := t.TempDir()
+	metricsTestConfig(t, filepath.Join(home, "core", "config.yaml"), "")
+	gateway, err := New(ctx, Options{
+		WingHome: home, LogOutput: io.Discard,
+		// Only the test should start backfill, after the rejection trigger is installed.
+		Services: func(context.Context, Dependencies) Services { return Services{} },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if err := gateway.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	observer, db := gateway.metrics, gateway.db
+	if observer.config() == nil || observer.store == nil || db == nil {
+		t.Fatal("catalog backfill requires an operational gateway with session storage and wing.db")
+	}
+	store := observer.store
 	const created = "2025-04-05T09:10:11"
 	if err := store.SaveMetadata("parent", storage.Metadata{LastInteraction: new("2025-04-07T08:00:00")}); err != nil {
 		t.Fatal(err)
@@ -45,19 +61,11 @@ func TestCatalogBackfillRetriesLiveAndArchivedRowsAsOneBatch(t *testing.T) {
 	if err := store.Archive("child", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sqlite.Open(ctx, filepath.Join(core, "wing.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	gateway := &App{ctx: ctx, db: db, logger: slog.New(slog.DiscardHandler), path: filepath.Join(core, "config.yaml")}
-	observer := gateway.newMetrics(time.Now(), "", store)
-	defer observer.close(context.Background())
-	query := func(sql string, args ...any) {
+	query := func(sql string, dest ...any) {
 		t.Helper()
 		if err := db.WithConn(ctx, 0, func(q *sqlite.Queries) error {
-			if len(args) > 0 {
-				return q.QueryRowContext(ctx, sql).Scan(args...)
+			if len(dest) > 0 {
+				return q.QueryRowContext(ctx, sql).Scan(dest...)
 			}
 			_, err := q.ExecContext(ctx, sql)
 			return err

@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -21,6 +20,7 @@ import (
 func TestSetupRetryRequiresLockedStoreAndStartedServices(t *testing.T) {
 	root := t.TempDir()
 	sessions := filepath.Join(root, "sessions")
+	errCandidate := errors.New("candidate configuration unavailable during startup")
 	var starts atomic.Int32
 	gateway, err := New(t.Context(), Options{
 		WingHome: filepath.Join(root, "home"), SessionsPath: sessions, LogOutput: io.Discard,
@@ -28,8 +28,9 @@ func TestSetupRetryRequiresLockedStoreAndStartedServices(t *testing.T) {
 			services := newServices(ctx, deps)
 			start := services.Start
 			services.Start = func(ctx context.Context, cfg *settings.Config) error {
-				if deps.Config() != cfg {
-					return errors.New("candidate configuration unavailable during startup")
+				if got := deps.Config(); cfg == nil || got != cfg {
+					t.Errorf("Start requires a published candidate: deps.Config() = %p, cfg = %p", got, cfg)
+					return errCandidate
 				}
 				if starts.Add(1) == 1 {
 					return errors.New("job startup failed")
@@ -43,9 +44,12 @@ func TestSetupRetryRequiresLockedStoreAndStartedServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := coverageGateway{base: serveForTest(t, gateway), client: &http.Client{Timeout: 5 * time.Second}}
-	var document coverageFields
-	if err := json.Unmarshal([]byte(validDocument+`}`), &document); err != nil {
-		t.Fatal(err)
+	document := coverageFields{
+		"providers": []coverageFields{{
+			"name": "demo", "base_url": "http://127.0.0.1:1/v1", "api_key": "fake",
+			"models": []coverageFields{{"name": "demo"}},
+		}},
+		"agents": []coverageFields{{"name": "default", "model": "demo"}},
 	}
 	save := func() coverageFields {
 		t.Helper()

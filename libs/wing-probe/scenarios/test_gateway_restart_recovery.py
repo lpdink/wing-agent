@@ -8,15 +8,16 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from _log_helpers import wait_for_log
 from _metrics_helpers import scrape_metrics
 
+import wing_probe.env as probe_env
 from wing_probe import (
     DriverHttpError,
     Probe,
     Turn,
     Usage,
     read_only_connect,
-    reserve_port,
 )
 
 MODEL = "probe/restart-recovery"
@@ -36,6 +37,7 @@ async def test_restart_after_bind_conflict_reclaims_both_locks(
 
     # The fake provider holds this port across the real gateway restart.
     occupied = probe.provider.port
+    original_reserve_port = probe_env.reserve_port
     first = True
 
     def choose_port(host: str) -> int:
@@ -43,12 +45,16 @@ async def test_restart_after_bind_conflict_reclaims_both_locks(
         if first:
             first = False
             return occupied
-        return reserve_port(host)
+        return original_reserve_port(host)
 
+    offset = probe.env.log_path.stat().st_size
     with monkeypatch.context() as patch:
-        patch.setattr("wing_probe.env.reserve_port", choose_port)
+        patch.setattr(probe_env, "reserve_port", choose_port)
         await probe.restart_gateway()
-    assert f"端口 {occupied} 已被占用" in probe.env.log_path.read_text(encoding="utf-8")
+    # The failed process has exited and flushed its console before the retry.
+    await wait_for_log(
+        probe, f"端口 {occupied} 已被占用", console=True, offset=offset, within=0
+    )
     process = probe.env.process
     assert process is not None and probe.env.port != occupied
     for lock in (
