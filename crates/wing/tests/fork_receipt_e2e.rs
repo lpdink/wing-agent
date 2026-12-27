@@ -94,15 +94,18 @@ impl Drop for FakeGateway {
 }
 
 async fn run(args: &[&str], home: &Path) -> Output {
-    let child = e2e::wing_command(args, home)
+    let mut command = e2e::wing_command(args, home);
+    command
         .env_clear()
         .env("WING_HOME", home)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("WING_GATEWAY_CMD", home.join("gateway-is-disabled"))
-        .current_dir(home)
-        .spawn()
-        .unwrap();
+        .current_dir(home);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    let child = command.spawn().unwrap();
     tokio::time::timeout(Duration::from_secs(4), child.wait_with_output())
         .await
         .unwrap_or_else(|_| panic!("wing {args:?} timed out"))
