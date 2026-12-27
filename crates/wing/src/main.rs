@@ -41,20 +41,43 @@ async fn main() -> ExitCode {
         && !cli.is_stdio_mode()
         && let Some(command @ (Command::Wake(_) | Command::Watch(_))) = &cli.command
     {
-        let original = parse(&raw_args);
-        if original.is_stdio_mode()
-            || original.command.as_ref().is_none_or(|original_command| {
-                discriminant(original_command) != discriminant(command)
-            })
-        {
-            Cli::command()
-                .error(
-                    ErrorKind::ArgumentConflict,
-                    "argument filtering changed the command or input mode",
-                )
-                .exit();
-        }
-        cli = original;
+        cli = verify_registration(parse(&raw_args), command).unwrap_or_else(|error| error.exit());
     }
     dispatch(cli).await
+}
+
+fn verify_registration(original: Cli, expected: &Command) -> Result<Cli, clap::Error> {
+    if !original.is_stdio_mode()
+        && original
+            .command
+            .as_ref()
+            .is_some_and(|command| discriminant(command) == discriminant(expected))
+    {
+        return Ok(original);
+    }
+
+    Err(Cli::command().error(
+        ErrorKind::ArgumentConflict,
+        "argument filtering changed the command or input mode",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_a_changed_registration_command_or_mode() {
+        let filtered = Cli::parse_from(["wing", "wake"]);
+        let command = filtered.command.as_ref().unwrap();
+        for argv in [
+            &["wing", "watch"][..],
+            &["wing", "-p", "ping", "wake"],
+            &["wing"],
+        ] {
+            let error = verify_registration(Cli::parse_from(argv), command).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            assert_eq!(error.exit_code(), i32::from(EXIT_CODE_USAGE));
+        }
+    }
 }

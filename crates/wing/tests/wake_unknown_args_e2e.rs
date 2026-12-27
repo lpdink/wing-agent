@@ -148,7 +148,7 @@ impl Run {
     fn rejected(&self, flag: &str) -> bool {
         self.code == Some(2)
             && self.stdout.is_empty()
-            && self.stderr.contains(flag)
+            && self.stderr.contains(&format!("'{flag}'"))
             && self.requests.is_empty()
     }
 }
