@@ -1495,6 +1495,7 @@ impl ProbeRace {
         }
         let child = wing_command(&args, &home)
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
             .env("HOME", &home)
             .env("WING_HOME", &home)
             .env("WING_GATEWAY_CMD", home.join("disabled"))
@@ -1750,17 +1751,22 @@ async fn live_duplicate_does_not_restart_another_sessions_probe() {
 
 #[tokio::test]
 async fn live_current_session_result_unblocks_the_next_http_probe() {
-    let mut race = ProbeRace::start(&[SESSION_ID, OTHER_SESSION], "10", true).await;
+    let sids = [SESSION_ID, SESSION_ID, OTHER_SESSION];
+    let mut race = ProbeRace::start(&sids, "10", true).await;
     let _held = race.status(SESSION_ID).await;
     race.turn(SESSION_ID, "success", "A complete").await;
     race.status(OTHER_SESSION).await.status("idle");
     race.history(OTHER_SESSION).await;
-    let (code, stdout, stderr) = race.finish(&[SESSION_ID, OTHER_SESSION]).await;
+    let (code, stdout, stderr) = race.finish(&sids).await;
     assert_eq!(code, 0, "stdout={stdout}, stderr={stderr}");
     let response = wait_output(&stdout, &stderr);
-    assert_every_session_accounted_for(&response, &[SESSION_ID, OTHER_SESSION], &stdout);
-    assert_eq!(response["results"][0]["result"], "A complete");
-    assert_eq!(response["results"][1]["result"], "the last closed turn");
+    assert_every_session_accounted_for(&response, &sids, &stdout);
+    let rows = response["results"].as_array().unwrap();
+    assert_eq!(rows[0]["session_id"], SESSION_ID);
+    assert_eq!(rows[0]["result"], "A complete");
+    assert_eq!(rows[1], rows[0]);
+    assert_eq!(rows[2]["session_id"], OTHER_SESSION);
+    assert_eq!(rows[2]["result"], "the last closed turn");
 }
 
 #[tokio::test]
