@@ -32,8 +32,22 @@ enum ListReply {
     Ready(&'static str, &'static str),
     LateHeaders,
     InvalidHttp,
-    Split(&'static str, Duration),
+    Split {
+        status: &'static str,
+        header_delay: Duration,
+        body_delay: Duration,
+    },
     Drip,
+}
+
+impl ListReply {
+    fn split_body(status: &'static str, body_delay: Duration) -> Self {
+        Self::Split {
+            status,
+            header_delay: Duration::ZERO,
+            body_delay,
+        }
+    }
 }
 
 struct State {
@@ -64,6 +78,7 @@ impl Stub {
         let mut command = e2e::wing_command(&[], &self.home);
         command
             .env_clear()
+            .current_dir(&self.home)
             .env("HOME", &self.home)
             .env("WING_HOME", &self.home)
             .env("NO_COLOR", "1")
@@ -71,6 +86,9 @@ impl Stub {
             .env("COLUMNS", "140")
             .args(["usage", "--since", "2026-10-23", "--until", "2026-10-23"])
             .args(args);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         command
     }
 
@@ -174,13 +192,20 @@ async fn send_list_reply(stream: &mut TcpStream, reply: ListReply) -> std::io::R
             sleep(STALL).await;
             return send_json_with_status(stream, "200 OK", TITLES).await;
         }
-        ListReply::Split(status, wait) => {
+        ListReply::Split {
+            status,
+            header_delay,
+            body_delay,
+        } => {
+            if !header_delay.is_zero() {
+                sleep(header_delay).await;
+            }
             let body = if status == "200 OK" {
                 TITLES
             } else {
                 ERROR_BODY
             };
-            (status, body, wait, false)
+            (status, body, body_delay, false)
         }
         ListReply::Drip => ("200 OK", TITLES, Duration::from_millis(400), true),
     };
@@ -285,9 +310,28 @@ async fn session_list_deadline_covers_headers_and_both_bodies() {
 
     for (name, reply) in [
         ("headers", ListReply::LateHeaders),
-        ("success-body", ListReply::Split("200 OK", STALL)),
-        ("error-body", ListReply::Split("503 Unavailable", STALL)),
+        ("success-body", ListReply::split_body("200 OK", STALL)),
+        (
+            "error-body",
+            ListReply::split_body("503 Unavailable", STALL),
+        ),
         ("drip", ListReply::Drip),
+        (
+            "headers-plus-success-body",
+            ListReply::Split {
+                status: "200 OK",
+                header_delay: Duration::from_millis(1200),
+                body_delay: Duration::from_millis(1500),
+            },
+        ),
+        (
+            "headers-plus-error-body",
+            ListReply::Split {
+                status: "503 Unavailable",
+                header_delay: Duration::from_millis(1200),
+                body_delay: Duration::from_millis(1500),
+            },
+        ),
     ] {
         let stub = Stub::start(name, report(), &[reply]).await;
         let output = stub.run(&args).await;
@@ -336,7 +380,7 @@ async fn fast_errors_degrade_flat_rows_and_success_keeps_available_metadata() {
     for (tag, reply, root, child) in [
         (
             "slow-success",
-            ListReply::Split("200 OK", Duration::from_millis(500)),
+            ListReply::split_body("200 OK", Duration::from_millis(500)),
             ["PARENT", "me"],
             ["CHILD", "agents"],
         ),
@@ -417,7 +461,7 @@ async fn watch_discards_unavailable_metadata_and_joins_each_new_list() {
         report(),
         &[
             ListReply::Ready("200 OK", TITLES),
-            ListReply::Split("200 OK", STALL),
+            ListReply::split_body("200 OK", STALL),
             ListReply::Ready("503 Unavailable", ERROR_BODY),
             ListReply::Ready("200 OK", RECOVERED),
         ],
