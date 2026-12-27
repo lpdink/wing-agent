@@ -537,6 +537,7 @@ fn read_linux(runner: &impl CommandRunner) -> Result<PasteOutcome, PasteFailure>
         Err(e) => Some(e),
     };
     let text = if wayland_only {
+        // 通过 wl-paste 的 text 类型匹配读取当时的文本表示，避免使用可能已过期的清单。
         read_text(runner, &wayland.read_spec("text"))
     } else {
         read_linux_text(runner)
@@ -545,7 +546,7 @@ fn read_linux(runner: &impl CommandRunner) -> Result<PasteOutcome, PasteFailure>
         Ok(Some(text)) => return Ok(PasteOutcome::Text(text)),
         Ok(None) => image_failure,
         Err(e @ PasteFailure::TooLarge) if wayland_only => return Err(e),
-        // The fallback chain already stops on the cap and retains its existing error precedence.
+        // 备用链已在超限时停止读取。若图片阶段已有错误，仍沿用该错误的提示。
         Err(e) => image_failure.or(Some(e)),
     };
     settle(failure)?;
@@ -599,6 +600,7 @@ fn read_linux_image(
                 PasteFailure::Timeout | PasteFailure::TooLarge => Err(failure),
                 PasteFailure::NoRepresentation => Ok(None),
                 _ if tool == LinuxImageTool::Xclip => {
+                    // X11 沿用读取不到已声明图片时继续尝试文本的行为。
                     tracing::debug!(error = %failure, "xclip picture read found no data");
                     Ok(None)
                 }
