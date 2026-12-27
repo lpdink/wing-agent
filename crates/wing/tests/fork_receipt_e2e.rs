@@ -267,6 +267,7 @@ fn is_unknown(output: &Output, node: &str, reason: &str) -> bool {
         && stderr.contains("creation time and working directory")
         && stderr.contains(REVIEW_COMMAND)
         && stderr.contains("candidate evidence only")
+        && stderr.contains("A fork may have succeeded even if the list is empty.")
         && !stderr.contains("--parent")
         && !stderr.contains(DRAFT)
 }

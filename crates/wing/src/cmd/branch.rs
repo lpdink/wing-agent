@@ -222,7 +222,7 @@ fn fork_outcome_unknown(session_id: &str, target_uuid: &str, reason: &str) -> an
         "fork outcome unknown for source {session_id:?} with --at {target_uuid:?} ({reason}). \
          A new session may already have been created. A retry can create another copy. \
          Before retrying, use `wing ps --all --json` to check candidates by creation time and working directory. \
-         Treat the list as candidate evidence only."
+         Treat the list as candidate evidence only. A fork may have succeeded even if the list is empty."
     )
 }
 
