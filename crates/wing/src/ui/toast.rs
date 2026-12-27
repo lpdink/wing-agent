@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::symbols::border;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::ThemePalette;
@@ -120,29 +120,24 @@ pub fn render_toast(
     buf: &mut Buffer,
     palette: &ThemePalette,
 ) -> Option<Rect> {
-    if toast.is_expired() || area.width < MIN_TERMINAL_WIDTH {
+    let available_height = area.height.saturating_sub(EDGE_PADDING);
+    if toast.is_expired() || area.width < MIN_TERMINAL_WIDTH || available_height == 0 {
         return None;
     }
 
-    // Use display width (handles CJK correctly).
-    let content_width = toast.message.width() as u16;
-    let toast_width = (content_width + 4)
-        .min(MAX_WIDTH)
-        .min(area.width - EDGE_PADDING);
-
-    // Estimate height from line wrapping. This is an approximation —
-    // Paragraph's internal wrapping may differ slightly for edge cases,
-    // but is accurate enough for short toast messages.
-    let inner_width = toast_width.saturating_sub(2) as usize; // minus L+R border
-    let line_count = toast
+    let max_width = MAX_WIDTH.min(area.width - EDGE_PADDING);
+    let toast_width = toast
         .message
-        .lines()
-        .map(|l| {
-            let w = UnicodeWidthStr::width(l);
-            if w == 0 { 1 } else { w.div_ceil(inner_width) }
-        })
-        .sum::<usize>();
-    let toast_height = (line_count as u16 + 2).min(area.height.saturating_sub(2)); // +2 for border
+        .width()
+        .saturating_add(4)
+        .min(usize::from(max_width)) as u16;
+    let paragraph = Paragraph::new(toast.message.as_str())
+        .style(Style::default().fg(palette.text))
+        .wrap(Wrap { trim: false });
+    let toast_height = paragraph
+        .line_count(toast_width - 2)
+        .saturating_add(2)
+        .min(usize::from(available_height)) as u16;
 
     // Position: top-right, below status bar.
     let x = area.x + area.width.saturating_sub(toast_width + 1);
@@ -158,10 +153,7 @@ pub fn render_toast(
         .border_style(Style::default().fg(kind.border_color(palette)))
         .style(Style::default().bg(kind.bg_color(palette)));
 
-    Paragraph::new(toast.message.as_str())
-        .style(Style::default().fg(palette.text))
-        .block(block)
-        .render(toast_area, buf);
+    paragraph.block(block).render(toast_area, buf);
     Some(toast_area)
 }
 
@@ -267,38 +259,97 @@ mod tests {
     }
 
     #[test]
-    fn test_render_skips_expired() {
-        let toast = Toast::new("x".into(), ToastKind::Info, Duration::from_millis(0));
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-        let area = Rect::new(0, 0, 80, 24);
-        let palette = p();
-        // Should not panic, just no-op.
-        render_toast(&toast, area, &mut buf, &palette);
+    fn render_skips_expired_and_empty_layouts() {
+        for (toast, area) in [
+            (
+                Toast::info("expired", Duration::ZERO),
+                Rect::new(0, 0, 80, 24),
+            ),
+            (
+                Toast::persistent("narrow", ToastKind::Info),
+                Rect::new(0, 0, 19, 24),
+            ),
+            (
+                Toast::persistent("short", ToastKind::Info),
+                Rect::new(0, 0, 80, 2),
+            ),
+            (
+                Toast::persistent("empty", ToastKind::Info),
+                Rect::new(0, 0, 80, 0),
+            ),
+        ] {
+            let mut buf = Buffer::empty(area);
+            assert_eq!(render_toast(&toast, area, &mut buf, &p()), None);
+            assert_eq!(buf, Buffer::empty(area));
+        }
+    }
+
+    fn body_rows(buf: &Buffer, area: Rect) -> Vec<String> {
+        (area.y + 1..area.bottom() - 1)
+            .map(|y| {
+                let row: String = (area.x + 1..area.right() - 1)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
     }
 
     #[test]
-    fn test_render_skips_narrow_terminal() {
-        let toast = Toast::info("hello", Duration::from_secs(3));
-        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 24));
-        let area = Rect::new(0, 0, 10, 24);
-        let palette = p();
-        render_toast(&toast, area, &mut buf, &palette);
+    fn render_keeps_short_toast_on_one_line() {
+        let toast = Toast::info("Chat cleared", Duration::from_secs(3));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let painted = render_toast(&toast, buf.area, &mut buf, &p()).unwrap();
+        assert_eq!(painted, Rect::new(63, 1, 16, 3));
+        assert_eq!(body_rows(&buf, painted), ["Chat cleared"]);
     }
 
     #[test]
-    fn test_render_succeeds_normal() {
-        let toast = Toast::info("hello", Duration::from_secs(3));
+    fn render_measures_actual_word_wrap() {
+        let [a, b, c] = ["A".repeat(23), "B".repeat(25), "C".repeat(24)];
+        let toast = Toast::persistent(format!("{a} {b} {c}"), ToastKind::Warning);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-        let area = Rect::new(0, 0, 80, 24);
+        let painted = render_toast(&toast, buf.area, &mut buf, &p()).unwrap();
+        assert_eq!(painted, Rect::new(29, 1, 50, 5));
+        assert_eq!(body_rows(&buf, painted), [a, b, c]);
+    }
+
+    #[test]
+    fn render_wraps_wide_text_and_long_words_across_explicit_lines() {
+        let first = "界".repeat(17);
+        let word = "x".repeat(39);
+        let toast = Toast::persistent(format!("{first}尾\n{word}\nEND"), ToastKind::Warning);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 38, 12));
+        let painted = render_toast(&toast, buf.area, &mut buf, &p()).unwrap();
+        assert_eq!(painted, Rect::new(1, 1, 36, 7));
+        let rows = body_rows(&buf, painted);
+        assert_eq!(rows[0].replace(' ', ""), first);
+        assert_eq!(rows[1], "尾");
+        assert_eq!(rows[2..], ["x".repeat(34), "xxxxx".into(), "END".into()]);
+    }
+
+    #[test]
+    fn render_clips_long_text_to_the_available_height_and_painted_rect() {
+        let toast = Toast::persistent("x".repeat(65_536), ToastKind::Error);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 82, 7));
+        for cell in &mut buf.content {
+            cell.set_symbol(".");
+        }
+        let before = buf.clone();
+        let area = Rect::new(1, 1, 80, 5);
         let palette = p();
-        render_toast(&toast, area, &mut buf, &palette);
-        // Verify something was written to the toast area (top-right).
-        let cell = &buf[Rect::new(79, 1, 1, 1)];
-        // After Clear + render, the cell should have content or bg.
-        assert!(
-            cell.symbol() != " " || cell.style().bg.is_some(),
-            "toast area should have content"
-        );
+        let painted = render_toast(&toast, area, &mut buf, &palette).unwrap();
+        assert_eq!(painted, Rect::new(30, 2, 50, 3));
+        assert_eq!(body_rows(&buf, painted), ["x".repeat(48)]);
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if painted.contains((x, y).into()) {
+                    assert_eq!(buf[(x, y)].bg, toast.kind.bg_color(&palette));
+                } else {
+                    assert_eq!(buf[(x, y)], before[(x, y)]);
+                }
+            }
+        }
     }
 
     #[test]

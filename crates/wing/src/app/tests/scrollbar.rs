@@ -715,6 +715,60 @@ fn test_draw_keeps_the_bar_and_the_toast_in_the_same_frame() {
     );
 }
 
+#[test]
+fn recovery_toasts_wrap_without_covering_the_scrollbar() {
+    use crate::app::intent::{FetchPayload, FetchResult, SendOutcome};
+    use crate::ui::chat_view::Submission;
+
+    let mut app = long_chat_app();
+    let draft = "follow-up-40";
+    app.chat
+        .push_pending("req-1".into(), Submission::new(draft, vec![]));
+    app.track_local_send("test-session", "req-1");
+    app.handle_fetch_result(FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::SendFinished {
+            request_id: "req-1".into(),
+            outcome: SendOutcome::Uncertain("connection lost before gateway confirmation".into()),
+        },
+    });
+    app.offer_uncertain_recovery();
+    let suggested = draw_frame(&mut app, 80, 24);
+    assert!(app.input.is_empty());
+    assert!(app.try_frontend_command("/recover"));
+    assert_eq!(app.input.text(), draft);
+    assert!(app.drain_intents().is_empty());
+    let restored = draw_frame(&mut app, 80, 24);
+
+    for (buf, expected) in [
+        (
+            suggested,
+            "A submission has uncertain delivery. Use /recover to restore its draft.",
+        ),
+        (
+            restored,
+            "Draft restored. Delivery was uncertain. Check the conversation before sending again.",
+        ),
+    ] {
+        let body = (2..4)
+            .map(|y| (30..78).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            body.split_whitespace().collect::<Vec<_>>().join(" "),
+            expected
+        );
+        assert_eq!(buf[(78, 4)].symbol(), "╯");
+        for row in 1..=4 {
+            assert!(
+                matches!(buf[(79, row)].symbol(), "│" | "┃" | "█"),
+                "{}",
+                frame_text(&buf)
+            );
+        }
+    }
+}
+
 /// Spec: the interaction state is dropped in the same frame the bar
 /// disappears with, not on the next mouse event.
 #[test]
