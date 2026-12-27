@@ -455,3 +455,25 @@ func TestReadReportsOpenPermissionDenied(t *testing.T) {
 		t.Fatalf("read = %+v, want %q", result, want)
 	}
 }
+
+func TestTodoRejectedBatchPreservesPendingWorkForRetry(t *testing.T) {
+	s := builtinsForTest(t, "TodoWrite")
+	inv := Invocation{SessionID: "retry"}
+	const pending = `{"todos":[{"content":"one","status":"pending"},{"content":"two","status":"pending"},{"content":"three","status":"pending"}]}`
+	if r := execute(t, s, inv, "TodoWrite", pending); !r.Success || !strings.Contains(r.Content, "Next task: one") {
+		t.Fatalf("queue: %+v", r)
+	}
+	const bad = `{"todos":[{"content":" ","status":"pending"},{"content":"one","status":"done"}]}`
+	r := execute(t, s, inv, "TodoWrite", bad)
+	if r.Success || !strings.Contains(r.Content, "No valid todo items") || !strings.Contains(r.Content, "missing or empty") || !strings.Contains(r.Content, "invalid status 'done'") {
+		t.Fatalf("invalid items: %+v", r)
+	}
+	const partial = `{"todos":[{"content":"one","status":"completed"},null]}`
+	if r := execute(t, s, inv, "TodoWrite", partial); r.Success || !strings.Contains(r.Content, "item 1 must be an object") {
+		t.Fatalf("malformed batch: %+v", r)
+	}
+	done := strings.ReplaceAll(pending, "pending", "completed")
+	if r := execute(t, s, inv, "TodoWrite", done); !r.Success || !strings.Contains(r.Content, "marked 3 tasks") {
+		t.Fatalf("retry lost pending items: %+v", r)
+	}
+}

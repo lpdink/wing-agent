@@ -271,3 +271,29 @@ func TestBashReasksOnBlankFeedbackBeforeRejectingUnanswered(t *testing.T) {
 		t.Fatalf("command ran before approval: %v", err)
 	}
 }
+
+func TestAskValidatesEntireBatchBeforePrompting(t *testing.T) {
+	s := builtinsForTest(t, "AskUserQuestion")
+	prompts := 0
+	inv := Invocation{Ask: askFunc(func(_ context.Context, _ string, questions []Question, _ time.Duration) (string, error) {
+		prompts++
+		if len(questions) != 2 || questions[0].ID != "q1" || questions[1].Options[0].Description != "nearby" {
+			t.Fatalf("questions: %+v", questions)
+		}
+		return AskCancelToken, nil
+	})}
+	const first = `{"questions":[{"question":"Start?"},`
+	for _, tc := range []struct{ second, reason string }{
+		{`{"id":"q1","question":"Where?"}`, "Duplicate question id: 'q1'"},
+		{`{"question":"Where?","options":["East",{"label":" East "}]}`, "duplicate option labels"},
+		{`{"question":"Where?","options":[["East","West"]]}`, "malformed option: ['East', 'West']"},
+	} {
+		if r := execute(t, s, inv, "AskUserQuestion", first+tc.second+`]}`); r.Success || !strings.Contains(r.Content, tc.reason) || prompts != 0 {
+			t.Fatalf("rejected batch: %+v, prompts=%d", r, prompts)
+		}
+	}
+	const fixed = `{"question":"Where?","options":[{"label":"East","description":"nearby"},"West"]}]}`
+	if r := execute(t, s, inv, "AskUserQuestion", first+fixed); !r.Success || !strings.Contains(r.Content, "User cancelled") || prompts != 1 {
+		t.Fatalf("corrected batch: %+v, prompts=%d", r, prompts)
+	}
+}
