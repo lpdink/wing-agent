@@ -116,11 +116,16 @@ async fn run_replay(
         .env("HOME", &home)
         .env("WING_HOME", &home)
         .current_dir(&home);
+    // Keep coverage from the real CLI in the harness's profile directory.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     let child = command.spawn().unwrap();
     let output = timeout(RUN_TIMEOUT, child.wait_with_output()).await;
     let ended_at = Instant::now();
-    std::fs::remove_dir_all(home).unwrap();
+    let cleanup = std::fs::remove_dir_all(home);
     let output = output.expect("wing asks did not exit").unwrap();
+    cleanup.unwrap();
     let elapsed = ended_at
         - *replay
             .subscribed_at
@@ -156,12 +161,10 @@ async fn asks_times_out_on_a_bad_snapshot_with_continuous_text_and_a_late_ask() 
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1), "{elapsed:?}: {stderr}");
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
-    assert!(stderr.starts_with("wing asks error:"), "{stderr}");
-    assert!(
-        stderr.contains("no session snapshot within 15s"),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        "wing asks error: received no session snapshot within 15s of subscribing\n"
     );
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(
         (14.5..=16.5).contains(&elapsed.as_secs_f64()),
         "{elapsed:?}"

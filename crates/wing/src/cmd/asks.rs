@@ -113,8 +113,7 @@ async fn asks_inner(session_id: &str, wait_secs: u64) -> Result<(AsksOutput, boo
         .await?
         else {
             anyhow::bail!(
-                "the gateway sent no session snapshot within {}s (something other \
-                 than wing-gateway may be answering /api/health)",
+                "received no session snapshot within {}s of subscribing",
                 SNAPSHOT_TIMEOUT.as_secs()
             );
         };
@@ -351,6 +350,21 @@ mod tests {
             tokio::time::sleep_until(deadline.into()).await;
             received.set(true);
             Ok(Some(ask))
+        })
+        .await
+        .unwrap();
+        assert!(received.get());
+        assert!(event.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_deadline_takes_priority_over_a_stream_error_at_expiry() {
+        let received = std::cell::Cell::new(false);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let event = snapshot_event_before(deadline, |_| async {
+            tokio::time::sleep_until(deadline.into()).await;
+            received.set(true);
+            Err(anyhow::anyhow!("gateway event stream closed"))
         })
         .await
         .unwrap();
