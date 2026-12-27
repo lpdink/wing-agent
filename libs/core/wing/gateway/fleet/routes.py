@@ -181,7 +181,6 @@ def _rewrite_location(value: bytes, prefix: bytes, origin: httpx.URL) -> bytes:
     return prefix + (suffix if suffix.startswith(b"/") else b"/" + suffix)
 
 
-_PROXY_PREFIX = "/m/"
 _PROXY_ABORTED = "wing.fleet.proxy_aborted"
 
 
@@ -192,9 +191,7 @@ class FleetStreamMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not get_route_path(scope).startswith(
-            _PROXY_PREFIX
-        ):
+        if scope["type"] != "http" or not get_route_path(scope).startswith("/m/"):
             await self.app(scope, receive, send)
             return
 
@@ -232,7 +229,7 @@ class _ProxyResponse(StreamingResponse):
                 raise
 
         super().__init__(body(), status_code=upstream.status_code)
-        prefix = (_PROXY_PREFIX + alias).encode("ascii")
+        prefix = f"/m/{alias}".encode("ascii")
         self.raw_headers = [
             (name, _rewrite_location(value, prefix, target.client.base_url))
             if name.lower() == b"location"
@@ -400,8 +397,8 @@ async def _pump(ws: WebSocket, upstream: ClientConnection) -> None:
         await asyncio.gather(outgoing, incoming, return_exceptions=True)
 
 
-@router.websocket(_PROXY_PREFIX + "{alias}/ws")
-@router.websocket(_PROXY_PREFIX + "{alias}/ws/term")
+@router.websocket("/m/{alias}/ws")
+@router.websocket("/m/{alias}/ws/term")
 async def proxy_ws(ws: WebSocket) -> None:
     server = ws.app.state.server
     if server.in_setup_mode:
@@ -478,7 +475,5 @@ async def proxy_ws(ws: WebSocket) -> None:
 def register_fleet_routes(app: FastAPI) -> None:
     app.include_router(router)
     app.router.routes.append(
-        Route(
-            _PROXY_PREFIX + "{alias}/{path:path}", _HTTPProxy(), include_in_schema=False
-        )
+        Route("/m/{alias}/{path:path}", _HTTPProxy(), include_in_schema=False)
     )
