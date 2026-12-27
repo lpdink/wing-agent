@@ -238,6 +238,15 @@ func TestTimeoutPhasesAndHTTPError(t *testing.T) {
 				if !errors.As(err, &upstream) || upstream.URL == "" || strings.Count(upstream.Body, "图") != 1001 || strings.Count(err.Error(), "图") != 1000 {
 					t.Fatalf("unexpected upstream error %v", err)
 				}
+			} else {
+				var timeout *provider.TimeoutError
+				if !errors.As(err, &timeout) || !timeout.Timeout() || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("timeout classification lost: %v", err)
+				}
+				phase := map[string]string{"header_timeout": "response header", "stream_idle": "SSE line", "total_timeout": "request timeout"}
+				if !strings.Contains(err.Error(), phase[test.class]) {
+					t.Errorf("missing %s context: %v", test.class, err)
+				}
 			}
 		})
 	}
