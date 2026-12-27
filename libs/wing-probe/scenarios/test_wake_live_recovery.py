@@ -152,11 +152,15 @@ async def test_refused_release_preserves_queued_child_completion(probe: Probe) -
     (pending,) = snapshot.data["pending_user_messages"]
     request_id = queued.data["origin_request_id"]
     assert pending["origin_request_id"] == request_id
+    assert pending["sender"] == "wake"
     assert pending["origin_session_id"] == child.session_id
     assert pending["content"] == queued.data["content"]
     await parent.answer(ask, "yes")
     committed = await parent.watch.expect("user_message_committed")
     assert committed.data["origin_request_ids"] == [request_id]
+    assert committed.data["sender"] == "wake"
+    assert committed.data["origin_session_id"] == child.session_id
+    assert committed.data["content"] == queued.data["content"]
     assert (await parent.watch.expect("turn_result")).data["result"] == "approved"
     await parent.watch.expect("done")
 
