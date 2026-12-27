@@ -32,6 +32,7 @@ use crate::shared::panels::picker::ModelPanelAction;
 use crate::tui::is_quit_key;
 use crate::ui::input_area::InputAction;
 use crate::ui::input_area::SubmitPayload;
+use crate::ui::input_area::has_enter_newline_modifier;
 use crate::ui::popup::ActivePopup;
 use crate::ui::popup::command::candidate_request_for;
 use crate::ui::popup::command::is_must_select_command;
@@ -358,6 +359,11 @@ impl App {
             return KeyRoute::EscLadder;
         }
         if self.popup.active.is_active() {
+            if key.code == crossterm::event::KeyCode::Enter
+                && has_enter_newline_modifier(key.modifiers)
+            {
+                return KeyRoute::Composer;
+            }
             return if self.popup.active.has_items() {
                 KeyRoute::PopupNav
             } else {
@@ -689,13 +695,11 @@ impl App {
 
     /// Everything else goes to the input area.
     fn handle_composer_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::{KeyCode, KeyModifiers};
+        use crossterm::event::KeyCode;
 
         if self.pending_session_snapshot.is_some()
             && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            && !has_enter_newline_modifier(key.modifiers)
             && frontend_command(self.input.expand_and_get_text().trim()).is_none()
         {
             self.show_snapshot_wait();

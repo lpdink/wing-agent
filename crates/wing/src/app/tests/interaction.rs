@@ -3,6 +3,8 @@
 //! Moved out of `app/mod.rs` when the lanes moved out of the composition
 //! root: the assertions are unchanged, only their file changed.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
 use super::support::*;
 use crate::app::*;
 use crate::ui::chat_view::ChatCell;
@@ -1015,6 +1017,321 @@ fn test_a_must_select_command_rewrite_drops_the_pictures_too() {
         toast.message.contains("dropped") && toast.message.contains("/fork"),
         "提示要说清是哪条命令：{toast:?}"
     );
+}
+
+fn app_with_command_popup(draft: &str, completion: Option<&str>, submits: bool) -> App {
+    let mut app = app_with_draft(draft);
+    app.popup.cache.branches = vec![("uuid-1".into(), "preview".into())];
+    app.update_popup_from_input();
+    let popup = &app.popup.active;
+    assert!(popup.is_active(), "{draft:?}");
+    assert_eq!(popup.has_items(), completion.is_some(), "{draft:?}");
+    assert_eq!(popup.completion_text().as_deref(), completion, "{draft:?}");
+    assert_eq!(popup.should_submit(), submits, "{draft:?}");
+    assert_eq!(
+        popup.is_must_select_empty(),
+        completion.is_none(),
+        "{draft:?}"
+    );
+    app.drain_intents();
+    app
+}
+
+fn assert_command_popup_newline(
+    draft: &str,
+    completion: Option<&str>,
+    submits: bool,
+    modifiers: KeyModifiers,
+) -> App {
+    let mut app = app_with_command_popup(draft, completion, submits);
+    let mut terminal = test_terminal(100, 30);
+    draw(&mut app, &mut terminal);
+    app.drain_intents();
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, modifiers));
+    let intents = app.drain_intents();
+    assert_eq!(
+        app.input.text(),
+        format!("{draft}\n"),
+        "{modifiers:?}, intents: {intents:?}, toast: {:?}",
+        app.toast.as_ref().map(|toast| &toast.message),
+    );
+    assert_eq!((app.input.cursor_row, app.input.cursor_col), (1, 0));
+    assert!(intents.is_empty(), "{intents:?}");
+    assert!(app.toast.is_none());
+    assert!(app.aside_card().is_none());
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT));
+    assert_eq!(app.input.text(), format!("{draft}\nZ"));
+    assert!(app.drain_intents().is_empty());
+    draw(&mut app, &mut terminal);
+    let (x, y, rows) = composer_text(&app);
+    assert!(rows >= 2);
+    let frame = terminal.backend().buffer();
+    let first_line: String = (x..x + draft.len() as u16)
+        .map(|column| frame[(column, y)].symbol())
+        .collect();
+    assert_eq!(first_line, draft, "{}", frame_text(frame));
+    assert_eq!(frame[(x, y + 1)].symbol(), "Z", "{}", frame_text(frame));
+    assert!(app.toast.is_none());
+    assert!(app.aside_card().is_none());
+    app.drain_intents();
+    app
+}
+
+mod command_popup_newlines {
+    use super::*;
+
+    macro_rules! check_newlines {
+        ($draft:literal, $completion:expr, $submits:literal) => {
+            #[test]
+            fn shift_enter() {
+                assert_command_popup_newline($draft, $completion, $submits, KeyModifiers::SHIFT);
+            }
+
+            #[test]
+            fn alt_enter() {
+                assert_command_popup_newline($draft, $completion, $submits, KeyModifiers::ALT);
+            }
+        };
+    }
+
+    mod aside {
+        use super::*;
+
+        check_newlines!("/bt why", Some("/btw"), true);
+    }
+
+    mod rewind_candidate {
+        use super::*;
+
+        check_newlines!("/rewind ", Some("/rewind uuid-1"), true);
+    }
+
+    mod no_matching_candidate {
+        use super::*;
+
+        check_newlines!("/rewind zz", None, false);
+    }
+
+    mod command_needing_selection {
+        use super::*;
+
+        check_newlines!("/fo", Some("/fork "), false);
+    }
+
+    #[test]
+    fn plain_enter_confirms_the_popup_selection() {
+        let mut aside = app_with_command_popup("/bt why", Some("/btw"), true);
+        aside.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            aside.drain_intents().as_slice(),
+            [AppIntent::AskAside { question, .. }] if question == "why"
+        ));
+        assert!(aside.aside_card().is_some());
+        assert_eq!(aside.input.text(), "");
+
+        let mut rewind = app_with_command_popup("/rewind ", Some("/rewind uuid-1"), true);
+        rewind.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            rewind.drain_intents().as_slice(),
+            [AppIntent::RewindSession { target_uuid }] if target_uuid == "uuid-1"
+        ));
+        assert_eq!(rewind.input.text(), "");
+
+        let mut no_match = app_with_command_popup("/rewind zz", None, false);
+        no_match.handle_key(key(KeyCode::Enter));
+        assert!(no_match.drain_intents().is_empty());
+        assert_eq!(no_match.input.text(), "/rewind zz");
+        let toast = no_match.toast.as_ref().expect("empty selection warning");
+        assert_eq!(toast.kind, ToastKind::Warning);
+        assert!(toast.message.starts_with("No matching candidates"));
+
+        let mut fork = app_with_command_popup("/fo", Some("/fork "), false);
+        fork.handle_key(key(KeyCode::Enter));
+        assert!(fork.drain_intents().is_empty());
+        assert_eq!(fork.input.text(), "/fork ");
+        assert_eq!(
+            fork.popup.active.completion_text().as_deref(),
+            Some("/fork uuid-1")
+        );
+    }
+
+    #[test]
+    fn combined_modifiers_split_at_the_cursor_and_keep_the_paste() {
+        let mut app = app_with_command_popup("/bt ", Some("/btw"), true);
+        let paste = "one\ntwo\nthree";
+        app.handle_paste(paste);
+        assert_eq!(app.input.chips.paste_payload(1), Some(paste));
+        let before = app.input.text();
+        let chip = before
+            .strip_prefix("/bt ")
+            .expect("paste chip after command");
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.input.cursor_col, 4);
+        assert_eq!(app.popup.active.completion_text().as_deref(), Some("/btw"));
+
+        app.handle_key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT | KeyModifiers::ALT,
+        ));
+        assert_eq!(app.input.text(), format!("/bt \n{chip}"));
+        assert_eq!(app.input.expand_and_get_text(), format!("/bt \n{paste}"));
+        assert_eq!(app.input.chips.paste_payload(1), Some(paste));
+        assert_eq!((app.input.cursor_row, app.input.cursor_col), (1, 0));
+        assert!(app.drain_intents().is_empty());
+        assert!(app.toast.is_none());
+        assert!(app.aside_card().is_none());
+    }
+
+    #[test]
+    fn modified_enter_at_the_line_limit_leaves_the_draft_alone() {
+        use crate::ui::input_area::helpers::MAX_INPUT_LINES;
+
+        let draft = format!("/bt why{}", "\nmore".repeat(MAX_INPUT_LINES - 1));
+        let mut app = app_with_command_popup(&draft, Some("/btw"), true);
+        let cursor = (app.input.cursor_row, app.input.cursor_col);
+        assert_eq!(app.input.lines().len(), MAX_INPUT_LINES);
+
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            app.handle_key(KeyEvent::new(KeyCode::Enter, modifiers));
+            assert_eq!(app.input.text(), draft);
+            assert_eq!((app.input.cursor_row, app.input.cursor_col), cursor);
+            assert!(app.drain_intents().is_empty());
+            assert!(app.toast.is_none());
+            assert!(app.aside_card().is_none());
+        }
+    }
+
+    #[test]
+    fn ctrl_j_matches_newline_editing_with_and_without_a_popup() {
+        let mut popup = app_with_command_popup("/rewind zz", None, false);
+        let mut closed = app_with_draft("/rewind zz");
+        closed.popup.cache.branches = popup.popup.cache.branches.clone();
+        assert!(!closed.popup.active.is_active());
+        let mut no_command = app_with_draft("hello");
+        let ctrl_j = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        popup.handle_key(ctrl_j);
+        closed.handle_key(ctrl_j);
+        no_command.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+
+        assert_eq!(popup.input.text(), "/rewind zz\n");
+        assert_eq!(popup.input.text(), closed.input.text());
+        assert_eq!(no_command.input.text(), "hello\n");
+        for app in [&mut popup, &mut closed, &mut no_command] {
+            assert_eq!((app.input.cursor_row, app.input.cursor_col), (1, 0));
+            assert!(app.drain_intents().is_empty());
+            assert!(app.toast.is_none());
+        }
+    }
+
+    #[test]
+    fn unfilled_candidate_cache_only_refreshes() {
+        let mut app = app_with_draft("/rewind ");
+        app.update_popup_from_input();
+        assert_eq!(
+            app.popup.active.completion_text().as_deref(),
+            Some("/rewind ")
+        );
+        assert!(matches!(
+            app.drain_intents().as_slice(),
+            [AppIntent::FetchBranches]
+        ));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(app.input.text(), "/rewind \n");
+        assert!(matches!(
+            app.drain_intents().as_slice(),
+            [AppIntent::FetchBranches]
+        ));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn tab_arrows_and_escape_keep_their_popup_actions() {
+        let mut app = app_with_command_popup("/rewind ", Some("/rewind uuid-1"), true);
+        app.popup
+            .cache
+            .branches
+            .push(("uuid-2".into(), "other".into()));
+        app.update_popup_from_input();
+        assert_eq!(app.popup.active.selected_name(), Some("uuid-1"));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.popup.active.selected_name(), Some("uuid-2"));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.popup.active.selected_name(), Some("uuid-1"));
+        assert_eq!(app.input.text(), "/rewind ");
+
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input.text(), "/rewind uuid-1");
+        assert!(app.popup.active.is_active());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.popup.active.is_active());
+        assert_eq!(app.input.text(), "/rewind uuid-1");
+        assert!(app.drain_intents().is_empty());
+    }
+
+    #[test]
+    fn higher_priority_panels_keep_modified_enter() {
+        use crate::app::modal::KeyRoute;
+        use crate::shared::panels::settings::{SettingsPanel, View};
+        use wing_api_client::models::{SettingsGetResponse, SettingsSchemaResponse};
+
+        let mut app = app_with_command_popup("/bt why", Some("/btw"), true);
+        app.model_sources = vec![model_group("p", &["m1"])];
+        app.open_model_panel();
+        app.register_ask_panel(single_choice_panel("ask", &["yes", "no"]));
+        app.settings_panel = Some(SettingsPanel::new(
+            &SettingsSchemaResponse {
+                version: "fixture".into(),
+                root: crate::config::catalog::interface_catalog(),
+                config_path: "fixture.yaml".into(),
+                groups: vec![],
+            },
+            SettingsGetResponse {
+                values: serde_json::json!({}),
+                secrets: Default::default(),
+                fingerprint: "fixture".into(),
+                problems: vec![],
+                setup_mode: false,
+                config_path: "fixture.yaml".into(),
+            },
+            None,
+            View::Tree,
+        ));
+        app.drain_intents();
+
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            let event = KeyEvent::new(KeyCode::Enter, modifiers);
+            assert_eq!(app.route_key(&event), KeyRoute::Settings);
+            app.handle_key(event);
+            assert_eq!(app.input.text(), "/bt why");
+            assert!(app.drain_intents().is_empty());
+        }
+        app.settings_panel = None;
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            let event = KeyEvent::new(KeyCode::Enter, modifiers);
+            assert_eq!(app.route_key(&event), KeyRoute::AskPanel);
+        }
+        app.clear_ask_state();
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            let event = KeyEvent::new(KeyCode::Enter, modifiers);
+            assert_eq!(app.route_key(&event), KeyRoute::ModelPicker);
+        }
+    }
+
+    #[test]
+    fn plain_enter_submits_the_completed_multiline_question() {
+        let mut app =
+            assert_command_popup_newline("/bt why", Some("/btw"), true, KeyModifiers::SHIFT);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.drain_intents().as_slice(),
+            [AppIntent::AskAside { question, .. }] if question == "why\nZ"
+        ));
+        assert!(app.aside_card().is_some());
+        assert_eq!(app.input.text(), "");
+    }
 }
 
 #[test]
