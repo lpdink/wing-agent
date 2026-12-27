@@ -42,7 +42,7 @@ use super::common;
 /// `wing new` arguments.
 #[derive(Args, Debug, Clone)]
 pub struct NewArgs {
-    /// Workspace (working directory) for the session (default: the current directory).
+    /// Workspace (working directory) for the session. If omitted, the current directory must be readable and representable as UTF-8.
     #[arg(long)]
     pub workspace: Option<String>,
 
@@ -98,16 +98,23 @@ pub async fn run_new(args: NewArgs, json: bool) -> ExitCode {
 }
 
 async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
-    let http = common::connect().await?;
-
-    // 与其它创建路径同口径：没给 --workspace 就用本进程的 cwd（"会话在我在的
-    // 地方干活"），给了就照给。
     let workspace = match &args.workspace {
-        Some(path) => Some(path.clone()),
+        Some(path) => path.clone(),
         None => std::env::current_dir()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string()),
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "cannot read the current directory: {error}. Change to a valid directory or pass --workspace <PATH>"
+                )
+            })?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "the current directory cannot be represented as UTF-8. Change to a UTF-8 directory or pass --workspace <PATH>"
+                )
+            })?,
     };
+    let http = common::connect().await?;
 
     // 血缘采集：Bash 工具给 agent 的 shell 注入了 `WING_SESSION_ID`，于是"由谁
     // 创建"随创建请求带上；用户自己的 shell 里没有它 = 根会话（软信号：
@@ -115,7 +122,7 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
     let requested_parent = common::session_id_from_env();
     let request = CreateSessionRequest {
         template_name: args.agent.clone(),
-        workspace,
+        workspace: Some(workspace),
         // Atomic: the session is born tagged (no dispatch-without-tags window).
         tags: (!args.tag.is_empty()).then(|| args.tag.clone()),
         // 出生即带名（同一条"原子"理由：没有"已可见但还没名字"的窗口）。
