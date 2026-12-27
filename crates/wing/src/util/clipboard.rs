@@ -12,11 +12,14 @@
 //! the *remote* host would fill that machine's clipboard, which is never what
 //! the user wants to paste into their local terminal.
 
-use std::io::Write;
+use std::io::{self, Write};
+use std::process::{ExitStatus, Stdio};
 
 use anyhow::{Context, Result};
 use crossterm::clipboard::{ClipboardSelection, ClipboardType, CopyToClipboard};
 use crossterm::execute;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
 
 /// Environment variables that mark the session as remote (SSH / MOSH).
 const REMOTE_SESSION_MARKERS: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"];
@@ -100,41 +103,87 @@ fn platform_commands() -> &'static [CommandSpec] {
 /// unit-testable without touching the real clipboard.
 trait CommandRunner {
     /// `Ok(())` means the helper was spawned **and** exited successfully.
-    fn run(&self, spec: &CommandSpec, text: &str) -> std::io::Result<()>;
+    async fn run(&self, spec: &CommandSpec, text: &str) -> io::Result<()>;
 }
 
-/// Production runner: `std::process::Command` with piped stdio.
 struct ProcessCommandRunner;
 
 impl CommandRunner for ProcessCommandRunner {
-    fn run(&self, spec: &CommandSpec, text: &str) -> std::io::Result<()> {
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
-
-        // Stdio is piped (never inherited): the TUI owns the terminal in raw
-        // mode / alternate screen, and the crate denies direct printing.
-        let mut child = Command::new(spec.program)
-            .args(spec.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        // Drop the write end so the helper sees EOF even if it does not count
-        // bytes, then reap it.
-        child.stdin.take();
-        let output = child.wait_with_output()?;
-        if output.status.success() {
+    async fn run(&self, spec: &CommandSpec, text: &str) -> io::Result<()> {
+        let mut command = Command::new(spec.program);
+        command.args(spec.args);
+        let status = run_process(command, text).await?;
+        if status.success() {
             Ok(())
         } else {
-            Err(std::io::Error::other(format!(
-                "{} exited with {}",
-                spec.program, output.status
+            Err(io::Error::other(format!(
+                "{} exited with {status}",
+                spec.program
             )))
         }
     }
+}
+
+/// Owns the helper until it is reaped or handed off for reaping on cancellation.
+struct ClipboardChild(Option<Child>);
+
+impl ClipboardChild {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child().wait().await?;
+        self.0 = None;
+        Ok(status)
+    }
+}
+
+impl Drop for ClipboardChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        // Signal termination before closing stdin or yielding to the next copy.
+        if let Err(e) = child.start_kill() {
+            tracing::debug!("could not terminate clipboard helper: {e}");
+        }
+        drop(child.stdin.take());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(e) = child.wait().await {
+                    tracing::debug!("could not reap clipboard helper: {e}");
+                }
+            });
+        }
+    }
+}
+
+async fn run_process(mut command: Command, text: &str) -> io::Result<ExitStatus> {
+    let mut child = ClipboardChild(Some(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?,
+    ));
+    let write = async {
+        let stdin = child.child().stdin.as_mut().unwrap();
+        stdin.write_all(text.as_bytes()).await?;
+        // Tokio can buffer the final write on Windows.
+        stdin.flush().await
+    }
+    .await;
+    if write.is_err()
+        && let Err(e) = child.child().start_kill()
+    {
+        tracing::debug!("could not terminate clipboard helper after stdin error: {e}");
+    }
+    // Child::wait closes stdin so helpers reading until EOF can finish.
+    let status = child.wait().await;
+    write?;
+    status
 }
 
 /// Whether the process environment marks this as a remote session.
@@ -149,19 +198,15 @@ fn is_remote_session_with(env: impl Fn(&str) -> Option<String>) -> bool {
         .any(|marker| env(marker).is_some_and(|value| !value.is_empty()))
 }
 
-/// Channel decided by the (synchronous, process-spawning) probe.
+/// Channel decided by the helper probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Platform(&'static str),
     Osc52,
 }
 
-/// Probe the helpers (unless remote) and decide the channel.
-///
-/// Synchronous on purpose: it is the part that spawns and waits for a process,
-/// so production runs it on the blocking pool. The decision itself is what the
-/// tests pin down — order of candidates, fall-through, remote short-circuit.
-fn choose_channel(
+/// Probe local helpers in order within the caller's cancellable copy future.
+async fn choose_channel(
     text: &str,
     remote: bool,
     commands: &[CommandSpec],
@@ -171,30 +216,12 @@ fn choose_channel(
         return Probe::Osc52;
     }
     for spec in commands {
-        match runner.run(spec, text) {
+        match runner.run(spec, text).await {
             Ok(()) => return Probe::Platform(spec.program),
             Err(e) => tracing::debug!("clipboard helper {} unusable: {e}", spec.program),
         }
     }
     Probe::Osc52
-}
-
-/// Decide the channel by probing the platform helpers on the blocking pool.
-///
-/// Spawning a helper and waiting for it must never stall the event loop or a
-/// frame, hence `spawn_blocking`; a panic in there degrades to the OSC52
-/// fallback instead of poisoning the copy.
-async fn probe_channel(text: &str) -> Probe {
-    let owned = text.to_owned();
-    let remote = is_remote_session();
-    tokio::task::spawn_blocking(move || {
-        choose_channel(&owned, remote, platform_commands(), &ProcessCommandRunner)
-    })
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!("clipboard helper task failed: {e}");
-        Probe::Osc52
-    })
 }
 
 /// Complete the copy for a decided probe: the platform channel already
@@ -213,11 +240,16 @@ fn finish_copy(writer: &mut impl Write, text: &str, probe: Probe) -> Result<Clip
 
 /// Copy `text` to the system clipboard, platform command first.
 ///
-/// OSC52 stays on this task: it writes to the terminal backend (`writer`),
-/// which is not `Send`. Returns the channel that delivered the text; an error
-/// means neither channel worked (the caller reports `Copy failed: …`).
+/// Dropping the future terminates its active helper and stops the fallback chain.
+/// The result identifies the channel or reports the OSC52 write error.
 pub(crate) async fn copy_best_effort(writer: &mut impl Write, text: &str) -> Result<ClipboardPath> {
-    let probe = probe_channel(text).await;
+    let probe = choose_channel(
+        text,
+        is_remote_session(),
+        platform_commands(),
+        &ProcessCommandRunner,
+    )
+    .await;
     finish_copy(writer, text, probe)
 }
 
@@ -275,7 +307,7 @@ mod tests {
     }
 
     impl CommandRunner for FakeRunner {
-        fn run(&self, spec: &CommandSpec, text: &str) -> std::io::Result<()> {
+        async fn run(&self, spec: &CommandSpec, text: &str) -> io::Result<()> {
             self.calls.borrow_mut().push((
                 spec.program.to_string(),
                 spec.args.iter().map(|a| a.to_string()).collect(),
@@ -351,40 +383,40 @@ mod tests {
         assert_eq!(platform_commands()[0].program, "wl-copy");
     }
 
-    #[test]
-    fn first_working_helper_wins_and_stops_the_probe() {
+    #[tokio::test]
+    async fn first_working_helper_wins_and_stops_the_probe() {
         let runner = FakeRunner::new(&[], &[]);
-        let probe = choose_channel("hi", false, LINUX_COMMANDS, &runner);
+        let probe = choose_channel("hi", false, LINUX_COMMANDS, &runner).await;
         assert_eq!(probe, Probe::Platform("wl-copy"));
         assert_eq!(runner.called(), vec!["wl-copy"], "no further probes");
         // The text is fed to the helper's stdin.
         assert_eq!(runner.calls.borrow()[0].2, "hi");
     }
 
-    #[test]
-    fn missing_and_failing_helpers_fall_through_to_the_next() {
+    #[tokio::test]
+    async fn missing_and_failing_helpers_fall_through_to_the_next() {
         let runner = FakeRunner::new(&["wl-copy"], &["xclip"]);
-        let probe = choose_channel("hi", false, LINUX_COMMANDS, &runner);
+        let probe = choose_channel("hi", false, LINUX_COMMANDS, &runner).await;
         assert_eq!(probe, Probe::Platform("xsel"));
         assert_eq!(runner.called(), vec!["wl-copy", "xclip", "xsel"]);
     }
 
-    #[test]
-    fn all_helpers_failing_falls_back_to_osc52() {
+    #[tokio::test]
+    async fn all_helpers_failing_falls_back_to_osc52() {
         let runner = FakeRunner::new(&["wl-copy", "xclip", "xsel"], &[]);
         assert_eq!(
-            choose_channel("hi", false, LINUX_COMMANDS, &runner),
+            choose_channel("hi", false, LINUX_COMMANDS, &runner).await,
             Probe::Osc52
         );
         assert_eq!(runner.called().len(), 3, "every candidate was probed");
     }
 
-    #[test]
-    fn remote_session_skips_the_helpers() {
+    #[tokio::test]
+    async fn remote_session_skips_the_helpers() {
         // A local helper over SSH would fill the *remote* machine's clipboard.
         let runner = FakeRunner::new(&[], &[]);
         assert_eq!(
-            choose_channel("hi", true, LINUX_COMMANDS, &runner),
+            choose_channel("hi", true, LINUX_COMMANDS, &runner).await,
             Probe::Osc52
         );
         assert!(runner.called().is_empty(), "no helper may be spawned");
@@ -401,6 +433,130 @@ mod tests {
                 ),
                 "{marker} must mark the session as remote"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod processes {
+        use super::*;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::time::Duration;
+
+        use tokio::time::{sleep, timeout};
+
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new() -> Self {
+                let path =
+                    std::env::temp_dir().join(format!("wing-clipboard-{}", uuid::Uuid::new_v4()));
+                fs::create_dir(&path).unwrap();
+                Self(path)
+            }
+
+            fn shell(&self, script: &str) -> Command {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .env_clear()
+                    .current_dir(&self.0)
+                    .args(["-c", script]);
+                command
+            }
+
+            fn process(&self, pid_file: &str) -> PathBuf {
+                let pid = fs::read_to_string(self.0.join(pid_file)).unwrap();
+                Path::new("/proc").join(pid.trim().parse::<u32>().unwrap().to_string())
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[tokio::test]
+        async fn repeated_timeouts_reap_helpers_waiting_on_input_or_exit() {
+            let scratch = Scratch::new();
+            let text = "x".repeat(2 * 1024 * 1024);
+            let mut children = Vec::new();
+            for (script, input, pid_file) in [
+                (
+                    "echo $$ >blocked-1; exec /bin/sleep 4",
+                    text.as_str(),
+                    "blocked-1",
+                ),
+                (
+                    "IFS= read -r line; echo $$ >after-eof; exec /bin/sleep 4",
+                    "test",
+                    "after-eof",
+                ),
+                (
+                    "echo $$ >blocked-2; exec /bin/sleep 4",
+                    text.as_str(),
+                    "blocked-2",
+                ),
+            ] {
+                assert!(
+                    timeout(
+                        Duration::from_millis(500),
+                        run_process(scratch.shell(script), input)
+                    )
+                    .await
+                    .is_err()
+                );
+                children.push(scratch.process(pid_file));
+            }
+            timeout(Duration::from_secs(1), async {
+                while children.iter().any(|path| path.exists()) {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a timed-out child was still alive or unreaped");
+
+            let quick = scratch.shell(r#"IFS= read -r line; test "$line" = copied"#);
+            let status = timeout(Duration::from_secs(1), run_process(quick, "copied\n"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        #[tokio::test]
+        async fn closed_stdin_is_an_error_and_reaps_the_helper_before_return() {
+            let scratch = Scratch::new();
+            let closes_stdin = scratch.shell("echo $$ >pid; exec 0<&-; exec /bin/sleep 4");
+            let text = "x".repeat(2 * 1024 * 1024);
+            let error = timeout(Duration::from_secs(1), run_process(closes_stdin, &text))
+                .await
+                .expect("the helper was not terminated after closing stdin")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(!scratch.process("pid").exists());
+        }
+
+        #[tokio::test]
+        async fn a_real_nonzero_exit_falls_through_to_the_next_helper() {
+            let bad = CommandSpec {
+                program: "/bin/sh",
+                args: &["-c", "read -r line; exit 1"],
+            };
+            let good = CommandSpec {
+                program: "/bin/cat",
+                args: &[],
+            };
+            let probe = timeout(Duration::from_secs(1), async {
+                assert_eq!(
+                    choose_channel("copied\n", false, &[bad], &ProcessCommandRunner).await,
+                    Probe::Osc52
+                );
+                choose_channel("copied\n", false, &[bad, good], &ProcessCommandRunner).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(probe, Probe::Platform(good.program));
         }
     }
 
