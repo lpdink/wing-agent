@@ -38,12 +38,15 @@ func TestTerminalRejectionEndsRetriesAndClosedClientRejectsReuse(t *testing.T) {
 	call := provider.Call{Stream: true, Model: "fixture"}
 	result, err := client.Generate(t.Context(), call, emit)
 	var rejection *provider.HTTPError
-	if !errors.As(err, &rejection) || rejection.StatusCode != 403 || rejection.Body != "" ||
+	if !errors.As(err, &rejection) || rejection.StatusCode != http.StatusForbidden || rejection.Body != "" ||
+		provider.ErrorClass(err) != "http_4xx" ||
 		!strings.Contains(err.Error(), "<empty body>") || result.Final || result.Attempt != 2 {
 		t.Fatalf("result=%+v error=%v", result, err)
 	}
+	var terminal *provider.HTTPError
 	if len(retries) != 2 || retries[0].Exhausted || provider.ErrorClass(retries[0].Err) != "http_5xx" ||
-		!retries[1].Exhausted || retries[1].Err != err || provider.ErrorClass(err) != "http_4xx" {
+		!retries[1].Exhausted || provider.ErrorClass(retries[1].Err) != "http_4xx" ||
+		!errors.As(retries[1].Err, &terminal) || terminal.StatusCode != rejection.StatusCode || terminal.Body != rejection.Body {
 		t.Fatalf("retry attribution: %+v", retries)
 	}
 	client.Close()
