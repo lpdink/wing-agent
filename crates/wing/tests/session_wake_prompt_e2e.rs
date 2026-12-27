@@ -274,7 +274,12 @@ async fn json_receipts_preserve_session_wake_prompts() {
                 .get("prompt")
                 .and_then(Value::as_str)
                 .or(refresh.then_some(OLD_PROMPT));
-            assert_eq!(receipt["prompt"], json!(stored), "{tag}");
+            let receipt_prompt = match (entry, stored) {
+                (_, Some(prompt)) => Some(json!(prompt)),
+                (Entry::Watch, None) => Some(Value::Null),
+                (Entry::Run | Entry::Resume, None) => None,
+            };
+            assert_eq!(receipt.get("prompt"), receipt_prompt.as_ref(), "{tag}");
         }
     }
     assert_eq!(request_count, 168);
