@@ -86,7 +86,9 @@ async def test_invalid_usage_scope_is_quoted_without_injecting_control_character
     with pytest.raises(DriverHttpError) as rejected:
         await http.request("GET", "/api/usage", params={"session_id": invalid})
     assert rejected.value.status == 400
-    assert f"invalid session id: {invalid!r}" in rejected.value.call.response["detail"]
+    detail = rejected.value.call.response["detail"]
+    assert f"invalid session id: {invalid!r}" in detail
+    assert set("\r\n\t\x1b\u202e").isdisjoint(detail)
     missing = "agent's archive"
     with pytest.raises(DriverHttpError) as unknown:
         await http.request("GET", "/api/usage", params={"session_id": missing})

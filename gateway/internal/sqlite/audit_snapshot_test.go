@@ -1,8 +1,10 @@
 package sqlite
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestAuditPoolSharesRelativeDatabaseAcrossReadSnapshots(t *testing.T) {
@@ -26,8 +28,10 @@ func TestAuditPoolSharesRelativeDatabaseAcrossReadSnapshots(t *testing.T) {
 	}
 	must(t, db.WithReadTx(ctx, 0, func(q *Queries) error {
 		read(q, 0)
-		must(t, writer.WithTx(ctx, DiagnosticBusyTimeout, func(tx *Queries) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES(0,'1970-01-01T00:00:00','model')`)
+		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		must(t, writer.WithTx(writeCtx, DiagnosticBusyTimeout, func(tx *Queries) error {
+			_, err := tx.ExecContext(writeCtx, `INSERT INTO audit_llm_call(ts_ms,ts,model) VALUES(0,'1970-01-01T00:00:00','model')`)
 			return err
 		}))
 		read(q, 0)

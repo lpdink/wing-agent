@@ -80,6 +80,7 @@ func TestUsageRetriesLiveFactsWhenBuiltProjectionIsUnreadable(t *testing.T) {
 	at := time.Date(2026, 3, 4, 12, 0, 0, 0, time.Local)
 	ledger, path := openLedger(t, at)
 	ledger.RecordLLMCall(ctx, LLMCall{Attribution: Attribution{At: at, SessionID: ptr("child")}, Model: "a", PromptTokens: 61})
+	ledger.RecordLLMCall(ctx, LLMCall{Attribution: Attribution{At: at, SessionID: ptr("outside")}, Model: "a", PromptTokens: 103})
 	ledger.RecordSessionCreated(ctx, CatalogSession{SessionID: "child", ParentSessionID: ptr("root")})
 	ledger.RecordSessionCreated(ctx, CatalogSession{SessionID: "root"})
 	query := UsageQuery{Since: ptr("all"), SessionID: ptr("root"), Tree: true, GroupBy: ptr(BySession)}
@@ -95,7 +96,9 @@ func TestUsageRetriesLiveFactsWhenBuiltProjectionIsUnreadable(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(fallback, baseline) || !reflect.DeepEqual(failures, []string{"write_failed"}) {
 		t.Fatalf("fallback = %+v, %v, failures %v", fallback, err, failures)
 	}
-	requireRows(t, path, `SELECT COUNT(*) FROM audit_llm_call`, [][]any{{int64(1)}})
+	requireRows(t, path, `SELECT session_id, prompt_tokens FROM audit_llm_call ORDER BY session_id`, [][]any{
+		{"child", int64(61)}, {"outside", int64(103)},
+	})
 	if err := ledger.EnsureUsageRollup(ctx, true); err != nil {
 		t.Fatal(err)
 	}
