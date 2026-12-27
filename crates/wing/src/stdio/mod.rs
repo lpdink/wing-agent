@@ -158,7 +158,7 @@ pub fn resume_session_at_error(value: &str) -> String {
 
 /// stdio 参数闸门：在任何副作用（起网关 / 建会话 / 发请求）之前校验。
 ///
-/// 只查"静默忽略"类问题：
+/// 检查本地参数错误，并记录不生效的旗标：
 /// 1. `--session-id` 与 `-r/--resume` 互斥——一个是 create-or-adopt、一个是
 ///    恢复既有会话，语义冲突，同时给出即报错（不猜调用方想要哪个）；
 /// 2. resume / 收养既有会话下不生效的创建期旗标（`--agent` / `--system-prompt` /
@@ -185,6 +185,10 @@ pub fn validate_stdio_args(args: &StdioArgs) -> Result<(), String> {
              adopts the given id, -r/--resume restores an existing one. Pick one."
                 .to_string(),
         );
+    }
+
+    if args.input_format == InputFormat::Text && args.prompt.is_empty() {
+        return Err("no prompt provided".to_string());
     }
 
     if args.resume.is_some() || args.session_id.is_some() {
