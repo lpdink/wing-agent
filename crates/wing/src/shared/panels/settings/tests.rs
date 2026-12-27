@@ -516,7 +516,8 @@ fn editing_an_int_field_rejects_garbage_and_stays_open() {
     goto(&mut panel, "gateway.port");
     press_code(&mut panel, KeyCode::Enter);
     press(&mut panel, ctrl('u'));
-    type_text(&mut panel, "abc");
+    panel.handle_terminal_paste("abc");
+    assert_eq!(panel.dirty_count(), 0);
     press_code(&mut panel, KeyCode::Enter);
     let edit = panel.edit_state().expect("校验失败必须留在编辑器里");
     assert_eq!(edit.error(), Some("需要一个整数"));
@@ -557,7 +558,8 @@ fn editing_a_map_field_requires_a_json_object() {
         "{\"thinking\":{\"type\":\"enabled\"}}"
     );
     press(&mut panel, ctrl('u'));
-    type_text(&mut panel, "[1,2]");
+    panel.handle_terminal_paste("[1,2]");
+    assert_eq!(panel.dirty_count(), 0);
     press_code(&mut panel, KeyCode::Enter);
     assert_eq!(
         panel.edit_state().unwrap().error(),
@@ -2379,7 +2381,8 @@ fn interface_secret_editing_masks_the_buffer_and_previews() {
         "",
         "缓冲恒从空开始"
     );
-    type_text(&mut panel, "sk-new-secret");
+    panel.handle_terminal_paste("sk-new-secret");
+    assert_eq!(panel.dirty_count(), 0);
     assert_eq!(
         panel.edit_state().unwrap().visible_buffer(),
         "•••••••••••••"

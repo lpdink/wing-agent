@@ -286,6 +286,10 @@ where
 
         let key = match next_setup_input(terminal, events).await? {
             SetupInput::Key(key) => key,
+            SetupInput::Paste(text) => {
+                panel.handle_terminal_paste(&text);
+                continue;
+            }
             SetupInput::StreamClosed => return Ok(SetupOutcome::Quit),
             SetupInput::Handled => continue,
         };
@@ -375,10 +379,12 @@ where
     }
 }
 
-/// 循环关心的三种输入（[`next_setup_input`] 的产物）。
+/// [`next_setup_input`] 归一后的输入。
 enum SetupInput {
-    /// 该转给面板的按键。
+    /// 按键由循环或面板处理。
     Key(KeyEvent),
+    /// 终端交付给面板的粘贴文本。
+    Paste(String),
     /// 事件源断了（真实环境只在 fatal 时）——循环当退出，不空转。
     StreamClosed,
     /// 已经在归一里处理掉了（Resize 已重画；鼠标 / tick 不消费）——继续循环。
@@ -397,7 +403,7 @@ async fn next_setup_input<B: Backend, E: SetupEvents>(
 ) -> Result<SetupInput> {
     match events.next_event().await {
         Some(TermEvent::Key(key)) if key.kind == KeyEventKind::Press => Ok(SetupInput::Key(key)),
-        // 其余的 `Key`（Release / Repeat）、鼠标、粘贴、focus、tick：setup 不消费。
+        Some(TermEvent::Paste(text)) => Ok(SetupInput::Paste(text)),
         Some(TermEvent::Resize(_, _)) => {
             let size = terminal
                 .size()
@@ -585,6 +591,7 @@ impl TerminalEvents {
                             TermEvent::Key(key)
                         }
                         Ok(crossterm::event::Event::Resize(w, h)) => TermEvent::Resize(w, h),
+                        Ok(crossterm::event::Event::Paste(text)) => TermEvent::Paste(text),
                         Ok(_) => continue,
                         Err(e) => {
                             tracing::error!("crossterm read error: {e}");

@@ -128,7 +128,7 @@ fn text_paste_sources_preserve_line_breaks_through_submit() {
         let mut app = app_with_draft("前后");
         app.input.move_left();
         match source {
-            Source::Terminal => app.handle_paste(raw),
+            Source::Terminal => app.handle_terminal_paste(raw),
             Source::Osc => app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
                 raw.into(),
             ))),

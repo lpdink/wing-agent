@@ -663,6 +663,13 @@ impl SettingsPanel {
         }
     }
 
+    /// 终端粘贴只进入活动的单行编辑器，确认和保存仍由按键触发。
+    pub(crate) fn handle_terminal_paste(&mut self, text: &str) {
+        if let Some(edit) = &mut self.edit {
+            edit.insert_paste(text);
+        }
+    }
+
     // ── 只读访问器（渲染层与判态用） ──────────────────────────
 
     /// 右栏的全部可见行 = **当前分组**的成员子树（v2：不再有两个根拼成的整棵树）。

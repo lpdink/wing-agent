@@ -397,8 +397,7 @@ fn settings_owns_the_app_reserved_keys_and_ctrl_o() {
     }
     // Ctrl+C 永远归应用（双击退出）。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('c'))), KeyRoute::Quit);
-    // Ctrl+V（粘贴手势，同样是应用保留键）也不例外：面板开着时它不出声 ——
-    // 文本粘贴本就不进面板（`handle_paste` 的第一道挡板），与 bracketed paste 同款。
+    // Ctrl+V 仍由设置面板消费，终端直接交付的 Paste 事件有独立路由。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('v'))), KeyRoute::Settings);
 }
 
@@ -454,18 +453,18 @@ fn the_open_panel_blocks_the_composer_pointer_and_typing() {
 #[test]
 fn paste_while_the_panel_is_open_does_not_reach_the_draft() {
     let mut app = app_with_settings_panel();
-    app.handle_paste("hello");
+    app.handle_terminal_paste("hello");
     assert_eq!(app.input.text(), "", "面板开着时粘贴不进草稿");
     app.close_settings_panel(false);
-    app.handle_paste("hello");
+    app.handle_terminal_paste("hello");
     assert_eq!(app.input.text(), "hello");
 }
 
-/// 设置面板开着时，粘贴**先**被面板丢掉 —— 哪怕队列里正躺着一条
-/// ask（面板开着时到达的 ask 入队但不弹）。顺序反过来的话，`Ctrl+V` 会写进
-/// 那条**看不见**的 ask 内联编辑器里。
 #[test]
-fn paste_is_dropped_before_it_can_reach_a_queued_ask() {
+fn terminal_paste_stays_in_settings_and_late_clipboard_text_is_dropped() {
+    use crate::tui::{ClipboardEvent, ClipboardPayload};
+    use crate::util::clipboard_paste::PasteOutcome;
+
     let mut app = app_with_settings_panel();
     app.handle_event(sync_event(
         vec![],
@@ -494,17 +493,31 @@ fn paste_is_dropped_before_it_can_reach_a_queued_ask() {
         panel.states[0].editing = true;
     }
 
-    app.handle_paste("leaked");
-    assert_eq!(
-        app.ask_panels.front().expect("队列前端").states[0].draft,
-        "",
-        "面板开着时粘贴不落到看不见的 ask 编辑器"
-    );
-    assert_eq!(app.input.text(), "", "也不落到 composer");
+    app.input.set_text("original draft");
+    app.drain_intents();
+    for editing in [false, true] {
+        if editing {
+            goto(&mut app, "port");
+            press(&mut app, KeyCode::Enter);
+        }
+        app.handle_terminal_paste("123");
+        app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+            "osc".into(),
+        )));
+        app.on_clipboard_paste(Ok(PasteOutcome::Text("local".into())));
+        assert_eq!(
+            panel(&app).edit_state().map(|edit| edit.visible_buffer()),
+            editing.then(|| "32523123".into()),
+        );
+        assert_eq!(panel(&app).dirty_count(), 0);
+        assert_eq!(app.ask_panels.front().unwrap().states[0].draft, "");
+        assert_eq!(app.input.text(), "original draft");
+        let intents = app.drain_intents();
+        assert!(intents.is_empty(), "paste emitted intents: {intents:?}");
+    }
 
-    // 关面板后同一条 ask 照旧吃粘贴（挡板只属于面板）。
     app.close_settings_panel(false);
-    app.handle_paste("ok");
+    app.handle_terminal_paste("ok");
     assert_eq!(
         app.ask_panels.front().expect("队列前端").states[0].draft,
         "ok",

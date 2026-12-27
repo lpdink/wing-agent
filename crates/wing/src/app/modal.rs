@@ -883,16 +883,19 @@ impl App {
         }
     }
 
-    /// Handle a bracketed paste event: routed to the active ask panel's inline
-    /// editor when one is up (panel is modal); the modal model panel and the
-    /// settings overlay drop it; otherwise it goes to the composer.
-    ///
-    /// **顺序**：设置面板的挡板排在最前 —— 面板是模态浮层、拿走全部按键的层，
-    /// 而队列里可能正躺着一条**看不见**的 ask（面板开着时到达的 ask 入队不弹）。
-    /// 先问 ask 的话，`Ctrl+V` 会写进那条 ask 的内联编辑器（用户看不见自己改了什么）。
+    /// The terminal event belongs to the settings overlay while it has focus.
+    pub(super) fn handle_terminal_paste(&mut self, text: &str) {
+        if let Some(panel) = &mut self.settings_panel {
+            panel.handle_terminal_paste(text);
+        } else {
+            self.handle_paste(text);
+        }
+    }
+
+    /// Route text to the active Ask editor or composer outside settings.
     pub(super) fn handle_paste(&mut self, text: &str) {
-        // 设置面板：内联编辑器只吃按键事件，草稿在面板底下不可见 —— 粘贴进
-        // composer 只会改掉用户关面板之后要发的内容。
+        // Async clipboard text may arrive after settings takes focus. Drop it
+        // here to protect both the settings editor and the hidden Ask or draft.
         if self.settings_panel.is_some() {
             return;
         }
