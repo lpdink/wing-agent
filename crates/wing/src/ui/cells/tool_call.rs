@@ -39,6 +39,7 @@ use crate::ui::cells::todo_msg::render_todo_items;
 
 const FAILED_RESULT_KEEP_CHARS: usize = 47;
 const FAILED_RESULT_ELLIPSIS: &str = "...";
+const FAILED_RESULT_LINE_BREAK: &str = "↵";
 const FAILED_RESULT_MAX_CHARS: usize = 2 * FAILED_RESULT_KEEP_CHARS + FAILED_RESULT_ELLIPSIS.len();
 /// Number of trailing path segments to keep.
 const PATH_SEGMENT_COUNT: usize = 6;
@@ -900,6 +901,8 @@ fn result_line(text: &str, prefix: &str, palette: &ThemePalette) -> Line<'static
 fn failed_result_preview(result: &str) -> String {
     let mut preview = String::new();
     let mut head_end = 0;
+    let mut head_before_grapheme = 0;
+    let mut previous = "";
     let mut tail = VecDeque::with_capacity(FAILED_RESULT_KEEP_CHARS + 1);
     let mut tail_chars = 0;
     let mut total_chars = 0;
@@ -911,7 +914,7 @@ fn failed_result_preview(result: &str) -> String {
         let text = chunk.strip_suffix(char::is_control).unwrap_or(chunk);
         let separator = match &chunk[text.len()..] {
             "\r" if chunks.peek() == Some(&"\n") => "",
-            "\r" | "\n" => "↵",
+            "\r" | "\n" => FAILED_RESULT_LINE_BREAK,
             control => control,
         };
         let span = Span::raw(text);
@@ -924,19 +927,29 @@ fn failed_result_preview(result: &str) -> String {
             })
             .chain(Some(separator).filter(|separator| !separator.is_empty()));
         for grapheme in graphemes {
+            let continues = (previous == FAILED_RESULT_LINE_BREAK
+                || grapheme == FAILED_RESULT_LINE_BREAK)
+                && joined_across_line_break_marker(previous, grapheme);
+            previous = grapheme;
+            if !continues {
+                head_before_grapheme = head_end;
+            }
+
             let chars = grapheme.chars().count();
             total_chars += chars;
             if total_chars <= FAILED_RESULT_MAX_CHARS {
                 preview.push_str(grapheme);
-                if total_chars <= FAILED_RESULT_KEEP_CHARS {
-                    head_end = preview.len();
-                }
+            }
+            if total_chars <= FAILED_RESULT_KEEP_CHARS {
+                head_end = preview.len();
+            } else if continues {
+                head_end = head_before_grapheme;
             }
 
-            tail.push_back((grapheme, chars));
+            tail.push_back((grapheme, chars, continues));
             tail_chars += chars;
             while tail_chars > FAILED_RESULT_KEEP_CHARS
-                && let Some((_, removed)) = tail.pop_front()
+                && let Some((_, removed, _)) = tail.pop_front()
             {
                 tail_chars -= removed;
             }
@@ -946,11 +959,26 @@ fn failed_result_preview(result: &str) -> String {
     if total_chars > FAILED_RESULT_MAX_CHARS {
         preview.truncate(head_end);
         preview.push_str(FAILED_RESULT_ELLIPSIS);
-        for (grapheme, _) in tail {
+        for (grapheme, _, _) in tail.into_iter().skip_while(|&(_, _, continues)| continues) {
             preview.push_str(grapheme);
         }
     }
     preview
+}
+
+fn joined_across_line_break_marker(left: &str, right: &str) -> bool {
+    let (Some(left), Some(right)) = (left.chars().next_back(), right.chars().next()) else {
+        return false;
+    };
+    // The marker has Unicode grapheme class Other, so its boundary only depends on its neighbor.
+    let mut pair = [0; 8];
+    let mid = left.encode_utf8(&mut pair).len();
+    let end = mid + right.encode_utf8(&mut pair[mid..]).len();
+    let pair = std::str::from_utf8(&pair[..end]).expect("two encoded Unicode scalars");
+    Span::raw(pair)
+        .styled_graphemes(Style::default())
+        .next()
+        .is_some_and(|whole| whole.symbol == pair)
 }
 
 /// Truncate a string by character count (not bytes), adding "..." if truncated.
@@ -1366,6 +1394,24 @@ mod tests {
                 failed_result_preview(&original),
                 format!("{head}{cluster}...{cluster}{tail}")
             );
+        }
+    }
+
+    #[test]
+    fn failed_preview_keeps_graphemes_formed_by_visible_line_breaks() {
+        let head = "a".repeat(46);
+        let tail = "z".repeat(46);
+        let middle = "x".repeat(60);
+        for (before, after) in [("", "\u{301}"), ("\u{600}", ""), ("\u{600}", "\u{301}")] {
+            let expected = format!("{head}...{tail}");
+            let normalized = format!("{head}{before}↵{after}{middle}{before}↵{after}{tail}");
+            assert_eq!(failed_result_preview(&normalized), expected);
+            for line_break in ["\n", "\r", "\r\n"] {
+                let original = format!(
+                    "{head}{before}{line_break}{after}{middle}{before}{line_break}{after}{tail}"
+                );
+                assert_eq!(failed_result_preview(&original), expected, "{original:?}");
+            }
         }
     }
 
