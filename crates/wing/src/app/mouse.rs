@@ -467,3 +467,280 @@ impl App {
         self.scrollbar.clear()
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use crate::app::{App, AppIntent};
+    use crate::config::AppConfig;
+    use crate::ui::chat_view::ChatCell;
+    use crate::util::open::{Env, OpenPlan, OpenerRunner, open_with};
+
+    const DEFAULT_OPENER: &str = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "wing-mouse-open-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn env(&self) -> Env {
+            let bin = self.0.join("bin");
+            fs::create_dir(&bin).unwrap();
+            Env {
+                home: Some(self.0.clone()),
+                cwd: self.0.clone(),
+                path: vec![bin],
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<OpenPlan>>);
+
+    impl OpenerRunner for Recorder {
+        fn run(&self, plan: &OpenPlan) -> io::Result<()> {
+            self.0.borrow_mut().push(plan.clone());
+            Ok(())
+        }
+    }
+
+    fn file_uri(dir: &Path, host: &str, tail: &str) -> String {
+        let dir_url = url::Url::from_directory_path(dir).expect("absolute fixture directory");
+        format!("file://{host}{}{tail}", dir_url.path())
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn link_frame(raw: &str) -> (App, Terminal<TestBackend>, u16, u16, u16) {
+        let mut app = App::new("mouse-open-test".into(), AppConfig::default(), None);
+        app.clear_welcome();
+        app.chat.push(ChatCell::AssistantMessage(format!(
+            "See [source]({raw}) for details."
+        )));
+        let mut terminal = Terminal::new(TestBackend::new(80, 15)).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let [(row, links)] = app.chat.frame_links() else {
+            panic!("expected exactly one link row for {raw}");
+        };
+        let [link] = links.as_slice() else {
+            panic!("expected exactly one link span for {raw}");
+        };
+        let (row, start, end) = (*row, link.start, link.end);
+        (app, terminal, row, start, end)
+    }
+
+    fn click(raw: &str) -> String {
+        let (mut app, mut terminal, row, start, _) = link_frame(raw);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), start, row));
+        app.draw(&mut terminal).unwrap();
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), start, row));
+        match app.drain_intents().as_slice() {
+            [AppIntent::OpenLink(target)] => {
+                assert_eq!(target, raw);
+                target.clone()
+            }
+            other => panic!("expected one open intent for {raw}, got {other:?}"),
+        }
+    }
+
+    fn assert_open(raw: &str, env: &Env, program: &str, args: &[OsString]) {
+        let runner = Recorder::default();
+        open_with(&runner, &click(raw), env).unwrap_or_else(|err| panic!("{raw}: {err}"));
+        let seen = runner.0.borrow();
+        let [plan] = seen.as_slice() else {
+            panic!("{raw}: expected one call, got {seen:?}");
+        };
+        assert_eq!(plan.program, program, "{raw}");
+        assert_eq!(plan.args, args, "{raw}");
+    }
+
+    fn run_file_uri_matrix(with_editor: bool) {
+        let fixture = Fixture::new();
+        let env = fixture.env();
+        if with_editor {
+            let code = env.path[0].join("code");
+            fs::write(&code, "").unwrap();
+            fs::set_permissions(&code, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let names = [
+            ("a b.rs", "a%20b.rs"),
+            ("中文.rs", "%E4%B8%AD%E6%96%87.rs"),
+            ("a%20b.rs", "a%2520b.rs"),
+            ("tag#L7", "tag%23L7"),
+            ("a+b.rs", "a%2Bb.rs"),
+            ("main.rs", "main.rs"),
+        ];
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        let mut correct = 0;
+        let mut missing = 0;
+        let mut wrong_path = 0;
+        for (index, (name, encoded)) in names.into_iter().enumerate() {
+            for with_twin in [false, true] {
+                let dir = fixture.0.join(format!("case-{index}-{with_twin}"));
+                fs::create_dir(&dir).unwrap();
+                let file = dir.join(name);
+                fs::write(&file, "target").unwrap();
+                if with_twin && encoded != name {
+                    fs::write(dir.join(encoded), "literal encoded name").unwrap();
+                }
+                let expected_path = file.canonicalize().unwrap();
+
+                for host in ["", "localhost"] {
+                    for suffix in ["", "#L12C3", ":12:3"] {
+                        if suffix.is_empty() && !with_editor {
+                            continue;
+                        }
+                        let raw = file_uri(&dir, host, &format!("{encoded}{suffix}"));
+                        let runner = Recorder::default();
+                        let result = open_with(&runner, &click(&raw), &env);
+                        let recorded = runner.0.into_inner();
+                        let (program, args) = if with_editor && !suffix.is_empty() {
+                            (
+                                "code",
+                                vec![
+                                    "-g".into(),
+                                    format!("{}:12:3", expected_path.display()).into(),
+                                ],
+                            )
+                        } else {
+                            (DEFAULT_OPENER, vec![expected_path.as_os_str().to_owned()])
+                        };
+                        cases += 1;
+                        match (result, recorded.as_slice()) {
+                            (Ok(_), [plan]) if plan.program == program && plan.args == args => {
+                                correct += 1;
+                            }
+                            (Ok(_), [plan]) => {
+                                wrong_path += 1;
+                                failures.push(format!(
+                                    "{raw}: got {:?} {:?}, expected {program} {args:?}",
+                                    plan.program, plan.args,
+                                ));
+                            }
+                            (Err(err), []) if err.to_string().starts_with("no such file:") => {
+                                missing += 1;
+                                failures.push(format!("{raw}: {err} (zero calls)"));
+                            }
+                            (result, calls) => {
+                                failures.push(format!("{raw}: {result:?}, {calls:?}"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let expected_cases = if with_editor { 72 } else { 48 };
+        assert_eq!(cases, expected_cases);
+        assert_eq!(
+            (correct, missing, wrong_path),
+            (expected_cases, 0, 0),
+            "correct/missing/wrong argv, failures:\n{}",
+            failures.join("\n"),
+        );
+    }
+
+    #[test]
+    fn file_uri_clicks_resolve_72_targets() {
+        run_file_uri_matrix(true);
+    }
+
+    #[test]
+    fn file_uri_clicks_resolve_48_targets_without_editor() {
+        run_file_uri_matrix(false);
+    }
+
+    #[test]
+    fn file_uri_click_does_not_open_the_literal_encoded_name() {
+        let fixture = Fixture::new();
+        let env = fixture.env();
+        let literal = fixture.0.join("a%20b.rs");
+        fs::write(&literal, "literal encoded name").unwrap();
+        let runner = Recorder::default();
+        let raw = file_uri(&fixture.0, "", "a%20b.rs");
+        let err = open_with(&runner, &click(&raw), &env).unwrap_err();
+        assert!(err.to_string().contains("a b.rs"), "{err}");
+        assert!(err.to_string().starts_with("no such file:"), "{err}");
+        assert!(runner.0.borrow().is_empty());
+
+        let canonical = literal.canonicalize().unwrap();
+        let args = [canonical.into_os_string()];
+        for raw in ["./a%20b.rs", "~/a%20b.rs", literal.to_str().unwrap()] {
+            assert_open(raw, &env, DEFAULT_OPENER, &args);
+        }
+    }
+
+    #[test]
+    fn file_uri_path_decoding_preserves_other_link_semantics() {
+        let fixture = Fixture::new();
+        let env = fixture.env();
+        let dir = fixture.0.join("a b/中文");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a+b:12");
+        fs::write(&file, "target").unwrap();
+        let raw = file_uri(&fixture.0, "LOCALHOST", "a%20b/%e4%b8%ad%e6%96%87/a+b%3a12");
+        assert_open(
+            &raw,
+            &env,
+            DEFAULT_OPENER,
+            &[file.canonicalize().unwrap().into_os_string()],
+        );
+
+        let raw = "https://example.invalid/a%20b#L12C3";
+        assert_open(raw, &env, DEFAULT_OPENER, &[raw.into()]);
+    }
+
+    #[test]
+    fn file_uri_drag_selects_link_text_without_opening() {
+        let (mut app, mut terminal, row, start, end) = link_frame("file:///fixture/a%20b.rs");
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), start, row));
+        app.draw(&mut terminal).unwrap();
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), end - 1, row));
+        app.draw(&mut terminal).unwrap();
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), end - 1, row));
+        match app.drain_intents().as_slice() {
+            [AppIntent::CopyToClipboard(text)] => assert_eq!(text, "source"),
+            other => panic!("expected only the clipboard intent, got {other:?}"),
+        }
+    }
+}

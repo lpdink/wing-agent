@@ -73,6 +73,56 @@ fn local_file_url_body(raw: &str) -> Option<&str> {
     None
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn decode_file_url_path(path: &str) -> std::result::Result<PathBuf, &'static str> {
+    if !path.contains('%') {
+        return Ok(PathBuf::from(path));
+    }
+
+    let mut decoded = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            decoded.push('/');
+        }
+        if !segment.contains('%') {
+            decoded.push_str(segment);
+            continue;
+        }
+
+        let mut bytes = segment.bytes();
+        let mut name = Vec::with_capacity(segment.len());
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' {
+                let mut digits = bytes
+                    .by_ref()
+                    .take(2)
+                    .map(|digit| char::from(digit).to_digit(16));
+                let (Some(Some(high)), Some(Some(low))) = (digits.next(), digits.next()) else {
+                    return Err("invalid percent escape in file URI path");
+                };
+                name.push((high * 16 + low) as u8);
+            } else {
+                name.push(byte);
+            }
+        }
+        let name = std::str::from_utf8(&name).map_err(|_| "file URI path is not valid UTF-8")?;
+        if name.contains('/') {
+            return Err("encoded path separator in file URI path");
+        }
+        if matches!(name, "." | "..") {
+            return Err("encoded dot segment in file URI path");
+        }
+        // Literal characters survive decoding, so a higher count means an escape added a control.
+        if name.chars().filter(|c| c.is_control()).count()
+            > segment.chars().filter(|c| c.is_control()).count()
+        {
+            return Err("encoded control character in file URI path");
+        }
+        decoded.push_str(name);
+    }
+    Ok(PathBuf::from(decoded))
+}
+
 /// The exact program + argv to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPlan {
@@ -222,11 +272,18 @@ pub fn classify(raw: &str) -> Option<OpenTarget> {
         if raw.starts_with("file://") {
             let body = body.to_string_lossy().into_owned();
             return match local_file_url_body(&body) {
-                Some(rest) => Some(OpenTarget::File {
-                    path: PathBuf::from(rest),
-                    line,
-                    column,
-                }),
+                Some(rest) => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let path = match decode_file_url_path(rest) {
+                        Ok(path) => path,
+                        Err(reason) => {
+                            return Some(OpenTarget::Unsupported(format!("{raw:?}: {reason}")));
+                        }
+                    };
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let path = PathBuf::from(rest);
+                    Some(OpenTarget::File { path, line, column })
+                }
                 None => Some(OpenTarget::Unsupported(format!(
                     "`{raw}`: only `file:///path` and `file://localhost/path` are supported"
                 ))),
@@ -608,6 +665,85 @@ mod tests {
         let runner = CountingRunner(RefCell::new(0));
         assert!(open_with(&runner, "file://nas/share/x", &env_with(&[])).is_err());
         assert_eq!(*runner.0.borrow(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn file_uri_path_escapes_are_validated_before_opening() {
+        struct NoCalls;
+        impl OpenerRunner for NoCalls {
+            fn run(&self, plan: &OpenPlan) -> io::Result<()> {
+                panic!("invalid URI reached the runner: {plan:?}");
+            }
+        }
+        let env = env_with(&[]);
+        for (raw, reason) in [
+            ("file:///fixture/a%", "invalid percent escape"),
+            ("file:///fixture/a%2#L12C3", "invalid percent escape"),
+            ("file:///fixture/a%+1", "invalid percent escape"),
+            ("file:///fixture/a%é", "invalid percent escape"),
+            ("file:///fixture/a%ZZ.rs", "invalid percent escape"),
+            ("file:///fixture/a%ff", "not valid UTF-8"),
+            ("file:///fixture/a%E4%B8", "not valid UTF-8"),
+            ("file:///fixture/a%2fb", "encoded path separator"),
+            ("file:///fixture/%2E/a.rs", "encoded dot segment"),
+            ("file:///fixture/.%2e/a.rs", "encoded dot segment"),
+            ("file:///fixture/a%00", "encoded control character"),
+            ("file:///fixture/a%0A", "encoded control character"),
+            ("file:///fixture/a%C2%85", "encoded control character"),
+            ("file://nas/fixture/a%ZZ.rs", "only `file:///path`"),
+            ("file://%6cocalhost/fixture/a.rs", "only `file:///path`"),
+        ] {
+            let err = open_with(&NoCalls, raw, &env).unwrap_err();
+            assert!(err.to_string().contains(reason), "{raw}: {err}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn file_uri_decoding_keeps_literal_path_structure() {
+        assert_eq!(
+            classify("file:///fixture//./next/../a%20b%5c.rs"),
+            Some(OpenTarget::File {
+                path: PathBuf::from("/fixture//./next/../a b\\.rs"),
+                line: None,
+                column: None,
+            }),
+        );
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn file_uri_path_escapes_stay_literal_on_other_targets() {
+        for (raw, path, line, column) in [
+            ("file:///fixture/a%20b.rs", "/fixture/a%20b.rs", None, None),
+            (
+                "file://localhost/fixture/a%2520b.rs#L12C3",
+                "/fixture/a%2520b.rs",
+                Some(12),
+                Some(3),
+            ),
+            (
+                "file:///fixture/a%ZZ.rs:12:3",
+                "/fixture/a%ZZ.rs",
+                Some(12),
+                Some(3),
+            ),
+        ] {
+            assert_eq!(
+                classify(raw),
+                Some(OpenTarget::File {
+                    path: PathBuf::from(path),
+                    line,
+                    column
+                }),
+                "{raw}",
+            );
+        }
+        assert!(matches!(
+            classify("file://nas/fixture/a%20b.rs"),
+            Some(OpenTarget::Unsupported(_))
+        ));
     }
 
     #[test]
