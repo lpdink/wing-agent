@@ -224,7 +224,7 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
                 Some(info.context_stats.total_tokens),
             ),
             Err(error) => {
-                warn_resume_summary(session_id, &error);
+                warn_resume_summary(&error);
                 (String::new(), String::new(), None, None, None)
             }
         };
@@ -241,7 +241,7 @@ async fn resume_inner(session_id: &str) -> Result<ResumeOutput> {
     })
 }
 
-fn warn_resume_summary(session_id: &str, error: &ApiClientError) {
+fn warn_resume_summary(error: &ApiClientError) {
     let reason = match error {
         ApiClientError::Api { status, .. } => format!("HTTP {status}"),
         ApiClientError::Transport(error) if error.is_decode() => {
@@ -255,7 +255,8 @@ fn warn_resume_summary(session_id: &str, error: &ApiClientError) {
     crate::util::sigpipe::ignore();
     let _ = writeln!(
         io::stderr(),
-        "wing resume warning: session restored, but summary unavailable ({reason}). Run `wing info {session_id}` for details."
+        "wing resume warning: session restored, but summary unavailable ({reason}). \
+         For details, run `wing info <SID>` with the session ID from the receipt."
     );
     crate::util::sigpipe::restore_default();
 }

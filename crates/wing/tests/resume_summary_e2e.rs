@@ -190,7 +190,7 @@ async fn failed_info_warns_and_keeps_the_successful_resume_receipt() {
                 "{stderr}"
             );
             assert!(stderr.contains(reason), "{stderr}");
-            assert!(stderr.contains("wing info s-test"), "{stderr}");
+            assert!(stderr.contains("wing info <SID>"), "{stderr}");
             assert!(!stderr.contains(ERROR_DETAIL), "{stderr}");
         }
     }
