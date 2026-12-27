@@ -153,12 +153,16 @@ async def test_invalid_scope_cannot_expand_session_usage_or_cancel_a_wake(
     await _reject_session_control(http, "release", selection)
     assert (await child.info())["status"] == "idle"
     scope = {"group_by": "session", "session_id": parent.session_id, "since": "all"}
-    with pytest.raises(DriverHttpError) as invalid:
+    with pytest.raises(DriverHttpError) as invalid_tree:
+        await http.request("GET", "/api/usage", params={**scope, "tree": "all"})
+    assert invalid_tree.value.status == 422
+    assert "rows" not in invalid_tree.value.call.response
+    with pytest.raises(DriverHttpError) as invalid_limit:
         await http.request(
-            "GET", "/api/usage", params={**scope, "tree": "all", "limit": 0}
+            "GET", "/api/usage", params={**scope, "tree": True, "limit": 0}
         )
-    assert invalid.value.status == 422
-    assert "rows" not in invalid.value.call.response
+    assert invalid_limit.value.status == 422
+    assert "rows" not in invalid_limit.value.call.response
     own = await http.request("GET", "/api/usage", params={**scope, "tree": False})
     tree = await http.request("GET", "/api/usage", params={**scope, "tree": True})
     assert own["totals"]["llm_calls"] == 0
