@@ -78,6 +78,8 @@ async def test_cancel_one_of_two_unconfirmed_timers_before_restart(
         db.execute("DROP TRIGGER lose_fire")
 
     await probe.restart_gateway()
+    # Register the history for teardown checks without hydrating the recovery target.
+    await probe.driver_required.attach(sid, subscribe=False)
     rows = await _finished(probe)
     assert rows[first["id"]] == {**first, "state": "canceled", "next_fire_at": None}
     replay = rows[second["id"]]
@@ -114,7 +116,7 @@ async def test_cancel_waiting_child_and_damaged_timer_then_settle_parent(
     probe.register(
         TARGET, Turn.of(text="waiting"), Turn.of(text="closed independently")
     )
-    probe.register(ROOT, Turn.of(text="recorded"))
+    probe.register(ROOT, Turn.of(text="recorded"), Turn.of(text="approval noted"))
     child = await probe.session(model=CHILD)
     parent = await probe.session(model=TARGET)
     root = await probe.session(model=ROOT)
@@ -186,6 +188,11 @@ async def test_cancel_waiting_child_and_damaged_timer_then_settle_parent(
             prompt="close",
         )
     )["wake"]
+    close_notice = await parent.watch.expect("user_message_accepted")
+    assert (
+        close_notice.data["content"]
+        == f"[wing] scheduled wake ({once['spec']}, #1)\n\nclose"
+    )
     assert (await parent.watch.expect("turn_result")).data[
         "result"
     ] == "closed independently"
@@ -193,12 +200,39 @@ async def test_cancel_waiting_child_and_damaged_timer_then_settle_parent(
     assert final.data["origin_session_id"] == sid
     assert "Last message:\nclosed independently" in final.data["content"]
     assert (await root.watch.expect("turn_result")).data["result"] == "recorded"
+    settled = await _finished(probe)
+    assert settled[upstream]["state"] == "done"
+
+    # Both gateways dispatch one fact in subscription ID order. The later delivery
+    # to root lets us observe the same child result past the canceled parent link.
+    direct = (
+        await http.create_wake(
+            kind="session",
+            source_session_id=child.session_id,
+            target_session_id=root.session_id,
+            on_events="done",
+        )
+    )["wake"]["id"]
+    assert direct > link
+    before = (await scrape_metrics(http)).value(
+        "wing_wake_deliveries_total", kind="session", outcome="delivered"
+    )
     await child.answer(ask, "yes")
     assert (await child.watch.expect("turn_result")).data["result"] == "approved"
+    approval = await root.watch.expect("user_message_accepted")
+    assert approval.data["origin_session_id"] == child.session_id
+    assert "Last message:\napproved" in approval.data["content"]
+    assert (await root.watch.expect("turn_result")).data["result"] == "approval noted"
     rows = await _finished(probe)
     assert {i: (r["state"], r["fire_count"]) for i, r in rows.items()} == {
         heartbeat["id"]: ("canceled", 0),
         link: ("canceled", 1),
         upstream: ("done", 1),
         once["id"]: ("done", 1),
+        direct: ("done", 1),
     }
+    after = (await scrape_metrics(http)).value(
+        "wing_wake_deliveries_total", kind="session", outcome="delivered"
+    )
+    assert after == before + 1
+    assert parent.watch.events("user_message_accepted") == [notice, close_notice]
