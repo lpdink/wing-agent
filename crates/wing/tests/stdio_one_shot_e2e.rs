@@ -684,6 +684,12 @@ async fn tcp_disconnect_without_close_frame_still_closes_the_partial_message() {
     assert_eq!(code, 1, "{stderr}");
     let frames = assert_partial_sequence(&stdout);
     assert_disconnect_result(&frames[6], None, None);
+    let diagnostic = frames[6]["errors"][0].as_str().unwrap();
+    assert!(
+        diagnostic.contains("closed before the turn result: read error:")
+            || diagnostic.contains("closed before the turn result: gateway closed the connection"),
+        "missing transport-level reason: {diagnostic}"
+    );
 }
 
 #[tokio::test]
