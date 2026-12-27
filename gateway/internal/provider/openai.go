@@ -157,6 +157,6 @@ func (s *attemptState) openAIResponse(data []byte, elapsed time.Duration) (Frame
 	usage := s.makeUsage(u.Prompt, u.Completion, u.Details.Cached, elapsed, elapsed)
 	return s.publish(Frame{
 		Text: msg.Content, Thinking: msg.Reasoning, ToolCalls: tools, Blocks: s.final, Usage: usage,
-		ToolAttempted: len(tools) != 0 || jsonTruthy(msg.FunctionCall), emptyPayload: !jsonTruthy(choice.Message),
+		ToolAttempted: len(tools) != 0 || jsonTruthy(msg.FunctionCall),
 	}), nil
 }

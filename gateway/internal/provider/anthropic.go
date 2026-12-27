@@ -286,6 +286,6 @@ func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Fr
 	usage := s.makeUsage(prompt, completion, cached, elapsed, elapsed)
 	return s.publish(Frame{
 		Text: text.String(), Thinking: thinking.String(), ToolCalls: tools, Blocks: s.final, Usage: usage,
-		ToolAttempted: s.toolAttempted, emptyPayload: len(response.Content) == 0,
+		ToolAttempted: s.toolAttempted,
 	}), nil
 }

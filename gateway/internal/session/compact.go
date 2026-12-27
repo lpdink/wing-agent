@@ -289,7 +289,7 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 			}
 			if err != nil {
 				st.compactionOutcome("auto", "failed")
-				st.reportCompactFailure(request.RequestID, err)
+				st.noticeCompactFailure(request.RequestID)
 				return nil
 			}
 			pending, err := request.Work.Pending(summary.Text, &summary.Usage, stamp(time.Now()))
@@ -379,7 +379,11 @@ func (st *state) discardPending() error {
 }
 
 func (st *state) reportCompactFailure(requestID string, err error) {
-	st.managed.service.options.Logger.Warn("Background compact failed", "session_id", st.managed.id, "error", err)
+	st.managed.service.options.Logger.Warn("Background compact failed", "session_id", st.managed.id, "kind", fmt.Sprintf("%T", err))
+	st.noticeCompactFailure(requestID)
+}
+
+func (st *state) noticeCompactFailure(requestID string) {
 	if st.compactionFailureNoticed {
 		return
 	}

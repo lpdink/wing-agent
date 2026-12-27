@@ -22,9 +22,13 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 	var lastUsage *conversation.Usage
 	var lastSegments []provider.CacheSegment
 	var lastStop *string
-	response, err := r.deps.Generate(ctx, binding.Provider, call, func(frame provider.Frame) {
+	operation := "aside"
+	if request.Purpose == "dream" {
+		operation = "dream"
+	}
+	response, err := r.callProvider(ctx, &binding, operation, call, func(frame provider.Frame) {
 		if retry := frame.Retry; retry != nil {
-			r.observeRetry(ctx, *retry)
+			r.observeRetry(ctx, &binding, operation, *retry)
 		}
 		toolAttempted = toolAttempted || frame.ToolAttempted || len(frame.ToolCalls) != 0 || len(frame.ToolDeltas) != 0
 		if nonzeroUsage(frame.Usage) {
@@ -47,6 +51,7 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 		if err != nil {
 			return session.AsideResult{}, err
 		}
+		r.logFailure(ctx, &binding, operation, "generation", 1, false, errNoFinal)
 		return session.AsideResult{}, errNoFinal
 	}
 	if response.StopReason == nil {
@@ -66,6 +71,7 @@ func (r *Runner) Aside(ctx context.Context, request session.AsideRequest, bindin
 	}
 	result.ToolAttempted = result.ToolAttempted || len(result.ToolsIgnored) > 0
 	if strings.TrimSpace(result.Content) == "" {
+		r.logFailure(ctx, &binding, operation, "generation", 1, false, errEmpty)
 		if len(result.ToolsIgnored) > 0 {
 			return session.AsideResult{}, fmt.Errorf("model returned no text; it attempted tool calls (%s) which aside never executes", strings.Join(result.ToolsIgnored, ", "))
 		}

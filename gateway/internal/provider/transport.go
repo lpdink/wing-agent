@@ -199,9 +199,6 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 		}
 		frame, err := acc.nonStreaming(body, time.Since(started))
 		if err == nil {
-			if frame.emptyPayload {
-				m.logEmptyPayload(ctx, requestID, body)
-			}
 			emit(frame)
 		}
 		return err
@@ -239,13 +236,6 @@ func (m *Min) exchange(ctx context.Context, stream bool, request PreparedRequest
 			}
 		}
 	}
-}
-
-func (m *Min) logEmptyPayload(ctx context.Context, requestID string, body []byte) {
-	var payload struct{ Error json.RawMessage }
-	_ = json.Unmarshal(body, &payload)
-	m.config.Logger.WarnContext(ctx, "provider response carries no completion", "provider", m.config.Name,
-		"protocol", m.config.Protocol, "request_id", requestID, "error", fmt.Sprintf("%.200s", payload.Error))
 }
 
 // An authoritative response is already published. Drain ordinary HTTP tails

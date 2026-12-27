@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/observability"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
+	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
@@ -342,5 +344,34 @@ func TestRegisteredArchiveMethodsAndRouteMetrics(t *testing.T) {
 		if !strings.Contains(scrape, sample+"\n") {
 			t.Errorf("missing %s", sample)
 		}
+	}
+}
+
+func TestCompactFailureDiagnosticsExcludeProviderPayloads(t *testing.T) {
+	const marker = "private-provider-marker"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Request-Id", marker)
+		_, _ = io.WriteString(w, `{"choices":null,"error":{"message":"`+marker+`"}}`)
+	}))
+	defer upstream.Close()
+	h := startCoverageGateway(t, upstream.URL, provider.OpenAI, nil)
+	id := h.create(t, "empty-summary", coverageFields{})
+	h.json(t, "POST", "/api/session/compact", coverageFields{"session_id": id}, "", http.StatusBadRequest)
+	paths, err := filepath.Glob(filepath.Join(filepath.Dir(h.app.path), "logs", "wing_*.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs.Write(data)
+	}
+	text := logs.String()
+	if strings.Count(text, "Model call failed") != 1 || !strings.Contains(text, `"class"="invalid_generation"`) ||
+		strings.Contains(text, marker) || strings.Contains(text, upstream.URL) {
+		t.Fatal("missing, repeated or unsafe compact failure diagnostic")
 	}
 }

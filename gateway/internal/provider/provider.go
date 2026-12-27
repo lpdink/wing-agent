@@ -108,7 +108,6 @@ type Frame struct {
 	Usage         *conversation.Usage
 	CacheSegments []CacheSegment
 	Retry         *Retry
-	emptyPayload  bool
 	droppedTool   *string
 }
 

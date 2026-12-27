@@ -174,7 +174,7 @@ func (s *Session) runDream(ctx context.Context, flight *dreamFlight) {
 		flight.requestID = strings.ReplaceAll(messageID(), "-", "")
 		var count int64
 		through, count = st.dream.Admit()
-		prefix := st.asideRequest(dreamPurpose, conversation.Message{})
+		prefix := st.asideRequest(flight.requestID, dreamPurpose, conversation.Message{})
 		request = DreamRequest{SessionID: s.id, RequestID: flight.requestID, Workspace: prefix.Execution.WorkDir, Count: count}
 		if n := len(prefix.History); n != 0 {
 			request.MessageUUID = prefix.History[n-1].UUID

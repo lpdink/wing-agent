@@ -320,12 +320,40 @@ func (m *gatewayMetrics) onCreate(id string, meta storage.Metadata) {
 	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), catalogSession(id, meta))
 }
 
-func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
-	class := provider.ErrorClass(retry.Err)
-	if retry.Stage == "generation" {
-		class = "invalid_generation"
+func failureClass(stage string, err error) string {
+	if stage == "generation" {
+		return "invalid_generation"
 	}
-	m.registry.RecordLLMFailure(retry.Stage, class, retry.Exhausted)
+	return provider.ErrorClass(err)
+}
+
+func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
+	m.registry.RecordLLMFailure(retry.Stage, failureClass(retry.Stage, retry.Err), retry.Exhausted)
+}
+
+func (m *gatewayMetrics) logModelFailure(ctx context.Context, failure turn.ModelFailure) {
+	level, message := slog.LevelError, "Model call failed"
+	if failure.Retrying {
+		level, message = slog.LevelWarn, "Model call retry"
+	}
+	// A resumed model can come from arbitrary history. Only use bounded catalog identities.
+	name, model := m.metricIdentity(failure.Provider, failure.Model)
+	attrs := []slog.Attr{
+		slog.String("operation", failure.Operation), slog.String("provider", logIdentity(name)), slog.String("model", logIdentity(model)),
+		slog.String("stage", failure.Stage), slog.String("class", failureClass(failure.Stage, failure.Err)), slog.Int("attempt", failure.Attempt),
+	}
+	var upstream *provider.HTTPError
+	if errors.As(failure.Err, &upstream) {
+		attrs = append(attrs, slog.Int("status", upstream.StatusCode))
+	}
+	m.app.logger.LogAttrs(ctx, level, message, attrs...)
+}
+
+func logIdentity(value string) string {
+	if len(value) > 128 || strings.Contains(value, "://") {
+		return "other"
+	}
+	return value
 }
 
 // onEvent submits live audit facts before transport fanout. The audit writer

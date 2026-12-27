@@ -203,7 +203,7 @@ func (a *App) startProviders(values settings.Values) (map[string]error, error) {
 				err = fmt.Errorf("InvalidURL: %w", err)
 			}
 			failures[config.Name] = err
-			a.logger.Warn("provider unavailable", "provider", config.Name, "error", err)
+			a.logger.Warn("provider unavailable", "provider", logIdentity(config.Name), "kind", fmt.Sprintf("%T", err))
 			continue
 		}
 		client.Close()

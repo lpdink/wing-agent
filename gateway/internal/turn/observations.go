@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
@@ -46,8 +47,37 @@ func boundedCacheTokens(count json.Number) bool {
 	return err == nil && tokens >= 0 && tokens <= 1<<53
 }
 
-func (r *Runner) observeRetry(ctx context.Context, retry provider.Retry) {
+// ModelFailure describes a retry decision or a terminal model failure.
+type ModelFailure struct {
+	Provider, Model, Operation, Stage string
+	Attempt                           int
+	Retrying                          bool
+	Err                               error
+}
+
+func (r *Runner) logFailure(ctx context.Context, b *Binding, operation, stage string, attempt int, retrying bool, err error) {
+	if r.deps.LogFailure == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, provider.ErrClosed) {
+		return
+	}
+	r.deps.LogFailure(ctx, ModelFailure{Provider: b.Provider, Model: b.Model, Operation: operation,
+		Stage: stage, Attempt: attempt, Retrying: retrying, Err: err})
+}
+
+func (r *Runner) observeRetry(ctx context.Context, b *Binding, operation string, retry provider.Retry) {
 	if r.deps.ObserveRetry != nil {
 		r.deps.ObserveRetry(ctx, retry)
 	}
+	if !retry.Exhausted || retry.Stage == "generation" {
+		r.logFailure(ctx, b, operation, retry.Stage, retry.Attempt, !retry.Exhausted, retry.Err)
+	}
+}
+
+// The returned error owns the terminal transport log, including failures before
+// a provider can emit a retry frame. Retry frames still own the existing metrics.
+func (r *Runner) callProvider(ctx context.Context, b *Binding, operation string, call provider.Call, emit func(provider.Frame)) (provider.Result, error) {
+	result, err := r.deps.Generate(ctx, b.Provider, call, emit)
+	if err != nil {
+		r.logFailure(ctx, b, operation, "transport", max(1, result.Attempt), false, err)
+	}
+	return result, err
 }

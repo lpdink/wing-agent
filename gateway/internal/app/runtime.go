@@ -26,6 +26,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 	memoryInstallErr := tools.InstallMemory(deps.Tools, library)
 	runner := turn.New(turn.Dependencies{
 		ObserveRetry: deps.Metrics.observeRetry,
+		LogFailure:   deps.Metrics.logModelFailure,
 		ObserveCache: cacheObserver(ledger),
 		Generate:     deps.Generate,
 		Resolve:      deps.resolveTurn,

@@ -13,6 +13,7 @@ var ErrAsideInterrupted = errors.New("aside interrupted")
 // AsideRequest is a frozen input to one read-only model call.
 type AsideRequest struct {
 	SessionID string
+	RequestID string
 	Purpose   string
 	Tail      conversation.Message
 	Execution Execution
@@ -74,7 +75,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 		}
 		st.asides[requestID] = flight
 		st.publish(events.event("aside_started", nil))
-		return st.asideRequest(purpose, tail), nil
+		return st.asideRequest(requestID, purpose, tail), nil
 	})
 	if err != nil {
 		return AsideResult{}, err
@@ -89,8 +90,9 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 	return result, errors.Join(runErr, settleErr)
 }
 
-func (st *state) asideRequest(purpose string, tail conversation.Message) AsideRequest {
-	return AsideRequest{st.managed.id, purpose, tail, st.managed.binding.execution(st.managed), st.chain.Window()}
+func (st *state) asideRequest(requestID, purpose string, tail conversation.Message) AsideRequest {
+	return AsideRequest{SessionID: st.managed.id, RequestID: requestID, Purpose: purpose, Tail: tail,
+		Execution: st.managed.binding.execution(st.managed), History: st.chain.Window()}
 }
 
 type asideEvents struct {

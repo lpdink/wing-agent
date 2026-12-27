@@ -100,7 +100,7 @@ func (m *gatewayMetrics) runAside(run session.RunAside) session.RunAside {
 			purpose = "other"
 		}
 		m.registry.Add(metrics.AsideStarted, 1, purpose)
-		result, err := run(ctx, request, delta)
+		result, err := run(metricsCorrelation(ctx, request.SessionID, request.RequestID), request, delta)
 		outcome := "success"
 		if errors.Is(err, session.ErrAsideInterrupted) {
 			outcome = "cancelled"
