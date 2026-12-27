@@ -170,12 +170,20 @@ fn tab_keeps_a_command_after_leading_blank_lines() {
 #[test]
 fn stale_completion_refreshes_the_popup_and_leaves_the_draft_intact() {
     for code in [KeyCode::Tab, KeyCode::Enter] {
-        let mut app = aside_with_paste("");
-        app.input.set_text("different draft");
-        app.handle_key(key(code));
-        assert_eq!(app.input.text(), "different draft");
-        assert!(!app.popup.active.is_active());
-        assert!(app.drain_intents().is_empty());
+        for (draft, next_selection) in [
+            ("different draft", None),
+            ("/comp 保留接口约定", Some("/compact")),
+        ] {
+            let mut app = aside_with_paste("");
+            app.input.set_text(draft);
+            app.handle_key(key(code));
+            assert_eq!(app.input.text(), draft);
+            assert_eq!(
+                app.popup.active.completion_text().as_deref(),
+                next_selection
+            );
+            assert!(app.drain_intents().is_empty());
+        }
     }
 }
 
