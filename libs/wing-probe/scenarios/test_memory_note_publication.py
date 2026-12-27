@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import ExitStack
 
 import pytest
 from _metrics_helpers import scrape_metrics
@@ -160,10 +161,16 @@ async def test_rewind_invalidates_active_and_waiting_dreams(probe: Probe) -> Non
     )
     active = await probe.session()
     waiting = await probe.session()
-    for i in range(6):
+    for i in range(5):
         await active.chat(f"original {i}")
-    with probe.provider.hold_first_content(MODEL) as held:
-        await asyncio.wait_for(held.wait(), timeout=10)
+    with ExitStack() as gates:
+        # Arm the Dream gate before the sixth reply can start the idle timer.
+        with probe.provider.hold_first_content(MODEL) as sixth:
+            await active.send("original 5")
+            await asyncio.wait_for(sixth.wait(), timeout=10)
+            dream = gates.enter_context(probe.provider.hold_first_content(MODEL))
+        await asyncio.wait_for(dream.wait(), timeout=10)
+        assert (await active.watch.expect("turn_result"))["result"] == "active 5"
         started = await active.watch.expect("aside_started", where=DREAM)
         for i in range(6):
             await waiting.chat(f"pending {i}")
