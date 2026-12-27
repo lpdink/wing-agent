@@ -11,6 +11,8 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
+from patch_coverage_go import profile_line_counts, unit_profile_line_counts
+
 _GATE = Path(__file__).with_name("patch_coverage.py").resolve()
 _MODULE = "example.invalid/patchgate"
 
@@ -279,6 +281,67 @@ def _case_uncovered(repo: Path, module: Path, profile: Path, base: str) -> None:
     )
 
 
+def _case_binary_profile(repo: Path, module: Path, profile: Path) -> None:
+    _write(
+        module,
+        {
+            "api.go": """
+            package patchgate
+            func Answer() int { return 42 }
+            func unused() int { return 7 }
+            """,
+            "cmd/covered/main.go": f"""
+            package main
+            import "{_MODULE}"
+            func main() {{ println(patchgate.Answer()) }}
+            """,
+        },
+    )
+    binary = repo / "covered"
+    covdir = repo / "covdata"
+    covdir.mkdir()
+    _run(
+        repo,
+        "go",
+        "-C",
+        "gateway",
+        "build",
+        "-cover",
+        "-o",
+        str(binary),
+        "./cmd/covered",
+    )
+    subprocess.run([binary], env={**os.environ, "GOCOVERDIR": str(covdir)}, check=True)
+    _run(
+        repo, "go", "tool", "covdata", "textfmt", "-i", str(covdir), "-o", str(profile)
+    )
+    counts = profile_line_counts(repo, profile)
+    assert counts["gateway/api.go"] == {2: 1, 3: 0}, counts
+    assert "gateway/untested/worker.go" not in counts, counts
+    try:
+        unit_profile_line_counts(repo, profile)
+    except ValueError as error:
+        assert "missing coverage block" in str(error), error
+    else:
+        raise AssertionError(
+            "unit totals accepted a profile missing an executable file"
+        )
+
+    for invalid in ("mode: set\n", profile.read_text().rstrip("\n")):
+        profile.write_text(invalid)
+        try:
+            profile_line_counts(repo, profile)
+        except ValueError as error:
+            assert "empty" in str(error) or "truncated" in str(error), error
+        else:
+            raise AssertionError(
+                "full line counts accepted an empty or truncated profile"
+            )
+    print(
+        "[selftest-go] binary profile accepts linked packages and rejects incomplete data"
+    )
+
+
 def run_selftest() -> int:
     with tempfile.TemporaryDirectory(prefix="wing-go-patch-cov-") as tmp:
         repo = Path(tmp)
@@ -315,6 +378,7 @@ def run_selftest() -> int:
             base = _case_comments(repo, module, profile, base)
             base = _case_covered(repo, module, profile, base)
             _case_uncovered(repo, module, profile, base)
+            _case_binary_profile(repo, module, profile)
         finally:
             for name, value in previous.items():
                 if value is None:
