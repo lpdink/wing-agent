@@ -1649,6 +1649,14 @@ mod gateway_lifecycle {
 
     impl DaemonFixture {
         fn new(tag: &str) -> Self {
+            // These tests need an initially unreachable endpoint. Another fixture can
+            // claim the port before the daemon or the handoff winner binds it.
+            let (fixture, listener) = Self::with_listener(tag);
+            drop(listener);
+            fixture
+        }
+
+        fn with_listener(tag: &str) -> (Self, std::net::TcpListener) {
             let home = scratch_home("wing-control-plane", tag);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port().to_string();
@@ -1664,7 +1672,7 @@ mod gateway_lifecycle {
             )
             .unwrap();
             std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Self { home, port }
+            (Self { home, port }, listener)
         }
 
         fn configure(&self, command: &mut tokio::process::Command) {
@@ -1953,17 +1961,33 @@ fi
 
     #[tokio::test]
     async fn autostart_times_out_before_spawning_on_an_unresponsive_endpoint() {
-        let daemon = DaemonFixture::new("daemon-stalled-discovery");
-        let _listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", daemon.port))
-            .await
-            .unwrap();
-        let reply = daemon.invoke_with_start_budget(&["ps", "--json"]).await;
+        let (daemon, listener) = DaemonFixture::with_listener("daemon-stalled-discovery");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let health_request = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request(&mut stream, &mut Vec::new())
+                .await
+                .expect("connection closed before the health request");
+            assert!(head.starts_with("GET /api/health "), "{head}");
+            stream
+        };
+        let invoke = daemon.invoke_with_start_budget(&["ps", "--json"]);
+        tokio::pin!(invoke);
+        // Hold the request open without replying under the same startup deadline.
+        let _stream = tokio::select! {
+            stream = health_request => stream,
+            reply = &mut invoke => panic!("CLI exited before the health request: {reply:?}"),
+        };
+        let reply = invoke.await;
         assert!(
             !reply.status.success() && reply.stdout.is_empty(),
             "{reply:?}"
         );
         let stderr = String::from_utf8(reply.stderr).unwrap();
-        assert!(stderr.contains("timed out after 5s"), "{stderr}");
+        let expected = format!("Gateway health check at {addr} timed out after 5s");
+        assert!(stderr.contains(&expected), "{stderr}");
         assert!(!daemon.home.join("gateway.pid").exists());
     }
 
