@@ -214,12 +214,21 @@ pub(crate) fn quit_note(config_path: Option<&str>) -> String {
 // ===========================================================================
 
 /// setup 循环的出口。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupOutcome {
     /// 配置已就绪（保存让网关转入正常模式）：调用方继续今天的启动链。
     Ready,
-    /// 用户退出：调用方打印 [`quit_note`] 后正常结束进程。
-    Quit,
+    /// 用户退出：用面板最后一次成功载入的路径打印 [`quit_note`]。
+    Quit { config_path: Option<String> },
+}
+
+impl SetupOutcome {
+    fn quit(panel: &SettingsPanel) -> Self {
+        let path = panel.config_path();
+        Self::Quit {
+            config_path: (!path.is_empty()).then(|| path.to_owned()),
+        }
+    }
 }
 
 /// 生产入口：真网关 + crossterm 直读事件（`run_tui` 调它）。
@@ -286,7 +295,7 @@ where
 
         let key = match next_setup_input(terminal, events).await? {
             SetupInput::Key(key) => key,
-            SetupInput::StreamClosed => return Ok(SetupOutcome::Quit),
+            SetupInput::StreamClosed => return Ok(SetupOutcome::quit(&panel)),
             SetupInput::Handled => continue,
         };
 
@@ -294,7 +303,7 @@ where
         if crate::tui::is_quit_key(&key) {
             let now = Instant::now();
             if ctrl_c_at.is_some_and(|last| now.duration_since(last) < QUIT_DOUBLE_PRESS) {
-                return Ok(SetupOutcome::Quit);
+                return Ok(SetupOutcome::quit(&panel));
             }
             ctrl_c_at = Some(now);
             note = Note::hint("再按一次 Ctrl+C 退出");
@@ -303,7 +312,7 @@ where
         ctrl_c_at = None;
 
         if q_is_quit(&panel, &key) {
-            return Ok(SetupOutcome::Quit);
+            return Ok(SetupOutcome::quit(&panel));
         }
 
         // 任何其它按键把瞬态提示换回基线（保存回执 / Ctrl+C 提示都只挂到下一次按键）。
@@ -355,7 +364,7 @@ where
                 note = Note::hint("重启网关：进入 TUI 后按 Ctrl+R（setup 里不改网关进程）");
             }
             // 面板是 setup 唯一的 UI：关掉它 = 退出。
-            SettingsAction::Close { .. } => return Ok(SetupOutcome::Quit),
+            SettingsAction::Close { .. } => return Ok(SetupOutcome::quit(&panel)),
             SettingsAction::Reload => {
                 let (new_schema, new_state) = tokio::join!(http.schema(), http.get());
                 match (new_schema, new_state) {
@@ -1049,8 +1058,15 @@ mod tests {
         Failed,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReadFailure {
+        Schema,
+        Document,
+    }
+
     /// 假后端的脚本化响应 + 调用记录。
     struct FakeBackend {
+        fail_read: Option<ReadFailure>,
         schema: SettingsSchemaResponse,
         state: SettingsGetResponse,
         status: SettingsStatusResponse,
@@ -1065,6 +1081,7 @@ mod tests {
     impl FakeBackend {
         fn first_run() -> Self {
             Self {
+                fail_read: None,
                 schema: schema(),
                 state: first_run_state(),
                 status: SettingsStatusResponse {
@@ -1081,6 +1098,14 @@ mod tests {
             }
         }
 
+        fn read_error(&self, read: ReadFailure) -> Option<ApiClientError> {
+            (self.fail_read == Some(read)).then(|| ApiClientError::Api {
+                status: 503,
+                detail: "fixture read failed".into(),
+                body: None,
+            })
+        }
+
         fn sets(&self) -> Vec<SettingsSetRequest> {
             self.sets.borrow().clone()
         }
@@ -1092,10 +1117,16 @@ mod tests {
 
     impl SettingsApi for FakeBackend {
         async fn schema(&self) -> Result<SettingsSchemaResponse, ApiClientError> {
+            if let Some(error) = self.read_error(ReadFailure::Schema) {
+                return Err(error);
+            }
             Ok(self.schema.clone())
         }
 
         async fn get(&self) -> Result<SettingsGetResponse, ApiClientError> {
+            if let Some(error) = self.read_error(ReadFailure::Document) {
+                return Err(error);
+            }
             Ok(self.state.clone())
         }
 
@@ -1329,12 +1360,51 @@ mod tests {
         config: &mut AppConfig,
         events: Vec<TermEvent>,
     ) -> (SetupOutcome, Terminal<TestBackend>) {
+        run_script(backend, config, &mut script(events)).await
+    }
+
+    async fn run_script(
+        backend: &FakeBackend,
+        config: &mut AppConfig,
+        events: &mut ScriptedEvents,
+    ) -> (SetupOutcome, Terminal<TestBackend>) {
         let mut terminal = test_terminal();
-        let mut events = script(events);
-        let outcome = run_setup_tui_with(&mut terminal, backend, config, &endpoint(), &mut events)
+        let outcome = run_setup_tui_with(&mut terminal, backend, config, &endpoint(), events)
             .await
             .expect("setup loop");
         (outcome, terminal)
+    }
+
+    #[tokio::test]
+    async fn failed_initial_reads_report_the_endpoint_and_leave_input_unread() {
+        for (read, source) in [
+            (ReadFailure::Schema, "settings catalog"),
+            (ReadFailure::Document, "settings document"),
+        ] {
+            let mut backend = FakeBackend::first_run();
+            backend.fail_read = Some(read);
+            let endpoint = endpoint();
+            let mut events = script([key(KeyCode::Char('q'))]);
+            let err = run_setup_tui_with(
+                &mut test_terminal(),
+                &backend,
+                &mut AppConfig::default(),
+                &endpoint,
+                &mut events,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!(
+                    "failed to load the {source} from {}",
+                    endpoint.http_base
+                )),
+                "{err}"
+            );
+            assert!(err.contains("fixture read failed"), "{err}");
+            assert_eq!(events.queue.len(), 1);
+        }
     }
 
     // ── ① 首屏 = 问题清单 ───────────────────────────────────────
@@ -1346,7 +1416,12 @@ mod tests {
         // 空脚本：画完首帧后事件流关闭 ⇒ 循环当退出处理，首帧因此就是终帧。
         let (outcome, terminal) = run(&backend, &mut config, vec![]).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert_eq!(
+            outcome,
+            SetupOutcome::Quit {
+                config_path: Some(backend.schema.config_path.clone()),
+            }
+        );
         let screen = screen(&terminal);
         assert!(screen.contains("待修复"), "{screen}");
         assert!(
@@ -1475,7 +1550,7 @@ mod tests {
         let (outcome, terminal) = run(&backend, &mut config, edit_and_save("enabled")).await;
 
         // 没有就绪 ⇒ 留在循环（否则会是 Ready），且回执带来的新问题上了屏。
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert!(matches!(outcome, SetupOutcome::Quit { .. }));
         let screen = screen(&terminal);
         assert!(screen.contains("enabled 还不能是 true"), "{screen}");
         assert!(screen.contains("待修复"), "{screen}");
@@ -1490,7 +1565,7 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, edit_and_save("enabled")).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert!(matches!(outcome, SetupOutcome::Quit { .. }));
         assert!(screen(&terminal).contains("保存成功，但网关仍未就绪"));
     }
 
@@ -1499,33 +1574,54 @@ mod tests {
     #[tokio::test]
     async fn ctrl_c_double_press_quits_with_a_hint_on_the_first_press() {
         let backend = FakeBackend::first_run();
-        let mut config = AppConfig::default();
-        let (outcome, terminal) = run(&backend, &mut config, vec![ctrl_c(), ctrl_c()]).await;
+        let mut events = script([ctrl_c(), ctrl_c(), key(KeyCode::F(12))]);
+        let (outcome, terminal) =
+            run_script(&backend, &mut AppConfig::default(), &mut events).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert_eq!(
+            outcome,
+            SetupOutcome::Quit {
+                config_path: Some(backend.schema.config_path.clone()),
+            }
+        );
+        assert_eq!(events.queue.len(), 1);
         assert!(screen(&terminal).contains("再按一次 Ctrl+C 退出"));
     }
 
     #[tokio::test]
     async fn esc_through_the_ladder_quits() {
-        // 问题清单上 Esc = 回树，树上的第二击 = 面板的 Close ⇒ setup 里等价于退出。
+        // The three Esc presses leave Problems, focus the left column, and close the panel.
         let backend = FakeBackend::first_run();
-        let mut config = AppConfig::default();
-        let (outcome, _) = run(
-            &backend,
-            &mut config,
-            vec![key(KeyCode::Esc), key(KeyCode::Esc)],
-        )
-        .await;
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        let mut events = script([
+            key(KeyCode::Esc),
+            key(KeyCode::Esc),
+            key(KeyCode::Esc),
+            key(KeyCode::F(12)),
+        ]);
+        let (outcome, _) = run_script(&backend, &mut AppConfig::default(), &mut events).await;
+
+        assert_eq!(
+            outcome,
+            SetupOutcome::Quit {
+                config_path: Some(backend.schema.config_path.clone()),
+            }
+        );
+        assert_eq!(events.queue.len(), 1);
     }
 
     #[tokio::test]
     async fn q_quits() {
         let backend = FakeBackend::first_run();
-        let mut config = AppConfig::default();
-        let (outcome, _) = run(&backend, &mut config, vec![key(KeyCode::Char('q'))]).await;
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        let mut events = script([key(KeyCode::Char('q')), key(KeyCode::F(12))]);
+        let (outcome, _) = run_script(&backend, &mut AppConfig::default(), &mut events).await;
+
+        assert_eq!(
+            outcome,
+            SetupOutcome::Quit {
+                config_path: Some(backend.schema.config_path.clone()),
+            }
+        );
+        assert_eq!(events.queue.len(), 1);
     }
 
     /// 编辑中的 `q` 必须是**输入字符**，不是退出。
@@ -1549,7 +1645,10 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, events).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit), "脚本耗尽 ⇒ 退出");
+        assert!(
+            matches!(outcome, SetupOutcome::Quit { .. }),
+            "脚本耗尽 ⇒ 退出"
+        );
         let written = backend.written_interface();
         assert_eq!(written.len(), 1, "接口半边写盘了：\n{}", screen(&terminal));
         assert_eq!(
@@ -1578,7 +1677,10 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, events).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit), "脚本耗尽 ⇒ 退出");
+        assert!(
+            matches!(outcome, SetupOutcome::Quit { .. }),
+            "脚本耗尽 ⇒ 退出"
+        );
         let written = backend.written_interface();
         assert_eq!(written.len(), 1, "接口半边写盘了：\n{}", screen(&terminal));
         assert_eq!(written[0]["colors"]["preset"], "dark");
@@ -1604,7 +1706,10 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, events).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit), "脚本耗尽 ⇒ 退出");
+        assert!(
+            matches!(outcome, SetupOutcome::Quit { .. }),
+            "脚本耗尽 ⇒ 退出"
+        );
         let written = backend.written_interface();
         assert_eq!(
             written.len(),
@@ -1680,7 +1785,7 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, events).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert!(matches!(outcome, SetupOutcome::Quit { .. }));
         let screen = screen(&terminal);
         assert!(screen.contains("TUI 配置写入失败"), "{screen}");
         assert!(screen.contains("保存失败"), "{screen}");
@@ -1693,7 +1798,10 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, edit_and_save("enabled")).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit), "传输失败不构成就绪");
+        assert!(
+            matches!(outcome, SetupOutcome::Quit { .. }),
+            "传输失败不构成就绪"
+        );
         assert!(
             screen(&terminal).contains("保存失败"),
             "{}",
@@ -1713,7 +1821,7 @@ mod tests {
         let mut config = AppConfig::default();
         let (outcome, _) = run(&backend, &mut config, events).await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert!(matches!(outcome, SetupOutcome::Quit { .. }));
         // enum 右切：`auto` → `dark`，预览直接写进调用方的 config。
         assert_eq!(config.colors.preset, ColorPreset::Dark);
     }
@@ -1733,7 +1841,7 @@ mod tests {
         let (outcome, terminal) = run(&backend, &mut config, events).await;
 
         assert!(
-            matches!(outcome, SetupOutcome::Quit),
+            matches!(outcome, SetupOutcome::Quit { .. }),
             "Interface 半边不决定就绪"
         );
         assert!(backend.sets().is_empty(), "Gateway 半边不脏就不发 POST");
@@ -2037,7 +2145,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, SetupOutcome::Quit));
+        assert!(matches!(outcome, SetupOutcome::Quit { .. }));
         let screen = screen(&terminal);
         assert!(screen.contains("再按一次 Ctrl+C 退出"), "{screen}");
     }
