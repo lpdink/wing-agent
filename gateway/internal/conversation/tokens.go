@@ -23,58 +23,55 @@ type ContextStats struct {
 	DanglingBoundary *string
 }
 
-func (chain *Chain) contextUsage() (*UsageAnchor, *string) {
-	positions := make(map[string]int, len(chain.active))
+func (chain *Chain) ContextStats() ContextStats {
+	return chain.contextStats(nil)
+}
+
+func (chain *Chain) contextStats(next *Message) ContextStats {
+	var result ContextStats
+	var positions map[string]int
+	var dangling *Message
+	var anchor UsageAnchor
+	trustStart, anchorPosition := 0, -1
 	for i, node := range chain.active {
-		id, _, _ := node.links()
-		positions[id] = i
-	}
-	trustStart := 0
-	var dangling *string
-	for _, node := range chain.active {
 		message := node.Message
-		if message == nil || (message.UsageBoundaryUUID == "" && !message.emptyBoundary) {
+		if message == nil {
 			continue
 		}
-		if position, ok := positions[message.UsageBoundaryUUID]; ok {
-			trustStart, dangling = max(trustStart, position+1), nil
-		} else {
-			boundary := message.UsageBoundaryUUID
-			dangling = &boundary
-		}
-	}
-	if dangling != nil {
-		return nil, dangling
-	}
-	var anchor *UsageAnchor
-	index := 0
-	for i, node := range chain.active {
-		if message := node.Message; message != nil {
-			if i >= trustStart && message.Role == RoleAssistant && message.Usage != nil && message.Usage.PromptTokens > 0 {
-				anchor = &UsageAnchor{MessageIndex: index, PromptTokens: message.Usage.PromptTokens}
+		if message.UsageBoundaryUUID != "" || message.emptyBoundary {
+			if positions == nil {
+				positions = make(map[string]int, len(chain.active))
+				for j, active := range chain.active {
+					id, _, _ := active.links()
+					positions[id] = j
+				}
 			}
-			index++
+			if position, ok := positions[message.UsageBoundaryUUID]; ok {
+				trustStart, dangling = max(trustStart, position+1), nil
+			} else {
+				dangling = message
+			}
 		}
+		if message.Role == RoleAssistant && message.Usage != nil && message.Usage.PromptTokens > 0 {
+			anchor = UsageAnchor{MessageIndex: result.MessageCount, PromptTokens: message.Usage.PromptTokens}
+			anchorPosition = i
+		}
+		result.MessageCount++
 	}
-	return anchor, nil
-}
-
-func (chain *Chain) ContextStats() ContextStats {
-	return chain.contextStats(chain.Window(), nil)
-}
-
-func (chain *Chain) contextStats(window []Message, next *Message) ContextStats {
-	anchor, dangling := chain.contextUsage()
-	result := ContextStats{MessageCount: len(window), Anchor: anchor, DanglingBoundary: dangling}
 	if next != nil {
 		result.MessageCount++
 	}
-	if anchor != nil {
-		result.Tokens = anchor.PromptTokens
+	// A later declaration can invalidate any anchor seen so far.
+	if dangling != nil {
+		result.DanglingBoundary = new(dangling.UsageBoundaryUUID)
+	} else if anchorPosition >= trustStart {
+		result.Anchor, result.Tokens = new(anchor), anchor.PromptTokens
 		return result
 	}
-	for _, message := range window {
-		result.Tokens = addTokens(result.Tokens, EstimateMessageTokens(message))
+	for _, node := range chain.active {
+		if node.Message != nil {
+			result.Tokens = addTokens(result.Tokens, EstimateMessageTokens(*node.Message))
+		}
 	}
 	if next != nil {
 		result.Tokens = addTokens(result.Tokens, EstimateMessageTokens(*next))

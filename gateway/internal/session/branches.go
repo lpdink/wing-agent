@@ -37,7 +37,7 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		if st.compact != nil {
 			return nil, busyf("session is compacting; wait for it to finish before rewinding")
 		}
-		if target != "current" && (st.willRunAgain() || st.replacing != nil || st.writing) {
+		if target != "current" && (st.willRunAgain() || st.replacing != nil || st.writeDone != nil) {
 			return nil, busyf("wait or interrupt before rewinding")
 		}
 		if target != "current" {
@@ -66,9 +66,10 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		}
 		snap := st.snapshot(owner.id)
 		snap.Draft = plan.Draft
+		targets := st.chain.BranchTargets()
 		st.publish(Event{Type: "context_stats", SessionID: owner.id, Data: snap},
 			Event{Type: "sync_session", SessionID: owner.id, Data: rewindSyncSnapshot(snap)},
-			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": snap.Targets}})
+			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": targets}})
 		return plan.Draft, nil
 	})
 }

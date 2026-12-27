@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -174,5 +175,99 @@ func postShutdownTest(t *testing.T, url, body string, dst any) {
 		if err := json.NewDecoder(response.Body).Decode(dst); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+type shutdownListSource struct {
+	started chan context.Context
+	release chan struct{}
+}
+
+func (shutdownListSource) ListRows(context.Context) ([]httpapi.SessionListRow, error) {
+	return nil, nil
+}
+
+func (s shutdownListSource) ListChanges(ctx context.Context, ids []string) ([]*httpapi.SessionListRow, error) {
+	s.started <- ctx
+	<-s.release
+	return []*httpapi.SessionListRow{{ID: ids[0]}}, nil
+}
+
+func TestShutdownJoinsCanceledListReadBeforeDrainingServices(t *testing.T) {
+	home := t.TempDir()
+	core := filepath.Join(home, "core")
+	metricsTestConfig(t, filepath.Join(core, "config.yaml"), "")
+	source := shutdownListSource{make(chan context.Context, 1), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(source.release) })
+	defer release()
+	draining, closed := make(chan struct{}), make(chan struct{})
+	gateway, err := New(t.Context(), Options{WingHome: home, LogOutput: io.Discard,
+		Services: func(context.Context, Dependencies) Services {
+			return Services{
+				SessionList: source,
+				Drain:       func(context.Context) error { close(draining); return nil },
+				Close:       func(context.Context) error { close(closed); return nil },
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := coverageGateway{base: serveForTest(t, gateway), client: &http.Client{Timeout: 5 * time.Second}}
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(h.base, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	hello := (coverageSocket{conn: conn}).read(t)
+	h.json(t, "POST", "/api/session/list/subscribe", coverageFields{
+		"generation": 1, "token": hello["session_list_token"],
+	}, hello["client_id"].(string), http.StatusOK)
+	gateway.wire.SessionChanged("s")
+	var read context.Context
+	select {
+	case read = <-source.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("list read did not start")
+	}
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := gateway.Shutdown(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("shutdown returned with a pending list read: %v", err)
+	}
+	select {
+	case <-read.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not cancel the list read")
+	}
+	select {
+	case <-draining:
+		t.Error("services drained before list read exited")
+	case <-closed:
+		t.Error("services closed before list read exited")
+	default:
+	}
+	if err := gateway.db.WithConn(t.Context(), 0, func(q *sqlite.Queries) error {
+		var one int
+		return q.QueryRowContext(t.Context(), "SELECT 1").Scan(&one)
+	}); err != nil {
+		t.Errorf("SQLite unavailable during list read: %v", err)
+	}
+	if locks, err := lockInstance(core, gateway.sessionsPath); !errors.Is(err, ErrInstanceLocked) {
+		if locks != nil {
+			_ = locks.close()
+		}
+		t.Errorf("instance lock during list read: %v", err)
+	}
+	release()
+	join, cancelJoin := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelJoin()
+	if err := gateway.Shutdown(join); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("shutdown did not close services")
 	}
 }

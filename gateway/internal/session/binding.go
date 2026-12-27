@@ -365,7 +365,7 @@ func (st *state) confirmToolPublication() error {
 	if pending == nil {
 		return nil
 	}
-	if st.writing {
+	if st.writeDone != nil {
 		return ErrBusy
 	}
 	if err := pending.confirm(); err != nil {
@@ -398,7 +398,7 @@ func (st *state) commitBinding(meta storage.Metadata, next binding, changeTools 
 }
 
 func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
-	if st.writing {
+	if st.writeDone != nil {
 		return ErrBusy
 	}
 	m := st.managed

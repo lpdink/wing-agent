@@ -57,10 +57,26 @@ type Client struct {
 	wake       chan struct{}
 	closeCode  int
 	closeText  string
+	watcherKey string
+	detached   chan struct{}
 }
 
 func (c *Client) ID() string               { return c.id }
 func (c *Client) Context() context.Context { return c.ctx }
+
+// Detached closes after the tool host, peer reservation and list watch are released.
+func (c *Client) Detached() <-chan struct{} { return c.detached }
+
+// WatcherKey is private to this connection even if the public ID is reused.
+// Unsubscribe must skip owner lookup if the client has never subscribed.
+func (c *Client) WatcherKey(subscribe bool) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if subscribe && c.watcherKey == "" {
+		c.watcherKey = randomID()
+	}
+	return c.watcherKey
+}
 
 func (c *Client) ReceivesEvents() bool { return c.role != RoleToolRuntime }
 
@@ -240,9 +256,14 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	var detached <-chan struct{}
 	defer func() {
 		c.stop(websocket.CloseNormalClosure, "")
-		s.release(c)
+		if detached == nil {
+			s.release(c)
+		} else {
+			<-detached
+		}
 	}()
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -250,32 +271,28 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(HardFrameBytes)
 	defer interruptSocketWrite(conn, c.ctx.Done())()
-	var cleanup []func()
-	if c.declared && s.options.RemoteTools != nil {
+	c.detached = make(chan struct{})
+	host := c.declared && s.options.RemoteTools != nil
+	if host {
 		s.options.RemoteTools.Attach(c)
-		cleanup = append(cleanup, func() { s.options.RemoteTools.Detach(c) })
 	}
 	hello := ConnectResponse{Type: "connected", ClientID: c.id}
-	if c.role != RoleToolRuntime && s.list != nil {
+	watchList := c.ReceivesEvents() && s.list != nil
+	if watchList {
 		hello.SessionListWatch = 1
 		hello.SessionListToken = s.list.attach(c)
-		cleanup = append(cleanup, func() { s.list.detach(c) })
 	}
-	if s.options.Sessions != nil && c.ReceivesEvents() {
-		cleanup = append(cleanup, func() { s.options.Sessions.Disconnect(c) })
-	}
-	disconnected := make(chan struct{})
 	context.AfterFunc(c.ctx, func() {
-		defer close(disconnected)
+		defer close(c.detached)
+		if host {
+			s.options.RemoteTools.Detach(c)
+		}
 		s.release(c)
-		for _, release := range cleanup {
-			release()
+		if watchList {
+			s.list.detach(c)
 		}
 	})
-	defer func() {
-		c.cancel()
-		<-disconnected
-	}()
+	detached = c.Detached()
 	c.mu.Lock()
 	c.ready = true
 	c.mu.Unlock()

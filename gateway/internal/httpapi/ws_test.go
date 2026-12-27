@@ -100,7 +100,6 @@ func (s wireSessions) Subscribe(_ context.Context, c *Client, id string, replay 
 func (wireSessions) CheckMessageSession(context.Context, string) error { return nil }
 
 func (wireSessions) Unsubscribe(context.Context, *Client, string) {}
-func (wireSessions) Disconnect(*Client)                           {}
 
 func TestWebSocketSnapshotOrderAndChunking(t *testing.T) {
 	text := strings.Repeat("左🌙\\\"\n\u2028", 690000)
@@ -207,6 +206,26 @@ func TestPolicyBeforeRoutingAndUpgrade(t *testing.T) {
 			t.Fatalf("expected handshake rejection for %s, got err=%v response=%v", suffix, err, res)
 		}
 		res.Body.Close()
+	}
+}
+
+func TestWebSocketFailedUpgradeReleasesID(t *testing.T) {
+	s, server := testServer(t, Options{})
+	request := httptest.NewRequest(http.MethodGet, "/ws?client_id=reused", nil)
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Sec-WebSocket-Version", "13")
+	request.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	response := httptest.NewRecorder()
+	s.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError || !strings.Contains(response.Body.String(), "Internal Server Error") {
+		t.Fatalf("non-hijackable upgrade: %d %s", response.Code, response.Body)
+	}
+	socket := dial(t, server.URL+request.URL.String(), nil)
+	var hello ConnectResponse
+	readWS(t, socket, &hello)
+	if hello.Type != "connected" || hello.ClientID != "reused" {
+		t.Fatalf("handshake after failed upgrade: %+v", hello)
 	}
 }
 

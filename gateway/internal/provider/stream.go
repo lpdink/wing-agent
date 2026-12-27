@@ -81,6 +81,25 @@ func (a *Accumulator) Snapshot() Result {
 	if s == nil || s.attempt == 0 {
 		return Result{}
 	}
+	blocks, pending := s.snapshotFrame()
+	return Result{
+		Attempt: s.attempt, Blocks: blocks, Pending: pending, Final: s.final != nil,
+		Unfinished: len(s.pending), ToolAttempted: s.toolAttempted, Usage: cloneUsage(s.usage), StopReason: copyPointer(s.stopReason),
+		CacheSegments: cloneSegments(s.segments),
+	}
+}
+
+// SnapshotFrame returns independent copies of the blocks and pending tools from one cut of the active attempt.
+func (a *Accumulator) SnapshotFrame() ([]conversation.Block, []PendingTool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == nil || a.state.attempt == 0 {
+		return nil, nil
+	}
+	return a.state.snapshotFrame()
+}
+
+func (s *attemptState) snapshotFrame() ([]conversation.Block, []PendingTool) {
 	blocks := s.final
 	if blocks == nil {
 		if s.protocol == Anthropic {
@@ -89,18 +108,14 @@ func (a *Accumulator) Snapshot() Result {
 			blocks = openAIBlocks(s.thinking.String(), s.text.String(), s.tools)
 		}
 	}
-	result := Result{
-		Attempt: s.attempt, Blocks: cloneBlocks(blocks), Final: s.final != nil,
-		Unfinished: len(s.pending), ToolAttempted: s.toolAttempted, Usage: cloneUsage(s.usage), StopReason: copyPointer(s.stopReason),
-		CacheSegments: cloneSegments(s.segments),
-	}
+	var pending []PendingTool
 	for _, index := range slices.Sorted(maps.Keys(s.pending)) {
 		call := s.pending[index]
 		if call.id != "" {
-			result.Pending = append(result.Pending, PendingTool{ID: call.id, Name: call.name, ArgsFragment: call.args.String()})
+			pending = append(pending, PendingTool{ID: call.id, Name: call.name, ArgsFragment: call.args.String()})
 		}
 	}
-	return result
+	return cloneBlocks(blocks), pending
 }
 
 func (s *attemptState) tick() {

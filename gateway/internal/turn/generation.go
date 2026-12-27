@@ -195,18 +195,17 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 			observed = true
 			attribution = r.observeCache(ctx, active.SessionID(), "main", binding, frame.Usage, frame.CacheSegments)
 		}
-		snapshot := call.Accumulator.Snapshot()
+		blocks, pending := call.Accumulator.SnapshotFrame()
 		if frame.Blocks != nil {
-			snapshot.Blocks = frame.Blocks
+			blocks = frame.Blocks
 		}
-		update := StreamUpdate{Blocks: snapshot.Blocks, Pending: snapshot.Pending, Events: frameEvents(frame, binding.Provider, elapsed, attribution)}
+		update := StreamUpdate{Blocks: blocks, Pending: pending, Events: frameEvents(frame, binding.Provider, elapsed, attribution)}
 		emitErr = r.publishStream(ctx, active, update)
 		if emitErr != nil {
 			cancel()
 			return
 		}
-		accepted = snapshot
-		accepted.Attempt = frame.Attempt
+		accepted = provider.Result{Attempt: frame.Attempt, Blocks: blocks, Pending: pending}
 		if frame.Blocks != nil {
 			finalAttempt = frame.Attempt
 		}

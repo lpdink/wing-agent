@@ -104,11 +104,10 @@ type CompactDecision struct {
 // is still in flight. A nil limits pointer means compaction is disabled.
 func (chain *Chain) DecideCompaction(limits *CompactLimits, pending *PendingCompact, running bool, next *Message) CompactDecision {
 	var decision CompactDecision
-	window := chain.Window()
 	if pending != nil {
 		_, applied := chain.Find(pending.NodeID())
-		if !applied && pendingEnd(window, *pending) >= 0 {
-			decision.ApplyPending = limits != nil && chain.contextStats(window, next).Tokens >= limits.WindowTokens
+		if !applied && chain.pendingEnd(*pending) >= 0 {
+			decision.ApplyPending = limits != nil && chain.contextStats(next).Tokens >= limits.WindowTokens
 			return decision
 		}
 		decision.DiscardPending = true
@@ -117,31 +116,44 @@ func (chain *Chain) DecideCompaction(limits *CompactLimits, pending *PendingComp
 	if limits == nil || running || next != nil {
 		return decision
 	}
-	stats := chain.contextStats(window, nil)
+	stats := chain.ContextStats()
 	if stats.Tokens < limits.WindowTokens-limits.KeepRecentTokens {
 		return decision
 	}
-	cut := len(window)
+	cut := stats.MessageCount
 	if stats.Anchor != nil {
 		cut = stats.Anchor.MessageIndex
-	} else if cut > 0 && window[cut-1].Role == RoleUser {
-		cut--
+	} else {
+		for _, node := range slices.Backward(chain.active) {
+			if node.Message != nil {
+				if node.Message.Role == RoleUser {
+					cut--
+				}
+				break
+			}
+		}
 	}
 	if cut > 0 {
-		decision.Start = &CompactWork{interval: window[:cut]}
+		decision.Start = &CompactWork{interval: chain.Window()[:cut]}
 	}
 	return decision
 }
 
-func pendingEnd(window []Message, pending PendingCompact) int {
-	start, end := -1, -1
-	for i, message := range window {
+// pendingEnd returns the end position in the message window.
+func (chain *Chain) pendingEnd(pending PendingCompact) int {
+	start, end, index := -1, -1, 0
+	for _, node := range chain.active {
+		message := node.Message
+		if message == nil {
+			continue
+		}
 		if message.UUID == pending.StartUUID {
-			start = i
+			start = index
 		}
 		if message.UUID == pending.EndUUID {
-			end = i
+			end = index
 		}
+		index++
 	}
 	if start < 0 || start > end {
 		return -1
@@ -254,11 +266,11 @@ func (chain *Chain) PlanManualCommit(work CompactWork, content, newUUID, timesta
 }
 
 func (chain *Chain) PlanPendingCompact(pending PendingCompact, next *Message, newID func() string, timestamp string) (HistoryPlan, error) {
-	window := chain.Window()
-	end := pendingEnd(window, pending)
+	end := chain.pendingEnd(pending)
 	if end < 0 {
 		return HistoryPlan{}, ErrCompactionAborted
 	}
+	window := chain.Window()
 	root := Message{UUID: pending.NodeID(), Role: RoleUser, Sender: SenderCompaction, Timestamp: timestamp, Content: &pending.CompactContent, UnzipLastUUID: pending.EndUUID}
 	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &root}}, tip: root.UUID, replace: true}
 	tail := window[end+1:]

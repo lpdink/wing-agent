@@ -71,13 +71,11 @@ type Snapshot struct {
 	Questions        []Question
 	Status           string
 	TurnStartedAt    *time.Time
-	SubscriberCount  int
 	Metadata         storage.Metadata
 	Execution        Execution
 	Replay           []conversation.ReplayMessage
 	Events           []conversation.RawRecord
 	Stats            conversation.ContextStats
-	Targets          []conversation.BranchTarget
 	Backend          string
 	Skills           []string
 	SkillsInfo       string
@@ -138,7 +136,6 @@ type state struct {
 	toolTimings              map[string]ToolTiming
 	interrupted              [][]string
 	startedAt                *time.Time
-	writing                  bool
 	closing                  bool
 }
 
@@ -408,7 +405,7 @@ func (st *state) stagePublication(events []Event) []Event {
 	st.lastActive = time.Now()
 	prepared := make([]Event, 0, len(events))
 	for _, event := range events {
-		if st.writing && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
+		if st.writeDone != nil && (len(st.deferred) != 0 || conversation.EventPersists(event.Type)) {
 			st.deferred = append(st.deferred, event)
 			continue
 		}
@@ -426,6 +423,10 @@ func (st *state) publishPrepared(events ...Event) {
 		visible := events[:0]
 		for _, event := range events {
 			event.WillRunAgain = st.willRunAgain()
+			// Only reuse the stamped live result after persistence has checked event.wire.
+			if event.Type == "tool_call_result" && !conversation.EventPersists(event.Type) {
+				event.wire = event.Wire()
+			}
 			// An unknown receipt releases the client without recording a turn
 			// outcome in metadata, turn metrics or wake dispatch.
 			if !reportsUnknownPublication(event) {
@@ -480,7 +481,7 @@ func (st *state) snapshot(id string) Snapshot {
 		ID: id, Messages: st.chain.Window(), Pending: st.inbox.pending(),
 		Uncommitted:      slices.Clone(st.uncommitted),
 		UncommittedTools: slices.Concat([]PendingTool{}, st.uncommittedTools), ToolTimings: emptyTimings(st.toolTimings), Questions: questions, Status: st.status(),
-		TurnStartedAt: st.startedAt, SubscriberCount: len(st.watchers),
+		TurnStartedAt: st.startedAt,
 	}
 	if st.managed != nil {
 		pending := make(map[string]bool, len(st.questions))
@@ -496,7 +497,6 @@ func (st *state) snapshot(id string) Snapshot {
 		}
 		snapshot.Execution = st.managed.binding.execution(st.managed)
 		snapshot.Stats = st.chain.ContextStats()
-		snapshot.Targets = st.chain.BranchTargets()
 		snapshot.Backend = st.managed.store.Name()
 		snapshot.SkillsInfo = st.managed.binding.skillsInfo()
 		snapshot.Skills = make([]string, 0)
@@ -611,11 +611,15 @@ func (s *Session) waitTurnInterrupt(ctx context.Context, settled <-chan struct{}
 	}
 }
 
-// Close waits for outstanding work to settle and stops the owner.
+// Close stops the owner and waits for outstanding work to settle.
 func (s *Session) Close(ctx context.Context) error {
 	s.stop()
+	return waitClosed(ctx, s.done)
+}
+
+func waitClosed(ctx context.Context, done <-chan struct{}) error {
 	select {
-	case <-s.done:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

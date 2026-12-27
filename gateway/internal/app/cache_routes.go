@@ -29,7 +29,7 @@ func cacheObserver(ledger *cacheledger.Ledger) func(context.Context, turn.CacheC
 }
 
 func registerCacheRoutes(router *httpapi.Router, ledger *cacheledger.Ledger, resolve func(context.Context, string) (string, error)) {
-	router.RegisterApplication(httpapi.ApplicationRoutes{SessionCache: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	router.HandleFunc(http.MethodGet, "/api/session/cache", func(w http.ResponseWriter, r *http.Request) {
 		query := httpapi.ParseQuery(r.URL.RawQuery)
 		var requested string
 		var problems []string
@@ -55,5 +55,5 @@ func registerCacheRoutes(router *httpapi.Router, ledger *cacheledger.Ledger, res
 			canonical = ""
 		}
 		httpapi.WriteJSON(w, http.StatusOK, ledger.Report(r.Context(), canonical, requested, limit))
-	})})
+	})
 }

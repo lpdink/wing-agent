@@ -187,7 +187,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, Data: map[string]any{
 		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": st.managed.binding.model.Name,
 	}})
-	st.publish(Event{Type: "context_stats", SessionID: st.managed.id, Data: st.snapshot(st.managed.id)})
+	st.publish(Event{Type: "context_stats", SessionID: st.managed.id, Data: st.contextStatsFields()})
 	return compactOutcome{result: result}
 }
 

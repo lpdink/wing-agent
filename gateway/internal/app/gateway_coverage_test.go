@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/turn"
@@ -27,6 +26,7 @@ import (
 type coverageFields = map[string]any
 
 type coverageGateway struct {
+	app            *App
 	base, sessions string
 	client         *http.Client
 }
@@ -55,7 +55,7 @@ func startCoverageGatewayWithWindow(t *testing.T, upstream string, protocol prov
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := coverageGateway{base: serveForTest(t, gateway), sessions: sessions, client: &http.Client{Timeout: 25 * time.Second}}
+	h := coverageGateway{app: gateway, base: serveForTest(t, gateway), sessions: sessions, client: &http.Client{Timeout: 25 * time.Second}}
 	if reply := h.json(t, http.MethodGet, "/api/health", nil, "", http.StatusOK); reply["setup_mode"] == true {
 		t.Fatalf("gateway in setup mode: %+v", reply)
 	}
@@ -240,7 +240,7 @@ func coverageSessionServices(configure func(Dependencies, *session.Options)) fun
 		opts := session.Options{File: deps.Storage, Config: deps.Config, Tools: deps.Tools, Logger: deps.Logger, Run: runner.Run}
 		configure(deps, &opts)
 		service := session.NewService(ctx, opts)
-		adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config, keys: make(map[*httpapi.Client]string)}
+		adapter := &sessionTransport{ctx: ctx, service: service, config: deps.Config}
 		return Services{Sessions: adapter, SessionFiles: adapter, Register: adapter.register, Close: service.Close}
 	}
 }

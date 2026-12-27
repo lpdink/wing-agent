@@ -80,7 +80,7 @@ func (s *Service) reserveSession(ctx context.Context, id string) (*sessionReserv
 func (s *Service) reserveKey(ctx context.Context, key string) (*sessionReservation, error) {
 	for {
 		s.mu.Lock()
-		if s.closing {
+		if s.isClosing() {
 			s.mu.Unlock()
 			return nil, ErrClosed
 		}
@@ -167,7 +167,7 @@ func (r *sessionReservation) publish(id string, store Backend, log storage.Messa
 	s := r.service
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing {
+	if s.isClosing() {
 		return nil, ErrClosed
 	}
 	if reservationKey(id) != r.key || s.reservations[r.key] != r.done {

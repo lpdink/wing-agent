@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -36,9 +37,31 @@ func (t *sshTunnel) close() error {
 	return errors.Join(t.master.terminate(), os.RemoveAll(t.directory))
 }
 
+type sshStderr struct {
+	mu      sync.Mutex
+	buffer  bytes.Buffer
+	discard bool
+}
+
+func (s *sshStderr) Write(data []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.discard {
+		return len(data), nil
+	}
+	return s.buffer.Write(data)
+}
+
+func (s *sshStderr) stopCapture() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.discard = true
+	s.buffer = bytes.Buffer{}
+}
+
 type sshProcess struct {
 	command *exec.Cmd
-	stderr  bytes.Buffer
+	stderr  sshStderr
 	done    chan struct{}
 	err     error
 }
@@ -86,7 +109,8 @@ func signalGroup(pid int, signal syscall.Signal) error {
 }
 
 func (p *sshProcess) diagnostic(fallback string) error {
-	detail := strings.TrimSpace(p.stderr.String())
+	// Callers wait for done before reading the captured stderr.
+	detail := strings.TrimSpace(p.stderr.buffer.String())
 	if detail == "" {
 		detail = fallback
 	}
@@ -183,5 +207,6 @@ func openSSH(ctx context.Context, host hostSpec, timeout time.Duration) (_ tunne
 	if err != nil {
 		return nil, err
 	}
+	t.master.stderr.stopCapture()
 	return t, nil
 }

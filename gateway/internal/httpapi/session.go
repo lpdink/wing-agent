@@ -15,7 +15,7 @@ import (
 // Sessions is the message and event subscription surface. For WS messages
 // Client is set, and HTTP messages can hydrate a cold session before admission.
 // Subscribe must enqueue replay and initialization as one batch at the same
-// commit point as live fanout. Disconnect removes subscriptions by handle.
+// commit point as live fanout. Subscriptions end with the client context.
 type Sessions interface {
 	Post(context.Context, Message) error
 	// CheckMessageSession reports lookup errors before an HTTP send is rejected
@@ -23,7 +23,6 @@ type Sessions interface {
 	CheckMessageSession(context.Context, string) error
 	Subscribe(context.Context, *Client, string, bool, []string) error
 	Unsubscribe(context.Context, *Client, string)
-	Disconnect(*Client)
 }
 
 type MediaRef struct {

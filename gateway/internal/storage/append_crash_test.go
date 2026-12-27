@@ -81,7 +81,7 @@ func TestFileAppendCrashRecovery(t *testing.T) {
 				if listed != tc.committed {
 					t.Fatalf("first history listed=%v", listed)
 				}
-				rows, err := fresh.ListSummaries()
+				rows, err := fresh.ReadSummaries(t.Context(), nil)
 				must(t, err)
 				if (len(rows) > 0) != tc.committed {
 					t.Fatalf("first history summaries=%+v", rows)
@@ -264,7 +264,7 @@ func TestLiveSummaryRespectsFirstAppendBoundaryWithDoubleSlash(t *testing.T) {
 	if rows := readRecords(t, log); len(rows) != 0 {
 		t.Fatalf("direct history leaked first append: %v", rows)
 	}
-	rows, err := store.ListSummaries()
+	rows, err := store.ReadSummaries(t.Context(), nil)
 	must(t, err)
 	if len(rows) != 0 {
 		t.Fatalf("summary leaked first append: %+v", rows)
@@ -284,7 +284,7 @@ func TestLiveSummaryRespectsFirstAppendBoundaryWithDoubleSlash(t *testing.T) {
 	if rows := readRecords(t, cold); !slices.Equal(rows, []string{recovered}) {
 		t.Fatalf("cold history=%v", rows)
 	}
-	rows, err = fresh.ListSummaries()
+	rows, err = fresh.ReadSummaries(t.Context(), nil)
 	must(t, err)
 	if len(rows) != 1 || rows[0].FirstUserMessage == nil || *rows[0].FirstUserMessage != "retry committed title" {
 		t.Fatalf("cold first summary: %+v", rows)

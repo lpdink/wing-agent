@@ -276,7 +276,10 @@ func (s *Service) ArchiveIdle(ctx context.Context, idle time.Duration) ([]string
 	if idle <= 0 {
 		return nil, nil
 	}
-	summaries, err := s.options.File.ListSummaries()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	summaries, err := s.options.File.ReadSummaries(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +308,7 @@ func (s *Service) ArchiveIdle(ctx context.Context, idle time.Duration) ([]string
 			}
 		}
 	}
-	return archived, nil
+	return archived, ctx.Err()
 }
 
 func (s *Service) archiveIdleOne(ctx context.Context, id string, cutoff time.Time) (bool, error) {

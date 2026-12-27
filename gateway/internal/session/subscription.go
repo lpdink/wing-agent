@@ -36,6 +36,10 @@ func (f kindFilter) wrap(send Send) Send {
 		return send
 	}
 	return func(events ...Event) bool {
+		if len(events) == 1 {
+			_, ok := f[events[0].Type]
+			return !ok || send(events...)
+		}
 		var matching []Event
 		for _, event := range events {
 			if _, ok := f[event.Type]; ok {

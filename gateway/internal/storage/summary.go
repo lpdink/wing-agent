@@ -174,27 +174,6 @@ func valueMetadata(meta *Metadata) Metadata {
 	return *meta
 }
 
-func (s *FileStore) ListSummaries() ([]Summary, error) {
-	return s.ReadSummaries(context.Background(), nil)
-}
-
-// ReadSummariesForIDs matches the stored spelling of each requested ID.
-func (s *FileStore) ReadSummariesForIDs(ids []string) ([]Summary, error) {
-	if len(ids) == 0 {
-		return []Summary{}, nil
-	}
-	return s.ReadSummaries(context.Background(), ids)
-}
-
-// ReadSummary looks up the session by its exact directory spelling.
-func (s *FileStore) ReadSummary(id string) (*Summary, error) {
-	rows, err := s.ReadSummaries(context.Background(), []string{id})
-	if len(rows) == 0 || err != nil {
-		return nil, err
-	}
-	return &rows[0], nil
-}
-
 // ReadSummaries reads all sessions for a nil selection, or only the exact
 // directory keys in a non-nil selection. Unavailable entries are skipped.
 func (s *FileStore) ReadSummaries(ctx context.Context, ids []string) ([]Summary, error) {

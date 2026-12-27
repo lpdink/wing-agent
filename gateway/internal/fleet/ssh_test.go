@@ -11,12 +11,11 @@ import (
 	"time"
 )
 
-func installSSHScript(t *testing.T, script string) string {
+func installSSHScript(t testing.TB, script string) string {
 	t.Helper()
 	root := t.TempDir()
 	command := filepath.Join(root, "ssh")
-	writeTestFile(t, command, "#!/bin/sh\n"+script)
-	if err := os.Chmod(command, 0o700); err != nil {
+	if err := os.WriteFile(command, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -94,6 +93,98 @@ func TestSSHReportsEarlyExitDiagnostics(t *testing.T) {
 	if _, err := openSSH(t.Context(), hostSpec{alias: "dev", port: 4321}, time.Second); err == nil || err.Error() != "Permission denied" {
 		t.Fatalf("missing SSH diagnostics: %v", err)
 	}
+}
+
+func TestSSHReportsLostControlDiagnostics(t *testing.T) {
+	installSSHScript(t, `
+if [ "$1" = -N ]; then
+    : > "$5"
+    exec sleep 10
+fi
+rm "$4" || exit 200
+printf 'Broken pipe\n' >&2
+exit 255
+`)
+	if _, err := openSSH(t.Context(), hostSpec{alias: "dev", port: 4321}, time.Second); err == nil || err.Error() != "Broken pipe" {
+		t.Fatalf("missing forward diagnostics: %v", err)
+	}
+}
+
+const noisySSHScript = `
+if [ "$1" != -N ]; then exit 0; fi
+emit() { dd if=/dev/zero bs=65536 count="$1" 3>&2 2>/dev/null >&3 3>&-; }
+emit 16 || exit 200
+: > "$5" || exit 201
+IFS= read -r ready < "$FLEET_SSH_STDERR_GATE" || exit 202
+for round in 1 2 3 4; do
+    emit 64 || exit 203
+done
+`
+
+func noisySSHGate(t testing.TB) *os.File {
+	t.Helper()
+	status := installSSHScript(t, noisySSHScript)
+	path := filepath.Join(filepath.Dir(status), "stderr-gate")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gate.Close() })
+	t.Setenv("FLEET_SSH_STDERR_GATE", path)
+	return gate
+}
+
+func runNoisySSH(t testing.TB, gate *os.File) (atHandoff, afterDrain int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	link, err := openSSH(ctx, hostSpec{alias: "dev", port: 4321}, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := link.close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	master := link.(*sshTunnel).master
+	master.stderr.mu.Lock()
+	atHandoff = master.stderr.buffer.Cap()
+	master.stderr.mu.Unlock()
+	if _, err := gate.WriteString("connected\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-link.done():
+		if master.err != nil {
+			t.Fatalf("noisy SSH exited before writing all stderr: %v", master.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("noisy SSH did not finish writing stderr")
+	}
+	return atHandoff, master.stderr.buffer.Cap()
+}
+
+func TestSSHDrainsStderrAfterHandoff(t *testing.T) {
+	atHandoff, afterDrain := runNoisySSH(t, noisySSHGate(t))
+	if atHandoff != 0 || afterDrain != 0 {
+		t.Fatalf("SSH retained stderr capacity: %d bytes at handoff, %d after drain", atHandoff, afterDrain)
+	}
+}
+
+func BenchmarkSSHStderrAfterHandoff(b *testing.B) {
+	gate := noisySSHGate(b)
+	b.ReportAllocs()
+	b.SetBytes(17 << 20)
+	var retained int
+	for b.Loop() {
+		_, afterDrain := runNoisySSH(b, gate)
+		retained += afterDrain
+	}
+	b.ReportMetric(float64(retained)/float64(b.N), "retained-B/op")
 }
 
 func TestSSHReapsProcessThatIgnoresTERM(t *testing.T) {

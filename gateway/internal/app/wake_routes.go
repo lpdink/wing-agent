@@ -125,9 +125,9 @@ func (s wakeRoutes) observe(event session.Event, logger *slog.Logger) {
 }
 
 func (s wakeRoutes) register(router *httpapi.Router) {
-	router.RegisterApplication(httpapi.ApplicationRoutes{
-		WakeCreate: http.HandlerFunc(s.create), WakeList: http.HandlerFunc(s.list), WakeCancel: http.HandlerFunc(s.cancel),
-	})
+	router.HandleFunc(http.MethodPost, "/api/wake/create", s.create)
+	router.HandleFunc(http.MethodGet, "/api/wake/list", s.list)
+	router.HandleFunc(http.MethodPost, "/api/wake/cancel", s.cancel)
 }
 
 func (s wakeRoutes) create(w http.ResponseWriter, r *http.Request) {

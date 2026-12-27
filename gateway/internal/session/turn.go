@@ -42,17 +42,21 @@ func (t *Turn) History(ctx context.Context) ([]conversation.Message, error) {
 // interrupted turn may report its settled partial commit with WithoutCancel.
 func (t *Turn) ReportContextStats(ctx context.Context) error {
 	return t.update(ctx, func(st *state) error {
-		stats := st.chain.ContextStats()
-		window := int64(0)
-		if st.managed != nil && st.managed.binding.limits != nil {
-			window = st.managed.binding.limits.WindowTokens
-		}
-		st.publish(t.event("context_stats", map[string]any{
-			"message_count": stats.MessageCount, "total_tokens": stats.Tokens,
-			"context_window_tokens": window, "system_prompt_parts": []string{},
-		}))
+		st.publish(t.event("context_stats", st.contextStatsFields()))
 		return nil
 	})
+}
+
+func (st *state) contextStatsFields() map[string]any {
+	stats := st.chain.ContextStats()
+	window := int64(0)
+	if st.managed != nil && st.managed.binding.limits != nil {
+		window = st.managed.binding.limits.WindowTokens
+	}
+	return map[string]any{
+		"message_count": stats.MessageCount, "total_tokens": stats.Tokens,
+		"context_window_tokens": window, "system_prompt_parts": []string{},
+	}
 }
 
 // CommitInput commits the input reserved when the turn began.
@@ -67,8 +71,15 @@ func (t *Turn) Steer(ctx context.Context) (bool, error) {
 		if st.active != t {
 			return nil, ErrStaleTurn
 		}
-		if len(st.inbox.preparing) != 0 || st.writing {
+		if len(st.inbox.preparing) != 0 || st.writeDone != nil {
 			return nil, errCommitInFlight
+		}
+		// An interrupted turn stays active while new inputs queue for its successor.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := t.context.Err(); err != nil {
+			return nil, err
 		}
 		return st.inbox.beginBatch(), nil
 	})
@@ -139,7 +150,7 @@ func (t *Turn) append(
 	var plan conversation.HistoryPlan
 	var pending *conversation.PendingCompact
 	err := t.update(ctx, func(st *state) error {
-		if st.writing {
+		if st.writeDone != nil {
 			return errCommitInFlight
 		}
 		if err := ctx.Err(); err != nil {
@@ -176,7 +187,6 @@ func (t *Turn) append(
 				messages[index] = *node.Message
 			}
 		}
-		st.writing = true
 		st.writeDone = make(chan struct{})
 		return nil
 	})
@@ -194,7 +204,6 @@ func (t *Turn) append(
 		appendErr = t.session.journal.Append(settlement, messages)
 	}
 	return t.update(settlement, func(st *state) error {
-		st.writing = false
 		close(st.writeDone)
 		st.writeDone = nil
 		if appendErr == nil {
