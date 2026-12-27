@@ -97,6 +97,11 @@ struct QueuedTool {
     is_final: bool,
 }
 
+enum DegradeReason {
+    Budget,
+    ReusedToolId,
+}
+
 impl Deferred {
     fn fits(&self, bytes: usize, new_id: bool, queued: bool) -> bool {
         bytes <= MAX_DEFERRED_BYTES - self.bytes
@@ -206,7 +211,7 @@ impl OpenMessage {
                 deferred.push_prose(kind, fragment);
                 return;
             }
-            self.degrade(events);
+            self.degrade(DegradeReason::Budget, events);
         }
         if !matches!(self.open_block.as_ref().map(|b| &b.kind),
             Some(BlockKind::Prose(current)) if *current == kind)
@@ -240,14 +245,16 @@ impl OpenMessage {
 
         let blocked = !self.can_switch();
         let deferred = self.deferred.as_mut().unwrap();
-        match deferred.tools.get(id) {
+        let reason = match deferred.tools.get(id) {
+            // 已收口调用可能还有 JSON 尾部空白，无需重新开块。
             Some(None) if fragment.bytes().all(json_whitespace) => return,
             Some(Some(tool)) if tool.is_final && fragment.is_empty() && is_final => return,
-            Some(None) => {}
-            Some(Some(tool)) => {
-                if (!tool.is_final || fragment.bytes().all(json_whitespace))
-                    && deferred.fits(fragment.len(), false, true)
-                {
+            Some(None) => DegradeReason::ReusedToolId,
+            Some(Some(tool)) if tool.is_final && !fragment.bytes().all(json_whitespace) => {
+                DegradeReason::ReusedToolId
+            }
+            Some(Some(_)) => {
+                if deferred.fits(fragment.len(), false, true) {
                     let tool = deferred.tools.get_mut(id).unwrap().as_mut().unwrap();
                     tool.fragments.push(fragment.to_owned());
                     tool.is_final |= is_final;
@@ -256,6 +263,7 @@ impl OpenMessage {
                     deferred.prose_run = false;
                     return;
                 }
+                DegradeReason::Budget
             }
             None => {
                 // 只有排队时才保留工具名和参数。ID 由表和块共享同一份字符串。
@@ -291,9 +299,10 @@ impl OpenMessage {
                     }
                     return;
                 }
+                DegradeReason::Budget
             }
-        }
-        self.degrade(events);
+        };
+        self.degrade(reason, events);
         self.direct_tool(id, name, fragment, is_final, events);
     }
 
@@ -363,10 +372,15 @@ impl OpenMessage {
         }
     }
 
-    fn degrade(&mut self, events: &mut Vec<Value>) {
+    fn degrade(&mut self, reason: DegradeReason, events: &mut Vec<Value>) {
+        let detail = match reason {
+            DegradeReason::Budget => "preview buffer limit exceeded",
+            DegradeReason::ReusedToolId => "additional arguments after the tool call ended",
+        };
         let _ = writeln!(
             std::io::stderr().lock(),
-            "warning: stream-json preview may be split (buffer limit or repeated tool call ID); use the final snapshot"
+            "warning: stream-json preview may be split for {} ({detail}); use the final snapshot",
+            self.id
         );
         self.drain(true, events);
         self.deferred = None;

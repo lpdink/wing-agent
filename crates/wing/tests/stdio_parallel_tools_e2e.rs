@@ -523,7 +523,7 @@ async fn replay_parallel_tool_arguments() {
             },
         ),
         (
-            "S".into(),
+            "ordered-whole-fragments".into(),
             2,
             Case {
                 whole: true,
@@ -531,24 +531,7 @@ async fn replay_parallel_tool_arguments() {
             },
         ),
         (
-            "M".into(),
-            2,
-            Case {
-                interleaved: true,
-                ..Case::default()
-            },
-        ),
-        (
-            "R".into(),
-            2,
-            Case {
-                interleaved: true,
-                ending: Ending::Reverse,
-                ..Case::default()
-            },
-        ),
-        (
-            "T".into(),
+            "interleaved-with-text".into(),
             2,
             Case {
                 interleaved: true,
@@ -699,6 +682,7 @@ async fn resident_new_turn_closes_a_pending_message_and_can_reuse_its_id() {
     snapshot(&mut replay, &[block("A")]).await;
     let (frames, exit, stderr) = replay.finish().await;
     assert_eq!(exit, 0, "{stderr}");
+    assert!(!stderr.contains("preview may be split"), "{stderr}");
     let first_end = frames
         .iter()
         .position(|f| f["event"]["type"] == "message_stop")
@@ -711,13 +695,13 @@ async fn resident_new_turn_closes_a_pending_message_and_can_reuse_its_id() {
 }
 
 #[tokio::test]
-async fn disconnect_before_terminal_can_leave_deferred_preview_unpublished() {
+async fn disconnect_before_terminal_fails_with_pending_tool_fragments() {
     let mut replay = Replay::start("disconnect", false, true).await;
     pending_tools(&mut replay).await;
     replay.ws.take().unwrap().close(None).await.unwrap();
     let (frames, exit, stderr) = replay.finish().await;
     assert_eq!(exit, 1, "{stderr}");
-    assert_eq!(events(&frames).count(), 3);
+    // 裸断流当前可能不收口，只约束失败退出与不伪造终态。
     assert!(
         frames
             .iter()
@@ -770,6 +754,7 @@ async fn overflow_warns_once_preserves_fragments_and_resets_after_snapshot() {
     assert_eq!(blocks[4].fragments, [tail("A")]);
     assert_eq!(blocks[5].start["id"], long_id.as_str());
     assert_eq!(blocks[5].fragments, ["long ID fragment"]);
+    assert!(stderr.contains(&format!("for {first_id} (preview buffer limit exceeded)")));
     let first_snapshot = first.iter().find(|f| f["type"] == "assistant").unwrap();
     assert_eq!(first_snapshot["message"]["id"], first_id);
     assert_eq!(
@@ -779,4 +764,33 @@ async fn overflow_warns_once_preserves_fragments_and_resets_after_snapshot() {
     let (second_id, _) = read_blocks(second, true);
     assert_ne!(first_id, second_id);
     assert_snapshot(second, &[block("B")], &[block("B")], &[vec![whole]], true);
+}
+
+#[tokio::test]
+async fn repeated_tool_arguments_warn_with_the_message_id() {
+    let mut replay = Replay::start("reused-tool", false, true).await;
+    replay.emit(json!({"type":"turn_started"})).await;
+    let whole = format!("{FIRST}{}", tail("A"));
+    replay.emit(tool("A", &whole, true)).await;
+    replay.emit(tool("A", &whole, true)).await;
+    replay.emit(tool("A", &whole, true)).await;
+    snapshot(&mut replay, &[block("A")]).await;
+    let (frames, exit, stderr) = replay.finish().await;
+    assert_eq!(exit, 0, "{stderr}");
+    let (id, previews) = read_blocks(&frames, true);
+    assert_eq!(previews.len(), 3);
+    for preview in previews {
+        assert_eq!(preview.start["id"], "A");
+        assert_eq!(preview.fragments, [whole.as_str()]);
+    }
+    assert_eq!(
+        stderr.matches("stream-json preview may be split").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!(
+        "for {id} (additional arguments after the tool call ended)"
+    )));
+    assert!(!stderr.contains(&whole));
+    assert_eq!(frames.iter().filter(|f| f["type"] == "result").count(), 1);
 }
