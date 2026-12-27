@@ -4,6 +4,7 @@ pub mod command;
 pub mod selection;
 
 use crate::shared::session_tree::Subs;
+use command::AgentDirectoryState;
 use command::CandidateCache;
 use command::PopupAction;
 use command::SessionQuery;
@@ -167,6 +168,10 @@ impl ActivePopup {
             return None;
         }
 
+        if cmd == "/agents" {
+            return self.update_agents(args, cache);
+        }
+
         // Check if we're in sub-command mode for HTTP-fetched candidates.
         if let Some(action) = candidate_request_for(cmd) {
             // Check if candidates are cached.
@@ -230,6 +235,52 @@ impl ActivePopup {
             state: SelectionState::new(count),
         };
         None
+    }
+
+    fn update_agents(&mut self, args: &str, cache: &CandidateCache) -> Option<PopupAction> {
+        let fetch = !self.is_agents_panel()
+            && cache.agents.is_empty()
+            && !matches!(
+                cache.agent_directory,
+                AgentDirectoryState::Loading | AgentDirectoryState::Offline
+            );
+        let rows = filter_candidates(&cache.agents, args);
+        let header = if cache.agents.is_empty() {
+            let status = if fetch {
+                "Loading agent templates…"
+            } else {
+                match cache.agent_directory {
+                    AgentDirectoryState::Idle => {
+                        "Agent templates not loaded. Esc, then Enter to retry."
+                    }
+                    AgentDirectoryState::Loading => "Loading agent templates…",
+                    AgentDirectoryState::Empty => {
+                        "No agent templates available. Esc, then Enter to retry."
+                    }
+                    AgentDirectoryState::Failed(reason) => reason,
+                    AgentDirectoryState::Offline => "Agent templates unavailable offline.",
+                }
+            };
+            LevelHeader::status(status)
+        } else if rows.is_empty() {
+            LevelHeader::status("No matching agent templates")
+        } else {
+            LevelHeader::default()
+        };
+        let mut state = SelectionState::new(rows.len());
+        select_exact_match(&rows, args, &mut state);
+        *self = Self::SubCommand {
+            command: "/agents".into(),
+            filter: args.into(),
+            rows,
+            state,
+            header,
+        };
+        fetch.then_some(PopupAction::FetchAgents)
+    }
+
+    pub fn is_agents_panel(&self) -> bool {
+        matches!(self, Self::SubCommand { command, .. } if command == "/agents")
     }
 
     /// Get the popup height (0 if no popup).

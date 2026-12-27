@@ -1,5 +1,6 @@
 //! Drive composer and session actions through the production intent dispatcher.
 
+mod agents;
 use crossterm::event::KeyCode;
 use serde_json::{Value, json};
 

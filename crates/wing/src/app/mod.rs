@@ -779,7 +779,8 @@ impl App {
 
     /// Update the gateway connection state.
     pub fn set_connected(&mut self, connected: bool) {
-        if self.connected != connected {
+        let changed = self.connected != connected;
+        if changed {
             self.session_sidebar.connection_changed(connected);
         }
         if !connected {
@@ -788,6 +789,9 @@ impl App {
         }
         self.connected = connected;
         self.status.connected = connected;
+        if changed {
+            self.agent_directory_connection_changed(connected);
+        }
     }
 
     /// Draw the UI.

@@ -315,17 +315,22 @@ pub async fn execute_intent(
             );
         }
         AppIntent::FetchAgents => {
-            if let Some(t) = transport.as_ref() {
+            if let Some(t) = transport.as_ref()
+                && app.begin_agent_directory_fetch()
+            {
                 let client_id = t.client_id.clone();
-                spawn_fetch(
-                    Some(t),
+                spawn_fetch_result(
+                    t.http.clone(),
                     String::new(),
                     fetch_tx,
-                    "get agents",
                     |http| async move { http.get_agents().await },
-                    move |response| FetchPayload::Directory {
-                        client_id,
-                        directory: GatewayDirectory::Agents(response),
+                    move |result| {
+                        Some(FetchPayload::Directory {
+                            client_id,
+                            directory: GatewayDirectory::Agents(result.inspect_err(|error| {
+                                tracing::warn!(%error, "get agents failed");
+                            })),
+                        })
                     },
                 );
             }

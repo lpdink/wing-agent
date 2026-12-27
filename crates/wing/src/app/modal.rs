@@ -430,8 +430,25 @@ impl App {
     }
 
     /// Handle a terminal key event.
-    pub(super) fn handle_key(&mut self, key: crossterm::event::KeyEvent) {
-        match self.route_key(&key) {
+    pub(super) fn handle_key(&mut self, mut key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let route = self.route_key(&key);
+        if matches!(route, KeyRoute::PopupNav | KeyRoute::PopupEmpty)
+            && self.popup.active.is_agents_panel()
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
+        {
+            if key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            {
+                self.reset_quit_counter();
+                self.handle_composer_key(key);
+                return;
+            }
+            key.code = KeyCode::Enter;
+        }
+        match route {
             // Modal owners keep the Ctrl+C counter untouched: the gesture only
             // counts while the app itself is receiving keys.
             KeyRoute::Quit => self.handle_quit_key(key),
@@ -472,6 +489,12 @@ impl App {
             }
             KeyRoute::PopupEmpty => {
                 self.reset_quit_counter();
+                if self.popup.active.is_agents_panel()
+                    && (key.code == KeyCode::Tab
+                        || (key.code == KeyCode::Enter && self.popup.cache.agents.is_empty()))
+                {
+                    return;
+                }
                 // 例外：must-select 命令保持 popup —— Enter 给显式"无匹配候选"反馈，绝不落到自由文本发送（参数必须
                 // 来自候选）。层视图的空层不是这个意思（没有参数可改，`←` 才是出口）：Enter 什么都不做。
                 if self.popup.active.is_must_select_empty() {
@@ -691,15 +714,21 @@ impl App {
     fn handle_composer_key(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        if self.pending_session_snapshot.is_some()
-            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
             && !key
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
-            && frontend_command(self.input.expand_and_get_text().trim()).is_none()
         {
-            self.show_snapshot_wait();
-            return;
+            if self.has_agents_input() {
+                self.update_popup_from_input();
+                return;
+            }
+            if self.pending_session_snapshot.is_some()
+                && frontend_command(self.input.expand_and_get_text().trim()).is_none()
+            {
+                self.show_snapshot_wait();
+                return;
+            }
         }
         // The *rendered* chrome, not the terminal width: the draft wraps at the
         // columns the card really has (the float and any squeeze included).
