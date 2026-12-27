@@ -44,13 +44,15 @@ func TestFailedResubscribeKeepsOriginalWatcherThroughPostRetry(t *testing.T) {
 		t.Fatalf("rejected replay: %v", err)
 	}
 	input := Input{RequestID: "retry", Content: "persist once"}
+	// The owner rejects the first Post before enqueueing. Only the retry can start a turn.
 	store.fail = true
 	if err := service.Post(ctx, id, input); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("failed post: %v", err)
 	}
 	nextEvent(t, ctx, watch, "delivered")
 	before, err := service.Get(ctx, id)
-	if err != nil || len(before.Pending)+len(before.Messages) != 0 || before.Metadata.SessionName != nil {
+	if err != nil || before.Status != "idle" || len(before.Pending)+len(before.Messages) != 0 ||
+		before.Metadata.SessionName != nil {
 		t.Fatalf("failed post became visible: %+v, %v", before, err)
 	}
 	store.fail = false

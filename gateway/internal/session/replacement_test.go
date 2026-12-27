@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,11 +15,26 @@ import (
 
 func TestTemplateReplacementSettlesWaiterAndDropsOnlyQueuedInput(t *testing.T) {
 	ctx := testContext(t)
+	queued := Input{RequestID: "queued", Content: "retry me"}
 	finish := make(chan struct{})
 	prior := make(chan *Turn, 1)
 	service, _, _ := fileService(t, ctx, Options{Run: func(run context.Context, turn *Turn) Result {
-		if err := turn.CommitInput(run); err != nil || turn.RequestID != "first" {
+		if err := turn.CommitInput(run); err != nil {
 			return Result{Err: err}
+		}
+		want := "first"
+		select {
+		case <-finish:
+			want = queued.RequestID
+		default:
+		}
+		if turn.RequestID != want {
+			err := fmt.Errorf("turn request ID = %q, want %q", turn.RequestID, want)
+			t.Error(err)
+			return Result{Err: err}
+		}
+		if want == queued.RequestID {
+			return Result{}
 		}
 		_, err := turn.Ask(run, "choice", []byte(`[]`), time.Minute)
 		if !errors.Is(err, context.Canceled) {
@@ -42,8 +58,7 @@ func TestTemplateReplacementSettlesWaiterAndDropsOnlyQueuedInput(t *testing.T) {
 	if err := service.Post(ctx, id, Input{RequestID: "first", Content: "first input"}); err != nil {
 		t.Fatal(err)
 	}
-	awaitEvent(t, ctx, events, "ask")
-	queued := Input{RequestID: "queued", Content: "retry me"}
+	coverageEvent(t, ctx, events, "ask", "error", "done")
 	if err := service.Post(ctx, id, queued); err != nil {
 		t.Fatal(err)
 	}

@@ -53,7 +53,7 @@ func TestStalledAsideKeepsOwnerUntilSettlementAndCanRetry(t *testing.T) {
 		if err := service.Interrupt(ctx, id); err != nil {
 			t.Fatal(err)
 		}
-		nextEvent(t, ctx, events, "interrupted")
+		interrupted := nextEvent(t, ctx, events, "interrupted")
 		notice := nextEvent(t, ctx, events, "notice").Data.(map[string]any)
 		if notice["level"] != "warning" || !strings.Contains(notice["message"].(string), "remains loaded") {
 			t.Fatalf("stalled aside: %v", notice)
@@ -87,7 +87,7 @@ func TestStalledAsideKeepsOwnerUntilSettlementAndCanRetry(t *testing.T) {
 		}
 		cold, err := service.Resume(ctx, id, Override{})
 		if err != nil || !reflect.DeepEqual(cold.Messages, initial.Messages) || len(cold.Events) != 1 ||
-			string(cold.Events[0]["type"]) != `"interrupted"` {
+			!reflect.DeepEqual(cold.Events[0], interrupted.Wire()) {
 			t.Fatalf("aside leaked into history: %+v, %s, %v", cold.Messages, cold.Events, err)
 		}
 	})

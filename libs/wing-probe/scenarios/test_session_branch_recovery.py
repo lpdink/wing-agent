@@ -164,6 +164,8 @@ async def test_applied_summary_survives_leftover_pending_file(
     before = session.history.messages()
     assert before[0]["content"] == pending["compact_content"]
     assert before[0]["unzip_last_uuid"] == pending["end_uuid"]
+    requests_before = probe.requests.count(COMPACT)
+    assert requests_before == 5
     await evict(probe, session.session_id)
     # Simulate a crash after the replacement batch committed but before aux cleanup.
     path.write_bytes(saved)
@@ -179,7 +181,8 @@ async def test_applied_summary_survives_leftover_pending_file(
     assert [m.content for m in probe.last_request(COMPACT).context().messages] == [
         m["content"] for m in after[:-1]
     ]
-    assert probe.requests.count(COMPACT) == 6
+    assert probe.requests.count(COMPACT) - requests_before == 1
+    assert sum(not request.stream for request in probe.requests_for(COMPACT)) == 1
 
 
 @pytest.mark.probe_env(

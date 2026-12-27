@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -132,31 +133,43 @@ func TestMatchingResultSettlesParentBeforeUpstreamPostReturns(t *testing.T) {
 }
 
 func TestTimerScanRetriesWithoutLosingLiveAsksOrCatchingUpMissedTicks(t *testing.T) {
-	ports := newSessions("child", "parent")
-	s, db, clock := testService(t, ports)
-	create(t, s, sessionRequest("child", "parent"))
-	timer := create(t, s, timerRequest("parent", "every:1m", "tick")).Wake
-	execSQL(t, db, `UPDATE wake_trigger SET next_fire_at_ms = 'damaged' WHERE id = ?`, timer.ID)
-	clock.advance(time.Hour)
-	s.Start(t.Context())
-	waitFor(t, func() bool { return s.Metrics().DispatchFailed > 0 })
-	s.ObserveAsk(Ask{SessionID: "child", ToolCallID: "live"})
-	if m := receive(t, ports); !strings.Contains(m.content, "tool_call_id=live") {
-		t.Fatalf("unexpected post during timer outage: %+v", m)
-	}
-	execSQL(t, db, `UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id = ?`, clock.now().Add(-time.Hour).UnixMilli(), timer.ID)
-	deadline := clock.now().Add(time.Minute).UnixMilli()
-	waitRow(t, s, timer.ID, func(r Trigger) bool {
-		return r.State == Active && r.FireCount == 0 && value(r.NextFireAtMS) == deadline
-	})
-	noPost(t, ports)
-	clock.advance(time.Minute)
-	s.notify()
-	if m := receive(t, ports); m.content != "[wing] scheduled wake (every:1m, #1)\n\ntick" {
-		t.Fatalf("first live tick: %+v", m)
-	}
-	waitRow(t, s, timer.ID, func(r Trigger) bool {
-		return r.FireCount == 1 && value(r.NextFireAtMS) == deadline+60000
+	synctest.Test(t, func(t *testing.T) {
+		ports := newSessions("child", "parent")
+		s, db, clock := testService(t, ports)
+		create(t, s, sessionRequest("child", "parent"))
+		timer := create(t, s, timerRequest("parent", "every:1m", "tick")).Wake
+		execSQL(t, db, `UPDATE wake_trigger SET next_fire_at_ms = 'damaged' WHERE id = ?`, timer.ID)
+		clock.advance(time.Hour)
+		// The worker retries on Go time while the injected schedule clock stays frozen.
+		retryDue := time.After(time.Second)
+		s.Start(t.Context())
+		synctest.Wait()
+		if failed := s.Metrics().DispatchFailed; failed != 1 {
+			t.Fatalf("initial scan failures = %d, want 1", failed)
+		}
+		s.ObserveAsk(Ask{SessionID: "child", ToolCallID: "live"})
+		if m := receive(t, ports); !strings.Contains(m.content, "tool_call_id=live") {
+			t.Fatalf("unexpected post during timer outage: %+v", m)
+		}
+		synctest.Wait()
+		execSQL(t, db, `UPDATE wake_trigger SET next_fire_at_ms = ? WHERE id = ?`, clock.now().Add(-time.Hour).UnixMilli(), timer.ID)
+		deadline := clock.now().Add(time.Minute).UnixMilli()
+		<-retryDue
+		synctest.Wait()
+		row, err := s.store.get(t.Context(), timer.ID)
+		if err != nil || row.State != Active || row.FireCount != 0 || value(row.NextFireAtMS) != deadline {
+			t.Fatalf("schedule after retry: state=%s fires=%d next=%d, want active, 0, %d: %v",
+				row.State, row.FireCount, value(row.NextFireAtMS), deadline, err)
+		}
+		noPost(t, ports)
+		clock.advance(time.Minute)
+		s.notify()
+		if m := receive(t, ports); m.content != "[wing] scheduled wake (every:1m, #1)\n\ntick" {
+			t.Fatalf("first live tick: %+v", m)
+		}
+		waitRow(t, s, timer.ID, func(r Trigger) bool {
+			return r.FireCount == 1 && value(r.NextFireAtMS) == deadline+60000
+		})
 	})
 }
 
