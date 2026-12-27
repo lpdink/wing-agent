@@ -46,10 +46,10 @@ use super::meta::{self, ImageMeta, Probed, Unavailable};
 use super::place::ReadyImage;
 use super::probe::{CellPixels, ImageProtocol, ImageSupport};
 
-/// Default number of encoded images kept in the LRU.
+/// Default entry limit for a standalone store and minimum entry limit for a viewport store.
 ///
-/// A viewport shows one to three images at a time; eight covers a screenful of scrolling
-/// back and forth, which is as far as "still on screen soon" goes.
+/// A viewport store raises this limit to the number of distinct visible encoding keys when
+/// that number exceeds the default. Both modes apply the byte budget independently.
 pub const DEFAULT_CACHE_ENTRIES: usize = 8;
 
 /// Default approximate memory budget for the LRU.
@@ -81,7 +81,8 @@ pub const MAX_FAILED_ENTRIES: usize = 64;
 /// Store policy: what to cache and what to refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Maximum number of encoded images held in the LRU.
+    /// Entry limit for a standalone store. A viewport store uses the larger of this limit
+    /// and the number of distinct visible encoding keys.
     pub cache_entries: usize,
     /// Approximate maximum bytes of decoded image data held in the LRU.
     pub cache_bytes: usize,
@@ -137,7 +138,8 @@ pub enum ImageState {
     Pending,
     /// Encoded and cached; paint it with [`super::place::paint`].
     Ready(ReadyImage),
-    /// Keep the existing rendering. A viewport budget miss can recover when space opens.
+    /// Keep the existing rendering. In viewport mode, `Unavailable::NoSpace` also covers
+    /// a visible encoding that exceeded the cache byte budget. It can recover when space opens.
     Unavailable(Unavailable),
 }
 
