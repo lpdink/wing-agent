@@ -87,6 +87,7 @@ async def test_failed_tool_reminder_does_not_survive_restart(probe: Probe) -> No
 async def test_memory_compaction_keeps_binding_and_first_text_title(
     probe: Probe, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    rounds = range(3, 9)
     register_compaction_script(
         probe,
         monkeypatch,
@@ -94,8 +95,7 @@ async def test_memory_compaction_keeps_binding_and_first_text_title(
         [
             Turn.of(text="first", usage=Usage(700, 5)),
             Turn.of(text="second", usage=Usage(700, 5)),
-            Turn.of(text="third", usage=Usage(1200, 5)),
-            Turn.of(text="fourth", usage=Usage(100, 5)),
+            *(Turn.of(text=f"reply {n}", usage=Usage(1200, 5)) for n in rounds),
         ],
         Turn.of(text="<summary>stored in memory</summary>", usage=Usage(700, 5)),
     )
@@ -106,9 +106,10 @@ async def test_memory_compaction_keeps_binding_and_first_text_title(
     assert (await session.watch.expect("turn_result")).data["result"] == "first"
     row = require_session_row(await http.list_sessions(), session.session_id)
     assert row["name"] == "[image message]"
-    await session.chat("start compaction")
+    original = probe.context(MODEL, 0).messages[0].content
+    assert (await session.chat("start compaction")).data["result"] == "second"
     await session.watch.expect("done")
-    # The memory backend has no file to poll. Observe generation before crossing the apply threshold.
+    # Switch tools after generation. Delivery to the session can still be pending.
     generated = (
         "wing_compaction_generation_total",
         (("mode", "auto"), ("outcome", "generated")),
@@ -122,21 +123,35 @@ async def test_memory_compaction_keeps_binding_and_first_text_title(
     assert (await session.set_tools(["Write"]))["ok"]
     reminder = (await session.get())["messages"][-1]["content"]
     assert "Added: Write" in reminder
-    await session.chat("before apply")
-    assert (await session.chat("after apply")).data["result"] == "fourth"
-    before, after = [r.context() for r in probe.requests_for(MODEL) if r.stream][-2:]
-    assert before.tool_names == ["Read"] and after.tool_names == ["Write"]
-    retained = ["first", "start compaction", "second", reminder, "before apply"]
-    assert [m.content for m in before.messages[1:]] == retained
-    expected = [
-        compact_node_text("stored in memory"),
-        *retained,
-        "third",
-        "after apply",
-    ]
-    assert [m.content for m in after.messages] == expected
+    retained = ["first", "start compaction", "second", reminder]
+    async with asyncio.timeout(15):
+        for n in rounds:
+            prompt, reply = f"input {n}", f"reply {n}"
+            result = await session.chat(prompt)
+            assert result.data["result"] == reply
+            await session.watch.expect("done")
+            streams = [r for r in probe.requests_for(MODEL) if r.stream]
+            assert len(streams) == n
+            context = streams[-1].context()
+            contents = [m.content for m in context.messages]
+            refreshes = session.watch.events("session_history_refreshed")
+            if refreshes:
+                # The third request still uses the second reply's below-threshold usage.
+                assert n > 3
+                (refresh,) = refreshes
+                expected = [compact_node_text("stored in memory"), *retained, prompt]
+                assert refresh.index < result.index
+                assert [m["content"] for m in refresh.data["messages"]] == expected
+                assert context.tool_names == ["Write"]
+                assert contents == expected
+                break
+            assert context.tool_names == ["Read"]
+            assert contents == [original, *retained, prompt]
+            retained.extend([prompt, reply])
+        else:
+            pytest.fail("memory compaction never refreshed the session history")
     async with midjoin_snapshot(probe, session.session_id) as sync:
-        assert [m["content"] for m in sync["messages"]] == [*expected, "fourth"]
+        assert [m["content"] for m in sync["messages"]] == [*expected, reply]
     row = require_session_row(await http.list_sessions(), session.session_id)
     assert row["name"] == "start compaction"
     assert not session.session_dir.exists()
