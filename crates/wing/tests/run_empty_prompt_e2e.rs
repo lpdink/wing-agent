@@ -218,6 +218,10 @@ async fn run(home: &Path, args: &[&str], json: bool, parent: Option<&str>) -> (O
         .env("WING_GATEWAY_CMD", sentinel)
         .env("TOKIO_WORKER_THREADS", "2")
         .args(args);
+    // Coverage runs collect the instrumented CLI child's profile with the test runner's profiles.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     if let Some(parent) = parent {
         cmd.env("WING_SESSION_ID", parent);
     }
@@ -333,7 +337,7 @@ async fn run_preserves_reply_whitespace_dispatch_and_clap_behavior() {
         );
         assert!(fixture.gateway.lock().unwrap().requests.is_empty());
 
-        assert_refresh(REFRESH, json, None).await;
+        assert_refresh("explicit-notify-control", REFRESH, json, None).await;
     }
 }
 
@@ -350,8 +354,8 @@ fn assert_success_receipt(output: &Output, json: bool) {
     }
 }
 
-async fn assert_refresh(options: &[&str], json: bool, parent: Option<&str>) {
-    let fixture = Fixture::warm("refresh-control").await;
+async fn assert_refresh(tag: &str, options: &[&str], json: bool, parent: Option<&str>) {
+    let fixture = Fixture::warm(tag).await;
     let args = [options, &["-p", "go"]].concat();
     let (output, started) = run(&fixture.home, &args, json, parent).await;
     assert!(!started);
@@ -391,7 +395,7 @@ async fn default_notification_refresh_only_runs_for_a_nonempty_prompt() {
             assert!(gateway.requests.is_empty(), "{gateway:?}");
             assert_eq!(gateway.state, SessionState::default());
         }
-        assert_refresh(DEFAULT_NOTIFY, json, Some(PARENT)).await;
+        assert_refresh("default-notify-control", DEFAULT_NOTIFY, json, Some(PARENT)).await;
     }
 }
 
