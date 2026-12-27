@@ -348,15 +348,36 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         )
         .await
     {
-        // The prompt never went out: drop the registration instead of leaving a trigger for a later completion
-        // nobody asked about. Only our own row: a registration that merely *refreshed* an existing subscription
-        // (`created == false`) belongs to whoever set it up (e.g. `wing watch --times N -p "..."`).
-        if let Some(registered) = notify.as_ref().filter(|_| created_by_us)
-            && let Err(cancel_error) = http.cancel_wake(registered.id).await
-        {
-            tracing::warn!("failed to cancel wake #{}: {cancel_error}", registered.id);
+        if send_was_not_accepted(&e) {
+            if let Some(registered) = notify.as_ref().filter(|_| created_by_us)
+                && let Err(cancel_error) = http.cancel_wake(registered.id).await
+            {
+                let warning = format!("failed to cancel wake #{}: {cancel_error}", registered.id);
+                tracing::warn!("{warning}");
+                return Err(anyhow::anyhow!("Failed to send prompt: {e}\n{warning}"));
+            }
+            return Err(anyhow::anyhow!("Failed to send prompt: {e}"));
         }
-        return Err(anyhow::anyhow!("Failed to send prompt: {e}"));
+
+        let cause = e.to_string();
+        let cause = if args.prompt.is_empty() {
+            cause
+        } else {
+            cause.replace(&args.prompt, "[prompt omitted]")
+        };
+        let mut message = format!(
+            "Failed to send prompt: delivery outcome unknown for session {session_id}. {cause}\n\
+             Check `wing info {session_id}` and `wing tail {session_id}` before retrying."
+        );
+        if let Some(registered) = &notify {
+            use std::fmt::Write;
+            let _ = write!(
+                message,
+                " This command did not cancel wake #{}. Check it with `wing watch --list --all --json`.",
+                registered.id
+            );
+        }
+        return Err(anyhow::anyhow!(message));
     }
 
     // 4. Fetch session info for model/tools/tags display (resulting state — on `-r` this includes tags the
@@ -416,6 +437,18 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         notify,
         notify_off,
     })
+}
+
+fn send_was_not_accepted(error: &ApiClientError) -> bool {
+    match error {
+        ApiClientError::Transport(error) => error.is_builder(),
+        // These /api/session/send errors reject the request before delivery.
+        ApiClientError::Api {
+            status: 400 | 404 | 409 | 422,
+            ..
+        } => true,
+        _ => error.is_setup_mode(),
+    }
 }
 
 /// 注册唤醒登记（失败只回错误，由调用方降级为警告）。
@@ -512,6 +545,40 @@ fn print_text(output: &RunOutput) {
 mod tests {
     use super::*;
     use wing_api_client::models::ErrorResponse;
+
+    #[tokio::test]
+    async fn send_request_construction_failure_is_definitive() {
+        let client = GatewayApiClient::new("not an absolute URL", None).unwrap();
+        let error = client
+            .send_message("session", "test", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, ApiClientError::Transport(error) if error.is_builder()));
+        assert!(send_was_not_accepted(&error));
+    }
+
+    #[test]
+    fn send_rejection_requires_a_defined_status_or_setup_error() {
+        for (status, rejected) in [
+            (302, false),
+            (400, true),
+            (404, true),
+            (408, false),
+            (409, true),
+            (422, true),
+            (429, false),
+            (500, false),
+            (503, false),
+            (504, false),
+        ] {
+            let error = ApiClientError::Api {
+                status,
+                detail: String::new(),
+                body: None,
+            };
+            assert_eq!(send_was_not_accepted(&error), rejected, "HTTP {status}");
+        }
+    }
 
     /// `-r` + 创建期旗标（`--agent` / `--title`）：给了必须有话说，且每条都指到
     /// 可行动的改写路径（静默忽略是明令禁止的形状）。

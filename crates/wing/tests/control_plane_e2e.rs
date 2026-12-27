@@ -559,7 +559,7 @@ fn route(
             if state.send_status != 200 {
                 return (
                     state.send_status,
-                    json!({"error": "internal", "detail": "send exploded"}).to_string(),
+                    json!({"error": "bad_request", "detail": "prompt rejected by stub"}).to_string(),
                 );
             }
             // A prompt starts a turn: subscribed frontends (stdio) hear the
@@ -2772,16 +2772,22 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     assert_eq!(stub.path_hits("/api/wake/create").len(), before);
 
     // 5) prompt 没发出去：撤回刚登记的触发器（不留一条会叫醒无关会话的订阅）
-    stub.with(|state| state.send_status = 500);
+    stub.with(|state| state.send_status = 400);
+    let cancels_before = stub.path_hits("/api/wake/cancel").len();
     let (code, stdout, stderr) = run_wing_with_env(
         &["run", "-p", "x", "--notify-to", "parent-1"],
         &stub.home,
         &[],
     )
     .await;
-    assert_ne!(code, 0, "{stdout}{stderr}");
-    assert!(stderr.contains("Failed to send prompt"), "{stderr}");
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("Failed to send prompt: API error (400): prompt rejected by stub"),
+        "{stderr}"
+    );
     let cancels = stub.path_hits("/api/wake/cancel");
+    assert_eq!(cancels.len(), cancels_before + 1, "{:?}", stub.trace());
     assert_eq!(
         cancels.last().map(|hit| hit.body.clone()),
         Some(json!({"id": 7}).to_string()),
@@ -2800,8 +2806,12 @@ async fn run_notify_registration_and_its_four_opt_outs() {
         &[],
     )
     .await;
-    assert_ne!(code, 0, "{stdout}{stderr}");
-    assert!(stderr.contains("Failed to send prompt"), "{stderr}");
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("Failed to send prompt: API error (400): prompt rejected by stub"),
+        "{stderr}"
+    );
     assert_eq!(
         stub.path_hits("/api/wake/cancel").len(),
         cancels_before,
@@ -2819,8 +2829,20 @@ async fn run_notify_registration_and_its_four_opt_outs() {
         &[],
     )
     .await;
-    assert_ne!(code, 0, "{stdout}{stderr}");
-    assert!(stderr.contains("Failed to send prompt"), "{stderr}");
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("Failed to send prompt: API error (400): prompt rejected by stub"),
+        "{stderr}"
+    );
+
+    assert!(
+        stderr.contains("failed to cancel wake #7: API error (500): cancel exploded"),
+        "{stderr}"
+    );
+    let cancels = stub.path_hits("/api/wake/cancel");
+    assert_eq!(cancels.len(), cancels_before + 1, "{:?}", stub.trace());
+    assert_eq!(cancels[cancels_before].body, json!({"id": 7}).to_string());
 
     let _ = std::fs::remove_dir_all(&stub.home);
 }
