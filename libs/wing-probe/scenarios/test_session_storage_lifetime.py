@@ -34,18 +34,28 @@ async def test_conflicting_upload_preserves_session_files_and_binding(
         )
         return response["file"]
 
+    async def expect_conflict(sid: str) -> None:
+        with pytest.raises(DriverHttpError) as conflict:
+            await upload(sid, b"replacement")
+        assert conflict.value.status == 400
+        assert "too long to disambiguate" in conflict.value.call.response["detail"]
+
     memory = await probe.session(model=MODEL, backend="memory", tools=["Read"])
     file = await probe.session(model=MODEL, backend="file", tools=["Read"])
+    file_ref = None
     for session, data in ((memory, b"volatile"), (file, b"durable")):
         sid = session.session_id
         await session.chat(f"save {data.decode()}")
         await session.set_tools(["Read", "Write"])
         original = await upload(sid, data)
         assert original["name"] == name
-        with pytest.raises(DriverHttpError) as conflict:
-            await upload(sid, b"replacement")
-        assert conflict.value.status == 400
-        assert "too long to disambiguate" in conflict.value.call.response["detail"]
+        await expect_conflict(sid)
+        if session is memory:
+            # A missing entry would let the conflicting upload succeed.
+            await expect_conflict(sid)
+        else:
+            file_ref = original
+            assert Path(file_ref["path"]).read_bytes() == data
         assert await upload(sid, data) == original
         state = await session.get()
         assert state["agent"]["tools"] == ["Read", "Write"]
@@ -55,12 +65,15 @@ async def test_conflicting_upload_preserves_session_files_and_binding(
         else:
             assert Path(original["path"]).read_bytes() == data
 
+    assert file_ref is not None
     await probe.restart_gateway()
+    assert Path(file_ref["path"]).read_bytes() == b"durable"
     with pytest.raises(DriverHttpError) as missing:
         await upload(memory.session_id, b"volatile")
     assert missing.value.status == 404
     assert not memory.session_dir.exists()
     retained = await upload(file.session_id, b"durable")
+    assert retained == file_ref
     assert Path(retained["path"]).read_bytes() == b"durable"
     restored = await probe.resume(file.session_id)
     assert (await restored.chat("continue")).data["result"] == "restored"

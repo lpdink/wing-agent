@@ -27,6 +27,8 @@ async def test_tool_change_after_interrupted_history_write(
 
     path = directory / "history.jsonl"
     prefix = path.read_bytes()
+    committed_ids = [m["uuid"] for m in probe.history(session).messages()]
+    assert len(committed_ids) == 2 and all(committed_ids)
     metadata = json.loads((directory / "metadata.json").read_bytes())
     usage = metadata["usage"]
     assert usage["turns"] == 1
@@ -46,6 +48,7 @@ async def test_tool_change_after_interrupted_history_write(
     assert row["id"] == sid and row["name"] == "original request"
     resumed = await probe.resume(sid)
     sync = await resumed.watch.expect("sync_session", within=10)
+    assert [m["uuid"] for m in sync.data["messages"]] == committed_ids
     assert [m["content"] for m in sync.data["messages"]] == [
         "original request",
         "first answer",

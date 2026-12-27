@@ -42,8 +42,13 @@ func TestCompressionRetryAfterBlockedStageAndCancellation(t *testing.T) {
 	case <-deadline.Done():
 		t.Fatal("compression did not stage the history")
 	}
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("interrupted compression: %v", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted compression: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("compression did not exit after cancellation")
 	}
 	assertAbsent(t, stage)
 	assertAbsent(t, pathIn(dir, historyGzip))
