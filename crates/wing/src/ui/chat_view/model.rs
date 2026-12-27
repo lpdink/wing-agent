@@ -161,9 +161,29 @@ impl ChatView {
         self.pending.retain(|p| p.submission.is_none());
     }
 
+    fn pending_request_matches(
+        request_ids: &[String],
+        pending_len: usize,
+    ) -> impl Fn(&String) -> bool + '_ {
+        const DIRECT_SCAN_LIMIT: usize = 8;
+        let indexed = (pending_len.min(request_ids.len()) > DIRECT_SCAN_LIMIT).then(|| {
+            request_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<HashSet<_>>()
+        });
+        move |id| match &indexed {
+            Some(ids) => ids.contains(id.as_str()),
+            None => request_ids.contains(id),
+        }
+    }
+
     pub(crate) fn remove_pending(&mut self, request_ids: &[String]) {
-        self.pending
-            .retain(|p| !request_ids.contains(&p.request_id));
+        if self.pending.is_empty() || request_ids.is_empty() {
+            return;
+        }
+        let matches = Self::pending_request_matches(request_ids, self.pending.len());
+        self.pending.retain(|p| !matches(&p.request_id));
     }
 
     /// Interrupted: the backend discarded the listed pending requests from
@@ -172,10 +192,14 @@ impl ChatView {
     ///
     /// Unlisted pending inputs remain queued.
     pub fn discard_pending(&mut self, request_ids: &[String]) {
+        if self.pending.is_empty() || request_ids.is_empty() {
+            return;
+        }
+        let matches = Self::pending_request_matches(request_ids, self.pending.len());
         let mut kept = Vec::with_capacity(self.pending.len());
         let mut discarded: Vec<media::UserMessageBody> = Vec::new();
         for msg in self.pending.drain(..) {
-            if request_ids.contains(&msg.request_id) {
+            if matches(&msg.request_id) {
                 if let ChatCell::PendingUserMessage(body) = msg.cell.into_inner() {
                     discarded.push(body);
                 }
@@ -1603,6 +1627,126 @@ mod tests {
             view.cells[0].cell(),
             ChatCell::DiscardedUserMessage(text) if text.text == "dropped"
         ));
+    }
+
+    #[test]
+    fn batch_receipts_match_slice_membership_in_queue_order() {
+        fn assert_receipt(queued: &[String], receipt: &[String]) {
+            let (removed, kept): (Vec<_>, Vec<_>) =
+                queued.iter().partition(|id| receipt.contains(id));
+            for discard in [false, true] {
+                let mut view = ChatView::new();
+                view.rebuild_with_pending_queue(
+                    queued.iter().map(|id| (id.clone(), id.clone().into())),
+                    false,
+                );
+                if discard {
+                    view.discard_pending(receipt);
+                } else {
+                    view.remove_pending(receipt);
+                }
+                assert_eq!(
+                    view.pending
+                        .iter()
+                        .map(|p| &p.request_id)
+                        .collect::<Vec<_>>(),
+                    kept,
+                );
+                if discard {
+                    let bodies: Vec<_> = view
+                        .cells
+                        .iter()
+                        .map(|cell| match cell.cell() {
+                            ChatCell::DiscardedUserMessage(body) => &body.text,
+                            _ => panic!("expected a discarded user message"),
+                        })
+                        .collect();
+                    assert_eq!(bodies, removed);
+                } else {
+                    assert!(view.cells.is_empty());
+                }
+            }
+        }
+
+        for size in [0, 1, 8, 9, 256] {
+            let queued: Vec<_> = (0..size).map(|i| format!("req-{i}")).collect();
+            let reversed: Vec<_> = queued.iter().rev().cloned().collect();
+            let absent: Vec<_> = queued.iter().map(|id| id.to_ascii_uppercase()).collect();
+            let mixed: Vec<_> = reversed
+                .iter()
+                .step_by(2)
+                .chain(&absent)
+                .chain(&reversed[..size.min(2)])
+                .cloned()
+                .collect();
+            for receipt in [&[][..], &queued, &reversed, &absent, &mixed] {
+                assert_receipt(&queued, receipt);
+            }
+        }
+        let large: Vec<_> = (0..16_384).map(|i| format!("req-{i}")).collect();
+        assert_receipt(&large[large.len() - 1..], &large);
+        assert_receipt(&large, &large[large.len() - 1..]);
+    }
+
+    #[test]
+    fn successive_batch_discards_preserve_sources_and_new_inputs() {
+        use crate::protocol::MessageSender;
+
+        let original = Submission::new("", vec![picture(8, 8, 7)]);
+        let photo = original
+            .body()
+            .with_sender(Some(MessageSender::Agent), Some("other-session".into()));
+        let caption = Submission::new("same text", vec![picture(8, 8, 11)]).body();
+        let mut view = ChatView::new();
+        let queued = [
+            ("a", photo.clone()),
+            ("A", caption.clone()),
+            ("b", caption.clone()),
+            ("c", "same text".into()),
+        ];
+        view.rebuild_with_pending_queue(
+            queued
+                .into_iter()
+                .map(|(id, body)| (id.into(), body))
+                .chain((0..8).map(|i| (format!("filler-{i}"), "filler".into()))),
+            false,
+        );
+        view.push_pending("d".into(), original.clone());
+        let receipt = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| (*id).to_owned())
+                .chain((0..8).map(|i| format!("missing-{i}")))
+                .collect::<Vec<_>>()
+        };
+        view.discard_pending(&receipt(&["b", "a", "b"]));
+        view.queue_user_message("late".into(), "new input".into());
+        view.discard_pending(&receipt(&["b", "a", "c"]));
+
+        let discarded: Vec<_> = view
+            .cells
+            .iter()
+            .map(|cell| match cell.cell() {
+                ChatCell::DiscardedUserMessage(body) => body.clone(),
+                _ => panic!("expected a discarded user message"),
+            })
+            .collect();
+        assert_eq!(discarded, [photo, caption.clone(), "same text".into()]);
+        let mut expected = vec!["A".to_owned()];
+        expected.extend((0..8).map(|i| format!("filler-{i}")));
+        expected.extend(["late".into(), "d".into()]);
+        assert_eq!(
+            view.pending
+                .iter()
+                .map(|p| p.request_id.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            matches!(view.pending[0].cell.cell(), ChatCell::PendingUserMessage(body) if body == &caption)
+        );
+        let local = view.take_pending("d").unwrap();
+        assert_eq!(local.content, original.content);
+        assert_eq!(local.images, original.images);
     }
 
     /// 取回一个**只有一条**的队列：取走即空，且什么都不渲染（回填把内容还回草稿，
