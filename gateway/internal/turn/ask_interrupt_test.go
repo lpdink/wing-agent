@@ -42,9 +42,14 @@ func TestInterruptParallelQuestionsDuringSettlement(t *testing.T) {
 		}
 		for _, id := range []string{"first", "second"} {
 			result := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
+			_, timed := result["duration_ms"]
 			if result["tool_call_id"] != id || result["tool_success"] != false ||
-				result["duration_ms"] != nil || result["tool_result"] != "Tool call interrupted by user." {
+				timed || result["tool_result"] != "Tool call interrupted by user." {
 				t.Fatalf("expected synthetic interruption for %s, got %+v", id, result)
+			}
+			turn := awaitEvent(t, ctx, events, "tool_result_turn").Data.(fields)
+			if turn["tool_use_id"] != id || turn["interrupted"] != true {
+				t.Fatalf("missing interruption marker for %s: %+v", id, turn)
 			}
 		}
 		awaitEvent(t, ctx, events, "interrupted")

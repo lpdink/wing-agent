@@ -1,4 +1,12 @@
-"""并发提问被中断时，只有仍挂起的调用应收到合成结果。"""
+"""并发提问被中断时，只有仍挂起的调用应收到合成结果。
+
+通过 HTTP 中断后，核对 WebSocket 上的提问结算、工具结果及中断标记。
+再检查下一轮模型请求，确认已答、参数错误和两条中断结果按原调用顺序回放。
+
+公开接口无法控制两次结算之间的工具调度，旧实现也可能通过本场景。
+Go 单测 ``TestInterruptParallelQuestionsDuringSettlement`` 用 ``synctest.Wait``
+让先被唤醒的工具在下一次结算前运行，确定性地覆盖这段竞态。
+"""
 
 from __future__ import annotations
 

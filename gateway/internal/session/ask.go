@@ -69,9 +69,8 @@ func (t *Turn) Ask(ctx context.Context, callID string, questions json.RawMessage
 	var result askResult
 	select {
 	case result = <-waiting.result:
-		// interruptQuestions settles waiters before the owner cancels the turn.
-		// Tools must see that cancellation to distinguish it from a handler error.
-		if result.err == context.Canceled {
+		// Snapshot.Execute checks the tool context, which shares the turn's cancellation.
+		if errors.Is(result.err, context.Canceled) {
 			<-t.context.Done()
 		}
 	case <-timer.C:
@@ -117,6 +116,8 @@ func (st *state) settleQuestion(waiting *pendingQuestion, status string, answer 
 	waiting.result <- result
 }
 
+// interruptQuestions can wake Ask before cancellation is visible. The owner must
+// cancel the active turn in the same operation, before waiting for any tool.
 func (st *state) interruptQuestions() {
 	waiters := make([]*pendingQuestion, 0, len(st.questions))
 	events := make([]Event, 0, len(st.questions))
