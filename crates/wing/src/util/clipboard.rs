@@ -526,6 +526,35 @@ mod tests {
 
         #[tokio::test]
         async fn closed_stdin_is_an_error_and_reaps_the_helper_before_return() {
+            const CHILD: &str = "WING_CLIPBOARD_TEST_CLOSED_STDIN_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                // Other lib tests temporarily restore the process-wide SIGPIPE default.
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .env_clear()
+                    .env(CHILD, "1")
+                    .kill_on_drop(true)
+                    .args([
+                        "--exact",
+                        "util::clipboard::tests::processes::closed_stdin_is_an_error_and_reaps_the_helper_before_return",
+                    "--test-threads=1",
+                    ]);
+                for key in ["TMPDIR", "LLVM_PROFILE_FILE"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
+                }
+                let output = timeout(Duration::from_secs(5), command.output())
+                    .await
+                    .expect("isolated broken-pipe test did not exit")
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{output:?}"
+                );
+                return;
+            }
             let scratch = Scratch::new();
             let closes_stdin = scratch.shell("echo $$ >pid; exec 0<&-; exec /bin/sleep 4");
             let text = "x".repeat(2 * 1024 * 1024);

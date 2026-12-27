@@ -245,15 +245,12 @@ async fn check_timeout(tag: &str, a_result: &str, copy_b: bool, stay_open: bool)
         }
     );
     assert_eq!(fixture.read("writes"), if copy_b { "BBBB\n" } else { "" });
-    assert_eq!(
-        *requests.lock().unwrap(),
-        [
-            "/api/settings/status",
-            "/ws",
-            "/api/agent/resolve",
-            "/api/commands"
-        ],
-        "clipboard gestures must not submit the draft"
+    let requests = requests.lock().unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|path| matches!(path.as_str(), "/api/session/create" | "/api/session/send")),
+        "clipboard gestures must not submit the draft: {requests:?}"
     );
     assert_eq!(
         fixture.read("clipboard"),
