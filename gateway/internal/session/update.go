@@ -130,6 +130,9 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 			}
 			if st.compact != nil {
 				st.compact.cancel()
+				if len(ids) != 0 {
+					st.publish(Event{Type: "interrupted", SessionID: s.id, Data: ids})
+				}
 				return admission{settling: st.compact.done}, nil
 			}
 			return admission{}, nil
