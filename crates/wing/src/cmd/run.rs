@@ -443,8 +443,7 @@ async fn register_notify(
         prompt: args
             .notify_prompt
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.trim().is_empty())
             .map(str::to_string),
         times: None,
         cycle_guard: self_directed.then_some(true),
