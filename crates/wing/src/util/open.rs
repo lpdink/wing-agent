@@ -277,7 +277,7 @@ pub fn classify(raw: &str) -> Option<OpenTarget> {
                     let path = match decode_file_url_path(rest) {
                         Ok(path) => path,
                         Err(reason) => {
-                            return Some(OpenTarget::Unsupported(format!("{raw:?}: {reason}")));
+                            return Some(OpenTarget::Unsupported(format!("{reason}: {raw:?}")));
                         }
                     };
                     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -677,6 +677,10 @@ mod tests {
             }
         }
         let env = env_with(&[]);
+        let long_uri = "file:///fixture/some/project/with/a/long/path/a%ZZ.rs";
+        let err = open_with(&NoCalls, long_uri, &env).unwrap_err().to_string();
+        assert!(err.starts_with("invalid percent escape"), "{err}");
+        assert!(err.contains(long_uri), "{err}");
         for (raw, reason) in [
             ("file:///fixture/a%", "invalid percent escape"),
             ("file:///fixture/a%2#L12C3", "invalid percent escape"),
@@ -702,14 +706,16 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn file_uri_decoding_keeps_literal_path_structure() {
-        assert_eq!(
-            classify("file:///fixture//./next/../a%20b%5c.rs"),
-            Some(OpenTarget::File {
-                path: PathBuf::from("/fixture//./next/../a b\\.rs"),
-                line: None,
-                column: None,
-            }),
-        );
+        let target = classify("file:///fixture//./next/../a%20b%5c.rs");
+        let Some(OpenTarget::File {
+            path,
+            line: None,
+            column: None,
+        }) = target
+        else {
+            panic!("expected a file without a line or column, got {target:?}");
+        };
+        assert_eq!(path.as_os_str(), "/fixture//./next/../a b\\.rs");
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

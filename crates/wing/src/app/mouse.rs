@@ -553,8 +553,13 @@ mod tests {
     fn link_frame(raw: &str) -> (App, Terminal<TestBackend>, u16, u16, u16) {
         let mut app = App::new("mouse-open-test".into(), AppConfig::default(), None);
         app.clear_welcome();
+        let destination = if raw.contains(' ') {
+            format!("<{raw}>")
+        } else {
+            raw.to_owned()
+        };
         app.chat.push(ChatCell::AssistantMessage(format!(
-            "See [source]({raw}) for details."
+            "See [source]({destination}) for details."
         )));
         let mut terminal = Terminal::new(TestBackend::new(80, 15)).unwrap();
         app.draw(&mut terminal).unwrap();
