@@ -211,10 +211,8 @@ impl App {
 
     /// `FetchPayload::Settings` 的落地：打开 / 后台刷新 / `R` 重载三个来源共用。
     ///
-    /// 三条口径写死在这里：
-    /// * 面板开着 + `R` 重载 → **无条件** `apply_snapshot`（丢弃本地改动是它的语义）；
-    /// * 面板开着 + 后台刷新 → 只在面板还干净时应用（否则会抹掉用户刚敲的值）；
-    /// * 面板关着 + 有在飞的首次拉取（`settings_pending`）→ 现在打开。
+    /// 显式重载丢弃本地改动。后台刷新只替换空闲且干净的面板，并保留同指纹回包前已有的过期提示。
+    /// 首次打开时没有缓存，拉取成功后显示面板。
     pub(super) fn handle_settings_fetch(
         &mut self,
         schema: SettingsSchemaResponse,
@@ -224,8 +222,12 @@ impl App {
         let open_pending = std::mem::take(&mut self.settings_pending);
         self.settings_cache = Some((schema.clone(), state.clone()));
         if let Some(panel) = self.settings_panel.as_mut() {
-            if reload || panel.dirty_count() == 0 {
+            let fingerprint_changed = state.fingerprint != panel.fingerprint();
+            let idle = panel.dirty_count() == 0 && panel.edit_state().is_none();
+            if reload || (idle && (!panel.is_stale() || fingerprint_changed)) {
                 panel.apply_snapshot(&schema, state);
+            } else if fingerprint_changed {
+                panel.on_settings_changed(&state.fingerprint);
             }
         } else if open_pending {
             self.present_settings_panel(&schema, state);

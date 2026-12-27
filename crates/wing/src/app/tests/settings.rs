@@ -1271,6 +1271,128 @@ fn a_background_refresh_does_not_clobber_local_edits() {
 }
 
 #[test]
+fn a_background_refresh_preserves_the_gateway_editor_and_its_save_base() {
+    use crate::shared::panels::settings::Root;
+
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "name");
+    press(&mut app, KeyCode::Enter);
+    let focus = panel(&app).focus();
+    let mut schema = gateway_schema();
+    schema.version = "updated".into();
+    let mut remote = sample_values();
+    remote["providers"][0]["name"] = json!("remote");
+    let refreshed = gateway_state(remote, "fp-2");
+
+    // A freshly opened editor already belongs to the user.
+    app.handle_settings_fetch(schema.clone(), refreshed.clone());
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "default"
+    );
+    assert!(panel(&app).is_stale());
+    assert_eq!(app.settings_cache, Some((schema, refreshed)));
+
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-1"));
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!(edit.visible_buffer(), "");
+    assert_eq!(edit.cursor(), 0);
+    assert!(
+        panel(&app).is_stale(),
+        "a matching fetch cannot clear a conflict"
+    );
+
+    type_text(&mut app, "alpha9");
+    press(&mut app, KeyCode::Left);
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-1"));
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!(edit.root(), Root::Gateway);
+    assert_eq!(edit.path(), "providers[0].name");
+    assert_eq!(edit.visible_buffer(), "alpha9");
+    assert_eq!(edit.cursor(), 5);
+    assert_eq!(panel(&app).focus(), focus);
+    assert_eq!(panel(&app).dirty_count(), 0);
+    assert_eq!(panel(&app).fingerprint(), "fp-1");
+
+    press(&mut app, KeyCode::Char('R'));
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "alphaR9"
+    );
+    assert!(app.drain_intents().is_empty());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('s'));
+    let intents = app.drain_intents();
+    let [AppIntent::SaveSettings { gateway, base, .. }] = intents.as_slice() else {
+        panic!("expected exactly one settings save");
+    };
+    let mut expected = sample_values();
+    expected["providers"][0]["name"] = json!("alphaR9");
+    assert_eq!(**gateway, expected);
+    assert_eq!(base, "fp-1");
+}
+
+#[test]
+fn a_background_refresh_preserves_an_invalid_interface_edit_until_cancel_or_commit() {
+    use crate::shared::panels::settings::Root;
+
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "max_input_lines");
+    press(&mut app, KeyCode::Enter);
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    type_text(&mut app, "2x5");
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    let focus = panel(&app).focus();
+    let error = panel(&app)
+        .edit_state()
+        .unwrap()
+        .error()
+        .unwrap()
+        .to_owned();
+
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-2"));
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!(edit.root(), Root::Interface);
+    assert_eq!(edit.path(), "layout.max_input_lines");
+    assert_eq!(edit.visible_buffer(), "2x5");
+    assert_eq!(edit.cursor(), 2);
+    assert_eq!(edit.error(), Some(error.as_str()));
+    assert_eq!(panel(&app).focus(), focus);
+    assert_eq!(panel(&app).fingerprint(), "fp-1");
+    assert_eq!(panel(&app).dirty_count(), 0);
+    assert!(panel(&app).is_stale());
+
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(panel(&app).edit_state().unwrap().visible_buffer(), "25");
+    press(&mut app, KeyCode::Enter);
+    assert!(panel(&app).is_dirty(Root::Interface, "layout.max_input_lines"));
+    assert_eq!(app.input.max_lines, 25);
+
+    // Start another edit on a clean panel, cancel it, and let an idle refresh land.
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "max_input_lines");
+    press(&mut app, KeyCode::Enter);
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    type_text(&mut app, "25");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.drain_intents().is_empty());
+    assert!(panel(&app).edit_state().is_none());
+    assert_eq!(panel(&app).dirty_count(), 0);
+    app.note_settings_changed("fp-2");
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-1"));
+    assert!(
+        panel(&app).is_stale(),
+        "a late matching fetch is still stale after cancelling"
+    );
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-2"));
+    assert_eq!(panel(&app).fingerprint(), "fp-2");
+    assert!(!panel(&app).is_stale());
+}
+
+#[test]
 fn a_reload_discards_local_edits_unconditionally() {
     let mut app = app_with_settings_panel();
     goto(&mut app, "port");
