@@ -26,7 +26,7 @@ from wing_probe import (
     Usage,
 )
 from wing_probe.env import DEFAULT_PROVIDER_API_KEY
-from wing_probe.provider import server
+from wing_probe.provider import SSEFrame, server
 
 MODEL = "probe/upstream-execution"
 pytestmark = pytest.mark.asyncio
@@ -150,16 +150,38 @@ async def test_server_tool_attempt_is_attributed_without_local_execution(
         "tool_use_id": "srvtool_1",
         "content": [],
     }
-    events = [
-        {"type": "content_block_start", "index": index, "content_block": block}
-        for index, block in enumerate((remote, output), start=1)
-    ]
+
+    def event(kind: str, index: int, **fields: Any) -> str:
+        data = {"type": kind, "index": index, **fields}
+        return SSEFrame(data=data, event=kind).text
+
     probe.register(
         MODEL,
         Turn.of(
-            text="answer",
             finish="pause_turn",
-            noise=[f"data: {json.dumps(e)}\n\n" for e in events],
+            noise=[
+                event("content_block_start", 0, content_block={**remote, "input": {}}),
+                event(
+                    "content_block_delta",
+                    0,
+                    delta={
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(remote["input"]),
+                    },
+                ),
+                event("content_block_stop", 0),
+                event("content_block_start", 1, content_block=output),
+                event("content_block_stop", 1),
+                event(
+                    "content_block_start", 2, content_block={"type": "text", "text": ""}
+                ),
+                event(
+                    "content_block_delta",
+                    2,
+                    delta={"type": "text_delta", "text": "answer"},
+                ),
+                event("content_block_stop", 2),
+            ],
         ),
         Turn.of(text="<summary>reviewed</summary>"),
         Turn.of(text="continued"),
@@ -389,7 +411,10 @@ async def test_transport_retry_keeps_old_endpoint_until_the_next_tool_round(
         assert result.data["result"] == "new endpoint"
         initial, retry = probe.requests_for(MODEL)
         (fresh,) = replacement.requests.by_model(MODEL)
-        assert initial.body == retry.body and initial.body["enable_thinking"] == 0
+        assert initial.body == retry.body
+        for request in (initial, retry):
+            value = request.body["enable_thinking"]
+            assert type(value) is int and value == 0
         assert (
             initial.headers["authorization"]
             == retry.headers["authorization"]
