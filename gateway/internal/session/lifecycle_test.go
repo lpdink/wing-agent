@@ -768,3 +768,21 @@ func TestCompactOutlierSurvivesAColdSessionReplay(t *testing.T) {
 		t.Fatalf("compaction entered the turn usage ledger: %+v", cold.Metadata.Usage)
 	}
 }
+
+func TestArchiveBlockedByRecoveryReportsOnce(t *testing.T) {
+	ctx := testContext(t)
+	var kinds []string
+	report := func(component, kind string) { kinds = append(kinds, component+"/"+kind) }
+	service, store, root := fileService(t, ctx, Options{OnError: report})
+	store.ObserveErrors(func(kind string) { report("store", kind) })
+	seedHistory(t, root, "pending", `{"session_name":"pending"}`, `{"uuid":"first","role":"user","content":"seed"}`)
+	if err := os.WriteFile(filepath.Join(root, "pending", ".wing-history-append"), []byte(`{"previous_size":0}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := service.Archive(ctx, "pending", true); result.Changed || !errors.Is(err, ErrBusy) {
+		t.Fatalf("blocked archive: %+v %v", result, err)
+	}
+	if !slices.Equal(kinds, []string{"store/write_uncertain"}) {
+		t.Fatal(kinds)
+	}
+}

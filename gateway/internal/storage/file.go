@@ -40,8 +40,17 @@ type FileStore struct {
 	truncateHistory     func(*os.File, int64) error
 	unlinkHistory       func(string) error
 	writeArchiveIndex   func(string, []byte) error
-	onArchiveCorrupt    func()
+	onError             func(kind string)
 	onAppend            func(time.Duration, int64)
+}
+
+// ObserveErrors installs the error observer before the store serves requests.
+func (s *FileStore) ObserveErrors(report func(kind string)) { s.onError = report }
+
+func (s *FileStore) recordError(kind string) {
+	if s.onError != nil {
+		s.onError(kind)
+	}
 }
 
 type fileSessionLock struct {

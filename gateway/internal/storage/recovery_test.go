@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -16,6 +17,13 @@ func TestAppendRecovery(t *testing.T) {
 	for _, fault := range []string{"sync during append", "truncate during rollback", "sync during rollback"} {
 		t.Run(fault, func(t *testing.T) {
 			store := openFileStore(t)
+			var uncertain int
+			store.ObserveErrors(func(kind string) {
+				if kind != "write_uncertain" {
+					t.Errorf("unexpected error %s", kind)
+				}
+				uncertain++
+			})
 			writer, err := store.OpenLog("history")
 			must(t, err)
 			reader, err := store.OpenLog("history")
@@ -48,6 +56,10 @@ func TestAppendRecovery(t *testing.T) {
 					t.Fatalf("write skipped recovery: %v %v", result, err)
 				}
 			}
+			// Only an indeterminate append, the blocked archive and a failed recovery count.
+			if fault == "sync during append" && uncertain != 0 || fault != "sync during append" && uncertain != 3 {
+				t.Fatalf("write_uncertain = %d", uncertain)
+			}
 			if records := readRecords(t, reader); len(records) != 1 || records[0] != `{"confirmed":true}` {
 				t.Fatal(records)
 			}
@@ -73,6 +85,8 @@ func TestAppendRecovery(t *testing.T) {
 
 func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 	store := openFileStore(t)
+	var kinds []string
+	store.ObserveErrors(func(kind string) { kinds = append(kinds, kind) })
 	log, err := store.OpenLog("history")
 	must(t, err)
 	appendRecord(t, log, `{"confirmed":true}`)
@@ -89,6 +103,12 @@ func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	must(t, os.Remove(path))
+	if err := log.Scan(func(json.RawMessage) bool { return false }); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatal(err)
+	}
+	if !slices.Equal(kinds, []string{"write_uncertain", "write_uncertain", "write_uncertain"}) {
+		t.Fatal(kinds)
+	}
 	store.syncAppendHistory = syncAppendHistory
 	store.truncateHistory = (*os.File).Truncate
 	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"unsafe":true}`)}); result != Indeterminate || !errors.Is(err, fs.ErrNotExist) {
@@ -263,4 +283,22 @@ func TestAppendObservesOnlyCommittedJSONLBytes(t *testing.T) {
 		t.Fatalf("batch sizes = %v", batches)
 	}
 	assertHistoryBytes(t, pathIn(pathIn(store.root, "session"), historyFile), []byte(oldRecord+payload))
+}
+
+func TestSealedFileRejectsWritesWithoutCountingDeletes(t *testing.T) {
+	store := openFileStore(t)
+	var kinds []string
+	store.ObserveErrors(func(kind string) { kinds = append(kinds, kind) })
+	log, err := store.OpenLog("sealed")
+	must(t, err)
+	log.Seal()
+	_, appendErr := log.AppendBatch([]json.RawMessage{json.RawMessage(oldRecord)})
+	for _, err := range []error{appendErr, log.WriteAux("pending_compact", json.RawMessage(`{}`)), log.DeleteAux("pending_compact")} {
+		if !errors.Is(err, ErrSealed) {
+			t.Fatalf("expected ErrSealed, got %v", err)
+		}
+	}
+	if !slices.Equal(kinds, []string{"sealed_drop", "sealed_drop"}) {
+		t.Fatal(kinds)
+	}
 }

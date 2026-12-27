@@ -60,7 +60,7 @@ func (a *App) newMetrics(started time.Time, commit string, store *storage.FileSt
 			m.registry.Observe(metrics.StoreAppend, elapsed.Seconds())
 			m.registry.Add(metrics.StoreWrittenBytes, bytes)
 		})
-		store.ObserveArchiveCorruption(func() { m.registry.RecordError("store", "archive_corrupt") })
+		store.ObserveErrors(func(kind string) { m.registry.RecordError("store", kind) })
 	}
 	return m
 }

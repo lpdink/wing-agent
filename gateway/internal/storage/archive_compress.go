@@ -29,14 +29,9 @@ const (
 
 var ErrArchiveCorrupt = errors.New("archive history is corrupt")
 
-// ObserveArchiveCorruption installs the metric callback before the store serves requests.
-func (s *FileStore) ObserveArchiveCorruption(report func()) {
-	s.onArchiveCorrupt = report
-}
-
 func (s *FileStore) recordArchiveCorruption(err error) {
-	if errors.Is(err, ErrArchiveCorrupt) && s.onArchiveCorrupt != nil {
-		s.onArchiveCorrupt()
+	if errors.Is(err, ErrArchiveCorrupt) {
+		s.recordError("archive_corrupt")
 	}
 }
 

@@ -139,6 +139,8 @@ func (s *FileStore) ArchiveBatch(ids []string, at time.Time) []error {
 		entry, err := s.archiveOne(archive, id, stamp)
 		if err == nil {
 			updates[entry.ID] = entry
+		} else if errors.Is(err, ErrRecoveryRequired) {
+			s.recordError("write_uncertain")
 		}
 		results[i] = err
 	}

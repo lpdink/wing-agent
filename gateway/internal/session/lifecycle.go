@@ -169,6 +169,9 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 		return ArchiveResult{}, busyf("session '%s' exists in both live and archive dirs", key)
 	}
 	if pending, err := backend.RequiresRecovery(key); err != nil || pending {
+		if pending && s.options.OnError != nil {
+			s.options.OnError("store", "write_uncertain")
+		}
 		return ArchiveResult{}, fmt.Errorf("%w: %w", ErrBusy, errors.Join(storage.ErrRecoveryRequired, err))
 	}
 	evictedID := ""

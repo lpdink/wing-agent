@@ -595,8 +595,8 @@ func (s *Session) waitTurnInterrupt(ctx context.Context, settled <-chan struct{}
 				logger = st.managed.service.options.Logger
 			}
 			logger.ErrorContext(ctx, "Session worker stalled during interrupt", "session_id", s.id)
-			if st.managed != nil && st.managed.service.options.OnWorkerStall != nil {
-				st.managed.service.options.OnWorkerStall(s.id)
+			if st.managed != nil && st.managed.service.options.OnError != nil {
+				st.managed.service.options.OnError("worker", "undead")
 			}
 			events := []Event{st.active.event("notice", map[string]any{"level": "error", "message": "worker did not stop after cancellation"})}
 			for _, ids := range st.interrupted {

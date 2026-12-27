@@ -29,6 +29,7 @@ type Invocation struct {
 	EmitDiff               func(Diff)
 	EmitMemoryNotice       func(string)
 	SetInterruptionHint    func(string)
+	OnToolError            func(kind string)
 	Media                  MediaWriter
 	Images                 ImageCodec
 	Model                  string
@@ -119,6 +120,12 @@ type Result struct {
 	DurationMS *int64
 }
 
+func (inv *Invocation) recordError(kind string) {
+	if inv.OnToolError != nil {
+		inv.OnToolError(kind)
+	}
+}
+
 // Execute returns a model-visible result or propagates cancellation to the turn
 // owner, which commits the batch and synthesizes unfinished results.
 func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Result, error) {
@@ -137,10 +144,12 @@ func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Resul
 		}
 	}
 	if argsError != "" {
+		inv.recordError("invalid_args")
 		return Result{Output: Output{Content: fmt.Sprintf("Error: tool call '%s' was NOT executed — the arguments you generated are invalid.\n%s\nPlease re-issue the tool call with corrected arguments.", call.Name, argsError)}}, nil
 	}
 	binding, ok := s.byName[call.Name]
 	if !ok {
+		inv.recordError("unknown_tool")
 		return Result{Output: Output{Content: fmt.Sprintf("Error: unknown tool: %s, or you don't have permission to use it.", call.Name)}}, nil
 	}
 	if binding.strictArgs != nil {
@@ -156,6 +165,7 @@ func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Resul
 			}
 		}
 		if found {
+			inv.recordError("error")
 			text := fmt.Sprintf("Unknown argument %s for %s. Use only %s.", displayRepr(unknown), call.Name, strings.Join(binding.strictArgs, ", "))
 			return Result{Output: Output{Content: text}}, nil
 		}
@@ -169,8 +179,10 @@ func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Resul
 	if err != nil {
 		var toolErr ToolError
 		if errors.As(err, &toolErr) {
+			inv.recordError("error")
 			out = Output{Content: toolErr.Error()}
 		} else {
+			inv.recordError("exception")
 			out = Output{Content: fmt.Sprintf("Error executing tool '%s': %v", call.Name, err)}
 		}
 	}

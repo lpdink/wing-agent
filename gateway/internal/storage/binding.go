@@ -80,11 +80,7 @@ func readBindingState(lstat func(string) (fs.FileInfo, error), open func(string,
 func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (result WriteResult, err error) {
 	started := time.Now()
 	var batch historyBatch
-	defer func() {
-		if result == Committed {
-			l.store.recordAppend(batch)
-		}
-	}()
+	defer func() { l.store.recordWrite(result, err, batch) }()
 	data, err := encodeMetadata(meta)
 	if err != nil {
 		return NotCommitted, err

@@ -29,6 +29,17 @@ type historyBatch struct {
 	bytes   int64
 }
 
+func (s *FileStore) recordWrite(result WriteResult, err error, batch historyBatch) {
+	switch {
+	case result == Committed:
+		s.recordAppend(batch)
+	case result == Indeterminate:
+		s.recordError("write_uncertain")
+	case errors.Is(err, ErrSealed):
+		s.recordError("sealed_drop")
+	}
+}
+
 func (s *FileStore) recordAppend(batch historyBatch) {
 	if batch.bytes > 0 && s.onAppend != nil {
 		s.onAppend(batch.elapsed, batch.bytes)
@@ -74,6 +85,7 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 	directory, err := realDirectory(dir)
 	if err != nil || !directory {
 		if offset, pending := s.appendPublish.Load(id); live && pending {
+			s.recordError("write_uncertain")
 			return nil, 0, historyRecoveryError(id, offset.(int64), errors.Join(fs.ErrNotExist, err))
 		}
 		return nil, 0, err
@@ -116,6 +128,7 @@ func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool
 	f, err := open()
 	if err != nil {
 		if recovering {
+			s.recordError("write_uncertain")
 			return nil, 0, historyRecoveryError(id, offset, err)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
@@ -133,6 +146,7 @@ func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool
 	if err != nil {
 		_ = f.Close()
 		if recovering {
+			s.recordError("write_uncertain")
 			err = historyRecoveryError(id, offset, err)
 		}
 		return nil, 0, err
@@ -212,10 +226,8 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (result WriteResult, er
 	started := time.Now()
 	var batch historyBatch
 	defer func() {
-		if result == Committed {
-			batch.elapsed = time.Since(started)
-			l.store.recordAppend(batch)
-		}
+		batch.elapsed = time.Since(started)
+		l.store.recordWrite(result, err, batch)
 	}()
 	prepared, err := prepareRecords(records)
 	if err != nil {
@@ -429,6 +441,7 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 		return nil, nil
 	}
 	if err != nil || !validAux(data) {
+		s.recordError("aux_corrupt")
 		slog.Warn("Unreadable session auxiliary file", "path", path, "error", err)
 		if !l.sealed && s.archiveGeneration[id] <= l.generation {
 			if err := syscall.Unlink(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -453,6 +466,9 @@ func (l *fileLog) WriteAux(key string, data json.RawMessage) error {
 	defer l.mu.Unlock()
 	id, unlock, err := l.lockWrite(true)
 	if err != nil {
+		if errors.Is(err, ErrSealed) {
+			s.recordError("sealed_drop")
+		}
 		return err
 	}
 	defer unlock()

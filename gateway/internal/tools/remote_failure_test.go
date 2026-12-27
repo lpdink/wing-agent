@@ -105,14 +105,19 @@ func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var kinds []string
+	inv := Invocation{OnToolError: func(kind string) { kinds = append(kinds, kind) }}
 	for i, want := range []string{"failed to dispatch: connection error: writer closed", "remote tool error", "recovered"} {
-		result := execute(t, snapshot, Invocation{}, "Ping", "")
+		result := execute(t, snapshot, inv, "Ping", "")
 		if result.Success != (i == 2) || !strings.Contains(result.Content, want) || len(calls) != i+1 || remote.Resolve(host, calls[i], "late", false) {
 			t.Fatalf("call %d: %+v, ids=%v", i, result, calls)
 		}
 	}
 	remote.Drop(host, "done")
-	if result := execute(t, snapshot, Invocation{}, "Ping", ""); result.Success || !strings.Contains(result.Content, "is not connected") || len(calls) != 3 {
+	if result := execute(t, snapshot, inv, "Ping", ""); result.Success || !strings.Contains(result.Content, "is not connected") || len(calls) != 3 {
 		t.Fatalf("disconnect: %+v, ids=%v", result, calls)
+	}
+	if !slices.Equal(kinds, []string{"remote_send_failed", "error", "error", "remote_unavailable", "error"}) {
+		t.Fatalf("dispatch and tool errors = %v", kinds)
 	}
 }

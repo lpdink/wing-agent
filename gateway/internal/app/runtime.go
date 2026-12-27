@@ -56,7 +56,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			deps.Metrics.onCreate(id, meta)
 		},
 		OnEvict:             deps.Metrics.onEvict,
-		OnWorkerStall:       func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
+		OnError:             deps.Metrics.registry.RecordError,
 		OnCompactionOutcome: deps.Metrics.registry.RecordCompaction,
 		ExpandInput: func(input string) (string, error) {
 			expanded, err := deps.Commands().ExpandInput(input)
@@ -160,7 +160,8 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 	invocation := tools.Invocation{
 		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo,
 		BashRules: d.BashRules(), Media: execution.Media,
-		Images: toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
+		OnToolError: func(kind string) { d.Metrics.registry.RecordError("tool", kind) },
+		Images:      toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
 		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
 		ImageMaxEdge: int64(values.Images.MaxEdge),
 	}
