@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-mod common;
+#[allow(dead_code)]
+#[path = "common/e2e.rs"]
+mod e2e;
 
-use common::e2e::{read_request, request_path, start_fake_gateway, wing_command};
+use e2e::{read_request, request_path, start_fake_gateway, wing_command};
 
 const SESSION_ID: &str = "20261201-010101-00000001";
 const HISTORY_REQUESTS: &[(&str, &str)] = &[("GET", "/api/health"), ("GET", "/api/session/get")];
@@ -210,6 +212,37 @@ async fn only_an_explicit_sender_on_a_decodable_user_row_matches() {
             serde_json::from_str::<Value>(&stdout).unwrap(),
             json!([human_record("empty", "")])
         );
+    }
+}
+
+#[tokio::test]
+async fn object_form_sender_cannot_claim_a_human_slot() {
+    let rows = json!([
+        {"role": "user", "uuid": "bad-head", "sender": {"user": null}, "content": "continue"},
+        user("human", "user", "continue"),
+        {"role": "user", "uuid": "bad-tail", "sender": {"user": null}, "content": "continue"},
+    ]);
+    let gateway = Gateway::start("object-sender", rows.clone()).await;
+    for (command, nearest) in [("head", "bad-head"), ("tail", "bad-tail")] {
+        for filter in ["human", "human,content"] {
+            let stdout = gateway
+                .query(command, &["-t", filter, "-n", "1", "--json"])
+                .await;
+            assert_eq!(
+                serde_json::from_str::<Value>(&stdout).unwrap(),
+                json!([human_record("human", "continue")]),
+                "{command} -t {filter}"
+            );
+        }
+        let stdout = gateway
+            .query(command, &["-t", "user", "-n", "1", "--json"])
+            .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+            json!([human_record(nearest, "continue")])
+        );
+        let stdout = gateway.query(command, &["-t", "all", "--json"]).await;
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), rows);
     }
 }
 

@@ -270,10 +270,12 @@ impl Selection {
     }
 
     /// Whether `msg` carries at least one selected element in the requested scope.
-    fn carries_any(self, msg: &SessionMessage) -> bool {
+    fn carries_any(self, msg: &SessionMessage, raw: &Value) -> bool {
         self.iter().any(|element| {
+            // The enum decoder also accepts an object, but the gateway emits a string.
             element.carried_by(msg)
-                && (!self.requires_human_sender(element) || msg.sender == Some(MessageSender::User))
+                && (!self.requires_human_sender(element)
+                    || (msg.sender == Some(MessageSender::User) && raw["sender"].is_string()))
         })
     }
 }
@@ -324,10 +326,13 @@ impl Filter {
 
     /// Whether `msg` is selected: `all` takes everything, an element filter
     /// takes the messages carrying at least one selected element.
-    fn matches(self, msg: &SessionMessage) -> bool {
+    fn matches(self, row: &HistoryRow) -> bool {
         match self {
             Self::All => true,
-            Self::Elements(selection) => selection.carries_any(msg),
+            Self::Elements(selection) => row
+                .view
+                .as_ref()
+                .is_some_and(|msg| selection.carries_any(msg, &row.raw)),
         }
     }
 }
@@ -458,10 +463,7 @@ fn select_rows(
     from_head: bool,
 ) -> Vec<HistoryRow> {
     let forward = from_head || n >= rows.len();
-    let matched = rows.map(HistoryRow::new).filter(|row| match &row.view {
-        Some(msg) => filter.matches(msg),
-        None => matches!(filter, Filter::All),
-    });
+    let matched = rows.map(HistoryRow::new).filter(|row| filter.matches(row));
     if forward {
         matched.take(n).collect()
     } else {
