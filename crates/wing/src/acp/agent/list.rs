@@ -57,30 +57,38 @@ impl SessionLists {
 
 struct RetainedLists {
     rounds: Vec<Round>,
-    bytes: usize,
+    projection_bytes: usize,
     budget: usize,
 }
 
 impl Default for RetainedLists {
     fn default() -> Self {
         Self {
-            rounds: Vec::new(),
-            bytes: 0,
+            rounds: Vec::with_capacity(MAX_ROUNDS),
+            projection_bytes: 0,
             budget: BYTE_BUDGET,
         }
     }
 }
 
 impl RetainedLists {
+    fn index_bytes(&self) -> usize {
+        self.rounds.capacity() * size_of::<Round>()
+    }
+
     fn insert(&mut self, round: Round, evicted: &mut Vec<Round>) -> Result<(), Error> {
-        let available_for_other_rounds =
-            self.budget.checked_sub(round.bytes).ok_or_else(too_large)?;
-        while self.rounds.len() == MAX_ROUNDS || self.bytes > available_for_other_rounds {
+        let available_for_other_rounds = self
+            .budget
+            .checked_sub(self.index_bytes())
+            .and_then(|budget| budget.checked_sub(round.bytes))
+            .ok_or_else(too_large)?;
+        while self.rounds.len() == MAX_ROUNDS || self.projection_bytes > available_for_other_rounds
+        {
             let oldest = self.rounds.remove(0);
-            self.bytes -= oldest.bytes;
+            self.projection_bytes -= oldest.bytes;
             evicted.push(oldest);
         }
-        self.bytes += round.bytes;
+        self.projection_bytes += round.bytes;
         self.rounds.push(round);
         Ok(())
     }
@@ -149,7 +157,7 @@ struct Page {
 fn retained_bytes(entries: &[SessionInfo], capacity: usize, cwd_capacity: usize) -> Option<usize> {
     let arc_counts = size_of::<[usize; 2]>();
     let slots = size_of::<SessionInfo>().checked_mul(capacity)?;
-    let fixed = size_of::<Round>() + size_of::<Vec<SessionInfo>>() + arc_counts;
+    let fixed = size_of::<Vec<SessionInfo>>() + arc_counts;
     // session_entry only allocates an ID, a cwd, and optional title and timestamp.
     let base = fixed.checked_add(slots)?.checked_add(cwd_capacity)?;
     entries.iter().try_fold(base, |total, entry| {
@@ -303,10 +311,10 @@ mod tests {
             let state = lists.0.lock().unwrap();
             assert_eq!(state.rounds.len(), MAX_ROUNDS);
             assert_eq!(
-                state.bytes,
+                state.projection_bytes,
                 state.rounds.iter().map(|round| round.bytes).sum::<usize>()
             );
-            assert!(state.bytes <= BYTE_BUDGET);
+            assert!(state.index_bytes() + state.projection_bytes <= BYTE_BUDGET);
         }
         let tail = Arc::downgrade(&lists.0.lock().unwrap().rounds[0].tail);
         drop(lists);
@@ -320,7 +328,7 @@ mod tests {
             vec![SessionInfo::new("tail", "/synthetic/a").title("x")],
         )
         .unwrap();
-        let budget = example.bytes;
+        let budget = example.bytes + RetainedLists::default().index_bytes();
         let lists = SessionLists(Mutex::new(RetainedLists {
             budget,
             ..RetainedLists::default()
@@ -332,7 +340,10 @@ mod tests {
             .unwrap()
             .next_cursor
             .unwrap();
-        assert_eq!(lists.0.lock().unwrap().bytes, budget);
+        {
+            let state = lists.0.lock().unwrap();
+            assert_eq!(state.index_bytes() + state.projection_bytes, budget);
+        }
 
         let oversize =
             entries(PAGE_SIZE).chain([SessionInfo::new("tail", "/synthetic/a").title("xx")]);
@@ -340,7 +351,10 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InternalError);
         assert!(error.message.contains("narrower cwd"));
         assert!(lists.next(&cursor, None).is_ok());
-        assert_eq!(lists.0.lock().unwrap().bytes, budget);
+        {
+            let state = lists.0.lock().unwrap();
+            assert_eq!(state.index_bytes() + state.projection_bytes, budget);
+        }
 
         let replacement = lists
             .start(None, first_entries())
@@ -349,7 +363,49 @@ mod tests {
             .unwrap();
         assert_invalid(lists.next(&cursor, None));
         assert!(lists.next(&replacement, None).is_ok());
-        assert_eq!(lists.0.lock().unwrap().bytes, budget);
+        {
+            let state = lists.0.lock().unwrap();
+            assert_eq!(state.index_bytes() + state.projection_bytes, budget);
+        }
+    }
+
+    #[test]
+    fn counts_all_allocated_index_slots_before_evicting_rounds() {
+        let budget = 4096;
+        let lists = SessionLists(Mutex::new(RetainedLists {
+            budget,
+            ..RetainedLists::default()
+        }));
+        let cursors: Vec<_> = (0..MAX_ROUNDS).map(|_| refresh(&lists)).collect();
+        let index = lists.0.lock().unwrap().rounds.capacity() * size_of::<Round>();
+        let entry = SessionInfo::new("tail", "/synthetic/a");
+        let tail_without_title = size_of::<Vec<SessionInfo>>()
+            + 2 * size_of::<[usize; 2]>()
+            + size_of::<SessionInfo>()
+            + entry.session_id.0.len()
+            + entry.cwd.capacity();
+        let fits = budget - index - tail_without_title;
+        let start = |title_len| {
+            let tail = entry.clone().title("x".repeat(title_len));
+            lists.start(None, entries(PAGE_SIZE).chain([tail]))
+        };
+        let error = start(fits + 1).expect_err("the allocated index makes this round too large");
+        assert_eq!(error.code, ErrorCode::InternalError);
+        for cursor in &cursors {
+            lists.next(cursor, None).unwrap();
+        }
+        let replacement = start(fits).unwrap().next_cursor.unwrap();
+        for cursor in &cursors {
+            assert_invalid(lists.next(cursor, None));
+        }
+        assert_eq!(
+            lists.next(&replacement, None).unwrap().sessions[0]
+                .title
+                .as_ref()
+                .unwrap()
+                .len(),
+            fits
+        );
     }
 
     #[test]
@@ -374,7 +430,10 @@ mod tests {
         }
         let state = lists.0.lock().unwrap();
         assert_eq!(state.rounds.len(), 3);
-        assert!((30 * 1024 * 1024..=BYTE_BUDGET).contains(&state.bytes));
+        assert!(
+            (30 * 1024 * 1024..=BYTE_BUDGET)
+                .contains(&(state.index_bytes() + state.projection_bytes))
+        );
     }
 
     #[test]
@@ -394,11 +453,11 @@ mod tests {
             assert!(lists.start(None, dated).unwrap().next_cursor.is_some());
             let state = lists.0.lock().unwrap();
             assert_eq!(state.rounds[0].tail.len(), count - PAGE_SIZE);
-            assert!(state.bytes <= BYTE_BUDGET);
+            assert!(state.index_bytes() + state.projection_bytes <= BYTE_BUDGET);
             eprintln!(
                 "{count} rows, {} title bytes: {} retained bytes",
                 title.len(),
-                state.bytes
+                state.index_bytes() + state.projection_bytes
             );
         }
     }
