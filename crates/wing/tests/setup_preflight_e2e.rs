@@ -41,6 +41,7 @@ enum Mode {
 #[derive(Clone, Copy)]
 enum GetReply {
     Success,
+    Timely,
     Error,
     BadJson,
     NoHeaders,
@@ -109,6 +110,10 @@ async fn handle_conn(mut stream: TcpStream, fixture: Fixture) {
                 let received = Instant::now();
                 match fixture.get_reply {
                     GetReply::Success => ("200 OK", GET_BODY),
+                    GetReply::Timely => {
+                        sleep_until(received + Duration::from_millis(600)).await;
+                        ("200 OK", GET_BODY)
+                    }
                     GetReply::Error => ("500 Internal Server Error", r#"{"detail":"get failure"}"#),
                     GetReply::BadJson => ("200 OK", "invalid JSON"),
                     GetReply::NoHeaders => {
@@ -238,9 +243,10 @@ fn assert_unusable(output: Output, problems: bool, path: Option<&str>, context: 
 }
 
 #[tokio::test]
-async fn both_frontends_report_unusable_config_after_a_fast_path_lookup() {
+async fn both_frontends_report_unusable_config_after_a_timely_path_lookup() {
     for (tag, get_reply, path) in [
         ("path-ok", GetReply::Success, Some(CONFIG_PATH)),
+        ("path-timely", GetReply::Timely, Some(CONFIG_PATH)),
         ("path-500", GetReply::Error, None),
         ("path-bad-json", GetReply::BadJson, None),
     ] {
