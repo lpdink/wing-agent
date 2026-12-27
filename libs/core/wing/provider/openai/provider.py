@@ -29,6 +29,7 @@ from wing.provider.openai.serialize import _SerializeMixin
 from wing.provider.openai.stream import _OAIStreamState, _StreamMixin
 from wing.provider.transport import (
     STREAM_IDLE_TIMEOUT,
+    ProviderStreamError,
     await_post,
     make_http_limits,
     make_http_timeout,
@@ -376,6 +377,15 @@ class OpenAICompatProvider(_SerializeMixin, _StreamMixin, ModelProvider):
                 chunk = parse_json_event(event)
                 if chunk is None:
                     continue
+
+                error = chunk.get("error")
+                if error is not None or chunk.get("type") == "error":
+                    # 重试退避期间若被打断，不能从快照补提交已失败的正文。
+                    if accumulator is not None:
+                        accumulator.state = None
+                    if error is not None and not isinstance(error, dict):
+                        chunk["error"] = {"message": str(error)}
+                    raise ProviderStreamError(chunk)
 
                 choices = chunk.get("choices") or []
                 choice = choices[0] if choices else None
