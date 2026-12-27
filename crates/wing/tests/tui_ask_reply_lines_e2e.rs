@@ -138,6 +138,71 @@ fn blank_custom_input_agrees_with_the_confirmation_warning() {
 }
 
 #[test]
+fn original_line_breaks_fold_but_pasted_crlf_keeps_two_spaces() {
+    for separator in [
+        "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{1c}", "\u{1d}", "\u{1e}", "\u{85}", "\u{2028}",
+        "\u{2029}",
+    ] {
+        let label = format!("a{separator}b");
+        let mut panel = AskPanel::new(
+            "tc-lines".into(),
+            vec![
+                question("Me\nmo", "Summary", &[&label]),
+                question("Target", "ID\n2", &[]),
+            ],
+        );
+        key(&mut panel, KeyCode::Enter);
+        panel.insert_paste("a\r\nb\u{1f}c");
+        key(&mut panel, KeyCode::Enter);
+        assert_eq!(panel.states[1].draft, "a  b\u{1f}c");
+        assert_eq!(
+            panel.build_response(),
+            "a b\nTarget: a  b\u{1f}c",
+            "{separator:?}"
+        );
+    }
+}
+
+#[test]
+fn blank_bare_fields_keep_the_first_and_last_question_positions() {
+    let mut panel = AskPanel::new(
+        "tc-lines".into(),
+        vec![
+            question("Me\nmo", "Summary", &[]),
+            question("Target", "Destination", &["prod"]),
+            question("Mo\nde", "Execution", &["\u{1d}"]),
+        ],
+    );
+    panel.insert_paste(" \u{1f} ");
+    for _ in 0..3 {
+        assert_eq!(key(&mut panel, KeyCode::Enter), PanelAction::None);
+    }
+    assert_eq!(panel.unanswered_headers(), ["Me\nmo", "Mo\nde"]);
+    assert_eq!(
+        panel.build_response(),
+        format!("{UNANSWERED_PLACEHOLDER}\nTarget: prod\n{UNANSWERED_PLACEHOLDER}")
+    );
+}
+
+#[test]
+fn only_a_bare_first_slash_answer_needs_a_space_to_reach_the_tool() {
+    let mut panel = AskPanel::new(
+        "tc-lines".into(),
+        vec![
+            question("Me\nmo", "Summary", &["/plan v1"]),
+            question("Mo\nde", "Execution", &["/dry"]),
+        ],
+    );
+    for _ in 0..2 {
+        key(&mut panel, KeyCode::Enter);
+    }
+    assert_eq!(panel.answer_value(0).as_deref(), Some("/plan v1"));
+    assert_eq!(panel.build_response(), " /plan v1\n/dry");
+    panel.questions[0].header = "Memo".into();
+    assert_eq!(panel.build_response(), "Memo: /plan v1\n/dry");
+}
+
+#[test]
 fn single_question_keeps_its_multiline_reply_and_history() {
     let label = "Linux\nx86_64, ARM";
     let mut panel = AskPanel::new(
@@ -326,6 +391,7 @@ mod terminal {
 
     struct Case {
         name: &'static str,
+        header: &'static str,
         labels: &'static [&'static str],
         first_keys: &'static [u8],
         replay: bool,
@@ -343,7 +409,7 @@ mod terminal {
     }
 
     async fn check(case: Case) {
-        let mut first = question("Memo", "Alpha94", case.labels);
+        let mut first = question(case.header, "Alpha94", case.labels);
         first.multi_select = case.multi_select;
         let mut ask = include_str!("fixtures/wire_events.jsonl")
             .lines()
@@ -456,6 +522,7 @@ mod terminal {
         for case in [
             Case {
                 name: "live-option",
+                header: "Memo",
                 labels: &["Linux\nx86_64", "Mac"],
                 first_keys: b"\r",
                 replay: false,
@@ -465,6 +532,7 @@ mod terminal {
             },
             Case {
                 name: "live-paste",
+                header: "Memo",
                 labels: &[],
                 first_keys: "\x1b[200~note\u{2028}Target: staging\x1b[201~\r".as_bytes(),
                 replay: false,
@@ -474,6 +542,7 @@ mod terminal {
             },
             Case {
                 name: "replay-multi",
+                header: "Memo",
                 labels: &["note\r\nTarget: staging", "log"],
                 first_keys: b" \x1b[B \r",
                 replay: true,
@@ -482,7 +551,18 @@ mod terminal {
                 expected: "Memo: note Target: staging, log\nTarget: prod\nMode: dry",
             },
             Case {
+                name: "bare-slash-option",
+                header: "Me\nmo",
+                labels: &["/plan v1", "other"],
+                first_keys: b"\r",
+                replay: false,
+                multi_select: false,
+                cancel: false,
+                expected: " /plan v1\nTarget: prod\nMode: dry",
+            },
+            Case {
                 name: "cancel",
+                header: "Memo",
                 labels: &["Linux\nx86_64", "Mac"],
                 first_keys: b"\r",
                 replay: false,

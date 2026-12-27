@@ -238,16 +238,19 @@ impl AskPanel {
         let st = &self.states[qi];
         let reply_field = |text: &str| {
             if self.questions.len() > 1 {
-                fold_reply_field(text)
+                let folded = fold_reply_field(text);
+                // Python also strips U+001F, which is neither a line break nor Rust whitespace.
+                let blank = folded.chars().all(|c| c.is_whitespace() || c == '\u{1f}');
+                (!blank).then_some(folded)
             } else {
-                text.to_owned()
+                Some(text.to_owned())
             }
         };
         let custom = || {
             st.custom
                 .as_deref()
-                .map(reply_field)
                 .filter(|text| !text.trim().is_empty())
+                .and_then(reply_field)
         };
         if q.multi_select {
             let mut parts: Vec<String> = q
@@ -255,7 +258,7 @@ impl AskPanel {
                 .iter()
                 .zip(st.toggles.iter())
                 .filter(|(_, on)| **on)
-                .map(|(o, _)| reply_field(&o.label))
+                .filter_map(|(o, _)| reply_field(&o.label))
                 .collect();
             if let Some(text) = custom() {
                 parts.push(text);
@@ -268,7 +271,7 @@ impl AskPanel {
         } else {
             st.selected
                 .and_then(|i| q.options.get(i))
-                .map(|o| reply_field(&o.label))
+                .and_then(|o| reply_field(&o.label))
                 .or_else(custom)
         }
     }
@@ -308,7 +311,12 @@ impl AskPanel {
                     .unwrap_or_else(|| UNANSWERED_PLACEHOLDER.to_string());
                 let label = q.tab_label();
                 if self.questions.len() > 1 && label.contains(is_reply_line_break) {
-                    answer
+                    if qi == 0 && answer.starts_with('/') {
+                        // Gateways expand commands at byte zero; reply readers trim this leading space.
+                        format!(" {answer}")
+                    } else {
+                        answer
+                    }
                 } else {
                     format!("{label}: {answer}")
                 }
