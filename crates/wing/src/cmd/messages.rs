@@ -24,6 +24,7 @@
 //! | `content`       | Assistant text                                           |
 //! | `tool_call`     | Tool calls (each line carries its call id)               |
 //! | `tool_result`   | Tool results                                             |
+//! | `human`         | User-message text classified as human by the gateway     |
 //!
 //! The parse result (`Filter` → `Selection`) is the **single source of truth**: row selection, text
 //! rendering and the `--json` records all walk that one element set through the same per-element
@@ -37,6 +38,8 @@
 //!   carries neither: its `content` *is* its tool result and renders through `tool_result` only, so
 //!   every result appears exactly once. Selection is "the message carries the element", never
 //!   message-level purity: a message carrying tool calls still yields its text.
+//!   `human` narrows `user` to messages explicitly marked `sender=user` by the gateway.
+//!   Missing and mixed senders are skipped. In a union, `user` includes `human`.
 //! - `reasoning` is a non-empty `reasoning_content` on an assistant message.
 //! - `tool_call` is a non-empty `tool_calls` array — absent / null / `[]` are not a tool call.
 //! - `tool_result` is every tool message: an empty result is still a result.
@@ -60,7 +63,7 @@ use anyhow::Result;
 use clap::ValueEnum;
 use serde_json::{Map, Value, json};
 
-use crate::protocol::SessionMessage;
+use crate::protocol::{MessageSender, SessionMessage};
 
 use super::common;
 
@@ -96,6 +99,9 @@ pub enum FilterArg {
     Reasoning,
     #[value(name = "content")]
     Content,
+    /// User messages classified as human by the gateway (skips missing and mixed senders)
+    #[value(name = "human")]
+    Human,
 }
 
 /// One selectable element of the log — the unit `--filter` selects.
@@ -211,18 +217,35 @@ impl Element {
 /// Iteration follows [`Element::ALL`] (declaration order), which is what keeps
 /// the body lines in a stable, canonical order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Selection(u8);
+struct Selection {
+    elements: u8,
+    human_only: bool,
+}
 
 impl Selection {
     /// Nothing selected — selects no row at all (the CLI's `all` default makes
     /// this unreachable through `Filter::from_args`).
-    const EMPTY: Self = Self(0);
+    const EMPTY: Self = Self {
+        elements: 0,
+        human_only: false,
+    };
 
     /// Every element — what `all` renders (its `--json` stays raw payloads).
-    const ALL: Self = Self((1 << Element::ALL.len()) - 1);
+    const ALL: Self = Self {
+        elements: (1 << Element::ALL.len()) - 1,
+        human_only: false,
+    };
 
     fn insert(&mut self, element: Element) {
-        self.0 |= 1 << element.index();
+        self.elements |= 1 << element.index();
+    }
+
+    fn insert_user_text(&mut self, human_only: bool) {
+        // A full user selection already includes every human match.
+        if !human_only || !self.contains(Element::UserText) {
+            self.human_only = human_only;
+            self.insert(Element::UserText);
+        }
     }
 
     fn insert_all(&mut self, elements: [Element; 3]) {
@@ -232,7 +255,7 @@ impl Selection {
     }
 
     fn contains(self, element: Element) -> bool {
-        self.0 & (1 << element.index()) != 0
+        self.elements & (1 << element.index()) != 0
     }
 
     /// The selected elements, in canonical order.
@@ -242,10 +265,16 @@ impl Selection {
             .filter(move |element| self.contains(*element))
     }
 
-    /// Whether `msg` carries at least one selected element — the row-selection
-    /// rule (a payload that does not decode carries no element: `all` only).
+    fn requires_human_sender(self, element: Element) -> bool {
+        self.human_only && element == Element::UserText
+    }
+
+    /// Whether `msg` carries at least one selected element in the requested scope.
     fn carries_any(self, msg: &SessionMessage) -> bool {
-        self.iter().any(|element| element.carried_by(msg))
+        self.iter().any(|element| {
+            element.carried_by(msg)
+                && (!self.requires_human_sender(element) || msg.sender == Some(MessageSender::User))
+        })
     }
 }
 
@@ -273,12 +302,13 @@ impl Filter {
         for arg in args {
             match arg {
                 FilterArg::All => return Self::All,
-                FilterArg::User => selection.insert(Element::UserText),
+                FilterArg::User => selection.insert_user_text(false),
                 FilterArg::Assistant => selection.insert_all(Element::ASSISTANT),
                 FilterArg::Reasoning => selection.insert(Element::Reasoning),
                 FilterArg::Content => selection.insert(Element::Content),
                 FilterArg::ToolCall => selection.insert(Element::ToolCall),
                 FilterArg::ToolResult => selection.insert(Element::ToolResult),
+                FilterArg::Human => selection.insert_user_text(true),
             }
         }
         Self::Elements(selection)
@@ -313,7 +343,12 @@ impl fmt::Display for Filter {
                     if index > 0 {
                         f.write_str(",")?;
                     }
-                    f.write_str(element.name())?;
+                    let name = if selection.requires_human_sender(element) {
+                        "human"
+                    } else {
+                        element.name()
+                    };
+                    f.write_str(name)?;
                 }
                 Ok(())
             }
@@ -906,6 +941,53 @@ mod tests {
                 .map(|row| row.raw["uuid"].as_str().unwrap())
                 .collect();
             assert_eq!(uuids, expected_uuids);
+        }
+    }
+
+    #[test]
+    fn human_selection_counts_matches_before_taking_the_limit() {
+        let rows = [
+            json!({"role": "user", "sender": "wake", "content": "continue"}),
+            json!({"role": "user", "sender": "user", "uuid": "h1", "content": "[Compact] keep"}),
+            json!({"role": "user", "sender": "agent", "content": "continue"}),
+            json!({"role": "assistant", "content": "response"}),
+            json!({"role": "user", "sender": "system", "content": "changed"}),
+            json!({"role": "user", "sender": "compaction", "content": "summary"}),
+            json!({"role": "user", "sender": "mixed", "content": "continue"}),
+            json!({"role": "user", "content": "continue"}),
+            json!({"role": "user", "sender": "user", "uuid": "h2", "content": "continue"}),
+            json!({"role": "user", "sender": "wake", "content": "continue"}),
+        ];
+        for (from_head, nearest) in [(true, "h1"), (false, "h2")] {
+            for (limit, expected_visits, expected_uuids) in [
+                (0, 0, &[][..]),
+                (1, 2, &[nearest][..]),
+                (2, 9, &["h1", "h2"][..]),
+                (usize::MAX, 10, &["h1", "h2"][..]),
+            ] {
+                let mut visited = Vec::new();
+                let input = rows.iter().cloned().enumerate().map(|(index, row)| {
+                    visited.push(index);
+                    row
+                });
+                let selected = select_rows(input, filter("human"), limit, from_head);
+                assert_eq!(
+                    visited.len(),
+                    expected_visits,
+                    "limit={limit}, from_head={from_head}"
+                );
+                if limit == usize::MAX {
+                    assert_eq!(visited, (0..rows.len()).collect::<Vec<_>>());
+                }
+                let uuids: Vec<_> = selected
+                    .iter()
+                    .map(|row| row.raw["uuid"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    uuids, expected_uuids,
+                    "limit={limit}, from_head={from_head}"
+                );
+            }
         }
     }
 
