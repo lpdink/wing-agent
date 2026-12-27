@@ -212,6 +212,10 @@ fn ask_text_paste_sources_preserve_first_frame_cursor_and_reply() {
             }
             let mut terminal = test_terminal(120, 40);
             draw(&mut app, &mut terminal);
+            let old_cursor = reversed_cells(&terminal)
+                .into_iter()
+                .find(|&pos| terminal.backend().buffer()[pos].symbol() == "右")
+                .expect("cursor on the original suffix");
             source.paste(&mut app, &raw);
             draw(&mut app, &mut terminal);
             let buffer = terminal.backend().buffer();
@@ -222,10 +226,11 @@ fn ask_text_paste_sources_preserve_first_frame_cursor_and_reply() {
                     .any(|line| line.contains("Type Something:") && line.contains("Z TAIL  ")),
                 "{case}:\n{frame}"
             );
+            // A wide glyph can cover the previous cursor without clearing its backend cell.
             assert!(
                 reversed_cells(&terminal)
-                    .iter()
-                    .any(|&pos| buffer[pos].symbol() == "右"),
+                    .into_iter()
+                    .any(|pos| pos != old_cursor && buffer[pos].symbol() == "右"),
                 "{case}:\n{frame}"
             );
             assert_eq!(app.input.text(), "composer draft", "{case}");
