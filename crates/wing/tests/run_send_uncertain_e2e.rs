@@ -13,8 +13,8 @@ mod e2e;
 use e2e::{read_request, request_target, send_json_with_status, start_fake_gateway, wing_command};
 
 const CHILD: &str = "20261227-130000-abcdef34";
-const PARENT: &str = "caller-p34";
-const PROMPT: &str = "synthetic-prompt-34";
+const PARENT: &str = "synthetic-caller";
+const PROMPT: &str = "synthetic-first \"quote\"\nsynthetic-second";
 const WAKE: i64 = 734;
 const INFO: &str = "/api/session/info?session_id=20261227-130000-abcdef34";
 
@@ -24,6 +24,7 @@ enum SendReply {
         accepted: bool,
     },
     MissingRequestId,
+    ErrorWithoutDetail,
     Error {
         status: &'static str,
         code: &'static str,
@@ -37,26 +38,25 @@ impl SendReply {
         match self {
             Self::Disconnect { .. } => None,
             Self::MissingRequestId => Some(("200 OK", json!({"ok": true}))),
-            Self::Error {
-                status,
-                code,
-                accepted,
-            } => Some((
-                status,
-                json!({"error": code, "detail": if accepted {
-                    format!("synthetic send failure after reading {PROMPT}")
-                } else {
-                    "synthetic send failure".into()
-                }}),
+            Self::ErrorWithoutDetail => Some((
+                "500 Internal Server Error",
+                json!({"error": "internal_error", "content": PROMPT}),
             )),
-            Self::Confirmed => Some(("200 OK", json!({"ok": true, "request_id": "req-p34"}))),
+            Self::Error { status, code, .. } => Some((
+                status,
+                json!({"error": code, "detail": format!("request: {}", json!({"content": PROMPT}))}),
+            )),
+            Self::Confirmed => Some((
+                "200 OK",
+                json!({"ok": true, "request_id": "synthetic-request"}),
+            )),
         }
     }
 
     fn accepted(self) -> bool {
         match self {
             Self::Disconnect { accepted } | Self::Error { accepted, .. } => accepted,
-            Self::MissingRequestId | Self::Confirmed => true,
+            Self::MissingRequestId | Self::ErrorWithoutDetail | Self::Confirmed => true,
         }
     }
 }
@@ -90,6 +90,7 @@ struct Case {
     resume: bool,
     json: bool,
     info_available: bool,
+    cancel_forbidden: bool,
 }
 
 struct Stub {
@@ -133,6 +134,10 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<Stub>>) {
                     stub.accepted = stub.case.reply.accepted();
                     stub.case.reply.response()
                 }
+                ("POST", "/api/wake/cancel") if stub.case.cancel_forbidden => Some((
+                    "403 Forbidden",
+                    json!({"error": "forbidden", "detail": "synthetic cancel rejection"}),
+                )),
                 ("POST", "/api/wake/cancel") => {
                     stub.wake_active = false;
                     ok(json!({"ok": true, "canceled": true}))
@@ -169,7 +174,7 @@ impl Drop for ScratchHome {
     }
 }
 
-async fn check_case(case: Case, sequence: usize) {
+async fn check_case(case: Case, tag: &str) {
     let registered = case.notify.registers();
     let state = Arc::new(Mutex::new(Stub {
         case,
@@ -177,8 +182,7 @@ async fn check_case(case: Case, sequence: usize) {
         accepted: false,
         wake_active: false,
     }));
-    let (home, _) =
-        start_fake_gateway("wing-run-send", &sequence.to_string(), state.clone(), serve).await;
+    let (home, _) = start_fake_gateway("wing-run-send", tag, state.clone(), serve).await;
     let home = ScratchHome(home);
     let mut args = vec!["run", "-p", PROMPT];
     if case.resume {
@@ -192,15 +196,18 @@ async fn check_case(case: Case, sequence: usize) {
         Notify::Answer => args.extend(["--tool-call-id", "fake-ask"]),
         Notify::New | Notify::Refresh => {}
     }
-    let child = wing_command(&args, &home.0)
+    let mut command = wing_command(&args, &home.0);
+    command
         .env_clear()
         .env("HOME", &home.0)
         .env("WING_HOME", &home.0)
         .env("WING_SESSION_ID", PARENT)
         .env("WING_GATEWAY_CMD", home.0.join("no-gateway-executable"))
-        .current_dir(&home.0)
-        .spawn()
-        .unwrap();
+        .current_dir(&home.0);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    let child = command.spawn().unwrap();
     let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
         .await
         .unwrap_or_else(|_| panic!("{case:?}: CLI hung"))
@@ -255,7 +262,11 @@ async fn check_case(case: Case, sequence: usize) {
         assert_eq!(stub.requests[4].2, json!({"id": WAKE}), "{context}");
     }
     assert_eq!(stub.accepted, case.reply.accepted(), "{context}");
-    assert_eq!(stub.wake_active, registered && !cancels, "{context}");
+    assert_eq!(
+        stub.wake_active,
+        registered && (!cancels || case.cancel_forbidden),
+        "{context}"
+    );
 
     if confirmed {
         assert_eq!(output.status.code(), Some(0), "{context}");
@@ -286,19 +297,26 @@ async fn check_case(case: Case, sequence: usize) {
     assert_eq!(output.status.code(), Some(1), "{context}");
     assert!(stdout.is_empty(), "{context}");
     assert!(stderr.contains("Failed to send prompt"), "{context}");
-    assert!(!stderr.contains(PROMPT), "{context}");
+    for marker in ["synthetic-first", "synthetic-second"] {
+        assert!(!stderr.contains(marker), "{context}");
+    }
     let reason = match case.reply {
-        SendReply::Disconnect { .. } => "error sending request",
-        SendReply::MissingRequestId => "error decoding response body",
-        SendReply::Error { .. } => "synthetic send failure",
+        SendReply::Disconnect { .. } => "error sending request".into(),
+        SendReply::MissingRequestId => "error decoding response body".into(),
+        SendReply::ErrorWithoutDetail => "API error (500)".into(),
+        SendReply::Error { status, .. } => {
+            let (code, _) = status.split_once(' ').unwrap();
+            format!("API error ({code})")
+        }
         SendReply::Confirmed => unreachable!(),
     };
-    assert!(stderr.contains(reason), "{context}");
+    assert!(stderr.contains(&reason), "{context}");
     if case.expected == Expected::Unknown {
         let wake_id = format!("#{WAKE}");
         assert!(stderr.contains("delivery outcome unknown"), "{context}");
-        assert!(stderr.contains(&format!("wing info {CHILD}")), "{context}");
-        assert!(stderr.contains(&format!("wing tail {CHILD}")), "{context}");
+        assert!(stderr.contains(CHILD), "{context}");
+        assert!(stderr.contains("`wing info`"), "{context}");
+        assert!(stderr.contains("`wing tail`"), "{context}");
         assert!(stderr.contains("before retrying"), "{context}");
         assert_eq!(stderr.contains(&wake_id), registered, "{context}");
         assert_eq!(
@@ -313,6 +331,14 @@ async fn check_case(case: Case, sequence: usize) {
         );
     } else {
         assert!(!stderr.contains("outcome unknown"), "{context}");
+        if case.cancel_forbidden {
+            assert!(
+                stderr.contains(&format!(
+                    "failed to cancel wake #{WAKE}: API error (403): forbidden"
+                )),
+                "{context}"
+            );
+        }
     }
 }
 
@@ -333,8 +359,9 @@ async fn dispatch_receipt_matrix() {
                 resume,
                 json,
                 info_available: true,
+                cancel_forbidden: false,
             },
-            sequence,
+            &format!("matrix-{sequence}"),
         )
         .await;
     };
@@ -378,52 +405,87 @@ async fn dispatch_receipt_matrix() {
 #[tokio::test]
 async fn additional_receipt_boundaries() {
     use Expected::{Confirmed, Rejected, Unknown};
-    use SendReply::Error;
+    use Notify::{New, Refresh};
+    use SendReply::{Error, ErrorWithoutDetail};
 
-    for (sequence, (reply, expected, info_available)) in [
-        (
-            Error {
-                status: "408 Request Timeout",
-                code: "request_timeout",
-                accepted: false,
-            },
-            Unknown,
-            true,
-        ),
-        (
-            Error {
-                status: "504 Gateway Timeout",
-                code: "gateway_timeout",
-                accepted: true,
-            },
-            Unknown,
-            true,
-        ),
-        (
-            Error {
-                status: "503 Service Unavailable",
-                code: "setup_mode",
-                accepted: false,
-            },
-            Rejected,
-            true,
-        ),
-        (SendReply::Confirmed, Confirmed, false),
+    let unauthorized = Error {
+        status: "401 Unauthorized",
+        code: "unauthorized",
+        accepted: false,
+    };
+    let forbidden = Error {
+        status: "403 Forbidden",
+        code: "forbidden",
+        accepted: false,
+    };
+    let request_timeout = Error {
+        status: "408 Request Timeout",
+        code: "request_timeout",
+        accepted: false,
+    };
+    let gateway_timeout = Error {
+        status: "504 Gateway Timeout",
+        code: "gateway_timeout",
+        accepted: true,
+    };
+    let setup = Error {
+        status: "503 Service Unavailable",
+        code: "setup_mode",
+        accepted: false,
+    };
+    let base = Case {
+        reply: SendReply::Confirmed,
+        expected: Confirmed,
+        notify: New,
+        resume: false,
+        json: true,
+        info_available: false,
+        cancel_forbidden: false,
+    };
+    for (sequence, case) in [
+        base,
+        Case {
+            reply: request_timeout,
+            expected: Unknown,
+            ..base
+        },
+        Case {
+            reply: gateway_timeout,
+            expected: Unknown,
+            ..base
+        },
+        Case {
+            reply: ErrorWithoutDetail,
+            expected: Unknown,
+            ..base
+        },
+        Case {
+            reply: setup,
+            expected: Rejected,
+            ..base
+        },
+        Case {
+            reply: unauthorized,
+            expected: Rejected,
+            cancel_forbidden: true,
+            ..base
+        },
+        Case {
+            reply: forbidden,
+            expected: Rejected,
+            ..base
+        },
+        Case {
+            reply: forbidden,
+            expected: Rejected,
+            notify: Refresh,
+            resume: true,
+            ..base
+        },
     ]
     .into_iter()
     .enumerate()
     {
-        check_case(
-            Case {
-                reply,
-                expected,
-                notify: Notify::New,
-                resume: false,
-                json: true,
-                info_available,
-            },
-            sequence + 32 + 1,
-        )
-        .await;
+        check_case(case, &format!("boundary-{sequence}")).await;
     }
 }

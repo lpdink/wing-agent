@@ -2783,7 +2783,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     assert_eq!(code, 1, "{stdout}{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(
-        stderr.contains("Failed to send prompt: API error (400): prompt rejected by stub"),
+        stderr.contains("Failed to send prompt: API error (400): bad request"),
         "{stderr}"
     );
     let cancels = stub.path_hits("/api/wake/cancel");
@@ -2809,7 +2809,7 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     assert_eq!(code, 1, "{stdout}{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(
-        stderr.contains("Failed to send prompt: API error (400): prompt rejected by stub"),
+        stderr.contains("Failed to send prompt: API error (400): bad request"),
         "{stderr}"
     );
     assert_eq!(
@@ -2832,12 +2832,12 @@ async fn run_notify_registration_and_its_four_opt_outs() {
     assert_eq!(code, 1, "{stdout}{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(
-        stderr.contains("Failed to send prompt: API error (400): prompt rejected by stub"),
+        stderr.contains("Failed to send prompt: API error (400): bad request"),
         "{stderr}"
     );
 
     assert!(
-        stderr.contains("failed to cancel wake #7: API error (500): cancel exploded"),
+        stderr.contains("failed to cancel wake #7: API error (500): internal server error"),
         "{stderr}"
     );
     let cancels = stub.path_hits("/api/wake/cancel");

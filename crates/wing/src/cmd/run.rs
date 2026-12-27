@@ -348,26 +348,23 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
         )
         .await
     {
-        if send_was_not_accepted(&e) {
+        let rejected = send_was_not_accepted(&e);
+        let cause = dispatch_error_reason(e);
+        if rejected {
             if let Some(registered) = notify.as_ref().filter(|_| created_by_us)
                 && let Err(cancel_error) = http.cancel_wake(registered.id).await
             {
-                let warning = format!("failed to cancel wake #{}: {cancel_error}", registered.id);
+                let reason = dispatch_error_reason(cancel_error);
+                let warning = format!("failed to cancel wake #{}: {reason}", registered.id);
                 tracing::warn!("{warning}");
-                return Err(anyhow::anyhow!("Failed to send prompt: {e}\n{warning}"));
+                return Err(anyhow::anyhow!("Failed to send prompt: {cause}\n{warning}"));
             }
-            return Err(anyhow::anyhow!("Failed to send prompt: {e}"));
+            return Err(anyhow::anyhow!("Failed to send prompt: {cause}"));
         }
 
-        let cause = e.to_string();
-        let cause = if args.prompt.is_empty() {
-            cause
-        } else {
-            cause.replace(&args.prompt, "[prompt omitted]")
-        };
         let mut message = format!(
             "Failed to send prompt: delivery outcome unknown for session {session_id}. {cause}\n\
-             Check `wing info {session_id}` and `wing tail {session_id}` before retrying."
+             Check this session ID with `wing info` or `wing tail` before retrying."
         );
         if let Some(registered) = &notify {
             use std::fmt::Write;
@@ -447,7 +444,45 @@ fn send_was_not_accepted(error: &ApiClientError) -> bool {
             status: 400 | 404 | 409 | 422,
             ..
         } => true,
+        ApiClientError::Api {
+            status,
+            body: Some(body),
+            ..
+        } if matches!(status, 401 | 403) => {
+            matches!(
+                (*status, body.error.as_str()),
+                (401, "unauthorized") | (403, "forbidden")
+            )
+        }
         _ => error.is_setup_mode(),
+    }
+}
+
+fn dispatch_error_reason(error: ApiClientError) -> String {
+    // A gateway error body or redirect URL can contain the original prompt.
+    match error {
+        ApiClientError::Api { status, .. } => {
+            let reason = match status {
+                400 => "bad request",
+                401 => "unauthorized",
+                403 => "forbidden",
+                404 => "not found",
+                408 => "request timeout",
+                409 => "conflict",
+                422 => "validation error",
+                500 => "internal server error",
+                503 if error.is_setup_mode() => "gateway is in setup mode",
+                503 => "service unavailable",
+                504 => "gateway timeout",
+                _ => return format!("API error ({status})"),
+            };
+            format!("API error ({status}): {reason}")
+        }
+        ApiClientError::Transport(error) if error.is_timeout() => "HTTP request timed out".into(),
+        ApiClientError::Transport(error) => format!("HTTP request failed: {}", error.without_url()),
+        ApiClientError::Deserialize(_) => "failed to deserialize response".into(),
+        ApiClientError::Connection(_) => "connection error".into(),
+        error => error.to_string(),
     }
 }
 
@@ -562,6 +597,8 @@ mod tests {
         for (status, rejected) in [
             (302, false),
             (400, true),
+            (401, false),
+            (403, false),
             (404, true),
             (408, false),
             (409, true),
