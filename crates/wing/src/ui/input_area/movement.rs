@@ -80,28 +80,39 @@ impl InputArea {
         self.desired_col = Some(desired);
     }
 
-    pub(crate) fn move_up(&mut self, chrome: Chrome) {
+    fn move_vertically(&mut self, chrome: Chrome, offset: isize) {
         let vis_rows = self.visual_rows(chrome);
         let (vis_row, _) = wrap::logical_to_visual(&vis_rows, self.cursor_row, self.cursor_col);
+        let Some(target) = vis_row
+            .checked_add_signed(offset)
+            .filter(|&row| row < vis_rows.len())
+        else {
+            return;
+        };
         let desired = self.desired_column(&vis_rows);
+        let row = vis_rows[target];
+        let continued = vis_rows
+            .get(target + 1)
+            .is_some_and(|next| next.logical_line == row.logical_line);
+        let (column, width) = if continued {
+            // The next row owns the shared boundary. Aim within this row's last display unit.
+            (
+                desired.min(row.display_width.saturating_sub(1)),
+                row.display_width,
+            )
+        } else {
+            (desired, chrome.text_width as usize)
+        };
+        self.move_to_visual_row(&vis_rows, target, column, width);
+        self.desired_col = Some(desired);
+    }
 
-        if vis_row == 0 {
-            return; // At top: no-op.
-        }
-
-        self.move_to_visual_row(&vis_rows, vis_row - 1, desired, chrome.text_width as usize);
+    pub(crate) fn move_up(&mut self, chrome: Chrome) {
+        self.move_vertically(chrome, -1);
     }
 
     pub(crate) fn move_down(&mut self, chrome: Chrome) {
-        let vis_rows = self.visual_rows(chrome);
-        let (vis_row, _) = wrap::logical_to_visual(&vis_rows, self.cursor_row, self.cursor_col);
-        let desired = self.desired_column(&vis_rows);
-
-        if vis_row + 1 >= vis_rows.len() {
-            return; // At bottom: no-op.
-        }
-
-        self.move_to_visual_row(&vis_rows, vis_row + 1, desired, chrome.text_width as usize);
+        self.move_vertically(chrome, 1);
     }
 
     pub(crate) fn move_home(&mut self) {

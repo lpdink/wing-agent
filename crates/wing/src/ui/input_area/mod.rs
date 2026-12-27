@@ -1514,6 +1514,29 @@ mod tests {
     }
 
     #[test]
+    fn vertical_move_reaches_the_row_before_a_wide_grapheme_wrap() {
+        let mut input = InputArea::new("");
+        let chrome = chrome(28);
+        for first in ["a".repeat(21), format!("{}👩‍💻", "a".repeat(19))] {
+            let draft = format!("{first}界{}⚠️", "b".repeat(17));
+            input.set_text(&draft);
+            let rows = wrap::build_visual_rows(&input.lines, &input.chips, 22);
+            let last = draft.chars().count();
+            let first_tail = if first.ends_with('💻') { 19 } else { 20 };
+            assert_eq!(input.visual_cursor(&rows).0, 1);
+            input.handle_key(key(KeyCode::Up), chrome);
+            assert_eq!(input.visual_cursor(&rows), (0, first_tail), "{draft}");
+            input.handle_key(key(KeyCode::Up), chrome);
+            assert_eq!(input.visual_cursor(&rows), (0, first_tail), "{draft}");
+            input.handle_key(key(KeyCode::Down), chrome);
+            assert_eq!(
+                input.cursor_col, last,
+                "sticky column returns to the draft end"
+            );
+        }
+    }
+
+    #[test]
     fn wrap_down_to_next_logical_line() {
         // Width 16 → text_width 10.
         let mut input = InputArea::new("");

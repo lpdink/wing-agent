@@ -29,6 +29,7 @@ use pty::{openpty_pair, read_written, write_all};
 #[derive(Default)]
 struct Sends {
     contents: Mutex<Vec<String>>,
+    unexpected: Mutex<Vec<String>>,
     received: Notify,
 }
 
@@ -72,7 +73,11 @@ async fn serve(mut stream: TcpStream, sends: Arc<Sends>) {
                 let _ = send_json_with_status(&mut stream, "404 Not Found", "{}").await;
                 continue;
             }
-            path => panic!("unexpected gateway request: {path}"),
+            path => {
+                sends.unexpected.lock().unwrap().push(path.to_owned());
+                let _ = send_json_with_status(&mut stream, "404 Not Found", "{}").await;
+                return;
+            }
         };
         if send_json(&mut stream, &reply.to_string()).await.is_err() {
             return;
@@ -173,8 +178,13 @@ impl Terminal {
 
     async fn frame(&self, marker: &str) -> String {
         let marker = marker.to_owned();
-        self.read_until(move |text| text.contains(&marker) && cursor(text).is_some())
-            .await
+        self.read_until(move |text| {
+            if marker.is_empty() {
+                return cursor(text).is_some();
+            }
+            draw_complete(text, &marker)
+        })
+        .await
     }
 
     async fn submit(self) -> Vec<String> {
@@ -193,6 +203,11 @@ impl Terminal {
             .expect("TUI did not exit")
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+        let unexpected = self.sends.unexpected.lock().unwrap();
+        assert!(
+            unexpected.is_empty(),
+            "unexpected gateway requests: {unexpected:?}"
+        );
         self.sends.contents.lock().unwrap().clone()
     }
 }
@@ -216,6 +231,23 @@ fn cursor(text: &str) -> Option<(u16, u16)> {
         std::sync::LazyLock::new(|| Regex::new(r"\x1b\[(\d+);(\d+)H\z").unwrap());
     CUP.captures(text)
         .map(|m| (m[1].parse().unwrap(), m[2].parse().unwrap()))
+}
+
+fn draw_complete(text: &str, marker: &str) -> bool {
+    // Crossterm resets attributes after drawing cells. A CUP inside the diff can end a PTY read too.
+    text.rsplit_once("\x1b[0m").is_some_and(|(draw, tail)| {
+        draw.contains(marker) && tail.starts_with("\x1b[") && cursor(tail).is_some()
+    })
+}
+
+#[test]
+fn a_split_at_a_cell_move_is_not_a_complete_frame() {
+    let first_read = "aaaaaaaaaaaaaaaaaaaa👩‍💻\x1b[15;28H";
+    assert!(!draw_complete(first_read, "aaa"));
+    assert!(draw_complete(
+        &format!("{first_read}Z\x1b[0m\x1b[15;29H"),
+        "aaa"
+    ));
 }
 
 fn drawn_at(text: &str, cells: &str) -> Option<(u16, u16)> {
