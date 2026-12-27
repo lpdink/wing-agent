@@ -30,11 +30,15 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use ratatui::layout::Rect;
+
+use crate::ui::chat_view::SelectionFrameCheck;
 use crate::ui::input_area::ChipLabelShift;
 use crate::ui::input_area::pointer;
 use crate::ui::selection::Selection;
 use crate::ui::selection::SelectionPoint;
 use crate::ui::selection::SelectionRegion;
+use crate::ui::toast::Toast;
 
 use super::App;
 use super::AppIntent;
@@ -315,6 +319,7 @@ impl App {
         // No `chat.unfollow()` here: the composer selection has nothing to do
         // with the chat's follow contract, and no edge auto-scroll either — a
         // composer press even disarms a stale chat deadline (`begin`).
+        self.cancel_selection();
         let guard = self.selection_fingerprint(SelectionRegion::Composer);
         self.selection.begin(point, guard);
         MouseOutcome::Immediate
@@ -387,6 +392,13 @@ impl App {
         // re-arms `auto_scroll` whenever the offset sits there, so streaming content would yank the view away.
         // Released again by `chat_selection_release` → `scroll_down(0, …)`.
         self.chat.unfollow();
+        self.chat.begin_selection_rows(point.row);
+        if self
+            .chat_selection_frame_check(self.chat.geometry().area, None, false)
+            .is_none()
+        {
+            self.cancel_changed_chat_selection();
+        }
         MouseOutcome::Immediate
     }
 
@@ -432,6 +444,13 @@ impl App {
         // keeps selection semantics. "Never moved" is checked both ways — no `Drag` event *and* the pointer back
         // on the anchor — so a click that lost its motion events (tmux, `?1002` drops) cannot open a dragged-away link.
         let release_point = self.selectable_point_at(column, row);
+        if self
+            .chat_selection_frame_check(self.chat.geometry().area, release_point, true)
+            .is_none()
+        {
+            self.cancel_changed_chat_selection();
+            return MouseOutcome::Immediate;
+        }
         let clicked_link = self.selection.take_link();
         if let Some(target) = clicked_link
             && !self.selection.is_dragged()
@@ -440,8 +459,7 @@ impl App {
         {
             // Restore the follow contract from the current position, exactly
             // like the copy path below.
-            self.chat.scroll_down(0, self.geometry.chat_height());
-            self.selection.cancel();
+            self.cancel_selection();
             self.push_intent(AppIntent::OpenLink(target));
             return MouseOutcome::Immediate;
         }
@@ -467,10 +485,17 @@ impl App {
                 None
             }
         };
-        let Some(text) = bounds.and_then(|bounds| self.chat.selected_text(bounds)) else {
-            return MouseOutcome::Immediate;
-        };
-        self.push_intent(AppIntent::CopyToClipboard(text));
+        if let Some(bounds) = bounds {
+            match self.chat.take_selection_text(bounds) {
+                Ok(Some(text)) => self.push_intent(AppIntent::CopyToClipboard(text)),
+                Ok(None) => {}
+                Err(()) => self.show_toast(Toast::warning(
+                    "Selection incomplete. Nothing copied. Try selecting smaller sections.",
+                    Duration::from_secs(4),
+                )),
+            }
+        }
+        self.chat.clear_selection_rows();
         MouseOutcome::Immediate
     }
 
@@ -485,9 +510,80 @@ impl App {
         let region = self.selection.region();
         let was_active = self.selection.is_press_active();
         self.selection.cancel();
+        self.chat.clear_selection_rows();
         if was_active && region == Some(SelectionRegion::Chat) {
             self.chat.scroll_down(0, self.geometry.chat_height());
         }
+    }
+
+    fn cancel_changed_chat_selection(&mut self) {
+        self.cancel_selection();
+        self.show_toast(Toast::warning(
+            "Chat layout changed. Nothing copied. Select the text again.",
+            Duration::from_secs(4),
+        ));
+    }
+
+    fn chat_selection_rows(&self, release: Option<SelectionPoint>) -> Option<(usize, usize)> {
+        let anchor = self
+            .selection
+            .anchor()
+            .filter(|anchor| anchor.region == SelectionRegion::Chat)?;
+        let rows = self
+            .selection
+            .focus()
+            .into_iter()
+            .chain(release)
+            .map(|point| point.row);
+        Some(rows.fold((anchor.row, anchor.row), |(first, last), row| {
+            (first.min(row), last.max(row))
+        }))
+    }
+
+    fn chat_selection_frame_check(
+        &self,
+        area: Rect,
+        release: Option<SelectionPoint>,
+        allow_single_frame: bool,
+    ) -> Option<SelectionFrameCheck> {
+        let (first, last) = self.chat_selection_rows(release)?;
+        let expanded = self
+            .config
+            .rendering
+            .thinking
+            .expanded(self.chat.thinking_expansion());
+        self.chat.check_selection_frame(
+            area,
+            expanded,
+            self.images.opts(),
+            first,
+            last,
+            allow_single_frame,
+        )
+    }
+
+    pub(super) fn prepare_chat_selection_frame(
+        &mut self,
+        area: Rect,
+    ) -> Option<SelectionFrameCheck> {
+        if self.selection.region() != Some(SelectionRegion::Chat) {
+            return None;
+        }
+        let check = self.chat_selection_frame_check(area, None, true);
+        if check.is_none() {
+            self.cancel_changed_chat_selection();
+        }
+        check
+    }
+
+    pub(super) fn finish_chat_selection_frame(&mut self, check: Option<SelectionFrameCheck>) {
+        if let Some(check) = check
+            && !self.chat.finish_selection_frame(check)
+        {
+            self.cancel_changed_chat_selection();
+        }
+        self.chat
+            .record_selection_frame(self.chat_selection_rows(None).map(|(_, last)| last));
     }
 
     /// Fingerprint of `region` as it is right now — the value a press records

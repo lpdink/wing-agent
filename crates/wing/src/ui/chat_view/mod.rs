@@ -44,6 +44,7 @@ mod test_support;
 pub use cell::ChatCell;
 pub use cell::PendingMessage;
 pub use cell::Submission;
+pub(crate) use frame::SelectionFrameCheck;
 pub use image::FrameImage;
 pub use link::FrameLink;
 pub use media::UserMessageBody;
@@ -57,7 +58,7 @@ use ratatui::text::Line;
 
 use crate::ui::cached_cell::CachedCell;
 
-use frame::FrameSnapshot;
+use frame::{FrameSnapshot, PendingFrame, RetainedSelection};
 use heights::CellHeights;
 use link::LinkTable;
 
@@ -148,6 +149,9 @@ pub struct ChatView {
     /// at. Refreshed only while a drag is in flight
     /// ([`Self::capture_visible_rows`]), so an idle app pays nothing.
     snapshot: FrameSnapshot,
+    retained_selection: Option<RetainedSelection>,
+    pending_frame: PendingFrame,
+    drawn_header_height: usize,
 }
 
 impl ChatView {
@@ -183,6 +187,9 @@ impl ChatView {
             candidates: Vec::new(),
             candidates_dirty: false,
             snapshot: FrameSnapshot::default(),
+            retained_selection: None,
+            pending_frame: PendingFrame::default(),
+            drawn_header_height: 0,
         }
     }
 }

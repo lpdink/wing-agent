@@ -20,7 +20,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 
-use crate::render::markdown::strip_osc8;
+use crate::render::markdown::{ImageOpts, strip_osc8};
 use crate::ui::selection::Grapheme;
 use crate::ui::selection::RenderedRow;
 use crate::ui::selection::Selection;
@@ -30,7 +30,12 @@ use crate::ui::selection::extract_text;
 use crate::ui::selection::grapheme_width;
 use crate::ui::selection::row_span;
 
-use super::ChatView;
+use super::{ChatCell, ChatView, PendingMessage};
+
+mod retained;
+
+use retained::PENDING_FRAME_BYTES;
+pub(super) use retained::RetainedSelection;
 
 /// Snapshot of the chat band as one frame drew it — the copy-on-select source.
 ///
@@ -82,6 +87,12 @@ impl FrameSnapshot {
     /// The captured row that showed content row `vrow`, if it was on screen.
     fn row(&self, vrow: usize) -> Option<&RenderedRow> {
         self.rows.get(vrow.checked_sub(self.scroll_offset)?)
+    }
+
+    fn take_row(&mut self, vrow: usize) -> Option<RenderedRow> {
+        self.rows
+            .get_mut(vrow.checked_sub(self.scroll_offset)?)
+            .map(std::mem::take)
     }
 
     /// Text of the selected content range, taken from this snapshot.
@@ -277,11 +288,16 @@ impl ChatView {
             self.snapshot = FrameSnapshot::default();
             return;
         }
-        self.snapshot =
+        let next =
             FrameSnapshot::capture(buf, area, self.geometry.scroll_offset, &self.frame_insets);
+        let previous = std::mem::replace(&mut self.snapshot, next);
+        if let Some(selection) = &mut self.retained_selection {
+            selection.update(previous, &self.snapshot);
+        }
     }
 
     /// Text of the selected content range, taken from the last snapshot.
+    #[cfg(test)]
     ///
     /// # Precondition
     ///
@@ -292,6 +308,239 @@ impl ChatView {
     /// silently index the wrong lines.
     pub fn selected_text(&self, bounds: (SelectionPoint, SelectionPoint)) -> Option<String> {
         self.snapshot.text(bounds)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PendingFrame {
+    cells: Vec<(String, usize)>,
+}
+
+impl PendingFrame {
+    fn covers(&self, mut row: usize, pending: &[PendingMessage], heights: &[usize]) -> bool {
+        for (((id, height), pending), measured) in self.cells.iter().zip(pending).zip(heights) {
+            if id != &pending.request_id || height != measured {
+                return false;
+            }
+            if row < *height {
+                return true;
+            }
+            row -= height;
+        }
+        false
+    }
+
+    fn capture(pending: &[PendingMessage], heights: &[usize], mut row: usize) -> Self {
+        let mut cells = Vec::new();
+        let mut id_bytes = 0_usize;
+        for (pending, &height) in pending.iter().zip(heights) {
+            let Some(next_id_bytes) = id_bytes.checked_add(pending.request_id.len()) else {
+                break;
+            };
+            if next_id_bytes > PENDING_FRAME_BYTES {
+                break;
+            }
+            cells.push((pending.request_id.clone(), height));
+            id_bytes = next_id_bytes;
+            if id_bytes + cells.capacity() * std::mem::size_of::<(String, usize)>()
+                > PENDING_FRAME_BYTES
+            {
+                return Self::default();
+            }
+            if row < height {
+                break;
+            }
+            row -= height;
+        }
+        Self { cells }
+    }
+}
+
+pub(crate) struct SelectionFrameCheck {
+    area: Rect,
+    first: usize,
+    last: usize,
+    header: usize,
+    committed_end: usize,
+    pending_row: Option<usize>,
+    stable_until: usize,
+    single_frame: bool,
+}
+
+impl ChatView {
+    pub(crate) fn begin_selection_rows(&mut self, anchor: usize) {
+        self.snapshot = FrameSnapshot::default();
+        self.retained_selection = Some(RetainedSelection::new(anchor));
+    }
+
+    pub(crate) fn clear_selection_rows(&mut self) {
+        self.snapshot = FrameSnapshot::default();
+        self.retained_selection = None;
+    }
+
+    pub(crate) fn take_selection_text(
+        &mut self,
+        bounds: (SelectionPoint, SelectionPoint),
+    ) -> Result<Option<String>, ()> {
+        let retained = self.retained_selection.take().ok_or(())?;
+        retained.text(std::mem::take(&mut self.snapshot), bounds)
+    }
+
+    pub(crate) fn check_selection_frame(
+        &self,
+        area: Rect,
+        expanded: bool,
+        images: &ImageOpts,
+        first: usize,
+        last: usize,
+        allow_single_frame: bool,
+    ) -> Option<SelectionFrameCheck> {
+        let previous_area = self.geometry.area;
+        let header = self.header_lines.len();
+        if area.is_empty()
+            || previous_area.width != area.width
+            || previous_area.x != area.x
+            || header != self.drawn_header_height
+            || !self
+                .cell_heights
+                .matches_context(area.width, expanded, images)
+        {
+            return None;
+        }
+        let retained_last = self
+            .retained_selection
+            .as_ref()
+            .and_then(RetainedSelection::last_row);
+        let last = retained_last
+            .into_iter()
+            .chain(
+                self.retained_selection
+                    .as_ref()
+                    .and_then(|selection| selection.drawn_end),
+            )
+            .fold(last, usize::max);
+        let committed_end = header.checked_add(self.cell_heights.total())?;
+        let pending_row = last
+            .checked_sub(committed_end)
+            .filter(|_| last < self.last_total);
+        if last >= self.last_total.max(1)
+            || pending_row.is_some_and(|row| {
+                !self
+                    .pending_frame
+                    .covers(row, &self.pending, &self.pending_heights)
+            })
+        {
+            return None;
+        }
+        let mut single_frame = false;
+        let mut stable_until = if pending_row.is_some() {
+            last.checked_add(1)?
+        } else {
+            committed_end
+        };
+        if let Some(index) = self.cell_heights.first_unstable_cell(self.cells.len()) {
+            let changed =
+                header.checked_add(self.cell_heights.start(index.min(self.cell_heights.len())))?;
+            stable_until = stable_until.min(changed);
+            if changed <= last {
+                // An in-view streaming assistant can still use one drawn frame. Never retire its old rows.
+                single_frame = allow_single_frame
+                    && retained_last.is_none()
+                    && changed <= first
+                    && last < committed_end
+                    && self.frame_covers(first, last)
+                    && index.checked_add(1) == Some(self.cells.len())
+                    && self.cell_heights.only_dirty_cell(index, self.cells.len())
+                    && self.cells.get(index).is_some_and(|cell| {
+                        matches!(cell.cell(), ChatCell::AssistantMessage(_)) && cell.is_streaming()
+                    });
+                if !single_frame {
+                    return None;
+                }
+            }
+        }
+        Some(SelectionFrameCheck {
+            area,
+            first,
+            last,
+            header,
+            committed_end,
+            pending_row,
+            stable_until,
+            single_frame,
+        })
+    }
+
+    fn frame_covers(&self, first: usize, last: usize) -> bool {
+        let start = self.geometry.scroll_offset;
+        first >= start && last.saturating_sub(start) < usize::from(self.geometry.area.height)
+    }
+
+    pub(crate) fn finish_selection_frame(&mut self, check: SelectionFrameCheck) -> bool {
+        let committed_end = self.header_lines.len() + self.cell_heights.total();
+        let valid = self.geometry.area == check.area
+            && check.header == self.header_lines.len()
+            && check.last < self.last_total.max(1)
+            && (!check.single_frame || self.frame_covers(check.first, check.last))
+            && check.pending_row.is_none_or(|row| {
+                committed_end == check.committed_end
+                    && self
+                        .pending_frame
+                        .covers(row, &self.pending, &self.pending_heights)
+            });
+        if valid && let Some(retained) = &mut self.retained_selection {
+            retained.stable_until = check.stable_until;
+        }
+        valid
+    }
+
+    pub(crate) fn record_selection_frame(&mut self, selection_end: Option<usize>) {
+        if let Some(selection) = &mut self.retained_selection {
+            selection.drawn_end = selection_end;
+        }
+        if self.geometry.area.is_empty() {
+            self.pending_frame = PendingFrame::default();
+            return;
+        }
+        self.drawn_header_height = self.header_lines.len();
+        let committed_end = self.drawn_header_height + self.cell_heights.total();
+        let visible_end = self.geometry.scroll_offset + usize::from(self.geometry.area.height) - 1;
+        let last = selection_end
+            .into_iter()
+            .chain(
+                self.retained_selection
+                    .as_ref()
+                    .and_then(RetainedSelection::last_row),
+            )
+            .fold(visible_end, usize::max);
+        let Some(row) = last
+            .min(self.last_total.saturating_sub(1))
+            .checked_sub(committed_end)
+        else {
+            self.pending_frame = PendingFrame::default();
+            return;
+        };
+        if !self
+            .pending_frame
+            .covers(row, &self.pending, &self.pending_heights)
+        {
+            self.pending_frame = PendingFrame::capture(&self.pending, &self.pending_heights, row);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_selection_usage(&self) -> (usize, usize) {
+        self.retained_selection
+            .as_ref()
+            .map_or((0, 0), RetainedSelection::usage)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selection_budget(&mut self, rows: usize, bytes: usize) {
+        self.retained_selection
+            .as_mut()
+            .unwrap()
+            .set_budget(rows, bytes);
     }
 }
 

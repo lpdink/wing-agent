@@ -32,11 +32,7 @@ impl CellHeights {
         mut measure: impl FnMut(&mut CachedCell) -> usize,
     ) {
         let expanded = ctx.thinking_mode.expanded(ctx.thinking_expanded);
-        if self
-            .context
-            .as_ref()
-            .is_none_or(|(w, e, images)| *w != width || *e != expanded || images != ctx.images)
-        {
+        if !self.matches_context(width, expanded, ctx.images) {
             // Image metadata and workspace changes can move rows or reveal candidates even in
             // offscreen cells. Reproject them before the app submits the next batch of probes.
             self.context = Some((width, expanded, ctx.images.clone()));
@@ -86,6 +82,28 @@ impl CellHeights {
         }
         debug_assert_eq!(self.ends.len(), cells.len());
         debug_assert!(self.ends.is_sorted());
+    }
+
+    pub(super) fn matches_context(&self, width: u16, expanded: bool, images: &ImageOpts) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(|(w, e, i)| *w == width && *e == expanded && i == images)
+    }
+
+    pub(super) fn first_unstable_cell(&self, cell_count: usize) -> Option<usize> {
+        let unmeasured = (cell_count != self.ends.len()).then_some(cell_count.min(self.ends.len()));
+        self.dirty
+            .iter()
+            .copied()
+            .chain(self.rebuild_from)
+            .chain(unmeasured)
+            .min()
+    }
+
+    pub(super) fn only_dirty_cell(&self, index: usize, cell_count: usize) -> bool {
+        self.rebuild_from.is_none()
+            && cell_count == self.ends.len()
+            && self.dirty.iter().all(|&dirty| dirty == index)
     }
 
     pub(super) fn len(&self) -> usize {

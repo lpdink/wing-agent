@@ -945,6 +945,7 @@ impl App {
                 },
                 now,
             );
+            let selection_frame = self.prepare_chat_selection_frame(chat_area);
             let ctx = crate::render::renderable::CellContext {
                 palette: &palette,
                 thinking_mode,
@@ -953,6 +954,12 @@ impl App {
                 images: self.images.opts(),
             };
             frame.render_widget(ChatViewWidget::new(&mut self.chat, ctx), chat_area);
+            self.finish_chat_selection_frame(selection_frame);
+            if self.selection.region() == Some(SelectionRegion::Chat)
+                && self.settings_panel.is_none()
+            {
+                self.chat.capture_visible_rows(frame.buffer_mut());
+            }
 
             // Overlay scrollbar: painted after the chat widget (overprints the gutter's blank columns) and before
             // the toast. It takes no layout width — the gutter is reserved unconditionally, so the bar appearing
@@ -1154,7 +1161,6 @@ impl App {
                     Some(SelectionRegion::Chat) => {
                         self.chat
                             .paint_selection(frame.buffer_mut(), self.selection.state());
-                        self.chat.capture_visible_rows(frame.buffer_mut());
                     }
                     Some(SelectionRegion::Composer) => {
                         pointer::paint_selection_with_rows(

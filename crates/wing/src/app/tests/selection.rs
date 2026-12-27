@@ -3,6 +3,8 @@
 //! Moved out of `app/mod.rs` when the lanes moved out of the composition
 //! root: the assertions are unchanged, only their file changed.
 
+mod cross_screen;
+
 use super::support::*;
 use crate::app::selection_session::SELECTION_AUTOSCROLL_DELAY;
 use crate::app::*;
