@@ -388,7 +388,7 @@ fn replay_diff_runs_warn_once_for_a_malformed_boundary() {
         output.contains("broken-diff") && output.contains("diff_content"),
         "{output}"
     );
-    for i in 3..=4 {
-        assert_diff(chat.cells[i].cell(), &diff("a", i));
+    for (cell, event) in chat.cells[3..5].iter().zip(&events[3..5]) {
+        assert_diff(cell.cell(), event);
     }
 }
