@@ -7,7 +7,6 @@ mod e2e;
 use std::path::PathBuf;
 use std::process::Output;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -70,7 +69,7 @@ impl Stub {
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", profile);
         }
-        let output = tokio::time::timeout(Duration::from_secs(3), command.output())
+        let output = tokio::time::timeout(e2e::RUN_TIMEOUT, command.output())
             .await
             .unwrap_or_else(|_| panic!("wing {args:?} timed out (caller: {caller:?})"))
             .unwrap();
