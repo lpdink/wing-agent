@@ -34,19 +34,19 @@ async def test_failed_tool_reminder_preserves_permissions_until_retry(
     await session.watch.expect("done")
     before = await session.get()
     metadata = session.session_dir / "metadata.json"
-    history = session.session_dir / "history.jsonl"
-    saved = history.rename(history.with_suffix(".saved"))
-    history.mkdir()
+    history_path = session.session_dir / "history.jsonl"
+    saved = history_path.rename(history_path.with_suffix(".saved"))
+    history_path.mkdir()
     try:
-        # A 500 can close the HTTP connection. Keep the subscribed driver intact.
+        # Reusing the Python gateway connection after this 500 can make session.get() raise httpx.ReadError.
         http = DriverHttp(probe.env.gateway_url)
         async with http:
             with pytest.raises(DriverHttpError) as failure:
                 await http.set_session_tools(session.session_id, ["Glob"])
-            assert failure.value.status == 500
+            assert failure.value.status == 500, failure.value.call.render()
     finally:
-        history.rmdir()
-        saved.rename(history)
+        history_path.rmdir()
+        saved.rename(history_path)
 
     state = await session.get()
     assert state["agent"]["tools"] == ["Read"]
