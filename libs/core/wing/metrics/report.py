@@ -89,10 +89,10 @@ def usage_report(
     if (
         scope is not None
         and metrics.is_available()
-        and not metrics.has_usage_record(scope)
+        and metrics._usage_record_status(scope) is False
     ):
         # 0 是一个读数，「打错了 id」不是——静默给全 0 会让调用方以为这个会话没花钱。
-        # 库降级时不判：读不到 ≠ 不存在（端点照常 200 + 全零）。
+        # 存在性查询失败时继续聚合，保留仍可读的用量。
         raise LookupError(f"session not found: {scope!r}")
 
     if group_by == "origin":

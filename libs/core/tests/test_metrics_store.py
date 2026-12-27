@@ -877,6 +877,38 @@ class TestDefaultsAndAll:
 
 
 class TestDegradedDatabase:
+    def test_unreadable_catalog_keeps_scoped_audit_totals(
+        self, wing_warnings: list[str]
+    ) -> None:
+        seed_llm_call("audited", local_time(YESTERDAY), prompt=41)
+        seed_llm_call("other", local_time(YESTERDAY), prompt=90)
+        expected = _report(session_id="audited")
+        assert expected["totals"]["prompt_tokens"] == 41
+
+        db = get_database()
+        assert db.execute("ALTER TABLE session_catalog RENAME TO offline_catalog")
+        assert db.ready
+        assert _report(session_id="audited") == expected
+        assert any("session_catalog" in message for message in wing_warnings)
+        scoped = _report(group_by="session", session_id="audited")
+        assert scoped["totals"] == expected["totals"]
+
+    def test_unreadable_audit_table_keeps_catalog_and_rollup_facts(self) -> None:
+        record_session_created("idle")
+        seed_tool_call("active", local_time(YESTERDAY))
+        db = get_database()
+        store = MetricsStore(db)
+        assert store.has_usage_record("idle")
+        assert store.has_usage_record("active")
+        assert store.rollup_ready()
+        assert db.execute("ALTER TABLE audit_tool_call RENAME TO offline_tools")
+
+        idle = _report(group_by="session", session_id="idle")
+        assert _row_by_key(idle, "idle")["tool_calls"] == 0
+        active = _report(group_by="session", session_id="active")
+        assert active["totals"]["tool_calls"] == 1
+        assert _row_by_key(active, "active")["tool_calls"] == 1
+
     def test_closed_database_returns_zeros(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

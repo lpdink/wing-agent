@@ -222,7 +222,7 @@ _SCOPE_TABLES: tuple[str, ...] = (
     "audit_user_message",
 )
 
-_SCOPE_EXISTS = "SELECT 1 FROM ({}) LIMIT 1".format(
+_SCOPE_EXISTS = "SELECT EXISTS ({}) AS found".format(
     " UNION ALL ".join(
         f"SELECT 1 FROM {table} WHERE session_id = ?" for table in _SCOPE_TABLES
     )
@@ -526,11 +526,15 @@ class MetricsStore:
         return _text(rows[0]["day"]) if rows else None
 
     def has_usage_record(self, session_id: str) -> bool:
-        """该 id 在统计口径上是否有任何痕迹（目录行**或**审计行）—— 404 判据。
+        """是否读到了该 id 的目录行或审计行。读失败时与其他读方法一样按空处理。
 
         与 ``SessionManager.session_exists`` **不是同一个判据**：那边回答「这个会话
         现在能不能用」（内存 + 各 store + id 形状），这里回答「统计认识这个 id 吗」
         （只读库、不水合）。两边在归档会话与空会话上故意给出不同答案。
         """
+        return self._usage_record_status(session_id) is True
+
+    def _usage_record_status(self, session_id: str) -> bool | None:
+        """EXISTS 成功时总有一行，只有查询失败或库不可用才会拿到空列表。"""
         rows = self._rows(_SCOPE_EXISTS, (session_id,) * len(_SCOPE_TABLES))
-        return bool(rows)
+        return bool(rows[0]["found"]) if rows else None
