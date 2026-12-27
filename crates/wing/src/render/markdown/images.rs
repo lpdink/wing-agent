@@ -322,6 +322,8 @@ pub enum PathReject {
     ControlChar,
     /// The destination is longer than [`MAX_IMAGE_PATH_CHARS`] characters.
     TooLong,
+    /// A local file URI has an invalid escape or an invalid decoded path segment.
+    InvalidFileUri,
     /// A remote or otherwise non-local scheme (`http:`, `https:`, `data:`…).
     RemoteUrl,
     /// A `~`-relative path — expanding it needs the environment, and this
@@ -341,6 +343,7 @@ impl fmt::Display for PathReject {
             Self::Empty => f.write_str("empty image path"),
             Self::ControlChar => f.write_str("image path contains a control character"),
             Self::TooLong => f.write_str("image path is too long"),
+            Self::InvalidFileUri => f.write_str("local image file URI has an invalid path"),
             Self::RemoteUrl => f.write_str("image path is not a local file"),
             Self::HomeRelative => f.write_str("home-relative image paths are not resolved"),
             Self::NoWorkspace => f.write_str("no workspace root to resolve the image path"),
@@ -416,10 +419,9 @@ fn os_str_eq(left: &std::ffi::OsStr, right: &std::ffi::OsStr, case_insensitive: 
 /// function, so the two sides cannot disagree about normalisation.
 ///
 /// Accepted (all normalised: `.`/`..` folded, duplicate separators collapsed): absolute paths,
-/// `file://` URLs, and relative paths joined onto `workspace`. Rejected (see [`PathReject`]):
-/// empty, control characters, over-long, remote schemes, `~`, relative paths without a workspace,
-/// `..` escapes (the containment check folds case on case-insensitive platforms — see
-/// [`is_inside`]), and non-image extensions.
+/// `file://` URLs, and relative paths joined onto `workspace`. Linux and macOS decode one
+/// layer of percent escapes in local `file://` paths without a query or fragment.
+/// See [`PathReject`] for rejection reasons and [`is_inside`] for workspace containment.
 pub fn resolve_image_path(workspace: Option<&Path>, raw: &str) -> Result<PathBuf, PathReject> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -483,7 +485,49 @@ fn strip_scheme(raw: &str) -> Result<PathBuf, PathReject> {
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return Err(PathReject::RemoteUrl);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if tail.starts_with('/') && tail.contains('%') && !tail.contains(['?', '#']) {
+        return decode_file_uri_path(tail);
+    }
     Ok(PathBuf::from(tail))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn decode_file_uri_path(tail: &str) -> Result<PathBuf, PathReject> {
+    let mut path = PathBuf::from("/");
+    for segment in tail.split('/') {
+        if segment.contains('%') {
+            path.push(decode_file_uri_segment(segment)?);
+        } else {
+            path.push(segment);
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn decode_file_uri_segment(segment: &str) -> Result<String, PathReject> {
+    let mut decoded = Vec::with_capacity(segment.len());
+    let mut bytes = segment.bytes();
+    let hex_digit = |byte| char::from(byte).to_digit(16);
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(hex_digit);
+            let low = bytes.next().and_then(hex_digit);
+            let (high, low) = high.zip(low).ok_or(PathReject::InvalidFileUri)?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| PathReject::InvalidFileUri)?;
+    if decoded.contains('/')
+        || decoded.chars().any(char::is_control)
+        || matches!(decoded.as_str(), "." | "..")
+    {
+        return Err(PathReject::InvalidFileUri);
+    }
+    Ok(decoded)
 }
 
 /// RFC 3986 scheme token (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
@@ -1123,6 +1167,86 @@ mod tests {
         assert_eq!(
             resolve_image_path(Some(&ws()), "file:rel/a.png").unwrap(),
             PathBuf::from("/workspace/rel/a.png")
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn local_file_uris_decode_each_path_segment_once() {
+        for (raw, expected) in [
+            ("file:///tmp/a%20b.png", "/tmp/a b.png"),
+            ("FILE://LOCALHOST/tmp/a%20b.png", "/tmp/a b.png"),
+            ("file:///tmp/%e5%9B%BE/image%2ePNG", "/tmp/图/image.PNG"),
+            ("file:///tmp/c%2520d.png", "/tmp/c%20d.png"),
+            ("file:///tmp/d+e%2B.png", "/tmp/d+e+.png"),
+            ("file:///tmp/e%23%3F.png", "/tmp/e#?.png"),
+            ("file:///tmp/a%5cb.png", "/tmp/a\\b.png"),
+            ("file:///tmp/%252e%252e/a.png", "/tmp/%2e%2e/a.png"),
+            ("file:///tmp//a%20b/../c%20d.png", "/tmp/c d.png"),
+        ] {
+            assert_eq!(
+                resolve_image_path(None, raw),
+                Ok(PathBuf::from(expected)),
+                "{raw}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn invalid_local_file_uri_paths_are_rejected_before_normalization() {
+        for raw in [
+            "file:///tmp/a.png%",
+            "file:///tmp/a.png%2",
+            "file:///tmp/%GG.png",
+            "file:///tmp/%+1.png",
+            "file:///tmp/%E5%9B.png",
+            "file:///tmp/%FF.png",
+            "file:///tmp/%00.png",
+            "file:///tmp/%1b.png",
+            "file:///tmp/%C2%9F.png",
+            "file:///tmp/a%2fb.png",
+            "file:///tmp/%2E/a.png",
+            "file:///tmp/.%2e/a.png",
+            "file:///tmp/%2e%2E/a.png",
+            "file:///tmp/%FF/../a.png",
+        ] {
+            assert_eq!(
+                resolve_image_path(None, raw),
+                Err(PathReject::InvalidFileUri),
+                "{raw}"
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn local_file_uris_keep_literal_escapes_on_other_platforms() {
+        assert_eq!(
+            strip_scheme("file:///tmp/a%20b.png"),
+            Ok(PathBuf::from("/tmp/a%20b.png"))
+        );
+    }
+
+    #[test]
+    fn destinations_outside_the_file_uri_scope_keep_literal_escapes() {
+        for (raw, expected) in [
+            ("/tmp/a%20b.png", "/tmp/a%20b.png"),
+            ("a%20b.png", "/workspace/a%20b.png"),
+            ("file:/tmp/a%20b.png", "/tmp/a%20b.png"),
+            ("file:rel/a%20b.png", "/workspace/rel/a%20b.png"),
+            ("file:///tmp/a%20b?query.png", "/tmp/a%20b?query.png"),
+            ("file:///tmp/a%20b#fragment.png", "/tmp/a%20b#fragment.png"),
+        ] {
+            assert_eq!(
+                resolve_image_path(Some(&ws()), raw),
+                Ok(PathBuf::from(expected)),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            resolve_image_path(None, "file://otherhost/tmp/%FF.png"),
+            Err(PathReject::RemoteUrl)
         );
     }
 
