@@ -1043,17 +1043,26 @@ class Session:
         if self.on_list_change is not None:
             self.on_list_change(self._session_id)
 
-    def _save_metadata(self, *, list_changed: bool = True) -> None:
+    def _save_metadata(
+        self, *, list_changed: bool = True, title: str | None = None
+    ) -> None:
         """将当前 metadata 模型保存到 store（摘除后跳过）。"""
         if self._detached:
             log.warning(
                 f"Session {self._session_id}: metadata write skipped (detached)"
             )
-            return
         # 创建 hook 可调用常规 setter。初始化结束时通过一次写入提交其结果。
-        if self._initializing_metadata:
+        persist = not self._detached and not self._initializing_metadata
+        if persist:
+            metadata = self._metadata
+            if title is not None:
+                metadata = metadata.model_copy(update={"session_name": title})
+            self._store.save_metadata(self._session_id, metadata)
+        # 写入成功后、通知列表前才发布新标题，避免失败的改名被后续打标写回。
+        if title is not None:
+            self._metadata.session_name = title
+        if not persist:
             return
-        self._store.save_metadata(self._session_id, self._metadata)
         completion = (self._metadata.last_turn_end, self._metadata.last_turn_subtype)
         if list_changed or completion != self._saved_completion:
             self._saved_completion = completion
@@ -1066,8 +1075,7 @@ class Session:
             ValueError: 标题不可编码为 UTF-8（落盘就会炸，且失败路径不留半份记录）
         """
         require_utf8(title, field="session title")
-        self._metadata.session_name = title
-        self._save_metadata()
+        self._save_metadata(title=title)
 
     def apply_tag_ops(
         self, *, add: Iterable[str] = (), remove: Iterable[str] = ()

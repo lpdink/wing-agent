@@ -364,6 +364,54 @@ class TestWriteFailures:
         assert [row["session_id"] for row in _catalog_rows()] == [sid]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("original", [None, "original"])
+    async def test_failed_title_update_does_not_leak_into_tags(
+        self,
+        sm: SessionManager,
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        original: str | None,
+    ) -> None:
+        session = sm.create_session(title=original)
+        sid = session.session_id
+        changes: list[str] = []
+        session.on_list_change = changes.append
+
+        def fail(session_id: str, metadata: SessionMetadata) -> None:
+            raise OSError("simulated disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session.store, "save_metadata", fail)
+            with pytest.raises(OSError, match="disk full"):
+                session.set_title("retry")
+
+        assert changes == []
+        assert session.session_name == original
+        sm.set_session_tags(sid, add=["kept"])
+        assert _raw(root, sid).get("session_name") == original
+        session.set_title("retry")
+        assert session.session_name == "retry"
+        saved = _raw(root, sid)
+        assert saved["session_name"] == "retry"
+        assert saved["tags"] == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_list_notification_failure_keeps_saved_title(
+        self, sm: SessionManager, root: Path
+    ) -> None:
+        session = sm.create_session(title="original")
+
+        def fail(session_id: str) -> None:
+            assert session.session_name == "saved"
+            assert _raw(root, session_id)["session_name"] == "saved"
+            raise OSError("notification failed")
+
+        session.on_list_change = fail
+        with pytest.raises(OSError, match="notification failed"):
+            session.set_title("saved")
+        assert session.session_name == "saved"
+
+    @pytest.mark.asyncio
     async def test_failed_tag_update_can_retry(
         self, sm: SessionManager, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
