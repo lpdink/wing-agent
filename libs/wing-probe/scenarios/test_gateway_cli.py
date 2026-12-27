@@ -6,7 +6,11 @@ import asyncio
 import fcntl
 import json
 import os
+import signal
+import socket
 import subprocess
+import sys
+from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -14,6 +18,66 @@ import pytest
 
 from wing_probe import Probe, Turn
 from wing_probe.env import DEFAULT_HOST, config_fingerprint
+
+
+def _gateway_launcher(root: Path) -> Path:
+    # Keep a private lease across exec, even if the daemon never reaches HTTP or its own locks.
+    launcher = root / "launch"
+    launcher.write_text("""#!/bin/sh
+exec "$PROBE_PYTHON" - "$PROBE_BINARY" "$@" <<'PYTHON'
+import fcntl, os, sys
+from pathlib import Path
+
+root = Path(os.environ["TMPDIR"])
+lease = (root / f"daemon-{os.getpid()}").open("x")
+fcntl.flock(lease, fcntl.LOCK_EX)
+if not (root / "launch").exists():
+    sys.exit(1)
+os.set_inheritable(lease.fileno(), True)
+os.execv(sys.argv[1], sys.argv[1:])
+PYTHON
+""")
+    launcher.chmod(0o700)
+    return launcher
+
+
+def _locked(path: Path) -> bool:
+    with path.open() as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+async def _wait_unlocked(path: Path) -> None:
+    async with asyncio.timeout(5):
+        while _locked(path):
+            await asyncio.sleep(0.05)
+
+
+async def _reap_daemons(root: Path) -> None:
+    # Close admission before inspecting the leases. Never send shutdown to an unverified listener.
+    (root / "launch").unlink()
+    for marker in root.glob("daemon-*"):
+        pid = int(marker.name.removeprefix("daemon-"))
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not _locked(marker):
+                break
+            with suppress(ProcessLookupError):
+                if sys.platform == "linux":
+                    # Pin the process before the final check so PID reuse cannot redirect the signal.
+                    fd = os.pidfd_open(pid)
+                    try:
+                        if _locked(marker):
+                            signal.pidfd_send_signal(fd, sig)
+                    finally:
+                        os.close(fd)
+                else:
+                    os.kill(pid, sig)
+            with suppress(TimeoutError):
+                await _wait_unlocked(marker)
+        assert not _locked(marker), f"detached gateway {pid} survived cleanup"
 
 
 @pytest.mark.asyncio
@@ -27,10 +91,13 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
     path = env.root / "bin" / "wing-gateway"
     venv = env.wing_home / "venv/bin/wing-gateway"
     path.parent.mkdir()
-    path.symlink_to(binary)
+    launcher = _gateway_launcher(env.root)
+    path.symlink_to(launcher)
     venv.parent.mkdir(parents=True)
     child_env = {
         "PATH": str(path.parent),
+        "PROBE_PYTHON": sys.executable,
+        "PROBE_BINARY": str(binary),
         "HOME": str(env.user_home),
         "WING_HOME": str(env.wing_home),
         "WING_SESSIONS_PATH": str(env.sessions_path),
@@ -39,9 +106,11 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
     }
     lock = env.wing_home / "core/gateway.lock"
     fingerprint = config_fingerprint(env.config_path)
+    assert fingerprint
     probe.register(env.model, Turn.of(text="persisted answer"))
 
     async def wing(*args: str) -> subprocess.CompletedProcess[str]:
+        assert config_fingerprint(env.config_path) == fingerprint
         return await asyncio.to_thread(
             lambda: subprocess.run(
                 [cli, *args],
@@ -63,7 +132,10 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
             assert settings["fingerprint"] == fingerprint
             holder = json.loads(lock.read_bytes())
             assert holder["port"] == port
-            return holder["pid"]
+            pid = holder["pid"]
+            if pid != original.pid:
+                assert _locked(env.root / f"daemon-{pid}")
+            return pid
 
         assert await owned_pid() == original.pid
         health = (await http.get("/api/health")).raise_for_status().json()
@@ -98,7 +170,8 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
             # The home venv must win over an executable but unusable PATH entry.
             path.unlink()
             path.symlink_to("/bin/false")
-            venv.symlink_to(binary)
+            venv.symlink_to(launcher)
+            assert await owned_pid() == first
             restart = await wing("restart", "--json")
             assert json.loads(restart.stdout) == {
                 "ok": True,
@@ -113,35 +186,35 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
                 ("user", "synthetic input"),
                 ("assistant", "persisted answer"),
             ]
+            assert await owned_pid() == second
             assert (await wing("stop")).stdout.strip() == "Gateway stopped"
-            assert "not running" in (await wing("stop")).stdout
+            await _wait_unlocked(env.root / f"daemon-{second}")
+            # Keep the stopped endpoint bound but not listening throughout the second stop.
+            with socket.socket() as guard:
+                guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                guard.bind((DEFAULT_HOST, port))
+                guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+                assert "not running" in (await wing("stop")).stdout
 
-            child_env["WING_GATEWAY_CMD"] = str(env.root / "missing")
-            with pytest.raises(subprocess.CalledProcessError) as failed:
-                await wing("start")
-            assert "WING_GATEWAY_CMD" in failed.value.stderr
+                child_env["WING_GATEWAY_CMD"] = str(env.root / "missing")
+                with pytest.raises(subprocess.CalledProcessError) as failed:
+                    await wing("start")
+                assert "WING_GATEWAY_CMD" in failed.value.stderr
 
             venv.unlink()
             venv.symlink_to("/bin/false")
-            child_env["WING_GATEWAY_CMD"] = str(binary)
+            child_env["WING_GATEWAY_CMD"] = str(launcher)
+            # Cold start without listing sessions until the new endpoint has proved ownership.
+            tools = await wing("tools", "--json")
+            third = await owned_pid()
+            assert f"PID {third}," in tools.stderr
+            assert "tools" in json.loads(tools.stdout)
             listing = await wing("ps", "--all", "--json")
-            assert f"PID {await owned_pid()}," in listing.stderr
             assert "cli-history" in [row["id"] for row in json.loads(listing.stdout)]
+            assert await owned_pid() == third
             assert (await wing("stop")).stdout.strip() == "Gateway stopped"
+            await _wait_unlocked(env.root / f"daemon-{third}")
         finally:
-            # Probe only owns the original Popen. Check identity before cleaning up a replacement.
-            try:
-                await owned_pid()
-            except httpx.ConnectError:
-                pass
-            else:
-                (await http.post("/api/shutdown")).raise_for_status()
-            async with asyncio.timeout(10):
-                for file in (lock, env.sessions_path / ".gateway.lock"):
-                    with file.open() as handle:
-                        while True:
-                            try:
-                                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                break
-                            except BlockingIOError:
-                                await asyncio.sleep(0.05)
+            await _reap_daemons(env.root)
+            await _wait_unlocked(lock)
+            await _wait_unlocked(env.sessions_path / ".gateway.lock")

@@ -1741,6 +1741,9 @@ mod gateway_lifecycle {
                 return;
             }
             assert!(head.starts_with("GET /api/health "), "{head}");
+            if pid_file.with_file_name("stall-health").exists() {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
             send_json(
                 &mut stream,
                 r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#,
@@ -1859,6 +1862,57 @@ fi
         }
         assert!(daemon.healthy().await);
         assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
+    async fn concurrent_gateway_is_reused_without_claiming_a_failed_pid() {
+        let daemon = DaemonFixture::new("daemon-handoff");
+        let attempts = daemon.home.join("attempts");
+        std::fs::write(
+            daemon.home.join("gateway-fixture"),
+            "#!/bin/sh\necho busy >> \"$WING_HOME/attempts\"\nexit 75\n",
+        )
+        .unwrap();
+        let winner = async {
+            while !attempts.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", daemon.port))
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream, &mut Vec::new()).await.unwrap();
+            send_json(
+                &mut stream,
+                r#"{"service":"wing-gateway","status":"ok","version":"winner","uptime":1}"#,
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, result) = tokio::join!(
+            daemon.invoke(&["start"], false),
+            tokio::time::timeout(RUN_TIMEOUT, winner)
+        );
+        result.expect("winner never received a health request");
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(reply.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("already running") && !stderr.contains("PID"),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(attempts).unwrap(), "busy\n");
+    }
+
+    #[tokio::test]
+    async fn health_response_cannot_outlive_the_startup_budget() {
+        let daemon = DaemonFixture::new("daemon-stalled-health");
+        std::fs::write(daemon.home.join("stall-health"), []).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(9), daemon.invoke(&["start"], false))
+            .await
+            .expect("health request outlived the start deadline");
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not yet reachable after 5s"));
+        // The fixture's Drop kills the unresponsive daemon.
     }
 
     #[tokio::test]

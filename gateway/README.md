@@ -205,12 +205,38 @@ stop_gateway() {
 
 ## 用 `wing` 管理网关
 
-在上面的演练中，`wing_trial` 禁用了自启。要单独验证 CLI 接管，请在停写、冷备和回切演练完成、两把锁已释放、假 Provider 仍在运行时，沿用同一试用目录和端口执行以下可选步骤。不要与上面的 `start_gateway` 混用。
+在上面的演练中，`wing_trial` 禁用了自启。完成停写、冷备和回切，确认原进程退出且两把锁已释放后，可在同一试用目录验证 CLI 接管。下面的 Linux 示例需要 `unshare`、`ip` 和非特权用户命名空间支持。整个代码块一次执行，若隔离失败就停止。它只在新网络命名空间中启用回环，端口交接期间不会复用宿主上的其他网关。假 Provider 在外层，这一步只查状态和会话列表，不提交新回合。
 
 ```bash
+"${trial_env[@]}" unshare --map-current-user --keep-caps --net --pid --mount-proc \
+  --fork --kill-child bash -euo pipefail -s -- \
+  "$wing_bin" "$go_gateway" "$py_gateway" "$python" "$port" "$trial" <<'CLI'
+ip link set lo up
+cd "$6/workspace"
+config="$WING_HOME/core/config.yaml"
+"$4" - "$config" "$5" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+gateway = yaml.safe_load(Path(sys.argv[1]).read_text())["gateway"]
+port = int(sys.argv[2])
+if not 0 < port < 65536 or port == 32523 or (gateway["host"], gateway["port"]) != ("127.0.0.1", port):
+    sys.exit("配置与试用端口不符")
+PY
+cp -- "$config" "$6/cli-config.yaml"
+wing_bin=$1
+go_gateway=$2
+py_gateway=$3
+trial=$6
 wing_auto() {
-  (cd "$trial/workspace" && "${trial_env[@]}" "WING_GATEWAY_CMD=$1" "$wing_bin" "${@:2}")
+  cmp -s "$config" "$trial/cli-config.yaml" || return 1
+  WING_GATEWAY_CMD="$1" "$wing_bin" "${@:2}"
 }
+wait_for_locks() {
+  flock -w 10 "$WING_HOME/core/gateway.lock" flock -w 10 "$WING_SESSIONS_PATH/.gateway.lock" true
+}
+trap 'wing_auto "$go_gateway" stop >/dev/null || true; wait_for_locks' EXIT
 wing_auto "$go_gateway" start
 wing_auto "$go_gateway" status
 wing_auto "$go_gateway" restart --json
@@ -219,12 +245,16 @@ wing_auto "$go_gateway" stop
 # 端点空闲时，ps 会自行启动所选网关。启动提示写到 stderr。
 wing_auto "$go_gateway" ps --all --json
 wing_auto "$go_gateway" stop
-flock -w 10 "$wing_home/core/gateway.lock" flock -w 10 "$sessions/.gateway.lock" true
+wait_for_locks
 wing_auto "$py_gateway" start
 wing_auto "$py_gateway" status
 wing_auto "$py_gateway" stop
-flock -w 10 "$wing_home/core/gateway.lock" flock -w 10 "$sessions/.gateway.lock" true
+wait_for_locks
+trap - EXIT
+CLI
 ```
+
+发生错误时，退出钩子先尝试正常停机。隔离 shell 退出时，内核会清理该 PID 命名空间内的剩余进程。若演练被中断，先核实锁已释放并检查日志，再决定是否继续使用工作副本。
 
 `wing` 从 `$WING_HOME/core/config.yaml` 读取 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动同名 `wing-gateway`。请先核对配置可读且端口正确，缺失或解析失败时 CLI 会使用默认端点。`start` 和 `restart` 的 `--host`、`--port` 只影响本次命令，`status`、`stop` 和后续自启仍读文件。`restart --json` 在同一端点先停后启，检查 `ok`、`stop` 和 `status`，并核对启动提示中的新 PID。若进程已启动但 5 秒内仍不可达，请检查 `$WING_HOME/core/logs/gateway.log`。`stop` 按端点不可达判断停机，旧进程可能仍在收尾。遇到实例锁退出码 75，CLI 在 5 秒窗口内退避重试，持续冲突会报错。换后端前仍须按上文确认原进程退出并完成冷备。
 
@@ -234,7 +264,7 @@ flock -w 10 "$wing_home/core/gateway.lock" flock -w 10 "$sessions/.gateway.lock"
 - **持久选择**可在专用试用环境的启动脚本里 `export WING_GATEWAY_CMD=/绝对路径/wing-gateway`，指向保留在固定位置的 Go 二进制。未设置时先查 `$WING_HOME/venv/bin/wing-gateway`，再按 `PATH` 顺序查找同名可执行文件。因此只要没有前两项覆盖，`PATH` 中原有位置的同名链接指向 Go 就能生效。无需替换默认安装。
 - **回切 Python** 时，完成停写和备份后，从启动脚本移除覆盖并 `unset WING_GATEWAY_CMD`，确认 venv 或 `PATH` 中首先命中的程序已恢复为 Python。若同名链接仍指向 Go，可显式 `export WING_GATEWAY_CMD="$py_gateway"` 后再 `wing start`。新旧进程务必使用预期的数据根。
 
-`wing --version` 显示客户端构建。`wing status` 的 `Version` 和 `Commit` 来自运行中网关的 `/api/health`。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位；直接 `go build` 可从 VCS 元数据取前 7 位，缺版本时显示 `dev`。双方提交都可用且不同时，`status` 在 stderr 提醒构建差异，退出仍成功。缺失提交显示 `unknown`。版本字符串不能单独证明后端类型，核验时可在 Linux 上用 `readlink /proc/<新PID>/exe` 检查实际程序。
+`wing --version` 显示客户端构建。`wing status` 的 `Version` 和 `Commit` 来自运行中网关的 `/api/health`。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位；直接 `go build` 可从 VCS 元数据取前 7 位，缺版本时显示 `dev`。双方提交都可用且不同时，`status` 在 stderr 提醒构建差异，退出仍成功。缺失提交显示 `unknown`。版本字符串不能单独证明后端类型。在 Linux 的同一 PID 命名空间内，可用 `readlink /proc/<新PID>/exe` 检查实际程序。
 
 演练完成后停止假 Provider。日志、工作副本和冷备都留在 `$trial`，供核对。
 

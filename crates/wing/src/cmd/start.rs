@@ -3,31 +3,40 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep, timeout_at};
+use wing_api_client::{GatewayClient, models::HealthResponse};
 
 use super::backend_config::core_logs_dir;
 use super::discover::find_gateway_executable;
 
-/// Start the gateway daemon.
-///
-/// First checks if a gateway is already running via HTTP health check.
-/// If not, spawns a new gateway process and polls health until ready.
-pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
-    let http_base = format!("http://{host}:{port}");
+const START_TIMEOUT: Duration = Duration::from_secs(5);
 
-    // Check if gateway is already running via health check.
-    if let Ok(client) = wing_api_client::GatewayClient::new(&http_base, None)
-        && let Ok(health) = client.health().await
-        && health.service == "wing-gateway"
-    {
-        // 走 stderr：headless 前端（`wing acp` / `wing -p`）的 stdout 只承载协议帧
-        // （ACP 的 JSON-RPC / NDJSON），拉起过程的消息插进去就是首行 parse error。
-        let _ = writeln!(
-            io::stderr(),
-            "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
-            health.version.strip_prefix('v').unwrap_or(&health.version),
-            health.commit.as_deref().unwrap_or("unknown"),
-        );
+async fn healthy(client: &GatewayClient, deadline: Instant) -> Option<HealthResponse> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let health = timeout_at(deadline, client.health()).await.ok()?.ok()?;
+    (health.service == "wing-gateway").then_some(health)
+}
+
+fn report_running(host: &str, port: u16, health: HealthResponse) {
+    // Headless clients reserve stdout for protocol frames.
+    let _ = writeln!(
+        io::stderr(),
+        "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
+        health.version.strip_prefix('v').unwrap_or(&health.version),
+        health.commit.as_deref().unwrap_or("unknown"),
+    );
+}
+
+/// Reuse a healthy endpoint or spawn a detached gateway and poll for readiness.
+pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
+    let client = GatewayClient::new(format!("http://{host}:{port}"), None)
+        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
+    if let Some(health) = healthy(&client, Instant::now() + START_TIMEOUT).await {
+        report_running(host, port, health);
         return Ok(());
     }
 
@@ -81,49 +90,48 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
     };
     let mut child = spawn()?;
     let poll_interval = Duration::from_millis(100);
-    let timeout = Duration::from_secs(5);
-    let retry_until = Instant::now() + timeout;
+    let retry_until = Instant::now() + START_TIMEOUT;
     let mut retry_delay = poll_interval;
     let mut deadline = retry_until;
 
-    let client = wing_api_client::GatewayClient::new(&http_base, None)
-        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
-
-    let mut ready = false;
-    loop {
-        // Check if health endpoint is responding.
-        if let Ok(health) = client.health().await
-            && health.service == "wing-gateway"
-        {
-            ready = true;
-            break;
-        }
-
-        if let Some(status) = child.try_wait()? {
-            // Both gateways return EX_TEMPFAIL while a previous writer is draining
-            // after closing its listener. Only retry a reaped child, never a slow one.
-            if status.code() == Some(75) && Instant::now() + retry_delay < retry_until {
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
-                child = spawn()?;
-                deadline = Instant::now() + timeout;
-                continue;
+    let ready = loop {
+        let health = healthy(&client, deadline).await;
+        let Some(status) = child.try_wait()? else {
+            if health.is_some() || Instant::now() >= deadline {
+                break health.is_some();
             }
-            let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let last_lines: String = log_content
-                .lines()
-                .rev()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("\n");
-            anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
-        }
+            sleep(poll_interval).await;
+            continue;
+        };
 
-        if Instant::now() >= deadline {
-            break;
+        // Both gateways return EX_TEMPFAIL while the previous writer drains.
+        // A concurrent starter can win the endpoint during the handoff.
+        if status.code() == Some(75) {
+            let mut running = health;
+            if running.is_none() && Instant::now() + retry_delay < retry_until {
+                sleep(retry_delay).await;
+                running = healthy(&client, retry_until).await;
+                if running.is_none() && Instant::now() < retry_until {
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
+                    child = spawn()?;
+                    deadline = Instant::now() + START_TIMEOUT;
+                    continue;
+                }
+            }
+            if let Some(health) = running {
+                report_running(host, port, health);
+                return Ok(());
+            }
         }
-        tokio::time::sleep(poll_interval).await;
-    }
+        let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let last_lines: String = log_content
+            .lines()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
+    };
 
     // The caller’s PTY may hang up while restart polls health.
     let pid = child.id();
