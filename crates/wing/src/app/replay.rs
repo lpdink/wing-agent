@@ -26,10 +26,9 @@ use crate::ui::chat_view::{ChatCell, ChatView};
 /// Where the ask cards of a replayed transcript belong.
 ///
 /// **Invariant**: every insertion made during the event pass must report its
-/// index back here (`shift`). Two fallbacks deliberately do not: the unknown-diff
-/// and `uncommitted_tools` paths both `push` (append), which can only put a cell
-/// at or after every live anchor — an anchor recorded earlier in the same pass
-/// keeps pointing at the cell it meant.
+/// index back here (`shift`). Appending diffs with no matching tool card and
+/// appending unfinished tool cards preserve existing positions, including an
+/// anchor at the old end of the transcript.
 ///
 /// Live pushes an ask card the moment its event arrives, i.e. **mid-transcript**
 /// (right after the cells of the message that issued the `AskUserQuestion`

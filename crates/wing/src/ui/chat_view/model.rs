@@ -249,6 +249,8 @@ impl ChatView {
 
     /// Insert a consecutive run of replayed diffs, preserving the order within the run.
     /// If the tool call is missing, append as live diffs do and return no ask shift point.
+    /// Diffs have no separator, thinking or ask setup. A middle insertion dirties the
+    /// height suffix once, while tail appends are picked up as unmeasured cells.
     pub(crate) fn insert_replayed_diffs(
         &mut self,
         tool_call_id: &str,

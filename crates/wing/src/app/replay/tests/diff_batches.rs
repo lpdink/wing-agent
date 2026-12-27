@@ -46,8 +46,7 @@ fn assert_diff(cell: &ChatCell, event: &Value) {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-fn replay_diff_runs_search_and_invalidate_once() {
+fn replay_diff_runs_preserve_large_transcripts() {
     for count in [0, 1, 3, 512, 1024, 2048, 4096, 8192] {
         for suffix in [0, 128] {
             let mut chat = ChatView::new();
@@ -63,13 +62,16 @@ fn replay_diff_runs_search_and_invalidate_once() {
             let events: Vec<_> = (0..count).map(|i| diff("tool-0", i)).collect();
             replay_messages(&mut chat, &messages, &mut anchors);
             assert_eq!(anchors.position("tool-0"), Some(1));
+            #[cfg(debug_assertions)]
             ChatView::take_replay_diff_work();
             assert!(replay_events(&mut chat, &events, &mut anchors).is_empty());
+            #[cfg(debug_assertions)]
             let expected = match (count, suffix) {
                 (0, _) => (0, 0, 0),
                 (_, 0) => (1, 1, 0),
                 _ => (1, 130, 1),
             };
+            #[cfg(debug_assertions)]
             assert_eq!(
                 ChatView::take_replay_diff_work(),
                 expected,
