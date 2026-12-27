@@ -33,19 +33,25 @@ func TestUncertainHistoryEditsKeepTheConfirmedWindowUntilRetry(t *testing.T) {
 		`{"uuid":"a","role":"assistant","parent_uuid":"u","content_blocks":[{"type":"text","text":"reply"}]}`,
 		`{"uuid":"target","role":"user","parent_uuid":"a","content":"draft"}`)
 	before, events := coverageSubscription(t, ctx, service, id, "reader")
-	store.enabled.Store(true)
-	if draft, err := service.Rewind(ctx, id, "target"); !errors.Is(err, ErrUncertainHistory) || draft != nil {
-		t.Fatalf("uncertain rewind: %v, %v", draft, err)
-	}
-	if _, err := service.Compact(ctx, id, ""); !errors.Is(err, ErrUncertainHistory) {
-		t.Fatalf("uncertain compact: %v", err)
-	}
-	for range 2 {
+	assertRefresh := func() {
+		t.Helper()
+		if got := len(events); got != 1 {
+			t.Fatalf("expected exactly one history refresh, got %d events", got)
+		}
 		snap := nextEvent(t, ctx, events, "session_history_refreshed").Data.(Snapshot)
 		if !reflect.DeepEqual(snap.Replay, before.Replay) || snap.Draft != nil || snap.Stats.MessageCount != 3 {
 			t.Fatalf("published unconfirmed edit: %+v", snap.Replay)
 		}
 	}
+	store.enabled.Store(true)
+	if draft, err := service.Rewind(ctx, id, "target"); !errors.Is(err, ErrUncertainHistory) || draft != nil {
+		t.Fatalf("uncertain rewind: %v, %v", draft, err)
+	}
+	assertRefresh()
+	if _, err := service.Compact(ctx, id, ""); !errors.Is(err, ErrUncertainHistory) {
+		t.Fatalf("uncertain compact: %v", err)
+	}
+	assertRefresh()
 	store.enabled.Store(false)
 	if draft, err := service.Rewind(ctx, id, "target"); err != nil || value(draft) != "draft" {
 		t.Fatalf("retry rewind: %v, %v", draft, err)

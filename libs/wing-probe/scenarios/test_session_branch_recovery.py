@@ -102,6 +102,7 @@ async def test_memory_fork_rewind_delivers_filtered_snapshot_before_new_input(
     assert [m["content"] for m in copied] == ["alpha", "one", "beta", "two"]
     assert {m["uuid"] for m in copied}.isdisjoint(m["uuid"] for m in original)
     await child.watch.expect("context_stats")
+    resubscribe_start = child.watch.cursor
     await child.driver.http.request(
         "POST",
         "/api/session/subscribe",
@@ -113,6 +114,7 @@ async def test_memory_fork_rewind_delivers_filtered_snapshot_before_new_input(
         headers={"X-Client-Id": child.driver.client_id},
     )
     initialized = await child.watch.expect("context_stats")
+    assert not child.timeline.events("sync_session", since=resubscribe_start)
     assert (await child.rewind(copied[2]["uuid"]))["draft"] == "beta"
     sync = await child.watch.expect("sync_session")
     assert sync.data["draft"] == "beta"
