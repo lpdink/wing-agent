@@ -132,8 +132,11 @@ pub(crate) fn parse_duration(text: &str) -> Result<u64> {
         let amount: u64 = digits
             .parse()
             .with_context(|| format!("invalid duration '{text}'"))?;
+        let seconds = amount
+            .checked_mul(unit)
+            .with_context(|| format!("duration '{text}' is too large"))?;
         total = total
-            .checked_add(amount * unit)
+            .checked_add(seconds)
             .with_context(|| format!("duration '{text}' is too large"))?;
         digits.clear();
         seen_any = true;
@@ -604,6 +607,50 @@ mod tests {
         assert_eq!(parse_duration("1d").unwrap(), 86400);
         assert_eq!(parse_duration("1h30m").unwrap(), 5400);
         assert_eq!(parse_duration("  5m  ").unwrap(), 300);
+    }
+
+    #[test]
+    fn durations_check_each_units_conversion_limit() {
+        for (suffix, unit) in [('m', 60), ('h', 3600), ('d', 86400)] {
+            let max_amount = u64::MAX / unit;
+            let largest = format!("{max_amount}{suffix}");
+            assert_eq!(parse_duration(&largest).unwrap(), max_amount * unit);
+
+            let too_large = format!("{}{suffix}", max_amount + 1);
+            assert_eq!(
+                parse_duration(&too_large).unwrap_err().to_string(),
+                format!("duration '{too_large}' is too large")
+            );
+        }
+        for text in [
+            "1000000000000000d",
+            "1h1000000000000000d",
+            "144115188075855872d",
+        ] {
+            assert_eq!(
+                parse_duration(text).unwrap_err().to_string(),
+                format!("duration '{text}' is too large")
+            );
+        }
+    }
+
+    #[test]
+    fn durations_check_the_total_and_keep_the_numeric_parse_error() {
+        for text in ["18446744073709551615s", "307445734561825860m15s"] {
+            assert_eq!(parse_duration(text).unwrap(), u64::MAX, "{text}");
+        }
+        for text in ["18446744073709551615s1s", "307445734561825860m16s"] {
+            assert_eq!(
+                parse_duration(text).unwrap_err().to_string(),
+                format!("duration '{text}' is too large")
+            );
+        }
+        assert_eq!(
+            parse_duration("18446744073709551616s")
+                .unwrap_err()
+                .to_string(),
+            "invalid duration '18446744073709551616s'"
+        );
     }
 
     #[test]
