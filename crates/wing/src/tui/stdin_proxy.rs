@@ -84,6 +84,11 @@
 //! 按键都被吞进这个「半截序列」。所以候选 `ESC[? <params> $y`（任意 DECRPM 应答，不只 5522）
 //! 被摘取并吸收；**到点等不到 final 时丢弃而不是冲回**——冲回正是毒化本身。
 //!
+//! # 已知边界：剪贴板背压
+//!
+//! 本批普通键可以先于剪贴板完成事件到达。后续终端输入会等到消费者恢复，长期停读会记警告并放慢重试。
+//! 停止和挂断仍能结束泵。停读时遇挂断会记录本地积压并结束，源端剩余字节不会被读入。
+//!
 //! # 已知边界：粘贴内容以字面 `ESC` 结尾
 //!
 //! bracketed paste 保护区内，只扣「可能是闭界 `ESC[201~` 开头」的尾部字节，粘贴内容末尾的
@@ -597,6 +602,9 @@ mod imp {
     use tokio::sync::mpsc;
 
     const SEQUENCE_RETRY_MS: libc::c_int = 5;
+    const STALLED_SEQUENCE_RETRY_MS: libc::c_int = 20;
+    const SEQUENCE_STALL_WARNING: Duration = Duration::from_secs(1);
+    const SEQUENCE_BACKPRESSURE_TARGET: &str = "wing::tui::stdin_proxy::clipboard_backpressure";
 
     struct Proxy {
         /// 真实 tty 的副本：`restore` 用它还原 fd 0。泵线程另有一份自己的 dup。
@@ -745,6 +753,7 @@ mod imp {
         let mut pending: Vec<u8> = Vec::new();
         let mut sequences = VecDeque::new();
         let mut paused_at: Option<Instant> = None;
+        let mut warned_of_stall = false;
         let mut buf = [0u8; 4096];
 
         // master 非阻塞：pty 缓冲满时写不完的部分留在 `pending`（背压停读源）。
@@ -757,7 +766,9 @@ mod imp {
 
         loop {
             let now = Instant::now();
-            let timeout_ms = if paused_at.is_some() {
+            let timeout_ms = if warned_of_stall {
+                STALLED_SEQUENCE_RETRY_MS
+            } else if paused_at.is_some() {
                 SEQUENCE_RETRY_MS
             } else {
                 match splitter.deadline() {
@@ -796,10 +807,26 @@ mod imp {
                 break;
             }
             let hup = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
-            if fds[2].revents != 0 || fds[1].revents & hup != 0 {
+            if fds[2].revents != 0 {
+                break;
+            }
+            if fds[1].revents & hup != 0 {
+                tracing::warn!(
+                    revents = fds[1].revents,
+                    pending_bytes = pending.len(),
+                    clipboard_packets = sequences.len(),
+                    "stdin proxy: inner terminal disconnected"
+                );
                 break;
             }
             if fds[0].revents & libc::POLLNVAL != 0 || (!read_source && fds[0].revents & hup != 0) {
+                // A hangup must not side-step either read pause and append another batch.
+                tracing::warn!(
+                    revents = fds[0].revents,
+                    pending_bytes = pending.len(),
+                    clipboard_packets = sequences.len(),
+                    "stdin proxy: terminal input disconnected"
+                );
                 break;
             }
 
@@ -823,6 +850,7 @@ mod imp {
                 if n > 0 {
                     let part = splitter.feed(&buf[..n as usize], Instant::now());
                     pending.extend(part.passthrough);
+                    debug_assert!(sequences.is_empty());
                     sequences = part.sequences.into();
                     for report in &part.reports {
                         record_report(report);
@@ -845,15 +873,24 @@ mod imp {
             send_sequences(&tx, &mut sequences, sequences_taken);
             if !sequences.is_empty() {
                 // Retain only this read's remaining packets and stop polling the source for input.
-                paused_at.get_or_insert_with(|| {
+                let start = paused_at.get_or_insert_with(|| {
                     tracing::trace!(
-                        target: "wing::tui::stdin_proxy::clipboard_backpressure",
+                        target: SEQUENCE_BACKPRESSURE_TARGET,
                         "stdin proxy: pausing terminal reads for clipboard backpressure"
                     );
                     Instant::now()
                 });
+                if !warned_of_stall && start.elapsed() >= SEQUENCE_STALL_WARNING {
+                    tracing::warn!(
+                        target: SEQUENCE_BACKPRESSURE_TARGET,
+                        clipboard_packets = sequences.len(),
+                        "stdin proxy: terminal reads stalled by the clipboard receiver"
+                    );
+                    warned_of_stall = true;
+                }
             } else if let Some(start) = paused_at.take() {
                 splitter.defer_expiry(start.elapsed());
+                warned_of_stall = false;
             }
 
             if !pending.is_empty() && fds[1].revents & libc::POLLOUT != 0 {

@@ -16,13 +16,23 @@ use wing::tui::{self, ClipboardEvent, ClipboardFailure, ClipboardPayload, TermEv
 
 const LIMIT: Duration = Duration::from_secs(3);
 
-struct Backpressure(sync::Sender<()>);
+struct Backpressure {
+    paused: sync::Sender<()>,
+    stalled: sync::Sender<()>,
+}
 
 impl<S: tracing::Subscriber> Layer<S> for Backpressure {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        if event.metadata().target() == "wing::tui::stdin_proxy::clipboard_backpressure" {
-            let _ = self.0.send(());
+        let metadata = event.metadata();
+        if metadata.target() != "wing::tui::stdin_proxy::clipboard_backpressure" {
+            return;
         }
+        let signal = if *metadata.level() == tracing::Level::WARN {
+            &self.stalled
+        } else {
+            &self.paused
+        };
+        let _ = signal.send(());
     }
 }
 
@@ -137,9 +147,13 @@ fn stalled_clipboard_delivers_complete_text_and_image_and_restores_stdin() {
     let saved_output = attach(slave, 1);
     let original_tty = tty_identity(slave);
 
-    let (signal, paused) = sync::channel();
+    let (pause_signal, paused) = sync::channel();
+    let (stall_signal, stalled) = sync::channel();
     tracing_subscriber::registry()
-        .with(Backpressure(signal))
+        .with(Backpressure {
+            paused: pause_signal,
+            stalled: stall_signal,
+        })
         .init();
     stdin_proxy::install().unwrap();
     let query = b"\x1b[?5522$p";
@@ -295,6 +309,9 @@ fn stalled_clipboard_delivers_complete_text_and_image_and_restores_stdin() {
     paused
         .recv_timeout(LIMIT)
         .expect("teardown did not reach a full queue");
+    stalled
+        .recv_timeout(LIMIT)
+        .expect("sustained backpressure should warn");
     let (done, restored) = sync::channel();
     let teardown = std::thread::spawn(move || done.send(tui::end_tui_session()).unwrap());
     restored
