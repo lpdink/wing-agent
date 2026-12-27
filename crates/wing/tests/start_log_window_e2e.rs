@@ -181,6 +181,24 @@ async fn a_nonempty_log_window_with_only_control_bytes_explains_the_empty_excerp
 }
 
 #[tokio::test]
+async fn mixed_control_bytes_are_replaced_without_flattening_log_lines() {
+    let output = b"A\x1bB\rC\x00D\xC2\x85E\r\nNEXT\n";
+    let fixture = Fixture::new(
+        "mixed-controls",
+        b"OLD\n",
+        output,
+        "/bin/cat \"$HOME/output\" >&2\nexit 2",
+    );
+    assert_eq!(
+        fixture
+            .run(&["tools", "--json"], 2, Duration::from_secs(4))
+            .await,
+        "A B C D E\nNEXT",
+    );
+    fixture.assert_log_and_attempts(&[&b"OLD\n"[..], output].concat(), 1);
+}
+
+#[tokio::test]
 async fn retry_resets_the_start_offset_even_if_the_final_attempt_is_silent() {
     for args in [&["start"][..], &["tools", "--json"], &["restart", "--json"]] {
         for (tag, output, expected) in [

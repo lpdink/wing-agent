@@ -178,25 +178,35 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn open_gateway_log(path: &Path) -> io::Result<(File, io::Result<File>)> {
+    let writer = OpenOptions::new().create(true).append(true).open(path)?;
+    let reader = open_log_reader(path, &writer);
+    Ok((writer, reader))
+}
+
+#[cfg(not(unix))]
+use open_log_with_cloned_reader as open_gateway_log;
+
+#[cfg(any(not(unix), test))]
+fn open_log_with_cloned_reader(path: &Path) -> io::Result<(File, io::Result<File>)> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
-    #[cfg(not(unix))]
-    let reader = match options.clone().read(true).open(path) {
+    match options.clone().read(true).open(path) {
         Ok(writer) => {
-            // Cloning pins the reader to the writer's file even if the path is replaced.
+            // The clone stays on the writer's file and seeks only after the final child exits.
             let reader = writer.try_clone().and_then(|reader| {
                 regular_log_metadata(&reader)?;
                 Ok(reader)
             });
-            return Ok((writer, reader));
+            Ok((writer, reader))
         }
-        Err(error) => Err(error),
-    };
-    let writer = options.open(path)?;
-    #[cfg(unix)]
-    let reader = open_log_reader(path, &writer);
-    Ok((writer, reader))
+        Err(read_error) => {
+            // A log may be writable even when diagnostics cannot read it.
+            let writer = options.open(path)?;
+            Ok((writer, Err(read_error)))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -266,8 +276,12 @@ fn read_log_excerpt(reader: &mut (impl Read + Seek), begin: u64, end: u64) -> io
     if matches!(text, Cow::Owned(_)) {
         excerpt.push_str("[Invalid UTF-8 replaced]\n");
     }
-    let tail = last_lines.join("\n");
-    if tail.chars().all(|c| c.is_whitespace() || c.is_control()) {
+    let tail = last_lines
+        .into_iter()
+        .map(super::common::single_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if tail.trim().is_empty() {
         excerpt.push_str("No displayable text in the log excerpt.");
     } else {
         excerpt.push_str(&tail);
@@ -419,7 +433,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_a_read_handle_opened_after_a_path_replacement() {
+    fn distinguishes_pinned_and_reopened_handles_after_a_path_replacement() {
         use std::fs;
 
         let directory =
@@ -427,15 +441,20 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let result = (|| {
             let path = directory.join("gateway.log");
-            let writer = File::create(&path)?;
+            let (mut writer, pinned) = open_log_with_cloned_reader(&path)?;
+            writer.write_all(b"OLD\n")?;
+            let begin = writer.metadata()?.len();
             fs::rename(&path, directory.join("old.log"))?;
             fs::write(&path, b"OTHER\n")?;
+            writer.write_all(b"FINAL\n")?;
+            let excerpt = failure_log_excerpt(pinned, Ok(begin));
             let changed = open_log_reader(&path, &writer).unwrap_err();
             let directory_error = open_log_reader(&directory, &writer).unwrap_err();
-            Ok::<_, io::Error>((changed.to_string(), directory_error.to_string()))
+            Ok::<_, io::Error>((excerpt, changed.to_string(), directory_error.to_string()))
         })();
         fs::remove_dir_all(&directory).unwrap();
-        let (changed, directory_error) = result.unwrap();
+        let (excerpt, changed, directory_error) = result.unwrap();
+        assert_eq!(excerpt, "FINAL");
         assert_eq!(changed, "log file changed while opening");
         assert_eq!(directory_error, "not a regular file");
     }
