@@ -350,7 +350,7 @@ impl<'a> DiffHunk<'a> {
             None
         };
         Some(Self {
-            indent: &line[..line.len() - header.len()],
+            indent: line.strip_suffix(header)?,
             remaining,
         })
     }
@@ -366,16 +366,15 @@ impl<'a> DiffHunk<'a> {
 }
 
 fn range_count(range: &str) -> Option<usize> {
-    let parse = |s: &str| {
-        if s.bytes().all(|byte| byte.is_ascii_digit()) {
-            s.parse::<usize>().ok()
-        } else {
-            None
-        }
-    };
     let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-    parse(start)?;
-    parse(count)
+    if start.is_empty()
+        || ![start, count]
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    count.parse().ok()
 }
 
 fn group_diff_by_file<'a>(source_lines: &[&'a str]) -> Vec<DiffFileBlock<'a>> {
@@ -397,7 +396,11 @@ fn group_diff_by_file<'a>(source_lines: &[&'a str]) -> Vec<DiffFileBlock<'a>> {
                 hunk = None;
             }
             DiffRow::Code(side, content)
-        } else if hunk_line.is_some_and(|line| line.starts_with("\\ ")) {
+        } else if hunk.is_some()
+            && trimmed
+                .strip_prefix('\\')
+                .is_some_and(|note| note.trim_start() == "No newline at end of file")
+        {
             continue;
         } else if let Some(path) = trimmed.strip_prefix("diff --git ") {
             blocks.extend(current.take());
@@ -668,6 +671,37 @@ mod tests {
     }
 
     #[test]
+    fn no_newline_notes_allow_misaligned_indentation() {
+        use DiffRow::{Code, Hunk, Plain};
+        use DiffSide::{Context, Delete, Insert};
+
+        let blocks = group_diff_by_file(&[
+            "  @@ -1,3 +1,3 @@",
+            "  -old",
+            "\\ No newline at end of file",
+            "  +new",
+            "  \\No newline at end of file",
+            "   - keep",
+            "  \\ actual unmarked text",
+            "   end",
+            "  --- a/next",
+            "  +++ b/next",
+        ]);
+        assert_eq!(
+            blocks[0].lines,
+            [
+                Hunk("@@ -1,3 +1,3 @@"),
+                Code(Delete, "old"),
+                Code(Insert, "new"),
+                Code(Context, "- keep"),
+                Plain("  \\ actual unmarked text"),
+                Code(Context, "end"),
+            ]
+        );
+        assert_eq!((blocks[0].additions, blocks[0].deletions), (1, 1));
+    }
+
+    #[test]
     fn zero_and_implicit_counts_allow_following_hunks_and_file_headers() {
         use DiffRow::{Code, Hunk};
         use DiffSide::{Delete, Insert};
@@ -677,7 +711,7 @@ mod tests {
             "@@ -0,0 +1 @@",
             "+++ added",
             "\\ No newline at end of file",
-            "@@ -3 +3,0 @@",
+            "@@ -99999999999999999999999999999 +3,0 @@",
             "--- removed",
             "--- a/next",
             "+++ b/next",
@@ -692,7 +726,7 @@ mod tests {
             [
                 Hunk("@@ -0,0 +1 @@"),
                 Code(Insert, "++ added"),
-                Hunk("@@ -3 +3,0 @@"),
+                Hunk("@@ -99999999999999999999999999999 +3,0 @@"),
                 Code(Delete, "-- removed"),
             ]
         );
