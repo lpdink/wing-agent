@@ -58,6 +58,9 @@ jobs:
       - name: Static checks (ruff / ty / vulture / comment budget)
         run: make check-python
 
+      - name: Wing review workflow regression
+        run: uv run node --test scripts/ci/wing_review.test.mjs
+
       - name: EventBus scale regression
         run: make test-eventbus-scale
 
