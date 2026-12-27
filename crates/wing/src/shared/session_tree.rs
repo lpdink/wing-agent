@@ -20,7 +20,7 @@
 //!   视图事实，注意力则是**子树属性**（有后代在等你 → 整棵树上浮），两者刻意
 //!   不对称；
 //! - parent 不在集合（被过滤 / 幽灵引用）→ 该节点升为根；
-//! - 环（只可能来自手改 metadata）→ 环上节点全部升为根（诚实降级，不挂死）。
+//! - 父链通向环（含环上节点）→ 升为根。
 //!
 //! **sub 聚合**（[`Subs`]）：每个节点带后代总数（含未加载的子会话——它回答「这个
 //! 任务有多大」，不是「这一屏有多少行」）、后代里在等人类回答 / 在跑轮次的条数、
@@ -47,7 +47,6 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use crate::protocol::SessionStatus;
 use crate::shared::pinning::parse_timestamp_micros;
@@ -154,29 +153,11 @@ impl<'a> Forest<'a> {
             index_of.entry(row.id).or_insert(i);
         }
 
-        // 直父（在集合内）→ **有效父**：整条链无环才算数。环上节点全部断开
-        // （升根）——这不是「怎么渲染坏数据」的问题，是「怎么不挂死」的问题。
-        let direct: Vec<Option<usize>> = rows
+        let mut parent: Vec<Option<usize>> = rows
             .iter()
             .map(|row| row.parent.and_then(|p| index_of.get(p).copied()))
             .collect();
-        let parent: Vec<Option<usize>> = (0..n)
-            .map(|i| match direct[i] {
-                Some(p) if chain_is_acyclic(i, p, &direct) => Some(p),
-                _ => None,
-            })
-            .collect();
-
-        // 深度（环已断开，向上走必达根）。
-        let depth_of = |mut i: usize| -> usize {
-            let mut depth = 0;
-            while let Some(p) = parent[i] {
-                depth += 1;
-                i = p;
-            }
-            depth
-        };
-        let depth: Vec<usize> = (0..n).map(depth_of).collect();
+        let depth = resolve_parents(&mut parent);
 
         let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut roots: Vec<usize> = Vec::new();
@@ -250,12 +231,7 @@ impl<'a> Forest<'a> {
             group.sort_by(|&a, &b| cmp(a, b));
         }
 
-        // DFS 放置；guide 是「祖先层还有没有后续兄弟」的竖线栈（每层画 `│` 与否）。
-        let mut tree: Vec<TreeEntry> = Vec::with_capacity(n);
-        let mut guide: Vec<bool> = Vec::new();
-        for &root in &roots {
-            walk(root, 0, true, &mut guide, &children, &mut tree);
-        }
+        let tree = place_tree(&roots, &children, &depth);
 
         Self {
             index_of,
@@ -369,64 +345,89 @@ fn is_live(status: Option<SessionStatus>) -> bool {
     status != Some(SessionStatus::Inactive)
 }
 
-/// `i` 的直父 `p`：从 `p` 出发能否走到根而不回到 `i`（也不在链上重访）。
-///
-/// 集合有限 ⇒「不重访」的运行必然终止；重访即环。
-fn chain_is_acyclic(i: usize, p: usize, direct: &[Option<usize>]) -> bool {
-    let mut seen: HashSet<usize> = HashSet::from([i]);
-    let mut cur = p;
-    loop {
-        if !seen.insert(cur) {
-            return false;
-        }
-        match direct[cur] {
-            Some(next) => cur = next,
-            None => return true,
-        }
-    }
+#[derive(Clone, Copy)]
+enum ParentState {
+    Unvisited,
+    Visiting,
+    Acyclic,
+    ReachesCycle,
 }
 
-/// 放置 `idx` 并递归其子树。
-///
-/// `guide` 的长度 = 当前节点上方各祖先层的连线槽；`is_last` 是「在本兄弟组
-/// 里是否最后一个」（只对非根有意义）。根不产生连线槽——每棵树独立成画，
-/// 根与根之间不连线。
-fn walk(
-    idx: usize,
-    depth: usize,
-    is_last: bool,
-    guide: &mut Vec<bool>,
-    children: &[Vec<usize>],
-    out: &mut Vec<TreeEntry>,
-) {
-    let prefix = if depth == 0 {
-        String::new()
-    } else {
-        let start = guide.len().saturating_sub(MAX_INDENT_DEPTH);
-        let mut prefix = String::new();
-        for &more in &guide[start..] {
-            prefix.push_str(if more { "│  " } else { "   " });
+/// Resolve each parent chain once. A missing parent ends a valid chain; a path into a cycle
+/// promotes every row on that path to its own root, including rows found on later walks.
+fn resolve_parents(parent: &mut [Option<usize>]) -> Vec<usize> {
+    let mut state = vec![ParentState::Unvisited; parent.len()];
+    let mut depth = vec![0; parent.len()];
+    let mut path = Vec::new();
+    for start in 0..parent.len() {
+        if !matches!(state[start], ParentState::Unvisited) {
+            continue;
         }
-        prefix.push_str(if is_last { "└─ " } else { "├─ " });
-        prefix
-    };
-    out.push(TreeEntry {
-        index: idx,
-        depth,
-        prefix,
-    });
+        let mut current = start;
+        let next_depth = loop {
+            match state[current] {
+                ParentState::Unvisited => {
+                    state[current] = ParentState::Visiting;
+                    path.push(current);
+                    let Some(next) = parent[current] else {
+                        break Some(0);
+                    };
+                    current = next;
+                }
+                ParentState::Acyclic => break Some(depth[current] + 1),
+                ParentState::Visiting | ParentState::ReachesCycle => break None,
+            }
+        };
+        if let Some(mut next_depth) = next_depth {
+            for index in path.drain(..).rev() {
+                state[index] = ParentState::Acyclic;
+                depth[index] = next_depth;
+                next_depth += 1;
+            }
+        } else {
+            for index in path.drain(..) {
+                state[index] = ParentState::ReachesCycle;
+                parent[index] = None;
+            }
+        }
+    }
+    depth
+}
 
-    if depth > 0 {
-        // 本节点还有后续兄弟 → 孩子那一层的竖线继续。
-        guide.push(!is_last);
+/// Place sorted sibling groups in preorder, keeping one remaining slice per open level.
+fn place_tree(roots: &[usize], children: &[Vec<usize>], depth: &[usize]) -> Vec<TreeEntry> {
+    let mut tree = Vec::with_capacity(children.len());
+    let mut levels = vec![roots];
+    let mut guide = Vec::new();
+    while let Some(siblings) = levels.last_mut() {
+        let Some((&index, remaining)) = siblings.split_first() else {
+            levels.pop();
+            continue;
+        };
+        *siblings = remaining;
+        let is_last = remaining.is_empty();
+        let row_depth = depth[index];
+        // Drop the guide slots from the subtree just left. Roots never occupy a slot.
+        guide.truncate(row_depth.saturating_sub(1));
+        let mut prefix = String::new();
+        if row_depth > 0 {
+            let start = guide.len().saturating_sub(MAX_INDENT_DEPTH);
+            for &more in &guide[start..] {
+                prefix.push_str(if more { "│  " } else { "   " });
+            }
+            prefix.push_str(if is_last { "└─ " } else { "├─ " });
+            guide.push(!is_last);
+        }
+        tree.push(TreeEntry {
+            index,
+            depth: row_depth,
+            prefix,
+        });
+        if !children[index].is_empty() {
+            levels.push(&children[index]);
+        }
     }
-    let kids = &children[idx];
-    for (k, &child) in kids.iter().enumerate() {
-        walk(child, depth + 1, k + 1 == kids.len(), guide, children, out);
-    }
-    if depth > 0 {
-        guide.pop();
-    }
+    tree
 }
 
 #[cfg(test)]
@@ -531,6 +532,87 @@ mod tests {
         let forest = Forest::build(&rows);
         assert!(forest.ancestors(0).next().is_none());
         assert!(forest.ancestors(1).next().is_none());
+    }
+
+    #[test]
+    fn all_four_row_parent_graphs_match_direct_ancestor_walks() {
+        let names = ["a", "b", "c", "d"];
+        let parents = [
+            None,
+            Some("missing"),
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            Some("d"),
+        ];
+        for mut combination in 0..parents.len().pow(names.len() as u32) {
+            let rows = names.map(|id| {
+                let parent = parents[combination % parents.len()];
+                combination /= parents.len();
+                row(id, parent)
+            });
+            let forest = Forest::build(&rows);
+            let direct = rows.map(|row| names.iter().position(|&id| Some(id) == row.parent));
+            for index in 0..rows.len() {
+                let mut expected = Vec::new();
+                let mut cursor = direct[index];
+                while let Some(parent) = cursor {
+                    if parent == index || expected.contains(&parent) {
+                        expected.clear();
+                        break;
+                    }
+                    expected.push(parent);
+                    cursor = direct[parent];
+                }
+                assert_eq!(
+                    forest.parent_of(index),
+                    expected.first().copied(),
+                    "{rows:?}"
+                );
+                assert_eq!(
+                    forest.ancestors(index).collect::<Vec<_>>(),
+                    expected,
+                    "{rows:?}"
+                );
+                let entry = forest
+                    .tree()
+                    .iter()
+                    .find(|entry| entry.index == index)
+                    .unwrap();
+                assert_eq!(entry.depth, expected.len(), "{rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_chain_places_every_row_with_bounded_guides_in_either_input_order() {
+        let n = 32_768;
+        let names: Vec<_> = (0..n).map(|index| index.to_string()).collect();
+        let mut rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, id)| row(id, i.checked_sub(1).map(|parent| names[parent].as_str())))
+            .collect();
+        for reversed in [false, true] {
+            if reversed {
+                rows.reverse();
+            }
+            let forest = Forest::build(&rows);
+            let entries = forest.tree();
+            assert_eq!(entries.len(), n);
+            assert_eq!(forest.subs(entries[0].index).descendants, n - 1);
+            for (depth, entry) in entries.iter().enumerate() {
+                assert_eq!(rows[entry.index].id, names[depth]);
+                assert_eq!(entry.depth, depth);
+                assert_eq!(forest.subs(entry.index).descendants, n - depth - 1);
+                if depth == 0 {
+                    assert!(entry.prefix.is_empty());
+                } else {
+                    let slots = (depth - 1).min(MAX_INDENT_DEPTH);
+                    assert_eq!(entry.prefix, format!("{}└─ ", "   ".repeat(slots)));
+                }
+            }
+        }
     }
 
     /// 从根层起递归收集各层的行（层序拼接 = 全序）。
