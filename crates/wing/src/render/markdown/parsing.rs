@@ -3,6 +3,7 @@
 //! Adapted from VTCode (MIT license). Uses `ratatui::style::Style` throughout.
 
 use std::cmp::max;
+use std::sync::Arc;
 
 use pulldown_cmark::{CodeBlockKind, HeadingLevel, Tag, TagEnd};
 
@@ -41,7 +42,7 @@ pub(crate) enum ListKind {
 
 #[derive(Clone, Debug)]
 pub(crate) struct LinkState {
-    pub(crate) destination: String,
+    pub(crate) destination: Arc<str>,
     pub(crate) show_destination: bool,
     pub(crate) hidden_location_suffix: Option<String>,
     pub(crate) label_start_segment_idx: usize,
@@ -229,7 +230,7 @@ impl MarkdownContext<'_> {
         }
     }
 
-    pub(crate) fn active_link_target(&self) -> Option<String> {
+    pub(crate) fn active_link_target(&self) -> Option<Arc<str>> {
         self.link_state
             .as_ref()
             .map(|link| link.destination.clone())
@@ -392,7 +393,7 @@ pub(crate) fn handle_start_tag(tag: &Tag<'_>, ctx: &mut MarkdownContext<'_>) {
             let show_destination = links::should_render_link_destination(dest_url);
             let label_start_segment_idx = ctx.current_line.segments.len();
             *ctx.link_state = Some(LinkState {
-                destination: dest_url.to_string(),
+                destination: Arc::from(dest_url.as_ref()),
                 show_destination,
                 hidden_location_suffix: links::extract_hidden_location_suffix(dest_url),
                 label_start_segment_idx,
