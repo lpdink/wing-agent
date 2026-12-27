@@ -68,6 +68,7 @@ const WHEN_FORMS: &str = "all | today | yesterday | <N>d | <N>w | <N>m | <N>y | 
 
 /// `-w` 的刷新间隔（与 `wing ps -w` 一致）。
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+const SESSION_METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 /// 仪表盘与表格正文的左侧缩进（热力图/散行文字用；表格自带画框不缩进）。
 const INDENT: &str = "  ";
 
@@ -131,11 +132,14 @@ async fn emit_once(
         common::print_json_compact(&report);
         return Ok(());
     }
-    let text = match plan.by {
-        None => render_dashboard(http, plan, palette, out).await?,
+    let (text, metadata_warning) = match plan.by {
+        None => (render_dashboard(http, plan, palette, out).await?, None),
         Some(dim) => render_detail(http, plan, dim, palette, out).await?,
     };
     print!("{text}");
+    if let Some(reason) = metadata_warning {
+        eprintln!("wing usage warning: session list {reason}; title and who are unavailable");
+    }
     Ok(())
 }
 
@@ -730,22 +734,44 @@ async fn render_detail(
     dim: Dim,
     palette: &ThemePalette,
     out: &TableOutput,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     let limit = dim.is_ranked().then_some(plan.limit);
     let report = fetch(http, plan, Some(dim), limit).await?;
-    // 标题/归属是会话维度的展示素材：取不到就退化成 `—`，不拖垮报表。
-    let sessions = match dim {
-        Dim::Session => http.list_sessions().await.ok(),
-        _ => None,
-    };
-    Ok(format_detail(
+    let (sessions, warning) =
+        if dim == Dim::Session && !report.rows.is_empty() && report.totals.has_flow() {
+            match tokio::time::timeout(SESSION_METADATA_TIMEOUT, http.list_sessions()).await {
+                Ok(Ok(list)) => (Some(list), None),
+                Ok(Err(error)) => (None, Some(session_metadata_error(&error))),
+                Err(_) => (
+                    None,
+                    Some(format!("timed out after {SESSION_METADATA_TIMEOUT:?}")),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+    let text = format_detail(
         &report,
         dim,
         plan,
         sessions.as_ref().map(|list| list.sessions.as_slice()),
         palette,
         out,
-    ))
+    );
+    Ok((text, warning))
+}
+
+fn session_metadata_error(error: &ApiClientError) -> String {
+    match error {
+        ApiClientError::Api { status, .. } | ApiClientError::UnexpectedStatus { status, .. } => {
+            format!("request failed (HTTP {status})")
+        }
+        ApiClientError::Transport(error) if error.is_decode() => {
+            "returned an invalid response".into()
+        }
+        ApiClientError::Transport(_) => "request failed (transport error)".into(),
+        _ => "request failed".into(),
+    }
 }
 
 fn format_detail(
