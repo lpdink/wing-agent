@@ -34,6 +34,7 @@ impl InputArea {
     /// Insert text verbatim at the cursor, including CR and trailing whitespace.
     /// Text beyond the inline size or line budget is preserved in a paste chip.
     pub(crate) fn insert_literal(&mut self, text: &str) {
+        // Keep the fold decision allocation-free: indexing every LF would grow with the paste.
         if text.chars().nth(200).is_some() {
             self.insert_paste(text.to_owned());
             return;

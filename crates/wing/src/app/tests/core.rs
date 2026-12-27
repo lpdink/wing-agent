@@ -1,7 +1,4 @@
-//! Composition-root tests — frame gate and session-scoped caches.
-//!
-//! Moved out of `app/mod.rs` when the lanes moved out of the composition
-//! root: the assertions are unchanged, only their file changed.
+//! App composition tests for frame scheduling, input-to-frame behavior, and session-scoped caches.
 
 use super::support::*;
 use crate::app::*;
