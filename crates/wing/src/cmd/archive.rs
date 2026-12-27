@@ -27,6 +27,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use serde::Serialize;
+use unicode_width::UnicodeWidthStr;
 use wing_api_client::models::ArchivedSession;
 
 use super::common;
@@ -152,7 +153,13 @@ fn result_label(result: &ArchiveResult, restore: bool) -> &'static str {
 /// The archive / restore result table (pure so the output contract is
 /// unit-testable without a gateway).
 fn format_results(results: &[ArchiveResult], restore: bool) -> String {
-    let id_w = 30;
+    // Cap padding for unusually long IDs, while still printing the full ID.
+    let id_w = results
+        .iter()
+        .map(|r| r.session_id.width())
+        .max()
+        .unwrap_or_default()
+        .clamp(30, 128);
     let result_w = 10;
     let mut out = String::new();
     out.push_str(&format!(
@@ -162,9 +169,11 @@ fn format_results(results: &[ArchiveResult], restore: bool) -> String {
     out.push_str(&"-".repeat(id_w + result_w + 30));
     out.push('\n');
     for r in results {
+        let session_id = &r.session_id;
+        let padding = id_w.saturating_sub(session_id.width());
         out.push_str(&format!(
-            "{:id_w$} {:<result_w$} {}\n",
-            common::truncate_chars(&r.session_id, id_w),
+            "{session_id}{:padding$} {:<result_w$} {}\n",
+            "",
             result_label(r, restore),
             r.detail
         ));
