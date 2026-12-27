@@ -67,7 +67,8 @@ type Options struct {
 	OnArchiveChanged    func()
 	Summarize           Summarize
 	OnCompactionOutcome func(mode, outcome string)
-	OnError             func(component, kind string)
+	OnWorkerStall       func(string)
+	OnArchiveRecovery   func()
 	OnEvict             func(id, reason string)
 	OnEventFanout       func(eventType string, elapsed time.Duration)
 	InterruptWait       time.Duration

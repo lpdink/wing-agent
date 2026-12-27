@@ -124,6 +124,12 @@ func (s *FileStore) Archive(id string, at time.Time) error {
 // ArchiveBatch moves each session independently and publishes the index once.
 // Each returned error corresponds to the input ID at the same position.
 func (s *FileStore) ArchiveBatch(ids []string, at time.Time) []error {
+	var confirmed []historyBatch
+	defer func() {
+		for _, batch := range confirmed {
+			s.recordAppend(batch)
+		}
+	}()
 	s.archiveMu.Lock()
 	defer s.archiveMu.Unlock()
 	results := make([]error, len(ids))
@@ -136,7 +142,11 @@ func (s *FileStore) ArchiveBatch(ids []string, at time.Time) []error {
 	}
 	stamp := at.Format(layout)
 	for i, id := range ids {
-		entry, err := s.archiveOne(archive, id, stamp)
+		var batch historyBatch
+		entry, err := s.archiveOne(archive, id, stamp, &batch)
+		if batch.bytes > 0 {
+			confirmed = append(confirmed, batch)
+		}
 		if err == nil {
 			updates[entry.ID] = entry
 		} else if errors.Is(err, ErrRecoveryRequired) {
@@ -152,11 +162,11 @@ func (s *FileStore) ArchiveBatch(ids []string, at time.Time) []error {
 	return results
 }
 
-func (s *FileStore) archiveOne(archive, id, stamp string) (ArchiveEntry, error) {
+func (s *FileStore) archiveOne(archive, id, stamp string, confirmed *historyBatch) (ArchiveEntry, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return ArchiveEntry{}, err
 	}
-	real, err := s.moveToArchive(archive, id)
+	real, err := s.moveToArchive(archive, id, confirmed)
 	if err != nil {
 		return ArchiveEntry{}, err
 	}
@@ -166,7 +176,7 @@ func (s *FileStore) archiveOne(archive, id, stamp string) (ArchiveEntry, error) 
 	return entry, nil
 }
 
-func (s *FileStore) moveToArchive(archive, id string) (string, error) {
+func (s *FileStore) moveToArchive(archive, id string, confirmed *historyBatch) (string, error) {
 	s.layout.Lock()
 	defer s.layout.Unlock()
 	real, err := diskName(s.root, id, fs.ModeDir)
@@ -188,7 +198,7 @@ func (s *FileStore) moveToArchive(archive, id string) (string, error) {
 	if err != nil || (intent != nil && intent.staged) {
 		return "", fmt.Errorf("binding settlement before archiving %q: %w", real, errors.Join(ErrRecoveryRequired, err))
 	}
-	if err := s.settleBinding(real, live); err != nil {
+	if err := s.settleBinding(real, live, confirmed); err != nil {
 		return "", err
 	}
 	if err := mkdirDirectory(archive); err != nil {
@@ -427,7 +437,7 @@ func staleArchiveEntry(entry indexedArchiveEntry, revision archiveRevision, publ
 func (s *FileStore) archiveEntry(root, id string, meta Metadata) ArchiveEntry {
 	name := meta.SessionName
 	if name == nil || *name == "" {
-		file, size, err := s.historySnapshot(root, id, false)
+		file, size, err := s.historySnapshot(root, id, nil)
 		name = nil
 		if err == nil && file != nil {
 			defer file.Close()

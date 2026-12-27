@@ -773,7 +773,7 @@ func TestArchiveBlockedByRecoveryReportsOnce(t *testing.T) {
 	ctx := testContext(t)
 	var kinds []string
 	report := func(component, kind string) { kinds = append(kinds, component+"/"+kind) }
-	service, store, root := fileService(t, ctx, Options{OnError: report})
+	service, store, root := fileService(t, ctx, Options{OnArchiveRecovery: func() { report("store", "write_uncertain") }})
 	store.ObserveErrors(func(kind string) { report("store", kind) })
 	seedHistory(t, root, "pending", `{"session_name":"pending"}`, `{"uuid":"first","role":"user","content":"seed"}`)
 	if err := os.WriteFile(filepath.Join(root, "pending", ".wing-history-append"), []byte(`{"previous_size":0}`), 0o600); err != nil {

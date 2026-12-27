@@ -26,7 +26,7 @@ type FileStore struct {
 	locksMu             sync.Mutex
 	locks               map[string]*fileSessionLock
 	appendPublish       sync.Map // live owners awaiting confirmation of an append witness
-	bindingPublish      sync.Map // canonical ID to the log awaiting directory sync
+	bindingPublish      sync.Map // canonical ID to unconfirmed bindingPublication
 	archiveGeneration   map[string]uint64
 	generation          uint64
 	writeHistory        func(*os.File, []byte) (int, error)
@@ -296,6 +296,8 @@ func (s *FileStore) OpenLog(id string) (MessageLog, error) {
 }
 
 func (s *FileStore) RequiresRecovery(id string) (bool, error) {
+	var confirmed historyBatch
+	defer func() { s.recordAppend(confirmed) }()
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
@@ -304,7 +306,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 		return false, err
 	}
 	defer unlock()
-	if _, pending := s.bindingPublish.Load(id); pending {
+	if s.bindingPublication(id).owner != nil {
 		return true, nil
 	}
 	dir := pathIn(s.root, id)
@@ -323,7 +325,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if err != nil || (intent != nil && intent.staged) {
 		return intent != nil, err
 	}
-	err = s.confirmBindingRead(id, dir, intent)
+	err = s.confirmBindingRead(id, dir, intent, &confirmed)
 	return err != nil, err
 }
 

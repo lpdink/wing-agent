@@ -151,3 +151,34 @@ func TestManualCompactionCanRetryAfterCanceledGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestArchiveRecoveryMetricAcrossPreflightPaths(t *testing.T) {
+	upstream, _ := coverageProvider(t, provider.OpenAI, false)
+	h := startCoverageGateway(t, upstream, provider.OpenAI, nil)
+	for _, tc := range []struct {
+		id, title     string
+		status, count int
+	}{{"untitled", "", 500, 1}, {"named", "title", 409, 2}, {"ordinary", "", 500, 2}} {
+		body := coverageFields{"session_id": tc.id}
+		if tc.title != "" {
+			body["title"] = tc.title
+		}
+		h.post(t, "create", body)
+		dir := filepath.Join(h.sessions, tc.id)
+		if err := os.WriteFile(filepath.Join(dir, "history.jsonl"), []byte(`{"role":"user","content":"seed","uuid":"u"}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if tc.id == "ordinary" {
+			if err := os.Mkdir(filepath.Join(dir, ".wing-binding-intent"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(filepath.Join(dir, ".wing-history-append"), []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		h.request(t, "POST", "/api/session/archive", coverageJSON(t, coverageFields{"session_id": tc.id}), "application/json", "", tc.status)
+		scrape := string(h.request(t, "GET", "/metrics", nil, "", "", 200))
+		if !strings.Contains(scrape, fmt.Sprintf("wing_errors_total{component=\"store\",kind=\"write_uncertain\"} %d\n", tc.count)) {
+			t.Errorf("%s: want %d uncertain archives", tc.id, tc.count)
+		}
+	}
+}

@@ -115,7 +115,7 @@ func TestCoverageStalledWorkerUpdatesPublicMetricsAndRecovers(t *testing.T) {
 	services := coverageSessionServices(func(deps Dependencies, opts *session.Options) {
 		run := opts.Run
 		opts.InterruptWait = 15 * time.Millisecond
-		opts.OnError = deps.Metrics.registry.RecordError
+		opts.OnWorkerStall = func(string) { deps.Metrics.registry.RecordError("worker", "undead") }
 		opts.Run = func(ctx context.Context, active *session.Turn) session.Result {
 			if active.RequestID == "stall" {
 				close(preparing)

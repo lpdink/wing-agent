@@ -337,6 +337,8 @@ func metadataFromRead(path string, data []byte, err error) *Metadata {
 }
 
 func (s *FileStore) LoadMetadata(id string) (*Metadata, error) {
+	var confirmed historyBatch
+	defer func() { s.recordAppend(confirmed) }()
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
@@ -354,13 +356,15 @@ func (s *FileStore) LoadMetadata(id string) (*Metadata, error) {
 	if err != nil {
 		return nil, errors.Join(ErrRecoveryRequired, err)
 	}
-	if err := s.confirmBindingRead(id, dir, intent); err != nil {
+	if err := s.confirmBindingRead(id, dir, intent, &confirmed); err != nil {
 		return nil, err
 	}
 	return loadMetadata(dir), nil
 }
 
 func (s *FileStore) SaveMetadata(id string, meta Metadata) error {
+	var confirmed historyBatch
+	defer func() { s.recordAppend(confirmed) }()
 	if err := ValidateSessionID(id); err != nil {
 		return err
 	}
@@ -375,7 +379,7 @@ func (s *FileStore) SaveMetadata(id string, meta Metadata) error {
 	defer unlock()
 	dir := pathIn(s.root, id)
 	path := pathIn(dir, metadataFile)
-	if err := s.settleBinding(id, dir); err != nil {
+	if err := s.settleBinding(id, dir, &confirmed); err != nil {
 		return err
 	}
 	if string(data) == "{}" {

@@ -319,8 +319,10 @@ func summaryDirectories(ctx context.Context, root *os.Root, selection map[string
 func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, entry fs.FileInfo, catalog bool) (*Summary, error) {
 	s.layout.RLock()
 	unlock := s.lockCanonical(id)
-	summary, file, size, err := s.summarySnapshot(ctx, root, id, entry, catalog)
+	var confirmed historyBatch
+	summary, file, size, err := s.summarySnapshot(ctx, root, id, entry, catalog, &confirmed)
 	unlock()
+	s.recordAppend(confirmed)
 	if file != nil {
 		defer file.Close()
 		summary.FirstUserMessage = firstUserTitle(func(yield func(json.RawMessage) bool) error {
@@ -337,7 +339,7 @@ func (s *FileStore) readSummary(ctx context.Context, root *os.Root, id string, e
 	return summary, err
 }
 
-func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id string, entry fs.FileInfo, catalog bool) (*Summary, *os.File, int64, error) {
+func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id string, entry fs.FileInfo, catalog bool, confirmed *historyBatch) (*Summary, *os.File, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, err
 	}
@@ -374,7 +376,7 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if err != nil {
 		return nil, nil, 0, nil // an unreadable intent cannot establish a history boundary
 	}
-	if err := s.confirmBindingRead(id, dir.Name(), intent); err != nil {
+	if err := s.confirmBindingRead(id, dir.Name(), intent, confirmed); err != nil {
 		return nil, nil, 0, nil // a publication without confirmed durability cannot be listed
 	}
 	if intent != nil && intent.staged {

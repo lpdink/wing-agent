@@ -57,7 +57,8 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			deps.Metrics.onCreate(id, meta)
 		},
 		OnEvict:             deps.Metrics.onEvict,
-		OnError:             deps.Metrics.registry.RecordError,
+		OnWorkerStall:       func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
+		OnArchiveRecovery:   func() { deps.Metrics.registry.RecordError("store", "write_uncertain") },
 		OnCompactionOutcome: deps.Metrics.registry.RecordCompaction,
 		ExpandInput: func(input string) (string, error) {
 			expanded, err := deps.Commands().ExpandInput(input)

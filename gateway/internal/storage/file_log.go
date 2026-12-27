@@ -47,19 +47,24 @@ func (s *FileStore) recordAppend(batch historyBatch) {
 }
 
 type fileLog struct {
-	store          *FileStore
-	id             string
-	generation     uint64
-	mu             sync.Mutex // guards the handle’s canonical ID and seal
-	sealed         bool
-	pendingBinding historyBatch
+	store      *FileStore
+	id         string
+	generation uint64
+	mu         sync.Mutex // guards the handle’s canonical ID and seal
+	sealed     bool
 }
 
 func (l *fileLog) Seal() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sealed = true
-	l.store.bindingPublish.CompareAndDelete(l.id, l)
+	if pending := l.store.bindingPublication(l.id); pending.owner == l {
+		if l.store.onAppend == nil {
+			l.store.bindingPublish.CompareAndDelete(l.id, pending)
+		} else {
+			l.store.bindingPublish.CompareAndSwap(l.id, pending, bindingPublication{batch: pending.batch})
+		}
+	}
 }
 
 func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
@@ -70,9 +75,11 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 		l.mu.Unlock()
 		return err
 	}
-	file, size, err := s.historySnapshot(s.root, id, true)
+	var confirmed historyBatch
+	file, size, err := s.historySnapshot(s.root, id, &confirmed)
 	unlock()
 	l.mu.Unlock()
+	s.recordAppend(confirmed)
 	if err != nil || file == nil {
 		return err
 	}
@@ -80,7 +87,9 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 	return scanHistorySnapshot(file, size, yield)
 }
 
-func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64, error) {
+// Only a live snapshot can confirm a binding. Its caller reports the batch after unlocking.
+func (s *FileStore) historySnapshot(root, id string, confirmed *historyBatch) (*os.File, int64, error) {
+	live := confirmed != nil
 	dir := pathIn(root, id)
 	directory, err := realDirectory(dir)
 	if err != nil || !directory {
@@ -103,7 +112,7 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 		if err != nil {
 			return nil, 0, errors.Join(ErrRecoveryRequired, err)
 		}
-		if err := s.confirmBindingRead(id, dir, intent); err != nil {
+		if err := s.confirmBindingRead(id, dir, intent, confirmed); err != nil {
 			return nil, 0, err
 		}
 		if intent != nil && intent.staged {
@@ -224,9 +233,10 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (result WriteResult, er
 		return Committed, nil
 	}
 	started := time.Now()
-	var batch historyBatch
+	var batch, confirmed historyBatch
 	defer func() {
 		batch.elapsed = time.Since(started)
+		l.store.recordAppend(confirmed)
 		l.store.recordWrite(result, err, batch)
 	}()
 	prepared, err := prepareRecords(records)
@@ -243,7 +253,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (result WriteResult, er
 	defer unlock()
 	l.id = id
 	dir := pathIn(s.root, id)
-	if err := s.settleBinding(id, dir); err != nil {
+	if err := s.settleBinding(id, dir, &confirmed); err != nil {
 		return Indeterminate, err
 	}
 	path := pathIn(dir, historyFile)
