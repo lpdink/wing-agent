@@ -610,7 +610,7 @@ impl SettingsPanel {
     }
 
     /// 保存回执落地：成功 → 清该根脏标记并把当前文档记为基线；`ok=false` → 换 problems、
-    /// 切到问题清单视图（保存失败后的入口），脏标记保留。
+    /// 没有活动编辑器时切到问题清单，脏标记保留。
     pub fn apply_save(&mut self, outcome: SaveOutcome) {
         if let Some(response) = outcome.gateway {
             self.doc.set_fingerprint(response.fingerprint.clone());
@@ -625,7 +625,9 @@ impl SettingsPanel {
                     self.setup_mode = false;
                 }
             } else {
-                self.view = View::Problems;
+                if self.edit.is_none() {
+                    self.view = View::Problems;
+                }
                 self.problem_cursor = 0;
             }
         }

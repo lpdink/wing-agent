@@ -1001,11 +1001,77 @@ fn gateway_problems_switch_the_panel_to_the_problems_view() {
     let (info, text) = last_cell_text(&app);
     assert!(!info, "失败 = warning rail");
     assert!(
-        text.contains("✗ Gateway     2 个问题，未保存（已切到问题清单）"),
+        text.contains("✗ Gateway     2 个问题，未保存（见问题清单）"),
         "{text}"
     );
     assert_eq!(panel(&app).view(), View::Problems, "面板自动切到问题清单");
     assert_eq!(panel(&app).problems().len(), 2);
+}
+
+#[test]
+fn a_failed_save_keeps_the_current_paste_editor_visible() {
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "port");
+    press(&mut app, KeyCode::Enter);
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    type_text(&mut app, "9999");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('s'));
+    let gateway = app
+        .drain_intents()
+        .into_iter()
+        .find_map(|intent| match intent {
+            AppIntent::SaveSettings { gateway, .. } => Some(gateway),
+            _ => None,
+        })
+        .expect("the first save was sent");
+    app.settings_save = Some(crate::app::settings::PendingSettingsSave {
+        interface: InterfaceSaveReport::Skipped,
+        document: *gateway,
+    });
+
+    goto(&mut app, "name");
+    press(&mut app, KeyCode::Enter);
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    app.handle_terminal_paste("aZ");
+    press(&mut app, KeyCode::Left);
+    app.settle_gateway_save(GatewaySaveReport::Saved(settings_response(
+        false,
+        "fp-1",
+        vec![SettingProblem {
+            path: Some("gateway.port".into()),
+            kind: "invalid_value".into(),
+            message: "端口越界".into(),
+            hint: None,
+        }],
+    )));
+
+    assert_eq!(panel(&app).view(), View::Tree);
+    assert_eq!(panel(&app).problems().len(), 1);
+    assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+    app.handle_terminal_paste("wrong\ns");
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!((edit.visible_buffer().as_str(), edit.cursor()), ("aZ", 1));
+    let mut terminal = test_terminal(120, 32);
+    draw(&mut app, &mut terminal);
+    let screen = frame_text(terminal.backend().buffer()).replace(' ', "");
+    assert!(screen.contains("只能粘贴单行文本"), "{screen}");
+
+    app.handle_terminal_paste("甲s");
+    assert_eq!(panel(&app).edit_state().unwrap().error(), None);
+    assert_eq!(panel(&app).dirty_count(), 1);
+    assert!(app.drain_intents().is_empty());
+    press(&mut app, KeyCode::Enter);
+    assert!(panel(&app).edit_state().is_none());
+    assert_eq!(panel(&app).dirty_count(), 2);
+    assert!(app.drain_intents().is_empty());
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(panel(&app).view(), View::Problems);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.drain_intents().iter().any(|intent| matches!(intent,
+        AppIntent::SaveSettings { gateway, .. }
+            if gateway["providers"][0]["name"] == "a甲sZ"
+    )));
 }
 
 #[test]

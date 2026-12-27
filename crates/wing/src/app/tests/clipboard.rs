@@ -1,6 +1,6 @@
 //! OSC 5522 粘贴通道的 App 边界（`app/clipboard.rs`）。
 //!
-//! 断言的是**接线语义**：文本与 bracketed paste 同一条路（穿过模态挡板），图片走
+//! 断言的是**接线语义**：文本在设置面板关闭时与 bracketed paste 共用分派，图片走
 //! 「占位符 chip → 字节 → 后台压缩 → 原地落定」的单并发流水线（压缩真跑一遍，不假装），
 //! 失败只弹 toast 并原地翻成 `✗`。
 
@@ -770,8 +770,7 @@ async fn the_runner_compresses_on_the_blocking_pool() {
 
 // ── L1（本地读取）的回执落点 ─────────────────────────────────────────
 
-/// 本地读取的文本与 bracketed paste / OSC 5522 通道**同一个入口**（`handle_paste`），
-/// 模态挡板的语义自动一致。
+/// 本地剪贴板回执在没有模态面板时进入聊天输入框。
 #[test]
 fn local_paste_text_lands_in_the_composer() {
     let mut app = test_app();
