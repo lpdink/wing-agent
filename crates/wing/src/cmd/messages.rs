@@ -26,11 +26,11 @@
 //! | `tool_result`   | Tool results                                             |
 //! | `human`         | User-message text classified as human by the gateway     |
 //!
-//! The parse result (`Filter` → `Selection`) is the **single source of truth**: row selection, text
-//! rendering and the `--json` records all walk that one element set through the same per-element
-//! definitions (`Element::carried_by` / `Element::in_record`), so no output path can drift from
-//! another. The vocabulary itself is a clap `ValueEnum`: an unknown value is rejected before the
-//! request — never silently treated as "no filter".
+//! Row selection, text rendering and `--json` share the element set in `Selection` and the
+//! per-element definitions (`Element::carried_by` / `Element::in_record`). The `human` sender
+//! constraint is applied while selecting rows. `UserText` is the only element a user row can
+//! carry, so only a row that satisfies that constraint can reach either renderer as user text.
+//! The vocabulary is a clap `ValueEnum`, which rejects unknown values before any request.
 //!
 //! Element definitions (one per element, shared by every output path):
 //!
@@ -38,8 +38,9 @@
 //!   carries neither: its `content` *is* its tool result and renders through `tool_result` only, so
 //!   every result appears exactly once. Selection is "the message carries the element", never
 //!   message-level purity: a message carrying tool calls still yields its text.
-//!   `human` narrows `user` to messages explicitly marked `sender=user` by the gateway.
-//!   Missing and mixed senders are skipped. In a union, `user` includes `human`.
+//!   `human` narrows `user` to messages whose gateway `sender` field is the string `"user"`.
+//!   Missing or mixed senders and non-string sender fields are skipped. In a union, `user`
+//!   includes `human`.
 //! - `reasoning` is a non-empty `reasoning_content` on an assistant message.
 //! - `tool_call` is a non-empty `tool_calls` array — absent / null / `[]` are not a tool call.
 //! - `tool_result` is every tool message: an empty result is still a result.
