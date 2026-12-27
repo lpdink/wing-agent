@@ -116,17 +116,7 @@ pub(super) async fn execute_write<B: SettingsApi>(
 
     match backend.set(&request).await {
         Ok(response) => {
-            let stdout = if json {
-                let output = WriteOutput {
-                    ok: response.ok,
-                    noop: None,
-                    note: note.clone(),
-                    response: Some(response.clone()),
-                };
-                format!("{}\n", json_string(&output))
-            } else {
-                render_write_text(&response, note.as_deref())
-            };
+            let stdout = format_write_response(&response, note.as_deref(), json);
             if response.ok {
                 Outcome::ok(stdout)
             } else {
@@ -220,6 +210,24 @@ fn render_write_text(response: &SettingsSetResponse, note: Option<&str>) -> Stri
         out.push_str(&format!("备份：{backup}\n"));
     }
     out
+}
+
+pub(super) fn format_write_response(
+    response: &SettingsSetResponse,
+    note: Option<&str>,
+    json: bool,
+) -> String {
+    if json {
+        let output = WriteOutput {
+            ok: response.ok,
+            noop: None,
+            note: note.map(str::to_owned),
+            response: Some(response.clone()),
+        };
+        format!("{}\n", json_string(&output))
+    } else {
+        render_write_text(response, note)
+    }
 }
 
 /// 写命令的本地规划：纯函数（无 I/O、无网络），全部边界在这里裁定。

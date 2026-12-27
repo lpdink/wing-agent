@@ -313,6 +313,13 @@ impl SettingsApi for FakeBackend {
         self.captured.lock().unwrap().push(req.clone());
         self.set.clone().map_err(FakeError::to_api_error)
     }
+
+    async fn set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError> {
+        self.set(req).await
+    }
 }
 
 /// 跑一条命令（测试入口）：返回（退出码, stdout, stderr）三元组。

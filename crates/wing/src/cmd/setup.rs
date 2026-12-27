@@ -1117,6 +1117,13 @@ mod tests {
                 }),
             }
         }
+
+        async fn set_once(
+            &self,
+            req: &SettingsSetRequest,
+        ) -> Result<SettingsSetResponse, ApiClientError> {
+            self.set(req).await
+        }
     }
 
     impl SetupBackend for FakeBackend {

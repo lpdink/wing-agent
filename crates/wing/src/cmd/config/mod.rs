@@ -10,6 +10,7 @@
 //! wing config list [--json] [--section S] [--only-overridden]
 //! wing config get <path> [--json]
 //! wing config set <path> [<value>] [--json-value <raw>] [--force]
+//! wing config set-many --set <path> <value> [--set <path> <value> ...]
 //! wing config unset <path> [--force]
 //! wing config add <path> [<value>] [--variant simple|object] [--force]
 //! wing config remove <path> [--force]
@@ -24,7 +25,7 @@
 //! | 0 | 成功（`doctor`：无问题；写命令：`ok=true` 或无操作短路） |
 //! | 1 | 有问题（`doctor` 的 problems；写命令 `ok=false`，**未写盘**）或一般失败（5xx / 404 / 反序列化） |
 //! | 2 | 网关不可达（`wing config` **不自动拉起网关**：先 `wing start`） |
-//! | 3 | 乐观并发冲突（409：磁盘指纹与基线不一致）——重新执行同一条命令即可 |
+//! | 3 | 乐观并发冲突（409：磁盘指纹与基线不一致）——重新读取配置并核对路径后再提交 |
 //! | 4 | 用法错误（路径文法 / 目录寻址 / 值转换 / 边界 / 参数互斥） |
 //!
 //! clap 自身的解析错误（未知旗标、缺参数）沿用 clap 的退出码 2——它发生在 `dispatch` **之前**，
@@ -38,8 +39,8 @@
 //!
 //! # 已知边界（后端契约的推论，不是本模块的取舍）
 //!
-//! 保存是**全有或全无**（整份配置校验通过才写盘）。因此配置当前非法时，任何单条写命令都会被
-//! 拒绝（一个字节都不写）；多问题修复请用 TUI 设置面板（本地累积编辑、一次保存）。
+//! 保存是**全有或全无**（整份配置校验通过才写盘）。候选配置仍非法时拒绝保存。
+//! 用 `set-many` 一次提交支持的关联字段，或在 TUI 设置面板累积修改后保存。
 //! 另外 `set` 的 `<value>` 是字符串：`enum` 必须在 `choices` 内，`map` / `object` / `list` 收 JSON，
 //! 任何值都能用 `--json-value` 直接给原始 JSON（逃生舱）。
 
@@ -59,6 +60,7 @@ mod error;
 mod path;
 mod read;
 mod render;
+mod set_many;
 #[cfg(test)]
 mod testkit;
 mod write;
@@ -115,6 +117,16 @@ pub enum ConfigCommand {
         /// Skip the fingerprint check (`base: null`): overwrite even if another client changed it.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Save related model IDs, Agent model references and image byte limits together.
+    #[command(after_long_help = "\
+Model rename (include every reference):\n  wing config set-many --set 'providers[0].models[0].id' green --set 'agents[0].model' green\n\nRepair example:\n  wing config set-many --set 'agents[0].model' blue --set images.max_bytes 1000000")]
+    SetMany {
+        /// Assign providers[i].models[j].id, agents[k].model or images.max_bytes. Repeat for each field.
+        /// Values are trimmed. For a nullable model ID, empty text, ~ or null restores its implicit ID.
+        #[arg(long = "set", required = true, num_args = 2, value_names = ["PATH", "VALUE"], allow_negative_numbers = true)]
+        assignments: Vec<String>,
     },
 
     /// Remove one setting from the document (back to its default).
@@ -306,6 +318,9 @@ async fn execute<B: SettingsApi>(
                 json_value,
             };
             execute_write(op, json, backend, http_base, force).await
+        }
+        ConfigCommand::SetMany { assignments } => {
+            set_many::execute(backend, json, http_base, &assignments).await
         }
         ConfigCommand::Unset { path, force } => {
             execute_write(WriteOp::Unset { path }, json, backend, http_base, force).await

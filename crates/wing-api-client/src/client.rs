@@ -103,7 +103,7 @@ pub struct GatewayClient {
     http: Client,
     base_url: String,
     auth_headers: HeaderMap,
-    memory_writer: Arc<OnceCell<Client>>,
+    single_attempt_writer: Arc<OnceCell<Client>>,
 }
 
 impl GatewayClient {
@@ -119,7 +119,7 @@ impl GatewayClient {
             http,
             base_url: base_url.into(),
             auth_headers,
-            memory_writer: Arc::new(OnceCell::new()),
+            single_attempt_writer: Arc::new(OnceCell::new()),
         })
     }
 
@@ -753,6 +753,18 @@ impl GatewayClient {
         self.post_json("/api/settings/set", req).await
     }
 
+    /// Save settings with one HTTP attempt and require a complete HTTP 200 receipt.
+    pub async fn settings_set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError> {
+        let request = self
+            .single_attempt_request(Method::POST, "/api/settings/set")
+            .await?;
+        let response = Self::send_with_expected_status(request.json(req), StatusCode::OK).await?;
+        Ok(serde_json::from_slice(&response.bytes().await?)?)
+    }
+
     // ============================================================
     // 系统级查询
     // ============================================================
@@ -924,6 +936,16 @@ impl GatewayClient {
         request: RequestBuilder,
         expected: StatusCode,
     ) -> Result<T, ApiClientError> {
+        Ok(Self::send_with_expected_status(request, expected)
+            .await?
+            .json()
+            .await?)
+    }
+
+    async fn send_with_expected_status(
+        request: RequestBuilder,
+        expected: StatusCode,
+    ) -> Result<Response, ApiClientError> {
         let response = Self::send_checked(request).await?;
         let status = response.status();
         if status != expected {
@@ -932,7 +954,7 @@ impl GatewayClient {
                 expected: expected.as_u16(),
             });
         }
-        Ok(response.json().await?)
+        Ok(response)
     }
 
     async fn memory_mutation(
@@ -940,9 +962,19 @@ impl GatewayClient {
         method: Method,
         path: &str,
     ) -> Result<RequestBuilder, ApiClientError> {
+        self.single_attempt_request(method, path).await
+    }
+
+    async fn single_attempt_request(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<RequestBuilder, ApiClientError> {
         let http = self
-            .memory_writer
-            .get_or_try_init(|| async { memory_writer_builder(self.auth_headers.clone()).build() })
+            .single_attempt_writer
+            .get_or_try_init(|| async {
+                single_attempt_writer_builder(self.auth_headers.clone()).build()
+            })
             .await?;
         Ok(http.request(method, format!("{}{path}", self.base_url)))
     }
@@ -1036,7 +1068,7 @@ fn gateway_http_builder(headers: HeaderMap) -> ClientBuilder {
         .default_headers(headers)
 }
 
-fn memory_writer_builder(headers: HeaderMap) -> ClientBuilder {
+fn single_attempt_writer_builder(headers: HeaderMap) -> ClientBuilder {
     gateway_http_builder(headers)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -1244,11 +1276,11 @@ mod tests {
             MockGateway::start_with_delay(vec![(MEMORY_PATH, 200, "")], Duration::from_secs(5))
                 .await;
         let client = GatewayClient::new(&stub.url, Some("fixture-key")).unwrap();
-        let writer = memory_writer_builder(client.auth_headers.clone())
+        let writer = single_attempt_writer_builder(client.auth_headers.clone())
             .timeout(Duration::from_millis(400))
             .build()
             .unwrap();
-        client.memory_writer.set(writer).unwrap();
+        client.single_attempt_writer.set(writer).unwrap();
         let request = MemoryCreateRequest {
             summary: "fixture summary".into(),
             content: "fixture content".into(),

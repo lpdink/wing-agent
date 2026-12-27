@@ -20,6 +20,11 @@ pub(super) trait SettingsApi {
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError>;
     /// `POST /api/settings/set`
     async fn set(&self, req: &SettingsSetRequest) -> Result<SettingsSetResponse, ApiClientError>;
+    /// `POST /api/settings/set` without redirects or retries.
+    async fn set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError>;
 }
 
 impl SettingsApi for GatewayApiClient {
@@ -37,5 +42,12 @@ impl SettingsApi for GatewayApiClient {
 
     async fn set(&self, req: &SettingsSetRequest) -> Result<SettingsSetResponse, ApiClientError> {
         self.settings_set(req).await
+    }
+
+    async fn set_once(
+        &self,
+        req: &SettingsSetRequest,
+    ) -> Result<SettingsSetResponse, ApiClientError> {
+        self.settings_set_once(req).await
     }
 }
