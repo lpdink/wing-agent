@@ -292,3 +292,39 @@ func TestOpenCodeUserAgentPreset(t *testing.T) {
 		t.Fatal("unknown preset was accepted")
 	}
 }
+
+func TestCanceledMediaProjectionDiscardsPartialRequest(t *testing.T) {
+	client := newClient(t, provider.Config{BaseURL: "https://example.test"})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var reads []string
+	call := provider.Call{Vision: true, ProbeCache: true, Media: provider.MediaAccess{Read: func(_ context.Context, id string) ([]byte, error) {
+		reads = append(reads, id)
+		cancel()
+		return nil, context.Canceled
+	}}}
+	for _, id := range []string{"first", "next"} {
+		call.Messages = append(call.Messages, conversation.Message{Role: conversation.RoleUser, Media: []conversation.MediaRef{{ID: id, MIME: "image/png", Bytes: 3}}})
+	}
+	request, err := client.BuildRequest(ctx, call)
+	if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(reads, []string{"first"}) || request.Body != nil || request.CacheSegments != nil {
+		t.Fatalf("reads %v request %+v err %v", reads, request, err)
+	}
+}
+
+func TestToolDeclarationFailureLeavesNoRequestOrCachePrefix(t *testing.T) {
+	client := newClient(t, provider.Config{Protocol: provider.Anthropic, BaseURL: "https://example.test"})
+	call := provider.Call{ProbeCache: true, Tools: []json.RawMessage{json.RawMessage(`{"function":{"name":"Read"}}`), nil}}
+	for _, bad := range []string{`{"type":"function"}`, `{"function":`} {
+		call.Tools[1] = json.RawMessage(bad)
+		request, err := client.BuildRequest(t.Context(), call)
+		if err == nil || !strings.Contains(err.Error(), "tool declaration 1") || request.Body != nil || request.CacheSegments != nil {
+			t.Fatalf("partial request %+v err %v", request, err)
+		}
+	}
+	call.Tools = call.Tools[:1]
+	valid := prepare(t, client, call)
+	if len(valid.CacheSegments) != 2 || valid.CacheSegments[1].Label != "tools:Read" {
+		t.Fatalf("corrected request cache %+v", valid.CacheSegments)
+	}
+}
