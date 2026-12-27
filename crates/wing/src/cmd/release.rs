@@ -96,7 +96,8 @@ async fn release_inner(session_ids: &[String]) -> Result<ReleaseOutput> {
 }
 
 fn print_text(output: &ReleaseOutput) {
-    // Cap padding for unusually long IDs, while still printing the full ID.
+    // Keep the original 30-column minimum. Cap alignment at 128 display columns
+    // so oversized IDs cannot pad every row arbitrarily. Always print the full ID.
     let id_w = output
         .results
         .iter()

@@ -153,7 +153,8 @@ fn result_label(result: &ArchiveResult, restore: bool) -> &'static str {
 /// The archive / restore result table (pure so the output contract is
 /// unit-testable without a gateway).
 fn format_results(results: &[ArchiveResult], restore: bool) -> String {
-    // Cap padding for unusually long IDs, while still printing the full ID.
+    // Keep the original 30-column minimum. Cap alignment at 128 display columns
+    // so oversized IDs cannot pad every row arbitrarily. Always print the full ID.
     let id_w = results
         .iter()
         .map(|r| r.session_id.width())

@@ -172,6 +172,7 @@ fn assert_text_rows(op: Operation, text: &str, expected: &[(&str, Outcome)]) {
 }
 
 async fn assert_swapped_receipts(op: Operation) {
+    assert!(A.len() > 30 && B.len() > 30 && A[..30] == B[..30]);
     let forward = [(A, Changed), (B, Skipped)];
     let backward = [(B, Changed), (A, Skipped)];
     let first = receipt(op, &forward, false).await;
