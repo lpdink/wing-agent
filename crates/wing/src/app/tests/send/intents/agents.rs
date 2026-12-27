@@ -88,6 +88,7 @@ async fn typing_and_waiting_keys_keep_the_draft_and_share_a_single_lookup() {
         },
     });
     assert_eq!(runner.app.popup.active.selected_name(), Some("review"));
+    runner.redraw().await;
     runner.app.handle_key(key(KeyCode::Enter));
     runner.flush().await;
     let requests = gateway.session_requests.lock().unwrap();
@@ -108,18 +109,18 @@ async fn empty_and_failed_directories_stay_visible_until_explicit_retry() {
         (
             503,
             r#"{"error":"unavailable","detail":"fixture"}"#,
-            "Could not load agent templates",
+            "Template load failed",
         ),
-        (200, "invalid json", "Invalid agent template response"),
+        (200, "invalid json", "Invalid template response"),
         (
             504,
             r#"{"error":"gateway_timeout","detail":"fixture"}"#,
-            "Agent template request timed out",
+            "Template request timed out",
         ),
         (
             200,
             r#"{"agents":[],"default_agent":"writer"}"#,
-            "No agent templates available",
+            "No agent templates",
         ),
     ];
     let attempts = AtomicUsize::new(0);
@@ -142,7 +143,14 @@ async fn empty_and_failed_directories_stay_visible_until_explicit_retry() {
         );
         let frame = runner.redraw().await;
         assert!(frame.contains(message), "{frame}");
-        assert!(frame.contains("Esc, then Enter to retry"), "{frame}");
+        assert!(frame.contains("Esc → Enter"), "{frame}");
+        let mut narrow = test_terminal(44, 19);
+        draw(&mut runner.app, &mut narrow);
+        let frame = frame_text(narrow.backend().buffer());
+        assert!(
+            frame.contains(message) && frame.contains("Esc → Enter"),
+            "{frame}"
+        );
         runner.app.update_popup();
         for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::Left, KeyCode::Right] {
             runner.app.handle_key(key(code));
@@ -196,7 +204,7 @@ async fn late_directory_replies_cannot_reopen_a_closed_panel_or_cross_connection
     transport.client_id = "fresh-fixture".into();
     runner.transport = Some(transport);
     runner.app.set_connected(true);
-    assert!(runner.redraw().await.contains("Agent templates not loaded"));
+    assert!(runner.redraw().await.contains("Templates not loaded"));
     runner.app.handle_key(key(KeyCode::Esc));
     runner.app.handle_key(key(KeyCode::Enter));
     runner.flush().await;
@@ -223,4 +231,91 @@ async fn late_directory_replies_cannot_reopen_a_closed_panel_or_cross_connection
     runner.receive().await;
     assert_eq!(runner.app.popup.active.selected_name(), Some("review"));
     assert!(runner.app.drain_intents().is_empty());
+}
+
+#[tokio::test]
+async fn keys_captured_before_the_candidate_frame_cannot_confirm_it() {
+    let gateway = FakeGateway::start_with_replies(HashMap::from([
+        ("/api/agents", (200, AGENTS)),
+        ("/api/session/update", (200, r#"{"ok":true}"#)),
+    ]))
+    .await;
+    let release = gateway.pause("/api/agents");
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    runner.enter("/agents rev").await;
+    gateway.wait_request("/api/agents").await;
+    assert!(runner.redraw().await.contains("Loading agent templates"));
+
+    let (keys, mut queued) = mpsc::channel(2);
+    for code in [KeyCode::Enter, KeyCode::Tab] {
+        keys.send(crate::tui::TermEvent::Key(
+            key(code),
+            std::time::Instant::now(),
+        ))
+        .await
+        .unwrap();
+    }
+    release.notify_one();
+    runner.receive().await;
+    assert!(runner.redraw().await.contains("review"));
+    while let Ok(crate::tui::TermEvent::Key(event, observed_at)) = queued.try_recv() {
+        runner.app.handle_key_at(event, observed_at);
+    }
+    assert_eq!(runner.app.input.text(), "/agents rev");
+    assert!(runner.app.drain_intents().is_empty());
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
+    let requests = gateway.session_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].0, "/api/session/update");
+    assert_eq!(requests[1].1["agent"], "review");
+}
+
+#[test]
+fn failed_send_recovery_closes_a_stale_template_panel() {
+    let mut app = test_app();
+    app.popup.cache.agents = vec![("review".into(), String::new())];
+    app.handle_paste("/agents rev");
+    draw(&mut app, &mut test_terminal(100, 30));
+    assert!(app.agents_visible_at.is_some());
+    app.chat.push_pending(
+        "old-send".into(),
+        Submission::new("recovered text", vec![image(1, 8)]),
+    );
+    app.handle_fetch_result(FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::SendFinished {
+            request_id: "old-send".into(),
+            outcome: SendOutcome::Unsent("Upload failed".into()),
+        },
+    });
+    let restored = "/agents rev\nrecovered text[Image #1 8×8 8B]";
+    assert_eq!(app.input.text(), restored);
+    assert!(!app.popup.active.is_active());
+    for code in [KeyCode::Tab, KeyCode::Enter] {
+        app.handle_key(key(code));
+        assert_eq!(app.input.text(), restored);
+        assert!(app.drain_intents().is_empty());
+    }
+}
+
+#[test]
+fn hidden_template_candidates_cannot_be_confirmed_after_resize() {
+    let mut app = test_app();
+    app.popup.cache.agents = vec![("review".into(), String::new())];
+    app.handle_paste("/agents rev");
+    draw(&mut app, &mut test_terminal(100, 19));
+    assert!(app.agents_visible_at.is_some());
+    draw(&mut app, &mut test_terminal(4, 19));
+    assert!(app.agents_visible_at.is_none());
+    for code in [KeyCode::Tab, KeyCode::Enter] {
+        app.handle_key(key(code));
+        assert_eq!(app.input.text(), "/agents rev");
+        assert!(app.drain_intents().is_empty());
+    }
+    draw(&mut app, &mut test_terminal(100, 19));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(
+        matches!(app.drain_intents().as_slice(), [AppIntent::UpdateSession(update)] if update.agent.as_deref() == Some("review"))
+    );
 }

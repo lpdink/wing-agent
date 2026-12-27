@@ -30,6 +30,8 @@ struct Gateway {
     requests: Arc<Mutex<Vec<(String, Value)>>>,
     entered: Arc<Semaphore>,
     request_changed: Arc<Notify>,
+    ws_messages: Arc<Mutex<Vec<Value>>>,
+    ws_closed: Arc<Semaphore>,
     release: watch::Receiver<bool>,
     events: broadcast::Sender<Value>,
 }
@@ -58,16 +60,27 @@ async fn handle_connection(mut stream: TcpStream, mut gateway: Gateway) {
                     tokio::select! {
                         Ok(event) = events.recv() => {
                             if ws.send(Message::Text(event.to_string().into())).await.is_err() {
-                                return;
+                                break;
                             }
                         }
-                        frame = ws.next() => {
-                            if !matches!(frame, Some(Ok(frame)) if !frame.is_close()) {
-                                return;
+                        frame = ws.next() => match frame {
+                            Some(Ok(Message::Text(text))) => {
+                                let request: Value = serde_json::from_str(&text).unwrap();
+                                if request["content"] == "wire-probe" {
+                                    let mut reply = event_fixture("text", &request);
+                                    reply["content"] = json!("wire-ready");
+                                    let _ = gateway.events.send(reply);
+                                    let _ = gateway.events.send(event_fixture("turn_result", &request));
+                                }
+                                gateway.ws_messages.lock().unwrap().push(request);
                             }
-                        }
+                            Some(Ok(frame)) if !frame.is_close() => {}
+                            _ => break,
+                        },
                     }
                 }
+                gateway.ws_closed.add_permits(1);
+                return;
             }
             "/api/health" => r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#.into(),
             "/api/settings/status" => r#"{"valid":true,"setup_mode":false,"problems":[]}"#.into(),
@@ -152,16 +165,23 @@ fn key(master: &OwnedFd, bytes: &[u8]) {
     pty::write_all(master.as_raw_fd(), bytes);
 }
 
-async fn matrix_case(existing: bool, filter: &str, early: &[u8]) -> (usize, Vec<Value>) {
+async fn matrix_case(
+    existing: bool,
+    filter: &str,
+    early: &[u8],
+    height: u16,
+) -> (usize, Vec<Value>) {
     let (release, gate) = watch::channel(false);
     let gateway = Gateway {
         requests: Arc::default(),
         entered: Arc::new(Semaphore::new(0)),
         request_changed: Arc::default(),
+        ws_messages: Arc::default(),
+        ws_closed: Arc::new(Semaphore::new(0)),
         release: gate,
         events: broadcast::channel(8).0,
     };
-    let tag = format!("{existing}-{filter}-{early:?}");
+    let tag = format!("{existing}-{filter}-{early:?}-{height}");
     let (home, _) = e2e::start_fake_gateway(
         "wing-agents-popup",
         &tag,
@@ -178,7 +198,7 @@ async fn matrix_case(existing: bool, filter: &str, early: &[u8]) -> (usize, Vec<
     let (master, slave) = pty::openpty_pair();
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     let size = libc::winsize {
-        ws_row: 30,
+        ws_row: height,
         ws_col: 100,
         ws_xpixel: 0,
         ws_ypixel: 0,
@@ -212,6 +232,17 @@ async fn matrix_case(existing: bool, filter: &str, early: &[u8]) -> (usize, Vec<
     if existing {
         key(&master, b"seed\r");
         wait_frame(&master, "seed-ready");
+        key(&master, b"wire-probe\r");
+        wait_frame(&master, "wire-ready");
+    }
+    let ws_before = gateway.ws_messages.lock().unwrap().clone();
+    assert_eq!(
+        ws_before.len(),
+        usize::from(existing),
+        "{tag}: control traffic"
+    );
+    if let Some(message) = ws_before.first() {
+        assert_eq!(message["content"], "wire-probe");
     }
     let start = gateway.requests.lock().unwrap().len();
     let paste = format!("\x1b[200~/agents {filter}\x1b[201~");
@@ -254,14 +285,15 @@ async fn matrix_case(existing: bool, filter: &str, early: &[u8]) -> (usize, Vec<
         " matching agent templates"
     };
     wait_frame(&master, result);
+    // A sidebar frame confirms the candidate write has returned to the event loop.
+    key(&master, b"\x1bOQ");
+    wait_frame(&master, "· F2");
     assert!(
         mutations(&gateway.requests.lock().unwrap()).is_empty(),
         "{tag}: mutation before confirmation"
     );
     key(&master, b"\r");
-    if filter == "absent" {
-        wait_frame(&master, "No matching candidates");
-    } else {
+    if filter != "absent" {
         tokio::time::timeout(FRAME, async {
             while mutations(&gateway.requests.lock().unwrap()).is_empty() {
                 gateway.request_changed.notified().await;
@@ -281,6 +313,16 @@ async fn matrix_case(existing: bool, filter: &str, early: &[u8]) -> (usize, Vec<
         "{tag}"
     );
 
+    tokio::time::timeout(FRAME, gateway.ws_closed.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(
+        *gateway.ws_messages.lock().unwrap(),
+        ws_before,
+        "{tag}: unexpected WebSocket message"
+    );
     let requests = gateway.requests.lock().unwrap();
     let dir_count = requests[start..]
         .iter()
@@ -310,7 +352,7 @@ async fn template_confirmation_waits_for_a_visible_candidate() {
     for existing in [false, true] {
         for filter in ["review", "absent"] {
             for early in [b"".as_slice(), b"\r", b"\t"] {
-                let (gets, templates) = matrix_case(existing, filter, early).await;
+                let (gets, templates) = matrix_case(existing, filter, early, 30).await;
                 assert_eq!(
                     gets, 1,
                     "existing={existing}, filter={filter}, early={early:?}"
@@ -326,4 +368,11 @@ async fn template_confirmation_waits_for_a_visible_candidate() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_draft_terminal_still_shows_the_template_panel() {
+    let (gets, templates) = matrix_case(false, "review", b"\r", 19).await;
+    assert_eq!(gets, 1);
+    assert_eq!(templates, [json!("review")]);
 }

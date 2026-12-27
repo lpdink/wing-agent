@@ -396,7 +396,7 @@ async fn next_setup_input<B: Backend, E: SetupEvents>(
     events: &mut E,
 ) -> Result<SetupInput> {
     match events.next_event().await {
-        Some(TermEvent::Key(key)) if key.kind == KeyEventKind::Press => Ok(SetupInput::Key(key)),
+        Some(TermEvent::Key(key, _)) if key.kind == KeyEventKind::Press => Ok(SetupInput::Key(key)),
         // 其余的 `Key`（Release / Repeat）、鼠标、粘贴、focus、tick：setup 不消费。
         Some(TermEvent::Resize(_, _)) => {
             let size = terminal
@@ -582,7 +582,7 @@ impl TerminalEvents {
                         Ok(crossterm::event::Event::Key(key))
                             if key.kind == KeyEventKind::Press =>
                         {
-                            TermEvent::Key(key)
+                            TermEvent::Key(key, std::time::Instant::now())
                         }
                         Ok(crossterm::event::Event::Resize(w, h)) => TermEvent::Resize(w, h),
                         Ok(_) => continue,
@@ -1181,11 +1181,17 @@ mod tests {
     }
 
     fn key(code: KeyCode) -> TermEvent {
-        TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+        TermEvent::Key(
+            KeyEvent::new(code, KeyModifiers::NONE),
+            std::time::Instant::now(),
+        )
     }
 
     fn ctrl_c() -> TermEvent {
-        TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        TermEvent::Key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            std::time::Instant::now(),
+        )
     }
 
     fn text(value: &str) -> Vec<TermEvent> {

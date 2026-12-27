@@ -513,6 +513,11 @@ impl App {
         for image in submission.images {
             self.input.insert_image(image);
         }
+        if self.popup.active.is_agents_panel() {
+            self.popup.close_active();
+            self.agents_visible_at = None;
+            self.input_dirty = true;
+        }
     }
 
     /// Route `text` through the command table.
@@ -527,9 +532,6 @@ impl App {
     }
 
     /// Update popup state based on current input text.
-    ///
-    /// Skips requests while the agent is streaming to avoid interference.
-    /// HTTP calls are idempotent — no dedup needed.
     ///
     /// 响应路径（fetch 结果、快照）走这里：只原地换行，不产生新请求。
     pub(super) fn update_popup(&mut self) {
@@ -573,6 +575,7 @@ impl App {
 
     fn refresh_agent_popup(&mut self) {
         if self.popup.active.is_agents_panel() {
+            self.agents_visible_at = None;
             self.popup.update_from_input(
                 &self.input.text(),
                 self.view.session_id().unwrap_or_default(),
@@ -608,12 +611,12 @@ impl App {
                         if error.is_gateway_timeout()
                             || matches!(error, ApiClientError::Transport(transport) if transport.is_timeout()) =>
                     {
-                        "Agent template request timed out. Esc, then Enter to retry."
+                        "Template request timed out"
                     }
                     ApiClientError::Transport(ref transport) if transport.is_decode() => {
-                        "Invalid agent template response. Esc, then Enter to retry."
+                        "Invalid template response"
                     }
-                    _ => "Could not load agent templates. Esc, then Enter to retry.",
+                    _ => "Template load failed",
                 };
                 AgentDirectoryState::Failed(reason)
             }
@@ -630,6 +633,9 @@ impl App {
     /// 时沿用既有守卫，不发请求。
     pub(super) fn update_popup_from_input(&mut self) {
         self.update_popup_inner(true);
+        if self.popup.active.is_agents_panel() {
+            self.agents_visible_at = None;
+        }
     }
 
     fn update_popup_inner(&mut self, from_input: bool) {

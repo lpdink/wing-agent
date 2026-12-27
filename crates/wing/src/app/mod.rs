@@ -187,6 +187,8 @@ pub struct App {
     chat_dirty: bool,
     /// User input arrived — bypasses the frame gate (immediate draw).
     input_dirty: bool,
+    /// First completed frame containing the current template panel.
+    agents_visible_at: Option<std::time::Instant>,
     /// Timestamp of the last executed draw (frame-gate reference).
     last_draw: std::time::Instant,
     /// Ctrl+C press count for double-press quit.
@@ -367,6 +369,7 @@ impl App {
             needs_full_redraw: true,
             chat_dirty: false,
             input_dirty: false,
+            agents_visible_at: None,
             last_draw: std::time::Instant::now(),
             ctrl_c_count: 0,
             ctrl_c_last: None,
@@ -485,9 +488,14 @@ impl App {
         let composer_w = hero_block_width(self)
             .max(SPLASH_INPUT_MIN)
             .min(full_card_w);
-        let fits =
-            1 + rows + 1 + self.input.height_with_rows(composer_w, composer_rows) <= area.height;
-        fits.then_some((rows, composer_w))
+        let footprint = 1 + rows + 1 + self.input.height_with_rows(composer_w, composer_rows);
+        if self.popup.active.is_agents_panel()
+            && area.height.saturating_sub(footprint)
+                <= crate::ui::welcome::splash_pad(area.height, rows, SPLASH_RESERVE)
+        {
+            return None;
+        }
+        (footprint <= area.height).then_some((rows, composer_w))
     }
 
     /// 抽中的那条 tip（测试断言首帧文案）。
@@ -840,6 +848,7 @@ impl App {
         self.sync_images();
 
         let mut chat_height: u16 = 0;
+        let mut agents_rect = None;
 
         // Extract render context before the draw closure borrows self.
         let palette = self.palette;
@@ -1049,12 +1058,19 @@ impl App {
                 } else {
                     crate::ui::input_area::chrome::card_area(rect)
                 };
-                let mut popup = SelectionPopup::new(rows, state, filter, &palette);
-                // 层视图的标题行（当前层的名字）画在同一个矩形里，占顶上一行。
-                if let Some(header) = header {
-                    popup = popup.with_header(header);
+                let agents = self.popup.active.is_agents_panel();
+                // Plain rows reserve a leading space and a two-column separator.
+                if !agents || rows.is_empty() || area.width >= 5 {
+                    let mut popup = SelectionPopup::new(rows, state, filter, &palette);
+                    // 层视图的标题行（当前层的名字）画在同一个矩形里，占顶上一行。
+                    if let Some(header) = header {
+                        popup = popup.with_header(header);
+                    }
+                    frame.render_widget(popup, area);
+                    if agents && !area.is_empty() && !keyboard_held {
+                        agents_rect = Some(area);
+                    }
                 }
-                frame.render_widget(popup, area);
             }
 
             // Position the input cursor *inside* the render pass so ratatui owns cursor show/hide/move (a post-draw
@@ -1134,6 +1150,12 @@ impl App {
                 }
             }
 
+            if toast_area
+                .is_some_and(|toast| agents_rect.is_some_and(|rect| rect.intersects(toast)))
+            {
+                agents_rect = None;
+            }
+
             // Markdown pictures — the last write of the frame (`ui::image::paint`): overlays are respected by
             // *not* drawing (a covered picture is skipped whole; a drag selection keeps the frame text-only).
             // The placement table is recorded before those gates (it is the freshness lane's target set).
@@ -1173,6 +1195,13 @@ impl App {
                 }
             }
         })?;
+
+        if agents_rect.is_some() {
+            self.agents_visible_at
+                .get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.agents_visible_at = None;
+        }
 
         // Image half of the frame boundary, second pass: the cells just rendered discovered their candidates,
         // so probe anything new here — the worker answering is what wakes the loop (`ImageStoreConfig::waker`).
@@ -1502,8 +1531,8 @@ pub async fn run_app(
                     anyhow::bail!("terminal event stream closed");
                 };
                 match term_event {
-                    TermEvent::Key(key) => {
-                        app.handle_key(key);
+                    TermEvent::Key(key, observed_at) => {
+                        app.handle_key_at(key, observed_at);
                         app.input_dirty = true;
                     }
                     TermEvent::Mouse(mouse) => {
@@ -1533,6 +1562,7 @@ pub async fn run_app(
                         }
                     }
                     TermEvent::Resize(_, _) => {
+                        app.agents_visible_at = None;
                         app.session_sidebar.cancel_press();
                         app.session_sidebar.cancel_resize();
                         // ratatui auto-resizes its buffers on the next draw;

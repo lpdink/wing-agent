@@ -52,7 +52,7 @@ pub type WingTerminal = Terminal<CursorGate<CrosstermBackend<Stdout>>>;
 /// Events from the terminal (keyboard, mouse, resize, paste, focus).
 #[derive(Debug)]
 pub enum TermEvent {
-    Key(KeyEvent),
+    Key(KeyEvent, Instant),
     Mouse(crossterm::event::MouseEvent),
     Paste(String),
     /// OSC 5522 通道的一条事件（读的生命周期 / 丢弃）——见 [`clipboard_protocol`]。
@@ -531,7 +531,9 @@ pub fn spawn_event_stream() -> mpsc::Receiver<TermEvent> {
             match crossterm::event::poll(timeout) {
                 Ok(true) => match crossterm::event::read() {
                     Ok(crossterm::event::Event::Key(key)) => {
-                        if key.kind == KeyEventKind::Press && !forward(&tx, TermEvent::Key(key)) {
+                        if key.kind == KeyEventKind::Press
+                            && !forward(&tx, TermEvent::Key(key, Instant::now()))
+                        {
                             break;
                         }
                     }

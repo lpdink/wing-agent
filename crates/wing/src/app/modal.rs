@@ -429,24 +429,44 @@ impl App {
         )
     }
 
-    /// Handle a terminal key event.
-    pub(super) fn handle_key(&mut self, mut key: crossterm::event::KeyEvent) {
+    #[cfg(test)]
+    pub(super) fn handle_key(&mut self, key: crossterm::event::KeyEvent) {
+        self.handle_key_at(key, std::time::Instant::now());
+    }
+
+    /// Handle a key using its capture time, before any queuing behind a gateway receipt.
+    pub(super) fn handle_key_at(
+        &mut self,
+        mut key: crossterm::event::KeyEvent,
+        observed_at: std::time::Instant,
+    ) {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         let route = self.route_key(&key);
         if matches!(route, KeyRoute::PopupNav | KeyRoute::PopupEmpty)
             && self.popup.active.is_agents_panel()
-            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
         {
-            if key
-                .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n')) {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.reset_quit_counter();
+                    self.handle_composer_key(key);
+                    return;
+                }
+                key.code = KeyCode::Enter;
+            }
+            if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+                && (self
+                    .agents_visible_at
+                    .is_none_or(|painted| observed_at <= painted)
+                    || (matches!(route, KeyRoute::PopupEmpty)
+                        && (key.code == KeyCode::Tab || self.popup.cache.agents.is_empty())))
             {
                 self.reset_quit_counter();
-                self.handle_composer_key(key);
                 return;
             }
-            key.code = KeyCode::Enter;
         }
         match route {
             // Modal owners keep the Ctrl+C counter untouched: the gesture only
@@ -489,12 +509,6 @@ impl App {
             }
             KeyRoute::PopupEmpty => {
                 self.reset_quit_counter();
-                if self.popup.active.is_agents_panel()
-                    && (key.code == KeyCode::Tab
-                        || (key.code == KeyCode::Enter && self.popup.cache.agents.is_empty()))
-                {
-                    return;
-                }
                 // 例外：must-select 命令保持 popup —— Enter 给显式"无匹配候选"反馈，绝不落到自由文本发送（参数必须
                 // 来自候选）。层视图的空层不是这个意思（没有参数可改，`←` 才是出口）：Enter 什么都不做。
                 if self.popup.active.is_must_select_empty() {

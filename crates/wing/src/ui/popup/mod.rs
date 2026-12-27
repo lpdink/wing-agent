@@ -73,6 +73,10 @@ fn select_exact_match(rows: &[SelectionRow], args: &str, state: &mut SelectionSt
     }
 }
 
+fn agent_retry_status(reason: &str) -> LevelHeader {
+    LevelHeader::status(format!("{reason} · Esc → Enter"))
+}
+
 impl ActivePopup {
     /// Update popup state based on current input text.
     ///
@@ -246,22 +250,16 @@ impl ActivePopup {
             );
         let rows = filter_candidates(&cache.agents, args);
         let header = if cache.agents.is_empty() {
-            let status = if fetch {
-                "Loading agent templates…"
-            } else {
-                match cache.agent_directory {
-                    AgentDirectoryState::Idle => {
-                        "Agent templates not loaded. Esc, then Enter to retry."
-                    }
-                    AgentDirectoryState::Loading => "Loading agent templates…",
-                    AgentDirectoryState::Empty => {
-                        "No agent templates available. Esc, then Enter to retry."
-                    }
-                    AgentDirectoryState::Failed(reason) => reason,
-                    AgentDirectoryState::Offline => "Agent templates unavailable offline.",
+            match cache.agent_directory {
+                _ if fetch => LevelHeader::status("Loading agent templates…"),
+                AgentDirectoryState::Loading => LevelHeader::status("Loading agent templates…"),
+                AgentDirectoryState::Offline => {
+                    LevelHeader::status("Agent templates unavailable offline")
                 }
-            };
-            LevelHeader::status(status)
+                AgentDirectoryState::Idle => agent_retry_status("Templates not loaded"),
+                AgentDirectoryState::Empty => agent_retry_status("No agent templates"),
+                AgentDirectoryState::Failed(reason) => agent_retry_status(reason),
+            }
         } else if rows.is_empty() {
             LevelHeader::status("No matching agent templates")
         } else {
@@ -486,7 +484,7 @@ impl ActivePopup {
     /// Access the popup for rendering.
     ///
     /// 第四个元素是层标题行：`None` = 非候选面板（命令列表 / 没有面板）；子命令面板一律
-    /// `Some`，其中**非层视图的**（`/fork` / `/agents` / `/copy`）是空标题（高度 0）。
+    /// `Some`。普通候选行使用空标题，等待或失败的状态面板占一行。
     pub fn render_data(
         &self,
     ) -> Option<(&[SelectionRow], &SelectionState, &str, Option<&LevelHeader>)> {
