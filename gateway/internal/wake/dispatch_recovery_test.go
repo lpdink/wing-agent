@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -11,6 +12,8 @@ import (
 func TestFanoutRechecksPendingSubscriptionsAndRecoversFromReadFailure(t *testing.T) {
 	ports := newSessions("child", "first", "broken", "updated", "last")
 	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	ports.post = func(ctx context.Context, m message) error {
 		if m.id == "first" && strings.Contains(m.content, "tool_call_id=one") {
 			close(entered)
@@ -37,7 +40,7 @@ func TestFanoutRechecksPendingSubscriptionsAndRecoversFromReadFailure(t *testing
 	if r := create(t, s, update); r.Created || r.Wake.ID != old.ID {
 		t.Fatalf("replaced subscription %+v", r)
 	}
-	close(release)
+	unblock()
 	for _, id := range []string{"first", "last"} {
 		if m := receive(t, ports); m.id != id || !strings.Contains(m.content, "tool_call_id=one") {
 			t.Fatalf("first fanout to %s: %+v", id, m)
@@ -83,6 +86,8 @@ func TestFanoutRechecksPendingSubscriptionsAndRecoversFromReadFailure(t *testing
 func TestMatchingResultSettlesParentBeforeUpstreamPostReturns(t *testing.T) {
 	ports := newSessions("leaf", "middle", "root")
 	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	var request string
 	ports.post = func(ctx context.Context, m message) error {
 		if m.id == "middle" {
@@ -97,8 +102,8 @@ func TestMatchingResultSettlesParentBeforeUpstreamPostReturns(t *testing.T) {
 		return nil
 	}
 	s, _, _ := testService(t, ports)
-	create(t, s, sessionRequest("leaf", "middle"))
-	create(t, s, sessionRequest("middle", "root"))
+	toMiddle := create(t, s, sessionRequest("leaf", "middle")).Wake.ID
+	toRoot := create(t, s, sessionRequest("middle", "root")).Wake.ID
 	s.Start(t.Context())
 	s.ObserveTurnResult(TurnResult{SessionID: "leaf"})
 	await(t, entered)
@@ -109,14 +114,20 @@ func TestMatchingResultSettlesParentBeforeUpstreamPostReturns(t *testing.T) {
 	if m := receive(t, ports); m.id != "root" || m.originID != "middle" || !strings.Contains(m.content, "integrated") {
 		t.Fatalf("wrong parent result: %+v", m)
 	}
-	close(release)
+	unblock()
 	stop(t, s)
 	if m := receive(t, ports); m.requestID != request || m.originID != "leaf" {
 		t.Fatalf("wrong upstream post: %+v", m)
 	}
 	noPost(t, ports)
-	if len(s.List(t.Context(), false)) != 0 || s.Metrics().Held != 1 {
-		t.Fatalf("unsettled chain: %+v, %+v", s.List(t.Context(), true), s.Metrics())
+	for _, id := range []int64{toMiddle, toRoot} {
+		row, err := s.store.get(t.Context(), id)
+		if err != nil || row.State != Done || row.FireCount != 1 {
+			t.Errorf("wake #%d settlement: %+v, %v", id, row, err)
+		}
+	}
+	if held := s.Metrics().Held; held != 1 {
+		t.Errorf("held %d results, want 1", held)
 	}
 }
 

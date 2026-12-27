@@ -89,10 +89,14 @@ async def test_lost_fire_write_stalls_only_one_subscriber_until_refresh(
         await parent.watch.expect("turn_result")
         await observer.watch.expect("turn_result")
         await _settled(probe, {stalled: ("active", 0), sibling: ("active", 1)})
+        key = ("wing_errors_total", (("component", "wake"), ("kind", "write_lost")))
+        before = (await scrape_metrics(http)).samples.get(key)
         with pytest.raises(DriverHttpError) as failure:
             await http.cancel_wake(stalled)
         assert failure.value.status == 503
         assert "write lost" in failure.value.call.response["detail"]
+        after = (await scrape_metrics(http)).samples[key]
+        assert after.value - (before.value if before else 0) == 1
         with pytest.raises(DriverHttpError) as failure:
             await _subscribe(child, parent, prompt="uncommitted")
         assert failure.value.status == 503
@@ -103,8 +107,6 @@ async def test_lost_fire_write_stalls_only_one_subscriber_until_refresh(
     await observer.watch.expect("turn_result")
     rows = await _settled(probe, {stalled: ("active", 0), sibling: ("done", 2)})
     assert rows[stalled]["prompt"] is None
-    metrics = await scrape_metrics(http)
-    assert metrics.value("wing_errors_total", component="wake", kind="write_lost") >= 1
     refreshed = await _subscribe(child, parent, prompt="back online")
     assert refreshed["created"] is False and refreshed["wake"]["id"] == stalled
     assert (await child.chat("finish")).data["result"] == "third"
