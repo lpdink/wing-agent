@@ -2131,6 +2131,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_interrupt_holds_back_the_next_prompt_after_model_completes() {
+        struct GatedInterruptor(mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>);
+        impl Interruptor for GatedInterruptor {
+            fn interrupt(&self) -> InterruptFuture {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                self.0.send(release).unwrap();
+                Box::pin(async move { Ok(wait.await?) })
+            }
+        }
+
+        let capture = CaptureSink::default();
+        let (mut ctx, _, mut updates) = gated_context(&capture, MessageDelivery::All);
+        let (interrupts, mut pending_interrupts) = mpsc::unbounded_channel();
+        ctx.interruptor = Arc::new(GatedInterruptor(interrupts));
+        let (lines, rx) = mpsc::unbounded_channel();
+        let (messages, mut prompts) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let user = r#"{"type":"user","message":{"role":"user","content":"next"}}"#;
+        for line in [SWITCH_A, INTERRUPT, user] {
+            lines.send(line.to_owned()).unwrap();
+        }
+        drop(lines);
+        let pump = pump_loop(rx, &ctx, messages, shutdown_rx);
+        tokio::pin!(pump);
+
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        let (_, release_model) = updates.try_recv().unwrap();
+        let release_interrupt = pending_interrupts.try_recv().unwrap();
+        release_model.send(()).unwrap();
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        assert_eq!(
+            response_order(&capture),
+            [(serde_json::json!("m"), "success".to_owned())]
+        );
+        assert!(matches!(
+            prompts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        release_interrupt.send(()).unwrap();
+        pump.await.unwrap();
+        assert_eq!(prompts.recv().await.as_deref(), Some("next"));
+        assert_eq!(prompts.recv().await, None);
+        assert!(updates.try_recv().is_err());
+        assert!(pending_interrupts.try_recv().is_err());
+        assert_eq!(
+            response_order(&capture),
+            [
+                (serde_json::json!("m"), "success".to_owned()),
+                (serde_json::json!("int-1"), "success".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resident_eof_waits_for_a_lone_model_switch() {
+        let capture = CaptureSink::default();
+        let (ctx, interruptor, mut updates) = gated_context(&capture, MessageDelivery::All);
+        let (lines, rx) = mpsc::unbounded_channel();
+        let (messages, mut prompts) = mpsc::unbounded_channel();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        lines.send(SWITCH_A.to_owned()).unwrap();
+        drop(lines);
+        let pump = pump_loop(rx, &ctx, messages, shutdown_rx);
+        tokio::pin!(pump);
+
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        assert!(response_order(&capture).is_empty());
+        assert!(matches!(
+            prompts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let (model, release) = updates.try_recv().unwrap();
+        assert_eq!(model, "a");
+        release.send(()).unwrap();
+        pump.await.unwrap();
+        assert_eq!(
+            response_order(&capture),
+            [(serde_json::json!("m"), "success".to_owned())]
+        );
+        assert_eq!(prompts.recv().await, None);
+        assert!(updates.try_recv().is_err());
+        assert_eq!(interruptor.calls(), 0);
+    }
+
+    #[tokio::test]
     async fn one_shot_switch_keeps_interrupt_serial() {
         for delivery in [MessageDelivery::FirstOnly, MessageDelivery::Ignore] {
             let capture = CaptureSink::default();

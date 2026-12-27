@@ -484,14 +484,14 @@ async fn held_update_keeps_its_original_deadline_after_interrupt() {
     let started = Instant::now();
     let held = f.start_switch().await;
     let arrived = Instant::now();
+    tokio::time::sleep(Duration::from_secs(4)).await;
     f.interrupt().await;
     f.observed_interrupt(true).await;
     f.stdin.take();
 
-    f.read_until(Duration::from_secs(18), "model timeout", |frame| {
-        response_to(frame, "m")
-    })
-    .await;
+    let remaining = Duration::from_secs(18).saturating_sub(arrived.elapsed());
+    f.read_until(remaining, "model timeout", |frame| response_to(frame, "m"))
+        .await;
     assert!(started.elapsed() >= Duration::from_secs(15));
     assert!(arrived.elapsed() < Duration::from_secs(18));
     assert_eq!(f.response("m")["error"], "model switch timed out after 15s");
