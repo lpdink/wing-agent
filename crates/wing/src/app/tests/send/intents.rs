@@ -1464,10 +1464,16 @@ async fn esc_drops_late_branch_success_and_failure_and_reopen_accepts_only_its_o
         assert!(!closed.contains("OLD CANDIDATE") && !closed.contains("Branch targets failed"));
         assert!(!runner.app.popup.active.is_active());
         assert!(runner.app.toast.is_none());
-        runner.app.input.clear();
-        let fresh = runner.branch_fetch("/rewind");
-        assert!(matches!(fresh, AppIntent::FetchBranches { open_id, .. } if open_id != first_open));
-        runner.execute(fresh).await;
+        runner.app.handle_key(key(KeyCode::Enter));
+        let intents = runner.app.drain_intents();
+        assert!(
+            matches!(intents.as_slice(), [AppIntent::FetchBranches { session_id, open_id }]
+            if session_id == "test-session" && *open_id != first_open)
+        );
+        assert_eq!(runner.app.input.text(), "/fork");
+        assert!(runner.app.popup.active.is_active());
+        assert!(runner.app.toast.is_none());
+        runner.execute(intents.into_iter().next().unwrap()).await;
         runner.receive().await;
         assert_eq!(branch_gets(&gateway, "test-session"), 2);
         assert!(branch_writes(&gateway).is_empty());

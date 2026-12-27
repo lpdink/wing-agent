@@ -21,8 +21,7 @@ use super::App;
 use super::AppIntent;
 use super::intent::SendOutcome;
 use super::popup_state::{
-    BRANCH_NO_SESSION, BRANCH_OFFLINE, BRANCH_RESELECT, BRANCH_SYNCING, BranchCommand,
-    BranchSelection,
+    BRANCH_NO_SESSION, BRANCH_OFFLINE, BRANCH_SYNCING, BranchCommand, BranchSelection,
 };
 use super::{LocalSend, LocalSendState};
 use crate::shared::constants::CLEAR_COMMAND;
@@ -1248,23 +1247,19 @@ fn reload_system(app: &mut App, _text: &str) -> bool {
 }
 
 /// `/fork` opens a picker. Only a confirmed row can queue the operation.
-fn fork_session(app: &mut App, text: &str) -> bool {
-    branch_command_feedback(app, text, "/fork", "Usage: /fork <uuid>")
+fn fork_session(app: &mut App, _text: &str) -> bool {
+    branch_command_feedback(app, "/fork")
 }
 
 /// `/rewind` opens a picker. Only a confirmed row can queue the operation.
-fn rewind_session(app: &mut App, text: &str) -> bool {
-    branch_command_feedback(app, text, "/rewind", "Usage: /rewind <uuid>")
+fn rewind_session(app: &mut App, _text: &str) -> bool {
+    branch_command_feedback(app, "/rewind")
 }
 
-fn branch_command_feedback(app: &mut App, text: &str, command: &str, usage: &'static str) -> bool {
-    let message = if text
-        .strip_prefix(command)
-        .is_some_and(|arg| arg.trim().is_empty())
-    {
-        usage
-    } else {
-        app.branch_session().err().unwrap_or(BRANCH_RESELECT)
+fn branch_command_feedback(app: &mut App, command: &str) -> bool {
+    let message = match app.branch_session() {
+        Ok(_) => format!("Usage: {command} — select a branch target and press Enter"),
+        Err(status) => status.to_owned(),
     };
     app.show_branch_feedback(message);
     true

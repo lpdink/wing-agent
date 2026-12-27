@@ -146,6 +146,8 @@ fn test_fork_produces_intent() {
     let text = "/fork uuid-123";
     assert!(app.try_frontend_command(text));
     assert!(app.drain_intents().is_empty());
+    let feedback = &app.toast.as_ref().unwrap().message;
+    assert!(feedback.contains("Usage: /fork") && feedback.contains("select a branch target"));
     let open_id = open_branch_popup(&mut app, text, &[("uuid-123", "preview")], Some("uuid-123"));
     app.handle_key(key(crossterm::event::KeyCode::Enter));
     let intents = app.drain_intents();
@@ -161,6 +163,8 @@ fn test_rewind_produces_intent() {
     let text = "/rewind uuid-456";
     assert!(app.try_frontend_command(text));
     assert!(app.drain_intents().is_empty());
+    let feedback = &app.toast.as_ref().unwrap().message;
+    assert!(feedback.contains("Usage: /rewind") && feedback.contains("select a branch target"));
     let open_id = open_branch_popup(&mut app, text, &[("uuid-456", "preview")], Some("uuid-456"));
     app.handle_key(key(crossterm::event::KeyCode::Enter));
     let intents = app.drain_intents();
