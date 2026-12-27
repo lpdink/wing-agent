@@ -1,6 +1,6 @@
 //! 内联编辑器渲染。
 //!
-//! 编辑器是**行内**的：`label  [ buffer▏ ]`。缓冲文本的唯一来源是
+//! 编辑器是**行内**的：`label  [ buffer<cursor> ]`。缓冲文本的唯一来源是
 //! [`EditState::visible_buffer`]（密文形态返回 `•` × 长度）——渲染层没有任何第二条
 //! 路径能拿到明文，密文红线因此是**类型系统**的，不是纪律的。
 //!
@@ -17,6 +17,9 @@ use crate::shared::panels::settings::EditState;
 
 use super::text::clamp_line;
 use super::text::single_row;
+
+const BRACKET_WIDTH: usize = 2;
+const MIN_CONTEXT_WITH_BRACKETS: usize = 6;
 
 /// 值列的编辑器片段，按当前显示宽度保留光标及相邻文本。
 pub(crate) fn value_spans(
@@ -41,8 +44,8 @@ pub(crate) fn value_spans(
     };
     let current = current.filter(|ch| (1..=width).contains(&char_width(*ch)));
     let cursor_width = current.map_or(1, char_width);
-    // Leave three wide context cells before adding brackets to a clipped value.
-    let bracketed = width >= cursor_width + 8
+    // 值被截断时，留出三个双宽邻字的位置再画括号。
+    let bracketed = width >= cursor_width + BRACKET_WIDTH + MIN_CONTEXT_WITH_BRACKETS
         || width
             >= cursor_width
                 + left
@@ -50,8 +53,8 @@ pub(crate) fn value_spans(
                     .chain(right.chars())
                     .map(char_width)
                     .sum::<usize>()
-                + 2;
-    let context_width = width - cursor_width - 2 * usize::from(bracketed);
+                + BRACKET_WIDTH;
+    let context_width = width - cursor_width - BRACKET_WIDTH * usize::from(bracketed);
     let mut spans = Vec::new();
     if bracketed {
         spans.push(Span::styled("[", dim));
@@ -64,7 +67,7 @@ pub(crate) fn value_spans(
             spans.push(Span::styled(hint, dim));
         }
     } else {
-        let left_target = left_context_budget(left, right, state.cursor(), context_width);
+        let left_target = left_context_budget(left, current, right, state.cursor(), context_width);
         let mut left_remaining = left_target;
         let mut left_bytes = fit_context(left.chars().rev(), &mut left_remaining);
         let mut remaining = context_width - (left_target - left_remaining);
@@ -87,27 +90,42 @@ pub(crate) fn value_spans(
     spans
 }
 
-fn left_context_budget(left: &str, right: &str, cursor: usize, width: usize) -> usize {
-    let left_neighbor = neighbor_width(left.chars().rev());
-    let right_neighbor = neighbor_width(right.chars());
+fn left_context_budget(
+    left: &str,
+    current: Option<char>,
+    right: &str,
+    cursor: usize,
+    width: usize,
+) -> usize {
+    let before = nearest_printable(left.chars().rev());
+    let after = nearest_printable(right.chars());
+    let left_neighbor = before.map_or(0, char_width);
+    let right_neighbor = after.map_or(0, char_width);
     let min_left = if left_neighbor <= width {
         left_neighbor
     } else {
         0
     };
-    // Keep the nearest left character when there is room for only one side.
+    // 只能容纳一侧时，优先显示刚输入的左邻。
     let max_left = width.saturating_sub(right_neighbor).max(min_left);
-    // Shift by whole character positions so repeated wide characters still show movement.
-    let step = left_neighbor.max(1);
-    let steps = (max_left - min_left) / step;
-    let moving_steps = (steps / 2).max(1).min(steps);
-    let start = steps / 4;
-    let phase = cursor.saturating_sub(start + 1) % (moving_steps + 1);
-    min_left + (start + phase) * step
+    let centered = (width / 2).clamp(min_left, max_left);
+
+    // 重复字符滚过窗口时，用一个字宽的位置变化给光标反馈。
+    if let Some(ch) = current
+        && before == Some(ch)
+        && after == Some(ch)
+    {
+        let step = char_width(ch);
+        let lower = centered - centered % step;
+        if lower >= min_left && lower + step <= max_left {
+            return lower + (cursor.saturating_sub(lower / step) % 2) * step;
+        }
+    }
+    centered
 }
 
-fn neighbor_width(chars: impl Iterator<Item = char>) -> usize {
-    chars.map(char_width).find(|&width| width > 0).unwrap_or(0)
+fn nearest_printable(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    chars.find(|&ch| char_width(ch) > 0)
 }
 
 fn char_width(ch: char) -> usize {
@@ -329,13 +347,50 @@ mod tests {
                 for _ in 0..steps {
                     fx::press(&mut panel, key);
                     let (cursor, buf) = draw_cursor(&panel, width);
-                    assert_ne!(cursor, previous, "{letter} {key:?}: {buf:?}");
+                    let movement = cursor.abs_diff(previous);
+                    assert!(
+                        (1..=cell_width).contains(&movement),
+                        "{letter} {key:?}: {buf:?}"
+                    );
                     assert!(cursor >= cell_width, "expected left neighbor: {buf:?}");
                     assert_eq!(buf[(cursor - cell_width, 0)].symbol(), letter);
                     assert_eq!(buf[(cursor, 0)].symbol(), letter);
                     assert_eq!(buf[(cursor + cell_width, 0)].symbol(), letter);
                     previous = cursor;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_value_scrolls_without_jumping_against_cursor_movement() {
+        let mut panel = fx::panel();
+        fx::open_editor(&mut panel, "base_url");
+        fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        let text = "0123456789".repeat(20);
+        fx::type_text(&mut panel, &text);
+        fx::press(&mut panel, KeyCode::Home);
+        let (mut previous, _) = draw_cursor(&panel, 80);
+        let mut index = 0;
+        for key in [KeyCode::Right, KeyCode::Left] {
+            for _ in 0..text.len() - 1 {
+                fx::press(&mut panel, key);
+                let (cursor, buf) = draw_cursor(&panel, 80);
+                if key == KeyCode::Right {
+                    index += 1;
+                    assert!(
+                        (previous..=previous + 1).contains(&cursor),
+                        "index {index}, {previous} → {cursor}"
+                    );
+                } else {
+                    index -= 1;
+                    assert!(
+                        (cursor..=cursor + 1).contains(&previous),
+                        "index {index}, {previous} → {cursor}"
+                    );
+                }
+                assert_eq!(buf[(cursor, 0)].symbol(), &text[index..index + 1]);
+                previous = cursor;
             }
         }
     }
