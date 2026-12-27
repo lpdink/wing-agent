@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -239,15 +238,14 @@ def measure(side_dir: Path, artifact: Path) -> dict[str, Any]:
 
 def materialize_worktree(repo: Path, path: Path, sha: str) -> None:
     """``--detach`` 摆一份基线代码（与 ``scripts/perf/ab.py`` 同一套做法）。"""
-    if path.exists():
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
-            capture_output=True,
-            check=False,
+    if (path / ".git").is_file():
+        git(repo, "worktree", "remove", "--force", str(path))
+    elif path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise SystemExit(
+            f"Refusing to remove unregistered path {path}. Choose a fresh --workdir."
         )
-        shutil.rmtree(path, ignore_errors=True)
-    git(repo, "worktree", "prune")
-    git(repo, "worktree", "add", "--detach", str(path), sha)
+    # A previous interrupted run may have left just the Git registration or an empty directory.
+    git(repo, "worktree", "add", "--detach", "--force", str(path), sha)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -275,6 +273,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=str(REPO_ROOT / DEFAULT_WORKDIR),
         help="scratch dir for the base worktree + raw artifacts",
     )
+    parser.add_argument("--backend", choices=("python", "go"), default="python")
+    parser.add_argument(
+        "--base-worktree", help="unused path for the Go baseline worktree"
+    )
     parser.add_argument(
         "--out-json", help="comparison payload (required unless --selftest)"
     )
@@ -290,6 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_selftest()
     if not args.out_json:
         raise SystemExit("--out-json is required (unless --selftest)")
+    if args.backend == "go":
+        from probe_coverage_go_ab import run
+
+        return run(args)
+    if args.base_worktree:
+        raise SystemExit("--base-worktree requires --backend go")
 
     repo = REPO_ROOT
     head_dir = Path(args.head_worktree).resolve()

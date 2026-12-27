@@ -197,10 +197,16 @@ jobs:
   go-check:
     name: Go Check
     runs-on: ubuntu-latest
+    outputs:
+      unit_result: ${{ steps.go_unit.outcome }}
+      gate_result: ${{ steps.go_patch.outcome }}
+      merge_base: ${{ steps.go_revisions.outputs.merge_base }}
+      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
+      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
 
       - uses: actions/setup-go@v6
@@ -225,6 +231,10 @@ jobs:
 
       - name: Go patch coverage selftest
         run: python3 scripts/ci/patch_coverage.py --selftest-go
+
+      - name: Go unit coverage report selftest
+        if: github.event_name == 'pull_request' && github.base_ref == 'develop-v2'
+        run: python3 scripts/ci/patch_coverage_go_report_test.py
 
       - name: Go unit tests with coverage
         id: go_unit
@@ -263,6 +273,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: go-benchmark-${{ steps.go_bench.outputs.sha }}
+          overwrite: true
           path: |
             target/go/bench-go.txt
             target/go/bench-go-meta.txt
@@ -270,28 +281,82 @@ jobs:
           retention-days: 30
 
       - name: Patch coverage gate (Go)
+        id: go_patch
         if: always() && github.event_name == 'pull_request' && steps.go_unit.outcome != 'skipped'
         env:
           PATCH_BASE: origin/${{ github.base_ref }}
-        run: make patch-cov-go
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The PR base is the parent of the tested merge commit. The gate judges the PR delta.
+          if [[ "$BASE_REF" == develop-v2 ]]; then
+            : "${BASE_SHA:?missing PR base SHA}"
+            if ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+              echo "::error::Go patch coverage requires PR base $BASE_SHA to be an ancestor of $(git rev-parse HEAD)."
+              exit 1
+            fi
+            export PATCH_BASE="$BASE_SHA"
+          fi
+          make patch-cov-go
 
-      # 保持独立于 coverage-report 下载的 coverage-*，便于核对失败的门禁。
+      # 原始 profile 单独归档，便于核对失败的门禁。
       - name: Upload Go coverage profile
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: go-coverage
+          overwrite: true
           path: target/go/coverage-go.out
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Go patch coverage
+        id: upload_go_patch
         if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: go-patch
+          overwrite: true
           path: target/go/patch-go.json
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Resolve Go coverage merge-base
+        id: go_revisions
+        if: always() && !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'develop-v2'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Tests and gate use the event's merge commit. The fork point uses the two PR parents.
+          merge_base=$(python3 scripts/ci/patch_coverage_go_unit.py resolve \
+            --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --current-sha "$GITHUB_SHA")
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Measure Go unit totals against the merge-base
+        id: go_unit_totals
+        if: >-
+          always() && !cancelled() && github.event_name == 'pull_request' && github.base_ref == 'develop-v2' &&
+          steps.go_unit.outcome == 'success'
+        continue-on-error: true
+        env:
+          MERGE_BASE: ${{ steps.go_revisions.outputs.merge_base }}
+        run: |
+          python3 scripts/ci/patch_coverage_go_unit.py measure --profile target/go/coverage-go.out \
+            --merge-base "$MERGE_BASE" --out-json coverage-go-unit.json
+
+      - name: Upload Go unit totals
+        id: upload_go_totals
+        if: always() && !cancelled() && steps.go_unit_totals.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-go-unit
+          overwrite: true
+          path: coverage-go-unit.json
+          if-no-files-found: warn
           retention-days: 14
 
   go-probe-check:
@@ -331,9 +396,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # ── Coverage: 把两个 job 的覆盖率产物汇成一条 sticky comment ──
-  # 内容 = 增量覆盖率判定（门禁，数字取自门禁自己写下的 patch json）+ 总量（参考）。
-  # 数据来自上面两个 job 各自上传的 artifact —— 与门禁同一次运行，不重跑测试。
+  # ── Coverage: 按 PR 目标分支汇总 Go + Rust 或 Python + Rust，更新同一条 sticky comment ──
+  # 增量判定取门禁的 patch JSON。总量复用各 check 的本轮覆盖率，Go 额外比较 merge-base。
   # 门禁红也要发（always）：评论要能展示「低在哪」；被并发取消的 run 不发
   # （!cancelled()），否则会贴一条残缺评论、随后又被新 run 覆盖。
   # 仅 pull_request 且非 fork：fork PR 的 GITHUB_TOKEN 被强制降为只读、发不了评论
@@ -342,7 +406,7 @@ jobs:
     name: Coverage Report
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [python-check, rust-check]
+    needs: [python-check, rust-check, go-check]
     if: >-
       always() && !cancelled() &&
       github.event_name == 'pull_request' &&
@@ -351,41 +415,82 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      # 与两个门禁 job 同一个 ref（pull_request = merge ref）：评论里读到的阈值版本
-      # 与门禁实际使用的一致 —— base 与 PR 同时改阈值时不会显示成对不上的数。
+      # PR 的事件 SHA 是测试与门禁使用的合并提交。
       - name: Checkout (scripts only)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ github.sha }}
 
-      - name: Download coverage data
+      - name: Download Python coverage data
+        if: github.base_ref == 'develop'
         uses: actions/download-artifact@v4
         with:
-          pattern: coverage-*
+          pattern: coverage-python
           path: coverage
+          merge-multiple: true
+
+      - name: Download Rust coverage data
+        continue-on-error: ${{ github.base_ref == 'develop-v2' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-rust
+          path: coverage
+          merge-multiple: true
+
+      - name: Download Go patch coverage
+        if: github.base_ref == 'develop-v2' && needs.go-check.outputs.patch_artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.go-check.outputs.patch_artifact_id }}
+          path: coverage/go-patch
+          merge-multiple: true
+
+      - name: Download Go unit totals
+        if: github.base_ref == 'develop-v2' && needs.go-check.outputs.totals_artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.go-check.outputs.totals_artifact_id }}
+          path: coverage/go-unit
           merge-multiple: true
 
       - name: Compose the comment body
         env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PYTHON_RESULT: ${{ needs.python-check.result }}
           RUST_RESULT: ${{ needs.rust-check.result }}
+          GO_RESULT: ${{ needs.go-check.result }}
+          GO_UNIT_RESULT: ${{ needs.go-check.outputs.unit_result }}
+          GO_GATE_RESULT: ${{ needs.go-check.outputs.gate_result }}
+          GO_MERGE_BASE: ${{ needs.go-check.outputs.merge_base }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           args=()
-          if [ -f coverage/coverage-python.json ]; then
-            args+=(--python-json coverage/coverage-python.json)
+          if [[ "$BASE_REF" == develop-v2 ]]; then
+            args+=(--go-json coverage/go-unit/coverage-go-unit.json --patch-go coverage/go-patch/patch-go.json
+              --go-result "$GO_RESULT" --go-unit-result "$GO_UNIT_RESULT" --go-gate-result "$GO_GATE_RESULT"
+              --merge-base "$GO_MERGE_BASE" --current-sha "$GITHUB_SHA"
+              --pr-head-sha "$PR_HEAD_SHA" --base-sha "$BASE_SHA")
+          else
+            if [ -f coverage/coverage-python.json ]; then
+              args+=(--python-json coverage/coverage-python.json)
+            fi
+            if [ -f coverage/patch-python.json ]; then
+              args+=(--patch-python coverage/patch-python.json)
+            fi
           fi
           if [ -f coverage/coverage-rust.json ]; then
             args+=(--rust-json coverage/coverage-rust.json)
-          fi
-          if [ -f coverage/patch-python.json ]; then
-            args+=(--patch-python coverage/patch-python.json)
           fi
           if [ -f coverage/patch-rust.json ]; then
             args+=(--patch-rust coverage/patch-rust.json)
           fi
           python3 scripts/ci/coverage_report.py "${args[@]}" \
+            --base-ref "$BASE_REF" \
             --out-md comment-body.md \
             --run-url "$RUN_URL" \
             --python-result "$PYTHON_RESULT" \

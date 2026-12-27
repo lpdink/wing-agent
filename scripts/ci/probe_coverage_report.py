@@ -7,8 +7,7 @@
 
 报告的骨架是**三个桶**而不是一个百分比：总量只说明"整体没塌"，真正的信号在
 「哪些行是 head 才有且没被跑到的」「哪些行以前跑到、现在不跑了」。抖动阈值
-``FLAT_PT`` 之内的总量变化标 `持平`，不制造假涨跌（覆盖率对同一套场景近确定性，
-残余抖动来自时序相关场景）。
+``FLAT_PT`` 之内的总量变化在 Python 报告中标 `持平`，Go 保留差值并提示可能的噪声。
 
     python3 scripts/ci/probe_coverage_report.py --json probe-coverage-ab.json \\
         --out-md comment.md --run-url https://github.com/.../actions/runs/123
@@ -17,16 +16,17 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
+from coverage_report import FLAT_PT, go_noise_note
+
 #: 评论唯一标识（与主覆盖率评论分开，见模块 docstring）。
 MARKER = "<!-- wing-probe-coverage -->"
 
-#: 总量变化在 ±该值（百分点）以内视为持平。
-FLAT_PT = 0.2
 #: 同 rev 校准下来的**行级抖动**（两侧跑同一份代码时三个桶的大小）：时序相关场景（唤醒 / 逐出 / 中断 / 帧扇出）会让
 #: 一两次运行覆盖到不同的分支。两次校准实测 0~15 行，取上界。阈值内的行差异不作结论——这也是它还不能当门禁的原因。
 NOISE_LINES = 15
@@ -71,7 +71,7 @@ def _fmt_lines(lines: list[int]) -> str:
     return ", ".join(spans)
 
 
-def _patch_section(patch: Any) -> list[str]:
+def _patch_section(patch: Any, *, go: bool = False) -> list[str]:
     """增量（改动行）**集成**口径 —— 与单测增量门禁同一份实现，只换成集成产物。
 
     这里**不判定**（`--min 0`）：集成面的总量只有 ~78%，同一把 90% 的尺子会整片假红。
@@ -86,7 +86,11 @@ def _patch_section(patch: Any) -> list[str]:
         return out
     percent = patch.get("percent")
     if percent is None:
-        out.append("改动里没有可执行行（纯文档 / 配置 / 测试改动），无需判定。")
+        out.append(
+            "统计面内的可执行改动行：0 / 0。"
+            if go
+            else "改动里没有可执行行（纯文档 / 配置 / 测试改动），无需判定。"
+        )
     else:
         out += [
             "| 改动行覆盖 | 覆盖 / 可执行 |",
@@ -95,10 +99,14 @@ def _patch_section(patch: Any) -> list[str]:
         ]
         out.append("")
         out.append(
-            "口径：`git diff --unified=0 -M <merge-base> HEAD` 的新增行 ∩ 集成覆盖率"
+            "口径为 merge-base 至 PR head 的新增侧行，与对应网关的可执行行取交集。"
+            if go
+            else "口径：`git diff --unified=0 -M <merge-base> HEAD` 的新增行 ∩ 集成覆盖率"
             "（只算网关子进程跑到的行，不与单测并集）。"
         )
     files = patch.get("files") or []
+    if go:
+        files = [entry for entry in files if entry.get("missing")]
     missing_total = sum(len(entry.get("missing") or []) for entry in files)
     if missing_total:
         out += [
@@ -111,20 +119,26 @@ def _patch_section(patch: Any) -> list[str]:
             "| --- | --- |",
         ]
         for entry in files[:MAX_FILES_PER_BUCKET]:
-            out.append(
-                f"| `{entry.get('path')}` | {_fmt_lines(entry.get('missing') or [])} |"
-            )
+            path = _safe(entry["path"]) if go else entry.get("path")
+            out.append(f"| `{path}` | {_fmt_lines(entry.get('missing') or [])} |")
         if len(files) > MAX_FILES_PER_BUCKET:
             out.append(f"| … | 其余 {len(files) - MAX_FILES_PER_BUCKET} 个文件省略 |")
         out += ["", "</details>"]
     unmeasured = patch.get("unmeasured") or []
     if unmeasured:
-        shown = "、".join(f"`{f['path']}`（{f['lines']} 行）" for f in unmeasured[:6])
+        shown = "、".join(
+            f"`{_safe(f['path']) if go else f['path']}`（{f['lines']} 行）"
+            for f in unmeasured[:6]
+        )
         more = f"，另 {len(unmeasured) - 6} 个" if len(unmeasured) > 6 else ""
         out += [
             "",
             f"改动的 {len(unmeasured)} 个文件不在覆盖率统计面内（不判定）：{shown}{more}。",
         ]
+        if go:
+            out.append(
+                "例如未链接的包、构建条件排除的文件或没有可执行行的文件。括号为新增侧行数。"
+            )
     return out
 
 
@@ -306,6 +320,156 @@ def render(payload: dict[str, Any], run_url: str | None) -> str:
     return "\n".join(out)
 
 
+def _safe(text: str) -> str:
+    return (
+        html.escape(" ".join(text.splitlines()))
+        .replace("`", "&#96;")
+        .replace("|", "\\|")
+    )
+
+
+def _go_buckets(changes: dict[str, Any]) -> list[str]:
+    out = [
+        "",
+        "### 逐行变化",
+        "",
+        "行号取 PR head。Git 按原文对齐位移和重命名，删除行不计入。"
+        "保留行比较两侧计数，新增行按本 PR 的命中情况归类。",
+    ]
+    for key, title, _ in BUCKETS:
+        entries = changes[key]
+        total = sum(len(entry["lines"]) for entry in entries)
+        note = (
+            f"（≤ {NOISE_LINES} 行，可能含时序噪声）"
+            if 0 < total <= NOISE_LINES
+            else ""
+        )
+        out += ["", f"**{title}**（{total} 行 / {len(entries)} 个文件）{note}"]
+        if entries:
+            out += ["", "| 文件 | 行 |", "| --- | --- |"]
+            out += [
+                f"| `{_safe(entry['path'])}` | {_fmt_lines(entry['lines'])} |"
+                for entry in entries[:MAX_FILES_PER_BUCKET]
+            ]
+            if len(entries) > MAX_FILES_PER_BUCKET:
+                out.append(
+                    f"| … | 其余 {len(entries) - MAX_FILES_PER_BUCKET} 个文件见归档 |"
+                )
+    for key, label in (
+        ("base_only_measured", "仅基线有计数"),
+        ("head_only_measured", "仅本 PR 有计数"),
+    ):
+        entries = changes[key]
+        if entries:
+            shown = "、".join(f"`{_safe(entry['path'])}`" for entry in entries[:6])
+            more = f"，另 {len(entries) - 6} 个见归档" if len(entries) > 6 else ""
+            out += ["", f"{label}（{len(entries)} 个文件） {shown}{more}。"]
+    return out
+
+
+def render_go(payload: dict[str, Any], issues: list[str]) -> list[str]:
+    out = [MARKER, "", "## 🧪 Go 集成覆盖率（probe A/B）", ""]
+    if all(payload.get(key) for key in ("target_sha", "merge_base", "head_sha")):
+        out.append(
+            f"PR 目标提交 `{_short(payload['target_sha'])}` · "
+            f"merge-base `{_short(payload['merge_base'])}` · PR head `{_short(payload['head_sha'])}`。"
+        )
+    out += [
+        "",
+        "### 总量",
+        "",
+        "| 版本 | 已覆盖 / 可执行 | 覆盖率 | 文件 | 严格节点（场景） |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    totals = {}
+    for name, label in (("base", "基线"), ("head", "本 PR")):
+        side = payload.get(name, {})
+        if (data := side.get("totals")) and data["total"] > 0:
+            totals[name] = data
+            percent = 100 * data["covered"] / data["total"]
+            out.append(
+                f"| {label} | {data['covered']} / {data['total']} | {percent:.2f}% | "
+                f"{data['files']} | {data['nodes']}（{data['scenarios']}） |"
+            )
+        else:
+            if not issues:
+                issues.append(f"{label}没有有效的严格 Go 测量。")
+            out.append(f"| {label} | 缺失 | — | — | — |")
+    if len(totals) == 2:
+        base, head = totals["base"], totals["head"]
+        covered = head["covered"] - base["covered"]
+        total = head["total"] - base["total"]
+        delta = 100 * (
+            head["covered"] / head["total"] - base["covered"] / base["total"]
+        )
+        out += [
+            "",
+            f"变化 **{delta:+.2f} 个百分点**{go_noise_note(delta)}，覆盖行 {covered:+d}，可执行行 {total:+d}。",
+        ]
+        if payload["merge_base"] == payload["head_sha"]:
+            out += ["", "merge-base 与 PR head 相同，两侧复用同一次严格测量。"]
+    out += [
+        "",
+        "统计面为各侧严格 Go probe 启动的网关二进制。"
+        "只统计 profile 中正语句数区块触及的代码行，同一行涉及的区块全部命中才算覆盖。",
+    ]
+    if issues:
+        out += ["", "### ❌ Go A/B 数据不完整", ""]
+        out += [f"- {_safe(issue[:500])}" for issue in issues]
+    out += _patch_section(payload.get("patch"), go=True)
+    if changes := payload.get("changes"):
+        out += _go_buckets(changes)
+    out += [
+        "",
+        "完整 SHA、覆盖率 profile、严格执行报告和采集日志见 `probe-coverage-ab` 归档。",
+    ]
+    return out
+
+
+def compose(args: argparse.Namespace) -> tuple[str, bool]:
+    issues = []
+    if args.measure_result != "success":
+        issues.append(f"测量 job 结果为 {args.measure_result}。")
+    if args.download_result == "skipped":
+        issues.append("测量 job 没有上传对比归档。")
+    elif args.download_result != "success":
+        issues.append(f"对比归档下载结果为 {args.download_result}。")
+    else:
+        try:
+            payload = json.loads(Path(args.json).read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError("对比数据为空或格式无效")
+            if payload.get("backend", "python") != args.backend:
+                raise ValueError("对比数据的网关类型与本轮不符")
+            if args.backend == "go":
+                errors = payload.get("errors", [])
+                if not isinstance(errors, list) or any(
+                    not isinstance(error, str) for error in errors
+                ):
+                    raise ValueError("Go 对比错误字段格式无效")
+                issues.extend(errors)
+                if not issues and not (payload.get("patch") and payload.get("changes")):
+                    issues.append("缺少 Go 增量或逐行对比数据。")
+                out = render_go(payload, issues)
+            else:
+                if not (payload.get("head") or {}).get("files"):
+                    raise ValueError("本 PR 的 Python 覆盖率数据缺失或为空")
+                if issues:
+                    payload.setdefault("notes", []).extend(issues)
+                return render(payload, args.run_url), bool(issues)
+            if args.run_url:
+                out += ["", f"[run 日志]({args.run_url})"]
+            return "\n".join([*out, ""]), bool(issues)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            issues.append(f"对比数据读取失败：{error}")
+    label = "Go " if args.backend == "go" else ""
+    out = [MARKER, "", f"### ❌ {label}集成覆盖率没有产出对比数据", ""]
+    out += [f"- {_safe(issue[:500])}" for issue in issues]
+    if args.run_url:
+        out += ["", f"[run 日志]({args.run_url})"]
+    return "\n".join([*out, ""]), True
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="probe_coverage_report.py",
@@ -314,16 +478,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--json", required=True, metavar="PATH", help="A/B payload")
     parser.add_argument("--out-md", required=True, metavar="PATH", help="comment body")
     parser.add_argument("--run-url", metavar="URL", help="link to the CI run")
+    parser.add_argument("--backend", choices=("python", "go"), default="python")
+    parser.add_argument("--measure-result", default="success")
+    parser.add_argument("--download-result", default="success")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    payload = json.loads(Path(args.json).read_text(encoding="utf-8"))
-    body = render(payload, args.run_url)
+    body, failed = compose(args)
     Path(args.out_md).write_text(body, encoding="utf-8")
     print(f"comment body written to {args.out_md} ({len(body)} chars)")
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":

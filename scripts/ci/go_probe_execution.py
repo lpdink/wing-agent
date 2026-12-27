@@ -4,10 +4,49 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import pytest
+
+
+def track_coverage_processes(patch: pytest.MonkeyPatch, nodeid: str) -> None:
+    if not (directory := os.environ.get("WING_GO_PROBE_COVERAGE_DIR")):
+        return
+    root = Path(directory)
+    binary = Path(os.environ["WING_GATEWAY_BIN"]).resolve()
+    original = subprocess.Popen.__init__
+
+    def start(
+        process: subprocess.Popen[bytes], args: Any, *positional: Any, **kwargs: Any
+    ) -> None:
+        # The POSIX asyncio subprocess transport also uses Popen.
+        selected = (
+            isinstance(args, (list, tuple))
+            and bool(args)
+            and (Path(kwargs.get("cwd") or ".") / os.fsdecode(args[0])).resolve()
+            == binary
+            and not {"-h", "-help", "--help", "--version"}.intersection(args[1:])
+        )
+        if selected:
+            env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
+            kwargs["env"] = dict(env, GOCOVERDIR=str(root / "counters"))
+        original(process, args, *positional, **kwargs)
+        if selected:
+            try:
+                with (root / "spawns" / f"{process.pid}.json").open(
+                    "x", encoding="utf-8"
+                ) as entry:
+                    json.dump(nodeid, entry)
+            except OSError:
+                process.kill()
+                process.wait()
+                raise
+
+    patch.setenv("WING_PROBE_COVERAGE", "1")
+    patch.setattr(subprocess.Popen, "__init__", start)
 
 
 @pytest.hookimpl(wrapper=True)
@@ -33,6 +72,7 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[Any]:
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ProbeEnv, "_spawn", record)
+        track_coverage_processes(patch, item.nodeid)
         return (yield)
 
 

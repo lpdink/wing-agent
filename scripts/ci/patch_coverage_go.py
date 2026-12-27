@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 from bisect import bisect_left, bisect_right
+from collections.abc import Collection
 from pathlib import Path
 
 Position = tuple[int, int]
@@ -158,7 +159,7 @@ class _Source:
         )
 
     def changed_counts(
-        self, path: str, changed: set[int], blocks: dict[Span, tuple[int, int]]
+        self, path: str, changed: Collection[int], blocks: dict[Span, tuple[int, int]]
     ) -> dict[int, int]:
         tokens = [
             match.span()
@@ -211,26 +212,70 @@ def changed_line_counts(
             source.offset(path, end)
         if path not in changed:
             continue
-        expected = _expected_blocks(root, path)
-        actual = {span: statements for span, (statements, _) in blocks.items()}
-        if expected != actual:
-            for issue, spans in (
-                ("missing", expected.keys() - actual.keys()),
-                ("unexpected", actual.keys() - expected.keys()),
-                (
-                    "changed statement count in",
-                    {
-                        span
-                        for span in expected.keys() & actual.keys()
-                        if expected[span] != actual[span]
-                    },
-                ),
-            ):
-                if spans:
-                    (first, left), (last, right) = min(spans)
-                    raise ValueError(
-                        f"{profile}: {path}: {issue} coverage block {first}.{left},{last}.{right} "
-                        f"({len(spans)} blocks)"
-                    )
+        _check_blocks(root, profile, path, blocks)
         counts[path] = source.changed_counts(path, added[path], blocks)
     return counts
+
+
+def _check_blocks(
+    root: Path, profile: Path, path: str, blocks: dict[Span, tuple[int, int]]
+) -> None:
+    expected = _expected_blocks(root, path)
+    actual = {span: statements for span, (statements, _) in blocks.items()}
+    if expected != actual:
+        for issue, spans in (
+            ("missing", expected.keys() - actual.keys()),
+            ("unexpected", actual.keys() - expected.keys()),
+            (
+                "changed statement count in",
+                {
+                    span
+                    for span in expected.keys() & actual.keys()
+                    if expected[span] != actual[span]
+                },
+            ),
+        ):
+            if spans:
+                (first, left), (last, right) = min(spans)
+                raise ValueError(
+                    f"{profile}: {path}: {issue} coverage block {first}.{left},{last}.{right} "
+                    f"({len(spans)} blocks)"
+                )
+
+
+def _profile_line_counts(
+    root: Path, profile: Path, *, require_all_files: bool
+) -> dict[str, dict[int, int]]:
+    root = root.resolve()
+    names = _build_files(root)
+    measured = _parse_profile(profile, names)
+    if not measured:
+        raise ValueError(f"{profile}: empty Go coverage profile")
+    paths = set(names.values()) if require_all_files else measured.keys()
+    counts: dict[str, dict[int, int]] = {}
+    for path in sorted(paths):
+        source = _Source((root / path).read_bytes())
+        blocks = measured.get(path, {})
+        _check_blocks(root, profile, path, blocks)
+        lines = source.changed_counts(
+            path, range(1, len(source.line_starts) + 1), blocks
+        )
+        if lines:
+            counts[path] = lines
+    if not counts:
+        raise ValueError(f"{profile}: Go coverage has no executable lines")
+    return counts
+
+
+def profile_line_counts(root: Path, profile: Path) -> dict[str, dict[int, int]]:
+    """Return measured gateway files and 1-based line counts using the patch gate's rule.
+
+    A line uses the minimum hit count of all statement-bearing blocks touching its code.
+    Files outside the instrumented binary (e.g. unlinked packages) may be absent.
+    """
+    return _profile_line_counts(root, profile, require_all_files=False)
+
+
+def unit_profile_line_counts(root: Path, profile: Path) -> dict[str, dict[int, int]]:
+    """Validate a go test ./... profile, including entirely absent coverage files."""
+    return _profile_line_counts(root, profile, require_all_files=True)
