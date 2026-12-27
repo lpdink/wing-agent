@@ -27,7 +27,7 @@ def _gateway_launcher(root: Path) -> Path:
 export PATH="$PROBE_PATH"
 unset PROBE_PATH WING_GATEWAY_CMD
 exec "$PROBE_PYTHON" - "$PROBE_BINARY" "$@" <<'PYTHON'
-import fcntl, os, sys
+import fcntl, json, os, sys
 from pathlib import Path
 
 root = Path(os.environ["TMPDIR"])
@@ -36,7 +36,23 @@ fcntl.flock(lease, fcntl.LOCK_EX)
 if not (root / "launch").exists():
     sys.exit(1)
 os.set_inheritable(lease.fileno(), True)
-os.execv(sys.argv[1], sys.argv[1:])
+entry = None
+if directory := os.environ.get("WING_GO_PROBE_COVERAGE_DIR"):
+    binary = Path(sys.argv[1])
+    expected = Path(os.environ["WING_GATEWAY_BIN"]).resolve(strict=True)
+    if not binary.is_absolute() or binary.resolve(strict=True) != expected:
+        sys.exit("unexpected gateway for Go probe coverage")
+    os.environ["GOCOVERDIR"] = str(Path(directory) / "counters")
+    nodeid = os.environ["PROBE_NODE_ID"]
+    entry = Path(directory) / "spawns" / f"{os.getpid()}.json"
+    with entry.open("x", encoding="utf-8") as record:
+        json.dump(nodeid, record)
+try:
+    os.execv(sys.argv[1], sys.argv[1:])
+except OSError:
+    if entry is not None:
+        entry.unlink()
+    raise
 PYTHON
 """)
     launcher.chmod(0o700)
@@ -85,7 +101,9 @@ async def _reap_daemons(root: Path) -> None:
 @pytest.mark.asyncio
 @pytest.mark.probe_env(connect=False, tools=())
 @pytest.mark.skipif("WING_BIN" not in os.environ, reason="requires the built Rust CLI")
-async def test_gateway_cli_lifecycle(probe: Probe) -> None:
+async def test_gateway_cli_lifecycle(
+    probe: Probe, request: pytest.FixtureRequest
+) -> None:
     env = probe.env
     binary, original, port = env.gateway_bin, env.process, env.port
     assert binary and original and port and port != 32523
@@ -106,6 +124,14 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
         PROBE_BINARY=str(binary),
         TMPDIR=str(env.root),
     )
+    # Rust spawns the launcher outside the coverage plugin's Python Popen hook.
+    coverage_dir = os.environ.get("WING_GO_PROBE_COVERAGE_DIR")
+    if coverage_dir:
+        child_env.update(
+            WING_GO_PROBE_COVERAGE_DIR=coverage_dir,
+            WING_GATEWAY_BIN=os.environ["WING_GATEWAY_BIN"],
+            PROBE_NODE_ID=request.node.nodeid,
+        )
     lock = env.wing_home / "core/gateway.lock"
     fingerprint = config_fingerprint(env.config_path)
     assert fingerprint
@@ -220,3 +246,9 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
             await _reap_daemons(env.root)
             await _wait_unlocked(lock)
             await _wait_unlocked(env.sessions_path / ".gateway.lock")
+        if coverage_dir:
+            # Include every exec, even short-lived lock conflicts that never served HTTP.
+            for marker in env.root.glob("daemon-*"):
+                pid = marker.name.removeprefix("daemon-")
+                entry = Path(coverage_dir) / "spawns" / f"{pid}.json"
+                assert json.loads(entry.read_bytes()) == request.node.nodeid
