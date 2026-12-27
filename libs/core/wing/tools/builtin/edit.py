@@ -2,9 +2,9 @@
 """Edit tool: precise text replacement."""
 
 import asyncio
+import ctypes
 import errno
 import os
-import select
 import stat
 import sys
 from pathlib import Path
@@ -19,11 +19,34 @@ from wing.tools.internal.utils import resolve_path as _resolve_path
 from wing.tools.internal.write_target import resolve_write_target
 
 
+# Like rustix's Apple select binding, accept variable-sized fd sets. Darwin
+# kqueue and poll miss a FIFO writer that disconnects without sending data.
+_DARWIN_SELECT = "select$DARWIN_EXTSN$NOCANCEL"
+
+
+async def _wait_darwin_fifo(fd: int) -> None:
+    select = ctypes.CDLL(None, use_errno=True)[_DARWIN_SELECT]
+    select.argtypes = [ctypes.c_int] + [ctypes.c_void_p] * 4
+    select.restype = ctypes.c_int
+    # On little-endian macOS a uint64 holds two consecutive 32-bit fd masks.
+    word, bit = divmod(fd, 64)
+    readers = (ctypes.c_uint64 * (word + 1))()
+    while True:
+        readers[word] = 1 << bit
+        timeout = (ctypes.c_long * 2)()  # Zero timeval, including padding.
+        result = select(fd + 1, readers, None, None, timeout)
+        if result > 0:
+            return
+        if result < 0:
+            error = ctypes.get_errno()
+            if error != errno.EINTR:
+                raise OSError(error, os.strerror(error))
+        await asyncio.sleep(0.015)
+
+
 async def _wait_fifo(fd: int, *, writing: bool = False) -> None:
-    # Darwin kqueue misses an empty writer disconnect (see tools/fifo_darwin.go).
     if sys.platform == "darwin" and not writing:
-        while not select.select([fd], [], [], 0)[0]:
-            await asyncio.sleep(0.015)
+        await _wait_darwin_fifo(fd)
         return
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
@@ -53,19 +76,24 @@ async def _read_fifo(fd: int) -> str:
 
 
 async def _write_fifo(target: Path, source: os.stat_result, content: str) -> None:
+    def check_fifo(current: os.stat_result) -> None:
+        if not stat.S_ISFIFO(current.st_mode) or not os.path.samestat(source, current):
+            raise OSError(f"FIFO replaced: {target}")
+
     while True:
+        # Opening a replacement FIFO and closing it without writing can signal EOF.
+        # stat/open can still race, so verify the actual descriptor before writing.
+        check_fifo(target.stat())
         try:
             fd = os.open(target, os.O_WRONLY | os.O_NONBLOCK)
             break
         except OSError as exc:
             # No descriptor to watch until a consumer opens the pipe.
-            if exc.errno != errno.ENXIO or not os.path.samestat(source, target.stat()):
+            if exc.errno != errno.ENXIO:
                 raise
             await asyncio.sleep(0.015)
     try:
-        opened = os.fstat(fd)
-        if not stat.S_ISFIFO(opened.st_mode) or not os.path.samestat(source, opened):
-            raise OSError(f"FIFO replaced: {target}")
+        check_fifo(os.fstat(fd))
         pending = memoryview(content.encode("utf-8"))
         while pending:
             try:

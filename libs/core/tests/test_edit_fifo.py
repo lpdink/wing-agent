@@ -2,16 +2,21 @@
 
 import asyncio
 import errno
+import fcntl
 import os
+import resource
 import select
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from wing.schema import ToolError
+from wing.tools.builtin import edit
 from wing.tools.builtin.edit import edit_file
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(8)]
@@ -54,6 +59,31 @@ async def _wait_for_reader_close(pipe: Path) -> None:
         await asyncio.sleep(0.01)
 
 
+@pytest.fixture(params=["native", "darwin-high-fd"])
+def fifo_reader(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if request.param == "native":
+        return
+    if sys.platform == "linux":
+        # Exercise the variable-sized fd_set with the host's real libc select.
+        monkeypatch.setattr(edit, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(edit, "_DARWIN_SELECT", "select")
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    minimum = 1024 if soft == resource.RLIM_INFINITY or soft > 1024 else soft // 2
+
+    def open_high(path, mode, *, encoding, opener):
+        reader = opener(path, os.O_RDONLY)
+        try:
+            high = fcntl.fcntl(reader, fcntl.F_DUPFD_CLOEXEC, minimum)
+        finally:
+            os.close(reader)
+        return open(high, mode, encoding=encoding)
+
+    monkeypatch.setattr(edit, "open", open_high, raising=False)
+
+
+@pytest.mark.usefixtures("fifo_reader")
 async def test_cancel_before_any_writer_connects(tmp_path: Path) -> None:
     pipe = tmp_path / "changes"
     async with _edit(pipe) as (task, ctx):
@@ -66,6 +96,7 @@ async def test_cancel_before_any_writer_connects(tmp_path: Path) -> None:
         ctx.emit.assert_not_called()
 
 
+@pytest.mark.usefixtures("fifo_reader")
 async def test_empty_writer_is_eof(tmp_path: Path) -> None:
     pipe = tmp_path / "changes"
     async with _edit(pipe) as (task, ctx):
@@ -130,6 +161,7 @@ async def test_full_fifo_closes_writer(tmp_path: Path, cancel: bool) -> None:
             os.close(reader)
 
 
+@pytest.mark.usefixtures("fifo_reader")
 async def test_fifo_edit_in_place_with_late_consumer(tmp_path: Path) -> None:
     pipe = tmp_path / "changes"
     async with _edit(pipe, "新") as (task, ctx):
@@ -185,3 +217,60 @@ async def test_fifo_path_changes_while_waiting(tmp_path: Path, remove: bool) -> 
         else:
             assert pipe.read_bytes() == b"unrelated"
         ctx.emit.assert_not_called()
+
+
+async def test_retry_does_not_disconnect_replacement_reader(tmp_path: Path) -> None:
+    pipe = tmp_path / "changes"
+    async with _edit(pipe) as (task, ctx):
+        _feed(pipe, b"old")
+        await _wait_for_reader_close(pipe)
+        replacement = tmp_path / "replacement"
+        os.mkfifo(replacement)
+        reader = os.open(replacement, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            replacement.replace(pipe)
+            with pytest.raises(ToolError, match="edit: write failed"):
+                await task
+            # Even a writer that sends no bytes would signal EOF to this reader.
+            assert not select.select([reader], [], [], 0)[0]
+            _feed(pipe, b"second")
+            assert os.read(reader, 100) == b"second"
+        finally:
+            os.close(reader)
+        ctx.emit.assert_not_called()
+
+
+async def test_fifo_replaced_between_stat_and_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipe = tmp_path / "changes"
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"unrelated")
+    real_open = os.open
+
+    def replace_before_open(path, flags, *args, **kwargs):
+        if path == pipe and flags & os.O_WRONLY:
+            replacement.replace(pipe)
+        return real_open(path, flags, *args, **kwargs)
+
+    async with _edit(pipe) as (task, ctx):
+        _feed(pipe, b"old")
+        monkeypatch.setattr(os, "open", replace_before_open)
+        with pytest.raises(ToolError, match="FIFO replaced"):
+            await task
+        assert pipe.read_bytes() == b"unrelated"
+        ctx.emit.assert_not_called()
+
+
+async def test_darwin_select_reports_invalid_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == "linux":
+        monkeypatch.setattr(edit, "_DARWIN_SELECT", "select")
+    pipe = tmp_path / "changes"
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    os.close(reader)
+    with pytest.raises(OSError) as exc:
+        await edit._wait_darwin_fifo(reader)
+    assert exc.value.errno == errno.EBADF
