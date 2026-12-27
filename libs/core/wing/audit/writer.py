@@ -42,11 +42,41 @@ def write_batch(db: Database, rows: list[AuditRow]) -> None:
     if txn.committed:
         return
     if len(rows) == 1:
-        # 卷失败时优先保存事实，卷可由流水重建。
-        db.execute(rows[0].sql, rows[0].params)
+        _retry_fact(db, rows[0])
     else:
         for row in rows:
             write_batch(db, [row])
+
+
+def _retry_fact(db: Database, row: AuditRow) -> None:
+    if row.rollup is None:
+        db.execute(row.sql, row.params)
+        return
+
+    # 只改已建标记，缺行仍表示未建。失效和补写同事务，避免并发重建漏掉事实。
+    for invalidate in (
+        "UPDATE usage_rollup_meta SET built = 0 WHERE id = 1 AND built = 1",
+        "INSERT OR REPLACE INTO usage_rollup_meta (id, built) "
+        "SELECT id, 0 FROM usage_rollup_meta WHERE id = 1 AND built = 1",
+    ):
+        # BEGIN 失败时尚未发出补写，再争取一次原子失效的机会。
+        for _ in range(2):
+            with db.transaction() as retry:
+                if not retry.live:
+                    continue
+                # 语句可能被触发器忽略，只有确认失效后才在本事务补写。
+                if db.execute(invalidate) and db.query(
+                    "SELECT 1 WHERE NOT EXISTS "
+                    "(SELECT 1 FROM usage_rollup_meta WHERE id = 1 AND built = 1)"
+                ):
+                    db.execute(row.sql, row.params)
+                    return
+                break
+        else:
+            break
+
+    # 元表缺失或无法失效，仍保留事实。到这里尚未发出补写，提交失败不会重放。
+    db.execute(row.sql, row.params)
 
 
 class AuditWriter:

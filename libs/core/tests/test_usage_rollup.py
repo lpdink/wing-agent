@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from contextlib import closing, contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -627,6 +628,175 @@ class TestWriteTransaction:
             )
         ]
 
+    @pytest.mark.parametrize("marker_failure", [None, "rollback", "ignore"])
+    def test_failed_projection_invalidates_built_rollup(
+        self, marker_failure: str | None
+    ) -> None:
+        db = get_database()
+        at = local_time(TODAY, 9)
+        seed_llm_call("s1", at, prompt=10)
+        assert ensure_usage_rollup()
+        assert db.execute(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON usage_rollup "
+            "BEGIN SELECT RAISE(ABORT, 'projection unavailable'); END"
+        )
+        if marker_failure == "rollback":
+            for op in ("UPDATE", "DELETE"):
+                assert db.execute(
+                    f"CREATE TRIGGER fail_{op} BEFORE {op} ON usage_rollup_meta "
+                    "BEGIN SELECT RAISE(ROLLBACK, 'marker unavailable'); END"
+                )
+        elif marker_failure == "ignore":
+            assert db.execute(
+                "CREATE TRIGGER ignore_update BEFORE UPDATE ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(IGNORE); END"
+            )
+
+        seed_llm_call("s1", at, prompt=20)
+        assert [
+            r[0]
+            for r in db.query("SELECT prompt_tokens FROM audit_llm_call ORDER BY id")
+        ] == [10, 20]
+        assert _built() == 0
+        assert not ensure_usage_rollup()
+        assert db.execute("DROP TRIGGER fail_projection")
+        assert ensure_usage_rollup()
+        assert _built() == 1
+        assert [
+            tuple(r)
+            for r in db.query("SELECT llm_calls, prompt_tokens FROM usage_rollup")
+        ] == [(2, 30)]
+        rebuilt = _dump()
+        assert ensure_usage_rollup(force=True)
+        assert _dump() == rebuilt
+
+    @pytest.mark.parametrize(
+        "blocked",
+        [{2}, {2, 3}, {3}],
+        ids=["retry", "retry-twice", "replace"],
+    )
+    def test_retry_begin_failure_preserves_fact(
+        self, monkeypatch: pytest.MonkeyPatch, blocked: set[int]
+    ) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        assert db.execute("DROP TABLE usage_rollup")
+        if blocked == {3}:
+            assert db.execute(
+                "CREATE TRIGGER ignore_update BEFORE UPDATE ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(IGNORE); END"
+            )
+        transaction = db.transaction
+        missed = set()
+        attempts = 0
+
+        @contextmanager
+        def contend():
+            nonlocal attempts
+            attempts += 1
+            with closing(sqlite3.connect(db.path, isolation_level=None)) as blocker:
+                if attempts in blocked:
+                    blocker.execute("BEGIN IMMEDIATE")
+                with transaction(busy_timeout_ms=0) as txn:
+                    if not txn.live:
+                        missed.add(attempts)
+                    yield txn
+
+        monkeypatch.setattr(db, "transaction", contend)
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=20)
+        assert missed == blocked
+        assert [r[0] for r in db.query("SELECT prompt_tokens FROM audit_llm_call")] == [
+            20
+        ]
+        if len(blocked) == 1:
+            assert _built() == 0
+
+    def test_unconfirmed_retry_commit_never_replays_fact(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        assert db.execute("DROP TABLE usage_rollup")
+        transaction = db.transaction
+        commits = 0
+
+        @contextmanager
+        def lose_confirmation():
+            nonlocal commits
+            with transaction() as txn:
+                yield txn
+            if txn.committed:
+                commits += 1
+                txn.committed = False
+
+        monkeypatch.setattr(db, "transaction", lose_confirmation)
+        seed_user_message("s1", local_time(TODAY, 9))
+        assert commits == 1
+        assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 1
+        assert _built() == 0
+
+    def test_unwritable_marker_preserves_facts_for_forced_rebuild(self) -> None:
+        db = get_database()
+        at = local_time(TODAY, 9)
+        seed_user_message("s1", at)
+        assert ensure_usage_rollup()
+        assert db.execute(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON usage_rollup "
+            "BEGIN SELECT RAISE(ROLLBACK, 'projection unavailable'); END"
+        )
+        for op in ("UPDATE", "DELETE", "INSERT"):
+            assert db.execute(
+                f"CREATE TRIGGER fail_{op} BEFORE {op} ON usage_rollup_meta "
+                "BEGIN SELECT RAISE(ROLLBACK, 'marker unavailable'); END"
+            )
+
+        seed_user_message("s1", at)
+        assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 2
+        assert _built() == 1
+        for op in ("UPDATE", "DELETE", "INSERT", "projection"):
+            assert db.execute(f"DROP TRIGGER fail_{op}")
+        assert ensure_usage_rollup(force=True)
+        assert db.query("SELECT SUM(user_messages) FROM usage_rollup")[0][0] == 2
+
+    def test_failed_fact_retry_rolls_back_invalidation(self) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        assert db.execute(
+            "CREATE TRIGGER fail_fact BEFORE INSERT ON audit_llm_call "
+            "BEGIN SELECT RAISE(ROLLBACK, 'fact unavailable'); END"
+        )
+        seed_llm_call("s1", local_time(TODAY, 9))
+        assert _built() == 1
+        assert db.query("SELECT * FROM audit_llm_call") == []
+
+    def test_unprojected_retry_leaves_built_rollup_alone(self) -> None:
+        db = get_database()
+        assert ensure_usage_rollup()
+        attempts = iter([1, 2])
+        assert db._conn is not None
+        db._conn.create_function("attempt", 0, lambda: next(attempts))
+        assert db.execute(
+            "CREATE TRIGGER fail_once BEFORE INSERT ON audit_user_message "
+            "WHEN attempt() = 1 BEGIN SELECT RAISE(ROLLBACK, 'retry'); END"
+        )
+        AuditRecorder(db).record_user_message(
+            "s1",
+            created_at=local_time(TODAY, 9),
+            origin_session_id=None,
+            sender="user",
+            tool_call_id="ask",
+        )
+        assert db.query("SELECT tool_call_id FROM audit_user_message")[0][0] == "ask"
+        assert _built() == 1
+        assert _dump() == []
+
+    def test_missing_projection_tables_still_allow_audit_facts(self) -> None:
+        db = get_database()
+        assert db.execute("DROP TABLE usage_rollup")
+        assert db.execute("DROP TABLE usage_rollup_meta")
+        seed_llm_call("s1", local_time(TODAY, 9), prompt=10)
+        assert db.query("SELECT prompt_tokens FROM audit_llm_call")[0][0] == 10
+
     def test_a_broken_rollup_never_costs_the_audit_row(self) -> None:
         """卷表缺失（投影坏了）→ 审计行**照样落**（回退成只写审计行），卷格没有。
 
@@ -638,6 +808,7 @@ class TestWriteTransaction:
         seed_llm_call("s1", local_time(TODAY, 9), prompt=10, completion=1, cached=0)
 
         assert len(db.query("SELECT * FROM audit_llm_call")) == 1
+        assert _built() is None
 
         # 表回来了（等价于重新迁移）：重建把这条流水补进卷，数值与审计行一致
         assert db.execute(
