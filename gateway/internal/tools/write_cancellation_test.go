@@ -13,17 +13,20 @@ import (
 	"time"
 )
 
-// Cancel at the commit boundary without relying on the speed of fsync.
+// replaceText currently polls after Sync and Close, before Rename. Inject on
+// either kind of context check while the complete replacement is still staged.
 type cancelStagedEdit struct {
 	context.Context
-	dir    string
-	cancel context.CancelFunc
+	poll func(string)
+}
+
+func (c cancelStagedEdit) Done() <-chan struct{} {
+	c.poll("Done")
+	return c.Context.Done()
 }
 
 func (c cancelStagedEdit) Err() error {
-	if files, err := os.ReadDir(c.dir); err == nil && len(files) > 1 {
-		c.cancel()
-	}
+	c.poll("Err")
 	return c.Context.Err()
 }
 
@@ -42,7 +45,32 @@ func TestCanceledStagedEditPreservesOriginalAndReleasesWriter(t *testing.T) {
 	const args = `{"path":"config","old_string":"old","new_string":"new"}`
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, err = s.Execute(cancelStagedEdit{ctx, inv.CWD, cancel}, inv, Call{Name: "Edit", Arguments: json.RawMessage(args)})
+	poll := func(method string) {
+		if ctx.Err() != nil {
+			return
+		}
+		files, err := os.ReadDir(inv.CWD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if !strings.HasPrefix(file.Name(), "config.tmp.") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(inv.CWD, file.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) == "new\n" {
+				t.Logf("canceling on ctx.%s before rename of %s", method, file.Name())
+				cancel()
+			}
+		}
+	}
+	_, err = s.Execute(cancelStagedEdit{ctx, poll}, inv, Call{Name: "Edit", Arguments: json.RawMessage(args)})
+	if ctx.Err() == nil {
+		t.Fatalf("replaceText did not poll Err or Done with config.tmp.* fully written before rename: err=%v, diffs=%v", err, diffs)
+	}
 	if !errors.Is(err, context.Canceled) || len(diffs) != 0 {
 		t.Fatalf("canceled edit: %v, diffs=%v", err, diffs)
 	}

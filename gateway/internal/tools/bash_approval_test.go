@@ -48,20 +48,36 @@ func TestInterruptedBashDecisionCannotElevateTheSession(t *testing.T) {
 
 func TestInvalidBashRuleFailsBeforePromptOrSpawn(t *testing.T) {
 	s := builtinsForTest(t, "Bash")
-	rules, diagnostics := CompileBashRules([]string{`^git (?:status|diff))$`, `^mkdir build$`})
-	if len(diagnostics) != 1 {
-		t.Fatalf("rules: %v", diagnostics)
-	}
-	inv := Invocation{CWD: t.TempDir(), BashRules: rules}
-	inv.Ask = askFunc(func(context.Context, string, []Question, time.Duration) (string, error) {
-		t.Fatal("asked for approval after policy failure")
-		return "", nil
-	})
-	r := execute(t, s, inv, "Bash", `{"command":"mkdir build"}`)
-	if r.Success || !strings.Contains(r.Content, "safe_command_patterns[0]: unbalanced parenthesis") {
-		t.Fatalf("policy error: %+v", r)
-	}
-	if _, err := os.Stat(filepath.Join(inv.CWD, "build")); !os.IsNotExist(err) {
-		t.Fatalf("side effect after invalid rule: %v", err)
+	const invalid = `^git (?:status|diff))$`
+	for _, tc := range []struct {
+		name     string
+		patterns []string
+		want     string
+	}{
+		{"before match", []string{invalid, `^mkdir build$`}, "safe_command_patterns[0]: unbalanced parenthesis"},
+		{"after miss", []string{`^mkdir other$`, invalid}, "safe_command_patterns[1]: unbalanced parenthesis"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules, diagnostics := CompileBashRules(tc.patterns)
+			if len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Error(), tc.want) {
+				t.Fatalf("rules: %v", diagnostics)
+			}
+			inv := Invocation{CWD: t.TempDir(), BashRules: rules}
+			inv.Ask = askFunc(func(context.Context, string, []Question, time.Duration) (string, error) {
+				t.Fatal("asked for approval after policy failure")
+				return "", nil
+			})
+			inv.MeasureBash = func(time.Duration) func() {
+				t.Error("spawned command after policy failure")
+				return nil
+			}
+			r := execute(t, s, inv, "Bash", `{"command":"mkdir build"}`)
+			if r.Success || !strings.Contains(r.Content, tc.want) {
+				t.Fatalf("policy error: %+v", r)
+			}
+			if _, err := os.Stat(filepath.Join(inv.CWD, "build")); !os.IsNotExist(err) {
+				t.Fatalf("side effect after invalid rule: %v", err)
+			}
+		})
 	}
 }

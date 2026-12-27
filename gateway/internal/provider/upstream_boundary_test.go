@@ -119,8 +119,12 @@ func TestInvalidReplayInputCannotPublishPartialAnthropicRequest(t *testing.T) {
 	good := prepare(t, client, call)
 	blocks := decodeBody(t, good)["messages"].([]any)[1].(map[string]any)["content"].([]any)
 	if len(blocks) != 2 || len(blocks[0].(map[string]any)["input"].(map[string]any)) != 0 ||
-		blocks[1].(map[string]any)["input"].(map[string]any)["path"] != "note" || len(good.CacheSegments) != 3 {
-		t.Fatalf("corrected request=%s segments=%+v", good.Body, good.CacheSegments)
+		blocks[1].(map[string]any)["input"].(map[string]any)["path"] != "note" {
+		t.Fatalf("corrected request=%s", good.Body)
+	}
+	if segments := good.CacheSegments; len(segments) != 3 || segments[0].Label != "system:wire" ||
+		segments[1].Label != "history:-:user" || segments[2].Label != "history:-:assistant" {
+		t.Fatalf("corrected cache segments=%+v", segments)
 	}
 }
 

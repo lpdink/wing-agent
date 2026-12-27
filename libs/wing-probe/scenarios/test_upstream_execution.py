@@ -98,7 +98,6 @@ async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeProvider]:
         yield endpoint
 
 
-@pytest.mark.usefixtures("proxy")
 @pytest.mark.probe_env(
     models=[MODEL],
     provider_extra={"max_retries": 1, "max_retry_delay": 0},

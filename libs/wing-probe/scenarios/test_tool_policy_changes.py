@@ -253,10 +253,17 @@ async def test_bash_reports_unsaved_preview_then_recovers_full_output(
         return _result(session, call_id, success=False)
 
     spills = probe.env.wing_home / "core" / "tmp"
-    if spills.is_dir():
-        spills.rmdir()
-    spills.write_bytes(b"occupied")
-    preview = await run_report("blocked")
+    previous = (
+        spills.rename(probe.env.root / "previous-tmp") if spills.exists() else None
+    )
+    try:
+        spills.write_bytes(b"occupied")
+        preview = await run_report("blocked")
+        assert spills.read_bytes() == b"occupied"
+    finally:
+        spills.unlink(missing_ok=True)
+        if previous is not None:
+            previous.rename(spills)
     assert preview.startswith("[exit code: 7 |")
     assert len(preview) < 2000 and "full result saved to" not in preview
     assert "\n[stderr] 开始" in preview and preview.endswith("结束")
@@ -265,11 +272,10 @@ async def test_bash_reports_unsaved_preview_then_recovers_full_output(
         in preview
     )
     assert probe.last_request(MODEL).context().texts("tool") == [preview]
-    assert spills.read_bytes() == b"occupied"
 
-    spills.unlink()
+    existing = set(spills.glob("wing_truncated_*.txt"))
     retry = await run_report("retry")
-    (saved,) = spills.glob("wing_truncated_*.txt")
+    (saved,) = set(spills.glob("wing_truncated_*.txt")) - existing
     assert retry.startswith("[exit code: 7 |")
     assert f"full result saved to: {saved}." in retry
     assert probe.last_request(MODEL).context().texts("tool")[-1] == retry
