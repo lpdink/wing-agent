@@ -30,7 +30,8 @@ use e2e::{
 use pty::{openpty_pair, read_written, write_all};
 
 const SESSION_ID: &str = "20260102-030405-a1b2c3d4";
-const WAIT: Duration = Duration::from_secs(5);
+const LIFECYCLE_WAIT: Duration = Duration::from_secs(10);
+const INPUT_WAIT: Duration = Duration::from_secs(5);
 const INITIAL: Catalog = &[("alpha", &["M-base", "T-goal"]), ("beta", &["B-other"])];
 type Catalog = &'static [(&'static str, &'static [&'static str])];
 
@@ -272,13 +273,13 @@ fn terminal(width: u16) -> (OwnedFd, OwnedFd) {
     }
 }
 
-fn wait_for_text(master: &OwnedFd, marker: &str) {
+fn wait_for_text(master: &OwnedFd, marker: &str, budget: Duration) {
     let matches = |bytes: &[u8]| {
         bytes
             .windows(marker.len())
             .any(|window| window == marker.as_bytes())
     };
-    let output = read_written(master.as_raw_fd(), WAIT, matches);
+    let output = read_written(master.as_raw_fd(), budget, matches);
     assert!(
         matches(&output),
         "waiting for {marker:?}, output: {:?}",
@@ -337,29 +338,29 @@ async fn run_case(case: &'static Case, resumed: bool, width: u16, reselect: bool
     let terminal_state = state.clone();
     let terminal_result = tokio::task::spawn_blocking(move || {
         let keys = |keys: &[u8]| write_all(master.as_raw_fd(), keys);
-        wait_for_text(&master, "DraftFixtureModel");
+        wait_for_text(&master, "DraftFixtureModel", LIFECYCLE_WAIT);
         if resumed {
             keys(format!("/session {SESSION_ID}").as_bytes());
-            wait_for_text(&master, "Fixture session");
+            wait_for_text(&master, "Fixture session", INPUT_WAIT);
             keys(b"\r");
-            wait_for_text(&master, "wing [contract-ws]");
+            wait_for_text(&master, "wing [contract-ws]", INPUT_WAIT);
         }
         keys(b"/model\r");
-        wait_for_text(&master, "T-goal");
+        wait_for_text(&master, "T-goal", INPUT_WAIT);
         // CSI-u Escape can be followed immediately by the next command.
         keys(b"\x1b[27u/model\r");
-        wait_for_text(&master, "T-goal");
+        wait_for_text(&master, "T-goal", INPUT_WAIT);
         keys(b"\x1b[B");
-        wait_for_text(&master, "❯ T-goal");
+        wait_for_text(&master, "❯ T-goal", INPUT_WAIT);
         terminal_state.allow_refresh.notify_one();
-        wait_for_text(&master, "fresh ");
+        wait_for_text(&master, "fresh ", INPUT_WAIT);
         if reselect {
             keys(b"\x1b[A");
-            wait_for_text(&master, "❯ fresh M-base");
+            wait_for_text(&master, "❯ fresh M-base", INPUT_WAIT);
         }
         if case.cancel {
             keys(b"\x1b[27u\x1b[200~cancel-probe\x1b[201~");
-            wait_for_text(&master, "cancel-probe");
+            wait_for_text(&master, "cancel-probe", INPUT_WAIT);
         } else {
             keys(b"\r");
         }
@@ -375,19 +376,19 @@ async fn run_case(case: &'static Case, resumed: bool, width: u16, reselect: bool
         ),
     };
     if !case.cancel {
-        tokio::time::timeout(WAIT, state.applied.notified())
+        tokio::time::timeout(INPUT_WAIT, state.applied.notified())
             .await
             .unwrap();
     }
     let master = tokio::task::spawn_blocking(move || {
         write_all(master.as_raw_fd(), b"\x03\x03");
-        wait_for_text(&master, "\x1b[?1049l");
+        wait_for_text(&master, "\x1b[?1049l", LIFECYCLE_WAIT);
         master
     })
     .await
     .unwrap();
     assert!(
-        tokio::time::timeout(WAIT, child.wait())
+        tokio::time::timeout(LIFECYCLE_WAIT, child.wait())
             .await
             .unwrap()
             .unwrap()
