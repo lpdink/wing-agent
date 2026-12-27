@@ -183,8 +183,8 @@ pub struct UpdateArgs {
     #[arg(long, value_name = "on|off", num_args = 0..=1, default_missing_value = "on")]
     pub thinking: Option<OnOff>,
 
-    /// Reasoning effort: low|medium|high|xhigh|max.
-    #[arg(long)]
+    /// Set the reasoning effort. Omit to leave the field out of the update.
+    #[arg(long, value_parser = ["low", "medium", "high", "xhigh", "max"])]
     pub effort: Option<String>,
 
     /// YOLO mode — auto-approve tool calls (on|off; bare `--yolo` = on).
