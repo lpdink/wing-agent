@@ -855,8 +855,8 @@ async def test_images_max_edge_knob_gates_at_the_configured_edge(probe: Probe) -
         VISION_MODEL,
         Turn.of(
             tool_calls=[
-                ToolCall("ReadImage", {"path": "over-knob.png"}),
-                ToolCall("ReadImage", {"path": "at-knob.png"}),
+                ToolCall("ReadImage", {"path": "over-knob.png"}, id="over"),
+                ToolCall("ReadImage", {"path": "at-knob.png"}, id="at"),
             ]
         ),
         Turn.of(text="understood"),
@@ -869,7 +869,12 @@ async def test_images_max_edge_knob_gates_at_the_configured_edge(probe: Probe) -
         "tool_call_result", where={"tool_name": "ReadImage"}
     )
     assert len(call_events) == 2, [event.index for event in call_events]
-    refused, accepted = (event.data for event in call_events)
+    # 并发工具按完成顺序发事件，上下文仍按调用顺序排列。
+    by_id = {event.data["tool_call_id"]: event.data for event in call_events}
+    assert by_id.keys() == {"over", "at"}, by_id
+    refused, accepted = by_id["over"], by_id["at"]
+    assert refused["tool_args"] == {"path": "over-knob.png"}, refused
+    assert accepted["tool_args"] == {"path": "at-knob.png"}, accepted
     assert refused["tool_success"] is False, refused
     assert (
         f"{IMAGE_EDGE_KNOB + 20}x100 exceeds the {IMAGE_EDGE_KNOB} px long-edge "
@@ -897,6 +902,9 @@ async def test_images_max_edge_knob_gates_at_the_configured_edge(probe: Probe) -
     assert [image_bytes(part) for part in image_parts(bearers[0][1])] == [at]
     tools = tool_messages(context.body)
     assert len(tools) == 2, context.describe()
+    assert [tool["tool_call_id"] for tool in tools] == ["over", "at"], tools
+    assert content_parts(tools[0])[0]["text"] == refused["tool_result"]
+    assert content_parts(tools[1])[0]["text"] == accepted["tool_result"]
     assert content_parts(tools[1])[0]["text"] == envelope_text(
         at_path, at, IMAGE_EDGE_KNOB, 100
     )

@@ -61,11 +61,20 @@ type host struct {
 	connection *Connection
 	requested  chan struct{}
 	probe      chan struct{}
+	retiring   chan struct{}
 	cancel     context.CancelFunc
 	done       chan struct{}
 }
 
+func (h *host) completeRetiringProbe() {
+	if h.retiring != nil {
+		close(h.retiring)
+		h.retiring = nil
+	}
+}
+
 func (h *host) completeProbe() {
+	h.completeRetiringProbe()
 	if h.probe != nil {
 		close(h.probe)
 		h.probe = nil
@@ -80,6 +89,11 @@ func (h *host) requestProbe() {
 }
 
 func (h *host) setOffline(detail string) {
+	// Existing waiters join cleanup. Refreshes after publication need a new probe.
+	if h.snapshot.Status != "offline" {
+		// The sole watcher clears retiring before leaving offline for the next dial.
+		h.retiring, h.probe = h.probe, nil
+	}
 	now := probeTime()
 	h.snapshot.Status, h.snapshot.Health = "offline", nil
 	h.snapshot.LastProbe, h.snapshot.Error = &now, &detail
@@ -283,10 +297,13 @@ func (s *Supervisor) watch(ctx context.Context, h *host) {
 		s.mu.Lock()
 		h.setOffline(detail)
 		interval := h.interval
-		if interval == startedInterval {
+		if h.probe != nil {
+			// The canceled tunnel may have consumed the wakeup before exiting.
+			h.requestProbe()
+		} else if interval == startedInterval {
 			consumeProbeRequest(h.requested)
 		}
-		h.completeProbe()
+		h.completeRetiringProbe()
 		s.mu.Unlock()
 		if detail != reported {
 			s.log.Debug("Fleet host could not connect", "alias", h.spec.alias, "error", detail)
