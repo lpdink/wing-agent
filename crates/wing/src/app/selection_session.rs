@@ -32,6 +32,7 @@ use std::time::Instant;
 
 use ratatui::layout::Rect;
 
+use crate::render::renderable::CellContext;
 use crate::ui::chat_view::SelectionFrameCheck;
 use crate::ui::input_area::ChipLabelShift;
 use crate::ui::input_area::pointer;
@@ -393,12 +394,6 @@ impl App {
         // Released again by `chat_selection_release` → `scroll_down(0, …)`.
         self.chat.unfollow();
         self.chat.begin_selection_rows(point.row);
-        if self
-            .chat_selection_frame_check(self.chat.geometry().area, None, true)
-            .is_none()
-        {
-            self.cancel_changed_chat_selection();
-        }
         MouseOutcome::Immediate
     }
 
@@ -445,7 +440,7 @@ impl App {
         // on the anchor — so a click that lost its motion events (tmux, `?1002` drops) cannot open a dragged-away link.
         let release_point = self.selectable_point_at(column, row);
         if self
-            .chat_selection_frame_check(self.chat.geometry().area, release_point, true)
+            .chat_selection_frame_check(self.chat.geometry().area, release_point)
             .is_none()
         {
             self.cancel_changed_chat_selection();
@@ -543,25 +538,20 @@ impl App {
     }
 
     fn chat_selection_frame_check(
-        &self,
+        &mut self,
         area: Rect,
         release: Option<SelectionPoint>,
-        allow_single_frame: bool,
     ) -> Option<SelectionFrameCheck> {
         let (first, last) = self.chat_selection_rows(release)?;
-        let expanded = self
-            .config
-            .rendering
-            .thinking
-            .expanded(self.chat.thinking_expansion());
-        self.chat.check_selection_frame(
-            area,
-            expanded,
-            self.images.opts(),
-            first,
-            last,
-            allow_single_frame,
-        )
+        let ctx = CellContext {
+            palette: &self.palette,
+            thinking_mode: self.config.rendering.thinking,
+            thinking_expanded: self.chat.thinking_expansion(),
+            layout: &self.config.layout,
+            images: self.images.opts(),
+        };
+        self.chat
+            .check_selection_frame(area, &ctx, first, last, true)
     }
 
     pub(super) fn prepare_chat_selection_frame(
@@ -571,7 +561,7 @@ impl App {
         if self.selection.region() != Some(SelectionRegion::Chat) {
             return None;
         }
-        let check = self.chat_selection_frame_check(area, None, true);
+        let check = self.chat_selection_frame_check(area, None);
         if check.is_none() {
             self.cancel_changed_chat_selection();
         }

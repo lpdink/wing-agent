@@ -11,6 +11,7 @@ use crate::ui::cached_cell::CachedCell;
 pub(super) struct CellHeights {
     ends: Vec<usize>,
     dirty: Vec<usize>,
+    timers: Vec<usize>,
     rebuild_from: Option<usize>,
     context: Option<(u16, bool, ImageOpts)>,
 }
@@ -18,6 +19,34 @@ pub(super) struct CellHeights {
 impl CellHeights {
     pub(super) fn invalidate(&mut self, index: usize) {
         self.dirty.push(index);
+    }
+
+    pub(super) fn dirty_count(&self) -> usize {
+        self.dirty.len()
+    }
+
+    pub(super) fn mark_timer_ticks(&mut self, from: usize) {
+        self.timers.extend(self.dirty.drain(from..));
+    }
+
+    pub(super) fn first_timer_layout_change(
+        &self,
+        cells: &mut [CachedCell],
+        width: u16,
+        ctx: &CellContext<'_>,
+        before: usize,
+    ) -> Option<usize> {
+        self.timers
+            .iter()
+            .copied()
+            .filter(|&index| index < before)
+            .filter(|&index| {
+                let (Some(cell), Some(&end)) = (cells.get_mut(index), self.ends.get(index)) else {
+                    return true;
+                };
+                cell.compute_height(width, ctx) != end - self.start(index)
+            })
+            .min()
     }
 
     pub(super) fn structure_changed(&mut self, index: usize) {
@@ -44,6 +73,7 @@ impl CellHeights {
         self.ends.truncate(rebuild_from.min(cells.len()));
         // Mutations to indices at and after a structural edit are covered by rebuilding the suffix.
         // The prefix is still indexed by the same cell positions.
+        self.dirty.append(&mut self.timers);
         self.dirty.sort_unstable();
         self.dirty.dedup();
         {

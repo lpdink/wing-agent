@@ -20,7 +20,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 
-use crate::render::markdown::{ImageOpts, strip_osc8};
+use crate::render::markdown::strip_osc8;
+use crate::render::renderable::CellContext;
 use crate::ui::selection::Grapheme;
 use crate::ui::selection::RenderedRow;
 use crate::ui::selection::Selection;
@@ -387,11 +388,16 @@ impl ChatView {
         retained.text(std::mem::take(&mut self.snapshot), bounds)
     }
 
+    pub(crate) fn tick_bash_timers_for_frame(&mut self) {
+        let dirty_before_tick = self.cell_heights.dirty_count();
+        self.tick_bash_timers();
+        self.cell_heights.mark_timer_ticks(dirty_before_tick);
+    }
+
     pub(crate) fn check_selection_frame(
-        &self,
+        &mut self,
         area: Rect,
-        expanded: bool,
-        images: &ImageOpts,
+        ctx: &CellContext<'_>,
         first: usize,
         last: usize,
         allow_single_frame: bool,
@@ -402,9 +408,11 @@ impl ChatView {
             || previous_area.width != area.width
             || previous_area.x != area.x
             || header != self.drawn_header_height
-            || !self
-                .cell_heights
-                .matches_context(area.width, expanded, images)
+            || !self.cell_heights.matches_context(
+                area.width,
+                ctx.thinking_mode.expanded(ctx.thinking_expanded),
+                ctx.images,
+            )
         {
             return None;
         }
@@ -412,7 +420,10 @@ impl ChatView {
             .retained_selection
             .as_ref()
             .and_then(RetainedSelection::last_row);
-        let old_screen_last = self.geometry.scroll_offset + usize::from(previous_area.height) - 1;
+        let old_screen_last = self
+            .geometry
+            .scroll_offset
+            .checked_add(usize::from(previous_area.height.checked_sub(1)?))?;
         let reused_last = retained_last
             .into_iter()
             .chain(
@@ -433,13 +444,22 @@ impl ChatView {
             return None;
         }
         let mut single_frame = false;
-        if let Some(index) = self.cell_heights.first_unstable_cell(self.cells.len()) {
+        let ordinary_change = self.cell_heights.first_unstable_cell(self.cells.len());
+        let timer_change = self.cell_heights.first_timer_layout_change(
+            &mut self.cells,
+            area.width,
+            ctx,
+            ordinary_change.unwrap_or(usize::MAX),
+        );
+        let first_unstable = timer_change.or(ordinary_change);
+        if let Some(index) = first_unstable {
             let changed =
                 header.checked_add(self.cell_heights.start(index.min(self.cell_heights.len())))?;
             stable_until = stable_until.min(changed);
             if changed <= last {
                 // An in-view streaming assistant can still use one drawn frame. Never retire its old rows.
                 single_frame = allow_single_frame
+                    && timer_change.is_none()
                     && retained_last.is_none()
                     && changed <= first
                     && last < committed_end

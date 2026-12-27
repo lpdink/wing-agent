@@ -1596,7 +1596,7 @@ pub async fn run_app(
                             // Refresh Bash tool timers. Only meaningful while a
                             // turn is active (a tool can only be pending mid-turn);
                             // gating here keeps idle sessions from scanning cells.
-                            app.chat.tick_bash_timers();
+                            app.chat.tick_bash_timers_for_frame();
                             // Spinner animation / tool timers changed the UI — ONLY while a turn is active. Idle ticks
                             // draw nothing; toasts are static (their expiry has its own timer arm).
                             app.chat_dirty = true;

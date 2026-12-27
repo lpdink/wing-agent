@@ -178,10 +178,10 @@ fn assert_cancelled(app: &mut App, terminal: &mut Terminal<TestBackend>, stop: (
     assert!(reversed_cells(terminal).is_empty());
     let buffer = terminal.backend().buffer();
     let toast_visible = (0..buffer.area.height).any(|y| {
-        (0..buffer.area.width)
+        let row: String = (0..buffer.area.width)
             .map(|x| buffer[(x, y)].symbol())
-            .collect::<String>()
-            .contains("Nothing copied")
+            .collect();
+        row.contains("Nothing copied") || row.contains("Not copied")
     });
     assert!(
         toast_visible,
@@ -372,9 +372,16 @@ fn header_height_and_image_layout_changes_abort_cross_screen_selection() {
                 .bounds()
                 .map(|(first, last)| (first.row, last.row))
                 .unwrap();
+            let ctx = crate::render::renderable::CellContext {
+                palette: &app.palette,
+                thinking_mode: app.config.rendering.thinking,
+                thinking_expanded: app.chat.thinking_expansion(),
+                layout: &app.config.layout,
+                images: &images,
+            };
             assert!(
                 app.chat
-                    .check_selection_frame(area, false, &images, first, last, false)
+                    .check_selection_frame(area, &ctx, first, last, false)
                     .is_none()
             );
             app.cancel_selection();
@@ -652,4 +659,104 @@ fn a_stream_update_inside_the_archived_cell_cannot_mix_frames() {
         app.handle_mouse(release(edge));
         assert_cancelled(&mut app, &mut terminal, edge);
     }
+}
+
+fn start_bash_timer(app: &mut App) {
+    use crate::protocol::{ToolExecutionTiming, WingEvent};
+
+    app.handle_event(WingEvent::ToolExecutionTiming {
+        tool_call_id: "card-0".into(),
+        timing: ToolExecutionTiming {
+            elapsed_ms: 0,
+            running: true,
+            timeout_secs: None,
+        },
+        meta: fixture_meta(),
+    });
+    app.chat.tick_bash_timers_for_frame();
+}
+
+fn advance_bash_timer(app: &mut App, elapsed: std::time::Duration) {
+    app.chat.cells[0].mutate(|cell| {
+        let ChatCell::ToolCall(block) = cell else {
+            panic!("expected the Bash fixture")
+        };
+        block.started_at = Some(std::time::Instant::now() - elapsed);
+    });
+    let generation = app.chat.cells[0].generation();
+    app.chat.tick_bash_timers_for_frame();
+    assert_eq!(app.chat.cells[0].generation(), generation + 1);
+}
+
+#[test]
+fn equal_height_bash_timer_ticks_preserve_cross_screen_copy() {
+    let lines = numbered_lines(100);
+    for redraw in [false, true] {
+        let mut app = fixture(&lines, &[None]);
+        start_bash_timer(&mut app);
+        let mut terminal = test_terminal(60, 16);
+        let stop = cross_seven_rows(&mut app, &mut terminal, true);
+        let height = app.chat.content_height();
+        advance_bash_timer(&mut app, std::time::Duration::from_secs(2));
+        if redraw {
+            draw(&mut app, &mut terminal);
+            assert_eq!(app.chat.content_height(), height);
+            assert_eq!(numbered_rows(&app, &terminal)[0].0, 80);
+        }
+        app.handle_mouse(release(stop));
+        assert_copy(&mut app, &lines, 73, 88);
+        assert!(app.toast.is_none());
+    }
+}
+
+#[test]
+fn a_timer_wrapping_to_another_row_still_invalidates_the_selection() {
+    let lines = numbered_lines(100);
+    let elapsed = std::time::Duration::from_secs(100_000);
+    let width = (18..40)
+        .find(|&width| {
+            let mut app = fixture(&lines, &[None]);
+            start_bash_timer(&mut app);
+            let mut terminal = test_terminal(width, 16);
+            draw(&mut app, &mut terminal);
+            let old_height = app.chat.content_height();
+            advance_bash_timer(&mut app, elapsed);
+            draw(&mut app, &mut terminal);
+            app.chat.content_height() > old_height
+        })
+        .expect("Bash timer should wrap at a narrow width");
+    for redraw in [false, true] {
+        let mut app = fixture(&lines, &[None]);
+        start_bash_timer(&mut app);
+        let mut terminal = test_terminal(width, 16);
+        let stop = cross_seven_rows(&mut app, &mut terminal, true);
+        advance_bash_timer(&mut app, elapsed);
+        if redraw {
+            draw(&mut app, &mut terminal);
+        }
+        app.handle_mouse(release(stop));
+        assert_cancelled(&mut app, &mut terminal, stop);
+    }
+}
+
+#[test]
+fn a_timer_tick_before_press_does_not_swallow_a_link_click() {
+    let mut app = fixture(&["fixture".into()], &[None]);
+    app.chat.push(ChatCell::AssistantMessage(
+        "[docs](https://example.test)".into(),
+    ));
+    start_bash_timer(&mut app);
+    let mut terminal = test_terminal(60, 16);
+    draw(&mut app, &mut terminal);
+    let (y, links) = app.chat.frame_links().first().expect("link is visible");
+    let point = (links[0].start, *y);
+    advance_bash_timer(&mut app, std::time::Duration::from_secs(2));
+    app.handle_mouse(press(point));
+    app.handle_mouse(release(point));
+    match app.drain_intents().as_slice() {
+        [AppIntent::OpenLink(url)] => assert_eq!(url, "https://example.test"),
+        other => panic!("expected one link open, got {other:?}"),
+    }
+    assert!(app.toast.is_none());
+    assert_finished(&app);
 }
