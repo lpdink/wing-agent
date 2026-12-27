@@ -131,6 +131,19 @@ func TestPairHealingCannotRemovePlainFromReplacementArchive(t *testing.T) {
 	assertAbsent(t, pathIn(pathIn(store.root, id), historyGzip))
 }
 
+// Test defers release locks and cancel work before cleanup waits. Register after TempDir
+// so the worker finishes using the store before its directory is removed.
+func waitForPublicationOnCleanup(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("storage worker did not stop after unlock")
+		}
+	})
+}
+
 func TestRestoreRechecksLiveClaimAfterUnpacking(t *testing.T) {
 	store := openFileStore(t)
 	const id = "claimed"
@@ -143,8 +156,13 @@ func TestRestoreRechecksLiveClaimAfterUnpacking(t *testing.T) {
 	store.layout.Lock()
 	unlock := sync.OnceFunc(store.layout.Unlock)
 	defer unlock()
-	done := make(chan error, 1)
-	go func() { done <- store.Unarchive(id) }()
+	done := make(chan struct{})
+	var restoreErr error
+	go func() {
+		defer close(done)
+		restoreErr = store.Unarchive(id)
+	}()
+	waitForPublicationOnCleanup(t, done)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(time.Millisecond)
@@ -154,8 +172,8 @@ func TestRestoreRechecksLiveClaimAfterUnpacking(t *testing.T) {
 			break
 		}
 		select {
-		case err := <-done:
-			t.Fatalf("restore finished before claim: %v", err)
+		case <-done:
+			t.Fatalf("restore finished before claim: %v", restoreErr)
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		case <-ticker.C:
@@ -164,9 +182,9 @@ func TestRestoreRechecksLiveClaimAfterUnpacking(t *testing.T) {
 	must(t, os.Mkdir(live, 0o700))
 	unlock()
 	select {
-	case err := <-done:
-		if !errors.Is(err, ErrArchiveConflict) {
-			t.Fatalf("late claim: %v", err)
+	case <-done:
+		if !errors.Is(restoreErr, ErrArchiveConflict) {
+			t.Fatalf("late claim: %v", restoreErr)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
