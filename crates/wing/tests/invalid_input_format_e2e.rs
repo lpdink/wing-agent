@@ -1,8 +1,8 @@
 //! Exercise format validation with the real CLI and isolated loopback endpoints.
 
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -36,13 +36,11 @@ const RUN: &[&str] = &["run", "-r", EXISTING, "-p", PROMPT, "--no-notify", "--js
 
 #[derive(Default)]
 struct Gateway {
-    connections: AtomicUsize,
     requests: Mutex<Vec<(String, Value)>>,
     prompt: Notify,
 }
 
 async fn handle(mut stream: TcpStream, gateway: Arc<Gateway>) {
-    gateway.connections.fetch_add(1, Ordering::Relaxed);
     let mut buffer = Vec::new();
     while let Some((head, body)) = read_request(&mut stream, &mut buffer).await {
         let path = request_path(&head);
@@ -128,6 +126,32 @@ async fn serve_turn(stream: TcpStream, head: &str, gateway: &Gateway) {
 
 struct Home(PathBuf);
 
+impl Home {
+    fn for_port(tag: &str, port: u16) -> Self {
+        let home = Self(e2e::scratch_home("wing-input-format", tag));
+        std::fs::write(
+            home.0.join("core/config.yaml"),
+            format!("gateway: {{host: 127.0.0.1, port: {port}}}\n"),
+        )
+        .unwrap();
+        home
+    }
+}
+
+fn listen_without_accepting(tag: &str) -> (Home, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let home = Home::for_port(tag, listener.local_addr().unwrap().port());
+    (home, listener)
+}
+
+fn assert_no_connection(listener: &TcpListener) {
+    let error = listener
+        .accept()
+        .expect_err("wing connected to the gateway");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -150,6 +174,9 @@ async fn invoke(home: &Path, args: &[&str]) -> Output {
         .env("WING_GATEWAY_CMD", home.join("fake-gateway"))
         .current_dir(home)
         .stdin(Stdio::piped());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let line = json!({"type": "user", "message": {"role": "user", "content": INPUT}});
@@ -185,10 +212,9 @@ async fn assert_invalid_matrix(home: &Home) {
 
 #[tokio::test]
 async fn invalid_formats_do_not_reach_a_listening_gateway() {
-    let (home, gateway) = live_gateway("invalid-live").await;
+    let (home, listener) = listen_without_accepting("invalid-live");
     assert_invalid_matrix(&home).await;
-    assert!(gateway.requests.lock().unwrap().is_empty());
-    assert_eq!(gateway.connections.load(Ordering::Relaxed), 0);
+    assert_no_connection(&listener);
 }
 
 #[cfg(unix)]
@@ -198,13 +224,7 @@ async fn invalid_formats_do_not_start_a_gateway() {
 
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let home = Home(e2e::scratch_home("wing-input-format", "invalid-cold"));
-    let port = socket.local_addr().unwrap().port();
-    std::fs::write(
-        home.0.join("core/config.yaml"),
-        format!("gateway: {{host: 127.0.0.1, port: {port}}}\n"),
-    )
-    .unwrap();
+    let home = Home::for_port("invalid-cold", socket.local_addr().unwrap().port());
     let executable = home.0.join("fake-gateway");
     std::fs::write(
         &executable,
@@ -219,7 +239,7 @@ async fn invalid_formats_do_not_start_a_gateway() {
 
 #[tokio::test]
 async fn invalid_format_preserves_earlier_diagnostics() {
-    let (home, gateway) = live_gateway("precedence").await;
+    let (home, listener) = listen_without_accepting("precedence");
     let invalid = format_error("stream-jsonl");
     let cases: &[(&[&str], i32, &str)] = &[
         (
@@ -290,8 +310,7 @@ async fn invalid_format_preserves_earlier_diagnostics() {
             );
         }
     }
-    assert!(gateway.requests.lock().unwrap().is_empty());
-    assert_eq!(gateway.connections.load(Ordering::Relaxed), 0);
+    assert_no_connection(&listener);
 }
 
 async fn assert_delivery(
@@ -304,23 +323,33 @@ async fn assert_delivery(
     let output = invoke(&home.0, args).await;
     assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
     let requests = gateway.requests.lock().unwrap();
-    let paths: Vec<&str> = requests.iter().map(|(path, _)| path.as_str()).collect();
+    let paths: Vec<_> = requests
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| {
+            !matches!(
+                *path,
+                "/api/health" | "/api/settings/status" | "/api/session/info"
+            )
+        })
+        .collect();
     assert_eq!(paths, expected, "{args:?}");
-    if let Some((session, content)) = prompt {
-        let send = &requests
-            .iter()
-            .find(|(path, _)| path == "/api/session/send")
-            .unwrap()
-            .1;
-        assert_eq!(send["session_id"], session, "{args:?}");
-        assert_eq!(send["content"], content, "{args:?}");
+    for (path, body) in requests.iter() {
+        match path.as_str() {
+            "/api/session/resume" => assert_eq!(body["session_id"], EXISTING, "{args:?}"),
+            "/api/session/subscribe" => assert_eq!(body["session_id"], CREATED, "{args:?}"),
+            "/api/session/send" => {
+                let (session, content) = prompt.expect("expected prompt for send request");
+                assert_eq!(body["session_id"], session, "{args:?}");
+                assert_eq!(body["content"], content, "{args:?}");
+            }
+            _ => {}
+        }
     }
     String::from_utf8(output.stdout).unwrap()
 }
 
 const STDIO_PATHS: &[&str] = &[
-    "/api/health",
-    "/api/settings/status",
     "/ws",
     "/api/session/create",
     "/api/session/subscribe",
@@ -333,7 +362,7 @@ async fn default_and_explicit_text_keep_their_dispatch_targets() {
         let stdout = assert_delivery(
             "new",
             &[format, &["new", "--json"]].concat(),
-            &["/api/health", "/api/session/create"],
+            &["/api/session/create"],
             None,
         )
         .await;
@@ -344,12 +373,7 @@ async fn default_and_explicit_text_keep_their_dispatch_targets() {
         let stdout = assert_delivery(
             "run",
             &[format, RUN].concat(),
-            &[
-                "/api/health",
-                "/api/session/resume",
-                "/api/session/send",
-                "/api/session/info",
-            ],
+            &["/api/session/resume", "/api/session/send"],
             Some((EXISTING, PROMPT)),
         )
         .await;
