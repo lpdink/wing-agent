@@ -256,7 +256,11 @@ CLI
 
 发生错误时，退出钩子先尝试正常停机。隔离 shell 退出时，内核会清理该 PID 命名空间内的剩余进程。若演练被中断，先核实锁已释放并检查日志，再决定是否继续使用工作副本。
 
-`wing` 从 `$WING_HOME/core/config.yaml` 读取 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动同名 `wing-gateway`。请先核对配置可读且端口正确，缺失或解析失败时 CLI 会使用默认端点。`start` 和 `restart` 的 `--host`、`--port` 只影响本次命令，`status`、`stop` 和后续自启仍读文件。`restart --json` 在同一端点先停后启，检查 `ok`、`stop` 和 `status`，并核对启动提示中的新 PID。若进程已启动但 5 秒内仍不可达，请检查 `$WING_HOME/core/logs/gateway.log`。`stop` 按端点不可达判断停机，旧进程可能仍在收尾。遇到实例锁退出码 75，CLI 在 5 秒窗口内退避重试，持续冲突会报错。换后端前仍须按上文确认原进程退出并完成冷备。
+`wing` 从 `$WING_HOME/core/config.yaml` 读取 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动同名 `wing-gateway`。请先核对配置可读且端口正确，缺失或解析失败时 CLI 会使用默认端点。`start` 和 `restart` 的 `--host`、`--port` 只影响本次命令，`status`、`stop` 和后续自启仍读文件。
+
+`wing restart --json` 在同一端点先停后启。JSON 回执含 `ok`、`host`、`port` 和 `stop` 四个字段。检查退出码和回执，核对 stderr 中的新 PID，再单独运行 `wing status` 确认网关就绪。`stop` 按端点不可达判断停机，旧进程可能仍在收尾。换后端前仍须按上文确认原进程退出并完成冷备。
+
+`wing start`、`restart` 的启动阶段和命令自启共用同一套 5 秒等待预算，涵盖首次探活、端口检查、锁冲突退避和后续就绪检查。只有子进程已退出且退出码为 75 时才重试，最多重试 6 次（含首次共 7 次），每次都沿用原截止时间。`restart` 的停机阶段单独计时。若到期时新进程仍存活但未就绪，显式启动会在 stderr 提醒，自启命令会报错退出。进程可能继续启动，可查看 `$WING_HOME/core/logs/gateway.log` 并用 `wing status` 复查。
 
 在已隔离好 `HOME`、`WING_HOME` 和 `WING_SESSIONS_PATH` 的普通 shell 中，按以下方式选择下一次启动的程序。端点上已有健康网关时，`start` 和自动启动命令会复用它。`status` 和 `stop` 不自启。
 
@@ -264,7 +268,7 @@ CLI
 - **持久选择**可在专用试用环境的启动脚本里 `export WING_GATEWAY_CMD=/绝对路径/wing-gateway`，指向保留在固定位置的 Go 二进制。未设置时先查 `$WING_HOME/venv/bin/wing-gateway`，再按 `PATH` 顺序查找同名可执行文件。因此只要没有前两项覆盖，`PATH` 中原有位置的同名链接指向 Go 就能生效。无需替换默认安装。
 - **回切 Python** 时，完成停写和备份后，从启动脚本移除覆盖并 `unset WING_GATEWAY_CMD`，确认 venv 或 `PATH` 中首先命中的程序已恢复为 Python。若同名链接仍指向 Go，可显式 `export WING_GATEWAY_CMD="$py_gateway"` 后再 `wing start`。新旧进程务必使用预期的数据根。
 
-`wing --version` 显示客户端构建。`wing status` 的 `Version` 和 `Commit` 来自运行中网关的 `/api/health`。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位；直接 `go build` 可从 VCS 元数据取前 7 位，缺版本时显示 `dev`。双方提交都可用且不同时，`status` 在 stderr 提醒构建差异，退出仍成功。缺失提交显示 `unknown`。版本字符串不能单独证明后端类型。在 Linux 的同一 PID 命名空间内，可用 `readlink /proc/<新PID>/exe` 检查实际程序。
+`wing --version` 显示客户端构建。`wing status` 的 `Version` 和 `Commit` 来自运行中网关的 `/api/health`。`wing start` 复用已有网关时也原样显示该版本字符串，保留网关提供的 `v` 前缀。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位；直接 `go build` 可从 VCS 元数据取前 7 位，缺版本时显示 `dev`。双方提交都可用且不同时，`status` 在 stderr 提醒构建差异，退出仍成功。缺失提交显示 `unknown`。版本字符串不能单独证明后端类型。在 Linux 的同一 PID 命名空间内，可用 `readlink /proc/<新PID>/exe` 检查实际程序。
 
 演练完成后停止假 Provider。日志、工作副本和冷备都留在 `$trial`，供核对。
 

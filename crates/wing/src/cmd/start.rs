@@ -5,13 +5,14 @@ use std::io::{self, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use wing_api_client::{GatewayClient, models::HealthResponse};
 
 use super::backend_config::core_logs_dir;
 use super::discover::find_gateway_executable;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY_MS: [u64; 6] = [100, 200, 400, 800, 1000, 1000];
 
 async fn healthy(client: &GatewayClient, deadline: Instant) -> Option<HealthResponse> {
     if Instant::now() >= deadline {
@@ -25,27 +26,42 @@ fn report_running(host: &str, port: u16, health: HealthResponse) {
     // Headless clients reserve stdout for protocol frames.
     let _ = writeln!(
         io::stderr(),
-        "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
-        health.version.strip_prefix('v').unwrap_or(&health.version),
+        "Gateway already running (ws://{host}:{port}/ws, {}, commit {})",
+        health.version,
         health.commit.as_deref().unwrap_or("unknown"),
     );
 }
 
 /// Reuse a healthy endpoint or spawn a detached gateway and poll for readiness.
 pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
+    start(host, port, false).await
+}
+
+/// A command needs a usable gateway and should silently reuse a healthy one.
+pub(super) async fn auto_start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
+    start(host, port, true).await
+}
+
+async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
+    let deadline = Instant::now() + START_TIMEOUT;
     let client = GatewayClient::new(format!("http://{host}:{port}"), None)
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
-    if let Some(health) = healthy(&client, Instant::now() + START_TIMEOUT).await {
-        report_running(host, port, health);
+    if let Some(health) = healthy(&client, deadline).await {
+        if !automatic {
+            report_running(host, port, health);
+        }
         return Ok(());
+    }
+    if Instant::now() >= deadline {
+        anyhow::bail!("Gateway health check at {host}:{port} timed out after 5s");
     }
 
     // Port might be in use by a non-gateway service. Use a short timeout: on WSL2/container environments,
     // SYN to a closed port may be silently dropped (no RST), causing connect to block for the kernel's
     // full TCP retry window (~63s).
     let port_in_use = matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
+        timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(2)),
             tokio::net::TcpStream::connect(format!("{host}:{port}")),
         )
         .await,
@@ -85,14 +101,15 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         unsafe { cmd.pre_exec(detach_from_terminal) };
     }
     let mut spawn = || {
+        if Instant::now() >= deadline {
+            anyhow::bail!("Gateway startup at {host}:{port} timed out after 5s");
+        }
         cmd.spawn()
             .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))
     };
     let mut child = spawn()?;
     let poll_interval = Duration::from_millis(100);
-    let retry_until = Instant::now() + START_TIMEOUT;
-    let mut retry_delay = poll_interval;
-    let mut deadline = retry_until;
+    let mut retries = LOCK_RETRY_MS.into_iter().map(Duration::from_millis);
 
     let ready = loop {
         let health = healthy(&client, deadline).await;
@@ -100,7 +117,7 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
             if health.is_some() || Instant::now() >= deadline {
                 break health.is_some();
             }
-            sleep(poll_interval).await;
+            sleep_until(deadline.min(Instant::now() + poll_interval)).await;
             continue;
         };
 
@@ -108,13 +125,14 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         // A concurrent starter can win the endpoint during the handoff.
         if status.code() == Some(75) {
             let mut running = health;
-            if running.is_none() && Instant::now() + retry_delay < retry_until {
-                sleep(retry_delay).await;
-                running = healthy(&client, retry_until).await;
-                if running.is_none() && Instant::now() < retry_until {
-                    retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
+            if running.is_none()
+                && let Some(delay) = retries.next()
+                && Instant::now() + delay < deadline
+            {
+                sleep_until(deadline.min(Instant::now() + delay)).await;
+                running = healthy(&client, deadline).await;
+                if running.is_none() && Instant::now() < deadline {
                     child = spawn()?;
-                    deadline = Instant::now() + START_TIMEOUT;
                     continue;
                 }
             }
@@ -141,12 +159,15 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
             "Gateway started (PID {pid}, ws://{host}:{port}/ws)"
         );
     } else {
-        let _ = writeln!(
-            io::stderr(),
-            "⚠ Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
+        let message = format!(
+            "Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
              Check logs: {}",
             log_path.display()
         );
+        if automatic {
+            anyhow::bail!(message);
+        }
+        let _ = writeln!(io::stderr(), "⚠ {message}");
     }
     let _ = writeln!(io::stderr(), "Log: {}", log_path.display());
     Ok(())

@@ -24,6 +24,8 @@ def _gateway_launcher(root: Path) -> Path:
     # Keep a private lease across exec, even if the daemon never reaches HTTP or its own locks.
     launcher = root / "launch"
     launcher.write_text("""#!/bin/sh
+export PATH="$PROBE_PATH"
+unset PROBE_PATH WING_GATEWAY_CMD
 exec "$PROBE_PYTHON" - "$PROBE_BINARY" "$@" <<'PYTHON'
 import fcntl, os, sys
 from pathlib import Path
@@ -94,16 +96,16 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
     launcher = _gateway_launcher(env.root)
     path.symlink_to(launcher)
     venv.parent.mkdir(parents=True)
-    child_env = {
-        "PATH": str(path.parent),
-        "PROBE_PYTHON": sys.executable,
-        "PROBE_BINARY": str(binary),
-        "HOME": str(env.user_home),
-        "WING_HOME": str(env.wing_home),
-        "WING_SESSIONS_PATH": str(env.sessions_path),
-        "TMPDIR": str(env.root),
-        "GOMAXPROCS": os.environ.get("GOMAXPROCS", "4"),
-    }
+    # Only CLI discovery uses the private PATH. Forward the probe's proxy and coverage settings.
+    child_env = env.env_vars()
+    child_env.pop("WING_GATEWAY_CMD", None)
+    child_env.update(
+        PROBE_PATH=child_env.get("PATH", os.defpath),
+        PATH=str(path.parent),
+        PROBE_PYTHON=sys.executable,
+        PROBE_BINARY=str(binary),
+        TMPDIR=str(env.root),
+    )
     lock = env.wing_home / "core/gateway.lock"
     fingerprint = config_fingerprint(env.config_path)
     assert fingerprint
@@ -161,7 +163,7 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
             child_env["WING_GATEWAY_CMD"] = str(env.root / "missing")
             reused = await wing("start")
             assert "already running" in reused.stderr
-            assert f", v{health['version'].removeprefix('v')}," in reused.stderr
+            assert f", {health['version']}, commit " in reused.stderr
             assert await owned_pid() == first
             del child_env["WING_GATEWAY_CMD"]
             reply = await wing("-p", "synthetic input", "--session-id", "cli-history")
@@ -210,6 +212,7 @@ async def test_gateway_cli_lifecycle(probe: Probe) -> None:
             assert f"PID {third}," in tools.stderr
             assert "tools" in json.loads(tools.stdout)
             listing = await wing("ps", "--all", "--json")
+            assert "already running" not in listing.stderr
             assert "cli-history" in [row["id"] for row in json.loads(listing.stdout)]
             assert await owned_pid() == third
             # Leave the last replacement live to exercise the same cleanup used on assertion failure.
