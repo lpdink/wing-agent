@@ -1,0 +1,327 @@
+"""Tool failures must reach the next model request without poisoning a retry."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import os
+
+import pytest
+
+from wing_probe import Probe, Session, ToolCall, ToolHost, Turn
+
+MODEL = "probe/tool-error-recovery"
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.timeout(120),
+    pytest.mark.probe_env(models=[MODEL]),
+]
+
+
+def _result(session: Session, call_id: str, *, success: bool) -> str:
+    (event,) = session.watch.events("tool_call_result", where={"tool_call_id": call_id})
+    assert event.data["tool_success"] is success, event.data
+    return str(event.data["tool_result"])
+
+
+async def test_remote_error_is_isolated_from_parallel_call_and_retry(
+    probe: Probe,
+) -> None:
+    in_flight = asyncio.Barrier(2)
+
+    async def lookup(key: str) -> str:
+        if key != "fixed":
+            await asyncio.wait_for(in_flight.wait(), timeout=10)
+        if key == "missing":
+            raise ValueError()
+        return f"value:{key}"
+
+    host = ToolHost("records", probe.env.gateway_url, started_at=probe.env.started_at)
+    host.add_tool(
+        "lookup", lookup, llm_name="Fetch", params=[{"name": "key", "type": "string"}]
+    )
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Fetch", {"key": "missing"}, id="bad"),
+                ToolCall("Fetch", {"key": "known"}, id="good"),
+            ]
+        ),
+        Turn.of(tool_calls=[ToolCall("Fetch", {"key": "fixed"}, id="retry")]),
+        Turn.of(text="recovered"),
+    )
+    try:
+        await host.start()
+        session = await probe.session(model=MODEL, tools=["records.lookup"], yolo=True)
+        assert (await session.chat("fetch both records")).data["subtype"] == "success"
+        expected = {
+            "bad": "remote tool error",
+            "good": "value:known",
+            "retry": "value:fixed",
+        }
+        for call_id, text in expected.items():
+            assert _result(session, call_id, success=call_id != "bad") == text
+        assert len(host.calls) == len(host.sent_results) == 3
+        by_key = {
+            call.arguments["key"]: call.call_id for call in host.calls_named("lookup")
+        }
+        assert {
+            frame["call_id"]: (frame["is_error"], frame["result"])
+            for frame in host.sent_results
+        } == {
+            by_key["missing"]: (True, ""),
+            by_key["known"]: (False, "value:known"),
+            by_key["fixed"]: (False, "value:fixed"),
+        }
+        assert {
+            m["tool_call_id"]: m["content"]
+            for m in session.history.messages()
+            if m["role"] == "tool"
+        } == expected
+        messages = probe.context(MODEL, 2).messages_of("tool")
+        assert {m.tool_call_id: m.content for m in messages} == expected
+        session.history.assert_tool_pairing()
+        session.watch.assert_never("error")
+    finally:
+        await host.close()
+
+
+async def test_grep_bad_limits_and_zero_window_allow_a_bounded_retry(
+    probe: Probe,
+) -> None:
+    (probe.workspace / "report.txt").write_text(
+        "match one\nmatch two\n", encoding="utf-8"
+    )
+    query = {"pattern": "match", "path": "report.txt", "output_mode": "content"}
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Grep", {**query, "head_limit": limit}, id=key)
+                for key, limit in [("null", None), ("text", "all"), ("zero", 0)]
+            ]
+        ),
+        Turn.of(tool_calls=[ToolCall("Grep", {**query, "head_limit": 1}, id="retry")]),
+        Turn.of(text="done"),
+    )
+    session = await probe.session(model=MODEL, tools=["Grep"])
+    assert (await session.chat("search with a limit")).data["subtype"] == "success"
+    for key, value in [("text", "'all'"), ("null", "None")]:
+        assert (
+            _result(session, key, success=False)
+            == f"grep: head_limit must be an integer, got {value}"
+        )
+    assert _result(session, "zero", success=True) == "\n[... truncated at 0 results]"
+    assert (
+        _result(session, "retry", success=True)
+        == "report.txt:1:match one\n[... truncated at 1 results]"
+    )
+    session.history.assert_tool_pairing()
+    session.watch.assert_never("error")
+
+
+async def test_fifo_edit_miss_leaves_pipe_intact_and_regular_edit_can_follow(
+    probe: Probe,
+) -> None:
+    pipe = probe.workspace / "incoming"
+    os.mkfifo(pipe)
+    note = probe.workspace / "note"
+    note.write_text("before", encoding="utf-8")
+    args = {"old_string": "before", "new_string": "after"}
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall("Edit", {**args, "path": "incoming"}, id="pipe")]),
+        Turn.of(tool_calls=[ToolCall("Edit", {**args, "path": "note"}, id="retry")]),
+        Turn.of(text="done"),
+    )
+    session = await probe.session(model=MODEL, tools=["Edit"])
+
+    async def feed_reader() -> None:
+        # A nonblocking open succeeds only when the gateway has opened its read end.
+        async with asyncio.timeout(15):
+            delay = 0.001
+            while True:
+                try:
+                    fd = os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO:
+                        raise
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 0.1)
+                else:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(b"no match\n")
+                    return
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(feed_reader())
+        result = await session.chat("edit stream then note")
+        assert result.data["subtype"] == "success", result.data
+    assert (
+        _result(session, "pipe", success=False)
+        == "edit: old_string not found in 1 lines\nfile starts with:\nno match"
+    )
+    assert pipe.is_fifo()
+    assert _result(session, "retry", success=True).startswith("edit: ok @ line 1")
+    (diff,) = session.watch.events("diff_content")
+    assert diff.data["tool_call_id"] == "retry"
+    assert diff.data["old_text"] == "before" and diff.data["new_text"] == "after"
+    assert note.read_text(encoding="utf-8") == "after"
+    session.watch.assert_never("error")
+
+
+async def test_bash_only_auto_approves_quoted_log_reads(probe: Probe) -> None:
+    # Require a matching pair of quotes and reject option-like names.
+    http = probe.driver_required.http
+    settings = await http.request("GET", "/api/settings/get")
+    document = settings["values"]
+    document["safe_command_patterns"] = [
+        r"""\Acat (?P<quote>['"])(?!-)[\w.-]+\.log(?P=quote)\Z"""
+    ]
+    saved = await http.request(
+        "POST",
+        "/api/settings/set",
+        body={"base": settings["fingerprint"], "document": document},
+    )
+    assert saved["ok"] is True, saved
+    raw = b"prefix\xe0\x80\x80\npartial\xf0\x9f\x92"
+    (probe.workspace / "记录.log").write_bytes(raw)
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Bash", {"command": "cat '记录.log' > copy"}, id="redirect")
+            ]
+        ),
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": 'cat "记录.log"'}, id="read")]
+        ),
+        Turn.of(text="done"),
+    )
+    session = await probe.session(model=MODEL, tools=["Bash"], yolo=False)
+    await session.send("read the log without making a copy")
+    ask = await session.watch.expect("ask", within=15)
+    assert ask.data["tool_call_id"] == "redirect"
+    probe.files.assert_missing("copy")
+    await session.answer(ask, "n")
+    finished = await session.watch.expect("turn_result", within=20)
+    assert finished.data["subtype"] == "success", finished.data
+    assert len(session.watch.events("ask")) == 1
+    assert _result(session, "redirect", success=False) == "❌ Command rejected by user."
+    probe.files.assert_missing("copy")
+    output = _result(session, "read", success=True)
+    assert output.partition("\n")[2] == raw.decode("utf-8", errors="replace")
+    assert probe.context(MODEL, 2).texts("tool")[-1] == output
+    session.watch.assert_never("error")
+
+
+async def test_interrupt_discards_both_bash_spills_before_retry(probe: Probe) -> None:
+    spills = probe.env.wing_home / "core" / "tmp"
+    (probe.workspace / "large").write_bytes(b"x" * 128_000)
+    os.mkfifo(probe.workspace / "hold")
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    "Bash",
+                    {
+                        "command": "cat large; cat large >&2; read line <hold",
+                        "timeout": 30,
+                    },
+                    id="blocked",
+                )
+            ]
+        ),
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "printf resumed"}, id="retry")]
+        ),
+        Turn.of(text="done"),
+    )
+    session = await probe.session(model=MODEL, tools=["Bash"], yolo=True)
+    await session.send("capture the streams")
+    await session.watch.expect("tool_call", within=15)
+    async with asyncio.timeout(15):
+        delay = 0.001
+        while len(list(spills.glob("wing_truncated_*.txt"))) < 2:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.1)
+    assert (await session.interrupt())["ok"] is True
+    await session.watch.expect("interrupted", within=15)
+    assert (
+        _result(session, "blocked", success=False) == "Tool call interrupted by user."
+    )
+    async with asyncio.timeout(15):
+        delay = 0.001
+        while (await session.info())["status"] != "idle":
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.1)
+    assert not list(spills.glob("wing_truncated_*.txt"))
+    assert (await session.chat("try again")).data["subtype"] == "success"
+    assert _result(session, "retry", success=True).endswith("\nresumed")
+    assert probe.context(MODEL, 1).texts("tool") == ["Tool call interrupted by user."]
+    session.history.assert_tool_pairing()
+    session.watch.assert_never("error")
+
+
+async def test_bad_option_group_is_model_visible_before_a_corrected_question(
+    probe: Probe,
+) -> None:
+    question = {"question": "Which region?", "options": ["East", "West"]}
+    malformed = {**question, "options": [question["options"]]}
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall("AskUserQuestion", {"questions": [malformed]}, id="nested")
+            ]
+        ),
+        Turn.of(
+            tool_calls=[
+                ToolCall("AskUserQuestion", {"questions": [question]}, id="fixed")
+            ]
+        ),
+        Turn.of(text="done"),
+    )
+    session = await probe.session(model=MODEL, tools=["AskUserQuestion"])
+    await session.send("choose a region")
+    ask = await session.watch.expect("ask", within=15)
+    assert ask.data["tool_call_id"] == "fixed"
+    failure = _result(session, "nested", success=False)
+    assert failure == "Question 'q1' has a malformed option: ['East', 'West']"
+    assert probe.context(MODEL, 1).texts("tool") == [failure]
+    await session.answer(ask, "West")
+    finished = await session.watch.expect("turn_result", within=20)
+    assert finished.data["subtype"] == "success", finished.data
+    assert _result(session, "fixed", success=True) == "West"
+    assert len(session.watch.events("ask")) == 1
+    session.watch.assert_never("error")
+
+
+async def test_rejected_todo_batch_keeps_all_pending_tasks_for_retry(
+    probe: Probe,
+) -> None:
+    pending = [
+        {"content": name, "status": "pending"} for name in ("plan", "build", "ship")
+    ]
+    done = [dict(item, status="completed") for item in pending]
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": pending}, id="queue")]),
+        Turn.of(
+            tool_calls=[ToolCall("TodoWrite", {"todos": [done[0], None]}, id="broken")]
+        ),
+        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": done}, id="retry")]),
+        Turn.of(text="finished"),
+    )
+    session = await probe.session(model=MODEL, tools=["TodoWrite"])
+    result = await session.chat("complete the checklist")
+    assert result.data["subtype"] == "success", result.data
+    assert "Next task: plan" in _result(session, "queue", success=True)
+    failure = _result(session, "broken", success=False)
+    assert failure.startswith("Error executing tool 'TodoWrite':")
+    assert probe.context(MODEL, 2).texts("tool")[-1] == failure
+    assert "marked 3 tasks" in _result(session, "retry", success=True)
+    session.history.assert_tool_pairing()
+    session.watch.assert_never("error")
