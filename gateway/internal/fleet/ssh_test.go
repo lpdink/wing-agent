@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -223,5 +224,57 @@ while :; do sleep 10; done
 	}
 	if status := process.command.ProcessState.Sys().(syscall.WaitStatus); status.Signal() != syscall.SIGKILL {
 		t.Fatalf("expected SIGKILL, got %s", status.Signal())
+	}
+}
+
+func TestSSHForwardExhaustionRetiresMaster(t *testing.T) {
+	status := installSSHScript(t, `
+if [ "$1" = -N ]; then
+    printf '%s\n%s\n' "$5" "$*" > "$FLEET_SSH_CONTROL_PATH"
+    : > "$5"
+    exec sleep 60
+fi
+printf '%s\n' "$8" >> "$FLEET_SSH_CONTROL_PATH"
+exit 1
+`)
+	host := hostSpec{alias: "dev", port: 4321, override: HostConfig{Hostname: "moved.example", User: "builder"}}
+	link, err := openSSH(t.Context(), host, 3*time.Second)
+	if link != nil {
+		_ = link.close()
+		t.Fatal("forward succeeded despite repeated bind failures")
+	}
+	if err == nil || !strings.Contains(err.Error(), "could not bind") {
+		t.Fatalf("forward error = %v", err)
+	}
+	events, err := os.ReadFile(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(events)), "\n")
+	if len(lines) != 5 || !strings.Contains(lines[1], "-o HostName=moved.example -l builder -- dev") {
+		t.Fatalf("expected one overridden master and three forward attempts: %s", events)
+	}
+	if _, err := os.Stat(filepath.Dir(lines[0])); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed forward leaked its control directory: %v", err)
+	}
+}
+
+func TestSSHStartupFailureAndCancellation(t *testing.T) {
+	host := hostSpec{alias: "dev", port: 4321}
+	t.Setenv("PATH", t.TempDir())
+	if _, err := openSSH(t.Context(), host, time.Second); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("missing SSH executable: %v", err)
+	}
+	status := installSSHScript(t, `: > "$FLEET_SSH_CONTROL_PATH"; exit 23`)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := openSSH(ctx, host, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled open: %v", err)
+	}
+	if _, err := os.Stat(status); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled request started SSH: %v", err)
+	}
+	if _, err := openSSH(t.Context(), host, time.Second); err == nil || !strings.Contains(err.Error(), "exited with code 23") {
+		t.Fatalf("silent exit lost the status code: %v", err)
 	}
 }
