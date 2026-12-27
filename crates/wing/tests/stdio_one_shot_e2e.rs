@@ -1,20 +1,18 @@
 //! End-to-end: `wing -p` 一次性 stdio 的收口契约（真二进制 + 假网关）。
 //!
-//! 钉住 issue #246：后端在一轮结尾**只发 `error` + `done`、不发 `turn_result`**
-//! 时，一次性流程必须退出（退出码 1）并留下一条失败终态帧——而不是永远等
-//! `recv_event`（进程挂死）。这里只回答一个问题：**进程到底退不退**；帧的形状由
-//! `src/stdio/` 的单测钉住。
-//!
-//! harness 与 `stdio_resident_e2e.rs` 同一套：真实 `CARGO_BIN_EXE_wing` +
-//! 进程内最小 HTTP/1.1 + WS 假网关 + 假 `$WING_HOME`（不碰任何真实环境）。
-//! 首条 prompt 到达后，假网关推送本轮帧。测试同时核对 prompt 到达前已登记订阅。
+//! 覆盖 issue #246 的 `error` + `done`，以及首条 prompt 获确认后、收到终态前断流。
+//! 使用真实 `CARGO_BIN_EXE_wing`、回环 HTTP/WS 假网关和独立 `$WING_HOME`。
+//! 假网关回写发送确认后才推送本轮帧，测试同时核对订阅顺序和请求次数。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use futures_util::SinkExt as _;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 mod common;
 
@@ -32,6 +30,30 @@ const TURN_KINDS: &[&str] = &[
     "interrupted",
     "turn_result",
 ];
+const STREAM_KINDS: &[&str] = &[
+    "turn_started",
+    "error",
+    "done",
+    "interrupted",
+    "turn_result",
+    "session_init",
+    "assistant_turn",
+    "tool_result_turn",
+];
+const PARTIAL_KINDS: &[&str] = &[
+    "turn_started",
+    "error",
+    "done",
+    "interrupted",
+    "turn_result",
+    "session_init",
+    "assistant_turn",
+    "tool_result_turn",
+    "text",
+    "reasoning",
+    "tool_call_stream",
+];
+const CLOSE_REASON: &str = "p18-close";
 const SUBSCRIPTION_ERROR: &str = "unknown event kind: turn_reslt";
 
 /// 假网关在这一轮里报的错误原文（`_run` 兜底路径上的 `error` 事件）。
@@ -83,11 +105,21 @@ fn turn_result(subtype: &str, is_error: bool) -> Value {
     value
 }
 
-/// issue #246 的形状：`turn_started → error → done`（没有 `turn_result`）。
-fn script_error_then_done() -> Vec<Value> {
+fn backend_error() -> Value {
     let mut error = meta("error");
     error["message"] = json!(ERROR_MESSAGE);
-    vec![turn_started(), error, done()]
+    error
+}
+
+/// issue #246 的形状：`turn_started → error → done`（没有 `turn_result`）。
+fn script_error_then_done() -> Vec<Value> {
+    vec![turn_started(), backend_error(), done()]
+}
+
+fn text_delta() -> Value {
+    let mut text = meta("text");
+    text["content"] = json!("abc");
+    text
 }
 
 /// 连 `error` 都没有：`done` 是唯一的收口信号。
@@ -100,8 +132,16 @@ fn script_success_then_done() -> Vec<Value> {
     vec![turn_started(), turn_result("success", false), done()]
 }
 
+#[derive(Clone, Copy)]
+enum End {
+    WaitForClient,
+    Close(CloseCode),
+    DropConnection,
+}
+
 struct FakeGateway {
     script: Script,
+    end: End,
     reject_subscription: bool,
     requests: Mutex<Requests>,
     prompt_received: Notify,
@@ -112,6 +152,8 @@ struct Requests {
     subscriptions: Vec<Value>,
     sends: usize,
     sent_before_subscribe: bool,
+    websocket_upgrades: usize,
+    unexpected_paths: Vec<String>,
 }
 
 async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
@@ -122,6 +164,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
         };
         let path = request_path(&head);
         if path == "/ws" && is_websocket_upgrade(&head) {
+            gateway.requests.lock().unwrap().websocket_upgrades += 1;
             let Ok(mut ws) = upgrade_websocket(stream, &head).await else {
                 return;
             };
@@ -145,8 +188,18 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                     return;
                 }
             }
-            // 进程退出会关掉 WS：留着连接等对端关闭（不主动写、不主动关）。
-            wait_for_ws_disconnect(ws).await;
+            match gateway.end {
+                End::WaitForClient => wait_for_ws_disconnect(ws).await,
+                End::Close(code) => {
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: CLOSE_REASON.into(),
+                        })))
+                        .await;
+                }
+                End::DropConnection => {}
+            }
             return;
         }
 
@@ -189,24 +242,36 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<FakeGateway>) {
                     requests.sends += 1;
                     requests.sent_before_subscribe |= requests.subscriptions.is_empty();
                 }
-                gateway.prompt_received.notify_one();
                 r#"{"ok":true,"request_id":"fake-req"}"#.to_string()
             }
-            _ => r#"{"ok":true,"request_id":"fake-req"}"#.to_string(),
+            _ => {
+                gateway
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .unexpected_paths
+                    .push(path.to_owned());
+                r#"{"ok":true,"request_id":"fake-req"}"#.to_string()
+            }
         };
         if send_json(&mut stream, &payload).await.is_err() {
             return;
+        }
+        if path == "/api/session/send" {
+            gateway.prompt_received.notify_one();
         }
     }
 }
 
 async fn start_gateway(
     script: Script,
+    end: End,
     tag: &str,
     reject_subscription: bool,
 ) -> (PathBuf, Arc<FakeGateway>) {
     let gateway = Arc::new(FakeGateway {
         script,
+        end,
         reject_subscription,
         requests: Mutex::default(),
         prompt_received: Notify::new(),
@@ -222,11 +287,27 @@ async fn run(
     args: &[&str],
     expected_kinds: Option<&[&str]>,
 ) -> (i32, String, String) {
-    let (home, gateway) = start_gateway(script, tag, false).await;
+    run_with_end(script, End::WaitForClient, tag, args, expected_kinds).await
+}
+
+async fn run_with_end(
+    script: Script,
+    end: End,
+    tag: &str,
+    args: &[&str],
+    expected_kinds: Option<&[&str]>,
+) -> (i32, String, String) {
+    let (home, gateway) = start_gateway(script, end, tag, false).await;
     let output = run_wing(args, &home).await;
     let _ = std::fs::remove_dir_all(home);
     let requests = gateway.requests.lock().unwrap();
     assert_eq!(requests.sends, 1, "expected one prompt request");
+    assert_eq!(requests.websocket_upgrades, 1, "unexpected WS reconnect");
+    assert!(
+        requests.unexpected_paths.is_empty(),
+        "unexpected requests: {:?}",
+        requests.unexpected_paths
+    );
     assert!(
         !requests.sent_before_subscribe,
         "prompt arrived before subscribe"
@@ -320,7 +401,7 @@ async fn text_exits_after_error_and_done_and_keeps_stdout_clean() {
 
 #[tokio::test]
 async fn subscription_rejection_exits_before_sending_the_prompt() {
-    let (home, gateway) = start_gateway(Vec::new, "subscribe-400", true).await;
+    let (home, gateway) = start_gateway(Vec::new, End::WaitForClient, "subscribe-400", true).await;
     let (code, stdout, stderr) = run_wing(&["-p", "hello"], &home).await;
     let _ = std::fs::remove_dir_all(home);
 
@@ -392,7 +473,13 @@ async fn stdio_frames_die_with_sigpipe_when_the_reader_leaves() {
 
     use common::e2e::{RUN_TIMEOUT, closed_stdout, wing_command};
 
-    let (home, _) = start_gateway(script_success_then_done, "closed-stdout", false).await;
+    let (home, _) = start_gateway(
+        script_success_then_done,
+        End::WaitForClient,
+        "closed-stdout",
+        false,
+    )
+    .await;
     let child = wing_command(&["-p", "hello", "--output-format", "stream-json"], &home)
         .stdout(closed_stdout())
         .spawn()
@@ -416,4 +503,241 @@ async fn stdio_frames_die_with_sigpipe_when_the_reader_leaves() {
         !stderr.contains("panicked") && !stderr.contains("failed printing to stdout"),
         "the sink must not turn a closed pipe into a panic: {stderr:?}"
     );
+}
+
+const JSON_ARGS: &[&str] = &["-p", "hello", "--output-format", "json"];
+const STREAM_ARGS: &[&str] = &["-p", "hello", "--output-format", "stream-json"];
+const PARTIAL_ARGS: &[&str] = &[
+    "-p",
+    "hello",
+    "--output-format",
+    "stream-json",
+    "--include-partial-messages",
+];
+
+fn assert_disconnect_diagnostic(diagnostic: &str, close_code: Option<u16>) {
+    assert!(
+        diagnostic.contains("closed before the turn result"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("remote execution result is unknown"),
+        "{diagnostic}"
+    );
+    if let Some(code) = close_code {
+        assert!(diagnostic.contains(&format!("code={code}")), "{diagnostic}");
+        assert!(diagnostic.contains(CLOSE_REASON), "{diagnostic}");
+    }
+}
+
+fn assert_failure_result(result: &Value) {
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["subtype"], "error_during_execution");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["session_id"], SESSION_ID);
+    assert!(
+        result["uuid"].as_str().is_some_and(|uuid| !uuid.is_empty()),
+        "{result}"
+    );
+    assert!(result.get("result").is_none(), "{result}");
+}
+
+fn assert_disconnect_result(result: &Value, backend_error: Option<&str>, close_code: Option<u16>) {
+    assert_failure_result(result);
+    assert!(result.get("terminal_reason").is_none(), "{result}");
+    let errors: Vec<String> = serde_json::from_value(result["errors"].clone()).unwrap();
+    assert_eq!(
+        errors.len(),
+        1 + usize::from(backend_error.is_some()),
+        "{result}"
+    );
+    assert_disconnect_diagnostic(&errors[0], close_code);
+    if let Some(error) = backend_error {
+        assert_eq!(errors[1], error);
+    }
+}
+
+fn assert_partial_sequence(stdout: &str) -> Vec<Value> {
+    let frames = frames(stdout);
+    assert_eq!(frames.len(), 7, "{stdout}");
+    for (frame, kind) in frames[..6].iter().zip([
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]) {
+        assert_eq!(frame["type"], "stream_event", "{frame}");
+        assert_eq!(frame["event"]["type"], kind, "{frame}");
+    }
+    assert_eq!(frames[2]["event"]["delta"]["text"], "abc");
+    frames
+}
+
+#[tokio::test]
+async fn disconnect_reports_backend_error_and_close_in_text_mode() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), backend_error()],
+        End::Close(CloseCode::Error),
+        "disconnect-text",
+        &["-p", "hello", "--output-format", "text"],
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!("session_id: {SESSION_ID}")),
+        "{stderr}"
+    );
+    assert!(stderr.contains(ERROR_MESSAGE), "{stderr}");
+    assert_disconnect_diagnostic(&stderr, Some(1011));
+}
+
+#[tokio::test]
+async fn disconnect_reports_backend_error_and_close_in_json_mode() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), backend_error()],
+        End::Close(CloseCode::Error),
+        "disconnect-json",
+        JSON_ARGS,
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let result = serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("{err}: {stdout:?}"));
+    assert_disconnect_result(&result, Some(ERROR_MESSAGE), Some(1011));
+}
+
+#[tokio::test]
+async fn disconnect_reports_backend_error_and_close_in_stream_json_mode() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), backend_error()],
+        End::Close(CloseCode::Error),
+        "disconnect-stream-json",
+        STREAM_ARGS,
+        Some(STREAM_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let frames = frames(&stdout);
+    assert_eq!(frames.len(), 1, "{stdout}");
+    assert_disconnect_result(&frames[0], Some(ERROR_MESSAGE), Some(1011));
+}
+
+#[tokio::test]
+async fn disconnect_after_partial_text_closes_the_stream_before_reporting_failure() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), text_delta(), backend_error()],
+        End::Close(CloseCode::Error),
+        "disconnect-partial",
+        PARTIAL_ARGS,
+        Some(PARTIAL_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let frames = assert_partial_sequence(&stdout);
+    assert_disconnect_result(&frames[6], Some(ERROR_MESSAGE), Some(1011));
+}
+
+#[tokio::test]
+async fn disconnect_before_turn_started_still_reports_a_result() {
+    let (code, stdout, stderr) = run_with_end(
+        Vec::new,
+        End::Close(CloseCode::Error),
+        "disconnect-before-start",
+        JSON_ARGS,
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let result = serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("{err}: {stdout:?}"));
+    assert_disconnect_result(&result, None, Some(1011));
+}
+
+#[tokio::test]
+async fn normal_close_code_still_leaves_the_turn_result_unknown() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started()],
+        End::Close(CloseCode::Normal),
+        "disconnect-normal-code",
+        JSON_ARGS,
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let result = serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("{err}: {stdout:?}"));
+    assert_disconnect_result(&result, None, Some(1000));
+}
+
+#[tokio::test]
+async fn tcp_disconnect_without_close_frame_still_closes_the_partial_message() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), text_delta()],
+        End::DropConnection,
+        "disconnect-tcp",
+        PARTIAL_ARGS,
+        Some(PARTIAL_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let frames = assert_partial_sequence(&stdout);
+    assert_disconnect_result(&frames[6], None, None);
+}
+
+#[tokio::test]
+async fn done_before_disconnect_keeps_the_backend_failure_result() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), text_delta(), backend_error(), done()],
+        End::Close(CloseCode::Error),
+        "done-before-disconnect",
+        PARTIAL_ARGS,
+        Some(PARTIAL_KINDS),
+    )
+    .await;
+    assert_eq!(code, 1, "{stderr}");
+    let frames = assert_partial_sequence(&stdout);
+    assert_failure_result(&frames[6]);
+    assert_eq!(frames[6]["errors"], json!([ERROR_MESSAGE]));
+    assert!(frames[6].get("terminal_reason").is_none());
+}
+
+#[tokio::test]
+async fn success_before_disconnect_keeps_the_successful_turn_result() {
+    let (code, stdout, stderr) = run_with_end(
+        || vec![turn_started(), turn_result("success", false)],
+        End::Close(CloseCode::Error),
+        "success-before-disconnect",
+        JSON_ARGS,
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["subtype"], "success");
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["result"], "hello there");
+}
+
+#[tokio::test]
+async fn interruption_before_disconnect_keeps_the_interrupt_result() {
+    let (code, stdout, stderr) = run_with_end(
+        || {
+            let mut interrupted = meta("interrupted");
+            interrupted["dropped_request_ids"] = json!([]);
+            vec![turn_started(), interrupted]
+        },
+        End::Close(CloseCode::Error),
+        "interruption-before-disconnect",
+        JSON_ARGS,
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    let result = serde_json::from_str(&stdout).unwrap();
+    assert_failure_result(&result);
+    assert_eq!(result["terminal_reason"], "aborted_streaming");
+    assert_eq!(result["errors"], json!(["Interrupted by user"]));
 }

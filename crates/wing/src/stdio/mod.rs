@@ -575,8 +575,7 @@ fn one_shot_step(renderer: &mut StdioRenderer, event: &WingEvent) -> Option<Exit
 
 /// 一次性事件循环（既有语义）：终态帧结束**进程**。
 async fn run_one_shot_loop(gateway: &mut GatewayClient, renderer: &mut StdioRenderer) -> ExitCode {
-    // 终态由 renderer 判定并收口（三个来源见 `StdioRenderer::handle_event`）。
-    // 缺了它们这里会永远等下去：WS 不会因为「这一轮没人再发事件」而关闭。
+    // 先消费已接收的事件。即使 WS 已关闭，队列里也可能还有真实终态。
     loop {
         match gateway.recv_event().await {
             Some(event) => {
@@ -585,8 +584,13 @@ async fn run_one_shot_loop(gateway: &mut GatewayClient, renderer: &mut StdioRend
                 }
             }
             None => {
-                tracing::warn!("WS connection closed before TurnResult");
-                return ExitCode::FAILURE;
+                let reason = gateway.close_reason().map(|reason| reason.describe());
+                tracing::warn!(
+                    reason = reason.as_deref(),
+                    "WS connection closed before TurnResult"
+                );
+                renderer.handle_disconnect(reason.as_deref());
+                return renderer.exit_code();
             }
         }
     }
