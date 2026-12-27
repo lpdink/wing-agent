@@ -191,7 +191,7 @@ pub struct UpdateArgs {
     #[arg(long, value_name = "on|off", num_args = 0..=1, default_missing_value = "on")]
     pub yolo: Option<OnOff>,
 
-    /// Switch the workspace (working directory) used by new tool calls.
+    /// Switch to a non-empty working directory path for new tool calls. Omit to keep the current workspace.
     #[arg(long)]
     pub workspace: Option<String>,
 
@@ -295,6 +295,12 @@ async fn update_inner(args: &UpdateArgs) -> Result<UpdateOutput> {
 /// so the gateway never sees — and never resets — a field the caller did not
 /// name.
 fn build_update(args: &UpdateArgs) -> Result<(UpdateSessionRequest, Vec<AppliedField>)> {
+    if args.workspace.as_deref() == Some("") {
+        anyhow::bail!(
+            "--workspace cannot be empty; omit it to keep the current workspace or pass a non-empty path"
+        );
+    }
+
     let mut applied: Vec<AppliedField> = Vec::new();
 
     if let Some(model) = &args.model {
@@ -412,6 +418,23 @@ mod tests {
         );
         let fields: Vec<&str> = applied.iter().map(|f| f.field).collect();
         assert_eq!(fields, ["model_id", "title"]);
+    }
+
+    #[test]
+    fn build_update_requires_a_nonempty_explicit_workspace() {
+        let mut given = args("s1");
+        given.title = Some("next".into());
+        given.workspace = Some(String::new());
+        let error = build_update(&given).unwrap_err().to_string();
+        assert!(error.contains("--workspace cannot be empty"), "{error}");
+
+        for workspace in [" ", " project ", ".", "~/project"] {
+            given.workspace = Some(workspace.into());
+            let (request, applied) = build_update(&given).unwrap();
+            assert_eq!(request.workspace.as_deref(), Some(workspace));
+            assert_eq!(applied[1].field, "workspace");
+            assert_eq!(applied[1].value, workspace);
+        }
     }
 
     #[test]
