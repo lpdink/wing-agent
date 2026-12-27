@@ -6,11 +6,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message;
+use wing::config::ThemePalette;
+use wing::shared::panels::picker::ModelPanel;
+use wing::ui::cells::model_picker::model_picker_lines;
+use wing_api_client::models::ModelsResponse;
 
 #[allow(dead_code)]
 #[path = "common/e2e.rs"]
@@ -35,6 +40,16 @@ struct Case {
     expected: &'static str,
     cancel: bool,
 }
+
+const BOTH_MOVE: Case = Case {
+    name: "highlight and mark move",
+    catalog: &[
+        ("alpha", &["A-alt"]),
+        ("beta", &["B-other", "M-base", "T-goal"]),
+    ],
+    expected: "T-goal",
+    cancel: false,
+};
 
 const CASES: &[Case] = &[
     Case {
@@ -67,15 +82,7 @@ const CASES: &[Case] = &[
         expected: "T-goal",
         cancel: false,
     },
-    Case {
-        name: "highlight and mark move",
-        catalog: &[
-            ("alpha", &["A-alt"]),
-            ("beta", &["B-other", "M-base", "T-goal"]),
-        ],
-        expected: "T-goal",
-        cancel: false,
-    },
+    BOTH_MOVE,
     Case {
         name: "highlight deleted",
         catalog: &[("alpha", &["M-base"]), ("beta", &["B-other"])],
@@ -108,6 +115,7 @@ fn catalog_json(catalog: Catalog, refreshed: bool) -> Value {
         "models": ids.iter().map(|id| {
             let mut model = json!({"id": id, "name": id});
             if refreshed {
+                // The fresh label signals that the second response reached the visible picker.
                 model["display_name"] = json!(format!("fresh {id}"));
             }
             model
@@ -349,7 +357,12 @@ async fn run_case(case: &'static Case, resumed: bool, width: u16, reselect: bool
             keys(b"\x1b[A");
             wait_for_text(&master, "❯ fresh M-base");
         }
-        keys(if case.cancel { b"\x1b[27u" } else { b"\r" });
+        if case.cancel {
+            keys(b"\x1b[27u\x1b[200~cancel-probe\x1b[201~");
+            wait_for_text(&master, "cancel-probe");
+        } else {
+            keys(b"\r");
+        }
         master
     })
     .await;
@@ -435,7 +448,10 @@ async fn cached_model_selection_survives_catalog_refresh() {
                     vec![json!(case.expected)]
                 };
                 if applied != expected {
-                    mismatches.push(format!("{} (resumed={resumed}, width={width}): applied={applied:?}, expected {} / {expected:?}", case.name, case.expected));
+                    mismatches.push(format!(
+                        "{} (resumed={resumed}, width={width}): applied={applied:?}, expected {expected:?}",
+                        case.name
+                    ));
                 }
             }
         }
@@ -446,12 +462,44 @@ async fn cached_model_selection_survives_catalog_refresh() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    let moved = CASES
-        .iter()
-        .find(|case| case.name == "highlight and mark move")
-        .unwrap();
     assert_eq!(
-        run_case(moved, true, 100, true).await,
+        run_case(&BOTH_MOVE, true, 100, true).await,
         vec![json!("M-base")]
     );
+}
+
+#[test]
+fn refreshed_picker_renders_the_highlight_and_current_model_on_distinct_rows() {
+    let initial: ModelsResponse = serde_json::from_value(catalog_json(INITIAL, false)).unwrap();
+    let refreshed: ModelsResponse =
+        serde_json::from_value(catalog_json(BOTH_MOVE.catalog, false)).unwrap();
+    let mut panel = ModelPanel::new(initial.providers, Some("M-base"));
+    panel.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    panel.set_sources(refreshed.providers);
+
+    assert_eq!(panel.provider(), "beta");
+    assert_eq!(panel.current_mark(), Some(("M-base", "beta")));
+    assert_eq!(panel.cursor(), 2);
+    for width in [56, 100] {
+        let rows: Vec<_> = model_picker_lines(&panel, width, &ThemePalette::default())
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content)
+                    .collect::<String>()
+            })
+            .collect();
+        let marked_rows: Vec<_> = rows
+            .iter()
+            .filter(|line| line.contains('●') && !line.contains("Model"))
+            .collect();
+        assert_eq!(marked_rows.len(), 1, "{rows:?}");
+        assert!(marked_rows[0].contains("M-base"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|line| line.contains("❯ T-goal") && !line.contains('●')),
+            "{rows:?}"
+        );
+    }
 }

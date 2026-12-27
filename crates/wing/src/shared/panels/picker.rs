@@ -649,10 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_restores_highlight_and_mark_before_rendering() {
-        use crate::config::ThemePalette;
-        use crate::ui::cells::model_picker::model_picker_lines;
-
+    fn refresh_restores_highlight_and_mark_before_manual_selection() {
         let mut panel = ModelPanel::new(
             vec![
                 group("alpha", &["M-base", "T-goal"]),
@@ -668,28 +665,6 @@ mod tests {
         assert_eq!(panel.provider(), "beta");
         assert_eq!(panel.cursor(), 2);
         assert_eq!(panel.committed, vec![None, Some(1)]);
-        for width in [56, 100] {
-            let rows: Vec<_> = model_picker_lines(&panel, width, &ThemePalette::default())
-                .into_iter()
-                .map(|line| {
-                    line.spans
-                        .into_iter()
-                        .map(|span| span.content)
-                        .collect::<String>()
-                })
-                .collect();
-            let row_marks: Vec<_> = rows
-                .iter()
-                .filter(|line| line.contains('●') && !line.contains("Model"))
-                .collect();
-            assert_eq!(row_marks.len(), 1, "{rows:?}");
-            assert!(row_marks[0].contains("M-base"), "{rows:?}");
-            assert!(
-                rows.iter()
-                    .any(|line| line.contains("❯ T-goal") && !line.contains('●')),
-                "{rows:?}"
-            );
-        }
         panel.handle_key(key(KeyCode::Up));
         assert_eq!(
             panel.handle_key(key(KeyCode::Enter)),
