@@ -46,6 +46,7 @@ enum GetReply {
     NoHeaders,
     PartialBody,
     Late,
+    LateBody,
 }
 
 type Requests = Arc<Mutex<Vec<String>>>;
@@ -110,18 +111,30 @@ async fn handle_conn(mut stream: TcpStream, fixture: Fixture) {
                     GetReply::Success => ("200 OK", GET_BODY),
                     GetReply::Error => ("500 Internal Server Error", r#"{"detail":"get failure"}"#),
                     GetReply::BadJson => ("200 OK", "invalid JSON"),
-                    GetReply::NoHeaders | GetReply::PartialBody => {
-                        if matches!(fixture.get_reply, GetReply::PartialBody) {
-                            let partial = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                                 Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-                                GET_BODY.len(),
-                                &GET_BODY[..GET_BODY.len() - 1],
-                            );
-                            stream.write_all(partial.as_bytes()).await.unwrap();
-                        }
+                    GetReply::NoHeaders => {
                         let _ = fixture.get_seen.send(received);
-                        // Keep the incomplete response open until the client closes the connection.
+                        continue;
+                    }
+                    GetReply::PartialBody | GetReply::LateBody => {
+                        let delayed = matches!(fixture.get_reply, GetReply::LateBody);
+                        let _ = fixture.get_seen.send(received);
+                        if delayed {
+                            sleep_until(received + Duration::from_millis(600)).await;
+                        }
+                        let (prefix, suffix) = GET_BODY.split_at(GET_BODY.len() - 1);
+                        let partial = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{prefix}",
+                            GET_BODY.len(),
+                        );
+                        if stream.write_all(partial.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if delayed {
+                            // Waiting for headers and waiting for the last byte share one budget.
+                            sleep_until(received + Duration::from_millis(1400)).await;
+                            let _ = stream.write_all(suffix.as_bytes()).await;
+                        }
                         continue;
                     }
                     GetReply::Late => {
@@ -244,6 +257,7 @@ async fn assert_slow_path_lookup_exits(args: &[&str], frontend: &str) {
         ("no-headers", Mode::Unusable, GetReply::NoHeaders, true),
         ("partial", Mode::Unusable, GetReply::PartialBody, true),
         ("late", Mode::Unusable, GetReply::Late, true),
+        ("late-body", Mode::Unusable, GetReply::LateBody, true),
         ("setup-mode", Mode::Setup503, GetReply::NoHeaders, false),
     ] {
         let tag = format!("{frontend}-{case}");

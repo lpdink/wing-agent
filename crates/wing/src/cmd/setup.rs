@@ -25,6 +25,7 @@
 //! 写**（stdio / ACP 的协议帧通道就是这条 stdout 的语义）：本模块唯一的打印点是降级报告的 `eprint!`。
 #![allow(clippy::print_stderr)]
 
+use std::future::Future;
 use std::process::ExitCode;
 use std::time::Duration;
 use std::time::Instant;
@@ -163,9 +164,9 @@ pub(crate) async fn preflight_or_report(
         Preflight::Ready => None,
         Preflight::Unusable { problems } => {
             // 只给可选路径留短预算，避免推迟已确定的配置失败报告。
-            let config_path = tokio::time::timeout(PREFLIGHT_PATH_TIMEOUT, http.settings_get())
+            let deadline = tokio::time::Instant::now() + PREFLIGHT_PATH_TIMEOUT;
+            let config_path = before_path_deadline(deadline, http.settings_get())
                 .await
-                .ok()
                 .and_then(Result::ok)
                 .map(|state| state.config_path);
             Some(report_unusable(&problems, config_path.as_deref()))
@@ -175,6 +176,15 @@ pub(crate) async fn preflight_or_report(
             Some(ExitCode::FAILURE)
         }
     }
+}
+
+async fn before_path_deadline<T>(
+    deadline: tokio::time::Instant,
+    lookup: impl Future<Output = T>,
+) -> Option<T> {
+    let result = tokio::time::timeout_at(deadline, lookup).await.ok()?;
+    // 当请求和计时器都就绪时，Tokio 可能优先返回请求结果。
+    (tokio::time::Instant::now() < deadline).then_some(result)
 }
 
 /// 打降级报告（**全模块唯一的一处 stderr 写**）并返回 `EX_CONFIG`。
@@ -1746,6 +1756,13 @@ mod tests {
     }
 
     // ── ⑦ 预检的三种情况分派 ────────────────────────────────────
+
+    #[tokio::test]
+    async fn ready_path_result_is_discarded_at_the_deadline() {
+        let deadline = tokio::time::Instant::now();
+        let lookup = std::future::ready("/synthetic/config.yaml");
+        assert_eq!(before_path_deadline(deadline, lookup).await, None);
+    }
 
     #[test]
     fn preflight_dispatch_covers_the_three_cases() {
