@@ -27,6 +27,7 @@ async def _queue_and_switch(session: Session, count: int) -> None:
         "session_state_changed", where={"agent": "default"}
     )
     receipts = session.watch.events("interrupted")
+    # One receipt lists all dropped IDs in queue order. An empty queue gets none.
     expected = [queued] if queued else []
     assert [event.data["dropped_request_ids"] for event in receipts] == expected
     assert all(event.index < changed.index for event in receipts)
