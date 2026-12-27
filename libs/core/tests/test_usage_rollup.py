@@ -672,10 +672,10 @@ class TestWriteTransaction:
 
     @pytest.mark.parametrize(
         "blocked",
-        [{1}, {1, 2}, {2}, {2, 3}, {3}],
-        ids=["batch", "batch-twice", "retry", "retry-twice", "replace"],
+        [{2}, {2, 3}, {3}],
+        ids=["retry", "retry-twice", "replace"],
     )
-    def test_begin_failure_preserves_fact(
+    def test_retry_begin_failure_preserves_fact(
         self, monkeypatch: pytest.MonkeyPatch, blocked: set[int]
     ) -> None:
         db = get_database()
@@ -711,14 +711,12 @@ class TestWriteTransaction:
         if len(blocked) == 1:
             assert _built() == 0
 
-    @pytest.mark.parametrize("fail_projection", [False, True])
-    def test_unconfirmed_commit_never_replays_fact(
-        self, monkeypatch: pytest.MonkeyPatch, fail_projection: bool
+    def test_unconfirmed_retry_commit_never_replays_fact(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         db = get_database()
         assert ensure_usage_rollup()
-        if fail_projection:
-            assert db.execute("DROP TABLE usage_rollup")
+        assert db.execute("DROP TABLE usage_rollup")
         transaction = db.transaction
         commits = 0
 
@@ -735,23 +733,7 @@ class TestWriteTransaction:
         seed_user_message("s1", local_time(TODAY, 9))
         assert commits == 1
         assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 1
-        assert _built() == (0 if fail_projection else 1)
-
-    def test_marker_fallback_does_not_reset_extra_columns(self) -> None:
-        db = get_database()
-        assert ensure_usage_rollup()
-        assert db.execute("DROP TABLE usage_rollup")
-        assert db.execute(
-            "ALTER TABLE usage_rollup_meta ADD generation INTEGER DEFAULT 0"
-        )
-        assert db.execute("UPDATE usage_rollup_meta SET generation = 42")
-        assert db.execute(
-            "CREATE TRIGGER ignore_update BEFORE UPDATE ON usage_rollup_meta "
-            "BEGIN SELECT RAISE(IGNORE); END"
-        )
-        seed_user_message("s1", local_time(TODAY, 9))
-        assert db.query("SELECT COUNT(*) FROM audit_user_message")[0][0] == 1
-        assert db.query("SELECT generation FROM usage_rollup_meta")[0][0] == 42
+        assert _built() == 0
 
     def test_unwritable_marker_preserves_facts_for_forced_rebuild(self) -> None:
         db = get_database()

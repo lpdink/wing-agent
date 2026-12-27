@@ -5,8 +5,6 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,34 +29,19 @@ class AuditRow:
     rollup: tuple[str, tuple[Any, ...]] | None
 
 
-@contextmanager
-def _audit_transaction(db: Database) -> Generator[bool, None, None]:
-    """Retry BEGIN once before any statements, never replay an unconfirmed commit."""
-    with db.transaction() as txn:
-        if txn.live:
-            yield True
-            return
-    with db.transaction() as retry:
-        yield retry.live
-
-
 def write_batch(db: Database, rows: list[AuditRow]) -> None:
     """Commit facts and usage together. Isolate a bad row after a rollback."""
-    with _audit_transaction(db) as live:
-        if live:
-            for row in rows:
-                if not db.execute(row.sql, row.params):
-                    break
-                if row.rollup is not None and not db.execute(*row.rollup):
-                    break
-            else:
-                # 语句都成功后，COMMIT 结果未知也不能重放。只有明确的语句失败才拆批。
-                return
-    if not live:
-        # 两次 BEGIN 都失败，最后尝试自动提交，避免整批逐行等锁。
+    with db.transaction() as txn:
+        if not txn.live:
+            return
         for row in rows:
-            db.execute(row.sql, row.params, busy_timeout_ms=0)
-    elif len(rows) == 1:
+            if not db.execute(row.sql, row.params):
+                break
+            if row.rollup is not None and not db.execute(*row.rollup):
+                break
+    if txn.committed:
+        return
+    if len(rows) == 1:
         _retry_fact(db, rows[0])
     else:
         for row in rows:
@@ -73,22 +56,24 @@ def _retry_fact(db: Database, row: AuditRow) -> None:
     # 只改已建标记，缺行仍表示未建。失效和补写同事务，避免并发重建漏掉事实。
     for invalidate in (
         "UPDATE usage_rollup_meta SET built = 0 WHERE id = 1 AND built = 1",
-        # UPSERT 同样触发 UPDATE。替换依赖两列结构，扩列后让 SQLite 拒绝写入，防止重置新字段。
-        "INSERT OR REPLACE INTO usage_rollup_meta "
+        "INSERT OR REPLACE INTO usage_rollup_meta (id, built) "
         "SELECT id, 0 FROM usage_rollup_meta WHERE id = 1 AND built = 1",
     ):
-        with _audit_transaction(db) as live:
-            if not live:
+        # BEGIN 失败时尚未发出补写，再争取一次原子失效的机会。
+        for _ in range(2):
+            with db.transaction() as retry:
+                if not retry.live:
+                    continue
+                # 语句可能被触发器忽略，只有确认失效后才在本事务补写。
+                if db.execute(invalidate) and db.query(
+                    "SELECT 1 WHERE NOT EXISTS "
+                    "(SELECT 1 FROM usage_rollup_meta WHERE id = 1 AND built = 1)"
+                ):
+                    db.execute(row.sql, row.params)
+                    return
                 break
-            if not db.execute(invalidate):
-                continue
-            # 语句可能被触发器忽略，只有确认失效后才在本事务补写。
-            if db.query(
-                "SELECT 1 WHERE NOT EXISTS "
-                "(SELECT 1 FROM usage_rollup_meta WHERE id = 1 AND built = 1)"
-            ):
-                db.execute(row.sql, row.params)
-                return
+        else:
+            break
 
     # 元表缺失或无法失效，仍保留事实。到这里尚未发出补写，提交失败不会重放。
     db.execute(row.sql, row.params)
