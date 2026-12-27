@@ -245,6 +245,11 @@ async fn short_ascii_receipts_match_the_previous_layout() {
     let rows = [(short.as_str(), Changed), (limit.as_str(), Skipped)];
     for op in OPERATIONS {
         let text = receipt(op, &rows, false).await;
+        let short_only = receipt(op, &rows[..1], false).await;
+        assert_eq!(
+            short_only,
+            text.lines().take(3).collect::<Vec<_>>().join("\n") + "\n"
+        );
         assert_eq!(
             text,
             format!(
@@ -297,7 +302,14 @@ async fn receipts_keep_all_127_pairs_and_bound_padding_for_oversized_ids() {
     for op in OPERATIONS {
         let text = receipt(op, &rows, false).await;
         assert_text_rows(op, &text, &rows);
-        assert_eq!(text.lines().next().unwrap().find("RESULT"), Some(129));
-        assert_eq!(text.lines().nth(1).unwrap().len(), 168);
+        let mut lines = text.lines();
+        assert_eq!(lines.next().unwrap().find("RESULT"), Some(129));
+        assert_eq!(lines.next().unwrap().len(), 168);
+        for (line, &(sid, _)) in lines.zip(&rows) {
+            let suffix = line.strip_prefix(sid).unwrap();
+            let padding = suffix.len() - suffix.trim_start_matches(' ').len();
+            let expected = if sid == oversized { 1 } else { 129 - sid.len() };
+            assert_eq!(padding, expected, "{line}");
+        }
     }
 }
