@@ -49,13 +49,11 @@ impl AskAnchors {
         self.0.push((tool_call_id.to_string(), at));
     }
 
-    /// A cell was inserted at `at`: every recorded position at or after it moved
-    /// one to the right (so a second record with the same id lands just after the
-    /// first one's card).
-    fn shift(&mut self, at: usize) {
+    /// Shift positions at or after `at` by the number of cells inserted there.
+    fn shift(&mut self, at: usize, count: usize) {
         for (_, position) in &mut self.0 {
             if *position >= at {
-                *position += 1;
+                *position += count;
             }
         }
     }
@@ -97,10 +95,14 @@ pub fn replay_events(
     anchors: &mut AskAnchors,
 ) -> Vec<AskPanel> {
     let mut asks: Vec<AskPanel> = Vec::new();
-    for ev_val in events {
-        // Decoded through the shared WingEvent mirror — the event types the
-        // frontend does not know fall back to `Unknown` via `#[serde(other)]`.
-        let ev = match WingEvent::deserialize(ev_val) {
+    let mut events = events.iter();
+    // A diff run may read its boundary ahead. Process it in sequence without decoding it again.
+    let mut boundary = None;
+    while let Some((ev_val, decoded)) = boundary.take().or_else(|| {
+        let value = events.next()?;
+        Some((value, WingEvent::deserialize(value)))
+    }) {
+        let ev = match decoded {
             Ok(e) => e,
             Err(e) => {
                 let event_type = ev_val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -124,10 +126,41 @@ pub fn replay_events(
                 ..
             } => {
                 let diff = DiffView::new(path, old_text, new_text, old_start_line, new_start_line);
-                match chat.insert_after_tool_call(&tool_call_id, ChatCell::Diff(diff)) {
-                    // Unknown anchor — same fallback as the live DiffContent handler.
-                    Err(cell) => chat.push(*cell),
-                    Ok(at) => anchors.shift(at),
+                let mut siblings = Vec::new();
+                for value in events.by_ref() {
+                    match WingEvent::deserialize(value) {
+                        Ok(WingEvent::DiffContent {
+                            path,
+                            old_text,
+                            new_text,
+                            old_start_line,
+                            new_start_line,
+                            tool_call_id: id,
+                            ..
+                        }) if id == tool_call_id => siblings.push(DiffView::new(
+                            path,
+                            old_text,
+                            new_text,
+                            old_start_line,
+                            new_start_line,
+                        )),
+                        event => {
+                            boundary = Some((value, event));
+                            break;
+                        }
+                    }
+                }
+                if !siblings.is_empty() {
+                    let count = 1 + siblings.len();
+                    if let Some(at) = chat.insert_replayed_diffs(&tool_call_id, diff, siblings) {
+                        anchors.shift(at, count);
+                    }
+                } else {
+                    match chat.insert_after_tool_call(&tool_call_id, ChatCell::Diff(diff)) {
+                        // Unknown anchor — same fallback as the live DiffContent handler.
+                        Err(cell) => chat.push(*cell),
+                        Ok(at) => anchors.shift(at, 1),
+                    }
                 }
             }
             WingEvent::Ask {
@@ -150,7 +183,7 @@ pub fn replay_events(
                 let panel = AskPanel::new(tool_call_id, questions);
                 let at = anchors.position(&panel.tool_call_id);
                 let index = chat.place_ask(panel.clone(), at);
-                anchors.shift(index);
+                anchors.shift(index, 1);
                 asks.push(panel);
             }
             WingEvent::AskSettled {
@@ -176,7 +209,7 @@ pub fn replay_events(
                 if let Some(index) =
                     chat.settle_ask(&tool_call_id, &questions, state, answer.as_deref(), at)
                 {
-                    anchors.shift(index);
+                    anchors.shift(index, 1);
                 }
             }
             // No renderer for this type → skip (forward tolerant).
@@ -312,7 +345,7 @@ pub fn replay_messages(
                     && let Some(todo) = TodoMessage::from_tool_args(&block.tool_args)
                     && let Ok(at) = chat.insert_after_tool_call(&tool_call_id, ChatCell::Todo(todo))
                 {
-                    anchors.shift(at);
+                    anchors.shift(at, 1);
                 }
             }
             _ => {
@@ -324,6 +357,8 @@ pub fn replay_messages(
 
 #[cfg(test)]
 mod tests {
+    mod diff_batches;
+
     use super::*;
     use serde_json::json;
 
