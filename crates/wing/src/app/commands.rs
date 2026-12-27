@@ -962,13 +962,23 @@ fn new_draft(app: &mut App, _text: &str) -> bool {
 fn copy_assistant_message(app: &mut App, text: &str) -> bool {
     use std::time::Duration;
 
-    let index = text
+    let argument = text
         .strip_prefix("/copy ")
-        .and_then(|s| s.trim().parse::<usize>().ok());
+        .map(str::trim)
+        .filter(|argument| !argument.is_empty());
 
-    let content = match index {
-        Some(n) => app.chat.nth_assistant_text(n).map(String::from),
-        None => app.chat.last_assistant_text().map(String::from),
+    let content = match argument {
+        Some(argument) => {
+            let Ok(number) = argument.parse::<usize>() else {
+                app.show_toast(Toast::warning(
+                    "Invalid number. Use /copy [N], N >= 1",
+                    Duration::from_secs(3),
+                ));
+                return true;
+            };
+            app.chat.nth_assistant_text(number)
+        }
+        None => app.chat.last_assistant_text(),
     };
 
     let Some(content) = content else {
@@ -979,7 +989,7 @@ fn copy_assistant_message(app: &mut App, text: &str) -> bool {
         return true;
     };
 
-    app.push_intent(AppIntent::CopyToClipboard(content));
+    app.push_intent(AppIntent::CopyToClipboard(content.to_owned()));
     true
 }
 
