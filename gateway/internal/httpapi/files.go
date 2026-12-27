@@ -96,6 +96,9 @@ func (s *Server) upload(kind UploadKind) http.HandlerFunc {
 			WriteError(w, err)
 			return
 		}
+		if observe := s.options.OnMediaUpload; observe != nil {
+			observe(int64(len(data)))
+		}
 		WriteJSON(w, 200, struct {
 			OK
 			Media MediaRef `json:"media"`

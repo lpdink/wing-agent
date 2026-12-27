@@ -117,11 +117,11 @@ func (s *Service) Archive(ctx context.Context, id string, archived bool) (Archiv
 	} else {
 		result, err = s.restoreReserved(id, reservation.target)
 	}
-	s.notifyArchive(result)
+	s.notifyArchive(result, false)
 	return result, err
 }
 
-func (s *Service) notifyArchive(result ArchiveResult) {
+func (s *Service) notifyArchive(result ArchiveResult, automatic bool) {
 	if result.evicted {
 		s.notifyEvict(result.changedID, "archived")
 	}
@@ -132,7 +132,7 @@ func (s *Service) notifyArchive(result ArchiveResult) {
 		return
 	}
 	if result.Archived && s.options.OnArchive != nil {
-		s.options.OnArchive(result.changedID)
+		s.options.OnArchive(result.changedID, automatic)
 	}
 	if s.options.OnArchiveChanged != nil {
 		s.options.OnArchiveChanged()
@@ -332,7 +332,7 @@ func (s *Service) archiveIdleOne(ctx context.Context, id string, cutoff time.Tim
 	if err == nil && archiveEligible(target.id, value(meta), cutoff) {
 		result, err = s.archiveReserved(ctx, target, true)
 	}
-	s.notifyArchive(result)
+	s.notifyArchive(result, true)
 	return result.Changed, err
 }
 

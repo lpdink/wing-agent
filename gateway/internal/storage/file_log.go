@@ -14,14 +14,34 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 )
 
+// ObserveAppend installs the history observer before the store is shared.
+func (s *FileStore) ObserveAppend(observe func(elapsed time.Duration, bytes int64)) {
+	s.onAppend = observe
+}
+
+// Count only the new JSONL payload. Publication can follow the physical write
+// later, for example when confirming a binding or publishing a staged fork.
+type historyBatch struct {
+	elapsed time.Duration
+	bytes   int64
+}
+
+func (s *FileStore) recordAppend(batch historyBatch) {
+	if batch.bytes > 0 && s.onAppend != nil {
+		s.onAppend(batch.elapsed, batch.bytes)
+	}
+}
+
 type fileLog struct {
-	store      *FileStore
-	id         string
-	generation uint64
-	mu         sync.Mutex // guards the handle’s canonical ID and seal
-	sealed     bool
+	store          *FileStore
+	id             string
+	generation     uint64
+	mu             sync.Mutex // guards the handle’s canonical ID and seal
+	sealed         bool
+	pendingBinding historyBatch
 }
 
 func (l *fileLog) Seal() {
@@ -185,10 +205,18 @@ func scanHistoryLines(file io.Reader, remaining *int64, yield func(json.RawMessa
 	}
 }
 
-func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
+func (l *fileLog) AppendBatch(records []json.RawMessage) (result WriteResult, err error) {
 	if len(records) == 0 {
 		return Committed, nil
 	}
+	started := time.Now()
+	var batch historyBatch
+	defer func() {
+		if result == Committed {
+			batch.elapsed = time.Since(started)
+			l.store.recordAppend(batch)
+		}
+	}()
 	prepared, err := prepareRecords(records)
 	if err != nil {
 		return NotCommitted, err
@@ -216,7 +244,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		return Indeterminate, err
 	}
 	if recovering && previous == noPreviousHistory {
-		return s.appendFirstHistory(id, dir, path, prepared, true)
+		return s.appendFirstHistory(id, dir, path, prepared, true, &batch)
 	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -231,7 +259,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		}
 		file, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|syscall.O_NONBLOCK, 0)
 		if errors.Is(err, fs.ErrNotExist) {
-			return s.appendFirstHistory(id, dir, path, prepared, false)
+			return s.appendFirstHistory(id, dir, path, prepared, false, &batch)
 		}
 		if err != nil {
 			return NotCommitted, err
@@ -264,7 +292,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		}
 		s.appendPublish.Delete(id)
 	}
-	writeErr := s.writeBatch(file, start, prepared)
+	writeErr := s.writeBatch(file, start, prepared, &batch)
 	if writeErr == nil {
 		writeErr = s.syncAppendHistory(file)
 	}
@@ -278,7 +306,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	return s.confirmAppend(id, dir, start)
 }
 
-func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawMessage, recovering bool) (WriteResult, error) {
+func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawMessage, recovering bool, batch *historyBatch) (WriteResult, error) {
 	// The file is staged and synced before its first rename. The intent
 	// also covers a crash after that rename but before its confirmation.
 	const previous = noPreviousHistory
@@ -301,7 +329,7 @@ func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawM
 		}
 		s.appendPublish.Delete(id)
 	}
-	err := publishFile(path, func(file *os.File) error { return s.writeBatch(file, 0, records) }, s.syncHistory)
+	err := publishFile(path, func(file *os.File) error { return s.writeBatch(file, 0, records, batch) }, s.syncHistory)
 	if err != nil {
 		s.cleanAppendIntent(id, dir)
 		return NotCommitted, err
@@ -313,7 +341,7 @@ func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawM
 	return s.confirmAppend(id, dir, previous)
 }
 
-func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessage) error {
+func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessage, batch *historyBatch) error {
 	// A previous process may have stopped before writing the final delimiter.
 	if start > 0 {
 		var last [1]byte
@@ -321,22 +349,29 @@ func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessa
 			return err
 		}
 		if last[0] != '\n' {
-			if _, err := file.WriteString("\n"); err != nil {
+			n, err := file.WriteString("\n")
+			batch.bytes += int64(n)
+			if err != nil {
 				return err
 			}
 		}
 	}
-	return s.writeHistoryRecords(context.Background(), file, lines)
+	return s.writeHistoryRecords(context.Background(), file, lines, batch)
 }
 
-func (s *FileStore) writeHistoryRecords(ctx context.Context, file *os.File, lines []json.RawMessage) error {
+func (s *FileStore) writeHistoryRecords(ctx context.Context, file *os.File, lines []json.RawMessage, batch *historyBatch) error {
 	for _, line := range lines {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := s.writeHistory(file, append(line, '\n')); err != nil {
+		n, err := s.writeHistory(file, append(line, '\n'))
+		if err != nil {
 			return err
 		}
+		if n != len(line)+1 {
+			return io.ErrShortWrite
+		}
+		batch.bytes += int64(n)
 	}
 	return ctx.Err()
 }

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 )
 
 const forkStagePrefix = ".wing-fork-"
@@ -45,21 +46,22 @@ func (s *FileStore) StageFork(ctx context.Context, content ForkContent) (ForkSta
 		return nil, err
 	}
 	stage := &fileForkStage{store: s, dir: dir}
-	if err := s.writeFork(ctx, dir, content); err != nil {
+	if err := s.writeFork(ctx, dir, content, &stage.history); err != nil {
 		stage.Discard()
 		return nil, err
 	}
 	return stage, nil
 }
 
-func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkContent) error {
+func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkContent, batch *historyBatch) error {
+	started := time.Now()
 	lines, err := prepareRecordsContext(ctx, content.Records)
 	if err != nil {
 		return err
 	}
 	if len(lines) != 0 {
 		err = publishFile(pathIn(dir, historyFile), func(file *os.File) error {
-			return s.writeHistoryRecords(ctx, file, lines)
+			return s.writeHistoryRecords(ctx, file, lines, batch)
 		}, func(file *os.File) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -72,6 +74,7 @@ func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkConte
 		if err != nil {
 			return fmt.Errorf("stage fork history: %w", err)
 		}
+		batch.elapsed = time.Since(started)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -129,8 +132,9 @@ func (s *FileStore) removeAbandonedForks() {
 }
 
 type fileForkStage struct {
-	store *FileStore
-	dir   string
+	history historyBatch
+	store   *FileStore
+	dir     string
 }
 
 func (stage *fileForkStage) Publish(ctx context.Context, id string) (MessageLog, error) {
@@ -141,6 +145,11 @@ func (stage *fileForkStage) Publish(ctx context.Context, id string) (MessageLog,
 		return nil, fs.ErrClosed
 	}
 	s := stage.store
+	defer func() {
+		if stage.dir == "" {
+			s.recordAppend(stage.history)
+		}
+	}()
 	s.layout.Lock()
 	defer s.layout.Unlock()
 	archived, err := s.resolveArchived(id)

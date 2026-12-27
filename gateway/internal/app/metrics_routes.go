@@ -56,6 +56,10 @@ func (a *App) newMetrics(started time.Time, commit string, store *storage.FileSt
 		m.registry.RecordError("db", "degraded")
 	}
 	if store != nil {
+		store.ObserveAppend(func(elapsed time.Duration, bytes int64) {
+			m.registry.Observe(metrics.StoreAppend, elapsed.Seconds())
+			m.registry.Add(metrics.StoreWrittenBytes, bytes)
+		})
 		store.ObserveArchiveCorruption(func() { m.registry.RecordError("store", "archive_corrupt") })
 	}
 	return m
@@ -205,6 +209,15 @@ func (m *gatewayMetrics) attachWebSockets(read func() (httpapi.WebSocketStats, i
 		defer remote.mu.Unlock()
 		return len(remote.hosts)
 	}
+}
+
+func (m *gatewayMetrics) onWebSocketDelivery(elapsed time.Duration) {
+	m.registry.Observe(metrics.WSDelivery, elapsed.Seconds())
+}
+
+func (m *gatewayMetrics) onMediaUpload(bytes int64) {
+	m.registry.Add(metrics.MediaUploads, 1)
+	m.registry.Add(metrics.MediaUploadBytes, bytes)
 }
 
 func (m *gatewayMetrics) onWebSocketError(kind string) { m.registry.RecordError("ws", kind) }

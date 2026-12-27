@@ -67,7 +67,18 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return expanded, nil
 		},
 		OnChange: deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
-		OnArchive: func(id string) { ledger.Clear(ctx, id) },
+		OnArchive: func(id string, automatic bool) {
+			trigger := "manual"
+			if automatic {
+				trigger = "auto"
+			}
+			deps.Metrics.registry.Add(metrics.SessionsArchived, 1, trigger)
+			ledger.Clear(ctx, id)
+		},
+		OnHydrate: func(elapsed time.Duration) {
+			deps.Metrics.registry.Observe(metrics.SessionHydration, elapsed.Seconds())
+			deps.Metrics.registry.Add(metrics.SessionHydrations, 1)
+		},
 		Summarize: func(ctx context.Context, request session.CompactRequest) (session.Summary, error) {
 			return deps.Metrics.summarize(ctx, runner, request, deps.turnBinding(request.SessionID, request.Execution))
 		},

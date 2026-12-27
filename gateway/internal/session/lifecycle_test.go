@@ -533,7 +533,7 @@ func TestArchiveCallbacksResolveCanonicalAliasAndCannotBeOvertakenByRestore(t *t
 	config := serviceConfig(t)
 	service = NewService(ctx, Options{
 		File: file, Config: func() *settings.Config { return config },
-		OnArchive: func(canonical string) {
+		OnArchive: func(canonical string, _ bool) {
 			if canonical != id {
 				t.Errorf("callback key = %q, want %q", canonical, id)
 			}

@@ -98,7 +98,7 @@ func TestWakeArchiveCancelsPersistedTriggers(t *testing.T) {
 
 	notified := make(chan string, 1)
 	sessions, wakes := newWakeSessionService(t.Context(), Dependencies{DB: db, Storage: files}, session.Options{
-		File: files, OnArchive: func(id string) { notified <- id },
+		File: files, OnArchive: func(id string, _ bool) { notified <- id },
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

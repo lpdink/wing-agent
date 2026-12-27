@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"syscall"
+	"time"
 )
 
 const (
@@ -76,7 +77,14 @@ func readBindingState(lstat func(string) (fs.FileInfo, error), open func(string,
 // CommitBinding installs metadata and its history records together. The rename
 // consumes the stage, and a directory sync confirms that publication even
 // when the new metadata equals the old metadata byte for byte.
-func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (WriteResult, error) {
+func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (result WriteResult, err error) {
+	started := time.Now()
+	var batch historyBatch
+	defer func() {
+		if result == Committed {
+			l.store.recordAppend(batch)
+		}
+	}()
 	data, err := encodeMetadata(meta)
 	if err != nil {
 		return NotCommitted, err
@@ -93,10 +101,15 @@ func (l *fileLog) CommitBinding(meta Metadata, records []json.RawMessage) (Write
 	}
 	defer unlock()
 	l.id = id
-	return l.commitBinding(id, data, prepared)
+	result, err = l.commitBinding(id, data, prepared, &batch)
+	batch.elapsed = time.Since(started)
+	if errors.Is(err, ErrBindingUnconfirmed) {
+		l.pendingBinding = batch
+	}
+	return result, err
 }
 
-func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessage) (WriteResult, error) {
+func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessage, batch *historyBatch) (WriteResult, error) {
 	s := l.store
 	dir := pathIn(s.root, id)
 	if err := s.settleBinding(id, dir); err != nil {
@@ -165,7 +178,7 @@ func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessag
 	if err := s.syncBindingDir(dir); err != nil {
 		return NotCommitted, err
 	}
-	if err := s.appendBindingHistory(dir, previous, records); err != nil {
+	if err := s.appendBindingHistory(dir, previous, records, batch); err != nil {
 		return s.abortBinding(id, dir, err)
 	}
 	if err := os.Rename(stage, metaPath); err != nil {
@@ -182,6 +195,8 @@ func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessag
 // ConfirmBinding retries the rename's directory sync for the log that owns the
 // publication. The owner can then apply the original history plan once.
 func (l *fileLog) ConfirmBinding() error {
+	var confirmed historyBatch
+	defer func() { l.store.recordAppend(confirmed) }()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	id, unlock, err := l.lockWrite(false)
@@ -202,6 +217,7 @@ func (l *fileLog) ConfirmBinding() error {
 	if err := s.syncBindingPublication(dir); err != nil {
 		return err
 	}
+	confirmed, l.pendingBinding = l.pendingBinding, historyBatch{}
 	s.bindingPublish.Delete(id)
 	s.cleanPublishedBinding(id, dir)
 	return nil
@@ -238,7 +254,7 @@ func (s *FileStore) confirmBindingRead(id, dir string, state *bindingState) erro
 	return nil
 }
 
-func (s *FileStore) appendBindingHistory(dir string, previous int64, records []json.RawMessage) (err error) {
+func (s *FileStore) appendBindingHistory(dir string, previous int64, records []json.RawMessage, batch *historyBatch) (err error) {
 	flags := os.O_RDWR | os.O_APPEND
 	if previous == noPreviousHistory {
 		flags |= os.O_CREATE | os.O_EXCL
@@ -248,7 +264,7 @@ func (s *FileStore) appendBindingHistory(dir string, previous int64, records []j
 		return err
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
-	if err := s.writeBatch(file, max(0, previous), records); err != nil {
+	if err := s.writeBatch(file, max(0, previous), records, batch); err != nil {
 		return err
 	}
 	if err := s.syncHistory(file); err != nil {

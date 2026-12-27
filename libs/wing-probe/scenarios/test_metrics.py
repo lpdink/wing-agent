@@ -8,7 +8,8 @@ import json
 import pytest
 from _log_helpers import wait_for_log
 import yaml
-from _metrics_helpers import scrape_metrics as _scrape
+from _metrics_helpers import delta, scrape_metrics as _scrape
+from _probe_media_images import png
 from _session_helpers import evict_and_wait_inactive
 from websockets.asyncio.client import connect
 
@@ -384,3 +385,79 @@ async def test_invalid_websocket_frames_count_without_poisoning_the_connection(
     assert scraped.value("wing_errors_total", component="ws", kind="invalid_frame") == 2
     [request] = probe.requests.by_model(MODEL)
     assert request.context().texts("user") == ["valid input"]
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_history_bytes_and_fork_batch(probe: Probe) -> None:
+    probe.register(MODEL, Turn.of(text="你好"), Turn.of(text="second"))
+    http = probe.driver_required.http
+    session = await probe.session(model=MODEL)
+    path = session.session_dir / "history.jsonl"
+    size = path.stat().st_size if path.exists() else 0
+    before = await _scrape(http)
+    for content in ("第一轮", "next"):
+        await session.chat(content)
+        await session.watch.expect("done")
+    written = await _scrape(http)
+    assert (
+        delta(before, written, "wing_store_written_bytes_total")
+        == path.stat().st_size - size
+        > 0
+    )
+    assert delta(before, written, "wing_store_append_seconds_count") > 0
+    assert delta(before, written, "wing_store_append_seconds_sum") > 0
+
+    child = await session.fork(probe.history(session).messages()[2]["uuid"])
+    history = (child.session_dir / "history.jsonl").read_bytes()
+    assert len(history.splitlines()) > 1
+    forked = await _scrape(http)
+    assert delta(written, forked, "wing_store_append_seconds_count") == 1
+    assert delta(written, forked, "wing_store_written_bytes_total") == len(history)
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_only_cold_registration_counts_as_hydration(probe: Probe) -> None:
+    http = probe.driver_required.http
+    before = await _scrape(http)
+    probe.register(MODEL, Turn.of(text="saved"))
+    session = await probe.session(model=MODEL)
+    await session.chat("before eviction")
+    await session.watch.expect("done")
+    await evict_and_wait_inactive(probe, session.session_id)
+    with pytest.raises(DriverHttpError) as missing:
+        await http.request(
+            "POST", "/api/session/resume", body={"session_id": "missing"}
+        )
+    assert missing.value.status == 404
+    for _ in range(2):
+        await http.request(
+            "POST", "/api/session/resume", body={"session_id": session.session_id}
+        )
+    after = await _scrape(http)
+    assert delta(before, after, "wing_session_hydrations_total") == 1
+    assert delta(before, after, "wing_session_hydration_seconds_count") == 1
+    assert delta(before, after, "wing_session_hydration_seconds_sum") > 0
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_only_accepted_media_bodies_count(probe: Probe) -> None:
+    http = probe.driver_required.http
+    session = await probe.session(model=MODEL)
+    sid = session.session_id
+    data = png()
+    before = await _scrape(http)
+    first = await http.upload_media(sid, data)
+    second = await http.upload_media(sid, data, name="again.png")
+    assert first["media"]["id"] == second["media"]["id"]
+    with pytest.raises(DriverHttpError) as invalid:
+        await http.upload_media(sid, b"not a picture")
+    assert invalid.value.status == 400
+    await http.request(
+        "POST",
+        "/api/session/files",
+        params={"session_id": sid, "name": "file.png"},
+        content=data,
+    )
+    after = await _scrape(http)
+    assert delta(before, after, "wing_media_uploads_total") == 2
+    assert delta(before, after, "wing_media_upload_bytes_total") == 2 * len(data)

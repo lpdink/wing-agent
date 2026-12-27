@@ -108,7 +108,9 @@ func (c *gatedConn) SetWriteDeadline(deadline time.Time) error {
 
 func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 	p := testRemote{attached: make(chan *Client, 2), detached: make(chan *Client, 2)}
-	s, server, gate := gatedServer(t, Options{RemoteTools: p, Sessions: wireSessions{}})
+	var deliveries atomic.Int64
+	s, server, gate := gatedServer(t, Options{RemoteTools: p, Sessions: wireSessions{},
+		OnWebSocketDelivery: func(time.Duration) { deliveries.Add(1) }})
 	address := server.URL + "/ws?client_id=reused"
 	old := dial(t, address, nil)
 	var hello ConnectResponse
@@ -171,6 +173,9 @@ func TestSlowConsumerDetachesBeforeSocketDrains(t *testing.T) {
 	}
 	if stats := s.WebSocketStats(); stats.RecycledBacklog != 1 || stats.RecycledWriteTimeout != 0 || stats.RecycledSendFailed != 0 {
 		t.Fatalf("incorrect recycle accounting: %+v", stats)
+	}
+	if deliveries.Load() != 1 {
+		t.Fatalf("expected only the in-flight event, got %d deliveries", deliveries.Load())
 	}
 	if s.Client("reused") != replacement || c == replacement {
 		t.Fatal("old connection cleanup removed its replacement")
@@ -341,5 +346,42 @@ func TestBlockedToolRPCUsesCallDeadline(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("RPC budget expired while the writer still owned the blocked socket")
+	}
+}
+
+func TestEventDeliveryIncludesQueueWaitAndExcludesRPC(t *testing.T) {
+	delivered := make(chan time.Duration, 8)
+	s, server, gate := gatedServer(t, Options{OnWebSocketDelivery: func(d time.Duration) { delivered <- d }})
+	ws := dial(t, server.URL+"/ws?client_id=watch", nil)
+	var hello ConnectResponse
+	readWS(t, ws, &hello)
+	c := s.Client(hello.ClientID)
+	gate.armed.Store(true)
+	event := Event{"notice", map[string]string{"type": "notice"}}
+	if !c.Enqueue(event) {
+		t.Fatal("first enqueue failed")
+	}
+	gate.waitStart(t)
+	if !c.Enqueue(event, event) {
+		t.Fatal("batch enqueue failed")
+	}
+	const held = 10 * time.Millisecond
+	time.Sleep(held)
+	if len(delivered) != 0 {
+		t.Fatal("observed a blocked write")
+	}
+	gate.unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.SendToolCall(ctx, ToolCallRequest{CallID: "rpc"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered) != 3 {
+		t.Fatalf("observed %d events", len(delivered))
+	}
+	for range 3 {
+		if elapsed := <-delivered; elapsed < held {
+			t.Errorf("delivery omitted queue wait: %v", elapsed)
+		}
 	}
 }

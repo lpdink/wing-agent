@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"testing"
@@ -211,6 +212,7 @@ func TestPartialSecondRecordRollsBackEntireBatch(t *testing.T) {
 	writer, err := store.OpenLog("write-fault")
 	must(t, err)
 	appendRecord(t, writer, `{"confirmed":true}`)
+	store.ObserveAppend(func(time.Duration, int64) { t.Error("counted a rolled back batch") })
 	writes := 0
 	fault := errors.New("disk filled")
 	store.writeHistory = func(file *os.File, buffer []byte) (int, error) {
@@ -232,4 +234,33 @@ func TestPartialSecondRecordRollsBackEntireBatch(t *testing.T) {
 	if records := readRecords(t, reader); len(records) != 1 || records[0] != `{"confirmed":true}` {
 		t.Fatalf("reopened history retains failed batch: %v", records)
 	}
+}
+
+func TestAppendObservesOnlyCommittedJSONLBytes(t *testing.T) {
+	store := openFileStore(t)
+	writeAt(t, pathIn(pathIn(store.root, "session"), historyFile), []byte(oldRecord))
+	writer, err := store.OpenLog("session")
+	must(t, err)
+	var batches []int64
+	store.ObserveAppend(func(elapsed time.Duration, n int64) {
+		if elapsed <= 0 {
+			t.Errorf("elapsed = %v", elapsed)
+		}
+		batches = append(batches, n)
+	})
+	_, err = writer.AppendBatch(nil)
+	must(t, err)
+	records := []json.RawMessage{json.RawMessage(`{ "text": "中文" }`), json.RawMessage(`{}`)}
+	store.writeHistory = func(file *os.File, line []byte) (int, error) { return file.Write(line[:1]) }
+	if result, err := writer.AppendBatch(records); result != NotCommitted || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: %v, %v", result, err)
+	}
+	store.writeHistory = (*os.File).Write
+	_, err = writer.AppendBatch(records)
+	must(t, err)
+	const payload = "\n{\"text\":\"中文\"}\n{}\n"
+	if len(batches) != 1 || batches[0] != int64(len(payload)) {
+		t.Fatalf("batch sizes = %v", batches)
+	}
+	assertHistoryBytes(t, pathIn(pathIn(store.root, "session"), historyFile), []byte(oldRecord+payload))
 }

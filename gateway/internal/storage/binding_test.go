@@ -270,6 +270,8 @@ func TestFileBindingPublicationSync(t *testing.T) {
 			log, err := store.OpenLog(bindingTestID)
 			must(t, err)
 			appendRecord(t, log, oldRecord)
+			var batches []int64
+			store.ObserveAppend(func(_ time.Duration, n int64) { batches = append(batches, n) })
 			dir := filepath.Join(store.root, bindingTestID)
 			syncFault := errors.New("directory sync failed after rename")
 			attempts := 0
@@ -318,6 +320,9 @@ func TestFileBindingPublicationSync(t *testing.T) {
 				if state == nil || state.staged {
 					t.Fatalf("retry cleared unconfirmed intent: %+v", state)
 				}
+				if len(batches) != 0 {
+					t.Fatalf("counted unconfirmed binding: %v", batches)
+				}
 				must(t, confirmer.ConfirmBinding())
 			} else {
 				if outcome != Committed || err != nil || attempts != tc.syncFailures+1 {
@@ -326,6 +331,9 @@ func TestFileBindingPublicationSync(t *testing.T) {
 				if (state != nil) != tc.cleanupFailed {
 					t.Fatalf("unexpected intent after confirmed rename: %+v", state)
 				}
+			}
+			if !slices.Equal(batches, []int64{int64(len(newRecord) + 1)}) {
+				t.Fatalf("binding bytes: %v", batches)
 			}
 			requireBinding(t, store, log, []string{"Read", "Write"}, oldRecord, newRecord)
 			log.Seal()

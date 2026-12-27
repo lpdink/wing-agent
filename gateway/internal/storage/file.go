@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // FileStore coordinates writes and snapshot creation within a single gateway.
@@ -40,6 +41,7 @@ type FileStore struct {
 	unlinkHistory       func(string) error
 	writeArchiveIndex   func(string, []byte) error
 	onArchiveCorrupt    func()
+	onAppend            func(time.Duration, int64)
 }
 
 type fileSessionLock struct {

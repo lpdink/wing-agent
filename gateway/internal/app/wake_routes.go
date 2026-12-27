@@ -38,10 +38,10 @@ func newWakeSessionService(ctx context.Context, deps Dependencies, options sessi
 			onEvent(event)
 		}
 	}
-	options.OnArchive = func(id string) {
+	options.OnArchive = func(id string, automatic bool) {
 		wakes.CancelForSession(ctx, id)
 		if onArchive != nil {
-			onArchive(id)
+			onArchive(id, automatic)
 		}
 	}
 	ports.service = session.NewService(ctx, options)
