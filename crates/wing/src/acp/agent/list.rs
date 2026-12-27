@@ -43,13 +43,19 @@ impl SessionLists {
         raw_cursor: &str,
         cwd: Option<&Path>,
     ) -> Result<ListSessionsResponse, Error> {
-        let (id, page) = parse_cursor(raw_cursor).ok_or_else(invalid_cursor)?;
+        let (id, page) = parse_cursor(raw_cursor).ok_or_else(|| {
+            tracing::debug!("acp: malformed session list cursor");
+            invalid_cursor()
+        })?;
         let page = self
             .0
             .lock()
             .expect("session list state")
-            .page(id, page, cwd)
-            .ok_or_else(invalid_cursor)?;
+            .page(id, page, cwd);
+        let page = page.ok_or_else(|| {
+            tracing::debug!("acp: session list cursor does not match a retained page or cwd");
+            invalid_cursor()
+        })?;
         let entries = page.tail[page.range].to_vec();
         Ok(ListSessionsResponse::new(entries).next_cursor(page.next_cursor))
     }
@@ -193,6 +199,7 @@ fn invalid_cursor() -> Error {
 }
 
 fn too_large() -> Error {
+    tracing::debug!("acp: session list snapshot exceeds retention budget");
     Error::new(
         ErrorCode::InternalError.into(),
         "Session list is too large to paginate. List sessions again with a narrower cwd.",
