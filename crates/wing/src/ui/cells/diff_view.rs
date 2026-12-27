@@ -29,6 +29,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
+use ratatui::buffer::CellWidth;
 use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::text::Line;
@@ -36,12 +37,11 @@ use ratatui::text::Span;
 use similar::ChangeTag;
 use similar::InlineChange;
 use similar::TextDiff;
-use unicode_width::UnicodeWidthStr;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::config::ThemePalette;
 use crate::render::diff_highlight::DiffHighlighters;
 use crate::render::diff_highlight::DiffSide;
-use crate::render::table::split_str_by_width;
 
 /// Width of the row prefix after the line numbers: `" │ "` + marker + space.
 const ROW_SUFFIX_WIDTH: usize = 5;
@@ -238,7 +238,10 @@ impl DiffView {
                     .lines()
                     .enumerate()
                     .map(|(i, line)| {
-                        let runs = split_runs(hl.line(DiffSide::Insert, line), &[], line);
+                        let runs = align_runs(
+                            split_runs(hl.line(DiffSide::Insert, line), &[], line),
+                            line,
+                        );
                         Row {
                             kind: DiffSide::Insert,
                             old_no: None,
@@ -287,7 +290,8 @@ impl DiffView {
                     };
 
                     let (text, emphasis) = inline_text(&change);
-                    let runs = split_runs(hl.line(kind, &text), &emphasis, &text);
+                    let runs =
+                        align_runs(split_runs(hl.line(kind, &text), &emphasis, &text), &text);
                     block.push(Row {
                         kind,
                         old_no,
@@ -458,17 +462,23 @@ fn push_chrome_line(
     style: Style,
     width: usize,
 ) {
-    let indent = UnicodeWidthStr::width(prefix);
-    let flat = format!("{prefix}{body}");
-    if width < 2 * indent || UnicodeWidthStr::width(flat.as_str()) <= width {
-        lines.push(Line::from(Span::styled(flat, style)));
+    let indent = text_width(prefix);
+    if width < 2 * indent || indent + text_width(body) <= width {
+        lines.push(chrome_line(prefix, body, style));
         return;
     }
     let pad = " ".repeat(indent);
-    for (i, row) in wrap_plain(body, width - indent).into_iter().enumerate() {
+    for (i, range) in wrap_ranges(body, width - indent).into_iter().enumerate() {
         let head = if i == 0 { prefix } else { &pad };
-        lines.push(Line::from(Span::styled(format!("{head}{row}"), style)));
+        lines.push(chrome_line(head, &body[range], style));
     }
+}
+
+fn chrome_line(prefix: &str, body: &str, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(prefix.to_owned(), style),
+        Span::styled(body.to_owned(), style),
+    ])
 }
 
 /// Split a row's runs into segments of at most `limit` display columns each.
@@ -533,87 +543,46 @@ fn slice_runs(
     runs
 }
 
-/// The rows of `text` wrapped to `limit` display columns (at least one row,
-/// empty only for empty input).
-fn wrap_plain(text: &str, limit: usize) -> Vec<&str> {
-    wrap_ranges(text, limit)
-        .into_iter()
-        .map(|range| &text[range])
-        .collect()
-}
-
-/// Byte ranges of the rows of `text` wrapped to `limit` display columns.
-///
-/// Breaks land on the last space that fits (word wrap) with a column-exact
-/// cut as the fallback; the spaces at a break and a whitespace tail are
-/// dropped (the callers re-add their indent).
-///
-/// The remaining width is measured once and then decremented by each emitted
-/// row (and the spaces dropped at its break), so the loop's "does the rest
-/// fit" test is O(1) instead of a fresh scan of the tail per row: wrapping a
-/// long row — a minified line — stays linear in the row length. `str::width`
-/// sums per piece, so a context-sensitive selector (VS16 / ZWJ) straddling a
-/// cut can shift that total by a column or two; the stop is guarded by an
-/// authoritative re-measure of the rest (short whenever it runs), so a drift
-/// can only cost a cut that the whole-row measure would not have made.
+/// Wrap at the last fitting space after content, or at the last fitting grapheme.
+/// Boundary spaces and trailing whitespace are omitted as whole graphemes.
 fn wrap_ranges(text: &str, limit: usize) -> Vec<Range<usize>> {
     let mut rows = Vec::new();
-    let mut start = 0usize;
-    let mut remaining = UnicodeWidthStr::width(text);
-    while start < text.len() {
-        let rest = &text[start..];
-        if remaining <= limit && UnicodeWidthStr::width(rest) <= limit {
-            // A whitespace tail is a wrap artefact, not content: dropping it
-            // keeps trailing spaces from costing a blank visual row.
-            let end = start + rest.trim_end().len();
-            if end > start || rows.is_empty() {
-                rows.push(start..end);
+    let mut rest = text.grapheme_indices(true).peekable();
+    while let Some(&(start, _)) = rest.peek() {
+        let mut used = 0;
+        let mut end = start;
+        let mut word_break = None;
+        while let Some(&(at, grapheme)) = rest.peek() {
+            let next_width = used + grapheme_width(grapheme);
+            if next_width > limit && at > start {
+                break;
             }
-            break;
+            rest.next();
+            used = next_width;
+            if grapheme == " " && end > start {
+                word_break = Some((end, rest.clone()));
+            } else if !grapheme.chars().all(char::is_whitespace) {
+                end = at + grapheme.len();
+            }
         }
-        let cut = break_point(rest, limit);
-        let head = rest[..cut].trim_end();
-        if !head.is_empty() {
-            rows.push(start..start + head.len());
+        if rest.peek().is_some() {
+            if let Some((word_end, next_word)) = word_break {
+                // Only the part after the last fitting space can be scanned again.
+                end = word_end;
+                rest = next_word;
+            }
+            while rest.peek().is_some_and(|&(_, grapheme)| grapheme == " ") {
+                rest.next();
+            }
         }
-        // Skip the spaces at the break: a wrapped row never starts with the
-        // boundary whitespace it was cut at.
-        let skip = rest[cut..].len() - rest[cut..].trim_start_matches(' ').len();
-        remaining -= UnicodeWidthStr::width(&rest[..cut + skip]);
-        start += cut + skip;
+        if end > start {
+            rows.push(start..end);
+        }
     }
     if rows.is_empty() {
         rows.push(0..0);
     }
     rows
-}
-
-/// Byte index to cut `text` at so that the head fits `limit` display columns:
-/// the last space that fits (word wrap), or the column itself when the window
-/// holds no space (a long token, CJK runs).
-///
-/// Always in `1..text.len()` for a non-empty `text` that is over-wide, so the
-/// callers always make progress: a window whose only space is the leading one
-/// is cut by column (cutting at 0 would push nothing and stall the loop), and
-/// a single grapheme wider than the window is cut alone.
-///
-/// A space cut is only taken when it leaves something in the head — a row of
-/// pure indentation would otherwise swallow the leading whitespace of an
-/// over-wide line (an indented statement would lose its indentation), so that
-/// case is cut by column instead.
-fn break_point(text: &str, limit: usize) -> usize {
-    let (head, _) = split_str_by_width(text, limit);
-    if head.is_empty() {
-        return text
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(text.len());
-    }
-    match head.rfind(' ') {
-        Some(i) if !head[..i].trim().is_empty() => i,
-        _ => head.len(),
-    }
 }
 
 /// Line-number cell: right-aligned, blanks when the row is absent there.
@@ -700,6 +669,47 @@ fn split_runs(
     runs
 }
 
+/// Keep each grapheme in a single span so Ratatui draws it as one symbol.
+/// A grapheme inherits its first scalar's style and any word-level emphasis.
+fn align_runs(runs: Vec<Run>, text: &str) -> Vec<Run> {
+    if runs.len() < 2 || text.is_ascii() {
+        return runs;
+    }
+
+    let mut aligned: Vec<Run> = Vec::with_capacity(runs.len());
+    let mut source = runs.iter();
+    let mut run = source.next().expect("at least two runs");
+    let mut end = run.text.len();
+    for (start, grapheme) in text.grapheme_indices(true) {
+        while end <= start {
+            run = source.next().expect("runs cover the row");
+            end += run.text.len();
+        }
+        let style = run.style;
+        let mut strong = run.strong;
+        while end < start + grapheme.len() {
+            run = source.next().expect("runs cover the grapheme");
+            if !run.text.is_empty() {
+                strong |= run.strong;
+            }
+            end += run.text.len();
+        }
+        if let Some(last) = aligned
+            .last_mut()
+            .filter(|r| r.style == style && r.strong == strong)
+        {
+            last.text.push_str(grapheme);
+        } else {
+            aligned.push(Run {
+                text: grapheme.to_owned(),
+                style,
+                strong,
+            });
+        }
+    }
+    aligned
+}
+
 /// Line text + emphasized byte ranges of one inline change.
 fn inline_text(change: &InlineChange<'_, str>) -> (String, Vec<(usize, usize)>) {
     let mut text = String::new();
@@ -728,16 +738,27 @@ fn number_width(lines: usize) -> usize {
     lines.max(1).to_string().len().max(3)
 }
 
-/// Display width of a run list.
 fn runs_width(runs: &[Run]) -> usize {
-    runs.iter()
-        .map(|r| UnicodeWidthStr::width(r.text.as_str()))
-        .sum()
+    runs.iter().map(|run| text_width(&run.text)).sum()
+}
+
+fn text_width(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
+fn grapheme_width(grapheme: &str) -> usize {
+    // Match Paragraph, which filters control characters before measuring terminal cells.
+    if grapheme.contains(char::is_control) {
+        0
+    } else {
+        usize::from(grapheme.cell_width())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     const WIDTH: u16 = 72;
 
@@ -1269,6 +1290,197 @@ mod tests {
         );
         for (a, b) in first.iter().zip(narrow.iter()) {
             assert_eq!(a.to_string().trim_end(), b.to_string().trim_end());
+        }
+    }
+
+    fn assert_diff_grapheme_rows(
+        diff: &DiffView,
+        width: u16,
+        text: &str,
+        glyph: &str,
+    ) -> Vec<String> {
+        use ratatui::widgets::{Paragraph, Wrap};
+
+        let lines = diff.to_lines(&p(), width);
+        let rows = &lines[2..lines.len() - 2];
+        let body: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                assert_eq!(row.width(), width as usize, "{width} columns: {row}");
+                assert_eq!(
+                    Paragraph::new(vec![row.clone()])
+                        .wrap(Wrap { trim: false })
+                        .line_count(width),
+                    1,
+                    "second wrap at {width} columns: {row}"
+                );
+                assert_eq!(
+                    row.spans.iter().any(|span| span.content.contains(glyph)),
+                    row.to_string().contains(glyph)
+                );
+                let row = row.to_string();
+                let (prefix, body) = row.split_at(row.char_indices().nth(10).unwrap().0);
+                assert_eq!(prefix, if i == 0 { "    1 │ + " } else { "          " });
+                body.trim_end().to_owned()
+            })
+            .collect();
+        assert_eq!(body.concat(), text);
+        assert_eq!(
+            body.iter()
+                .map(|row| row.matches(glyph).count())
+                .sum::<usize>(),
+            1
+        );
+        body
+    }
+
+    #[test]
+    fn diff_grapheme_zwj_at_wrap() {
+        let text = format!("{}👩‍💻{}", "a".repeat(28), "b".repeat(29));
+        let diff = DiffView::new("data.zzzq".into(), None, text.clone(), 1, 1);
+        assert_eq!(
+            assert_diff_grapheme_rows(&diff, 40, &text, "👩‍💻"),
+            [format!("{}👩‍💻", "a".repeat(28)), "b".repeat(29)]
+        );
+        for width in 20..=120 {
+            assert_diff_grapheme_rows(&diff, width, &text, "👩‍💻");
+        }
+    }
+
+    #[test]
+    fn diff_grapheme_vs16_at_wrap() {
+        let text = format!("{}⚠️X", "a".repeat(29));
+        let diff = DiffView::new("data.zzzq".into(), None, text.clone(), 1, 1);
+        assert_eq!(
+            assert_diff_grapheme_rows(&diff, 40, &text, "⚠️"),
+            ["a".repeat(29), "⚠️X".into()]
+        );
+        for width in 20..=120 {
+            assert_diff_grapheme_rows(&diff, width, &text, "⚠️");
+        }
+    }
+
+    #[test]
+    fn diff_grapheme_column_boundary_matrix() {
+        for limit in 10..=110 {
+            for (head, glyph, tail) in [
+                (limit - 2, "👩‍💻", "b".repeat(limit - 1)),
+                (limit - 1, "⚠️", "b".to_owned()),
+                (limit - 2, "aa", "b".repeat(limit - 1)),
+                (limit - 1, "汉", "b".to_owned()),
+            ] {
+                let filler = if glyph == "aa" { "c" } else { "a" };
+                let text = format!("{}{glyph}{tail}", filler.repeat(head));
+                let diff = DiffView::new("data.zzzq".into(), None, text.clone(), 1, 1);
+                assert_diff_grapheme_rows(&diff, (limit + 10) as u16, &text, glyph);
+            }
+        }
+    }
+
+    #[test]
+    fn diff_grapheme_two_column_rows_and_path() {
+        use ratatui::widgets::{Paragraph, Wrap};
+
+        let path = format!("{}⚠️.rs", "p".repeat(38));
+        let old = format!("{}👩‍💻", "o".repeat(29));
+        let new = format!("{}⚠️", "n".repeat(29));
+        let context = format!("{}e\u{301}Z", "c".repeat(29));
+        let diff = DiffView::new(
+            path,
+            Some(format!("{context}\n{old}")),
+            format!("{context}\n{new}"),
+            1,
+            1,
+        );
+        let palette = p();
+        let lines = diff.to_lines(&palette, 44);
+        let rows: Vec<_> = lines.iter().map(|line| line.to_string()).collect();
+        assert_eq!(rows[0], format!("  ┌─ {}", "p".repeat(38)));
+        assert_eq!(rows[1], "     ⚠️.rs");
+        assert_eq!(rows[3], format!("    1   1 │   {}e\u{301}", "c".repeat(29)));
+        assert_eq!(rows[4], format!("{}Z", " ".repeat(14)));
+        for (i, marker, body, glyph, background) in [
+            (5, '-', "o", "👩‍💻", palette.diff_del_bg),
+            (7, '+', "n", "⚠️", palette.diff_add_bg),
+        ] {
+            assert_eq!(rows[i].chars().nth(12), Some(marker));
+            assert_eq!(
+                rows[i].chars().skip(14).collect::<String>(),
+                format!("{} ", body.repeat(29))
+            );
+            assert_eq!(rows[i + 1].trim_end(), format!("{}{glyph}", " ".repeat(14)));
+            assert_eq!(
+                lines[i + 1].spans.last().unwrap().style.bg,
+                Some(background)
+            );
+        }
+        for line in &lines[..lines.len() - 2] {
+            assert_eq!(
+                Paragraph::new(vec![line.clone()])
+                    .wrap(Wrap { trim: false })
+                    .line_count(44),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn diff_grapheme_crosses_syntax_and_emphasis_boundaries() {
+        let red = Style::default().fg(Color::Red);
+        let cyan = Style::default().fg(Color::Cyan);
+        let left = "a".repeat(28);
+        let prefix = format!("{left}👩");
+        let text = format!("{prefix}‍💻X");
+        let emphasis = [(prefix.len(), text.len() - 1)];
+        let runs = align_runs(
+            split_runs(
+                Some(vec![(red, prefix), (cyan, "‍💻X".into())]),
+                &emphasis,
+                &text,
+            ),
+            &text,
+        );
+        let row = Row {
+            kind: DiffSide::Insert,
+            old_no: None,
+            new_no: Some(1),
+            width: runs_width(&runs),
+            runs,
+        };
+        let plan = Plan {
+            entries: vec![],
+            number_width: 3,
+            two_columns: false,
+        };
+        let palette = p();
+        for width in [40, 41] {
+            let lines = render_row(&plan, &row, &palette, width);
+            assert_eq!(lines.len(), if width == 40 { 2 } else { 1 });
+            let span = |text| {
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .find(|span| span.content == text)
+                    .unwrap()
+            };
+            assert_eq!(span(left.as_str()).style, red.bg(palette.diff_add_bg));
+            assert_eq!(span("👩‍💻").style, red.bg(palette.diff_add_bg_strong));
+            assert_eq!(span("X").style, cyan.bg(palette.diff_add_bg));
+        }
+    }
+
+    #[test]
+    fn diff_grapheme_wrap_keeps_space_with_combining_mark_and_advances_past_wide_glyph() {
+        for (body, limit, expected) in [
+            ("ab \u{301}c", 3, ["ab \u{301}", "c"]),
+            ("👩‍💻x", 1, ["👩‍💻", "x"]),
+        ] {
+            let rows: Vec<_> = wrap_ranges(body, limit)
+                .into_iter()
+                .map(|range| &body[range])
+                .collect();
+            assert_eq!(rows, expected);
         }
     }
 

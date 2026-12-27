@@ -38,6 +38,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 libc = { workspace = true }
+unicode-segmentation = "1.13.3"
 unicode-width = { workspace = true }
 unicode-linebreak = { workspace = true }
 dirs = { workspace = true }
