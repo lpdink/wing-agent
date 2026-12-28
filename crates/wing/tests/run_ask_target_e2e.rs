@@ -48,6 +48,9 @@ async fn directed_answer_without_resume_is_rejected_before_connecting() {
             .env("WING_SESSION_ID", "parent-A")
             .env("WING_GATEWAY_CMD", home.join("no-gateway"))
             .current_dir(&home);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         outputs.push(tokio::time::timeout(Duration::from_secs(8), command.output()).await);
     }
     std::fs::remove_dir_all(&home).unwrap();
