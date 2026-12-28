@@ -726,22 +726,30 @@ impl GatewayClient {
     ///
     /// **回传契约**：密文的 `null` 必须原样带回 [`Self::settings_set`]（`null` = 保留磁盘现值；
     /// 丢掉键 = 清空密钥）。前端在 `values` 上做编辑，保存时发整份。
+    /// 若数字或对象无法无损回传，返回带有修复提示的反序列化错误。
     pub async fn settings_get(&self) -> Result<SettingsGetResponse, ApiClientError> {
-        Self::send_json(self.settings_get_request()).await
+        self.read_settings(None).await
     }
 
-    /// Let a settings editor check the original JSON before accepting a
-    /// document for a whole-file update.
-    pub async fn settings_get_with(
+    /// 仅供会拦截未修复布尔字段的设置编辑器使用。无法精确表示的无效布尔数字
+    /// 以原文字符串展示，不能把舍入产生的 1 当成授权回传。
+    pub async fn settings_get_for_repair(
         &self,
-        decode: impl FnOnce(&[u8]) -> serde_json::Result<SettingsGetResponse>,
+        catalog: &SettingNode,
     ) -> Result<SettingsGetResponse, ApiClientError> {
-        let response = Self::send_checked(self.settings_get_request()).await?;
-        Ok(decode(&response.bytes().await?)?)
+        self.read_settings(Some(catalog)).await
     }
 
-    fn settings_get_request(&self) -> RequestBuilder {
-        self.http.get(format!("{}/api/settings/get", self.base_url))
+    async fn read_settings(
+        &self,
+        repair_catalog: Option<&SettingNode>,
+    ) -> Result<SettingsGetResponse, ApiClientError> {
+        let request = self.http.get(format!("{}/api/settings/get", self.base_url));
+        let response = Self::send_checked(request).await?;
+        Ok(crate::settings::decode_settings(
+            &response.bytes().await?,
+            repair_catalog,
+        )?)
     }
 
     /// 极简健康判定（启动路径的预检：`valid=false` ⇒ 网关处于 setup mode，走修复流程）。
@@ -1616,6 +1624,93 @@ mod tests {
         "warnings":[]}"#;
     const SET_OK_BODY: &str = r#"{"ok":true,"fingerprint":"sha256:fff",
         "setup_mode_exited":true,"backup_path":"/tmp/config.yaml.bak","warnings":[]}"#;
+
+    fn settings_body_with_options(options: &str) -> String {
+        GET_BODY.replace(
+            r#""gateway":{"port":32523}"#,
+            &format!(r#""providers":[{{"extra_body":{options}}}]"#),
+        )
+    }
+
+    #[tokio::test]
+    async fn settings_get_rejects_lossy_documents_before_an_unrelated_save() {
+        for options in [
+            r#"{"rate":0.12345678901234567890123456789}"#,
+            r#"{"schema":[1.0e-500]}"#,
+            r#"{"x":1e400}"#,
+            r#"{"$serde_json::private::RawValue":"true"}"#,
+            r#"{"$serde_json::private::Number":"1"}"#,
+        ] {
+            let body = settings_body_with_options(options);
+            let server = MockGateway::start(vec![("/api/settings/get", 200, &body)]).await;
+            let client = GatewayClient::new(server.url.clone(), None).unwrap();
+            let error = client.settings_get().await.unwrap_err();
+            assert!(error.to_string().contains("直接编辑 config.yaml"));
+            assert_eq!(server.recorded().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_get_only_allows_targeted_boolean_repair() {
+        let mut root = serde_json::from_str::<SettingsSchemaResponse>(SCHEMA_BODY)
+            .unwrap()
+            .root;
+        root.children.push(SettingNode {
+            key: "yolo".into(),
+            path: "yolo".into(),
+            kind: SettingKind::Bool,
+            ..root.clone()
+        });
+        let mut doc: SettingsGetResponse = serde_json::from_str(GET_BODY).unwrap();
+        doc.problems.push(SettingProblem {
+            kind: "invalid_value".into(),
+            path: Some("yolo".into()),
+            message: "invalid boolean".into(),
+            hint: None,
+        });
+        let number = "1.00000000000000001";
+        for other in ["0.125", number] {
+            doc.values = serde_json::json!({"yolo":"bad", "extra_body":{"yolo":"other"}});
+            let body = serde_json::to_string(&doc)
+                .unwrap()
+                .replace(r#""bad""#, number)
+                .replace(r#""other""#, other);
+            let server = MockGateway::start(vec![("/api/settings/get", 200, &body)]).await;
+            let client = GatewayClient::new(server.url.clone(), None).unwrap();
+            assert!(client.settings_get().await.is_err());
+            let repair = client.settings_get_for_repair(&root).await;
+            if other == number {
+                assert!(repair.is_err());
+            } else {
+                let state = repair.unwrap();
+                assert_eq!(state.values["yolo"], number);
+                assert_eq!(state.problems, doc.problems);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_get_set_preserves_nested_key_order_and_numbers() {
+        let options = r#"{"schema":[{"z":0.125,"a":9007199254740993}],"x":-0.0}"#;
+        let body = settings_body_with_options(options);
+        let server = MockGateway::start(vec![
+            ("/api/settings/get", 200, &body),
+            ("/api/settings/set", 200, SET_OK_BODY),
+        ])
+        .await;
+        let client = GatewayClient::new(server.url.clone(), None).unwrap();
+        let mut doc = client.settings_get().await.unwrap();
+        doc.values["steer"] = false.into();
+        let saved = client
+            .settings_set(&SettingsSetRequest {
+                base: Some(doc.fingerprint),
+                document: doc.values,
+            })
+            .await
+            .unwrap();
+        assert!(saved.ok);
+        assert!(server.recorded()[1].body.contains(options));
+    }
 
     #[tokio::test]
     async fn settings_endpoints_hit_the_frozen_paths_and_bodies() {
