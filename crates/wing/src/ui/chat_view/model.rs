@@ -161,9 +161,10 @@ impl ChatView {
         self.pending.retain(|p| p.submission.is_none());
     }
 
+    const DIRECT_SCAN_LIMIT: usize = 16;
+
     fn pending_request_index(request_ids: &[String], pending_len: usize) -> Option<HashSet<&str>> {
-        const DIRECT_SCAN_LIMIT: usize = 16;
-        (pending_len.min(request_ids.len()) > DIRECT_SCAN_LIMIT)
+        (pending_len.min(request_ids.len()) > Self::DIRECT_SCAN_LIMIT)
             .then(|| request_ids.iter().map(String::as_str).collect())
     }
 
@@ -1666,7 +1667,13 @@ mod tests {
             }
         }
 
-        for size in [0, 1, 8, 16, 17, 256] {
+        let limit = ChatView::DIRECT_SCAN_LIMIT;
+        let boundary: Vec<_> = (0..=limit).map(|i| format!("req-{i}")).collect();
+        assert!(ChatView::pending_request_index(&boundary, limit).is_none());
+        assert!(ChatView::pending_request_index(&boundary[..limit], limit + 1).is_none());
+        assert!(ChatView::pending_request_index(&boundary, limit + 1).is_some());
+
+        for size in [0, 1, 8, limit, limit + 1, 256] {
             let queued: Vec<_> = (0..size).map(|i| format!("req-{i}")).collect();
             let reversed: Vec<_> = queued.iter().rev().cloned().collect();
             let absent: Vec<_> = queued.iter().map(|id| id.to_ascii_uppercase()).collect();
@@ -1696,6 +1703,7 @@ mod tests {
             .with_sender(Some(MessageSender::Agent), Some("other-session".into()));
         let caption = Submission::new("same text", vec![picture(8, 8, 11)]).body();
         let mut view = ChatView::new();
+        let filler_count = ChatView::DIRECT_SCAN_LIMIT + 1;
         let queued = [
             ("a", photo.clone()),
             ("A", caption.clone()),
@@ -1706,14 +1714,14 @@ mod tests {
             queued
                 .into_iter()
                 .map(|(id, body)| (id.into(), body))
-                .chain((0..16).map(|i| (format!("filler-{i}"), "filler".into()))),
+                .chain((0..filler_count).map(|i| (format!("filler-{i}"), "filler".into()))),
             false,
         );
         view.push_pending("d".into(), original.clone());
         let receipt = |ids: &[&str]| {
             ids.iter()
                 .map(|id| (*id).to_owned())
-                .chain((0..16).map(|i| format!("missing-{i}")))
+                .chain((0..filler_count).map(|i| format!("missing-{i}")))
                 .collect::<Vec<_>>()
         };
         view.discard_pending(&receipt(&["b", "a", "b"]));
@@ -1730,7 +1738,7 @@ mod tests {
             .collect();
         assert_eq!(discarded, [photo, caption.clone(), "same text".into()]);
         let mut expected = vec!["A".to_owned()];
-        expected.extend((0..16).map(|i| format!("filler-{i}")));
+        expected.extend((0..filler_count).map(|i| format!("filler-{i}")));
         expected.extend(["late".into(), "d".into()]);
         assert_eq!(
             view.pending
