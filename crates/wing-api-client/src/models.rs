@@ -1,4 +1,4 @@
-//! Request / response types — mirrors `wing.gateway.protocol` (Python).
+//! HTTP request and response types mirrored from the gateway.
 
 use std::collections::HashMap;
 
@@ -1388,7 +1388,9 @@ pub struct MemoryDeleteResponse {
 pub struct ErrorResponse {
     pub error: String,
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
 }
 
@@ -2210,13 +2212,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_v2_and_session_info_share_the_wire_projection() {
+    fn v010_draft_vectors_cover_nullable_agent_and_template_fields() {
         use serde_json::Value;
-        let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/draft_requests_v2.json")).unwrap();
-        let mut preview: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/resolved_agent_v2.json")).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/v010/draft_requests_v2.json"
+        ))
+        .unwrap();
+        let mut preview: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/v010/resolved_agent_v2.json"
+        ))
+        .unwrap();
         assert_eq!(preview.as_object().unwrap().len(), 16);
+        let baseline: ResolvedAgent = serde_json::from_value(preview.clone()).unwrap();
+        assert!(baseline.thinking);
+        assert_eq!(serde_json::to_value(baseline).unwrap(), preview);
         preview
             .as_object_mut()
             .unwrap()
