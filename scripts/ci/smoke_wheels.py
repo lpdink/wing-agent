@@ -391,6 +391,10 @@ def smoke(root: Path, dist: Path, release: Release, old: Path | None) -> None:
                 upgrade.install(installer, dist, release, venv)
                 server.version(release)
                 require(server.ps(OLD) == pid, "Upgrade displaced the running gateway")
+                server.cli("start")
+                require(
+                    server.health(OLD) == pid, "Start displaced the running gateway"
+                )
                 server.stop(server.restart(pid, release))
 
     box = Sandbox(root / "uv tool")
@@ -400,29 +404,48 @@ def smoke(root: Path, dist: Path, release: Release, old: Path | None) -> None:
         server.direct(release)
         server.stop(server.ps(release))
 
-    if old:
-        box = Sandbox(root / "discovery")
-        with gateway(box, binaries) as server:
-            # Keep the new commands on PATH and change only higher-priority candidates.
-            box.install("pip", old, OLD, server.root / "venv")
-            pid = server.ps(OLD)
-            pid = server.restart(pid, OLD)
-            local = server.root / "bin/wing-gateway"
-            local.parent.mkdir()
-            shutil.copy2(binaries / "wing-gateway", local)
-            require(server.ps(OLD) == pid, "Discovery displaced the running gateway")
-            server.env["WING_GATEWAY_CMD"] = str(server.root / "venv/bin/wing-gateway")
-            pid = server.restart(pid, OLD)
-            del server.env["WING_GATEWAY_CMD"]
-            server.stop(server.restart(pid, release))
-            server.env["WING_GATEWAY_CMD"] = str(server.root / "missing")
-            result = box.run(binaries / "wing", "start", env=server.env, check=False)
-            require(
-                result.returncode != 0
-                and "WING_GATEWAY_CMD" in result.stderr
-                and not server.holder(),
-                f"Invalid override did not fail explicitly: {result}",
-            )
+    box = Sandbox(root / "discovery")
+    with gateway(box, binaries) as server:
+        decoy = server.root / "venv/bin/wing-gateway"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text('#!/bin/sh\n: > "$WING_HOME/decoy-ran"\nexit 1\n')
+        decoy.chmod(0o700)
+        pid = server.ps(release)
+        server.stop(server.restart(pid, release))
+
+        local = server.root / "bin/wing-gateway"
+        empty = box.root / "empty path"
+        empty.mkdir()
+        server.env["PATH"] = str(empty)
+        result = box.run(binaries / "wing", "start", env=server.env, check=False)
+        require(
+            result.returncode != 0
+            and "wing-gateway not found" in result.stderr
+            and str(local) in result.stderr
+            and str(empty / "wing-gateway") in result.stderr
+            and str(decoy) not in result.stderr
+            and not server.holder(),
+            f"Expected a missing gateway: {result}",
+        )
+        require(not (server.root / "decoy-ran").exists(), "Ran an unlisted gateway")
+
+        local.parent.mkdir()
+        shutil.copy2(binaries / "wing-gateway", local)
+        server.cli("start")
+        pid = server.health(release)
+        local.unlink()
+        server.env["WING_GATEWAY_CMD"] = str(binaries / "wing-gateway")
+        require(server.ps(release) == pid, "Discovery displaced the running gateway")
+        server.stop(server.restart(pid, release))
+        server.env["PATH"] = str(binaries)
+        server.env["WING_GATEWAY_CMD"] = str(server.root / "missing")
+        result = box.run(binaries / "wing", "start", env=server.env, check=False)
+        require(
+            result.returncode != 0
+            and "WING_GATEWAY_CMD" in result.stderr
+            and not server.holder(),
+            f"Invalid override did not fail explicitly: {result}",
+        )
 
 
 def main() -> None:

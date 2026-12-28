@@ -1776,7 +1776,7 @@ mod gateway_lifecycle {
     }
 
     #[tokio::test]
-    async fn discovery_honors_one_explicit_path_then_home_bin_venv_and_path() {
+    async fn discovery_honors_one_explicit_path_then_home_bin_and_path() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
@@ -1785,29 +1785,32 @@ mod gateway_lifecycle {
         let home = &daemon.home.canonicalize().unwrap();
         let explicit = home.join("custom gateway");
         let bin = home.join("bin/wing-gateway");
-        let venv = home.join("venv/bin/wing-gateway");
+        let unlisted = home.join("venv/bin/wing-gateway");
         let path = home.join("new install/wing-gateway");
         let launcher = home.join("record-selection");
         std::fs::write(
             &launcher,
-            "#!/bin/sh\necho \"$0\" > \"$WING_HOME/selected\"\nexec \"$WING_HOME/gateway-fixture\"\n",
+            "#!/bin/sh\nprintf %s \"$0\" > \"$WING_HOME/selected\"\nexec \"$WING_HOME/gateway-fixture\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for candidate in [&explicit, &bin, &venv, &path] {
+        for candidate in [&explicit, &bin, &unlisted, &path] {
             std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
             symlink(&launcher, candidate).unwrap();
         }
         let path_dir = path.parent().unwrap();
         symlink("/bin/false", path_dir.join(explicit.file_name().unwrap())).unwrap();
-        let start = async |cmd: Option<&OsStr>| {
+        let start = async |cmd: Option<&OsStr>, search: &std::path::Path| {
+            let path =
+                std::env::join_paths([OsStr::from_bytes(b"missing-\xff"), search.as_os_str()])
+                    .unwrap();
             let mut command = wing_command(&["start"], home);
             daemon.configure(&mut command);
             command
                 .current_dir(home)
                 .env("WING_HOME", home)
                 .env("HOME", home)
-                .env("PATH", path_dir)
+                .env("PATH", path)
                 .env_remove("WING_GATEWAY_CMD");
             if let Some(cmd) = cmd {
                 command.env("WING_GATEWAY_CMD", cmd);
@@ -1825,7 +1828,7 @@ mod gateway_lifecycle {
             blocked.as_os_str(),
             home.as_os_str(),
         ] {
-            let reply = start(Some(invalid)).await;
+            let reply = start(Some(invalid), path_dir).await;
             assert!(!reply.status.success(), "{reply:?}");
             assert!(
                 String::from_utf8_lossy(&reply.stderr).contains("WING_GATEWAY_CMD"),
@@ -1833,26 +1836,35 @@ mod gateway_lifecycle {
             );
             assert!(!home.join("selected").exists());
         }
+        let selected = home.join("selected");
+        let selection = || PathBuf::from(std::fs::read_to_string(&selected).unwrap());
         for (cmd, expected) in [
             (explicit.file_name(), &explicit),
             (None, &bin),
-            (None, &venv),
             (None, &path),
         ] {
-            let reply = start(cmd).await;
+            let reply = start(cmd, path_dir).await;
             assert!(reply.status.success(), "{reply:?}");
-            let selected = std::fs::read_to_string(home.join("selected")).unwrap();
-            assert_eq!(std::path::Path::new(selected.trim_end()), expected);
+            assert_eq!(&selection(), expected);
             assert!(daemon.invoke(&["stop"], false).await.status.success());
+            std::fs::remove_file(&selected).unwrap();
             std::fs::remove_file(expected).unwrap();
             std::fs::write(expected, "not executable").unwrap();
         }
-        let reply = start(None).await;
+        let reply = start(None, path_dir).await;
         assert!(!reply.status.success(), "{reply:?}");
         let error = String::from_utf8(reply.stderr).unwrap();
-        for candidate in [bin, venv, path] {
+        assert!(!selected.exists());
+        assert!(!error.contains(&unlisted.display().to_string()), "{error}");
+        for candidate in [bin, path] {
             assert!(error.contains(&candidate.display().to_string()), "{error}");
         }
+
+        // Users can still put any executable directory on PATH themselves.
+        let reply = start(None, unlisted.parent().unwrap()).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert_eq!(selection(), unlisted);
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
     }
 
     #[tokio::test]
@@ -1881,7 +1893,6 @@ mod gateway_lifecycle {
             paths,
             [
                 home.join(".wing/bin/wing-gateway"),
-                home.join(".wing/venv/bin/wing-gateway"),
                 dirs[0].join("wing-gateway"),
                 dirs[1].join("wing-gateway")
             ],
