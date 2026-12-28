@@ -69,6 +69,10 @@ func mask(node *SettingNode, value any, path string, secrets map[string]SecretSt
 			return out
 		}
 	}
+	if node.Kind == "map" && node.Element == nil {
+		projection := yamlProjection{ordered: true}
+		return projection.value(value)
+	}
 	return projectValue(value)
 }
 
@@ -110,8 +114,13 @@ func resolveSecrets(node *SettingNode, value, current any, path string, warnings
 			return resolveSecretList(node, value, old, path, warnings)
 		}
 	}
-	if node.Kind == "map" && equalEditorValues(value, current) {
-		return current
+	if node.Kind == "map" {
+		if equalEditorValues(value, current) {
+			return current
+		}
+		if options, ok := value.(yamlvalue.Mapping); ok {
+			return retainOptionAliases(options, current)
+		}
 	}
 	return cloneValue(value)
 }
@@ -193,7 +202,9 @@ func secretSentinels(node *SettingNode, value, candidate any, path string) []str
 }
 
 func equalEditorValues(left, right any) bool {
-	projection := yamlProjection{}
+	// Only a native map from a Go caller lacks a declared member order.
+	_, unordered := left.(map[string]any)
+	projection := yamlProjection{ordered: !unordered}
 	previous := projection.value(right)
-	return !projection.pairs && equalDiskValues(projectValue(left), previous)
+	return !projection.pairs && equalDiskValues(projection.value(left), previous)
 }

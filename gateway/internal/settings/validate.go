@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/lpdink/wing-agent/gateway/internal/scalar"
 	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
 
@@ -340,22 +341,15 @@ func asBool(raw any) (bool, bool) {
 	case bool:
 		return value, true
 	case string:
-		switch strings.ToLower(value) {
-		case "1", "on", "t", "true", "y", "yes":
-			return true, true
-		case "0", "off", "f", "false", "n", "no":
-			return false, true
-		}
+		parsed, err := scalar.BoolText(value)
+		return parsed, err == nil
 	case []byte:
 		return asBool(string(value))
 	default:
 		number, ok := asInt(value)
 		return number == 1, ok && (number == 0 || number == 1)
 	}
-	return false, false
 }
-
-var integerText = regexp.MustCompile(`^[+-]?[0-9](?:_?[0-9])*(?:\.0+)?$`)
 
 func asInt(raw any) (int, bool) {
 	switch value := raw.(type) {
@@ -367,24 +361,15 @@ func asInt(raw any) (int, bool) {
 		converted := int(value)
 		return converted, converted >= 0 && uint64(converted) == value
 	case json.Number:
-		if !strings.ContainsAny(value.String(), ".eE") {
-			n, err := strconv.Atoi(value.String())
-			return n, err == nil
-		}
 		// A rounded fraction must never grant YOLO or change an integer setting.
-		d, ok := splitDecimal(value)
-		if !ok || d.power < 0 || d.power > 18 {
-			return 0, false
-		}
-		n, err := strconv.Atoi(d.digits + strings.Repeat("0", d.power))
-		return n, err == nil
+		n, err := scalar.Int64(value.String())
+		return int(n), err == nil && int64(int(n)) == n
 	case string:
-		text := strings.TrimSpace(value)
-		if !integerText.MatchString(text) {
+		text, err := scalar.IntegerText(value)
+		if err != nil {
 			return 0, false
 		}
-		whole, _, _ := strings.Cut(text, ".")
-		parsed, err := strconv.Atoi(strings.ReplaceAll(whole, "_", ""))
+		parsed, err := strconv.Atoi(text)
 		return parsed, err == nil
 	case []byte:
 		return asInt(string(value))

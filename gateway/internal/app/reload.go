@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -116,7 +115,7 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 	values := config.Values()
 	registry, err := a.loadCommands(values.Commands.Paths)
 	result.add("prompt commands", "", err)
-	count, err := a.resetProviders(values)
+	count, err := a.pool.Reset(a.providerConfigs(values))
 	result.add("provider", fmt.Sprintf("rebuilt %d provider(s)", count), err)
 	var failures map[string]error
 	if err != nil {
@@ -181,22 +180,11 @@ func (a *App) logProviderFailure(message, operation string, err error) {
 	a.logger.Warn(message, "provider", name, "operation", operation, "kind", kind)
 }
 
-func (a *App) resetProviders(values settings.Values) (int, error) {
-	configs, err := a.providerConfigs(values)
-	if err != nil {
-		return 0, err
-	}
-	return a.pool.Reset(configs)
-}
-
 // Startup can serve configuration and session operations when one upstream
 // client cannot be constructed. Subsequent reload still replaces the entire
 // provider pool only after all proposed clients can be constructed.
 func (a *App) startProviders(values settings.Values) (map[string]error, error) {
-	configs, err := a.providerConfigs(values)
-	if err != nil {
-		return nil, err
-	}
+	configs := a.providerConfigs(values)
 	if _, err := a.pool.Initialize(configs); err == nil {
 		return nil, nil
 	}
@@ -215,7 +203,7 @@ func (a *App) startProviders(values settings.Values) (map[string]error, error) {
 		client.Close()
 		available = append(available, config)
 	}
-	_, err = a.pool.Initialize(available)
+	_, err := a.pool.Initialize(available)
 	return failures, err
 }
 
@@ -226,7 +214,7 @@ func (a *App) generate(ctx context.Context, name string, call provider.Call, emi
 	return a.pool.Generate(ctx, name, call, emit)
 }
 
-func (a *App) providerConfigs(values settings.Values) ([]provider.Config, error) {
+func (a *App) providerConfigs(values settings.Values) []provider.Config {
 	configs := make([]provider.Config, 0, len(values.Providers))
 	for _, value := range values.Providers {
 		config := provider.DefaultConfig()
@@ -258,16 +246,10 @@ func (a *App) providerConfigs(values settings.Values) ([]provider.Config, error)
 			limit := int64(*value.ImageMaxBytes)
 			config.ImageMaxBytes = &limit
 		}
-		if len(value.ExtraBody) != 0 {
-			encoded, err := json.Marshal(value.ExtraBody)
-			if err != nil {
-				return nil, fmt.Errorf("provider %q extra body: %w", value.Name, err)
-			}
-			config.ExtraBody = encoded
-		}
+		config.ExtraBody = value.ExtraBody
 		configs = append(configs, config)
 	}
-	return configs, nil
+	return configs
 }
 
 func seconds(value float64) time.Duration { return time.Duration(value * float64(time.Second)) }

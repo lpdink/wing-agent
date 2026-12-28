@@ -98,7 +98,7 @@ func TestPolicyNumericEditsDoNotRoundPermissionsOrProviderParameters(t *testing.
 		t.Fatalf("save: %+v %v", saved, err)
 	}
 	for _, cfg := range []*Config{saved.Config, Boot(path).Config} {
-		body := cfg.Values().Providers[0].ExtraBody
+		body := cfg.Values().Providers[0].extraBodyValues()
 		if body["a"] != json.Number(exact) || !slices.Equal(body["z"].([]any), []any{json.Number("9007199254740993"), json.Number("9223372036854775809"), json.Number("1.0e-400")}) {
 			t.Fatalf("provider parameters: %#v", body)
 		}
@@ -143,7 +143,7 @@ func TestPolicyDecimalEditKeepsRuntimeAndDiskInSync(t *testing.T) {
 		t.Fatalf("save: %+v, %v", saved, err)
 	}
 	for _, cfg := range []*Config{saved.Config, Boot(path).Config} {
-		body := cfg.Values().Providers[0].ExtraBody
+		body := cfg.Values().Providers[0].extraBodyValues()
 		if body["precision"] != json.Number("1.23000000000000000001e+8") || body["tiny"] != json.Number("1.0e-400") {
 			t.Fatalf("extra_body: %v", body)
 		}

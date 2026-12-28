@@ -309,13 +309,7 @@ func readScalar(node *yaml.Node, document bool) (any, error) {
 			return value, nil
 		}
 	case "!!float":
-		if value, ok := readFloat(text); ok {
-			// Keep decimal digits through the editor and untyped provider options.
-			if document && !strings.Contains(text, ":") {
-				if n := Decimal(strings.ReplaceAll(text, "_", "")); json.Valid([]byte(n)) {
-					return json.Number(n), nil
-				}
-			}
+		if value, ok := readFloat(text, document); ok {
 			return value, nil
 		}
 	case "!!timestamp":
@@ -379,7 +373,7 @@ func Decimal(text string) string {
 	return whole + "." + fraction
 }
 
-func readFloat(text string) (float64, bool) {
+func readFloat(text string, document bool) (any, bool) {
 	text = strings.ToLower(strings.ReplaceAll(text, "_", ""))
 	switch text {
 	case ".nan":
@@ -390,21 +384,32 @@ func readFloat(text string) (float64, bool) {
 		return math.Inf(-1), true
 	}
 	if strings.Contains(text, ":") {
-		value := 0.0
-		for _, digit := range strings.Split(strings.TrimLeft(text, "+-"), ":") {
-			part, err := strconv.ParseFloat(digit, 64)
-			if err != nil {
-				return 0, false
-			}
-			value = value*60 + part
+		// YAML 1.1 base-60 floats have a decimal fraction only in the last
+		// component. Convert the whole part exactly and keep the fraction.
+		whole, fraction, _ := strings.Cut(text, ".")
+		if !yamlFloat.MatchString(whole + "." + fraction) {
+			return nil, false
 		}
+		integer, ok := readInt(strings.TrimLeft(whole, "+-"))
+		if !ok {
+			return nil, false
+		}
+		sign := ""
 		if strings.HasPrefix(text, "-") {
-			value = -value
+			sign = "-"
 		}
-		return value, true
+		text = sign + fmt.Sprint(integer) + "." + fraction
 	}
 	value, err := strconv.ParseFloat(text, 64)
-	return value, err == nil || errors.Is(err, strconv.ErrRange)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return nil, false
+	}
+	if !document {
+		return value, true
+	}
+	// Never fall back to a rounded value for an explicit !!float tag.
+	n := Decimal(text)
+	return json.Number(n), json.Valid([]byte(n))
 }
 
 func readTime(text string) (Timestamp, bool) {

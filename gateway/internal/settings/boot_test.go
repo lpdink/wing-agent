@@ -79,11 +79,11 @@ func TestBootAndLookup(t *testing.T) {
 	}
 	snapshot := config.Values()
 	*snapshot.Providers[0].Models[0].ID = "changed"
-	snapshot.Providers[0].ExtraBody["thinking"].(map[string]any)["enabled"] = false
+	snapshot.Providers[0].ExtraBody[0] = '['
 	snapshot.Agents[1].Tools[0] = "Bash"
 	provider, ok := config.LookupProvider("probe")
 	if !ok || provider.Protocol != "openai" || provider.Models[0].EffectiveID() != "probe-public" ||
-		provider.ExtraBody["thinking"].(map[string]any)["enabled"] != true || config.DefaultAgent().Tools[0] != "Read" {
+		provider.extraBodyValues()["thinking"].(map[string]any)["enabled"] != true || config.DefaultAgent().Tools[0] != "Read" {
 		t.Fatal("config snapshot shared mutable values or lost defaults")
 	}
 }
