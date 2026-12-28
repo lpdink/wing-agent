@@ -1,4 +1,4 @@
-name: Publish to PyPI / TestPyPI
+name: Publish wheels
 
 on:
   push:
@@ -6,74 +6,82 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g., 0.2.0, 0.2.0a1)"
+        description: TestPyPI version (e.g. 0.11.0rc1)
         required: true
         type: string
-      target:
-        description: "Target registry"
-        required: true
-        type: choice
-        options:
-          - testpypi
-          - pypi
-        default: testpypi
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event_name }}-${{ inputs.version || github.ref }}
+  cancel-in-progress: false
+
+env:
+  INPUT_VERSION: ${{ inputs.version }}
 
 jobs:
-  # ── Extract version from git tag or manual input ────────────
-  resolve-version:
-    name: Resolve version
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      is-prerelease: ${{ steps.version.outputs.is-prerelease }}
-      target: ${{ steps.version.outputs.target }}
-    steps:
-      - name: Extract version
-        id: version
-        run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-            TARGET="pypi"
-          else
-            VERSION="${{ inputs.version }}"
-            TARGET="${{ inputs.target }}"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
-
-          # PEP 440 pre-release detection
-          if [[ "$VERSION" =~ [abc]|rc|dev ]]; then
-            echo "is-prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is-prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          echo "📦 Version: $VERSION"
-          echo "🎯 Target: $TARGET"
-          echo "🏷️  Pre-release: $([[ "$VERSION" =~ [abc]|rc|dev ]] && echo yes || echo no)"
-
-  # ── wing-cli: Linux x86_64 ────────────────────────────────────
-  build-cli-linux:
-    name: wing-cli Linux x86_64
-    needs: [resolve-version]
-    runs-on: ubuntu-latest
-    outputs:
-      wheels: ${{ steps.gate.outputs.wheels }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - id: resolve
+        run: python scripts/ci/publish_wheels.py resolve
+      - name: Test wheel builders, checks and publication recovery offline
+        run: |
+          python scripts/test_build_wheels.py -v
+          python scripts/ci/assert_wheel_commit.py --selftest
 
-      - name: Inject version into Cargo.toml
-        run: python scripts/sync_version.py "${{ needs.resolve-version.outputs.version }}"
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-latest
+            meta: dist/wing_agent-*.whl
+          - platform: macos
+            runner: macos-26
+            meta: ""
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    outputs:
+      linux: ${{ steps.gate.outputs.linux }}
+      macos: ${{ steps.gate.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - run: python scripts/sync_version.py "$VERSION"
 
-      # commit 走文件而不是 step env：manylinux 构建在 Docker 里跑，宿主的 `env:`
-      # 不进容器，镜像也不带 git（见 build.rs）。
-      - name: Record build commit
-        run: git rev-parse HEAD > crates/wing/build_commit
-
-      - name: Build wing-cli wheel (manylinux_2_28)
+      # Docker 内不依赖 git 和宿主的 step env，build.rs 读取工作树中的文件。
+      - if: matrix.platform == 'linux'
+        run: |
+          mkdir -p dist
+          git rev-parse HEAD > crates/wing/build_commit
+      - if: matrix.platform == 'linux'
         uses: PyO3/maturin-action@v1
         with:
           working-directory: crates/wing
@@ -81,166 +89,87 @@ jobs:
           manylinux: "2_28"
           rust-toolchain: stable
 
-      - name: Verify and record the build wheels
-        id: gate
-        run: python scripts/ci/assert_wheel_commit.py dist --job cli-linux
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels-cli-linux
-          path: dist/*.whl
-          if-no-files-found: error
-
-  # ── wing-cli: macOS arm64 ─────────────────────────────────────
-  build-cli-macos:
-    name: wing-cli macOS arm64
-    needs: [resolve-version]
-    # arm64 托管 runner：macOS 14 已退役（当前 arm64 镜像是 macos-15 / macos-26 / macos-latest）。
-    # 钉 26 而不是 latest：runner 换代不该顺带换掉发布构建的工具链。
-    runs-on: macos-26
-    outputs:
-      wheels: ${{ steps.gate.outputs.wheels }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install maturin
-        run: pip install maturin
-
-      - name: Inject version into Cargo.toml
-        run: python scripts/sync_version.py "${{ needs.resolve-version.outputs.version }}"
-
-      # 宿主构建，env 直达（不经容器）；commit 也能从仓库的 git 直接取到。
-      - name: Build wing-cli wheel
+      - if: matrix.platform == 'macos'
+        uses: dtolnay/rust-toolchain@stable
+      - if: matrix.platform == 'macos'
         working-directory: crates/wing
-        env:
-          WING_COMMIT_HASH: ${{ github.sha }}
-        run: maturin build --release --out ../../dist
+        run: |
+          python -m pip install 'maturin>=1.9.3,<2'
+          maturin build --release --out ../../dist
 
-      - name: Verify and record the build wheels
-        id: gate
-        run: python scripts/ci/assert_wheel_commit.py dist --job cli-macos
-
+      - name: Build gateway and meta wheels
+        run: python scripts/build_wheels.py "$VERSION" --platform "$PLATFORM" --out dist
+      - name: Native install, upgrade, CLI and gateway health
+        run: |
+          python -m pip download -d old wing-agent==0.10.0
+          python scripts/ci/smoke_wheels.py dist --version "$VERSION" --old-dir old
+      - id: gate
+        run: python scripts/ci/assert_wheel_commit.py dist --version "$VERSION" --job "$PLATFORM"
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-cli-macos
-          path: dist/*.whl
+          name: ${{ matrix.platform }}
+          path: |
+            dist/wing_cli-*.whl
+            dist/wing_gateway-*.whl
+            ${{ matrix.meta }}
           if-no-files-found: error
 
-  # ── wing-gateway + wing-agent: py3-none-any ───────────────────
-  build-python:
-    name: wing-gateway + wing-agent (any)
-    needs: [resolve-version]
+  publish:
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     env:
-      SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.resolve-version.outputs.version }}
-      # 构建时注入 commit hash（hatch_build.py 读取）。这条路不经容器，step env 能直达
-      # 构建进程；wing-cli 的 manylinux 构建改走 `crates/wing/build_commit`。
-      WING_COMMIT_HASH: ${{ github.sha }}
-    outputs:
-      wheels: ${{ steps.gate.outputs.wheels }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      LINUX_WHEELS: ${{ needs.build.outputs.linux }}
+      MACOS_WHEELS: ${{ needs.build.outputs.macos }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-
-      - name: Self-test the wheel gate
-        run: python scripts/ci/assert_wheel_commit.py --selftest
-
-      - name: Install build tools
-        run: pip install build hatch-vcs
-
-      - name: Pin meta-package dependencies
-        run: python scripts/sync_version.py "${{ needs.resolve-version.outputs.version }}"
-
-      - name: Build wing-gateway wheel
-        working-directory: libs/core
-        run: python -m build --wheel --outdir ../../dist
-
-      - name: Build wing-agent wheel
-        run: python -m build --wheel --outdir dist
-
-      - name: Verify and record the build wheels
-        id: gate
-        run: python scripts/ci/assert_wheel_commit.py dist --job python
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels-python
-          path: dist/*.whl
-          if-no-files-found: error
-
-  # ── Publish to PyPI / TestPyPI ────────────────────────────────
-  publish:
-    needs: [resolve-version, build-cli-linux, build-cli-macos, build-python]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheels-*
-          merge-multiple: false
-          path: dist/
-
-      - name: Install twine
-        run: pip install twine
-
-      - name: Verify the downloaded wheels
-        env:
-          CLI_LINUX_WHEELS: ${{ needs.build-cli-linux.outputs.wheels }}
-          CLI_MACOS_WHEELS: ${{ needs.build-cli-macos.outputs.wheels }}
-          PYTHON_WHEELS: ${{ needs.build-python.outputs.wheels }}
-        run: python3 scripts/ci/assert_wheel_commit.py dist --job verify
-
+          path: dist
+      - name: Validate distribution metadata before any upload
+        run: |
+          python -m pip install twine
+          python -m twine check dist/*/*.whl
       - name: Publish to TestPyPI
-        if: needs.resolve-version.outputs.target == 'testpypi'
-        run: twine upload --repository testpypi dist/*/*.whl
+        if: github.event_name == 'workflow_dispatch'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.TEST_PYPI_TOKEN }}
-
+        run: python scripts/ci/publish_wheels.py testpypi dist --version "$VERSION"
       - name: Publish to PyPI
-        if: needs.resolve-version.outputs.target == 'pypi'
-        run: twine upload dist/*/*.whl
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+        run: python scripts/ci/publish_wheels.py pypi dist --version "$VERSION"
 
-  # ── GitHub Release (PyPI only) ────────────────────────────────
   release:
-    needs: [resolve-version, build-cli-linux, build-cli-macos, build-python, publish]
-    if: needs.resolve-version.outputs.target == 'pypi'
+    needs: [resolve, build, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          pattern: wheels-*
-          merge-multiple: false
-          path: dist/
-
-      - name: Verify the downloaded wheels
+          path: dist
+      - name: Complete GitHub Release from the same verified wheels
         env:
-          CLI_LINUX_WHEELS: ${{ needs.build-cli-linux.outputs.wheels }}
-          CLI_MACOS_WHEELS: ${{ needs.build-cli-macos.outputs.wheels }}
-          PYTHON_WHEELS: ${{ needs.build-python.outputs.wheels }}
-        run: python3 scripts/ci/assert_wheel_commit.py dist --job verify
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.resolve-version.outputs.version }}
-          name: v${{ needs.resolve-version.outputs.version }}
-          files: dist/*/*.whl
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          prerelease: ${{ needs.resolve-version.outputs.is-prerelease }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          LINUX_WHEELS: ${{ needs.build.outputs.linux }}
+          MACOS_WHEELS: ${{ needs.build.outputs.macos }}
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci/publish_wheels.py github dist --version "$VERSION"
