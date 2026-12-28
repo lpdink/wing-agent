@@ -447,6 +447,10 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	}
 	if metadataChanged {
 		if err := store.SaveMetadata(id, *meta); err != nil {
+			if errors.Is(err, storage.ErrMetadataUnavailable) {
+				log.Seal()
+				return nil, storage.Metadata{}, binding{}, nil, err
+			}
 			s.options.Logger.Warn("Could not align persisted session metadata", "session_id", id, "error", err)
 		}
 	}

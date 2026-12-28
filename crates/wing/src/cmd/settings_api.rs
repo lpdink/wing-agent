@@ -42,8 +42,7 @@ impl SettingsApi for GatewayApiClient {
     }
 
     async fn get(&self, catalog: &SettingNode) -> Result<SettingsGetResponse, ApiClientError> {
-        self.settings_get_with(|raw| crate::shared::doc_edit::decode_settings(raw, catalog))
-            .await
+        self.settings_get_for_repair(catalog).await
     }
 
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {

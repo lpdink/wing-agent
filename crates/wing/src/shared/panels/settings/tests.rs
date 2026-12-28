@@ -582,6 +582,55 @@ fn editing_a_map_field_requires_a_json_object() {
     assert!(panel.is_dirty(super::Root::Gateway, "extra_body"));
 }
 
+fn submit_extra_body(initial: &str, edited: &str) -> SettingsPanel {
+    let mut snapshot = state();
+    snapshot.values["extra_body"] = serde_json::from_str(initial).unwrap();
+    let mut panel = SettingsPanel::new(&schema(), snapshot, None, View::Tree);
+    goto(&mut panel, "extra_body");
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(panel.edit_state().unwrap().visible_buffer(), initial);
+    press(&mut panel, ctrl('u'));
+    type_text(&mut panel, edited);
+    press_code(&mut panel, KeyCode::Enter);
+    assert!(panel.edit_state().is_none());
+    panel
+}
+
+fn assert_json_edit_saved(initial: &str, edited: &str) {
+    let mut panel = submit_extra_body(initial, edited);
+    assert!(panel.is_dirty(super::Root::Gateway, "extra_body"));
+    let SettingsAction::Save {
+        gateway,
+        gateway_dirty,
+        ..
+    } = press(&mut panel, ch('s'))
+    else {
+        panic!("expected Save");
+    };
+    assert!(gateway_dirty);
+    assert_eq!(gateway["extra_body"].to_string(), edited);
+}
+
+#[test]
+fn json_edit_saves_nested_key_order() {
+    assert_json_edit_saved(
+        r#"{"schema":[{"z":1,"a":2}]}"#,
+        r#"{"schema":[{"a":2,"z":1}]}"#,
+    );
+}
+
+#[test]
+fn json_edit_saves_signed_zero() {
+    assert_json_edit_saved(r#"{"x":0.0}"#, r#"{"x":-0.0}"#);
+}
+
+#[test]
+fn json_edit_ignores_formatting() {
+    let mut panel = submit_extra_body(r#"{"z":1,"a":-0.0}"#, r#" { "z" : 1, "a" : -0.00 } "#);
+    assert_eq!(panel.dirty_count(), 0);
+    assert_eq!(press(&mut panel, ch('s')), SettingsAction::None);
+}
+
 #[test]
 fn editing_a_secret_never_exposes_the_buffer_and_an_empty_submit_keeps_the_value() {
     let mut panel = panel();

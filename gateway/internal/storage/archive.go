@@ -94,7 +94,7 @@ func (s *FileStore) LoadArchivedMetadata(id string) (*Metadata, error) {
 	if err != nil || real == "" {
 		return nil, err
 	}
-	return loadMetadata(pathIn(pathIn(s.root, archiveDir), real)), nil
+	return loadMetadata(pathIn(pathIn(s.root, archiveDir), real))
 }
 
 // LoadCanonicalArchivedMetadata reads metadata for an ID already obtained from
@@ -111,7 +111,7 @@ func (s *FileStore) LoadCanonicalArchivedMetadata(id string) (*Metadata, error) 
 	if err != nil || !directory {
 		return nil, err
 	}
-	return loadMetadata(pathIn(root, id)), nil
+	return loadMetadata(pathIn(root, id))
 }
 
 // Intent access errors can carry ErrRecoveryRequired to block a write safely
@@ -131,7 +131,8 @@ func intentRecoveryError(err error) error {
 // ArchiveRecoveryBlocked applies the same classification before and during a move.
 func ArchiveRecoveryBlocked(pending bool, err error) bool {
 	var unreadable intentReadFailure
-	return !errors.As(err, &unreadable) && (pending || errors.Is(err, ErrInvalidRecord) || errors.Is(err, ErrRecoveryRequired))
+	return !errors.Is(err, ErrMetadataUnavailable) && !errors.As(err, &unreadable) &&
+		(pending || errors.Is(err, ErrInvalidRecord) || errors.Is(err, ErrRecoveryRequired))
 }
 
 // Archive moves a session directory intact. An index write failure is recoverable
@@ -185,54 +186,57 @@ func (s *FileStore) archiveOne(archive, id, stamp string, confirmed *historyBatc
 	if err := ValidateSessionID(id); err != nil {
 		return ArchiveEntry{}, err
 	}
-	real, err := s.moveToArchive(archive, id, confirmed)
+	real, meta, err := s.moveToArchive(archive, id, confirmed)
 	if err != nil {
 		return ArchiveEntry{}, err
 	}
-	meta := valueMetadata(loadMetadata(pathIn(archive, real)))
-	entry := s.archiveEntry(archive, real, meta)
+	entry := s.archiveEntry(archive, real, valueMetadata(meta))
 	entry.ArchivedAt = &stamp
 	return entry, nil
 }
 
-func (s *FileStore) moveToArchive(archive, id string, confirmed *historyBatch) (string, error) {
+func (s *FileStore) moveToArchive(archive, id string, confirmed *historyBatch) (string, *Metadata, error) {
 	s.layout.Lock()
 	defer s.layout.Unlock()
 	real, err := diskName(s.root, id, fs.ModeDir)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if real == "" {
-		return "", fmt.Errorf("live session %q: %w", id, fs.ErrNotExist)
+		return "", nil, fmt.Errorf("live session %q: %w", id, fs.ErrNotExist)
 	}
 	live := pathIn(s.root, real)
 	appendIntent, err := liveAppendIntent(live)
 	if err != nil {
-		return "", intentRecoveryError(err)
+		return "", nil, intentRecoveryError(err)
 	}
 	if _, recovering, err := s.appendBoundary(real, live, appendIntent, true); err != nil || recovering {
-		return "", fmt.Errorf("%w before archiving %q", errors.Join(ErrRecoveryRequired, err), real)
+		return "", nil, fmt.Errorf("%w before archiving %q", errors.Join(ErrRecoveryRequired, err), real)
 	}
 	intent, err := liveBindingState(live)
 	if err != nil || (intent != nil && intent.staged) {
-		return "", fmt.Errorf("binding settlement before archiving %q: %w", real, intentRecoveryError(err))
+		return "", nil, fmt.Errorf("binding settlement before archiving %q: %w", real, intentRecoveryError(err))
+	}
+	meta, err := loadMetadata(live)
+	if err != nil {
+		return "", nil, err
 	}
 	if err := s.settleBinding(real, live, confirmed); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := mkdirDirectory(archive); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	target := pathIn(archive, real)
 	if err := vacant(target); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := os.Rename(live, target); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	s.generation++
 	s.archiveGeneration[real] = s.generation
-	return real, nil
+	return real, meta, nil
 }
 
 func vacant(path string) error {
@@ -267,6 +271,9 @@ func (s *FileStore) Unarchive(id string) error {
 		return err
 	}
 	source := pathIn(archive, real)
+	if _, err := loadMetadata(source); err != nil {
+		return err
+	}
 	cleanArchiveTemps(source)
 	if err := restoreCompressedHistory(source); err != nil {
 		s.recordArchiveCorruption(err)
@@ -401,7 +408,11 @@ func (s *FileStore) reconcileArchive(root string, updates map[string]ArchiveEntr
 		entry, ok := updates[id]
 		if !ok {
 			dir := pathIn(root, id)
-			meta := valueMetadata(loadMetadata(dir))
+			snapshot, err := loadMetadata(dir)
+			if err != nil {
+				return nil, err
+			}
+			meta := valueMetadata(snapshot)
 			listed, err := isListed(dir, meta)
 			if err != nil {
 				return nil, err

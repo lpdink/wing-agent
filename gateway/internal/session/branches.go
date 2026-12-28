@@ -129,6 +129,13 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 		return forkSource{wait: st.writeDone}, nil
 	}
 	m := st.managed
+	// Fork reads durable history and publishes a new binding. Do not propagate
+	// a cached binding when its source snapshot needs repair.
+	if m.store.Durable() {
+		if _, err := m.store.LoadMetadata(m.id); err != nil {
+			return forkSource{}, err
+		}
+	}
 	var scanErr error
 	plan, err := conversation.PlanFork(func(yield func(json.RawMessage) bool) error {
 		if m.log == nil {

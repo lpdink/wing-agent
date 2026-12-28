@@ -16,6 +16,7 @@
 mod client;
 mod error;
 pub mod models;
+pub mod settings;
 pub mod tool_host;
 
 pub use client::{DEFAULT_PORT, GatewayClient, MAX_MEDIA_BODY_BYTES, UsageQuery};

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"slices"
@@ -103,9 +104,8 @@ func (s *FileStore) Exists(id string) (bool, error) {
 	if err != nil || !directory {
 		return false, err
 	}
-	meta, err := stat(pathIn(dir, metadataFile))
-	if err != nil || meta != nil {
-		return meta != nil, err
+	if _, err := os.Lstat(pathIn(dir, metadataFile)); !errors.Is(err, fs.ErrNotExist) {
+		return err == nil, err
 	}
 	return s.liveHistoryExists(id, dir)
 }
@@ -161,7 +161,11 @@ func (s *FileStore) IsListedSession(id string) (bool, error) {
 	if err != nil || !directory {
 		return false, err
 	}
-	if meta := loadMetadata(dir); meta != nil && (len(meta.Tags) != 0 || (meta.SessionName != nil && *meta.SessionName != "")) {
+	meta, err := loadMetadata(dir)
+	if err != nil {
+		return false, err
+	}
+	if meta != nil && (len(meta.Tags) != 0 || (meta.SessionName != nil && *meta.SessionName != "")) {
 		return true, nil
 	}
 	return s.liveHistoryExists(id, dir)
@@ -356,14 +360,26 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 	if err != nil || !os.SameFile(entry, info) {
 		return nil, nil, 0, err
 	}
-	data, err := readSummaryMetadata(ctx, dir)
+	data, err := readMetadataFile(ctx, metadataFile, dir.OpenFile)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, 0, err
 	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		return nil, nil, 0, err
 	}
-	meta := valueMetadata(metadataFromRead(pathIn(dir.Name(), metadataFile), data, err))
+	var meta Metadata
+	if data != nil {
+		decoded, err := decodeMetadata(data)
+		if err != nil {
+			slog.WarnContext(ctx, "Cannot decode session metadata for listing", "session_id", id, "error", err)
+			// Catalog inserts persist the initial attribution. Retry this row after repair.
+			if catalog {
+				return nil, nil, 0, nil
+			}
+		} else {
+			meta = decoded
+		}
+	}
 	appendIntent, err := readAppendIntent(dir.OpenFile)
 	if err != nil {
 		return nil, nil, 0, nil
@@ -423,22 +439,6 @@ func (s *FileStore) summarySnapshot(ctx context.Context, root *os.Root, id strin
 		})
 	}
 	return summary, file, size, err
-}
-
-func readSummaryMetadata(ctx context.Context, dir *os.Root) ([]byte, error) {
-	file, err := dir.OpenFile(metadataFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fs.ErrInvalid
-	}
-	return io.ReadAll(summaryReader{ctx, file})
 }
 
 type summaryReader struct {

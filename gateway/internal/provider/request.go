@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"maps"
 	"net/http"
@@ -97,11 +98,65 @@ func jsonTruthy(raw json.RawMessage) bool {
 // ConfiguredThinking reads the effective provider baseline without building a client.
 func ConfiguredThinking(protocol Protocol, extra map[string]json.RawMessage) bool {
 	if protocol == Anthropic {
-		var thinking struct{ Type string }
-		return json.Unmarshal(extra["thinking"], &thinking) == nil && thinking.Type == "enabled"
+		enabled, _ := anthropicThinking(extra["thinking"])
+		return enabled
 	}
 	value, set := extra["enable_thinking"]
 	return !set || jsonTruthy(value)
+}
+
+// Extension keys such as "Type" must not participate in the protocol mode.
+func anthropicThinking(raw json.RawMessage) (enabled, hasBudget bool) {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	var mode string
+	_ = json.Unmarshal(fields["type"], &mode)
+	_, hasBudget = fields["budget_tokens"]
+	return mode == "enabled", hasBudget
+}
+
+// New validates and deduplicates extra_body. Preserve the order and numeric
+// tokens of extensions. A nil override only strips the disabled budget.
+func overrideThinking(raw json.RawMessage, override *bool, hasBudget bool) json.RawMessage {
+	out := []byte{'{'}
+	appendField := func(name string, data []byte) {
+		if len(out) > 1 {
+			out = append(out, ',')
+		}
+		out, _ = jsontext.AppendQuote(out, name)
+		out = append(out, ':')
+		out = append(out, data...)
+	}
+	enabled := value(override)
+	mode := []byte(`"disabled"`)
+	if enabled {
+		mode = []byte(`"enabled"`)
+	}
+	var hasType bool
+	dec := jsontext.NewDecoder(bytes.NewReader(raw))
+	if dec.PeekKind() == '{' {
+		_, _ = dec.ReadToken()
+		for dec.PeekKind() == jsontext.KindString {
+			key, _ := dec.ReadToken()
+			name := key.String()
+			data, _ := dec.ReadValue()
+			switch {
+			case name == "budget_tokens" && !enabled:
+				continue
+			case name == "type" && override != nil:
+				hasType = true
+				data = mode
+			}
+			appendField(name, data)
+		}
+	}
+	if !hasType && override != nil {
+		appendField("type", mode)
+	}
+	if !hasBudget && enabled {
+		appendField("budget_tokens", []byte(`4096`))
+	}
+	return append(out, '}')
 }
 
 func textPart(text string) object { return object{"type": "text", "text": text} }
@@ -156,29 +211,16 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 	}
 	headers := m.headers.Clone()
 	if anthropic {
-		var thinking map[string]json.RawMessage
-		_ = json.Unmarshal(m.extra["thinking"], &thinking)
-		var mode string
-		_ = json.Unmarshal(thinking["type"], &mode)
+		raw := m.extra["thinking"]
+		enabled, hasBudget := anthropicThinking(raw)
 		if call.Thinking != nil {
-			if thinking == nil {
-				thinking = make(map[string]json.RawMessage)
-			}
-			mode = "disabled"
-			if *call.Thinking {
-				mode = "enabled"
-				if _, ok := thinking["budget_tokens"]; !ok {
-					thinking["budget_tokens"] = json.RawMessage(`4096`)
-				}
-			}
-			thinking["type"] = json.RawMessage(`"` + mode + `"`)
-			body["thinking"] = thinking
+			enabled = *call.Thinking
 		}
-		if mode == "enabled" {
+		if call.Thinking != nil || !enabled && hasBudget {
+			body["thinking"] = overrideThinking(raw, call.Thinking, hasBudget)
+		}
+		if enabled {
 			headers.Set("anthropic-beta", "interleaved-thinking-2025-05-14")
-		} else if _, ok := thinking["budget_tokens"]; ok {
-			delete(thinking, "budget_tokens")
-			body["thinking"] = thinking
 		}
 	} else {
 		if call.Thinking != nil {
