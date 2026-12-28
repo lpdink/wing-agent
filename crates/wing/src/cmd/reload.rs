@@ -1,10 +1,7 @@
 //! `wing reload` — hot-reload the gateway configuration.
 //!
-//! The endpoint's item **name order is the external contract** (config.yaml →
-//! hooks → prompt commands → provider → skills & rules → log level; pinned by
-//! the probe suite, append-only): the CLI prints the items in exactly the
-//! order the gateway reported, so an operator reads the same sequence in
-//! `--json`, in text, and in the docs.
+//! Keep the gateway's item order in both text and JSON reports. The probe
+//! suite checks the sequence from config.yaml through log level.
 //!
 //! Failure semantics are the gateway's and are reported as-is: the
 //! `config.yaml` item failing aborts the rest (later items are simply not in
@@ -126,7 +123,6 @@ mod tests {
             ok: true,
             results: vec![
                 item("config.yaml", true, None),
-                item("hooks", true, None),
                 item("prompt commands", true, None),
                 item("provider", true, None),
                 item("skills & rules", true, None),
@@ -136,7 +132,6 @@ mod tests {
         let text = format_reload(&resp);
         let names = [
             "config.yaml",
-            "hooks",
             "prompt commands",
             "provider",
             "skills & rules",
@@ -175,16 +170,16 @@ mod tests {
             ok: false,
             results: vec![
                 item("config.yaml", true, None),
-                item("hooks", false, Some("boom\nsecond line")),
-                item("prompt commands", true, None),
+                item("prompt commands", false, Some("boom\nsecond line")),
+                item("provider", true, None),
             ],
         };
         let text = format_reload(&resp);
         assert!(text.contains("ok   config.yaml"), "{text}");
-        assert!(text.contains("FAIL hooks"), "{text}");
+        assert!(text.contains("FAIL prompt commands"), "{text}");
         // detail 里的换行被压平，不撕开报告。
         assert!(text.contains("boom second line"), "{text}");
-        assert!(text.contains("prompt commands"), "{text}");
+        assert!(text.contains("ok   provider"), "{text}");
     }
 
     #[test]

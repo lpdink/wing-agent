@@ -3,6 +3,7 @@ package conversation
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"fmt"
 	"os"
 	"os/user"
@@ -15,6 +16,8 @@ import (
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 const skillIntroduction = "# Agent Skills\n" +
@@ -120,7 +123,7 @@ func fileSource(display, path string) ResourceSource {
 	return source
 }
 
-// Local timestamps in JSONL and file facts use Python's naive ISO layout.
+// Local timestamps in JSONL and file facts use local ISO time without an offset.
 func localISO(stamp time.Time) string {
 	stamp = stamp.In(time.Local)
 	layout := "2006-01-02T15:04:05"
@@ -142,7 +145,7 @@ func parseSkill(content string) (string, string, error) {
 	if err := yaml.Unmarshal([]byte(text[bounds[0][1]:bounds[1][0]]), &node); err != nil {
 		return "", "", err
 	}
-	applyYAML11Booleans(&node)
+	prepareSkillScalars(&node)
 	var document map[string]any
 	if err := node.Decode(&document); err != nil {
 		return "", "", err
@@ -154,9 +157,15 @@ func parseSkill(content string) (string, string, error) {
 	return name, description, nil
 }
 
-// Front matter uses PyYAML's YAML 1.1 implicit booleans. Quoted strings
-// and explicit string tags keep their original text.
-func applyYAML11Booleans(node *yaml.Node) {
+// Front matter uses YAML 1.1 implicit booleans. Keep decimal prompt text
+// before decoding into a map can round a literal through float64.
+func prepareSkillScalars(node *yaml.Node) {
+	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!float" {
+		number := strings.ReplaceAll(node.Value, "_", "")
+		if token := jsontext.Value(number); token.Kind() == jsontext.KindNumber && token.IsValid() && wirejson.Nonzero(number) {
+			node.Tag, node.Value = "!!str", number
+		}
+	}
 	if node.Kind == yaml.ScalarNode && (node.Style == 0 || node.ShortTag() == "!!bool") {
 		switch node.Value {
 		case "yes", "Yes", "YES", "on", "On", "ON":
@@ -166,7 +175,7 @@ func applyYAML11Booleans(node *yaml.Node) {
 		}
 	}
 	for _, child := range node.Content {
-		applyYAML11Booleans(child)
+		prepareSkillScalars(child)
 	}
 }
 
@@ -191,8 +200,8 @@ func skillScalar(value any) string {
 			return fmt.Sprint(value)
 		}
 	case float64:
-		if value != 0 {
-			return pythonNumber(strconv.FormatFloat(value, 'e', -1, 64))
+		if value != 0 && finite(value) {
+			return strconv.FormatFloat(value, 'g', -1, 64)
 		}
 	}
 	return ""
@@ -214,7 +223,7 @@ func resolveResourcePattern(workspace, pattern string) string {
 	if workspace == "" || filepath.IsAbs(pattern) {
 		return pattern
 	}
-	// Python's Path joins remove literal dot components while retaining dot-dot.
+	// Remove literal dot components while retaining dot-dot.
 	parts := strings.Split(pattern, "/")
 	for _, part := range parts {
 		if part != "." && part != "" {
@@ -325,7 +334,7 @@ func resourceMatches(pattern string, recursive bool) []string {
 }
 
 func matchResourcePart(pattern, name string) bool {
-	// Python fnmatch treats a caret as part of the character set and uses !
+	// Resource glob patterns treat a caret as part of the character set and use !
 	// for negation. Outside character sets, backslashes are literal.
 	var rewritten strings.Builder
 	inClass := false
@@ -445,6 +454,7 @@ func (resources Resources) CacheParts(base, appendText string) []SystemCachePart
 }
 
 func systemCachePart(label, text string, source *ResourceSource) SystemCachePart {
-	digest := sha256.Sum256([]byte(jsonText(text)))
+	quoted, _ := jsontext.AppendQuote(nil, text)
+	digest := sha256.Sum256(quoted)
 	return SystemCachePart{label, hex.EncodeToString(digest[:8]), utf8.RuneCountInString(text), source}
 }

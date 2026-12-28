@@ -2,6 +2,7 @@ package provider
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // Accumulator provides a concurrent snapshot of one active Generate call.
@@ -273,27 +275,19 @@ func parseToolInput(raw string) (json.RawMessage, *string) {
 		return json.RawMessage(`{}`), &message
 	}
 	if trimmed[0] == '{' {
-		if !validToolUnicode([]byte(trimmed)) {
+		input, err := wirejson.Object([]byte(trimmed))
+		if err != nil {
 			message := toolUnicodeError
 			return json.RawMessage(`{}`), &message
 		}
-		return json.RawMessage(trimmed), nil
+		return input, nil
 	}
-	var kind string
+	kind := jsontext.Value(trimmed).Kind().String()
 	switch trimmed[0] {
 	case '[':
-		kind = "list"
-	case '"':
-		kind = "str"
-	case 'n':
-		kind = "NoneType"
+		kind = "array"
 	case 't', 'f':
-		kind = "bool"
-	default:
-		kind = "int"
-		if strings.ContainsAny(trimmed, ".eE") {
-			kind = "float"
-		}
+		kind = "boolean"
 	}
 	message := fmt.Sprintf("Tool call arguments must be a JSON object, got %s. Arguments received:\n%s", kind, raw)
 	return json.RawMessage(`{}`), &message

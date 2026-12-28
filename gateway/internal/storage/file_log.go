@@ -2,7 +2,6 @@ package storage
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -218,8 +217,7 @@ func scanHistoryLines(file io.Reader, remaining *int64, yield func(json.RawMessa
 		if errors.Is(err, io.EOF) && remaining != nil && *remaining != 0 {
 			return false, io.ErrUnexpectedEOF
 		}
-		line = bytes.Trim(line, " \t\r\n")
-		if record := historyObject(line); record != nil && !yield(record) {
+		if record := ReadObject(line); record != nil && !yield(record) {
 			return errors.Is(err, io.EOF), nil
 		}
 		if errors.Is(err, io.EOF) {
@@ -450,7 +448,10 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil || !validAux(data) {
+	if err == nil && !validAux(data) {
+		data = ReadObject(data)
+	}
+	if err != nil || data == nil {
 		s.recordError("aux_corrupt")
 		slog.Warn("Unreadable session auxiliary file", "path", path, "error", err)
 		if !l.sealed && s.archiveGeneration[id] <= l.generation {

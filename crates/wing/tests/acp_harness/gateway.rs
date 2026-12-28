@@ -565,7 +565,7 @@ fn route(
                 .and_then(|body| body.get("session_id"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            // 与真网关同语义（`routes/session.py`）：订阅即推一份快照。
+            // 与真网关同语义：订阅即推一份快照。
             if body.is_some_and(|body| body["replay"] == false) {
                 return (200, json!({"ok": true}));
             }

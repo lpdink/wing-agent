@@ -3,9 +3,12 @@ package conversation
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"unicode/utf8"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // RawRecord is one JSONL object. Nested values retain their original JSON.
@@ -40,6 +43,9 @@ func EncodeRecord(record RawRecord) ([]byte, error) {
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(canonicalRecord(record)); err != nil {
 		return nil, err
+	}
+	if !jsontext.Value(out.Bytes()).IsValid(jsontext.AllowDuplicateNames(true)) {
+		return nil, errors.New("invalid Unicode in history record")
 	}
 	return out.Bytes(), nil
 }
@@ -170,7 +176,7 @@ func decodeMessage(raw RawRecord) (Message, error) {
 		return Message{}, errors.New("only assistant records may have content blocks")
 	}
 	var row messageRecord
-	// Python accepts arbitrary flat content on read. Only text can be projected.
+	// Older records may contain non-text flat content. Only text can be projected.
 	fields := withoutFields(raw, "ts", "content", "content_blocks", "media", "usage", "tool_calls", "tool_success")
 	data, err := json.Marshal(fields)
 	if err != nil {
@@ -265,11 +271,15 @@ func decodeBlock(raw RawRecord) (Block, error) {
 		return block, nil
 	case BlockToolUse:
 		if !absent(raw["id"]) && json.Unmarshal(raw["id"], &block.ID) == nil &&
-			!absent(raw["name"]) && json.Unmarshal(raw["name"], &block.Name) == nil && objectOrMissing(raw["input"]) {
+			!absent(raw["name"]) && json.Unmarshal(raw["name"], &block.Name) == nil {
 			if value := raw["input_error"]; len(value) != 0 && json.Unmarshal(value, &block.InputError) != nil {
 				break
 			}
-			block.Input = toolArguments(raw["input"])
+			input, err := wirejson.Object(toolArguments(raw["input"]))
+			if err != nil {
+				return Block{}, err
+			}
+			block.Input = input
 			return block, nil
 		}
 	}
@@ -324,10 +334,14 @@ func decodeFlatToolCalls(value json.RawMessage) ([]ToolCall, error) {
 		var call ToolCall
 		if absent(row["id"]) || json.Unmarshal(row["id"], &call.ID) != nil ||
 			absent(row["name"]) || json.Unmarshal(row["name"], &call.Name) != nil ||
-			absent(row["arguments"]) || !objectOrMissing(row["arguments"]) {
+			absent(row["arguments"]) {
 			return nil, errors.New("flat tool call needs id, name and an arguments object")
 		}
-		call.Arguments = row["arguments"]
+		args, err := wirejson.Object(row["arguments"])
+		if err != nil {
+			return nil, err
+		}
+		call.Arguments = args
 		if value := row["arguments_error"]; len(value) != 0 && json.Unmarshal(value, &call.ArgumentsError) != nil {
 			return nil, errors.New("invalid arguments_error")
 		}
@@ -379,7 +393,9 @@ func decodeUsage(value json.RawMessage) (*Usage, error) {
 	}
 	usage.SetTokenCounts(counts[0], counts[1], counts[2])
 	for key, dst := range map[string]*float64{"first_chunk_rt_ms": &usage.FirstChunkRTMS, "tokens_per_sec": &usage.TokensPerSecond} {
-		if raw, exists := row[key]; exists {
+		// The history reader converts old non-finite timings to null. Missing
+		// timings do not invalidate the message, its links or its token counts.
+		if raw := row[key]; !absent(raw) {
 			value, ok := jsonFloat(raw)
 			if !ok {
 				return nil, fmt.Errorf("invalid usage field %s", key)
@@ -399,7 +415,7 @@ func decodeUsage(value json.RawMessage) (*Usage, error) {
 }
 
 func objectOrMissing(raw json.RawMessage) bool {
-	return len(raw) == 0 || (bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) && json.Valid(raw))
+	return len(raw) == 0 || (jsontext.Value(raw).Kind() == '{' && jsontext.Value(raw).IsValid(jsontext.AllowDuplicateNames(true)))
 }
 
 func toolArguments(raw json.RawMessage) json.RawMessage {

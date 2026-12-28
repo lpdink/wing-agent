@@ -2,7 +2,7 @@ package cacheledger
 
 import (
 	"context"
-	"math"
+	"math/big"
 	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
@@ -125,11 +125,8 @@ func estimateLostTokens(ctx context.Context, segments []cache.Segment, forkIndex
 	if total <= 0 {
 		return 0
 	}
-	lost := math.RoundToEven(float64(ref.Prompt) * (1 - float64(before)/float64(total)))
-	if lost >= float64(ref.Prompt) {
-		return ref.Prompt
-	}
-	return int64(lost)
+	lost := new(big.Int).Mul(big.NewInt(ref.Prompt), big.NewInt(total-before))
+	return roundedRatio(lost, big.NewInt(total)).Int64()
 }
 
 func blame(calls []record, position int, label string) (string, *bool) {

@@ -39,21 +39,6 @@ func CorrelationFrom(ctx context.Context) Correlation {
 	return ids
 }
 
-// Event is an established external diagnostic identifier. The actual call site
-// is captured independently in slog.Record.PC and rendered as go_source on console.
-type Event string
-
-const (
-	OpenAIResponseHeaders Event = "wing/provider/openai/provider.py:342"
-	OpenAISyncComplete    Event = "wing/provider/openai/provider.py:290"
-	TurnRunning           Event = "wing/agent/react_loop.py:308"
-	SessionEvicted        Event = "wing/session/manager.py:1023"
-)
-
-const eventKey = "wing_event"
-
-func (event Event) Attr() slog.Attr { return slog.String(eventKey, string(event)) }
-
 // Sink owns the open log file. Logger handlers share its rotation, console level and lifetime.
 type Sink struct {
 	mu      sync.Mutex
@@ -150,15 +135,7 @@ func (h handler) Handle(ctx context.Context, record slog.Record) error {
 	var fields strings.Builder
 	fields.WriteString(h.fields)
 	source := goSource(record.PC)
-	diagnostic := source
 	record.Attrs(func(attr slog.Attr) bool {
-		if attr.Key == eventKey && attr.Value.Kind() == slog.KindString {
-			switch Event(attr.Value.String()) {
-			case OpenAIResponseHeaders, OpenAISyncComplete, TurnRunning, SessionEvicted:
-				diagnostic = attr.Value.String()
-				return true
-			}
-		}
 		writeAttr(&fields, h.group, attr)
 		return true
 	})
@@ -181,13 +158,10 @@ func (h handler) Handle(ctx context.Context, record slog.Record) error {
 		return os.ErrClosed
 	}
 	now := s.now().Local()
-	line := now.Format("2006-01-02 15:04:05") + " - " + level + " - " + correlation + diagnostic + " - " + strings.ToValidUTF8(record.Message, "�") + fields.String()
+	line := now.Format("2006-01-02 15:04:05") + " - " + level + " - " + correlation + source + " - " + strings.ToValidUTF8(record.Message, "�") + fields.String()
 	var consoleErr, fileErr error
 	if record.Level >= s.level.Level() {
 		consoleLine := line
-		if diagnostic != source {
-			consoleLine += " go_source=" + strconv.Quote(source)
-		}
 		if s.color {
 			consoleLine = colorCode(level) + consoleLine + "\x1b[0m"
 		}

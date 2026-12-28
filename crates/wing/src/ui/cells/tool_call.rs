@@ -767,8 +767,8 @@ impl ToolCallBlock {
 
 /// Truncate a path to the last `n` segments.
 ///
-/// "/Users/abiter/Documents/ws/mine/OpenWing/libs/core/wing/tools/bash.py"
-/// with n=6 → "OpenWing/libs/core/wing/tools/bash.py"
+/// "/Users/dev/work/projects/wing/gateway/internal/tools/bash.go"
+/// with n=6 → "projects/wing/gateway/internal/tools/bash.go"
 ///
 /// If the path has ≤ n segments, returns it unchanged.
 fn truncate_path_segments(path: &str, n: usize) -> String {
@@ -1364,10 +1364,10 @@ mod tests {
     fn test_truncate_path_segments() {
         assert_eq!(
             truncate_path_segments(
-                "/Users/abiter/Documents/ws/mine/OpenWing/libs/core/wing/tools/bash.py",
+                "/Users/dev/work/projects/wing/gateway/internal/tools/bash.go",
                 6
             ),
-            "OpenWing/libs/core/wing/tools/bash.py"
+            "projects/wing/gateway/internal/tools/bash.go"
         );
         assert_eq!(truncate_path_segments("src/main.rs", 6), "src/main.rs");
         assert_eq!(truncate_path_segments("main.rs", 6), "main.rs");

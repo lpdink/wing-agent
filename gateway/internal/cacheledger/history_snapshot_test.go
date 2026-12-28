@@ -56,7 +56,7 @@ func TestDamagedSnapshotDisqualifiesOlderPrefixAfterRewind(t *testing.T) {
 			// Only the last call incurs debt: 1000/5800 rounded to six decimal places.
 			report := ledger.Report(ctx, call.SessionID, call.SessionID, MaxCalls)
 			if len(report.Forks) != 1 || report.Forks[0].Blame != "composition" || report.Forks[0].Detail.Path != nil ||
-				report.Summary.ExpectedTokens != "1600" || report.Summary.ProviderDebtRate == nil || *report.Summary.ProviderDebtRate != 0.172414 {
+				report.Summary.ExpectedTokens != "1600" || report.Summary.ProviderDebtRate == nil || *report.Summary.ProviderDebtRate != "0.172414" {
 				t.Fatalf("rewind report = %+v", report)
 			}
 		})

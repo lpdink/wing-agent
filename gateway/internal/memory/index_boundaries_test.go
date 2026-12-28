@@ -223,3 +223,33 @@ func TestArchivedToolEvidenceKeepsLocalTimeAcrossBrokenTurns(t *testing.T) {
 		t.Fatalf("local-time filter lost provenance: %+v, %v", p, err)
 	}
 }
+
+func TestArchivedNonfiniteHistoryPreservesTraceCursor(t *testing.T) {
+	ctx, root, s := t.Context(), t.TempDir(), newTestStore(t)
+	idx := startBoundaryIndex(t, s, root)
+	dir := filepath.Join(root, ".archive", "imported")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const history = `{"role":"user","uuid":"before","content":"prior","extra":NaN}
+{"role":"user","uuid":"after","content":"literal Infinity","extra":[-Infinity,Infinity]}`
+	path := filepath.Join(dir, "history.jsonl")
+	if err := os.WriteFile(path, []byte(history), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		advanceTrace(t, idx, 2)
+		page, err := s.Browse(ctx, Browse{})
+		if err != nil || len(page.Items) != 2 || len(page.Warnings) != 0 {
+			t.Fatalf("trace read: %+v %v", page, err)
+		}
+		for _, uuid := range []string{"before", "after"} {
+			if !slices.ContainsFunc(page.Items, func(row Hit) bool { return sameOptional(row.MessageUUID, &uuid) }) {
+				t.Fatalf("missing %s in %+v", uuid, page.Items)
+			}
+		}
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != history {
+		t.Fatalf("source changed: %q %v", raw, err)
+	}
+}

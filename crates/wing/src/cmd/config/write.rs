@@ -1212,7 +1212,7 @@ mod tests {
     #[test]
     fn render_write_text_ok_includes_changed_restart_reload_and_backup() {
         let response = SettingsSetResponse {
-            warnings: Vec::new(),
+            warnings: vec!["已停用的配置仍保存在文件中".into()],
             ok: true,
             fingerprint: "fp-2".to_string(),
             problems: Vec::new(),
@@ -1230,7 +1230,7 @@ mod tests {
                         detail: None,
                     },
                     ReloadResultItem {
-                        name: "hooks".to_string(),
+                        name: "prompt commands".to_string(),
                         ok: false,
                         detail: Some("boom".to_string()),
                     },
@@ -1241,11 +1241,15 @@ mod tests {
         };
         let text = render_write_text(&response, Some("新增项：providers[1]"));
         assert!(text.contains("✓ 已保存（2 处变更）"), "{text}");
+        assert!(text.contains("⚠ 已停用的配置仍保存在文件中"), "{text}");
         assert!(text.contains("  · gateway.port"), "{text}");
         assert!(text.contains("新增项：providers[1]"), "{text}");
         assert!(text.contains("⚠ 需重启网关才生效：gateway.port"), "{text}");
-        assert!(text.contains("热重载：config.yaml ✓ · hooks ✗"), "{text}");
-        assert!(text.contains("  ✗ hooks：boom"), "{text}");
+        assert!(
+            text.contains("热重载：config.yaml ✓ · prompt commands ✗"),
+            "{text}"
+        );
+        assert!(text.contains("  ✗ prompt commands：boom"), "{text}");
         assert!(text.contains("⚠ 热重载未全部成功"), "{text}");
         assert!(text.contains("✓ 网关已转入正常模式"), "{text}");
         assert!(text.contains("备份：/tmp/config.yaml.bak"), "{text}");

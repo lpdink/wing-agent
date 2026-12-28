@@ -14,7 +14,8 @@ import (
 
 const fixtureTimestamp = "2026-01-02T03:04:05.123456"
 
-type parityFixture struct {
+// Frozen history, prompts and projections captured before the gateway migration.
+type historyFixture struct {
 	Rows, Canonical, Replay, Facts, Request, Applied, Fork []json.RawMessage
 	ForkCurrent                                            []json.RawMessage `json:"fork_current"`
 	SystemCache                                            []json.RawMessage `json:"system_cache"`
@@ -35,12 +36,12 @@ type parityFixture struct {
 	Anchor, Stats                                            []int64
 }
 
-func TestPythonParity(t *testing.T) {
-	data, err := os.ReadFile("testdata/parity.json")
+func TestHistoryContract(t *testing.T) {
+	data, err := os.ReadFile("testdata/history_contract.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fixture parityFixture
+	var fixture historyFixture
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func TestPythonParity(t *testing.T) {
 			assertEquivalentJSON(t, json.RawMessage(line), fixture.Canonical[i])
 		}
 		if len(eventSchemas) != len(fixture.EventPolicy) {
-			t.Fatalf("Go registered %d events, Python registered %d", len(eventSchemas), len(fixture.EventPolicy))
+			t.Fatalf("registered %d events, history sample covers %d", len(eventSchemas), len(fixture.EventPolicy))
 		}
 		for kind, policy := range fixture.EventPolicy {
 			if _, ok := eventSchemas[kind]; !ok || EventPersists(kind) != policy.Persist || replaysEvent(kind) != policy.Replay {
@@ -247,6 +248,14 @@ func equalJSONValues(got, want any) bool {
 			return false
 		}
 		for key, value := range want {
+			// Only timing fields have decimal defaults when stored as floats.
+			if key == "first_chunk_rt_ms" || key == "tokens_per_sec" {
+				actual, isNumber := got[key].(json.Number)
+				expected, wantNumber := value.(json.Number)
+				if isNumber && wantNumber && strings.TrimSuffix(actual.String(), ".0") == strings.TrimSuffix(expected.String(), ".0") {
+					continue
+				}
+			}
 			if actual, exists := got[key]; !exists || !equalJSONValues(actual, value) {
 				return false
 			}
@@ -255,10 +264,6 @@ func equalJSONValues(got, want any) bool {
 	case []any:
 		actual, ok := got.([]any)
 		return ok && slices.EqualFunc(actual, want, equalJSONValues)
-	case json.Number:
-		actual, ok := got.(json.Number)
-		// Python's model_dump renders declared float defaults with .0.
-		return ok && strings.TrimSuffix(string(actual), ".0") == strings.TrimSuffix(string(want), ".0")
 	default:
 		return reflect.DeepEqual(got, want)
 	}

@@ -1,44 +1,47 @@
 package cacheledger
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"math/big"
-	"strconv"
+	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 )
 
 type Summary struct {
-	Calls            int         `json:"calls"`
-	PromptTokens     json.Number `json:"prompt_tokens"`
-	CachedTokens     json.Number `json:"cached_tokens"`
-	ExpectedTokens   json.Number `json:"expected_tokens"`
-	TheoryRate       *reportRate `json:"theory_rate"`
-	ActualRate       *reportRate `json:"actual_rate"`
-	ProviderDebtRate *reportRate `json:"provider_debt_rate"`
+	Calls            int          `json:"calls"`
+	PromptTokens     json.Number  `json:"prompt_tokens"`
+	CachedTokens     json.Number  `json:"cached_tokens"`
+	ExpectedTokens   json.Number  `json:"expected_tokens"`
+	TheoryRate       *json.Number `json:"theory_rate"`
+	ActualRate       *json.Number `json:"actual_rate"`
+	ProviderDebtRate *json.Number `json:"provider_debt_rate"`
 }
 
-// reportRate uses the Python response's float notation, including a decimal
-// point on integral rates. Summary totals and call counts use JSON integers.
-type reportRate float64
+// Round nonnegative ratios to nearest, with ties to even. Keep token counts
+// exact above 2^53 and avoid a second rounding step at decimal boundaries.
+func roundedRatio(numerator, denominator *big.Int) *big.Int {
+	var quotient, remainder big.Int
+	quotient.QuoRem(numerator, denominator, &remainder)
+	cmp := remainder.Lsh(&remainder, 1).Cmp(denominator)
+	if cmp > 0 || cmp == 0 && quotient.Bit(0) != 0 {
+		quotient.Add(&quotient, big.NewInt(1))
+	}
+	return &quotient
+}
 
-func (r reportRate) MarshalJSON() ([]byte, error) {
-	value := float64(r)
-	if value >= 1e16 || (value > 0 && value < 1e-5) {
-		number := strconv.AppendFloat(nil, value, 'e', -1, 64)
-		exponent := bytes.IndexByte(number, 'e') + 2 // Skip the marker and sign.
-		if number[exponent] == '0' {
-			number = append(number[:exponent], number[exponent+1:]...)
-		}
-		return number, nil
+func reportRate(count, total *big.Int) *json.Number {
+	million := big.NewInt(1_000_000)
+	units := roundedRatio(new(big.Int).Mul(count, million), total)
+	var integral, fractional big.Int
+	integral.QuoRem(units, million, &fractional)
+	fraction := fractional.String()
+	fraction = strings.TrimRight(strings.Repeat("0", 6-len(fraction))+fraction, "0")
+	if fraction == "" {
+		fraction = "0"
 	}
-	number := strconv.AppendFloat(nil, value, 'f', -1, 64)
-	if bytes.IndexByte(number, '.') == -1 {
-		number = append(number, '.', '0')
-	}
-	return number, nil
+	return new(json.Number(integral.String() + "." + fraction))
 }
 
 type CallRow struct {
@@ -139,15 +142,9 @@ func summarize(calls []record) Summary {
 	summary := Summary{Calls: len(calls), PromptTokens: json.Number(prompt.String()),
 		CachedTokens: json.Number(cached.String()), ExpectedTokens: json.Number(expected.String())}
 	if prompt.Sign() > 0 {
-		rate := func(numerator *big.Int) *reportRate {
-			ratio, _ := new(big.Rat).SetFrac(numerator, &prompt).Float64()
-			formatted := strconv.FormatFloat(ratio, 'f', 6, 64)
-			value, _ := strconv.ParseFloat(formatted, 64)
-			return new(reportRate(value))
-		}
-		summary.TheoryRate = rate(&expected)
-		summary.ActualRate = rate(&cached)
-		summary.ProviderDebtRate = rate(&debt)
+		summary.TheoryRate = reportRate(&expected, &prompt)
+		summary.ActualRate = reportRate(&cached, &prompt)
+		summary.ProviderDebtRate = reportRate(&debt, &prompt)
 	}
 	return summary
 }

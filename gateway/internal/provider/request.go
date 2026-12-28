@@ -11,9 +11,9 @@ import (
 	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
 	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
-	"github.com/lpdink/wing-agent/gateway/internal/provider/internal/wirejson"
 )
 
 type ImageDelivery string
@@ -84,8 +84,7 @@ func jsonTruthy(raw json.RawMessage) bool {
 	case string:
 		return v != ""
 	case json.Number:
-		n, _ := v.Float64()
-		return n != 0
+		return wirejson.Nonzero(v.String())
 	case []any:
 		return len(v) != 0
 	case map[string]any:
@@ -111,7 +110,10 @@ func cacheControl() object        { return object{"type": "ephemeral"} }
 // BuildRequest projects one full request, including any session media reads.
 func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, error) {
 	var prepared PreparedRequest
-	messages, system, history := m.projectMessages(ctx, call)
+	messages, system, history, err := m.projectMessages(ctx, call)
+	if err != nil {
+		return prepared, err
+	}
 	if err := ctx.Err(); err != nil {
 		return prepared, err
 	}
@@ -139,7 +141,10 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 			}
 			tools = append(tools, tool)
 			if call.ProbeCache {
-				toolSegments = objectSegment(toolSegments, cache.ToolLabel(name), tool)
+				toolSegments, err = objectSegment(toolSegments, cache.ToolLabel(name), tool)
+				if err != nil {
+					return prepared, err
+				}
 			}
 		}
 		body["tools"] = tools
@@ -194,19 +199,13 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 		markLastCacheControl(messages)
 	}
 	if call.ProbeCache {
-		var systemWire any = body["system"]
-		if !anthropic {
-			systems := []object{}
-			for _, msg := range messages {
-				if msg["role"] == conversation.RoleSystem {
-					systems = append(systems, msg)
-				}
-			}
-			systemWire = systems
+		systemPart, err := m.systemSegment(body, messages, len(toolSegments) != 0)
+		if err != nil {
+			return prepared, err
 		}
 		segments := make([]CacheSegment, 0, len(call.CacheParts)+1+len(toolSegments)+len(history))
 		segments = append(segments, cloneSegments(call.CacheParts)...)
-		segments = objectSegment(segments, cache.SystemWire, systemWire)
+		segments = append(segments, systemPart)
 		segments = append(segments, toolSegments...)
 		prepared.CacheSegments = append(segments, history...)
 	}
@@ -219,6 +218,10 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 }
 
 func projectTool(raw json.RawMessage, anthropic bool) (any, string, error) {
+	raw, err := wirejson.Object(raw)
+	if err != nil {
+		return nil, "", err
+	}
 	var declaration struct {
 		Function *struct {
 			Name        string
@@ -255,7 +258,7 @@ type imageEncoding struct {
 	ok   bool
 }
 
-func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object, system string, history []CacheSegment) {
+func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object, system string, history []CacheSegment, err error) {
 	policy := media.DefaultPolicy()
 	if call.MediaPolicy != nil {
 		policy = *call.MediaPolicy
@@ -297,6 +300,7 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 			flush()
 		}
 		var extra []object
+		before := len(pending)
 		for len(plans) > 0 && plans[0].MessageIndex == index {
 			plan := plans[0]
 			plans = plans[1:]
@@ -309,20 +313,30 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 		}
 		var wire object
 		if anthropic {
-			wire = anthropicMessage(msg, extra)
+			wire, err = anthropicMessage(msg, extra)
 		} else {
-			wire = openAIMessage(msg, extra)
+			wire, err = openAIMessage(msg, extra)
+		}
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("message %d: %w", index, err)
 		}
 		if wire == nil {
 			continue
 		}
 		if call.ProbeCache && msg.Role != conversation.RoleSystem {
-			history = objectSegment(history, cache.HistoryLabel(msg.UUID, string(msg.Role)), wire)
+			var observed any = wire
+			if len(pending) > before {
+				observed = []any{wire, followupGuide, pending[before:]}
+			}
+			history, err = objectSegment(history, cache.HistoryLabel(msg.UUID, string(msg.Role)), observed)
+			if err != nil {
+				return nil, "", nil, err
+			}
 		}
 		appendWire(wire)
 	}
 	flush()
-	return messages, strings.Join(systems, "\n\n"), history
+	return messages, strings.Join(systems, "\n\n"), history, nil
 }
 
 func projectImage(ctx context.Context, access MediaAccess, role conversation.Role, plan media.Occurrence, cache map[string]imageEncoding, anthropic bool) (object, bool) {
@@ -361,7 +375,7 @@ func appendText(text string, tail []object) []object {
 	return append([]object{textPart(text)}, tail...)
 }
 
-func openAIMessage(msg conversation.Message, extra []object) object {
+func openAIMessage(msg conversation.Message, extra []object) (object, error) {
 	wire := object{"role": msg.Role}
 	text := value(msg.Content)
 	if msg.Role == conversation.RoleUser {
@@ -379,9 +393,9 @@ func openAIMessage(msg conversation.Message, extra []object) object {
 					thought.WriteString(block.Thinking)
 				}
 			case conversation.BlockToolUse:
-				arguments, err := wirejson.ToolArguments(toolInput(block))
+				arguments, err := wirejson.Prompt(toolInput(block))
 				if err != nil {
-					arguments = "{}"
+					return nil, err
 				}
 				tools = append(tools, object{"type": "function", "id": block.ID, "function": object{"name": block.Name, "arguments": arguments}})
 			}
@@ -401,10 +415,10 @@ func openAIMessage(msg conversation.Message, extra []object) object {
 	if msg.ToolCallID != "" {
 		wire["tool_call_id"] = msg.ToolCallID
 	}
-	return wire
+	return wire, nil
 }
 
-func anthropicMessage(msg conversation.Message, extra []object) object {
+func anthropicMessage(msg conversation.Message, extra []object) (object, error) {
 	var blocks []object
 	role := msg.Role
 	switch role {
@@ -422,7 +436,11 @@ func anthropicMessage(msg conversation.Message, extra []object) object {
 					blocks = append(blocks, object{"type": "thinking", "thinking": block.Thinking, "signature": value(block.Signature)})
 				}
 			case conversation.BlockToolUse:
-				blocks = append(blocks, object{"type": "tool_use", "id": block.ID, "name": block.Name, "input": toolInput(block)})
+				input, err := wirejson.Object(toolInput(block))
+				if err != nil {
+					return nil, err
+				}
+				blocks = append(blocks, object{"type": "tool_use", "id": block.ID, "name": block.Name, "input": input})
 			}
 		}
 	case conversation.RoleTool:
@@ -436,9 +454,9 @@ func anthropicMessage(msg conversation.Message, extra []object) object {
 		blocks = appendText(msg.UserTextWithOrigin(), extra)
 	}
 	if len(blocks) == 0 {
-		return nil
+		return nil, nil
 	}
-	return object{"role": role, "content": blocks}
+	return object{"role": role, "content": blocks}, nil
 }
 
 func toolInput(block conversation.Block) json.RawMessage {

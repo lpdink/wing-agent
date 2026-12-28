@@ -2,6 +2,7 @@ package conversation
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -139,5 +140,89 @@ func assertExactField(t *testing.T, row RawRecord, key, expected string) {
 	t.Helper()
 	if got := string(row[key]); got != expected {
 		t.Fatalf("%s = %s, want JSON integer %s", key, got, expected)
+	}
+}
+
+func TestPromptPrecisionControlsReminderReplayAndCompaction(t *testing.T) {
+	const raw = `{"z":0,"b":[true,null,"中🙂",1.00000000000000001,9007199254740993.0,1e400,1e-500],"z":1e-5}`
+	const expected = `{"z": 1e-05, "b": [true, null, "中🙂", 1.00000000000000001, 9007199254740993.0, 1e400, 1e-500]}`
+	msg := typedRow(t, `{"role":"assistant","uuid":"a","content_blocks":[{"type":"tool_use","name":"Search","id":"c","input":`+raw+`}]}`)
+	chain := NewChain([]Node{msg})
+	_, reminder, err := SyncDeclarations(nil).PlanToolChange(chain.Window(), []ToolDeclaration{{Name: "Search", OpenAI: json.RawMessage(raw)}})
+	if err != nil || reminder == nil || !strings.Contains(reminder.Text(), "<tools>\n"+expected+"\n</tools>") {
+		t.Fatalf("reminder=%+v err=%v", reminder, err)
+	}
+	row, err := EncodeNode(msg, fixtureTimestamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*Chain{chain, reloadRows(t, []RawRecord{row})} {
+		shown, _ := c.Replay(nil)
+		args := string(shown[0].ToolCalls[0].Arguments)
+		if args != `{"z":1e-5,"b":[true,null,"中🙂",1.00000000000000001,9007199254740993.0,1e400,1e-500]}` {
+			t.Fatalf("replay=%s", args)
+		}
+		// One CJK character, all other runes cost 0.3 including the framing.
+		n := len([]rune("Message(assistant tool_calls=[Search(" + expected + ")])"))
+		want := int64(0.7 + 0.3*float64(n-1))
+		if got := c.ContextStats().Tokens; got != want {
+			t.Fatalf("tokens=%d want=%d", got, want)
+		}
+		if c.DecideCompaction(&CompactLimits{WindowTokens: want + 1}, nil, false, nil).Start != nil {
+			t.Fatal("premature compaction")
+		}
+		work := c.DecideCompaction(&CompactLimits{WindowTokens: want}, nil, false, nil).Start
+		if work == nil || string(work.Request(Message{}, "")[1].ToolCalls()[0].Arguments) != args {
+			t.Fatal("compaction missed the exact boundary or lost arguments")
+		}
+	}
+}
+
+func TestInvalidJSONNeverBecomesNewHistoryOrReminder(t *testing.T) {
+	for _, raw := range []string{`{"n":NaN}`, `{"n":Infinity}`, `{"n":-Infinity}`, `{"x":"\ud800"}`, "{\"x\":\"\xff\"}"} {
+		input := json.RawMessage(raw)
+		message := Message{UUID: "a", Role: RoleAssistant, Blocks: []Block{{Type: BlockToolUse, Input: input}}}
+		if _, err := EncodeNode(Node{Message: &message}, fixtureTimestamp); err == nil {
+			t.Errorf("accepted invalid tool argument %s", raw)
+		}
+		if _, err := EncodeRecord(RawRecord{"extra": input}); err == nil {
+			t.Errorf("accepted invalid row %s", raw)
+		}
+		if _, r, err := SyncDeclarations(nil).PlanToolChange([]Message{message}, []ToolDeclaration{{Name: "Tool", OpenAI: input}}); err == nil || r != nil {
+			t.Errorf("published invalid schema %s", raw)
+		}
+	}
+}
+
+func TestMalformedRawCounterIsNotCoercedOnWrite(t *testing.T) {
+	for _, raw := range []string{"+1", "01", "-Infinity", "NaN"} {
+		event := Event{Type: "compact_done", Payload: RawRecord{"original_tokens": json.RawMessage(raw), "compressed_tokens": json.RawMessage(`2`)}}
+		if _, err := NewChain(nil).PlanAppend([]Node{{Event: &event}}, fixtureIDs("bad"), fixtureTimestamp); err == nil {
+			t.Errorf("accepted malformed counter %s", raw)
+		}
+	}
+}
+
+func TestFrontMatterPreservesDecimalPromptText(t *testing.T) {
+	const descriptor = "0.12345678901234567891"
+	name, description, err := parseSkill("---\nname: 1.0\ndescription: " + descriptor + "\n---\n")
+	if err != nil || name != "1.0" || description != descriptor {
+		t.Fatalf("name=%s description=%s err=%v", name, description, err)
+	}
+}
+
+func TestUnavailableHistoricalTimingKeepsUsageAndMessage(t *testing.T) {
+	node := typedRow(t, `{"role":"assistant","uuid":"a","content_blocks":[{"type":"text","text":"kept"}],"usage":{"prompt_tokens":9007199254740993,"first_chunk_rt_ms":null,"tokens_per_sec":null}}`)
+	if node.Message.Text() != "kept" || node.Message.Usage.PromptTokenCount() != "9007199254740993" {
+		t.Fatal("lost history")
+	}
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		node.Message.Usage.TokensPerSecond = value
+		if _, err := EncodeNode(node, fixtureTimestamp); err == nil {
+			t.Fatal("nonfinite timing entered history")
+		}
+		if _, err := EncodePendingCompact(PendingCompact{Usage: node.Message.Usage}); err == nil {
+			t.Fatal("nonfinite timing entered pending summary")
+		}
 	}
 }

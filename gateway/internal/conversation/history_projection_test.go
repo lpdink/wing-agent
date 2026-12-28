@@ -158,7 +158,7 @@ func TestForkKeepsValidMediaWhenCorruptReplacementHasAnOversizedName(t *testing.
 	if usage == nil || !usage.HasTokenCounts() || usage.PromptTokenCount() != "9223372036854775808" {
 		t.Fatalf("usage: %+v", usage)
 	}
-	// Python TokenCounter scores the 2^32 × 1 image, Message(user) and Message(assistant).
+	// Include the 2^32 × 1 image, Message(user) and Message(assistant).
 	const wantTokens = 5_726_624 + 3 + 5
 	assertContextStats(t, chain, ContextStats{MessageCount: 2, Tokens: wantTokens})
 }

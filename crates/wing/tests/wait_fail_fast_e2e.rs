@@ -273,8 +273,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 assert_eq!(request["session_id"], SESSION_ID);
                 assert_eq!(header_value(&head, "x-client-id"), Some("fake"));
                 // `wing wait` reads exactly two things off the socket — `turn_result` + `ask` — and nothing else: no
-                // `sync_session` snapshot, no token increments. Keys literal: Python half is `TestSessionSubscribe`
-                // in `libs/core/tests/test_gateway_http.py`. Only other allowed shape: ask-detail backfill.
+                // `sync_session` snapshot, no token increments. Only other allowed shape: ask-detail backfill.
                 if gateway.scenario.may_backfill() && request.get("kinds").is_none() {
                     backfill_subscribe = true;
                     gateway.backfill_subscribes.fetch_add(1, Ordering::Relaxed);

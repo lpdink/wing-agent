@@ -109,7 +109,7 @@ func TestHistoryWriteValidatesUnicodeAndLegacyNumerics(t *testing.T) {
 	store := openFileStore(t)
 	log, err := store.OpenLog("validation")
 	must(t, err)
-	for _, raw := range []string{`{"surrogate":"\ud800"}`, `{"surrogate":"\udc00"}`, `{"invalid":NaN5}`, `{"invalid":-NaN}`} {
+	for _, raw := range []string{`{"surrogate":"\ud800"}`, `{"surrogate":"\udc00"}`, `{"invalid":NaN5}`, `{"invalid":-NaN}`, `{"invalid":[NaN,Infinity,-Infinity]}`} {
 		if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(raw)}); result != NotCommitted || !errors.Is(err, ErrInvalidRecord) {
 			t.Fatalf("unexpected write of %s: %v %v", raw, result, err)
 		}
@@ -117,7 +117,7 @@ func TestHistoryWriteValidatesUnicodeAndLegacyNumerics(t *testing.T) {
 	if exists, err := store.Exists("validation"); exists || err != nil {
 		t.Fatalf("invalid batch materialized history: %t %v", exists, err)
 	}
-	appendRecord(t, log, `{"literal":"\\ud800","media":"\ud83d\udc4b","legacy":[NaN,Infinity,-Infinity]}`)
+	appendRecord(t, log, `{"literal":"\\ud800","media":"\ud83d\udc4b","legacy":[null,null,null]}`)
 	if got := readRecords(t, log); len(got) != 1 || got[0] != `{"literal":"\\ud800","media":"\ud83d\udc4b","legacy":[null,null,null]}` {
 		t.Fatal(got)
 	}

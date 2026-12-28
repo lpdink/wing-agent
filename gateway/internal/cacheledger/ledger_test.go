@@ -3,6 +3,7 @@ package cacheledger
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"path/filepath"
@@ -94,7 +95,7 @@ func TestReferenceExpiryAndExactAggregate(t *testing.T) {
 		t.Fatalf("first = %+v, expired = %+v, fresh = %+v", first, expired, fresh)
 	}
 	report := ledger.Report(t.Context(), call.SessionID, call.SessionID, 1)
-	if report.Summary.PromptTokens != "27670116110564327421" || report.Summary.ActualRate == nil || *report.Summary.ActualRate != 1 ||
+	if report.Summary.PromptTokens != "27670116110564327421" || report.Summary.ActualRate == nil || *report.Summary.ActualRate != "1.0" ||
 		report.Summary.Calls != 3 || len(report.Calls) != 1 {
 		t.Fatalf("large counts report = %+v", report)
 	}
@@ -185,7 +186,7 @@ func TestSnapshotProcessingObservesCancellation(t *testing.T) {
 		segments[i] = cache.Segment{Label: "规则 🐥" + strings.Repeat("a", snapshotChunkSize), SHA: "abcdef"}
 	}
 	want := cache.Fingerprint(segments)
-	if fingerprint, err := hashSegments(t.Context(), segments); err != nil || fingerprint != want {
+	if fingerprint, err := cache.FingerprintContext(t.Context(), segments); err != nil || fingerprint != want {
 		t.Fatalf("context fingerprint = %q, %v, want %q", fingerprint, err, want)
 	}
 	blob, err := encodeHead(t.Context(), segments)
@@ -193,7 +194,7 @@ func TestSnapshotProcessingObservesCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for label, work := range map[string]func(context.Context) error{
-		"fingerprint": func(ctx context.Context) error { _, err := hashSegments(ctx, segments); return err },
+		"fingerprint": func(ctx context.Context) error { _, err := cache.FingerprintContext(ctx, segments); return err },
 		"encode":      func(ctx context.Context) error { _, err := encodeHead(ctx, segments); return err },
 		"decode":      func(ctx context.Context) error { _, err := decodeHead(ctx, blob, want); return err },
 	} {
@@ -233,5 +234,41 @@ func TestAsidePreservesReferenceBeyondTheRecentWindow(t *testing.T) {
 	main.Cached = 1000
 	if got := ledger.Record(t.Context(), main); got.Verdict != hit || got.Expected == nil || *got.Expected != 1000 {
 		t.Fatalf("next main call lost its attribution: %+v", got)
+	}
+}
+
+func TestExactToolNumbersChangePersistedAttribution(t *testing.T) {
+	ledger := testLedger(t)
+	call := Call{SessionID: "precision", Model: "model", Prompt: 1024, Cached: 1024}
+	for i, raw := range []string{`{"const":1.00000000000000001}`, `{"const":1.00000000000000002}`, `{"const":1.00000000000000002}`} {
+		segment, err := cache.Object("tools:Read", json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		call.Segments = []cache.Segment{segment}
+		got := ledger.Record(t.Context(), call)
+		if got.Verdict != []string{cold, prefixBroken, hit}[i] || (got.Expected != nil) != (i == 2) {
+			t.Fatalf("call %d: %+v", i, got)
+		}
+	}
+	report := ledger.Report(t.Context(), call.SessionID, call.SessionID, MaxCalls)
+	if len(report.Forks) != 1 || report.Forks[0].Blame != "tools" || report.Forks[0].Label != "tools:Read" || report.Summary.ExpectedTokens != "1024" {
+		t.Fatalf("report=%+v", report)
+	}
+}
+
+func TestLargePrefixToleranceAndLoss(t *testing.T) {
+	const prompt int64 = 9_007_199_254_741_001
+	ref := &record{CallRow: CallRow{Prompt: prompt}, Segments: 2}
+	if verdict, _ := decide(ref, false, prompt-180_143_985_094_821, true, time.Now()); verdict != granular {
+		t.Fatalf("2%% tolerance rounded down: %s", verdict)
+	}
+	segments := []cache.Segment{{Chars: 1}, {Chars: 1}}
+	if got := estimateLostTokens(t.Context(), segments, 1, ref); got != 4_503_599_627_370_500 {
+		t.Errorf("lost=%d", got)
+	}
+	ref.Prompt += 2
+	if got := estimateLostTokens(t.Context(), segments, 1, ref); got != 4_503_599_627_370_502 {
+		t.Errorf("lost=%d", got)
 	}
 }

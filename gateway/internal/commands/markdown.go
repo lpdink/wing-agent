@@ -70,33 +70,3 @@ func decodeMetadata(frontmatter string, isJSON bool) (map[string]any, error) {
 	}
 	return fields, nil
 }
-
-func truthy(value any) bool {
-	switch value := value.(type) {
-	case nil:
-		return false
-	case string:
-		return value != ""
-	case bool:
-		return value
-	case int:
-		return value != 0
-	case float64:
-		return value != 0
-	case json.Number:
-		number, _ := value.Float64()
-		return number != 0
-	case []byte:
-		return len(value) != 0
-	case yamlvalue.Set:
-		return len(value) != 0
-	case []any:
-		return len(value) != 0
-	case map[string]any:
-		return len(value) != 0
-	case yamlvalue.Mapping:
-		return len(value) != 0
-	default:
-		return true
-	}
-}

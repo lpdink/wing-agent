@@ -36,7 +36,7 @@ func prepare(t *testing.T, client *provider.Min, call provider.Call) provider.Pr
 	return prepared
 }
 
-func TestOpenAICacheSegmentsMatchPython(t *testing.T) {
+func TestOpenAIOrderedPromptAndStableCachePrefix(t *testing.T) {
 	client := newClient(t, provider.Config{
 		BaseURL: "https://example.test/tenant%2Fid/v1/", APIKey: "secret", UserAgentPreset: "qwen-code",
 		ReasoningEffort: "medium",
@@ -65,13 +65,13 @@ func TestOpenAICacheSegmentsMatchPython(t *testing.T) {
 	}
 	want := []provider.CacheSegment{
 		{Label: "system:base", SHA: "65ea09d44d769332", Chars: 6},
-		{Label: "system:wire", SHA: "81ba7114940598ae", Chars: 37},
-		{Label: "tools:Read", SHA: "ceff3a6a8f22195e", Chars: 162},
+		{Label: "system:wire", SHA: "683788415c648e65", Chars: 37},
+		{Label: "tools:Read", SHA: "1fad76a7d1f043e2", Chars: 162},
 		{Label: "history:assistant:assistant", SHA: "5746d2bb0e61e24e", Chars: 251},
 		{Label: "history:tool:tool", SHA: "d1fdd54a37ed1b04", Chars: 50},
 		{Label: "history:user:user", SHA: "ada55ad66635e4a9", Chars: 71},
 	}
-	if !reflect.DeepEqual(on.CacheSegments, want) || provider.Fingerprint(on.CacheSegments) != "cac4da014075241e" {
+	if !reflect.DeepEqual(on.CacheSegments, want) || provider.Fingerprint(on.CacheSegments) != "9ff5fc2f32db97e8" {
 		t.Fatalf("segments = %+v, fingerprint=%s", on.CacheSegments, provider.Fingerprint(on.CacheSegments))
 	}
 	body := decodeBody(t, on)
@@ -114,7 +114,7 @@ func TestRequestOptionPresenceAndAnthropicReplay(t *testing.T) {
 	call := provider.Call{Model: "m", Messages: messages, Thinking: ptr(false), SessionID: "ignored", ReasoningEffort: ptr("ignored"), ProbeCache: true}
 	req := prepare(t, client, call)
 	body := decodeBody(t, req)
-	if req.URL != "https://example.test/root/v1/messages" || req.Headers.Get("x-api-key") != "key" || req.Headers.Get("anthropic-version") != "custom" || req.Headers.Get("User-Agent") != "python-httpx/0.29.0" || req.Headers.Get("anthropic-beta") != "" || body["max_tokens"] != json.Number("7000") {
+	if req.URL != "https://example.test/root/v1/messages" || req.Headers.Get("x-api-key") != "key" || req.Headers.Get("anthropic-version") != "custom" || req.Headers.Get("User-Agent") != "wing-gateway" || req.Headers.Get("anthropic-beta") != "" || body["max_tokens"] != json.Number("7000") {
 		t.Fatalf("request metadata %+v", req.Headers)
 	}
 	if _, ok := body["prompt_cache_key"]; ok {
@@ -326,5 +326,115 @@ func TestToolDeclarationFailureLeavesNoRequestOrCachePrefix(t *testing.T) {
 	valid := prepare(t, client, call)
 	if len(valid.CacheSegments) != 2 || valid.CacheSegments[1].Label != "tools:Read" {
 		t.Fatalf("corrected request cache %+v", valid.CacheSegments)
+	}
+}
+
+func TestProviderPrefixTracksExactEffectiveInput(t *testing.T) {
+	for _, protocol := range []provider.Protocol{provider.OpenAI, provider.Anthropic} {
+		t.Run(string(protocol), func(t *testing.T) {
+			config := provider.Config{
+				Name: "p", Protocol: protocol, BaseURL: "https://example.test",
+				ExtraBody: json.RawMessage(`{"x":[1e400,1e-500,9007199254740993,1.234567890123456789]}`),
+			}
+			client := newClient(t, config)
+			call := provider.Call{
+				Model: "m", ProbeCache: true,
+				Tools: []json.RawMessage{json.RawMessage(`{"function":{"name":"removed","description":"removed"},"function":{"name":"Read","parameters":{"z":1.0,"a":2}}}`)},
+				Messages: []conversation.Message{{Role: conversation.RoleAssistant, UUID: "a", Blocks: []conversation.Block{{
+					Type: conversation.BlockToolUse, ID: "c", Name: "Read",
+					Input: json.RawMessage(`{"z":{"old":0},"a":1,"z":{"k":1.00000000000000001}}`),
+				}}}},
+			}
+			first := prepare(t, client, call)
+			if bytes.Contains(first.Body, []byte("removed")) || bytes.Contains(first.Body, []byte("old")) || !bytes.Contains(first.Body, []byte(`"x":[1e400,1e-500,9007199254740993,1.234567890123456789]`)) {
+				t.Fatalf("body = %s", first.Body)
+			}
+			check := func(c *provider.Min, changed int) {
+				t.Helper()
+				next := prepare(t, c, call)
+				for i, part := range first.CacheSegments {
+					if (part.SHA != next.CacheSegments[i].SHA) != (i == changed) {
+						t.Fatalf("segment %d changed, want only %d: %s", i, changed, next.Body)
+					}
+				}
+			}
+			input := &call.Messages[0].Blocks[0].Input
+			*input = json.RawMessage(`{"z":{"k":1.00000000000000001},"a":1}`)
+			check(client, -1)
+			*input = json.RawMessage(`{"z":{"k":1.00000000000000002},"a":1}`)
+			check(client, 2)
+			*input = json.RawMessage(`{"a":1,"z":{"k":1.00000000000000001}}`)
+			check(client, 2)
+			*input = json.RawMessage(`{"z":{"k":1.00000000000000001},"a":1}`)
+			tool := call.Tools[0]
+			call.Tools[0] = json.RawMessage(`{"function":{"name":"Read","parameters":{"a":2,"z":1.0}}}`)
+			check(client, 1)
+			call.Tools[0] = tool
+			config.ExtraBody = json.RawMessage(`{"x":[1e400,1e-500,9007199254740993,1.234567890123456788]}`)
+			check(newClient(t, config), 0)
+			call.Model = "other"
+			check(client, 0)
+			for _, invalid := range []string{`{"x":NaN}`, `{"x":Infinity}`, `{"x":-Infinity}`, `{"x":"\ud800"}`, `{"x":`, `[]`} {
+				*input = json.RawMessage(invalid)
+				if req, err := client.BuildRequest(t.Context(), call); err == nil || req.Body != nil || req.CacheSegments != nil {
+					t.Fatalf("published invalid history %s", invalid)
+				}
+				config.ExtraBody = *input
+				if _, err := provider.New(config); err == nil {
+					t.Fatalf("accepted invalid extra body %s", invalid)
+				}
+			}
+		})
+	}
+}
+
+func TestFollowupImageParticipatesInToolPrefix(t *testing.T) {
+	client := newClient(t, provider.Config{BaseURL: "https://example.test", ImageDelivery: provider.Followup})
+	image := byte(1)
+	call := provider.Call{
+		Vision: true, ProbeCache: true,
+		Messages: []conversation.Message{{
+			Role: conversation.RoleTool, UUID: "photo", ToolCallID: "read", Content: new("attached"),
+			Media: []conversation.MediaRef{{ID: "photo", MIME: "image/png", Bytes: 1}},
+		}},
+		Media: provider.MediaAccess{Read: func(context.Context, string) ([]byte, error) { return []byte{image}, nil }},
+	}
+	first := prepare(t, client, call)
+	image++
+	next := prepare(t, client, call)
+	if len(next.CacheSegments) != 2 || bytes.Equal(first.Body, next.Body) || first.CacheSegments[1].SHA == next.CacheSegments[1].SHA {
+		t.Fatalf("image change lost in %v and %v", first.CacheSegments, next.CacheSegments)
+	}
+}
+
+func TestThinkingDoesNotUnderflowNonzeroNumbers(t *testing.T) {
+	for raw, want := range map[string]bool{"1e-9999": true, "-0.001e-500": true, "0e500": false, "-0.00e-1": false} {
+		if provider.ConfiguredThinking(provider.OpenAI, map[string]json.RawMessage{"enable_thinking": json.RawMessage(raw)}) != want {
+			t.Errorf("enable_thinking=%s", raw)
+		}
+	}
+}
+
+func TestRequestKeepsPathEncodingAndQueryParameters(t *testing.T) {
+	for protocol, suffix := range map[provider.Protocol]string{provider.OpenAI: "/chat/completions", provider.Anthropic: "/v1/messages"} {
+		const root = "https://example.test/root%2Ftenant"
+		const query = "?api-version=2026&route=one%2Ftwo&route=three/"
+		client := newClient(t, provider.Config{Protocol: protocol, BaseURL: root + "/" + query})
+		if got := prepare(t, client, provider.Call{}).URL; got != root+suffix+query {
+			t.Errorf("endpoint=%s", got)
+		}
+	}
+}
+
+func TestInterleavedSystemMessagesChangeOpenAIPrefix(t *testing.T) {
+	client := newClient(t, provider.Config{BaseURL: "https://example.test"})
+	user := conversation.Message{Role: conversation.RoleUser, Content: new("question")}
+	system := conversation.Message{Role: conversation.RoleSystem, Content: new("instruction")}
+	call := provider.Call{ProbeCache: true, Messages: []conversation.Message{system, user, user}}
+	first := prepare(t, client, call)
+	call.Messages = []conversation.Message{user, system, user}
+	second := prepare(t, client, call)
+	if first.CacheSegments[0].SHA == second.CacheSegments[0].SHA {
+		t.Fatal("system message moved without breaking the prefix")
 	}
 }

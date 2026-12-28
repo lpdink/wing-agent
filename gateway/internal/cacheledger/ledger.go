@@ -3,10 +3,7 @@ package cacheledger
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"log/slog"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -163,37 +160,12 @@ func (p prefixFingerprints) at(ctx context.Context, length int) (string, error) 
 	if fp, ok := p.hashes[length]; ok {
 		return fp, nil
 	}
-	fp, err := hashSegments(ctx, p.segments[:length])
+	fp, err := cache.FingerprintContext(ctx, p.segments[:length])
 	if err != nil {
 		return "", err
 	}
 	p.hashes[length] = fp
 	return fp, nil
-}
-
-// Consume the same label:sha stream as cache.Fingerprint in bounded writes.
-// Candidates and persisted heads can be large while SQLite is leased.
-func hashSegments(ctx context.Context, segments []cache.Segment) (string, error) {
-	digest := sha256.New()
-	for i, segment := range segments {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if i != 0 {
-			_, _ = digest.Write([]byte{'|'})
-		}
-		for _, part := range [...]string{segment.Label, ":", segment.SHA} {
-			for len(part) > 0 {
-				if err := ctx.Err(); err != nil {
-					return "", err
-				}
-				n := min(len(part), snapshotChunkSize)
-				_, _ = digest.Write([]byte(part[:n]))
-				part = part[n:]
-			}
-		}
-	}
-	return hex.EncodeToString(digest.Sum(nil)[:8]), ctx.Err()
 }
 
 func findReference(ctx context.Context, calls []record, prefixes prefixFingerprints) (*record, error) {
@@ -225,7 +197,7 @@ func decide(ref *record, hasFork bool, cached int64, hasHistory bool, now time.T
 	if hasFork {
 		return prefixBroken, nil
 	}
-	tolerance := max(256, int64(math.Ceil(0.02*float64(ref.Prompt))))
+	tolerance := max(256, 1+(ref.Prompt-1)/50)
 	switch {
 	case cached >= ref.Prompt:
 		return hit, &ref.Prompt

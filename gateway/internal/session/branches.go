@@ -149,9 +149,10 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 		Workspace: m.metadata.Workspace, ForkedFrom: ptr(m.id), TemplateName: ptr(m.binding.template.Name),
 		ModelID: nonempty(binding.Model.ID), ModelName: ptr(binding.Model.Name), ProviderName: ptr(binding.Model.ProviderName),
 		SystemPrompt: ptr(binding.System.Base), AppendSystemPrompt: nonempty(binding.System.Append), Tools: ptr(binding.Tools.Refs()),
-		Thinking: binding.Thinking, ReasoningEffort: binding.Effort, Yolo: ptr(binding.Yolo), MaxTurns: binding.MaxTurns,
+		Thinking: binding.Thinking, ReasoningEffort: binding.Effort, Yolo: ptr(binding.Yolo),
 		LastInteraction: ptr(stamp(time.Now())),
 	}
+	meta.InheritMaxTurns(m.metadata, binding.MaxTurns)
 	objects := make(map[string][]byte, len(plan.MediaIDs))
 	for _, id := range plan.MediaIDs {
 		if err := ctx.Err(); err != nil {
@@ -180,7 +181,7 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	// Python records the child's resolved tools by effective model name.
+	// Persist the child's resolved tools by effective model name.
 	source.metadata.Tools = ptr(binding.tools.RefsByLLMName())
 	source.metadata.Creation = &storage.SessionCreation{CreatedAt: value(source.metadata.LastInteraction),
 		Workspace: source.metadata.Workspace, TemplateName: source.metadata.TemplateName, ModelID: source.metadata.ModelID}

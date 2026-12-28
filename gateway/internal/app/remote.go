@@ -28,11 +28,7 @@ func (r *remoteTools) Attach(client *httpapi.Client) {
 		return
 	}
 	r.hosts[client] = host
-	receivesEvents := "False"
-	if client.ReceivesEvents() {
-		receivesEvents = "True"
-	}
-	r.log.Info(fmt.Sprintf("attached tool host '%s' receives_events=%s", client.ID(), receivesEvents))
+	r.log.Info("attached tool host", "client_id", client.ID(), "receives_events", client.ReceivesEvents())
 }
 
 func (r *remoteTools) Detach(client *httpapi.Client) {

@@ -233,9 +233,6 @@ fn classify(error: ApiClientError, session: Option<&str>) -> anyhow::Error {
 }
 
 /// 「网关根本没有这个路由」：404 / 405。与上面那句文案是同一个判据，住在一起。
-///
-/// 更彻底的解法是让端点给「会话不存在」一个结构化 `error` 码（`gateway/app.py` 的
-/// `session_archived` 就是先例）——那要改端点契约，不在本步骤范围内。
 fn is_missing_route(error: &ApiClientError) -> bool {
     matches!(status_of(error), Some(404 | 405))
 }

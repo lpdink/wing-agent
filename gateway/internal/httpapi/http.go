@@ -248,7 +248,7 @@ func (r *Router) matchParameters(req *http.Request) (*http.Request, string) {
 	if r.parameters == nil {
 		return req, ""
 	}
-	// Starlette matches the decoded path, so an escaped slash remains a separator.
+	// Route on the decoded path so an escaped slash remains a separator.
 	if req.URL.RawPath != "" {
 		url := *req.URL
 		url.RawPath = ""

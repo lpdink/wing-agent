@@ -56,17 +56,14 @@ func (id MediaID) String() string { return id.value }
 
 func (s *Server) upload(kind UploadKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		if !query.Has("session_id") {
+		query := ParseQuery(r.URL.RawQuery)
+		id := LastQueryValue(query, "session_id")
+		if id == nil {
 			closeUnreadUpload(w, r)
 			WriteError(w, required("session_id"))
 			return
 		}
-		request := Upload{Kind: kind, SessionID: queryLast(r, "session_id")}
-		if query.Has("name") {
-			name := queryLast(r, "name")
-			request.Name = &name
-		}
+		request := Upload{Kind: kind, SessionID: *id, Name: LastQueryValue(query, "name")}
 		files := s.options.SessionFiles
 		limit, err := files.PreflightUpload(r.Context(), request)
 		if err != nil {
@@ -144,18 +141,22 @@ func readUpload(w http.ResponseWriter, r *http.Request, limit UploadLimit) ([]by
 var mediaIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func (s *Server) readMedia(w http.ResponseWriter, r *http.Request) {
-	for _, name := range []string{"session_id", "media_id"} {
-		if !r.URL.Query().Has(name) {
-			WriteError(w, required(name))
-			return
-		}
+	query := ParseQuery(r.URL.RawQuery)
+	sessionID, mediaID := LastQueryValue(query, "session_id"), LastQueryValue(query, "media_id")
+	if sessionID == nil {
+		WriteError(w, required("session_id"))
+		return
 	}
-	read, err := s.options.SessionFiles.ResolveMediaSession(r.Context(), queryLast(r, "session_id"))
+	if mediaID == nil {
+		WriteError(w, required("media_id"))
+		return
+	}
+	read, err := s.options.SessionFiles.ResolveMediaSession(r.Context(), *sessionID)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	id := queryLast(r, "media_id")
+	id := *mediaID
 	if !mediaIDPattern.MatchString(id) {
 		WriteError(w, &Error{Status: 404, Detail: "media not found"})
 		return

@@ -39,8 +39,7 @@ use crate::config::{LayoutConfig, SessionSidebarConfig, SidebarSide};
 
 /// 颜色槽位的取值文法（咨询性）：命名 ANSI 色或 `#RRGGBB`。
 ///
-/// 写成 Python 语法（协议 `pattern` 字段的既定口径）。Rust 侧没有 regex 引擎也不为此加依赖，
-/// 所以它是**面板的展示/本地校验提示**；权威校验始终是 [`parse_color`] 的 warn + 回落。
+/// `pattern` 供面板展示，权威校验由 [`parse_color`] 负责。
 const COLOR_PATTERN: &str = "(?i)^(#([0-9a-f]{6})|black|red|green|yellow|blue|magenta|cyan|white|dark_?gray|dark_?grey|\
      gray|grey|light_?(red|green|yellow|blue|magenta|cyan)|reset)$";
 
@@ -413,8 +412,8 @@ pub fn interface_catalog() -> SettingNode {
 
 /// Interface 根的**业务分组**（设置面板左列的最后一个锚点）。
 ///
-/// 与后端 `config/groups.py` 的 `SETTING_GROUPS` 同一份建模、同一个 wire 类型
-/// （[`SettingGroup`]），只是声明在 Rust 侧——TUI 自己的配置后端不知道。
+/// 和网关 `settings/declarations.json` 中的分组共用 [`SettingGroup`]。
+/// Interface 由 Rust 声明，网关无需了解 TUI 自己的配置。
 /// 一个锚点装下全部顶层键：Interface 的全部键（`colors` / `layout` / `rendering` / `paste` /
 /// `api_key`）是一件事（"这个终端长什么样、贴进来的东西怎么处理"），拆成多个锚点只会把左列挤满。
 ///
@@ -650,7 +649,7 @@ pub const SHOW_SECRETS_HINT: &str = "wing tui --dump-config --show-secrets";
 /// 由 catalog 生成的规范形 YAML。
 ///
 /// `--dump-config` 与 [`crate::config::store::write_interface_doc`] 共用它：Rust 侧也只有一份声明。
-/// 输出规则（与后端 `config/emit.py` 同一套产品口味）：
+/// 输出规则（与后端 `settings/emit.go` 同一套产品口味）：
 ///
 /// 1. 文件头固定 1 行（产品名 + 文件位置）；**不写时间戳**——它会让每次保存都产生 diff 噪声；
 /// 2. 按 `section` 分组，每组一个 `# ── Section ──…` 分隔行；
@@ -826,7 +825,7 @@ fn emit_leaf(
 /// 视觉语言与 `wing config get`（`cmd/config/::render_secret`）和设置面板的值列
 /// （`shared/panels/settings/tree.rs::display_value` 生产 `ValueText::Masked`，`ui/settings/tree.rs` 画）
 /// **同一套**：`•••••••• <末 4 位>`。
-/// 短密钥（< 8）不给 hint——比例过高等于泄露（后端 `document.py::_state_of` 同一条规则）。
+/// 短密钥（< 8）不给 hint——比例过高等于泄露（后端 `secretState` 同一条规则）。
 fn masked_note(value: Option<&Value>) -> Option<String> {
     let value = value.filter(|v| is_maskable(v))?;
     let hint = value.as_str().and_then(secret_hint);
@@ -848,7 +847,7 @@ fn is_maskable(value: &Value) -> bool {
 
 /// 密文只下发末 4 位 hint：值长度 ≥ 8 才有，否则 `None`（短密钥不给，避免泄露比例过高）。
 ///
-/// 与后端 `config/document.py::_state_of`（`value[-4:] if len(value) >= 8 else None`）和
+/// 与后端 `settings/secrets.go` 的 `secretState` 和
 /// `wing-api-client` 的 `SecretState.hint` 文档是同一条规则；`DumpMode::Masked`、
 /// `wing config get` 与设置面板共用这一份实现（改规则就改这里 + 后端那一处）。
 pub fn secret_hint(text: &str) -> Option<String> {

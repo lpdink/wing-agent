@@ -148,7 +148,7 @@ func TestVanishedAndArchivedTargetsFailAfterRestart(t *testing.T) {
 	for _, tc := range []struct {
 		id   int64
 		text string
-	}{{ghost.ID, "LookupError"}, {archived.ID, "target session cold is archived (restore it to resume wake-ups)"}} {
+	}{{ghost.ID, `target session "memory" not found`}, {archived.ID, "target session cold is archived (restore it to resume wake-ups)"}} {
 		r := waitRow(t, s, tc.id, func(r Trigger) bool { return r.State == Failed })
 		if r.FireCount != 0 || r.NextFireAtMS != nil || r.LastFireAtMS != nil || !strings.Contains(value(r.LastError), tc.text) {
 			t.Fatalf("failure row %+v", r)

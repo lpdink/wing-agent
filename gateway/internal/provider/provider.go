@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // Protocol selects the upstream API.
@@ -209,11 +210,12 @@ func New(config Config) (*Min, error) {
 	}
 	extra := make(map[string]json.RawMessage)
 	if len(config.ExtraBody) > 0 {
-		if err := json.Unmarshal(config.ExtraBody, &extra); err != nil {
-			return invalid("invalid_extra_body", fmt.Errorf("invalid provider extra body: %w", err))
+		raw, err := wirejson.Object(config.ExtraBody)
+		if err != nil {
+			return invalid("invalid_extra_body", err)
 		}
-		if extra == nil {
-			return invalid("invalid_extra_body", fmt.Errorf("provider extra body must be a JSON object"))
+		if err := json.Unmarshal(raw, &extra); err != nil {
+			return invalid("invalid_extra_body", fmt.Errorf("invalid provider extra body: %w", err))
 		}
 	}
 	explicitCache := config.ExplicitCacheMode == nil || *config.ExplicitCacheMode
@@ -225,7 +227,7 @@ func New(config Config) (*Min, error) {
 	if config.Protocol == Anthropic {
 		headers.Set("x-api-key", config.APIKey)
 		headers.Set("anthropic-version", config.AnthropicVersion)
-		headers.Set("User-Agent", "python-httpx/0.29.0")
+		headers.Set("User-Agent", "wing-gateway")
 	} else {
 		if err := setUserAgent(headers, config.UserAgentPreset); err != nil {
 			return invalid("invalid_user_agent", err)
@@ -261,7 +263,7 @@ func New(config Config) (*Min, error) {
 }
 
 func modelEndpoint(base string, protocol Protocol) (string, error) {
-	u, err := url.Parse(strings.TrimRight(base, "/"))
+	u, err := url.Parse(base)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", fmt.Errorf("provider base URL must be an HTTP or HTTPS URL")
 	}
@@ -269,14 +271,10 @@ func modelEndpoint(base string, protocol Protocol) (string, error) {
 	if protocol == Anthropic {
 		path = "/v1/messages"
 	}
-	// The existing HTTP client joins the endpoint against the raw base target.
-	if u.RawQuery != "" {
-		u.RawQuery = strings.TrimRight(u.RawQuery, "/") + path
-	} else {
-		escaped := strings.TrimRight(u.EscapedPath(), "/") + path
-		u.Path, _ = url.PathUnescape(escaped)
-		u.RawPath = escaped
-	}
+	// Append to the escaped path so query parameters and encoded slashes survive.
+	escaped := strings.TrimRight(u.EscapedPath(), "/") + path
+	u.Path, _ = url.PathUnescape(escaped)
+	u.RawPath = escaped
 	return u.String(), nil
 }
 

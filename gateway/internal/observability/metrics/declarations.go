@@ -169,8 +169,7 @@ func declarations() []declaration {
 		counter(AuthRejections, "HTTP requests rejected by gateway auth", "reason"),
 		counter(EventBusEvents, "Events emitted through the event bus", "type"),
 		histogram(EventBusFanout, "Time spent invoking event bus subscribers for one event", []float64{.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1}),
-		// Shared metadata for Python's synchronous subscriber exceptions. Go watchers
-		// return a delivery verdict and have no subscriber exception path.
+		// Retain the public metric declaration. Watchers report delivery verdicts.
 		counter(EventBusErrors, "Exceptions raised by event bus subscribers"),
 		readout(EventBusSubscribers, "Current subscribers of the process event bus"),
 		cumulativeReadout(WSClientsRecycled, "Event WS connections recycled", "reason"),
