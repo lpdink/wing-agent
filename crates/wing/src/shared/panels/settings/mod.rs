@@ -982,6 +982,15 @@ impl SettingsPanel {
     }
 
     fn remap_sets(&mut self, root: Root, list_path: &str, map: &dyn Fn(usize) -> Option<usize>) {
+        if root == Root::Gateway {
+            self.backend_problems.retain_mut(|problem| {
+                let Some(path) = &problem.path else {
+                    return true;
+                };
+                problem.path = doc_edit::remap_index(path, list_path, map);
+                problem.path.is_some()
+            });
+        }
         self.doc.remap_dirty(root, list_path, map);
         self.expanded = self
             .expanded
@@ -1535,16 +1544,31 @@ impl SettingsPanel {
         if node.kind != SettingKind::Bool || !node.editable {
             return SettingsAction::None;
         }
-        let current = self
-            .doc
-            .value(row.root, &row.path)
-            .and_then(Value::as_bool)
-            .or_else(|| node.default.as_ref().and_then(Value::as_bool))
-            .unwrap_or(false);
+        // Invalid numeric values can display as 1 after JSON decoding. The
+        // first explicit repair must leave confirmation enabled.
+        let next = match self.doc.value(row.root, &row.path) {
+            Some(Value::Bool(current)) => !current,
+            Some(Value::Null) | None => !node
+                .default
+                .as_ref()
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+            Some(Value::String(s)) => matches!(
+                s.to_ascii_lowercase().as_str(),
+                "0" | "off" | "f" | "false" | "n" | "no"
+            ),
+            _ => false,
+        };
+        let invalid = row.root == Root::Gateway
+            && !self.doc.is_dirty(row.root, &row.path)
+            && self.backend_problems.iter().any(|p| {
+                doc_edit::invalid_bool_path(&self.gateway_catalog, p) == Some(row.path.as_str())
+            });
         self.write_value(
             row.root,
             &row.path,
-            json!(!current),
+            json!(next && !invalid),
             Some((row.root, row.path.clone())),
         )
     }
@@ -1868,6 +1892,27 @@ impl SettingsPanel {
         let gateway_dirty = self.doc.dirty_count_in(Root::Gateway) > 0;
         let interface_dirty = self.doc.dirty_count_in(Root::Interface) > 0;
         if !gateway_dirty && !interface_dirty {
+            return SettingsAction::None;
+        }
+        if gateway_dirty
+            && let Some(path) = self
+                .backend_problems
+                .iter()
+                .filter_map(|p| doc_edit::invalid_bool_path(&self.gateway_catalog, p))
+                .find(|path| {
+                    !self.doc.is_dirty(Root::Gateway, path)
+                        && self.doc.contains(Root::Gateway, path)
+                })
+        {
+            self.problem_cursor = self
+                .problems
+                .iter()
+                .position(|problem| {
+                    problem.root == Root::Gateway && problem.path.as_deref() == Some(path)
+                })
+                .unwrap_or(0);
+            self.focus = Focus::Items;
+            self.view = View::Problems;
             return SettingsAction::None;
         }
         SettingsAction::Save {

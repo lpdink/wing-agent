@@ -102,12 +102,8 @@ pub(super) fn union_replacement_target<'a>(
     let (PathStep::Index(_), parents) = steps.split_last()? else {
         return None;
     };
-    let wants_object = match incoming {
-        Incoming::Positional(raw) => raw.trim_start().starts_with('{'),
-        Incoming::RawJson(raw) => serde_json::from_str::<Value>(raw)
-            .map(|value| value.is_object())
-            .unwrap_or(false),
-    };
+    let (Incoming::Positional(raw) | Incoming::RawJson(raw)) = incoming;
+    let wants_object = raw.trim_start().starts_with('{');
     let list = resolve_node(root, document, parents)?;
     list.variants
         .as_deref()?
@@ -255,5 +251,5 @@ pub(super) fn render_choices(node: &SettingNode) -> String {
 
 /// `--json-value`：原始 JSON，不做任何 kind 检查（调用方负责形状；不符由后端 problem 报告）。
 pub(super) fn parse_json(raw: &str) -> Result<Value, String> {
-    serde_json::from_str(raw).map_err(|e| format!("不是合法 JSON：{e}"))
+    doc_edit::parse_setting_json(raw).map_err(|e| format!("不是合法 JSON：{e}"))
 }

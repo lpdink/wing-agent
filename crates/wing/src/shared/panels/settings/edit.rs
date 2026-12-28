@@ -254,8 +254,8 @@ fn validate_buffer(
     match kind {
         ScalarKind::Secret => Ok(Value::String(buffer.to_string())),
         ScalarKind::Json => {
-            let parsed: Value =
-                serde_json::from_str(buffer.trim()).map_err(|e| format!("JSON 解析失败：{e}"))?;
+            let parsed: Value = crate::shared::doc_edit::parse_setting_json(buffer.trim())
+                .map_err(|e| format!("JSON 解析失败：{e}"))?;
             if parsed.is_object() {
                 Ok(parsed)
             } else {
