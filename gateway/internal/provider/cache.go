@@ -57,7 +57,11 @@ func (m *Min) systemSegment(body object, messages []object, declaredTools bool) 
 	if err != nil {
 		return CacheSegment{}, err
 	}
-	qualified, err := cache.Object(cache.SystemWire, []any{m.config.Name, m.config.Protocol, m.endpoint, options, part.SHA})
+	identity := []any{m.config.Name, m.config.Protocol, m.endpoint, options, part.SHA}
+	if m.config.Protocol == Anthropic {
+		identity = append(identity, m.config.AnthropicVersion)
+	}
+	qualified, err := cache.Object(cache.SystemWire, identity)
 	if err != nil {
 		return CacheSegment{}, err
 	}
