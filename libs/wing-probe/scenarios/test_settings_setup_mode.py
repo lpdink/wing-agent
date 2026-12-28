@@ -10,7 +10,7 @@
 4. ``/ws`` 握手被拒（accept 之前 close，客户端看到 403 升级拒绝）；
 5. ``status`` 报 ``valid=false`` + **精确 problems**（字段级 + 跨字段两类来源）；
 6. ``POST /api/settings/set`` 一份合法文档 → ``setup_mode_exited=true`` +
-   六项「进入正常模式」明细（与热重载的六项**不是**同一份列表）；
+   六项「进入正常模式」明细（与热重载的五项**不是**同一份列表）；
 7. **就地**：进程 pid 不变（不偷偷重启）；
 8. 守门解除：``/api/session/create`` 200、``/api/settings/status`` ``valid=true``；
 9. WS 可连（``connect_driver``）→ 建会话跑一轮成功（假 Provider 收到请求）→
@@ -21,7 +21,7 @@
 503 错误码与 WS 拒绝（这两条在"字段说真话"之前就已经是可观测事实）。
 
 本文件另有两个用例覆盖两条「坏到读不出来」的分支：
-顶层数字键（``Config(**parsed)`` 连校验都进不去）与 YAML 语法错（文件读不出文档）
+顶层数字键与 YAML 语法错（文件读不出文档）
 ——两者都必须降级启动、报得出问题，并且**都能经 ``set`` 修好**（语法错那条的旧文件
 会被备份进 ``config.yaml.bak``）。
 """
@@ -45,7 +45,7 @@ from wing_probe import (
 SETUP_MODEL = "probe/settings-setup"
 
 #: 故意不可用的配置：``providers[0].protocol: grpc`` → 字段级 ``invalid_value``；``agents[0].model: nope`` → 跨字段
-#: ``unknown_reference``。保留一条合法的模型声明：目录为空时实现不报「未命中」（problems.py 的注释），那会把跨字段
+#: ``unknown_reference``。保留一条合法的模型声明：目录为空时实现不报「未命中」，那会把跨字段
 #: 问题吞掉、少一类断言。
 BROKEN_CONFIG = f"""\
 # probe: deliberately unusable config (setup mode money scenario)
@@ -66,7 +66,7 @@ EXPECTED_PROBLEMS = {
     ("agents[0].model", "unknown_reference"),
 }
 
-#: 「进入正常模式」六步的明细名字序（与 reload_system 的六项不是同一份）。
+#: 「进入正常模式」六步的明细名字序（与 热重载的五项不是同一份）。
 SETUP_RELOAD_ITEMS = [
     "config.yaml",
     "log level",

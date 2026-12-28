@@ -1,10 +1,5 @@
 """并发 `POST /api/session/update {agent}`：串行生效、会话照常可用（issue #339）。
 
-`Session.update_state` 是会话状态写里唯一带 `await` 的路径（切模板要
-`await old_agent.shutdown()`），现在它持一把会话级锁（`Session._state_lock`）。
-锁的**直接**效果（「一个会话只有一个活着的 agent worker」）只在进程内数得到，
-由 `libs/core/tests/test_session_state_lock.py` 钉住；这里钉公开 HTTP 面上的契约：
-
 - 并发两次 `agent=` 更新**都被接受**（`{"ok": true}`，不是 409 busy）——切模板是
   幂等的设置动作，排队而不是拒绝（拒绝会把它变成一个用户看不懂的失败）；
 - 两次都落在同一个会话上，串行后收敛到同一个模板：`/api/session/get` 的

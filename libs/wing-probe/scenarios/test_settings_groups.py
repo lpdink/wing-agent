@@ -11,7 +11,7 @@
   合起来恰好等于 root 的全部直接子节点（漏一个 = 它在界面里无处可去）；
 - **同源**：每个顶层节点的 ``section`` == 它所属组的 ``title``，``section_doc`` 只在组的
   声明序首成员上；嵌套节点的 ``section`` 恒 null（分组只属于顶层）；
-- **零迁移**：既有顶层键一个没少、一个没改名（分组合并只发生在界面层）；
+- **零迁移**：分组不增删或重命名活跃配置键（分组合并只发生在界面层）；
 - **保存回归**：改两个「并组后同属 Advanced / Behavior」的键 → ``ok=true``、``changed``
   精确、文件仍可解析、顶层键集合不变，且分隔行跟着新分组走
   （``# ── Advanced ─`` 在，``Extensibility`` / ``Logging`` 不再出现）。
@@ -33,7 +33,7 @@ EXPECTED_GROUPS: list[tuple[str, str, list[str]]] = [
     (
         "behavior",
         "Behavior",
-        ["safe_command_patterns", "yolo", "steer", "tool_result_truncate"],
+        ["yolo", "steer", "tool_result_truncate"],
     ),
     ("images", "Images", ["images"]),
     ("files", "Files", ["files"]),
@@ -41,7 +41,7 @@ EXPECTED_GROUPS: list[tuple[str, str, list[str]]] = [
     ("memory", "Memory", ["memory"]),
     ("gateway", "Gateway", ["gateway"]),
     ("fleet", "Fleet", ["fleet"]),
-    ("advanced", "Advanced", ["hooks", "commands", "log", "user_agent"]),
+    ("advanced", "Advanced", ["commands", "log", "user_agent"]),
 ]
 
 #: 零迁移红线：``config.yaml`` 的顶层键（分组怎么并都不该动它们）。

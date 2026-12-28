@@ -70,10 +70,6 @@ Team command""",
         "---\nname: check\naliases: !custom [rv]\n---\nBroken override",
         encoding="utf-8",
     )
-    # An optional hooks directory containing only notes should not block commands.
-    hooks = probe.env.root / "hooks"
-    hooks.mkdir(exist_ok=True)
-    (hooks / "README.md").write_text("No hooks yet", encoding="utf-8")
     _skill(probe.workspace, "local", "original local skill")
     _skill(probe.workspace, "project", "project only skill")
     view = await http.request("GET", "/api/settings/get")
@@ -88,7 +84,6 @@ Team command""",
     _skill(probe.workspace, "local", "revised local skill")
     path = probe.env.config_path
     draft = yaml.safe_load(path.read_bytes())
-    draft["hooks"] = ["hooks/*", "hooks/local/*.py"]
     draft["commands"]["paths"] = ["~/commands/**/[!x]*.md"]
     draft["agents"][0]["skills"] = ["project/SKILL.md"]
     draft["providers"][0].update(
@@ -119,7 +114,13 @@ Team command""",
     view["values"]["providers"][0]["max_connections"] = "1_0.0"
     repaired = await _save(http, view)
     assert repaired["ok"] and repaired["reload"]["ok"], repaired
-    assert {item["name"]: item["ok"] for item in repaired["reload"]["results"]}["hooks"]
+    assert {item["name"]: item["ok"] for item in repaired["reload"]["results"]} == {
+        "config.yaml": True,
+        "prompt commands": True,
+        "provider": True,
+        "skills & rules": True,
+        "log level": True,
+    }
     assert path.with_suffix(".yaml.bak").read_bytes() == broken
     listed = await http.request("GET", "/api/commands")
     assert {cmd["name"]: cmd["aliases"] for cmd in listed["commands"]} == {

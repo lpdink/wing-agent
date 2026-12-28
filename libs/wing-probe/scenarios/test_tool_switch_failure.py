@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from wing_probe import DriverHttp, DriverHttpError, Probe, ToolCall, Turn
+from wing_probe import DriverHttpError, Probe, ToolCall, Turn
 
 MODEL = "probe/tool-switch-failure"
 REMINDER = "[System Reminder] Your available tools have changed."
@@ -38,12 +38,9 @@ async def test_failed_tool_reminder_preserves_permissions_until_retry(
     saved = history_path.rename(history_path.with_suffix(".saved"))
     history_path.mkdir()
     try:
-        # Reusing the Python gateway connection after this 500 can make session.get() raise httpx.ReadError.
-        http = DriverHttp(probe.env.gateway_url)
-        async with http:
-            with pytest.raises(DriverHttpError) as failure:
-                await http.set_session_tools(session.session_id, ["Glob"])
-            assert failure.value.status == 500, failure.value.call.render()
+        with pytest.raises(DriverHttpError) as failure:
+            await session.set_tools(["Glob"])
+        assert failure.value.status == 500, failure.value.call.render()
     finally:
         history_path.rmdir()
         saved.rename(history_path)

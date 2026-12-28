@@ -1,4 +1,4 @@
-"""Public tool contracts shared by the Python and Go gateways."""
+"""Public tool contracts through the running gateway."""
 
 from __future__ import annotations
 

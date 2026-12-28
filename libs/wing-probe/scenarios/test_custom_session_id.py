@@ -255,8 +255,7 @@ async def test_invalid_session_id_is_rejected_without_traces(probe: Probe) -> No
         "a..b",
         "x" * 129,  # 超字节上限（ASCII）
         "收" * 128,  # 384 字节：按字符限长会误放行，Linux 上 mkdir ENAMETOOLONG
-        # 孤立代理字符（合法 JSON / 非法 UTF-8）走不了这里：httpx 的 json= 在**客户端**就编码不了它。那条路径由原始
-        # 字节体的路由测试覆盖：libs/core/tests/test_gateway_http.py 的 TestRealRuntimeIdGate（必须 400，不是 500）。
+        # httpx 的 json= 参数无法编码孤立代理字符，这类请求需要用原始字节发送。
     ):
         with pytest.raises(DriverHttpError) as failure:
             await _create(probe, session_id=bad)

@@ -21,9 +21,6 @@
   墙钟只作宽松上界（默认 `remote_tool_timeout` = 1800s）。
 - ``test_remote_tool_timeout_reloads_on_the_same_connection``：零预算调用未送达，
   正预算调用的逾期回执被丢弃，热重载后同一宿主连接上的新调用成功。
-
-协议事实来源：`libs/core/wing/gateway/protocol/ws.py`（ToolCallRequest / ToolCallResult）与
-`libs/core/wing/gateway/protocol/system.py`（RemoteToolSpec）。
 """
 
 from __future__ import annotations
