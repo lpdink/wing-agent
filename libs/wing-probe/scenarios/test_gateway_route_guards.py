@@ -98,7 +98,11 @@ async def test_cold_session_rejects_malformed_resume_and_retains_its_history(
             content=b"discard",
         )
     assert upload.value.status == 400
-    assert repr(bad_name) in upload.value.call.response["detail"]
+    detail = upload.value.call.response["detail"]
+    assert detail.startswith(
+        r"""invalid file name: "draft'\"\\\r\n\t\u202e\U000e0001.txt" """
+    ), detail
+    assert set("\r\n\t\u202e\U000e0001").isdisjoint(detail)
     assert not (session.session_dir / "files").exists()
     (row,) = (await http.list_sessions())["sessions"]
     assert row["id"] == sid and row["status"] == "inactive"

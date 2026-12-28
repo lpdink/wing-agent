@@ -7,9 +7,6 @@
   正常返回；半截文本作为 partial assistant 消息提交（``stop_reason="interrupted"``）；
   ``interrupted`` 事件落盘并广播；会话回到 idle 并可继续下一轮对话；
   链不变量（teardown 自动）保持。
-
-说明：worker 卡死维度（取消被吸收）无法经公开协议确定性构造（吞没不在
-wing 代码内），由单测覆盖（``libs/core/tests/test_interrupt_ladder.py``）。
 """
 
 from __future__ import annotations

@@ -104,17 +104,15 @@ async def test_completed_turns_increment_scraped_metrics(probe: Probe) -> None:
 
 @pytest.mark.probe_env(connect=False)
 async def test_loop_watchdog_metric_is_declared(probe: Probe) -> None:
-    """事件循环看门狗：健康网关的 `/metrics` 上必须有它的 counter。
-
-    只断言**声明**、不断言读数为 0：CI 机器被压到卡 ≥ 0.5 s 时读数就是 1 —— 那是
-    真卡顿被记了一笔（栈在当天的 `wing_*.log` 里），不是回归。
-    """
+    """调度心跳延迟时网关会记录栈转储，只校验指标类型，避免依赖机器负载。"""
     http = DriverHttp(probe.env.gateway_url, started_at=probe.env.started_at)
     try:
         metrics = await _scrape(http)
     finally:
         await http.close()
     assert metrics.families()["wing_event_loop_stall_dumps_total"].kind == "counter"
+    assert metrics.families()["wing_event_loop_lag_seconds"].kind == "gauge"
+    assert metrics.families()["wing_event_loop_lag_max_seconds"].kind == "gauge"
 
 
 @pytest.mark.probe_env(

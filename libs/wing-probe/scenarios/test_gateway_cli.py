@@ -1,4 +1,4 @@
-"""Drive the selected gateway through the real CLI, including detached replacements."""
+"""Drive the Go gateway through the real CLI, including detached replacements."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from wing_probe import Probe, Turn
-from wing_probe.env import DEFAULT_HOST, config_fingerprint
+from wing_probe.env import DEFAULT_HOST, config_fingerprint, coverage_enabled
 
 
 def _gateway_launcher(root: Path) -> Path:
@@ -36,12 +36,12 @@ fcntl.flock(lease, fcntl.LOCK_EX)
 if not (root / "launch").exists():
     sys.exit(1)
 os.set_inheritable(lease.fileno(), True)
+binary = Path(sys.argv[1])
+expected = Path(os.environ["WING_GATEWAY_BIN"]).resolve(strict=True)
+if not binary.is_absolute() or binary.resolve(strict=True) != expected:
+    sys.exit("unexpected gateway for CLI probe")
 entry = None
 if directory := os.environ.get("WING_GO_PROBE_COVERAGE_DIR"):
-    binary = Path(sys.argv[1])
-    expected = Path(os.environ["WING_GATEWAY_BIN"]).resolve(strict=True)
-    if not binary.is_absolute() or binary.resolve(strict=True) != expected:
-        sys.exit("unexpected gateway for Go probe coverage")
     os.environ["GOCOVERDIR"] = str(Path(directory) / "counters")
     nodeid = os.environ["PROBE_NODE_ID"]
     entry = Path(directory) / "spawns" / f"{os.getpid()}.json"
@@ -100,6 +100,29 @@ async def _reap_daemons(root: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.probe_env(connect=False, tools=())
+async def test_gateway_fast_stop(probe: Probe, request: pytest.FixtureRequest) -> None:
+    env = probe.env
+    process = env.process
+    assert process is not None and process.poll() is None
+    await env.stop()
+    assert process.returncode == -signal.SIGKILL
+    log = env.log_tail(max_lines=200)
+    assert "--- probe: gateway exited (code=-9) ---" in log
+    if directory := os.environ.get("WING_GO_PROBE_COVERAGE_DIR"):
+        assert coverage_enabled()
+        assert "--- probe: coverage flush ---" in log
+        assert "coverage flush timed out" not in log
+        root = Path(directory)
+        record = root / "spawns" / f"{process.pid}.json"
+        assert json.loads(record.read_bytes()) == request.node.nodeid
+        (counters,) = (root / "counters").glob(f"covcounters.*.{process.pid}.*")
+        assert counters.stat().st_size > 0
+    else:
+        assert "coverage flush" not in log
+
+
+@pytest.mark.asyncio
+@pytest.mark.probe_env(connect=False, tools=())
 @pytest.mark.skipif("WING_BIN" not in os.environ, reason="requires the built Rust CLI")
 async def test_gateway_cli_lifecycle(
     probe: Probe, request: pytest.FixtureRequest
@@ -109,6 +132,7 @@ async def test_gateway_cli_lifecycle(
     assert binary and original and port and port != 32523
     cli = Path(os.environ["WING_BIN"]).resolve(strict=True)
     path = env.root / "bin" / "wing-gateway"
+    home_bin = env.wing_home / "bin/wing-gateway"
     venv = env.wing_home / "venv/bin/wing-gateway"
     path.parent.mkdir()
     launcher = _gateway_launcher(env.root)
@@ -122,6 +146,7 @@ async def test_gateway_cli_lifecycle(
         PATH=str(path.parent),
         PROBE_PYTHON=sys.executable,
         PROBE_BINARY=str(binary),
+        WING_GATEWAY_BIN=os.environ.get("WING_GATEWAY_BIN", str(binary)),
         TMPDIR=str(env.root),
     )
     # Rust spawns the launcher outside the coverage plugin's Python Popen hook.
@@ -129,7 +154,6 @@ async def test_gateway_cli_lifecycle(
     if coverage_dir:
         child_env.update(
             WING_GO_PROBE_COVERAGE_DIR=coverage_dir,
-            WING_GATEWAY_BIN=os.environ["WING_GATEWAY_BIN"],
             PROBE_NODE_ID=request.node.nodeid,
         )
     lock = env.wing_home / "core/gateway.lock"
@@ -139,18 +163,22 @@ async def test_gateway_cli_lifecycle(
 
     async def wing(*args: str) -> subprocess.CompletedProcess[str]:
         assert config_fingerprint(env.config_path) == fingerprint
-        return await asyncio.to_thread(
-            lambda: subprocess.run(
-                [cli, *args],
-                env=child_env,
-                cwd=probe.workspace,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=20,
+        try:
+            return await asyncio.to_thread(
+                lambda: subprocess.run(
+                    [cli, *args],
+                    env=child_env,
+                    cwd=probe.workspace,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=20,
+                )
             )
-        )
+        except subprocess.CalledProcessError as error:
+            error.add_note(error.stderr)
+            raise
 
     async with httpx.AsyncClient(base_url=env.gateway_url, trust_env=False) as http:
 
@@ -231,24 +259,39 @@ async def test_gateway_cli_lifecycle(
 
             venv.unlink()
             venv.symlink_to("/bin/false")
+            # A home installation must win even when a stale venv and PATH are executable.
+            del child_env["WING_GATEWAY_CMD"]
+            home_bin.parent.mkdir(parents=True)
+            home_bin.symlink_to(launcher)
+            home_start = await wing("start")
+            home_pid = await owned_pid()
+            assert f"PID {home_pid}," in home_start.stderr
+            assert (await wing("stop")).stdout.strip() == "Gateway stopped"
+            await _wait_unlocked(env.root / f"daemon-{home_pid}")
+            home_bin.unlink()
+            home_bin.symlink_to("/bin/false")
             child_env["WING_GATEWAY_CMD"] = str(launcher)
             # Cold start without listing sessions until the new endpoint has proved ownership.
             tools = await wing("tools", "--json")
-            third = await owned_pid()
-            assert f"PID {third}," in tools.stderr
+            final = await owned_pid()
+            assert f"PID {final}," in tools.stderr
             assert "tools" in json.loads(tools.stdout)
             listing = await wing("ps", "--all", "--json")
             assert "already running" not in listing.stderr
             assert "cli-history" in [row["id"] for row in json.loads(listing.stdout)]
-            assert await owned_pid() == third
+            assert await owned_pid() == final
             # Leave the last replacement live to exercise the same cleanup used on assertion failure.
         finally:
             await _reap_daemons(env.root)
             await _wait_unlocked(lock)
             await _wait_unlocked(env.sessions_path / ".gateway.lock")
+            # Include Rust's detached replacements in failed reports too.
+            markers = list(env.root.glob("daemon-*"))
+            request.node.user_properties.extend(
+                ("gateway", str(binary)) for _ in markers
+            )
         if coverage_dir:
-            # Include every exec, even short-lived lock conflicts that never served HTTP.
-            for marker in env.root.glob("daemon-*"):
+            for marker in markers:
                 pid = marker.name.removeprefix("daemon-")
                 entry = Path(coverage_dir) / "spawns" / f"{pid}.json"
                 assert json.loads(entry.read_bytes()) == request.node.nodeid

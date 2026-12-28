@@ -12,7 +12,7 @@
 
 用法：
 
-    uv run python scripts/bench_tests.py \\
+    uv run --project libs/wing-probe python scripts/bench_tests.py \\
         --tree /path/to/baseline --tree /path/to/candidate --repeat 3
 
 每个 tree 是**一个独立的 checkout**（worktree 即可），各自预热一次后开始计分。
@@ -147,7 +147,7 @@ def parse_report(
 
 #: `└ python 完成，用时 16s` / `└ probe  失败（exit=1），用时 33s`——逐组耗时行。
 _HUMAN_PROGRESS = re.compile(
-    r"└\s+(?P<label>\S+)\s+(?P<failed>失败（exit=(?P<code>\d+)）)?.*?用时\s+(?P<secs>\d+)s"
+    r"└\s+(?P<label>\S+)\s+(?:(?P<failed>失败)(?:（exit=(?P<code>\d+)）)?|完成).*?用时\s+(?P<secs>\d+)s"
 )
 
 
@@ -158,7 +158,7 @@ def parse_human_output(output: str) -> tuple[dict[str, int], dict[str, int]]:
     for match in _HUMAN_PROGRESS.finditer(output):
         label = match.group("label")
         groups[label] = int(match.group("secs")) * 1000
-        codes[label] = int(match.group("code") or 0)
+        codes[label] = int(match.group("code") or 1) if match.group("failed") else 0
     return groups, codes
 
 
@@ -177,16 +177,9 @@ def describe(rounds: list[Round]) -> tuple[int, dict[str, int]]:
 
 
 def _passed_counts(rounds: list[Round], label: str) -> str:
-    """从统计行提取用例数。probe 组分别显示 Python 和 Go。"""
+    """从统计行提取用例数。"""
     for rnd in reversed(rounds):
         stat = rnd.stats.get(label, "")
-        if label == "probe" and stat.startswith("Python: "):
-            counts = []
-            for part in stat.split(" | "):
-                backend, _, summary = part.partition(": ")
-                match = re.search(r"(\d+) passed", summary)
-                counts.append(f"{backend} {match[1] if match else '?'}")
-            return " / ".join(counts)
         match = re.search(r"(\d+) passed", stat)
         if match:
             return match[1]
@@ -251,12 +244,9 @@ def selftest() -> int:
     check("report groups", groups, {"python": 4800, "probe": 17000})
     check("report codes", codes, {"python": 0, "probe": 1})
     check("report stats", stats["probe"], "1 failed")
-    legacy_probe = Round(0, stats={"probe": "1 failed, 99 passed"})
-    check("legacy probe count", _passed_counts([legacy_probe], "probe"), "99")
-    dual_probe = Round(0, stats={"probe": "Python: 4 failed | Go: 97 passed"})
-    check(
-        "dual probe counts", _passed_counts([dual_probe], "probe"), "Python ? / Go 97"
-    )
+    probe = Round(0, stats={"probe": "1 failed, 99 passed"})
+    check("probe count", _passed_counts([probe], "probe"), "99")
+    check("missing probe count", _passed_counts([Round(0, stats=stats)], "probe"), "?")
 
     human = (
         "▶ python make test-python（日志：/tmp/x.log）\n"
@@ -267,6 +257,11 @@ def selftest() -> int:
         "human output",
         parse_human_output(human),
         ({"python": 5000, "probe": 17000}, {"python": 0, "probe": 1}),
+    )
+    check(
+        "missing status file fails closed",
+        parse_human_output("  └ go 失败（本轮未写出 .code），用时 1s"),
+        ({"go": 1000}, {"go": 1}),
     )
     check("human output (走神文本)", parse_human_output("no progress lines"), ({}, {}))
 
@@ -300,7 +295,13 @@ def _knob_selftest(check: Callable[[str, object, object], None]) -> int:
 
     def dry_run(target: str, **env: str) -> str:
         merged = {**os.environ, **env}
-        for name in ("WING_TEST_SERIAL", "WING_TEST_BUDGET_PYTEST"):
+        for name in (
+            "WING_TEST_SERIAL",
+            "WING_TEST_BUDGET_PYTEST",
+            "PYTEST_WORKERS",
+            "MAKEFLAGS",
+            "MFLAGS",
+        ):
             if name not in env:
                 merged.pop(name, None)
         proc = subprocess.run(
@@ -314,7 +315,11 @@ def _knob_selftest(check: Callable[[str, object, object], None]) -> int:
         return proc.stdout
 
     py_solo = dry_run("test-python")
-    check("knobs python solo has xdist", "--dist loadfile -n " in py_solo, True)
+    check(
+        "knobs python solo has xdist",
+        "--dist loadfile -n " in py_solo,
+        (os.cpu_count() or 4) > 1,
+    )
     py_budget = dry_run("test-python", WING_TEST_BUDGET_PYTEST="4")
     check("knobs python budget reaches argv", "--dist loadfile -n 4" in py_budget, True)
     py_serial = dry_run("test-python", WING_TEST_SERIAL="1")
@@ -327,6 +332,7 @@ def _knob_selftest(check: Callable[[str, object, object], None]) -> int:
         cwd=str(root),
         capture_output=True,
         text=True,
+        env={**os.environ, "WING_TEST_SERIAL": "0"},
     ).stdout.strip()
     check(f"knobs share formula ({cores} cores)", budget_out, str(want))
     serial_out = subprocess.run(

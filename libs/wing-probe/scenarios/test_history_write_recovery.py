@@ -32,8 +32,7 @@ async def test_tool_change_after_interrupted_history_write(
     metadata = json.loads((directory / "metadata.json").read_bytes())
     usage = metadata["usage"]
     assert usage["turns"] == 1
-    # Only Go consumes these witnesses (TestColdBindingRollsBackTornHistory).
-    # Python skips the torn line: incomplete JSON for append, split UTF-8 for binding.
+    # The witness records the last committed byte before the incomplete JSON or split UTF-8.
     intent = json.dumps({"previous_size": len(prefix)})
     if interrupted == "binding":
         (directory / ".wing-binding-intent").write_text(intent)

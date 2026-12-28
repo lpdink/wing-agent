@@ -7,7 +7,7 @@
 覆盖的断言点：
 
 - 回执：``changed == ["gateway.port"]``、``restart_required == ["gateway.port"]``、
-  ``reload`` 照常跑（六项，配置本身已应用——只是端口要等重启）；
+  ``reload`` 照常跑（五项，配置本身已应用——只是端口要等重启）；
 - **旧端口仍然健康**：网关进程 pid 不变、``/api/health`` 照常（没有悄悄重启/换绑）；
 - **新端口没人监听**（不作假热更：两处都不能"顺手"绑上去）；
 - 盘上文件已写新端口（保存是真的发生过的，只是生效时机是重启）。
@@ -23,10 +23,9 @@ import yaml
 
 from wing_probe import DriverHttp, DriverHttpError, Probe, reserve_port
 
-#: 热重载六项（R3：`log level` 追加在末尾）。
+#: 热重载五项（R3：`log level` 追加在末尾）。
 RELOAD_ITEMS = [
     "config.yaml",
-    "hooks",
     "prompt commands",
     "provider",
     "skills & rules",
@@ -82,7 +81,7 @@ async def test_port_change_needs_a_restart_and_does_not_rebind(probe: Probe) -> 
     assert receipt["ok"] is True, receipt
     assert receipt["changed"] == ["gateway.port"], receipt["changed"]
     assert receipt["restart_required"] == ["gateway.port"], receipt
-    # 配置本身是应用的（reload 照常六项），要重启的只是监听端口。
+    # 配置本身是应用的（reload 照常五项），要重启的只是监听端口。
     assert receipt["reload"]["ok"] is True, receipt["reload"]
     assert [item["name"] for item in receipt["reload"]["results"]] == RELOAD_ITEMS, (
         receipt["reload"]

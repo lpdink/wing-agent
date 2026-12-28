@@ -7,7 +7,7 @@ import yaml
 from _log_helpers import wait_for_log
 
 from wing_probe import DriverHttp, DriverHttpError, Probe, Turn
-from wing_probe.env import candidate_gateway_binaries, config_fingerprint
+from wing_probe.env import config_fingerprint
 
 MODEL = "probe/reload-files"
 
@@ -22,19 +22,8 @@ async def _save(http: DriverHttp, view: dict) -> dict:
 
 async def _assert_read_failure(probe: Probe, endpoint: str, previous: str) -> None:
     http = probe.driver_required.http
-    binary = probe.env.gateway_bin
-    assert binary is not None
     path = f"/api/settings/{endpoint}"
-    headers = {"Connection": "close"}
-    # Known divergence (#496): Python read_document lets IsADirectoryError escape.
-    if any(binary == candidate.resolve() for candidate in candidate_gateway_binaries()):
-        with pytest.raises(DriverHttpError) as failure:
-            await http.request("GET", path, headers=headers)
-        assert failure.value.status == 500
-        assert failure.value.call.text == "Internal Server Error"
-        return
-
-    result = await http.request("GET", path, headers=headers)
+    result = await http.request("GET", path)
     call = http.last_call(path=path)
     assert call is not None and call.status == 200
     assert not result["setup_mode"] and result["fingerprint"] != previous
@@ -134,8 +123,7 @@ async def test_invalid_override_cannot_steal_alias_and_repair_restores_expansion
     await session.chat("/rv")
     assert probe.context(MODEL, 0).messages[-1].content == "Base review"
     warning = re.compile(r" - WARNING - .*override\.md")
-    # CRITICAL suppresses the console warning. The daily log always accepts DEBUG
-    # and above, and both gateways check the console filter before writing it.
+    # The daily log still records warnings when the console threshold is CRITICAL.
     await wait_for_log(probe, warning)
     assert not warning.search(
         probe.env.log_path.read_text(encoding="utf-8", errors="replace")

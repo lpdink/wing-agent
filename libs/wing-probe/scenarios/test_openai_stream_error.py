@@ -20,16 +20,15 @@ def _failed_stream(payload: str = SERVER_ERROR) -> Turn:
 
 @pytest.mark.probe_env(models=[MODEL], provider_extra={"max_retries": 0})
 @pytest.mark.parametrize(
-    ("payload", "details"),
+    ("payload", "detail"),
     [
-        pytest.param(SERVER_ERROR, ("upstream failed",), id="object"),
-        # 字符串错误在 Python 显示原文，Go 回退到完整 JSON 帧。
-        pytest.param(STRING_ERROR, ("upstream failed", STRING_ERROR), id="string"),
+        pytest.param(SERVER_ERROR, "upstream failed", id="object"),
+        pytest.param(STRING_ERROR, STRING_ERROR, id="string"),
     ],
 )
 @pytest.mark.asyncio
 async def test_openai_stream_error_does_not_commit_partial_success(
-    probe: Probe, payload: str, details: tuple[str, ...]
+    probe: Probe, payload: str, detail: str
 ) -> None:
     probe.register(MODEL, _failed_stream(payload))
     session = await probe.session(model=MODEL)
@@ -43,9 +42,7 @@ async def test_openai_stream_error_does_not_commit_partial_success(
     assert "upstream failed" in turn.data["errors"][-1]
     (error,) = session.watch.events("error")
     assert error.data["request_id"] == turn.data["request_id"] == request_id
-    assert any(
-        f"LLM stream error: {detail}" in error.data["message"] for detail in details
-    ), error.data
+    assert f"LLM stream error: {detail}" in error.data["message"], error.data
     session.watch.assert_never("notice")
     assert probe.requests.count(MODEL) == 1
     assert [m["content"] for m in (await session.get())["messages"]] == ["request"]

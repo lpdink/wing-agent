@@ -1,7 +1,7 @@
 """The gateway can serve a healthy model while a second client cannot start."""
 
 import pytest
-from _log_helpers import is_python_gateway, wait_for_log
+from _log_helpers import wait_for_log
 
 from wing_probe import DriverHttpError, Probe, Turn
 
@@ -32,11 +32,10 @@ async def test_repair_unavailable_client_without_restarting_sessions(
     done = await unavailable.watch.expect("done")
     assert failure.data["request_id"] == done.data["request_id"] == request_id
     assert probe.requests.count(BROKEN) == 0
-    if not is_python_gateway(probe):
-        logs = await wait_for_log(probe, "provider unavailable")
-        (line,) = [line for line in logs.splitlines() if "provider unavailable" in line]
-        assert '"operation"="startup"' in line and '"kind"="invalid_base_url"' in line
-        assert "PRIVATE-PATH" not in logs and "probe-key" not in logs
+    logs = await wait_for_log(probe, "provider unavailable")
+    (line,) = [line for line in logs.splitlines() if "provider unavailable" in line]
+    assert '"operation"="startup"' in line and '"kind"="invalid_base_url"' in line
+    assert "PRIVATE-PATH" not in logs and "probe-key" not in logs
     current = await http.request("GET", "/api/settings/get")
     with pytest.raises(DriverHttpError) as incomplete:
         await http.request(

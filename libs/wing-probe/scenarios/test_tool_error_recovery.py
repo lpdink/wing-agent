@@ -184,20 +184,9 @@ async def test_fifo_edit_miss_leaves_pipe_intact_and_regular_edit_can_follow(
     session.watch.assert_never("error")
 
 
-async def test_bash_only_auto_approves_quoted_log_reads(probe: Probe) -> None:
-    # Require a matching pair of quotes and reject option-like names.
-    http = probe.driver_required.http
-    settings = await http.request("GET", "/api/settings/get")
-    document = settings["values"]
-    document["safe_command_patterns"] = [
-        r"""\Acat (?P<quote>['"])(?!-)[\w.-]+\.log(?P=quote)\Z"""
-    ]
-    saved = await http.request(
-        "POST",
-        "/api/settings/set",
-        body={"base": settings["fingerprint"], "document": document},
-    )
-    assert saved["ok"] is True, saved
+async def test_bash_reasks_for_quoted_log_read_after_rejected_redirect(
+    probe: Probe,
+) -> None:
     raw = b"prefix\xe0\x80\x80\npartial\xf0\x9f\x92"
     (probe.workspace / "记录.log").write_bytes(raw)
     probe.register(
@@ -216,11 +205,17 @@ async def test_bash_only_auto_approves_quoted_log_reads(probe: Probe) -> None:
     await session.send("read the log without making a copy")
     ask = await session.watch.expect("ask", within=15)
     assert ask.data["tool_call_id"] == "redirect"
+    assert "cat '记录.log' > copy" in ask.data["questions"][0]["question"]
     probe.files.assert_missing("copy")
     await session.answer(ask, "n")
+    read = await session.watch.expect("ask", within=15)
+    assert read.data["tool_call_id"] == "read"
+    assert 'cat "记录.log"' in read.data["questions"][0]["question"]
+    probe.files.assert_missing("copy")
+    await session.answer(read, "y")
     finished = await session.watch.expect("turn_result", within=20)
     assert finished.data["subtype"] == "success", finished.data
-    assert len(session.watch.events("ask")) == 1
+    assert len(session.watch.events("ask")) == 2
     rejected = _result(session, "redirect", success=False)
     assert rejected == "❌ Command rejected by user."
     _assert_retry_context(probe, {"redirect": rejected})

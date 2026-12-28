@@ -1,8 +1,5 @@
 """会话端点的「输入问题」错误面：不存在 → 404，非法输入 → 400，绝不 500。
 
-被守的语义（gateway/routes/session.py + session/manager.py + session/tags.py +
-session/override.py）：
-
 - **幽灵会话**在每个按 id 寻址的端点上是同一种 404（``session not found`` 或端点
   自己的固定文案），且**零副作用**：不建目录、不落 metadata、不进列表；
 - **非法输入**是 400 而不是 500：孤立代理字符（合法 JSON / 非法 UTF-8）、超长标签、
@@ -34,7 +31,7 @@ GHOST = "ghost-session-id"
 #: 令牌形状合法（32 位十六进制）但值不符——协议层先过形状，值由服务端比对。
 WRONG_TOKEN = "0" * 32
 
-#: 逐字字节体必须自带 JSON 内容类型（否则 FastAPI 按表单解析 → 422）。
+#: 逐字字节体必须自带 JSON 内容类型。
 JSON_HEADERS = {"content-type": "application/json"}
 
 

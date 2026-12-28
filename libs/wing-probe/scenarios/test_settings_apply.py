@@ -4,13 +4,13 @@
 （``test_system_reload.py``）；这里钉的是**保存事务**这条路：``GET /api/settings/get``
 → 改两处（透传 ``extra_body`` 与 provider 级 ``reasoning_effort``）→ ``POST /api/settings/set``
 → 假 Provider 留档的**下一个请求体**必须带上它们。只看"文件写了"是不够的：
-``extra_body`` 是 provider 实例构造期读进 ``self._extra_body`` 的，重载没重建实例
+``extra_body`` 在 provider 初始化时读取，重载没重建实例
 就会静默失效——只有请求体能抓住。
 
 覆盖的断言点：
 
 - 保存回执：``ok=true`` / ``changed`` 恰为两条路径 / ``restart_required`` 为空（两者都是
-  hot 域）/ ``reload.results`` 名字序 == **六项**（R3：``log level`` 追加在末尾）且逐项 ok；
+  hot 域）/ ``reload.results`` 名字序 == **五项**（R3：``log level`` 追加在末尾）且逐项 ok；
 - **单键 map 的 `extra_body` 落盘后文件仍可解析**（整机层证据：``emit.py`` 曾把
   "恰好单行的容器载荷"内联成 ``key: a: 1`` 这种非法 YAML，保存一次就把配置写坏）；
 - 下一个请求体逐字段对账（marker 出现、``reasoning_effort == "high"``），且该轮照常收尾。
@@ -33,10 +33,9 @@ APPLY_MODEL = "probe/settings-apply"
 MARKER_KEY = "probe_settings_extra_body"
 MARKER_VALUE = "on"
 
-#: 热重载六项（R3：前五项是既有对外契约，`log level` 追加在末尾）。
+#: 热重载五项。
 RELOAD_ITEMS = [
     "config.yaml",
-    "hooks",
     "prompt commands",
     "provider",
     "skills & rules",
@@ -84,7 +83,7 @@ async def test_extra_body_and_reasoning_effort_reach_the_next_request(
 
     receipt = await _save(http, current["fingerprint"], current["values"])
 
-    # ③ 回执：ok / 六项 reload 名字序 / changed / restart_required。
+    # ③ 回执：ok / 五项 reload 名字序 / changed / restart_required。
     assert receipt["ok"] is True, receipt
     assert receipt["problems"] == [], receipt
     reload_result = receipt["reload"]
@@ -92,9 +91,9 @@ async def test_extra_body_and_reasoning_effort_reach_the_next_request(
     assert [item["name"] for item in reload_result["results"]] == RELOAD_ITEMS, (
         reload_result["results"]
     )
-    assert [item["ok"] for item in reload_result["results"]] == [True] * 6, (
-        reload_result["results"]
-    )
+    assert [item["ok"] for item in reload_result["results"]] == [True] * len(
+        RELOAD_ITEMS
+    ), reload_result["results"]
     assert set(receipt["changed"]) == {
         "providers[0].extra_body",
         "providers[0].reasoning_effort",

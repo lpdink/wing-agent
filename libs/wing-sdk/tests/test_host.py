@@ -230,7 +230,7 @@ async def test_run_registers_tools_over_http_then_serves(monkeypatch):
     host = ToolHost(client_id="orchestrator-1", gateway_url="http://127.0.0.1:32523/")
     host.register_spec(
         host_mod.RemoteToolSpec(name="Echo", description="d", llm_name="EchoLLM"),
-        lambda **kw: "never",
+        lambda **_kw: "never",
     )
     ws = _FakeWS(first=_frame({"type": "connected"}), frames=[_tool_call()])
     captured = _patch(monkeypatch, ws)

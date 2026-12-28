@@ -12,10 +12,29 @@ from typing import Any
 import pytest
 
 
-def track_coverage_processes(patch: pytest.MonkeyPatch, nodeid: str) -> None:
-    if not (directory := os.environ.get("WING_GO_PROBE_COVERAGE_DIR")):
-        return
-    root = Path(directory)
+def _gateway_launch(binary: Path, args: Any, kwargs: dict[str, Any]) -> bool:
+    argv = args if isinstance(args, (list, tuple)) else [args]
+    if not argv or kwargs.get("shell"):
+        return False
+    name = os.fsdecode(kwargs.get("executable") or argv[0])
+    command = Path(name)
+    if command.name == "wing-gateway" and not command.is_absolute():
+        raise pytest.UsageError(f"expected absolute gateway path, got {command}")
+    if os.sep not in name:
+        return False
+    actual = (Path(kwargs.get("cwd") or ".") / command).resolve()
+    if command.name == "wing-gateway" and actual != binary:
+        raise pytest.UsageError(f"unexpected gateway: {actual}")
+    return actual == binary and not {"-h", "-help", "--help", "--version"}.intersection(
+        argv[1:]
+    )
+
+
+def track_coverage_processes(
+    patch: pytest.MonkeyPatch, nodeid: str, *, item: pytest.Item | None = None
+) -> None:
+    directory = os.environ.get("WING_GO_PROBE_COVERAGE_DIR")
+    root = Path(directory) if directory else None
     binary = Path(os.environ["WING_GATEWAY_BIN"]).resolve()
     original = subprocess.Popen.__init__
 
@@ -23,18 +42,14 @@ def track_coverage_processes(patch: pytest.MonkeyPatch, nodeid: str) -> None:
         process: subprocess.Popen[bytes], args: Any, *positional: Any, **kwargs: Any
     ) -> None:
         # The POSIX asyncio subprocess transport also uses Popen.
-        selected = (
-            isinstance(args, (list, tuple))
-            and bool(args)
-            and (Path(kwargs.get("cwd") or ".") / os.fsdecode(args[0])).resolve()
-            == binary
-            and not {"-h", "-help", "--help", "--version"}.intersection(args[1:])
-        )
-        if selected:
+        selected = _gateway_launch(binary, args, kwargs)
+        if selected and root:
             env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
             kwargs["env"] = dict(env, GOCOVERDIR=str(root / "counters"))
         original(process, args, *positional, **kwargs)
-        if selected:
+        if selected and item is not None:
+            item.user_properties.append(("gateway", str(binary)))
+        if selected and root:
             try:
                 with (root / "spawns" / f"{process.pid}.json").open(
                     "x", encoding="utf-8"
@@ -45,7 +60,8 @@ def track_coverage_processes(patch: pytest.MonkeyPatch, nodeid: str) -> None:
                 process.wait()
                 raise
 
-    patch.setenv("WING_PROBE_COVERAGE", "1")
+    if root:
+        patch.setenv("WING_PROBE_COVERAGE", "1")
     patch.setattr(subprocess.Popen, "__init__", start)
 
 
@@ -57,22 +73,19 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[Any]:
     from wing_probe import ProbeEnv
 
     spawn = ProbeEnv._spawn
+    expected = Path(os.environ["WING_GATEWAY_BIN"]).resolve()
 
-    def record(env: ProbeEnv, binary: Path, port: int, *, attempt: int) -> None:
+    def checked_spawn(env: ProbeEnv, binary: Path, port: int, *, attempt: int) -> None:
+        if binary != expected:
+            raise pytest.UsageError(f"expected {expected}, got {binary}")
         spawn(env, binary, port, attempt=attempt)
         process = env.process
         assert process is not None
-        args = process.args
-        assert isinstance(args, list) and isinstance(args[0], str)
-        path = (env.root / args[0]).resolve()
-        upstream = vars(type(env)).get("fleet_upstream_fixture") is True
-        item.user_properties.append(
-            ("fleet_upstream" if upstream else "gateway", str(path))
-        )
+        assert isinstance(process.args, list) and process.args[0] == str(expected)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(ProbeEnv, "_spawn", record)
-        track_coverage_processes(patch, item.nodeid)
+        patch.setattr(ProbeEnv, "_spawn", checked_spawn)
+        track_coverage_processes(patch, item.nodeid, item=item)
         return (yield)
 
 
@@ -101,7 +114,7 @@ class ExecutionReport:
             self.gateways[report.nodeid] = [
                 (role, path)
                 for role, path in report.user_properties
-                if role in ("gateway", "fleet_upstream")
+                if role == "gateway"
             ]
         if report.when == "call" or not report.passed or hasattr(report, "wasxfail"):
             self.record(report, report.when)

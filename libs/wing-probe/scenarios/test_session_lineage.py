@@ -1,8 +1,5 @@
 """会话血缘（`parent_session_id`）数据面场景。
 
-被守的契约（实现落点
-`libs/core/wing/{store/base.py,session/manager.py,gateway/**}`）：
-
 - ``POST /api/session/create`` 保存 ``parent_session_id``。响应、磁盘元数据、
   ``GET /api/session/list`` 和 ``GET /api/session/info`` 都投影此值；
 - 无标题且无标签的空会话会保存元数据，保持在列表之外；
@@ -300,7 +297,7 @@ async def test_parent_filter_selects_direct_children(probe: Probe) -> None:
             failure.value.call.render(),
         )
 
-    # 重复参数同样 400（FastAPI 默认 last-wins 会静默丢值）。
+    # 重复参数同样 400，防止只取末值而静默丢失条件。
     with pytest.raises(DriverHttpError) as failure:
         await probe.driver_required.http.request(
             "GET",
@@ -416,7 +413,7 @@ async def test_adopt_ignores_parent_and_never_rewrites(probe: Probe) -> None:
     await wait_for_log(probe, "ignores parent session id")
 
 
-#: 模型请求里的归属行首（`wing/attribution.py` 的同一份字面量；本场景钉的是 wire 形状）。
+#: 模型请求里的归属行首。
 ATTRIBUTION_PREFIX = "[wing] comes from wing session: "
 
 

@@ -222,10 +222,12 @@ async def test_rejected_tool_calls_preserve_argument_types_and_result_ids(
     assert assistant.call_ids == ("scalar", "unknown")
     assert assistant.tool_calls[0].args == {}
     assert assistant.tool_calls[1].args == json.loads(args)
-    assert assistant.tool_calls[1].arguments == json.dumps(
-        json.loads(args), ensure_ascii=False
+    assert assistant.tool_calls[1].arguments == (
+        r'{"filters": [-1e-05, 2.0, 9007199254740993, true, null], "term": "行\r\n"}'
     )
-    assert "JSON object" in scalar.content and "1.5" in scalar.content
+    assert (
+        "must be a JSON object, got number. Arguments received:\n1.5" in scalar.content
+    )
     assert "unknown tool: SearchIndex" in unknown.content
     probe.history(session).assert_tool_pairing(allow_arguments_error=True)
 

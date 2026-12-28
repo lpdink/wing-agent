@@ -22,7 +22,7 @@ def test_resolve_disk_snapshot_keeps_business_file_changes(tmp_path: Path) -> No
         tmp_path / "selected/wing_2026-12-26.log",
         logs / "wing_2026-02-30.log",
         logs / "wing_business.log",
-        tmp_path / "create-hook-ran",
+        tmp_path / "creation-marker",
     )
     for path in business_files:
         path.parent.mkdir(parents=True, exist_ok=True)

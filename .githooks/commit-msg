@@ -36,9 +36,7 @@ CJK_RANGES = (
 SCISSORS_RE = re.compile(r"^# -+ >8 -+ *$")
 
 #: 首行允许的 type 词表与形状；scope 只收小写 / 数字 / 连字符。
-#: 与 `.github/workflows/pr-title.yml` 的 FORMAT_RE 是同一份契约（同一个入口不该有两套
-#: 形态）：两边都只认 `type(scope): description`，`libs/core/tests/test_commit_msg_hook.py`
-#: 用同一批样本对跑两个实现，防它们各说各话。
+#: scripts/tests/test_commit_msg_hook.py 检查 PR 标题工作流复用本钩子。
 SUBJECT_RE = re.compile(
     r"^(?:feat|fix|refactor|test|docs|chore)\([a-z0-9][a-z0-9-]*\): \S.*$"
 )

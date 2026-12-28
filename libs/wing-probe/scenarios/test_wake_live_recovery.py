@@ -63,13 +63,13 @@ async def test_due_timer_survives_unreadable_future_deadline(probe: Probe) -> No
                 prompt="check",
             )
         )["wake"]
-        # A scan may read only the due row (Python) or reject the fractional sibling (Go).
+        # Wait for the scan to report the unreadable deadline before repairing it.
         error = (
             "wing_errors_total",
             (("component", "wake"), ("kind", "dispatch_failed")),
         )
         async with asyncio.timeout(10):
-            while not target.watch.events("user_message_accepted"):
+            while True:
                 sample = (await scrape_metrics(http)).samples.get(error)
                 if sample and sample.value > 0:
                     break
@@ -201,8 +201,7 @@ async def test_done_passes_a_damaged_cold_source_without_reloading_it(
     reports = (await _link(child, parent, times=2))["wake"]
     assert (await leaf.release())["released"] is True
 
-    # This leaf has no history. Without metadata, Python sees a missing session and ignores the marker.
-    # Go reads the torn append witness during lookup and delivers despite the quiescence error.
+    # A torn append witness on a leaf with no metadata must not block delivery.
     metadata = leaf.session_dir / "metadata.json"
     saved = metadata.rename(metadata.with_suffix(".saved"))
     marker = leaf.session_dir / ".wing-history-append"

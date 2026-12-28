@@ -1,7 +1,7 @@
 """Model failure diagnostics from the running gateway's daily log."""
 
 import pytest
-from _log_helpers import is_python_gateway, wait_for_log
+from _log_helpers import wait_for_log
 from _metrics_helpers import delta, scrape_metrics
 
 from wing_probe import DriverHttpError, Probe, ScriptedHTTPError, Turn
@@ -72,8 +72,6 @@ async def test_model_failure_attempts(
         assert (
             delta(before, after, "wing_llm_retries_total", stage=stage) == attempts - 1
         )
-    if is_python_gateway(probe):
-        return
     lines = await _failure_logs(probe)
     assert len(lines) == attempts, lines
     for i, line in enumerate(lines, 1):
@@ -106,8 +104,6 @@ async def test_aside_and_compact_failure_logs(probe: Probe) -> None:
         await session.compact()
     assert compact.value.status == 500
     assert probe.requests.count(MODEL) == 3
-    if is_python_gateway(probe):
-        return
     first, second = await _failure_logs(probe)
     assert (
         f"[{session.session_id} aside-id]" in first and '"operation"="aside"' in first
@@ -137,9 +133,8 @@ async def test_recovery_and_interrupt_do_not_log_terminal_failures(
     assert (await session.chat("continue")).data["result"] == "after interrupt"
     assert probe.requests.count(MODEL) == 4
     session.watch.assert_never("error")
-    if not is_python_gateway(probe):
-        (retry,) = await _failure_logs(probe)
-        assert " - WARNING - " in retry and '"status"="429"' in retry
+    (retry,) = await _failure_logs(probe)
+    assert " - WARNING - " in retry and '"status"="429"' in retry
 
 
 @pytest.mark.probe_env(models=[MODEL], provider_extra={"protocol": "anthropic"})
@@ -166,8 +161,6 @@ async def test_malformed_tool_log_preserves_correlation_boundaries(
     event = await session.watch.expect("aside_failed")
     assert event.data["session_id"] == sid and event.data["request_id"] == "aside-id"
     assert probe.requests.count(MODEL) == 1
-    if is_python_gateway(probe):
-        return
     logs = await wait_for_log(probe, "Model call failed")
     assert PROMPT not in logs
     assert logs.count("dropping tool_use block without an id") == 1

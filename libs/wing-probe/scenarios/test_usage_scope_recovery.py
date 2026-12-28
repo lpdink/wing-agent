@@ -13,12 +13,7 @@ MODEL = "probe/usage-scope-recovery"
 @pytest.mark.asyncio
 @pytest.mark.probe_env(models=[MODEL])
 async def test_usage_scope_survives_catalog_outage(probe: Probe) -> None:
-    """The single session must account for the entire scoped total during the outage.
-
-    Python retains the readable rollup. Go currently discards the scoped read
-    on catalog failure. Check the common accounting rule without requiring
-    Go to keep discarding usage. The Python store test also requires all 41 tokens.
-    """
+    """The single session must account for the entire scoped total during the outage."""
     probe.register(MODEL, Turn.of(text="ok", usage=Usage(41, 3)))
     session = await probe.session(model=MODEL)
     assert (await session.chat("seed")).data["subtype"] == "success"

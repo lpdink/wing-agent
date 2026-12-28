@@ -31,13 +31,11 @@ async def test_failed_rename_preserves_title_across_tag_and_resume(
         metadata.mkdir()
         restore.callback(metadata.rename, obstacle)
 
-        # Python 网关的未处理异常会在 500 响应后断开连接，禁止连接池复用这条连接。
         with pytest.raises(DriverHttpError) as error:
             await http.request(
                 "POST",
                 "/api/session/update",
                 body={"session_id": sid, "title": "new"},
-                headers={"Connection": "close"},
             )
         assert error.value.status == 500, error.value
 

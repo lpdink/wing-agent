@@ -1,8 +1,8 @@
 """唤醒场景：创建期的校验矩阵与「重复登记 = 刷新」（公开契约的错误面）。
 
-被守的语义（`POST /api/wake/create` + `wing/wake/service.py` 的校验段）：
+`POST /api/wake/create` 的校验规则如下。
 
-- wire 形状先过 pydantic（未知 kind / 非整数 times → 422），到了端点再按**语义**拒：
+- 先校验请求形状（未知 kind / 非整数 times → 422），到了端点再按**语义**拒：
   `session` 必须有 source、不带 spec；`timer` 不带 source、必须给 prompt 与 spec；
   `times` 只对周期型 spec 合法且必须 ≥ 1；目标 / 来源都不得解析不到——
   不存在回 404「not found」，归档区回 404「archived」（可行动的结论，不是同一句话）；

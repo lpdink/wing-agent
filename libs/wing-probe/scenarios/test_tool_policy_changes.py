@@ -20,30 +20,9 @@ def _result(session: Session, call_id: str, *, success: bool) -> str:
     return str(event.data["tool_result"])
 
 
-async def test_bash_stops_at_broken_rule_then_honors_repair_and_revocation(
+async def test_bash_requires_new_approval_after_failure_and_success(
     probe: Probe,
 ) -> None:
-    read_logs = r"""(?ax) \A (?:head|tail)\b [ \t]+ -n [ \t]+ [1-9]\d{0,2}
-        [ \t]+ logs/[\w-]+\.log \Z  # one log, at most 999 lines
-    """
-    # Stage only matching relative paths. The tightened policy excludes draft files.
-    copy_rule = r"^cp examples/((?:[\w-]+/)*[\w.-]+\.(?ai:ini|json)) build/\1$"
-    published_only = (
-        r"^cp examples/((?:[\w-]+/)*[\w.-]+(?<!\.draft)\.(?ai:ini|json)) build/\1$"
-    )
-    http = probe.driver_required.http
-
-    async def set_rules(*rules: str) -> None:
-        current = await http.request("GET", "/api/settings/get")
-        document = current["values"]
-        document["safe_command_patterns"] = list(rules)
-        saved = await http.request(
-            "POST",
-            "/api/settings/set",
-            body={"base": current["fingerprint"], "document": document},
-        )
-        assert saved["ok"] is True, saved
-
     logs = probe.workspace / "logs"
     logs.mkdir()
     (logs / "build-1.log").write_text("start\nready\n", encoding="utf-8")
@@ -52,61 +31,71 @@ async def test_bash_stops_at_broken_rule_then_honors_repair_and_revocation(
     (samples / "demo.draft.INI").write_bytes(b"draft")
     (samples / "demo.INI").write_bytes(b"published")
     build = probe.workspace / "build/api"
-    build.mkdir(parents=True)
     draft = build / "demo.draft.INI"
     copy = "cp examples/api/demo.draft.INI build/api/demo.draft.INI"
-    # Keep the destination the same length so the backreference must compare names.
     mismatch = "cp examples/api/demo.INI build/api/data.INI"
+
+    log = "tail -n 1 logs/build-1.log"
+    publish = "cp examples/api/demo.INI build/api/demo.INI"
 
     def bash(call_id: str, command: str) -> Turn:
         return Turn.of(tool_calls=[ToolCall("Bash", {"command": command}, id=call_id)])
 
     probe.register(
         MODEL,
-        bash("log", "tail -n 1 logs/build-1.log"),
+        bash("log", log),
         bash("broken", copy),
-        Turn.of(text="check the rules"),
+        Turn.of(text="check the destination"),
         bash("fixed", copy),
         Turn.of(text="staged"),
-        bash("published", "cp examples/api/demo.INI build/api/demo.INI"),
+        bash("published", publish),
         bash("mismatch", mismatch),
         bash("revoked", copy),
         Turn.of(text="declined"),
     )
     session = await probe.session(model=MODEL, tools=["Bash"], yolo=False)
-    await set_rules(read_logs, r"^git (?:status|diff))$", copy_rule)
-    result = await session.chat("inspect and stage", within=15)
+
+    async def confirm(call_id: str, command: str, answer: str) -> None:
+        ask = await session.watch.expect("ask", within=15)
+        assert ask.data["tool_call_id"] == call_id
+        assert command in ask.data["questions"][0]["question"]
+        assert not draft.exists() and not (build / "data.INI").exists()
+        await session.answer(ask, answer)
+
+    await session.send("inspect and stage")
+    await confirm("log", log, "y")
+    await confirm("broken", copy, "y")
+    result = await session.watch.expect("turn_result", within=15)
     assert result.data["subtype"] == "success", result.data
     assert _result(session, "log", success=True).endswith("\nready\n")
     failure = _result(session, "broken", success=False)
-    assert "unbalanced parenthesis" in failure
+    assert (
+        failure.startswith("[exit code: 1 |") and "build/api/demo.draft.INI" in failure
+    )
     assert probe.last_request(MODEL).context().texts("tool")[-1] == failure
     assert not draft.exists()
 
-    await set_rules(read_logs, copy_rule)
-    assert (await session.chat("stage again", within=15)).data["subtype"] == "success"
+    build.mkdir(parents=True)
+    await session.send("stage again")
+    await confirm("fixed", copy, "y")
+    assert (await session.watch.expect("turn_result", within=15)).data[
+        "subtype"
+    ] == "success"
     assert _result(session, "fixed", success=True).startswith("[exit code: 0")
     assert draft.read_bytes() == b"draft"
     draft.unlink()
 
-    await set_rules(read_logs, published_only)
     await session.send("stage both versions and an extra copy")
-    ask = await session.watch.expect("ask", within=15)
-    assert ask.data["tool_call_id"] == "mismatch"
-    assert mismatch in ask.data["questions"][0]["question"]
+    await confirm("published", publish, "y")
+    await confirm("mismatch", mismatch, "n")
     assert _result(session, "published", success=True).startswith("[exit code: 0")
     assert (build / "demo.INI").read_bytes() == b"published"
     assert not (build / "data.INI").exists()
-    await session.answer(ask, "n")
-
-    ask = await session.watch.expect("ask", within=15)
-    assert ask.data["tool_call_id"] == "revoked"
-    assert copy in ask.data["questions"][0]["question"]
+    await confirm("revoked", copy, "n")
     rejected = "❌ Command rejected by user."
     assert _result(session, "mismatch", success=False) == rejected
     assert not (build / "data.INI").exists()
     assert not draft.exists()
-    await session.answer(ask, "n")
     finished = await session.watch.expect("turn_result", within=15)
     assert finished.data["subtype"] == "success", finished.data
     assert _result(session, "revoked", success=False) == rejected
@@ -115,7 +104,7 @@ async def test_bash_stops_at_broken_rule_then_honors_repair_and_revocation(
         ("mismatch", rejected),
         ("revoked", rejected),
     ]
-    assert len(session.watch.events("ask")) == 2
+    assert len(session.watch.events("ask")) == 6
     assert not draft.exists()
     assert not (build / "data.INI").exists()
     assert (build / "demo.INI").read_bytes() == b"published"

@@ -493,6 +493,8 @@ async def test_gateway_death_ends_the_host_loop_and_forces_reregistration(
         host.tool(name="Echo")(_echo)
         return host
 
+    attach = 'attached tool host "client_id"="sdkrestart"'
+    subscribed = f'{attach} "receives_events"="true"'
     host = make("sdkrestart")
     async with host_running(host) as task:
         probe.register(
@@ -513,6 +515,7 @@ async def test_gateway_death_ends_the_host_loop_and_forces_reregistration(
             == "echo:before"
         )
 
+        await wait_for_log(probe, subscribed, console=True)
         await probe.env.kill_gateway()
         with pytest.raises(ConnectionClosed) as failure:
             await asyncio.wait_for(task, REGISTRATION_TIMEOUT)
@@ -526,16 +529,14 @@ async def test_gateway_death_ends_the_host_loop_and_forces_reregistration(
     # 截断点之前的 attach 行属于被杀的旧进程——它不能充当"重启后仍挂着"的证据。
     with probe.env.log_path.open("rb") as stream:
         stream.seek(log_offset)
-        assert b"attached tool host 'sdkrestart'" not in stream.read()
+        assert attach.encode() not in stream.read()
 
     # 重新注册必须用**同一个 client_id**：会话绑定的是 `sdkrestart.Echo` 这个引用，
     # 换一个命名空间注册的宿主服务不了它。
     reborn = make("sdkrestart")
     async with host_running(reborn):
         assert await remote_refs(probe, "sdkrestart") == ["sdkrestart.Echo"]
-        await wait_for_log(
-            probe, "attached tool host 'sdkrestart'", console=True, offset=log_offset
-        )
+        await wait_for_log(probe, subscribed, console=True, offset=log_offset)
 
         resumed = await probe.resume(session.session_id)
         await resumed.chat("after the restart", within=TURN_WITHIN)

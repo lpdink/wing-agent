@@ -17,6 +17,9 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "ruff>=0.15.7",
+    "ty>=0.0.112",
+    "vulture>=2.16",
     "pytest>=9.0.2",
     "pytest-asyncio>=1.3.0",
     "pytest-timeout>=2.3.0",
@@ -32,27 +35,40 @@ build-backend = "hatchling.build"
 packages = ["wing_probe"]
 
 [tool.uv.sources]
-wing-sdk = { workspace = true }
+wing-sdk = { path = "../wing-sdk", editable = true }
 
-# 局部 pytest 配置：让 `pytest libs/wing-probe/...` 以本目录为 rootdir，
-# 避免与仓库根配置的 rootdir 歧义。
-#
-# 注意：本目录成为 rootdir 后**根配置不生效**，因此这里与仓库根逐项对齐
-# （`asyncio_mode` / `timeout` / `filterwarnings` 与 `tmp_path_retention_policy`
-# 同款）——probe 会起 aiohttp / websockets / 网关子进程，asyncio 关闭期的未回收
-# 异常不该把场景判红。
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["ANN", "F"]
+ignore = ["ANN401"]
+
+[tool.ruff.lint.per-file-ignores]
+"*/tests/*" = ["ANN"]
+
+[tool.vulture]
+paths = ["libs/wing-probe", "libs/wing-sdk"]
+exclude = [".venv/"]
+min_confidence = 60
+ignore_decorators = ["@pytest.fixture", "@host.tool"]
+ignore_names = [
+    "pytestmark", "pytest_runtest_makereport", "pytest_terminal_summary",
+    "pytest_sessionfinish", "pytest_testnodedown",
+    # sqlite3 invokes the configured row factory.
+    "row_factory",
+    # SDK methods called by external clients.
+    "send_message", "get_commands", "get_models", "get_agents",
+]
+
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
-# 与仓库根同值的兜底超时。`make test-probe` 另带 `--timeout=120`（命令行优先，
-# 同值故零行为变化）；这一行兜住的是直跑面（`pytest libs/wing-probe/...`、IDE
-# 里单跑一个场景）——否则那里挂死仍是「静默吃掉一轮」。
+asyncio_default_fixture_loop_scope = "function"
 timeout = 120
+tmp_path_retention_policy = "failed"
 markers = [
     "probe_env(**kwargs): 覆盖 ProbeEnv 启动参数（libs/wing-probe/conftest.py 的 probe fixture 消费）",
 ]
 filterwarnings = [
     "ignore::pytest.PytestUnraisableExceptionWarning",
 ]
-# 与仓库根逐项对齐：全绿时不保留本轮 `tmp_path`（默认 `all` 留最近 3 轮）；
-# 失败用例的现场照旧保留。
-tmp_path_retention_policy = "failed"
