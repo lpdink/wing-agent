@@ -362,7 +362,7 @@ def _conclusion(
             record, result = capped
             reason = verdict.first_reason(result, "capped") or result.reasons[0]
             parts.append(
-                f"撞到天花板（capped）的第一档是 N={record.get('sessions')}：{reason}"
+                f"达到预算或出现错误（capped）的第一档是 N={record.get('sessions')}：{reason}"
             )
         lines.append("- **速度轴**：" + "；".join(parts) + "。")
 
@@ -533,7 +533,7 @@ def _reproduce(meta: Mapping[str, Any]) -> list[str]:
     做一次往返比对，名字漂移会当场变成自测失败。
     """
     args = meta.get("args") or {}
-    parts = ["uv run python scripts/capacity/run.py"]
+    parts = ["uv run --project libs/wing-probe python scripts/capacity/run.py"]
     scenario = meta.get("scenario")
     if scenario is not None:
         parts.append(f"--scenario {scenario}")
@@ -617,7 +617,8 @@ def render(run: Mapping[str, Any]) -> str:
         [
             "## 口径",
             "",
-            "- `gw cpu` = 采样窗口内网关进程 CPU 秒 / 窗口秒（首尾累计差）。",
+            "- `gw cpu` = 采样窗口内网关进程 CPU 秒 / 窗口秒（首尾累计差）。"
+            "CPU 触发 `capped` 表示达到固定单核预算，多核 Go 网关仍可能有余量。",
             "- `delivery` = 客户端收到第 i 帧 − 假 Provider 发射第 i 帧（同机单调时钟）；"
             "**按通道**（`content`→`text`、`thinking`→`reasoning`、"
             "`tool_call`→`tool_call_stream`）再按下标配对，`meta` 帧不参与；"

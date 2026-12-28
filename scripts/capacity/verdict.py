@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """判据：什么算退化、什么算封顶、什么读数不可信——**本工具唯一的阈值声明处**。
 
-注意：本模块读产品配置的默认值（:data:`DEFAULT_POOL_CAP` 取自 ``wing.config``），因此
-``scripts/capacity`` 里这条链路依赖 ``wing``（pydantic）；其余 capacity 脚本仍是零依赖。
-
 判档是「看图说话」的反面：每个结论都要指回一条写死的判据原文。因此阈值是常量、
 判据原文是 :data:`CRITERIA` 里的字符串，报告从这张表渲染（不在文案里另写一份数字）。
 
@@ -33,13 +30,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import metrics
-
-from wing.config.models import ProviderConfig
 
 # ── 阈值（唯一声明处：报告文案也不许另写一份）──────────────────
 
@@ -55,18 +52,27 @@ LOW_CONF_SHARD_CORES = 0.9
 LOW_CONF_DROPPED_RATIO = 0.01
 
 
-DEFAULT_POOL_CAP = ProviderConfig.model_fields["max_connections"].default
-"""``--provider-max-connections`` 未设置时的有效上限 = 产品配置的默认并发连接上限。
+def declared_pool_cap(schema: Mapping[str, Any]) -> int:
+    """从 Go 配置声明或运行中网关的 /api/settings/schema 取唯一的连接池上限。"""
+    [field] = [
+        node
+        for group in schema["root"]["children"]
+        if group["path"] == "providers"
+        for node in group["element"]["children"]
+        if node["path"] == "providers[].max_connections"
+    ]
+    cap = field["default"]
+    if field["has_default"] is not True or type(cap) is not int or cap < 1:
+        raise ValueError(f"invalid providers[].max_connections default: {cap!r}")
+    return cap
 
-唯一事实源是 ``ProviderConfig.max_connections``（声明层；``make_http_limits`` 把它的值显式
-传给 httpx，因此网关建池用的就是它）。这里从声明层取而不是手抄数字：抄一份必然与产品分叉
-（曾写成 httpx 默认池的 100，而产品早已是 2000）。形态（正整数）由 ``--selftest`` 的第一段
-校验——那是本工具唯一的校验点，不在这里复制第二份。
 
-本工具只看得见**旗标**与这个**声明层默认值**：某份 config.yaml 把该键写成别的值（含
-``null``，即交回 httpx 客户端自己的默认池）不在这条通道里——要那种读数就显式传
-``--provider-max-connections``，报告里的 ``meta.args.provider_max_connections`` 会如实记下。
-"""
+DECLARATIONS = (
+    Path(__file__).resolve().parents[2] / "gateway/internal/settings/declarations.json"
+)
+DEFAULT_POOL_CAP = declared_pool_cap(
+    json.loads(DECLARATIONS.read_text(encoding="utf-8"))
+)
 
 #: 判据原文（报告与 ``reasons[]`` 都从这里取，不许就地拼阈值）。
 CRITERIA: dict[str, str] = {

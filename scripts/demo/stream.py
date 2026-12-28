@@ -14,9 +14,10 @@
   末尾带一次，与真 provider 的常规形态一致，量延迟时必须用这个（每帧带会让事件量翻倍，
   3000 tok/s 下显示延迟从 ~15ms 涨到 ~150ms）。
 
-    uv run python scripts/demo/stream.py --tps 3000       # 起 provider + 网关
-    # 录制：uv run python scripts/demo/record.py --serve stream.py --serve-arg=--tps=3000
-    # 量延迟：uv run python scripts/demo/latency.py --steps 3000,30000,45000
+    uv run --project libs/wing-probe python scripts/demo/stream.py --tps 3000       # 起 provider + 网关
+    # 录制：uv run --project libs/wing-probe python scripts/demo/record.py --serve stream.py \
+        --serve-arg=--tps=3000 --serve-arg=--usage-every=1 --seconds 8
+    # 量延迟：uv run --project libs/wing-probe python scripts/demo/latency.py --steps 3000,30000,45000
 
 ``--marker-every`` / ``--emit-log`` 是给 `latency.py` 的：每 N 帧插一行
 ``⟦M#####⟧``，并把每帧的计划/发射时刻写 JSONL。
@@ -32,7 +33,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import IO
+from typing import IO, TypedDict
 
 import env
 from corpus import build_corpus
@@ -51,12 +52,29 @@ REASON_CHARS = 380
 
 WS_SRC = Path(__file__).resolve().parent / "workspace"
 
-STATE: dict[str, object] = {}
+
+class StreamState(TypedDict, total=False):
+    tps: float
+    cpt: float
+    chunk_tokens: int
+    ttft: float
+    prompt_tokens_hint: int
+    marker_every: int
+    usage_every: int
+    emit: IO[str] | None
+    model: str
+    reason_chars: int
+    corpus: str
+    turn_chars: int
+    cursor: int
+
+
+STATE: StreamState = {}
 
 
 def _log_emit(seq: int, kind: str, chars: int, planned: float, sent: float) -> None:
     """成功写出一帧后记下计划时刻和写 socket 前的单调时钟读数。"""
-    handle: IO[str] | None = STATE.get("emit")  # type: ignore[assignment]
+    handle = STATE.get("emit")
     if handle is None:
         return
     handle.write(
@@ -144,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
     )
     disable_nagle_algorithm = True
 
-    def log_message(self, *_args: object) -> None:  # noqa: ANN002 - 基类签名
+    def log_message(self, format: str, *args: object) -> None:
         return
 
     def do_GET(self) -> None:  # noqa: N802 - 基类命名
@@ -330,8 +348,16 @@ async def main() -> int:
     parser.add_argument("--provider", default="demo", help="状态栏里的 provider 名")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument(
+        "--tree",
+        type=Path,
+        default=env.REPO,
+        help="校验 perf A/B 传入的两个二进制所在的工作树",
+    )
     args = parser.parse_args()
 
+    env.require_build(args.tree)
+    env.gateway_bin()
     STATE.update(
         tps=args.tps,
         cpt=args.cpt,
@@ -366,6 +392,7 @@ async def main() -> int:
         ),
     )
     await gateway.start()
+    assert gateway.proc is not None
     env.say(f"[demo] config → {gateway.config_path}")
     env.say(
         f"[demo] gateway → http://127.0.0.1:{gateway.port} (pid {gateway.proc.pid})"

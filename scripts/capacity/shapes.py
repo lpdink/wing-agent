@@ -33,7 +33,6 @@ from dataclasses import dataclass, field, replace
 from types import ModuleType
 from typing import Any
 
-from wing.common.token_counter import TokenCounter
 from wing_probe.provider.script import Script, Turn
 
 SHAPES: dict[str, str] = {
@@ -63,10 +62,8 @@ SEED_MODEL = "capacity/seed"
 #: 预置历史的每帧字符数（大文本一轮吐出，帧数太少会让「分帧」变成单帧）。
 SEED_FRAME_CHARS = 4000
 
-#: 每 token 对应的字符数：产品估算器的非 CJK 比例是**唯一**事实来源
-#: （``TokenCounter.NON_CJK_RATIO``）——`--history-tokens` 的语义完全依赖它，
-#: 抄一份字面量会让产品调整估算后这里的"token 数"静默变味。
-HISTORY_CHARS_PER_TOKEN = 1 / TokenCounter.NON_CJK_RATIO
+#: 预置只用 ASCII 字符 y。按 Go 的 EstimateMessageTokens 估算正文，比例由真会话差值校验。
+HISTORY_CHARS_PER_TOKEN = 10 / 3
 
 _REQUIRED = ("NAME", "MODEL", "plan")
 

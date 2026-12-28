@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -33,7 +34,7 @@ from pathlib import Path
 from typing import IO, Any
 
 import httpx
-from wing_probe.env import ProbeEnv, read_log_tail, resolve_gateway_bin
+from wing_probe.env import ProbeEnv, read_log_tail
 
 import metrics
 import proc
@@ -65,6 +66,7 @@ SYSTEM_PROMPT = "You are wing's capacity probe agent. Answer briefly."
 
 WORKSPACE_DIRNAME = "workspace"
 SEED_DIRNAME = "seed"
+GATEWAY_BIN = Path(__file__).resolve().parents[2] / "target/go/wing-gateway"
 SHARD_SCRIPT = Path(__file__).with_name("driver_shard.py")
 
 #: ``run.json`` 的指标键（顺序即报告列序）。取不到的一律 ``None`` → JSON ``null``。
@@ -366,8 +368,6 @@ async def run_level(
     try:
         _assemble(
             record,
-            cfg=cfg,
-            sessions=sessions,
             provider=None if env is None else env.provider,
             sampling=sampling,
             payloads=payloads,
@@ -430,6 +430,18 @@ async def measure_pacing(rate: float) -> float:
     return overshoot[len(overshoot) // 2]
 
 
+def gateway_bin() -> Path:
+    if (
+        GATEWAY_BIN.resolve() != GATEWAY_BIN
+        or not GATEWAY_BIN.is_file()
+        or not os.access(GATEWAY_BIN, os.X_OK)
+    ):
+        raise OrchestratorError(
+            f"expected executable {GATEWAY_BIN}; run `make build-go`"
+        )
+    return GATEWAY_BIN
+
+
 async def _start_env(
     cfg: RunConfig, level_dir: Path, plan: shapes.ShapePlan
 ) -> ProbeEnv:
@@ -442,7 +454,7 @@ async def _start_env(
     )
     env = await ProbeEnv.start(
         level_dir / "env",
-        gateway_bin=resolve_gateway_bin(),
+        gateway_bin=gateway_bin(),
         model=shape.MODEL,
         models=shapes.model_ids(plan),
         tools=plan.tools,
@@ -892,7 +904,7 @@ def _sample_memory(pid: int) -> tuple[float, int]:
 
 
 def _require_gateway_alive(
-    process: asyncio.subprocess.Process, pid: int, log_path: Path
+    process: subprocess.Popen[bytes], pid: int, log_path: Path
 ) -> None:
     """网关必须还活着：死了要留下「网关退出了」这句话，而不是采样器的措辞。"""
     code = process.poll()
@@ -1006,8 +1018,6 @@ def _turns_from_payloads(
 def _assemble(
     record: dict[str, Any],
     *,
-    cfg: RunConfig,
-    sessions: int,
     provider: Any,
     sampling: _Sampling,
     payloads: list[dict[str, Any]],
@@ -1026,7 +1036,11 @@ def _assemble(
     all_events = sum(delta_frames.values())
     window_chars = sum(int(payload["chars"]) for payload in payloads)
     errors = sum(int(payload["errors"]) for payload in payloads)
-    completed = [turn for turn in turns if turn.result_at is not None]
+    completed_ms = [
+        (turn.result_at - turn.sent_at) * 1000.0
+        for turn in turns
+        if turn.result_at is not None
+    ]
     wall = sampling.wall_s
     block = record["metrics"]
     samples = record["samples"]
@@ -1034,8 +1048,8 @@ def _assemble(
         samples["delta_frames"] = delta_frames
         samples["text_frames"] = content_frames
         samples["chars"] = window_chars
-        samples["turns"] = len(completed)
-        samples["turns_in_flight"] = len(turns) - len(completed)
+        samples["turns"] = len(completed_ms)
+        samples["turns_in_flight"] = len(turns) - len(completed_ms)
         samples["sync_sessions"] = sum(
             int(payload["sync_sessions"]) for payload in payloads
         )
@@ -1068,7 +1082,7 @@ def _assemble(
                 block["events_per_second_actual"] = round(all_events / wall, 1)
                 block["chars_per_second"] = round(window_chars / wall, 1)
             # 完成的轮次数是可以真实为 0 的计数（单轮形态窗口里没有轮次边界）。
-            block["turns_per_second"] = round(len(completed) / wall, 3)
+            block["turns_per_second"] = round(len(completed_ms) / wall, 3)
         if not all_events:
             notes.append(
                 "tokens_per_second_actual / chars_per_second are null: no delta event "
@@ -1077,13 +1091,12 @@ def _assemble(
                 else "tokens_per_second_actual / chars_per_second are null: the sample "
                 "window did not complete"
             )
-    turn_spread = metrics.spread(
-        [(turn.result_at - turn.sent_at) * 1000.0 for turn in completed]
-    )
+    turn_spread = metrics.spread(completed_ms)
     block["turn.p50_ms"] = _round(turn_spread.get("p50"))
     block["turn.p99_ms"] = _round(turn_spread.get("p99"))
-    if payloads and not completed:
-        notes.append(_no_turn_note(record["shape"].get("window_mode"), cfg.scenario))
+    if payloads and not completed_ms:
+        shape = record["shape"]
+        notes.append(_no_turn_note(shape["window_mode"], shape["turn_boundaries"]))
     _fill_hydration(block, samples, turns, notes)
 
     emits = getattr(provider, "frame_emits", None)
@@ -1159,6 +1172,8 @@ def _no_turn_note(window_mode: str | None, turn_boundaries: bool | None) -> str:
             "turn.* is null: this shape drives nothing, so no turn can complete inside "
             "the window"
         )
+    if window_mode == "hydrate":
+        return "turn.* is null: no turn completed after hydration inside the window"
     if turn_boundaries:
         return (
             "turn.* is null: no turn completed inside the window — the cycle is longer "

@@ -7,7 +7,7 @@
 它同时是渲染的压力素材：标题 / 段落 / 中英混排 / 行内代码 / 多语言代码块 /
 表格 / 引用 / 公式，把 TUI 的 markdown 与高亮路径都喂到。
 
-    uv run python scripts/demo/corpus.py --bytes 260000 > /tmp/corpus.md
+    uv run --project libs/wing-probe python scripts/demo/corpus.py --bytes 260000 > /tmp/corpus.md
 """
 
 from __future__ import annotations
