@@ -46,7 +46,6 @@ use ratatui::layout::Constraint;
 use ratatui::layout::Direction;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
-use ratatui::widgets::Widget as _;
 
 /// Whether a tool call of this name draws a tool card of its own.
 ///
@@ -1090,19 +1089,20 @@ impl App {
                 ) as usize);
                 panel.set_anchors_visible(crate::ui::settings::has_anchor_column(panel, card));
             }
-            if let Some(panel) = self.settings_panel.as_ref()
+            if let Some(panel) = self.settings_panel.as_mut()
                 && let Some(card) = settings_card
                 && let Some((schema, _)) = self.settings_cache.as_ref()
             {
-                crate::ui::settings::SettingsOverlay::new(
+                crate::ui::settings::SettingsOverlay::render_frame(
                     panel,
                     crate::ui::settings::SettingsCatalogs::new(
                         &schema.root,
                         self.interface_catalog.as_ref(),
                     ),
                     &palette,
-                )
-                .render(card, frame.buffer_mut());
+                    card,
+                    frame.buffer_mut(),
+                );
                 // 卡片盖住的链接 hit box 要作废（与 toast 同一条不变量：看不见的
                 // hit box 不许打开看不见的链接）。指针侧另有一道门
                 // （`background_pointer_blocked`），这里保证的是**表本身**不撒谎。

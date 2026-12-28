@@ -493,15 +493,35 @@ fn setup_first_screen_lands_on_the_problem_list() {
 #[test]
 fn help_overlay_lists_every_key_and_the_save_note() {
     let mut harness = Harness::new();
+    let catalogs = SettingsCatalogs::new(&harness.gateway, harness.interface.as_ref());
     fx::press(&mut harness.panel, crossterm::event::KeyCode::Char('?'));
     assert_eq!(harness.panel.view(), View::Help);
-    let text = render(&harness.panel, harness.catalogs(), 100, 50);
+    let palette = palette();
+    let full = Rect::new(0, 0, 100, 50);
+    let mut buf = Buffer::empty(full);
+    SettingsOverlay::render_frame(&mut harness.panel, catalogs, &palette, full, &mut buf);
+    let text = (0..full.height)
+        .map(|y| row_text(&buf, y))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(text.contains("┌ 帮助"), "浮层标题：{text}");
     assert!(text.contains("改动只在按 s 保存后才落盘。"), "{text}");
     for key in ["Tab", "Ctrl+R", "J K", "Space", "PgUp PgDn"] {
         assert!(text.contains(key), "帮助里缺少 {key}：{text}");
     }
-    // Esc 关掉之后回到树。
+    for width in [40, 80, 120] {
+        let area = Rect::new(2, 2, width, 16);
+        let mut buf = Buffer::empty(Rect::new(0, 0, width + 4, 20));
+        for cell in &mut buf.content {
+            cell.set_symbol("X");
+        }
+        SettingsOverlay::render_frame(&mut harness.panel, catalogs, &palette, area, &mut buf);
+        fx::press(&mut harness.panel, crossterm::event::KeyCode::End);
+        SettingsOverlay::render_frame(&mut harness.panel, catalogs, &palette, area, &mut buf);
+        assert_frame_intact(&buf, area, "帮助末页");
+        let text = row_text(&buf, area.bottom() - 3);
+        assert!(text.contains("返回（不选）"), "{width}: {text}");
+    }
     fx::press(&mut harness.panel, crossterm::event::KeyCode::Esc);
     assert_eq!(harness.panel.view(), View::Tree);
 }
