@@ -38,7 +38,7 @@ def load_measurement(
 ) -> tuple[dict[str, int], LineCounts]:
     report = json.loads((evidence / EXECUTION).read_text(encoding="utf-8"))
     try:
-        nodes, scenarios = verify_execution(report, report["binary"])
+        nodes, scenarios = verify_execution(report)
         coverage = report["coverage"]
         records = coverage["processes"]
         check_spawns(report, records)

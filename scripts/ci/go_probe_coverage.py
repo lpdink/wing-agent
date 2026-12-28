@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from go_probe import GATEWAY_PACKAGE, executable
+from go_probe import GATEWAY_PACKAGE, executable, report_errors
 
 HERE = Path(__file__).resolve().parent
 PROFILE = "coverage-go.out"
@@ -75,38 +75,12 @@ def build_gateway(
     )
 
 
-def verify_execution(data: dict[str, Any], binary: str) -> tuple[int, int]:
-    status = data.get("pytest_exit")
-    if data.get("target", "go") != "go" or type(status) is not int or status != 0:
-        raise ValueError(f"expected go exit 0, got {data.get('target')} exit {status}")
-    if (
-        not isinstance(binary, str)
-        or not Path(binary).is_absolute()
-        or data["binary"] != binary
-    ):
-        raise ValueError(f"expected {binary}, got {data['binary']}")
-    if not all(
-        isinstance(data[field], list) for field in ("expected", "collected", "observed")
-    ):
-        raise ValueError("expected Go probe node lists")
-    expected = data["expected"]
-    nodes = set(expected)
-    if len(nodes) != len(expected) or sorted(nodes) != sorted(data["collected"]):
-        raise ValueError("duplicate or inconsistent Go probe collection")
-    observed = data["observed"]
-    if sorted(nodes) != sorted(item["nodeid"] for item in observed) or any(
-        item["phase"] != "call" or item["outcome"] != "passed" or "wasxfail" in item
-        for item in observed
-    ):
-        raise ValueError("expected one passing call per Go probe node")
-    scenarios = {node for node in nodes if node.startswith("scenarios/")}
-    gateways = data["gateways"]
-    if not scenarios or set(gateways) != scenarios:
-        raise ValueError(f"expected {binary} for each scenario")
-    for node, processes in gateways.items():
-        if not processes or any(proc != ["gateway", binary] for proc in processes):
-            raise ValueError(f"{node}: expected {binary}, got {processes}")
-    return len(nodes), len(scenarios)
+def verify_execution(data: dict[str, Any]) -> tuple[int, int]:
+    expected = set(data["expected"])
+    errors = list(report_errors(data, "go", expected))
+    if errors:
+        raise ValueError("; ".join(errors[:12]))
+    return len(expected), len(data["gateways"])
 
 
 def check_spawns(execution: dict[str, Any], records: dict[str, str]) -> None:
@@ -116,11 +90,10 @@ def check_spawns(execution: dict[str, Any], records: dict[str, str]) -> None:
     if spawns.keys() - execution["gateways"].keys():
         raise ValueError("Go process outside reported scenarios")
     for node, processes in execution["gateways"].items():
-        # Direct starts (e.g. instance-lock contention) bypass ProbeEnv._spawn.
         expected = len(processes)
-        if spawns[node] < expected:
+        if spawns[node] != expected:
             raise ValueError(
-                f"{node}: tracked {spawns[node]} Go processes, expected at least {expected}"
+                f"{node}: tracked {spawns[node]} Go processes, expected {expected}"
             )
     if not records:
         raise ValueError("no Go scenario processes recorded")
@@ -235,7 +208,9 @@ def collect(tree: Path, out: Path, scratch: Path, workers: int) -> None:
         check=True,
     )
     data = json.loads(report.read_text(encoding="utf-8"))
-    verify_execution(data, str(binary))
+    verify_execution(data)
+    if data["binary"] != str(binary):
+        raise ValueError(f"expected {binary}, got {data['binary']}")
     records = verify_counters(scratch, report)
     convert_profile(scratch, out_profile)
     with binary.open("rb") as stream:

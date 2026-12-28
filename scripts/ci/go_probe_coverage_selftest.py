@@ -8,8 +8,8 @@ import json
 import os
 import shutil
 import signal
-import sys
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from go_probe_coverage import (
     GATEWAY_PACKAGE,
     HOOK_NAME,
     build_gateway,
+    check_spawns,
     convert_profile,
     prepare_module,
     save_profile,
@@ -95,7 +96,8 @@ async def test_collects_real_counters_from_each_exit_path(
                     fast.kill()
 
     report = tmp_path / "report.json"
-    report.write_text(json.dumps({"gateways": {NODE: [["gateway", str(binary)]] * 2}}))
+    gateways = {NODE: [["gateway", str(binary)]] * 3}
+    report.write_text(json.dumps({"gateways": gateways}))
     records = verify_counters(tmp_path, report)
     assert len(records) == 3 and set(records.values()) == {NODE}
     profile = tmp_path / ab.PROFILE
@@ -107,7 +109,7 @@ async def test_collects_real_counters_from_each_exit_path(
         "expected": [NODE],
         "collected": [NODE],
         "observed": [{"nodeid": NODE, "phase": "call", "outcome": "passed"}],
-        "gateways": {NODE: [["gateway", str(binary)]]},
+        "gateways": gateways,
     }
     strict["coverage"] = {
         "commit": "01234567",
@@ -160,6 +162,12 @@ def test_rejects_missing_empty_or_unexpected_process_coverage(tmp_path: Path) ->
         verify_counters(tmp_path, report)
     counter.write_bytes(b"counters")
     assert verify_counters(tmp_path, report) == {"10": NODE}
+    (spawns / "12.json").write_text(json.dumps(NODE))
+    extra = counters / f"covcounters.{digest}.12.1"
+    extra.write_bytes(b"counters")
+    with pytest.raises(ValueError, match="tracked 2 Go processes, expected 1"):
+        verify_counters(tmp_path, report)
+    extra.unlink()
     (spawns / "12.json").write_text(json.dumps("scenarios/unreported"))
     with pytest.raises(ValueError, match="outside reported scenarios"):
         verify_counters(tmp_path, report)
@@ -170,6 +178,15 @@ def test_rejects_missing_empty_or_unexpected_process_coverage(tmp_path: Path) ->
         with pytest.raises(ValueError, match="unexpected or duplicate"):
             verify_counters(tmp_path, report)
         unexpected.unlink()
+
+
+def test_rejects_wrong_pid_distribution_even_when_totals_match() -> None:
+    other = "scenarios/test_capture.py::test_other"
+    gateway = ["gateway", "/go"]
+    report = {"gateways": {NODE: [gateway], other: [gateway, gateway]}}
+    check_spawns(report, {"1": NODE, "2": other, "3": other})
+    with pytest.raises(ValueError, match=f"{NODE}: tracked 2 Go processes, expected 1"):
+        check_spawns(report, {"1": NODE, "2": NODE, "3": other})
 
 
 def test_invalid_workers_clear_stale_evidence(tmp_path: Path) -> None:
@@ -692,15 +709,15 @@ def test_load_measurement_rejects_absent_empty_or_non_go_evidence(
     with pytest.raises(ValueError, match="expected go exit 0"):
         ab.load_measurement(tmp_path, tmp_path, "sha")
     path.write_text(json.dumps(strict | {"gateways": {}}))
-    with pytest.raises(ValueError, match="expected /go"):
+    with pytest.raises(ValueError, match=NODE):
         ab.load_measurement(tmp_path, tmp_path, "sha")
     for change, message in (
-        ({"collected": [NODE, NODE]}, "inconsistent"),
-        ({"expected": [NODE, NODE]}, "duplicate"),
-        ({"observed": strict["observed"] * 2}, "passing call"),
+        ({"collected": [NODE, NODE]}, "collected: 1 duplicates"),
+        ({"expected": [NODE, NODE]}, "expected: 1 duplicates"),
+        ({"observed": strict["observed"] * 2}, "observed: 1 duplicates"),
         (
             {"observed": [dict(nodeid=NODE, phase="call", outcome="skipped")]},
-            "passing call",
+            "skipped",
         ),
         (
             {
@@ -708,7 +725,7 @@ def test_load_measurement_rejects_absent_empty_or_non_go_evidence(
                     dict(nodeid=NODE, phase="call", outcome="passed", wasxfail="")
                 ]
             },
-            "passing call",
+            "wasxfail",
         ),
         ({"gateways": {NODE: [["gateway", "/other"]]}}, "expected /go"),
         ({"pytest_exit": 1}, "exit 0"),
@@ -722,6 +739,15 @@ def test_load_measurement_rejects_absent_empty_or_non_go_evidence(
         "binary_sha256": "a" * 64,
         "profile_sha256": hashlib.sha256(b"mode: atomic\n").hexdigest(),
     }
+    path.write_text(
+        json.dumps({key: value for key, value in strict.items() if key != "target"})
+    )
+    with pytest.raises(ValueError, match="expected go exit 0, got None"):
+        ab.load_measurement(tmp_path, tmp_path, "sha")
+    extra = dict(strict["coverage"], processes={"10": NODE, "11": NODE})
+    path.write_text(json.dumps(strict | {"coverage": extra}))
+    with pytest.raises(ValueError, match="tracked 2 Go processes, expected 1"):
+        ab.load_measurement(tmp_path, tmp_path, "sha")
     path.write_text(json.dumps(strict))
     with pytest.raises(ValueError, match="built from"):
         ab.load_measurement(tmp_path, tmp_path, "other")
@@ -894,7 +920,7 @@ assert process.wait(timeout=5) == (75 if report.parent.name == 'base' else 76)
 (root/'spawns'/f'{process.pid}.json').write_text(json.dumps(node))
 status = 9 if os.environ.get('FAIL_SIDE') == report.parent.name else 0
 report.write_text(json.dumps(dict(
-    binary=binary, pytest_exit=status, expected=[node], collected=[node],
+    target="go", binary=binary, pytest_exit=status, expected=[node], collected=[node],
     observed=[dict(nodeid=node, phase='call', outcome='failed' if status else 'passed')],
     gateways={node: [['gateway', binary]]}
 )))
