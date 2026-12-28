@@ -29,6 +29,15 @@ _GO_TOKEN = re.compile(
 )
 
 
+def has_gateway(root: Path, revision: str) -> bool:
+    """A missing module is distinct from a failed Git lookup."""
+    return bool(
+        subprocess.check_output(
+            ["git", "-C", str(root), "ls-tree", revision, "--", "gateway/go.mod"]
+        )
+    )
+
+
 def _go(module: Path, *args: str) -> str:
     proc = subprocess.run(
         ["go", "-C", str(module), *args],

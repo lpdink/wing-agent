@@ -57,7 +57,14 @@ def _profile(repo: Path, path: Path) -> str:
 
 
 def _gate(
-    repo: Path, profile: Path, base: str, name: str, *, status: int, error: str = ""
+    repo: Path,
+    profile: Path,
+    base: str,
+    name: str,
+    *,
+    status: int,
+    error: str = "",
+    incomparable: bool = False,
 ) -> dict[str, Any]:
     output = profile.parent / "patch-go.json"
     output.unlink(missing_ok=True)
@@ -84,7 +91,10 @@ def _gate(
         assert proc.returncode == status and output.is_file(), proc
         result = json.loads(output.read_text(encoding="utf-8"))
         assert result["ok"] is (status == 0) and result["merge_base"] == base, result
-        assert result["skipped"] is None, result
+        if incomparable:
+            assert "基线没有 Go 网关，增量不可比" in result["skipped"], result
+        else:
+            assert result["skipped"] is None, result
         if error:
             assert error in result.get("error", ""), result
         else:
@@ -360,6 +370,8 @@ def run_selftest() -> int:
             _run(repo, "git", "init", "-q")
             _run(repo, "git", "config", "user.email", "selftest@invalid")
             _run(repo, "git", "config", "user.name", "selftest")
+            _run(repo, "git", "commit", "--allow-empty", "-qm", "before Go")
+            before_go = _run(repo, "git", "rev-parse", "HEAD").strip()
             _write(
                 module,
                 {
@@ -378,6 +390,24 @@ def run_selftest() -> int:
             base = _case_comments(repo, module, profile, base)
             base = _case_covered(repo, module, profile, base)
             _case_uncovered(repo, module, profile, base)
+            measured = _gate(
+                repo,
+                profile,
+                before_go,
+                "no gateway baseline",
+                status=0,
+                incomparable=True,
+            )
+            assert 0 < measured["covered"] < measured["total"], measured
+            assert 0 < measured["percent"] < measured["min"], measured
+            _gate(
+                repo,
+                profile.with_name("absent.out"),
+                before_go,
+                "no gateway still requires profile",
+                status=1,
+                error="artifact not found",
+            )
             _case_binary_profile(repo, module, profile)
         finally:
             for name, value in previous.items():

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from patch_coverage_go import unit_profile_line_counts
+from patch_coverage_go import has_gateway, unit_profile_line_counts
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -39,16 +39,9 @@ def _totals(root: Path, profile: Path) -> dict[str, int]:
 
 
 def _can_reuse(root: Path, merge_base: str, current: str) -> bool:
+    # Gateway tests read shared fixtures outside the module through testdata symlinks.
     changed = _git(
-        root,
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        merge_base,
-        current,
-        "--",
-        "gateway",
+        root, "diff", "--name-only", "--no-renames", "-z", merge_base, current, "--"
     )
     if changed != b"gateway/README.md\0":
         return not changed
@@ -62,7 +55,7 @@ def _can_reuse(root: Path, merge_base: str, current: str) -> bool:
 def _baseline(root: Path, merge_base: str) -> dict[str, int]:
     with tempfile.TemporaryDirectory(prefix="wing-go-unit-base-") as tmp:
         baseline = Path(tmp)
-        archive = _git(root, "archive", merge_base, "gateway")
+        archive = _git(root, "archive", "--format=tar", "--", merge_base)
         with tarfile.open(fileobj=io.BytesIO(archive)) as sources:
             sources.extractall(baseline, filter="data")
         # Use the same test recipe, toolchain and flags as the current CI run.
@@ -96,7 +89,9 @@ def measure(root: Path, profile: Path, merge_base: str) -> dict[str, Any]:
         report["baseline"] = {"error": "无法解析本轮 PR 的 merge-base"}
         return report
     try:
-        if _can_reuse(root, merge_base, current_sha):
+        if not has_gateway(root, merge_base):
+            report["baseline"] = {"error": "基线没有 Go 网关，总量不可比"}
+        elif _can_reuse(root, merge_base, current_sha):
             report["baseline"] = {**current, "reused": True}
         else:
             report["baseline"] = _baseline(root, merge_base)

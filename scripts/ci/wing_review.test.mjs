@@ -1,16 +1,21 @@
-// make test-wing-review
+// node --test scripts/ci/wing_review.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 // 直接执行工作流中的 github-script，仅模拟 PR、评审和 Actions 上下文。
-const workflow = JSON.parse(execFileSync('uv', ['run', '--no-sync', '--with', 'pyyaml==6.0.4', 'python', '-I', '-c', `
+const [workflow, ci, title] = JSON.parse(execFileSync('uv', [
+  'run', '--project', 'libs/wing-probe', '--no-sync', 'python', '-I', '-c', `
 import json, yaml
-with open('.github/workflows/wing-review.yml') as f:
-    print(json.dumps(yaml.load(f, Loader=yaml.BaseLoader)))
+from pathlib import Path
+print(json.dumps([yaml.load(Path(f'.github/workflows/{name}.yml').read_text(), Loader=yaml.BaseLoader)
+                  for name in ('wing-review', 'ci', 'pr-title')]))
 `]));
 const job = workflow.jobs['wing-review'];
-const [resolve, checkout, wing, verify] = job.steps;
+const [resolve, checkout, snapshot, wing, verify] = job.steps;
 const repo = { owner: 'org', repo: 'project' };
 const repository = { id: 1, default_branch: 'develop' };
 const target = { ...repo, pull_number: 7 };
@@ -44,10 +49,15 @@ async function run({ pull = pr, number, ref = 'refs/heads/develop', current = pu
   await execute(resolve);
   assert.equal(outputs.review_ids, JSON.stringify(previous));
   const prompt = render(wing.with.append_system_prompt);
-  assert.ok(prompt.includes(`compare/${pr.base.sha}...${pr.head.sha}`));
-  assert.ok(prompt.includes(`contents/<path>?ref=${pr.head.sha}`));
+  assert.ok(prompt.includes(`git --no-pager diff --no-ext-diff --no-textconv ${pr.base.sha}...${pr.head.sha} --`));
+  assert.ok(prompt.includes(`git cat-file blob '${pr.head.sha}:<path>'`));
+  assert.doesNotMatch(prompt, /compare\/|application\/vnd\.github\.diff|gh pr diff|git (?:checkout|switch)/);
+  assert.match(prompt, /禁止检出或执行 PR head/);
+  assert.ok(prompt.includes(`test "$current" = 'open ${pull.base.ref} ${pr.head.sha}'`));
   assert.match(prompt, /正文末行必须原样保留下面示例中的本次运行标记（含重试）/);
   const example = JSON.parse(prompt.match(/<<'JSON'\n([\s\S]+?)\nJSON/)[1]);
+  assert.equal(example.commit_id, pr.head.sha);
+  assert.equal(example.event, 'COMMENT');
   assert.equal(example.body.split('\n').at(-1), marker);
   assert.doesNotMatch(prompt, /baseRefOid|\.base\.sha/);
   await execute(verify, Object.fromEntries(Object.entries(verify.env).map(([k, v]) => [k, render(v)])));
@@ -58,6 +68,11 @@ test('both entry points keep the Wing App, fixed snapshot and read-only verifica
   assert.deepEqual(job.permissions, { contents: 'read', 'pull-requests': 'read' });
   assert.equal(checkout.with.ref, '${{ steps.pr-info.outputs.base_sha }}');
   assert.equal(checkout.with['persist-credentials'], 'false');
+  assert.equal(checkout.with['fetch-depth'], '0');
+  assert.deepEqual(snapshot.env, {
+    BASE_SHA: '${{ steps.pr-info.outputs.base_sha }}', HEAD_SHA: '${{ steps.pr-info.outputs.head_sha }}',
+  });
+  assert.equal(job.steps.length, 5);
   assert.equal(wing.uses, 'lpdink/wing-action@v1');
   for (const ref of workflow.on.pull_request_target.branches) {
     const pull = { ...pr, base: { ...pr.base, ref } };
@@ -89,4 +104,76 @@ test('require a new submitted Wing COMMENT with visible text for this run, attem
     { submitted_at: null }, { commit_id: pr.base.sha }, { body: null }, { body: ` \n${marker}` },
     { body: '旧评审' }, { body: '其他运行 <!-- wing-review:43:2 -->' }, { body: '上次 <!-- wing-review:42:1 -->' },
   ]) await assert.rejects(run({ reviews: [{ ...review, ...change }] }), /Missing Wing review/);
+});
+
+test('read local PR objects without checking out the head and fail on missing or mismatched commits', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'wing-review-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@invalid', ...args],
+    { cwd, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  const tree = git('write-tree');
+  const base = git('commit-tree', tree, '-m', 'base');
+  const head = git('commit-tree', tree, '-p', base, '-m', 'head');
+  git('update-ref', 'HEAD', base);
+  const check = (BASE_SHA, HEAD_SHA) => execFileSync('bash', ['-c', snapshot.run], {
+    cwd, stdio: 'pipe', encoding: 'utf8', env: { ...process.env, BASE_SHA, HEAD_SHA },
+  });
+  assert.ok(check(base, head).includes(base));
+  assert.equal(git('rev-parse', 'HEAD'), base);
+  assert.throws(() => check(base, pr.head.sha));
+  assert.throws(() => check(head, base));
+});
+
+test('CI runs one strict Go probe, SDK tests, race and both patch gates against the event commit', () => {
+  const jobs = Object.values(ci.jobs);
+  const steps = jobs.flatMap(j => j.steps);
+  const commands = steps.map(s => s.run).filter(Boolean);
+  assert.deepEqual(commands.filter(c => c.includes('make test-probe')), ['make test-probe GO_PROBE_STRICT=1']);
+  assert.ok(commands.includes('make test-python'));
+  assert.ok(commands.includes('make test-go-race GO_TEST_ARGS=-count=1'));
+  assert.ok(commands.includes('make test-go-cov GO_TEST_ARGS=-count=1'));
+  assert.ok(commands.includes('make test-rust-cov'));
+  assert.ok(commands.includes('python3 scripts/ci/patch_coverage_go_report_test.py'));
+  assert.doesNotMatch(JSON.stringify(jobs), /coverage-python|patch-python|develop-v2|WING_TEST_PYTHON/);
+  for (const lang of ['go', 'rust']) {
+    const gate = steps.find(s => s.run?.includes(`make patch-cov-${lang}`));
+    assert.equal(gate.env.PATCH_BASE, '${{ github.event.pull_request.base.sha }}');
+    assert.equal(ci.jobs[`${lang}-check`].steps[0].with.ref, '${{ inputs.ref || github.sha }}');
+  }
+  const upload = steps.find(s => s.with?.name === 'go-probe-execution');
+  assert.equal(upload.with.path, 'target/go/probe-go-execution.json');
+  assert.equal(upload.with['if-no-files-found'], 'error');
+  assert.equal(upload.if, 'always()');
+});
+
+test('publish coverage from the trusted base client only for the same open PR revision', async () => {
+  const publish = ci.jobs['publish-coverage'];
+  const report = ci.jobs['coverage-report'];
+  assert.deepEqual(ci.permissions, { contents: 'read' });
+  assert.deepEqual(Object.values(ci.jobs).filter(j => j.permissions?.['pull-requests'] === 'write'), [publish]);
+  assert.match(publish.if, /head.repo.id == github.event.repository.id/);
+  assert.equal(report.steps[0].with.ref, '${{ github.sha }}');
+  assert.ok(report.steps.some(s => s.run?.includes('scripts/ci/coverage_report.py')));
+  const [download, client, revision, post] = publish.steps;
+  assert.equal(publish.steps.length, 4);
+  assert.equal(download.with['artifact-ids'], '${{ needs.coverage-report.outputs.body_id }}');
+  assert.equal(client.with['sparse-checkout'], 'scripts/ci/sticky_comment.py');
+  for (const step of [client, title.jobs.check.steps[0]]) {
+    assert.equal(step.with.ref, '${{ github.event.pull_request.base.sha }}');
+    assert.equal(step.with['persist-credentials'], 'false');
+  }
+  assert.match(post.run, /python3 -I scripts\/ci\/sticky_comment.py/);
+  assert.equal(post.if, "steps.revision.outputs.current == 'true'");
+  const AsyncFunction = (async () => {}).constructor;
+  const check = new AsyncFunction('context', 'github', 'core', revision.with.script);
+  for (const change of [{}, { state: 'closed' }, { base: { ref: 'other' } }, { head: { ...pr.head, repo: null } },
+    { head: { ...pr.head, sha: pr.base.sha } }]) {
+    let output;
+    const get = params => { assert.deepEqual(params, target); return { data: { ...pr, ...change } }; };
+    await check({ repo, payload: { repository, pull_request: pr } }, { rest: { pulls: { get } } }, {
+      notice() {}, setOutput(name, value) { assert.equal(name, 'current'); output = value; },
+    });
+    assert.equal(output, String(Object.keys(change).length === 0));
+  }
 });
