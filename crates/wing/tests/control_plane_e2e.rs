@@ -126,7 +126,6 @@ impl Default for StubState {
             tag_status: 200,
             reload_items: [
                 "config.yaml",
-                "hooks",
                 "prompt commands",
                 "provider",
                 "skills & rules",
@@ -1126,7 +1125,6 @@ async fn reload_reports_items_in_contract_order() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let names = [
         "config.yaml",
-        "hooks",
         "prompt commands",
         "provider",
         "skills & rules",
@@ -1153,7 +1151,7 @@ async fn reload_reports_items_in_contract_order() {
 
     // One failed item: reported as-is, exit non-zero.
     stub.with(|state| {
-        state.reload_items[3] = ("provider".into(), false, Some("unknown protocol".into()));
+        state.reload_items[2] = ("provider".into(), false, Some("unknown protocol".into()));
     });
     let (code, stdout, stderr) = run_wing(&["reload"], &stub.home).await;
     assert_ne!(code, 0, "a failed reload must exit non-zero");
@@ -1241,6 +1239,7 @@ async fn run_carries_the_agent_flag() {
         body_of(&stub, "/api/session/create")["template_name"],
         "executor"
     );
+    assert_eq!(body_of(&stub, "/api/session/create")["agent"]["yolo"], true);
     assert_eq!(body_of(&stub, "/api/session/send")["content"], "just ok");
 
     // Without --agent the key is absent: the gateway's default template decides.
@@ -1250,6 +1249,7 @@ async fn run_carries_the_agent_flag() {
     let out = json_of(&stdout);
     assert_eq!(out["template_name"], "default");
     let create_body = body_of(&stub, "/api/session/create");
+    assert_eq!(create_body["agent"]["yolo"], true);
     assert!(
         create_body.get("template_name").is_none(),
         "键必须缺席（而不是显式 null）：{create_body}"
@@ -1338,6 +1338,13 @@ async fn ask_answer_carries_the_tool_call_id() {
         json!({"session_id": SESSION_ID, "content": "next task"})
     );
     assert!(sent.get("tool_call_id").is_none(), "{sent}");
+
+    assert!(stub.path_hits("/api/session/create").is_empty());
+    assert!(stub.path_hits("/api/session/update").is_empty());
+    assert_eq!(
+        body_of(&stub, "/api/session/resume"),
+        json!({"session_id": SESSION_ID})
+    );
 
     // Once the ask is committed the call is on the chain, so `wing tail`
     // shows the id too (the *pending* discovery path is `wing asks`, covered
@@ -1766,6 +1773,120 @@ mod gateway_lifecycle {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_honors_one_explicit_path_then_home_bin_venv_and_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let daemon = DaemonFixture::new("discovery with spaces");
+        let home = &daemon.home.canonicalize().unwrap();
+        let explicit = home.join("custom gateway");
+        let bin = home.join("bin/wing-gateway");
+        let venv = home.join("venv/bin/wing-gateway");
+        let path = home.join("new install/wing-gateway");
+        let launcher = home.join("record-selection");
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\necho \"$0\" > \"$WING_HOME/selected\"\nexec \"$WING_HOME/gateway-fixture\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for candidate in [&explicit, &bin, &venv, &path] {
+            std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            symlink(&launcher, candidate).unwrap();
+        }
+        let path_dir = path.parent().unwrap();
+        symlink("/bin/false", path_dir.join(explicit.file_name().unwrap())).unwrap();
+        let start = async |cmd: Option<&OsStr>| {
+            let mut command = wing_command(&["start"], home);
+            daemon.configure(&mut command);
+            command
+                .current_dir(home)
+                .env("WING_HOME", home)
+                .env("HOME", home)
+                .env("PATH", path_dir)
+                .env_remove("WING_GATEWAY_CMD");
+            if let Some(cmd) = cmd {
+                command.env("WING_GATEWAY_CMD", cmd);
+            }
+            tokio::time::timeout(RUN_TIMEOUT, command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let blocked = home.join("no execution");
+        std::fs::write(&blocked, "").unwrap();
+        for invalid in [
+            OsStr::new(""),
+            OsStr::from_bytes(b"missing-\xff"),
+            blocked.as_os_str(),
+            home.as_os_str(),
+        ] {
+            let reply = start(Some(invalid)).await;
+            assert!(!reply.status.success(), "{reply:?}");
+            assert!(
+                String::from_utf8_lossy(&reply.stderr).contains("WING_GATEWAY_CMD"),
+                "{reply:?}"
+            );
+            assert!(!home.join("selected").exists());
+        }
+        for (cmd, expected) in [
+            (explicit.file_name(), &explicit),
+            (None, &bin),
+            (None, &venv),
+            (None, &path),
+        ] {
+            let reply = start(cmd).await;
+            assert!(reply.status.success(), "{reply:?}");
+            let selected = std::fs::read_to_string(home.join("selected")).unwrap();
+            assert_eq!(std::path::Path::new(selected.trim_end()), expected);
+            assert!(daemon.invoke(&["stop"], false).await.status.success());
+            std::fs::remove_file(expected).unwrap();
+            std::fs::write(expected, "not executable").unwrap();
+        }
+        let reply = start(None).await;
+        assert!(!reply.status.success(), "{reply:?}");
+        let error = String::from_utf8(reply.stderr).unwrap();
+        for candidate in [bin, venv, path] {
+            assert!(error.contains(&candidate.display().to_string()), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_the_default_home_and_each_path_entry() {
+        let daemon = DaemonFixture::new("default-home");
+        let home = &daemon.home;
+        let dirs = [home.join("first"), home.join("second bin")];
+        let mut command = wing_command(&["start", "--port", &daemon.port], home);
+        command
+            .env("HOME", home)
+            .env_remove("WING_HOME")
+            .env_remove("WING_GATEWAY_CMD")
+            .env("PATH", std::env::join_paths(&dirs).unwrap());
+        let reply = tokio::time::timeout(RUN_TIMEOUT, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!reply.status.success(), "{reply:?}");
+        let error = String::from_utf8(reply.stderr).unwrap();
+        let paths: Vec<_> = error
+            .lines()
+            .filter(|line| line.ends_with("/wing-gateway"))
+            .map(|line| PathBuf::from(line.trim()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                home.join(".wing/bin/wing-gateway"),
+                home.join(".wing/venv/bin/wing-gateway"),
+                dirs[0].join("wing-gateway"),
+                dirs[1].join("wing-gateway")
+            ],
+            "{error}"
+        );
     }
 
     #[tokio::test]

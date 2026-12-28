@@ -89,7 +89,7 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
-    let mut cmd = std::process::Command::new(gateway_bin);
+    let mut cmd = std::process::Command::new(&gateway_bin);
     cmd.args(["-H", host, "-p", &port.to_string()])
         .stdin(Stdio::null())
         .stdout(log_out)
@@ -105,7 +105,7 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
             anyhow::bail!("Gateway startup at {host}:{port} timed out after 5s");
         }
         cmd.spawn()
-            .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))
+            .map_err(|e| anyhow::anyhow!("Failed to spawn gateway {}: {e}", gateway_bin.display()))
     };
     let mut child = spawn()?;
     let poll_interval = Duration::from_millis(100);
@@ -121,7 +121,7 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
             continue;
         };
 
-        // Both gateways return EX_TEMPFAIL while the previous writer drains.
+        // The gateway returns EX_TEMPFAIL while the previous writer drains.
         // A concurrent starter can win the endpoint during the handoff.
         if status.code() == Some(75) {
             let mut running = health;

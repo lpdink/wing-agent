@@ -1,6 +1,6 @@
 //! 左列锚点：业务分组（[`SettingGroup`]）→ 面板的导航单元。
 //!
-//! 分组的**声明**在后端（`config/groups.py` → `GET /api/settings/schema` 的 `groups[]`）
+//! 分组的**声明**在后端（`settings/declarations.json` → `GET /api/settings/schema` 的 `groups[]`）
 //! 与 Rust 侧的 Interface 根（`config/catalog.rs::interface_groups()`）；本模块只做两件
 //! 纯函数的事：
 //!

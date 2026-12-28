@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
 	"github.com/lpdink/wing-agent/gateway/internal/media"
@@ -29,7 +28,7 @@ func (s *sessionTransport) PreflightUpload(ctx context.Context, upload httpapi.U
 	if name := *upload.Name; storage.ValidateFileName(name) != nil {
 		return httpapi.UploadLimit{}, &httpapi.Error{
 			Status: 400,
-			Detail: fmt.Sprintf("invalid file name: %s (expect non-empty UTF-8 encodable name, ≤ %d bytes, no path separator / '..' / control char / leading '.')", uploadNameRepr(name), uploadFileNameMaxBytes),
+			Detail: fmt.Sprintf("invalid file name: %q (expect non-empty UTF-8 encodable name, ≤ %d bytes, no path separator / '..' / control char / leading '.')", name, uploadFileNameMaxBytes),
 		}
 	}
 	return httpapi.UploadLimit{MaxBytes: int64(s.config().Values().Files.MaxBytes), TooLarge: func(size, limit int64) string {
@@ -51,8 +50,8 @@ func (s *sessionTransport) UploadFile(ctx context.Context, upload httpapi.Upload
 	if candidate, ok := rejectedCollisionName(err); ok {
 		return httpapi.FileRef{}, &httpapi.Error{
 			Status: 400,
-			Detail: fmt.Sprintf("file name too long to disambiguate: %s is already taken by different bytes, and the suffixed name %s exceeds the %d byte limit",
-				uploadNameRepr(name), uploadNameRepr(candidate), uploadFileNameMaxBytes),
+			Detail: fmt.Sprintf("file name too long to disambiguate: %q is already taken by different bytes, and the suffixed name %q exceeds the %d byte limit",
+				name, candidate, uploadFileNameMaxBytes),
 		}
 	}
 	return httpapi.FileRef{Name: ref.Name, Path: nonemptyString(ref.Path), Bytes: int64(ref.Bytes)}, sessionFileError(upload.SessionID, err)
@@ -94,38 +93,6 @@ func sessionFileError(id string, err error) error {
 	default:
 		return sessionError(err)
 	}
-}
-
-func uploadNameRepr(name string) string {
-	quote := '\''
-	if strings.ContainsRune(name, '\'') && !strings.ContainsRune(name, '"') {
-		quote = '"'
-	}
-	var out strings.Builder
-	out.WriteRune(quote)
-	for _, ch := range name {
-		switch {
-		case ch == quote || ch == '\\':
-			out.WriteByte('\\')
-			out.WriteRune(ch)
-		case ch == '\t':
-			out.WriteString(`\t`)
-		case ch == '\n':
-			out.WriteString(`\n`)
-		case ch == '\r':
-			out.WriteString(`\r`)
-		case unicode.IsPrint(ch):
-			out.WriteRune(ch)
-		case ch < 0x100:
-			fmt.Fprintf(&out, `\x%02x`, ch)
-		case ch < 0x10000:
-			fmt.Fprintf(&out, `\u%04x`, ch)
-		default:
-			fmt.Fprintf(&out, `\U%08x`, ch)
-		}
-	}
-	out.WriteRune(quote)
-	return out.String()
 }
 
 func uploadName(upload httpapi.Upload) string {

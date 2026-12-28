@@ -161,7 +161,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 	model := execution.Model
 	invocation := tools.Invocation{
 		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo,
-		BashRules: d.BashRules(), Media: execution.Media,
+		Media:       execution.Media,
 		OnToolError: func(kind string) { d.Metrics.registry.RecordError("tool", kind) },
 		Images:      toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
 		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),

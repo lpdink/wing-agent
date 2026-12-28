@@ -1726,7 +1726,7 @@ fn identical_local_and_remote_inputs_reconcile_by_request_id() {
         let final_text = if content.is_empty() {
             ""
         } else {
-            "expanded by the hook"
+            "merged input"
         };
         let commit = user_input_event(
             "user_message_committed",
@@ -1758,7 +1758,7 @@ fn a_steer_commit_sits_between_tool_results_and_next_generation() {
     app.handle_event(user_input_event(
         "user_message_queued",
         json!({
-            "origin_request_id": "steer", "content": "before hook", "media": []
+            "origin_request_id": "steer", "content": "queued steer", "media": []
         }),
     ));
     for call_id in ["call-a", "call-b"] {
@@ -1860,7 +1860,7 @@ fn specific_drops_leave_inputs_for_the_next_turn_and_switch_resets_sync() {
     app.handle_event(user_input_snapshot(
         json!([]),
         json!([
-            {"origin_request_id": "dropped-batch", "content": "hook failed", "media": []},
+            {"origin_request_id": "dropped-batch", "content": "dropped input", "media": []},
             {"origin_request_id": "dropped-queue", "content": "interrupted", "media": []},
             {"origin_request_id": "survives", "content": "after interrupt", "media": []}
         ]),
@@ -1880,7 +1880,7 @@ fn specific_drops_leave_inputs_for_the_next_turn_and_switch_resets_sync() {
     assert_eq!(app.chat.pending_len(), 1);
     assert_eq!(app.chat.pending[0].request_id, "survives");
     assert!(
-        matches!(app.chat.cells[0].cell(), ChatCell::DiscardedUserMessage(body) if body.text == "hook failed")
+        matches!(app.chat.cells[0].cell(), ChatCell::DiscardedUserMessage(body) if body.text == "dropped input")
     );
     assert!(
         matches!(app.chat.cells[1].cell(), ChatCell::DiscardedUserMessage(body) if body.text == "interrupted")

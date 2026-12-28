@@ -38,7 +38,6 @@ func readRequestBody(w http.ResponseWriter, r *http.Request) (requestBody, error
 		if !utf8.Valid(data) {
 			return requestBody{}, &Error{Status: 400, Detail: "There was an error parsing the body"}
 		}
-		// Python's JSON decoder accepts a UTF-8 BOM on byte input.
 		data = bytes.TrimPrefix(data, []byte("\ufeff"))
 		if !json.Valid(data) {
 			return requestBody{}, &Error{Status: 422, Detail: "JSON decode error"}

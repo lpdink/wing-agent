@@ -638,7 +638,7 @@ mod tests {
             serde_json::from_str(include_str!(
                 "../../../tests/fixtures/memory_settings_wire.json"
             ))
-            .expect("Python settings projection"),
+            .expect("gateway settings projection"),
         );
         let path = "memory.dream_idle_seconds";
         let node = root.node_at(path).unwrap();

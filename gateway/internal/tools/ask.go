@@ -135,8 +135,9 @@ func truthy(v any) bool {
 		return v
 	case string:
 		return v != ""
-	case float64:
-		return v != 0
+	case json.Number:
+		mantissa, _, _ := strings.Cut(strings.ToLower(v.String()), "e")
+		return strings.ContainsAny(mantissa, "123456789")
 	case []any:
 		return len(v) > 0
 	case map[string]any:
@@ -183,7 +184,7 @@ func displayRepr(v any) string {
 	}
 }
 
-// splitLines follows Python's splitlines, which also recognizes Unicode line separators.
+// Directed answers may use Unicode line separators, CRLF or ASCII record separators.
 func splitLines(text string) []string {
 	var lines []string
 	start := 0

@@ -130,7 +130,7 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 			}
 			if st.compact != nil {
 				st.compact.cancel()
-				// Manual compaction is idle in the Python gateway. Without dropped inputs,
+				// Manual compaction runs while idle. Without dropped inputs,
 				// an interrupted event would falsely tell clients a turn was interrupted.
 				if len(ids) != 0 {
 					st.publish(Event{Type: "interrupted", SessionID: s.id, Data: ids})

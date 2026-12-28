@@ -18,6 +18,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/observability/logging"
 	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
+	"github.com/lpdink/wing-agent/gateway/internal/scalar"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
@@ -156,24 +157,22 @@ func (m *gatewayMetrics) usage(w http.ResponseWriter, r *http.Request) {
 
 func parseUsageRequest(values url.Values) (observability.UsageQuery, error) {
 	query := observability.UsageQuery{
-		Since: usageParameter(values, "since"), Until: usageParameter(values, "until"),
-		SessionID: usageParameter(values, "session_id"),
+		Since: httpapi.LastQueryValue(values, "since"), Until: httpapi.LastQueryValue(values, "until"),
+		SessionID: httpapi.LastQueryValue(values, "session_id"),
 	}
-	if group := usageParameter(values, "group_by"); group != nil {
+	if group := httpapi.LastQueryValue(values, "group_by"); group != nil {
 		value := observability.GroupBy(*group)
 		query.GroupBy = &value
 	}
 	var problems []string
-	if tree := usageParameter(values, "tree"); tree != nil {
-		switch strings.ToLower(*tree) {
-		case "1", "true", "t", "on", "yes", "y":
-			query.Tree = true
-		case "0", "false", "f", "off", "no", "n":
-		default:
+	if tree := httpapi.LastQueryValue(values, "tree"); tree != nil {
+		flag, err := scalar.BoolText(*tree)
+		query.Tree = flag
+		if err != nil {
 			problems = append(problems, "Input should be a valid boolean, unable to interpret input")
 		}
 	}
-	if limit := usageParameter(values, "limit"); limit != nil {
+	if limit := httpapi.LastQueryValue(values, "limit"); limit != nil {
 		n, problem := httpapi.QueryInt(*limit, 1, observability.MaxLimit)
 		if problem == "" {
 			query.Limit = &n
@@ -185,14 +184,6 @@ func parseUsageRequest(values url.Values) (observability.UsageQuery, error) {
 		return query, &httpapi.Error{Status: 422, Detail: strings.Join(problems, "; ")}
 	}
 	return query, nil
-}
-
-func usageParameter(values url.Values, name string) *string {
-	items := values[name]
-	if len(items) == 0 {
-		return nil
-	}
-	return &items[len(items)-1]
 }
 
 func (m *gatewayMetrics) attachWebSockets(read func() (httpapi.WebSocketStats, int), remote *remoteTools) {
@@ -268,7 +259,7 @@ func (m *gatewayMetrics) onProviderResponse(ctx context.Context, protocol provid
 		return
 	}
 	if stream {
-		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "[DONE] openai_compat response header received", logging.OpenAIResponseHeaders.Attr())
+		m.app.logger.InfoContext(ctx, "[DONE] openai_compat response header received")
 	} else if response, ok := ctx.Value(syncProviderResponse{}).(*syncProviderResponse); ok {
 		response.openAI = true
 	}
@@ -290,7 +281,7 @@ func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, req
 		m.registry.Add(metrics.CompactionOutput, 1, request.Mode, reply.OutputFormat)
 	}
 	if err == nil && response.openAI {
-		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "[DONE] openai_compat sync call", logging.OpenAISyncComplete.Attr())
+		m.app.logger.InfoContext(ctx, "[DONE] openai_compat sync call")
 	}
 	summary := session.Summary{Text: reply.Text, DurationMS: reply.Duration.Milliseconds()}
 	if reply.Usage != nil {
@@ -303,7 +294,7 @@ func (m *gatewayMetrics) summarize(ctx context.Context, runner *turn.Runner, req
 func (m *gatewayMetrics) onEvict(id, reason string) {
 	m.registry.Add(metrics.SessionsEvicted, 1, reason)
 	ctx := metricsCorrelation(m.app.ctx, id, "")
-	m.app.logger.LogAttrs(ctx, slog.LevelInfo, "Session evicted: "+id+" ("+reason+")", logging.SessionEvicted.Attr())
+	m.app.logger.InfoContext(ctx, "Session evicted: "+id+" ("+reason+")")
 }
 
 // The runtime still supplies this hook. Summarize records the provider usage.
@@ -412,7 +403,7 @@ func (m *gatewayMetrics) recordSessionEvent(event session.Event) {
 	case "interrupted":
 		m.registry.Add(metrics.Interrupts, 1)
 	case "turn_started":
-		m.app.logger.LogAttrs(ctx, slog.LevelInfo, "Running turn", logging.TurnRunning.Attr())
+		m.app.logger.InfoContext(ctx, "Running turn")
 	}
 }
 

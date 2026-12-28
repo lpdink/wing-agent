@@ -106,7 +106,7 @@ type document struct {
 	root *string
 }
 
-// Python includes the four ASCII information separators in its whitespace set.
+// Keep token boundaries stable for previously indexed text with ASCII separators.
 func isSpace(r rune) bool {
 	return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f
 }

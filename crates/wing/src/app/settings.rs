@@ -17,6 +17,7 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use wing_api_client::models::ReloadResponse;
 use wing_api_client::models::SettingsGetResponse;
 use wing_api_client::models::SettingsSchemaResponse;
 use wing_api_client::models::SettingsSetResponse;
@@ -424,6 +425,41 @@ impl App {
         }
     }
 
+    /// `/reload` 成功时也可能带有配置告警。短暂的 toast 放不下完整说明，另留一份回执。
+    pub(super) fn show_reload_notice(&mut self, response: &ReloadResponse) {
+        let status = if response.ok { "✅" } else { "⚠️" };
+        let mut items = Vec::new();
+        let mut details = Vec::new();
+        for item in &response.results {
+            let detail = item.detail.as_deref().filter(|s| !s.is_empty());
+            if item.ok {
+                items.push(format!("✅ {}", item.name));
+                if let Some(detail) = detail {
+                    details.push(format!("{}: {detail}", item.name));
+                }
+            } else {
+                let failure = format!("❌ {}: {}", item.name, detail.unwrap_or("unknown"));
+                items.push(failure.clone());
+                details.push(failure);
+            }
+        }
+        if !details.is_empty() {
+            let text = format!("{status} Reload\n{}", details.join("\n"));
+            self.chat.push(if response.ok {
+                ChatCell::SystemMessage(text)
+            } else {
+                ChatCell::WarningMessage(text)
+            });
+        }
+        let message = format!("{status} Reload: {}", items.join(", "));
+        let duration = Duration::from_secs(4);
+        self.show_toast(if response.ok {
+            Toast::info(message, duration)
+        } else {
+            Toast::warning(message, duration)
+        });
+    }
+
     /// 保存回执：transcript 里的一条 notice（`NoticeRow` 的 rail 形态）+
     /// 一条摘要 toast（卡片盖住聊天带的中段，回执很可能正好在它底下看不见；
     /// 而且保存后紧接着就可能关面板，toast 是唯一一定能被看到的那一份）。
@@ -783,7 +819,7 @@ pub(super) async fn restart_gateway(
 /// 不设上限会把"等 10s"变成"等内核的 TCP 重试窗口"。
 ///
 /// **为什么要看端口**：`start_gateway` 起手会做一次裸 TCP 占用检查，
-/// 而 uvicorn 优雅关闭的窗口里可能"health 已经不响应、listen socket 还没释放" ——
+/// 而网关优雅关闭的窗口里可能"health 已经不响应、listen socket 还没释放" ——
 /// 只看 health 就可能在那个窗口里往下走，于是 `Ctrl+R` 报"端口被占用"（其实上一个
 /// 进程正在死，再按一次就成功）。这里用与 `start_gateway` **同一条判据**（连接成功 =
 /// 占用；拒绝 / 超时 = 空闲），把窗口等过去；等不到就还是走"取消重启"的老路。

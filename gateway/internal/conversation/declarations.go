@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // ToolDeclaration identifies the executable tool and its ordered OpenAI
@@ -58,10 +60,7 @@ func (declared Declarations) PlanToolChange(window []Message, executable []ToolD
 	}
 	lines = append(lines, "", "Available tools (full schema):", "<tools>")
 	for _, tool := range next.tools {
-		if !objectOrMissing(tool.OpenAI) || len(tool.OpenAI) == 0 {
-			return declared, nil, fmt.Errorf("tool %q is missing its OpenAI schema object", tool.Name)
-		}
-		schema, err := spacedJSON(tool.OpenAI)
+		schema, err := wirejson.Prompt(tool.OpenAI)
 		if err != nil {
 			return declared, nil, fmt.Errorf("tool %q schema: %w", tool.Name, err)
 		}

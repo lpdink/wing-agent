@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 func TestRecoveredEventTimes(t *testing.T) {
@@ -43,7 +45,7 @@ func TestRecoveredEventTimes(t *testing.T) {
 
 func TestDuplicateArgumentsPreserveLastValueAtFirstPosition(t *testing.T) {
 	arg := json.RawMessage(`{"query":"` + strings.Repeat("x", 500) + `","other":{"x":1,"y":2,"x":3},"query":"x"}`)
-	if got, err := spacedJSON(arg); err != nil || got != `{"query": "x", "other": {"x": 3, "y": 2}}` {
+	if got, err := wirejson.Prompt(arg); err != nil || got != `{"query": "x", "other": {"x": 3, "y": 2}}` {
 		t.Fatalf("spaced arguments=%q, %v", got, err)
 	}
 	var message Message
@@ -117,7 +119,7 @@ func TestSkillYAML11AndTrailingDirectoryPattern(t *testing.T) {
 		resources.Skills[1].Name != "on" || resources.Skills[1].Description != "yes" {
 		t.Fatalf("resources=%+v, warnings=%v", resources, warnings)
 	}
-	// pathlib removes trailing slash when it joins a relative pattern to workspace.
+	// Joining a relative pattern to a workspace removes the trailing slash.
 	workspace, warnings := LoadResources(ResourcePatterns{Workspace: dir, Rules: []string{"rule.md/"}})
 	if len(workspace.Rules) != 1 || len(warnings) != 0 {
 		t.Fatalf("workspace resources=%+v, warnings=%v", workspace, warnings)

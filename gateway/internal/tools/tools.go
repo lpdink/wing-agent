@@ -2,6 +2,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,6 @@ type Invocation struct {
 	TempDir                string
 	Yolo                   bool
 	SetYolo                func(bool)
-	BashRules              BashRules
 	Ask                    AskPort
 	MeasureBash            func(time.Duration) func()
 	BashCapture            *BashCaptureLimits
@@ -190,7 +190,7 @@ func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Resul
 }
 
 // decodeArgs applies JSON values over the defaults declared by a builtin.
-// Unknown keys are ignored, as in the Python executor's signature filter.
+// Only exact field names bind. Keep numbers in untyped tool inputs intact.
 func decodeArgs(raw json.RawMessage, into any, required ...string) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
@@ -211,7 +211,9 @@ func decodeArgs(raw json.RawMessage, into any, required ...string) error {
 		if string(value) == "null" && dst.Field(i).Type() != reflect.TypeFor[json.RawMessage]() {
 			return fmt.Errorf("invalid null argument: '%s'", key)
 		}
-		if err := json.Unmarshal(value, dst.Field(i).Addr().Interface()); err != nil {
+		decoder := json.NewDecoder(bytes.NewReader(value))
+		decoder.UseNumber()
+		if err := decoder.Decode(dst.Field(i).Addr().Interface()); err != nil {
 			return fmt.Errorf("argument '%s': %w", key, err)
 		}
 	}

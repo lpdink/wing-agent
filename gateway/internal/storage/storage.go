@@ -120,8 +120,8 @@ func prepareRecordsContext(ctx context.Context, records []json.RawMessage) ([]js
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		record = historyObject(record)
-		if record == nil || !validUnicodeEscapes(record) {
+		record = bytes.Trim(record, " \t\r\n")
+		if !isJSONObject(record) || !validUnicodeEscapes(record) {
 			return nil, fmt.Errorf("history record %d: %w", i, ErrInvalidRecord)
 		}
 		var line bytes.Buffer

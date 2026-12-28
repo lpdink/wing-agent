@@ -1,7 +1,7 @@
 //! 会话置顶（pin）—— **前端约定**；后端对 `pin` 的感知仅限一处例外。
 //!
 //! 例外：自动归档（`sessions.archive`）豁免带 `pin` 标签的会话（见
-//! `libs/core/wing/session/tags.py` 的 `PIN_TAG`）——置顶是"我要留着"的
+//! `gateway/internal/session/list.go` 的 `archiveEligible`）——置顶是"我要留着"的
 //! 明确信号，被后台扫进归档区从列表消失很突兀。其余一切路径（读取、
 //! 排序、增删）后端仍只当它是普通标签。
 //!
@@ -92,7 +92,7 @@ pub fn pin_key(pinned: bool, added_at: Option<&str>) -> (bool, Reverse<Option<i6
 /// 与这里的 pin 排序共用同一套解析——同一种「时间怎么比」只有一份实现。
 ///
 /// naive 值按 UTC 基准解释：对单一写者产出的同格式值，取哪个基准都不改变
-/// 它们彼此的先后（这里是 Rust 侧的口径；后端 `_timestamp_key` 另按宿主本地
+/// 它们彼此的先后（这里是 Rust 侧的口径；后端 `sessionEpoch` 另按宿主本地
 /// 解释 naive——两条路径**不互为一致性合约**）。带偏移 / `Z` 的值按瞬时比较；
 /// 两类混排（只有手改 metadata 才会出现）会差一个时区偏移，是已知边界。
 pub fn parse_timestamp_micros(value: &str) -> Option<i64> {
@@ -156,18 +156,16 @@ mod tests {
         values.iter().map(|t| (*t).to_string()).collect()
     }
 
-    /// 跨语言守卫：后端（`libs/core/wing/session/tags.py`）的 `PIN_TAG` 与这里的
-    /// 常量必须一致——自动归档的豁免靠它，一侧改名另一侧就静默失效（用户会话
-    /// 半夜被扫进归档区）。仓库里唯一的跨语言契约测试。
+    /// 守住自动归档豁免条件，防止客户端改名后已置顶的会话被后台归档。
     #[test]
     fn pin_tag_matches_the_backend_reserved_tag() {
         let backend = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../libs/core/wing/session/tags.py"
+            "/../../gateway/internal/session/list.go"
         ))
-        .expect("backend tags.py (tests run from the repo checkout)");
+        .expect("gateway session/list.go (tests run from the repo checkout)");
         assert!(
-            backend.contains(&format!("PIN_TAG = {PIN_TAG:?}")),
+            backend.contains(&format!("!slices.Contains(meta.Tags, {PIN_TAG:?})")),
             "backend PIN_TAG drifted from {PIN_TAG:?} — update both sides together"
         );
     }

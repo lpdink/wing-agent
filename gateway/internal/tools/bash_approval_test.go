@@ -46,38 +46,60 @@ func TestInterruptedBashDecisionCannotElevateTheSession(t *testing.T) {
 	}
 }
 
-func TestInvalidBashRuleFailsBeforePromptOrSpawn(t *testing.T) {
+func TestBashApprovalIsPerCallAndCoversEntireCommand(t *testing.T) {
 	s := builtinsForTest(t, "Bash")
-	const invalid = `^git (?:status|diff))$`
-	for _, tc := range []struct {
-		name     string
-		patterns []string
-		want     string
-	}{
-		{"before match", []string{invalid, `^mkdir build$`}, "safe_command_patterns[0]: unbalanced parenthesis"},
-		{"after miss", []string{`^mkdir other$`, invalid}, "safe_command_patterns[1]: unbalanced parenthesis"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rules, diagnostics := CompileBashRules(tc.patterns)
-			if len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Error(), tc.want) {
-				t.Fatalf("rules: %v", diagnostics)
+	const command = "printf first >> marker;\nprintf second >> marker"
+	answers := []string{
+		"y", " \n", "\x1cother\u2028\x1fDangerous command: \u3000Y\x1f",
+		"Dangerous command: n", "\x1f" + AskCancelToken + "\x1c",
+		"\x1eDangerous command: \x1f" + UnansweredAnswer + "\x1f",
+	}
+	asks, starts := 0, 0
+	inv := Invocation{CWD: t.TempDir(), CallID: "call", SetYolo: func(bool) { t.Fatal("unexpected permission change") },
+		Ask: askFunc(func(_ context.Context, id string, questions []Question, timeout time.Duration) (string, error) {
+			if id != "call" || timeout != FeedbackTimeout || asks >= len(answers) || len(questions) != 1 {
+				t.Fatalf("unexpected confirmation %q: %+v", id, questions)
 			}
-			inv := Invocation{CWD: t.TempDir(), BashRules: rules}
-			inv.Ask = askFunc(func(context.Context, string, []Question, time.Duration) (string, error) {
-				t.Fatal("asked for approval after policy failure")
-				return "", nil
-			})
-			inv.MeasureBash = func(time.Duration) func() {
-				t.Error("spawned command after policy failure")
-				return nil
+			q := questions[0]
+			retry := asks == 1 || asks == 2
+			if q.Header != confirmHeader || q.ID != "dangerous_command" || strings.Contains(q.Question, command) == retry {
+				t.Fatalf("confirmation: %+v", q)
 			}
-			r := execute(t, s, inv, "Bash", `{"command":"mkdir build"}`)
-			if r.Success || !strings.Contains(r.Content, tc.want) {
-				t.Fatalf("policy error: %+v", r)
+			asks++
+			return answers[asks-1], nil
+		}),
+		MeasureBash: func(budget time.Duration) func() {
+			starts++
+			if budget != time.Second {
+				t.Fatalf("budget %v", budget)
 			}
-			if _, err := os.Stat(filepath.Join(inv.CWD, "build")); !os.IsNotExist(err) {
-				t.Fatalf("side effect after invalid rule: %v", err)
-			}
-		})
+			return nil
+		},
+	}
+	args, err := json.Marshal(map[string]any{"command": command, "timeout": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		r := execute(t, s, inv, "Bash", string(args))
+		if r.Success != (i == 0) || i != 0 && r.Content != "❌ Command rejected by user." || asks != i+3 || starts != 1 {
+			t.Fatalf("attempt %d: %+v, asks %d, starts %d", i, r, asks, starts)
+		}
+		if data, err := os.ReadFile(filepath.Join(inv.CWD, "marker")); err != nil || string(data) != "firstsecond" {
+			t.Fatalf("marker %q, %v", data, err)
+		}
+	}
+}
+
+func TestBashDoesNotTrimCommandsForApproval(t *testing.T) {
+	s := builtinsForTest(t, "Bash")
+	inv := Invocation{CWD: t.TempDir()}
+	for _, raw := range []string{`{"command":" "}`, `{"command":"\u001c"}`, `{"command":"\u3000"}`} {
+		if r := execute(t, s, inv, "Bash", raw); r.Success || !strings.Contains(r.Content, "No feedback port") {
+			t.Fatalf("%s: %+v", raw, r)
+		}
+	}
+	if r := execute(t, s, inv, "Bash", `{"command":""}`); !r.Success {
+		t.Fatalf("empty: %+v", r)
 	}
 }

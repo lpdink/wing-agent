@@ -34,7 +34,7 @@ func TestReportUsesHistoryOutsideLimitToExplainCompaction(t *testing.T) {
 	report := ledger.Report(ctx, main.SessionID, main.SessionID, 1)
 	// Only the last call incurs debt, 100 tokens across 3400 prompt tokens.
 	if len(report.Calls) != 1 || report.Calls[0].Verdict != granular || len(report.Forks) != 1 ||
-		report.Summary.Calls != 4 || report.Summary.ProviderDebtRate == nil || *report.Summary.ProviderDebtRate != 0.029412 {
+		report.Summary.Calls != 4 || report.Summary.ProviderDebtRate == nil || *report.Summary.ProviderDebtRate != "0.029412" {
 		t.Fatalf("limited report = %+v", report)
 	}
 	fork := report.Forks[0]

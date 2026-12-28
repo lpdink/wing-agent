@@ -169,6 +169,14 @@ func normalizeEvent(kind string, raw RawRecord) (RawRecord, error) {
 
 func normalizeEventValue(value json.RawMessage, kind string) (json.RawMessage, error) {
 	invalid := errors.New("invalid " + kind + " field")
+	// History coercions act on valid JSON only. A newly constructed raw
+	// scalar must not turn malformed syntax into a valid event on write.
+	switch kind {
+	case "i", "integer", "b", "f", "d":
+		if !json.Valid(value) {
+			return nil, invalid
+		}
+	}
 	if subtype, array := strings.CutPrefix(kind, "[]"); array {
 		var list []json.RawMessage
 		if json.Unmarshal(value, &list) != nil || list == nil {

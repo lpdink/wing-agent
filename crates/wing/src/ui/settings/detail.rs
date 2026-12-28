@@ -286,7 +286,7 @@ mod tests {
         let memory: SettingNode = serde_json::from_str(include_str!(
             "../../../tests/fixtures/memory_settings_wire.json"
         ))
-        .expect("Python settings projection");
+        .expect("gateway settings projection");
         let dream = &memory.children[0];
         assert_eq!(dream.key, "dream_idle_seconds");
         let lines = detail_lines(

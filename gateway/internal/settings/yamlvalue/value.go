@@ -169,7 +169,7 @@ func (r *yamlReader) readValue(node *yaml.Node, alias bool) (any, error) {
 		}
 		return values, nil
 	case yaml.ScalarNode:
-		return readScalar(node)
+		return readScalar(node, r.anchors != nil)
 	default:
 		return nil, fmt.Errorf("unsupported YAML value at line %d", node.Line)
 	}
@@ -242,6 +242,10 @@ func (r *yamlReader) readMapping(node *yaml.Node, alias bool) (Mapping, error) {
 			return nil, err
 		}
 		key = Resolve(key)
+		// Mapping keys keep the existing YAML numeric identity rules.
+		if n, ok := key.(json.Number); ok && strings.ContainsAny(n.String(), ".eE") {
+			key, _ = n.Float64()
+		}
 		switch key.(type) {
 		case Mapping, Set, []any, PairSequence:
 			return nil, fmt.Errorf("invalid YAML mapping key at line %d", keyNode.Line)
@@ -280,7 +284,7 @@ func PlainTag(text string) string {
 	}
 }
 
-func readScalar(node *yaml.Node) (any, error) {
+func readScalar(node *yaml.Node, document bool) (any, error) {
 	text := node.Value
 	tag := "!!str"
 	if node.Style&yaml.TaggedStyle != 0 {
@@ -306,6 +310,12 @@ func readScalar(node *yaml.Node) (any, error) {
 		}
 	case "!!float":
 		if value, ok := readFloat(text); ok {
+			// Keep decimal digits through the editor and untyped provider options.
+			if document && !strings.Contains(text, ":") {
+				if n := Decimal(strings.ReplaceAll(text, "_", "")); json.Valid([]byte(n)) {
+					return json.Number(n), nil
+				}
+			}
 			return value, nil
 		}
 	case "!!timestamp":
@@ -344,6 +354,29 @@ func readInt(text string) (any, bool) {
 		return int(value.Int64()), true
 	}
 	return json.Number(value.String()), true
+}
+
+// Decimal gives a decimal number a spelling recognized by both JSON and YAML 1.1.
+func Decimal(text string) string {
+	mantissa, exponent, scientific := strings.Cut(strings.ToLower(text), "e")
+	if scientific && !strings.HasPrefix(exponent, "-") && !strings.HasPrefix(exponent, "+") {
+		exponent = "+" + exponent
+	}
+	whole, fraction, _ := strings.Cut(strings.TrimLeft(mantissa, "+-"), ".")
+	whole = strings.TrimLeft(whole, "0")
+	if whole == "" {
+		whole = "0"
+	}
+	if strings.HasPrefix(mantissa, "-") {
+		whole = "-" + whole
+	}
+	if fraction == "" {
+		fraction = "0"
+	}
+	if scientific {
+		fraction += "e" + exponent
+	}
+	return whole + "." + fraction
 }
 
 func readFloat(text string) (float64, bool) {

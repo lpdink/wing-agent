@@ -1,11 +1,12 @@
 package conversation
 
 import (
-	"fmt"
 	"math"
 	"math/big"
 	"strings"
 	"unicode"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // UsageAnchor measures the messages strictly before MessageIndex.
@@ -79,85 +80,81 @@ func (chain *Chain) contextStats(next *Message) ContextStats {
 	return result
 }
 
+// Count the established message framing directly. Escapes count as ASCII,
+// including the delimiters around quoted text and tool calls.
 func EstimateMessageTokens(message Message) int64 {
-	var repr strings.Builder
-	repr.WriteString("Message(")
-	repr.WriteString(string(message.Role))
+	var cost tokenCost
+	cost.other = int64(len("Message()"))
+	cost.add(string(message.Role))
 	if message.ToolCallID != "" {
-		repr.WriteString(" tool_call_id=")
-		repr.WriteString(message.ToolCallID)
+		cost.other += int64(len(" tool_call_id="))
+		cost.add(message.ToolCallID)
 	}
 	if thinking := message.Reasoning(); thinking != "" {
-		repr.WriteString(" reasoning=")
-		writePythonRepr(&repr, thinking)
+		cost.other += int64(len(" reasoning="))
+		cost.quoted(thinking)
 	}
 	if text := message.Text(); text != "" {
-		repr.WriteString(" content=")
-		writePythonRepr(&repr, text)
+		cost.other += int64(len(" content="))
+		cost.quoted(text)
 	}
 	if calls := message.ToolCalls(); len(calls) != 0 {
-		repr.WriteString(" tool_calls=[")
-		for i, call := range calls {
-			if i > 0 {
-				repr.WriteString(", ")
-			}
-			args, err := spacedJSON(toolArguments(call.Arguments))
+		cost.other += int64(len(" tool_calls=[]") + (len(calls)-1)*len(", "))
+		for _, call := range calls {
+			args, err := wirejson.Prompt(toolArguments(call.Arguments))
 			if err != nil {
 				args = string(call.Arguments)
 			}
-			repr.WriteString(call.Name)
-			repr.WriteByte('(')
-			repr.WriteString(args)
-			repr.WriteByte(')')
-		}
-		repr.WriteByte(']')
-	}
-	repr.WriteByte(')')
-	var cjk, other int64
-	for _, char := range repr.String() {
-		if (char >= 0x4e00 && char <= 0x9fff) || (char >= 0x3400 && char <= 0x4dbf) ||
-			(char >= 0xf900 && char <= 0xfaff) || (char >= 0x2e80 && char <= 0x2eff) {
-			cjk++
-		} else {
-			other++
+			cost.add(call.Name)
+			cost.other += 2
+			cost.add(args)
 		}
 	}
-	// The two rounded Python float products must remain separate from addition.
-	total := int64(float64(float64(cjk)*0.7) + float64(float64(other)*0.3))
+	// Rounding each weight before addition keeps the compaction boundary stable.
+	total := int64(float64(float64(cost.cjk)*0.7) + float64(float64(cost.other)*0.3))
 	for _, ref := range message.Media {
 		total = addTokens(total, estimateImageTokens(ref))
 	}
 	return total
 }
 
-func writePythonRepr(out *strings.Builder, text string) {
+type tokenCost struct{ cjk, other int64 }
+
+func (c *tokenCost) add(text string) {
+	for _, char := range text {
+		c.count(char)
+	}
+}
+
+func (c *tokenCost) count(char rune) {
+	if (char >= 0x4e00 && char <= 0x9fff) || (char >= 0x3400 && char <= 0x4dbf) ||
+		(char >= 0xf900 && char <= 0xfaff) || (char >= 0x2e80 && char <= 0x2eff) {
+		c.cjk++
+	} else {
+		c.other++
+	}
+}
+
+func (c *tokenCost) quoted(text string) {
 	quote := '\''
 	if strings.ContainsRune(text, '\'') && !strings.ContainsRune(text, '"') {
 		quote = '"'
 	}
-	out.WriteRune(quote)
+	c.other += 2
 	for _, char := range text {
 		switch {
-		case char == quote || char == '\\':
-			out.WriteByte('\\')
-			out.WriteRune(char)
-		case char == '\n':
-			out.WriteString(`\n`)
-		case char == '\r':
-			out.WriteString(`\r`)
-		case char == '\t':
-			out.WriteString(`\t`)
+		case char == quote || char == '\\' || char == '\n' || char == '\r' || char == '\t':
+			c.other += 2
 		case unicode.IsPrint(char):
-			out.WriteRune(char)
+			c.count(char)
 		case char < 0x100:
-			fmt.Fprintf(out, `\x%02x`, char)
+			c.other += 4
 		case char < 0x10000:
-			fmt.Fprintf(out, `\u%04x`, char)
+			c.other += 6
 		default:
-			fmt.Fprintf(out, `\U%08x`, char)
+			c.other += 10
 		}
 	}
-	out.WriteRune(quote)
 }
 
 func estimateImageTokens(ref MediaRef) int64 {

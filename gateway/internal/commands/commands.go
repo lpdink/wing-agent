@@ -2,6 +2,7 @@
 package commands
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -158,12 +159,12 @@ func loadCommand(path string) (*Command, string) {
 	if err != nil {
 		return nil, fmt.Sprintf("Failed to load prompt command: %v", err)
 	}
-	originalName := metadata["name"]
-	if !truthy(originalName) {
+	name := commandName(metadata["name"])
+	if name == "" {
 		return nil, "missing required 'name' field"
 	}
 	command := Command{
-		Name:    strings.ReplaceAll(yamlvalue.String(originalName), " ", ""),
+		Name:    name,
 		Aliases: []string{}, Params: "[args]", file: path,
 	}
 	if description, exists := metadata["description"]; exists {
@@ -181,4 +182,31 @@ func loadCommand(path string) (*Command, string) {
 		command.Aliases = append(command.Aliases, yamlvalue.String(alias))
 	}
 	return &command, ""
+}
+
+// Keep scalar names and the YAML off/false convention for disabled commands.
+func commandName(raw any) string {
+	switch value := raw.(type) {
+	case string, yamlvalue.Timestamp:
+	case bool:
+		if !value {
+			return ""
+		}
+	case int:
+		if value == 0 {
+			return ""
+		}
+	case float64:
+		if value == 0 {
+			return ""
+		}
+	case json.Number:
+		mantissa, _, _ := strings.Cut(strings.ToLower(value.String()), "e")
+		if !strings.ContainsAny(mantissa, "123456789") {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return strings.ReplaceAll(yamlvalue.String(raw), " ", "")
 }

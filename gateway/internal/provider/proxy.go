@@ -24,8 +24,8 @@ func proxyForClient() (func(*http.Request) (*url.URL, error), error) {
 }
 
 func proxyFromSources(environ []string, system func() (map[string]string, error)) (func(*http.Request) (*url.URL, error), error) {
-	// urllib decides whether to consult the system before HTTPX filters to
-	// the schemes it uses. Any remaining *_proxy entry takes precedence.
+	// Any explicit proxy environment takes precedence over the entire system
+	// set. Mixing sources could send traffic to an unintended proxy.
 	settings := environmentProxySettings(environ)
 	if len(settings) == 0 {
 		var err error
@@ -85,28 +85,32 @@ func proxyFromSources(environ []string, system func() (map[string]string, error)
 
 func environmentProxySettings(environ []string) map[string]string {
 	settings := make(map[string]string)
+	overrides := make(map[string]string)
 	cgi := false
 	for _, item := range environ {
 		name, value, _ := strings.Cut(item, "=")
 		if name == "REQUEST_METHOD" {
 			cgi = true
 		}
-		if scheme, ok := strings.CutSuffix(strings.ToLower(name), "_proxy"); ok && value != "" {
+		scheme, ok := strings.CutSuffix(strings.ToLower(name), "_proxy")
+		if !ok {
+			continue
+		}
+		if strings.HasSuffix(name, "_proxy") {
+			overrides[scheme] = value
+		} else if value != "" {
 			settings[scheme] = value
 		}
 	}
+	// CGI can populate HTTP_PROXY from an untrusted request header.
 	if cgi {
 		delete(settings, "http")
 	}
-	for _, item := range environ {
-		name, value, _ := strings.Cut(item, "=")
-		if scheme, ok := strings.CutSuffix(name, "_proxy"); ok {
-			scheme = strings.ToLower(scheme)
-			if value == "" {
-				delete(settings, scheme)
-			} else {
-				settings[scheme] = value
-			}
+	for scheme, value := range overrides {
+		if value == "" {
+			delete(settings, scheme)
+		} else {
+			settings[scheme] = value
 		}
 	}
 	return settings

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,7 @@ func readFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-func TestCorrelationAndExternalDiagnosticLines(t *testing.T) {
+func TestCorrelationAndRelativeSourceLines(t *testing.T) {
 	now := time.Date(2026, 3, 5, 13, 31, 20, 0, time.Local)
 	var console bytes.Buffer
 	dir := t.TempDir()
@@ -38,24 +39,26 @@ func TestCorrelationAndExternalDiagnosticLines(t *testing.T) {
 	turn := WithCorrelation(base, Correlation{SessionID: "session", RequestID: "request"})
 	maintenance := WithCorrelation(turn, Correlation{SessionID: "session"})
 	logger := sink.Logger()
-	logger.InfoContext(turn, "[DONE] openai_compat response header received", OpenAIResponseHeaders.Attr())
-	logger.InfoContext(turn, "run with message", TurnRunning.Attr())
-	logger.InfoContext(maintenance, "[DONE] openai_compat sync call", OpenAISyncComplete.Attr())
-	logger.InfoContext(maintenance, "Session evicted: session (released)", SessionEvicted.Attr())
+	_, _, lineNumber, _ := runtime.Caller(0)
+	logger.InfoContext(turn, "[DONE] openai_compat response header received")
+	logger.InfoContext(turn, "run with message")
+	logger.InfoContext(maintenance, "[DONE] openai_compat sync call")
+	logger.InfoContext(maintenance, "Session evicted: session (released)")
 	logger.With("mode", "current").WithGroup("reload").DebugContext(WithCorrelation(turn, Correlation{}), "hot reload",
 		slog.Group("config", slog.String("level", "DEBUG")))
 	want := []string{
-		"2026-03-05 13:31:20 - INFO - [session request] - wing/provider/openai/provider.py:342 - [DONE] openai_compat response header received",
-		"2026-03-05 13:31:20 - INFO - [session request] - wing/agent/react_loop.py:308 - run with message",
-		"2026-03-05 13:31:20 - INFO - [session] - wing/provider/openai/provider.py:290 - [DONE] openai_compat sync call",
-		"2026-03-05 13:31:20 - INFO - [session] - wing/session/manager.py:1023 - Session evicted: session (released)",
+		"2026-03-05 13:31:20 - INFO - [session request] - gateway/internal/observability/logging/logging_test.go:%d - [DONE] openai_compat response header received",
+		"2026-03-05 13:31:20 - INFO - [session request] - gateway/internal/observability/logging/logging_test.go:%d - run with message",
+		"2026-03-05 13:31:20 - INFO - [session] - gateway/internal/observability/logging/logging_test.go:%d - [DONE] openai_compat sync call",
+		"2026-03-05 13:31:20 - INFO - [session] - gateway/internal/observability/logging/logging_test.go:%d - Session evicted: session (released)",
 	}
 	got := readFile(t, filepath.Join(dir, "new.log"))
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
 	if len(lines) != 5 {
 		t.Fatal(got)
 	}
-	for index, line := range want {
+	for index, format := range want {
+		line := fmt.Sprintf(format, lineNumber+index+1)
 		if lines[index] != line {
 			t.Errorf("line %d = %q; want %q", index, lines[index], line)
 		}
@@ -65,7 +68,7 @@ func TestCorrelationAndExternalDiagnosticLines(t *testing.T) {
 		t.Error(lines[4])
 	}
 	if strings.Contains(console.String(), "hot reload") || strings.ContainsRune(console.String(), '\x1b') ||
-		!regexp.MustCompile(`go_source="gateway/internal/observability/logging/logging_test\.go:\d+"`).MatchString(console.String()) {
+		console.String() != strings.Join(lines[:4], "\n")+"\n" {
 		t.Fatal(console.String())
 	}
 	sink.SetConsoleLevel(ParseConsoleLevel("debug"))

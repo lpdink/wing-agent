@@ -66,7 +66,7 @@ agents:
 		tb.Fatal(err)
 	}
 	return Dependencies{Config: func() *settings.Config { return boot.Config }, Tools: registry,
-		CorePath: root, BashRules: func() tools.BashRules { return tools.BashRules{} }}, store
+		CorePath: root}, store
 }
 
 func memoryRuntimeService(tb testing.TB, deps Dependencies, run session.RunTurn, onEvent func(session.Event)) *session.Service {

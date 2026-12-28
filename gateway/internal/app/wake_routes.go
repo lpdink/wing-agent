@@ -6,8 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -164,20 +162,11 @@ func (s wakeRoutes) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseWakeAll(query string) (bool, error) {
-	// The Python route uses the last value, including malformed values that
-	// url.ParseQuery discards. Only ampersands separate its query parameters.
-	last := "false"
-	for field := range strings.SplitSeq(query, "&") {
-		name, value, _ := strings.Cut(field, "=")
-		if name, err := url.QueryUnescape(name); err == nil && name == "all" {
-			last = value
-		}
+	all := httpapi.LastQueryValue(httpapi.ParseQuery(query), "all")
+	if all == nil {
+		return false, nil
 	}
-	value, err := url.QueryUnescape(last)
-	if err != nil {
-		return false, err
-	}
-	return wake.ParseAll(value)
+	return wake.ParseAll(*all)
 }
 
 func (s wakeRoutes) cancel(w http.ResponseWriter, r *http.Request) {

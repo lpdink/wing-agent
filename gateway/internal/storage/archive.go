@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -315,7 +314,7 @@ func readArchiveIndex(path string) ([]indexedArchiveEntry, time.Time, bool) {
 	var payload struct {
 		Sessions []json.RawMessage `json:"sessions"`
 	}
-	if err != nil || !isJSONObject(bytes.Trim(data, " \t\r\n")) || json.Unmarshal(data, &payload) != nil || payload.Sessions == nil {
+	if err != nil || json.Unmarshal(ReadObject(data), &payload) != nil || payload.Sessions == nil {
 		slog.Warn("Corrupted archive index, rebuilding", "path", path)
 		return nil, time.Time{}, true
 	}

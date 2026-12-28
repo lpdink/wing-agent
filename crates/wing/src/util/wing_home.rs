@@ -1,14 +1,11 @@
 //! `$WING_HOME` — the root the frontend and the backend must agree on.
 //!
-//! Both sides read the same variable and must land on the same directory. The
-//! backend reads it through `os.environ` (Python decodes with `surrogateescape`,
-//! so the real bytes survive — `libs/core/wing/config/loader.py::get_wing_home`);
-//! the frontend reads it here through `var_os`. `std::env::var` would instead
-//! drop a non-UTF-8 value on the floor and silently fall back to `~/.wing`: two
-//! home directories, no diagnostic, config / logs / sessions split in half.
+//! Read the same bytes as the gateway's `os.Getenv`. `std::env::var` would
+//! silently discard non-UTF-8 paths and split config, logs and sessions across
+//! two directories.
 //!
 //! The rule matches the backend's: an **unset or empty** value means `~/.wing`,
-//! and a leading `~` expands to the home directory (`Path.expanduser()`),
+//! and a leading `~` expands to the home directory,
 //! because `WING_HOME=~/wing` has to mean one directory on both sides. A
 //! `~user` form is the one spelling left unexpanded — resolving another user's
 //! home needs `getpwnam`, which `std` does not expose.
@@ -51,10 +48,7 @@ fn resolve_root(home_env: Option<OsString>) -> PathBuf {
 
 /// Expand a leading `~` (`~`, `~/…`) into the home directory.
 ///
-/// The backend does this (`Path(env_home).expanduser()`), so without it
-/// `WING_HOME=~/wing` would put the frontend in a directory named `~` — inside
-/// whichever cwd it happened to have — while the backend used the real home:
-/// the same two-homes split this module exists to prevent.
+/// Match the gateway's `resourcepath.ExpandUser` for the current user.
 ///
 /// Anything else is returned as written: `~user` (no `getpwnam` in `std`), a
 /// `~` that is not the first component, a value that is not UTF-8, and the case
@@ -114,8 +108,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_value_keeps_its_bytes() {
-        // The backend uses this directory (Python decodes the same bytes), so
-        // falling back to `~/.wing` here would split the two halves of wing.
         let home = resolve(Some(raw(b"/tmp/\xffwing"))).expect("a non-empty value is an override");
         assert_eq!(
             home,
@@ -145,7 +137,6 @@ mod tests {
 
     #[test]
     fn a_leading_tilde_expands_to_the_home_directory() {
-        // The backend expands it (`Path.expanduser()`), so both sides must.
         let home = dirs::home_dir().expect("the test environment has a home directory");
         assert_eq!(resolve(Some(OsString::from("~"))), Some(home.clone()));
         assert_eq!(

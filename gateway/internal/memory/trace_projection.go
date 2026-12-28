@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 var errOversized = errors.New("history record or tool group exceeds the trace read budget")
@@ -271,6 +272,11 @@ func (p *projection) consume(raw []byte, end checkpoint, counts *traceCounts) ([
 		return nil, nil
 	}
 	row, err := conversation.ParseRecord(raw)
+	if err != nil {
+		if object := storage.ReadObject(raw); object != nil {
+			row, err = conversation.ParseRecord(object)
+		}
+	}
 	role := recorded(traceString(row["role"]))
 	if uuid := recorded(traceString(row["uuid"])); uuid != "" && uuid == recorded(traceString(row["usage_boundary_uuid"])) {
 		role = ""
@@ -306,6 +312,5 @@ func (p *projection) consume(raw []byte, end checkpoint, counts *traceCounts) ([
 }
 
 func validTraceObject(data []byte) bool {
-	_, err := conversation.ParseRecord(data)
-	return err == nil
+	return storage.ReadObject(data) != nil
 }

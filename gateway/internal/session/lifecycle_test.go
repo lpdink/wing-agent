@@ -807,3 +807,26 @@ func TestArchiveBlockedByRecoveryReportsOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestForkInheritsExactTurnLimit(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	seedHistory(t, root, "source", `{"max_turns":92233720368547758081.0}`, `{"uuid":"u","role":"user","content":"first"}`, `{"uuid":"a","parent_uuid":"u","role":"assistant","content_blocks":[{"type":"text","text":"answer"}]}`)
+	if _, err := service.Resume(ctx, "source", Override{}); err != nil {
+		t.Fatal(err)
+	}
+	fork, err := service.Fork(ctx, "source", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"source", fork.Session.ID} {
+		raw, err := os.ReadFile(filepath.Join(root, id, "metadata.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || strings.TrimSuffix(string(fields["max_turns"]), ".0") != "92233720368547758081" {
+			t.Fatalf("%s: %s %v", id, raw, err)
+		}
+	}
+}

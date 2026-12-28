@@ -34,7 +34,6 @@ import (
 type Dependencies struct {
 	Config         func() *settings.Config
 	Commands       func() *commands.Registry
-	BashRules      func() tools.BashRules
 	Generate       func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error)
 	RetryLimits    func(string) (int, time.Duration, bool)
 	Tools          *tools.Registry
@@ -114,7 +113,6 @@ type App struct {
 type state struct {
 	config           *settings.Config
 	commands         *commands.Registry
-	bashRules        tools.BashRules
 	policy           httpapi.Policy
 	problems         []settings.Problem
 	providerFailures map[string]error
@@ -215,6 +213,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	a := &App{Endpoint: endpoint, ctx: ctx, path: path, version: options.Version, cwd: cwd,
 		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
 		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock, shutdownDone: make(chan struct{})}
+	a.warnSettings(boot.Warnings)
 	a.setSetup(boot.Problems)
 	requestContext, cancelHTTP := context.WithCancel(context.Background())
 	a.cancelHTTP = cancelHTTP
@@ -227,7 +226,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 	a.services = createServices(ctx, Dependencies{
 		Config:      func() *settings.Config { return a.state.Load().config },
 		Commands:    func() *commands.Registry { return a.state.Load().commands },
-		BashRules:   func() tools.BashRules { return a.state.Load().bashRules },
 		RetryLimits: a.pool.RetryLimits,
 		Generate:    a.generate, Tools: registry, Storage: store, SessionsPath: sessionsPath, CorePath: core,
 		WorkingDir: cwd, DB: db, Logger: logger, Metrics: a.metrics,
@@ -398,11 +396,7 @@ func (a *App) configuredState(config *settings.Config, registry *commands.Regist
 	for _, key := range auth.Keys {
 		keys = append(keys, httpapi.APIKey{Key: key.Key, Role: key.Role})
 	}
-	rules, warnings := tools.CompileBashRules(config.Values().SafeCommandPatterns)
-	for _, warning := range warnings {
-		a.logger.Warn("compile Bash auto-approval rule", "error", warning)
-	}
-	return &state{config: config, commands: registry, bashRules: rules, providerFailures: failures, policy: httpapi.Policy{
+	return &state{config: config, commands: registry, providerFailures: failures, policy: httpapi.Policy{
 		AuthEnabled: auth.Enabled, Keys: keys,
 	}}
 }
