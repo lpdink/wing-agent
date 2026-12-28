@@ -727,10 +727,21 @@ impl GatewayClient {
     /// **回传契约**：密文的 `null` 必须原样带回 [`Self::settings_set`]（`null` = 保留磁盘现值；
     /// 丢掉键 = 清空密钥）。前端在 `values` 上做编辑，保存时发整份。
     pub async fn settings_get(&self) -> Result<SettingsGetResponse, ApiClientError> {
-        let request = self
-            .http
-            .get(format!("{}{}", self.base_url, "/api/settings/get"));
-        Self::send_json(request).await
+        Self::send_json(self.settings_get_request()).await
+    }
+
+    /// Let a settings editor check the original JSON before accepting a
+    /// document for a whole-file update.
+    pub async fn settings_get_with(
+        &self,
+        decode: impl FnOnce(&[u8]) -> serde_json::Result<SettingsGetResponse>,
+    ) -> Result<SettingsGetResponse, ApiClientError> {
+        let response = Self::send_checked(self.settings_get_request()).await?;
+        Ok(decode(&response.bytes().await?)?)
+    }
+
+    fn settings_get_request(&self) -> RequestBuilder {
+        self.http.get(format!("{}/api/settings/get", self.base_url))
     }
 
     /// 极简健康判定（启动路径的预检：`valid=false` ⇒ 网关处于 setup mode，走修复流程）。

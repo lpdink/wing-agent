@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // Config is an effective settings snapshot. Its accessors return separately owned values.
@@ -35,23 +38,23 @@ type Values struct {
 }
 
 type ProviderConfig struct {
-	Name              string         `json:"name"`
-	Protocol          string         `json:"protocol"`
-	BaseURL           string         `json:"base_url"`
-	APIKey            string         `json:"api_key"`
-	TimeoutFirstChunk float64        `json:"timeout_first_chunk"`
-	TimeoutTotal      float64        `json:"timeout_total"`
-	MaxConnections    *int           `json:"max_connections"`
-	MaxRetries        int            `json:"max_retries"`
-	MaxRetryDelay     float64        `json:"max_retry_delay"`
-	ExplicitCacheMode bool           `json:"explicit_cache_mode"`
-	ReasoningEffort   *string        `json:"reasoning_effort"`
-	MaxTokens         int            `json:"max_tokens"`
-	ExtraBody         map[string]any `json:"extra_body"`
-	AnthropicVersion  string         `json:"anthropic_version"`
-	Models            []ModelSpec    `json:"models"`
-	ImageDelivery     *string        `json:"image_delivery"`
-	ImageMaxBytes     *int           `json:"image_max_bytes"`
+	Name              string          `json:"name"`
+	Protocol          string          `json:"protocol"`
+	BaseURL           string          `json:"base_url"`
+	APIKey            string          `json:"api_key"`
+	TimeoutFirstChunk float64         `json:"timeout_first_chunk"`
+	TimeoutTotal      float64         `json:"timeout_total"`
+	MaxConnections    *int            `json:"max_connections"`
+	MaxRetries        int             `json:"max_retries"`
+	MaxRetryDelay     float64         `json:"max_retry_delay"`
+	ExplicitCacheMode bool            `json:"explicit_cache_mode"`
+	ReasoningEffort   *string         `json:"reasoning_effort"`
+	MaxTokens         int             `json:"max_tokens"`
+	ExtraBody         json.RawMessage `json:"extra_body"`
+	AnthropicVersion  string          `json:"anthropic_version"`
+	Models            []ModelSpec     `json:"models"`
+	ImageDelivery     *string         `json:"image_delivery"`
+	ImageMaxBytes     *int            `json:"image_max_bytes"`
 }
 
 type ModelSpec struct {
@@ -231,7 +234,7 @@ func (p ProviderConfig) clone() ProviderConfig {
 	p.ReasoningEffort = clonePtr(p.ReasoningEffort)
 	p.ImageDelivery = clonePtr(p.ImageDelivery)
 	p.ImageMaxBytes = clonePtr(p.ImageMaxBytes)
-	p.ExtraBody = cloneValue(p.ExtraBody).(map[string]any)
+	p.ExtraBody = bytes.Clone(p.ExtraBody)
 	p.Models = slices.Clone(p.Models)
 	for index := range p.Models {
 		p.Models[index] = p.Models[index].clone()
@@ -319,12 +322,21 @@ func (c *Config) LookupProvider(name string) (ProviderConfig, bool) {
 
 func (p ProviderConfig) APIURL() string { return strings.TrimRight(p.BaseURL, "/") }
 
+func (p ProviderConfig) extraBodyValues() map[string]any {
+	var values map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(p.ExtraBody))
+	decoder.UseNumber()
+	_ = decoder.Decode(&values) // Already validated by Validate.
+	return values
+}
+
 func (p ProviderConfig) ConfiguredThinking() bool {
+	extra := p.extraBodyValues()
 	if p.Protocol == "anthropic" {
-		options, _ := p.ExtraBody["thinking"].(map[string]any)
+		options, _ := extra["thinking"].(map[string]any)
 		return options["type"] == "enabled"
 	}
-	value, exists := p.ExtraBody["enable_thinking"]
+	value, exists := extra["enable_thinking"]
 	if !exists {
 		return true
 	}
@@ -336,8 +348,7 @@ func (p ProviderConfig) ConfiguredThinking() bool {
 	case string:
 		return value != ""
 	case json.Number:
-		number, _ := value.Float64()
-		return number != 0
+		return wirejson.Nonzero(value.String())
 	case []any:
 		return len(value) != 0
 	case map[string]any:

@@ -117,7 +117,7 @@ type SaveResult struct {
 const unparseableConfigWarning = "原配置文件无法解析，其中的密钥无法保留，请重新填写"
 
 // Save replaces the sparse document and returns the validated effective snapshot.
-// Decode JSON edits with Decoder.UseNumber to preserve integer and floating-point inputs.
+// Decode JSON edits with DecodeEditor to retain option order and numeric precision.
 func (s *Store) Save(document map[string]any, base *string) (SaveResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

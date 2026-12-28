@@ -210,7 +210,7 @@ func TestRoundTripYAMLCollectionsAndRuntimeMapKeys(t *testing.T) {
 	if !before.OK() {
 		t.Fatalf("boot with map keys and pairs = %+v", before)
 	}
-	body := before.Config.Values().Providers[0].ExtraBody
+	body := before.Config.Values().Providers[0].extraBodyValues()
 	mapping := body["nested"].(map[string]any)
 	if !reflect.DeepEqual(mapping, map[string]any{"true": "v", "null": "z", "24": "k", "false": "last"}) || body[longKey] != "long" {
 		t.Fatalf("runtime map projection = %v", mapping)

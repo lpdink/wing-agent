@@ -12,6 +12,7 @@ import (
 
 type yamlProjection struct {
 	runtime bool
+	ordered bool
 	active  map[*yamlvalue.Reference]bool
 	cyclic  bool
 	pairs   bool
@@ -23,7 +24,7 @@ func projectValue(value any) any {
 }
 
 func projectRuntime(value any) (any, bool) {
-	p := yamlProjection{runtime: true}
+	p := yamlProjection{runtime: true, ordered: true}
 	projected := p.value(value)
 	return projected, p.cyclic
 }
@@ -44,8 +45,11 @@ func (p *yamlProjection) value(value any) any {
 	case yamlvalue.PairSequence:
 		p.pairs = true
 		return p.value(value.Items)
+	case optionObject:
+		return p.value(yamlvalue.Mapping(value))
 	case yamlvalue.Mapping:
 		out := make(map[string]any, len(value))
+		var keys []string
 		for _, entry := range value {
 			key := yamlvalue.String(entry.Key)
 			switch typed := entry.Key.(type) {
@@ -58,7 +62,17 @@ func (p *yamlProjection) value(value any) any {
 			case yamlvalue.Timestamp:
 				key = typed.ISO
 			}
+			if _, seen := out[key]; p.ordered && !seen {
+				keys = append(keys, key)
+			}
 			out[key] = p.value(entry.Value)
+		}
+		if p.ordered {
+			object := make(optionObject, 0, len(keys))
+			for _, key := range keys {
+				object = append(object, yamlvalue.Entry{Key: key, Value: out[key]})
+			}
+			return object
 		}
 		return out
 	case map[string]any:

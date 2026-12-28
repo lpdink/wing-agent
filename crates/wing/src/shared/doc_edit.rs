@@ -44,6 +44,8 @@ use serde_json::json;
 use wing_api_client::models::PathStep;
 use wing_api_client::models::SettingKind;
 use wing_api_client::models::SettingNode;
+use wing_api_client::models::SettingProblem;
+use wing_api_client::models::SettingsGetResponse;
 use wing_api_client::models::parse_path;
 
 /// 两个使用者的 UX 策略 —— 每个入口的必填参数（语义差异显式，见模块文档的矩阵）。
@@ -54,6 +56,160 @@ pub enum Policy {
     /// 宽容：TUI 设置面板的交互语义。形状问题不是错误，是「这一步没做成」——
     /// 面板没有报错出口（用户手里只有一棵树和一串按键）。
     Lenient,
+}
+
+/// The gateway validates numeric booleans against the original decimal. Never
+/// turn a rejected value into a valid one by echoing a rounded JSON number.
+pub(crate) fn invalid_bool_path<'a>(
+    catalog: &SettingNode,
+    problem: &'a SettingProblem,
+) -> Option<&'a str> {
+    let path = problem.path.as_deref()?;
+    (problem.kind == "invalid_value" && catalog.node_at(path)?.kind == SettingKind::Bool)
+        .then_some(path)
+}
+
+/// A rejected boolean may be repaired explicitly. Both editors prevent
+/// submission until that field has been replaced or removed.
+pub(crate) fn decode_settings(
+    raw: &[u8],
+    catalog: &SettingNode,
+) -> serde_json::Result<SettingsGetResponse> {
+    use serde::de::Error;
+    let raw = std::str::from_utf8(raw).map_err(serde_json::Error::custom)?;
+    let state: SettingsGetResponse = serde_json::from_str(raw)
+        .map_err(|_| serde_json::Error::custom("设置无法解码，请直接编辑 config.yaml"))?;
+    check_setting_tokens(raw, |path, text| {
+        let [PathStep::Key(key), steps @ ..] = path else {
+            return Ok(());
+        };
+        if key == "values"
+            && !number_preserved(&state.values, steps, text)
+            && !state
+                .problems
+                .iter()
+                .filter_map(|p| invalid_bool_path(catalog, p))
+                .filter_map(parse_path)
+                .any(|repair| repair == steps)
+        {
+            return Err(precision_error());
+        }
+        Ok(())
+    })?;
+    Ok(state)
+}
+
+fn precision_error() -> serde_json::Error {
+    use serde::de::Error;
+    serde_json::Error::custom("数字无法无损保存，请直接编辑 config.yaml")
+}
+
+fn number_preserved(values: &Value, path: &[PathStep], original: &str) -> bool {
+    get_path(values, path)
+        .and_then(Value::as_number)
+        .is_some_and(|number| {
+            let encoded = number.to_string();
+            original == encoded || same_decimal(original, &encoded)
+        })
+}
+
+pub(crate) fn parse_setting_json(raw: &str) -> serde_json::Result<Value> {
+    use serde::de::Error;
+    let value = serde_json::from_str(raw).map_err(|error| {
+        // A private serde_json wrapper can cause a data error quoting its value.
+        if error.is_data() {
+            serde_json::Error::custom("设置值无法安全解码")
+        } else {
+            error
+        }
+    })?;
+    check_setting_tokens(raw, |path, text| {
+        if number_preserved(&value, path, text) {
+            Ok(())
+        } else {
+            Err(precision_error())
+        }
+    })?;
+    Ok(value)
+}
+
+/// Walk tokens in already decoded JSON. Exact keys and indices keep a rejected
+/// boolean from exempting siblings or lookalike keys inside a free-form map.
+fn check_setting_tokens(
+    raw: &str,
+    mut check_number: impl FnMut(&[PathStep], &str) -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
+    use serde::de::Error;
+    use std::sync::LazyLock;
+    static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|[\[\]{},]"#).unwrap()
+    });
+    let mut path = Vec::new();
+    for token in TOKENS.find_iter(raw) {
+        let text = token.as_str();
+        match text.as_bytes()[0] {
+            b'{' => path.push(PathStep::Key(String::new())),
+            b'[' => path.push(PathStep::Index(0)),
+            b'}' | b']' => {
+                path.pop();
+            }
+            b',' => {
+                if let Some(PathStep::Index(i)) = path.last_mut() {
+                    *i += 1;
+                }
+            }
+            b'"' => {
+                if !raw[token.end()..].trim_start().starts_with(':') {
+                    continue;
+                }
+                let key = if text.contains('\\') {
+                    serde_json::from_str::<String>(text)?
+                } else {
+                    text[1..text.len() - 1].to_owned()
+                };
+                if matches!(
+                    key.as_str(),
+                    "$serde_json::private::RawValue" | "$serde_json::private::Number"
+                ) {
+                    return Err(serde_json::Error::custom(
+                        "对象含保留键，请直接编辑 config.yaml",
+                    ));
+                }
+                if let Some(PathStep::Key(name)) = path.last_mut() {
+                    *name = key;
+                }
+            }
+            _ => check_number(&path, text)?,
+        }
+    }
+    Ok(())
+}
+
+fn same_decimal(left: &str, right: &str) -> bool {
+    // Preserve the YAML integer/float distinction and signed zero. No powers
+    // of ten are materialized, even for extremely small exponents.
+    fn parts(text: &str) -> Option<(bool, String, i64)> {
+        let (mantissa, power) = match text.split_once(['e', 'E']) {
+            Some((m, exp)) => (m, exp.parse::<i64>().ok()?),
+            None if text.contains('.') => (text, 0),
+            None => return None,
+        };
+        let magnitude = mantissa.trim_start_matches('-');
+        let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+        let digits = format!("{whole}{fraction}");
+        let trimmed = digits.trim_end_matches('0');
+        let scale = if trimmed.is_empty() {
+            0
+        } else {
+            power.checked_add(whole.len() as i64 - trimmed.len() as i64)?
+        };
+        Some((
+            text.starts_with('-'),
+            trimmed.trim_start_matches('0').into(),
+            scale,
+        ))
+    }
+    parts(left).is_some_and(|number| Some(number) == parts(right))
 }
 
 /// 模板步（`[]`）出现在**文档路径**里的拒绝理由（`catalog` 路径才用它）。
@@ -543,6 +699,59 @@ fn list_slot<'a>(
 mod tests {
     use super::*;
     use wing_api_client::models::SettingChoice;
+
+    #[test]
+    fn json_edits_preserve_representable_numbers_and_quoted_text() {
+        for text in [
+            "1.00",
+            "10e-1",
+            "-0.0",
+            "-12.34500E+2",
+            "1e-7",
+            "9007199254740993",
+        ] {
+            assert_eq!(
+                parse_setting_json(text).unwrap(),
+                serde_json::from_str::<Value>(text).unwrap()
+            );
+        }
+        let message = r#"{"key1":"quoted \"1.00000000000000001\" and 1e-500","x":"$serde_json::private::RawValue"}"#;
+        assert_eq!(
+            parse_setting_json(message).unwrap(),
+            serde_json::from_str::<Value>(message).unwrap()
+        );
+    }
+
+    #[test]
+    fn numeric_tokens_follow_escaped_keys_and_nested_array_indices() {
+        let raw = r#"{"a\u002Eb[1]": [true, ",1e-500", [{"\"": 0.125}, null], 0.01e2]}"#;
+        let value = parse_setting_json(raw).unwrap();
+        assert_eq!(value["a.b[1]"][2][0]["\""], 0.125);
+        assert_eq!(value["a.b[1]"][3], 1.0);
+        for token in ["0.125", "0.01e2"] {
+            let err = parse_setting_json(&raw.replace(token, "1.0e-500")).unwrap_err();
+            assert!(err.to_string().contains("直接编辑 config.yaml"));
+        }
+    }
+
+    #[test]
+    fn json_edits_reject_lossy_numbers_and_object_to_scalar_conversions() {
+        for text in [
+            "1.00000000000000001",
+            "0.99999999999999999",
+            "1.0e-500",
+            "18446744073709551617",
+            "0.12345678901234567890123456789",
+            "-0.1e-500",
+            "[1.00000000000000001]",
+            r#"{"$serde_json::private::RawValue":"true"}"#,
+            r#"{"\u0024serde_json::private::Number":"1"}"#,
+        ] {
+            let input = format!(r#"{{"other":"do-not-echo","nested":[{text}]}}"#);
+            let error = parse_setting_json(&input).unwrap_err().to_string();
+            assert!(!error.contains("do-not-echo"), "{error}");
+        }
+    }
 
     fn steps(path: &str) -> Vec<PathStep> {
         parse_path(path).unwrap_or_else(|| panic!("测试路径必须合法：{path}"))

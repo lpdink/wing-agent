@@ -225,6 +225,8 @@ func (e *emitter) raw(prefix string, value any, indent int, commented bool) {
 			mapping = append(mapping, yamlvalue.Entry{Key: key, Value: value[key]})
 		}
 		e.raw(prefix, mapping, indent, commented)
+	case optionObject:
+		e.raw(prefix, yamlvalue.Mapping(value), indent, commented)
 	case yamlvalue.Mapping:
 		if len(value) == 0 {
 			e.line(indent, prefix+" {}", commented)

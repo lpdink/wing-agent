@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -98,10 +97,8 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, err)
 		return
 	}
-	decoder := json.NewDecoder(bytes.NewReader(req.Document))
-	decoder.UseNumber()
-	var document map[string]any
-	if err := decoder.Decode(&document); err != nil || document == nil {
+	document, err := settings.DecodeEditor(req.Document)
+	if err != nil {
 		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "document must be an object"})
 		return
 	}

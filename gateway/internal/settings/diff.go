@@ -79,8 +79,14 @@ func sameYAML(left, right any, seen map[referencePair]bool) bool {
 	}
 	left, right = diskNumber(yamlvalue.Resolve(left)), diskNumber(yamlvalue.Resolve(right))
 	switch left := left.(type) {
-	case yamlvalue.Mapping:
-		return equalMappings(left, asMapping(right), seen)
+	case optionObject, yamlvalue.Mapping:
+		if _, unordered := right.(map[string]any); unordered {
+			return equalMappings(asMapping(left), asMapping(right), seen)
+		}
+		other := asMapping(right)
+		return other != nil && slices.EqualFunc(asMapping(left), other, func(a, b yamlvalue.Entry) bool {
+			return sameYAML(a.Key, b.Key, seen) && sameYAML(a.Value, b.Value, seen)
+		})
 	case map[string]any:
 		if other, ok := right.(map[string]any); ok {
 			return maps.EqualFunc(left, other, func(a, b any) bool { return sameYAML(a, b, seen) })
@@ -113,6 +119,8 @@ func sameYAML(left, right any, seen map[referencePair]bool) bool {
 
 func asMapping(value any) yamlvalue.Mapping {
 	switch value := yamlvalue.Resolve(value).(type) {
+	case optionObject:
+		return yamlvalue.Mapping(value)
 	case yamlvalue.Mapping:
 		return value
 	case map[string]any:
