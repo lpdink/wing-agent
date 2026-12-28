@@ -5,7 +5,7 @@
   "doc": "跨会话记忆（同一 WING_HOME 共享）",
   "notes": [],
   "example": null,
-  "order": 9,
+  "order": 8,
   "kind": "object",
   "required": false,
   "nullable": false,
