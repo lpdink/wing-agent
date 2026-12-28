@@ -5,15 +5,8 @@
 # 首次构建会凭空造出整套 target/；而在支持写时复制的文件系统（APFS / btrfs / XFS）上，
 # 克隆近乎免费，随后只需重编工作区自己的 crate（外部依赖的产物可直接复用）。
 #
-# 只搬 target/debug：那是构建缓存所在（deps / .fingerprint / build / incremental），
-# cargo build 与 uv sync 的 editable 构建（wing-cli 钉了 dev profile，见根 pyproject）
-# 都落在这里。release、llvm-cov-target（本地不跑插桩覆盖率）与 perf（其下是嵌套
-# git worktree）与日常构建无关，不搬。
-#
-# uv sync 不因 Rust 源码改动重建 wing-cli：刷新 .venv/bin/wing 用
-# `uv sync --reinstall-package wing-cli`，日常跑 Rust 改动用 cargo build / cargo run。
-#
-# 不克隆 .venv：venv 里的脚本写死了绝对路径，搬过去不可用。Python 环境照常 uv sync。
+# 只复制 target/debug 的构建缓存。新树的 CLI 和网关由本树 make 构建，
+# Probe 的虚拟环境包含绝对路径，按需在新树单独创建。
 #
 # 用法：
 #   scripts/dev/new-worktree.sh <name> [base-ref] [branch]
@@ -37,9 +30,6 @@ fi
 
 mkdir -p "$WT_ROOT"
 
-# 手工删过目录但没 deregister 的残留会让 `worktree add` 直接失败，先清一遍。
-git -C "$ROOT" worktree prune
-
 if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
   git -C "$ROOT" worktree add "$WT" "$BRANCH"
   echo "✅ worktree: ${WT}（复用已有分支 ${BRANCH}）"
@@ -50,7 +40,10 @@ fi
 
 seed_target() {
   local src="$TEMPLATE_TARGET/debug" dst="$WT/target/debug" err
-  mkdir -p "$WT/target"
+  if ! mkdir "$WT/target"; then
+    echo "⚠️  无法新建缓存目录，跳过克隆" >&2
+    return 0
+  fi
 
   if err=$(cp -c -R "$src" "$dst" 2>&1); then
     :
@@ -64,13 +57,14 @@ seed_target() {
     return 0
   fi
 
+  rm -f "$dst/wing" "$dst/wing.d"
   if [ -f "$TEMPLATE_TARGET/.rustc_info.json" ]; then
     cp "$TEMPLATE_TARGET/.rustc_info.json" "$WT/target/" 2>/dev/null || true
   fi
   echo "✅ 已克隆 target/debug（写时复制，物理占用≈0）"
 }
 
-if [ -d "$TEMPLATE_TARGET/debug" ]; then
+if [ -d "$TEMPLATE_TARGET/debug" ] && [ ! -L "$TEMPLATE_TARGET/debug" ]; then
   seed_target
 else
   echo "ℹ️  主仓没有 target/debug，跳过克隆（首次构建会全量重编）"
@@ -80,9 +74,9 @@ cat <<EOF
 
 下一步：
   cd "$WT"
-  uv sync              # Python 环境不能从主仓搬，需要重建
-  cargo build
+  make build
+  uv sync --project libs/wing-probe --locked  # 仅运行 Probe 或 Python 工具时需要
 
 收尾（用完就还，别囤）：
-  git -C "$ROOT" worktree remove --force "$WT"
+  git -C "$ROOT" worktree remove "$WT"
 EOF

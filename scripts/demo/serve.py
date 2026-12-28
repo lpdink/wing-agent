@@ -5,8 +5,8 @@
 调用都是真的——``Read`` / ``Grep`` / ``Edit`` / ``Bash`` 在 ``workspace/`` 的副本上
 真跑。接线（隔离 ``$WING_HOME``、网关子进程、收摊）走 `env.py`。
 
-    uv run python scripts/demo/serve.py          # 起 provider + 网关，直到 SIGINT/SIGTERM
-    # 录制：uv run python scripts/demo/record.py
+    uv run --project libs/wing-probe python scripts/demo/serve.py          # 起 provider + 网关，直到 SIGINT/SIGTERM
+    # 录制：uv run --project libs/wing-probe python scripts/demo/record.py
 
 环境变量见 `env.py`（``DEMO_ROOT`` / ``DEMO_WING_HOME`` / ``DEMO_WORKSPACE``）。
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import TypedDict
 
 import env  # 先 import env：它把 libs/wing-probe 挂上 sys.path
 from wing_probe.provider.server import FakeProvider
@@ -24,14 +25,19 @@ from wing_probe.provider.script import Script, ToolCall, Turn, Usage
 #: 状态栏里显示的那一行（``Wing · <model> · <provider> think:<effort>``）。
 MODEL = "sonnet-4.5"
 PROVIDER_NAME = "anthropic"
-THINK = "high"
 
 WS_SRC = Path(__file__).resolve().parent / "workspace"
 
+
 # ── 节奏：分片粒度（字符）与片间延迟（秒）───────────────────────
 # 目标观感 ≈ 120~150 字符/秒（"快模型"的手感），整段 ~20s。
-FAST = {"chunk": 6, "delay": 0.035}  # 思考 + 正文
-ARGS = {"chunk": 99, "delay": 0.055}  # 工具参数：靠 cut 点分帧，见 cuts()
+class Pacing(TypedDict):
+    chunk: int
+    delay: float
+
+
+FAST: Pacing = {"chunk": 6, "delay": 0.035}  # 思考 + 正文
+ARGS: Pacing = {"chunk": 99, "delay": 0.055}  # 工具参数：靠 cut 点分帧，见 cuts()
 
 # ── 剧本用到的代码片段（与 workspace/client.py 逐字对应）────────
 FETCH_OLD = '''def fetch(url: str, *, timeout: float = 5.0) -> str:
@@ -103,7 +109,7 @@ def todo(items: list[tuple[str, str]]) -> ToolCall:
         item: dict[str, object] = {"content": content, "status": status}
         if status == "in_progress":
             item["activeForm"] = content.replace("Add ", "Adding ").replace(
-                "Run ", "Running"
+                "Run ", "Running "
             )
         payload.append(item)
     return call("TodoWrite", {"todos": payload}, every=90)
@@ -254,6 +260,8 @@ def verify_script() -> None:
 
 
 async def main() -> int:
+    env.require_build()
+    env.gateway_bin()
     env.copy_workspace(WS_SRC)
     env.clean_sessions()
     verify_script()
@@ -274,6 +282,7 @@ async def main() -> int:
         ),
     )
     await gateway.start()
+    assert gateway.proc is not None
     env.say(f"[demo] config → {gateway.config_path}")
     env.say(
         f"[demo] gateway → http://127.0.0.1:{gateway.port} (pid {gateway.proc.pid})"

@@ -25,13 +25,16 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
-from wing.config.models import ProviderConfig
+from wing_probe import Driver, Probe, Turn
+from wing_probe.driver.ws import Delivery, GatewayWS
 from wing_probe.history.invariants import DELTA_EVENT_TYPES
 from wing_probe.provider.request_log import RequestLog
 from wing_probe.provider.sse import FRAME_KINDS
@@ -56,7 +59,7 @@ E2E_SESSIONS = 2
 #: e2e 用的池上限（不为限制任何东西，只为证明旗标真的落进了生成配置）。
 E2E_POOL_CAP = 7
 
-LadderRunner = Callable[..., Awaitable[dict[str, Any]]]
+LadderRunner = Callable[..., Coroutine[Any, Any, dict[str, Any]]]
 
 
 class SelftestFailure(AssertionError):
@@ -418,22 +421,6 @@ def _sample_payload(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-def _assemble_cfg(**overrides: Any) -> RunConfig:
-    base: dict[str, Any] = {
-        "scenario": "pure_stream",
-        "levels": (1,),
-        "rate": 50.0,
-        "dwell": 5.0,
-        "warmup": 0.0,
-        "shards": 1,
-        "subscribers": "per-shard",
-        "history_tokens": 0,
-        "out": Path("/tmp/capacity-selftest-assemble"),
-    }
-    base.update(overrides)
-    return RunConfig(**base)
-
-
 def check_assemble() -> None:
     """投递能力、配对结果和档位说明落到 ``run.json`` 的接线。"""
     _check(
@@ -473,12 +460,9 @@ def check_assemble() -> None:
         )
     )
     provider.requests = requests
-    cfg = _assemble_cfg()
     notes: list[str] = []
     record = orchestrator._assemble(
         level_skeleton(1),
-        cfg=cfg,
-        sessions=1,
         provider=provider,
         sampling=_sampling(),
         payloads=[_sample_payload()],
@@ -536,8 +520,6 @@ def check_assemble() -> None:
         unavailable_notes: list[str] = []
         record = orchestrator._assemble(
             level_skeleton(1),
-            cfg=cfg,
-            sessions=1,
             provider=unavailable,
             sampling=_sampling(),
             payloads=[_sample_payload()],
@@ -553,8 +535,6 @@ def check_assemble() -> None:
     no_turn_notes: list[str] = []
     record = orchestrator._assemble(
         level_skeleton(1),
-        cfg=cfg,
-        sessions=1,
         provider=empty,
         sampling=_sampling(),
         payloads=[_sample_payload(turns=[], delta_frames={}, chars=0)],
@@ -587,8 +567,6 @@ def check_assemble() -> None:
     )
     in_flight = orchestrator._assemble(
         level_skeleton(1),
-        cfg=cfg,
-        sessions=1,
         provider=provider,
         sampling=_sampling(),
         payloads=[in_flight_payload],
@@ -612,8 +590,6 @@ def check_assemble() -> None:
     mismatched: list[str] = []
     orchestrator._assemble(
         level_skeleton(1),
-        cfg=cfg,
-        sessions=1,
         provider=provider,
         sampling=_sampling(),
         payloads=[_sample_payload(cpu_span_s=2.0)],
@@ -631,8 +607,6 @@ def check_assemble() -> None:
     )
     extra = orchestrator._assemble(
         level_skeleton(1),
-        cfg=cfg,
-        sessions=1,
         provider=short,
         sampling=_sampling(),
         payloads=[_sample_payload()],
@@ -650,8 +624,6 @@ def check_assemble() -> None:
     # 一个都配不上（prompt 不在请求留档里）→ 延迟是 null、count 是真实的 0。
     nothing = orchestrator._assemble(
         level_skeleton(1),
-        cfg=cfg,
-        sessions=1,
         provider=provider,
         sampling=_sampling(),
         payloads=[
@@ -700,8 +672,6 @@ def check_assemble() -> None:
     )
     hydrated = orchestrator._assemble(
         level_skeleton(1),
-        cfg=_assemble_cfg(scenario="hydration"),
-        sessions=1,
         provider=provider,
         sampling=_sampling(),
         payloads=[hydrated_payload],
@@ -738,7 +708,7 @@ def check_shard_events() -> None:
         out=Path("/tmp/capacity-selftest-shard.json"),
     )
     shard = driver_shard.Shard(config, shape)
-    connection = SimpleNamespace(closed=False, client_id="c0", frames_received=0)
+    connection = GatewayWS(Mock(), client_id="c0")
     shard.states["s0"] = driver_shard._SessionState(session_id="s0", ws=connection)
     shard.open_window(100.0, 110.0)
     shard.start_cpu_accounting()
@@ -748,11 +718,15 @@ def check_shard_events() -> None:
     state.prompt = "load:s0:0"
     state.sent_at = 101.0
 
-    shard._on_event("s0", "text", {"content": "xyz"}, SimpleNamespace(at=101.5))
-    shard._on_event("s0", "reasoning", {"content": "y"}, SimpleNamespace(at=101.6))
-    shard._on_event("s0", "turn_result", {"is_error": True}, SimpleNamespace(at=103.0))
-    shard._on_event("s0", "error", {"message": "boom"}, SimpleNamespace(at=103.0))
-    shard._on_event("s0", "turn_result", {"is_error": True}, SimpleNamespace(at=103.0))
+    shard._on_event("s0", "text", {"content": "xyz"}, Delivery(text="", at=101.5))
+    shard._on_event("s0", "reasoning", {"content": "y"}, Delivery(text="", at=101.6))
+    shard._on_event(
+        "s0", "turn_result", {"is_error": True}, Delivery(text="", at=103.0)
+    )
+    shard._on_event("s0", "error", {"message": "boom"}, Delivery(text="", at=103.0))
+    shard._on_event(
+        "s0", "turn_result", {"is_error": True}, Delivery(text="", at=103.0)
+    )
     _check(shard.errors == 1, f"one failed turn must count once, got {shard.errors}")
     _check(len(shard.turns) == 1, f"one turn sample expected, got {len(shard.turns)}")
     _check(
@@ -773,7 +747,9 @@ def check_shard_events() -> None:
     )
     # 窗口外的事件既不计错误也不排队。
     state.sent_at = 111.0
-    shard._on_event("s0", "turn_result", {"is_error": True}, SimpleNamespace(at=112.0))
+    shard._on_event(
+        "s0", "turn_result", {"is_error": True}, Delivery(text="", at=112.0)
+    )
     _check(shard.errors == 1, "errors must be window-gated")
     _check(
         shard._pending.qsize() == 1, "a turn ending after the window must not requeue"
@@ -828,7 +804,7 @@ def check_shard_events() -> None:
     )
     state = hydrate.states["s0"]
     state.hydrate_sent_at = 200.1
-    hydrate._on_event("s0", "sync_session", {}, SimpleNamespace(at=200.9))
+    hydrate._on_event("s0", "sync_session", {}, Delivery(text="", at=200.9))
     _check(
         state.hydrated_at == 200.9 and hydrate.sync_sessions == 1,
         f"sync_session must close the hydration interval: {state.hydrated_at}",
@@ -840,8 +816,8 @@ def check_shard_events() -> None:
     hydrate._pending.get_nowait()  # 轮次泵取走它并发出（这里直接模拟已发出）
     state.prompt = "load:s0:0"
     state.sent_at = 201.0
-    hydrate._on_event("s0", "text", {"content": "x"}, SimpleNamespace(at=201.2))
-    hydrate._on_event("s0", "turn_result", {}, SimpleNamespace(at=201.3))
+    hydrate._on_event("s0", "text", {"content": "x"}, Delivery(text="", at=201.2))
+    hydrate._on_event("s0", "turn_result", {}, Delivery(text="", at=201.3))
     _check(
         len(hydrate.turns) == 1 and hydrate.turns[0].hydrated_at == 200.9,
         f"the hydration interval must ride along with the turn sample: {hydrate.turns}",
@@ -1025,15 +1001,17 @@ def check_cli() -> None:
         }
     )
     line = next(
-        text for text in command.splitlines() if text.startswith("uv run python")
+        text
+        for text in command.splitlines()
+        if text.startswith("uv run --project libs/wing-probe python")
     )
     _check(
-        line.split()[4:] == _reproduce_argv(cfg),
+        line.split()[6:] == _reproduce_argv(cfg),
         f"the reproduce command must round-trip the args: {line}",
     )
     # ``--out`` 是现场参数（不进 meta.args），所以比的是**测量参数**的往返。
     _check(
-        cli.measurement_args(cli.build_config(cli.parse_args(line.split()[4:])))
+        cli.measurement_args(cli.build_config(cli.parse_args(line.split()[6:])))
         == cli.measurement_args(cfg),
         "the reproduce command must re-build the same measurement args",
     )
@@ -1095,7 +1073,7 @@ def check_shapes() -> None:
             set(plan.session_models) <= declared,
             f"{name}: session models must be declared ({plan.session_models})",
         )
-        _check(plan.tools, f"{name}: a shape must declare its tool set")
+        _check(bool(plan.tools), f"{name}: a shape must declare its tool set")
         prompt_text = shapes.prompt_text_of(shape)
         first = prompt_text("sess-a", 0)
         _check(first != prompt_text("sess-a", 1), f"{name}: prompt varies by turn")
@@ -1221,9 +1199,10 @@ def check_shapes() -> None:
 
     # 历史预置：只有声明了 --history-tokens 的形态接得住它，且剧本是循环的（会话数决定轮数）。
     seeded = shapes.build_plan(_shape_args("hydration", history_tokens=2000))
+    if seeded.seed is None:
+        raise SelftestFailure("hydration must seed the requested history")
     _check(
-        seeded.seed is not None
-        and seeded.seed.chars_per_session >= 2000 * shapes.HISTORY_CHARS_PER_TOKEN,
+        seeded.seed.chars_per_session >= 2000 * shapes.HISTORY_CHARS_PER_TOKEN,
         f"seed: chars must cover the requested tokens: {seeded.seed}",
     )
     _check(
@@ -1233,7 +1212,9 @@ def check_shapes() -> None:
     first_turn = seeded.seed.script.consume()[0]
     second_turn = seeded.seed.script.consume()[0]
     _check(
-        first_turn is second_turn and first_turn.chunk <= shapes.SEED_FRAME_CHARS,
+        first_turn is second_turn
+        and first_turn.chunk is not None
+        and first_turn.chunk <= shapes.SEED_FRAME_CHARS,
         "seed: the seed script must cycle (session count, not script length, bounds it)",
     )
     try:
@@ -1355,13 +1336,6 @@ def check_verdict() -> None:
         isinstance(cap, int) and cap > 0,
         f"the default pool cap must be a positive int: {cap!r}",
     )
-    declared_cap = ProviderConfig.model_fields["max_connections"].default
-    _check(
-        cap == declared_cap,
-        f"the declared default pool cap must match ProviderConfig.max_connections: "
-        f"{cap} != {declared_cap}",
-    )
-
     # 干净阶梯：基线最小 N，无命中。
     clean = verdict.evaluate_run(_run(_level(1), _level(10)))
     _check(
@@ -1438,7 +1412,8 @@ def check_verdict() -> None:
     over = verdict.evaluate_run(_run(_level(1), _level(10, delivery_p99=60.0)))
     _check(over[1].verdict == "degraded", f"60 ms must degrade: {over[1].reasons}")
     _check(
-        over[1].reasons and verdict.CRITERIA["degraded.delivery"] in over[1].reasons[0],
+        bool(over[1].reasons)
+        and verdict.CRITERIA["degraded.delivery"] in over[1].reasons[0],
         f"reasons must quote the frozen criterion: {over[1].reasons}",
     )
     # 基线本身不与自己比。
@@ -1700,10 +1675,12 @@ def check_report_verdicts() -> None:
     narrowed["meta"]["args_replayable"] = ["levels"]
     command = report.render(narrowed)
     line = next(
-        text for text in command.splitlines() if text.startswith("uv run python")
+        text
+        for text in command.splitlines()
+        if text.startswith("uv run --project libs/wing-probe python")
     )
     _check(
-        line.split()[4:] == ["--scenario", "mixed", "--levels", "1,10"],
+        line.split()[6:] == ["--scenario", "mixed", "--levels", "1,10"],
         f"only the declared keys may be replayed: {line}",
     )
     # 没有声明字段（手写 / 旧版产物）时退回旧口径：计时校准值仍不许当旗标。
@@ -1713,7 +1690,7 @@ def check_report_verdicts() -> None:
     legacy = next(
         text
         for text in report.render(undeclared).splitlines()
-        if text.startswith("uv run python")
+        if text.startswith("uv run --project libs/wing-probe python")
     )
     _check(
         "--frame-delay-ms" not in legacy
@@ -1885,7 +1862,8 @@ def check_report() -> None:
             f"every criterion must be rendered from verdict.CRITERIA: {criterion}",
         )
     _check(
-        "uv run python scripts/capacity/run.py --scenario hydration" in text,
+        "uv run --project libs/wing-probe python scripts/capacity/run.py --scenario hydration"
+        in text,
         "the reproduce command must round-trip the args",
     )
     _check(
@@ -1989,11 +1967,9 @@ class E2ECase:
 
 
 E2E_CASES: tuple[E2ECase, ...] = (
-    # 这一档同时验证 `--provider-max-connections` 真的落进生成配置（见
-    # `check_e2e_case`）：`ProviderConfig` 是 `extra="ignore"`，键名写错会静默消失。
+    # 带显式连接池上限运行，落盘与网关读回另由 check_pool_passthrough 验证。
     E2ECase("pure_stream", "pure_stream", {"provider_max_connections": E2E_POOL_CAP}),
-    # 有节奏的轮次（``--cycle-s`` 是本工具推荐的用法）：不 pacing 时两个会话就能把一个
-    # 核烧到 0.9（每轮固定成本 ~9 ms CPU × 100 轮/s），那一档本来就会被判成 capped。
+    # 使用有节奏的轮次，避免自测变为无间隔的满负载压测。
     E2ECase("tool_cycle", "tool_cycle", {"rate": 10.0, "cycle_s": 0.2}),
     # 带子进程的变体：yolo 失效会让 Bash 落到「等人确认」上，轮次从此永不收口。
     E2ECase(
@@ -2062,11 +2038,11 @@ def check_shard_recovery() -> None:
         out = Path(tmp) / "shard-0.samples.json"
         handle = orchestrator._ShardHandle(
             index=0,
-            process=SimpleNamespace(returncode=None),
+            process=Mock(spec=asyncio.subprocess.Process, returncode=None),
             config_path=Path(tmp) / "shard-0.json",
             out_path=out,
             log_path=Path(tmp) / "shard-0.log",
-            log_handle=None,
+            log_handle=BytesIO(),
         )
 
         async def recover() -> dict[str, Any]:
@@ -2110,12 +2086,32 @@ def check_shard_recovery() -> None:
             orchestrator.SHARD_DRAIN_TIMEOUT = deadline
 
 
-def check_pool_passthrough() -> None:
-    """``--provider-max-connections`` 必须落进**网关读到的配置**，不传时逐字不写。
+def check_history_estimate() -> None:
+    """相同提示和消息数，比较两种历史正文长度，消掉消息封装的固定开销。"""
 
-    ``ProviderConfig`` 是 ``extra="ignore"``：键名写错不会报错，只会静默用上默认池——
-    那样整条阶梯又会测出「100 个会话满速 + 其余排队」的假曲线。所以这条检查读真配置。
-    """
+    async def measure(root: Path) -> None:
+        model = shapes.SEED_MODEL
+        probe = await Probe.start(
+            root, gateway_bin=orchestrator.gateway_bin(), model=model
+        )
+        try:
+            extra = int(300 * shapes.HISTORY_CHARS_PER_TOKEN)
+            probe.register(model, Turn.of(text="y"), Turn.of(text="y" * (1 + extra)))
+            totals = []
+            for _ in range(2):
+                session = await probe.session(model=model)
+                await session.chat("seed")
+                totals.append((await session.info())["context_stats"]["total_tokens"])
+            _check(totals[1] - totals[0] == 300, f"Go history estimate drift: {totals}")
+        finally:
+            await probe.stop()
+
+    with tempfile.TemporaryDirectory(prefix="capacity-selftest-history-") as tmp:
+        asyncio.run(measure(Path(tmp)))
+
+
+def check_pool_passthrough() -> None:
+    """核对生成的配置、运行中网关的稀疏文档和配置声明。"""
     with tempfile.TemporaryDirectory(prefix="capacity-selftest-pool-") as tmp:
         root = Path(tmp)
 
@@ -2126,6 +2122,25 @@ def check_pool_passthrough() -> None:
             async def run() -> str:
                 env = await orchestrator._start_env(cfg, root / "env", plan)
                 try:
+                    driver = Driver(env)
+                    try:
+                        schema = await driver.http.request(
+                            "GET", "/api/settings/schema"
+                        )
+                        document = await driver.http.request("GET", "/api/settings/get")
+                    finally:
+                        await driver.close()
+                    cap = verdict.declared_pool_cap(schema)
+                    _check(
+                        cap == verdict.DEFAULT_POOL_CAP,
+                        f"running gateway default {cap} differs from {verdict.DEFAULT_POOL_CAP}",
+                    )
+                    provider = document["values"]["providers"][0]
+                    _check(
+                        provider.get("max_connections", cap)
+                        == (cfg.provider_max_connections or cap),
+                        "gateway read a different max_connections",
+                    )
                     return env.config_path.read_text(encoding="utf-8")
                 finally:
                     await env.stop()
@@ -2252,7 +2267,9 @@ def _assert_shape_metrics(scenario: str, level: Mapping[str, Any]) -> None:
         )
         _check(
             any(
-                "no turn completed inside the window" in note for note in level["notes"]
+                "no turn completed inside the window" in note
+                and "streaming shape" in note
+                for note in level["notes"]
             ),
             f"the single-turn shape must explain the null turn metric: {level['notes']}",
         )
@@ -2435,17 +2452,10 @@ def check_failure_shape(
     run_ladder: LadderRunner, out: Path, good: Mapping[str, Any]
 ) -> None:
     """失败档的键集必须与成功档完全相同（缺数据是 ``null``，不是缺键）。"""
-    previous = os.environ.get("WING_GATEWAY_BIN")
-    os.environ["WING_GATEWAY_BIN"] = str(out / "no-such-gateway")
-    try:
+    with patch.object(orchestrator, "GATEWAY_BIN", out / "no-such-gateway"):
         payload = asyncio.run(
             run_ladder(_e2e_config("pure_stream", out), selftest_run=True)
         )
-    finally:
-        if previous is None:
-            os.environ.pop("WING_GATEWAY_BIN", None)
-        else:
-            os.environ["WING_GATEWAY_BIN"] = previous
     _check(payload["meta"]["failures"], "a level that cannot start must be reported")
     bad = payload["levels"][0]
     _check(bad.get("error"), f"failed level must carry an error: {bad.get('error')}")
@@ -2499,6 +2509,7 @@ def checks() -> list[tuple[str, Callable[[], None]]]:
         ("verdict.criteria", check_verdict),
         ("verdict.polluted", check_polluted),
         ("report.verdicts", check_report_verdicts),
+        ("history.estimate", check_history_estimate),
         ("pool.passthrough", check_pool_passthrough),
         ("shard.recovery", check_shard_recovery),
         ("report.render", check_report),
