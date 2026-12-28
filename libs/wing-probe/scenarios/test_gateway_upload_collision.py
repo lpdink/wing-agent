@@ -29,7 +29,7 @@ async def test_suffix_overflow_preserves_the_original_across_sessions(
         await upload(first.session_id, b"second")
     assert collision.value.status == 400
     detail = collision.value.call.response["detail"]
-    assert repr(name) in detail and repr(f"{stem}-2.txt") in detail and "128" in detail
+    assert f'"{name}"' in detail and f'"{stem}-2.txt"' in detail and "128" in detail
     assert (
         probe.env.session_dir(first.session_id) / "files" / name
     ).read_bytes() == b"first"

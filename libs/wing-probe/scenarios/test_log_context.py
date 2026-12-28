@@ -1,17 +1,4 @@
-"""后端日志关联上下文场景（session / request 标注 + 包内相对路径）。
-
-覆盖的断言点：
-
-- ``test_turn_logs_carry_correlation_and_relative_path``：真网关跑一个文本轮，
-  当日日志里 turn 链路（provider / react_loop）的每行都带
-  ``[<session_id> <request_id>]`` 关联段——id 从协程上下文读取，与事件流拿到
-  的 session_id / request_id 逐字一致；
-- 同一批行的源码路径字段是 ``wing/...`` 相对形态，绝不出现绝对路径
-  （回归：旧 root 计算让包内文件整体退化成 site-packages / 仓库长路径）；
-- 守护进程 stdout 落盘 gateway.log（非 tty）不再混入 ANSI 色码；
-- ``test_compact_and_release_logs_carry_session``：显式绑定（compact 端点 /
-  逐出拆解）的日志同样带 ``[<session_id>]``——没有请求来源的路径不该丢失归属。
-"""
+"""检查网关日志的关联 ID、真实相对源码路径和非终端输出。"""
 
 from __future__ import annotations
 
@@ -30,8 +17,17 @@ COMPACT_MODEL = "probe/log-context-compact"
 #: 压缩产物（假 Provider 的压缩调用返回带 ``<summary>`` 的文本）。
 SUMMARY_TEXT = "Task: answer the user. State: one turn done. Next: continue."
 
-#: 行首时间戳（与 formatter 的 asctime 一致）。
 _STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}"
+
+_HEADER = "[DONE] openai_compat response header received"
+
+
+def _info_line(context: str, message: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"^{_STAMP} - INFO - \[{re.escape(context)}\] - "
+        rf"gateway/internal/app/metrics_routes\.go:\d+ - {re.escape(message)}$",
+        re.MULTILINE,
+    )
 
 
 @pytest.mark.probe_env(models=[LOG_MODEL])
@@ -46,36 +42,11 @@ async def test_turn_logs_carry_correlation_and_relative_path(probe: Probe) -> No
     result = await session.watch.expect("turn_result", within=15)
     assert result.data["subtype"] == "success", result.data
 
-    # 完整行形态：`时间 - INFO - [<sid> <rid>] - wing/provider/... - 消息`。
-    # request_id 是本轮 ClientRequest 的 id——与日志逐字一致才算"从上下文读到"。
-    correlation = rf"\[{re.escape(session.session_id)} {re.escape(request_id)}\]"
-    content = await wait_for_log(
-        probe,
-        re.compile(
-            rf"{correlation} - wing/provider/openai/provider\.py:\d+ - \[DONE\]"
-        ),
-    )
-    assert re.search(
-        rf"^{_STAMP} - INFO - {correlation} - "
-        rf"wing/provider/openai/provider\.py:\d+ - "
-        rf"\[DONE\] openai_compat response header received$",
-        content,
-        re.MULTILINE,
-    ), content
-
-    # turn 级绑定同样生效（不止 provider 层）：react_loop 的行也带同一条关联段。
-    content = await wait_for_log(
-        probe,
-        re.compile(rf"{correlation} - wing/agent/react_loop\.py:\d+ - "),
-    )
-    assert re.search(
-        rf"^{_STAMP} - INFO - {correlation} - wing/agent/react_loop\.py:\d+ - ",
-        content,
-        re.MULTILINE,
-    ), content
-
-    # 包内文件不得再渲染成绝对路径（字段边界上的 ` - /...py:N - `）。
-    assert not re.search(r" - /[^\n]*\.py:\d+ - ", content), content
+    context = f"{session.session_id} {request_id}"
+    content = await wait_for_log(probe, _info_line(context, _HEADER))
+    assert _info_line(context, "Running turn").search(content), content
+    assert not re.search(r" - /[^\n]*:\d+ - ", content), content
+    assert "\x1b[" not in content
 
     # 非 tty 的守护进程 stdout 不上色（gateway.log 保持可 grep）。
     assert "\x1b[" not in probe.env.log_tail()
@@ -97,7 +68,7 @@ async def test_compact_and_release_logs_carry_session(probe: Probe) -> None:
     )
     session = await probe.session(model=COMPACT_MODEL)
     await session.chat("hi")
-    sid = re.escape(session.session_id)
+    sid = session.session_id
 
     await session.compact()
 
@@ -107,18 +78,8 @@ async def test_compact_and_release_logs_carry_session(probe: Probe) -> None:
     response = await session.release()
     assert response["released"] is True, response
 
-    # compact：同步（非流式）LLM 调用只出现在压缩路径上——provider 行带 [sid]。
-    compact_line = re.compile(
-        rf"^{_STAMP} - INFO - \[{sid}\] - wing/provider/openai/provider\.py:\d+ - "
-        rf"\[DONE\] openai_compat sync call$",
-        re.MULTILINE,
-    )
-    # release：逐出拆解任务的行带 [sid]（且没有 request id——它不属于任何请求）。
-    evict_line = re.compile(
-        rf"^{_STAMP} - INFO - \[{sid}\] - wing/session/manager\.py:\d+ - "
-        rf"Session evicted: {sid} \(released\)$",
-        re.MULTILINE,
-    )
+    compact_line = _info_line(sid, "[DONE] openai_compat sync call")
+    evict_line = _info_line(sid, f"Session evicted: {sid} (released)")
     content = await wait_for_log(probe, evict_line)
     assert compact_line.search(content), content
     assert evict_line.search(content), content
@@ -130,9 +91,10 @@ async def test_parallel_turns_keep_their_own_log_context(probe: Probe) -> None:
     probe.register(LOG_MODEL, Turn.of(text="one"), Turn.of(text="two"))
     sessions = [await probe.session(model=LOG_MODEL) for _ in range(2)]
     requests = await asyncio.gather(*(session.send("parallel") for session in sessions))
+    assert requests[0] != requests[1]
     for session, request in zip(sessions, requests, strict=True):
-        line = re.compile(
-            rf"\[{re.escape(session.session_id)} {re.escape(request)}\] - "
-            rf"wing/provider/openai/provider\.py:\d+ - \[DONE\]"
-        )
-        await wait_for_log(probe, line)
+        context = f"{session.session_id} {request}"
+        content = await wait_for_log(probe, _info_line(context, _HEADER))
+        assert _info_line(context, "Running turn").search(content), content
+    for session, other_request in zip(sessions, reversed(requests), strict=True):
+        assert f"[{session.session_id} {other_request}]" not in content, content

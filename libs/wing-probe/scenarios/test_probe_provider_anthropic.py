@@ -279,7 +279,9 @@ async def test_session_thinking_override_switches_body_and_header(probe: Probe) 
         "type": "enabled",
         "budget_tokens": 2048,
     }
-    assert probe.request(OVERRIDE_MODEL, 0).headers["anthropic-beta"] == BETA_HEADER
+    headers = probe.request(OVERRIDE_MODEL, 0).headers
+    assert headers["anthropic-beta"] == BETA_HEADER
+    assert headers["user-agent"] == "wing-gateway"
     assert (await session.info())["thinking"] is True
 
     # ② 会话级关闭：body 只留 type=disabled（budget 被剥离），beta 头消失。

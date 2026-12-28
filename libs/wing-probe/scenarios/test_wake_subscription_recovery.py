@@ -160,7 +160,7 @@ async def test_restart_failed_ask_target_does_not_break_recursive_done(
     rows = await _settled(
         probe, {lost: ("failed", 0), live: ("active", 1), upstream: ("active", 0)}
     )
-    assert "LookupError" in rows[lost]["last_error"]
+    assert rows[lost]["last_error"] == f'target session "{ghost.session_id}" not found'
     assert (await http.cancel_wake(lost))["canceled"] is False
 
     await child.answer(ask, "yes")
