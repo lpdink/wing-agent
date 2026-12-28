@@ -81,7 +81,7 @@ impl<'de> Deserialize<'de> for ChunkTag {
     }
 }
 
-/// 分片信封（字段与语义见 `libs/core/wing/gateway/frames.py`）。
+/// 分片信封（字段与语义见 `gateway/internal/httpapi/frames.go`）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChunkEnvelope {
     #[serde(rename = "type")]
@@ -192,8 +192,8 @@ impl Reassembler {
         }
 
         // 分片信封靠一处廉价前缀判定进入信封解码：`WingEvent` 是内部标签枚举，解析一帧 8 MiB 分片要先缓冲
-        // 整棵 `Content` 树再丢掉。信封 head 由网关唯一决定（`frames.py::_head`：`type` 是第一个键、值恒为
-        // `_chunk`），普通事件不可能以该前缀开头；未命中时逻辑不变，非规范顺序写出的信封照旧能重组。
+        // 整棵 `Content` 树再丢掉。网关编码 `chunk` 时第一个键固定为 `type`，值恒为
+        // `_chunk`。普通事件不会命中此前缀，键顺序不同的信封仍可通过下方的 Unknown 分支重组。
         if text.starts_with(CHUNK_PREFIX)
             && let Some(env) = ChunkEnvelope::parse(text)
         {

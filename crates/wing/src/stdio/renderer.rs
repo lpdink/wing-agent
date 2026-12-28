@@ -216,8 +216,8 @@ impl StdioRenderer {
 
     /// 新一轮开始：清掉上一轮的相位账本。
     ///
-    /// **轮边界由后端事件给出**（`turn_started`，`ReActLoop.run_turn` 每轮必发、
-    /// 先于该轮任何内容帧），不由驱动侧的「转发了消息」推断——排队成轮的那一轮
+    /// **轮边界由后端事件给出**（网关发出的 `turn_started`
+    /// 先于该轮模型输出），不由驱动侧的「转发了消息」推断——排队成轮的那一轮
     /// 没有对应的转发动作，而 steer 中途重置又会把当前轮的账本清坏
     /// （`aborted_tools` 判据依赖它）。
     ///
@@ -697,13 +697,9 @@ impl StdioRenderer {
 
     /// 轮末信号（`done`）：本轮**没有**终态帧时补一条失败终态帧。
     ///
-    /// `done` 覆盖 `run_turn` 的**全部**收口路径——成功 / max_turns / 异常三路都在
-    /// `turn_result` 之后发它，而 `agent/core.py::_run` 的兜底 except 只发
-    /// `error` + `done`、**不发 `turn_result`**。唯一的例外是被打断的轮次：取消从
-    /// `except Exception` 之外逃出 `run_turn`，既没有 `turn_result` 也没有 `done`
-    /// （那条路径由 [`Self::handle_interrupted`] 的合成帧收口）。消费方等的是每轮
-    /// 一条 result，所以缺帧的轮要补上（只让进程退出而不补帧，等于把同一个缺口挪到
-    /// 消费方那边）。
+    /// 网关在 `gateway/internal/session/terminal_result.go` 中先发送 `turn_result`，
+    /// 最后发送 `done`，中间可能还有 `error`。若只收到 `error` 和 `done`，也要为
+    /// 等待每轮 result 的消费方补一帧。中断路径由 [`Self::handle_interrupted`] 单独处理。
     ///
     /// 两条出口：
     /// - 本轮已有终态帧 → **返回 `false`**：这条 `done` 只是把这一轮关掉，
@@ -776,7 +772,7 @@ mod tests {
 
     #[test]
     fn live_kinds_are_gateway_event_names() {
-        // The Python wire-contract tests tie these generated frames to the gateway registry.
+        // TestWSWireFixtures checks the generated frames against the Go gateway registry.
         let frames: Vec<serde_json::Value> = include_str!("../../tests/fixtures/wire_events.jsonl")
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())

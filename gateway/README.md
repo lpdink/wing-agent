@@ -43,7 +43,11 @@ make install PREFIX="$HOME/.local"
 
 ### 设置和授权
 
-配置声明见 [declarations.json](internal/settings/declarations.json)。保留未知键、密钥遮蔽和模型 ID 引用。修改后在 TUI 执行 `/reload`，按结果区分热生效、下次会话和需重启的设置。`hooks` 与 `safe_command_patterns` 作为旧 YAML 额外键保留，非空时在启动日志、重载和保存回执中提示失效。涉及 `extra_body` 的高精度数字时，直接编辑 `core/config.yaml` 再运行 `wing reload`，避免中间客户端对数字舍入。不要把警告里的键名当成可编辑项。网关不导入 Hook，不执行输入改写、脱敏、工具参数或结果过滤。依赖这些行为的流程须先在外部脚本或 [SDK](../libs/wing-sdk/README.md) 客户端实现相应检查。
+配置声明见 [declarations.json](internal/settings/declarations.json)。保留未知键、密钥遮蔽和模型 ID 引用。修改后在 TUI 执行 `/reload`，按结果区分热生效、下次会话和需重启的设置。`hooks` 与 `safe_command_patterns` 作为旧 YAML 额外键保留，非空时在启动日志、重载和保存回执中提示失效。不要把警告里的键名当成可编辑项。网关不导入 Hook，不执行输入改写、脱敏、工具参数或结果过滤。依赖这些行为的流程须先在外部脚本或 [SDK](../libs/wing-sdk/README.md) 客户端实现相应检查。
+
+Rust 设置客户端校验整份文档。若 `extra_body` 等字段包含无法无损回写的数字，或对象含 `$serde_json::private::Number`、`$serde_json::private::RawValue` 保留键，`wing config get`、`wing config list`、写命令、TUI `/settings` 和首次设置向导都可能拒绝加载，连无关字段也受影响。`--force` 只跳过指纹检查。网关已明确标为无效的布尔字段可单独进入修复流程，提交前必须修正或移除它，其他精度问题仍会阻止加载。
+
+编辑保护不会中断配置有效的网关服务。`wing config path` 显示本地路径，`wing config doctor` 可查网关配置状态。直接编辑 `$WING_HOME/core/config.yaml` 后运行 `wing reload`，根据回执确认生效范围。若已进入 setup 模式，重载端点不可用，修好 YAML 后重启网关。
 
 内置 Bash 在有效 YOLO 下直接执行，否则每个非空命令（含纯空白）逐次确认，不按 shell 子句或正则免问。拒绝、取消或无回答都不执行。`y` 只批准本次，`yolo` 同时开启会话内免问。默认 `yolo: false`，`agents[].yolo` 为 null 时继承。`wing run` 与 `wing -p` 新建时强制开启，`wing run -r` 保留原会话策略，`wing resume` 只加载会话。远程工具的权限由宿主控制。
 
@@ -126,6 +130,14 @@ uv run --project libs/wing-probe --locked python scripts/perf/ab.py \
 ## 发布与恢复
 
 [发布工作流](../.github/workflows/publish.yml) 只在正式版本标签 push 时发布到 PyPI 并从同批产物创建 GitHub Release。手动 `workflow_dispatch` 即便选标签也只发 TestPyPI，**仍会上传**。正式标签如 `v0.11.0` 必须指向已合入 `develop` 的发布提交。工作流核对事件、tag 解引用、HEAD、推送 SHA 一致，且提交是 `origin/develop` 的祖先或其自身。不要给未合入的开发线打发布标签。
+
+### PR 非发布验证
+
+只有目标为 `develop` 的同仓 `pull_request` 改动指定打包路径，才运行 Linux x86-64 和 macOS arm64 原生矩阵。范围见工作流的 `paths`，包括发布流程、CLI 打包配置、构建和版本脚本、wheel 校验及相关测试。触发后再用本地 Git 核对变更。GitHub 的路径筛选只看前 300 个变更文件，大 PR 可能漏触发，请核对实际运行记录。
+
+两端固定同一 PR head 和预演版本 `0.11.0`，分别原生构建并做冒烟测试，覆盖双命令新装、从正式 0.10.0 包实际升级和网关生命周期。聚合步骤按同一提交、版本和两份 SHA-256 清单核对五个唯一 wheel，缺包或提交不符即失败。PR 路径只读，不向构建脚本提供发布凭据，不进入 PyPI、TestPyPI 或 GitHub Release 发布步骤。实际结果以对应 PR 的 Actions 记录为准。
+
+### 正式发布与手动预演
 
 版本用规范的三段数字，可附 `aN`、`bN`、`rcN` 或 `.devN`，手动输入去掉 `v`。拒绝前导零和正式 `0.0.0`。构建在临时检出用 [sync_version.py](../scripts/sync_version.py) 注入 Cargo 版本并复制许可证，例如 `0.11.0rc1` 对应 `0.11.0-rc.1`。开发树无需改版。
 

@@ -136,7 +136,7 @@ enum Outbound {
     /// 投递一条用户消息：`session/prompt` 的拍平文本，或 Ask 的应答。
     ///
     /// 两条路径共用同一条 WS 出站通道（`tool_call_id` 非空 = 定向 resolve 某个
-    /// feedback waiter；见 `wing.gateway.routes.ws`）。
+    /// feedback waiter，见 `gateway/internal/httpapi/ws.go` 和 `gateway/internal/session/ask.go`）。
     Message {
         request_id: String,
         session_id: String,

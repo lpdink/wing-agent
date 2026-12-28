@@ -244,7 +244,7 @@ async fn an_empty_home_falls_back_to_the_environment_home() {
 
 #[tokio::test]
 async fn a_tilde_home_expands_to_the_environment_home() {
-    // The backend expands a leading `~` (`Path.expanduser()`); a literal reading
+    // The gateway expands a leading `~` via `resourcepath.ExpandUser`. A literal reading
     // would put the frontend in a directory *named* `~` inside the cwd.
     let home = ScratchHome::new("tilde", b"");
     let cwd = home.join("cwd");

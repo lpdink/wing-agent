@@ -1,10 +1,7 @@
-//! WingEvent protocol types — Rust mirror of wing Python event definitions.
+//! Rust types for the Go gateway's WebSocket protocol.
 //!
-//! Every event type from `wing/event/` is represented here with serde
-//! derive for JSON (de)serialization. The `type` field acts as the
-//! discriminator via `#[serde(tag = "type")]`.
-//!
-//! Session-history records (the Message projection from `wing/session/session.py`)
+//! `WingEvent` uses `type` as the JSON discriminator. The gateway projects
+//! session history separately as `conversation.ReplayMessage`. Those records
 //! live in [`history`] and decode through `SessionMessage::from_json`.
 
 pub(crate) mod attribution;
@@ -31,7 +28,7 @@ pub enum MessageSender {
     Compaction,
     Mixed,
 }
-/// 媒体引用（镜像 Python `wing.schema.MediaRef`）。
+/// 媒体引用（镜像网关 `httpapi.MediaRef`）。
 ///
 /// 与 `SyncSession.usage` 同一条纪律：同一份线格式只定义一次——本体在
 /// [`wing_api_client::models::MediaRef`]，这里只是把它抬到协议层的公共名字
@@ -46,10 +43,10 @@ pub fn generate_request_id() -> String {
 /// Generate a fresh session id in the authoritative format
 /// `{YYYYMMDD-HHMMSS}-{8 hex}`.
 ///
-/// Mirrors `wing/common/utils.py::generate_session_id`. The prefix is the
+/// Matches `generatedID` in `gateway/internal/session/service.go`. The prefix is the
 /// **generator's** local naive wall-clock time: users can see roughly when a
-/// session was created, and the gateway reads it only as a creation-time hint
-/// (`parse_session_id_time`) — across machines/zones it may be offset, and it
+/// session was created. The gateway can use it as a fallback timestamp when
+/// sorting sessions. Across machines or zones it may be offset, and it
 /// never takes part in identity or idempotency decisions. The 8 hex chars of a
 /// v4 UUID keep ids unique. The id doubles as the create-or-adopt retry
 /// idempotency key: retries compare it verbatim, never parsing its format.
@@ -72,7 +69,7 @@ mod tests {
     use super::{generate_session_id, session_id_at};
 
     /// The authoritative format is `{YYYYMMDD-HHMMSS}-{8 hex}` — the same
-    /// shape the backend's `generate_session_id` produces.
+    /// shape the gateway's `generatedID` produces.
     #[test]
     fn session_id_carries_the_timestamp_prefix() {
         let id = generate_session_id();

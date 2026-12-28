@@ -813,8 +813,7 @@ async fn resident_exit_code_follows_the_last_turn() {
     cleanup(&home);
 }
 
-/// 空消息不得造成挂死：空文本在后端不驱动任何一轮（`run_turn` 直接 return、
-/// 不发终态帧）——常驻模式跳过它的发送/转发，EOF 立即退出。
+/// 空文本不会启动轮次。常驻模式跳过空消息，EOF 时无需等待终态帧。
 #[tokio::test]
 async fn resident_skips_empty_messages_and_exits_on_eof() {
     let (home, gateway, _port) = start_gateway(Scenario::Turns, "resident-empty").await;
