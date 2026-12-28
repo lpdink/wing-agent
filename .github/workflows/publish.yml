@@ -15,6 +15,7 @@ on:
       - scripts/ci/assert_wheel_commit.py
       - scripts/ci/publish_wheels.py
       - scripts/ci/release_selftest.py
+      - scripts/ci/resolve_preview.py
       - scripts/ci/smoke_wheels.py
       - scripts/ci/publish.test.mjs
   push:
@@ -69,23 +70,7 @@ jobs:
           fi
           test "$(git rev-parse HEAD)" = "$PR_HEAD"
           [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
-          python -I - <<'PY'
-          import os, re, subprocess
-          from pathlib import Path
-          import yaml
-
-          workflow = yaml.load(Path(".github/workflows/publish.yml").read_text(), Loader=yaml.BaseLoader)
-          paths = workflow["on"]["pull_request"]["paths"]
-          if not isinstance(paths, list) or not paths or not all(re.fullmatch(r"[\w./-]+", p) for p in paths):
-              raise ValueError("expected literal release paths")
-          diff = os.environ["PR_BASE"] + "...HEAD"
-          files = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", diff, "--"])
-          if set(files.split(b"\0")) & {os.fsencode(p) for p in paths}:
-              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                  print("version=0.11.0", file=output)
-          else:
-              print("No wheel packaging changes. Skipping native builds.")
-          PY
+          python -I scripts/ci/resolve_preview.py
       - name: Check PR filters and publication boundaries
         if: github.event_name == 'pull_request' && steps.resolve.outputs.version != ''
         run: node --test scripts/ci/publish.test.mjs
