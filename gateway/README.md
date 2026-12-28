@@ -6,7 +6,7 @@ Go Gateway 是单机实验候选。默认安装和启动仍使用 Python，`make
 
 ## 准备隔离环境
 
-从仓库根目录在一个专用 Bash shell 中依次执行。需要 Go 1.26 或更新版本、`make`、`uv`、Python 3.12 或更新版本、`curl`、`gzip`、`flock` 和当前版本的 `wing` 客户端。
+从仓库根目录在一个专用 Bash shell 中依次执行。需要 Go 1.27 或更新版本、`make`、`uv`、Python 3.12 或更新版本、`curl`、`gzip`、`flock` 和当前版本的 `wing` 客户端。
 
 ```bash
 set -euo pipefail
