@@ -175,7 +175,10 @@ func TestIndexRecoveryAndOfflineReset(t *testing.T) {
 
 func TestPrefixResumesAcrossBudgetsAndPythonPendingCursor(t *testing.T) {
 	s := newTestStore(t)
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "history")
 	text := strings.Repeat(" ", traceReadBytes+prefixBlock+16) + "\n"
 	pending := text + `{"role":"user","uuid":"u","content":"--protected-checkpoint"}` + "\n"
