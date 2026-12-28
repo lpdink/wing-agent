@@ -218,13 +218,24 @@ func TestWSWireBlockedWriterCleanup(t *testing.T) {
 			readWS(t, slow, &hello)
 			readWS(t, fast, &hello)
 			c := s.Client("slow")
-			lines := wsWireChunkSample(t)
 			var batch outbound
-			batch.addEvent(lines[1:])
 			if reason == "timeout" {
+				// Keep the first write blocked in TCP after releasing the gate. A small
+				// write can succeed between the context timer and the socket timer.
+				if err := slow.UnderlyingConn().(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+					t.Fatal(err)
+				}
+				event := wsWireSessionEvent("text", strings.Repeat("x", SoftFrameBytes))
+				frames, err := eventFrames(mustEncode(event.Wire()), event.Type)
+				if err != nil || len(frames) < 2 {
+					t.Fatalf("expected chunked event, got %d frames: %v", len(frames), err)
+				}
+				batch.addEvent(frames)
 				budget, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 				defer cancel()
 				batch.ctx = budget
+			} else {
+				batch.addEvent(wsWireChunkSample(t)[1:])
 			}
 			gate.armed.Store(true)
 			if !c.enqueue(batch) {
@@ -238,9 +249,7 @@ func TestWSWireBlockedWriterCleanup(t *testing.T) {
 			if err != nil || !bytes.Equal(raw, mustEncode(next.Value)) {
 				t.Fatalf("peer stalled or changed payload: %v", err)
 			}
-			if reason == "timeout" {
-				<-batch.ctx.Done()
-			} else {
+			if reason == "detach" {
 				c.stop(1000, "detach")
 				gate.waitDeadline(t)
 			}
@@ -255,7 +264,7 @@ func TestWSWireBlockedWriterCleanup(t *testing.T) {
 			}
 			if reason == "detach" {
 				_, raw, err = slow.ReadMessage()
-				if err != nil || !bytes.Equal(raw, lines[1]) {
+				if err != nil || !bytes.Equal(raw, batch.frames[0]) {
 					t.Fatalf("in-flight frame: %v", err)
 				}
 			}
