@@ -258,6 +258,13 @@ async def test_one_envelope_per_ask_even_when_resubscribed(probe: Probe) -> None
 
     finished = await _wait_wake(probe, created["id"], state="done")
     assert finished["fire_count"] == 3, finished  # 两次 ask + 一次 done
+    # wake 结算后，等父会话接纳信封再读落盘链。
+    done_prefix = f"[wing] session {child.session_id} finished"
+    await parent.watch.expect(
+        "user_message_accepted",
+        where=lambda e: done_prefix in _envelope_text(e),
+        within=20,
+    )
     dones = [
         message["content"]
         for message in probe.history(parent.session_id).messages()

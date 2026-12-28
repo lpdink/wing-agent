@@ -1,6 +1,6 @@
 """自动（early）压缩 + pending compact 跨重启恢复红线场景。
 
-被守的语义（`libs/core/wing/context/manager.py` + `context/compaction.py`）：
+压缩过程的关键约束
 
 - **双阈值**：`compact_window = context_window_tokens - keep_recent_tokens`
   （early trigger）与 `context_window_tokens`（apply）。请求组装时先看 pending：
@@ -13,7 +13,7 @@
   之前（它的度量不含自己的产出、其后的工具结果与本轮输入），`start_uuid` / `end_uuid`
   是这段区间的两端；换入时保留区就是"测量之后新增的那段"（≈ `keep_recent`）。apply 时
   按 uuid 在当前链上自校验（找不到就丢弃）；
-- **跨进程重启恢复**：pending 在盘上（aux），新进程重建 CM 时读回（进程重启时
+- **跨进程重启恢复**：pending 在盘上（aux），新进程恢复会话时读回（进程重启时
   内存里的 task / result 全没了）——下一轮请求照样 apply。
 - **relink 只换链坐标**：apply 重链接保留区（tail）时整条复制消息——上下文事实
   与 provider 审计字段（`stop_reason` / `usage`）、媒体引用都随行（手抄字段清单
@@ -33,7 +33,9 @@ import asyncio
 import json
 
 import pytest
+import yaml
 
+from _log_helpers import wait_for_log
 from _compact_metrics import (
     assert_compaction_delta,
     compaction_metrics,
@@ -84,7 +86,7 @@ COMPACT_CONTENT = compact_node_text(SUMMARY_TEXT, last_user="beta")
 #: 让结论与到达顺序无关——这不是"断言宽松"，是消除一个与红线无关的竞态。
 SUMMARY_LOOKING_TEXT = f"<summary>{SUMMARY_TEXT}</summary>"
 
-#: 压缩 prompt 的固定锚点（``Compactor._COMPACT_PROMPT_FORMAT``）。
+#: 压缩 prompt 的固定锚点。
 FORMAT_ANCHOR = "Wrap your summary in <summary></summary> tags."
 
 #: 手动压缩才有的侧重指令块锚点（后台路径必须没有它）。
@@ -272,40 +274,52 @@ async def test_early_compact_persists_then_applies(probe: Probe) -> None:
     assert [m["uuid"] for m in final.messages() if m["content"] == "delta"] == [uuid]
 
 
+def _compact_question() -> ToolCall:
+    return ToolCall(
+        "AskUserQuestion",
+        {
+            "questions": [
+                {
+                    "id": "choice",
+                    "header": "Choice",
+                    "question": "Continue?",
+                    "options": [{"label": "yes"}, {"label": "no"}],
+                }
+            ]
+        },
+        id="call_compact_steer",
+    )
+
+
+def _until_question(ask: ToolCall) -> tuple[Turn, ...]:
+    # The pending summary stays below the apply threshold until the model asks for the tool.
+    return (
+        Turn.of(text="reply one", usage=_usage(0)),
+        Turn.of(text="reply two", usage=_usage(1)),
+        Turn.of(text=SUMMARY_LOOKING_TEXT, usage=_usage(1)),
+        Turn.of(text=SUMMARY_LOOKING_TEXT, usage=_usage(1)),
+        Turn.of(tool_calls=[ask], usage=_usage(2)),
+    )
+
+
 @pytest.mark.probe_env(
     models=[EARLY_MODEL],
     context_window_tokens=CONTEXT_WINDOW,
     keep_recent_tokens=KEEP_RECENT,
-    hooks=["hooks/*.py"],
 )
 @pytest.mark.asyncio
 async def test_refresh_leaves_old_subscriber_pending_input_addressable(
     probe: Probe,
 ) -> None:
-    hook_dir = probe.env.root / "hooks"
-    hook_dir.mkdir()
-    (hook_dir / "gate.py").write_text(
-        """
-import asyncio
-from pathlib import Path
-
-from wing.hooks import hooks
-
-@hooks.on("before_user_message")
-async def hold_delta(content):
-    if content == "delta":
-        Path("delta-waiting").touch()
-        while not Path("delta-release").exists():
-            await asyncio.sleep(0.02)
-""",
-        encoding="utf-8",
-    )
-    assert (await probe.driver_required.http.request("POST", "/api/system/reload"))[
-        "ok"
-    ]
+    # Keep input queued across the tool boundary. The tool response crosses the apply threshold.
+    config = yaml.safe_load(probe.env.config_path.read_text(encoding="utf-8"))
+    config["steer"] = False
+    probe.env.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (await probe.driver_required.http.reload())["ok"]
+    ask = _compact_question()
     probe.register(
         EARLY_MODEL,
-        *_script()[:-1],
+        *_until_question(ask),
         Turn.of(text="post compact reply", usage=_usage(0)),
         Turn.of(text="reply to queued input"),
     )
@@ -320,14 +334,13 @@ async def hold_delta(content):
         old_view = await old_driver.attach(session.session_id)
         await old_view.watch.expect("sync_session")
         await session.send("delta")
-        async with asyncio.timeout(5):
-            while not (probe.env.root / "delta-waiting").exists():
-                await asyncio.sleep(0.02)
+        question = await session.watch.expect("ask")
         queued_id = await old_view.send("still queued")
         await old_view.watch.expect(
             "user_message_queued", where={"origin_request_id": queued_id}
         )
-        (probe.env.root / "delta-release").touch()
+        old_view.watch.assert_never("session_history_refreshed")
+        await session.answer(question, "Choice: yes")
 
         refresh = await old_view.watch.expect("session_history_refreshed")
         assert refresh.data["pending_user_messages"] == [
@@ -339,7 +352,14 @@ async def hold_delta(content):
                 "origin_session_id": None,
             }
         ]
-        assert [m["content"] for m in refresh.data["messages"]][-1] == "delta"
+        messages = refresh.data["messages"]
+        assert messages[0]["content"] == COMPACT_CONTENT
+        assert messages[-3]["content"] == "delta"
+        assert messages[-1]["tool_call_id"] == ask.id
+        await old_view.watch.expect(
+            "turn_result", where={"result": "post compact reply"}
+        )
+        assert probe.history(session).aux(PENDING_KEY) is None
         await old_view.watch.expect(
             "user_message_accepted", where={"origin_request_id": queued_id}
         )
@@ -347,8 +367,9 @@ async def hold_delta(content):
             "turn_result", where={"result": "reply to queued input"}
         )
         assert result.data["subtype"] == "success"
-        # refresh 只发给新订阅者：轮中换链不向既有连接重发完整 sync_session 快照，
-        # 因此老连接全程只有订阅时那一条。
+        before, after = _streamed(probe, EARLY_MODEL)[-2:]
+        assert "still queued" not in before.context().texts("user")
+        assert after.context().texts("user").count("still queued") == 1
         assert len(old_view.watch.events("sync_session")) == 1
     finally:
         await old_driver.close()
@@ -363,27 +384,10 @@ async def hold_delta(content):
 async def test_steer_input_commits_with_compaction_and_replays_the_same_uuid(
     probe: Probe,
 ) -> None:
-    ask = ToolCall(
-        "AskUserQuestion",
-        {
-            "questions": [
-                {
-                    "id": "choice",
-                    "header": "Choice",
-                    "question": "Continue?",
-                    "options": [{"label": "yes"}, {"label": "no"}],
-                }
-            ]
-        },
-        id="call_compact_steer",
-    )
+    ask = _compact_question()
     probe.register(
         STEER_MODEL,
-        Turn.of(text="reply one", usage=_usage(0)),
-        Turn.of(text="reply two", usage=_usage(1)),
-        Turn.of(text=SUMMARY_LOOKING_TEXT, usage=_usage(1)),
-        Turn.of(text=SUMMARY_LOOKING_TEXT, usage=_usage(1)),
-        Turn.of(tool_calls=[ask], usage=_usage(2)),
+        *_until_question(ask),
         Turn.of(text="finished", usage=_usage(3)),
     )
     session = await probe.session(model=STEER_MODEL)
@@ -989,7 +993,8 @@ async def test_auto_compact_observes_provider_output(
     await session.chat("alpha")
     await session.chat("beta")
     before = await compaction_metrics(probe)
-    assert (await session.chat("gamma")).data["subtype"] == "success"
+    turn = await session.chat("gamma")
+    assert turn.data["subtype"] == "success"
 
     if summary is None:
         async with asyncio.timeout(15):
@@ -1011,6 +1016,11 @@ async def test_auto_compact_observes_provider_output(
             generation="provider_error",
             disposition="failed",
         )
+        logs = await wait_for_log(probe, "Model call failed")
+        assert "provider rejected request" not in logs
+        (failure,) = [line for line in logs.splitlines() if "Model call failed" in line]
+        assert f"[{session.session_id} {turn.data['request_id']}]" in failure
+        assert '"operation"="compact"' in failure and '"status"="400"' in failure
         history = probe.history(session)
         assert history.aux(PENDING_KEY) is None
         assert [message["content"] for message in history.messages()][:2] == [

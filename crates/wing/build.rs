@@ -67,7 +67,7 @@ fn commit_file() -> PathBuf {
 
 fn git_commit() -> Option<String> {
     let output = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+        .args(["rev-parse", "HEAD"])
         .output()
         .ok()?;
     if !output.status.success() {

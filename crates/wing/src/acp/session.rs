@@ -136,7 +136,7 @@ enum Outbound {
     /// 投递一条用户消息：`session/prompt` 的拍平文本，或 Ask 的应答。
     ///
     /// 两条路径共用同一条 WS 出站通道（`tool_call_id` 非空 = 定向 resolve 某个
-    /// feedback waiter；见 `wing.gateway.routes.ws`）。
+    /// feedback waiter，见 `gateway/internal/httpapi/ws.go` 和 `gateway/internal/session/ask.go`）。
     Message {
         request_id: String,
         session_id: String,
@@ -850,7 +850,7 @@ impl SessionHub {
     /// - **只回收本次新建的条目**：重复挂载一个既有会话时，条目（含卡片记忆）与网关侧订阅本来
     ///   健康，一次失败的重复挂载不该把它们删掉；既有条目的订阅**不能**撤（那是它的健康订阅）；
     /// - **best-effort 撤销网关侧订阅**（只对新建条目）：`POST /api/session/subscribe` 是「先建
-    ///   路由后应答」（见 `routes/session.py`），响应丢失时网关仍认为本 client 订阅着该会话——
+    ///   路由后应答」，响应丢失时网关仍认为本 client 订阅着该会话——
     ///   不撤销会把会话钉在网关内存里（release 被 409 拒绝、reaper 逐出不了）。
     ///
     /// 取 gate 会排队等同会话的在途轮次 / 上一次挂载收口（复用 `Turn` 的串行化语义）：挂载期间

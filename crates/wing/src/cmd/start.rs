@@ -5,38 +5,63 @@ use std::io::{self, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::time::{Instant, sleep_until, timeout_at};
+use wing_api_client::{GatewayClient, models::HealthResponse};
+
 use super::backend_config::core_logs_dir;
 use super::discover::find_gateway_executable;
 
-/// Start the gateway daemon.
-///
-/// First checks if a gateway is already running via HTTP health check.
-/// If not, spawns a new gateway process and polls health until ready.
-pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
-    let http_base = format!("http://{host}:{port}");
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY_MS: [u64; 6] = [100, 200, 400, 800, 1000, 1000];
 
-    // Check if gateway is already running via health check.
-    if let Ok(client) = wing_api_client::GatewayClient::new(&http_base, None)
-        && let Ok(health) = client.health().await
-        && health.service == "wing-gateway"
-    {
-        // 走 stderr：headless 前端（`wing acp` / `wing -p`）的 stdout 只承载协议帧
-        // （ACP 的 JSON-RPC / NDJSON），拉起过程的消息插进去就是首行 parse error。
-        let _ = writeln!(
-            io::stderr(),
-            "Gateway already running (ws://{host}:{port}/ws, v{}, commit {})",
-            health.version,
-            health.commit.as_deref().unwrap_or("unknown"),
-        );
+async fn healthy(client: &GatewayClient, deadline: Instant) -> Option<HealthResponse> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let health = timeout_at(deadline, client.health()).await.ok()?.ok()?;
+    (health.service == "wing-gateway").then_some(health)
+}
+
+fn report_running(host: &str, port: u16, health: HealthResponse) {
+    // Headless clients reserve stdout for protocol frames.
+    let _ = writeln!(
+        io::stderr(),
+        "Gateway already running (ws://{host}:{port}/ws, {}, commit {})",
+        health.version,
+        health.commit.as_deref().unwrap_or("unknown"),
+    );
+}
+
+/// Reuse a healthy endpoint or spawn a detached gateway and poll for readiness.
+pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
+    start(host, port, false).await
+}
+
+/// A command needs a usable gateway and should silently reuse a healthy one.
+pub(super) async fn auto_start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
+    start(host, port, true).await
+}
+
+async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let client = GatewayClient::new(format!("http://{host}:{port}"), None)
+        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
+    if let Some(health) = healthy(&client, deadline).await {
+        if !automatic {
+            report_running(host, port, health);
+        }
         return Ok(());
+    }
+    if Instant::now() >= deadline {
+        anyhow::bail!("Gateway health check at {host}:{port} timed out after 5s");
     }
 
     // Port might be in use by a non-gateway service. Use a short timeout: on WSL2/container environments,
     // SYN to a closed port may be silently dropped (no RST), causing connect to block for the kernel's
     // full TCP retry window (~63s).
     let port_in_use = matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
+        timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(2)),
             tokio::net::TcpStream::connect(format!("{host}:{port}")),
         )
         .await,
@@ -64,91 +89,88 @@ pub async fn start_gateway(host: &str, port: u16) -> anyhow::Result<()> {
         .open(&log_path)?;
     let log_err = log_out.try_clone()?;
 
+    let mut cmd = std::process::Command::new(&gateway_bin);
+    cmd.args(["-H", host, "-p", &port.to_string()])
+        .stdin(Stdio::null())
+        .stdout(log_out)
+        .stderr(log_err);
     #[cfg(unix)]
-    let mut child = {
-        let mut cmd = std::process::Command::new(&gateway_bin);
-        cmd.args(["-H", host, "-p", &port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err));
-        spawn_detached(&mut cmd).map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the child setup only calls async-signal-safe functions.
+        unsafe { cmd.pre_exec(detach_from_terminal) };
+    }
+    let mut spawn = || {
+        if Instant::now() >= deadline {
+            anyhow::bail!("Gateway startup at {host}:{port} timed out after 5s");
+        }
+        cmd.spawn()
+            .map_err(|e| anyhow::anyhow!("Failed to spawn gateway {}: {e}", gateway_bin.display()))
+    };
+    let mut child = spawn()?;
+    let poll_interval = Duration::from_millis(100);
+    let mut retries = LOCK_RETRY_MS.into_iter().map(Duration::from_millis);
+
+    let ready = loop {
+        let health = healthy(&client, deadline).await;
+        let Some(status) = child.try_wait()? else {
+            if health.is_some() || Instant::now() >= deadline {
+                break health.is_some();
+            }
+            sleep_until(deadline.min(Instant::now() + poll_interval)).await;
+            continue;
+        };
+
+        // The gateway returns EX_TEMPFAIL while the previous writer drains.
+        // A concurrent starter can win the endpoint during the handoff.
+        if status.code() == Some(75) {
+            let mut running = health;
+            if running.is_none()
+                && let Some(delay) = retries.next()
+                && Instant::now() + delay < deadline
+            {
+                sleep_until(deadline.min(Instant::now() + delay)).await;
+                running = healthy(&client, deadline).await;
+                if running.is_none() && Instant::now() < deadline {
+                    child = spawn()?;
+                    continue;
+                }
+            }
+            if let Some(health) = running {
+                report_running(host, port, health);
+                return Ok(());
+            }
+        }
+        let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let last_lines: String = log_content
+            .lines()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
     };
 
-    #[cfg(not(unix))]
-    let mut child = std::process::Command::new(&gateway_bin)
-        .args(["-H", host, "-p", &port.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_out))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("Failed to spawn gateway: {e}"))?;
-
-    // Child is intentionally not awaited — it keeps running in the background.
-    // `Child::drop` does not kill the process.
-    let pid = child.id();
-
-    // Poll health endpoint until gateway is ready (up to 5 seconds).
-    let poll_interval = Duration::from_millis(100);
-    let timeout = Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + timeout;
-
-    let client = wing_api_client::GatewayClient::new(&http_base, None)
-        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
-
-    let mut ready = false;
-    loop {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-
-        // Check if health endpoint is responding.
-        if let Ok(health) = client.health().await
-            && health.service == "wing-gateway"
-        {
-            ready = true;
-            break;
-        }
-
-        // Check if the child process exited.
-        if let Ok(Some(status)) = child.try_wait() {
-            let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let last_lines: String = log_content
-                .lines()
-                .rev()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("\n");
-            anyhow::bail!("Gateway exited immediately ({status}):\n{last_lines}");
-        }
-
-        tokio::time::sleep(poll_interval).await;
-    }
-
     // The caller’s PTY may hang up while restart polls health.
+    let pid = child.id();
     if ready {
         let _ = writeln!(
             io::stderr(),
             "Gateway started (PID {pid}, ws://{host}:{port}/ws)"
         );
     } else {
-        let _ = writeln!(
-            io::stderr(),
-            "⚠ Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
+        let message = format!(
+            "Gateway process spawned (PID {pid}) but not yet reachable after 5s. \
              Check logs: {}",
             log_path.display()
         );
+        if automatic {
+            anyhow::bail!(message);
+        }
+        let _ = writeln!(io::stderr(), "⚠ {message}");
     }
     let _ = writeln!(io::stderr(), "Log: {}", log_path.display());
     Ok(())
-}
-
-/// Spawn the gateway in its own session, without a controlling terminal.
-#[cfg(unix)]
-fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: the child setup only calls async-signal-safe functions.
-    unsafe { cmd.pre_exec(detach_from_terminal) };
-    cmd.spawn()
 }
 
 #[cfg(unix)]

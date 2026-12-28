@@ -1,4 +1,4 @@
-//! Request / response types — mirrors `wing.gateway.protocol` (Python).
+//! HTTP request and response types mirrored from the gateway.
 
 use std::collections::HashMap;
 
@@ -26,11 +26,11 @@ pub struct SessionInfo {
     pub parent_session_id: Option<String>,
     pub last_interaction: Option<String>,
     /// 最近一次收口轮次的结束时刻（本地 naive ISO，与 `last_interaction` 同口径）。
-    /// 不透明字符串：前端零消费，镜像 Python `SessionInfo.last_turn_end`。
+    /// 列表按不透明字符串携带 `last_turn_end`。
     #[serde(default)]
     pub last_turn_end: Option<String>,
     /// 最近收口轮次的 subtype（success / error_during_execution / error_max_turns）。
-    /// 不透明字符串：前端零消费，镜像 Python `SessionInfo.last_turn_subtype`。
+    /// 列表按不透明字符串携带 `last_turn_subtype`。
     #[serde(default)]
     pub last_turn_subtype: Option<String>,
     /// 运行时状态: inactive|idle|working|waiting（缺省为空串时，前端降级为 inactive）。
@@ -97,7 +97,7 @@ pub struct AgentInfo {
     pub model_display_name: Option<String>,
 }
 
-/// 媒体引用（`MediaRef`）——镜像 Python `wing.schema.MediaRef`。
+/// 媒体引用，与网关的 `httpapi.MediaRef` 共用字段。
 ///
 /// 同一份线格式出现在三个方向：WS `ClientRequest.media`（上行）、
 /// `POST /api/session/media` 的响应 `media`（上行回执）、`tool_call_result.tool_media`（下行）。
@@ -163,7 +163,7 @@ pub struct WorkspaceRoot {
     pub kind: String,
 }
 
-/// Agent configuration preview, before any session creation hooks run.
+/// Resolved agent configuration preview before session creation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedAgent {
     pub template_name: String,
@@ -331,8 +331,8 @@ pub struct AsideUsage {
 
 /// `POST /api/session/aside` 响应——旁路答案的**权威副本**（事件漏帧 / 断流时的兜底）。
 ///
-/// 除 `request_id` 外每个字段都带 `#[serde(default)]`：Python 侧改名 / 改类型会让这里
-/// **静默**回落到默认值（`content` 变空串 → 卡片显示 `(no answer)`）。跨语言契约因此
+/// `ok` 和 `request_id` 必填。网关若改名带 `#[serde(default)]` 的字段，客户端可能
+/// 静默回落到默认值（`content` 变空串 → 卡片显示 `(no answer)`）。跨语言契约因此
 /// 由真序列化 fixture 钉住：`tests/fixtures/aside_response_wire.json`（每个字段都取
 /// 非默认值）+ `tests/wire_contract.rs` 的逐字段断言。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,8 +572,7 @@ pub struct ContextStatsInfo {
     pub total_tokens: i64,
 }
 
-/// 会话用量与运行时长累计（`/api/session/info.usage`；镜像 Python
-/// `wing.store.SessionUsage`，同一线格式也走 `sync_session.usage`）。
+/// 会话用量与运行时长累计。`/api/session/info` 响应和 `sync_session` 事件共用 `usage` 形状。
 ///
 /// 全零 = 还没有可用量记录——读取方不需要
 /// Optional 分支。命中率 = `cached_tokens / prompt_tokens`、工作时长 =
@@ -689,11 +688,11 @@ pub struct SessionInfoResponse {
 pub struct SessionStatusResponse {
     /// 目标会话 id（回显，便于把并发轮询的响应对回请求）。
     pub session_id: String,
-    /// 运行时状态：`waiting` | `working` | `idle`（`agent.status` 的三值；本端点走
-    /// `require_session`，不在内存的会话是 404——列表投影里的 `inactive` 不会出现）。
+    /// 运行时状态为 `waiting`、`working` 或 `idle`。网关只查已加载的会话，
+    /// 不在内存的会话返回 404，列表投影里的 `inactive` 不会出现。
     ///
-    /// **必填**（不带 `#[serde(default)]`）：缺键只可能是契约断裂（Python 改名 /
-    /// 改类型），此时解码失败会让 `wing wait` 的初始检查走现成的快速失败路径
+    /// **必填**（不带 `#[serde(default)]`）。缺键或类型不符时，解码失败会让
+    /// `wing wait` 的初始检查走现成的快速失败路径
     /// （`failed to get session status: …` + exit 1）。若给了缺省值，`status` 会
     /// 静默变成空串 → `is_idle("")` 永假 → 一直轮询到 `--timeout`。
     pub status: String,
@@ -794,7 +793,7 @@ pub struct CacheSummary {
 /// 一条分叉的补充事实（`rules:*` / `skills:*` 带来源文件；其余只有 sha 对照）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheForkDetail {
-    /// 来源文件绝对路径（`rules:*` 即 label 里的路径；`skills:*` = `AgentSkill.dir`）。
+    /// 网关随 `rules:*` 或 `skills:*` 分叉记录提供的来源路径。
     #[serde(default)]
     pub path: Option<String>,
     /// 来源文件的修改时间（本地 naive ISO；加载时采集）。
@@ -958,12 +957,12 @@ impl UsageMeasures {
 
     /// 这个桶消耗的 token（`prompt + completion`，含缓存重发）——排序与热力图的口径。
     pub fn tokens(&self) -> i64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
 
     /// 工时（`llm_time_ms + tool_time_ms`）：并行工具会重叠，是上界内的估算。
     pub fn work_time_ms(&self) -> i64 {
-        self.llm_time_ms + self.tool_time_ms
+        self.llm_time_ms.saturating_add(self.tool_time_ms)
     }
 
     /// 作用域差：`totals - 自身行` = 子孙的合计（`group_by=session&tree` 的用法）。
@@ -972,17 +971,19 @@ impl UsageMeasures {
     /// （每个会话要么是自己、要么是子孙），不能当成通用的可减值。
     pub fn sub(&self, other: &UsageMeasures) -> UsageMeasures {
         UsageMeasures {
-            sessions: self.sessions - other.sessions,
-            user_messages: self.user_messages - other.user_messages,
-            human_messages: self.human_messages - other.human_messages,
-            llm_calls: self.llm_calls - other.llm_calls,
-            tool_calls: self.tool_calls - other.tool_calls,
-            tool_errors: self.tool_errors - other.tool_errors,
-            prompt_tokens: self.prompt_tokens - other.prompt_tokens,
-            completion_tokens: self.completion_tokens - other.completion_tokens,
-            cached_tokens: self.cached_tokens - other.cached_tokens,
-            llm_time_ms: self.llm_time_ms - other.llm_time_ms,
-            tool_time_ms: self.tool_time_ms - other.tool_time_ms,
+            sessions: self.sessions.saturating_sub(other.sessions),
+            user_messages: self.user_messages.saturating_sub(other.user_messages),
+            human_messages: self.human_messages.saturating_sub(other.human_messages),
+            llm_calls: self.llm_calls.saturating_sub(other.llm_calls),
+            tool_calls: self.tool_calls.saturating_sub(other.tool_calls),
+            tool_errors: self.tool_errors.saturating_sub(other.tool_errors),
+            prompt_tokens: self.prompt_tokens.saturating_sub(other.prompt_tokens),
+            completion_tokens: self
+                .completion_tokens
+                .saturating_sub(other.completion_tokens),
+            cached_tokens: self.cached_tokens.saturating_sub(other.cached_tokens),
+            llm_time_ms: self.llm_time_ms.saturating_sub(other.llm_time_ms),
+            tool_time_ms: self.tool_time_ms.saturating_sub(other.tool_time_ms),
         }
     }
 }
@@ -1114,7 +1115,7 @@ pub struct CommandsResponse {
     pub commands: Vec<CommandInfo>,
 }
 
-/// 模型的声明能力（镜像 Python `ModelCapabilities`）。
+/// 模型的声明能力（镜像 `settings.ModelCapabilities`）。
 ///
 /// 缺省即 text-only（安全默认——后端同样按"未声明 = 无视觉"处理）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1123,7 +1124,7 @@ pub struct ModelCapabilities {
     pub vision: bool,
 }
 
-/// 单个模型的声明（镜像 Python `ModelSpec` 的 API 投影）。
+/// 单个模型的声明（镜像 `settings.ModelSpec` 的 API 投影）。
 ///
 /// 字段即线格式：`id` 是全局唯一**引用词**（一切请求 / 协议引用它），`name` 是发给
 /// 上游的调用名，`display_name` 可空（展示层回落 `name`）。
@@ -1388,7 +1389,9 @@ pub struct MemoryDeleteResponse {
 pub struct ErrorResponse {
     pub error: String,
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
 }
 
@@ -1396,7 +1399,7 @@ pub struct ErrorResponse {
 // 远程工具注册 — Request / Response
 // ============================================================
 
-/// 工具参数规格（镜像 Python `wing.schema.ToolParam`）。
+/// 客户端注册远程工具时提交的 `httpapi.ToolParam` 字段。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolParam {
     pub name: String,
@@ -1412,7 +1415,7 @@ pub struct ToolParam {
     pub items: Option<serde_json::Value>,
 }
 
-/// 远程工具规格（镜像 Python `RemoteToolSpec`）。
+/// 远程工具规格（镜像 `httpapi.RemoteToolSpec`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteToolSpec {
     pub name: String,
@@ -1487,7 +1490,7 @@ impl WsToolCallResult {
 // Tools list — GET /api/tools
 // ============================================================
 
-/// Single tool metadata (mirrors Python `wing.gateway.protocol.ToolInfo`).
+/// One entry in the `tools` array returned by `GET /api/tools`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolInfo {
     #[serde(rename = "ref")]
@@ -1508,8 +1511,8 @@ pub struct ToolsListResponse {
 }
 
 // Settings — GET /api/settings/{schema,get,status} · POST /api/settings/set
-// 镜像 Python `wing.gateway.protocol.settings`（已冻结）。不变量：未知 enum 值落 `Unknown(String)`
-// （前向兼容，反序列化永不失败，多余字段忽略）；`values` / `document` / `default` 是任意 JSON，其余 typed。
+// 设置协议中的未知枚举字符串保留为 `Unknown(String)`，结构体忽略多余字段。
+// `values`、`document` 和 `default` 承载 JSON 值，编辑前另做无损检查。
 
 /// 生成一个「wire 字符串枚举 + 未知值兜底」类型。
 ///
@@ -1573,7 +1576,7 @@ macro_rules! wire_enum {
 }
 
 wire_enum! {
-    /// 配置项的取值类型（镜像 Python `SettingKind`）。
+    /// 配置项的取值类型，对应 `settings.SettingNode.Kind`。
     ///
     /// 决定面板用什么编辑器、树怎么下钻（`object` / `list` 是结构节点）。
     pub enum SettingKind {
@@ -1599,7 +1602,7 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// 生效域。网关值镜像 Python `ApplyScope`，TUI 自身的配置另有启动生效域。
+    /// 生效域。网关值来自 `settings.SettingNode.Apply`，TUI 自身的配置另有启动生效域。
     pub enum ApplyScope {
         /// 保存即热重载生效
         Hot => "hot",
@@ -1615,7 +1618,7 @@ wire_enum! {
 }
 
 impl Default for ApplyScope {
-    /// 镜像协议的 `apply: ApplyScope = ApplyScope.HOT`（缺键时的默认）。
+    /// 缺少 `apply` 时客户端默认按热重载处理。
     fn default() -> Self {
         Self::Hot
     }
@@ -1633,7 +1636,7 @@ wire_enum! {
     }
 }
 
-/// 枚举项：取值 + 这个值是什么意思（镜像 Python `SettingChoice`）。
+/// 枚举值与说明（镜像 `settings.SettingChoice`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingChoice {
     pub value: String,
@@ -1642,7 +1645,7 @@ pub struct SettingChoice {
     pub doc: Option<String>,
 }
 
-/// 设置目录里的一棵树节点（镜像 Python `SettingNode` / 协议 `SettingNodeProto`）。
+/// 设置目录中的树节点（镜像 `settings.SettingNode`）。
 ///
 /// `path` 是规范地址（规范路径文法）：catalog 里用 `[]` 表示元素模板
 /// （`providers[].models[].id`），文档 / problems / changed 里用具体下标
@@ -1671,10 +1674,10 @@ pub struct SettingNode {
     // ── 类型与约束 ──
     /// 取值类型；未知值见 [`SettingKind::Unknown`]。
     pub kind: SettingKind,
-    /// 必填（= pydantic 字段无默认值）。
+    /// 网关是否要求显式提供该字段。
     #[serde(default)]
     pub required: bool,
-    /// 注解含 `None`（面板允许把它复位成 JSON null）。
+    /// 是否允许将该字段设为 JSON null。
     #[serde(default)]
     pub nullable: bool,
     /// 标量默认值；结构节点（object / list / map）为 `null`——结构由
@@ -1683,10 +1686,10 @@ pub struct SettingNode {
     pub default: Option<serde_json::Value>,
     #[serde(default)]
     pub has_default: bool,
-    /// 下界（来自 gt / ge）；配合 `exclusive_min` 区分开闭区间。
+    /// 下界，配合 `exclusive_min` 区分开闭区间。
     #[serde(default)]
     pub min: Option<f64>,
-    /// 上界（来自 lt / le）。
+    /// 上界，配合 `exclusive_max` 区分开闭区间。
     #[serde(default)]
     pub max: Option<f64>,
     #[serde(default)]
@@ -1696,10 +1699,10 @@ pub struct SettingNode {
     /// 字符串最小长度。
     #[serde(default)]
     pub min_length: Option<i64>,
-    /// 字符串正则（Python 语法）。
+    /// 字符串校验正则，由网关用 Go `regexp` 匹配。
     #[serde(default)]
     pub pattern: Option<String>,
-    /// 枚举取值集（`kind == enum`）；`value` 来自 Literal，`doc` 来自声明的 choices。
+    /// 枚举取值集（`kind == enum`），取值和说明来自声明的 `choices`。
     #[serde(default)]
     pub choices: Vec<SettingChoice>,
     /// 列表最小长度（"不得为空" = `min_items: 1`）。
@@ -1972,9 +1975,9 @@ fn is_path_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// 一个业务分组（镜像 Python `SettingGroup` / 协议 `SettingGroupProto`）。
+/// 一个业务分组（镜像 `settings.SettingGroup`）。
 ///
-/// 分组是**界面分类**的唯一声明来源（后端 `config/groups.py`）：设置面板左列的锚点、
+/// 分组在 `gateway/internal/settings/declarations.json` 中统一声明。设置面板左列的锚点、
 /// `wing config list` 的分组头都读它，前端不许硬编码组名 / 顺序 / 成员。
 /// `members` 是 `Config` 的顶层键名（= catalog root 直接子节点的 `key`），
 /// 每个顶层键恰好属于一个组。
@@ -2007,17 +2010,16 @@ pub struct SettingsSchemaResponse {
     pub groups: Vec<SettingGroup>,
 }
 
-/// 一条配置问题（镜像 Python `ConfigProblem`）。
+/// 一条配置问题（镜像 `settings.Problem`）。
 ///
-/// `kind` 保持裸字符串（协议就是 `kind: str`）：种类只用于展示与排序，**未知种类必须容忍**
-/// ——枚举化会多一个 fallback 变体而无消费者。已知种类见 `ProblemKind`。
+/// `kind` 保持字符串以容忍未知种类。设置编辑器会结合字段类型识别可修复的 `invalid_value`。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingProblem {
     /// 规范路径（含具体下标）；`None` = 文档级问题（如 YAML 语法错，无法定位到单个字段）。
     #[serde(default)]
     pub path: Option<String>,
     pub kind: String,
-    /// 人类可读描述（加载期文案与 pydantic 错误一致）。
+    /// 网关提供的可读诊断。
     pub message: String,
     /// 可操作建议（"给其中一个声明显式 id"）。
     #[serde(default)]
@@ -2071,8 +2073,7 @@ pub struct SettingsStatusResponse {
 pub struct SettingsSetRequest {
     /// 保存基线指纹。`None` ⇒ **不做并发检查**（CLI `--force` 的路径）。
     ///
-    /// 注意：`None` 会显式序列化成 `"base": null`（不省键）——协议的 `base: str | None`
-    /// 没有默认值，省键会被 pydantic 判 422。
+    /// 客户端将 `None` 显式序列化成 `"base": null`，网关也接受省略该键。
     pub base: Option<String>,
     /// 稀疏文档（密文三态：`null` = 保留现值 / 字符串 = 设为该值 / 缺键 = 不被覆盖）。
     pub document: serde_json::Value,
@@ -2137,8 +2138,8 @@ pub struct WakeCreateRequest {
     pub times: Option<i64>,
     /// 指向自己的登记的防环（仅 `kind=session` 合法）：`Some(true)` = `wing run`
     /// 目标为调用者自身（缺省 notify 或 `--notify-to` 点名自己），会闭环时网关回
-    /// 409 `wake_cycle`；指向别的会话置 `None`。契约见网关 `protocol/wake.py`，
-    /// 判据见 `wing/wake/store.py` 的 `WakeStore.would_close_cycle`。
+    /// 409 `wake_cycle`。指向别的会话置 `None`。网关在 `gateway/internal/wake/store.go`
+    /// 的 `rejectCycle` 中执行防环检查。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cycle_guard: Option<bool>,
 }
@@ -2210,13 +2211,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_v2_and_session_info_share_the_wire_projection() {
+    fn v010_draft_vectors_cover_nullable_agent_and_template_fields() {
         use serde_json::Value;
-        let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/draft_requests_v2.json")).unwrap();
-        let mut preview: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/resolved_agent_v2.json")).unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/v010/draft_requests_v2.json"
+        ))
+        .unwrap();
+        let mut preview: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/v010/resolved_agent_v2.json"
+        ))
+        .unwrap();
         assert_eq!(preview.as_object().unwrap().len(), 16);
+        let baseline: ResolvedAgent = serde_json::from_value(preview.clone()).unwrap();
+        assert!(baseline.thinking);
+        assert_eq!(serde_json::to_value(baseline).unwrap(), preview);
         preview
             .as_object_mut()
             .unwrap()
@@ -2372,6 +2380,27 @@ mod tests {
         assert_eq!(back.model_id.as_deref(), Some("fancy-gpt"));
         assert_eq!(back.provider_name.as_deref(), Some("alt"));
         assert_eq!(back.model_display_name.as_deref(), Some("Fancy Flash"));
+    }
+
+    #[test]
+    fn usage_arithmetic_saturates_at_counter_bounds() {
+        let totals = UsageMeasures {
+            prompt_tokens: i64::MAX,
+            completion_tokens: 1,
+            llm_time_ms: i64::MAX,
+            tool_time_ms: 1,
+            cached_tokens: i64::MIN,
+            ..Default::default()
+        };
+        assert_eq!(totals.tokens(), i64::MAX);
+        assert_eq!(totals.work_time_ms(), i64::MAX);
+        let difference = totals.sub(&UsageMeasures {
+            prompt_tokens: -1,
+            cached_tokens: 1,
+            ..Default::default()
+        });
+        assert_eq!(difference.prompt_tokens, i64::MAX);
+        assert_eq!(difference.cached_tokens, i64::MIN);
     }
 
     #[test]
@@ -3601,7 +3630,7 @@ mod settings_tests {
             json!({"base": "sha256:abc", "document": {"gateway": {"port": 32523}}})
         );
 
-        // base=None 必须显式写成 null（省键会被协议的 `base: str | None` 判 422）
+        // 固定客户端的序列化选择，base=None 显式写成 null。
         let forced = SettingsSetRequest {
             base: None,
             document: json!({}),

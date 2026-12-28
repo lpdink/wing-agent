@@ -104,6 +104,33 @@ pub(super) async fn execute_write<B: SettingsApi>(
         }
     };
 
+    // Only an explicit replacement or removal can repair a rejected
+    // boolean. A move or unrelated edit would echo the rounded value.
+    let replaced = match &op {
+        WriteOp::Set { path, .. } | WriteOp::Unset { path } | WriteOp::Remove { path } => {
+            let steps = plan_steps(&schema.root, path).expect("path validated by plan_write");
+            Some(doc_edit::format_path(&steps))
+        }
+        WriteOp::Move { .. } | WriteOp::Add { .. } => None,
+    };
+    if let Some(path) = current
+        .problems
+        .iter()
+        .filter_map(|p| doc_edit::invalid_bool_path(&schema.root, p))
+        .find(|path| {
+            replaced
+                .as_deref()
+                .is_none_or(|target| !doc_edit::path_is_within(target, path))
+        })
+    {
+        return Outcome::failure(
+            1,
+            format!(
+                "wing config error: `{path}` 不是有效布尔值，请先显式修复或移除该设置（未写盘）\n"
+            ),
+        );
+    }
+
     // `--force` = 跳过指纹检查（`base: null`）。
     let request = SettingsSetRequest {
         base: if force {
@@ -155,9 +182,18 @@ pub(super) struct WriteOutput {
 
 /// 写回执（纯函数，便于断言）：只打印路径与状态，**绝不打印值**（密文自然脱敏）。
 fn render_write_text(response: &SettingsSetResponse, note: Option<&str>) -> String {
-    let mut out = String::new();
+    let mut out = if response.ok {
+        format!("✓ 已保存（{} 处变更）\n", response.changed.len())
+    } else {
+        "✗ 保存被拒绝（配置校验未通过，未写盘）\n".to_string()
+    };
+    for changed in &response.changed {
+        out.push_str(&format!("  · {changed}\n"));
+    }
+    for warning in &response.warnings {
+        out.push_str(&format!("⚠ {warning}\n"));
+    }
     if !response.ok {
-        out.push_str("✗ 保存被拒绝（配置校验未通过，未写盘）\n");
         for problem in sorted_problems(&response.problems) {
             let at = problem.path.as_deref().unwrap_or("(文档)");
             out.push_str(&format!("  {at}: {}\n", problem.message));
@@ -175,16 +211,6 @@ fn render_write_text(response: &SettingsSetResponse, note: Option<&str>) -> Stri
         return out;
     }
 
-    out.push_str(&format!("✓ 已保存（{} 处变更）\n", response.changed.len()));
-    for changed in &response.changed {
-        out.push_str(&format!("  · {changed}\n"));
-    }
-    // warnings 不是 problems：保存已经成功，但这些是用户必须知道的副作用。
-    // 最典型的一条 —— 原文件语法坏到读不出来时我们无法保留其中的密钥，
-    // 不显式说出来，用户就会以为密钥还在（下一次调用 401 才发现）。
-    for warning in &response.warnings {
-        out.push_str(&format!("⚠ {warning}\n"));
-    }
     if let Some(note) = note {
         out.push_str(&format!("  {note}\n"));
     }
@@ -490,6 +516,49 @@ mod tests {
 
     fn scalar(kind: SettingKind) -> SettingNode {
         node("x", "x", kind)
+    }
+
+    #[tokio::test]
+    async fn invalid_numeric_bool_cannot_be_enabled_by_an_unrelated_write() {
+        let mut root = catalog();
+        root.children.push(node("yolo", "yolo", SettingKind::Bool));
+        let mut values = document();
+        values["yolo"] = json!(1.0);
+        let mut backend = FakeBackend::healthy(root, values);
+        backend.get.as_mut().unwrap().problems.push(problem(
+            Some("yolo"),
+            "invalid_value",
+            "invalid boolean",
+            None,
+        ));
+        let set = |path: &str, raw: &str| WriteOp::Set {
+            path: path.into(),
+            value: None,
+            json_value: Some(raw.into()),
+        };
+        for op in [
+            set("gateway.port", "1234"),
+            set("yolo", "1.00000000000000001"),
+            set("agents[0]", r#"{"yolo":0.99999999999999999}"#),
+            WriteOp::Add {
+                path: "agents".into(),
+                value: Some(r#"{"yolo":1.00000000000000001}"#.into()),
+                json_value: None,
+                variant: None,
+            },
+        ] {
+            let result = execute_write(op, false, &backend, "test", true).await;
+            assert_ne!(result.code, 0);
+            assert!(result.stderr.is_some());
+            assert!(backend.requests().is_empty());
+        }
+        assert_eq!(
+            execute_write(set("config.yolo", "false"), false, &backend, "test", false)
+                .await
+                .code,
+            0
+        );
+        assert_eq!(backend.last_document()["yolo"], false);
     }
 
     #[test]
@@ -1212,7 +1281,7 @@ mod tests {
     #[test]
     fn render_write_text_ok_includes_changed_restart_reload_and_backup() {
         let response = SettingsSetResponse {
-            warnings: Vec::new(),
+            warnings: vec!["已停用的配置仍保存在文件中".into()],
             ok: true,
             fingerprint: "fp-2".to_string(),
             problems: Vec::new(),
@@ -1230,7 +1299,7 @@ mod tests {
                         detail: None,
                     },
                     ReloadResultItem {
-                        name: "hooks".to_string(),
+                        name: "prompt commands".to_string(),
                         ok: false,
                         detail: Some("boom".to_string()),
                     },
@@ -1241,11 +1310,15 @@ mod tests {
         };
         let text = render_write_text(&response, Some("新增项：providers[1]"));
         assert!(text.contains("✓ 已保存（2 处变更）"), "{text}");
+        assert!(text.contains("⚠ 已停用的配置仍保存在文件中"), "{text}");
         assert!(text.contains("  · gateway.port"), "{text}");
         assert!(text.contains("新增项：providers[1]"), "{text}");
         assert!(text.contains("⚠ 需重启网关才生效：gateway.port"), "{text}");
-        assert!(text.contains("热重载：config.yaml ✓ · hooks ✗"), "{text}");
-        assert!(text.contains("  ✗ hooks：boom"), "{text}");
+        assert!(
+            text.contains("热重载：config.yaml ✓ · prompt commands ✗"),
+            "{text}"
+        );
+        assert!(text.contains("  ✗ prompt commands：boom"), "{text}");
         assert!(text.contains("⚠ 热重载未全部成功"), "{text}");
         assert!(text.contains("✓ 网关已转入正常模式"), "{text}");
         assert!(text.contains("备份：/tmp/config.yaml.bak"), "{text}");
@@ -1253,7 +1326,7 @@ mod tests {
     #[test]
     fn render_write_text_refused_lists_problems_and_never_writes() {
         let response = SettingsSetResponse {
-            warnings: Vec::new(),
+            warnings: vec!["旧设置已失效".into()],
             ok: false,
             fingerprint: "fp-1".to_string(),
             problems: vec![problem(
@@ -1270,6 +1343,7 @@ mod tests {
         };
         let text = render_write_text(&response, None);
         assert!(text.contains("✗ 保存被拒绝"), "{text}");
+        assert!(text.contains("⚠ 旧设置已失效"), "{text}");
         assert!(
             text.contains("providers[0].models: 至少声明一个模型"),
             "{text}"

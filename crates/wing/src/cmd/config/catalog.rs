@@ -26,7 +26,7 @@ pub(super) async fn fetch_catalog<B: SettingsApi>(
             return Err(Outcome::failure(code, format!("{message}\n")));
         }
     };
-    let values = match backend.get().await {
+    let values = match backend.get(&schema.root).await {
         Ok(values) => values,
         Err(e) => {
             let (code, message) = api_failure(&e, http_base, "读取配置失败");

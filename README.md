@@ -14,7 +14,6 @@
 
 <p align="center">
   <a href="https://pypi.org/project/wing-agent/"><img src="https://img.shields.io/pypi/v/wing-agent" alt="PyPI"></a>
-  <a href="https://pypi.org/project/wing-agent/"><img src="https://img.shields.io/pypi/pyversions/wing-agent" alt="Python"></a>
   <a href="https://github.com/lpdink/wing-agent/blob/develop/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
 </p>
 
@@ -23,6 +22,10 @@
 <p align="center">
   <img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/demo.gif" alt="wing's TUI running a task: thinking streams in, an Edit fills in a colored diff, the test suite goes from red to green, and the todo list checks itself off" width="920">
 </p>
+
+Wing pairs a Rust terminal client (`wing`) with a native Go service (`wing-gateway`).
+Both run without a Python interpreter. [Install Wing](#quick-start) or
+[upgrade from 0.10.0](docs/upgrade.md).
 
 ## Why wing?
 
@@ -53,7 +56,7 @@ Same text, same terminal, four feed rates — scripted feeds, real rendering:
 <p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-3000.gif" alt="wing streaming at 3000 tokens per second" width="900"></p>
 
 End-to-end display latency — provider → gateway → WebSocket → TUI → terminal, one token
-per frame (M6 Mac mini):
+per frame (historical M6 Mac mini measurements, predating the Go gateway):
 
 | Feed rate | p50 | p99 |
 |---|---|---|
@@ -61,44 +64,71 @@ per frame (M6 Mac mini):
 | 30,000 tok/s | 13 ms | 22 ms |
 | 45,000 tok/s | 10 ms | 30 ms |
 
-Reproduce it: `uv run python scripts/demo/latency.py --steps 3000,30000,45000 --marker-every 2000 --seconds 10`.
+For a fresh measurement, see [local benchmarks (中文)](gateway/README.md#本地测量).
 
 ## Quick Start
 
-```bash
-pip install wing-agent
-wing
+Upgrading from 0.10.0? **[Stop the gateway and make a cold backup first](docs/upgrade.md).**
+The 0.11.0 wheel targets are Linux x86-64 (glibc 2.28+) and macOS arm64.
+The cross-built macOS pair requires macOS 13 or later. Check both release
+wheel tags for the final minimum. Use an activated Python 3.12+ environment
+for installation and choose one installer once the wheels are available.
+
+```sh
+python -m pip install wing-agent==0.11.0
+# Or use uv in the same kind of environment
+uv pip install wing-agent==0.11.0
 ```
 
-On first run, wing opens a **setup wizard**: fill in your **provider, key, and model** right there (or quit and edit `~/.wing/core/config.yaml` directly):
+`wing-agent` contains only metadata and pins `wing-cli` and `wing-gateway` to the
+same version. Both commands are installed. There is no `wing_agent` module or
+built-in updater. On Linux with uv 0.13.13, `uv tool install wing-agent` exited
+with code 2 because the package itself exposes no executable. To put both
+commands on the uv tool path, install them together.
+
+```sh
+uv tool install wing-cli==0.11.0 --with-executables-from wing-gateway==0.11.0
+```
+
+Review [Fleet](#fleet-gateways) before starting Wing on a machine with SSH aliases.
+Run `wing` to open setup and enter your provider, key and model. To configure it
+manually, edit `$WING_HOME/core/config.yaml` (`WING_HOME` defaults to `~/.wing`).
+Replace the example credentials and model name with your own.
 
 ```yaml
 providers:
   - name: default
-    protocol: openai                         # openai | anthropic
-    base_url: "https://your-api-endpoint/v1" # ← your provider
-    api_key: "sk-xxx"                        # ← your key
+    protocol: openai
+    base_url: "https://your-api-endpoint/v1"
+    api_key: "sk-xxx"
+    models:
+      - id: main
+        name: gpt-4o
+        capabilities: {vision: true}
 
 agents:
   - name: default
-    model: "gpt-4o"                          # ← your model
+    model: main
     default: true
     tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep, AskUserQuestion, TodoWrite]
 ```
 
-Then start wing:
-
-```bash
-wing stop    # stop the gateway if it was already running
-wing         # start fresh
-```
-
-> **Note:** The gateway loads config at startup. After editing `config.yaml`, run `/reload` in the TUI (or `wing stop` then `wing`) to pick up changes.
-
 ## Configuration
 
-Backend config: `~/.wing/core/config.yaml` — generated on first run from the declaration layer, fully annotated.
-Frontend config: `~/.wing/tui/config.yaml`
+The agent references a declared model ID (defaults to the model name). Use
+`/reload` in the TUI after editing the gateway YAML. Check the result for
+settings that apply to new sessions or need `wing restart`. TUI preferences
+live in `$WING_HOME/tui/config.yaml`. For the `anthropic` protocol, set the
+provider's `max_tokens` and use its Messages API base URL.
+
+### Bash approvals
+
+By default the built-in `Bash` asks before **every nonempty command**. Approve
+once or reject. Choosing `yolo` runs it and skips future checks in that session.
+Use YOLO only with trusted inputs and tools. **New `wing run` and `wing -p`
+sessions enable YOLO automatically.** `wing run -r` keeps the existing setting.
+The old `safe_command_patterns` and `hooks` settings have no effect. See the
+[migration notes](docs/upgrade.md#permissions-and-extensions) before relying on automation.
 
 ### Memory
 
@@ -179,9 +209,11 @@ selected gateway. When a remote gateway uses its own key, set
 
 ## Built-in Tools
 
+Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
+
 | Tool | Description |
 |------|-------------|
-| `Bash` | Execute shell commands with safety review |
+| `Bash` | Run shell commands under the session’s approval policy |
 | `Read` | Read file contents with line range |
 | `Write` | Create or overwrite files |
 | `Edit` | Surgical string replacement in files |
@@ -203,7 +235,9 @@ MemoryWrite(action="update", id=1842, content="Read gzip when the plain log is m
 MemoryWrite(action="delete", id=418)
 ```
 
-Custom tools: register them through the tool registry (`libs/core/wing/tool_registry.py`), or host them remotely with the SDK (`libs/wing-sdk`).
+Host custom tools in a separate process with the [Python SDK (中文)](libs/wing-sdk/README.md). Remote tools enforce their own permissions.
+
+## Terminal rendering
 
 A terminal UI that renders what the model actually produces, not a log of it: streaming
 markdown with syntax highlighting, LaTeX (`$…$`, `$$…$$`, AMS environments) composed into
@@ -230,7 +264,7 @@ wing -p "list files" --output-format json                     # single result JS
 wing -p "list files" --output-format stream-json              # real-time NDJSON stream
 ```
 
-Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-prompt`, `--max-turns`, `--effort`, `--input-format`, `--yolo`. Unknown `--xxx` flags are ignored for Claude compatibility.
+Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-prompt`, `--max-turns`, `--effort`, `--input-format`. Unknown `--xxx` flags are ignored for Claude compatibility.
 
 ## Editor integration (ACP)
 
@@ -238,7 +272,9 @@ Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-p
 
 ## Developing
 
-Start with **[AGENTS.md](https://github.com/lpdink/wing-agent/blob/develop/AGENTS.md)** (project overview for contributors and coding agents).
+From a checkout, `make build` builds both native binaries and `make run` starts
+the client. See [AGENTS.md](AGENTS.md) and the [gateway guide](gateway/README.md)
+for prerequisites, testing and release checks (中文).
 
 ## License
 

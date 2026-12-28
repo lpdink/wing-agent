@@ -367,7 +367,7 @@ impl AppIntent {
         })
     }
 
-    /// Update the YOLO mode (auto-approve tool calls).
+    /// Update the YOLO mode (skip Bash confirmation).
     pub fn set_yolo(enabled: bool) -> Self {
         Self::UpdateSession(SessionUpdate {
             yolo: Some(enabled),

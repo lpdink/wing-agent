@@ -45,6 +45,7 @@ use wing_api_client::models::PathStep;
 use wing_api_client::models::SettingKind;
 use wing_api_client::models::SettingNode;
 use wing_api_client::models::parse_path;
+pub(crate) use wing_api_client::settings::{invalid_bool_path, parse_setting_json};
 
 /// 两个使用者的 UX 策略 —— 每个入口的必填参数（语义差异显式，见模块文档的矩阵）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

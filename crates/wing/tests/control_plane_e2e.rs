@@ -126,7 +126,6 @@ impl Default for StubState {
             tag_status: 200,
             reload_items: [
                 "config.yaml",
-                "hooks",
                 "prompt commands",
                 "provider",
                 "skills & rules",
@@ -1126,7 +1125,6 @@ async fn reload_reports_items_in_contract_order() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let names = [
         "config.yaml",
-        "hooks",
         "prompt commands",
         "provider",
         "skills & rules",
@@ -1153,7 +1151,7 @@ async fn reload_reports_items_in_contract_order() {
 
     // One failed item: reported as-is, exit non-zero.
     stub.with(|state| {
-        state.reload_items[3] = ("provider".into(), false, Some("unknown protocol".into()));
+        state.reload_items[2] = ("provider".into(), false, Some("unknown protocol".into()));
     });
     let (code, stdout, stderr) = run_wing(&["reload"], &stub.home).await;
     assert_ne!(code, 0, "a failed reload must exit non-zero");
@@ -1241,6 +1239,7 @@ async fn run_carries_the_agent_flag() {
         body_of(&stub, "/api/session/create")["template_name"],
         "executor"
     );
+    assert_eq!(body_of(&stub, "/api/session/create")["agent"]["yolo"], true);
     assert_eq!(body_of(&stub, "/api/session/send")["content"], "just ok");
 
     // Without --agent the key is absent: the gateway's default template decides.
@@ -1250,6 +1249,7 @@ async fn run_carries_the_agent_flag() {
     let out = json_of(&stdout);
     assert_eq!(out["template_name"], "default");
     let create_body = body_of(&stub, "/api/session/create");
+    assert_eq!(create_body["agent"]["yolo"], true);
     assert!(
         create_body.get("template_name").is_none(),
         "键必须缺席（而不是显式 null）：{create_body}"
@@ -1338,6 +1338,13 @@ async fn ask_answer_carries_the_tool_call_id() {
         json!({"session_id": SESSION_ID, "content": "next task"})
     );
     assert!(sent.get("tool_call_id").is_none(), "{sent}");
+
+    assert!(stub.path_hits("/api/session/create").is_empty());
+    assert!(stub.path_hits("/api/session/update").is_empty());
+    assert_eq!(
+        body_of(&stub, "/api/session/resume"),
+        json!({"session_id": SESSION_ID})
+    );
 
     // Once the ask is committed the call is on the chain, so `wing tail`
     // shows the id too (the *pending* discovery path is `wing asks`, covered
@@ -1649,6 +1656,14 @@ mod gateway_lifecycle {
 
     impl DaemonFixture {
         fn new(tag: &str) -> Self {
+            // These tests need an initially unreachable endpoint. Another fixture can
+            // claim the port before the daemon or the handoff winner binds it.
+            let (fixture, listener) = Self::with_listener(tag);
+            drop(listener);
+            fixture
+        }
+
+        fn with_listener(tag: &str) -> (Self, std::net::TcpListener) {
             let home = scratch_home("wing-control-plane", tag);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port().to_string();
@@ -1664,7 +1679,7 @@ mod gateway_lifecycle {
             )
             .unwrap();
             std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-            Self { home, port }
+            (Self { home, port }, listener)
         }
 
         fn configure(&self, command: &mut tokio::process::Command) {
@@ -1695,6 +1710,13 @@ mod gateway_lifecycle {
                 .await
                 .unwrap()
                 .unwrap()
+        }
+
+        async fn invoke_with_start_budget(&self, args: &[&str]) -> Output {
+            // Allow scheduler slack on top of the five-second launch budget.
+            tokio::time::timeout(Duration::from_millis(6500), self.invoke(args, false))
+                .await
+                .expect("gateway startup exceeded its shared deadline")
         }
 
         async fn healthy(&self) -> bool {
@@ -1741,6 +1763,9 @@ mod gateway_lifecycle {
                 return;
             }
             assert!(head.starts_with("GET /api/health "), "{head}");
+            if pid_file.with_file_name("stall-health").exists() {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
             send_json(
                 &mut stream,
                 r#"{"service":"wing-gateway","status":"ok","version":"test","uptime":1}"#,
@@ -1748,6 +1773,131 @@ mod gateway_lifecycle {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_honors_one_explicit_path_then_home_bin_and_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let daemon = DaemonFixture::new("discovery with spaces");
+        let home = &daemon.home.canonicalize().unwrap();
+        let explicit = home.join("custom gateway");
+        let bin = home.join("bin/wing-gateway");
+        let unlisted = home.join("venv/bin/wing-gateway");
+        let path = home.join("new install/wing-gateway");
+        let launcher = home.join("record-selection");
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\nprintf %s \"$0\" > \"$WING_HOME/selected\"\nexec \"$WING_HOME/gateway-fixture\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for candidate in [&explicit, &bin, &unlisted, &path] {
+            std::fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+            symlink(&launcher, candidate).unwrap();
+        }
+        let path_dir = path.parent().unwrap();
+        symlink("/bin/false", path_dir.join(explicit.file_name().unwrap())).unwrap();
+        let start = async |cmd: Option<&OsStr>, search: &std::path::Path| {
+            let path =
+                std::env::join_paths([OsStr::from_bytes(b"missing-\xff"), search.as_os_str()])
+                    .unwrap();
+            let mut command = wing_command(&["start"], home);
+            daemon.configure(&mut command);
+            command
+                .current_dir(home)
+                .env("WING_HOME", home)
+                .env("HOME", home)
+                .env("PATH", path)
+                .env_remove("WING_GATEWAY_CMD");
+            if let Some(cmd) = cmd {
+                command.env("WING_GATEWAY_CMD", cmd);
+            }
+            tokio::time::timeout(RUN_TIMEOUT, command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let blocked = home.join("no execution");
+        std::fs::write(&blocked, "").unwrap();
+        for invalid in [
+            OsStr::new(""),
+            OsStr::from_bytes(b"missing-\xff"),
+            blocked.as_os_str(),
+            home.as_os_str(),
+        ] {
+            let reply = start(Some(invalid), path_dir).await;
+            assert!(!reply.status.success(), "{reply:?}");
+            assert!(
+                String::from_utf8_lossy(&reply.stderr).contains("WING_GATEWAY_CMD"),
+                "{reply:?}"
+            );
+            assert!(!home.join("selected").exists());
+        }
+        let selected = home.join("selected");
+        let selection = || PathBuf::from(std::fs::read_to_string(&selected).unwrap());
+        for (cmd, expected) in [
+            (explicit.file_name(), &explicit),
+            (None, &bin),
+            (None, &path),
+        ] {
+            let reply = start(cmd, path_dir).await;
+            assert!(reply.status.success(), "{reply:?}");
+            assert_eq!(&selection(), expected);
+            assert!(daemon.invoke(&["stop"], false).await.status.success());
+            std::fs::remove_file(&selected).unwrap();
+            std::fs::remove_file(expected).unwrap();
+            std::fs::write(expected, "not executable").unwrap();
+        }
+        let reply = start(None, path_dir).await;
+        assert!(!reply.status.success(), "{reply:?}");
+        let error = String::from_utf8(reply.stderr).unwrap();
+        assert!(!selected.exists());
+        assert!(!error.contains(&unlisted.display().to_string()), "{error}");
+        for candidate in [bin, path] {
+            assert!(error.contains(&candidate.display().to_string()), "{error}");
+        }
+
+        // Users can still put any executable directory on PATH themselves.
+        let reply = start(None, unlisted.parent().unwrap()).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert_eq!(selection(), unlisted);
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_the_default_home_and_each_path_entry() {
+        let daemon = DaemonFixture::new("default-home");
+        let home = &daemon.home;
+        let dirs = [home.join("first"), home.join("second bin")];
+        let mut command = wing_command(&["start", "--port", &daemon.port], home);
+        command
+            .env("HOME", home)
+            .env_remove("WING_HOME")
+            .env_remove("WING_GATEWAY_CMD")
+            .env("PATH", std::env::join_paths(&dirs).unwrap());
+        let reply = tokio::time::timeout(RUN_TIMEOUT, command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!reply.status.success(), "{reply:?}");
+        let error = String::from_utf8(reply.stderr).unwrap();
+        let paths: Vec<_> = error
+            .lines()
+            .filter(|line| line.ends_with("/wing-gateway"))
+            .map(|line| PathBuf::from(line.trim()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                home.join(".wing/bin/wing-gateway"),
+                dirs[0].join("wing-gateway"),
+                dirs[1].join("wing-gateway")
+            ],
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1832,6 +1982,163 @@ mod gateway_lifecycle {
         let reply = daemon.invoke(&["stop"], false).await;
         assert!(reply.status.success(), "{reply:?}");
         assert_eq!(reply.stdout, b"Gateway stopped\n");
+    }
+
+    #[tokio::test]
+    async fn start_retries_only_temporary_instance_lock_failures() {
+        let daemon = DaemonFixture::new("daemon-lock");
+        let launcher = daemon.home.join("gateway-fixture");
+        let original = std::fs::read_to_string(&launcher).unwrap();
+        let attempts = daemon.home.join("attempts");
+        for exit in [2, 75] {
+            std::fs::write(
+                &launcher,
+                format!(
+                    r#"#!/bin/sh
+if [ ! -f "$WING_HOME/attempts" ]; then
+    echo busy > "$WING_HOME/attempts"
+    exit {exit}
+fi
+{original}"#
+                ),
+            )
+            .unwrap();
+            let reply = daemon.invoke(&["start"], false).await;
+            assert_eq!(reply.status.success(), exit == 75, "{reply:?}");
+            std::fs::remove_file(&attempts).unwrap();
+        }
+        assert!(daemon.healthy().await);
+        assert!(daemon.invoke(&["stop"], false).await.status.success());
+    }
+
+    #[tokio::test]
+    async fn concurrent_gateway_is_reused_without_claiming_a_failed_pid() {
+        let daemon = DaemonFixture::new("daemon-handoff");
+        let attempts = daemon.home.join("attempts");
+        std::fs::write(
+            daemon.home.join("gateway-fixture"),
+            "#!/bin/sh\necho busy >> \"$WING_HOME/attempts\"\nexit 75\n",
+        )
+        .unwrap();
+        let winner = async {
+            while !attempts.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", daemon.port))
+                .await
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream, &mut Vec::new()).await.unwrap();
+            send_json(
+                &mut stream,
+                r#"{"service":"wing-gateway","status":"ok","version":"winner","uptime":1}"#,
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, result) = tokio::join!(
+            daemon.invoke(&["start"], false),
+            tokio::time::timeout(RUN_TIMEOUT, winner)
+        );
+        result.expect("winner never received a health request");
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(reply.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("already running") && !stderr.contains("PID"),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(attempts).unwrap(), "busy\n");
+    }
+
+    #[tokio::test]
+    async fn health_response_cannot_outlive_the_startup_budget() {
+        let daemon = DaemonFixture::new("daemon-stalled-health");
+        std::fs::write(daemon.home.join("stall-health"), []).unwrap();
+        let reply = daemon.invoke_with_start_budget(&["start"]).await;
+        assert!(reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("not yet reachable after 5s"));
+        // The fixture's Drop kills the unresponsive daemon.
+    }
+
+    #[tokio::test]
+    async fn retry_and_autostart_readiness_share_one_budget() {
+        let daemon = DaemonFixture::new("daemon-retry-budget");
+        let launcher = daemon.home.join("gateway-fixture");
+        let original = std::fs::read_to_string(&launcher).unwrap();
+        std::fs::write(
+            launcher,
+            format!(
+                r#"#!/bin/sh
+if [ ! -f "$WING_HOME/stall-health" ]; then
+    touch "$WING_HOME/stall-health"
+    sleep 2
+    exit 75
+fi
+{original}"#
+            ),
+        )
+        .unwrap();
+        let reply = daemon.invoke_with_start_budget(&["tools", "--json"]).await;
+        assert!(
+            !reply.status.success() && reply.stdout.is_empty(),
+            "{reply:?}"
+        );
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("PID {}", daemon.pid())),
+            "{stderr}"
+        );
+        assert!(stderr.contains("not yet reachable after 5s"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn autostart_times_out_before_spawning_on_an_unresponsive_endpoint() {
+        let (daemon, listener) = DaemonFixture::with_listener("daemon-stalled-discovery");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let health_request = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, _) = read_request(&mut stream, &mut Vec::new())
+                .await
+                .expect("connection closed before the health request");
+            assert!(head.starts_with("GET /api/health "), "{head}");
+            stream
+        };
+        let invoke = daemon.invoke_with_start_budget(&["ps", "--json"]);
+        tokio::pin!(invoke);
+        // Hold the request open without replying under the same startup deadline.
+        let _stream = tokio::select! {
+            stream = health_request => stream,
+            reply = &mut invoke => panic!("CLI exited before the health request: {reply:?}"),
+        };
+        let reply = invoke.await;
+        assert!(
+            !reply.status.success() && reply.stdout.is_empty(),
+            "{reply:?}"
+        );
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        let expected = format!("Gateway health check at {addr} timed out after 5s");
+        assert!(stderr.contains(&expected), "{stderr}");
+        assert!(!daemon.home.join("gateway.pid").exists());
+    }
+
+    #[tokio::test]
+    async fn persistent_instance_lock_fails_after_bounded_retries() {
+        let daemon = DaemonFixture::new("daemon-busy");
+        std::fs::write(
+            daemon.home.join("gateway-fixture"),
+            "#!/bin/sh\necho busy >> \"$WING_HOME/attempts\"\nexit 75\n",
+        )
+        .unwrap();
+        let reply = daemon
+            .invoke_with_start_budget(&["restart", "--json"])
+            .await;
+        assert!(!reply.status.success(), "{reply:?}");
+        assert!(String::from_utf8_lossy(&reply.stderr).contains("75"));
+        let attempts = std::fs::read_to_string(daemon.home.join("attempts")).unwrap();
+        assert!((2..=7).contains(&attempts.lines().count()), "{attempts}");
+        assert!(!daemon.healthy().await);
     }
 
     #[tokio::test]

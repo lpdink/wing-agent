@@ -294,7 +294,9 @@ def _load_estimate(path: Path, root: Path) -> Estimate:
     except (ValueError, CommandError) as exc:
         raise SuiteError(f"cannot read {path}: {exc}") from exc
     median = payload.get("median") if isinstance(payload, Mapping) else None
-    point = median.get("point_estimate") if isinstance(median, Mapping) else None
+    if not isinstance(median, Mapping):
+        raise SuiteError(f"{path}: missing median estimate")
+    point = median.get("point_estimate")
     if not isinstance(point, (int, float)) or isinstance(point, bool):
         raise SuiteError(f"{path}: no numeric median.point_estimate")
 
@@ -362,7 +364,7 @@ def run_bench(
     log_dir: Path,
 ) -> BenchRun:
     """`cargo bench -p wing --bench <name> -- [<filter>] --measurement-time N --save-baseline <label>`。"""
-    cmd = ["cargo", "bench", "-p", "wing", "--bench", bench, "--"]
+    cmd = ["cargo", "bench", "--locked", "-p", "wing", "--bench", bench, "--"]
     if filt is not None:
         cmd.append(filt)
     cmd += ["--measurement-time", str(measurement_s), "--save-baseline", label]
@@ -544,7 +546,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "contract suite output"
         ),
         epilog=(
-            "example: uv run python scripts/perf/suite_rust.py "
+            "example: uv run --project libs/wing-probe python scripts/perf/suite_rust.py "
             "--side target/perf/sides/head.json --out /tmp/rust.json --round 1 --quick"
         ),
     )

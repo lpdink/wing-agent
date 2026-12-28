@@ -507,7 +507,7 @@ fn validate_cwd(cwd: &std::path::Path) -> Result<PathBuf, Error> {
 /// `/api/commands` → `available_commands_update`（客户端据此提供 `/命令` 补全）。
 ///
 /// 命令调用不需要额外代码：客户端把 `/name args` 当 prompt 发来，网关自己会展开
-/// prompt 命令（`SessionManager._post`）。
+/// prompt 命令（`gateway/internal/session/session.go` 的 `ExpandInput` 回调）。
 async fn available_commands_update(hub: &Arc<SessionHub>) -> Option<AvailableCommandsUpdate> {
     let response = match hub.http.get_commands().await {
         Ok(response) => response,

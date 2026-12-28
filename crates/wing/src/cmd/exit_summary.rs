@@ -100,7 +100,7 @@ pub fn render_exit_summary(
 
     let note = match ledger {
         Ledger::Reported(usage) => {
-            let work = usage.llm_time_ms + usage.tool_time_ms;
+            let work = usage.llm_time_ms.saturating_add(usage.tool_time_ms);
             rows.push(row(
                 "llm time",
                 fmt_millis(usage.llm_time_ms),
@@ -393,7 +393,7 @@ mod tests {
     }
 
     /// 最小 HTTP 桩：对每个请求回一段固定 JSON。返回 base URL。
-    async fn spawn_stub(body: &'static str) -> String {
+    async fn spawn_stub(body: &str) -> String {
         use tokio::io::AsyncReadExt;
         use tokio::io::AsyncWriteExt;
 
@@ -401,8 +401,10 @@ mod tests {
             .await
             .expect("bind a loopback port");
         let addr = listener.local_addr().expect("local addr");
+        let body = std::sync::Arc::<str>::from(body);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                let body = body.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let _ = socket.read(&mut buf).await;
@@ -418,6 +420,27 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn bounded_usage_saturates_work_time_in_the_exit_summary() {
+        let fixture: std::collections::HashMap<String, String> = serde_json::from_str(
+            include_str!("../../../wing-api-client/tests/fixtures/session_numbers_wire.json"),
+        )
+        .unwrap();
+        let base = spawn_stub(&fixture["info"]).await;
+        let Ledger::Reported(usage) = read_ledger(&base, None, "numbers").await else {
+            panic!("expected the Go session ledger");
+        };
+        assert_eq!((usage.llm_time_ms, usage.tool_time_ms), (i64::MAX, 1));
+        let text = render_exit_summary(&exit(), Ledger::Reported(usage), &palette(), &out());
+        let longest = fmt_millis(i64::MAX);
+        assert!(label_line(&text, "llm time").contains(&longest), "{text}");
+        assert!(label_line(&text, "work time").contains(&longest), "{text}");
+        assert!(
+            label_line(&text, "tool time").contains(&fmt_millis(1)),
+            "{text}"
+        );
     }
 
     #[tokio::test]

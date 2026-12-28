@@ -6,11 +6,11 @@
 report JSON（交给 `report.py` 渲染成 PR 评论）。
 
     # 本地全量（两轮，quick 档）
-    uv run python scripts/perf/ab.py --base-ref origin/develop --suites all --rounds 2 --quick
+    uv run --project libs/wing-probe python scripts/perf/ab.py --base-ref HEAD~1 --suites all --rounds 2 --quick
     # 噪声地板（两侧同 rev）
-    uv run python scripts/perf/ab.py --base-ref HEAD --calibrate --suites tui
-    # 离线自测（不构建、不联网、不建 worktree）
-    uv run python scripts/perf/ab.py --selftest
+    uv run --project libs/wing-probe python scripts/perf/ab.py --base-ref HEAD --calibrate --suites tui
+    # 离线自测（临时 Git 仓库）
+    uv run --project libs/wing-probe python scripts/perf/ab.py --selftest
 
 原始单次结果落 `<workdir>/raw/<suite>-<side>-r<round>.json`，子进程日志落
 `<workdir>/raw/logs/`；suite 失败只记 `failures[]`（退出码非 0，CI 视为基础设施故障），
@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import io
 import math
+import os
 import re
 import shlex
 import shutil
@@ -69,23 +70,12 @@ from common import (  # noqa: E402
 SUITE_NAMES: tuple[str, ...] = ("rust", "tui", "gateway")
 
 #: 每个 suite 的构建命令（契约 §5 的 `--prepare`），cwd = side worktree，顺序执行。
-#: uv 一律跳过 `wing-cli`（maturin 编译是纯开销：套件用 `target/release/wing` 与
-#: `.venv/bin/wing-gateway`，不需要 venv 里的 `wing` 脚本）。
-UV_SYNC: tuple[str, ...] = (
-    "uv",
-    "sync",
-    "--frozen",
-    "--no-install-package",
-    "wing-cli",
-)
+BUILD_GATEWAY = ("make", "build-go")
 SUITE_PREPARE: Mapping[str, tuple[tuple[str, ...], ...]] = {
-    "rust": (("cargo", "bench", "--no-run", "-p", "wing"),),
-    "tui": (("cargo", "build", "--release", "-p", "wing"), UV_SYNC),
-    "gateway": (UV_SYNC,),
+    "rust": (("cargo", "bench", "--locked", "--no-run", "-p", "wing"),),
+    "tui": (("cargo", "build", "--locked", "--release", "-p", "wing"), BUILD_GATEWAY),
+    "gateway": (BUILD_GATEWAY,),
 }
-
-#: 需要 side venv（`<worktree>/.venv/bin/python`）的 suite：缺 venv 直接明确报错。
-SUITE_NEEDS_VENV: frozenset[str] = frozenset({"tui", "gateway"})
 
 #: `[perf] run <suite>/<side> r<n>: …` 的首行格式（自测据此断言交错顺序）。
 RUN_LINE = re.compile(r"^\[perf\] run (?P<suite>\S+)/(?P<side>\S+) r(?P<round>\d+):")
@@ -131,8 +121,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "interleaved run and emit the wing-perf report JSON"
         ),
         epilog=(
-            "local example: uv run python scripts/perf/ab.py "
-            "--base-ref origin/develop --suites all --rounds 2 --quick"
+            "local example: uv run --project libs/wing-probe python scripts/perf/ab.py "
+            "--base-ref HEAD~1 --suites all --rounds 2 --quick"
         ),
     )
     parser.add_argument(
@@ -223,7 +213,9 @@ def resolve_revs(repo: Path, base_ref: str, *, calibrate: bool) -> Revs:
     """解析两侧 rev；`--calibrate` 时两侧都钉在 head（噪声地板）。"""
     head_sha = git(repo, "rev-parse", "HEAD")
     head_ref = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    base_sha = git(repo, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    base_sha = git(
+        repo, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"
+    )
     if calibrate:
         base_sha = head_sha
     return Revs(
@@ -232,26 +224,17 @@ def resolve_revs(repo: Path, base_ref: str, *, calibrate: bool) -> Revs:
 
 
 def materialize_worktree(repo: Path, path: Path, sha: str) -> None:
-    """把 `path` 指向 `sha`：已就位就复用，否则摘掉重挂（可重入、失败重跑不炸）。"""
+    """只复用同一提交的干净基线，避免清理别的工作树或拿旧产物充数。"""
     if path.exists():
-        current = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if current.returncode == 0 and current.stdout.strip() == sha:
-            return
-        print(f"[perf] re-pointing {path} → {sha[:12]}", flush=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if path.exists():
-            shutil.rmtree(path, ignore_errors=True)
-    git(repo, "worktree", "prune")
+        if (
+            not (path / ".git").is_file()
+            or git(path, "rev-parse", "HEAD") != sha
+            or git(path, "status", "--porcelain")
+        ):
+            raise CommandError(
+                f"{path} is not a clean worktree at {sha}; use a fresh --workdir"
+            )
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     git(repo, "worktree", "add", "--detach", str(path), sha)
 
@@ -262,8 +245,7 @@ def side_for(name: str, worktree: Path, workdir: Path) -> Side:
         name=name,
         worktree=worktree,
         wing_bin=worktree / "target" / "release" / "wing",
-        gateway_bin=worktree / ".venv" / "bin" / "wing-gateway",
-        python=worktree / ".venv" / "bin" / "python",
+        gateway_bin=worktree / "target" / "go" / "wing-gateway",
         wing_home=workdir / "wing-home" / name,
     )
 
@@ -271,36 +253,46 @@ def side_for(name: str, worktree: Path, workdir: Path) -> Side:
 # ── prepare ───────────────────────────────────────────────────
 
 
-def make_preparer(
-    *, sides: Mapping[str, Side], log_dir: Path, enabled: bool
-) -> Callable[[str], list[Failure]]:
-    """构造 per-suite 的 prepare 钩子；返回非空 = 该 suite 跳过（其余继续）。
+def side_env(side: Side) -> dict[str, str]:
+    target = side.worktree / "target"
+    return {
+        **{k: v for k, v in os.environ.items() if not k.startswith("WING_")},
+        "CARGO_TARGET_DIR": str(target),
+        "CRITERION_HOME": str(target / "criterion"),
+        "WING_HOME": str(side.wing_home),
+        "WING_GATEWAY_BIN": str(side.gateway_bin),
+        "WING_GATEWAY_CMD": str(side.gateway_bin),
+        "WING_BIN": str(side.wing_bin),
+    }
 
-    同一条命令在一侧只跑一次（tui / gateway 共享 `uv sync`）；`--no-prepare` 只跳过
-    构建，仍然校验 suite 必需的 venv 是否存在——否则会拿着别的解释器跑出假数据。
-    """
+
+def make_preparer(
+    *, log_dir: Path, enabled: bool
+) -> Callable[[str, Sequence[Side]], list[Failure]]:
+    """每侧只构建一次网关。即使跳过构建，套件仍会核对实际产物。"""
     ran: set[tuple[str, tuple[str, ...]]] = set()
 
-    def prepare(suite: str) -> list[Failure]:
+    def prepare(suite: str, sides: Sequence[Side]) -> list[Failure]:
         failures: list[Failure] = []
-        for side in sides.values():
-            side_failed = False
+        for side in sides:
             for index, cmd in enumerate(SUITE_PREPARE[suite], start=1):
                 key = (side.name, cmd)
                 if not enabled or key in ran:
                     continue
-                # 一条命令一份日志：tui 的 cargo 与 uv 曾互相覆盖（`prepare-<suite>-<side>.log`）。
                 label = re.sub(r"[^A-Za-z0-9._-]", "_", cmd[0])
                 log_path = log_dir / f"prepare-{suite}-{side.name}-{index}-{label}.log"
                 try:
                     result = run_command(
-                        cmd, cwd=side.worktree, log_path=log_path, echo=True
+                        cmd,
+                        cwd=side.worktree,
+                        env=side_env(side),
+                        log_path=log_path,
+                        echo=True,
                     )
                 except CommandError as exc:
                     failures.append(
                         Failure(suite=suite, side=side.name, round=None, error=str(exc))
                     )
-                    side_failed = True
                     break
                 if result.rc != 0:
                     failures.append(
@@ -314,25 +306,8 @@ def make_preparer(
                             log_tail=result.tail,
                         )
                     )
-                    side_failed = True
                     break
                 ran.add(key)
-            if (
-                not side_failed
-                and suite in SUITE_NEEDS_VENV
-                and not side.python.is_file()
-            ):
-                failures.append(
-                    Failure(
-                        suite=suite,
-                        side=side.name,
-                        round=None,
-                        error=(
-                            f"side {side.name}: missing venv python {side.python} — "
-                            "run without --no-prepare (uv sync --frozen) or create it first"
-                        ),
-                    )
-                )
         return failures
 
     return prepare
@@ -378,7 +353,7 @@ class SubprocessInvoker:
         if self.quick:
             cmd.append("--quick")
         try:
-            result = run_command(cmd, log_path=log_path)
+            result = run_command(cmd, log_path=log_path, env=side_env(side))
         except CommandError as exc:
             return Failure(suite=suite, side=side.name, round=round_no, error=str(exc))
         print(
@@ -453,20 +428,25 @@ def orchestrate(
     sides: Mapping[str, Side],
     rounds: int,
     invoker: Callable[[str, Side, int], SuiteResult | Failure],
-    prepare: Callable[[str], list[Failure]],
+    prepare: Callable[[str, Sequence[Side]], list[Failure]],
+    head_only: Sequence[str] = (),
 ) -> tuple[list[SuiteResult], list[Failure]]:
     """契约 §5：suite 顺序执行；每 suite 内 `for r { base; head }`（交错抗漂移）。"""
     results: list[SuiteResult] = []
     failures: list[Failure] = []
     for suite in suites:
-        prep_failures = prepare(suite)
+        active = [sides["head"]] if suite in head_only else list(sides.values())
+        prep_failures = prepare(suite, active)
         if prep_failures:
             failures.extend(prep_failures)
             print(f"[perf] skip suite {suite}: prepare failed", flush=True)
             continue
-        print(f"[perf] suite {suite}: constructed for both sides", flush=True)
+        print(
+            f"[perf] suite {suite}: running {', '.join(s.name for s in active)}",
+            flush=True,
+        )
         for round_no in range(1, rounds + 1):
-            for side in sides.values():
+            for side in active:
                 outcome = invoker(suite, side, round_no)
                 if isinstance(outcome, Failure):
                     failures.append(outcome)
@@ -870,12 +850,27 @@ def run_ab(args: argparse.Namespace) -> int:
     revs = resolve_revs(repo, args.base_ref, calibrate=args.calibrate)
     if git(repo, "status", "--porcelain"):
         notes.append("head worktree 有未提交改动：head 数字对应工作区，不对应任何 sha")
-    base_worktree = workdir / "base"
-    materialize_worktree(repo, base_worktree, revs.base_sha)
-    sides = {
-        "base": side_for("base", base_worktree, workdir),
-        "head": side_for("head", repo, workdir),
-    }
+    head_only = []
+    if not git(
+        repo,
+        "ls-tree",
+        revs.base_sha,
+        "--",
+        "gateway/go.mod",
+        "gateway/cmd/wing-gateway",
+    ):
+        head_only = [suite for suite in suites if BUILD_GATEWAY in SUITE_PREPARE[suite]]
+        if head_only:
+            notes.insert(
+                0,
+                f"基线 {revs.base_sha[:12]} 无 Go 网关，{'、'.join(head_only)} 不可比，仅测 head。",
+            )
+    sides = {}
+    if len(head_only) < len(suites):
+        base_worktree = workdir / "base"
+        materialize_worktree(repo, base_worktree, revs.base_sha)
+        sides["base"] = side_for("base", base_worktree, workdir)
+    sides["head"] = side_for("head", repo, workdir)
     side_json: dict[str, Path] = {}
     for name, side in sides.items():
         side.wing_home.mkdir(parents=True, exist_ok=True)
@@ -896,10 +891,14 @@ def run_ab(args: argparse.Namespace) -> int:
         invoker=SubprocessInvoker(
             script_dir=HERE, side_json=side_json, raw_dir=raw_dir, quick=args.quick
         ),
-        prepare=make_preparer(sides=sides, log_dir=log_dir, enabled=args.prepare),
+        prepare=make_preparer(log_dir=log_dir, enabled=args.prepare),
+        head_only=head_only,
     )
     thresholds = Thresholds.load(HERE / "thresholds.json")
     comparisons, agg_notes = build_comparisons(results, thresholds)
+    for entry in comparisons:
+        if entry["suite"] in head_only:
+            entry["note"] = "基线无 Go 网关，仅测 head"
     notes.extend(agg_notes)
     notes.extend(suite_notes(results))
     ctx = RunContext(
@@ -920,6 +919,7 @@ def run_ab(args: argparse.Namespace) -> int:
         ctx, comparisons, failures, notes, time.monotonic() - started
     )
 
+    payload["meta"]["head_only"] = head_only
     out_json = (
         Path(args.out_json).expanduser() if args.out_json else workdir / "ab.json"
     )
@@ -961,17 +961,10 @@ def _print_summary(
         )
     print(f"[perf] wrote {out_json}", flush=True)
     print(f"[perf] wrote {out_md}", flush=True)
-    base_worktree = shlex.quote(str(workdir / "base"))
-    scratch = shlex.quote(str(workdir))
-    print(
-        f"[perf] scratch: {scratch} (base worktree: {base_worktree}) — reuse it for the next "
-        f"run, or clean up with `git -C <repo> worktree remove --force {base_worktree}` "
-        f"+ `rm -rf {scratch}`",
-        flush=True,
-    )
+    print(f"[perf] scratch: {shlex.quote(str(workdir))}", flush=True)
 
 
-# ── 自测（离线、不构建、不联网、不建 worktree） ─────────────────
+# ── 自测（离线、临时 Git 仓库） ─────────────────
 
 
 STUB_SUITE = '''#!/usr/bin/env python3
@@ -985,7 +978,7 @@ from pathlib import Path
 
 MODE = "__MODE__"
 SUITE = "__SUITE__"
-SIDE_FIELDS = ("name", "worktree", "wing_bin", "gateway_bin", "python", "wing_home")
+SIDE_FIELDS = ("name", "worktree", "wing_bin", "gateway_bin", "wing_home")
 #: (case, base 各轮代表值, head 各轮代表值)：构造 flat / improved / watch / regression 四档。
 #: `steady` / `skew` 的轮值刻意不对称（均值 != 中位数）：把聚合口径换成均值会翻档 / 改数。
 CASES = (
@@ -1163,8 +1156,7 @@ def _fake_side(workdir: Path, name: str) -> Side:
         name=name,
         worktree=root,
         wing_bin=root / "target" / "release" / "wing",
-        gateway_bin=root / ".venv" / "bin" / "wing-gateway",
-        python=root / ".venv" / "bin" / "python",
+        gateway_bin=root / "target" / "go" / "wing-gateway",
         wing_home=root / "wing-home",
     )
 
@@ -1494,7 +1486,7 @@ def run_selftest() -> int:
                 sides=sides,
                 rounds=3,
                 invoker=invoker,
-                prepare=lambda suite: [],
+                prepare=lambda suite, sides: [],
             )
         order = _parse_order(log.getvalue())
         checker.check(
@@ -1892,7 +1884,7 @@ def run_selftest() -> int:
                     raw_dir=raw_guard,
                     quick=False,
                 ),
-                prepare=lambda suite: [],
+                prepare=lambda suite, sides: [],
             )
             _, failures_bad_round = orchestrate(
                 suites=("stubround",),
@@ -1904,7 +1896,7 @@ def run_selftest() -> int:
                     raw_dir=raw_guard,
                     quick=False,
                 ),
-                prepare=lambda suite: [],
+                prepare=lambda suite, sides: [],
             )
         checker.check(
             "guard.side_mismatch",
@@ -1937,7 +1929,7 @@ def run_selftest() -> int:
                 sides=sides,
                 rounds=2,
                 invoker=invoker_fail,
-                prepare=lambda suite: [],
+                prepare=lambda suite, sides: [],
             )
         order_f = _parse_order(log.getvalue())
         checker.check(
@@ -2034,7 +2026,7 @@ def run_selftest() -> int:
         )
 
         # ⑧ prepare 失败 → 跳过该 suite、其余继续
-        def prepare_broken(suite: str) -> list[Failure]:
+        def prepare_broken(suite: str, sides: Sequence[Side]) -> list[Failure]:
             if suite == "stubfail":
                 return [
                     Failure(
@@ -2090,7 +2082,7 @@ def run_selftest() -> int:
                     raw_dir=raw_quick,
                     quick=True,
                 ),
-                prepare=lambda suite: [],
+                prepare=lambda suite, sides: [],
             )
         checker.check(
             "quick.flag_propagated",

@@ -95,7 +95,7 @@ memory:
 
 ## 旧库与离线重建
 
-**记忆库路径为 `$WING_HOME/core/memory/memory.db`，默认 `~/.wing/core/memory/memory.db`。** 若出现 `memory_schema_error`，停止使用该目录的 Gateway，完整备份 `core/memory`（包括存在的 `memory.db-wal`、`memory.db-shm` 和 `memory.db-journal`），将旧库及其旁文件移到该目录之外，再启动新版 Gateway 初始化。旧库不会自动迁移。根据需要从备份的旧 `memory_documents` 表只读导出 `explicit` 和 `dream` 的 `summary`、`content`，并将所需内容手动新建为笔记。开启采集可从仍可读的会话历史重建轨迹，新建或重采记录会分配新 ID。
+**记忆库路径为 `$WING_HOME/core/memory/memory.db`，默认 `~/.wing/core/memory/memory.db`。** 若出现 `memory_schema_error`，停止使用该目录的 Gateway，完整备份 `core/memory`（包括存在的 `memory.db-wal`、`memory.db-shm` 和 `memory.db-journal`），将旧库及其旁文件移到该目录之外，再启动新版 Gateway 初始化。这一步只针对不兼容的库。正常的 0.10.0 升级应保留原库，按[升级指南](upgrade.md)先做冷备。根据需要从备份的旧 `memory_documents` 表只读导出 `explicit` 和 `dream` 的 `summary`、`content`，并将所需内容手动新建为笔记。开启采集可从仍可读的会话历史重建轨迹，新建或重采记录会分配新 ID。
 
 对当前格式的数据库，分词指纹变化会在下一次开库时从主表重建全文索引，保留正文、ID 和轨迹游标。大库的首次索引重建可能超出请求等待时间。
 
@@ -107,50 +107,51 @@ UNION
 SELECT root, session_id FROM trace_cursors;
 ```
 
-用当前版 `wing-gateway` 的 Python 环境，传入实际的数据库路径以及已核对的原历史根和会话 ID，执行以下离线操作。
+当前没有用户级重置命令。需要定向重建时，用与网关同版的源码和 Go 工具链调用 [Store.ResetTrace](../gateway/internal/memory/trace_cursor.go)。它会删除指定来源的轨迹及游标。**先在离线副本上验证**，保留完整冷备。原历史根目录必须存在且解析符号链接后与查询值完全一致。根目录不可访问时先恢复它，不要改用另一个同名会话所在的目录。
 
-```sh
-python - /path/to/core/memory/memory.db /original/history/root session-id <<'PY'
-import asyncio
-import sqlite3
-import sys
-from contextlib import closing
-from pathlib import Path
+核对上面查询的结果后，在仓库根目录执行以下 Bash 片段，替换前三个变量。临时程序在模块内创建，以便访问 Go 内部包。操作前后用相同的只读查询核实仅目标坐标消失，检查其余笔记和轨迹，再决定是否对已停写的实际库操作。
 
-from wing.memory.sqlite import SQLiteKernel
+```bash
+(
+set -eu
+db=/path/to/core/memory/memory.db
+root=/original/history/root
+sid=session-id
+cd gateway
+dir=$(mktemp -d ./reset-trace.XXXXXXXX)
+trap 'rm -f "$dir/main.go"; rmdir "$dir"' EXIT
+cat > "$dir/main.go" <<'GO'
+package main
 
+import (
+    "context"
+    "errors"
+    "log"
+    "os"
+    "path/filepath"
 
-def source_state(db_path: Path, root: str, session_id: str) -> tuple[int, int]:
-    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
-        docs, cursors = db.execute(
-            """SELECT (SELECT count(*) FROM memory_documents
-                       WHERE source = 'trace' AND history_root = ? AND session_id = ?),
-                      (SELECT count(*) FROM trace_cursors WHERE root = ? AND session_id = ?)""",
-            (root, session_id, root, session_id),
-        ).fetchone()
-    return docs, cursors
+    "github.com/lpdink/wing-agent/gateway/internal/memory"
+)
 
-
-async def reset_trace(db_path: str, history_root: str, session_id: str) -> None:
-    path = Path(db_path).resolve(strict=True)
-    root = str(Path(history_root).resolve())
-    docs, cursors = source_state(path, root, session_id)
-    if not (docs or cursors):
-        raise SystemExit(f"No trace rows or cursor for {root!r}, session {session_id!r}. Check the recorded coordinates.")
-    kernel = SQLiteKernel(path)
-    try:
-        store = kernel.trace_cursors(Path(root))
-        await store.initialize()
-        await store.reset(session_id)
-    finally:
-        await kernel.close()
-    if source_state(path, root, session_id) != (0, 0):
-        raise SystemExit("Trace reset verification failed.")
-    print(f"Removed {docs} trace rows and {cursors} cursor rows for {root!r}, session {session_id!r}.")
-
-
-asyncio.run(reset_trace(*sys.argv[1:]))
-PY
+func main() {
+    db, root, sid := os.Args[1], os.Args[2], os.Args[3]
+    file, err := os.Lstat(db)
+    if err != nil || !filepath.IsAbs(db) || !file.Mode().IsRegular() || file.Size() == 0 {
+        log.Fatal("expected an existing database at an absolute path")
+    }
+    resolved, err := filepath.EvalSymlinks(root)
+    if err != nil || !filepath.IsAbs(root) || resolved != root || sid == "" {
+        log.Fatal("check the original history root and session ID")
+    }
+    store := memory.New(db, nil)
+    err = store.ResetTrace(context.Background(), root, sid)
+    if err = errors.Join(err, store.Close()); err != nil {
+        log.Fatal(err)
+    }
+}
+GO
+go run -mod=readonly "$dir/main.go" "$db" "$root" "$sid"
+)
 ```
 
 操作在一个事务内移除该来源的轨迹正文、词项和游标，其他历史来源及两类笔记保留。有替换后的历史时，按正确的历史根以 `index_history: true` 启动 Gateway，从头采集该会话。已永久移除的来源保持为空。重建后以新结果中的轨迹 ID 为准。
@@ -191,10 +192,11 @@ sum by (mode) (increase(wing_compactions_total{outcome="applied"}[1h]))
 从仓库根目录运行。基准使用隔离临时目录、本机 Gateway、假 Provider 和固定合成数据。
 
 ```sh
-uv sync --locked --no-install-package wing-cli
-uv run --no-sync python scripts/perf/bench_memory.py --quick --out /tmp/wing-memory-quick.json
-uv run --no-sync python scripts/perf/bench_memory.py --out /tmp/wing-memory-full.json
-uv run --no-sync python scripts/perf/bench_memory.py --long-zh --out /tmp/wing-memory-long-zh.json
+uv sync --project libs/wing-probe --locked
+make build-go
+uv run --project libs/wing-probe --locked python scripts/perf/bench_memory.py --quick --out /tmp/wing-memory-quick.json
+uv run --project libs/wing-probe --locked python scripts/perf/bench_memory.py --out /tmp/wing-memory-full.json
+uv run --project libs/wing-probe --locked python scripts/perf/bench_memory.py --long-zh --out /tmp/wing-memory-long-zh.json
 ```
 
-完整档用 10 万条短记录测量列表、关键词搜索、详情和后台追赶。首轮单路分页包含稀有词、热词、5/10/100 条页、深页、时间及工作目录过滤。混合负载在 1 路与 8 路交替查询摘要和三种来源的详情，并分别测量静止库和回填。JSON 保存逐请求耗时、p50/p95/p99、网关峰值 RSS、库文件大小、索引进度和加载情况。另有 60 道合成标注题在三种来源组合下评估前五条的命中。快速档用 500 条记录走同一路径。`--long-zh` 使用 500 条底库记录，测量 8192 汉字分词和 48 条高密度轨迹的并发回填。复测时在相同机器和 Python、SQLite 版本上运行，尽量避开其他高负载任务。
+完整档用 10 万条短记录测量列表、关键词搜索、详情和后台追赶。首轮单路分页包含稀有词、热词、5/10/100 条页、深页、时间及工作目录过滤。混合负载在 1 路与 8 路交替查询摘要和三种来源的详情，并分别测量静止库和回填。JSON 保存逐请求耗时、p50/p95/p99、网关峰值 RSS、库文件大小、索引进度和加载情况。另有 60 道合成标注题在三种来源组合下评估前五条的命中。快速档用 500 条记录走同一路径。`--long-zh` 使用 500 条底库记录，测量 8192 汉字分词和 48 条高密度轨迹的并发回填。比较时固定机器、Go 工具链、Python 驱动和观测用 SQLite 版本，记录提交和负载，避开其他高负载任务。

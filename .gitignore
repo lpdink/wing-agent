@@ -1,7 +1,5 @@
 # Python
 .venv/
-**/_version.py
-**/_build_info.py
 __pycache__/
 *.pyc
 *.egg-info/
@@ -32,19 +30,11 @@ node_modules/
 .DS_Store
 Thumbs.db
 
-# 覆盖率产物（pytest-cov / cargo-llvm-cov / 增量门禁）
-.coverage
-.coverage.*
-htmlcov/
-coverage-python.json
+# 覆盖率产物（Go profile 和执行报告位于 target/go/）
 coverage-rust.json
 coverage-rust.lcov
-# 集成（probe）覆盖率：单侧产物 + A/B 对比载荷
-coverage-probe.json
 probe-coverage-ab.json
-patch-python.json
 patch-rust.json
 
 # wing runtime
 ~/.wing/
-libs/wing-sdk/uv.lock

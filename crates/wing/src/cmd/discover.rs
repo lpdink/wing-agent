@@ -1,65 +1,53 @@
-//! Gateway executable discovery — search in known locations.
+//! Gateway executable discovery for a cold start.
 
-use std::path::{Path, PathBuf};
+use std::env;
+use std::path::{Path, PathBuf, absolute};
 
-/// Find the `wing-gateway` executable.
-///
-/// Search order:
-/// 1. `$WING_GATEWAY_CMD` environment variable
-/// 2. `~/.wing/venv/bin/wing-gateway`
-/// 3. `$PATH`
+/// Treat the override as one executable path, including spaces or non-UTF-8 bytes.
+/// Return an absolute path so `Command` never searches PATH again for a bare name.
 pub fn find_gateway_executable() -> anyhow::Result<PathBuf> {
-    // 1. Environment override.
-    if let Ok(cmd) = std::env::var("WING_GATEWAY_CMD") {
-        let path = PathBuf::from(&cmd);
-        if is_executable(&path) {
-            return Ok(path);
+    if let Some(cmd) = env::var_os("WING_GATEWAY_CMD") {
+        let path = PathBuf::from(cmd);
+        anyhow::ensure!(
+            is_executable(&path),
+            "$WING_GATEWAY_CMD set to '{}' but not an executable file",
+            path.display()
+        );
+        return Ok(absolute(path)?);
+    }
+
+    let root = super::backend_config::wing_root();
+    let path = env::var_os("PATH");
+    let dirs = std::iter::once(root.join("bin")).chain(path.iter().flat_map(env::split_paths));
+    let mut searched = Vec::new();
+    for dir in dirs {
+        let candidate = dir.join("wing-gateway");
+        if is_executable(&candidate) {
+            return Ok(absolute(candidate)?);
         }
-        anyhow::bail!("$WING_GATEWAY_CMD set to '{cmd}' but not an executable file");
+        searched.push(candidate.display().to_string());
     }
-
-    // 2. Standard install path.
-    let venv_path = super::backend_config::wing_root()
-        .join("venv")
-        .join("bin")
-        .join("wing-gateway");
-    if is_executable(&venv_path) {
-        return Ok(venv_path);
-    }
-
-    // 3. Search $PATH.
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("wing-gateway");
-            if is_executable(&candidate) {
-                return Ok(candidate);
-            }
-        }
-    }
-
     anyhow::bail!(
-        "wing-gateway not found. Searched:\n  \
-         1. $WING_GATEWAY_CMD (not set)\n  \
-         2. ~/.wing/venv/bin/wing-gateway (not found)\n  \
-         3. $PATH (not found)\n\
-         \n\
+        "wing-gateway not found. Searched for an executable in order:\n  {}\n\n\
          Install the gateway: pip install wing-agent\n\
-         Or set WING_GATEWAY_CMD to the executable path."
+         Or set WING_GATEWAY_CMD to the executable path.",
+        searched.join("\n  ")
     );
 }
 
-/// Check if a path is a regular file with execute permission.
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        path.is_file()
-            && path
-                .metadata()
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-    }
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
 
+        // A mode bit for a different user does not grant us execute permission.
+        path.is_file()
+            && CString::new(path.as_os_str().as_bytes()).is_ok_and(|name| {
+                // SAFETY: name owns the NUL-terminated buffer for the duration of access.
+                unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+            })
+    }
     #[cfg(not(unix))]
     {
         path.is_file()

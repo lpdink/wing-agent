@@ -28,11 +28,9 @@ import asyncio
 import hashlib
 import logging
 import os
-import shutil
 import signal
 import socket
 import subprocess
-import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -51,16 +49,11 @@ DEFAULT_HEALTH_TIMEOUT = 30.0
 DEFAULT_GATEWAY_ATTEMPTS = 3
 DEFAULT_SHUTDOWN_WAIT = 5.0
 
-#: 覆盖率采集（``scripts/ci/probe_coverage.py`` 设置）：coverage 只在进程退出时落盘，而 probe 的收尾是 SIGKILL——
-#: 不先刷盘的话每个网关收集到的数据整份丢掉。刷盘信号只发给 leader：网关的 Bash 子进程没有 bootstrap，默认处置
-#: （终止）恰好等于普通 kill，不会挂住收尾。
+#: 与 scripts/ci/go_probe_coverage_hook.go 对齐。快停机前只通知 leader 刷盘。
 COVERAGE_ENV = "WING_PROBE_COVERAGE"
 COVERAGE_FLUSH_SIGNAL = signal.SIGUSR1
 #: 等刷盘退出的上限（秒）：超时照旧 SIGKILL，收尾不为覆盖率延期。
 COVERAGE_FLUSH_WAIT = 5.0
-#: 健康检查的轮询间隔（秒）——纯延迟，不是节流。网关从 spawn 到监听通常
-#: 200~250ms（解释器 + 导入占大头），50ms 的步长平均白等 25ms/例；10ms 只让每次
-#: 启动多几次 ``connect()``（微秒级）。
 HEALTH_POLL_INTERVAL = 0.01
 HEALTH_REQUEST_TIMEOUT = 2.0
 LOG_TAIL_LINES = 40
@@ -115,14 +108,9 @@ def orphan_scan_enabled() -> bool:
 
 
 def coverage_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """``WING_PROBE_COVERAGE=1``：收尾走「先刷盘再杀」（见 :meth:`ProbeEnv._flush_coverage`）。
-
-    与网关进程里的 coverage bootstrap 共用这个名字：采集器按它注册刷盘信号的处理
-    函数，本模块按它决定收尾序。只由 ``scripts/ci/probe_coverage.py`` 设置。
-    """
+    """仅对启用了 Go 覆盖率刷盘信号的进程使用快停机握手。"""
     source = os.environ if environ is None else environ
-    value = source.get(COVERAGE_ENV, "").strip().lower()
-    return value not in ("", "0", "false", "no")
+    return source.get(COVERAGE_ENV) == "1"
 
 
 def conflicting_config_knobs(**values: Any) -> list[str]:
@@ -145,7 +133,6 @@ def conflicting_config_knobs(**values: Any) -> list[str]:
         "context_window_tokens": DEFAULT_CONTEXT_WINDOW_TOKENS,
         "keep_recent_tokens": DEFAULT_KEEP_RECENT_TOKENS,
         "sessions": None,
-        "hooks": (),
         "auth": None,
     }
     conflicts: list[str] = []
@@ -192,8 +179,7 @@ def merge_no_proxy(*values: str | None) -> str:
     """把 loopback 主机并入 ``NO_PROXY`` 值（多来源取并集，保留既有条目，重复不追加）。
 
     调用方把 ``NO_PROXY`` / ``no_proxy`` 两个拼写都传进来——环境里两种拼写各占
-    一半，只读其中一种会让另一种的既有条目丢失。网关子进程继承合并结果：子进程
-    里的 httpx（provider 调用假 Provider）同样要绕开环境 / 系统代理（见
+    一半，只读其中一种会让另一种的既有条目丢失。网关调用假 Provider 时同样要绕开代理（见
     :data:`LOOPBACK_HOSTS`）。``*`` 视为全豁免，原样保留。
     """
     entries: list[str] = []
@@ -217,61 +203,37 @@ def merge_no_proxy(*values: str | None) -> str:
 def repo_root() -> Path | None:
     """开发 checkout 下的仓库根；安装到 site-packages 时返回 None。"""
     for parent in Path(__file__).resolve().parents:
-        if (parent / "libs" / "core" / "pyproject.toml").is_file():
+        if (parent / "gateway" / "go.mod").is_file():
             return parent
     return None
 
 
-def candidate_gateway_binaries(
-    *,
-    executable: str | None = None,
-    root: Path | None = None,
-) -> list[Path]:
-    """候选路径（按解析优先级）：``sys.executable`` 同目录 → 仓库 ``.venv/bin``。"""
-    python = Path(executable if executable is not None else sys.executable)
-    candidates = [python.parent / "wing-gateway"]
+def candidate_gateway_binaries(*, root: Path | None = None) -> list[Path]:
+    """只自动发现当前仓库的 Go 构建产物。"""
     checkout = root if root is not None else repo_root()
-    if checkout is not None:
-        candidates.append(checkout / ".venv" / "bin" / "wing-gateway")
-    return candidates
+    return [checkout / "target/go/wing-gateway"] if checkout else []
 
 
 def resolve_gateway_bin(
-    *,
-    env: Mapping[str, str] | None = None,
-    executable: str | None = None,
-    root: Path | None = None,
-    which: Callable[[str], str | None] = shutil.which,
+    *, env: Mapping[str, str] | None = None, root: Path | None = None
 ) -> Path:
-    """解析 ``wing-gateway`` 可执行文件。
-
-    顺序：``$WING_GATEWAY_BIN`` > ``sys.executable`` 同目录 > 仓库
-    ``.venv/bin/wing-gateway`` > ``shutil.which("wing-gateway")``。
-    全部失败抛 ``ProbeEnvError``（附解析过程与 ``uv sync`` 提示）。
-    """
-    environ: Mapping[str, str] = os.environ if env is None else env
+    """显式覆盖无效时直接报错，绝不搜索解释器目录、用户环境或 PATH。"""
+    environ = os.environ if env is None else env
     override = environ.get("WING_GATEWAY_BIN")
-    tried: list[str] = []
-    if override:
-        path = Path(override).expanduser()
-        if path.is_file():
-            return path.resolve()
-        raise ProbeEnvError(
-            f"$WING_GATEWAY_BIN points to a missing file: {override}\n"
-            "fix the variable or unset it to fall back to the search order"
-        )
-    for candidate in candidate_gateway_binaries(executable=executable, root=root):
-        tried.append(str(candidate))
-        if candidate.is_file():
-            return candidate.resolve()
-    found = which("wing-gateway")
-    tried.append("shutil.which('wing-gateway')")
-    if found:
-        return Path(found).resolve()
+    if override is not None:
+        binary = Path(override).expanduser()
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise ProbeEnvError(
+                f"$WING_GATEWAY_BIN is not an executable file: {override!r}"
+            )
+        return binary.resolve()
+    candidates = candidate_gateway_binaries(root=root)
+    for binary in candidates:
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return binary.resolve()
     raise ProbeEnvError(
-        "wing-gateway executable not found; searched:\n  "
-        + "\n  ".join(tried)
-        + "\nrun `uv sync` in the repository root (or set $WING_GATEWAY_BIN)"
+        f"wing-gateway executable not found in {candidates}; "
+        "run `make build-go` or set $WING_GATEWAY_BIN"
     )
 
 
@@ -427,7 +389,6 @@ def render_config_yaml(
     keep_recent_tokens: int = DEFAULT_KEEP_RECENT_TOKENS,
     log_level: str = "INFO",
     sessions: Mapping[str, Any] | None = None,
-    hooks: Sequence[str] = (),
     auth: Mapping[str, Any] | None = None,
 ) -> str:
     """生成 probe 网关配置（providers 指向假 Provider；agents 预置 default）。
@@ -463,12 +424,6 @@ def render_config_yaml(
     （None = 不合并，缺省输出与既有形态逐字节一致）——用于覆盖协议级行为
     （如 ``image_delivery: inline``）。**谨慎**：覆盖 ``base_url`` 等接线键会
     断开假 Provider，属场景自伤。
-
-    ``hooks`` 是透传给配置 ``hooks:`` 段的 glob 列表（默认空 = 不加载 hook）。
-    相对路径按**网关进程 cwd** 解析——``ProbeEnv`` 以 ``env.root`` 为 cwd 启动
-    网关，因此惯例是 ``"hooks/*.py"``：场景在跑起来后把 hook 文件写进
-    ``<root>/hooks/``，经 ``POST /api/system/reload`` 加载（见
-    scenarios/test_session_persistence.py）。
 
     ``auth`` 是 ``gateway.auth`` 段的原文（None = 保持缺省
     ``{"enabled": False}``，与既有输出逐字节一致）。非 None 时**整体替换**该段
@@ -521,8 +476,6 @@ def render_config_yaml(
                 "rules": [],
             }
         ],
-        "hooks": list(hooks),
-        "safe_command_patterns": [],
         "yolo": False,
         "log": {"level": log_level},
         "gateway": {
@@ -680,7 +633,6 @@ class ProbeEnv:
         keep_recent_tokens: int = DEFAULT_KEEP_RECENT_TOKENS,
         env_overrides: Mapping[str, str] | None = None,
         sessions: Mapping[str, Any] | None = None,
-        hooks: Sequence[str] = (),
         auth: Mapping[str, Any] | None = None,
         config_text: str | None = None,
         pre_start_dirs: Sequence[str] = (),
@@ -698,7 +650,6 @@ class ProbeEnv:
                 context_window_tokens=context_window_tokens,
                 keep_recent_tokens=keep_recent_tokens,
                 sessions=sessions,
-                hooks=hooks,
                 auth=auth,
             )
             if conflicts:
@@ -754,8 +705,8 @@ class ProbeEnv:
         ——setup mode 场景用它注入"坏到不能启动"的配置。代价：假 Provider 的接线
         不再自动生成，场景要用 ``env.provider.base_url`` 自己拼 ``base_url``；
         与「配置生成」旋钮互斥（偏离默认值即 ``ProbeEnvError``，见
-        :func:`conflicting_config_knobs`）。启动仍带 ``-p <OS 分配端口>``（``cli.py``
-        的显式参数优先于配置），所以探针总能连上降级启动的网关。
+        :func:`conflicting_config_knobs`）。启动仍带 ``-p <OS 分配端口>``，
+        显式参数优先于配置，所以探针总能连上降级启动的网关。
         """
 
         self._pre_start_dirs = tuple(pre_start_dirs)
@@ -778,7 +729,6 @@ class ProbeEnv:
         self._gateway_attempts = gateway_attempts
         self._env_overrides = dict(env_overrides or {})
         self._sessions_config = dict(sessions) if sessions is not None else None
-        self._hooks_config = tuple(hooks)
         self._process: subprocess.Popen[bytes] | None = None
         self._log_handle: IO[bytes] | None = None
         self._port: int | None = None
@@ -860,13 +810,7 @@ class ProbeEnv:
     async def _verify_identity(self) -> None:
         """就绪判定第二步：确认 ``/api/health`` 的应答者**就是我们起的那个进程**。
 
-        ``reserve_port()`` 是 ``bind(0)`` 后立刻释放，从预留到子进程真正 bind 之间有
-        个窗口（子进程要跑完解释器启动 + ``import wing``，过载的 CI 上以秒计）。窗口
-        里另一个 probe env 可能拿到同一个端口，于是那个端口上听的是**别人的网关**：
-        ``/api/health`` 无鉴权、照常 200，我们的子进程反而在 ``GatewayServer.start()``
-        的端口占用检查上 ``sys.exit(1)`` 退了。只按"进程退没退"判断会漏掉这种半途
-        时刻，而漏掉的代价不是红而是**假绿**——整套场景对着别人的 ``WING_HOME`` 跑
-        断言（还会顺手改掉邻居的 config.yaml）。
+        ``reserve_port()`` 释放端口到网关真正监听之间存在竞争窗口，别的网关也能返回 200。
 
         凭据取自 ``GET /api/settings/get`` 的两个 env 唯一事实：``fingerprint``（应答者
         读的那份文件的 sha256，本 env 刚写下它）与 ``config_path``（应答者的 WING_HOME
@@ -1048,7 +992,6 @@ class ProbeEnv:
             context_window_tokens=self.context_window_tokens,
             keep_recent_tokens=self.keep_recent_tokens,
             sessions=self._sessions_config,
-            hooks=self._hooks_config,
             auth=self.auth,
         )
 
@@ -1094,15 +1037,22 @@ class ProbeEnv:
     def env_vars(self) -> dict[str, str]:
         """网关子进程环境：显式指向 tmp。
 
-        同时把 loopback 并入 ``NO_PROXY``：子进程的 httpx 打假 Provider 时同样
+        同时把 loopback 并入 ``NO_PROXY``：子进程访问假 Provider 时同样
         绕开环境 / 系统代理（见 :data:`LOOPBACK_HOSTS`）。
         """
-        env = dict(os.environ)
-        # Use an empty user home so SSH discovery and other home-relative lookups stay isolated.
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("WING_", "XDG_"))
+            and key not in {"GOCOVERDIR", "COVERAGE_PROCESS_START", "PYTHONPATH"}
+        }
         env["HOME"] = str(self.user_home)
         env["WING_HOME"] = str(self.wing_home)
         env["WING_SESSIONS_PATH"] = str(self.sessions_path)
-        env["PYTHONUNBUFFERED"] = "1"
+        # CLI helpers must not autostart a gateway from the caller's PATH.
+        env["WING_GATEWAY_CMD"] = str(self.root / "no-autostart")
+        if coverage_enabled():
+            env[COVERAGE_ENV] = "1"
         env["NO_PROXY"] = merge_no_proxy(env.get("NO_PROXY"), env.get("no_proxy"))
         env["no_proxy"] = env["NO_PROXY"]
         env.update(self._env_overrides)
@@ -1234,11 +1184,6 @@ class ProbeEnv:
     async def stop(self) -> None:
         """**快**收尾：SIGKILL 网关（不跑 lifespan）+ 收假 Provider。
 
-        teardown 的默认路径：``stop()`` 之后不存在任何断言（内置不变量与现场转储都在
-        它之前完成），所以 lifespan 收尾跑与不跑没有观察者，而它固定换来的 0.3s
-        （``/api/shutdown`` 的 ``call_later(0.1)`` + uvicorn ``main_loop`` 与
-        ``shutdown()`` 各一次 ``sleep(0.1)``）没有任何被测语义。
-
         幂等、不抛（失败场景的 teardown 与 ``start()`` 的失败收尾都要能安全调用）。
         ``_stopped`` 是**单向闸门**：一旦停止，同一个 env 实例就报废了——之后再
         ``stop()`` / ``shutdown()`` 直接返回，``start()`` 也不支持在同一实例上重启
@@ -1282,12 +1227,10 @@ class ProbeEnv:
         ``stop()``（快路径）与 ``kill_gateway()``（只杀进程、env 继续用）共用。
 
         杀进程组而不是只杀 leader：网关是 ``start_new_session=True`` 起的（自成会话 /
-        进程组），组杀能带走任何没有自己 setsid 的后代。``wing/common/process.py`` 的
-        killpg 是同一套语义。
+        进程组），组杀能带走任何没有自己 setsid 的后代。
 
         **覆盖率采集时多一步**：先发 :data:`COVERAGE_FLUSH_SIGNAL` 让网关把 coverage
-        数据刷盘（bootstrap 存完即自杀），再按原样组杀兜底。刷盘不改变被测语义——
-        ``os._exit`` / 自杀都不跑 lifespan，与纯 SIGKILL 的观测面相同。
+        数据刷盘（Go 插桩写出计数器后发 SIGKILL），再按原样组杀兜底。
 
         **边界**：Bash 工具的子进程为了能 killpg 自己也 ``start_new_session=True``，
         所以它们不在网关的会话里——快停机收不到正在跑的工具子进程。场景因此不该在

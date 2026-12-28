@@ -9,12 +9,13 @@ use tokio::sync::OnceCell;
 
 use crate::error::{ApiClientError, extract_api_error};
 use crate::models::*;
+use crate::session_json::{self, Scope};
 
 /// 常规请求的 client 级超时。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MEMORY_PATH: &str = "/api/memory";
 
-/// 手动压缩的请求预算：服务端给 1200s（`gateway/routes/session.py`），客户端留 100s
+/// 手动压缩的请求预算：网关给 1200s（`gateway/internal/session/compact.go`），客户端留 100s
 /// 余量——长压缩在客户端先超时会让前端以为失败，后端却已经把链换成了摘要。
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(1300);
 
@@ -448,7 +449,8 @@ impl GatewayClient {
         Self::send_json(req).await
     }
 
-    /// 获取指定 session 的完整状态。
+    /// 获取指定 session 的完整状态。为保留原始读数，工具参数中无法无损往返的数字
+    /// 以 `[number: 原文]` 字符串显示，不能将展示结果用于重新执行。
     pub async fn get_session(
         &self,
         session_id: &str,
@@ -457,14 +459,14 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/session/get"))
             .query(&[("session_id", session_id)]);
-        Self::send_json(request).await
+        Self::send_session(request, Scope::Get).await
     }
 
     // ============================================================
     // Session 查询
     // ============================================================
 
-    /// 获取 session 的运行时状态：模型、工具、token 用量等。
+    /// 获取 session 的运行时状态、模型、工具和用量。超出 i64 的累计值与网关一样饱和。
     pub async fn get_session_info(
         &self,
         session_id: &str,
@@ -473,7 +475,7 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/session/info"))
             .query(&[("session_id", session_id)]);
-        Self::send_json(request).await
+        Self::send_session(request, Scope::Info).await
     }
 
     /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
@@ -514,7 +516,7 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/session/cache"))
             .query(&[("session_id", session_id), ("limit", limit.as_str())]);
-        Self::send_json(request).await
+        Self::send_session(request, Scope::Cache).await
     }
 
     // ============================================================
@@ -580,8 +582,14 @@ impl GatewayClient {
             session_id: session_id.to_owned(),
             instruction: instruction.map(str::to_owned),
         };
-        self.post_json_with_timeout("/api/session/compact", &body, Some(COMPACT_TIMEOUT))
-            .await
+        Self::send_session(
+            self.http
+                .post(format!("{}/api/session/compact", self.base_url))
+                .json(&body)
+                .timeout(COMPACT_TIMEOUT),
+            Scope::Compact,
+        )
+        .await
     }
 
     /// 旁路提问（`/btw`）：复用会话当前的请求前缀，只追加一条尾消息，做**一次**模型调用。
@@ -599,8 +607,14 @@ impl GatewayClient {
             content: content.to_owned(),
             request_id: request_id.map(str::to_owned),
         };
-        self.post_json_with_timeout("/api/session/aside", &body, Some(ASIDE_TIMEOUT))
-            .await
+        Self::send_session(
+            self.http
+                .post(format!("{}/api/session/aside", self.base_url))
+                .json(&body)
+                .timeout(ASIDE_TIMEOUT),
+            Scope::Aside,
+        )
+        .await
     }
 
     /// 中断 session 当前任务。
@@ -726,11 +740,30 @@ impl GatewayClient {
     ///
     /// **回传契约**：密文的 `null` 必须原样带回 [`Self::settings_set`]（`null` = 保留磁盘现值；
     /// 丢掉键 = 清空密钥）。前端在 `values` 上做编辑，保存时发整份。
+    /// 若数字或对象无法无损回传，返回带有修复提示的反序列化错误。
     pub async fn settings_get(&self) -> Result<SettingsGetResponse, ApiClientError> {
-        let request = self
-            .http
-            .get(format!("{}{}", self.base_url, "/api/settings/get"));
-        Self::send_json(request).await
+        self.read_settings(None).await
+    }
+
+    /// 仅供会拦截未修复布尔字段的设置编辑器使用。无法精确表示的无效布尔数字
+    /// 以原文字符串展示，不能把舍入产生的 1 当成授权回传。
+    pub async fn settings_get_for_repair(
+        &self,
+        catalog: &SettingNode,
+    ) -> Result<SettingsGetResponse, ApiClientError> {
+        self.read_settings(Some(catalog)).await
+    }
+
+    async fn read_settings(
+        &self,
+        repair_catalog: Option<&SettingNode>,
+    ) -> Result<SettingsGetResponse, ApiClientError> {
+        let request = self.http.get(format!("{}/api/settings/get", self.base_url));
+        let response = Self::send_checked(request).await?;
+        Ok(crate::settings::decode_settings(
+            &response.bytes().await?,
+            repair_catalog,
+        )?)
     }
 
     /// 极简健康判定（启动路径的预检：`valid=false` ⇒ 网关处于 setup mode，走修复流程）。
@@ -966,23 +999,10 @@ impl GatewayClient {
         path: &str,
         body: &Req,
     ) -> Result<Resp, ApiClientError> {
-        self.post_json_with_timeout(path, body, None).await
-    }
-
-    /// POST JSON body，按需覆盖 client 级的 60s 超时 → deserialize JSON response。
-    async fn post_json_with_timeout<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &Req,
-        timeout: Option<Duration>,
-    ) -> Result<Resp, ApiClientError> {
-        let mut request = self
+        let request = self
             .http
             .post(format!("{}{}", self.base_url, path))
             .json(body);
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
         Self::send_json(request).await
     }
 
@@ -1008,6 +1028,16 @@ impl GatewayClient {
             return Err(extract_api_error(response).await);
         }
         Ok(response)
+    }
+
+    async fn send_session<T: serde::de::DeserializeOwned>(
+        request: RequestBuilder,
+        scope: Scope,
+    ) -> Result<T, ApiClientError> {
+        let raw = Self::send_checked(request).await?.bytes().await?;
+        let text =
+            std::str::from_utf8(&raw).map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        Ok(session_json::decode(text, scope)?)
     }
 
     async fn send_json<T: serde::de::DeserializeOwned>(
@@ -1134,17 +1164,20 @@ mod tests {
     }
 
     impl MockGateway {
-        async fn start(routes: Vec<(&'static str, u16, &'static str)>) -> Self {
+        async fn start(routes: Vec<(&'static str, u16, &str)>) -> Self {
             Self::start_with_delay(routes, Duration::ZERO).await
         }
 
-        async fn start_with_delay(
-            routes: Vec<(&'static str, u16, &'static str)>,
-            delay: Duration,
-        ) -> Self {
+        async fn start_with_delay(routes: Vec<(&'static str, u16, &str)>, delay: Duration) -> Self {
             use tokio::io::AsyncReadExt;
             use tokio::io::AsyncWriteExt;
 
+            let routes = std::sync::Arc::new(
+                routes
+                    .into_iter()
+                    .map(|(path, status, body)| (path, status, body.to_owned()))
+                    .collect::<Vec<_>>(),
+            );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1212,7 +1245,7 @@ mod tests {
                         let (status, body) = routes
                             .iter()
                             .find(|(route, _, _)| *route == route_path)
-                            .map(|(_, status, body)| (*status, *body))
+                            .map(|(_, status, body)| (*status, body.as_str()))
                             .unwrap_or((404, r#"{"error":"not_found"}"#));
                         let response = format!(
                             "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n\
@@ -1269,84 +1302,274 @@ mod tests {
         assert_eq!(recorded[0].body, serde_json::to_string(&request).unwrap());
     }
 
+    fn numeric_responses() -> std::collections::HashMap<String, String> {
+        serde_json::from_str(include_str!("../tests/fixtures/session_numbers_wire.json")).unwrap()
+    }
+
+    async fn numeric_client(path: &'static str, body: &str) -> GatewayClient {
+        let server = MockGateway::start(vec![(path, 200, body)]).await;
+        GatewayClient::new(server.url, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn numeric_history_keeps_tool_identity_and_following_messages() {
+        let fixture = numeric_responses();
+        let server = MockGateway::start(vec![
+            ("/api/session/resume", 200, &fixture["resume"]),
+            ("/api/session/get", 200, &fixture["get"]),
+            ("/api/session/info", 200, &fixture["info"]),
+        ])
+        .await;
+        let client = GatewayClient::new(server.url, None).unwrap();
+        let resumed = client.resume_session("numbers").await.unwrap();
+        assert_eq!(resumed.session_id, "numbers");
+        let session = client.get_session(&resumed.session_id).await.unwrap();
+        let info = client.get_session_info(&resumed.session_id).await.unwrap();
+        assert_eq!(info.context_stats.message_count, 4);
+        assert_eq!(info.usage.unwrap().prompt_tokens, i64::MAX);
+        assert_eq!(session.session_id, "numbers");
+        let messages = session.messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["content"], "before tool");
+        let call = &messages[1]["tool_calls"][0];
+        assert_eq!(call["id"], "call-numbers");
+        assert_eq!(call["id"], messages[2]["tool_call_id"]);
+        assert_eq!(messages[2]["content"], "retained result");
+        assert_eq!(messages[3]["content"], "after tool");
+        let args = &call["arguments"];
+        assert_eq!(args["path"], "1e400");
+        assert_eq!(args["count"], 42);
+        assert_eq!(args["scale"], 0.125);
+        assert_eq!(args["precise"], "[number: 0.12345678901234567890123456789]");
+        assert_eq!(args["signed"], i64::MIN);
+        assert_eq!(args["usage"]["content"], "quoted \"1e-500\"");
+        assert_eq!(args["usage"]["prompt_tokens"], "[number: 1e500]");
+        assert_eq!(args["nested"][4], 1_u64 << 63);
+        for (index, token) in [
+            (0, "1e400"),
+            (1, "1e-500"),
+            (2, "1.00000000000000001"),
+            (3, "-1e400"),
+            (5, "18446744073709551616"),
+            (6, "-9223372036854775809"),
+            (7, "9223372036854775808.0"),
+            (8, "9007199254740993.0"),
+        ] {
+            assert_eq!(args["nested"][index], format!("[number: {token}]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_session_ledger_survives_cold_resume() {
+        let fixture = numeric_responses();
+        for (key, session, completion) in [
+            ("info", "numbers", 17),
+            ("info_power", "power", 17),
+            ("info_exponent", "exponent", i64::MIN),
+        ] {
+            let client = numeric_client("/api/session/info", &fixture[key]).await;
+            let info = client.get_session_info(session).await.unwrap();
+            assert_eq!(info.session_name.as_deref(), Some(session));
+            let usage = info.usage.unwrap();
+            assert_eq!(usage.prompt_tokens, i64::MAX);
+            assert_eq!(usage.completion_tokens, completion);
+            assert_eq!(usage.cached_tokens, 9_007_199_254_740_993);
+            assert_eq!(usage.llm_calls, i64::MIN);
+            assert_eq!(usage.turns, 14);
+            assert_eq!(usage.llm_time_ms, i64::MAX);
+            assert_eq!(usage.tool_time_ms, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_projection_rejects_malformed_counters_and_unrelated_overflow() {
+        let fixture = numeric_responses();
+        let info = &fixture["info"];
+        for invalid in [
+            "null",
+            "true",
+            "[]",
+            "{}",
+            r#""1e500""#,
+            "1.25",
+            "1e-500",
+            "1.00000000000000001",
+            "9223372036854775808.1",
+            "-9223372036854775809.1",
+            "1e+",
+            "01",
+        ] {
+            let body = info.replace("\"turns\":14", &format!("\"turns\":{invalid}"));
+            let client = numeric_client("/api/session/info", &body).await;
+            assert!(
+                client.get_session_info("numbers").await.is_err(),
+                "{invalid}"
+            );
+        }
+        let body = info.replace(
+            "\"message_count\":4",
+            "\"message_count\":9223372036854775808",
+        );
+        let client = numeric_client("/api/session/info", &body).await;
+        assert!(client.get_session_info("numbers").await.is_err());
+        let body = fixture["cache"].replace(
+            "\"prompt\":9223372036854775807",
+            "\"prompt\":9223372036854775808",
+        );
+        let client = numeric_client("/api/session/cache", &body).await;
+        assert!(client.get_cache_report("numbers", 20).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn numeric_history_handles_escaped_keys_without_rewriting_strings() {
+        let fixture = numeric_responses();
+        let get = fixture["get"].replace("arguments", r"argum\u0065nts");
+        let client = numeric_client("/api/session/get", &get).await;
+        let response = client.get_session("numbers").await.unwrap();
+        let args = &response.messages[1]["tool_calls"][0]["arguments"];
+        assert_eq!(args["nested"][0], "[number: 1e400]");
+        assert_eq!(args["path"], "1e400");
+        let malformed = get.replace("1e400,", "1e400 ");
+        let client = numeric_client("/api/session/get", &malformed).await;
+        assert!(client.get_session("numbers").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn numeric_aside_preserves_answer_and_other_counts() {
+        let fixture = numeric_responses();
+        let client = numeric_client("/api/session/aside", &fixture["aside"]).await;
+        let aside = client
+            .aside("numbers", "question", Some("numbers-aside"))
+            .await
+            .unwrap();
+        assert_eq!(aside.content, "large counts");
+        assert_eq!(
+            (
+                aside.usage.prompt_tokens,
+                aside.usage.completion_tokens,
+                aside.usage.cached_tokens
+            ),
+            (0, 0, 19)
+        );
+    }
+
+    #[tokio::test]
+    async fn numeric_compaction_keeps_the_confirmation() {
+        let fixture = numeric_responses();
+        let client = numeric_client("/api/session/compact", &fixture["compact"]).await;
+        let compact = client.compact_session("numbers", None).await.unwrap();
+        assert!(compact.ok);
+        assert_eq!((compact.original_tokens, compact.compressed_tokens), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn numeric_cache_aggregate_keeps_individual_calls() {
+        let fixture = numeric_responses();
+        let client = numeric_client("/api/session/cache", &fixture["cache"]).await;
+        let report = client.get_cache_report("numbers", 20).await.unwrap();
+        assert_eq!(report.summary.prompt_tokens, i64::MAX);
+        assert_eq!(report.summary.cached_tokens, i64::MAX);
+        assert_eq!(report.summary.expected_tokens, i64::MAX);
+        assert_eq!(report.calls.len(), 2);
+        assert_eq!(report.calls[0].prompt, i64::MAX);
+    }
+
     #[tokio::test]
     async fn draft_v2_uses_shared_authenticated_http_and_preserves_false_and_media() {
         use serde_json::{Value, json};
-        const RESOLVED: &str = include_str!("../tests/fixtures/resolved_agent_v2.json");
-        let fixture: Value =
+        let go: Value =
             serde_json::from_str(include_str!("../tests/fixtures/draft_requests_v2.json")).unwrap();
-        let stub = MockGateway::start(vec![
-            ("/api/agent/resolve", 200, RESOLVED),
-            ("/api/session/create", 200, r#"{"session_id":"fixture-session","template_name":"draft-default","backend":"file"}"#),
-            ("/api/session/subscribe", 200, ""),
-            ("/api/session/send", 200, r#"{"ok":true,"request_id":"fixture-request"}"#),
-        ]).await;
-        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
-        for key in ["resolve_baseline", "resolve_override"] {
-            let request = serde_json::from_value(fixture[key].clone()).unwrap();
-            let resolved = client.resolve_agent(&request).await.unwrap();
-            assert_eq!(
-                serde_json::to_value(resolved).unwrap(),
-                serde_json::from_str::<Value>(RESOLVED).unwrap()
-            );
-        }
-        for key in ["create_baseline", "create_override"] {
-            let request = serde_json::from_value(fixture[key].clone()).unwrap();
-            assert_eq!(
-                client.create_session(&request).await.unwrap().session_id,
-                "fixture-session"
-            );
-        }
-        client
-            .subscribe_with_replay("fixture-session", "fixture-client", Some(true))
-            .await
-            .unwrap();
-        let request = serde_json::from_value(fixture["send"].clone()).unwrap();
-        assert_eq!(
+        for (fixture, resolved_body) in [
+            (
+                &go,
+                include_str!("../tests/fixtures/resolved_agent_v2.json"),
+            ),
+            (
+                &serde_json::from_str(include_str!(
+                    "../tests/fixtures/v010/draft_requests_v2.json"
+                ))
+                .unwrap(),
+                include_str!("../tests/fixtures/v010/resolved_agent_v2.json"),
+            ),
+        ] {
+            let stub = MockGateway::start(vec![
+                ("/api/agent/resolve", 200, resolved_body),
+                (
+                    "/api/session/create",
+                    200,
+                    &go["created_override"].to_string(),
+                ),
+                ("/api/session/subscribe", 200, ""),
+                ("/api/session/send", 200, &go["sent"].to_string()),
+            ])
+            .await;
+            let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+            for key in ["resolve_baseline", "resolve_override"] {
+                let request = serde_json::from_value(fixture[key].clone()).unwrap();
+                let resolved = client.resolve_agent(&request).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(resolved).unwrap(),
+                    serde_json::from_str::<Value>(resolved_body).unwrap()
+                );
+            }
+            for key in ["create_baseline", "create_override"] {
+                let request = serde_json::from_value(fixture[key].clone()).unwrap();
+                assert_eq!(
+                    client.create_session(&request).await.unwrap().session_id,
+                    "fixture-session"
+                );
+            }
             client
-                .send_message_request(&request)
+                .subscribe_with_replay("fixture-session", "fixture-client", Some(true))
                 .await
-                .unwrap()
-                .request_id,
-            "fixture-request"
-        );
+                .unwrap();
+            let request = serde_json::from_value(fixture["send"].clone()).unwrap();
+            assert_eq!(
+                client
+                    .send_message_request(&request)
+                    .await
+                    .unwrap()
+                    .request_id,
+                "fixture-request"
+            );
 
-        let requests = stub.recorded();
-        assert!(
-            requests
+            let requests = stub.recorded();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.authorization.as_deref() == Some("Bearer fixture-key"))
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| request.path.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "/api/agent/resolve",
+                    "/api/agent/resolve",
+                    "/api/session/create",
+                    "/api/session/create",
+                    "/api/session/subscribe",
+                    "/api/session/send",
+                ]
+            );
+            let bodies: Vec<Value> = requests
                 .iter()
-                .all(|request| request.authorization.as_deref() == Some("Bearer fixture-key"))
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.path.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "/api/agent/resolve",
-                "/api/agent/resolve",
-                "/api/session/create",
-                "/api/session/create",
-                "/api/session/subscribe",
-                "/api/session/send",
-            ]
-        );
-        let bodies: Vec<Value> = requests
-            .iter()
-            .map(|request| serde_json::from_str(&request.body).unwrap())
-            .collect();
-        assert_eq!(
-            bodies,
-            [
-                json!({}),
-                fixture["resolve_override"].clone(),
-                json!({}),
-                fixture["create_override"].clone(),
-                json!({"session_id":"fixture-session","replay":true}),
-                fixture["send"].clone()
-            ]
-        );
-        assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
+                .map(|request| serde_json::from_str(&request.body).unwrap())
+                .collect();
+            assert_eq!(
+                bodies,
+                [
+                    json!({}),
+                    fixture["resolve_override"].clone(),
+                    json!({}),
+                    fixture["create_override"].clone(),
+                    json!({"session_id":"fixture-session","replay":true}),
+                    fixture["send"].clone()
+                ]
+            );
+            assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
+        }
     }
 
     /// `/api/health` 的 gzip 版响应体（`gzip -9 -n` 自
@@ -1550,9 +1773,8 @@ mod tests {
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false}"#,
             ),
-            // `kinds` 只在有值时进请求体；键名与 Python 的 `SubscribeRequest`
-            // 同名同义（另一半断言见 `libs/core/tests/test_gateway_http.py` 的
-            // `TestSessionSubscribe` 与 `wait_fail_fast_e2e.rs` 的假网关）。
+            // `kinds` 仅在指定时发送。网关在 `gateway/internal/httpapi/session.go` 解码，
+            // `gateway/internal/session/subscription.go` 校验事件名。
             (
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false,"kinds":["turn_result"]}"#,
@@ -1585,6 +1807,93 @@ mod tests {
         "warnings":[]}"#;
     const SET_OK_BODY: &str = r#"{"ok":true,"fingerprint":"sha256:fff",
         "setup_mode_exited":true,"backup_path":"/tmp/config.yaml.bak","warnings":[]}"#;
+
+    fn settings_body_with_options(options: &str) -> String {
+        GET_BODY.replace(
+            r#""gateway":{"port":32523}"#,
+            &format!(r#""providers":[{{"extra_body":{options}}}]"#),
+        )
+    }
+
+    #[tokio::test]
+    async fn settings_get_rejects_lossy_documents_before_an_unrelated_save() {
+        for options in [
+            r#"{"rate":0.12345678901234567890123456789}"#,
+            r#"{"schema":[1.0e-500]}"#,
+            r#"{"x":1e400}"#,
+            r#"{"$serde_json::private::RawValue":"true"}"#,
+            r#"{"$serde_json::private::Number":"1"}"#,
+        ] {
+            let body = settings_body_with_options(options);
+            let server = MockGateway::start(vec![("/api/settings/get", 200, &body)]).await;
+            let client = GatewayClient::new(server.url.clone(), None).unwrap();
+            let error = client.settings_get().await.unwrap_err();
+            assert!(error.to_string().contains("直接编辑 config.yaml"));
+            assert_eq!(server.recorded().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_get_only_allows_targeted_boolean_repair() {
+        let mut root = serde_json::from_str::<SettingsSchemaResponse>(SCHEMA_BODY)
+            .unwrap()
+            .root;
+        root.children.push(SettingNode {
+            key: "yolo".into(),
+            path: "yolo".into(),
+            kind: SettingKind::Bool,
+            ..root.clone()
+        });
+        let mut doc: SettingsGetResponse = serde_json::from_str(GET_BODY).unwrap();
+        doc.problems.push(SettingProblem {
+            kind: "invalid_value".into(),
+            path: Some("yolo".into()),
+            message: "invalid boolean".into(),
+            hint: None,
+        });
+        let number = "1.00000000000000001";
+        for other in ["0.125", number] {
+            doc.values = serde_json::json!({"yolo":"bad", "extra_body":{"yolo":"other"}});
+            let body = serde_json::to_string(&doc)
+                .unwrap()
+                .replace(r#""bad""#, number)
+                .replace(r#""other""#, other);
+            let server = MockGateway::start(vec![("/api/settings/get", 200, &body)]).await;
+            let client = GatewayClient::new(server.url.clone(), None).unwrap();
+            assert!(client.settings_get().await.is_err());
+            let repair = client.settings_get_for_repair(&root).await;
+            if other == number {
+                assert!(repair.is_err());
+            } else {
+                let state = repair.unwrap();
+                assert_eq!(state.values["yolo"], number);
+                assert_eq!(state.problems, doc.problems);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_get_set_preserves_nested_key_order_and_numbers() {
+        let options = r#"{"schema":[{"z":0.125,"a":9007199254740993}],"x":-0.0}"#;
+        let body = settings_body_with_options(options);
+        let server = MockGateway::start(vec![
+            ("/api/settings/get", 200, &body),
+            ("/api/settings/set", 200, SET_OK_BODY),
+        ])
+        .await;
+        let client = GatewayClient::new(server.url.clone(), None).unwrap();
+        let mut doc = client.settings_get().await.unwrap();
+        doc.values["steer"] = false.into();
+        let saved = client
+            .settings_set(&SettingsSetRequest {
+                base: Some(doc.fingerprint),
+                document: doc.values,
+            })
+            .await
+            .unwrap();
+        assert!(saved.ok);
+        assert!(server.recorded()[1].body.contains(options));
+    }
 
     #[tokio::test]
     async fn settings_endpoints_hit_the_frozen_paths_and_bodies() {

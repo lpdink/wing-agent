@@ -1,36 +1,10 @@
 name: Probe Coverage
 
-# 集成（probe）覆盖率的 A/B 报告（纯报告，不做门禁）。
-#
-# 口径：采集 probe 运行期间的网关（wing）和客户端/远程工具宿主（wing_sdk）。
-# 与单测覆盖率分开报告。基线 = 与 PR 目标分支的
-# merge-base，两侧在同一个 job / 同一个 runner 镜像里各跑一遍场景集（覆盖率对
-# 「同一份代码 + 同一套场景」近确定性，不需要 perf 那套交错多轮）。
-#
-# 形状：独立 sticky comment（marker `<!-- wing-probe-coverage -->`），不与主覆盖率
-# 评论（`<!-- wing-coverage -->`）合并 —— 两者的口径与将来的门禁语义都不同。
-# 报告主体是三个桶（新增未覆盖 / 掉了的覆盖 / 新增覆盖），总量只用来判断"整体没塌"；
-# 另有一节「增量（集成）」：改动行 ∩ 集成覆盖率（复用单测增量门禁的 patch_coverage.py，
-# `--min 0` 只算不判）——将来的门禁会落在这个口径上。
-#
-# 只在会被测面可能变化的 PR 上跑：probe 只经 HTTP/WS 驱动网关，`crates/**` 的改动
-# 不改变这份数字 —— 纯前端 PR 一次都不跑（也就不会有评论更新）。
-#
-# 权限与 fork：与 perf.yml 同一约定（workflow 级 contents: read，仅 report job 加
-# pull-requests: write；fork PR 的 token 只读 → 评论跳过，正文留在 artifact）。
+# Run the workflow revision's tools in read-only jobs. The writer only runs the target's sticky client.
 on:
   pull_request:
-    branches: [develop]
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "libs/core/**"
-      - "libs/wing-probe/**"
-      - "libs/wing-sdk/**"
-      - "scripts/ci/probe_coverage*"
-      - "Makefile"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/probe-coverage.yml"
+    branches: [develop, develop-v2]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -42,11 +16,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: probe-coverage-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+  group: >-
+    probe-coverage-${{ (github.event.action == 'edited' &&
+    !github.event.changes.base.ref.from &&
+    format('ignored-{0}', github.run_id)) || github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
-  # ── 解析 PR 上下文：pr_number / head sha / base 分支 / 是否 fork ──────
   resolve:
     name: Resolve PR
     runs-on: ubuntu-latest
@@ -57,31 +33,26 @@ jobs:
     outputs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
       base_ref: ${{ steps.pr.outputs.base_ref }}
+      trusted_base: ${{ steps.pr.outputs.trusted_base }}
       is_fork: ${{ steps.pr.outputs.is_fork }}
     steps:
-      - name: Resolve pr_number, head sha and base branch
+      - name: Resolve pinned PR revisions
         id: pr
         uses: actions/github-script@v8
         with:
           script: |
             const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
             const fromPullRequest = context.eventName === 'pull_request';
-
-            let prNumber;
-            if (fromPullRequest) {
-              prNumber = context.payload.pull_request.number;
-            } else {
-              const raw = context.payload.inputs?.pr_number;
-              prNumber = Number(raw);
-              if (!Number.isInteger(prNumber) || prNumber <= 0) {
-                core.setFailed(`workflow_dispatch input pr_number is not a positive integer: ${JSON.stringify(raw)}`);
-                return;
-              }
-            }
-
             let pr = context.payload.pull_request;
             if (!fromPullRequest) {
+              const raw = context.payload.inputs?.pr_number;
+              const prNumber = Number(raw);
+              if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(prNumber)) {
+                core.setFailed('workflow_dispatch requires a positive integer PR number.');
+                return;
+              }
               const response = await github.rest.pulls.get({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
@@ -94,159 +65,242 @@ jobs:
               }
             }
 
-            core.setOutput('pr_number', String(prNumber));
+            if (fromPullRequest && context.payload.action === 'edited' &&
+                !context.payload.changes?.base?.ref?.from) return;
+            if (pr.base.repo?.full_name !== repoFullName ||
+                ![pr.head.sha, pr.base.sha].every(sha => /^[0-9a-f]{40}$/.test(sha))) {
+              core.setFailed('Missing or invalid PR revisions.');
+              return;
+            }
+
+            core.setOutput('pr_number', String(pr.number));
             core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_sha', pr.base.sha);
             core.setOutput('base_ref', pr.base.ref);
+            // Dispatch bypasses the PR branch filter. Actions string comparisons ignore case.
+            const trustedBase = ['develop', 'develop-v2'].includes(pr.base.ref);
+            core.setOutput('trusted_base', String(trustedBase));
             core.setOutput('is_fork', String(pr.head.repo?.full_name !== repoFullName));
 
-  # ── 两侧测量：merge-base worktree 与 PR head 各跑一遍 ────────────────
   measure:
     name: Probe Coverage A/B
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     needs: resolve
+    if: needs.resolve.outputs.head_sha != ''
+    outputs:
+      comparison_id: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: head
     env:
-      # `uv run` 默认会重新同步、把显式跳过的 wing-cli（maturin/Rust）装回来；
-      # 与 ci.yml / perf.yml 同一约定。ab.py 自己会给两侧各做一次 --frozen 的 sync。
-      UV_NO_SYNC: "1"
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+      UV_NO_SYNC: '1'
+      GO_PROBE_STRICT: '1'
+      BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+      HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
           fetch-depth: 0
+          path: head
+          persist-credentials: false
+
+      - name: Checkout Go coverage tools at the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: tools
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
 
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # 采集链路与两个比对脚本的自检（纯 stdlib，不跑场景）：链路坏了要在这里红，
-      # 而不是产出一份"跑了但没数据"的评论。
-      - name: Selftests (coverage plumbing)
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tools/gateway/go.mod
+          cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
+          cache-dependency-path: tools/gateway/go.sum
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Allocate short paths for probe sockets
+        id: scratch
         run: |
           set -euo pipefail
-          python3 scripts/ci/probe_coverage.py --selftest
-          python3 scripts/ci/probe_coverage_ab.py --selftest
+          scratch=$(mktemp -d /tmp/wpc.XXXXXX)
+          mkdir "$scratch/t"
+          echo "path=$scratch" >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies
-        run: uv sync --frozen --no-install-package wing-cli
-
-      - name: Measure both sides
+      - name: Selftests (strict Go collection, A/B and rendering)
+        working-directory: tools
         env:
-          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          TMPDIR: ${{ steps.scratch.outputs.path }}/t
         run: |
           set -euo pipefail
-          # fetch-depth: 0 已带上所有分支；这里只在 origin/<base> 缺席时补拉（幂等）。
-          if ! git rev-parse --verify --quiet "origin/$BASE_REF" >/dev/null; then
-            git fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
-          fi
-          # ab.py 自己算 merge-base、物化 base worktree、两侧各跑一次 `make test-probe-cov`。
-          uv run python scripts/ci/probe_coverage_ab.py \
-            --base-ref "origin/$BASE_REF" \
-            --head-worktree "$GITHUB_WORKSPACE" \
-            --workdir "$RUNNER_TEMP/probe-coverage" \
-            --out-json probe-coverage-ab.json
+          uv sync --project libs/wing-probe --locked
+          libs/wing-probe/.venv/bin/python -m pytest -q --basetemp "$TMPDIR/selftest" scripts/ci/go_probe_coverage_selftest.py
 
-      - name: Upload comparison payload
-        if: always()
+      - name: Measure pinned Go coverage
+        if: "!cancelled() && steps.scratch.outcome == 'success'"
+        env:
+          SCRATCH: ${{ steps.scratch.outputs.path }}
+          TMPDIR: ${{ steps.scratch.outputs.path }}/t
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/tools/scripts/ci/probe_coverage_ab.py" \
+            --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" \
+            --head-worktree "$PWD" --workdir "$SCRATCH/ab" \
+            --out-json "$SCRATCH/ab/probe-coverage-ab.json"
+
+      - name: Upload comparison and Go collection evidence
+        id: upload
+        if: always() && !cancelled() && steps.scratch.outputs.path != ''
         uses: actions/upload-artifact@v4
         with:
-          name: probe-coverage-ab
-          path: probe-coverage-ab.json
+          name: ${{ github.run_attempt == '1' && 'probe-coverage-ab' || format('probe-coverage-ab-attempt-{0}', github.run_attempt) }}
+          path: |
+            ${{ steps.scratch.outputs.path }}/ab/probe-coverage-ab.json
+            ${{ steps.scratch.outputs.path }}/ab/evidence/*/coverage-go.out
+            ${{ steps.scratch.outputs.path }}/ab/evidence/*/probe-go-execution.json
+            ${{ steps.scratch.outputs.path }}/ab/evidence/*/collection.log
           if-no-files-found: warn
           retention-days: 14
 
-  # ── 渲染：独立 sticky comment（与主覆盖率评论互不影响）────────────────
   report:
     name: Probe Coverage Report
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [resolve, measure]
-    # always()：测量失败也要如实说明；!cancelled()：被并发取消的 run 不发评论。
     if: >-
-      always() && !cancelled() &&
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      always() && !cancelled() && needs.resolve.outputs.head_sha != ''
+    outputs:
+      body_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Checkout reporting tools
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download comparison payload
+        id: download
+        if: always() && !cancelled() && needs.measure.outputs.comparison_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.measure.outputs.comparison_id }}
+          path: artifacts
+          merge-multiple: true
+
+      - name: Compose the comment body
+        if: always() && !cancelled()
+        env:
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          MEASURE_RESULT: ${{ needs.measure.result }}
+          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          status=0
+          python3 scripts/ci/probe_coverage_report.py \
+            --head-sha "$HEAD_SHA" --base-sha "$BASE_SHA" \
+            --json artifacts/probe-coverage-ab.json --out-md comment.md \
+            --measure-result "$MEASURE_RESULT" --download-result "$DOWNLOAD_RESULT" \
+            --run-url "$RUN_URL" || status=$?
+          if [[ ! -s comment.md ]]; then
+            printf '%s\n' '<!-- wing-probe-coverage -->' '' \
+              '### ❌ 无法生成集成覆盖率报告' '' \
+              "Go 网关 · 测量 $MEASURE_RESULT · 下载 $DOWNLOAD_RESULT" '' \
+              "[run 日志]($RUN_URL)" > comment.md
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Upload the comment body
+        id: upload
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.run_attempt == '1' && 'probe-coverage-comment' || format('probe-coverage-comment-attempt-{0}', github.run_attempt) }}
+          path: comment.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Step summary
+        if: always() && !cancelled()
+        run: cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Update Probe Coverage Comment
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [resolve, report]
+    if: >-
+      always() && !cancelled() && needs.resolve.outputs.is_fork == 'false' &&
+      needs.resolve.outputs.trusted_base == 'true' && needs.report.outputs.body_id != ''
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - name: Checkout PR head (scripts only)
+      - name: Checkout sticky comment client from the target commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.head_sha }}
+          ref: ${{ needs.resolve.outputs.base_sha }}
+          sparse-checkout: scripts/ci/sticky_comment.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
-      - name: Download comparison payload
+      - name: Download the comment body
         uses: actions/download-artifact@v4
         with:
-          name: probe-coverage-ab
+          artifact-ids: ${{ needs.report.outputs.body_id }}
           path: artifacts
-          if-no-files-found: warn
+          merge-multiple: true
 
-      - name: Compose the comment body
-        id: compose
+      - name: Verify that the PR still matches the measured revision
+        id: current
+        uses: actions/github-script@v8
         env:
-          MEASURE_RESULT: ${{ needs.measure.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ -f artifacts/probe-coverage-ab.json ]; then
-            python3 scripts/ci/probe_coverage_report.py \
-              --json artifacts/probe-coverage-ab.json \
-              --out-md comment.md \
-              --run-url "$RUN_URL"
-          fi
-          if [ ! -s comment.md ]; then
-            {
-              printf '%s\n' '<!-- wing-probe-coverage -->' '' \
-                '### ❌ 集成覆盖率没有产出对比数据' \
-                '' \
-                "测量 job 结果：\`${MEASURE_RESULT}\` —— 两侧没有跑出可比的产物（基础设施故障）。" \
-                '' \
-                "[run 日志]($RUN_URL)"
-            } > comment.md
-            echo "measure_failed=true" >> "$GITHUB_OUTPUT"
-          fi
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+          BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+        with:
+          script: |
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+            const {data: pr} = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            const current = pr.state === 'open' &&
+              (!pr.draft || context.eventName === 'workflow_dispatch') &&
+              pr.base.ref === process.env.BASE_REF &&
+              pr.base.sha === process.env.BASE_SHA &&
+              pr.head.sha === process.env.HEAD_SHA &&
+              pr.base.repo?.full_name === repoFullName &&
+              pr.head.repo?.full_name === repoFullName;
+            core.setOutput('current', String(current));
+            if (!current) core.notice('PR changed since resolution. Skipping the stale coverage comment.');
 
       - name: Upsert sticky PR comment
-        if: needs.resolve.outputs.pr_number != '' && needs.resolve.outputs.is_fork != 'true'
+        if: steps.current.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
         run: |
-          set -euo pipefail
-          python3 scripts/ci/sticky_comment.py \
-            --repo "$GITHUB_REPOSITORY" \
-            --pr "${{ needs.resolve.outputs.pr_number }}" \
-            --marker '<!-- wing-probe-coverage -->' \
-            --body-file comment.md
-
-      - name: Upload the comment body
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: probe-coverage-comment
-          path: comment.md
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Step summary
-        if: always()
-        run: |
-          if [ -f comment.md ]; then
-            cat comment.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "no comment body produced" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Fail if the comparison could not be produced
-        if: steps.compose.outputs.measure_failed == 'true'
-        run: |
-          echo "::error::probe coverage A/B produced no comparison payload."
-          exit 1
+          python3 -I scripts/ci/sticky_comment.py \
+            --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
+            --marker '<!-- wing-probe-coverage -->' --body-file artifacts/comment.md

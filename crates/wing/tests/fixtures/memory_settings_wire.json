@@ -5,7 +5,7 @@
   "doc": "跨会话记忆（同一 WING_HOME 共享）",
   "notes": [],
   "example": null,
-  "order": 9,
+  "order": 8,
   "kind": "object",
   "required": false,
   "nullable": false,
@@ -26,6 +26,8 @@
   "deprecated": null,
   "section": "Memory",
   "section_doc": "跨会话记忆与历史检索",
+  "summary_fields": [],
+  "value_hint": null,
   "children": [
     {
       "key": "dream_idle_seconds",
@@ -42,7 +44,7 @@
       "nullable": true,
       "default": null,
       "has_default": true,
-      "min": 0.0,
+      "min": 0,
       "max": null,
       "exclusive_min": true,
       "exclusive_max": false,
@@ -57,11 +59,11 @@
       "deprecated": null,
       "section": null,
       "section_doc": null,
+      "summary_fields": [],
+      "value_hint": null,
       "children": [],
       "element": null,
-      "variants": null,
-      "summary_fields": [],
-      "value_hint": null
+      "variants": null
     },
     {
       "key": "index_history",
@@ -93,15 +95,13 @@
       "deprecated": null,
       "section": null,
       "section_doc": null,
+      "summary_fields": [],
+      "value_hint": null,
       "children": [],
       "element": null,
-      "variants": null,
-      "summary_fields": [],
-      "value_hint": null
+      "variants": null
     }
   ],
   "element": null,
-  "variants": null,
-  "summary_fields": [],
-  "value_hint": null
+  "variants": null
 }

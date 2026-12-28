@@ -249,7 +249,7 @@ pub(crate) const EVENT_ORDER: [&str; 2] = ["done", "ask"];
 
 /// Normalize a `--on` value (`done,ask`) into the canonical order.
 ///
-/// Mirrors the gateway's value space on purpose (`wing/wake/model.py::parse_on_events`):
+/// Mirrors the gateway's value space on purpose (`gateway/internal/wake/service.go::parseEvents`):
 /// both sides reject anything outside `done` / `ask` with the same wording, and both
 /// emit the **canonical order** (`done` before `ask`) — the value is part of a session
 /// subscription's identity, so `ask,done` and `done,ask` must normalize to the same

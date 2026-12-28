@@ -610,8 +610,8 @@ mod tests {
         // A column of long paths classifies as TokenHeavy.
         let headers = vec![make_line("Path")];
         let rows = vec![
-            vec![make_line("libs/core/wing/config.py")],
-            vec![make_line("libs/core/wing/session_manager.py")],
+            vec![make_line("gateway/internal/settings/config.go")],
+            vec![make_line("gateway/internal/session/session.go")],
         ];
         let metrics = collect_column_metrics(&headers, &rows, 1);
         assert_eq!(metrics[0].kind, ColumnKind::TokenHeavy);
@@ -716,16 +716,16 @@ mod tests {
             ],
             rows: vec![
                 vec![
-                    make_line("_ensure_tmp_dir / _save_full_result pattern"),
-                    make_line("libs/wing_hooks/wing_hooks/truncate_tool_result.py"),
+                    make_line("openSpill / spillFile.write / spillFile.close"),
+                    make_line("gateway/internal/tools/truncate.go#spillFile.write"),
                     make_line(
-                        "Reference its temp file writing approach and write equivalent private methods in agent.py",
+                        "Reference its temp file writing approach and write equivalent private methods in storage.go",
                     ),
                 ],
                 vec![
-                    make_line("get_wing_home()"),
-                    make_line("libs/core/wing/config.py:L107"),
-                    make_line("Call directly to determine the tmp directory"),
+                    make_line("settings.ConfigPath(wingHome)"),
+                    make_line("gateway/internal/settings/boot.go:L165"),
+                    make_line("Call directly to determine the configuration path"),
                 ],
             ],
             ..Default::default()

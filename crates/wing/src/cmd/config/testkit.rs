@@ -301,7 +301,7 @@ impl SettingsApi for FakeBackend {
         self.schema.clone().map_err(FakeError::to_api_error)
     }
 
-    async fn get(&self) -> Result<SettingsGetResponse, ApiClientError> {
+    async fn get(&self, _: &SettingNode) -> Result<SettingsGetResponse, ApiClientError> {
         self.get.clone().map_err(FakeError::to_api_error)
     }
 

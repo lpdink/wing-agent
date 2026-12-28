@@ -65,7 +65,7 @@ pub enum CloseReason {
     StreamEnded,
     /// The local event consumer disappeared (client dropped).
     ChannelClosed,
-    /// Chunked frame reassembly failed: malformed envelope, non-contiguous or
+    /// Event decoding or chunk reassembly failed: malformed payload, non-contiguous or
     /// duplicated fragments, buffer cap exceeded, or a fragmented event that
     /// never completed. The caller (TUI / `wing wait`) reports it and follows
     /// the normal reconnect + resubscribe path.
@@ -110,7 +110,7 @@ impl CloseReason {
             Self::StreamEnded => "gateway closed the connection".to_string(),
             Self::ChannelClosed => "local event consumer closed".to_string(),
             Self::ReassemblyFailed { detail } => {
-                format!("chunk reassembly failed: {detail}")
+                format!("event decoding or chunk reassembly failed: {detail}")
             }
         }
     }
@@ -380,7 +380,7 @@ impl GatewayClient {
                                     }
                                     Outcome::Fail(detail) => {
                                         tracing::error!(
-                                            "chunk reassembly failed: {detail}"
+                                            "event decoding or chunk reassembly failed: {detail}"
                                         );
                                         break CloseReason::ReassemblyFailed { detail };
                                     }

@@ -212,8 +212,8 @@ async fn default_tui_reports_the_gateway_start_failure() {
         )),
         "{stderr}"
     );
-    // Discovery and the start command both check whether the listener belongs to Wing.
-    stub.assert_requests(&["/api/health", "/api/health"]);
+    // Discovery and startup share a single health check.
+    stub.assert_requests(&["/api/health"]);
 }
 
 #[tokio::test]

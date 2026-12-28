@@ -50,8 +50,6 @@ import asyncio
 import contextlib
 import gzip
 import random
-import shlex
-import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -60,9 +58,9 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 import pytest
-import yaml
 from aiohttp import web
-from aiohttp.test_utils import TestServer
+from aiohttp.test_utils import TestServer as LoopbackServer
+from test_fleet_gateway import FleetHubEnv
 
 from wing_probe import Probe, ProbeEnv
 
@@ -267,43 +265,18 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
     assert gzip.decompress(svg.body) == vector_bytes
 
 
-class _Hub(ProbeEnv):
-    """带 fleet 配置的 hub（远端经 ``WING_PROBE_FLEET_SSH_CONFIG`` 直连隧道）。
-
-    与 ``test_fleet_gateway.py::_Hub`` 同源（都覆写 ``_render_config`` 注入 ``fleet``
-    段）；这里只要一个 host、不带 auth，所以没有抽公共基类。
-    """
-
-    def __init__(self, root: Path, remote_port: int, launcher: Path) -> None:
-        ssh_config = root.parent / "fleet-ssh-config"
-        ssh_config.write_text("Host working\n HostName dev.test\n User builder\n")
-        super().__init__(
-            root,
-            gateway_bin=launcher,
-            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(ssh_config)},
-        )
-        self.fleet = {
+def _gzip_hub(root: Path, remote_port: int) -> FleetHubEnv:
+    return FleetHubEnv(
+        root,
+        ssh_config="Host working\n HostName dev.test\n User builder\n",
+        fleet={
             "enabled": True,
             "remote_port": remote_port,
             "connect_timeout_seconds": 2,
             "probe_interval_seconds": 300,
             "hosts": {"working": {}},
-        }
-
-    def _render_config(self, port: int) -> str:
-        document = yaml.safe_load(super()._render_config(port))
-        document["fleet"] = self.fleet
-        return yaml.safe_dump(document, sort_keys=False)
-
-
-def _gateway_launcher(tmp_path: Path) -> Path:
-    entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
-    launcher = tmp_path / "gateway"
-    launcher.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
+        },
     )
-    launcher.chmod(0o700)
-    return launcher
 
 
 @pytest.mark.asyncio
@@ -341,7 +314,7 @@ async def test_fleet_proxy_title_case_gzip(probe: Probe, tmp_path: Path) -> None
     app = web.Application()
     app.router.add_get("/api/health", get_health)
     app.router.add_get(path, get_schema)
-    async with TestServer(app) as upstream:
+    async with LoopbackServer(app) as upstream:
         async with httpx.AsyncClient(trust_env=False) as client:
             url = str(upstream.make_url(path))
             direct = await client.get(
@@ -364,9 +337,7 @@ async def test_fleet_proxy_title_case_gzip(probe: Probe, tmp_path: Path) -> None
         assert direct.content == plain.body
 
         assert upstream.port is not None
-        async with _Hub(
-            tmp_path / "hub", upstream.port, _gateway_launcher(tmp_path)
-        ) as hub:
+        async with _gzip_hub(tmp_path / "hub", upstream.port) as hub:
             await _wait_for_fleet_host(hub)
             proxied = "/m/working" + path
             await _check_hub_compression(hub, proxied, plain.body)
@@ -386,12 +357,13 @@ async def test_fleet_proxy_title_case_gzip(probe: Probe, tmp_path: Path) -> None
             assert exposed == health.values("access-control-expose-headers"), (
                 browser.describe()
             )
-            vary = browser.values("vary")
-            assert len(vary) == 1, browser.describe()
-            assert {token.strip().lower() for token in vary[0].split(",")} == {
-                "origin",
-                "accept-encoding",
-            }, browser.describe()
+            # RFC 9110 §5.2 允许 Vary 分行发送，两个字段名各应出现一次。
+            vary = [
+                token.strip().lower()
+                for value in browser.values("vary")
+                for token in value.split(",")
+            ]
+            assert sorted(vary) == ["accept-encoding", "origin"], browser.describe()
 
             encoded = await raw_get(hub.gateway_url, proxied, accept_encoding="gzip")
             assert encoded.status == 200, encoded.describe()
@@ -420,10 +392,9 @@ async def test_fleet_proxy_title_case_gzip(probe: Probe, tmp_path: Path) -> None
 @pytest.mark.asyncio
 async def test_fleet_proxy_gzip(tmp_path: Path) -> None:
     """经 ``/m/{alias}`` 取回：协商 gzip 透传 / hub 边收边压 / 不协商就不压。"""
-    launcher = _gateway_launcher(tmp_path)
-    async with ProbeEnv(tmp_path / "remote", gateway_bin=launcher) as remote:
+    async with ProbeEnv(tmp_path / "remote") as remote:
         assert remote.port is not None
-        async with _Hub(tmp_path / "hub", remote.port, launcher) as hub:
+        async with _gzip_hub(tmp_path / "hub", remote.port) as hub:
             await _check_fleet_gzip(hub, remote)
 
 
@@ -439,9 +410,7 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
 
     await _wait_for_fleet_host(hub)
 
-    # ① 下游协商 gzip：hub 把 Accept-Encoding 透传给远端，拿到已压的响应后原样透传
-    #    （`_ProxyResponse` 带着 content-encoding，GZipResponder 见 content_encoding_set
-    #    即走透传分支）——不能出现「gzip 再套一层 gzip」
+    # ① 下游协商 gzip：hub 转发 Accept-Encoding，并透传远端已压缩的响应。
     proxied = await raw_get(
         hub.gateway_url, "/m/working" + path, accept_encoding="gzip"
     )
@@ -450,14 +419,11 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
     assert proxied.has_accept_encoding_vary(), proxied.describe()
     assert gzip.decompress(proxied.body) == data
 
-    # ② `Accept-Encoding` 被 `Connection` 列为 hop-by-hop（RFC 9110 §7.6.1）→
-    #    `_end_to_end` 把它剥掉，上游请求里没有它 → 远端回明文，hub 于是边收边压，
-    #    首块之后 `Content-Length` 被删（流式压缩）。解码后仍与直连一致。
+    # ② `Connection` 将 `Accept-Encoding` 标为逐跳头（RFC 9110 §7.6.1）。
+    #    hub 剥离它，收到远端的明文后流式压缩，因而移除 Content-Length。
     await _check_hub_compression(hub, "/m/working" + path, data)
 
-    # ③ 下游**不**协商 gzip：hub 也不压，且不该替客户端去协商——上游请求由 `httpx.Client.send(httpx.Request(...))`
-    #    原样发出（不合并 client 默认头），下游没发的 `Accept-Encoding` 不会冒出来。换成 `build_request()` /
-    #    `client.get()` 会静默给上游补上 `Accept-Encoding: gzip`，这条会把那种回归打红。
+    # ③ 下游省略 Accept-Encoding：远端和 hub 都返回明文。
     silent = await raw_get(hub.gateway_url, "/m/working" + path)
     assert silent.status == 200, silent.describe()
     assert silent.header("content-encoding") is None, silent.describe()

@@ -1,6 +1,6 @@
 //! ClientRequest — messages the TUI sends to Gateway.
 //!
-//! Mirrors: wing/gateway/protocol/ws.py ClientRequest
+//! The gateway decodes these fields into `sendBody` in `gateway/internal/httpapi/session.go`.
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -129,8 +129,7 @@ mod tests {
         assert_eq!(decoded.origin_session_id, req.origin_session_id);
     }
 
-    /// 有媒体时的形状 == Python `MediaRef.model_dump()`：`id/mime/bytes/width/height/name`，
-    /// `name` 缺席时显式 `null`（wire 不剥嵌套 null，pydantic 的 `model_dump()` 同形）。
+    /// 媒体引用保留原有的 `id/mime/bytes/width/height/name` 六个字段，未命名时显式发送 `"name": null`。
     #[test]
     fn a_request_with_media_matches_the_python_media_ref_dump() {
         let req = ClientRequest {

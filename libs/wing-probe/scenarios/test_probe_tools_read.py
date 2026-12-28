@@ -111,6 +111,16 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
                 ),
                 ToolCall("Read", {"path": "bom.txt"}, id="read_bom"),
                 ToolCall("Read", {"path": "latin1.txt"}, id="read_latin1"),
+                ToolCall(
+                    "Read",
+                    {
+                        "path": "boundary.txt",
+                        "offset": 2,
+                        "limit": 2,
+                        "line_numbers": True,
+                    },
+                    id="read_boundary",
+                ),
                 ToolCall("Read", {"path": "pic.png"}, id="read_png_bytes"),
                 ToolCall("Read", {"path": "blob"}, id="read_blob"),
                 ToolCall("Read", {"path": "locked.txt"}, id="read_locked"),
@@ -135,6 +145,10 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
     (probe.workspace / "empty.txt").write_text("", encoding="utf-8")
     (probe.workspace / "bom.txt").write_bytes(BOM_TEXT.encode("utf-8"))
     (probe.workspace / "latin1.txt").write_bytes(LATIN1_BYTES)
+    # U+2028 starts at the last byte of a scan block in both Go (64 KiB) and Python (1 MiB).
+    (probe.workspace / "boundary.txt").write_bytes(
+        b"x" * ((1 << 20) - 1) + "\u2028café\r\ntail\nlast".encode("utf-8")
+    )
     (probe.workspace / "pic.png").write_bytes(PNG_WITH_NUL)
     (probe.workspace / "blob").write_bytes(BLOB_WITH_NUL)
     locked = probe.workspace / "locked.txt"
@@ -196,6 +210,12 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
     latin1 = _text(session, "read_latin1")
     assert "| latin-1 |" in latin1, latin1
     assert latin1.splitlines()[1] == "caf\u00e9", latin1
+    boundary = _text(session, "read_boundary")
+    assert re.fullmatch(
+        rf"\[file: {re.escape(root)}/boundary\.txt \| lines 2-3/4 \| utf-8 \| {DTYPE}\]"
+        rf"\n2→café\n3→tail\n\[\.\.\. 1 more lines\]",
+        boundary,
+    ), boundary[:120]
 
     # ── 二进制：图片指引 vs unknown ──
     assert _error(session, "read_png_bytes") == (
@@ -301,9 +321,9 @@ BIG_BYTES = 32 * 1024 * 1024
 BIG_LINES_PER_BLOCK = 512
 READ_ROUNDS = 3
 
-#: B 的流：4 字符一帧、2 ms 一帧 → 600 帧 ≈ 1.2 s，盖住三次 Read 窗口。
-STREAM_TEXT = "x" * 2400
+#: 3000 帧至少持续约 6 s，给 CI 上三次 Read 和轮间调度留足余量。
 STREAM_CHUNK = 4
+STREAM_TEXT = "x" * (3000 * STREAM_CHUNK)
 STREAM_DELAY = 0.002
 
 #: 发第一轮 Read 之前先让 B 流这么久：窗口要落在流的中间，不能踩在流的起点上。

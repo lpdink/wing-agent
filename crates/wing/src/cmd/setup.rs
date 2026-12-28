@@ -246,15 +246,14 @@ where
     H: SetupBackend,
     E: SetupEvents,
 {
-    // 1. 数据：目录 + 文档并发拉（setup mode 下这两个读端点仍在守门白名单里）。
-    let (schema, state) = tokio::join!(http.schema(), http.get());
-    let schema = schema.map_err(|e| {
+    // The catalog identifies invalid booleans that the editor can repair.
+    let schema = http.schema().await.map_err(|e| {
         anyhow!(
             "failed to load the settings catalog from {}: {e}",
             endpoint.http_base
         )
     })?;
-    let state = state.map_err(|e| {
+    let state = http.get(&schema.root).await.map_err(|e| {
         anyhow!(
             "failed to load the settings document from {}: {e}",
             endpoint.http_base
@@ -357,13 +356,12 @@ where
             // 面板是 setup 唯一的 UI：关掉它 = 退出。
             SettingsAction::Close { .. } => return Ok(SetupOutcome::Quit),
             SettingsAction::Reload => {
-                let (new_schema, new_state) = tokio::join!(http.schema(), http.get());
-                match (new_schema, new_state) {
-                    (Ok(new_schema), Ok(new_state)) => {
+                match http.load_settings().await {
+                    Ok((new_schema, new_state)) => {
                         panel.apply_snapshot(&new_schema, new_state);
                         schema = new_schema;
                     }
-                    _ => note = Note::error("重新载入失败：网关不可达"),
+                    Err(e) => note = Note::error(super::settings_api::load_error(&e)),
                 }
                 if let Some(source) = http.read_interface() {
                     *config = crate::config::store::appconfig_from_doc(&source.doc);
@@ -1095,7 +1093,7 @@ mod tests {
             Ok(self.schema.clone())
         }
 
-        async fn get(&self) -> Result<SettingsGetResponse, ApiClientError> {
+        async fn get(&self, _: &SettingNode) -> Result<SettingsGetResponse, ApiClientError> {
             Ok(self.state.clone())
         }
 

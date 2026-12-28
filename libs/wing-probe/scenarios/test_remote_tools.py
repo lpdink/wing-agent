@@ -16,13 +16,11 @@
   断开 → 该调用立即以 ``aborted`` 失败（不是等 ``remote_tool_timeout``）；工具从全局
   registry 注销；**已绑定该工具的会话不受影响**——继续对话仍成功、工具集声明逐字节不变
   （KV cache 保护不变量）、再次调用走 "client ... is not connected" 的立即失败路径。
+  同 ID 的新宿主首次注册即成功，原会话的新调用恰好送达一次。
   判别"立即失败 vs 超时兜底"用错误文案（`aborted` / `not connected` vs `timed out after`），
   墙钟只作宽松上界（默认 `remote_tool_timeout` = 1800s）。
 - ``test_remote_tool_timeout_reloads_on_the_same_connection``：零预算调用未送达，
   正预算调用的逾期回执被丢弃，热重载后同一宿主连接上的新调用成功。
-
-协议事实来源：`libs/core/wing/gateway/protocol/ws.py`（ToolCallRequest / ToolCallResult）与
-`libs/core/wing/gateway/protocol/system.py`（RemoteToolSpec）。
 """
 
 from __future__ import annotations
@@ -32,6 +30,7 @@ import time
 
 import pytest
 import yaml
+from _metrics_helpers import delta, scrape_metrics
 
 from wing_probe import Probe, ToolCall, ToolHost, Turn
 
@@ -201,6 +200,8 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
             Turn.of(text="recovered"),
             Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "again"})]),
             Turn.of(text="after second"),
+            Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "fresh"})]),
+            Turn.of(text="after reconnect"),
         )
         session = await probe.session(
             model=DISCONNECT_MODEL, tools=[f"{CLIENT_ID}.{TOOL_NAME}"], yolo=True
@@ -241,6 +242,7 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
         # 第二轮：已绑定该工具的会话不受影响——对话仍成功，工具集声明逐字节不变
         # （KV cache 保护：fail_client 只清全局 registry，不动 agent 的 _tools）。
         assert probe.context(DISCONNECT_MODEL, index=1).tool_names == [TOOL_NAME]
+        before = await scrape_metrics(probe.driver_required.http)
         again = await session.chat("again please")
         assert again.data["subtype"] == "success", again.data
 
@@ -251,6 +253,21 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
         assert "timed out" not in second_content, second_content
         assert second_result.data["tool_success"] is False, second_result.data
 
+        after = await scrape_metrics(probe.driver_required.http)
+        assert (
+            delta(
+                before,
+                after,
+                "wing_errors_total",
+                component="tool",
+                kind="remote_unavailable",
+            )
+            == 1
+        )
+        assert (
+            delta(before, after, "wing_errors_total", component="tool", kind="error")
+            == 1
+        )
         third_request = probe.request(DISCONNECT_MODEL, index=2)
         third_context = third_request.context()
         assert third_context.tool_names == [TOOL_NAME], third_context.describe()
@@ -263,6 +280,28 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
         assert len(host.calls_named(TOOL_NAME)) == 1, host.calls
     finally:
         await host.close()
+
+    replacement = ToolHost(
+        CLIENT_ID, probe.env.gateway_url, started_at=probe.env.started_at
+    )
+    replacement.add_tool(TOOL_NAME, _echo_note, params=[TOOL_TOKEN_PARAM])
+    try:
+        await replacement.start()
+        assert replacement.registered == [f"{CLIENT_ID}.{TOOL_NAME}"], (
+            replacement.registered
+        )
+
+        fresh = await session.chat("echo fresh after reconnect")
+        assert fresh.data["subtype"] == "success", fresh.data
+        _, _, fresh_result = session.watch.events(type="tool_call_result")
+        assert fresh_result.data["tool_success"] is True, fresh_result.data
+        assert fresh_result.data["tool_result"] == "echo:fresh", fresh_result.data
+        assert [(call.name, call.arguments) for call in replacement.calls] == [
+            (TOOL_NAME, {"token": "fresh"})
+        ], replacement.calls
+        session.watch.assert_never("error")
+    finally:
+        await replacement.close()
 
 
 @pytest.mark.probe_env(models=[ROUNDTRIP_MODEL])
@@ -304,6 +343,7 @@ async def test_remote_tool_timeout_reloads_on_the_same_connection(
             model=ROUNDTRIP_MODEL, tools=[f"{CLIENT_ID}.{TOOL_NAME}"], yolo=True
         )
 
+        before = await scrape_metrics(http)
         expired = await session.chat("echo expired")
         assert expired.data["subtype"] == "success", expired.data
         (first_result,) = session.watch.events(type="tool_call_result")
@@ -325,6 +365,21 @@ async def test_remote_tool_timeout_reloads_on_the_same_connection(
         assert second_result.data["tool_success"] is True, second_result.data
         assert second_result.data["tool_result"] == "echo:fresh", second_result.data
 
+        after = await scrape_metrics(http)
+        assert (
+            delta(
+                before,
+                after,
+                "wing_errors_total",
+                component="tool",
+                kind="remote_timeout",
+            )
+            == 1
+        )
+        assert (
+            delta(before, after, "wing_errors_total", component="tool", kind="error")
+            == 1
+        )
         # The fresh reply confirms the host has read through both turns on this connection.
         calls = host.calls
         tokens = ["expired", "fresh"] if initial_timeout > 0 else ["fresh"]

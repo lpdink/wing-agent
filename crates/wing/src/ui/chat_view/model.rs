@@ -1303,9 +1303,7 @@ mod tests {
         view.tick_bash_timers();
         assert_eq!(view.cells[idx].generation(), before + 1);
 
-        // Result lands (interrupted turns send a synthesized failure result): status flips away from Pending and
-        // ticks stop touching the cell. 字符串内容与 Python 端 `_INTERRUPTED_RESULT` 语义对应，但这里只当"任意
-        // 失败结果"用来触发状态翻转，内容本身不影响断言。
+        // Interrupted turns synthesize a failed result. The timer must stop once the cell leaves Pending.
         view.set_tool_result_by_index(idx, "Tool call interrupted by user.".into(), false);
         let frozen = view.cells[idx].generation();
         view.tick_bash_timers();

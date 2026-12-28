@@ -1,8 +1,6 @@
 """网关鉴权（opt-in API key）场景：401 / 403 / WS 拒绝与 tool_runtime 的边界。
 
-`gateway.auth.enabled=true` 是**默认关闭**的能力（probe 的其它场景都不打该标记），
-它的三条路径今天只有单测（`libs/core/tests/`）覆盖，重构网关中间件时容易悄悄
-放宽：
+开启 `gateway.auth.enabled`，经真实网关验证三条鉴权路径。
 
 1. **无 key / 坏 key → 401**：`AuthMiddleware` 拦在 handler 之前，`/api/health`
    是唯一免鉴权路径（"网关活着、只是拒绝"的成对证据）；
@@ -11,7 +9,7 @@
    "tool_runtime 不声明 client_id"两条路径都是这一形态；
 3. **RBAC**：`tool_runtime` 只被允许 `/api/tools/register`（allowlist 之外一律
    403，不是 401——key 有效但角色不允许）；它也**不能**投递用户消息（帧级 error）
-   与**不接收事件**（见"断言强度"一节）。
+   与**不接收事件**。
 
 覆盖的断言点：
 
@@ -24,11 +22,8 @@
   内）、`/api/session/list` 与 `/api/session/subscribe` 403、用户消息被拒（帧级
   error 帧）、不声明 client_id 的 WS 被拒、一轮完整会话期间零事件帧。
 
-**断言强度（如实声明）**：产品对 tool_runtime 的"不接收事件"（`receives_events=
-False`）只在全局广播（`scope="global"`）上产生可观测差异，而当前代码库没有任何
-global 发射点——直接观测不到。本场景用三条可观测旁证替代：(a) 它无法订阅任何会话
-（403）；(b) 一轮完整会话期间它的帧数不变；(c) 网关日志的 attach 行含
-`receives_events=False`（文本耦合，与 02a 对产品文案的逐字断言同口径）。
+通过订阅被拒、完整会话期间帧数不变和 attach 日志中的 `"receives_events"="false"`
+交叉验证工具宿主的事件权限。
 """
 
 from __future__ import annotations
@@ -255,18 +250,12 @@ async def test_tool_runtime_role_is_scoped_to_tool_registration(probe: Probe) ->
         assert result.data["subtype"] == "success", result.data
         assert tool_ws.frames_received == 1, [frame[1] for frame in frames]
 
-        # ⑤ 网关日志记下"attach 但不收事件"（见文件头"断言强度"：这是本机制在
-        #    当前代码库里唯一可观测的表征）。
-        log_text = await wait_for_log(
-            probe, f"attached tool host '{TOOL_HOST_ID}'", console=True
+        # 宿主标识与订阅权限必须出现在同一条日志中。
+        await wait_for_log(
+            probe,
+            f'attached tool host "client_id"="{TOOL_HOST_ID}" "receives_events"="false"',
+            console=True,
         )
-        attach_lines = [
-            line for line in log_text.splitlines() if "attached tool host" in line
-        ]
-        assert any(
-            TOOL_HOST_ID in line and "receives_events=False" in line
-            for line in attach_lines
-        ), attach_lines or log_text[-2000:]
     finally:
         await tool_ws.close()
 

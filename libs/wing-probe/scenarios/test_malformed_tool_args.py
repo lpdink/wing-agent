@@ -1,7 +1,5 @@
 """非法 tool args 短路场景（工具链路面 · 覆盖点 1）。
 
-被守的语义（`provider/base.py::parse_tool_args` + `agent/tool_executor.py`）：
-
 - 模型吐出的 args JSON 可能非法（尾逗号 / 未转义引号 / 非 object）。**解析失败绝不抛异常**：
   抛了会触发整轮的无效重试，把本轮已生成的 thinking / content / tool call 一起丢掉；
 - 正确路径是**短路执行**：`ToolCall.arguments_error` 非空 → 工具函数**不调用**，把"未执行"
@@ -29,7 +27,7 @@ MALFORMED_ARGS = f'{{"command": "printf corrupt > {REJECTED_FILE}",}}'
 RECOVERED_FILE = "recovered.txt"
 RECOVERED_COMMAND = f"printf recovered > {RECOVERED_FILE}"
 
-#: 信封锚点（`ToolExecutor._execute_one` 的短路分支 + `parse_tool_args` 的错误文本）。
+#: 模型收到的未执行标记和原始参数。
 SKIP_ANCHOR = "was NOT executed"
 ARGS_ECHO_ANCHOR = "Arguments received:"
 
@@ -146,7 +144,9 @@ async def test_non_object_args_are_rejected_without_execution(probe: Probe) -> N
         message for message in view.messages() if message["role"] == "tool"
     ]
     assert len(tool_messages) == 1, view.describe()
-    assert "must be a JSON object" in tool_messages[0]["content"], tool_messages[0]
-    assert '["ls"]' in tool_messages[0]["content"], tool_messages[0]
+    rejected = tool_messages[0]["content"]
+    assert SKIP_ANCHOR in rejected, rejected
+    assert 'must be a JSON object, got array. Arguments received:\n["ls"]' in rejected
+    assert probe.context(NON_OBJECT_MODEL, 1).messages[-1].content == rejected
     view.assert_tool_pairing(allow_arguments_error=True)
     session.watch.assert_never("error")

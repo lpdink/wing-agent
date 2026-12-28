@@ -157,3 +157,93 @@ fn the_metrics_event_carries_the_theory_into_the_turn_usage() {
         "没有理论水位的那一帧不能继承上一帧的理论值"
     );
 }
+
+fn usage_event(request: &str, kind: &str) -> WingEvent {
+    include_str!("../../../tests/fixtures/wire_numbers.jsonl")
+        .lines()
+        .map(|line| wing_api_client::session_json::decode_event::<WingEvent>(line).unwrap())
+        .find(|event| event.request_id() == Some(request) && event.event_type() == kind)
+        .unwrap_or_else(|| panic!("missing {request} {kind}"))
+}
+
+#[test]
+fn bounded_usage_resumes_at_the_limit_and_accepts_later_metrics() {
+    for request in ["usage-overflow", "usage-exponent"] {
+        let snapshot = usage_event(request, "sync_session");
+        let mut app = test_app();
+        app.await_session_snapshot(snapshot.session_id().unwrap().to_owned());
+        app.handle_event(snapshot);
+        assert_eq!(counters(&app), (i64::MAX, 7, 0));
+        app.handle_event(usage_event("usage-control", "llm_call_metrics"));
+        assert_eq!(counters(&app), (i64::MAX, 14, 0));
+        assert_eq!(app.turn.usage.prompt_tokens, 120);
+        app.handle_event(usage_event(request, "llm_call_metrics"));
+        assert_eq!(counters(&app), (i64::MAX, 21, 0));
+        assert_eq!(app.turn.usage.prompt_tokens, 0);
+        app.handle_event(usage_event("usage-control", "session_history_refreshed"));
+        assert_eq!(counters(&app), (120, 7, 0));
+    }
+}
+
+#[test]
+fn bounded_usage_keeps_tool_arguments_out_of_the_ledger() {
+    let event = usage_event("nested", "session_history_refreshed");
+    let WingEvent::SessionHistoryRefreshed(snapshot) = &event else {
+        unreachable!()
+    };
+    let value = &snapshot.messages[1]["tool_calls"][0]["arguments"]["value"][0];
+    assert_eq!(value["usage"]["prompt_tokens"], "[number: 1e400]");
+    assert_eq!(value["literal"], "1e400");
+    assert_eq!(value["numbers"][2], 9_007_199_254_740_993_i64);
+    let mut app = App::new(snapshot.session_id.clone(), Default::default(), None);
+    app.handle_event(event);
+    assert_eq!(counters(&app), (300, 40, 200));
+}
+
+#[test]
+fn bounded_usage_only_adds_positive_deltas_to_each_counter() {
+    let mut app = test_app();
+    app.handle_event(sync_with("test-session", Some(usage(20, 30, 10))));
+    app.handle_event(metrics(-1, 0, i64::MIN));
+    assert_eq!(counters(&app), (20, 30, 10));
+    assert_eq!(app.turn.usage.prompt_tokens, -1);
+    assert_eq!(app.turn.usage.cached_tokens, i64::MIN);
+    app.handle_event(metrics(0, i64::MAX, i64::MAX));
+    assert_eq!(counters(&app), (20, i64::MAX, i64::MAX));
+    app.handle_event(metrics(1, -1, -1));
+    assert_eq!(counters(&app), (21, i64::MAX, i64::MAX));
+}
+
+#[test]
+fn bounded_usage_turn_notification_saturates_without_adding_cached_tokens() {
+    for (input, expected) in [(120, 127), (i64::MAX, i64::MAX)] {
+        let mut event = usage_event("usage-control", "turn_result");
+        let mut app = App::new(
+            event.session_id().unwrap().to_owned(),
+            Default::default(),
+            None,
+        );
+        app.focused = false;
+        let WingEvent::TurnResult {
+            usage: Some(usage), ..
+        } = &mut event
+        else {
+            unreachable!()
+        };
+        usage["input_tokens"] = input.into();
+        usage["cached_tokens"] = 10.into();
+        app.handle_event(event);
+        let summary = app
+            .drain_intents()
+            .into_iter()
+            .find_map(|intent| match intent {
+                AppIntent::Notify(text) => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            summary,
+            crate::util::osc9::fmt_turn_result(Some("reply"), 1, 0, Some(expected))
+        );
+    }
+}

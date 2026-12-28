@@ -116,14 +116,7 @@ pub fn render_table(
 /// Checks the health endpoint first and starts the gateway if needed.
 pub async fn ensure_gateway() -> Result<(String, u16)> {
     let config = super::backend_config::read_backend_gateway_config();
-    let http_base = format!("http://{}:{}", config.host, config.port);
-    let already_running = match GatewayApiClient::new(&http_base, None) {
-        Ok(client) => matches!(client.health().await, Ok(h) if h.service == "wing-gateway"),
-        Err(_) => false,
-    };
-    if !already_running {
-        super::start::start_gateway(&config.host, config.port).await?;
-    }
+    super::start::auto_start_gateway(&config.host, config.port).await?;
     Ok((config.host, config.port))
 }
 
@@ -247,7 +240,7 @@ pub fn in_agent_shell() -> bool {
 /// The env is a **soft signal**: absent (`None`) means "the user's own shell"
 /// → a root session / no reader row; a malformed value is dropped with a
 /// warning and never blocks anything. The hygiene gate mirrors the backend's
-/// `is_valid_session_id` (a bad value would be a 400 there anyway) — this
+/// `storage.ValidateSessionID` (a bad value would be a 400 there anyway) — this
 /// side just fails earlier and leaves a trace.
 pub fn session_id_from_env() -> Option<String> {
     checked_session_id(read_session_id_env())
@@ -311,9 +304,7 @@ pub fn warn_if_parent_dropped(requested: Option<&str>, read_back: Option<&str>) 
 
 /// 请求了创建期标题却读回**缺席** → 网关没有记录它。
 ///
-/// 判据与 `warn_if_parent_dropped` 同形：只在读回 **None** 时判丢。读回一个**不同**
-/// 的值**不算**丢失——`before_session_start` hook 完全可以在创建窗口里改名（那是
-/// 合法路径，不是网关吞了字段），按「不一致」判会稳定误报。
+/// 与 `warn_if_parent_dropped` 一样只判缺席，避免把标题变更误报为丢失。
 pub fn title_was_dropped(requested: Option<&str>, read_back: Option<&str>) -> bool {
     requested.is_some() && read_back.is_none()
 }
@@ -577,9 +568,7 @@ mod tests {
     fn a_title_only_counts_as_dropped_when_it_was_requested_and_absent() {
         assert!(title_was_dropped(Some("p-46"), None));
         assert!(!title_was_dropped(Some("p-46"), Some("p-46")));
-        // 读回一个**不同**的值不是丢失：创建 hook 可以在窗口里改名（合法路径），
-        // 按"不一致"判会稳定误报。
-        assert!(!title_was_dropped(Some("p-46"), Some("hook 起的名字")));
+        assert!(!title_was_dropped(Some("p-46"), Some("已更新的标题")));
         // 没请求标题：读回什么都正常（自动标题 / 既有名字 / 空）。
         assert!(!title_was_dropped(None, None));
         assert!(!title_was_dropped(None, Some("auto title")));

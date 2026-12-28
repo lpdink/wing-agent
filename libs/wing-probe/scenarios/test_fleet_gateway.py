@@ -1,10 +1,8 @@
-"""Two real gateways with a direct TCP tunnel seam and no sshd dependency."""
+"""Exercise a real Fleet hub over fake SSH against an instrumented upstream."""
 
 import asyncio
 import base64
 import json
-import shlex
-import sys
 import time
 from collections.abc import AsyncIterator
 from copy import deepcopy
@@ -15,13 +13,15 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 import yaml
+from aiohttp import WSMsgType, web
+from aiohttp.test_utils import TestServer as LoopbackServer
+from test_gateway_fleet import install_fake_ssh
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 from websockets.typing import Origin
 
-from wing_probe import ProbeEnv, Script, Turn
+from wing_probe import Probe, ProbeEnv, Script, Turn
 from wing_probe.driver.session import Driver
-from wing_probe.env import reserve_port
 
 _HUB_HEADERS = {"Authorization": "Bearer fleet-hub-key"}
 _HUB_AUTH = {
@@ -31,24 +31,9 @@ _HUB_AUTH = {
 _REMOTE_AUTH = {"enabled": True, "keys": [{"key": "fleet-remote-key"}]}
 
 
-class _FleetEnv(ProbeEnv):
-    """带独立 fleet 配置段的真网关：ssh config 与 fleet 段由场景给定。
-
-    每个 env 一份 ssh config 文件（按 ``root.name`` 区分，同一 ``tmp_path`` 下
-    可以并存多个 env）。
-    """
-
-    def __init__(
-        self, root: Path, launcher: Path, *, ssh_config: str, fleet: dict[str, Any]
-    ) -> None:
-        path = root.parent / f"test-ssh-config-{root.name}"
-        path.write_text(ssh_config)
-        super().__init__(
-            root,
-            auth=_HUB_AUTH,
-            gateway_bin=launcher,
-            env_overrides={"WING_PROBE_FLEET_SSH_CONFIG": str(path)},
-        )
+class _FleetConfigEnv(ProbeEnv):
+    def __init__(self, root: Path, *, fleet: dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(root, **kwargs)
         self.fleet = fleet
 
     def _render_config(self, port: int) -> str:
@@ -57,13 +42,32 @@ class _FleetEnv(ProbeEnv):
         return yaml.safe_dump(document, sort_keys=False)
 
 
-class _Hub(_FleetEnv):
+class FleetHubEnv(_FleetConfigEnv):
+    """Use the selected gateway with an isolated SSH config and fake SSH."""
+
     def __init__(
-        self, root: Path, remote_port: int, offline_port: int, launcher: Path
+        self,
+        root: Path,
+        *,
+        ssh_config: str,
+        fleet: dict[str, Any],
+        auth: dict[str, Any] | None = None,
     ) -> None:
+        overrides, _ = install_fake_ssh(root / "fake-ssh")
+        super().__init__(root, fleet=fleet, auth=auth, env_overrides=overrides)
+        path = self.user_home / ".ssh" / "config"
+        path.parent.mkdir(parents=True)
+        path.write_text(ssh_config)
+
+    async def stop(self) -> None:
+        await self.shutdown()
+
+
+class _Hub(FleetHubEnv):
+    def __init__(self, root: Path, remote_port: int, offline_port: int) -> None:
         super().__init__(
             root,
-            launcher,
+            auth=_HUB_AUTH,
             ssh_config=(
                 "Host working\n HostName dev.test\n"
                 "Host dead\n HostName dead.test\n"
@@ -98,11 +102,96 @@ class _ProxiedRemote:
         return self._remote.session_dir(session_id)
 
 
-async def _file_contents(path: Path) -> bytes:
-    async with asyncio.timeout(5):
-        while not path.exists() or not (data := path.read_bytes()):
-            await asyncio.sleep(0.01)
-        return data
+class _RelayPeer:
+    """Expose arbitrary HTTP and WS exchanges that production endpoints cannot emit."""
+
+    def __init__(self, health: dict) -> None:
+        self.health = health
+        self.checks: list[asyncio.Transport] = []
+        self.requests: set[asyncio.Transport] = set()
+        self.received = asyncio.Future[bytes]()
+        self.release = asyncio.Event()
+        self.waiting = asyncio.Event()
+        self.disconnected = asyncio.Event()
+        self.closed = asyncio.Future[tuple[int, str]]()
+        self.app = web.Application()
+        self.app.router.add_get("/api/health", self.check)
+        self.app.router.add_route("*", "/probe/inspect/{rest:.*}", self.inspect)
+        self.app.router.add_post("/probe/stream", self.stream)
+        self.app.router.add_get("/probe/wait-headers", self.wait_headers)
+        self.app.router.add_get("/probe/redirect", self.redirect)
+        self.app.router.add_get("/ws", self.echo)
+        self.app.router.add_get("/ws/future", self.echo)
+
+    async def check(self, request: web.Request) -> web.Response:
+        assert request.transport is not None
+        self.checks.append(request.transport)
+        return web.json_response(self.health)
+
+    async def inspect(self, request: web.Request) -> web.Response:
+        assert request.transport is not None
+        self.requests.add(request.transport)
+        path, _, query = request.raw_path.partition("?")
+        response = web.json_response(
+            {
+                "method": request.method,
+                "raw_path": path,
+                "query": query,
+                "body": (await request.read()).hex(),
+                "client_id": request.headers.get("X-Client-Id"),
+                "type": request.headers.get("Content-Type"),
+                "hop": request.headers.get("X-Hop"),
+                "auth": request.headers.get("Authorization"),
+            },
+            status=207,
+        )
+        response.headers.add("Set-Cookie", "one=1")
+        response.headers.add("Set-Cookie", "two=2")
+        response.headers["Connection"] = "X-Strip"
+        response.headers["X-Strip"] = "hop-by-hop"
+        return response
+
+    async def stream(self, request: web.Request) -> web.StreamResponse:
+        assert request.transport is not None
+        self.requests.add(request.transport)
+        prefix = await request.content.readexactly(len(b"first\x00"))
+        self.received.set_result(prefix)
+        body = prefix + await request.content.read()
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(body)
+        await asyncio.wait_for(self.release.wait(), timeout=10)
+        await response.write(b"\x00\xffsecond")
+        return response
+
+    async def wait_headers(self, _request: web.Request) -> web.Response:
+        self.waiting.set()
+        try:
+            await asyncio.Future[None]()
+        except asyncio.CancelledError:
+            self.disconnected.set()
+            raise
+        raise AssertionError("unexpected upstream response")
+
+    async def redirect(self, request: web.Request) -> web.Response:
+        return web.Response(status=307, headers={"Location": request.query["to"]})
+
+    async def echo(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if request.path == "/ws/future":
+            await ws.send_str("future route available")
+            return ws
+        await ws.send_str(' {"type":"_chunk","seq":0,"data":"雪"} ')
+        await ws.send_str('{"type":"_chunk","seq":1,"data":"\\u0000"}\n')
+        await ws.send_str(await ws.receive_str())
+        if request.query["fleet_echo"] == "upstream-close":
+            await ws.close(code=4131, message="remote gone 雪".encode())
+        else:
+            close = await ws.receive()
+            assert close.type == WSMsgType.CLOSE and close.extra is not None
+            self.closed.set_result((close.data, close.extra))
+        return ws
 
 
 def _ws_url(hub: ProbeEnv, path: str) -> str:
@@ -117,7 +206,7 @@ async def _refused(hub: ProbeEnv, path: str, status: int, error: str) -> None:
     assert json.loads(caught.value.response.body or b"{}")["error"] == error
 
 
-async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
+async def _check_http(client: httpx.AsyncClient, peer: _RelayPeer) -> None:
     path = "/m/working/probe/inspect/a%2fb?arg=a%20b&arg=+&case=%2f"
     for method in (
         "GET",
@@ -155,11 +244,25 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
                 "client_id": "probe-fleet",
                 "type": "application/octet-stream",
                 "hop": None,
+                "auth": "Bearer fleet-remote-key",
             }
 
+    await _check_http_stream(client, peer)
+
+    waiting = asyncio.create_task(client.get("/m/working/probe/wait-headers"))
+    try:
+        await asyncio.wait_for(peer.waiting.wait(), timeout=5)
+    finally:
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    await asyncio.wait_for(peer.disconnected.wait(), timeout=5)
+
+
+async def _check_http_stream(client: httpx.AsyncClient, peer: _RelayPeer) -> None:
     async def upload() -> AsyncIterator[bytes]:
         yield b"first\x00"
-        assert await _file_contents(remote.root / "request-received") == b"first\x00"
+        assert await asyncio.wait_for(peer.received, timeout=5) == b"first\x00"
         yield b"\xfflast"
 
     async with client.stream(
@@ -174,6 +277,7 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         assert response.status_code == 200
         chunks = response.aiter_raw()
         assert await anext(chunks) == b"first\x00\xfflast"
+        checks = len(peer.checks)
         refreshed = await client.post("/api/fleet/refresh")
         assert refreshed.status_code == 200
         assert (
@@ -182,17 +286,11 @@ async def _check_http(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
             )["status"]
             == "online"
         )
-        (remote.root / "release-response").touch()
+        assert len(peer.checks) > checks
+        # A shared transport could reuse an idle health connection for earlier proxy requests.
+        assert peer.requests.isdisjoint(peer.checks)
+        peer.release.set()
         assert b"".join([chunk async for chunk in chunks]) == b"\x00\xffsecond"
-
-    waiting = asyncio.create_task(client.get("/m/working/probe/wait-headers"))
-    try:
-        assert await _file_contents(remote.root / "waiting-for-headers") == b"ready"
-    finally:
-        waiting.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiting
-    assert await _file_contents(remote.root / "upstream-disconnected") == b"closed"
 
 
 async def _check_redirects(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
@@ -215,6 +313,9 @@ async def _check_redirects(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         assert redirected.url.path == models_path
         assert redirected.json() == remote_models
 
+
+async def _check_relay_redirects(client: httpx.AsyncClient) -> None:
+    models_path = "/m/working/api/models"
     hub_origin = str(client.base_url).rstrip("/")
     for location, expected in (
         ("/api/models?item=%2f&item=+", f"{models_path}?item=%2f&item=+"),
@@ -233,9 +334,7 @@ async def _check_redirects(client: httpx.AsyncClient, remote: ProbeEnv) -> None:
         assert response.headers["location"] == expected
 
 
-async def _check_websockets(
-    hub: ProbeEnv, remote: ProbeEnv, client: httpx.AsyncClient
-) -> None:
+async def _check_echo(hub: ProbeEnv, peer: _RelayPeer) -> None:
     prefix = "/m/working/ws"
     for close_at in ("upstream-close", "client-close"):
         path = f"{prefix}?api_key=fleet-hub-key&fleet_echo={close_at}"
@@ -249,17 +348,23 @@ async def _check_websockets(
                 assert (ws.close_code, ws.close_reason) == (4131, "remote gone 雪")
             else:
                 await ws.close(4132, "browser gone 雪")
-                assert json.loads(
-                    await _file_contents(remote.root / "ws-close.json")
-                ) == [4132, "browser gone 雪"]
+                assert await asyncio.wait_for(peer.closed, timeout=5) == (
+                    4132,
+                    "browser gone 雪",
+                )
 
+
+async def _check_websockets(
+    hub: ProbeEnv, remote: ProbeEnv, client: httpx.AsyncClient
+) -> None:
     driver = await Driver.connect(_ProxiedRemote(hub, remote), api_key="fleet-hub-key")
     try:
         remote.register(
             "probe/default", Script(Turn.of(text="From the remote provider", chunk=3))
         )
         session = await driver.session(workspace=remote.root)
-        await session.chat("Talk through the hub")
+        result = await session.chat("Talk through the hub")
+        assert result.data["result"] == "From the remote provider"
         assert len(remote.provider.requests.all()) == 1
         await _check_media(client, session.session_id)
     finally:
@@ -274,7 +379,7 @@ async def _check_websockets(
     query = urlencode(
         {"id": terminal_id, "cols": 80, "rows": 24, "api_key": "fleet-hub-key"}
     )
-    url = _ws_url(hub, f"{prefix}/term?{query}")
+    url = _ws_url(hub, f"/m/working/ws/term?{query}")
     # An ordinary non-loopback name exercises the same-origin Host/Origin check.
     port = hub.port
     named_url = url.replace("127.0.0.1", "fleet.example", 1)
@@ -326,28 +431,111 @@ async def _check_media(client: httpx.AsyncClient, session_id: str) -> None:
         assert response.status_code == 200 and response.content == png
 
 
-def _gateway_launcher(tmp_path: Path) -> Path:
-    entry = Path(__file__).resolve().parents[2] / "core/tests/_fleet_gateway.py"
-    launcher = tmp_path / "gateway"
-    launcher.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(entry))} "$@"\n'
+@pytest.mark.asyncio
+async def test_fleet_gateway(tmp_path: Path) -> None:
+    remote = ProbeEnv(
+        tmp_path / "remote", auth=_REMOTE_AUTH, models=["probe/remote-only"]
     )
-    launcher.chmod(0o700)
-    return launcher
+    working_probe: float | None = None
+    failed = asyncio.Event()
+
+    async def report(_request: web.Request) -> web.Response:
+        if working_probe is None:
+            return web.json_response(health)
+        # Fail last so dead cannot redial while refresh waits for working.
+        async with asyncio.timeout(2):
+            while not failed.is_set():
+                _, _, working = (await observer.get("/api/fleet/hosts")).json()["hosts"]
+                if working["last_probe"] != working_probe:
+                    failed.set()
+                    break
+                await asyncio.sleep(0.01)
+        return web.Response(status=503)
+
+    app = web.Application()
+    app.router.add_get("/api/health", report)
+    async with remote, LoopbackServer(app, host="127.0.0.1") as peer:
+        assert remote.port is not None and peer.port is not None
+        async with httpx.AsyncClient(trust_env=False) as direct:
+            health = (await direct.get(remote.gateway_url + "/api/health")).json()
+        async with (
+            _Hub(tmp_path / "hub", remote.port, peer.port) as hub,
+            httpx.AsyncClient(
+                base_url=hub.gateway_url,
+                headers=_HUB_HEADERS,
+                trust_env=False,
+                timeout=10,
+            ) as observer,
+            asyncio.timeout(35),
+        ):
+            assert (
+                remote.gateway_bin is not None and remote.gateway_bin == hub.gateway_bin
+            )
+            # Let both startup probes finish before requesting a fresh probe.
+            while True:
+                _, dead, working = (await observer.get("/api/fleet/hosts")).json()[
+                    "hosts"
+                ]
+                if dead["status"] == working["status"] == "online":
+                    break
+                await asyncio.sleep(0.01)
+            working_probe = working["last_probe"]
+            assert isinstance(working_probe, float)
+            await _check_fleet(hub, remote)
+            assert failed.is_set()
 
 
 @pytest.mark.asyncio
-async def test_fleet_gateway(tmp_path: Path) -> None:
-    launcher = _gateway_launcher(tmp_path)
-    async with ProbeEnv(
-        tmp_path / "remote",
-        gateway_bin=launcher,
-        auth=_REMOTE_AUTH,
-        models=["probe/remote-only"],
-    ) as remote:
-        assert remote.port is not None
-        async with _Hub(tmp_path / "hub", remote.port, reserve_port(), launcher) as hub:
-            await _check_fleet(hub, remote)
+async def test_fleet_refresh_during_stream_uses_independent_connections(
+    probe: Probe, tmp_path: Path
+) -> None:
+    health = await probe.driver_required.http.request("GET", "/api/health")
+    peer = _RelayPeer(health)
+    async with LoopbackServer(peer.app, host="127.0.0.1") as upstream:
+        assert upstream.port is not None
+        async with (
+            FleetHubEnv(
+                tmp_path / "hub",
+                ssh_config="Host working\n HostName dev.test\n",
+                auth=_HUB_AUTH,
+                fleet={
+                    "enabled": True,
+                    "remote_port": upstream.port,
+                    "connect_timeout_seconds": 2,
+                    "probe_interval_seconds": 300,
+                    "hosts": {"working": {"api_key": "fleet-remote-key"}},
+                },
+            ) as hub,
+            httpx.AsyncClient(
+                base_url=hub.gateway_url,
+                headers=_HUB_HEADERS,
+                trust_env=False,
+                timeout=10,
+            ) as client,
+            asyncio.timeout(35),
+        ):
+            refreshed = await client.post("/api/fleet/refresh")
+            assert refreshed.status_code == 200, refreshed.text
+            assert [
+                (host["alias"], host["status"]) for host in refreshed.json()["hosts"]
+            ] == [
+                ("local", "online"),
+                ("working", "online"),
+            ]
+            await _check_http(client, peer)
+            await _check_relay_redirects(client)
+            await _check_echo(hub, peer)
+            async with connect(
+                f"ws://127.0.0.1:{upstream.port}/ws/future", proxy=None
+            ) as remote_ws:
+                assert await remote_ws.recv() == "future route available"
+            with pytest.raises(InvalidStatus) as denied:
+                async with connect(
+                    _ws_url(hub, "/m/working/ws/future?api_key=fleet-hub-key"),
+                    proxy=None,
+                ):
+                    pytest.fail("unregistered Fleet WebSocket route was proxied")
+            assert denied.value.response.status_code == 403
 
 
 _THROTTLED_ALIASES = ("dead-a", "dead-b", "dead-c")
@@ -395,10 +583,9 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
     「三台最终 offline」用有界轮询等静默点，不单点采样：第 8 次探测最早在第一台首次
     探测后 3.6 s 发起（6 次 0.1 s 退避 + 3 s 长退避）再加每次探测的固定开销，本地实测
     ~3.80 s（早于采样点，读到 offline）；开销一旦涨到 0.4 s 上下，探测窗就罩住 4 s
-    采样点，而探测期间状态是 ``connecting``（``_watch`` 开隧道前就写入）——慢机器上
+    采样点，而探测期间状态是 ``connecting``（开隧道前写入）——慢机器上
     单点采样必撞这一下。
     """
-    launcher = _gateway_launcher(tmp_path)
     attempts = 0
 
     async def refuse(
@@ -415,9 +602,9 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
     backend = await asyncio.start_server(refuse, "127.0.0.1", 0)
     try:
         dead_port = backend.sockets[0].getsockname()[1]
-        async with _FleetEnv(
+        async with FleetHubEnv(
             tmp_path / "throttle",
-            launcher,
+            auth=_HUB_AUTH,
             ssh_config="".join(
                 f"Host {alias}\n HostName {alias}.test\n"
                 for alias in _THROTTLED_ALIASES
@@ -456,12 +643,9 @@ async def test_fleet_backoff_throttles_hosts_that_keep_failing(tmp_path: Path) -
 
 
 async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
-    async with (
-        httpx.AsyncClient(
-            base_url=hub.gateway_url, headers=_HUB_HEADERS, trust_env=False, timeout=10
-        ) as client,
-        asyncio.timeout(35),
-    ):
+    async with httpx.AsyncClient(
+        base_url=hub.gateway_url, headers=_HUB_HEADERS, trust_env=False, timeout=10
+    ) as client:
         local = (await client.get("/api/health")).json()
         result = await client.post("/api/fleet/refresh")
         assert result.status_code == 200, result.text
@@ -491,7 +675,7 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
             "offline",
             None,
         )
-        assert dead["error"] and isinstance(dead["last_probe"], float)
+        assert "503" in dead["error"] and isinstance(dead["last_probe"], float)
         listed = await client.get("/api/fleet/hosts")
         assert listed.status_code == 200, listed.text
         assert [
@@ -538,17 +722,6 @@ async def _check_fleet(hub: ProbeEnv, remote: ProbeEnv) -> None:
             await _refused(hub, f"/m/{alias}/ws?api_key=fleet-hub-key", status, error)
         await _refused(hub, "/m/working/ws", 401, "unauthorized")
         await _refused(hub, "/m/working/ws/term?api_key=tool-only", 403, "forbidden")
-        async with connect(
-            _ws_url(remote, "/ws/future?api_key=fleet-remote-key"), proxy=None
-        ) as remote_ws:
-            assert json.loads(await remote_ws.recv())["client_id"]
-        with pytest.raises(InvalidStatus) as denied:
-            async with connect(
-                _ws_url(hub, "/m/working/ws/future?api_key=fleet-hub-key"), proxy=None
-            ):
-                pytest.fail("unregistered Fleet WebSocket route was proxied")
-        assert denied.value.response.status_code == 403
-        await _check_http(client, remote)
         await _check_redirects(client, remote)
         await _check_websockets(hub, remote, client)
         await remote.kill_gateway()

@@ -20,17 +20,17 @@ cd "$ROOT" || exit 2
 
 case "$MODE" in
   test)
-    LABELS=("python" "probe" "rust")
-    CMDS=("make test-python" "make test-probe" "make test-rust")
+    LABELS=("python" "probe" "rust" "go")
+    TARGETS=("test-python" "test-probe" "test-rust" "test-go")
     ;;
   check)
-    LABELS=("python" "rust")
-    CMDS=("make check-python" "make check-rust")
+    LABELS=("python" "rust" "go")
+    TARGETS=("check-python" "check-rust" "check-go")
     ;;
   --budget)
     # 只回答"这一处算出来的份额是多少"，见下面的 `--budget` 出口。
     LABELS=()
-    CMDS=()
+    TARGETS=()
     ;;
   *)
     echo "usage: $0 [test|check|--budget]" >&2
@@ -39,6 +39,10 @@ case "$MODE" in
 esac
 
 TMP_BASE="${TMPDIR:-/tmp}"
+case "$TMP_BASE" in
+  /*) ;;
+  *) TMP_BASE="$ROOT/$TMP_BASE" ;;
+esac
 # 日志目录按 checkout 分开：一台机器上并行开几个 worktree 是常态，而每个 worktree
 # 里都有 agent 在跑 `make test`。共用一个目录时并发两轮会互相覆盖 .code / .dur /
 # *.log——实测出现过「失败的组被判成通过」
@@ -66,26 +70,19 @@ mkdir -p "$BASE_DIR"
 printf '%s\n' "$ROOT" >"$BASE_DIR/root"
 
 # ── 并行执行（组间互不依赖；各自输出入独立日志，避免互相刷屏）──────
-# 串行执行时总耗时 = 各组之和；三组并行后 ≈ 最慢的一组。
 # 需要排查并发干扰时：WING_TEST_SERIAL=1 make test
 SERIAL="${WING_TEST_SERIAL:-0}"
 
 # ── 编队预算（唯一的定义处）────────────────────────────────────
-# 三组并行 ⇒ 每组都不独占整机。各自按"我独占"配并行度会把机器压到两倍以上超订
-# （12 核上约 3×），**每一组都变慢**。
-# 所以这里把份额算成**数值**发给各组（`WING_TEST_BUDGET_*`），各组只消费、不再各算一遍
-# ——同一条公式各自再写一份必然分叉。probe 不在这里收：它是延迟受限而不是算力受限，
-# 少给 worker 只会让它更慢。
-# 不设这些变量时（单独跑一组）各组按独占配——一个人跑 `make test-rust` 应该拿满机器。
-# 串行模式（WING_TEST_SERIAL=1）也不设：那时每组本来就独占。
-# 除数 3 是调参常数（不是组数）：probe 不领份额、`check` 模式只有两组，两边都不按组数均分。
+# 并行时 Python、Rust、Go 各取一个份额。Probe 另按延迟型负载分配 worker。
+# 串行或单项运行时沿用各工具的并发规则。
 CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 SHARE=$(( CORES / 3 ))
 [ "$SHARE" -gt 4 ] && SHARE=4
 [ "$SHARE" -lt 2 ] && SHARE=2
 if [ "$SERIAL" != "1" ]; then
-  export WING_TEST_BUDGET_PYTEST=$SHARE
-  export WING_TEST_BUDGET_RUST=$SHARE
+  export WING_TEST_BUDGET_PYTEST="${WING_TEST_BUDGET_PYTEST:-$SHARE}"
+  export WING_TEST_BUDGET_RUST="${WING_TEST_BUDGET_RUST:-$SHARE}"
 fi
 
 # `--budget`：把这一处算出来的份额打出来就退出（供 `scripts/bench_tests.py --selftest`
@@ -133,29 +130,48 @@ if [ -n "$REPORT" ] && ! command -v python3 >/dev/null 2>&1; then
   REPORT=""
 fi
 
+run_group() {
+  local label="$1" t0=$SECONDS t0_ms
+  shift
+  [ -n "$REPORT" ] && t0_ms=$(now_ms)
+  "$@" >"$LOG_DIR/${label}.log" 2>&1
+  echo "$?" >"$LOG_DIR/${label}.code"
+  echo "$((SECONDS - t0))" >"$LOG_DIR/${label}.dur"
+  [ -n "$REPORT" ] && echo "$(( $(now_ms) - t0_ms ))" >"$LOG_DIR/${label}.ms"
+}
+
 START=$SECONDS
 PIDS=()
 for i in "${!LABELS[@]}"; do
   label="${LABELS[$i]}"
-  cmd="${CMDS[$i]}"
-  log="$LOG_DIR/${label}.log"
-  printf '▶ %-6s %s（日志：%s）\n' "$label" "$cmd" "$log"
+  target="${TARGETS[$i]}"
+  cmd=(make "$target")
+  case "$label" in
+    probe)
+      # Make expands dollars before the recipes interpolate GO_OUT in shell double quotes.
+      go_out="$LOG_DIR/go"
+      go_out=${go_out//\\/\\\\}
+      go_out=${go_out//\"/\\\"}
+      go_out=${go_out//\`/\\\`}
+      go_out=${go_out//\$/\\\$\$}
+      cmd=(make -k -j1 "$target" "GO_OUT=$go_out" GO_PROBE_STRICT=1)
+      ;;
+    go)
+      if [ "$MODE" = "test" ]; then
+        cmd=(make -k -j1 "$target" test-go-race)
+      fi
+      ;;
+  esac
+  if [ "$SERIAL" != "1" ] && { [ "$label" = go ] || [ "$label" = probe ]; }; then
+    cmd=(env "GOMAXPROCS=${GOMAXPROCS:-$SHARE}" "${cmd[@]}")
+  fi
+  printf '▶ %-6s' "$label"
+  printf ' %q' "${cmd[@]}"
+  printf '（日志：%s）\n' "$LOG_DIR/${label}.log"
   if [ "$SERIAL" = "1" ]; then
-    t0=$SECONDS
-    [ -n "$REPORT" ] && t0_ms=$(now_ms)
-    eval "$cmd" >"$log" 2>&1
-    echo "$?" >"$LOG_DIR/${label}.code"
-    echo "$((SECONDS - t0))" >"$LOG_DIR/${label}.dur"
-    [ -n "$REPORT" ] && echo "$(( $(now_ms) - t0_ms ))" >"$LOG_DIR/${label}.ms"
+    run_group "$label" "${cmd[@]}"
   else
-    (
-      t0=$SECONDS
-      [ -n "$REPORT" ] && t0_ms=$(now_ms)
-      eval "$cmd" >"$log" 2>&1
-      echo "$?" >"$LOG_DIR/${label}.code"
-      echo "$((SECONDS - t0))" >"$LOG_DIR/${label}.dur"
-      [ -n "$REPORT" ] && echo "$(( $(now_ms) - t0_ms ))" >"$LOG_DIR/${label}.ms"
-    ) &
+    run_group "$label" "${cmd[@]}" &
     PIDS+=("$!")
   fi
 done
@@ -194,9 +210,25 @@ for i in "${!LABELS[@]}"; do
 done
 
 # ── 从日志里提取一句统计 ─────────────────────────────────────
+probe_stats() {
+  awk '
+    /^=* *(no tests ran|[0-9]+ (passed|failed|skipped|deselected|xfailed|xpassed|error|warning))/ {
+      line = $0
+      sub(/^=* */, "", line)
+      sub(/ *=* *$/, "", line)
+      stats = line
+    }
+    END { print stats ? stats : "无 pytest 汇总" }
+  ' "$1" 2>/dev/null
+}
+
 # 优先级：pytest 汇总行 → cargo test result 求和 → 检查类工具的 ✅/❌ 清单
 stats_of() {
-  local log="$1" line
+  local label="$1" log="$LOG_DIR/$1.log" line
+  if [ "$label" = "probe" ]; then
+    probe_stats "$log"
+    return
+  fi
   line=$(grep -E '^=+ .*(passed|failed|error|no tests ran)' "$log" 2>/dev/null | tail -1)
   if [ -n "$line" ]; then
     echo "$line" | sed -e 's/^=*//' -e 's/=*$//' -e 's/^ *//' -e 's/ *$//'
@@ -276,7 +308,7 @@ else
 fi
 for i in "${!LABELS[@]}"; do
   label="${LABELS[$i]}"
-  stat=$(stats_of "$LOG_DIR/${label}.log")
+  stat=$(stats_of "$label")
   if [ "${CODES[$i]}" -eq 0 ]; then
     icon="✅"
     note=""
@@ -301,7 +333,7 @@ write_report() {
     for i in "${!LABELS[@]}"; do
       label="${LABELS[$i]}"
       ms=$(cat "$LOG_DIR/${label}.ms" 2>/dev/null || echo 0)
-      stat=$(stats_of "$LOG_DIR/${label}.log" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+      stat=$(stats_of "$label" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
       printf '    {"label": "%s", "code": %s, "ms": %s, "stat": "%s"}%s\n' \
         "$label" "${CODES[$i]}" "$ms" "$stat" \
         "$([ "$i" -lt "$(( ${#LABELS[@]} - 1 ))" ] && echo ,)"

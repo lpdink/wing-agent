@@ -1,8 +1,7 @@
 """`GET /api/settings/schema` 的目录契约 —— 面板与 `wing config` 的全部素材来源。
 
 目录是 01（声明层）/ 02（catalog）对外的唯一投影，它一旦漂移，前端拿到的
-kind / apply / choices / min_items / variants 就全错位——而单测只覆盖到 Python
-对象，覆盖不到 **wire 形状**。本场景按真实响应建路径索引后抽查关键路径：
+kind / apply / choices / min_items / variants 就全错位。本场景按真实响应建路径索引后抽查关键路径：
 
 - 根节点 ``key == path == "config"``（增补 P2：两种拼写不共存，后端固定一种）；
 - **密文**：``providers[].api_key`` / ``gateway.auth.keys[].key`` 都是
@@ -103,9 +102,7 @@ PATH_EXPECTATIONS: dict[str, dict[str, Any]] = {
         "choices": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
     },
     "commands.paths": {"kind": "list", "apply": "hot"},
-    "hooks": {"kind": "list", "apply": "hot"},
     "yolo": {"kind": "bool", "apply": "next_session"},
-    "safe_command_patterns": {"kind": "list", "apply": "hot"},
 }
 
 
@@ -145,7 +142,7 @@ def _only(index: dict[str, list[dict[str, Any]]], path: str) -> dict[str, Any]:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_schema_pins_the_key_paths(probe: Probe) -> None:
-    """schema 的 wire 形状：抽查 29 条关键路径 + 三条全局不变量。"""
+    """schema 的 wire 形状：抽查关键路径 + 三条全局不变量。"""
     http = probe.driver_required.http
     schema = await http.request("GET", "/api/settings/schema")
 
@@ -158,6 +155,7 @@ async def test_schema_pins_the_key_paths(probe: Probe) -> None:
     assert config_path == str(probe.env.config_path), config_path
 
     index = _index(schema["root"])
+    assert {"hooks", "safe_command_patterns"}.isdisjoint(index)
 
     # ── 根节点：P2 的拼写（key 与 path 都恒为 "config"） ──
     root = schema["root"]

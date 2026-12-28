@@ -8,9 +8,8 @@
 //! 2. **读失败不吞**：文件坏掉时返回 [`StoreError::Parse`]（原文一字不动），不静默回落到默认值
 //!    ——调用方（设置面板）该展示问题并拒绝保存，否则一次保存就会覆盖掉用户手写的文件。
 //! 3. **宽度补丁**：分隔线拖动通过同一原子写事务更新 YAML 的单个值，保留其余文本。
-//! 4. **指纹**：文件字节的 FNV-1a 64（`fnv1a64:<16 hex>`），文件不存在 = `"absent"`
-//!    （与后端 `config/document.py` 的 sha256 同口径：文件变了指纹就变）。Rust 侧没有 `sha2`
-//!    （不为它加依赖），而乐观并发只需要"变没变"，不需要抗碰撞。
+//! 4. **指纹**：文件字节的 FNV-1a 64（`fnv1a64:<16 hex>`），文件不存在 = `"absent"`，
+//!    用于检测并发修改。网关自己的配置文件指纹由 `settings/document.go` 计算。
 //!
 //! 公开入口按环境变量解析路径（[`interface_config_path`]），内核（`*_from` / `*_to`）吃显式路径
 //! ——测试因此不需要改 `WING_HOME`（edition 2024 的 `set_var` 是 `unsafe`，而且并行单测会互踩）。
@@ -105,7 +104,7 @@ impl std::error::Error for StoreError {
 }
 
 /// `$WING_HOME/tui/config.yaml`（`WING_HOME` 覆盖 `~/.wing`，空串视同未设置，与后端
-/// `get_wing_home()` 一致；取值按字节保留，见 [`crate::util::wing_home`]）；无法确定时 `None`。
+/// `settings.ConfigPath` 一致；取值按字节保留，见 [`crate::util::wing_home`]）；无法确定时 `None`。
 pub fn interface_config_path() -> Option<PathBuf> {
     let home =
         crate::util::wing_home::env_override().or_else(crate::util::wing_home::home_default)?;
@@ -406,7 +405,7 @@ fn backup_path(path: &Path) -> Result<PathBuf, StoreError> {
     Ok(path.with_file_name(format!("{}.bak", file_name.to_string_lossy())))
 }
 
-/// tmp + `sync_all` + `rename`（与后端 `common/fs.py::atomic_write_text` 同语义）。
+/// tmp + `sync_all` + `rename`。
 fn atomic_write(path: &Path, text: &str) -> Result<(), StoreError> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let write_error = |e: std::io::Error| StoreError::Write {

@@ -1,0 +1,104 @@
+# wing-agent configuration — $WING_HOME/core/config.yaml
+
+# ── Providers ─────────────────────────────────────────────────
+providers:
+  - name: synthetic
+    protocol: openai
+    base_url: http://127.0.0.1:1
+    api_key: fixture
+    # timeout_first_chunk: 300.0
+    # timeout_total: 600.0
+    # max_connections: 2000
+    # max_retries: 10
+    # max_retry_delay: 180.0
+    explicit_cache_mode: false
+    max_tokens: 128
+    # extra_body: {}
+    # anthropic_version: "2023-06-01"
+    models:
+      - name: sample
+        context_window_tokens: 8192
+        keep_recent_tokens: 1024
+        capabilities:
+          vision: true
+
+# ── Agents ────────────────────────────────────────────────────
+agents:
+  - name: default
+    model: sample
+    # default: false
+    system_prompt: fixture system
+    tools: []
+    # skills: []
+    # rules: []
+
+# ── Behavior ──────────────────────────────────────────────────
+# safe_command_patterns: []
+# yolo: false
+# steer: true
+# tool_result_truncate:
+  # max_length: 100000
+  # keep_chars: 200
+
+# ── Images ────────────────────────────────────────────────────
+# images:
+  # max_bytes: 4718592
+  # max_edge: 8000
+  # max_images: -1
+  # count_quantum: 8
+  # request_budget_bytes: 37748736
+  # evict_quantum_bytes: 18874368
+
+# ── Files ─────────────────────────────────────────────────────
+# files:
+  # max_bytes: 67108864
+
+# ── Sessions ──────────────────────────────────────────────────
+sessions:
+  # eviction:
+    # enabled: true
+    # idle_ttl_seconds: 1800.0
+    # sweep_interval_seconds: 300.0
+  archive:
+    idle_days: 0
+    # sweep_interval_seconds: 86400.0
+    # startup_delay_seconds: 60.0
+
+# ── Memory ────────────────────────────────────────────────────
+# memory:
+  # index_history: false
+
+# ── Gateway ───────────────────────────────────────────────────
+# gateway:
+  # host: 127.0.0.1
+  # port: 32523
+  # auth:
+    # enabled: false
+    # keys: []
+  # cors:
+    # origins: []
+  # metrics:
+    # enabled: true
+  # remote_tool_timeout: 1800.0
+
+# ── Fleet ─────────────────────────────────────────────────────
+fleet:
+  enabled: false
+  # include: []
+  # exclude: []
+  # remote_port: 32523
+  # probe_interval_seconds: 60.0
+  # connect_timeout_seconds: 5.0
+  # hosts: {}
+
+# ── Advanced ──────────────────────────────────────────────────
+# hooks: []
+# commands:
+  # paths: []
+# log:
+  # level: WARNING
+# user_agent:
+  # preset: qwen-code
+# unknown key (not recognized by this wing version)
+sample_extension:
+  label: 保留

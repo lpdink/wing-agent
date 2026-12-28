@@ -11,15 +11,13 @@ from wing_probe import DriverHttpError, Probe, Turn
 MODEL = "probe/first-message-flow"
 
 
-@pytest.mark.parametrize(
-    ("thinking", "protocol"),
-    [
+def _protocol_cases() -> list[pytest.ParameterSet]:
+    return [
         pytest.param(
             False,
             "openai",
             marks=pytest.mark.probe_env(
                 models=[MODEL],
-                hooks=["hooks/*.py"],
                 provider_extra={"extra_body": {"enable_thinking": True}},
             ),
         ),
@@ -27,13 +25,28 @@ MODEL = "probe/first-message-flow"
             True,
             "anthropic",
             marks=pytest.mark.probe_env(
-                models=[MODEL],
-                hooks=["hooks/*.py"],
-                provider_extra={"protocol": "anthropic"},
+                models=[MODEL], provider_extra={"protocol": "anthropic"}
             ),
         ),
-    ],
-)
+    ]
+
+
+async def _create_and_adopt(probe: Probe, sid: str, thinking: bool) -> None:
+    http = probe.driver_required.http
+    create = {"session_id": sid, "agent": {"model_id": MODEL}, "thinking": thinking}
+    created = await http.request("POST", "/api/session/create", body=create)
+    assert created["session_id"] == sid
+    initial = probe.history(sid).metadata()
+    assert initial is not None and initial["thinking"] is thinking
+    adopted = await http.request(
+        "POST", "/api/session/create", body=create | {"thinking": not thinking}
+    )
+    assert adopted == created
+    assert probe.history(sid).metadata() == initial
+    assert (await http.get_session_info(sid))["thinking"] is thinking
+
+
+@pytest.mark.parametrize(("thinking", "protocol"), _protocol_cases())
 @pytest.mark.asyncio
 async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
     probe: Probe,
@@ -43,18 +56,6 @@ async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
     probe.register(MODEL, Turn.of(text="First answer", chunk=3))
     driver = probe.driver_required
     http = driver.http
-    root = probe.env.root
-    (root / "hooks").mkdir()
-    (root / "hooks" / "capture_thinking.py").write_text(
-        "from pathlib import Path\n"
-        "from wing.hooks import hooks\n\n"
-        '@hooks.on("before_session_start")\n'
-        "def capture_thinking(session, **context):\n"
-        '    with Path("create-thinking").open("a", encoding="utf-8") as log:\n'
-        '        log.write(f"{session.session_id}:{session.agent.thinking}\\n")\n',
-        encoding="utf-8",
-    )
-    assert (await http.reload())["ok"] is True
     assert (
         await http.request(
             "POST", "/api/agent/resolve", body={"agent": {"model_id": MODEL}}
@@ -78,18 +79,8 @@ async def test_first_message_receives_snapshot_and_exactly_one_live_turn(
         assert caught.value.status == 404
     assert probe.requests.count(MODEL) == 0
 
-    create = {"session_id": sid, "agent": {"model_id": MODEL}, "thinking": thinking}
-    created = await http.request("POST", "/api/session/create", body=create)
-    assert created["session_id"] == sid
-    adopted = await http.request(
-        "POST", "/api/session/create", body=create | {"thinking": not thinking}
-    )
-    assert adopted == created
-    assert (root / "create-thinking").read_text(encoding="utf-8").splitlines() == [
-        f"{sid}:{thinking}"
-    ]
+    await _create_and_adopt(probe, sid, thinking)
     assert (await scrape_metrics(http)).value("wing_sessions_live", status="idle") == 1
-    assert (await http.get_session_info(sid))["thinking"] is thinking
 
     session = await driver.attach(sid, subscribe=False)
     assert await http.request(

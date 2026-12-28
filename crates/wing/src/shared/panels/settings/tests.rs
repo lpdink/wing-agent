@@ -564,10 +564,71 @@ fn editing_a_map_field_requires_a_json_object() {
         Some("需要一个 JSON 对象")
     );
     press(&mut panel, ctrl('u'));
+    type_text(&mut panel, r#"{"object":[1.0e-500]}"#);
+    press_code(&mut panel, KeyCode::Enter);
+    assert!(
+        panel
+            .edit_state()
+            .unwrap()
+            .error()
+            .unwrap()
+            .contains("无损")
+    );
+    assert_eq!(panel.dirty_count(), 0);
+    press(&mut panel, ctrl('u'));
     type_text(&mut panel, "{\"a\":1}");
     press_code(&mut panel, KeyCode::Enter);
     assert!(panel.edit_state().is_none());
     assert!(panel.is_dirty(super::Root::Gateway, "extra_body"));
+}
+
+fn submit_extra_body(initial: &str, edited: &str) -> SettingsPanel {
+    let mut snapshot = state();
+    snapshot.values["extra_body"] = serde_json::from_str(initial).unwrap();
+    let mut panel = SettingsPanel::new(&schema(), snapshot, None, View::Tree);
+    goto(&mut panel, "extra_body");
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(panel.edit_state().unwrap().visible_buffer(), initial);
+    press(&mut panel, ctrl('u'));
+    type_text(&mut panel, edited);
+    press_code(&mut panel, KeyCode::Enter);
+    assert!(panel.edit_state().is_none());
+    panel
+}
+
+fn assert_json_edit_saved(initial: &str, edited: &str) {
+    let mut panel = submit_extra_body(initial, edited);
+    assert!(panel.is_dirty(super::Root::Gateway, "extra_body"));
+    let SettingsAction::Save {
+        gateway,
+        gateway_dirty,
+        ..
+    } = press(&mut panel, ch('s'))
+    else {
+        panic!("expected Save");
+    };
+    assert!(gateway_dirty);
+    assert_eq!(gateway["extra_body"].to_string(), edited);
+}
+
+#[test]
+fn json_edit_saves_nested_key_order() {
+    assert_json_edit_saved(
+        r#"{"schema":[{"z":1,"a":2}]}"#,
+        r#"{"schema":[{"a":2,"z":1}]}"#,
+    );
+}
+
+#[test]
+fn json_edit_saves_signed_zero() {
+    assert_json_edit_saved(r#"{"x":0.0}"#, r#"{"x":-0.0}"#);
+}
+
+#[test]
+fn json_edit_ignores_formatting() {
+    let mut panel = submit_extra_body(r#"{"z":1,"a":-0.0}"#, r#" { "z" : 1, "a" : -0.00 } "#);
+    assert_eq!(panel.dirty_count(), 0);
+    assert_eq!(press(&mut panel, ch('s')), SettingsAction::None);
 }
 
 #[test]
@@ -806,6 +867,82 @@ fn bool_toggles_with_enter_and_space() {
         ValueText::Text("enabled".into())
     );
     assert!(panel.is_dirty(super::Root::Gateway, "gateway.auth.enabled"));
+}
+
+#[test]
+fn rounded_yolo_stays_invalid_until_explicitly_repaired_even_after_a_move() {
+    let mut catalog = schema();
+    catalog.root = fx::root(vec![
+        fx::bool_field("steer", true),
+        fx::bool_field("yolo", false),
+        fx::list(
+            "agents",
+            fx::element(fx::object("Agent", vec![fx::bool_field("yolo", false)])),
+        ),
+    ]);
+    catalog.groups = vec![fx::group(
+        "behavior",
+        "Behavior",
+        &["steer", "yolo", "agents"],
+    )];
+    let invalid = |path: &str| SettingProblem {
+        path: Some(path.into()),
+        kind: "invalid_value".into(),
+        message: "invalid boolean".into(),
+        hint: None,
+    };
+    let state = state_with(
+        json!({"yolo": 1.0, "agents": [{"yolo": 0.0}, {"yolo": true}]}),
+        vec![invalid("yolo"), invalid("agents[0].yolo")],
+    );
+    let mut panel = SettingsPanel::new(&catalog, state, None, View::Tree);
+    goto(&mut panel, "steer");
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(press(&mut panel, ch('s')), SettingsAction::None);
+    assert_eq!(panel.view(), View::Problems);
+    press_code(&mut panel, KeyCode::Esc);
+    goto(&mut panel, "yolo");
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        row(&panel, "yolo").value,
+        ValueText::Text("disabled".into())
+    );
+    goto(&mut panel, "agents[0]");
+    press(&mut panel, ch('J'));
+    assert_eq!(press(&mut panel, ch('s')), SettingsAction::None);
+    assert_eq!(
+        panel.problems()[panel.problem_cursor()].path.as_deref(),
+        Some("agents[1].yolo")
+    );
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(cursor_path(&panel), "agents[1].yolo");
+    press(&mut panel, ch(' '));
+    let SettingsAction::Save { gateway, .. } = press(&mut panel, ch('s')) else {
+        panic!("explicit fixes should save")
+    };
+    assert_eq!(gateway["yolo"], false);
+    assert_eq!(gateway["agents"], json!([{"yolo": true},{"yolo": false}]));
+}
+
+#[test]
+fn a_valid_numeric_or_string_boolean_toggles_its_actual_value() {
+    for (value, next) in [
+        (json!(1), false),
+        (json!(1.0), false),
+        (json!("On"), false),
+        (json!("off"), true),
+        (json!(0), true),
+    ] {
+        let mut panel = panel_with(json!({"gateway":{"auth":{"enabled":value}}}));
+        goto(&mut panel, "gateway.auth");
+        press_code(&mut panel, KeyCode::Right);
+        goto(&mut panel, "gateway.auth.enabled");
+        press(&mut panel, ch(' '));
+        let SettingsAction::Save { gateway, .. } = press(&mut panel, ch('s')) else {
+            panic!("bool toggle should save")
+        };
+        assert_eq!(gateway["gateway"]["auth"]["enabled"], next);
+    }
 }
 
 #[test]

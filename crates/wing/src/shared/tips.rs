@@ -112,7 +112,7 @@ pub const TIPS: &[Tip] = &[
     },
     Tip {
         group: TipGroup::Commands,
-        text: "/think 开思考，/yolo 跳过危险确认",
+        text: "/yolo on 跳过每条 Bash 命令的确认",
     },
     Tip {
         group: TipGroup::Commands,

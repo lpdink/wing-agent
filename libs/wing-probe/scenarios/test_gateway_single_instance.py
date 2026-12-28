@@ -1,9 +1,6 @@
-"""一个 ``WING_HOME`` 一个网关：实例锁（``<wing_home>/gateway.lock`` 的 flock）。
+"""一个 ``WING_HOME`` 一个网关：实例锁（``<wing_home>/core/gateway.lock`` 的 flock）。
 
-端口探针拦不住双写：uvicorn 优雅关闭的第一件事就是关监听套接字，然后才等回合收尾
-——那段时间端口自由而旧进程还活着，第二个网关于是合法地起在同一个 ``WING_HOME``
-上，和它一起把同一会话的 ``history.jsonl`` 写成分叉（两个 loop 各自 append，
-``parent_uuid`` 取自各自的 ``_last_uuid``）。
+端口释放时旧进程仍可能在写历史，实例锁必须覆盖整个收尾期，防止两个进程写入同一会话。
 
 本场景经**真网关进程**钉住锁的三面：
 

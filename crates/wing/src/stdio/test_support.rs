@@ -21,7 +21,7 @@ pub(crate) fn event(value: serde_json::Value) -> WingEvent {
     serde_json::from_value(value).expect("fixture decodes as a WingEvent")
 }
 
-/// 轮边界（`run_turn` 入口 emit，先于该轮任何内容帧）。
+/// 轮边界（网关在该轮模型输出之前发送 `turn_started`）。
 pub(crate) fn turn_started() -> WingEvent {
     event(json!({
         "type": "turn_started",
@@ -71,7 +71,7 @@ pub(crate) fn backend_error(message: &str) -> WingEvent {
     }))
 }
 
-/// 轮末信号（`run_turn` 每条收口路径末尾都发）。
+/// 网关在未中断的轮次末尾发送 `done`。
 pub(crate) fn done() -> WingEvent {
     event(json!({
         "type": "done",

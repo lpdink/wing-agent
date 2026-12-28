@@ -35,7 +35,7 @@ mod release;
 pub mod reload;
 mod restart;
 pub mod run;
-mod settings_api;
+pub(crate) mod settings_api;
 pub(crate) mod setup;
 pub(crate) mod start;
 mod status;
@@ -153,7 +153,7 @@ pub struct Cli {
     #[arg(long = "include-partial-messages")]
     pub include_partial_messages: bool,
 
-    /// Skip dangerous command review (YOLO mode).
+    /// Skip confirmation for every Bash command (YOLO mode).
     #[arg(long = "yolo")]
     pub yolo: bool,
 
@@ -206,6 +206,10 @@ pub enum Command {
     },
 
     /// Start the gateway daemon in the background.
+    ///
+    /// Reuses a healthy gateway. For a cold start, WING_GATEWAY_CMD must name
+    /// an executable file if set. Otherwise, look for wing-gateway in
+    /// $WING_HOME/bin, then PATH. WING_HOME defaults to ~/.wing.
     Start {
         /// Gateway host (default: from config).
         #[arg(long)]
@@ -241,8 +245,9 @@ pub enum Command {
 
     /// Launch a task in the background (non-blocking).
     ///
-    /// Creates a session, sends the prompt, and returns immediately
-    /// with the session ID. Use `wing wait` to block until completion.
+    /// New sessions always start in YOLO mode, skipping confirmation for
+    /// every Bash command. With `-r`, the session keeps its YOLO setting.
+    /// Returns the session ID immediately. Use `wing wait` to block until completion.
     Run(args::RunArgs),
 
     /// Block until specified sessions finish.
@@ -465,7 +470,7 @@ pub enum Command {
     /// with it (the gateway rebuilds the agent); the command reports that.
     Update(control::UpdateArgs),
 
-    /// Hot-reload the gateway configuration (config / hooks / commands /
+    /// Hot-reload the gateway configuration (config / commands /
     /// providers / skills & rules / log level; per-item results, in order).
     Reload,
 

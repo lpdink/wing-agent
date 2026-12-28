@@ -1,12 +1,12 @@
 //! Backend configuration reader — reads gateway settings from
 //! `$WING_HOME/core/config.yaml` (default: `~/.wing/core/config.yaml`).
 //!
-//! The backend (Python) config is the single source of truth for
+//! The backend config is the single source of truth for
 //! gateway host:port. The Rust frontend reads these values instead
 //! of maintaining its own duplicate config.
 //!
 //! Also provides `wing_root()` and `core_logs_dir()` path helpers used
-//! across the CLI for log files, venv discovery, etc.
+//! across the CLI for log files, gateway discovery, etc.
 
 use std::path::PathBuf;
 
@@ -52,7 +52,7 @@ pub struct BackendGatewayConfig {
 
 /// Path to the wing root directory: `~/.wing/`.
 ///
-/// Used for shared resources (e.g. venv, core config).
+/// Used for gateway discovery, configuration and logs.
 /// `WING_HOME` env var overrides the default `~/.wing` (see
 /// [`crate::util::wing_home`] for the rule and why the value is read as bytes).
 pub fn wing_root() -> PathBuf {

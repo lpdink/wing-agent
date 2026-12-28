@@ -199,7 +199,7 @@ fn verdict_color(state: AskEndState, palette: &ThemePalette) -> ratatui::style::
 /// Per-question answer lines, in question order (`None` = nothing to show).
 ///
 /// Two sources, one shape: the settling event's `answer`, paired with the
-/// questions **exactly as the backend's `ask_user._answer_text` pairs them** —
+/// questions **exactly as the backend's `askUser` pairs them** —
 /// the whole reply is trimmed first, then line *i* ↔ question *i*, tab-label
 /// prefix stripped, interior empty lines kept (they hold an index). An `answered`
 /// record whose text is empty (or all whitespace) is "answered nothing": every
@@ -214,11 +214,11 @@ fn settled_answers(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
             // `answered` always carries a reply; a null/empty one is "answered
             // nothing" and falls through to the placeholder for every question.
             let answer = panel.answer.as_deref().unwrap_or("").trim();
-            let lines = python_splitlines(answer);
+            let lines = split_reply_lines(answer);
             let last = panel.questions.len().saturating_sub(1);
             (0..panel.questions.len())
                 .map(|qi| {
-                    // Line *i* belongs to question `min(i, n-1)` — the backend's `_answer_text` clamps the
+                    // Line *i* belongs to question `min(i, n-1)` — the backend's `askUser` clamps the
                     // overflow into the **last** question instead of dropping it, so a multi-line reply
                     // must not lose its tail here.
                     let own: &[&str] = if qi == last {
@@ -271,13 +271,10 @@ fn settled_answers_from_panel(panel: &AskPanel) -> Vec<Option<Vec<String>>> {
         .collect()
 }
 
-/// Split a reply exactly where Python's `str.splitlines()` does.
-///
-/// The backend pairs the reply with `feedback.strip().splitlines()`, whose break
-/// set is wider than Rust's `lines()` (`\r`, `\x0b`, `\x0c`, `\x1c`–`\x1e`,
-/// `\u{85}`, `\u{2028}`, `\u{2029}`; `\r\n` counts once). Implementing the same
-/// set keeps "line *i* ↔ question *i*" true for replies another client produced.
-fn python_splitlines(text: &str) -> Vec<&str> {
+/// Match `splitLines` in `gateway/internal/tools/ask.go`. Replies from other
+/// clients may use standalone CRs or Unicode separators. Treat CRLF as one
+/// break and keep interior blank lines so each answer stays with its question.
+fn split_reply_lines(text: &str) -> Vec<&str> {
     fn is_break(c: char) -> bool {
         matches!(
             c,
@@ -306,7 +303,6 @@ fn python_splitlines(text: &str) -> Vec<&str> {
             start = index + c.len_utf8();
         }
     }
-    // Python emits no trailing element for a reply that ends on a break.
     if start < text.len() {
         out.push(&text[start..]);
     }
@@ -315,10 +311,8 @@ fn python_splitlines(text: &str) -> Vec<&str> {
 
 /// Strip one question's reply prefix (`<tab label>: `) from its answer line.
 ///
-/// The tab label is `header`, falling back to `id` — the same string the backend
-/// prefixes with (`ask_user._answer_text`: `f"{question.header or question.id}: "`),
-/// so a reply pairs the same way on both sides. A line without the prefix is the
-/// answer as sent (not every client writes one).
+/// The gateway defaults an empty header to the question ID. Preserve replies
+/// sent without a prefix.
 fn strip_answer_prefix<'a>(line: &'a str, question: &AskQuestion) -> &'a str {
     let prefix = format!("{}: ", question.tab_label());
     line.strip_prefix(&prefix).unwrap_or(line)
@@ -907,7 +901,7 @@ mod tests {
     }
 
     /// Answers pair with questions **by index** and lose the panel's
-    /// `header: ` / `id: ` prefix (the backend's `_answer_text` rule). Questions
+    /// `header: ` / `id: ` prefix (the backend's `askUser` rule). Questions
     /// past the end of the answer are unanswered; the placeholder is dim.
     #[test]
     fn settled_answers_pair_by_index_and_strip_prefixes() {
@@ -940,7 +934,7 @@ mod tests {
         assert!(!out.contains("features: "), "{out}");
     }
 
-    /// Empty answer lines keep their index (the backend's `_answer_text` pairing:
+    /// Empty answer lines keep their index (the backend's `askUser` pairing:
     /// line *i* ↔ question *i*, nothing filtered), so a gap in the middle cannot
     /// shift the answers of the questions after it.
     #[test]
@@ -966,8 +960,8 @@ mod tests {
         assert!(out.contains("  → wing"), "{out}");
     }
 
-    /// The reply is trimmed before it is split (the backend's `_answer_text`
-    /// starts with `strip()`), so a reply that begins with a blank line pairs the
+    /// The reply is trimmed before it is split (the backend's `askUser`
+    /// uses `strings.TrimSpace`), so a reply that begins with a blank line pairs the
     /// same way it did for the tool: the leading newline is not a question slot.
     #[test]
     fn a_leading_blank_line_does_not_shift_the_answers() {
@@ -982,11 +976,11 @@ mod tests {
     }
 
     /// A reply with more lines than questions clamps into the **last** question
-    /// (the backend's `_answer_text`: line *i* → `questions[min(i, n-1)]`), so the
+    /// (the backend's `askUser`: line *i* → `questions[min(i, n-1)]`), so the
     /// card renders every line the model actually saw — as multiple `→` lines.
     #[test]
     fn overflow_lines_join_the_last_question() {
-        // One question, two lines: `_answer_text` yields "line1\nline2".
+        // One question, two lines: `askUser` yields "line1\nline2".
         let mut single = AskPanel::new(
             "tc".into(),
             vec![question("flavor", "Flavor", false, &["vanilla"])],
@@ -1020,19 +1014,19 @@ mod tests {
         assert!(!out.contains("→ Size:"), "prefix stripped per line: {out}");
     }
 
-    /// The reply is split where Python's `splitlines()` splits, so a reply with
-    /// `\r` / `\u{2028}` breaks pairs the same on both sides.
     #[test]
-    fn python_line_breaks_pair_like_the_backend() {
-        let mut panel = multi_panel();
-        panel.settle(
-            AskEndState::Answered,
-            Some("配色方案: 深色\r测试项: 多选, 预览".into()),
-        );
-        let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
-        assert!(out.contains("  → 深色"), "{out}");
-        assert!(out.contains("  → 多选"), "{out}");
-        assert!(out.contains("  → 预览"), "{out}");
+    fn reply_line_breaks_pair_like_the_gateway() {
+        for separator in ["\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let mut panel = multi_panel();
+            panel.settle(
+                AskEndState::Answered,
+                Some(format!("配色方案: 深色{separator}测试项: 多选, 预览")),
+            );
+            let out = text(&AskMessage::new(panel).to_lines(&p(), 80));
+            assert!(out.contains("  → 深色"), "{out}");
+            assert!(out.contains("  → 多选"), "{out}");
+            assert!(out.contains("  → 预览"), "{out}");
+        }
     }
 
     /// `answered` with nothing in it is "answered nothing" — the tool reported the

@@ -421,7 +421,7 @@ async def test_trace_warns_while_one_archive_is_unreadable_and_recovers(
     assert not probe.check_invariants([probe.history(live)])
 
     await _restart(probe, config, enabled=True)
-    partial = await _wait_query(probe, "--independent-sphene", warnings=True)
+    partial = await _wait_query(probe, "--independent-sphene", warnings="将重试")
     assert all(
         isinstance(warning, str) and warning.strip() for warning in partial["warnings"]
     ), partial

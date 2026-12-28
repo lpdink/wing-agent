@@ -5,6 +5,7 @@ description = "Wing TUI/CLI — native Rust binary for the Wing agent platform"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 keywords = ["agent", "coding-agent", "llm", "cli", "tui"]
 classifiers = [
     "Development Status :: 4 - Beta",

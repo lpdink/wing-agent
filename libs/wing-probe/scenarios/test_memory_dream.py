@@ -8,6 +8,7 @@ from datetime import datetime
 
 import pytest
 import yaml
+from _log_helpers import wait_for_log
 from _metrics_helpers import scrape_metrics
 
 from wing_probe import DriverHttp, Probe, Turn, Usage, read_only_connect
@@ -285,6 +286,12 @@ async def test_dream_terminal_metrics_without_notes(
         aside={"success" if warning is None else "error": 1},
         batches={dream_outcome: 1},
     )
+    if warning is not None:
+        logs = await wait_for_log(probe, "Model call failed")
+        (failure,) = [line for line in logs.splitlines() if "Model call failed" in line]
+        assert f"[{session.session_id} {terminal.get('request_id')}]" in failure
+        kind = "header_timeout" if reply.header_delay else "invalid_generation"
+        assert '"operation"="dream"' in failure and f'"class"="{kind}"' in failure
 
 
 @pytest.mark.asyncio

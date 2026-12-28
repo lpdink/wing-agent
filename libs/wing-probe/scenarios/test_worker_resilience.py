@@ -1,38 +1,36 @@
-"""落盘故障不把会话打成僵尸（#187）——真网关进程上的端到端验收。
-
-单元测试（`libs/core/tests/test_worker_resilience.py`）直接注入 ENOSPC 测 worker
-的收口与续期；本场景把同一条链拉到进程边界之外：真网关 + 假 Provider 下让
-**落盘整体失败**（去掉 history.jsonl 的写权限 ⇒ 追加时 `open(..., "ab")` 抛
-OSError，与磁盘打满的 ENOSPC 同类），断言用户看得见的三件事：
-
-1. **error 收口**：那一轮以 `turn_result[error_during_execution]` 结束，且
-   `error` / `done` 都到达客户端——报告动作自身落盘也失败了（它写的是同一本
-   刚坏掉的 history.jsonl），但它必须仍被下发：前端靠它复位 working 态；
-2. **状态可复用**：会话回到 idle（`/api/session/info`），不是"卡在中途"；
-3. **零僵尸**：落盘恢复后投递的消息**被真的消费**并成功收口（消息不落虚空，
-   会话自然继续工作）。
-
-故障注入是文件权限位（真实 OSError，无假 Provider / 网关侧钩子）：去掉写的
-能力即复刻"同一故障击穿两层兜底 handler"的现场。root 无视权限位，故在 root
-下跳过（CI 与本地开发都是普通用户）。
-
-打开日志失败时，丢弃事件仅包含失败批次的输入 ID。追加与回截均失败时，两个
-订阅者收到写入结果不明和 ``session_history_refreshed``。同一网关逐出再水合仍只
-看到已确认的前缀。解除故障后，续写前回截，Provider 上下文与落盘历史一致。
-"""
+"""历史不可写时会话仍可复用（#187）。区分确定失败的丢弃回执和结果不明时的历史刷新。"""
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
+from _session_helpers import evict
 
 from wing_probe import Driver, Probe, Turn
 
 MODEL = "probe/worker-resilience"
 
-#: 磁盘打满时用户看到的故障文本（权限位注入：现场是 ENOSPC）。
 FAILURE_MARKER = "Permission denied"
+
+
+@contextmanager
+def _read_only_history(history: Path) -> Generator[None, None, None]:
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip(
+            "root / 无权限位的平台：本场景靠去掉 history.jsonl 的写权限注入落盘失败"
+        )
+
+    mode = history.stat().st_mode
+    history.chmod(0o400)
+    try:
+        yield
+    finally:
+        history.chmod(mode)
 
 
 @pytest.mark.probe_env(models=[MODEL])
@@ -40,11 +38,6 @@ FAILURE_MARKER = "Permission denied"
 @pytest.mark.asyncio
 async def test_persist_outage_does_not_zombie_the_session(probe: Probe) -> None:
     """落盘整体失败 → error 收口 + 会话 idle；恢复后投递仍被消费。"""
-    if not hasattr(os, "geteuid") or os.geteuid() == 0:
-        pytest.skip(
-            "root / 无权限位的平台：本场景靠去掉 history.jsonl 的写权限注入落盘失败"
-        )
-
     probe.register(MODEL, Turn.of(text="first"), Turn.of(text="recovered"))
     session = await probe.session(model=MODEL)
 
@@ -55,9 +48,7 @@ async def test_persist_outage_does_not_zombie_the_session(probe: Probe) -> None:
     history = probe.env.session_dir(session.session_id) / "history.jsonl"
     assert history.is_file(), history
 
-    # ── 注入：落盘写口不可写（追加时抛 OSError） ──
-    os.chmod(history, 0o400)
-    try:
+    with _read_only_history(history):
         cursor = session.watch.cursor
         failed_id = await session.send("two")
         dropped = await session.watch.expect("user_messages_dropped")
@@ -86,8 +77,6 @@ async def test_persist_outage_does_not_zombie_the_session(probe: Probe) -> None:
         # ② 状态复位：不是一个卡住的会话——下一次投递可以干净地用上它。
         info = await session.info()
         assert info["status"] == "idle", info
-    finally:
-        os.chmod(history, 0o600)
 
     # ③ 零僵尸：恢复后投递的消息被真的消费并成功收口。
     result = await session.chat("three")
@@ -101,89 +90,78 @@ async def test_persist_outage_does_not_zombie_the_session(probe: Probe) -> None:
     ]
 
 
-@pytest.mark.probe_env(models=[MODEL], hooks=["hooks/*.py"])
+@pytest.mark.probe_env(models=[MODEL])
 @pytest.mark.asyncio
 async def test_indeterminate_append_refreshes_two_subscribers_and_recovers_in_process(
     probe: Probe,
 ) -> None:
-    probe.register(MODEL, Turn.of(text="first"), Turn.of(text="recovered"))
+    probe.register(
+        MODEL,
+        Turn.of(text="first"),
+        Turn.of(text="unconfirmed"),
+        Turn.of(text="recovered"),
+    )
     session = await probe.session(model=MODEL)
     await session.chat("one")
     history = session.session_dir / "history.jsonl"
-    hook_dir = probe.env.root / "hooks"
-    hook_dir.mkdir()
-    control = probe.env.root / "fault-enabled"
-    (hook_dir / "fault.py").write_text(
-        f"""
-import os
-from pathlib import Path
+    await session.watch.expect("done")
+    prefix = history.read_bytes()
+    # Use a real session's next turn as a complete but unconfirmed tail.
+    child = await session.fork("current")
+    child_log = child.session_dir / "history.jsonl"
+    offset = child_log.stat().st_size
+    assert (await child.chat("uncertain input")).data["result"] == "unconfirmed"
+    await child.watch.expect("done")
+    tail = child_log.read_bytes()[offset:]
+    assert b"uncertain input" in tail
+    intent = session.session_dir / ".wing-history-append"
+    intent.write_text(json.dumps({"previous_size": len(prefix)}), encoding="utf-8")
+    with history.open("ab") as stream:
+        stream.write(tail)
+    # Opening the log for recovery now fails while the confirmed prefix remains readable.
+    with _read_only_history(history):
+        other = await Driver.connect(probe.env)
+        try:
+            watcher = await other.attach(session.session_id)
+            subscribed = await watcher.watch.expect("sync_session")
+            failed_id = await session.send("blocked by recovery")
+            for subscriber in (session, watcher):
+                await subscriber.watch.expect(
+                    "user_message_queued", where={"origin_request_id": failed_id}
+                )
+                error = await subscriber.watch.expect(
+                    "error", where={"request_id": failed_id}
+                )
+                assert "write outcome unknown" in error.data["message"]
+                await subscriber.watch.expect("done", where={"request_id": failed_id})
+                reconciled = await subscriber.watch.expect("session_history_refreshed")
+                assert reconciled.data["pending_user_messages"] == []
+                assert reconciled.data["status"] == "idle"
+                assert reconciled.data["messages"] == subscribed.data["messages"]
+                subscriber.watch.assert_never(
+                    ["user_messages_dropped", "user_message_committed"],
+                    where={"origin_request_ids": [failed_id]},
+                )
+            uncertain = history.read_bytes()
+            assert uncertain == prefix + tail
+            assert len(probe.requests_for(MODEL)) == 2
+            await other.http.unsubscribe(session.session_id, other.client_id)
+        finally:
+            await other.close()
 
-history = Path({str(history)!r})
-control = Path({str(control)!r})
-fsync = os.fsync
-ftruncate = os.ftruncate
-
-def affects(fd):
-    if not control.exists():
-        return False
-    target = history.stat()
-    opened = os.fstat(fd)
-    return (target.st_dev, target.st_ino) == (opened.st_dev, opened.st_ino)
-
-def fail_sync(fd):
-    if affects(fd):
-        raise OSError("test history fsync failure")
-    return fsync(fd)
-
-def fail_truncate(fd, size):
-    if affects(fd):
-        raise OSError("test history ftruncate failure")
-    return ftruncate(fd, size)
-
-os.fsync = fail_sync
-os.ftruncate = fail_truncate
-""",
-        encoding="utf-8",
-    )
-    assert (await session.driver.http.request("POST", "/api/system/reload"))["ok"]
-    other = await Driver.connect(probe.env)
-    try:
-        watcher = await other.attach(session.session_id)
-        subscribed = await watcher.watch.expect("sync_session")
-        control.touch()
-        failed_id = await session.send("uncertain input")
-        for subscriber in (session, watcher):
-            await subscriber.watch.expect(
-                "user_message_queued", where={"origin_request_id": failed_id}
-            )
-            error = await subscriber.watch.expect("error")
-            assert "write outcome unknown" in error.data["message"]
-            await subscriber.watch.expect("done")
-            reconciled = await subscriber.watch.expect("session_history_refreshed")
-            assert reconciled.data["pending_user_messages"] == []
-            assert reconciled.data["status"] == "idle"
-            assert reconciled.data["messages"] == subscribed.data["messages"]
-            subscriber.watch.assert_never(
-                "user_messages_dropped", where={"origin_request_ids": [failed_id]}
-            )
-        uncertain = history.read_bytes()
-        assert b"uncertain input" in uncertain
-        assert len(probe.requests_for(MODEL)) == 1
-        await other.http.unsubscribe(session.session_id, other.client_id)
-    finally:
-        await other.close()
-
-    driver = session.driver
-    await driver.http.unsubscribe(session.session_id, driver.client_id)
-    assert (await session.release())["released"] is True
-    await driver.http.subscribe(session.session_id, driver.client_id)
-    sync = await session.watch.expect("sync_session")
-    assert sync.data["messages"] == subscribed.data["messages"]
-    assert sync.data["pending_user_messages"] == []
-    assert history.read_bytes() == uncertain
-    control.unlink()
+        driver = session.driver
+        await evict(probe, session.session_id)
+        await driver.http.subscribe(session.session_id, driver.client_id)
+        sync = await session.watch.expect("sync_session")
+        assert sync.data["messages"] == subscribed.data["messages"]
+        assert sync.data["pending_user_messages"] == []
+        assert history.read_bytes() == uncertain
+        assert intent.exists()
     assert (await session.chat("three")).data["result"] == "recovered"
-    assert probe.context(MODEL, 1).texts("user") == ["one", "three"]
+    assert probe.context(MODEL, 2).texts("user") == ["one", "three"]
+    assert history.read_bytes().startswith(prefix)
+    await session.watch.expect("done")
+    assert not intent.exists()
     assert b"uncertain input" not in history.read_bytes()
     assert [m["content"] for m in probe.history(session).messages()] == [
         "one",

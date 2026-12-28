@@ -22,3 +22,9 @@ async def scrape_metrics(
         return parse(body.decode("utf-8"))
     except ValueError as exc:
         raise AssertionError(f"{call.render()}\n{exc}") from exc
+
+
+def delta(before: MetricsText, after: MetricsText, name: str, **labels: str) -> float:
+    """A lazy series can be absent before the action, but must exist afterwards."""
+    initial = before.samples.get((name, tuple(sorted(labels.items()))))
+    return after.value(name, **labels) - (initial.value if initial else 0)

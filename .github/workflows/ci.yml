@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, develop-v2]
   pull_request:
-    branches: [develop]
-    types: [opened, reopened, synchronize]
+    branches: [develop, develop-v2]
+    types: [opened, reopened, synchronize, edited]
   workflow_dispatch:
     inputs:
       ref:
@@ -21,123 +21,54 @@ permissions:
 # 「被取消的 run 不发」正是依赖这个取消语义；否则交叠的 run 会互相覆盖评论、
 # 甚至双 POST 留下永久陈旧的重复评论。
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # 普通编辑单独分组，避免取消运行中或挤掉排队中的有效检查。
+  group: >-
+    ci-${{ (github.event.action == 'edited' && !github.event.changes.base.ref.from &&
+    format('ignored-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# GitHub 将跳过的同名作业视为满足 required check。普通编辑跳过全部作业时也要换名。
 jobs:
-  # ── Python: lint + format + type check + dead code + test ──
   python-check:
-    name: Python Check
+    name: Python Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
-      # uv run 默认会重新同步并安装显式同步跳过的 wing-cli。
       UV_NO_SYNC: "1"
-
     steps:
-      # fetch-depth: 0 —— 增量覆盖率门禁要算与目标分支的 merge-base（非 PR 没用上，
-      # 但 steps 里无法按事件条件化 checkout；仓库不大，全历史检出可接受）。
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
-          fetch-depth: 0
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
 
-      - name: Install ripgrep
-        run: sudo apt-get update && sudo apt-get install -y ripgrep
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-dependency-glob: libs/wing-probe/uv.lock
 
-      - name: Install dependencies
-        run: uv sync --locked --no-install-package wing-cli
+      - name: Install SDK and test dependencies
+        run: |
+          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+          uv sync --project libs/wing-probe --locked
 
-      # 与本地**同一条命令**：ruff 覆盖 libs/ + scripts/、vulture 走 60 档 + 白名单
-      # （判据在 pyproject.toml），另有注释块门禁（`scripts/ci/comment_budget.py`，Python + Rust 源文件）
-      # 与脚本自检。分步调用会让两侧口径再次漂移，所以这里只调 make；失败定位靠 make 回显的每条 `uv run`。
-      - name: Static checks (ruff / ty / vulture / comment budget)
+      - name: Static checks and script selftests
         run: make check-python
 
-      - name: Wing review workflow regression
-        # 手动指定的历史 ref 可能早于这项回归。
-        if: ${{ !inputs.ref || hashFiles('scripts/ci/wing_review.test.mjs') != '' }}
-        run: make test-wing-review
+      - name: SDK and engineering tests
+        run: make test-python
 
-      - name: EventBus scale regression
-        run: make test-eventbus-scale
+      - name: Wing review and CI workflow regression
+        run: node --test scripts/ci/wing_review.test.mjs
 
-      # core + SDK + hooks（hooks 独立进程，见 Makefile）；总量覆盖率只作参考。
-      # 必须走带覆盖率的 target：本地的 `make test-python` 为提速不带 `--cov`，
-      # 下游的 patch 门禁与评论要用 .coverage。
-      - name: Unit tests
-        run: make test-python-cov
-
-      # 覆盖率产物（供 coverage-report job 渲染 PR 评论）：测试挂掉时也要导 ——
-      # 评论要能展示「低在哪」。--fail-under=0 关掉 coverage 自带的阈值检查
-      # （PR 门禁是下面的增量覆盖率；这里只是导出既有 .coverage 数据，不重跑测试）。
-      # workflow_dispatch 可以检出历史 ref，导出命令需兼容旧 Makefile。
-      - name: Export coverage JSON
-        id: python_coverage
-        if: always()
-        run: uv run coverage json -o coverage-python.json --fail-under=0
-
-      # 增量覆盖率脚本的自检（离线、不依赖仓库状态）：门禁的正确性不该只靠 review。
-      # python3 直跑（脚本纯 stdlib）：rust-check job 里没有 uv，两侧同一种调用方式。
       - name: Patch coverage selftest
         run: python3 scripts/ci/patch_coverage.py --selftest
 
-      # 增量覆盖率门禁：本 PR 的改动行必须被测试覆盖（基线 = 与目标分支的
-      # merge-base；阈值在 Makefile）。非 PR（push / dispatch）没有基线，跳过。
-      # 测试失败后，只要本次导出成功，仍写出 patch-python.json 供评论渲染。
-      - name: Patch coverage gate (Python)
-        if: always() && github.event_name == 'pull_request' && steps.python_coverage.outcome == 'success'
-        env:
-          PATCH_BASE: origin/${{ github.base_ref }}
-        run: make patch-cov-python-json
-
-      - name: Upload coverage data
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-python
-          path: |
-            coverage-python.json
-            patch-python.json
-          if-no-files-found: warn
-          retention-days: 14
-
-  # ── Probe: deterministic integration scenarios (fake provider) ─
-  probe-check:
-    name: Probe Check
-    runs-on: ubuntu-latest
-    env:
-      # uv run 默认会重新同步并安装显式同步跳过的 wing-cli。
-      UV_NO_SYNC: "1"
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Install dependencies
-        run: uv sync --locked --no-install-package wing-cli
-
-      - name: Ensure ripgrep is installed
-        run: command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Probe scenarios
-        run: make test-probe
-
   # ── Rust: format + clippy + test (with a coverage gate) ──────
   rust-check:
-    name: Rust Check
+    outputs:
+      artifact_id: ${{ steps.upload_rust.outputs.artifact-id }}
+    name: Rust Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
       # 每次都是干净 checkout，增量产物不会跨 run 复用（rust-cache 存缓存前会丢掉
@@ -146,11 +77,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
 
     steps:
-      # fetch-depth: 0 —— 增量覆盖率门禁要算与目标分支的 merge-base（同 python-check）。
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -166,11 +97,8 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Cargo fmt check
-        run: cargo fmt --check
-
-      - name: Cargo clippy
-        run: cargo clippy -- -D warnings
+      - name: Cargo fmt and clippy (all targets)
+        run: make check-rust
 
       # 与本地默认命令不同：这里必须用插桩构建，覆盖率产物供增量门禁与评论复用。
       # 插桩构建落在 target/llvm-cov-target/（独立于普通构建产物，互不失效）。
@@ -184,100 +112,340 @@ jobs:
         if: always()
         run: cargo llvm-cov report --json --summary-only --output-path coverage-rust.json
 
-      # 增量覆盖率门禁：先由既有 profraw 出 LCOV，再判定本 PR 的改动行（同 Python 侧）。
+      # 增量覆盖率门禁：先由既有 profraw 出 LCOV，再判定本 PR 的改动行。
       - name: Patch coverage gate (Rust)
         if: always() && github.event_name == 'pull_request'
         env:
-          PATCH_BASE: origin/${{ github.base_ref }}
+          PATCH_BASE: ${{ github.event.pull_request.base.sha }}
         run: make patch-cov-rust
 
       - name: Upload coverage data
+        id: upload_rust
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: coverage-rust
+          overwrite: true
           path: |
             coverage-rust.json
             patch-rust.json
           if-no-files-found: warn
           retention-days: 14
 
-  # ── Coverage: 把两个 job 的覆盖率产物汇成一条 sticky comment ──
-  # 内容 = 增量覆盖率判定（门禁，数字取自门禁自己写下的 patch json）+ 总量（参考）。
-  # 数据来自上面两个 job 各自上传的 artifact —— 与门禁同一次运行，不重跑测试。
-  # 门禁红也要发（always）：评论要能展示「低在哪」；被并发取消的 run 不发
-  # （!cancelled()），否则会贴一条残缺评论、随后又被新 run 覆盖。
-  # 仅 pull_request 且非 fork：fork PR 的 GITHUB_TOKEN 被强制降为只读、发不了评论
-  # （与 perf workflow 同一约定；fork 的增量门禁仍在上面的 check job 里照跑，只是没有评论）。
+  go-check:
+    name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    outputs:
+      unit_result: ${{ steps.go_unit.outcome }}
+      gate_result: ${{ steps.go_patch.outcome }}
+      merge_base: ${{ steps.go_revisions.outputs.merge_base }}
+      patch_artifact_id: ${{ steps.upload_go_patch.outputs.artifact-id }}
+      totals_artifact_id: ${{ steps.upload_go_totals.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - name: Prepare Go test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep build-essential
+          go -C gateway mod download
+          git diff --exit-code -- gateway/go.mod gateway/go.sum
+
+      - name: Go format, module verification, vet and staticcheck
+        run: make check-go
+
+      - name: Go patch coverage selftest
+        run: python3 scripts/ci/patch_coverage.py --selftest-go
+
+      - name: Go unit coverage report selftest
+        run: python3 scripts/ci/patch_coverage_go_report_test.py
+
+      - name: Go unit tests with coverage
+        id: go_unit
+        run: make test-go-cov GO_TEST_ARGS=-count=1
+
+      - name: Go race detector
+        run: make test-go-race GO_TEST_ARGS=-count=1
+
+      - name: Smoke test Go benchmarks on production changes
+        id: go_bench
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          changes=$(git diff --name-only "$BASE_SHA"...HEAD -- 'gateway/*.go' ':!gateway/*_test.go')
+          if [[ -z "$changes" ]]; then
+            echo 'No Go production changes'
+            exit 0
+          fi
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          cmd=(go -C gateway test -mod=readonly -run '^$' -bench . -benchmem -benchtime=1x -count=1 ./...)
+          mkdir -p target/go
+          {
+            echo "$sha"
+            go -C gateway version
+            echo "${cmd[*]}"
+          } > target/go/bench-go-meta.txt
+          "${cmd[@]}" 2>&1 | tee target/go/bench-go.txt
+          awk '/^Benchmark[^[:space:]]*[[:space:]]+[1-9][0-9]*[[:space:]]/ {n++} END {print "Benchmark samples:", n+0}' \
+            target/go/bench-go.txt | tee -a target/go/bench-go-meta.txt
+
+      - name: Upload Go benchmark smoke results
+        if: always() && steps.go_bench.outputs.sha != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-benchmark-${{ steps.go_bench.outputs.sha }}
+          overwrite: true
+          path: |
+            target/go/bench-go.txt
+            target/go/bench-go-meta.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Patch coverage gate (Go)
+        id: go_patch
+        if: always() && github.event_name == 'pull_request' && steps.go_unit.outcome != 'skipped'
+        env:
+          PATCH_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$PATCH_BASE" HEAD
+          make patch-cov-go
+
+      # 原始 profile 单独归档，便于核对失败的门禁。
+      - name: Upload Go coverage profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          overwrite: true
+          path: target/go/coverage-go.out
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Go patch coverage
+        id: upload_go_patch
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-patch
+          overwrite: true
+          path: target/go/patch-go.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Resolve Go coverage merge-base
+        id: go_revisions
+        if: always() && !cancelled() && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Tests and gate use the event's merge commit. The fork point uses the two PR parents.
+          merge_base=$(python3 scripts/ci/patch_coverage_go_unit.py resolve \
+            --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --current-sha "$GITHUB_SHA")
+          echo "merge_base=$merge_base" >> "$GITHUB_OUTPUT"
+
+      - name: Measure Go unit totals against the merge-base
+        id: go_unit_totals
+        if: >-
+          always() && !cancelled() && github.event_name == 'pull_request' &&
+          steps.go_unit.outcome == 'success'
+        continue-on-error: true
+        env:
+          MERGE_BASE: ${{ steps.go_revisions.outputs.merge_base }}
+        run: |
+          python3 scripts/ci/patch_coverage_go_unit.py measure --profile target/go/coverage-go.out \
+            --merge-base "$MERGE_BASE" --out-json coverage-go-unit.json
+
+      - name: Upload Go unit totals
+        id: upload_go_totals
+        if: always() && !cancelled() && steps.go_unit_totals.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-go-unit
+          overwrite: true
+          path: coverage-go-unit.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  probe-check:
+    name: Probe Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
+    runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: libs/wing-probe/uv.lock
+
+      - name: Install dependencies
+        run: |
+          uv sync --project libs/wing-probe --locked
+          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
+      - name: Go probe scenarios with execution verification
+        run: make test-probe GO_PROBE_STRICT=1
+
+      - name: Upload Go probe execution report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-probe-execution
+          overwrite: true
+          path: target/go/probe-go-execution.json
+          if-no-files-found: error
+          retention-days: 14
+
+  # The target commit may predate Go reporting. Execute the tested renderer only in this read-only job.
   coverage-report:
-    name: Coverage Report
+    name: Coverage Report${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [python-check, rust-check]
+    needs: [rust-check, go-check]
     if: >-
-      always() && !cancelled() &&
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: read
-      pull-requests: write
+      always() && !cancelled() && github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from)
+    outputs:
+      body_id: ${{ steps.upload_body.outputs.artifact-id }}
     steps:
-      # 与两个门禁 job 同一个 ref（pull_request = merge ref）：评论里读到的阈值版本
-      # 与门禁实际使用的一致 —— base 与 PR 同时改阈值时不会显示成对不上的数。
-      - name: Checkout (scripts only)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Download coverage data
+      - name: Download Rust coverage data
+        if: needs.rust-check.outputs.artifact_id != ''
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          pattern: coverage-*
-          path: coverage
+          artifact-ids: ${{ needs.rust-check.outputs.artifact_id }}
+          path: ${{ runner.temp }}/rust
+          merge-multiple: true
+
+      - name: Download Go patch coverage
+        if: needs.go-check.outputs.patch_artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.go-check.outputs.patch_artifact_id }}
+          path: ${{ runner.temp }}/go-patch
+          merge-multiple: true
+
+      - name: Download Go unit totals
+        if: needs.go-check.outputs.totals_artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.go-check.outputs.totals_artifact_id }}
+          path: ${{ runner.temp }}/go-unit
           merge-multiple: true
 
       - name: Compose the comment body
         env:
-          PYTHON_RESULT: ${{ needs.python-check.result }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUST_RESULT: ${{ needs.rust-check.result }}
+          GO_RESULT: ${{ needs.go-check.result }}
+          GO_UNIT_RESULT: ${{ needs.go-check.outputs.unit_result }}
+          GO_GATE_RESULT: ${{ needs.go-check.outputs.gate_result }}
+          GO_MERGE_BASE: ${{ needs.go-check.outputs.merge_base }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -euo pipefail
-          args=()
-          if [ -f coverage/coverage-python.json ]; then
-            args+=(--python-json coverage/coverage-python.json)
-          fi
-          if [ -f coverage/coverage-rust.json ]; then
-            args+=(--rust-json coverage/coverage-rust.json)
-          fi
-          if [ -f coverage/patch-python.json ]; then
-            args+=(--patch-python coverage/patch-python.json)
-          fi
-          if [ -f coverage/patch-rust.json ]; then
-            args+=(--patch-rust coverage/patch-rust.json)
-          fi
-          python3 scripts/ci/coverage_report.py "${args[@]}" \
-            --out-md comment-body.md \
-            --run-url "$RUN_URL" \
-            --python-result "$PYTHON_RESULT" \
-            --rust-result "$RUST_RESULT"
+          python3 scripts/ci/coverage_report.py \
+            --go-json "$RUNNER_TEMP/go-unit/coverage-go-unit.json" --patch-go "$RUNNER_TEMP/go-patch/patch-go.json" \
+            --go-result "$GO_RESULT" --go-unit-result "$GO_UNIT_RESULT" --go-gate-result "$GO_GATE_RESULT" \
+            --merge-base "$GO_MERGE_BASE" --current-sha "$GITHUB_SHA" \
+            --pr-head-sha "$PR_HEAD_SHA" --base-sha "$BASE_SHA" \
+            --rust-json "$RUNNER_TEMP/rust/coverage-rust.json" --patch-rust "$RUNNER_TEMP/rust/patch-rust.json" \
+            --rust-result "$RUST_RESULT" --run-url "$RUN_URL" --out-md "$RUNNER_TEMP/comment-body.md"
+          cat "$RUNNER_TEMP/comment-body.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage comment
+        id: upload_body
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-comment-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/comment-body.md
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-coverage:
+    name: Update Coverage Comment${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    needs: coverage-report
+    if: >-
+      always() && !cancelled() && needs.coverage-report.outputs.body_id != '' &&
+      github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+      github.event.pull_request.head.repo.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download the comment as data
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.coverage-report.outputs.body_id }}
+          path: ${{ runner.temp }}/comment
+          merge-multiple: true
+
+      - name: Checkout only the trusted base client
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: scripts/ci/sticky_comment.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check current PR revision
+        id: revision
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const expected = context.payload.pull_request;
+            const {data: pr} = await github.rest.pulls.get({ ...context.repo, pull_number: expected.number });
+            const current = pr.state === 'open' && pr.head.repo?.id === context.payload.repository.id &&
+              pr.base.ref === expected.base.ref && pr.base.sha === expected.base.sha &&
+              pr.head.sha === expected.head.sha;
+            if (!current) core.notice('Skipping stale coverage comment');
+            core.setOutput('current', String(current));
 
       - name: Upsert sticky PR comment
+        if: steps.revision.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          set -euo pipefail
-          python3 scripts/ci/sticky_comment.py \
-            --repo "$GITHUB_REPOSITORY" \
-            --pr "${{ github.event.pull_request.number }}" \
-            --marker '<!-- wing-coverage -->' \
-            --body-file comment-body.md
-
-      - name: Step summary
-        if: always()
-        run: |
-          if [ -f comment-body.md ]; then
-            cat comment-body.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "no comment body produced" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          body="$RUNNER_TEMP/comment/comment-body.md"
+          [[ -f "$body" && ! -L "$body" ]]
+          python3 -I scripts/ci/sticky_comment.py --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
+            --marker '<!-- wing-coverage -->' --body-file "$body"

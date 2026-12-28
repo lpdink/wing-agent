@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 
@@ -18,7 +19,7 @@ def main() -> int:
     path = sys.argv[1]
     with open(path, "ab", buffering=0) as out:
         while True:
-            chunk = sys.stdin.buffer.read1(65536)
+            chunk = os.read(sys.stdin.fileno(), 65536)
             if not chunk:
                 break
             out.write(chunk)

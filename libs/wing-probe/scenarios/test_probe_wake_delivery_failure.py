@@ -1,7 +1,6 @@
 """唤醒场景：投递失败 = 终态 `failed`（不重试、不影响 source、原因可读）。
 
-被守的语义（`WakeService._deliver` / `_describe_failure` + `store.set_state`）：到点的
-投递如果目标**已经不可解析**，唤醒以 `state=failed`
+投递到期时如果目标**已经不可解析**，唤醒以 `state=failed`
 收场，并把原因写进 `last_error`；它不重试、不排队、也不让 source 付出任何代价。
 
 现场怎么造（全走公开契约，不碰内部存储）：
@@ -9,7 +8,7 @@
 1. `POST /api/session/create {"backend": "memory"}` —— 一个只存在于进程内的目标；
 2. 给它登记一条一次性 timer（`in:1s`）——创建期的可解析性校验与持久性承诺都通过；
 3. `kill -9` + 重启：新进程里 memory 会话不存在了，而触发器还在 `wing.db` 里；
-4. 启动恢复补发这条错过的一次性触发 → 投递抛 `LookupError` → 终态 `failed`。
+4. 启动恢复补发这条错过的一次性触发 → 报告目标会话不存在 → 终态 `failed`。
 
 断言锚在 `/api/wake/list?all=true`（`state` / `last_error` / `fire_count` / `next_fire_at`）
 与 `/metrics`（`wing_wake_deliveries_total{outcome="failed"}`）——后者是失败的公共计数面。
@@ -87,7 +86,7 @@ async def test_delivery_to_a_vanished_target_ends_as_failed(probe: Probe) -> Non
     failed = await _wait_state(probe, wake["id"], "failed")
     assert failed["fire_count"] == 0, failed  # 一次都没成功投递
     assert failed["next_fire_at"] is None, failed  # 终态没有"下一次"
-    assert "LookupError" in (failed["last_error"] or ""), failed
+    assert failed["last_error"] == f'target session "{target}" not found', failed
 
     # 终局：不重试（失败不是"待会儿再试一次"）
     await asyncio.sleep(1.5)

@@ -1,10 +1,7 @@
 //! WingEvent enum and all associated types.
 //!
-//! Mirrors:
-//!   - wing/event/base.py
-//!   - wing/event/react.py
-//!   - wing/event/state_change.py
-//!   - wing/event/query_response.py
+//! The Go gateway registers event fields in `gateway/internal/conversation/event.go`.
+//! `TestWSWireFixtures` checks the frames consumed by the Rust wire tests.
 
 use std::collections::HashMap;
 
@@ -56,7 +53,7 @@ pub struct EventMeta {
     pub request_id: String,
 }
 
-/// Session runtime status — mirror of `wing/event/base.py::SessionStatus`.
+/// Session runtime status in snapshots and list rows.
 ///
 /// The *authoritative* answer to "is a turn in flight" — carried by the
 /// `sync_session` snapshot. Never infer that from uncommitted content: an LLM
@@ -150,7 +147,7 @@ impl AskQuestion {
     }
 }
 
-/// How an ask round ended — mirror of `wing/event/react.py::AskEndState`.
+/// How an ask round ended, as reported by `ask_settled`.
 ///
 /// There is no `pending` value: **`pending` is the `ask` event itself**
 /// ([`WingEvent::Ask`]), so "an open round" and "a settled round" are two types
@@ -168,9 +165,9 @@ pub enum AskEndState {
     /// The user answered (for a Bash confirmation: answered with something we
     /// could not parse — the round is over either way).
     Answered,
-    /// The user cancelled (the backend's `ASK_CANCEL_TOKEN` sentinel).
+    /// The user cancelled (the `session.AskCancelToken` sentinel).
     Cancelled,
-    /// The wait hit `FEEDBACK_TIMEOUT`.
+    /// The feedback deadline expired.
     Expired,
     /// The turn was interrupted / the waiter was dropped.
     Interrupted,
@@ -279,10 +276,9 @@ pub enum WingEvent {
 
     /// Request delivered confirmation.
     ///
-    /// Mirrors `wing/event/base.py::DeliveredEvent`. Input validation and
-    /// known-state checks (a closing agent) all run **before** this event: a
-    /// rejected request gets only `error` under the same `request_id` — never
-    /// both. After it, the only remaining failures are I/O ones.
+    /// `session.Session.Post` validates the input and checks session state before
+    /// emitting `delivered`. Admission failures yield only `error` for that request.
+    /// Metadata and history writes can still fail after delivery.
     #[serde(rename = "delivered")]
     Delivered {
         #[serde(flatten)]
@@ -291,10 +287,8 @@ pub enum WingEvent {
 
     /// One-shot notice (retry in progress, degradation, …).
     ///
-    /// Mirrors `wing/event/base.py::NoticeEvent`. It is **not** an error and
-    /// **not** an end-of-turn signal: the TUI renders it as a system message
-    /// and keeps the turn running (unlike `Error`, which finishes the turn).
-    /// Broadcast-only (`persist=false`) — never replayed from history.
+    /// The TUI renders `notice` as a system message and keeps the turn running,
+    /// even at level `error`. The gateway broadcasts it without saving it to history.
     #[serde(rename = "notice")]
     Notice {
         /// `info` | `warning` | `error` (unknown values degrade to `info`).
@@ -854,13 +848,49 @@ fn default_notice_level() -> String {
 }
 
 impl WingEvent {
-    pub(crate) fn list_reset_on_parse_failure(value: &serde_json::Value) -> Option<Self> {
-        match value.get("type")?.as_str()? {
-            "session_list_changed" | "session_list_reset" => Some(Self::SessionListReset {
-                generation: value.get("generation").and_then(serde_json::Value::as_u64),
-            }),
-            _ => None,
+    /// Decode a complete frame before serde's internally tagged enum buffers
+    /// free-form numbers. Invalid events must reach the transport's close reason.
+    pub(crate) fn decode_wire(text: &str) -> Result<Self, String> {
+        if let Ok(event) = wing_api_client::session_json::decode_event::<WingEvent>(text) {
+            return Ok(event);
         }
+
+        // Reading just the tag skips even numbers outside f64 range. Never log
+        // the frame or serde's error text, which can contain argument values.
+        #[derive(Deserialize)]
+        struct Tag {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let Ok(Tag { kind }) = serde_json::from_str(text) else {
+            return Err(format!(
+                "gateway payload is not a valid event ({} bytes)",
+                text.len()
+            ));
+        };
+        if matches!(kind.as_str(), "session_list_changed" | "session_list_reset") {
+            #[derive(Deserialize)]
+            struct Generation {
+                generation: u64,
+            }
+            let generation = serde_json::from_str::<Generation>(text)
+                .ok()
+                .map(|g| g.generation);
+            return Ok(Self::SessionListReset { generation });
+        }
+
+        // Ask the same enum about the discriminator alone. Future events may
+        // have opaque payloads that serde cannot buffer as JSON numbers.
+        let tag = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(std::iter::once(
+            ("type", kind.as_str()),
+        ));
+        if matches!(Self::deserialize(tag), Ok(Self::Unknown)) {
+            return Ok(Self::Unknown);
+        }
+        Err(format!(
+            "{kind} is not a valid event ({} bytes)",
+            text.len()
+        ))
     }
 
     /// Returns the `type` discriminator string for this event.
@@ -2049,9 +2079,7 @@ mod tests {
 
     #[test]
     fn deserialize_ask_event_with_panel_questions() {
-        // Wire contract with the Python AskUserQuestion tool
-        // (AskQuestion.model_dump(by_alias=True)): header + multiSelect +
-        // options[{label, description}].
+        // tools.Question uses camel-case multiSelect and options with label and description.
         let json = r#"{
             "type": "ask",
             "tool_call_id": "tc_ask",

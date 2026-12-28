@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-// Match wing/attribution.py's Cc, Cf, Zl and Zp Unicode categories.
+// Match the Unicode categories checked by conversation.OriginRequiresEscape.
 static ORIGIN_ESCAPE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("valid Unicode categories"));
 
@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn escaping_matches_the_python_attribution_spelling() {
-        // Same inputs and expectations as wing/tests/test_attribution.py:
+        // Preserve the original attribution spelling for these Unicode categories:
         // C1, Cf, line/paragraph separators and supplementary-plane characters.
         assert_eq!(escape_origin("plain-id"), "plain-id");
         assert_eq!(

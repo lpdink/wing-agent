@@ -6,7 +6,6 @@ import asyncio
 import base64
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import pytest
 import yaml
@@ -18,6 +17,7 @@ from wing_probe import (
     ToolCall,
     ToolHost,
     Turn,
+    Watcher,
     assert_rewind_transition,
 )
 
@@ -32,28 +32,6 @@ SECOND_PNG = base64.b64decode(
 TOOL_NAME = "SteerEcho"
 CALL_IDS = ["call_first", "call_second"]
 TOOL_TEXTS = ["first result\n", "second result\n"]
-HOOK_SOURCE = """
-import asyncio
-from pathlib import Path
-
-from wing.hooks import hooks
-
-@hooks.on("before_user_message")
-async def wait_for_release(content):
-    if content not in ("same\\nsame", "hold", "hold swap"):
-        return None
-    Path("hook-entered").touch()
-    try:
-        while not Path("hook-release").exists():
-            await asyncio.sleep(0.02)
-    except asyncio.CancelledError:
-        if content == "hold swap":
-            Path("hook-cancelled").touch()
-            while not Path("hook-release").exists():
-                await asyncio.sleep(0.02)
-        raise
-    return f"hooked: {content}"
-"""
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(45)]
 
@@ -67,38 +45,24 @@ async def _subscribe(probe: Probe, session: Session) -> AsyncGenerator[Session, 
         await driver.close()
 
 
-async def _install_hook(probe: Probe) -> None:
-    hooks = probe.env.root / "hooks"
-    hooks.mkdir()
-    (hooks / "input.py").write_text(HOOK_SOURCE, encoding="utf-8")
-    result = await probe.driver_required.http.request("POST", "/api/system/reload")
-    assert result["ok"], result
-
-
-async def _wait_for_file(path: Path) -> None:
-    async with asyncio.timeout(8):
-        while not path.exists():
-            await asyncio.sleep(0.02)
-
-
-@pytest.mark.parametrize(
+_protocol_cases = pytest.mark.parametrize(
     "protocol",
     [
         pytest.param(
             protocol,
             marks=pytest.mark.probe_env(
-                models=[VISION_MODEL],
-                provider_extra={"protocol": protocol},
-                hooks=["hooks/*.py"],
+                models=[VISION_MODEL], provider_extra={"protocol": protocol}
             ),
         )
         for protocol in ("openai", "anthropic")
     ],
 )
-async def test_steer_syncs_batched_input_after_every_tool_result(
+
+
+@_protocol_cases
+async def test_steer_batches_mixed_input_after_tool_results(
     probe: Probe, protocol: str
 ) -> None:
-    await _install_hook(probe)
     release = asyncio.Event()
     host = ToolHost(
         "steer-probe", probe.env.gateway_url, started_at=probe.env.started_at
@@ -199,8 +163,7 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
             assert len(probe.requests_for(MODEL)) == 1
             assert not observer.watch.events("tool_call_result")
             for subscriber in (session, observer):
-                # 直播帧的顶层 null 被 `wire_dump` 剥掉 → 缺席读作 None（与快照的
-                # 显式 null 同义：这两条链上"不知道谁发的"只有一种含义）。
+                # 直播帧省略的来源会话与快照的显式 null 同义。
                 observed = [
                     {
                         key: event.data.get(key)
@@ -225,32 +188,31 @@ async def test_steer_syncs_batched_input_after_every_tool_result(
                     *pending,
                 ]
 
-            release.set()
-            await _wait_for_file(probe.env.root / "hook-entered")
             with pytest.raises(DriverHttpError) as rejected:
                 await session.rewind(start.data["message_uuid"])
             assert rejected.value.call.status == 409
             assert (await session.rewind("current"))["ok"]
             current = await observer.watch.expect("sync_session")
             assert current.data["pending_user_messages"] == pending
+
             async with _subscribe(probe, session) as joined:
                 sync = await joined.watch.expect("sync_session")
                 assert sync.data["pending_user_messages"] == pending
-                assert [msg["role"] for msg in sync.data["messages"]] == [
-                    "user",
-                    "assistant",
-                    "tool",
-                    "tool",
-                ]
-                assert "uncommitted" not in sync.data
-                (probe.env.root / "hook-release").touch()
+                assert sync.data["status"] == "working"
+                assert [
+                    msg["uuid"]
+                    for msg in sync.data["messages"]
+                    if msg["role"] == "user"
+                ] == [start.data["message_uuid"]]
+                release.set()
                 joined_commit = await joined.watch.expect("user_message_committed")
                 await joined.watch.expect("done")
 
             commit = await observer.watch.expect("user_message_committed")
             assert commit.data == joined_commit.data
             assert commit.data["origin_request_ids"] == [text_id, http_id, mixed_id]
-            assert commit.data["content"] == "hooked: same\nsame"
+            assert commit.data["content"] == "same\nsame"
+            assert len(probe.requests_for(MODEL)) == 2
             assert commit.data["media"] == [media, second_media]
             assert commit.data["sender"] == "mixed"
             assert "origin_session_id" not in commit.data
@@ -408,15 +370,93 @@ def _ask_call() -> ToolCall:
     )
 
 
+async def _disable_steer(probe: Probe) -> None:
+    config = yaml.safe_load(probe.env.config_path.read_text(encoding="utf-8"))
+    config["steer"] = False
+    probe.env.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert (await probe.driver_required.http.reload())["ok"]
+
+
+@_protocol_cases
+async def test_pending_batch_survives_sync_after_tool_results(
+    probe: Probe, protocol: str
+) -> None:
+    # Defer the batch until the next turn so both tools are durable while input is pending.
+    await _disable_steer(probe)
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[
+                _ask_call(),
+                ToolCall("Write", {"path": "ok.txt", "content": "ok"}, id="call_write"),
+            ]
+        ),
+        Turn.of(text="before batch"),
+        Turn.of(text="after batch"),
+    )
+    session = await probe.session(model=MODEL)
+    await session.send("begin")
+    start = await session.watch.expect("user_message_committed")
+    ask = await session.watch.expect("ask")
+    pending = []
+    images = []
+    for data in (PNG, SECOND_PNG):
+        media = (await session.driver.http.upload_media(session.session_id, data))[
+            "media"
+        ]
+        images.append(media)
+        request_id = await session.send("same", media=[media])
+        await session.watch.expect(
+            "user_message_queued", where={"origin_request_id": request_id}
+        )
+        pending.append(
+            {
+                "origin_request_id": request_id,
+                "content": "same",
+                "media": [media],
+                "origin_session_id": None,
+                "sender": "user",
+            }
+        )
+    with probe.provider.hold_first_content(MODEL) as reached:
+        await session.answer(ask, "Choice: one")
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        with pytest.raises(DriverHttpError) as rejected:
+            await session.rewind(start.data["message_uuid"])
+        assert rejected.value.status == 409
+        assert (await session.rewind("current"))["ok"]
+        current = await session.watch.expect("sync_session")
+        async with _subscribe(probe, session) as joined:
+            sync = await joined.watch.expect("sync_session")
+            for snapshot in (current, sync):
+                assert snapshot.data["pending_user_messages"] == pending
+                assert [m["role"] for m in snapshot.data["messages"]] == [
+                    "user",
+                    "assistant",
+                    "tool",
+                    "tool",
+                ]
+                assert "uncommitted" not in snapshot.data
+            assert len(session.watch.events("tool_call_result")) == 2
+            assert session.watch.events("user_message_committed") == [start]
+    commit = await session.watch.expect("user_message_committed")
+    assert commit.data["origin_request_ids"] == [
+        m["origin_request_id"] for m in pending
+    ]
+    assert commit.data["content"] == "same\nsame"
+    assert commit.data["media"] == images
+    await session.watch.expect("turn_result", where={"result": "after batch"})
+    assert len(probe.requests_for(MODEL)) == 3
+    assert probe.request(MODEL, 2).path == (
+        "/v1/messages" if protocol == "anthropic" else "/v1/chat/completions"
+    )
+
+
 @pytest.mark.probe_env(models=[MODEL])
 @pytest.mark.parametrize("boundary", ["disabled", "max_turns", "interrupt"])
 async def test_steer_respects_turn_boundaries(probe: Probe, boundary: str) -> None:
     if boundary == "disabled":
-        config = yaml.safe_load(probe.env.config_path.read_text(encoding="utf-8"))
-        config["steer"] = False
-        probe.env.config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-        result = await probe.driver_required.http.request("POST", "/api/system/reload")
-        assert result["ok"], result
+        await _disable_steer(probe)
 
     turns = [Turn.of(tool_calls=[_ask_call()])]
     if boundary == "disabled":
@@ -487,86 +527,65 @@ async def test_steer_respects_turn_boundaries(probe: Probe, boundary: str) -> No
         assert "later" not in follow_up.texts("user")
 
 
-@pytest.mark.probe_env(models=[MODEL], hooks=["hooks/*.py"])
+@pytest.mark.probe_env(models=[MODEL])
 @pytest.mark.parametrize("replace_agent", [False, True])
-async def test_cancel_confirms_preparing_and_queued_input(
+async def test_cancel_preserves_committed_input_and_confirms_queued_ids(
     probe: Probe, replace_agent: bool
 ) -> None:
-    await _install_hook(probe)
-    probe.register(MODEL, Turn.of(text="recovered"))
+    probe.register(MODEL, Turn.of(text="unfinished"), Turn.of(text="recovered"))
     session = await probe.session(model=MODEL)
-    preparing_content = "hold swap" if replace_agent else "hold"
-    preparing_id = await session.send(preparing_content)
-    await _wait_for_file(probe.env.root / "hook-entered")
-    queued_id = await session.send("later")
-    await session.watch.expect(
-        "user_message_queued", where={"origin_request_id": queued_id}
-    )
-
-    async with _subscribe(probe, session) as observer:
-        sync = await observer.watch.expect("sync_session")
-        assert sync.data["messages"] == []
-        assert sync.data["pending_user_messages"] == [
-            {
-                "origin_request_id": preparing_id,
-                "content": preparing_content,
-                "media": [],
-                "origin_session_id": None,
-                "sender": "user",
-            },
-            {
-                "origin_request_id": queued_id,
-                "content": "later",
-                "media": [],
-                "origin_session_id": None,
-                "sender": "user",
-            },
-        ]
-        if replace_agent:
-            http = session.driver.http
-            replacement = asyncio.create_task(
-                http.request(
-                    "POST",
-                    "/api/session/update",
-                    body={
-                        "session_id": session.session_id,
-                        "agent": "default",
-                        "model_id": MODEL,
-                    },
-                )
+    with probe.provider.hold_first_content(MODEL) as reached:
+        running_id = await session.send("running")
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        committed = await session.watch.expect("user_message_committed")
+        assert committed.data["origin_request_ids"] == [running_id]
+        pending = []
+        for text in ("later", "last"):
+            request_id = await session.send(text)
+            await session.watch.expect(
+                "user_message_queued", where={"origin_request_id": request_id}
             )
-            try:
-                await _wait_for_file(probe.env.root / "hook-cancelled")
-                with pytest.raises(DriverHttpError) as failure:
-                    await http.request(
-                        "POST",
-                        "/api/session/send",
-                        body={
-                            "session_id": session.session_id,
-                            "request_id": "during-swap",
-                            "content": "late",
-                        },
+            pending.append(
+                {
+                    "origin_request_id": request_id,
+                    "content": text,
+                    "media": [],
+                    "origin_session_id": None,
+                    "sender": "user",
+                }
+            )
+        async with _subscribe(probe, session) as observer:
+            sync = await observer.watch.expect("sync_session")
+            assert [m["uuid"] for m in sync.data["messages"]] == [
+                committed.data["message_uuid"]
+            ]
+            assert sync.data["pending_user_messages"] == pending
+            if replace_agent:
+                assert (
+                    await session.driver.http.update_session(
+                        session.session_id, agent="default", model_id=MODEL
                     )
-                assert failure.value.call.status == 409
-            finally:
-                (probe.env.root / "hook-release").touch()
-                assert (await replacement)["ok"]
-            observer.watch.assert_never(
-                "user_message_queued", where={"origin_request_id": "during-swap"}
-            )
-        else:
-            await session.interrupt()
-        dropped = await observer.watch.expect("user_messages_dropped")
-        assert dropped.data["origin_request_ids"] == [preparing_id]
-        interrupted = await observer.watch.expect("interrupted")
-        assert interrupted.data["dropped_request_ids"] == [preparing_id, queued_id]
-        observer.watch.assert_never(["user_message_committed", "turn_started"])
-        assert not probe.requests_for(MODEL)
+                )["ok"]
+            else:
+                assert (await session.interrupt())["ok"]
+            for client in (session, observer):
+                interrupted = await client.watch.expect("interrupted")
+                assert interrupted.data["dropped_request_ids"] == [
+                    m["origin_request_id"] for m in pending
+                ]
+                client.watch.assert_never(
+                    ["user_messages_dropped", "error", "turn_result"]
+                )
+            observer.watch.assert_never(["user_message_committed", "turn_started"])
+            assert len(probe.requests_for(MODEL)) == 1
 
-    async with _subscribe(probe, session) as observer:
-        sync = await observer.watch.expect("sync_session")
-        assert sync.data["messages"] == sync.data["pending_user_messages"] == []
+    async with _subscribe(probe, session) as reconnected:
+        current = await reconnected.watch.expect("sync_session")
+        assert current.data["messages"] == sync.data["messages"]
+        assert current.data["pending_user_messages"] == []
+        assert current.data["status"] == "idle"
     assert (await session.chat("try again")).data["result"] == "recovered"
+    assert probe.context(MODEL, 1).texts("user") == ["running", "try again"]
 
 
 @pytest.mark.probe_env(models=[MODEL])
@@ -655,11 +674,58 @@ async def test_rewind_to_steer_preserves_tool_media(probe: Probe) -> None:
     assert [base64.b64decode(url.split(",", 1)[1]) for url in images] == [PNG]
 
 
-@pytest.mark.probe_env(models=[MODEL], hooks=["hooks/*.py"])
-async def test_request_ids_are_bounded_and_unique_per_loaded_session(
-    probe: Probe,
-) -> None:
-    await _install_hook(probe)
+async def _send_http(session: Session, request_id: str, content: str) -> dict:
+    return await session.driver.http.request(
+        "POST",
+        "/api/session/send",
+        body={
+            "session_id": session.session_id,
+            "request_id": request_id,
+            "content": content,
+        },
+    )
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_request_id_validation_on_both_transports(probe: Probe) -> None:
+    probe.register(MODEL, Turn.of(text="recovered"))
+    session = await probe.session(model=MODEL)
+    driver = session.driver
+    connection = Watcher(
+        driver.timeline, frames=driver.frames, dump_path=session.watch.dump_path
+    )
+    detail = "request_id must be 1–64 ASCII letters, digits, underscores or hyphens"
+    for bad_id in ("", "non/ascii", "带空格", "with space", "a" * 65):
+        with pytest.raises(DriverHttpError) as failure:
+            await _send_http(session, bad_id, "rejected")
+        assert failure.value.status == 400
+        assert failure.value.call.response["detail"] == detail
+
+        await driver.websocket.send_request(
+            session.session_id, "rejected", request_id=bad_id
+        )
+        error = await connection.expect("error")
+        assert error.data["status_code"] == 400
+        assert error.data["message"] == detail
+        assert error.data.get("session_id") is None
+        assert error.data["request_id"] and error.data["request_id"] != bad_id
+
+    assert (await session.get())["messages"] == []
+    assert not probe.requests_for(MODEL)
+    await driver.websocket.send_request(session.session_id, "valid", request_id="a")
+    assert (await session.watch.expect("turn_result")).data["result"] == "recovered"
+    await session.watch.expect("done")
+    (queued,) = session.watch.events("user_message_queued")
+    (committed,) = session.watch.events("user_message_committed")
+    assert queued.data["origin_request_id"] == "a"
+    assert committed.data["origin_request_ids"] == ["a"]
+    session.watch.assert_never("error")
+    assert len(probe.requests_for(MODEL)) == 1
+    assert probe.context(MODEL, 0).texts("user") == ["valid"]
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_request_ids_deduplicate_running_and_queued_input(probe: Probe) -> None:
     probe.register(
         MODEL,
         Turn.of(text="first"),
@@ -668,84 +734,87 @@ async def test_request_ids_are_bounded_and_unique_per_loaded_session(
     )
     session = await probe.session(model=MODEL)
     sid = session.session_id
-    http = session.driver.http
-
-    async def send_http(request_id: str, content: str) -> dict:
-        return await http.request(
-            "POST",
-            "/api/session/send",
-            body={
-                "session_id": sid,
-                "request_id": request_id,
-                "content": content,
-            },
-        )
+    running_id = "running-" + "A" * 56
+    queued_id = "queued_01"
+    duplicate = "request_id already used in this session"
 
     async with _subscribe(probe, session) as sender:
         await sender.watch.expect("sync_session")
-        for bad_id in ("", "non/ascii", "带空格", "with space", "too_long_" * 8):
-            with pytest.raises(DriverHttpError) as failure:
-                await send_http(bad_id, "rejected")
-            assert failure.value.call.status == 400
-            await sender.driver.websocket.send_request(
-                sid, "rejected", request_id=bad_id
-            )
-            error = await sender.driver.timeline.wait_for(
-                lambda event: event.type == "error", within=5
-            )
-            assert error is not None
-            assert "request_id must be" in error.data["message"]
-            assert error.data["request_id"] != bad_id
-            sender.driver.timeline.set_cursor(error.index + 1)
 
         async def reject_duplicate(request_id: str) -> None:
             with pytest.raises(DriverHttpError) as failure:
-                await send_http(request_id, "duplicate HTTP input")
-            assert failure.value.call.status == 400
+                await _send_http(session, request_id, "duplicate HTTP input")
+            assert failure.value.status == 400
+            assert failure.value.call.response["detail"] == duplicate
             await sender.driver.websocket.send_request(
                 sid, "duplicate WS input", request_id=request_id
             )
-            event = await sender.watch.expect("error", where={"request_id": request_id})
-            assert event.data["message"] == "request_id already used in this session"
+            error = await sender.watch.expect("error", where={"request_id": request_id})
+            assert error.data["session_id"] == sid
+            assert error.data["status_code"] == 400
+            assert error.data["message"] == duplicate
 
-        preparing_id = "prepare_" + "A" * 56
-        assert (await send_http(preparing_id, "hold"))["request_id"] == preparing_id
-        await _wait_for_file(probe.env.root / "hook-entered")
-        await reject_duplicate(preparing_id)
-        queued_id = await session.driver.websocket.send_request(
-            sid, "next", request_id="queued-01"
-        )
-        await session.watch.expect(
-            "user_message_queued", where={"origin_request_id": queued_id}
-        )
-        await reject_duplicate(queued_id)
-        (probe.env.root / "hook-release").touch()
-        await session.watch.expect("turn_result", where={"result": "second"})
-        # Recent IDs survive a replacement of the session's running agent.
-        await http.request(
+        # The Provider can reach this gate only after the first input commits.
+        with probe.provider.hold_first_content(MODEL) as reached:
+            assert await _send_http(session, running_id, "begin") == {
+                "ok": True,
+                "request_id": running_id,
+            }
+            commit = await session.watch.expect("user_message_committed")
+            assert commit.data["origin_request_ids"] == [running_id]
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            await session.watch.expect("turn_started")
+            await reject_duplicate(running_id)
+            await session.driver.websocket.send_request(
+                sid, "next", request_id=queued_id
+            )
+            await session.watch.expect(
+                "user_message_queued", where={"origin_request_id": queued_id}
+            )
+            await reject_duplicate(queued_id)
+            assert len(probe.requests_for(MODEL)) == 1
+            assert session.watch.events("user_message_committed") == [commit]
+            session.watch.assert_never(["turn_result", "done"])
+
+        for reply in ("first", "second"):
+            assert (await session.watch.expect("turn_result")).data["result"] == reply
+            await session.watch.expect("done")
+
+        updated = await session.driver.http.request(
             "POST",
             "/api/session/update",
-            body={
-                "session_id": sid,
-                "agent": "default",
-                "model_id": MODEL,
-            },
+            body={"session_id": sid, "agent": "default", "model_id": MODEL},
         )
-        await reject_duplicate(preparing_id)
+        assert updated["ok"]
+        await reject_duplicate(running_id)
         await reject_duplicate(queued_id)
-        session.watch.assert_never("error")
         assert [e.data["request_id"] for e in session.watch.events("delivered")] == [
-            preparing_id,
+            running_id,
             queued_id,
         ]
         assert [
             e.data["origin_request_id"]
             for e in session.watch.events("user_message_queued")
-        ] == [preparing_id, queued_id]
-        assert probe.context(MODEL, 1).texts("user") == ["hooked: hold", "next"]
+        ] == [running_id, queued_id]
+        assert [
+            e.data["origin_request_ids"]
+            for e in session.watch.events("user_message_committed")
+        ] == [[running_id], [queued_id]]
+        session.watch.assert_never(["error", "user_messages_dropped"])
+
+    assert len(probe.requests_for(MODEL)) == 2
+    assert probe.context(MODEL, 0).texts("user") == ["begin"]
+    assert probe.context(MODEL, 1).texts("user") == ["begin", "next"]
 
     other = await probe.session(model=MODEL)
+    assert other.session_id != sid
     await other.driver.websocket.send_request(
-        other.session_id, "different session", request_id=preparing_id
+        other.session_id, "different session", request_id=running_id
     )
+    commit = await other.watch.expect("user_message_committed")
+    assert commit.data["origin_request_ids"] == [running_id]
     assert (await other.watch.expect("turn_result")).data["result"] == "other session"
+    await other.watch.expect("done")
+    other.watch.assert_never("error")
+    assert len(probe.requests_for(MODEL)) == 3
+    assert probe.context(MODEL, 2).texts("user") == ["different session"]

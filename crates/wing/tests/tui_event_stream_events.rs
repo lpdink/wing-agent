@@ -63,7 +63,7 @@ fn event_stream_forwards_mouse_paste_focus_resize_and_tick() {
             std::io::Error::last_os_error()
         );
         assert_eq!(
-            libc::ioctl(0, libc::TIOCSCTTY.into(), 0),
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0),
             0,
             "TIOCSCTTY on fd 0"
         );

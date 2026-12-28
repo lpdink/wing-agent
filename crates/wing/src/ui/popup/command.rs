@@ -140,7 +140,7 @@ static TUI_ONLY_COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
         CommandInfo {
             name: "yolo".into(),
             aliases: vec![],
-            description: "Toggle YOLO mode".into(),
+            description: "Skip Bash confirmation when YOLO is on".into(),
             params: "on|off".into(),
         },
         CommandInfo {
@@ -176,7 +176,7 @@ static TUI_ONLY_COMMANDS: LazyLock<Vec<CommandInfo>> = LazyLock::new(|| {
         CommandInfo {
             name: "reload".into(),
             aliases: vec![],
-            description: "Reload config, hooks, skills".into(),
+            description: "Reload config, commands, skills".into(),
             params: String::new(),
         },
         CommandInfo {

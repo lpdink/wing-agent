@@ -256,3 +256,43 @@ async fn small_events_are_unaffected() {
     }
     assert!(client.close_reason().is_none());
 }
+
+#[tokio::test]
+async fn invalid_snapshot_closes_with_a_safe_reason_and_a_fresh_connection_can_replay() {
+    let valid = include_str!("fixtures/wire_numbers.jsonl")
+        .lines()
+        .find(|line| {
+            line.contains("1e400")
+                && line.contains(r#""type":"sync_session""#)
+                && line.contains("read succeeded")
+        })
+        .unwrap();
+    let bad = valid
+        .replace("read.txt", "private-path")
+        .replace("idle", "private-status");
+    let url = serve_frames(vec![bad]).await;
+    let mut client = GatewayClient::connect(&url, None).await.unwrap();
+    assert!(recv(&mut client).await.is_none());
+    let Some(CloseReason::ReassemblyFailed { detail }) = client.close_reason() else {
+        panic!("snapshot failure must trigger the live-only recovery path");
+    };
+    assert!(detail.contains("sync_session is not a valid event"));
+    assert!(!detail.contains("private"));
+    assert!(!detail.contains("1e400"));
+    drop(client);
+
+    let url = serve_frames(vec![valid.into(), text_payload("after replay")]).await;
+    let mut client = GatewayClient::connect(&url, None).await.unwrap();
+    let Some(WingEvent::SyncSession(snapshot)) = recv(&mut client).await else {
+        panic!("missing snapshot")
+    };
+    assert_eq!(snapshot.messages.len(), 3);
+    assert_eq!(
+        snapshot.messages[1]["tool_calls"][0]["arguments"]["value"],
+        "[number: 1e400]"
+    );
+    assert!(
+        matches!(recv(&mut client).await,Some(WingEvent::Text{content,..}) if content=="after replay")
+    );
+    assert!(client.close_reason().is_none());
+}

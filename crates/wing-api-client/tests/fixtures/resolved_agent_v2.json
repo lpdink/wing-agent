@@ -8,11 +8,17 @@
   "thinking": true,
   "reasoning_effort": "medium",
   "yolo": false,
-  "tools": ["Read"],
+  "tools": [
+    "Read"
+  ],
   "context_window_tokens": 200000,
   "keep_recent_tokens": 30000,
-  "system_prompt": "Fixture system prompt",
-  "skills_info": "Fixture skills",
-  "skills": ["fixture-skill"],
-  "rules": ["/fixture/rules.md"]
+  "system_prompt": "Fixture system prompt\n\nrules.md\n\nPreserve the contract.\n\n# Agent Skills\nThe agent skills are a collection of folds of instructions, scripts, and resources that you can load dynamically to improve performance on specialized tasks. Each agent skill has a `SKILL.md` file in its folder that describes how to use the skill. Read its `SKILL.md` file if necessarily.\n## fixture-skill\nFixture skills\nMore detail in: \"./SKILL.md\" ",
+  "skills_info": "📚 Skills patterns:\n  - SKILL.md\n\n已加载的 Skills:\n  fixture-skill: Fixture skills\n\nRules patterns:\n  - rules.md\n已加载的 Rules 文件:\n  rules.md",
+  "skills": [
+    "fixture-skill"
+  ],
+  "rules": [
+    "rules.md"
+  ]
 }
