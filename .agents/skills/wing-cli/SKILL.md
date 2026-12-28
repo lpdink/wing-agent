@@ -16,9 +16,13 @@ tags: [cli, orchestration, reference, wake, headless]
 ## 派发与续跑
 
 - **stdio 判定只看顶层 `-p`**：有它就走 stdio，子命令被忽略（`wing -p "…" ps` 不会跑 ps）。而 `-p` 出现在 argv 任意位置都会启用**未知旗标过滤器**：不认识的外部旗标被静默丢掉（不报错也不生效）；已知子命令旗标写错位置则显式拒绝。子命令的旗标写在子命令之后。
-- **`-r` 忽略全部创建期旗标**（`--tools` / `-m` / `--agent` / `--effort` / …），沿用原会话；换模板用 `wing update <sid> --agent`。
+- `wing run -r` 忽略创建期旗标（`--tools` / `-m` / `--agent` / `--effort` 等），沿用原会话的 YOLO。换模板用 `wing update <sid> --agent`。stdio 的 `wing -p … -r` 可覆盖模型、effort 与工具集。
 - `wing resume` 只是把逐出会话读回内存；带 prompt 续跑是 `wing run -r`。
-- `wing run` 创建的会话一律 yolo（危险命令不询问）——工具集与工作区边界在 prompt 里写清。
+- `wing run` 和 `wing -p` **新建会话强制 YOLO**，内置 Bash 直接执行。派发前限制工具集并核对工作区。未启用 YOLO 的会话每次非空 Bash 都要批准，旧 `safe_command_patterns` 和 `hooks` 已失效。
+
+## 网关启动
+
+`wing status` 和 `wing stop` 不自启。`wing start` 与自动启动先复用健康服务，升级后用 `wing status` 核对运行中版本。冷启动和重启的启动阶段按 `WING_GATEWAY_CMD`、`$WING_HOME/bin/wing-gateway`、`$WING_HOME/venv/bin/wing-gateway`、`PATH` 查找。显式指定单一可执行路径，无效即报错。测试用本树产物及隔离端口，参见[网关说明](../../../gateway/README.md)。
 
 ## 父子会话与通知
 

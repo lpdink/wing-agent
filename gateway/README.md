@@ -1,329 +1,145 @@
-# Go Gateway 隔离试用与回切
+# Wing Gateway
 
-Go Gateway 是单机实验候选。默认安装和启动仍使用 Python，`make gateway` 仍运行 Python 网关。试用时显式指定 Go 可执行文件，继续使用现有 `wing` 客户端。下面在 Linux 本机的回环地址上，用假 Provider 和合成会话演练 Python → Go → Python。试用目录应放在本地文件系统上，与日常网关、配置、工作区和数据隔离。
+`wing-gateway` 用 Go 实现 Agent 运行时、存储、HTTP 和 WebSocket 服务。`wing` 是配套的 Rust 客户端。用户安装见[快速入门](../README.md#quick-start)，从 0.10.0 升级请先读[停机与冷备](../docs/upgrade.md)。以下命令从仓库根目录执行。
 
-已有 `wing` 客户端也可以[直接管理 Go 网关](#用-wing-管理网关)。
+## 原生构建与启动
 
-## 准备隔离环境
+准备 Git、Make、Rust stable 和 [go.mod](go.mod) 指定的 Go 工具链。编译、安装和运行两个命令都不需要 Python 或 uv。
 
-从仓库根目录在一个专用 Bash shell 中依次执行。需要 Go 1.27 或更新版本、`make`、`uv`、Python 3.12 或更新版本、`curl`、`gzip`、`flock` 和当前版本的 `wing` 客户端。
-
-```bash
-set -euo pipefail
-umask 077
-wing_bin=$(command -v wing)
-trial=$(mktemp -d "${TMPDIR:-/tmp}/wing-go.XXXXXXXX")
-wing_home="$trial/wing"
-sessions="$trial/sessions"
-mkdir -p "$trial/home" "$trial/tmp" "$trial/workspace" "$wing_home/core" "$sessions"
-
-make build-go GO_OUT="$trial/bin"
-go_gateway="$trial/bin/wing-gateway"
-UV_PROJECT_ENVIRONMENT="$trial/venv" uv sync --locked --no-install-project --no-install-package wing-cli
-py_gateway="$trial/venv/bin/wing-gateway"
-python="$trial/venv/bin/python"
-
-# 只传入试用环境。客户端在网关未就绪时会因找不到指定的启动程序而停止。
-trial_env=(env -i "PATH=$PATH" "HOME=$trial/home" "WING_HOME=$wing_home"
-  "WING_SESSIONS_PATH=$sessions" "TMPDIR=$trial/tmp" "NO_PROXY=127.0.0.1,localhost"
-  "WING_GATEWAY_CMD=$trial/disable-autostart" PYTHONDONTWRITEBYTECODE=1)
+```sh
+make build                     # target/debug/wing 和 target/go/wing-gateway
+make run RUN_ARGS=--help       # 不带 RUN_ARGS 时打开 TUI
+make gateway GATEWAY_ARGS=--help
+make install PREFIX="$HOME/.local"
 ```
 
-`env -i` 清除继承的编排身份（例如 `WING_SESSION_ID`、`WING_WORKSPACE`、`WING_MODEL_NAME`）、凭据和代理设置。这里的 `WING_GATEWAY_CMD` 专用于阻止客户端意外自启。在允许自启的隔离环境中，该变量可指向 Go 的绝对可执行路径，供原有 `wing start` 在端点空闲时选用。已在监听的网关会被复用，因此更改该变量后仍须先完成停机交接。
+`make build-probe-wing` 和 `make build-go` 可单独构建。后者使用 `CGO_ENABLED=0`、`-mod=readonly`、`-trimpath`，可用 `GO_OUT` 改输出目录。`make install` 用 Cargo 安装 CLI，把网关放到同一个 `PREFIX/bin`，请将该目录加入 `PATH`。未给 `PREFIX` 时依次取 `CARGO_INSTALL_ROOT`、`CARGO_HOME`、`$HOME/.cargo`。
 
-## 启动假 Provider 和自检
+- `make gateway` 直接前台运行本树的 Go 程序。`make run` 在未设置 `WING_GATEWAY_CMD` 时把它设为本树网关路径。CLI 先探活，健康服务会被复用，包括安装前启动的旧版本。仅换二进制、环境变量或数据目录都不能隔离一个仍在监听的端点。
+- 本机验证优先使用下文的 Probe。手动演练请用临时 `HOME`、`WING_HOME`、独立会话根、回环端口和假 Provider，清除继承的 `WING_SESSION_ID`、`WING_WORKSPACE`、`WING_MODEL_NAME` 和凭据，关闭 Fleet。确认配置里的地址确实隔离后再启动客户端。可用独立网络命名空间避免误连。
 
-下面复用仓库的假 Provider。它只监听 `127.0.0.1`，使用本机分配的端口，按顺序返回三段固定文本。生成的 `$WING_HOME/core/config.yaml` 使用另一个回环端口，关闭 Fleet 和 Hook，默认模板的工具集为空。到回切结束前保留假 Provider 进程，以便配置中的地址在各阶段一致。
+## 用 wing 管理网关
 
-```bash
-cat > "$trial/provider.py" <<'PY'
-import asyncio
-import os
-import signal
-from pathlib import Path
+`wing` 读取 `$WING_HOME/core/config.yaml` 的 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动网关。`WING_HOME` 默认 `~/.wing`。文件缺失或解析失败时 CLI 回落到 `127.0.0.1:32523`。`wing start` 和 `wing restart` 的 `--host`、`--port` 只影响本次命令，后续 `status`、`stop` 和自启仍读文件。`status` 和 `stop` 不自启。
 
-from wing_probe.env import render_config_yaml, reserve_port
-from wing_probe.provider.script import Script, Turn
-from wing_probe.provider.server import FakeProvider
+冷启动、自动启动和重启的启动阶段共用同一查找顺序。
 
+1. `WING_GATEWAY_CMD` 若已设置，必须是单个可执行文件路径。建议用绝对路径，带空格时整体引用，不附加参数。无效或空值直接报错。
+2. `$WING_HOME/bin/wing-gateway`
+3. `$WING_HOME/venv/bin/wing-gateway`
+4. `PATH` 中第一个可执行的 `wing-gateway`
 
-async def main():
-    provider = FakeProvider()
-    provider.register("trial", Script(*[
-        Turn.of(text=text, chunk=3)
-        for text in ("Python 基线 OK", "Go 试用 OK", "Python 回切 OK")
-    ]))
-    stop = asyncio.Event()
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
-    async with provider:
-        port = reserve_port()
-        config = Path(os.environ["WING_HOME"]) / "core" / "config.yaml"
-        config.write_text(render_config_yaml(
-            provider_base_url=provider.base_url, gateway_port=port,
-            model="trial", tools=(),
-        ) + "fleet:\n  enabled: false\nmemory:\n  index_history: true\n", encoding="utf-8")
-        print(port, flush=True)
-        await stop.wait()
+旧 venv 可能抢在新 `PATH` 前面。可更新该环境，或在启动环境中持久设置 `WING_GATEWAY_CMD`。例如 `WING_GATEWAY_CMD="$PWD/target/go/wing-gateway" wing start` 只对这一次启动有效。`wing --version` 看客户端，`wing status` 的 Version 和 Commit 来自 `/api/health`。双方提交都可用但不同时，CLI 向 stderr 提醒，退出仍成功。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位，缺版本或提交时可能看到 `dev` 或 `unknown`。Linux 同一 PID 命名空间内可用 `readlink /proc/<PID>/exe` 核实实际程序。
 
+`wing restart --json` 在同一端点先停后启。检查退出码及 `ok`、`host`、`port`、`stop`，原服务仍可达时返回失败和 `shutdown_initiated`，不启动替代进程。启动阶段总等待预算 5 秒，含探活、端口检查、锁冲突退避和就绪检查。只有子进程已退出且状态为 75 才重试，最多再试 6 次。到期进程仍存活但未就绪时显式启动会向 stderr 提醒，自启命令会报错。查看 `$WING_HOME/core/logs/gateway.log` 并用 `wing status` 复查。
 
-asyncio.run(main())
-PY
+### 数据交接
 
-cleanup() {
-  local pid
-  for pid in "${gateway_pid:-}" "${provider_pid:-}"; do
-    if [[ -n "$pid" ]]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      wait "$pid" || true
-    fi
-  done
-}
-trap cleanup EXIT
-"${trial_env[@]}" "$python" "$trial/provider.py" > "$trial/port" &
-provider_pid=$!
-for ((attempt = 0; attempt < 50; attempt++)); do
-  [[ ! -s "$trial/port" ]] || break
-  kill -0 "$provider_pid"
-  sleep 0.1
-done
-read -r port < "$trial/port"
-base="http://127.0.0.1:$port"
+停止派发，等回合结束，关闭会自启的客户端，再用旧环境 `wing stop`。端口关闭时旧进程可能仍在收尾。确认进程退出、文件锁释放后才可复制或接管，切勿删除锁文件抢占。网关总是锁 `$WING_HOME/core/gateway.lock`，使用外置 `WING_SESSIONS_PATH` 时还锁其下的 `.gateway.lock`。共用锁被占用会退出 75。若另一套 `WING_HOME` 把前者的默认 `core/sessions` 作为外置目录，两者可能没有共同锁，即便端口不同也须保证单写者。
 
-wing_trial() { (cd "$trial/workspace" && "${trial_env[@]}" "$wing_bin" "$@"); }
+冷备要覆盖同一时点的整个数据根、外置会话和链接目标，保留隐藏文件、权限、配置备份、SQLite 库和旁文件、媒体、附件及 `.archive`。新网关可读取 0.10.0 的 YAML、JSON/JSONL、压缩历史、用量、记忆和唤醒记录。索引可能重建，约五分钟的缓存命中可能短暂变化。不要用旧程序直接打开升级后写过的数据来降级。回退时停写、另存现状、整套恢复原路径和旧版本，冷备后的新增写入不会自动合并。
 
-start_gateway() {
-  (cd "$trial/workspace" && exec "${trial_env[@]}" "$1" --host 127.0.0.1 --port "$port") \
-    > "$trial/$2.log" 2>&1 &
-  gateway_pid=$!
-  curl --noproxy '*' -fsS --retry 15 --retry-connrefused --retry-delay 1 \
-    --max-time 3 "$base/api/health"
-  curl --noproxy '*' -fsS "$base/api/settings/get" > "$trial/settings.json"
-  "$python" - "$trial/settings.json" "$wing_home/core/config.yaml" <<'PY'
-import json
-import sys
-from pathlib import Path
+[存量数据回归](internal/app/upgrade_v010_test.go) 使用[合成样本](internal/app/testdata/v010/README.md)，覆盖读写、重启、归档、锁冲突、打断和冷备恢复。可用 `go -C gateway test -count=1 ./internal/app -run '^TestUpgradeV010'` 复跑，无需旧服务。
 
-settings = json.loads(Path(sys.argv[1]).read_text())
-if settings["config_path"] != sys.argv[2] or settings["setup_mode"] or settings["problems"]:
-    sys.exit("试用端口未连到预期配置，或网关配置存在问题")
-PY
-  kill -0 "$gateway_pid"
-  printf '\n网关 PID %s，日志 %s\n' "$gateway_pid" "$trial/$2.log"
-}
+### 设置和授权
 
-stop_gateway() {
-  kill -TERM "$gateway_pid"
-  local status=0
-  wait "$gateway_pid" || status=$?
-  gateway_pid=
-  [[ "$status" == 0 || "$status" == 143 ]]
-  flock -n "$wing_home/core/gateway.lock" flock -n "$sessions/.gateway.lock" true
-}
-```
+配置声明见 [declarations.json](internal/settings/declarations.json)。保留未知键、密钥遮蔽和模型 ID 引用。修改后在 TUI 执行 `/reload`，按结果区分热生效、下次会话和需重启的设置。`hooks` 与 `safe_command_patterns` 作为旧 YAML 额外键保留，非空时在启动日志、重载和保存回执中提示失效。涉及 `extra_body` 的高精度数字时，直接编辑 `core/config.yaml` 再运行 `wing reload`，避免中间客户端对数字舍入。不要把警告里的键名当成可编辑项。网关不导入 Hook，不执行输入改写、脱敏、工具参数或结果过滤。依赖这些行为的流程须先在外部脚本或 [SDK](../libs/wing-sdk/README.md) 客户端实现相应检查。
 
-每次启动应看到健康回执，并通过配置路径与运行模式的自检。预选端口在真正监听前有被占用的窗口。遇到身份不符、端口占用或配置错误，先查看该次启动日志，再用新的试用目录重做。客户端和网关使用同一份配置里的端口，避免客户端回到日常网关。
-
-## 停写冷备和回切
-
-每次换后端前，先停止提交新请求，让已接收的回合结束，关闭连接到该试用端口的客户端并暂停其他写入来源。然后调用 `stop_gateway` 正常停机。它发送 `SIGTERM`，等待原进程退出，并检查本演练的两把锁都已释放。锁文件会留在磁盘上，即使端口已关闭，原进程也可能仍在收尾。若停机报错、被强杀或锁仍被持有，先排查日志和写入进程，再决定从哪份已确认的冷备启动。
-
-两个网关使用同一个 `WING_HOME` 时，共用 `$WING_HOME/core/gateway.lock`。双方都把同一个会话目录作为外置根时，共用该目录下的 `.gateway.lock`。在这两种布局中，启动时遇到对方持有的共同锁会退出 `75`。
-
-如果一个网关使用自己的默认会话目录 `$WING_HOME/core/sessions`，另一个网关使用不同的 `WING_HOME`，却把 `WING_SESSIONS_PATH` 指到前者的默认目录，两边会持有不同的锁。在不同端口监听的两个网关可能同时写入同一份会话数据。遇到这种布局，先停写并核对原网关进程确已退出，再复制数据或启动接任网关。环境变量只指定数据目录，数据复制须在停写后手动完成。整个过程保持单写者，并且只在合成数据副本上演练回切。
-
-1. **建立 Python 基线。** 在合成工作区创建一轮会话和一条显式记忆。假 Provider 应返回 `Python 基线 OK`。等历史索引收录会话后，归档会话并停机。
-
-   ```bash
-   sid=go-trial
-   start_gateway "$py_gateway" python-before
-   wing_trial -p '合成基线' --session-id "$sid"
-   curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
-     --data '{"summary":"合成冷备记忆","content":"来自 Python 基线。"}' "$base/api/memory"
-   for ((attempt = 0; attempt < 20; attempt++)); do
-     wing_trial memory list --source trace --session-id "$sid" --json > "$trial/trace.json"
-     if "$python" -c 'import json, sys; sys.exit(not json.load(sys.stdin)["items"])' < "$trial/trace.json"; then
-       break
-     fi
-     sleep 1
-   done
-   [[ "$attempt" -lt 20 ]]
-   wing_trial archive "$sid"
-   stop_gateway
-   ```
-
-2. **保存试用前原件。** 在停写后把合成归档历史压成 gzip，模拟冷存储。随后全量复制两个数据根，保留隐藏文件、相对符号链接和权限。若另有外置文件或链接，其目标也须是已停写、纳入备份的合成数据。保留 `$WING_HOME` 整体，包括配置及备份、`core/wing.db`、`core/memory/` 中的数据库、FTS 索引和历史索引游标。复制存在的 SQLite `-wal` 和 `-shm`，与各自主库一起保存。会话根须包含历史、元数据、附件、媒体、归档索引及压缩历史。停机后 WAL 和 SHM 可能已消失。把这份原件留在 `pre-go`，后续网关只打开外面的工作副本。
-
-   ```bash
-   history="$sessions/.archive/$sid/history.jsonl"
-   if [[ -f "$history" && ! -f "$history.gz" ]]; then gzip -n -- "$history"; fi
-   gzip -t -- "$history.gz"
-   mkdir "$trial/pre-go"
-   cp -a -- "$wing_home" "$sessions" "$trial/pre-go/"
-   diff -qr --no-dereference "$wing_home" "$trial/pre-go/wing"
-   diff -qr --no-dereference "$sessions" "$trial/pre-go/sessions"
-   ```
-
-3. **显式试用 Go。** 从相同工作目录打开工作副本，核对归档列表和显式记忆，恢复 gzip 归档并追加一轮。应看到 `Go 试用 OK`。再新增一条合成记忆，然后停写并等待 Go 退出。
-
-   ```bash
-   start_gateway "$go_gateway" go
-   wing_trial archive --list --json
-   wing_trial memory list --source explicit --json
-   wing_trial archive --restore "$sid"
-   wing_trial -p '合成 Go 写入' -r "$sid"
-   curl --noproxy '*' -fsS -H 'Content-Type: application/json' \
-     --data '{"summary":"Go 合成记忆","content":"来自 Go 试用。"}' "$base/api/memory"
-   stop_gateway
-   ```
-
-4. **选择 Python 回切路径。** 两条路径可以依次演练。要尝试保留 Go 期间的写入，先为停写后的工作副本再做一份冷备，再用同一套 Python 网关打开当前工作副本。核对历史包含两端的回合，记忆列表包含两条显式记忆，历史索引能读出原会话的轨迹。追加一轮后应收到 `Python 回切 OK`。发现库打不开、历史或归档缺失、索引异常时，先停机并保留现场，再使用试用前原件。
-
-   ```bash
-   mkdir "$trial/post-go"
-   cp -a -- "$wing_home" "$sessions" "$trial/post-go/"
-   start_gateway "$py_gateway" python-after
-   wing_trial tail "$sid" --json
-   wing_trial memory list --source explicit --json
-   wing_trial memory list --source trace --session-id "$sid" --json
-   wing_trial -p '合成 Python 回切写入' -r "$sid"
-   stop_gateway
-   ```
-
-   要回到试用前状态，确保网关已退出，把当前两个数据根整体移走，再从 `pre-go` 复制到原绝对路径。启动 Python 后，此会话应仍在归档列表中，显式记忆只有 Python 基线创建的一条。复制或移动失败时，先核对两个数据根均来自同一份快照，再启动网关。
-
-   ```bash
-   mkdir "$trial/after-trial"
-   mv -- "$wing_home" "$sessions" "$trial/after-trial/"
-   cp -a -- "$trial/pre-go/wing" "$trial/pre-go/sessions" "$trial/"
-   start_gateway "$py_gateway" python-restored
-   wing_trial archive --list --json
-   wing_trial memory list --source explicit --json
-   stop_gateway
-   ```
-
-   从 `pre-go` 恢复只带回冷备时已有的数据。此后产生的历史、配置改动、记忆、用量和归档变化留在移走的副本中。网关不会自动合并两个目录里的改动。直接用 Python 打开 Go 写过的副本时，按实际历史、归档、记忆及索引结果判断该副本是否可继续使用。
-
-## 用 `wing` 管理网关
-
-在上面的演练中，`wing_trial` 禁用了自启。完成停写、冷备和回切，确认原进程退出且两把锁已释放后，可在同一试用目录验证 CLI 接管。下面的 Linux 示例需要 `unshare`、`ip` 和非特权用户命名空间支持。整个代码块一次执行，若隔离失败就停止。它只在新网络命名空间中启用回环，端口交接期间不会复用宿主上的其他网关。假 Provider 在外层，这一步只查状态和会话列表，不提交新回合。
-
-```bash
-"${trial_env[@]}" unshare --map-current-user --keep-caps --net --pid --mount-proc \
-  --fork --kill-child bash -euo pipefail -s -- \
-  "$wing_bin" "$go_gateway" "$py_gateway" "$python" "$port" "$trial" <<'CLI'
-ip link set lo up
-cd "$6/workspace"
-config="$WING_HOME/core/config.yaml"
-"$4" - "$config" "$5" <<'PY'
-import sys
-from pathlib import Path
-import yaml
-
-gateway = yaml.safe_load(Path(sys.argv[1]).read_text())["gateway"]
-port = int(sys.argv[2])
-if not 0 < port < 65536 or port == 32523 or (gateway["host"], gateway["port"]) != ("127.0.0.1", port):
-    sys.exit("配置与试用端口不符")
-PY
-cp -- "$config" "$6/cli-config.yaml"
-wing_bin=$1
-go_gateway=$2
-py_gateway=$3
-trial=$6
-wing_auto() {
-  cmp -s "$config" "$trial/cli-config.yaml" || return 1
-  WING_GATEWAY_CMD="$1" "$wing_bin" "${@:2}"
-}
-wait_for_locks() {
-  flock -w 10 "$WING_HOME/core/gateway.lock" flock -w 10 "$WING_SESSIONS_PATH/.gateway.lock" true
-}
-trap 'wing_auto "$go_gateway" stop >/dev/null || true; wait_for_locks' EXIT
-wing_auto "$go_gateway" start
-wing_auto "$go_gateway" status
-wing_auto "$go_gateway" restart --json
-wing_auto "$go_gateway" stop
-wing_auto "$go_gateway" stop
-# 端点空闲时，ps 会自行启动所选网关。启动提示写到 stderr。
-wing_auto "$go_gateway" ps --all --json
-wing_auto "$go_gateway" stop
-wait_for_locks
-wing_auto "$py_gateway" start
-wing_auto "$py_gateway" status
-wing_auto "$py_gateway" stop
-wait_for_locks
-trap - EXIT
-CLI
-```
-
-发生错误时，退出钩子先尝试正常停机。隔离 shell 退出时，内核会清理该 PID 命名空间内的剩余进程。若演练被中断，先核实锁已释放并检查日志，再决定是否继续使用工作副本。
-
-`wing` 从 `$WING_HOME/core/config.yaml` 读取 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动同名 `wing-gateway`。请先核对配置可读且端口正确，缺失或解析失败时 CLI 会使用默认端点。`start` 和 `restart` 的 `--host`、`--port` 只影响本次命令，`status`、`stop` 和后续自启仍读文件。
-
-`wing restart --json` 在同一端点先停后启。JSON 回执含 `ok`、`host`、`port` 和 `stop` 四个字段。检查退出码和回执，核对 stderr 中的新 PID，再单独运行 `wing status` 确认网关就绪。`stop` 按端点不可达判断停机，旧进程可能仍在收尾。换后端前仍须按上文确认原进程退出并完成冷备。
-
-`wing start`、`restart` 的启动阶段和命令自启共用同一套 5 秒等待预算，涵盖首次探活、端口检查、锁冲突退避和后续就绪检查。只有子进程已退出且退出码为 75 时才重试，最多重试 6 次（含首次共 7 次），每次都沿用原截止时间。`restart` 的停机阶段单独计时。若到期时新进程仍存活但未就绪，显式启动会在 stderr 提醒，自启命令会报错退出。进程可能继续启动，可查看 `$WING_HOME/core/logs/gateway.log` 并用 `wing status` 复查。
-
-在已隔离好 `HOME`、`WING_HOME` 和 `WING_SESSIONS_PATH` 的普通 shell 中，按以下方式选择下一次启动的程序。端点上已有健康网关时，`start` 和自动启动命令会复用它。`status` 和 `stop` 不自启。
-
-- **临时切换**用 `WING_GATEWAY_CMD="$go_gateway" wing start`。单次赋值不影响下一条命令，重启或自启时需要再次指定。该变量接受可执行文件路径，建议用绝对路径，不能附带参数。指定无效路径会报错。
-- **持久选择**可在专用试用环境的启动脚本里 `export WING_GATEWAY_CMD=/绝对路径/wing-gateway`，指向保留在固定位置的 Go 二进制。未设置时先查 `$WING_HOME/venv/bin/wing-gateway`，再按 `PATH` 顺序查找同名可执行文件。因此只要没有前两项覆盖，`PATH` 中原有位置的同名链接指向 Go 就能生效。无需替换默认安装。
-- **回切 Python** 时，完成停写和备份后，从启动脚本移除覆盖并 `unset WING_GATEWAY_CMD`，确认 venv 或 `PATH` 中首先命中的程序已恢复为 Python。若同名链接仍指向 Go，可显式 `export WING_GATEWAY_CMD="$py_gateway"` 后再 `wing start`。新旧进程务必使用预期的数据根。
-
-`wing --version` 显示客户端构建。`wing status` 的 `Version` 和 `Commit` 来自运行中网关的 `/api/health`。`wing start` 复用已有网关时也原样显示该版本字符串，保留网关提供的 `v` 前缀。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位；直接 `go build` 可从 VCS 元数据取前 7 位，缺版本时显示 `dev`。双方提交都可用且不同时，`status` 在 stderr 提醒构建差异，退出仍成功。缺失提交显示 `unknown`。版本字符串不能单独证明后端类型。在 Linux 的同一 PID 命名空间内，可用 `readlink /proc/<新PID>/exe` 检查实际程序。
-
-演练完成后停止假 Provider。日志、工作副本和冷备都留在 `$trial`，供核对。
-
-```bash
-kill -TERM "$provider_pid"
-wait "$provider_pid"
-provider_pid=
-printf '%s\n' "$trial"
-```
-
-## Python 用户 Hook 例外
-
-Go 识别 `hooks` 配置并对匹配的 Python 文件给出诊断，但不会导入 `.py` 模块或执行处理器。运行时重载也不会激活这些注册。受影响的行为包括：
-
-- `before_session_start` 在 Python 新建或 fork 会话时可修改会话元数据和追加系统提示词，并产生初始化副作用。依赖这些修改的首条消息或新会话在 Go 上缺少相应注入。
-- `before_user_message` 可改写用户输入，异步处理器也可在输入落盘前等待。依赖处理器做输入脱敏、补充上下文或等待信号的流程会失去这些行为。
-- `before_tool_call` 可改写工具参数，`after_tool_call` 可改写回灌给模型的工具结果文本。依赖 Hook 约束参数或脱敏输出的工作流应继续使用 Python。
-- 任何依赖 Python 模块导入副作用的流程，例如装载用户扩展、设置测试门闩或注入文件操作故障，都需要 Python 执行。
-
-这套自检只覆盖合成环境里的启动、回合、停机和回切。长期稳定性、容量和用户数据的双向可写兼容性需要独立验收。试用期间保留 Python 原件与对应版本。
+内置 Bash 在有效 YOLO 下直接执行，否则每个非空命令（含纯空白）逐次确认，不按 shell 子句或正则免问。拒绝、取消或无回答都不执行。`y` 只批准本次，`yolo` 同时开启会话内免问。默认 `yolo: false`，`agents[].yolo` 为 null 时继承。`wing run` 与 `wing -p` 新建时强制开启，`wing run -r` 保留原会话策略，`wing resume` 只加载会话。远程工具的权限由宿主控制。
 
 ## 工程验证
 
-从仓库根目录按 [开发环境](../AGENTS.md#开发) 准备工具和本树 `.venv`。`develop-v2` 的 CI 接入 `Python Check`、`Rust Check`、`Probe Check`、`Go Check` 和 `Go Probe Check`，PR 另跑 `Check PR title`。
+按 [AGENTS.md](../AGENTS.md#开发) 准备工具。保留完整检出和测试符号链接，Go 测试会读 Rust 仓内样本。Python 只用于独立 SDK、Probe 和工程工具，锁与虚拟环境在 `libs/wing-probe/`，无需根环境。
 
-`Go Check` 准备依赖后，通过 `make check-go` 执行 gofmt、`go -C gateway mod tidy -diff`（检查 `go.mod` 和 `go.sum` 漂移）、`go mod verify`、vet 和 staticcheck，再跑带覆盖率的单测和 race。单项复跑用 `make check-go`、`make test-go`、`make test-go-race`，单测可传 `GO_TEST_PACKAGES` 和 `GO_TEST_ARGS` 定位。
-
-### Linux Go 增量覆盖率
-
-PR 以目标分支与检出提交的 merge-base 为基准，按新增侧可执行行合计，门槛为 90%。Linux 构建纳入的 Go 生产文件中，改动行的源代码与 Go profile 中正语句数的区块相交才计入分母，同一行的相关区块须全部命中才算覆盖。`_test.go`、Linux 构建之外的文件、空白、独立注释、仅含花括号的行和无插桩的初始化表达式不计入。纯删除和仅改名不产生新增行。有效 profile 下没有可执行改动行时通过，百分比留空。缺失、无效、无法映射的 profile 或改动文件缺失应有区块均判失败。
-
-在 Linux 上提交改动后，保持检出版本、Go 工具链、架构、CGO 和构建标记一致，再用全量包复跑。`PATCH_BASE` 默认 `origin/develop-v2`。`develop-v2` PR 的 CI 对事件合并提交运行门禁，`PATCH_BASE` 固定为事件的目标提交 SHA。
-
-```bash
-make test-go-cov GO_TEST_ARGS=-count=1
-make patch-cov-go
+```sh
+uv sync --project libs/wing-probe --locked
+make check
+make test
 ```
 
-默认报告为 `target/go/coverage-go.out` 和 `target/go/patch-go.json`，可给两条命令传同一个 `GO_OUT`。CI 分别归档为 `go-coverage` 和 `go-patch`。`develop-v2` PR 的主覆盖率评论包含 Go 单测总量的 merge-base 对比、Go 增量门禁与 Rust 覆盖率。
+| 单独复跑 | 范围 |
+| --- | --- |
+| `make check-python` / `make test-python` | Ruff、ty、Vulture、注释预算及脚本自测 / SDK 与 `scripts/tests/` 工程测试（含文档） |
+| `make check-rust` / `make test-rust` | rustfmt、Clippy 全目标 / 测试池及 doctests |
+| `make check-go` | gofmt、`go mod tidy -diff`、模块校验、vet、staticcheck |
+| `make test-go` / `make test-go-race` | 单测与 race，可用 `GO_TEST_PACKAGES`、`GO_TEST_ARGS` 定位 |
+| `make test-wing-review` | Node.js 工作流回归，另行运行 |
 
-单测总量的基线是 PR head 与事件目标提交的 merge-base。`gateway/` 无变化时复用本轮总量。仅 `gateway/README.md` 变化且模块根包没有 `go:embed` 指令时也可复用。其他网关改动均运行基线单测，包括测试、模块依赖、嵌入资源和测试数据。基线不可用时仍显示本轮有效数字。
+公开协议新增字段或首次发出非 null 值须核对各端解码，按 [OpenAPI 与真实协议样本](internal/httpapi/OPENAPI.md) 更新、验证。改网关行为时补真实 HTTP/WS 场景。
 
-### 两后端 probe
+### Probe
 
-- 两个门禁都使用本树 `target/debug/wing`，以 `WING_GATEWAY_BIN` 指定网关。`make test-probe` 固定用本树 `.venv/bin/wing-gateway` 跑完整 Python 套件，包含 Python 专属场景。
-- `make test-probe-go GO_PROBE_STRICT=1` 构建并选用 Go 网关（默认 `target/go/wing-gateway`），先跑 runner 自检，再跑全部适用节点。按 [`go-probe-python-nodes.txt`](../scripts/ci/go-probe-python-nodes.txt) 精确排除依赖 Python Hook 或运行时的节点。新增例外须说明绑定原因和替代覆盖。
-- CI 保持 `GO_PROBE_STRICT=1` 并跑完整 Go 分区。严格模式要求每个预期节点执行且通过一次，跳过数必须为零。任何跳过都使门禁失败，禁止靠跳过场景放行。用执行报告定位失败、跳过、缺失、重复或多跑的节点。直接运行时报告默认在 `target/go/probe-go-execution.json`，CI 以 `go-probe-execution` 归档。仅在本地筛选或收集时可用 `GO_PROBE_STRICT=0`，筛选参数用 `GO_PROBE_ARGS`。`make test-probe-go-full` 含 Python 专属节点，供诊断。
+```sh
+make test-probe GO_PROBE_STRICT=1
+# 仅限本地定向排查，参数相对 libs/wing-probe
+make test-probe GO_PROBE_STRICT=0 GO_PROBE_ARGS='-q scenarios/test_http_gzip.py'
+make test-probe-cov
+```
 
-### 报告与发布
+严格 Probe 要用非 root 的 POSIX 用户运行。`test-probe` 构建本树 CLI 和网关，执行 [runner](../scripts/ci/go_probe.py) 自检，用假 Provider、隔离数据目录和真实子进程跑完整集合。默认严格核对每个预期节点恰好通过一次，并核实场景启动指定网关的记录。跳过、缺失、重复或额外节点均失败。可用 `PROBE_WORKERS` 调节并发。`make test` 和 CI 强制严格模式。直接运行报告在 `target/go/probe-go-execution.json`，CI 归档 `go-probe-execution`。组合 `make test` 的报告在本轮日志目录的 `go/` 下。
 
-- `Perf Gateway` 使用 Python 网关，归档 `perf-gateway` 含 `perf-gateway.json`、`perf-gateway.md` 和原始数据。
-- `Probe Coverage` 按 PR 目标分流。`develop` 在原有路径范围内跑 Python probe。本地 `make test-probe-cov` 写 `coverage-probe.json`，`make test-probe-cov-html` 另写 `target/coverage-probe/`。`develop-v2` 的非 draft PR 用实际 Go 网关跑严格 probe，基线取事件 `base.sha` 与 `head.sha` 的 merge-base。同一提交复用一次采集。两侧分别跑各自的场景集，并验证进程覆盖率完整落盘。Go 采集工具单独检出 `github.workflow_sha`。在 PR 事件下，工作流版本可能包含该 PR 对采集脚本的修改。
-- Go 集成覆盖率按已插桩的可执行代码行汇总。报告列出总量与差值、改动行命中和逐行新增未覆盖、覆盖掉落及新增覆盖，改名与移动行号按 Git diff 对齐。改动的未测文件另外点名。`probe-coverage-ab` 归档包含比较 JSON 和两侧 profile、严格执行报告及采集日志。Fork PR 的报告在 `probe-coverage-comment` 归档和运行摘要中查看，依赖安装使用本轮 runner 的本地缓存。同仓评论发布前核对 PR 当前目标分支、head 和状态。集成报告独立于单测门禁。
-- Go 单测与集成报告保留总量差值，变化小于 0.2 个百分点时提示可能存在测量噪声。集成报告对 1 至 15 行的逐行变化也提示可能存在时序噪声。提示不改变统计、行号或门禁。
-- PR 只有在 `gateway/` 下的 Go 生产文件有变动时才跑基准冒烟（排除 `_test.go`）。`Go Check` 执行 `go -C gateway test -mod=readonly -run '^$' -bench . -benchmem -benchtime=1x -count=1 ./...`。命令成功时允许零样本，执行失败会使检查失败。冒烟无性能阈值。运行后将 `target/go/bench-go.txt` 和 `target/go/bench-go-meta.txt` 归档为 `go-benchmark-<检出提交 SHA>`，保留 30 天，失败时也尝试上传。
-- 本地完整基准用 `make bench-go`（需要 `shasum`），无样本时命令失败。`GO_TEST_PACKAGES`、`GO_BENCH`、`GO_BENCH_COUNT` 默认分别为 `./...`、`.`、`5`。含子基准锚点的正则用单引号括起，例如 `make bench-go GO_BENCH='^BenchmarkExample$/^Small$'`，将示例名称换成实际名称。前后对比使用同一机器、工具链、包、筛选、重复次数和并发设置，为两侧分别指定绝对 `GO_OUT`，保留 `bench-go.txt` 和 `bench-go-meta.txt`（默认目录为 `target/go/`）。
-- 默认分支仍需同步 [`wing-review.yml`](../.github/workflows/wing-review.yml) 的 `pull_request_target` 筛选，使自动审查覆盖 `develop-v2`。
-- `develop-v2` 仅供维护验证。禁止给该分支的提交打 `v*` 发布标签，也禁止选该分支手动运行发布。现有 [发布工作流](../.github/workflows/publish.yml) 仍接受标签和手动触发，发布限制由团队执行。
+`test-probe-cov` 独立构建插桩网关，严格全量执行并核对每个场景的进程数、PID 和覆盖计数文件，生成 `target/go/probe-coverage/{coverage-go.out,probe-go-execution.json}`。集成覆盖率与单测 profile 分开统计。
+
+### CI 与覆盖率
+
+[主 CI](../.github/workflows/ci.yml) 在 `develop`、`develop-v2` 的 push 和 PR 上使用同一套 Python Check、Rust Check、Go Check、Probe Check。Python Check 验 SDK 和工程工具，Probe Check 跑单套 Go 场景。PR 另查标题。主 CI 测 PR 事件的合并提交，增量基准 `PATCH_BASE` 用事件目标 SHA，本地默认 `origin/develop`。Go 单测总量对比用目标与 PR head 的 merge-base。基线运行需要完整源码树，包括跨目录 fixture。只有整树无变化或单改本页且模块根包没有嵌入它的可能时才可复用总量。
+
+在 Linux 提交改动后，以相同工具链、架构、CGO 和构建标记复测。Rust 插桩需 `cargo-llvm-cov` 和 `llvm-tools-preview`。
+
+```sh
+make test-go-cov GO_TEST_ARGS=-count=1
+make patch-cov-go
+make test-rust-cov
+make patch-cov-rust
+```
+
+- 默认增量门槛两种语言各 90%。Go 看新增侧生产代码行与正语句数插桩块的交集，同一行的相关块须全部命中。排除测试、非当前构建文件、空白、独立注释、仅花括号的行及无插桩表达式。纯删除或改名不增加分母。有效 profile 下无可执行改动行可通过，百分比留空。缺失、无效或无法映射的 profile 会失败。
+- Go 默认输出 `target/go/coverage-go.out` 和 `target/go/patch-go.json`，CI 归档 `go-coverage`、`go-patch` 和 `coverage-go-unit`。Rust 使用 `coverage-rust.lcov` 和 `patch-rust.json`，CI 归档 `coverage-rust`。基线没有 `gateway/go.mod` 时，Go 总量差值和增量不可比，保留当前实测，后续具备同口径基线时照常判定。
+- [Probe Coverage](../.github/workflows/probe-coverage.yml) 对非草稿 PR 独立比较 head 与 merge-base。两侧各用自己的依赖、场景和产物。基线缺 Go 模块或 `libs/wing-probe/uv.lock` 时只测 head 并注明原因。`probe-coverage-ab` 包含 JSON、profile、严格报告和日志。报告按 Git diff 对齐改名和移动，列新增未覆盖、掉落、新增覆盖及未测改动文件。单测与集成总量变化不足 0.2 个百分点、集成逐行变化仅 1 至 15 行时，留意报告的噪声提示。集成覆盖率和性能报告没有新增阈值门禁，测量失败仍须排查。
+- [性能工作流](../.github/workflows/perf.yml) 自动覆盖目标为 `develop` 的 PR。Probe 与性能报告另可手动指定 PR。只读测量和评论发布分离，仅同仓且受信的目标允许更新评论，发布前再次核对 PR。Fork 查看运行摘要和归档。
+- [自动审查](../.github/workflows/wing-review.yml) 对受信目标的同仓 OWNER PR 在打开或重新打开时触发。手动入口要求默认分支。`pull_request_target` 使用受信版本，超大 diff 通过本地 Git 对象读取。若目标仍使用旧工作流，本次 PR 的 head 无法替换该版本，旧 API 仍可能受 diff 上限影响。
+
+## 本地测量
+
+在干净的 head 检出中使用短路径、独立临时目录和实际目标提交。先准备 Probe 环境。下例分别运行集成覆盖率与性能 A/B，均需在本机创建临时工作树。
+
+```sh
+base=$(git rev-parse origin/develop)
+head=$(git rev-parse HEAD)
+work=$(mktemp -d)
+python3 scripts/ci/probe_coverage_ab.py --base-ref "$base" --head-ref "$head" \
+  --head-worktree "$PWD" --workdir "$work/ab" --out-json "$work/ab/probe-coverage-ab.json"
+python3 scripts/ci/probe_coverage_report.py --json "$work/ab/probe-coverage-ab.json" \
+  --head-sha "$head" --base-sha "$base" --out-md "$work/coverage.md"
+uv run --project libs/wing-probe --locked python scripts/perf/ab.py \
+  --base-ref "$(git merge-base "$base" "$head")" --suites all --prepare --quick \
+  --rounds 3 --workdir "$work/perf"
+```
+
+性能用 head 的驱动交错测量 `rust`、`tui` 和 `gateway`，看 `ab.json`、`comment.md` 和 `raw/` 的逐轮数据。没有 Go 的基线只比较可比的 Rust 项，其余只报 head。可单选 `--suites gateway` 对照另一个有 Go 的提交，记录 SHA、场景和工具链。`--calibrate` 用同版本估算噪声。完成后检查 `git worktree list`，仅清理本次创建的临时树。`make check-python` 包含 `scripts/perf` 自测。[记忆基准](../docs/memory.md#本地性能复测)单独运行。
+
+- **Go 基准**用 `make bench-go`，需要 `sha256sum` 或 `shasum`。`GO_TEST_PACKAGES`、`GO_BENCH`、`GO_BENCH_COUNT` 默认分别为 `./...`、`.`、`5`。正则用单引号，如 `GO_BENCH='^BenchmarkExample$/^Small$'`，换成实际名称。无样本会失败。两侧在同机同参数下分别设置 `GO_OUT`，保存 `bench-go.txt` 和 `bench-go-meta.txt`。PR 改 Go 生产文件时 CI 另跑一次 `-bench . -benchmem -benchtime=1x -count=1` 冒烟，允许零样本，执行出错则失败，归档 `go-benchmark-<SHA>` 并保留 30 天。
+- **容量**用 `make capacity-selftest` 或 `make capacity CAPACITY_ARGS='--levels 1,10,50 --dwell 5 --subscribers per-shard --json'`。两者自动构建本树 `target/go/wing-gateway`，不要覆盖 `GO_OUT`。单机串行测 `pure_stream`、`tool_cycle`、`idle`、`hydration`、`mixed`，用 `--scenario` 选择。`--backend memory|file` 仅指定会话存储，历史加载需文件存储。注意 fd 软限（`CAPACITY_NOFILE` 默认 8192）、CPU、RSS、投递延迟与低置信提示。
+- **演示**用 `make demo` 在 `target/demo/` 本地生成。录制需 tmux，渲染用 agg（可设 `DEMO_AGG`，缺少本地工具时可能联网下载），静态图需 sips 或 ImageMagick。`make demo DEMO_ARGS=--no-render` 只录 cast。仅获发布授权后才用 `make demo DEMO_ARGS=--release`，它通过 `gh` 上传并覆盖 `readme-assets` 同名资产。
+- **显示延迟**先 `make build`，再运行 `uv run --project libs/wing-probe --locked python scripts/demo/latency.py --steps 3000,30000,45000 --marker-every 2000 --seconds 10`，使用本树两个原生程序。
+
+## 发布与恢复
+
+[发布工作流](../.github/workflows/publish.yml) 只在正式版本标签 push 时发布到 PyPI 并从同批产物创建 GitHub Release。手动 `workflow_dispatch` 即便选标签也只发 TestPyPI，**仍会上传**。正式标签如 `v0.11.0` 必须指向已合入 `develop` 的发布提交。工作流核对事件、tag 解引用、HEAD、推送 SHA 一致，且提交是 `origin/develop` 的祖先或其自身。不要给未合入的开发线打发布标签。
+
+版本用规范的三段数字，可附 `aN`、`bN`、`rcN` 或 `.devN`，手动输入去掉 `v`。拒绝前导零和正式 `0.0.0`。构建在临时检出用 [sync_version.py](../scripts/sync_version.py) 注入 Cargo 版本并复制许可证，例如 `0.11.0rc1` 对应 `0.11.0-rc.1`。开发树无需改版。
+
+1. Linux x86-64 用 manylinux 2.28，macOS arm64 在原生 runner 构建。maturin 打包 `wing-cli`，`scripts/build_wheels.py` 将 `CGO_ENABLED=0` 网关直接放在 wheel 的 `.data/scripts/wing-gateway`。双方各构建同一份 `wing-agent`，只含 dist-info，精确依赖同版本的两个二进制包。三包元数据均要求 Python 3.12+，运行原生命令无需解释器。
+2. 检查真实 ELF、Mach-O 最低版本和标签，整套取两个命令的较高要求。Linux 上交叉检查的 macOS 样本为 CLI 11.0、网关 13.0，整套需 13.0，发布时按实际产物核定。交叉校验不能替代真机执行。工作流在各自平台跑安装、从 0.10.0 升级、自启、健康、重启、停机及无 Python PATH 验证。核对版本、提交、许可证、执行位、RECORD、依赖和 SHA-256 清单。元包仅由 Linux 上传一次，共五个唯一 wheel。
+3. 正式任务需 `PYPI_TOKEN`，手动任务需 `TEST_PYPI_TOKEN`，GitHub Release 步骤还需 `contents: write`。上传前复核两端清单与 twine 检查，先传二进制包，元包最后。GitHub Release 复用同批五件，处理草稿后再公开。
+
+**离线演练**在对应 HEAD、Python 3.12 环境中执行。`dist/linux` 和 `dist/macos` 各放原始三包，包含各自构建的元包。下列命令不上传。
+
+```sh
+python3 scripts/test_build_wheels.py -v
+python3 scripts/ci/assert_wheel_commit.py --selftest
+python3 scripts/ci/assert_wheel_commit.py dist --job local --version 0.11.0
+python3 scripts/ci/publish_wheels.py dry-run dist --version 0.11.0
+```
+
+可给 `dry-run` 传 `--existing` 和文件名到 SHA-256 的 JSON 映射来模拟部分成功。线上失败时优先重跑失败任务并复用原始 artifact，重新构建可能改变摘要。先核对三项目已传文件、GitHub 草稿或已有 Release 资产。只跳过名称和 SHA-256 都一致的项目，补齐缺件。出现多余、冲突或无法核实的文件时，停止上传并排查原因，禁止覆盖同名不同内容的版本。
