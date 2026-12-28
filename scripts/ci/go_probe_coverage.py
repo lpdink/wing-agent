@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,10 +13,13 @@ import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 from go_probe import GATEWAY_PACKAGE, executable
 
 HERE = Path(__file__).resolve().parent
+PROFILE = "coverage-go.out"
+EXECUTION = "probe-go-execution.json"
 HOOK_NAME = "go_probe_coverage_hook.go"
 RERAISE = b"syscall.Kill(os.Getpid(), syscall.SIGTERM)"
 META = re.compile(r"covmeta\.([0-9a-f]{32})")
@@ -71,15 +75,49 @@ def build_gateway(
     )
 
 
-def verify_counters(scratch: Path, report: Path) -> int:
-    records = {
-        int(path.stem): json.loads(path.read_text(encoding="utf-8"))
-        for path in (scratch / "spawns").glob("*.json")
-    }
+def verify_execution(data: dict[str, Any], binary: str) -> tuple[int, int]:
+    status = data.get("pytest_exit")
+    if data.get("target", "go") != "go" or type(status) is not int or status != 0:
+        raise ValueError(f"expected go exit 0, got {data.get('target')} exit {status}")
+    if (
+        not isinstance(binary, str)
+        or not Path(binary).is_absolute()
+        or data["binary"] != binary
+    ):
+        raise ValueError(f"expected {binary}, got {data['binary']}")
+    if not all(
+        isinstance(data[field], list) for field in ("expected", "collected", "observed")
+    ):
+        raise ValueError("expected Go probe node lists")
+    expected = data["expected"]
+    nodes = set(expected)
+    if len(nodes) != len(expected) or sorted(nodes) != sorted(data["collected"]):
+        raise ValueError("duplicate or inconsistent Go probe collection")
+    observed = data["observed"]
+    if sorted(nodes) != sorted(item["nodeid"] for item in observed) or any(
+        item["phase"] != "call" or item["outcome"] != "passed" or "wasxfail" in item
+        for item in observed
+    ):
+        raise ValueError("expected one passing call per Go probe node")
+    scenarios = {node for node in nodes if node.startswith("scenarios/")}
+    gateways = data["gateways"]
+    if not scenarios or set(gateways) != scenarios:
+        raise ValueError(f"expected {binary} for each scenario")
+    for node, processes in gateways.items():
+        if not processes or any(proc != ["gateway", binary] for proc in processes):
+            raise ValueError(f"{node}: expected {binary}, got {processes}")
+    return len(nodes), len(scenarios)
+
+
+def check_spawns(execution: dict[str, Any], records: dict[str, str]) -> None:
+    if any(not re.fullmatch(r"[1-9][0-9]*", pid) for pid in records):
+        raise ValueError("invalid Go process ID")
     spawns = Counter(records.values())
-    execution = json.loads(report.read_text(encoding="utf-8"))
+    if spawns.keys() - execution["gateways"].keys():
+        raise ValueError("Go process outside reported scenarios")
     for node, processes in execution["gateways"].items():
-        expected = sum(role == "gateway" for role, _ in processes)
+        # Direct starts (e.g. instance-lock contention) bypass ProbeEnv._spawn.
+        expected = len(processes)
         if spawns[node] < expected:
             raise ValueError(
                 f"{node}: tracked {spawns[node]} Go processes, expected at least {expected}"
@@ -87,18 +125,26 @@ def verify_counters(scratch: Path, report: Path) -> int:
     if not records:
         raise ValueError("no Go scenario processes recorded")
 
+
+def verify_counters(scratch: Path, report: Path) -> dict[str, str]:
+    records = {
+        path.stem: json.loads(path.read_text(encoding="utf-8"))
+        for path in (scratch / "spawns").glob("*.json")
+    }
+    check_spawns(json.loads(report.read_text(encoding="utf-8")), records)
+
     counters = scratch / "counters"
     metadata = list(counters.glob("covmeta.*"))
     match = META.fullmatch(metadata[0].name) if len(metadata) == 1 else None
     if not match or metadata[0].stat().st_size == 0:
         raise ValueError("expected one nonempty Go coverage metadata file")
 
-    seen: set[int] = set()
+    seen: set[str] = set()
     for path in counters.glob("covcounters.*"):
         counter = COUNTERS.fullmatch(path.name)
         if not counter or counter[1] != match[1] or path.stat().st_size == 0:
             raise ValueError(f"invalid or empty Go process coverage: {path}")
-        pid = int(counter[2])
+        pid = counter[2]
         if pid not in records or pid in seen:
             raise ValueError(f"unexpected or duplicate Go process coverage: {path}")
         seen.add(pid)
@@ -107,7 +153,7 @@ def verify_counters(scratch: Path, report: Path) -> int:
         raise ValueError(
             f"missing Go counters for {len(missing)} scenario processes:\n{details}"
         )
-    return len(records)
+    return records
 
 
 def save_profile(raw: Path, output: Path) -> None:
@@ -141,33 +187,35 @@ def convert_profile(scratch: Path, output: Path) -> None:
 
 
 def collect(tree: Path, out: Path, scratch: Path, workers: int) -> None:
-    python = tree / ".venv" / "bin" / "python"
+    project = tree / "libs/wing-probe"
+    if not (project / "uv.lock").is_file():
+        raise ValueError(f"missing locked Probe project: {project}")
+    python = project / ".venv" / "bin" / "python"
     if not python.is_file() or not os.access(python, os.X_OK):
-        raise ValueError(f"missing tree Python: {python} (run uv sync in the tree)")
-    out_profile = out / "coverage-go.out"
-    report = out / "probe-go-execution.json"
+        raise ValueError(
+            f"missing tree Python: {python} (run uv sync --project libs/wing-probe --locked)"
+        )
+    out_profile = out / PROFILE
+    report = out / EXECUTION
     module = prepare_module(tree / "gateway", scratch)
-    version = os.environ.get("GO_GATEWAY_VERSION")
-    if version is None:
-        version = subprocess.check_output(
-            ["git", "describe", "--tags", "--always"], cwd=tree, text=True
-        ).strip()
-    commit = os.environ.get("GO_GATEWAY_COMMIT")
-    if commit is None:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=tree, text=True
-        ).strip()[:7]
+    version = subprocess.check_output(
+        ["git", "describe", "--tags", "--always"], cwd=tree, text=True
+    ).strip()
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=tree, text=True
+    ).strip()
     subprocess.run(["make", "build-probe-wing"], cwd=tree, check=True)
     wing = executable("WING_BIN", tree / "target" / "debug" / "wing")
+    if wing != tree / "target/debug/wing":
+        raise ValueError(f"expected this tree's target/debug/wing, got {wing}")
     binary = scratch / "wing-gateway"
-    build_gateway(module, binary, commit, version=version)
+    build_gateway(module, binary, commit[:7], version=version)
     (scratch / "counters").mkdir()
     (scratch / "spawns").mkdir()
     subprocess.run(
         [
             python,
             HERE / "go_probe.py",
-            "go",
             "--tree",
             tree,
             "--binary",
@@ -183,12 +231,23 @@ def collect(tree: Path, out: Path, scratch: Path, workers: int) -> None:
             *(["--dist", "loadfile", "-n", str(workers)] if workers > 1 else []),
         ],
         cwd=tree,
-        env=dict(os.environ, WING_BIN=str(wing)),
+        env=dict(os.environ, WING_BIN=str(wing), GO_PROBE_STRICT="1"),
         check=True,
     )
-    count = verify_counters(scratch, report)
+    data = json.loads(report.read_text(encoding="utf-8"))
+    verify_execution(data, str(binary))
+    records = verify_counters(scratch, report)
     convert_profile(scratch, out_profile)
-    print(f"Verified Go coverage from {count} scenario processes: {out_profile}")
+    with binary.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    data["coverage"] = {
+        "commit": commit,
+        "binary_sha256": digest,
+        "profile_sha256": hashlib.sha256(out_profile.read_bytes()).hexdigest(),
+        "processes": records,
+    }
+    report.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(f"Verified Go coverage from {len(records)} scenario processes: {out_profile}")
 
 
 def main() -> int:
@@ -201,18 +260,28 @@ def main() -> int:
     tree, out = args.tree.resolve(), args.out_dir.resolve()
     scratch = None
     try:
+        out.mkdir(parents=True, exist_ok=True)
+        for name in (PROFILE, EXECUTION):
+            (out / name).unlink(missing_ok=True)
         workers = int(os.environ.get("PROBE_WORKERS", "2"))
         if workers < 1:
             raise ValueError("PROBE_WORKERS must be a positive integer")
-        out.mkdir(parents=True, exist_ok=True)
-        for name in ("coverage-go.out", "probe-go-execution.json"):
-            (out / name).unlink(missing_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix="go-probe-", dir=out))
         collect(tree, out, scratch, workers)
-    except (OSError, ValueError, subprocess.CalledProcessError, SystemExit) as error:
+    except (
+        OSError,
+        ValueError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        subprocess.CalledProcessError,
+        SystemExit,
+    ) as error:
         print(f"Go probe coverage failed: {error}", file=sys.stderr)
         if scratch:
             print(f"Go probe coverage diagnostics: {scratch}", file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError):
+            return error.returncode if error.returncode > 0 else 128 - error.returncode
         return 1
     shutil.rmtree(scratch)
     return 0
