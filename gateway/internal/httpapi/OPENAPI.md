@@ -26,13 +26,23 @@ go -C gateway test ./internal/httpapi -run '^TestWSWireFixtures$' -count=1 -args
 git diff -- crates/wing-api-client/tests/fixtures crates/wing/tests/fixtures
 ```
 
+### 会话数字样本
+
+上述命令也更新两份当前样本。`gateway/internal/app/http_wire_numbers_test.go` 通过冷恢复、真实 HTTP 路由和 SQLite 生成 `crates/wing-api-client/tests/fixtures/session_numbers_wire.json`。`gateway/internal/httpapi/ws_wire_numbers_test.go` 通过实际发送队列与分片器生成 `crates/wing/tests/fixtures/wire_numbers.jsonl`。这两份都不写入 `v010/`。
+
+新增工具参数、用量字段或事件时，同步检查 `crates/wing-api-client/src/session_json.rs` 的 `Scope` 路径映射。HTTP 的 get、info、aside、compact 和 cache 响应走 `send_session`，普通、缓冲和重组后的 WS 事件都把原文交给 `WingEvent::decode_wire`，不要先转成 `Value`。用 `crates/wing/tests/ws_numbers.rs` 验证重组顺序、数值和 stdio 输出。用 `TestWSWireToolNumbersAcrossReconnect` 验证流式工具调用和重连快照。损坏的重组窗口应整体拒绝投递并报告断连原因。
+
+工具参数中无法无损往返的数字仅在 Rust 展示时变成 `[number: 原始数字]` 字符串。计数按字段处理，超出 `i64` 的整数在会话累计及缓存摘要中取边界值，在单次调用的 token 计数中取零。非整数计数仍须拒绝。设置文档另走[无损校验](../../README.md#设置和授权)。
+
 ### 只读复验
 
 日常 `make test` 包含 Go 防漂移、Rust 新旧样本读回和严格 Probe。定向复跑如下。使用 `-count=1` 绕过 Go 测试缓存，筛选 Probe 仅用于本地排查。
 
 ```sh
 go -C gateway test -count=1 ./internal/app ./internal/httpapi ./internal/session ./internal/turn
+cargo test --locked -p wing-api-client --lib -- numeric_ session_json::
 cargo test --locked -p wing-api-client -p wing --test wire_contract --test memory_settings_wire --test memory_e2e --test tui_draft_e2e
+cargo test --locked -p wing --test ws_numbers --test ws_frame_chunking --test wait_fail_fast_e2e
 uv sync --project libs/wing-probe --locked
 make test-python
 make test-probe GO_PROBE_STRICT=0 GO_PROBE_ARGS='scenarios/test_go_contract_openapi.py scenarios/test_go_contract_ws.py scenarios/test_frame_chunking.py scenarios/test_sdk_http_client.py'

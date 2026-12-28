@@ -73,6 +73,33 @@ is not guaranteed.** To go back, restore the entire pre-upgrade snapshot to its
 original paths with the matching old software. Later writes stay in the newer
 copy. Wing does not merge them into the restored data.
 
+## If a session appears in the list but will not resume
+
+The list can show a session using its history alone. If an existing
+`metadata.json` is unreadable, corrupt or a symlink (even a dangling one), the
+gateway refuses to load that session for execution. Resume, send, archive or
+restore can return `500 internal_error` naming `metadata.json`.
+
+**Do not delete the file or replace it with `{}`.** Older sessions that genuinely
+lack metadata can inherit current defaults, including YOLO and tool access.
+Stop writers and [back up](#stop-and-back-up) the session directory, including
+any link and its target. Check permissions. Repair a copy or restore a known-good
+`metadata.json` for that session and history as a regular file. Preserve the
+original separately. Retry the operation and verify the session's tools, YOLO
+setting and history before sending new work.
+
+## Numbers in session output
+
+If the Rust client cannot preserve a tool argument's numeric value, it displays
+the original token in a string such as `[number: 1e400]`. This can also appear in
+CLI JSON and stdio output. The display conversion leaves stored history, gateway
+responses and execution inputs unchanged. Never feed these strings back as tool
+arguments.
+
+For counts outside the signed 64-bit range, the client clamps session totals and
+cache summary counts to the nearest limit. It treats an out-of-range token count
+for an individual model call as zero.
+
 ## When settings cannot be edited safely
 
 The Rust client checks the whole settings document before using it. A number it
