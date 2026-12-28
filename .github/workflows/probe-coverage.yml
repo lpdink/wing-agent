@@ -3,6 +3,7 @@ name: Probe Coverage
 # Run the workflow revision's tools in read-only jobs. The writer only runs the target's sticky client.
 on:
   pull_request:
+    branches: [develop, develop-v2]
     types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
     inputs:
@@ -34,6 +35,7 @@ jobs:
       head_sha: ${{ steps.pr.outputs.head_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
       base_ref: ${{ steps.pr.outputs.base_ref }}
+      trusted_base: ${{ steps.pr.outputs.trusted_base }}
       is_fork: ${{ steps.pr.outputs.is_fork }}
     steps:
       - name: Resolve pinned PR revisions
@@ -75,6 +77,9 @@ jobs:
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('base_sha', pr.base.sha);
             core.setOutput('base_ref', pr.base.ref);
+            // Dispatch bypasses the PR branch filter. Actions string comparisons ignore case.
+            const trustedBase = ['develop', 'develop-v2'].includes(pr.base.ref);
+            core.setOutput('trusted_base', String(trustedBase));
             core.setOutput('is_fork', String(pr.head.repo?.full_name !== repoFullName));
 
   measure:
@@ -244,7 +249,7 @@ jobs:
     needs: [resolve, report]
     if: >-
       always() && !cancelled() && needs.resolve.outputs.is_fork == 'false' &&
-      needs.report.outputs.body_id != ''
+      needs.resolve.outputs.trusted_base == 'true' && needs.report.outputs.body_id != ''
     permissions:
       contents: read
       pull-requests: write

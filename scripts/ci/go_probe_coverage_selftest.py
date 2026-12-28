@@ -587,14 +587,23 @@ def workflow_config() -> dict[str, Any]:
 def test_workflow_dispatch_and_pr_routing() -> None:
     config = workflow_config()
     assert set(config["on"]) == {"pull_request", "workflow_dispatch"}
-    assert "branches" not in config["on"]["pull_request"]
+    branches = config["on"]["pull_request"]["branches"]
+    assert branches == ["develop", "develop-v2"]
     assert "paths" not in config["on"]["pull_request"]
     assert "edited" in config["on"]["pull_request"]["types"]
     jobs = config["jobs"]
     assert "!github.event.pull_request.draft" in jobs["resolve"]["if"]
     assert config["permissions"] == {"contents": "read"}
     assert all("permissions" not in jobs[job] for job in ("measure", "report"))
+    assert jobs["publish"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "write",
+    }
     assert "needs.resolve.outputs.is_fork == 'false'" in jobs["publish"]["if"]
+    assert (
+        jobs["resolve"]["outputs"]["trusted_base"]
+        == "${{ steps.pr.outputs.trusted_base }}"
+    )
     assert (
         jobs["publish"]["steps"][0]["with"]["ref"]
         == "${{ needs.resolve.outputs.base_sha }}"
@@ -611,7 +620,7 @@ def test_workflow_dispatch_and_pr_routing() -> None:
     ]
     assert len(cache_inputs) == 2
     node = """
-    const {script, cases, group, cache} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const {script, cases, group, cache, branches, conditions} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const assert = require('node:assert/strict');
     const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
     const resolve = new AsyncFunction('context', 'core', 'github', script);
@@ -619,6 +628,8 @@ def test_workflow_dispatch_and_pr_routing() -> None:
     const compile = expression => new Function('github', 'inputs', 'needs', 'format',
       'return (' + expression.split('${{')[1].split('}}')[0] + ')');
     const concurrency = compile(group);
+    const enabled = (job, needs) => new Function('needs', 'always', 'cancelled',
+      'return (' + conditions[job] + ')')(needs, () => true, () => false);
     (async () => {
       for (const [eventName, target, action, retarget, fork, expected] of cases) {
         const pr = {number: 42, state: 'open', draft: eventName === 'workflow_dispatch',
@@ -635,7 +646,8 @@ def test_workflow_dispatch_and_pr_routing() -> None:
             return {data: pr};
           }}}});
         assert.equal(outputs.pr_number ?? (outputs.failed ? 'failed' : 'skip'), expected);
-        if (outputs.pr_number) assert.deepEqual(outputs, { pr_number: '42',
+        const trusted = branches.includes(target);
+        if (outputs.pr_number) assert.deepEqual(outputs, {pr_number: '42', trusted_base: String(trusted),
           head_sha: 'a'.repeat(40), base_sha: 'b'.repeat(40), base_ref: target, is_fork: String(fork)});
         const event = {pull_request: {}, ...context.payload,
           changes: {base: {ref: retarget ? {from: 'previous'} : {}}}};
@@ -644,7 +656,12 @@ def test_workflow_dispatch_and_pr_routing() -> None:
         assert.equal(concurrency(gh, {pr_number: '42'}, {}, format),
           action === 'edited' && !retarget ? 'ignored-run' : dispatch ? '42' : 42);
         if (outputs.pr_number) {
-          const needs = {resolve: {outputs}};
+          const needs = {resolve: {outputs}, report: {outputs: {body_id: '123'}}};
+          assert.equal(enabled('measure', needs), true);
+          assert.equal(enabled('report', needs), true);
+          assert.equal(enabled('publish', needs), trusted && !fork, `${eventName} ${target} fork=${fork}`);
+          needs.report.outputs.body_id = '';
+          assert.equal(enabled('publish', needs), false);
           for (const expression of cache) assert.equal(compile(expression)(gh, {}, needs, format), !fork);
           for (const change of [{head: {...pr.head, sha: 'HEAD'}},
                                  {base: {...pr.base, repo: {full_name: 'other/repo'}}}]) {
@@ -660,11 +677,15 @@ def test_workflow_dispatch_and_pr_routing() -> None:
     })().catch(e => { console.error(e); process.exitCode = 1; });
     """
     cases = [
-        ["pull_request", "main", "opened", False, False, "42"],
-        ["pull_request", "release", "ready_for_review", False, True, "42"],
-        ["pull_request", "release", "edited", True, False, "42"],
-        ["pull_request", "release", "edited", False, False, "skip"],
-        ["workflow_dispatch", "main", "", False, True, "42"],
+        ["pull_request", "develop", "opened", False, False, "42"],
+        ["pull_request", "develop-v2", "ready_for_review", False, True, "42"],
+        ["pull_request", "develop-v2", "edited", True, False, "42"],
+        ["pull_request", "develop", "edited", False, False, "skip"],
+        ["workflow_dispatch", "develop", "", False, False, "42"],
+        ["workflow_dispatch", "develop-v2", "", False, False, "42"],
+        ["workflow_dispatch", "develop", "", False, True, "42"],
+        ["workflow_dispatch", "Develop", "", False, False, "42"],
+        ["workflow_dispatch", "develop-v2-test", "", False, False, "42"],
         ["workflow_dispatch", "other", "", False, False, "42"],
     ]
     subprocess.run(
@@ -675,6 +696,10 @@ def test_workflow_dispatch_and_pr_routing() -> None:
                 "cases": cases,
                 "group": config["concurrency"]["group"],
                 "cache": cache_inputs,
+                "branches": branches,
+                "conditions": {
+                    name: jobs[name]["if"] for name in ("measure", "report", "publish")
+                },
             }
         ),
         text=True,
@@ -782,15 +807,15 @@ def test_publish_rechecks_live_pr_before_using_sticky_client() -> None:
     const verify = new AsyncFunction('context', 'core', 'github', script);
     const repo = {full_name: 'base/repo'};
     const fork = {full_name: 'fork/repo'};
-    const pr = {state: 'open', draft: false, base: {sha: 'base', ref: 'main', repo}, head: {sha: 'head', repo}};
+    const pr = {state: 'open', draft: false, base: {sha: 'base', ref: 'develop', repo}, head: {sha: 'head', repo}};
     const cases = [
       ['pull_request', {}, true],
-      ['pull_request', {base: {sha: 'base', ref: 'release', repo}}, false],
+      ['pull_request', {base: {sha: 'base', ref: 'develop-v2', repo}}, false],
       ['pull_request', {base: {sha: 'base', ref: 'another-branch', repo}}, false],
-      ['pull_request', {base: {sha: 'moved', ref: 'main', repo}}, false],
+      ['pull_request', {base: {sha: 'moved', ref: 'develop', repo}}, false],
       ['pull_request', {head: {sha: 'updated', repo}}, false],
       ['pull_request', {head: {sha: 'head', repo: fork}}, false],
-      ['pull_request', {base: {sha: 'base', ref: 'main', repo: fork}}, false],
+      ['pull_request', {base: {sha: 'base', ref: 'develop', repo: fork}}, false],
       ['pull_request', {state: 'closed'}, false],
       ['pull_request', {draft: true}, false],
       ['workflow_dispatch', {draft: true}, true],
@@ -807,10 +832,10 @@ def test_publish_rechecks_live_pr_before_using_sticky_client() -> None:
         await verify(context, core, github);
         assert.deepEqual(result, {current: String(expected)});
       }
-      process.env.BASE_REF = 'release';
+      process.env.BASE_REF = 'develop-v2';
       const context = {eventName: 'workflow_dispatch', repo: {owner: 'base', repo: 'repo'}};
       const core = {setOutput: (key, value) => assert.equal(value, 'true')};
-      const github = {rest: {pulls: {get: async () => ({data: {...pr, base: {sha: 'base', ref: 'release', repo}}})}}};
+      const github = {rest: {pulls: {get: async () => ({data: {...pr, base: {sha: 'base', ref: 'develop-v2', repo}}})}}};
       await verify(context, core, github);
     })().catch(error => { console.error(error); process.exitCode = 1; });
     """
@@ -822,7 +847,7 @@ def test_publish_rechecks_live_pr_before_using_sticky_client() -> None:
         env=dict(
             os.environ,
             PR_NUMBER="42",
-            BASE_REF="main",
+            BASE_REF="develop",
             BASE_SHA="base",
             HEAD_SHA="head",
         ),
