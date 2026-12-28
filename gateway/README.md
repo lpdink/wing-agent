@@ -22,14 +22,15 @@ make install PREFIX="$HOME/.local"
 
 `wing` 读取 `$WING_HOME/core/config.yaml` 的 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动网关。`WING_HOME` 默认 `~/.wing`。文件缺失或解析失败时 CLI 回落到 `127.0.0.1:32523`。`wing start` 和 `wing restart` 的 `--host`、`--port` 只影响本次命令，后续 `status`、`stop` 和自启仍读文件。`status` 和 `stop` 不自启。
 
-冷启动、自动启动和重启的启动阶段共用同一查找顺序。
+`wing start` 和自启命令先复用健康网关。只有需要启动新进程时（包括 `wing restart` 的启动阶段），CLI 才按以下顺序查找。
 
-1. `WING_GATEWAY_CMD` 若已设置，必须是单个可执行文件路径。建议用绝对路径，带空格时整体引用，不附加参数。无效或空值直接报错。
+1. `WING_GATEWAY_CMD` 若已设置，必须是单个可执行文件路径。建议用绝对路径，带空格时整体引用，不附加参数。无效或空值直接报错，不再回退。
 2. `$WING_HOME/bin/wing-gateway`
-3. `$WING_HOME/venv/bin/wing-gateway`
-4. `PATH` 中第一个可执行的 `wing-gateway`
+3. `PATH` 中第一个可执行的 `wing-gateway`
 
-旧 venv 可能抢在新 `PATH` 前面。可更新该环境，或在启动环境中持久设置 `WING_GATEWAY_CMD`。例如 `WING_GATEWAY_CMD="$PWD/target/go/wing-gateway" wing start` 只对这一次启动有效。`wing --version` 看客户端，`wing status` 的 Version 和 Commit 来自 `/api/health`。双方提交都可用但不同时，CLI 向 stderr 提醒，退出仍成功。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位，缺版本或提交时可能看到 `dev` 或 `unknown`。Linux 同一 PID 命名空间内可用 `readlink /proc/<PID>/exe` 核实实际程序。
+升级时先核对前两项，再检查 `PATH` 顺序。旧环境的命令仍可能排在前面。可在原环境升级两个命令，或用 `WING_GATEWAY_CMD="$PWD/target/go/wing-gateway" wing start` 为本次冷启动指定本树网关。
+
+`wing --version` 看客户端，`wing status` 的 Version 和 Commit 来自 `/api/health`。双方提交都可用但不同时，CLI 向 stderr 提醒，退出仍成功。`make build-go` 默认注入 `git describe --tags --always` 和提交前 7 位，缺版本或提交时可能看到 `dev` 或 `unknown`。Linux 同一 PID 命名空间内可用 `readlink /proc/<PID>/exe` 核实实际程序。
 
 `wing restart --json` 在同一端点先停后启。检查退出码及 `ok`、`host`、`port`、`stop`，原服务仍可达时返回失败和 `shutdown_initiated`，不启动替代进程。启动阶段总等待预算 5 秒，含探活、端口检查、锁冲突退避和就绪检查。只有子进程已退出且状态为 75 才重试，最多再试 6 次。到期进程仍存活但未就绪时显式启动会向 stderr 提醒，自启命令会报错。查看 `$WING_HOME/core/logs/gateway.log` 并用 `wing status` 复查。
 
@@ -41,7 +42,14 @@ make install PREFIX="$HOME/.local"
 
 会话列表有时会从历史记录提取摘要，即使该会话已无法恢复执行。已有的 `metadata.json` 损坏、不可读或是软链接时，先停写并保留原件，检查权限或从同一会话的匹配备份恢复普通文件。不要删掉它绕过检查，缺少元数据的旧会话可能继承当前 YOLO 和工具权限。详见[会话修复](../docs/upgrade.md#if-a-session-appears-in-the-list-but-will-not-resume)。
 
-[存量数据回归](internal/app/upgrade_v010_test.go) 使用[合成样本](internal/app/testdata/v010/README.md)，覆盖读写、重启、归档、锁冲突、打断和冷备恢复。可用 `go -C gateway test -count=1 ./internal/app -run '^TestUpgradeV010'` 复跑，无需旧服务。
+[存量样本](internal/app/testdata/v010/README.md)由正式 0.10.0 源码（`39694111`）用合成输入生成。`prepare_settings_yaml` 生成配置，`TrackedList`、`FileSessionStore` 和 `UsageTracker` 写入会话历史、元数据和用量。具体文件、写入器和校验方法见样本清单。判断某种字段类型是否会落盘时，以写入器输出为据，不能从旧解析器接受的输入反推。
+
+[升级回归](internal/app/upgrade_v010_test.go)用当前 Go 网关读回样本，验证启动不改写 YAML、接续写入、重启复读、归档、锁冲突、打断和冷备恢复。另用[存储测试](internal/storage/metadata_failure_test.go)和[会话测试](internal/session/metadata_failure_test.go)验证已有元数据损坏或无权读取时保留原件，拒绝恢复执行，防止继承更宽的默认权限。以非 root 用户复跑，避免跳过文件权限用例，无需运行旧服务。
+
+```sh
+go -C gateway test -count=1 ./internal/app -run '^TestUpgradeV010'
+go -C gateway test -count=1 ./internal/storage ./internal/session -run '^TestMetadataFailure'
+```
 
 ### 设置和授权
 
@@ -88,7 +96,9 @@ make test-probe-cov
 
 ### CI 与覆盖率
 
-[主 CI](../.github/workflows/ci.yml) 在 `develop`、`develop-v2` 的 push 和 PR 上使用同一套 Python Check、Rust Check、Go Check、Probe Check。Python Check 验 SDK 和工程工具，Probe Check 跑单套 Go 场景。PR 另查标题。主 CI 测 PR 事件的合并提交，增量基准 `PATCH_BASE` 用事件目标 SHA，本地默认 `origin/develop`。Go 单测总量对比用目标与 PR head 的 merge-base。基线运行需要完整源码树，包括跨目录 fixture。只有整树无变化或单改本页且模块根包没有嵌入它的可能时才可复用总量。
+[主 CI](../.github/workflows/ci.yml) 在 `develop`、`develop-v2` 的 push 和 PR 上使用同一套 Python Check、Rust Check、Go Check、Probe Check。Python Check 验 SDK 和工程工具，Probe Check 跑单套 Go 场景。PR 的 `edited` 事件仅在更换目标分支时重跑这四项检查。只改标题或正文不会重跑检查，也不会取消正在执行的检查。[标题校验](../.github/workflows/pr-title.yml)独立运行。
+
+主 CI 测 PR 事件的合并提交，增量基准 `PATCH_BASE` 用事件目标 SHA，本地默认 `origin/develop`。Go 单测总量对比用目标与 PR head 的 merge-base。基线运行需要完整源码树，包括跨目录 fixture。只有整树无变化或单改本页且模块根包没有嵌入它的可能时才可复用总量。
 
 在 Linux 提交改动后，以相同工具链、架构、CGO 和构建标记复测。Rust 插桩需 `cargo-llvm-cov` 和 `llvm-tools-preview`。
 
@@ -137,23 +147,25 @@ uv run --project libs/wing-probe --locked python scripts/perf/ab.py \
 
 只有目标为 `develop` 的同仓 `pull_request` 改动指定打包路径，才运行 Linux x86-64 和 macOS arm64 原生矩阵。范围见工作流的 `paths`，包括发布流程、CLI 打包配置、构建和版本脚本、wheel 校验及相关测试。触发后再用本地 Git 核对变更。GitHub 的路径筛选只看前 300 个变更文件，大 PR 可能漏触发，请核对实际运行记录。
 
-两端固定同一 PR head 和预演版本 `0.11.0`，分别原生构建并做冒烟测试，覆盖双命令新装、从正式 0.10.0 包实际升级和网关生命周期。聚合步骤按同一提交、版本和两份 SHA-256 清单核对五个唯一 wheel，缺包或提交不符即失败。PR 路径只读，不向构建脚本提供发布凭据，不进入 PyPI、TestPyPI 或 GitHub Release 发布步骤。实际结果以对应 PR 的 Actions 记录为准。
+PR 预演按工作流运行号生成专用的非发布 `.dev` 版本。该版本高于升级测试的起点 `0.10.0`，重试同一次运行时保持不变。两端使用同一 PR head 和预演版本，分别原生构建并做冒烟测试。测试覆盖两个命令的全新安装、从正式 0.10.0 包在原环境中升级，以及网关的启动、探活、重启和停机。
+
+聚合步骤按同一提交、版本和两份 SHA-256 清单核对五个唯一 wheel，缺包或提交不符即失败。PR 路径只读，不向构建脚本提供发布凭据，不进入 PyPI、TestPyPI 或 GitHub Release 发布步骤。实际结果以对应 PR 的 Actions 记录为准。
 
 ### 正式发布与手动预演
 
-版本用规范的三段数字，可附 `aN`、`bN`、`rcN` 或 `.devN`，手动输入去掉 `v`。拒绝前导零和正式 `0.0.0`。构建在临时检出用 [sync_version.py](../scripts/sync_version.py) 注入 Cargo 版本并复制许可证，例如 `0.11.0rc1` 对应 `0.11.0-rc.1`。开发树无需改版。
+正式发布从标签取版本，手动发布到 TestPyPI 时输入不带 `v` 的版本号。两者均用规范的三段数字，可附 `aN`、`bN`、`rcN` 或 `.devN`。拒绝前导零和正式 `0.0.0`。构建在临时检出用 [sync_version.py](../scripts/sync_version.py) 注入 Cargo 版本并复制许可证，例如 `0.11.0rc1` 对应 `0.11.0-rc.1`。开发树无需改版。
 
 1. Linux x86-64 用 manylinux 2.28，macOS arm64 在原生 runner 构建。maturin 打包 `wing-cli`，`scripts/build_wheels.py` 将 `CGO_ENABLED=0` 网关直接放在 wheel 的 `.data/scripts/wing-gateway`。双方各构建同一份 `wing-agent`，只含 dist-info，精确依赖同版本的两个二进制包。三包元数据均要求 Python 3.12+，运行原生命令无需解释器。
 2. 检查真实 ELF、Mach-O 最低版本和标签，整套取两个命令的较高要求。Linux 上交叉检查的 macOS 样本为 CLI 11.0、网关 13.0，整套需 13.0，发布时按实际产物核定。交叉校验不能替代真机执行。工作流在各自平台跑安装、从 0.10.0 升级、自启、健康、重启、停机及无 Python PATH 验证。核对版本、提交、许可证、执行位、RECORD、依赖和 SHA-256 清单。元包仅由 Linux 上传一次，共五个唯一 wheel。
 3. 正式任务需 `PYPI_TOKEN`，手动任务需 `TEST_PYPI_TOKEN`，GitHub Release 步骤还需 `contents: write`。上传前复核两端清单与 twine 检查，先传二进制包，元包最后。GitHub Release 复用同批五件，处理草稿后再公开。
 
-**离线演练**在对应 HEAD、Python 3.12 环境中执行。`dist/linux` 和 `dist/macos` 各放原始三包，包含各自构建的元包。下列命令不上传。
+**离线演练**在对应 HEAD、Python 3.12 环境中执行。`dist/linux` 和 `dist/macos` 各放原始三包，包含各自构建的元包。将 `VERSION` 设为这批 wheel 构建时使用的 Python 包版本。下列命令不上传。
 
 ```sh
 python3 scripts/test_build_wheels.py -v
 python3 scripts/ci/assert_wheel_commit.py --selftest
-python3 scripts/ci/assert_wheel_commit.py dist --job local --version 0.11.0
-python3 scripts/ci/publish_wheels.py dry-run dist --version 0.11.0
+python3 scripts/ci/assert_wheel_commit.py dist --job local --version "$VERSION"
+python3 scripts/ci/publish_wheels.py dry-run dist --version "$VERSION"
 ```
 
 可给 `dry-run` 传 `--existing` 和文件名到 SHA-256 的 JSON 映射来模拟部分成功。线上失败时优先重跑失败任务并复用原始 artifact，重新构建可能改变摘要。先核对三项目已传文件、GitHub 草稿或已有 Release 资产。只跳过名称和 SHA-256 都一致的项目，补齐缺件。出现多余、冲突或无法核实的文件时，停止上传并排查原因，禁止覆盖同名不同内容的版本。
