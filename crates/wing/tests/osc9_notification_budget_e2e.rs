@@ -477,6 +477,7 @@ fn notifications_preserve_the_terminal_budget_without_shortening_ask_or_status()
         ),
     ];
     let mut failures = Vec::new();
+    let mut over_budget = Vec::new();
     for case in cases {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -490,10 +491,17 @@ fn notifications_preserve_the_terminal_budget_without_shortening_ask_or_status()
             "{}: bodies {body_sizes:?}, frames {frame_sizes:?}",
             case.name
         );
+        if body_sizes.iter().any(|&size| size > 250) || frame_sizes.iter().any(|&size| size > 255) {
+            over_budget.push(case.name);
+        }
         if bodies != case.notification.as_slice() {
             failures.push(case.name);
         }
     }
+    assert!(
+        over_budget.is_empty(),
+        "oversized OSC 9 frame(s) in {over_budget:?}"
+    );
     assert!(
         failures.is_empty(),
         "unexpected OSC 9 frame(s) in {failures:?}"

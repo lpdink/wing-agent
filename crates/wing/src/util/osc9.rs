@@ -45,11 +45,13 @@ pub fn fmt_duration(ms: i64) -> String {
     }
 }
 
-/// Maximum notification body size in bytes.
+/// Wing's maximum notification body size in bytes.
 ///
-/// Ghostty's OSC parser uses a fixed 2048-byte buffer — exceeding it causes
-/// silent discard. The notification body field is 255 bytes. We target 250
-/// to stay safely within both limits with room for the OSC 9 framing.
+/// The [original OSC 9 implementation][history] records Ghostty's 2,048-byte
+/// parser buffer for the whole sequence and a separate 255-byte body field.
+/// Wing caps the body at 250 bytes, leaving room for the five framing bytes.
+///
+/// [history]: https://github.com/lpdink/wing-agent/commit/64d3f6b51cd851be0a1428fe8db6ab389a04e894
 const MAX_NOTIFICATION_BYTES: usize = 250;
 
 /// Format a TurnResult notification message.
