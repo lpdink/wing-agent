@@ -67,6 +67,16 @@
 //! starts can still delay the start of the budget; `--timeout` does not cover
 //! that.
 //!
+//! During setup, a subscription 404 with `session_archived` is reported as
+//! `gone/not_found`. A 404 with `not_found` is `unknown/error` because an
+//! unknown endpoint can return the same code. Each failure is printed to
+//! stderr as it happens and returned in the final result if the batch reaches
+//! normal completion. Other subscription errors abort the batch.
+//!
+//! Each exact ID is subscribed once, in first-appearance order. Only successful
+//! subscriptions enter status probes, ask detail backfill, and cleanup. The
+//! final output has one row for every original input position.
+//!
 //! # Example (orchestrator pattern)
 //!
 //! ```sh
@@ -268,7 +278,10 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
     let mut seen = HashSet::new();
     let mut subscribed = Vec::new();
     let mut subscription_errors = Vec::new();
-    for sid in session_ids.iter().filter(|sid| seen.insert(*sid)) {
+    for sid in session_ids {
+        if !seen.insert(sid) {
+            continue;
+        }
         match http
             .subscribe_live_kinds(sid, &client_id, &["turn_result", "ask"])
             .await
