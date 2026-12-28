@@ -146,7 +146,7 @@ func decodeMetadata(data []byte) (Metadata, error) {
 			return Metadata{}, fmt.Errorf("creation: %w", err)
 		}
 	}
-	if value := raw["tools"]; present(value) {
+	if value, ok := raw["tools"]; ok {
 		tools, err := diskStrings(value)
 		if err != nil {
 			return Metadata{}, fmt.Errorf("tools: %w", err)
@@ -159,10 +159,12 @@ func decodeMetadata(data []byte) (Metadata, error) {
 			return Metadata{}, fmt.Errorf("tags: %w", err)
 		}
 	}
-	if value := raw["usage"]; present(value) {
-		meta.Usage = &SessionUsage{}
-		if err := json.Unmarshal(value, meta.Usage); err != nil {
+	if value, ok := raw["usage"]; ok {
+		if err := json.Unmarshal(value, &meta.Usage); err != nil {
 			return Metadata{}, fmt.Errorf("usage: %w", err)
+		}
+		if meta.Usage == nil {
+			return Metadata{}, errors.New("usage: expected an object")
 		}
 	}
 	// Parse each tag independently so one damaged nested record stays local.

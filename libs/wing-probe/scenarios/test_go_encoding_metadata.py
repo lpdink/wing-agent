@@ -29,6 +29,8 @@ pytestmark = [
         ("yolo", '"yes"'),
         ("yolo", "1"),
         ("yolo", "null"),
+        ("tools", "null"),
+        ("usage", "null"),
         pytest.param("unreadable", "", id="unreadable"),
     ],
 )
@@ -59,7 +61,13 @@ async def test_metadata_failure_blocks_admission_until_repaired(
     if damage == "unreadable":
         metadata.mkdir()
     else:
-        prior = {"max_turns": "2", "prompt_tokens": "9007199254740993", "yolo": "false"}
+        prior = {
+            "max_turns": "2",
+            "prompt_tokens": "9007199254740993",
+            "yolo": "false",
+            "tools": "[]",
+            "usage": '{"prompt_tokens":9007199254740993}',
+        }
         damaged = valid.replace(f'"{damage}":{prior[damage]}', f'"{damage}":{token}')
         assert damaged != valid
         metadata.write_text(damaged)
