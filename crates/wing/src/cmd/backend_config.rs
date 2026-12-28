@@ -52,7 +52,7 @@ pub struct BackendGatewayConfig {
 
 /// Path to the wing root directory: `~/.wing/`.
 ///
-/// Used for shared resources (e.g. venv, core config).
+/// Used for gateway discovery, configuration and logs.
 /// `WING_HOME` env var overrides the default `~/.wing` (see
 /// [`crate::util::wing_home`] for the rule and why the value is read as bytes).
 pub fn wing_root() -> PathBuf {

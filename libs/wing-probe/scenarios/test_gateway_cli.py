@@ -133,11 +133,13 @@ async def test_gateway_cli_lifecycle(
     cli = Path(os.environ["WING_BIN"]).resolve(strict=True)
     path = env.root / "bin" / "wing-gateway"
     home_bin = env.wing_home / "bin/wing-gateway"
-    venv = env.wing_home / "venv/bin/wing-gateway"
+    decoy = env.wing_home / "venv/bin/wing-gateway"
     path.parent.mkdir()
     launcher = _gateway_launcher(env.root)
     path.symlink_to(launcher)
-    venv.parent.mkdir(parents=True)
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text('#!/bin/sh\n: > "$WING_HOME/decoy-ran"\nexit 1\n')
+    decoy.chmod(0o700)
     # Only CLI discovery uses the private PATH. Forward the probe's proxy and coverage settings.
     child_env = env.env_vars()
     child_env.pop("WING_GATEWAY_CMD", None)
@@ -223,10 +225,6 @@ async def test_gateway_cli_lifecycle(
             reply = await wing("-p", "synthetic input", "--session-id", "cli-history")
             assert "persisted answer" in reply.stdout
 
-            # The home venv must win over an executable but unusable PATH entry.
-            path.unlink()
-            path.symlink_to("/bin/false")
-            venv.symlink_to(launcher)
             assert await owned_pid() == first
             restart = await wing("restart", "--json")
             assert json.loads(restart.stdout) == {
@@ -253,14 +251,32 @@ async def test_gateway_cli_lifecycle(
                 assert "not running" in (await wing("stop")).stdout
 
                 child_env["WING_GATEWAY_CMD"] = str(env.root / "missing")
-                with pytest.raises(subprocess.CalledProcessError) as failed:
-                    await wing("start")
-                assert "WING_GATEWAY_CMD" in failed.value.stderr
+                commands = [("start",), ("tools", "--json"), ("restart",)]
+                for args in commands:
+                    with pytest.raises(subprocess.CalledProcessError) as failed:
+                        await wing(*args)
+                    assert "WING_GATEWAY_CMD" in failed.value.stderr
+                del child_env["WING_GATEWAY_CMD"]
+                path.unlink()
+                for args in commands:
+                    with pytest.raises(subprocess.CalledProcessError) as failed:
+                        await wing(*args)
+                    error = failed.value.stderr
+                    assert "wing-gateway not found" in error
+                    assert str(home_bin) in error and str(path) in error
+                    assert str(decoy) not in error
+                assert not (env.wing_home / "decoy-ran").exists()
 
-            venv.unlink()
-            venv.symlink_to("/bin/false")
-            # A home installation must win even when a stale venv and PATH are executable.
-            del child_env["WING_GATEWAY_CMD"]
+            path.symlink_to(launcher)
+            auto = await wing("tools", "--json")
+            auto_pid = await owned_pid()
+            assert f"PID {auto_pid}," in auto.stderr
+            assert (await wing("stop")).stdout.strip() == "Gateway stopped"
+            await _wait_unlocked(env.root / f"daemon-{auto_pid}")
+
+            # A home installation must win over an executable but unusable PATH entry.
+            path.unlink()
+            path.symlink_to("/bin/false")
             home_bin.parent.mkdir(parents=True)
             home_bin.symlink_to(launcher)
             home_start = await wing("start")
@@ -280,6 +296,7 @@ async def test_gateway_cli_lifecycle(
             assert "already running" not in listing.stderr
             assert "cli-history" in [row["id"] for row in json.loads(listing.stdout)]
             assert await owned_pid() == final
+            assert not (env.wing_home / "decoy-ran").exists()
             # Leave the last replacement live to exercise the same cleanup used on assertion failure.
         finally:
             await _reap_daemons(env.root)

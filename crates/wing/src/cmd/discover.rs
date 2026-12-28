@@ -18,9 +18,7 @@ pub fn find_gateway_executable() -> anyhow::Result<PathBuf> {
 
     let root = super::backend_config::wing_root();
     let path = env::var_os("PATH");
-    let dirs = [root.join("bin"), root.join("venv/bin")]
-        .into_iter()
-        .chain(path.iter().flat_map(env::split_paths));
+    let dirs = std::iter::once(root.join("bin")).chain(path.iter().flat_map(env::split_paths));
     let mut searched = Vec::new();
     for dir in dirs {
         let candidate = dir.join("wing-gateway");

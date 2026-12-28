@@ -207,10 +207,9 @@ pub enum Command {
 
     /// Start the gateway daemon in the background.
     ///
-    /// Reuses a running gateway. Otherwise WING_GATEWAY_CMD must name an
-    /// executable file if set. By default, search for wing-gateway in
-    /// $WING_HOME/bin, then $WING_HOME/venv/bin, then PATH. WING_HOME
-    /// defaults to ~/.wing.
+    /// Reuses a healthy gateway. For a cold start, WING_GATEWAY_CMD must name
+    /// an executable file if set. Otherwise, look for wing-gateway in
+    /// $WING_HOME/bin, then PATH. WING_HOME defaults to ~/.wing.
     Start {
         /// Gateway host (default: from config).
         #[arg(long)]
