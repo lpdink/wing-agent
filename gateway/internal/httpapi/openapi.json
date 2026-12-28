@@ -67,7 +67,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -109,7 +109,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -150,7 +150,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -169,16 +169,9 @@
           {
             "name": "x-client-id",
             "in": "header",
-            "required": false,
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "string",
               "title": "X-Client-Id"
             }
           }
@@ -209,7 +202,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -228,16 +221,9 @@
           {
             "name": "x-client-id",
             "in": "header",
-            "required": false,
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "string",
               "title": "X-Client-Id"
             }
           }
@@ -268,7 +254,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -309,7 +295,17 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求标识无效或找不到指定的待回复工具调用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -323,7 +319,7 @@
           "session"
         ],
         "summary": "上传媒体（原始字节）",
-        "description": "上传一份原始图片字节到会话媒体目录，返回可被消息引用的 ``media``。\n\nbody 是**原始字节**（不是 JSON / 不是 multipart），两道上限 = ``images.max_bytes``\n与 ``images.max_edge``（长边像素），格式按 magic bytes 判定（png/jpeg/webp/gif）；\nid = 字节的 sha256，同字节重复上传返回同一 id（幂等）。会话必须先存在（本端点\n**不隐式建会话**，也不水合已逐出的会话）。\n\n校验（会话存在 → 字节非空 → 上限 → 格式 → 尺寸 → 长边上限）全部发生在落盘之前：\n失败（400/404）不产生任何存储副作用。响应里的 ``media`` 可直接作为消息的\n``media`` 元素回投。\n\n**校验顺序 vs 收包顺序**：``request.body()`` 没有大小上限（Starlette 会先把整个\nbody 缓冲进内存），因此这里刻意不先收包——顺序是「会话存在性（404）→\n``Content-Length`` 预检（声明值超 ``images.max_bytes`` 直接 400，一个字节都不读）\n→ 收包 → 字节闸门」。幽灵会话与声明超限的请求都不必先被吞进内存；声明值与真实\n字节不符（缺头 / 说谎的头）由闸门按真实字节兜底。",
+        "description": "上传一份原始图片字节到会话媒体目录，返回可被消息引用的 ``media``。\n\nbody 是**原始字节**（不是 JSON / 不是 multipart），两道上限 = ``images.max_bytes``\n与 ``images.max_edge``（长边像素），格式按 magic bytes 判定（png/jpeg/webp/gif）；\nid = 字节的 sha256，同字节重复上传返回同一 id（幂等）。会话必须先存在（本端点\n**不隐式建会话**，也不水合已逐出的会话）。\n\n校验（会话存在 → 字节非空 → 上限 → 格式 → 尺寸 → 长边上限）全部发生在落盘之前：\n失败（400/404）不产生任何存储副作用。响应里的 ``media`` 可直接作为消息的\n``media`` 元素回投。\n\n收包前检查会话和 ``Content-Length``，读取时按真实字节数限制大小。",
         "operationId": "upload_session_media_api_session_media_post",
         "parameters": [
           {
@@ -372,8 +368,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
               }
             }
           }
@@ -384,7 +391,7 @@
           "session"
         ],
         "summary": "读取媒体字节（原始字节响应）",
-        "description": "按 id 读取会话媒体对象的**原始字节**（图片预览的字节源，非 JSON）。\n\n响应头：``Content-Type`` 由字节嗅探（支持的就是四种图片格式，magic bytes 就是\n事实）+ ``ETag``（= media id，内容寻址 ⇒ 字节永不变更）+ ``Cache-Control: private,\nmax-age=31536000, immutable`` + ``X-Content-Type-Options: nosniff``。\n\n非法 ``media_id``（不是 64 位小写 hex）与对象不存在同价（404）：闸门在\n``store.read_media`` 的路径拼接之前（防路径穿越），路由把它的 ``ValueError``\n折成同一个 404。**不水合**已逐出会话（与上传 / tag 同款纯解析）——读一张图不该\n把 inactive 会话翻成活跃；字节只从 ``<sessions-root>/<sid>/media/`` 读。\n归档命中的 ``SessionArchivedError`` 刻意逃逸（app handler 回 404 +\n``session_archived``）。",
+        "description": "按 id 读取会话媒体对象的**原始字节**（图片预览的字节源，非 JSON）。\n\n响应头：``Content-Type`` 由字节嗅探（支持的就是四种图片格式，magic bytes 就是\n事实）+ ``ETag``（= media id，内容寻址 ⇒ 字节永不变更）+ ``Cache-Control: private,\nmax-age=31536000, immutable`` + ``X-Content-Type-Options: nosniff``。\n\n非法 ``media_id`` 和对象不存在都返回 404。读取不会激活已逐出的会话，归档会话返回 404 ``session_archived``。",
         "operationId": "read_session_media_api_session_media_get",
         "parameters": [
           {
@@ -412,14 +419,22 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response"
+            "description": "原始图片字节",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -482,8 +497,19 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
               }
             }
           }
@@ -570,7 +596,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -589,16 +615,9 @@
           {
             "name": "x-client-id",
             "in": "header",
-            "required": false,
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "string",
               "title": "X-Client-Id"
             }
           }
@@ -629,7 +648,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -648,16 +667,9 @@
           {
             "name": "x-client-id",
             "in": "header",
-            "required": false,
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "string",
               "title": "X-Client-Id"
             }
           }
@@ -688,7 +700,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -732,7 +744,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -776,7 +788,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -821,7 +833,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -865,7 +877,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -924,7 +936,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -965,7 +977,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1007,7 +1019,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1048,7 +1060,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1090,7 +1102,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1132,7 +1144,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1174,7 +1186,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1215,7 +1227,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1277,7 +1289,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1384,7 +1396,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1398,7 +1410,7 @@
           "system"
         ],
         "summary": "热重载全局配置",
-        "description": "热重载 config.yaml、hooks、prompt commands、OpenAI provider、skills & rules、log level。",
+        "description": "重新读取 config.yaml，更新命令、模型供应商、技能、规则和日志级别，并返回各项的处理结果。",
         "operationId": "reload_system_api_system_reload_post",
         "responses": {
           "200": {
@@ -1428,11 +1440,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "type": "object",
-                  "title": "Response Shutdown Api Shutdown Post"
+                  "$ref": "#/components/schemas/ShutdownResponse"
                 }
               }
             }
@@ -1534,7 +1542,7 @@
           "settings"
         ],
         "summary": "保存配置（校验 → 备份 → 原子写 → 热重载）",
-        "description": "保存事务的入口——业务逻辑在 ``WingRuntime.apply_settings``（本 handler 只做转发）。\n\n- 校验失败 → **200 + ``ok=false`` + problems**（文件一个字节都没写）；\n- 指纹不匹配 → **409**（乐观并发；文件未被触碰）；\n- 写盘失败 → **500**（``OSError``：磁盘满 / 权限）。",
+        "description": "保存设置。\n\n- 校验失败 → **200 + ``ok=false`` + problems**（文件一个字节都没写）；\n- 指纹不匹配 → **409**（乐观并发；文件未被触碰）；\n- 写盘失败 → **500**（磁盘满 / 权限）。",
         "operationId": "settings_set_api_settings_set_post",
         "requestBody": {
           "content": {
@@ -1572,7 +1580,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1591,16 +1599,9 @@
           {
             "name": "x-client-id",
             "in": "header",
-            "required": false,
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "string",
               "title": "X-Client-Id"
             }
           }
@@ -1631,7 +1632,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1683,7 +1684,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1727,7 +1728,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1769,7 +1770,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1894,7 +1895,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2593,7 +2594,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2638,7 +2639,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2652,7 +2653,7 @@
           "workspace"
         ],
         "summary": "读取文件（流式，支持 Range）",
-        "description": "读取常规文件：流式发送、支持 ``Range``（206 / 416 由 FileResponse 处理）。\n\n``Content-Disposition: inline`` 带文件名；MIME 按扩展名猜（猜不出 =\n``application/octet-stream``）。``HEAD`` 只回头（大小 / 类型 / Range 支持）。",
+        "description": "读取常规文件：流式发送、支持 ``Range``（206 / 416）。\n\n``Content-Disposition: inline`` 带文件名；MIME 按扩展名猜（猜不出 =\n``application/octet-stream``）。``HEAD`` 只回头（大小 / 类型 / Range 支持）。",
         "operationId": "workspace_read_api_workspace_read_get",
         "parameters": [
           {
@@ -2669,14 +2670,22 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response"
+            "description": "原始文件字节",
+            "content": {
+              "*/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2688,8 +2697,8 @@
           "workspace"
         ],
         "summary": "读取文件（流式，支持 Range）",
-        "description": "读取常规文件：流式发送、支持 ``Range``（206 / 416 由 FileResponse 处理）。\n\n``Content-Disposition: inline`` 带文件名；MIME 按扩展名猜（猜不出 =\n``application/octet-stream``）。``HEAD`` 只回头（大小 / 类型 / Range 支持）。",
-        "operationId": "workspace_read_api_workspace_read_get",
+        "description": "读取常规文件：流式发送、支持 ``Range``（206 / 416）。\n\n``Content-Disposition: inline`` 带文件名；MIME 按扩展名猜（猜不出 =\n``application/octet-stream``）。``HEAD`` 只回头（大小 / 类型 / Range 支持）。",
+        "operationId": "workspace_read_api_workspace_read_head",
         "parameters": [
           {
             "name": "path",
@@ -2705,17 +2714,17 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
+            "description": "仅返回文件响应头",
+            "headers": {
+              "Content-Length": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "type": "integer"
                 }
               }
             }
+          },
+          "422": {
+            "description": "Validation Error"
           }
         }
       }
@@ -2774,7 +2783,17 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "终端尺寸无效或创建失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2815,7 +2834,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2956,7 +2975,7 @@
           "model_name"
         ],
         "title": "AgentInfo",
-        "description": "创建 agent 的完整配置，用于 Activate 时前端恢复 UI 状态。\n\nskills/rules 携带的是**已加载**的技能名/规则文件路径（非配置 pattern），\n前端据此渲染加载概览（如 \"loaded N skills, M rules\"）；\n配置 pattern 等细节经 /skills 按需拉取（SessionInfo.skills_info）。\n\nmodel_id 是模型的**引用词**（∈ 配置声明的 id 空间）——一切请求 / 协议 /\nmetadata 引用它；未命中时任何修改动作都必须报错而非回落。降级路径下可为\nNone（记录里的 id 已从配置删除，且调用名也不在声明中）。\n\nmodel_name / provider_name 是**运行期事实**（同源同刻）：model_name 是发给\n上游的调用名（也是前端展示的回落素材），provider_name 是承载它的 provider\n（展示分组维度）。provider 不再是引用词——同名模型跨 provider 时前端以\nmodel_id 消歧。\n\nmodel_display_name 是 model_name 在配置声明里的展示名（前端展示层的\n唯一素材；未声明 / 空串 = None，前端回落 model_name）。展示名不是身份：\n任何匹配 / 变更仍以 model_id 为准。"
+        "description": "创建 agent 的完整配置，用于 Activate 时前端恢复 UI 状态。\n\nskills/rules 携带的是**已加载**的技能名/规则文件路径（非配置 pattern），\n前端据此渲染加载概览（如 \"loaded N skills, M rules\"）；\n配置 pattern 等细节经 /skills 按需拉取（SessionInfo.skills_info）。\n\nmodel_id 是模型的**引用词**（∈ 配置声明的 id 空间）——一切请求 / 协议 /\nmetadata 引用它；未命中时任何修改动作都必须报错而非回落。降级路径下可为\nnull（记录里的 id 已从配置删除，且调用名也不在声明中）。\n\nmodel_name / provider_name 是**运行期事实**（同源同刻）：model_name 是发给\n上游的调用名（也是前端展示的回落素材），provider_name 是承载它的 provider\n（展示分组维度）。provider 不再是引用词——同名模型跨 provider 时前端以\nmodel_id 消歧。\n\nmodel_display_name 是 model_name 在配置声明里的展示名（前端展示层的\n唯一素材；未声明 / 空串 = null，前端回落 model_name）。展示名不是身份：\n任何匹配 / 变更仍以 model_id 为准。"
       },
       "AgentOverride": {
         "properties": {
@@ -3045,12 +3064,12 @@
               }
             ],
             "title": "Yolo",
-            "description": "跳过危险命令审查（None 表示不覆盖）"
+            "description": "启用 YOLO（null 表示不覆盖）"
           }
         },
         "type": "object",
         "title": "AgentOverride",
-        "description": "Agent 参数覆盖。所有字段可选，None 表示不覆盖（保留 template 值）。\n\n``model_id`` 是唯一的模型覆盖入口（引用 providers[].models 的 id）：命中即\n切到该 id 的调用名与 provider，未命中 raise（错误信息含 available ids）。\nprovider 不是覆盖字段（运行期事实，随映射而来）。"
+        "description": "Agent 参数覆盖。所有字段可选，null 表示不覆盖（保留 template 值）。\n\n``model_id`` 是唯一的模型覆盖入口（引用 providers[].models 的 id）：命中即\n切到该 id 的调用名与 provider，未命中时报告错误并列出可用 id。\nprovider 不是覆盖字段（运行期事实，随映射而来）。"
       },
       "AgentsResponse": {
         "properties": {
@@ -3264,7 +3283,7 @@
           "id"
         ],
         "title": "ArchivedSession",
-        "description": "归档区条目：索引持久化形态 + 列表投影素材。\n\n**归档时刻的事实快照**（写入索引时定稿）：标题（含首条消息回退）、tags、\n模型三元组、最后交互时间、归档时间。归档区内的会话是冻结的（不可读写），\n因此这些字段不会过时——列表（``GET /api/session/archive``）读索引即可，\n不扫任何会话目录（归档路径必须保持低频、廉价）。\n\n``model_display_name`` 是**投影期补全**的展示素材（不在索引里持久化）：\n展示名随配置演化（改名 / 新增声明），与 ``/api/session/list`` 同一口径，\n在读取时按 ``model_id`` 经配置现算。\n\n``archived_at`` 可能为 None：索引重建路径（索引缺失 / 损坏，从目录反推）\n不知道当时的归档时刻，不回填、不发明数字（用目录 mtime 冒充是错的——\n目录 rename 不更新目录自身的 mtime）。\n\n索引是**派生数据**（目录才是事实源），读写走\"整份读 → 改写 → 写回\"：\n``extra=\"ignore\"`` 意味着更新版本写入的未知字段会被旧版本一读一写抹掉\n——可接受（条目可由目录重建，字段按需再加）。"
+        "description": "归档区条目：索引持久化形态 + 列表投影素材。\n\n**归档时刻的事实快照**（写入索引时定稿）：标题（含首条消息回退）、tags、\n模型三元组、最后交互时间、归档时间。归档区内的会话是冻结的（不可读写），\n因此这些字段不会过时——列表（``GET /api/session/archive``）读索引即可，\n不扫任何会话目录（归档路径必须保持低频、廉价）。\n\n``model_display_name`` 是**投影期补全**的展示素材（不在索引里持久化）：\n展示名随配置演化（改名 / 新增声明），与 ``/api/session/list`` 同一口径，\n在读取时按 ``model_id`` 经配置现算。\n\n``archived_at`` 可能为 null：索引重建路径（索引缺失 / 损坏，从目录反推）\n不知道当时的归档时刻，不回填、不发明数字（用目录 mtime 冒充是错的——\n目录 rename 不更新目录自身的 mtime）。\n\n索引是**派生数据**（目录才是事实源），读写走\"整份读 → 改写 → 写回\"：\n``extra=\"ignore\"`` 意味着更新版本写入的未知字段会被旧版本一读一写抹掉\n——可接受（条目可由目录重建，字段按需再加）。"
       },
       "ArchivedSessionsResponse": {
         "properties": {
@@ -3639,7 +3658,7 @@
               }
             ],
             "title": "Avoidable",
-            "description": "这次分叉是否可避免（None = 不适用，如 provider 欠兑现）"
+            "description": "这次分叉是否可避免（null = 不适用，如 provider 欠兑现）"
           },
           "tokens_lost": {
             "anyOf": [
@@ -3878,7 +3897,7 @@
               }
             ],
             "title": "Template Name",
-            "description": "Agent 模板名称，None 使用默认模板"
+            "description": "Agent 模板名称，null 使用默认模板"
           },
           "workspace": {
             "anyOf": [
@@ -3913,7 +3932,7 @@
               }
             ],
             "title": "Thinking",
-            "description": "新会话的 thinking 覆盖，None 跟随 provider"
+            "description": "新会话的 thinking 覆盖，null 跟随 provider"
           },
           "backend": {
             "anyOf": [
@@ -4023,7 +4042,7 @@
               }
             ],
             "title": "Parent Session Id",
-            "description": "**读回的**父会话 id（血缘——不是请求值的回声，同 tags 的读回惯例）：None = 该会话无父（根会话），调用方据此对账请求是否被记录。收养路径请求里的 parent 被忽略（resume 语义），这里反映的是**既有记录**。"
+            "description": "**读回的**父会话 id（血缘——不是请求值的回声，同 tags 的读回惯例）：null = 该会话无父（根会话），调用方据此对账请求是否被记录。收养路径请求里的 parent 被忽略（resume 语义），这里反映的是**既有记录**。"
           },
           "title": {
             "anyOf": [
@@ -4035,7 +4054,7 @@
               }
             ],
             "title": "Title",
-            "description": "**读回的**会话标题（不是请求值的回声）：创建后 ``session_name`` 的实际值，None = 该会话此刻没有名字（等首条用户消息自动命名）。调用方据此对账请求是否被记录——老网关对未知请求字段是 ``extra='ignore'``，会把 title 静默吞掉，读回就成了那只眼。收养路径这里是**既有记录**的名字。"
+            "description": "**读回的**会话标题（不是请求值的回声）：创建后 ``session_name`` 的实际值，null = 该会话此刻没有名字（等首条用户消息自动命名）。调用方据此对账请求是否被记录——老网关对未知请求字段是 ``extra='ignore'``，会把 title 静默吞掉，读回就成了那只眼。收养路径这里是**既有记录**的名字。"
           }
         },
         "type": "object",
@@ -4292,7 +4311,7 @@
           "bytes"
         ],
         "title": "FileRef",
-        "description": "一份落盘文件的引用（``SessionStore.write_file`` 的返回值 / 上传端点的响应元素）。\n\n- ``name`` 是**实际落盘名**：同名异字节冲突时带 ``-2`` / ``-3`` 后缀——调用方\n  永远不要拿请求里的名字当事实（响应与磁盘以本字段为准）。\n- ``path`` 是**网关宿主机上的绝对路径**（消费方把它写进消息正文，agent 用\n  Read / Bash 直接读）；没有本地文件的后端（memory）恒为 None，如实降级\n  （与 ``media_path`` 同款——内存里的字节读不到就没有路径可给）。\n- ``bytes`` 是本次写入的字节数（= 请求体字节数；同名同字节的幂等命中也是它）。"
+        "description": "一份落盘文件的引用（上传端点的响应元素）。\n\n- ``name`` 是**实际落盘名**：同名异字节冲突时带 ``-2`` / ``-3`` 后缀——调用方\n  永远不要拿请求里的名字当事实（响应与磁盘以本字段为准）。\n- ``path`` 是**网关宿主机上的绝对路径**（消费方把它写进消息正文，agent 用\n  Read / Bash 直接读）；没有本地文件的后端（memory）恒为 null，如实降级\n  （与 ``media_path`` 同款——内存里的字节读不到就没有路径可给）。\n- ``bytes`` 是本次写入的字节数（= 请求体字节数；同名同字节的幂等命中也是它）。"
       },
       "FileUploadResponse": {
         "properties": {
@@ -4485,19 +4504,6 @@
         ],
         "title": "ForkSessionResponse",
         "description": "分叉 session 的响应。"
-      },
-      "HTTPValidationError": {
-        "properties": {
-          "detail": {
-            "items": {
-              "$ref": "#/components/schemas/ValidationError"
-            },
-            "type": "array",
-            "title": "Detail"
-          }
-        },
-        "type": "object",
-        "title": "HTTPValidationError"
       },
       "HealthResponse": {
         "properties": {
@@ -4871,7 +4877,8 @@
           "summary",
           "content"
         ],
-        "title": "MemoryCreateRequest"
+        "title": "MemoryCreateRequest",
+        "description": "未使用的可选字段应省略，不能传 null。"
       },
       "MemoryDeleteResponse": {
         "properties": {
@@ -4918,7 +4925,8 @@
         },
         "additionalProperties": false,
         "type": "object",
-        "title": "MemoryListRequest"
+        "title": "MemoryListRequest",
+        "description": "未使用的可选字段应省略，不能传 null。"
       },
       "MemorySearchRequest": {
         "properties": {
@@ -4959,7 +4967,8 @@
         "required": [
           "text"
         ],
-        "title": "MemorySearchRequest"
+        "title": "MemorySearchRequest",
+        "description": "未使用的可选字段应省略，不能传 null。"
       },
       "MemoryUpdateRequest": {
         "properties": {
@@ -4972,7 +4981,9 @@
         },
         "additionalProperties": false,
         "type": "object",
-        "title": "MemoryUpdateRequest"
+        "title": "MemoryUpdateRequest",
+        "minProperties": 1,
+        "description": "未使用的可选字段应省略，不能传 null。至少提供 summary 或 content 之一。"
       },
       "ModelCapabilities": {
         "properties": {
@@ -5393,7 +5404,7 @@
               }
             ],
             "title": "Llm Name",
-            "description": "LLM 可见名（None 退化为 name；须符合 provider 文法）"
+            "description": "LLM 可见名（null 退化为 name；须符合 provider 文法）"
           },
           "params": {
             "items": {
@@ -5409,7 +5420,7 @@
           "name"
         ],
         "title": "RemoteToolSpec",
-        "description": "远程工具规格——tool host 注册单个工具的 schema。\n\n复用核心 ToolParam，与内置工具 schema 同构。注册后以 client_id 为\nnamespace 落入核心 registry，配置引用形如 ``<client_id>.<name>``。\n\nllm_name 由端上自选（LLM 实际看到的名字）；None 时退化为裸 name。\n运行时**不**自动以 client_id 限定 llm_name——当前模型尚不适合同时持有\n两个同名工具（如两个 Read），两个 effective_llm_name 相同的工具绑定到\n同一 agent 会在 create session 时失败，这是预期行为。"
+        "description": "远程工具规格——tool host 注册单个工具的 schema。\n\n复用核心 ToolParam，与内置工具 schema 同构。注册后以 client_id 为\nnamespace 落入核心 registry，配置引用形如 ``<client_id>.<name>``。\n\nllm_name 由端上自选（LLM 实际看到的名字）；null 时退化为裸 name。\n运行时**不**自动以 client_id 限定 llm_name——当前模型尚不适合同时持有\n两个同名工具（如两个 Read），两个 effective_llm_name 相同的工具绑定到\n同一 agent 会在 create session 时失败，这是预期行为。"
       },
       "ResolveAgentRequest": {
         "properties": {
@@ -5482,7 +5493,7 @@
               }
             ],
             "title": "Model Id",
-            "description": "当前模型的引用词（∈ providers[].models 的 id；不可用时 None）。前端的选择态 / 文案匹配以它为准。"
+            "description": "当前模型的引用词（∈ providers[].models 的 id；不可用时 null）。前端的选择态 / 文案匹配以它为准。"
           },
           "provider_name": {
             "anyOf": [
@@ -5494,7 +5505,7 @@
               }
             ],
             "title": "Provider Name",
-            "description": "当前模型的 provider 名（运行期事实；未取到时 None）"
+            "description": "当前模型的 provider 名（运行期事实；未取到时 null）"
           },
           "model_display_name": {
             "anyOf": [
@@ -5506,7 +5517,7 @@
               }
             ],
             "title": "Model Display Name",
-            "description": "当前模型的展示名（未声明 / 空串 = None，前端回落 model）"
+            "description": "当前模型的展示名（未声明 / 空串 = null，前端回落 model）"
           },
           "api_url": {
             "type": "string",
@@ -5795,7 +5806,7 @@
               }
             ],
             "title": "Tool Call Id",
-            "description": "回复某个 Ask 事件时携带其 tool_call_id，定向 resolve feedback waiter"
+            "description": "回复 Ask 时传入对应的 tool_call_id。普通消息省略此字段或传 null。空字符串仍按定向答复处理，找不到等待项时返回 400。"
           },
           "origin_session_id": {
             "anyOf": [
@@ -5971,14 +5982,14 @@
           "created_at": {
             "anyOf": [
               {
-                "type": "string",
-                "format": "date-time"
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Created At"
+            "title": "Created At",
+            "description": "本地 ISO 时间字符串，不带时区偏移。无创建记录时为 null。"
           },
           "template_name": {
             "anyOf": [
@@ -6121,7 +6132,7 @@
           "id"
         ],
         "title": "SessionInfo",
-        "description": "用于会话列表/详情中的 session 摘要信息。\n\ntags：会话级结构化标签（``metadata.tags`` 的投影；插入序，无标签为空\n列表）。列表端点携带它是\"标签过滤\"这类跨会话能力的素材。\ntag_meta：每个标签的记录（``metadata.tag_meta`` 的投影；键集 ⊆ ``tags``，\n无记录为空字典）——当前只有 ``added_at`` 打标时间（本地 naive ISO），\n前端据此做「后 pin 的排在更前面」这类**前端语义**的排序。\n\ncreated_at：创建时刻（本地 naive ISO，无时区偏移，与 ``last_interaction``\n同口径）。来自 ``metadata.creation.created_at``；无创建记录的会话为 None。\n客户端按不透明可选字符串携带（零消费），不做时间解析。\n\nmodel_id / model_name / provider_name / model_display_name：会话的生效模型\n四件套（口径与 ``/api/session/info`` / :class:`AgentInfo` 一致）。列表带上它\n是「跨会话选一个接着干」这类能力的素材——用户先看列表就知道每个会话在跑\n什么模型，不必逐会话拉 info（N+1）。未加载的会话按 resume 链解析盘上记录\n（见 ``wing.session.model_binding``）：解析不到的降级路径下各字段为 None /\n缺省，展示层自行回落（展示名 → 调用名 → 引用词）。身份仍是 ``model_id``，\n展示名只是素材。\n\nparent_session_id：创建者会话 id（血缘：谁创建了我）。根会话（用户直接创建）为 None。\n**弱引用**：不保证父会话当前可解析（幽灵父由展示层降级为根），也不参与任何门禁。\n\nlast_turn_end / last_turn_subtype：最近一次收口轮次的结束时刻（本地 naive\nISO）与该轮 subtype（``success`` / ``error_during_execution`` /\n``error_max_turns``）。来自 ``metadata``（**冷读磁盘**）——未加载 / 已逐出的\n会话同样有值，这是「已完成」收件箱跨设备、跨重启的事实源。还没有收口过的\n会话为 None（永不伪装成已完成）；中断不写字段（见\n``SessionMetadata.last_turn_end``）。"
+        "description": "用于会话列表/详情中的 session 摘要信息。\n\ntags：会话级结构化标签（``metadata.tags`` 的投影；插入序，无标签为空\n列表）。列表端点携带它是\"标签过滤\"这类跨会话能力的素材。\ntag_meta：每个标签的记录（``metadata.tag_meta`` 的投影；键集 ⊆ ``tags``，\n无记录为空字典）——当前只有 ``added_at`` 打标时间（本地 naive ISO），\n前端据此做「后 pin 的排在更前面」这类**前端语义**的排序。\n\ncreated_at：创建时刻（本地 naive ISO，无时区偏移，与 ``last_interaction``\n同口径）。来自 ``metadata.creation.created_at``；无创建记录的会话为 null。\n客户端按不透明可选字符串携带（零消费），不做时间解析。\n\nmodel_id / model_name / provider_name / model_display_name：会话的生效模型\n四件套（口径与 ``/api/session/info`` / ``AgentInfo`` 一致）。列表带上它\n是「跨会话选一个接着干」这类能力的素材——用户先看列表就知道每个会话在跑\n什么模型，不必逐会话拉 info（N+1）。未加载的会话按 resume 链解析盘上记录\n：解析不到的降级路径下各字段为 null /\n缺省，展示层自行回落（展示名 → 调用名 → 引用词）。身份仍是 ``model_id``，\n展示名只是素材。\n\nparent_session_id：创建者会话 id（血缘：谁创建了我）。根会话（用户直接创建）为 null。\n**弱引用**：不保证父会话当前可解析（幽灵父由展示层降级为根），也不参与任何门禁。\n\nlast_turn_end / last_turn_subtype：最近一次收口轮次的结束时刻（本地 naive\nISO）与该轮 subtype（``success`` / ``error_during_execution`` /\n``error_max_turns``）。来自 ``metadata``（**冷读磁盘**）——未加载 / 已逐出的\n会话同样有值，这是「已完成」收件箱跨设备、跨重启的事实源。还没有收口过的\n会话为 null（永不伪装成已完成）；中断不写字段（见\n``SessionMetadata.last_turn_end``）。"
       },
       "SessionInfoResponse": {
         "properties": {
@@ -6140,7 +6151,7 @@
               }
             ],
             "title": "Model Id",
-            "description": "当前模型的引用词（∈ providers[].models 的 id；不可用时 None）。前端的选择态 / 文案匹配以它为准。"
+            "description": "当前模型的引用词（∈ providers[].models 的 id；不可用时 null）。前端的选择态 / 文案匹配以它为准。"
           },
           "provider_name": {
             "anyOf": [
@@ -6152,7 +6163,7 @@
               }
             ],
             "title": "Provider Name",
-            "description": "当前模型的 provider 名（运行期事实；未取到时 None）"
+            "description": "当前模型的 provider 名（运行期事实；未取到时 null）"
           },
           "model_display_name": {
             "anyOf": [
@@ -6164,7 +6175,7 @@
               }
             ],
             "title": "Model Display Name",
-            "description": "当前模型的展示名（未声明 / 空串 = None，前端回落 model）"
+            "description": "当前模型的展示名（未声明 / 空串 = null，前端回落 model）"
           },
           "api_url": {
             "type": "string",
@@ -6288,7 +6299,7 @@
               }
             ],
             "title": "Parent Session Id",
-            "description": "创建者会话 id（血缘：谁创建了我）；根会话为 None。弱引用：不保证父会话当前可解析。"
+            "description": "创建者会话 id（血缘：谁创建了我）；根会话为 null。弱引用：不保证父会话当前可解析。"
           },
           "last_turn_end": {
             "anyOf": [
@@ -6300,7 +6311,7 @@
               }
             ],
             "title": "Last Turn End",
-            "description": "最近一次收口轮次的结束时刻（本地 naive ISO，与 last_interaction 同口径）；还没有收口过（含中断收场——中断不发 turn_result）为 None"
+            "description": "最近一次收口轮次的结束时刻（本地 naive ISO，与 last_interaction 同口径）；还没有收口过（含中断收场——中断不发 turn_result）为 null"
           },
           "last_turn_subtype": {
             "anyOf": [
@@ -6402,14 +6413,14 @@
           "created_at": {
             "anyOf": [
               {
-                "type": "string",
-                "format": "date-time"
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Created At"
+            "title": "Created At",
+            "description": "本地 ISO 时间字符串，不带时区偏移。无创建记录时为 null。"
           },
           "template_name": {
             "anyOf": [
@@ -6637,7 +6648,7 @@
               }
             ],
             "title": "Last Turn End",
-            "description": "最近一次收口轮次的结束时刻（本地 naive ISO，与 last_interaction 同口径）；还没有收口过（含中断收场——中断不发 turn_result）为 None"
+            "description": "最近一次收口轮次的结束时刻（本地 naive ISO，与 last_interaction 同口径）；还没有收口过（含中断收场——中断不发 turn_result）为 null"
           },
           "last_turn_subtype": {
             "anyOf": [
@@ -6742,7 +6753,7 @@
           "value"
         ],
         "title": "SettingChoice",
-        "description": "枚举项：取值 + 这个值是什么意思（镜像 ``config.catalog.ChoiceSpec``）。"
+        "description": "枚举项：取值 + 这个值是什么意思。"
       },
       "SettingGroupProto": {
         "properties": {
@@ -6777,7 +6788,7 @@
           "title"
         ],
         "title": "SettingGroupProto",
-        "description": "一个业务分组（镜像 ``config.groups.SettingGroup``）——前端导航的**唯一锚定来源**。\n\n分组与 ``config.yaml`` 的存储形式解耦：``members`` 是顶层键名（catalog root 直接子节点的\n``key``），组的顺序即界面顺序。前端**不许**硬编码组名 / 顺序 / 成员——加组、并组、改名\n都只发生在后端声明层（``config/groups.py``）。"
+        "description": "一个业务分组——前端导航的**唯一锚定来源**。\n\n分组与 ``config.yaml`` 的存储形式解耦：``members`` 是顶层键名（catalog root 直接子节点的\n``key``），组的顺序即界面顺序。前端**不许**硬编码组名 / 顺序 / 成员——加组、并组、改名\n都只发生在后端声明层。"
       },
       "SettingKind": {
         "type": "string",
@@ -6856,7 +6867,7 @@
           "nullable": {
             "type": "boolean",
             "title": "Nullable",
-            "description": "注解含 None",
+            "description": "允许 null",
             "default": false
           },
           "default": {
@@ -7078,7 +7089,7 @@
           "kind"
         ],
         "title": "SettingNodeProto",
-        "description": "设置目录树的一个节点（领域 ``SettingNode`` 的 wire 投影）。\n\n``path`` 是规范地址（路径文法见 ``config.catalog.parse_path``）：catalog 里用 ``[]``\n表示元素模板（``providers[].models[].id``），文档 / problems / changed 里用具体下标\n（``providers[0].models[2].id``）。根节点的 ``key`` / ``path`` 恒为 ``\"config\"``。"
+        "description": "设置目录树的一个节点（领域 ``SettingNode`` 的 wire 投影）。\n\n``path`` 是规范地址：catalog 里用 ``[]``\n表示元素模板（``providers[].models[].id``），文档 / problems / changed 里用具体下标\n（``providers[0].models[2].id``）。根节点的 ``key`` / ``path`` 恒为 ``\"config\"``。"
       },
       "SettingProblem": {
         "properties": {
@@ -7359,6 +7370,19 @@
         "title": "SettingsStatusResponse",
         "description": "GET /api/settings/status 响应——启动路径上的最便宜预检。"
       },
+      "ShutdownResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "shutting_down"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ShutdownResponse"
+      },
       "SubscribeRequest": {
         "properties": {
           "session_id": {
@@ -7411,7 +7435,7 @@
         },
         "type": "object",
         "title": "TagMeta",
-        "description": "单个标签的元数据记录（``SessionMetadata.tag_meta`` 的值）。\n\n**面向增量**：现在是单字段对象，未来加审计维度（来源 / actor / 变更\n历史）时在此扩展，存储结构不必再动。``extra=\"ignore\"`` 保证新版本写入\n的字段不会让旧版本的读取失败（旧版本读新文件时静默丢弃未知字段）。\n\nadded_at: 标签**加入**的时间（``datetime.now().isoformat()``，本地 naive\nISO——与 ``last_interaction`` 同一时间口径）。重复添加（已存在的 tag）\n是幂等 no-op，**不刷新**这个时间；移除即删除整条记录（清空后整字段\n从 metadata 消失）。缺失 / 不可解析 = 时间未知：读取方（前端排序等）\n自行降级，不影响标签本身的有效性。"
+        "description": "标签元数据。``added_at`` 为首次添加的本地 ISO 时间。重复添加不刷新时间，移除即删除对应记录，缺失或不可解析表示时间未知。"
       },
       "TagSessionRequest": {
         "properties": {
@@ -7456,7 +7480,7 @@
           "session_id"
         ],
         "title": "TagSessionRequest",
-        "description": "POST /api/session/tag 请求——读取或原子增删会话标签。\n\n标签是不透明字符串（建议全小写，``k=v`` 作命名空间约定）；单个长度\n1..64，禁空白 / 控制字符 / 逗号，不以 ``-`` 开头，单会话上限 64 个。\n``add`` / ``remove`` 皆缺省（None）= 纯读取，不产生任何变更。"
+        "description": "POST /api/session/tag 请求——读取或原子增删会话标签。\n\n标签是不透明字符串（建议全小写，``k=v`` 作命名空间约定）；单个长度\n1..64，禁空白 / 控制字符 / 逗号，不以 ``-`` 开头，单会话上限 64 个。\n``add`` / ``remove`` 皆缺省（null）= 纯读取，不产生任何变更。"
       },
       "TagSessionResponse": {
         "properties": {
@@ -8220,46 +8244,6 @@
         "title": "UsageRow",
         "description": "一个桶（维度的一行）：键 + 可选展示素材 + 度量（扁平）。"
       },
-      "ValidationError": {
-        "properties": {
-          "loc": {
-            "items": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "integer"
-                }
-              ]
-            },
-            "type": "array",
-            "title": "Location"
-          },
-          "msg": {
-            "type": "string",
-            "title": "Message"
-          },
-          "type": {
-            "type": "string",
-            "title": "Error Type"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "ctx": {
-            "type": "object",
-            "title": "Context"
-          }
-        },
-        "type": "object",
-        "required": [
-          "loc",
-          "msg",
-          "type"
-        ],
-        "title": "ValidationError"
-      },
       "WakeCancelRequest": {
         "properties": {
           "id": {
@@ -8533,7 +8517,7 @@
           "fire_count"
         ],
         "title": "WakeInfo",
-        "description": "一条触发器的对外快照（时间字段是本地 naive ISO，``None`` = 不适用）。"
+        "description": "一条触发器的对外快照（时间字段是本地 naive ISO，``null`` = 不适用）。"
       },
       "WakeListResponse": {
         "properties": {
@@ -8752,7 +8736,8 @@
           "session_id",
           "model_name"
         ],
-        "title": "_OriginInput"
+        "title": "_OriginInput",
+        "description": "未使用的可选字段应省略，不能传 null。"
       },
       "_SourceInput": {
         "type": "string",

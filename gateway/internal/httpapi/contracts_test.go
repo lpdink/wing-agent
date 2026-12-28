@@ -87,7 +87,11 @@ func TestRegisteredRoutesAndOpenAPIOperations(t *testing.T) {
 			r.Handle("GET", "/api/session/archive", mark("archive-list"))
 			r.Handle("POST", "/api/settings/set", mark("settings"))
 			r.Handle("GET", "/api/extra", mark("extra"))
-			r.Document("GET", "/api/extra", json.RawMessage(`{"operationId":"extra","responses":{"200":{"description":"Extra"}}}`))
+			r.Document("GET", "/api/extra", json.RawMessage(`{
+				"operationId":"extra","responses":{"200":{"description":"Extra","content":{
+					"application/json":{"schema":{"type":"object","properties":{"handler":{"type":"string"}}}}
+				}}}
+			}`))
 		},
 	})
 	for _, req := range []struct{ method, path, body string }{
@@ -120,7 +124,8 @@ func TestRegisteredRoutesAndOpenAPIOperations(t *testing.T) {
 	files := doc.Paths["/api/session/files"]["post"]
 	if !strings.Contains(string(send.Body), "SendMessageRequest") || !strings.Contains(string(send.Responses), "SendMessageResponse") ||
 		!strings.Contains(string(read.Parameters), `"name":"path","in":"query","required":true`) ||
-		len(files.Body) != 0 || !strings.Contains(string(files.Responses), "FileUploadResponse") ||
+		!strings.Contains(string(files.Body), "application/octet-stream") || strings.Contains(string(files.Body), "application/json") ||
+		!strings.Contains(string(files.Responses), "FileUploadResponse") ||
 		!strings.Contains(string(files.Parameters), `"name":"session_id","in":"query","required":true`) ||
 		!strings.Contains(string(doc.Paths["/api/settings/set"]["post"].Body), "SettingsSetRequest") ||
 		doc.Paths["/api/extra"]["get"].ID != "extra" || doc.Paths["/metrics"] != nil || doc.Paths["/api/wake/cancel"] != nil {

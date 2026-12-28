@@ -24,8 +24,8 @@ func (s *Server) registerDocs() {
 	}
 }
 
-// Generated from the public FastAPI route definitions and protocol models.
-// Only methods registered on this server appear in the served paths.
+// Edit the OpenAPI 3.1 source alongside the Go routes and their HTTP cases in
+// openapi_test.go. Partial servers expose only the operations they register.
 //
 //go:embed openapi.json
 var gatewayOpenAPI []byte
@@ -56,7 +56,8 @@ func (s *Server) buildOpenAPI() []byte {
 				operation = knownPaths[path][method]
 			}
 			if operation == nil {
-				operation = json.RawMessage(`{"responses":{"200":{"description":"Successful Response"}}}`)
+				s.options.Logger.Error("missing OpenAPI operation", "method", route.method, "path", path)
+				return nil
 			}
 			operations[method] = operation
 		}
@@ -66,6 +67,10 @@ func (s *Server) buildOpenAPI() []byte {
 }
 
 func (s *Server) serveOpenAPI(w http.ResponseWriter, r *http.Request) {
+	if s.openapi == nil {
+		WriteError(w, &Error{Status: http.StatusInternalServerError, Detail: "Incomplete OpenAPI document"})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Length", strconv.Itoa(len(s.openapi)))
