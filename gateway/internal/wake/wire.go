@@ -3,11 +3,10 @@ package wake
 import (
 	"encoding/json"
 	"errors"
-	"math"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lpdink/wing-agent/gateway/internal/scalar"
 )
 
 type CreateRequest struct {
@@ -82,14 +81,11 @@ func localISO(t time.Time) string {
 // ParseAll validates an explicitly provided /api/wake/list all value. The
 // transport supplies false for an absent query parameter.
 func ParseAll(text string) (bool, error) {
-	switch strings.ToLower(text) {
-	case "1", "true", "t", "on", "yes", "y":
-		return true, nil
-	case "0", "false", "f", "off", "no", "n":
-		return false, nil
-	default:
+	flag, err := scalar.BoolText(text)
+	if err != nil {
 		return false, errorf(ErrValidation, "all must be a boolean")
 	}
+	return flag, nil
 }
 
 // Registration validates required wire fields before dispatching to the service.
@@ -114,20 +110,11 @@ func (r *CreateRequest) UnmarshalJSON(data []byte) error {
 	*r = CreateRequest{}
 	var times *wireInteger
 	if raw, ok := fields["cycle_guard"]; ok {
-		var value string
-		if err := json.Unmarshal(raw, &value); err == nil && string(raw) != "null" {
-			var parseErr error
-			r.CycleGuard, parseErr = ParseAll(value)
-			if parseErr != nil {
-				return errors.New("cycle_guard must be a boolean")
-			}
-		} else if value, err := strconv.ParseFloat(string(raw), 64); err == nil && (value == 0 || value == 1) {
-			r.CycleGuard = value == 1
-		} else if string(raw) == "true" || string(raw) == "false" {
-			r.CycleGuard = string(raw) == "true"
-		} else {
+		flag, err := scalar.Bool(raw)
+		if err != nil {
 			return errors.New("cycle_guard must be a boolean")
 		}
+		r.CycleGuard = flag
 	}
 	for _, field := range []struct {
 		name string
@@ -170,41 +157,25 @@ func ProjectList(rows []Trigger, loc *time.Location) ListResponse {
 	return response
 }
 
-var integerText = regexp.MustCompile(`^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$`)
-
 type wireInteger int64
 
 func (i *wireInteger) UnmarshalJSON(data []byte) error {
-	text := string(data)
-	invalid := errors.New("expected an integer")
-	switch text {
-	case "true":
-		*i = 1
-		return nil
-	case "false":
-		*i = 0
-		return nil
-	}
-	if strings.HasPrefix(text, `"`) {
+	token := string(data)
+	if strings.HasPrefix(token, `"`) {
+		var text string
 		if err := json.Unmarshal(data, &text); err != nil {
 			return err
 		}
-		text = strings.TrimSpace(text)
-		if !integerText.MatchString(text) {
-			return invalid
+		digits, err := scalar.IntegerText(text)
+		if err != nil {
+			return errors.New("expected an integer")
 		}
-		text, _, _ = strings.Cut(strings.ReplaceAll(text, "_", ""), ".")
+		token = digits
 	}
-	if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-		*i = wireInteger(n)
-		return nil
+	n, err := scalar.Int64(token)
+	if err != nil {
+		return errors.New("expected an integer")
 	}
-	if strings.ContainsAny(text, ".eE") {
-		n, err := strconv.ParseFloat(text, 64)
-		if err == nil && n == math.Trunc(n) && n > -0x1p63 && n < 0x1p63 {
-			*i = wireInteger(n)
-			return nil
-		}
-	}
-	return invalid
+	*i = wireInteger(n)
+	return nil
 }

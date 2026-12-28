@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/lpdink/wing-agent/gateway/internal/sqlite"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
@@ -35,39 +34,6 @@ func (e usageError) Unwrap() error { return e.kind }
 
 func invalidUsage(format string, args ...any) error {
 	return usageError{kind: ErrInvalidUsageQuery, detail: fmt.Sprintf(format, args...)}
-}
-
-// usageValueRepr matches the Python error envelope's quoted user input.
-func usageValueRepr(value string) string {
-	quote := '\''
-	if strings.ContainsRune(value, '\'') && !strings.ContainsRune(value, '"') {
-		quote = '"'
-	}
-	var out strings.Builder
-	out.WriteRune(quote)
-	for _, char := range value {
-		switch {
-		case char == quote || char == '\\':
-			out.WriteByte('\\')
-			out.WriteRune(char)
-		case char == '\n':
-			out.WriteString(`\n`)
-		case char == '\r':
-			out.WriteString(`\r`)
-		case char == '\t':
-			out.WriteString(`\t`)
-		case unicode.IsPrint(char):
-			out.WriteRune(char)
-		case char < 0x100:
-			fmt.Fprintf(&out, `\x%02x`, char)
-		case char < 0x10000:
-			fmt.Fprintf(&out, `\u%04x`, char)
-		default:
-			fmt.Fprintf(&out, `\U%08x`, char)
-		}
-	}
-	out.WriteRune(quote)
-	return out.String()
 }
 
 type GroupBy string
@@ -215,7 +181,7 @@ func parseUsageQuery(q UsageQuery, now time.Time) (usageWindow, GroupBy, int, er
 	switch group {
 	case ByDay, ByModel, BySession, ByTool, ByWorkspace, ByAgent, ByOrigin:
 	default:
-		return usageWindow{}, group, 0, invalidUsage("unknown group_by: %s; available: day, model, session, tool, workspace, agent, origin", usageValueRepr(string(group)))
+		return usageWindow{}, group, 0, invalidUsage("unknown group_by: %q; available: day, model, session, tool, workspace, agent, origin", group)
 	}
 	limit := DefaultLimit
 	if q.Limit != nil {
@@ -226,7 +192,7 @@ func parseUsageQuery(q UsageQuery, now time.Time) (usageWindow, GroupBy, int, er
 	}
 	if q.SessionID != nil {
 		if err := storage.ValidateSessionID(*q.SessionID); err != nil {
-			return usageWindow{}, group, 0, invalidUsage("invalid session id: %s (expect non-empty UTF-8 encodable id, ≤ 128 bytes, no path separator / '..' / control char / leading '.')", usageValueRepr(*q.SessionID))
+			return usageWindow{}, group, 0, invalidUsage("invalid session id: %q (expect non-empty UTF-8 encodable id, ≤ 128 bytes, no path separator / '..' / control char / leading '.')", *q.SessionID)
 		}
 	} else if q.Tree {
 		return usageWindow{}, group, 0, invalidUsage("tree requires session_id")
@@ -258,10 +224,9 @@ func parseUsageQuery(q UsageQuery, now time.Time) (usageWindow, GroupBy, int, er
 }
 
 func parseUsageDay(raw, field string) (time.Time, error) {
-	// Python's strptime accepts a single-digit month or day as well.
 	day, err := time.Parse("2006-1-2", strings.TrimSpace(raw))
 	if err != nil || day.Year() == 0 {
-		return time.Time{}, invalidUsage("invalid %s: %s (expect YYYY-MM-DD)", field, usageValueRepr(raw))
+		return time.Time{}, invalidUsage("invalid %s: %q (expect YYYY-MM-DD)", field, raw)
 	}
 	return day, nil
 }

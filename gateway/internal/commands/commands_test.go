@@ -104,3 +104,20 @@ func TestSharedYAMLScalarsAndDuplicateMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONCommandNamePreservesDecimalSpelling(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{`9007199254740993`, `1e-400`, `1e400`} {
+		path := writeCommand(t, dir, "number.md", "{\n\"name\":"+name+"\n}\nBody")
+		command, problem := loadCommand(path)
+		if command == nil || command.Name != name || problem != "" {
+			t.Fatalf("%s: %+v %s", name, command, problem)
+		}
+	}
+	for _, name := range []string{`0.0e+50`, `["unexpected"]`, `{"name":"nested"}`, `false`, `"   "`} {
+		path := writeCommand(t, dir, "invalid.md", "{\n\"name\":"+name+"\n}\nBody")
+		if command, problem := loadCommand(path); command != nil || problem == "" {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+}

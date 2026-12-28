@@ -55,18 +55,18 @@ func TestUploadFileNameErrorDetails(t *testing.T) {
 			t.Errorf("got %d %s\nwant 400 bad_request, detail %q", response.Code, response.Body, detail)
 		}
 	}
-	for _, tc := range []struct{ name, repr string }{
-		{"", `''`},
-		{"../escape", `'../escape'`},
-		{"a\x01b", `'a\x01b'`},
+	for _, tc := range []struct{ name, quoted string }{
+		{"", `""`},
+		{"../escape", `"../escape"`},
+		{"a\x01b", `"a\x01b"`},
 		{"a'\x01b", `"a'\x01b"`},
-		{"a'\"\x01b", `'a\'"\x01b'`},
-		{"a\\\t\n\r", `'a\\\t\n\r'`},
-		{"a\u200b/\U000e0001b", `'a\u200b/\U000e0001b'`},
-		{strings.Repeat("图", 43), "'" + strings.Repeat("图", 43) + "'"},
+		{"a'\"\x01b", `"a'\"\x01b"`},
+		{"a\\\t\n\r", `"a\\\t\n\r"`},
+		{"a\u200b/\U000e0001b", `"a\u200b/\U000e0001b"`},
+		{strings.Repeat("图", 43), `"` + strings.Repeat("图", 43) + `"`},
 	} {
 		response := post(tc.name, "invalid name")
-		assertBadRequest(response, "invalid file name: "+tc.repr+" (expect non-empty UTF-8 encodable name, ≤ 128 bytes, no path separator / '..' / control char / leading '.')")
+		assertBadRequest(response, "invalid file name: "+tc.quoted+" (expect non-empty UTF-8 encodable name, ≤ 128 bytes, no path separator / '..' / control char / leading '.')")
 	}
 	files := filepath.Join(root, id, "files")
 	if _, err := os.Stat(files); !os.IsNotExist(err) {

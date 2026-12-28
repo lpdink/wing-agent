@@ -174,8 +174,7 @@ func (r *Registry) RecordError(component, kind string) {
 			known = true
 		}
 	case "worker":
-		// Worker replacement after an escaped exception (died, turn_crash) is Python-specific.
-		known = kind == "undead" || kind == "died" || kind == "turn_crash"
+		known = kind == "undead"
 	case "store":
 		known = kind == "write_uncertain" || kind == "sealed_drop" || kind == "aux_corrupt" || kind == "archive_corrupt"
 	case "db":

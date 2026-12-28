@@ -39,7 +39,7 @@ func (s *sessionTransport) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseListFilter(r *http.Request) (session.ListFilter, error) {
-	query := r.URL.Query()
+	query := httpapi.ParseQuery(r.URL.RawQuery)
 	for _, key := range []string{"status", "tag", "parent"} {
 		if len(query[key]) > 1 {
 			return session.ListFilter{}, fmt.Errorf("%s filter must be given once", key)
@@ -225,11 +225,12 @@ func (s *sessionTransport) fork(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sessionTransport) branches(w http.ResponseWriter, r *http.Request) {
-	if !r.URL.Query().Has("session_id") {
+	id := httpapi.LastQueryValue(httpapi.ParseQuery(r.URL.RawQuery), "session_id")
+	if id == nil {
 		httpapi.WriteError(w, requiredSessionField("session_id"))
 		return
 	}
-	targets, err := s.service.Branches(r.Context(), r.URL.Query().Get("session_id"))
+	targets, err := s.service.Branches(r.Context(), *id)
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return

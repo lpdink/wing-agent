@@ -7,10 +7,10 @@ import (
 	"unicode/utf8"
 )
 
-// historyObject accepts the non-finite numbers emitted by Python's raw log
-// writer. Null is how its typed message writer serializes the same values.
-// Keep the record and its links readable as standard JSON for Go consumers.
-func historyObject(raw []byte) json.RawMessage {
+// ReadObject returns a standard JSON view of an object read from disk. Older
+// records could contain bare non-finite numbers. Substitute null only in the
+// read view so offsets, checksums and the original file remain intact.
+func ReadObject(raw []byte) json.RawMessage {
 	raw = bytes.Trim(raw, " \t\r\n")
 	if len(raw) == 0 || raw[0] != '{' || !utf8.Valid(raw) {
 		return nil

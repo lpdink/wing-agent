@@ -1,18 +1,16 @@
 package storage
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"math"
-	"math/big"
 	"os"
-	"regexp"
 	"strconv"
-	"strings"
+
+	"github.com/lpdink/wing-agent/gateway/internal/scalar"
 )
 
 // Metadata is the session's optional metadata.json snapshot. Pointer fields
@@ -41,6 +39,15 @@ type Metadata struct {
 	LastTurnEnd        *string            `json:"last_turn_end,omitempty"`
 	LastTurnSubtype    *string            `json:"last_turn_subtype,omitempty"`
 	maxTurnsExact      string
+}
+
+// InheritMaxTurns copies the recorded limit, including any digits outside
+// the execution range, or uses the resolved default for an unbound parent.
+func (m *Metadata) InheritMaxTurns(parent Metadata, resolved *int) {
+	m.MaxTurns, m.maxTurnsExact = resolved, ""
+	if parent.MaxTurns != nil {
+		m.maxTurnsExact = parent.maxTurnsExact
+	}
 }
 
 // SessionCreation records the initial binding and creation time across restarts.
@@ -90,7 +97,8 @@ func encodeMetadata(meta Metadata) ([]byte, error) {
 }
 
 func decodeMetadata(data []byte) (Metadata, error) {
-	if !isJSONObject(bytes.Trim(data, " \t\r\n")) || !validUnicodeEscapes(data) {
+	data = ReadObject(data)
+	if data == nil || !validUnicodeEscapes(data) {
 		return Metadata{}, ErrInvalidRecord
 	}
 	var raw map[string]json.RawMessage
@@ -116,8 +124,8 @@ func decodeMetadata(data []byte) (Metadata, error) {
 	}
 	for key, dest := range map[string]**bool{"thinking": &meta.Thinking, "yolo": &meta.Yolo} {
 		if value := raw[key]; present(value) {
-			flag, ok := diskBool(value)
-			if !ok {
+			flag, err := scalar.Bool(value)
+			if err != nil {
 				return Metadata{}, fmt.Errorf("%s: invalid boolean", key)
 			}
 			*dest = &flag
@@ -199,62 +207,42 @@ func diskStrings(raw json.RawMessage) ([]string, error) {
 	return result, nil
 }
 
-func diskBool(value json.RawMessage) (bool, bool) {
-	var text string
-	if json.Unmarshal(value, &text) == nil {
-		switch strings.ToLower(text) {
-		case "true", "1", "on", "t", "y", "yes":
-			return true, true
-		case "false", "0", "off", "f", "n", "no":
-			return false, true
-		default:
-			return false, false
-		}
-	}
-	if bytes.Equal(value, []byte("true")) || bytes.Equal(value, []byte("false")) {
-		return value[0] == 't', true
-	}
-	number, err := strconv.ParseFloat(string(value), 64)
-	return number == 1, err == nil && (number == 0 || number == 1)
-}
-
-var integerString = regexp.MustCompile(`^[+-]?[0-9](_?[0-9])*(\.0+)?$`)
-
 func diskInteger(value json.RawMessage) (int64, string, error) {
 	if !present(value) {
 		return 0, "", errors.New("missing integer")
 	}
-	text := string(value)
+	var digits string
+	var err error
 	switch value[0] {
 	case 't':
-		text = "1"
+		return 1, "", nil
 	case 'f':
-		text = "0"
+		return 0, "", nil
 	case '"':
+		var text string
 		if err := json.Unmarshal(value, &text); err != nil {
 			return 0, "", err
 		}
-		text = strings.TrimSpace(text)
-		if !integerString.MatchString(text) {
-			return 0, "", fmt.Errorf("invalid integer %q", text)
+		digits, err = scalar.IntegerText(text)
+	default:
+		// Keep extreme exponents in their original notation instead of allocating
+		// an unbounded number of zeroes from a short metadata field.
+		digits, err = scalar.Integer(string(value), 4096)
+		if err == strconv.ErrRange {
+			if value[0] == '-' {
+				return math.MinInt64, string(value), nil
+			}
+			return math.MaxInt64, string(value), nil
 		}
-		text, _, _ = strings.Cut(strings.ReplaceAll(text, "_", ""), ".")
 	}
-	if integer, ok := new(big.Int).SetString(text, 10); ok {
-		if integer.IsInt64() {
-			return integer.Int64(), "", nil
-		}
-		if integer.Sign() > 0 {
-			return math.MaxInt64, integer.String(), nil
-		}
-		return math.MinInt64, integer.String(), nil
+	if err != nil {
+		return 0, "", err
 	}
-	floating, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsInf(floating, 0) || math.IsNaN(floating) || floating != math.Trunc(floating) ||
-		floating < math.MinInt64 || floating >= -float64(math.MinInt64) {
-		return 0, "", fmt.Errorf("invalid integer %q", text)
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if errors.Is(err, strconv.ErrRange) {
+		return n, digits, nil
 	}
-	return int64(floating), "", nil
+	return n, "", err
 }
 
 func storedInteger(value int64, exact string) json.Number {

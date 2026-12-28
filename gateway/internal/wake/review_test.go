@@ -276,7 +276,7 @@ func TestPythonAliasRowsReconcileAndArchiveByCanonicalID(t *testing.T) {
 	}
 }
 
-func TestWireKeysAndFloatInt64Boundary(t *testing.T) {
+func TestWireKeysAndExactInt64Boundary(t *testing.T) {
 	var cancel CancelRequest
 	if err := json.Unmarshal([]byte(`{"id":1,"ID":2}`), &cancel); err != nil || value(cancel.ID) != 1 {
 		t.Fatalf("variant ID changed cancellation: %+v, %v", cancel, err)
@@ -291,9 +291,17 @@ func TestWireKeysAndFloatInt64Boundary(t *testing.T) {
 	if _, err := req.Registration(); !errors.Is(err, ErrValidation) {
 		t.Fatalf("variant create fields accepted: %+v, %v", req, err)
 	}
-	for _, raw := range []string{`-9223372036854775809.0`, `-9223372036854775808.0`, `9223372036854775807.0`} {
+	for _, raw := range []string{`-9223372036854775809.0`, `-9223372036854775808.1`, `9223372036854775807.1`, `1e-400`, `true`, `false`, `1.00000000000000001`} {
 		if err := json.Unmarshal([]byte(`{"id":`+raw+`}`), &cancel); err == nil {
-			t.Errorf("accepted out-of-range float %s", raw)
+			t.Errorf("accepted invalid wake ID %s", raw)
+		}
+	}
+	for raw, want := range map[string]int64{
+		"-9223372036854775808.0": -1 << 63, "9223372036854775807.0": 1<<63 - 1,
+		"9007199254740993.0": 9007199254740993, "90071992547409930e-1": 9007199254740993,
+	} {
+		if err := json.Unmarshal([]byte(`{"id":`+raw+`}`), &cancel); err != nil || value(cancel.ID) != want {
+			t.Errorf("cancel %s decoded %+v, %v", raw, cancel, err)
 		}
 	}
 	if err := json.Unmarshal([]byte(`{"id":-9223372036854775808}`), &cancel); err != nil || value(cancel.ID) != -1<<63 {

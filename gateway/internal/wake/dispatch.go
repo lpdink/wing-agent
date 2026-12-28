@@ -286,7 +286,7 @@ func (s *Service) postAndSettle(ctx context.Context, t Trigger, f *flight, done 
 	case errors.Is(err, ErrArchived) || errors.Is(resolveErr, ErrArchived):
 		reason = fmt.Sprintf("target session %s is archived (restore it to resume wake-ups)", t.TargetSessionID)
 	case errors.Is(err, ErrNotFound):
-		reason = "LookupError: " + reason
+		reason = fmt.Sprintf("target session %q not found", t.TargetSessionID)
 	}
 	s.log.Warn("wake: delivery failed", "id", t.ID, "session_id", t.TargetSessionID, "reason", reason)
 	done.unsettled = s.fail(ctx, t, f, "record failure", truncate(reason, 500, ""))

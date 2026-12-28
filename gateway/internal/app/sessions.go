@@ -151,11 +151,12 @@ func (s *sessionTransport) resume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sessionTransport) get(w http.ResponseWriter, r *http.Request) {
-	if !r.URL.Query().Has("session_id") {
+	id := httpapi.LastQueryValue(httpapi.ParseQuery(r.URL.RawQuery), "session_id")
+	if id == nil {
 		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
 		return
 	}
-	snap, err := s.service.Get(r.Context(), r.URL.Query().Get("session_id"))
+	snap, err := s.service.Get(r.Context(), *id)
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return
@@ -172,11 +173,12 @@ func (s *sessionTransport) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sessionTransport) status(w http.ResponseWriter, r *http.Request) {
-	if !r.URL.Query().Has("session_id") {
+	id := httpapi.LastQueryValue(httpapi.ParseQuery(r.URL.RawQuery), "session_id")
+	if id == nil {
 		httpapi.WriteError(w, requiredSessionField("session_id"))
 		return
 	}
-	status, err := s.service.Status(r.Context(), r.URL.Query().Get("session_id"))
+	status, err := s.service.Status(r.Context(), *id)
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return
@@ -185,11 +187,12 @@ func (s *sessionTransport) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
-	if !r.URL.Query().Has("session_id") {
+	id := httpapi.LastQueryValue(httpapi.ParseQuery(r.URL.RawQuery), "session_id")
+	if id == nil {
 		httpapi.WriteError(w, &httpapi.Error{Status: 422, Detail: "Field required: session_id"})
 		return
 	}
-	snap, err := s.service.Get(r.Context(), r.URL.Query().Get("session_id"))
+	snap, err := s.service.Get(r.Context(), *id)
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return
