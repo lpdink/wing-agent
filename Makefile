@@ -32,8 +32,9 @@ PROBE_PROJECT := libs/wing-probe
 UV_RUN := uv run --project $(PROBE_PROJECT) --locked
 PYTHON := $(UV_RUN) python
 
+DEMO_ARGS ?=
 demo: build
-	WING_BIN="$(WING_CLI)" WING_GATEWAY_BIN="$(GO_GATEWAY)" $(PYTHON) scripts/demo/record.py --release
+	WING_BIN="$(WING_CLI)" WING_GATEWAY_BIN="$(GO_GATEWAY)" $(PYTHON) scripts/demo/record.py $(DEMO_ARGS)
 
 # ── 容量阶梯扫描（手工、单机串行）───────────────────────────
 # 阶梯扫描 N 个并发活跃会话，采网关侧 CPU / RSS / fd / 投递延迟。读数是机器相关的，
@@ -48,8 +49,8 @@ capacity: build-go
 	@ulimit -n $${CAPACITY_NOFILE:-8192} 2>/dev/null || true; \
 	WING_GATEWAY_BIN="$(GO_GATEWAY)" $(PYTHON) scripts/capacity/run.py $(CAPACITY_ARGS)
 
-capacity-selftest:
-	$(PYTHON) scripts/capacity/run.py --selftest
+capacity-selftest: build-go
+	WING_GATEWAY_BIN="$(GO_GATEWAY)" $(PYTHON) scripts/capacity/run.py --selftest
 
 # 只在这项工作流回归中使用 Node，常规 Python/Rust 检查无需安装它。
 .PHONY: test-wing-review
@@ -98,7 +99,7 @@ check-python:
 	check 'comment budget' $(PYTHON) scripts/ci/comment_budget.py; \
 	check 'rust pool selftest' $(PYTHON) scripts/test_rust_parallel.py --selftest; \
 	check 'bench selftest' $(PYTHON) scripts/bench_tests.py --selftest; \
-	check 'TUI measurement selftest' $(UV_RUN) pytest -q --timeout=120 scripts/perf/test_tui_measurement.py; \
+	check 'perf selftests' $(UV_RUN) pytest -q --timeout=120 scripts/perf; \
 	check 'comment budget selftest' $(PYTHON) scripts/ci/comment_budget.py --selftest; \
 	exit $$failed
 
@@ -218,6 +219,12 @@ ifeq ($(filter /%,$(firstword $(GO_OUT))),)
 override GO_OUT := $(CURDIR)/$(GO_OUT)
 endif
 GO_GATEWAY := $(GO_OUT)/wing-gateway
+# capacity 的 orchestrator 固定读取本树 target/go，拒绝构建到别处后误用旧文件。
+ifneq ($(filter capacity capacity-selftest,$(MAKECMDGOALS)),)
+ifneq ($(GO_GATEWAY),$(CURDIR)/target/go/wing-gateway)
+$(error capacity requires target/go/wing-gateway; remove the GO_OUT override)
+endif
+endif
 GO_GATEWAY_VERSION ?= $(shell git describe --tags --always)
 GO_GATEWAY_COMMIT ?= $(shell git rev-parse HEAD | cut -c1-7)
 GO_GATEWAY_LDFLAGS = -ldflags '-X main.version=$(GO_GATEWAY_VERSION) -X main.commit=$(GO_GATEWAY_COMMIT)'
@@ -275,7 +282,11 @@ bench-go:
 	mkdir -p "$(GO_OUT)"
 	@set -e; { \
 		git rev-parse HEAD; git describe --always --dirty; $(GO) -C gateway version; \
-		shasum -a 256 "$$($(GO) -C gateway env GOROOT)/bin/go" "$$($(GO) -C gateway env GOTOOLDIR)/compile"; \
+		if command -v sha256sum >/dev/null; then set -- sha256sum; \
+		elif command -v shasum >/dev/null; then set -- shasum -a 256; \
+		else echo "bench-go requires sha256sum or shasum" >&2; exit 1; fi; \
+		root=$$($(GO) -C gateway env GOROOT); tools=$$($(GO) -C gateway env GOTOOLDIR); \
+		"$$@" "$$root/bin/go" "$$tools/compile"; \
 		printf 'packages=%s bench=%s count=%s GOMAXPROCS=%s\n' "$(GO_TEST_PACKAGES)" "$$GO_BENCH" "$$GO_BENCH_COUNT" "$$GOMAXPROCS"; \
 	} > "$(GO_OUT)/bench-go-meta.txt"
 	@out="$(GO_OUT)/bench-go.txt"; \
