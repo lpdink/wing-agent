@@ -210,3 +210,84 @@ func TestSteerFailedAppendRestoresBatchBeforeNewInput(t *testing.T) {
 		t.Fatalf("append attempts = %q, extra events = %d", attempts, len(events))
 	}
 }
+
+func TestSteerSnapshotKeepsPreparingBatchUntilCommit(t *testing.T) {
+	ctx := testContext(t)
+	steer, appending, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var writes [][]conversation.Message
+	journal := appendFunc(func(_ context.Context, messages []conversation.Message) error {
+		writes = append(writes, messages)
+		if len(writes) == 2 {
+			close(appending)
+			return waitClosed(ctx, release)
+		}
+		return nil
+	})
+	s := New(ctx, "steer-snapshot", journal, nil, func(ctx context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(ctx); err != nil {
+			return Result{Err: err}
+		}
+		if err := waitClosed(ctx, steer); err != nil {
+			return Result{Err: err}
+		}
+		ok, err := turn.Steer(ctx)
+		if !ok && err == nil {
+			t.Error("Steer missed the queued batch")
+		}
+		return Result{Err: err}
+	})
+	events := observe(t, ctx, s, nil)
+	if err := s.Post(ctx, Input{RequestID: "start", Content: "begin"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, events, "turn_started")
+	first := conversation.MediaRef{ID: "left", MIME: "image/png", Bytes: 123, Width: 3, Height: 4}
+	second := conversation.MediaRef{ID: "right", MIME: "image/jpeg", Bytes: 456, Width: 5, Height: 6}
+	batch := []Input{
+		{RequestID: "B", Content: "first", Sender: conversation.SenderUser, Media: []conversation.MediaRef{first}},
+		{RequestID: "C", Content: "second", Sender: conversation.SenderUser, Media: []conversation.MediaRef{second}},
+	}
+	for _, input := range batch {
+		if err := s.Post(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+		nextEvent(t, ctx, events, "delivered")
+		nextEvent(t, ctx, events, "user_message_queued")
+	}
+	close(steer)
+	waitForBarrier(t, ctx, appending, "Steer did not reach the batch append")
+
+	// Reattach after beginBatch drained the queue but before the journal confirms the merged message.
+	var before Snapshot
+	joined := observe(t, ctx, s, func(snap Snapshot) { before = snap })
+	if !reflect.DeepEqual(before.Pending, batch) {
+		t.Fatalf("pending during Steer append = %+v, want %+v", before.Pending, batch)
+	}
+	if before.Status != "working" || len(before.Messages) != 1 || before.Messages[0].Text() != "begin" || len(events) != 0 {
+		t.Fatalf("premature publication: snapshot=%+v, extra events=%d", before, len(events))
+	}
+	close(release)
+	commit := nextEvent(t, ctx, joined, "user_message_committed").Data.(InputCommit)
+	if !slices.Equal(commit.RequestIDs, []string{"B", "C"}) || commit.Message.UUID == "" ||
+		commit.Message.Text() != "first\nsecond" || !slices.Equal(commit.Message.Media, []conversation.MediaRef{first, second}) {
+		t.Fatalf("merged commit: %+v", commit)
+	}
+	for _, input := range batch {
+		if got := nextEvent(t, ctx, joined, "user_message_accepted").Data; !reflect.DeepEqual(got, input) {
+			t.Fatalf("accepted input = %+v, want %+v", got, input)
+		}
+	}
+	nextEvent(t, ctx, joined, "turn_result")
+	nextEvent(t, ctx, joined, "done")
+	after, err := s.Snapshot(ctx)
+	if err != nil || after.Status != "idle" || len(after.Pending) != 0 ||
+		!reflect.DeepEqual(after.Messages, []conversation.Message{before.Messages[0], commit.Message}) {
+		t.Fatalf("after Steer commit: %+v, %v", after, err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(writes, [][]conversation.Message{{before.Messages[0]}, {commit.Message}}) || len(joined) != 0 {
+		t.Fatalf("journal = %+v, extra events = %d", writes, len(joined))
+	}
+}
