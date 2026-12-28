@@ -187,7 +187,7 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub effort: Option<String>,
 
-    /// YOLO mode — auto-approve tool calls (on|off; bare `--yolo` = on).
+    /// YOLO mode — skip confirmation for every Bash command (on|off; bare `--yolo` = on).
     #[arg(long, value_name = "on|off", num_args = 0..=1, default_missing_value = "on")]
     pub yolo: Option<OnOff>,
 

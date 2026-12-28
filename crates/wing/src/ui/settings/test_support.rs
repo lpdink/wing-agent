@@ -76,7 +76,7 @@ pub(crate) fn sample_catalog() -> SettingNode {
     let mut timeout = float_field("timeout_first_chunk", 300.0);
     timeout.doc = "流式首块超时（秒）".into();
     timeout.notes = vec![
-        "这是**响应头**超时。响应体停滞另有硬编码 120s 判定（provider/transport.py）。".into(),
+        "这是**响应头**超时。等待后续响应体时另有独立的停滞超时判定。".into(),
         "第二行详解：给得很长的说明文字是为了让详情栏必须折行。".into(),
     ];
 
@@ -153,8 +153,7 @@ pub(crate) fn interface_catalog() -> SettingNode {
 
 // ── 产品口径的夹具（8 个锚点；帧证据与布局测试用）─────────────
 
-/// 后端 `config/groups.py` 那张表的镜像（**测试夹具**：断言的是布局，不是分组契约本身
-/// ——分组契约由 Python 侧 `test_config_groups.py` 与 probe 场景钉住）。
+/// 布局夹具。分组由网关的 settings/declarations.json 声明。
 pub(crate) fn product_groups() -> Vec<SettingGroup> {
     let group = |id: &str, title: &str, doc: &str, members: &[&str]| SettingGroup {
         id: id.to_string(),
@@ -179,12 +178,7 @@ pub(crate) fn product_groups() -> Vec<SettingGroup> {
             "behavior",
             "Behavior",
             "Agent 行为与内置工具的通用开关",
-            &[
-                "safe_command_patterns",
-                "yolo",
-                "steer",
-                "tool_result_truncate",
-            ],
+            &["yolo", "steer", "tool_result_truncate"],
         ),
         group(
             "images",
@@ -207,8 +201,8 @@ pub(crate) fn product_groups() -> Vec<SettingGroup> {
         group(
             "advanced",
             "Advanced",
-            "扩展点（hooks / prompt 命令）· 日志 · 低层少用开关",
-            &["hooks", "commands", "log", "user_agent"],
+            "prompt 命令 · 日志 · 低层少用开关",
+            &["commands", "log", "user_agent"],
         ),
     ]
 }
@@ -318,7 +312,6 @@ pub(crate) fn product_catalog() -> SettingNode {
     root(vec![
         providers,
         agents,
-        list("safe_command_patterns", element(str_field("pattern"))),
         bool_field("yolo", false),
         bool_field("steer", true),
         truncate,
@@ -332,7 +325,6 @@ pub(crate) fn product_catalog() -> SettingNode {
         ),
         sessions,
         gateway,
-        list("hooks", element(str_field("hook"))),
         commands,
         log,
         user_agent,

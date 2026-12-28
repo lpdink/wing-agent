@@ -94,9 +94,7 @@ const FREE_FORM_HINT: &str = "Type your answer";
 ///
 /// - `ask_settled`（answered / cancelled / expired / interrupted）：结算记录是
 ///   历史，不是交互请求——ACP 没有"历史卡片"的概念，它在客户端侧只是噪声；
-/// - 空 `tool_call_id`：后端 `ToolContext::ask_feedback` 恒注入非空 id
-///   （`_current_tool_call_id.get() or uuid.uuid4().hex`，`agent/core.py`），
-///   空 id 只可能来自异常来源——回不了 waiter，跳过而不是瞎答（已记日志）。
+/// - 空 `tool_call_id` 无法定位等待答复的工具调用，记日志并跳过。
 pub fn classify(event: &WingEvent) -> Option<(&str, &[AskQuestion])> {
     // `ask_settled` 是另一支变体，不落 这里；它是历史记录，不是交互请求。
     let WingEvent::Ask {
@@ -539,7 +537,7 @@ fn fallback_options(question: &AskQuestion, question_index: usize) -> Vec<Permis
     let options = enum_options(question);
     // 题目选项一律 `AllowOnce`：`kind` 只是给客户端的渲染提示，通用 ask 的选项是「浅色 / 深色」这类取值、
     // 没有批准语义（wire 上也不区分批准与提问），所以这里不猜；「拒绝」的落点是下面那条 `Skip`（`RejectOnce`）。
-    // 回退路径上取消卡片 / 选 Skip 都回写「未答」占位，后端按拒绝收场（见 `bash.py::_is_unanswered`）。
+    // 回退路径上取消卡片 / 选 Skip 都回写「未答」占位，后端按拒绝收场。
     let mut fallback: Vec<PermissionOption> = options
         .iter()
         .enumerate()

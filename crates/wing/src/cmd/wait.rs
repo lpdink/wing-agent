@@ -148,8 +148,7 @@ fn waiting_result(session_id: String, asks: Vec<PendingAsk>) -> SessionResult {
         None => format!("run `wing asks {session_id}` to see the question"),
         Some(ask) => {
             // The reply is one `-p` line per question, in order, each prefixed with that question's tab label
-            // (`_answer_text` in `libs/core/wing/tools/builtin/ask_user.py`). A one-line template would answer only
-            // the first question, so an ask with several questions names every one of them.
+            // (gateway/internal/tools/ask.go). A one-line template would answer only the first question.
             let questions = &ask.questions;
             let first = questions.first().map_or_else(
                 || "<header>: <answer>".to_string(),

@@ -61,11 +61,8 @@ fn commit_skew_warning(gateway: Option<&str>, cli: &str) -> Option<String> {
 /// A commit as a comparable build hash: `None` for [`NO_HASH`] and for an empty
 /// value.
 ///
-/// Python writes a missing gateway commit as `null` (`health.commit` is an
-/// option), so the sentinel is only ever the CLI's own — it is filtered here
-/// for the gateway too because the report above already collapses the two into
-/// the same word, and a comparison that read them differently would be the
-/// surprise.
+/// A missing `health.commit` and an unversioned build both display as
+/// `unknown`. Neither supplies a build hash for comparison.
 fn build_hash(commit: &str) -> Option<&str> {
     (!commit.is_empty() && commit != NO_HASH).then_some(commit)
 }

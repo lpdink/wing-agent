@@ -1097,6 +1097,45 @@ fn an_interface_only_save_closes_the_receipt_without_a_gateway_line() {
     assert!(save_notice_ok(&interface, &GatewaySaveReport::Skipped));
 }
 
+#[test]
+fn reload_keeps_successful_config_diagnostics_visible_even_when_a_later_item_fails() {
+    use wing_api_client::models::{ReloadResponse, ReloadResultItem};
+
+    for ok in [true, false] {
+        let mut app = test_app();
+        app.show_reload_notice(&ReloadResponse {
+            ok,
+            results: vec![
+                ReloadResultItem {
+                    name: "config.yaml".into(),
+                    ok: true,
+                    detail: Some("旧配置已停用".into()),
+                },
+                ReloadResultItem {
+                    name: "prompt commands".into(),
+                    ok,
+                    detail: (!ok).then(|| "load failed".into()),
+                },
+            ],
+        });
+        let (info, text) = last_cell_text(&app);
+        assert_eq!(info, ok);
+        assert!(text.contains("config.yaml: 旧配置已停用"), "{text}");
+        assert_eq!(text.contains("prompt commands: load failed"), !ok);
+        let toast = app.toast.as_ref().unwrap();
+        assert!(toast.message.contains("prompt commands"));
+        assert_eq!(toast.message.contains("load failed"), !ok);
+        assert_eq!(
+            toast.kind,
+            if ok {
+                ToastKind::Info
+            } else {
+                ToastKind::Warning
+            }
+        );
+    }
+}
+
 /// 后端带回 `warnings`（坏文件被修复、密文无从回填）时，回执**逐条**显示 ——
 /// 它是"用户必须知道"的话，不是日志；且不改变成败等级（保存是成功的）。
 #[test]

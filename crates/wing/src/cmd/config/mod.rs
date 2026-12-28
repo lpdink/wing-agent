@@ -83,9 +83,9 @@ pub enum ConfigCommand {
     List {
         /// Only show this group (case-insensitive; e.g. `gateway`).
         ///
-        /// The group names are the backend's declaration (`config/groups.py`) —
+        /// The group names come from the gateway settings schema —
         /// the same anchors the TUI settings panel lists in its left column.
-        /// `Advanced` covers hooks / commands / log / user_agent.
+        /// `Advanced` covers commands / log / user_agent.
         #[arg(long)]
         section: Option<String>,
         /// Only show paths that are present in the sparse document (explicitly set).

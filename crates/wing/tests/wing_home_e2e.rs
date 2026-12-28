@@ -1,8 +1,7 @@
 //! End-to-end: every reader derives its path from `$WING_HOME`.
 //!
 //! The frontend and the backend read the same variable and must land in the
-//! same directory. Python reaches it through `os.environ` (decoded with
-//! `surrogateescape`, so the real bytes survive); Rust's `std::env::var` returns
+//! same directory. The gateway reads the raw bytes. Rust's `std::env::var` returns
 //! `Err` for a non-UTF-8 value, which the CLI used to swallow — quietly falling
 //! back to `~/.wing`, with nothing on stderr and config / logs / sessions split
 //! across two homes.
@@ -213,7 +212,7 @@ async fn a_non_utf8_home_is_used_as_it_is() {
 
 #[tokio::test]
 async fn an_empty_home_falls_back_to_the_environment_home() {
-    // `$WING_HOME=""` means "unset" (the backend's `get_wing_home()` reads it the same way). Without that the value
+    // `$WING_HOME=""` means "unset". Without that the value
     // used to be taken literally and the config path became a *relative* `core/config.yaml` under the cwd — while
     // the backend happily used `~/.wing`.
     let home = ScratchHome::new("empty", b"");
