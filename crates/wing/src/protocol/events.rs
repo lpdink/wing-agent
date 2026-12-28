@@ -848,13 +848,49 @@ fn default_notice_level() -> String {
 }
 
 impl WingEvent {
-    pub(crate) fn list_reset_on_parse_failure(value: &serde_json::Value) -> Option<Self> {
-        match value.get("type")?.as_str()? {
-            "session_list_changed" | "session_list_reset" => Some(Self::SessionListReset {
-                generation: value.get("generation").and_then(serde_json::Value::as_u64),
-            }),
-            _ => None,
+    /// Decode a complete frame before serde's internally tagged enum buffers
+    /// free-form numbers. Invalid events must reach the transport's close reason.
+    pub(crate) fn decode_wire(text: &str) -> Result<Self, String> {
+        if let Ok(event) = wing_api_client::session_json::decode_event::<WingEvent>(text) {
+            return Ok(event);
         }
+
+        // Reading just the tag skips even numbers outside f64 range. Never log
+        // the frame or serde's error text, which can contain argument values.
+        #[derive(Deserialize)]
+        struct Tag {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let Ok(Tag { kind }) = serde_json::from_str(text) else {
+            return Err(format!(
+                "gateway payload is not a valid event ({} bytes)",
+                text.len()
+            ));
+        };
+        if matches!(kind.as_str(), "session_list_changed" | "session_list_reset") {
+            #[derive(Deserialize)]
+            struct Generation {
+                generation: u64,
+            }
+            let generation = serde_json::from_str::<Generation>(text)
+                .ok()
+                .map(|g| g.generation);
+            return Ok(Self::SessionListReset { generation });
+        }
+
+        // Ask the same enum about the discriminator alone. Future events may
+        // have opaque payloads that serde cannot buffer as JSON numbers.
+        let tag = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(std::iter::once(
+            ("type", kind.as_str()),
+        ));
+        if matches!(Self::deserialize(tag), Ok(Self::Unknown)) {
+            return Ok(Self::Unknown);
+        }
+        Err(format!(
+            "{kind} is not a valid event ({} bytes)",
+            text.len()
+        ))
     }
 
     /// Returns the `type` discriminator string for this event.
