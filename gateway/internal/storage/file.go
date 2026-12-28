@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // FileStore coordinates writes and snapshot creation within a single gateway.
@@ -25,7 +26,7 @@ type FileStore struct {
 	locksMu             sync.Mutex
 	locks               map[string]*fileSessionLock
 	appendPublish       sync.Map // live owners awaiting confirmation of an append witness
-	bindingPublish      sync.Map // canonical ID to the log awaiting directory sync
+	bindingPublish      sync.Map // canonical ID to unconfirmed bindingPublication
 	archiveGeneration   map[string]uint64
 	generation          uint64
 	writeHistory        func(*os.File, []byte) (int, error)
@@ -39,7 +40,17 @@ type FileStore struct {
 	truncateHistory     func(*os.File, int64) error
 	unlinkHistory       func(string) error
 	writeArchiveIndex   func(string, []byte) error
-	onArchiveCorrupt    func()
+	onError             func(kind string)
+	onAppend            func(time.Duration, int64)
+}
+
+// ObserveErrors installs the error observer before the store serves requests.
+func (s *FileStore) ObserveErrors(report func(kind string)) { s.onError = report }
+
+func (s *FileStore) recordError(kind string) {
+	if s.onError != nil {
+		s.onError(kind)
+	}
 }
 
 type fileSessionLock struct {
@@ -285,6 +296,8 @@ func (s *FileStore) OpenLog(id string) (MessageLog, error) {
 }
 
 func (s *FileStore) RequiresRecovery(id string) (bool, error) {
+	var confirmed historyBatch
+	defer func() { s.recordAppend(confirmed) }()
 	if err := ValidateSessionID(id); err != nil {
 		return false, err
 	}
@@ -293,7 +306,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 		return false, err
 	}
 	defer unlock()
-	if _, pending := s.bindingPublish.Load(id); pending {
+	if s.bindingPublication(id).owner != nil {
 		return true, nil
 	}
 	dir := pathIn(s.root, id)
@@ -303,7 +316,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	}
 	appendIntent, err := liveAppendIntent(dir)
 	if err != nil {
-		return true, errors.Join(ErrRecoveryRequired, err)
+		return true, intentRecoveryError(err)
 	}
 	if _, recovering, err := s.appendBoundary(id, dir, appendIntent, true); err != nil || recovering {
 		return true, err
@@ -312,7 +325,7 @@ func (s *FileStore) RequiresRecovery(id string) (bool, error) {
 	if err != nil || (intent != nil && intent.staged) {
 		return intent != nil, err
 	}
-	err = s.confirmBindingRead(id, dir, intent)
+	err = s.confirmBindingRead(id, dir, intent, &confirmed)
 	return err != nil, err
 }
 

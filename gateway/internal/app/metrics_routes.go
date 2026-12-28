@@ -56,7 +56,11 @@ func (a *App) newMetrics(started time.Time, commit string, store *storage.FileSt
 		m.registry.RecordError("db", "degraded")
 	}
 	if store != nil {
-		store.ObserveArchiveCorruption(func() { m.registry.RecordError("store", "archive_corrupt") })
+		store.ObserveAppend(func(elapsed time.Duration, bytes int64) {
+			m.registry.Observe(metrics.StoreAppend, elapsed.Seconds())
+			m.registry.Add(metrics.StoreWrittenBytes, bytes)
+		})
+		store.ObserveErrors(func(kind string) { m.registry.RecordError("store", kind) })
 	}
 	return m
 }
@@ -73,16 +77,14 @@ func (m *gatewayMetrics) metricIdentity(provider, model string) (string, string)
 	if cfg == nil {
 		return "other", "other"
 	}
-	p, ok := cfg.LookupProvider(provider)
-	if !ok {
+	knownProvider, knownModel := cfg.MatchModel(provider, model)
+	if !knownProvider {
 		return "other", "other"
 	}
-	for _, spec := range p.Models {
-		if model == spec.Name || model == spec.EffectiveID() {
-			return provider, model
-		}
+	if !knownModel {
+		return provider, "other"
 	}
-	return provider, "other"
+	return provider, model
 }
 
 func (m *gatewayMetrics) scrape(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +209,15 @@ func (m *gatewayMetrics) attachWebSockets(read func() (httpapi.WebSocketStats, i
 	}
 }
 
+func (m *gatewayMetrics) onWebSocketDelivery(elapsed time.Duration) {
+	m.registry.Observe(metrics.WSDelivery, elapsed.Seconds())
+}
+
+func (m *gatewayMetrics) onMediaUpload(bytes int64) {
+	m.registry.Add(metrics.MediaUploads, 1)
+	m.registry.Add(metrics.MediaUploadBytes, bytes)
+}
+
 func (m *gatewayMetrics) onWebSocketError(kind string) { m.registry.RecordError("ws", kind) }
 
 func (m *gatewayMetrics) observeHTTP(method, path, route string, status int, elapsed time.Duration) {
@@ -307,12 +318,44 @@ func (m *gatewayMetrics) onCreate(id string, meta storage.Metadata) {
 	m.ledger.RecordSessionCreated(metricsCorrelation(m.app.ctx, id, ""), catalogSession(id, meta))
 }
 
-func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
-	class := provider.ErrorClass(retry.Err)
-	if retry.Stage == "generation" {
-		class = "invalid_generation"
+func failureClass(stage string, err error) string {
+	if stage == "generation" {
+		return "invalid_generation"
 	}
-	m.registry.RecordLLMFailure(retry.Stage, class, retry.Exhausted)
+	return provider.ErrorClass(err)
+}
+
+func (m *gatewayMetrics) observeRetry(_ context.Context, retry provider.Retry) {
+	m.registry.RecordLLMFailure(retry.Stage, failureClass(retry.Stage, retry.Err), retry.Exhausted)
+}
+
+func (m *gatewayMetrics) logModelFailure(ctx context.Context, failure turn.ModelFailure) {
+	level, message := slog.LevelError, "Model call failed"
+	if failure.Retrying {
+		level, message = slog.LevelWarn, "Model call retry"
+	}
+	// A resumed model can come from arbitrary history. Only use bounded catalog identities.
+	name, model := m.metricIdentity(failure.Provider, failure.Model)
+	class := failureClass(failure.Stage, failure.Err)
+	if failure.Operation == "compact" && failure.Stage == "operation" {
+		class = "compact_timeout"
+	}
+	attrs := []slog.Attr{
+		slog.String("operation", failure.Operation), slog.String("provider", logIdentity(name)), slog.String("model", logIdentity(model)),
+		slog.String("stage", failure.Stage), slog.String("class", class), slog.Int("attempt", failure.Attempt),
+	}
+	var upstream *provider.HTTPError
+	if errors.As(failure.Err, &upstream) {
+		attrs = append(attrs, slog.Int("status", upstream.StatusCode))
+	}
+	m.app.logger.LogAttrs(ctx, level, message, attrs...)
+}
+
+func logIdentity(value string) string {
+	if len(value) > 128 || strings.Contains(value, "://") {
+		return "other"
+	}
+	return value
 }
 
 // onEvent submits live audit facts before transport fanout. The audit writer

@@ -40,8 +40,8 @@ func TestNonStreamingPayloadWithoutCompletionKeepsUsage(t *testing.T) {
 			if err != nil || !result.Final || len(result.Blocks) != 0 || result.Usage.PromptTokens != 5 || count.Load() != 1 {
 				t.Fatalf("result=%+v requests=%d error=%v", result, count.Load(), err)
 			}
-			if !strings.Contains(log.String(), "fixture-request") || !strings.Contains(log.String(), "missing completion") {
-				t.Fatalf("empty response diagnostic = %s", &log)
+			if result.Usage.RequestID != "fixture-request" || strings.Contains(log.String(), "missing completion") {
+				t.Fatalf("usage request ID = %q, empty response diagnostic = %s", result.Usage.RequestID, &log)
 			}
 		})
 	}

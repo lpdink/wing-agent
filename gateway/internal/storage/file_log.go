@@ -14,7 +14,37 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 )
+
+// ObserveAppend installs the history observer before the store is shared.
+func (s *FileStore) ObserveAppend(observe func(elapsed time.Duration, bytes int64)) {
+	s.onAppend = observe
+}
+
+// Count only the new JSONL payload. Publication can follow the physical write
+// later, for example when confirming a binding or publishing a staged fork.
+type historyBatch struct {
+	elapsed time.Duration
+	bytes   int64
+}
+
+func (s *FileStore) recordWrite(result WriteResult, err error, batch historyBatch) {
+	switch {
+	case result == Committed:
+		s.recordAppend(batch)
+	case result == Indeterminate:
+		s.recordError("write_uncertain")
+	case errors.Is(err, ErrSealed):
+		s.recordError("sealed_drop")
+	}
+}
+
+func (s *FileStore) recordAppend(batch historyBatch) {
+	if batch.bytes > 0 && s.onAppend != nil {
+		s.onAppend(batch.elapsed, batch.bytes)
+	}
+}
 
 type fileLog struct {
 	store      *FileStore
@@ -28,7 +58,13 @@ func (l *fileLog) Seal() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sealed = true
-	l.store.bindingPublish.CompareAndDelete(l.id, l)
+	if pending := l.store.bindingPublication(l.id); pending.owner == l {
+		if pending.batch.bytes == 0 {
+			l.store.bindingPublish.CompareAndDelete(l.id, pending)
+		} else {
+			l.store.bindingPublish.CompareAndSwap(l.id, pending, bindingPublication{batch: pending.batch})
+		}
+	}
 }
 
 func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
@@ -39,9 +75,11 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 		l.mu.Unlock()
 		return err
 	}
-	file, size, err := s.historySnapshot(s.root, id, true)
+	var confirmed historyBatch
+	file, size, err := s.historySnapshot(s.root, id, &confirmed)
 	unlock()
 	l.mu.Unlock()
+	s.recordAppend(confirmed)
 	if err != nil || file == nil {
 		return err
 	}
@@ -49,11 +87,14 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 	return scanHistorySnapshot(file, size, yield)
 }
 
-func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64, error) {
+// Only a live snapshot can confirm a binding. Its caller reports the batch after unlocking.
+func (s *FileStore) historySnapshot(root, id string, confirmed *historyBatch) (*os.File, int64, error) {
+	live := confirmed != nil
 	dir := pathIn(root, id)
 	directory, err := realDirectory(dir)
 	if err != nil || !directory {
 		if offset, pending := s.appendPublish.Load(id); live && pending {
+			s.recordError("write_uncertain")
 			return nil, 0, historyRecoveryError(id, offset.(int64), errors.Join(fs.ErrNotExist, err))
 		}
 		return nil, 0, err
@@ -71,7 +112,7 @@ func (s *FileStore) historySnapshot(root, id string, live bool) (*os.File, int64
 		if err != nil {
 			return nil, 0, errors.Join(ErrRecoveryRequired, err)
 		}
-		if err := s.confirmBindingRead(id, dir, intent); err != nil {
+		if err := s.confirmBindingRead(id, dir, intent, confirmed); err != nil {
 			return nil, 0, err
 		}
 		if intent != nil && intent.staged {
@@ -96,6 +137,7 @@ func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool
 	f, err := open()
 	if err != nil {
 		if recovering {
+			s.recordError("write_uncertain")
 			return nil, 0, historyRecoveryError(id, offset, err)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
@@ -113,6 +155,7 @@ func (s *FileStore) openHistorySnapshot(id string, offset int64, recovering bool
 	if err != nil {
 		_ = f.Close()
 		if recovering {
+			s.recordError("write_uncertain")
 			err = historyRecoveryError(id, offset, err)
 		}
 		return nil, 0, err
@@ -185,10 +228,17 @@ func scanHistoryLines(file io.Reader, remaining *int64, yield func(json.RawMessa
 	}
 }
 
-func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
+func (l *fileLog) AppendBatch(records []json.RawMessage) (result WriteResult, err error) {
 	if len(records) == 0 {
 		return Committed, nil
 	}
+	started := time.Now()
+	var batch, confirmed historyBatch
+	defer func() {
+		batch.elapsed = time.Since(started)
+		l.store.recordAppend(confirmed)
+		l.store.recordWrite(result, err, batch)
+	}()
 	prepared, err := prepareRecords(records)
 	if err != nil {
 		return NotCommitted, err
@@ -203,7 +253,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	defer unlock()
 	l.id = id
 	dir := pathIn(s.root, id)
-	if err := s.settleBinding(id, dir); err != nil {
+	if err := s.settleBinding(id, dir, &confirmed); err != nil {
 		return Indeterminate, err
 	}
 	path := pathIn(dir, historyFile)
@@ -216,7 +266,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		return Indeterminate, err
 	}
 	if recovering && previous == noPreviousHistory {
-		return s.appendFirstHistory(id, dir, path, prepared, true)
+		return s.appendFirstHistory(id, dir, path, prepared, true, &batch)
 	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -231,7 +281,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		}
 		file, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND|syscall.O_NONBLOCK, 0)
 		if errors.Is(err, fs.ErrNotExist) {
-			return s.appendFirstHistory(id, dir, path, prepared, false)
+			return s.appendFirstHistory(id, dir, path, prepared, false, &batch)
 		}
 		if err != nil {
 			return NotCommitted, err
@@ -264,7 +314,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 		}
 		s.appendPublish.Delete(id)
 	}
-	writeErr := s.writeBatch(file, start, prepared)
+	writeErr := s.writeBatch(file, start, prepared, &batch)
 	if writeErr == nil {
 		writeErr = s.syncAppendHistory(file)
 	}
@@ -278,7 +328,7 @@ func (l *fileLog) AppendBatch(records []json.RawMessage) (WriteResult, error) {
 	return s.confirmAppend(id, dir, start)
 }
 
-func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawMessage, recovering bool) (WriteResult, error) {
+func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawMessage, recovering bool, batch *historyBatch) (WriteResult, error) {
 	// The file is staged and synced before its first rename. The intent
 	// also covers a crash after that rename but before its confirmation.
 	const previous = noPreviousHistory
@@ -301,7 +351,7 @@ func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawM
 		}
 		s.appendPublish.Delete(id)
 	}
-	err := publishFile(path, func(file *os.File) error { return s.writeBatch(file, 0, records) }, s.syncHistory)
+	err := publishFile(path, func(file *os.File) error { return s.writeBatch(file, 0, records, batch) }, s.syncHistory)
 	if err != nil {
 		s.cleanAppendIntent(id, dir)
 		return NotCommitted, err
@@ -313,7 +363,7 @@ func (s *FileStore) appendFirstHistory(id, dir, path string, records []json.RawM
 	return s.confirmAppend(id, dir, previous)
 }
 
-func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessage) error {
+func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessage, batch *historyBatch) error {
 	// A previous process may have stopped before writing the final delimiter.
 	if start > 0 {
 		var last [1]byte
@@ -321,22 +371,29 @@ func (s *FileStore) writeBatch(file *os.File, start int64, lines []json.RawMessa
 			return err
 		}
 		if last[0] != '\n' {
-			if _, err := file.WriteString("\n"); err != nil {
+			n, err := file.WriteString("\n")
+			batch.bytes += int64(n)
+			if err != nil {
 				return err
 			}
 		}
 	}
-	return s.writeHistoryRecords(context.Background(), file, lines)
+	return s.writeHistoryRecords(context.Background(), file, lines, batch)
 }
 
-func (s *FileStore) writeHistoryRecords(ctx context.Context, file *os.File, lines []json.RawMessage) error {
+func (s *FileStore) writeHistoryRecords(ctx context.Context, file *os.File, lines []json.RawMessage, batch *historyBatch) error {
 	for _, line := range lines {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := s.writeHistory(file, append(line, '\n')); err != nil {
+		n, err := s.writeHistory(file, append(line, '\n'))
+		if err != nil {
 			return err
 		}
+		if n != len(line)+1 {
+			return io.ErrShortWrite
+		}
+		batch.bytes += int64(n)
 	}
 	return ctx.Err()
 }
@@ -394,6 +451,7 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 		return nil, nil
 	}
 	if err != nil || !validAux(data) {
+		s.recordError("aux_corrupt")
 		slog.Warn("Unreadable session auxiliary file", "path", path, "error", err)
 		if !l.sealed && s.archiveGeneration[id] <= l.generation {
 			if err := syscall.Unlink(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -418,6 +476,9 @@ func (l *fileLog) WriteAux(key string, data json.RawMessage) error {
 	defer l.mu.Unlock()
 	id, unlock, err := l.lockWrite(true)
 	if err != nil {
+		if errors.Is(err, ErrSealed) {
+			s.recordError("sealed_drop")
+		}
 		return err
 	}
 	defer unlock()

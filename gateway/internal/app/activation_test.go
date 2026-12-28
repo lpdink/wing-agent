@@ -295,13 +295,13 @@ func TestFailedPoolReloadKeepsHealthyClientAndStartupFailureTogether(t *testing.
 			t.Fatal(err)
 		}
 	}
-	const unavailable = "http://127.0.0.1:invalid-port"
+	const unavailable = "http://127.0.0.1:invalid-port/PRIVATE-PATH"
 	write(old, unavailable)
 	gateway, err := New(t.Context(), Options{WingHome: home, LogOutput: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := coverageGateway{base: serveForTest(t, gateway), client: &http.Client{Timeout: 5 * time.Second}}
+	h := coverageGateway{app: gateway, base: serveForTest(t, gateway), client: &http.Client{Timeout: 5 * time.Second}}
 	first := h.create(t, "first-session", coverageFields{})
 	second := h.create(t, "second-session", coverageFields{"model_id": "beta"})
 	watch := h.socket(t, "reload-reader")
@@ -320,6 +320,12 @@ func TestFailedPoolReloadKeepsHealthyClientAndStartupFailureTogether(t *testing.
 	result := h.json(t, "POST", "/api/system/reload", nil, "", 200)
 	if result["ok"] != false || !strings.Contains(string(coverageJSON(t, result)), "second") {
 		t.Fatalf("failed rebuild: %v", result)
+	}
+	logs := h.dailyLog(t)
+	if strings.Contains(logs, "PRIVATE-PATH") || strings.Count(logs, `"kind"="invalid_base_url"`) != 2 ||
+		!strings.Contains(logs, `provider unavailable "provider"="second" "operation"="startup"`) ||
+		!strings.Contains(logs, `provider reload failed "provider"="second" "operation"="reload"`) {
+		t.Errorf("missing or unsafe provider diagnostics: %s", logs)
 	}
 	if preview := h.json(t, "POST", "/api/agent/resolve", coverageFields{}, "", 200); preview["api_url"] != old {
 		t.Fatalf("preview exposed uncommitted client: %v", preview)

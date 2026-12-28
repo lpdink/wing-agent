@@ -117,11 +117,11 @@ func (s *Service) Archive(ctx context.Context, id string, archived bool) (Archiv
 	} else {
 		result, err = s.restoreReserved(id, reservation.target)
 	}
-	s.notifyArchive(result)
+	s.notifyArchive(result, false)
 	return result, err
 }
 
-func (s *Service) notifyArchive(result ArchiveResult) {
+func (s *Service) notifyArchive(result ArchiveResult, automatic bool) {
 	if result.evicted {
 		s.notifyEvict(result.changedID, "archived")
 	}
@@ -132,10 +132,16 @@ func (s *Service) notifyArchive(result ArchiveResult) {
 		return
 	}
 	if result.Archived && s.options.OnArchive != nil {
-		s.options.OnArchive(result.changedID)
+		s.options.OnArchive(result.changedID, automatic)
 	}
 	if s.options.OnArchiveChanged != nil {
 		s.options.OnArchiveChanged()
+	}
+}
+
+func (s *Service) reportArchiveRecovery(pending bool, err error) {
+	if report := s.options.OnArchiveRecovery; report != nil && storage.ArchiveRecoveryBlocked(pending, err) {
+		report()
 	}
 }
 
@@ -145,6 +151,7 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 		return ArchiveResult{Archived: true, Detail: "already archived"}, nil
 	}
 	if err != nil {
+		s.reportArchiveRecovery(false, err)
 		return ArchiveResult{}, err
 	}
 	if !store.Durable() {
@@ -156,6 +163,7 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 	}
 	listed, err := backend.IsListedSession(key)
 	if err != nil {
+		s.reportArchiveRecovery(false, err)
 		return ArchiveResult{}, err
 	}
 	if !listed {
@@ -169,6 +177,7 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 		return ArchiveResult{}, busyf("session '%s' exists in both live and archive dirs", key)
 	}
 	if pending, err := backend.RequiresRecovery(key); err != nil || pending {
+		s.reportArchiveRecovery(pending, err)
 		return ArchiveResult{}, fmt.Errorf("%w: %w", ErrBusy, errors.Join(storage.ErrRecoveryRequired, err))
 	}
 	evictedID := ""
@@ -332,7 +341,7 @@ func (s *Service) archiveIdleOne(ctx context.Context, id string, cutoff time.Tim
 	if err == nil && archiveEligible(target.id, value(meta), cutoff) {
 		result, err = s.archiveReserved(ctx, target, true)
 	}
-	s.notifyArchive(result)
+	s.notifyArchive(result, true)
 	return result.Changed, err
 }
 

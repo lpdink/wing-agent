@@ -62,6 +62,7 @@ type Dependencies struct {
 	PublishStream func(context.Context, *session.Turn, StreamUpdate) error
 	ObserveCache  func(context.Context, CacheCall) CacheAttribution
 	ObserveRetry  func(context.Context, provider.Retry)
+	LogFailure    func(context.Context, ModelFailure)
 	// MainCallCommitted reports an authoritative completion with a settled tool batch.
 	MainCallCommitted func(context.Context, *session.Turn)
 }

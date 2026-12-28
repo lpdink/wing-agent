@@ -15,7 +15,9 @@ func (s *FileStore) OpenHistoryForTrace(ctx context.Context, id string) (*os.Fil
 	if err := ctx.Err(); err != nil {
 		return nil, 0, false, err
 	}
-	file, size, live, err := s.openLiveTrace(ctx, id)
+	var confirmed historyBatch
+	defer func() { s.recordAppend(confirmed) }()
+	file, size, live, err := s.openLiveTrace(ctx, id, &confirmed)
 	if live || err != nil {
 		return file, size, false, err
 	}
@@ -29,16 +31,16 @@ func (s *FileStore) OpenHistoryForTrace(ctx context.Context, id string) (*os.Fil
 	if exists, err := realDirectory(root); !exists || err != nil {
 		return nil, 0, false, err
 	}
-	file, size, err = s.historySnapshot(root, id, false)
+	file, size, err = s.historySnapshot(root, id, nil)
 	if file == nil && err == nil {
 		// Restore may have moved the directory between the live and archive reads.
-		file, size, _, err = s.openLiveTrace(ctx, id)
+		file, size, _, err = s.openLiveTrace(ctx, id, &confirmed)
 		return file, size, false, err
 	}
 	return file, size, true, err
 }
 
-func (s *FileStore) openLiveTrace(ctx context.Context, id string) (*os.File, int64, bool, error) {
+func (s *FileStore) openLiveTrace(ctx context.Context, id string, confirmed *historyBatch) (*os.File, int64, bool, error) {
 	s.layout.RLock()
 	unlock := s.lockCanonical(id)
 	defer unlock()
@@ -49,6 +51,6 @@ func (s *FileStore) openLiveTrace(ctx context.Context, id string) (*os.File, int
 	if !exists || err != nil {
 		return nil, 0, false, err
 	}
-	file, size, err := s.historySnapshot(s.root, id, true)
+	file, size, err := s.historySnapshot(s.root, id, confirmed)
 	return file, size, true, err
 }

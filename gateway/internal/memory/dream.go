@@ -90,7 +90,6 @@ func (d *Dreamer) Run(ctx context.Context, batch DreamBatch) string {
 			message = "记忆整理生成失败（调用超时），未保存记录。"
 		}
 		batch.Notice("warning", message)
-		logger.Warn("Memory Dream generation failed", "kind", fmt.Sprintf("%T", err))
 		return "generation_error"
 	}
 	candidates, err := dreamNotes(reply)

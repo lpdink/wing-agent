@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"sync/atomic"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 // CompactRequest captures the immutable context for one summarizer call.
@@ -259,7 +261,7 @@ func (st *state) compactDecision(next *conversation.Message) conversation.Compac
 	decision := st.chain.DecideCompaction(st.managed.binding.limits, st.pendingCompact, st.background != nil, next)
 	if decision.DiscardPending {
 		if err := st.discardPending(); err != nil {
-			st.reportCompactFailure("", err)
+			st.reportCompactFailure("", "discard_pending", compactStorageKind(err))
 			return conversation.CompactDecision{}
 		}
 	}
@@ -289,13 +291,13 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 			}
 			if err != nil {
 				st.compactionOutcome("auto", "failed")
-				st.reportCompactFailure(request.RequestID, err)
+				st.noticeCompactFailure(request.RequestID)
 				return nil
 			}
 			pending, err := request.Work.Pending(summary.Text, &summary.Usage, stamp(time.Now()))
 			if err != nil {
 				st.compactionOutcome("auto", "failed")
-				st.reportCompactFailure(request.RequestID, err)
+				st.reportCompactFailure(request.RequestID, "build_pending", "invalid_summary")
 				return nil
 			}
 			if st.chain.DecideCompaction(nil, &pending, false, nil).DiscardPending {
@@ -307,7 +309,7 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 				err = st.managed.log.WriteAux(conversation.PendingCompactKey, data)
 			}
 			if err != nil {
-				st.managed.service.options.Logger.Warn("Could not save pending compaction", "session_id", owner.id, "error", err)
+				st.logCompactFailure("Could not save pending compaction", "save_pending", compactStorageKind(err))
 			}
 			st.pendingCompact = &pending
 			st.compactionFailureNoticed = false
@@ -321,7 +323,10 @@ func (st *state) loadPending() {
 	if err == nil && len(data) == 0 {
 		return
 	}
-	if err == nil {
+	kind := "invalid_pending"
+	if err != nil {
+		kind = compactStorageKind(err)
+	} else {
 		var pending conversation.PendingCompact
 		pending, err = conversation.DecodePendingCompact(data)
 		if errors.Is(err, conversation.ErrCompactionDiscarded) {
@@ -338,7 +343,7 @@ func (st *state) loadPending() {
 			return
 		}
 	}
-	st.managed.service.options.Logger.Warn("Could not load pending compaction", "session_id", st.managed.id, "error", err)
+	st.logCompactFailure("Could not load pending compaction", "load_pending", kind)
 	st.clearPending()
 }
 
@@ -348,7 +353,7 @@ func (st *state) clearPending() {
 		return
 	}
 	if err := st.managed.log.DeleteAux(conversation.PendingCompactKey); err != nil {
-		st.managed.service.options.Logger.Warn("Could not discard pending compaction", "session_id", st.managed.id, "error", err)
+		st.logCompactFailure("Could not discard pending compaction", "delete_pending", compactStorageKind(err))
 	}
 }
 
@@ -378,8 +383,29 @@ func (st *state) discardPending() error {
 	return nil
 }
 
-func (st *state) reportCompactFailure(requestID string, err error) {
-	st.managed.service.options.Logger.Warn("Background compact failed", "session_id", st.managed.id, "error", err)
+func compactStorageKind(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return "permission_denied"
+	case errors.Is(err, storage.ErrSealed):
+		return "sealed"
+	case errors.Is(err, storage.ErrRecoveryRequired):
+		return "recovery_required"
+	default:
+		return "storage_error"
+	}
+}
+
+func (st *state) logCompactFailure(message, operation, kind string) {
+	st.managed.service.options.Logger.Warn(message, "session_id", st.managed.id, "operation", operation, "kind", kind)
+}
+
+func (st *state) reportCompactFailure(requestID, operation, kind string) {
+	st.logCompactFailure("Background compact failed", operation, kind)
+	st.noticeCompactFailure(requestID)
+}
+
+func (st *state) noticeCompactFailure(requestID string) {
 	if st.compactionFailureNoticed {
 		return
 	}

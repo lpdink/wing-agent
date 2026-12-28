@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 
 import pytest
+from _log_helpers import is_python_gateway
+from _metrics_helpers import delta, scrape_metrics
 
 from wing_probe import Probe, Turn
 from wing_probe.driver import DriverHttpError
@@ -172,6 +174,7 @@ async def test_archive_roundtrip_is_a_pure_move_and_freezes(probe: Probe) -> Non
     live_dir = probe.env.session_dir(session_id)
     live_bytes = (live_dir / "history.jsonl").read_bytes()
 
+    initial = await scrape_metrics(_driver(probe).http)
     # 订阅中的会话被钉住（先退订；退订后归档走"先逐出再移动"路径）。
     with pytest.raises(DriverHttpError) as excinfo:
         await _archive(probe, session_id, archived=True)
@@ -216,6 +219,9 @@ async def test_archive_roundtrip_is_a_pure_move_and_freezes(probe: Probe) -> Non
     # 幂等：重复归档不报错、不移动。
     again = await _archive(probe, session_id, archived=True)
     assert again["changed"] is False and again["detail"] == "already archived"
+
+    moved = await scrape_metrics(_driver(probe).http)
+    assert delta(initial, moved, "wing_sessions_archived_total", trigger="manual") == 1
 
     index = archived_dir.parent / "index.json"
     index.unlink()
@@ -310,6 +316,25 @@ async def test_archive_conflicts_memory_backend_and_create_or_adopt(
     session_id = session.session_id
     driver = _driver(probe)
     await driver.http.unsubscribe(session_id, driver.client_id)
+    if not is_python_gateway(probe):
+        intent = session.session_dir / ".wing-binding-intent"
+        intent.write_bytes(b"{")
+        before = await scrape_metrics(driver.http)
+        with pytest.raises(DriverHttpError) as blocked:
+            await _archive(probe, session_id, archived=True)
+        assert blocked.value.status == 409
+        after = await scrape_metrics(driver.http)
+        assert (
+            delta(
+                before,
+                after,
+                "wing_errors_total",
+                component="store",
+                kind="write_uncertain",
+            )
+            == 1
+        )
+        intent.unlink()
     assert (await _archive(probe, session_id, archived=True))["changed"] is True
 
     # create-or-adopt 撞归档 id：报"已归档"，绝不新建同 id 的 live 会话。
@@ -348,6 +373,7 @@ async def test_sweep_archives_expired_sessions_with_pin_exemption(probe: Probe) 
     写盘"是既有不变量——所以年龄刷新这条路走不通，靠"在内存"这条规则保护）。
     逐出（release）之后它重新是磁盘会话，下一轮 sweep 按磁盘年龄照常收走。
     """
+    initial = await scrape_metrics(_driver(probe).http)
     stale = "20200101-000000-aaaaaaa1"
     pinned = "20200101-000000-aaaaaaa2"
     _seed_stale_session(probe, stale)
@@ -381,6 +407,8 @@ async def test_sweep_archives_expired_sessions_with_pin_exemption(probe: Probe) 
     await asyncio.sleep(1.2)
     ids = {entry["id"] for entry in await _archived_entries(probe)}
     assert ids == {stale, fresh.session_id}, ids
+    moved = await scrape_metrics(driver.http)
+    assert delta(initial, moved, "wing_sessions_archived_total", trigger="auto") == 2
     live = await _live_ids(probe)
     assert pinned in live
     assert ".archive" not in live

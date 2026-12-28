@@ -282,6 +282,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 		Origins: origins, Logger: logger, Policy: func() httpapi.Policy { return a.state.Load().policy },
 		Shutdown: options.Shutdown, Sessions: a.services.Sessions, HTTPMiddleware: a.serializeSettings,
 		RemoteTools: remoteAdapter, OnWebSocketError: a.metrics.onWebSocketError,
+		OnWebSocketDelivery: a.metrics.onWebSocketDelivery, OnMediaUpload: a.metrics.onMediaUpload,
 		OnHTTPRequest: a.metrics.observeHTTP, OnAuthRejection: a.metrics.observeAuthRejection,
 		Fleet: a.fleet, Terminals: a.terminal, SessionWorkspace: a.services.SessionWorkspace,
 		SessionFiles: a.services.SessionFiles, SessionList: a.services.SessionList,

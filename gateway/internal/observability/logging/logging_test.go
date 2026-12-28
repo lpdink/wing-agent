@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func readFile(t *testing.T, path string) string {
@@ -218,5 +219,27 @@ func TestRotationRecreatesMissingLogDirectory(t *testing.T) {
 	}
 	if got := readFile(t, filepath.Join(archived, "new.log")); !strings.Contains(got, "before archive") || strings.Contains(got, "after archive") {
 		t.Fatalf("archived log: %s", got)
+	}
+}
+
+func TestCorrelationEscapesDelimitersAndUnicodeSeparators(t *testing.T) {
+	var console bytes.Buffer
+	dir := t.TempDir()
+	sink, err := New(dir, &console, slog.LevelWarn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	ctx := WithCorrelation(t.Context(), Correlation{SessionID: " 正常 [sid] - \"status\"=\"498\"\u2028\u2029\u202e\u0085", RequestID: "rid]\r\n"})
+	sink.Logger().ErrorContext(ctx, "failure", "status", 400)
+	malformed := WithCorrelation(t.Context(), Correlation{SessionID: "bad\xff", RequestID: "\xfeid"})
+	sink.Logger().WarnContext(malformed, "malformed")
+	for _, line := range []string{console.String(), readFile(t, filepath.Join(dir, "new.log"))} {
+		if !utf8.ValidString(line) || !strings.Contains(line, `[bad\xff \xfeid]`) {
+			t.Errorf("invalid correlation %q", line)
+		}
+		if !strings.Contains(line, `[ 正常 \x5bsid\x5d - \"status\"=\"498\"\u2028\u2029\u202e\u0085 rid\x5d\r\n] - `) || strings.Count(line, `"status"=`) != 1 {
+			t.Errorf("unsafe correlation %q", line)
+		}
 	}
 }

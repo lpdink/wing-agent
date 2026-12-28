@@ -43,6 +43,7 @@ type pendingCall struct {
 }
 
 type remoteResult struct {
+	kind string
 	text string
 	err  error
 }
@@ -146,8 +147,8 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 		if seen[spec.Name] == 2 {
 			duplicates = append(duplicates, spec.Name)
 		}
-		binding, err := newBinding(clientID, spec, func(ctx context.Context, _ Invocation, args json.RawMessage) (Output, error) {
-			return r.dispatch(ctx, clientID, spec.Name, args)
+		binding, err := newBinding(clientID, spec, func(ctx context.Context, inv Invocation, args json.RawMessage) (Output, error) {
+			return r.dispatch(ctx, &inv, clientID, spec.Name, args)
 		})
 		if err != nil {
 			return nil, err
@@ -197,7 +198,7 @@ func (r *Remote) Resolve(host *Host, callID, result string, isError bool) bool {
 	return settle(host, callID, remoteResult{text: result})
 }
 
-func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.RawMessage) (Output, error) {
+func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage) (Output, error) {
 	timeout := DefaultRemoteTimeout
 	if r.timeout != nil {
 		timeout = r.timeout()
@@ -213,6 +214,9 @@ func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.
 	host := r.hosts[clientID]
 	if host == nil {
 		r.registry.mu.Unlock()
+		if ctx.Err() == nil {
+			inv.recordError("remote_unavailable")
+		}
 		return Output{}, fail("remote tool '%s' unavailable: client '%s' is not connected", name, clientID)
 	}
 	host.pending[callID] = call
@@ -230,16 +234,20 @@ func (r *Remote) dispatch(ctx context.Context, clientID, name string, args json.
 		err = host.sender.SendToolCall(sendCtx, RemoteRequest{CallID: callID, Name: name, Arguments: args})
 	}
 	if err != nil || budget.Err() != nil {
-		r.finish(host, callID, remoteResult{err: remoteCallError(ctx, deadline, timeout, name, err)})
+		r.finish(host, callID, remoteFailure(ctx, deadline, timeout, name, err))
 	}
+	var outcome remoteResult
 	select {
-	case outcome := <-call.done:
-		return Output{Content: outcome.text}, outcome.err
+	case outcome = <-call.done:
 	case <-budget.Done():
-		r.finish(host, callID, remoteResult{err: remoteCallError(ctx, deadline, timeout, name, nil)})
-		outcome := <-call.done
-		return Output{Content: outcome.text}, outcome.err
+		r.finish(host, callID, remoteFailure(ctx, deadline, timeout, name, nil))
+		outcome = <-call.done
 	}
+	// A reply or disconnect can win settlement even when the send returned an error.
+	if outcome.kind != "" {
+		inv.recordError(outcome.kind)
+	}
+	return Output{Content: outcome.text}, outcome.err
 }
 
 func (r *Remote) finish(host *Host, id string, outcome remoteResult) {
@@ -260,16 +268,12 @@ func settle(host *Host, id string, outcome remoteResult) bool {
 	return true
 }
 
-func remoteCallError(ctx context.Context, deadline time.Time, timeout time.Duration, name string, sendErr error) error {
+func remoteFailure(ctx context.Context, deadline time.Time, timeout time.Duration, name string, sendErr error) remoteResult {
 	if err := ctx.Err(); err != nil {
-		return err
+		return remoteResult{err: err}
 	}
 	if !time.Now().Before(deadline) {
-		return remoteTimeout(name, timeout)
+		return remoteResult{kind: "remote_timeout", err: fail("remote tool '%s' timed out after %.0fs", name, timeout.Seconds())}
 	}
-	return fail("remote tool '%s' failed to dispatch: connection error: %v", name, sendErr)
-}
-
-func remoteTimeout(name string, timeout time.Duration) error {
-	return fail("remote tool '%s' timed out after %.0fs", name, timeout.Seconds())
+	return remoteResult{kind: "remote_send_failed", err: fail("remote tool '%s' failed to dispatch: connection error: %v", name, sendErr)}
 }

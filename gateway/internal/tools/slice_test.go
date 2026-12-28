@@ -172,7 +172,9 @@ func TestRemoteCancellationDuringSendAndReply(t *testing.T) {
 		for _, cancelCall := range []bool{true, false} {
 			ctx, cancel := context.WithCancel(t.Context())
 			errs := make(chan error, 1)
-			go func() { _, err := binding.handler(ctx, Invocation{}, json.RawMessage(`{}`)); errs <- err }()
+			var kinds []string
+			inv := Invocation{OnToolError: func(kind string) { kinds = append(kinds, kind) }}
+			go func() { _, err := binding.handler(ctx, inv, json.RawMessage(`{}`)); errs <- err }()
 			request := readChannel(t, requests)
 			if cancelCall {
 				cancel()
@@ -181,6 +183,9 @@ func TestRemoteCancellationDuringSendAndReply(t *testing.T) {
 			cancel()
 			if cancelCall && !errors.Is(err, context.Canceled) || !cancelCall && (err == nil || !strings.Contains(err.Error(), "timed out")) {
 				t.Fatalf("blockSend=%t cancel=%t: %v", blockSend, cancelCall, err)
+			}
+			if cancelCall && len(kinds) != 0 || !cancelCall && (len(kinds) != 1 || kinds[0] != "remote_timeout") {
+				t.Fatalf("blockSend=%t cancel=%t errors=%v", blockSend, cancelCall, kinds)
 			}
 			if remote.Resolve(host, request.CallID, "late", false) || len(host.pending) != 0 {
 				t.Fatal("pending call leaked")

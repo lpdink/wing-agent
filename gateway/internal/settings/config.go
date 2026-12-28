@@ -376,6 +376,23 @@ func (c *Config) LookupModel(id string) (ModelRef, bool) {
 	return ModelRef{}, false
 }
 
+// MatchModel checks an exact call name or effective ID within one provider
+// without cloning or exposing the provider's settings.
+func (c *Config) MatchModel(providerName, model string) (providerKnown, modelKnown bool) {
+	for _, provider := range c.values.Providers {
+		if provider.Name != providerName {
+			continue
+		}
+		for _, spec := range provider.Models {
+			if model == spec.Name || model == spec.EffectiveID() {
+				return true, true
+			}
+		}
+		return true, false
+	}
+	return false, false
+}
+
 func (c *Config) Identify(providerName, modelName string) (string, bool) {
 	for _, provider := range c.values.Providers {
 		if provider.Name == providerName {

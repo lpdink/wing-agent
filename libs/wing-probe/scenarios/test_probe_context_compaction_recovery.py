@@ -28,6 +28,7 @@ from _compact_metrics import (
     compaction_metrics,
     register_compaction_script,
 )
+from _log_helpers import is_python_gateway, wait_for_log
 
 from wing_probe import (
     DriverHttpError,
@@ -176,6 +177,18 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
         )
         after_failure.assert_chain_invariants()
         metrics_before = metrics_failed
+
+    if not is_python_gateway(probe):
+        logs = await wait_for_log(probe, "Model call failed")
+        failures = [line for line in logs.splitlines() if "Model call failed" in line]
+        assert len(failures) == 2
+        assert all(
+            '"operation"="compact"' in line and '"stage"="generation"' in line
+            for line in failures
+        )
+        assert (
+            BROKEN_SUMMARY_TEXT not in logs and "Background compact failed" not in logs
+        )
 
     assert (await session.chat("epsilon")).data["subtype"] == "success"
     pending = await wait_pending(probe, session)
@@ -473,6 +486,10 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     # 恢复后 aux 已被删（加载期丢弃），且链上没有压缩节点。
     assert probe.history(resumed).aux("pending_compact") is None
     assert not aux_path.exists(), aux_path
+    if not is_python_gateway(probe):
+        logs = await wait_for_log(probe, "Could not load pending compaction")
+        assert '"operation"="load_pending" "kind"="invalid_pending"' in logs
+        assert "pending compaction missing" not in logs
     fourth = await resumed.chat("after the corrupt resume")
     assert fourth.data["subtype"] == "success", fourth.data
     context = _streamed(probe, CORRUPT_MODEL)[-1].context()

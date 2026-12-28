@@ -2,6 +2,7 @@ package provider_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -57,5 +58,29 @@ func TestMinStreams(t *testing.T) {
 				t.Fatalf("frames %+v", frames)
 			}
 		})
+	}
+}
+
+func TestProviderConfigurationFailureKinds(t *testing.T) {
+	for _, tc := range []struct {
+		config provider.Config
+		kind   string
+	}{
+		{provider.Config{Protocol: "PRIVATE-PROTOCOL"}, "invalid_protocol"},
+		{provider.Config{MaxConnections: -1}, "invalid_limits"},
+		{provider.Config{ImageDelivery: "PRIVATE-MODE"}, "invalid_image_delivery"},
+		{provider.Config{BaseURL: "file:///PRIVATE-PATH"}, "invalid_base_url"},
+		{provider.Config{ExtraBody: json.RawMessage(`{"PRIVATE-KEY":`)}, "invalid_extra_body"},
+		{provider.Config{ExtraBody: json.RawMessage(`null`)}, "invalid_extra_body"},
+		{provider.Config{UserAgentPreset: "PRIVATE-AGENT"}, "invalid_user_agent"},
+	} {
+		if tc.config.BaseURL == "" {
+			tc.config.BaseURL = "http://127.0.0.1"
+		}
+		_, err := provider.New(tc.config)
+		failure, ok := errors.AsType[*provider.ConfigError](err)
+		if !ok || failure.Kind != tc.kind || errors.Unwrap(failure).Error() != err.Error() {
+			t.Errorf("want %s with unchanged detail, got %v", tc.kind, err)
+		}
 	}
 }

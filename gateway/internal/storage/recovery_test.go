@@ -3,8 +3,10 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -15,6 +17,13 @@ func TestAppendRecovery(t *testing.T) {
 	for _, fault := range []string{"sync during append", "truncate during rollback", "sync during rollback"} {
 		t.Run(fault, func(t *testing.T) {
 			store := openFileStore(t)
+			var uncertain int
+			store.ObserveErrors(func(kind string) {
+				if kind != "write_uncertain" {
+					t.Errorf("unexpected error %s", kind)
+				}
+				uncertain++
+			})
 			writer, err := store.OpenLog("history")
 			must(t, err)
 			reader, err := store.OpenLog("history")
@@ -47,6 +56,10 @@ func TestAppendRecovery(t *testing.T) {
 					t.Fatalf("write skipped recovery: %v %v", result, err)
 				}
 			}
+			// Only an indeterminate append, the blocked archive and a failed recovery count.
+			if fault == "sync during append" && uncertain != 0 || fault != "sync during append" && uncertain != 3 {
+				t.Fatalf("write_uncertain = %d", uncertain)
+			}
 			if records := readRecords(t, reader); len(records) != 1 || records[0] != `{"confirmed":true}` {
 				t.Fatal(records)
 			}
@@ -72,6 +85,8 @@ func TestAppendRecovery(t *testing.T) {
 
 func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 	store := openFileStore(t)
+	var kinds []string
+	store.ObserveErrors(func(kind string) { kinds = append(kinds, kind) })
 	log, err := store.OpenLog("history")
 	must(t, err)
 	appendRecord(t, log, `{"confirmed":true}`)
@@ -88,6 +103,12 @@ func TestRecoveryRefusesMissingConfirmedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	must(t, os.Remove(path))
+	if err := log.Scan(func(json.RawMessage) bool { return false }); !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatal(err)
+	}
+	if !slices.Equal(kinds, []string{"write_uncertain", "write_uncertain", "write_uncertain"}) {
+		t.Fatal(kinds)
+	}
 	store.syncAppendHistory = syncAppendHistory
 	store.truncateHistory = (*os.File).Truncate
 	if result, err := log.AppendBatch([]json.RawMessage{json.RawMessage(`{"unsafe":true}`)}); result != Indeterminate || !errors.Is(err, fs.ErrNotExist) {
@@ -211,6 +232,7 @@ func TestPartialSecondRecordRollsBackEntireBatch(t *testing.T) {
 	writer, err := store.OpenLog("write-fault")
 	must(t, err)
 	appendRecord(t, writer, `{"confirmed":true}`)
+	store.ObserveAppend(func(time.Duration, int64) { t.Error("counted a rolled back batch") })
 	writes := 0
 	fault := errors.New("disk filled")
 	store.writeHistory = func(file *os.File, buffer []byte) (int, error) {
@@ -231,5 +253,53 @@ func TestPartialSecondRecordRollsBackEntireBatch(t *testing.T) {
 	must(t, err)
 	if records := readRecords(t, reader); len(records) != 1 || records[0] != `{"confirmed":true}` {
 		t.Fatalf("reopened history retains failed batch: %v", records)
+	}
+}
+
+func TestAppendObservesOnlyCommittedJSONLBytes(t *testing.T) {
+	store := openFileStore(t)
+	writeAt(t, pathIn(pathIn(store.root, "session"), historyFile), []byte(oldRecord))
+	writer, err := store.OpenLog("session")
+	must(t, err)
+	var batches []int64
+	store.ObserveAppend(func(elapsed time.Duration, n int64) {
+		if elapsed <= 0 {
+			t.Errorf("elapsed = %v", elapsed)
+		}
+		batches = append(batches, n)
+	})
+	_, err = writer.AppendBatch(nil)
+	must(t, err)
+	records := []json.RawMessage{json.RawMessage(`{ "text": "中文" }`), json.RawMessage(`{}`)}
+	store.writeHistory = func(file *os.File, line []byte) (int, error) { return file.Write(line[:1]) }
+	if result, err := writer.AppendBatch(records); result != NotCommitted || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: %v, %v", result, err)
+	}
+	store.writeHistory = (*os.File).Write
+	_, err = writer.AppendBatch(records)
+	must(t, err)
+	const payload = "\n{\"text\":\"中文\"}\n{}\n"
+	if len(batches) != 1 || batches[0] != int64(len(payload)) {
+		t.Fatalf("batch sizes = %v", batches)
+	}
+	assertHistoryBytes(t, pathIn(pathIn(store.root, "session"), historyFile), []byte(oldRecord+payload))
+}
+
+func TestSealedFileRejectsWritesWithoutCountingDeletes(t *testing.T) {
+	// Python FileMessageLog.delete_aux rejects a sealed delete without recording a dropped write.
+	store := openFileStore(t)
+	var kinds []string
+	store.ObserveErrors(func(kind string) { kinds = append(kinds, kind) })
+	log, err := store.OpenLog("sealed")
+	must(t, err)
+	log.Seal()
+	_, appendErr := log.AppendBatch([]json.RawMessage{json.RawMessage(oldRecord)})
+	for _, err := range []error{appendErr, log.WriteAux("pending_compact", json.RawMessage(`{}`)), log.DeleteAux("pending_compact")} {
+		if !errors.Is(err, ErrSealed) {
+			t.Fatalf("expected ErrSealed, got %v", err)
+		}
+	}
+	if !slices.Equal(kinds, []string{"sealed_drop", "sealed_drop"}) {
+		t.Fatal(kinds)
 	}
 }

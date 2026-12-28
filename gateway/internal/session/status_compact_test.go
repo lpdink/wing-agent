@@ -1,8 +1,13 @@
 package session
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -47,5 +52,51 @@ func TestDiscardedCompactionCannotReturnAfterReload(t *testing.T) {
 	st.loadPending()
 	if st.pendingCompact != nil {
 		t.Fatalf("recovered a discarded candidate: %+v", st.pendingCompact)
+	}
+}
+
+func TestBackgroundCompactFailureDiagnostics(t *testing.T) {
+	ctx := testContext(t)
+	var logs bytes.Buffer
+	service, _, root := fileService(t, ctx, Options{
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+		Summarize: func(context.Context, CompactRequest) (Summary, error) { return Summary{Text: "PRIVATE-SUMMARY"}, nil },
+	})
+	const id = "compact-logs"
+	seedHistory(t, root, id, `{}`, `{"uuid":"u","role":"user","content":"seed"}`)
+	watch := serviceWatcher(t, ctx, service, id, "viewer")
+	owner, err := service.hot(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := change(ctx, owner, func(st *state) error {
+		turn := Turn{session: owner}
+		turn.startBackground(st, st.compactRequest("auto", "request", st.chain.PlanManualCompact(), ""))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if event := awaitEvent(t, ctx, watch, "notice"); event.RequestID != "request" {
+		t.Fatal(event)
+	}
+	if err := change(ctx, owner, func(st *state) error {
+		st.pendingCompact = &conversation.PendingCompact{StartUUID: "lost", EndUUID: "lost"}
+		log := &pendingCompactLog{MessageLog: st.managed.log}
+		st.managed.log = log
+		for _, cause := range []error{fs.ErrPermission, storage.ErrSealed, storage.ErrRecoveryRequired} {
+			log.writeErr = &fs.PathError{Op: "write", Path: "PRIVATE-PATH", Err: cause}
+			st.compactDecision(nil)
+		}
+		st.clearPending()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	text := logs.String()
+	if strings.Count(text, "Background compact failed") != 4 || strings.Contains(text, "PRIVATE-") || strings.Contains(text, "injected aux") ||
+		!strings.Contains(text, "operation=delete_pending kind=storage_error") ||
+		!strings.Contains(text, "operation=discard_pending kind=sealed") || !strings.Contains(text, "operation=discard_pending kind=recovery_required") ||
+		!strings.Contains(text, "operation=build_pending kind=invalid_summary") || !strings.Contains(text, "operation=discard_pending kind=permission_denied") {
+		t.Fatalf("unexpected diagnostics: %s", text)
 	}
 }

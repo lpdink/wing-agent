@@ -25,7 +25,7 @@ import asyncio
 import json
 
 import pytest
-from _metrics_helpers import scrape_metrics
+from _metrics_helpers import delta, scrape_metrics
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -95,6 +95,8 @@ async def test_oversized_event_is_chunked_and_reassembled(probe: Probe) -> None:
     )
 
     probe.register(MODEL, Turn.of(text=LONG_TEXT, chunk=SSE_CHUNK_CHARS))
+    http = probe.driver_required.http
+    before = await scrape_metrics(http)
     session = await probe.session(model=MODEL)
 
     result = await session.chat("emit the long text", within=90)
@@ -142,6 +144,12 @@ async def test_oversized_event_is_chunked_and_reassembled(probe: Probe) -> None:
     assert "".join(envelope.data for envelope in result_envelopes) == result.raw
     assert result.data["result"] == LONG_TEXT
     assert frames[-1][0].at <= result_frames[0][0].at
+    await session.watch.expect("done")
+    after = await scrape_metrics(http)
+    assert delta(before, after, "wing_ws_delivery_seconds_count") == len(
+        session.timeline
+    )
+    assert delta(before, after, "wing_ws_delivery_seconds_sum") > 0
 
     for frame, envelope in frames + result_frames:
         size = len(frame.text.encode("utf-8"))

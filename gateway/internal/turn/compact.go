@@ -39,7 +39,7 @@ func (r *Runner) Summarize(ctx context.Context, request CompactRequest) (Compact
 	started := time.Now()
 	upstream, err := r.deps.Generate(ctx, binding.Provider, call, func(frame provider.Frame) {
 		if frame.Retry != nil {
-			r.observeRetry(ctx, *frame.Retry)
+			r.observeRetry(ctx, &binding, "compact", *frame.Retry)
 		}
 	})
 	result := CompactResult{Usage: upstream.Usage, Duration: time.Since(started)}
@@ -50,19 +50,28 @@ func (r *Runner) Summarize(ctx context.Context, request CompactRequest) (Compact
 	}
 	switch {
 	case ctx.Err() != nil:
+		// The compaction budget covers transport and backoff. A prior HTTP
+		// response cannot describe why the operation itself timed out.
+		if ctx.Err() == context.DeadlineExceeded {
+			r.logFailure(context.WithoutCancel(ctx), &binding, "compact", "operation", max(1, upstream.Attempt), false, ctx.Err())
+		}
 		result.Generation = "cancelled"
 		return result, ctx.Err()
 	case err != nil:
+		r.logFailure(ctx, &binding, "compact", "transport", max(1, upstream.Attempt), false, err)
 		result.Generation = "provider_error"
 		return result, err
 	case !upstream.Final:
 		result.Generation = "no_response"
-		return result, compactGenerationError{}
 	case result.OutputFormat == "missing_tags":
 		result.Generation = "missing_tags"
+	default:
+		result.Generation = "generated"
+	}
+	if result.Generation != "generated" {
+		r.logFailure(ctx, &binding, "compact", "generation", 1, false, compactGenerationError{})
 		return result, compactGenerationError{}
 	}
-	result.Generation = "generated"
 	if result.Usage != nil && len(upstream.CacheSegments) != 0 {
 		r.observeCache(ctx, request.SessionID, "compact", binding, result.Usage, upstream.CacheSegments)
 	}

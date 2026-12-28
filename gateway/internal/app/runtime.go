@@ -26,6 +26,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 	memoryInstallErr := tools.InstallMemory(deps.Tools, library)
 	runner := turn.New(turn.Dependencies{
 		ObserveRetry: deps.Metrics.observeRetry,
+		LogFailure:   deps.Metrics.logModelFailure,
 		ObserveCache: cacheObserver(ledger),
 		Generate:     deps.Generate,
 		Resolve:      deps.resolveTurn,
@@ -57,6 +58,7 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 		},
 		OnEvict:             deps.Metrics.onEvict,
 		OnWorkerStall:       func(string) { deps.Metrics.registry.RecordError("worker", "undead") },
+		OnArchiveRecovery:   func() { deps.Metrics.registry.RecordError("store", "write_uncertain") },
 		OnCompactionOutcome: deps.Metrics.registry.RecordCompaction,
 		ExpandInput: func(input string) (string, error) {
 			expanded, err := deps.Commands().ExpandInput(input)
@@ -67,7 +69,18 @@ func newServices(ctx context.Context, deps Dependencies) Services {
 			return expanded, nil
 		},
 		OnChange: deps.SessionChanged, OnArchiveChanged: deps.ArchiveChanged,
-		OnArchive: func(id string) { ledger.Clear(ctx, id) },
+		OnArchive: func(id string, automatic bool) {
+			trigger := "manual"
+			if automatic {
+				trigger = "auto"
+			}
+			deps.Metrics.registry.Add(metrics.SessionsArchived, 1, trigger)
+			ledger.Clear(ctx, id)
+		},
+		OnHydrate: func(elapsed time.Duration) {
+			deps.Metrics.registry.Observe(metrics.SessionHydration, elapsed.Seconds())
+			deps.Metrics.registry.Add(metrics.SessionHydrations, 1)
+		},
 		Summarize: func(ctx context.Context, request session.CompactRequest) (session.Summary, error) {
 			return deps.Metrics.summarize(ctx, runner, request, deps.turnBinding(request.SessionID, request.Execution))
 		},
@@ -149,7 +162,8 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 	invocation := tools.Invocation{
 		SessionID: id, CWD: execution.WorkDir, Yolo: execution.Yolo,
 		BashRules: d.BashRules(), Media: execution.Media,
-		Images: toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
+		OnToolError: func(kind string) { d.Metrics.registry.RecordError("tool", kind) },
+		Images:      toolImageCodec, TempDir: filepath.Join(d.CorePath, "tmp"),
 		Model: model.Name, Vision: model.Spec.Capabilities.Vision, ImageMaxBytes: int64(values.Images.MaxBytes),
 		ImageMaxEdge: int64(values.Images.MaxEdge),
 	}

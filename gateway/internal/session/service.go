@@ -62,11 +62,13 @@ type Options struct {
 	OnEvent             func(Event)
 	OnCreate            func(string, storage.Metadata)
 	OnChange            func(string)
-	OnArchive           func(string)
+	OnArchive           func(id string, automatic bool)
+	OnHydrate           func(time.Duration)
 	OnArchiveChanged    func()
 	Summarize           Summarize
 	OnCompactionOutcome func(mode, outcome string)
 	OnWorkerStall       func(string)
+	OnArchiveRecovery   func()
 	OnEvict             func(id, reason string)
 	OnEventFanout       func(eventType string, elapsed time.Duration)
 	InterruptWait       time.Duration
@@ -395,6 +397,7 @@ func (r *sessionReservation) ensure(target sessionLookup) (*Session, error) {
 	if owner := s.owner(target.id); owner != nil {
 		return owner, nil
 	}
+	started := time.Now()
 	log, meta, cfg, chain, err := s.readSession(target.id, target.store)
 	if err != nil {
 		return nil, err
@@ -403,6 +406,9 @@ func (r *sessionReservation) ensure(target sessionLookup) (*Session, error) {
 	if err != nil {
 		log.Seal()
 		return nil, err
+	}
+	if observe := s.options.OnHydrate; observe != nil {
+		observe(time.Since(started))
 	}
 	s.notifyChange(target.id)
 	return owner, nil

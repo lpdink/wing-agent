@@ -91,7 +91,9 @@ func TestSummaryRejectsIncompleteResponseAndReportsProviderFailures(t *testing.T
 	failure := &provider.HTTPError{StatusCode: 403}
 	var attempts int
 	var retries []provider.Retry
+	var failures []ModelFailure
 	runner := New(Dependencies{
+		LogFailure: func(_ context.Context, f ModelFailure) { failures = append(failures, f) },
 		Generate: func(_ context.Context, _ string, _ provider.Call, emit func(provider.Frame)) (provider.Result, error) {
 			attempts++
 			switch attempts {
@@ -119,6 +121,27 @@ func TestSummaryRejectsIncompleteResponseAndReportsProviderFailures(t *testing.T
 	stopped, err := runner.Summarize(ctx, CompactRequest{})
 	if !errors.Is(err, context.Canceled) || stopped.Generation != "cancelled" || len(retries) != 1 {
 		t.Fatalf("cancelled summary %+v retries %+v err %v", stopped, retries, err)
+	}
+	if len(failures) != 2 || failures[0].Stage != "transport" || failures[0].Err != failure || failures[1].Stage != "generation" {
+		t.Fatalf("duplicate, missing or cancelled summary diagnostics: %+v", failures)
+	}
+}
+
+func TestSummaryDeadlineDiscardsLateTransportStatus(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	var failures []ModelFailure
+	runner := New(Dependencies{
+		Generate: func(ctx context.Context, _ string, _ provider.Call, _ func(provider.Frame)) (provider.Result, error) {
+			<-ctx.Done()
+			return provider.Result{Attempt: 2}, &provider.HTTPError{StatusCode: 503}
+		},
+		LogFailure: func(_ context.Context, f ModelFailure) { failures = append(failures, f) },
+	})
+	result, err := runner.Summarize(ctx, CompactRequest{})
+	if err != context.DeadlineExceeded || result.Generation != "cancelled" || len(failures) != 1 ||
+		failures[0].Err != context.DeadlineExceeded || failures[0].Attempt != 2 || failures[0].Retrying {
+		t.Fatalf("result=%+v err=%v failures=%+v", result, err, failures)
 	}
 }
 

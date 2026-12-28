@@ -160,7 +160,7 @@ func (s *attemptState) anthropicStart(index int, raw anthropicBlockData) *Frame 
 	case "tool_use":
 		s.toolAttempted = true
 		if raw.ID == "" {
-			return &Frame{ToolAttempted: true, droppedTool: &raw.Name}
+			return &Frame{ToolAttempted: true, droppedTool: true}
 		}
 		block.block = finalizedTool(raw.ID, raw.Name, "")
 		s.pending[index] = &pendingCall{id: raw.ID, name: raw.Name}
@@ -286,6 +286,6 @@ func (s *attemptState) anthropicResponse(data []byte, elapsed time.Duration) (Fr
 	usage := s.makeUsage(prompt, completion, cached, elapsed, elapsed)
 	return s.publish(Frame{
 		Text: text.String(), Thinking: thinking.String(), ToolCalls: tools, Blocks: s.final, Usage: usage,
-		ToolAttempted: s.toolAttempted, emptyPayload: len(response.Content) == 0,
+		ToolAttempted: s.toolAttempted,
 	}), nil
 }

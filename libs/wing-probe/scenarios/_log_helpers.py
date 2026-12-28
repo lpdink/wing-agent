@@ -7,6 +7,13 @@ import re
 import time
 
 from wing_probe import Probe
+from wing_probe.env import candidate_gateway_binaries
+
+
+def is_python_gateway(probe: Probe) -> bool:
+    binary = probe.env.gateway_bin
+    assert binary is not None
+    return any(binary == path.resolve() for path in candidate_gateway_binaries())
 
 
 async def wait_for_log(

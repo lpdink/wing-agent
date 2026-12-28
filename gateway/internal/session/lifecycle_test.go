@@ -533,7 +533,7 @@ func TestArchiveCallbacksResolveCanonicalAliasAndCannotBeOvertakenByRestore(t *t
 	config := serviceConfig(t)
 	service = NewService(ctx, Options{
 		File: file, Config: func() *settings.Config { return config },
-		OnArchive: func(canonical string) {
+		OnArchive: func(canonical string, _ bool) {
 			if canonical != id {
 				t.Errorf("callback key = %q, want %q", canonical, id)
 			}
@@ -766,5 +766,44 @@ func TestCompactOutlierSurvivesAColdSessionReplay(t *testing.T) {
 	}
 	if cold.Metadata.Usage.LLMCalls != 0 || cold.Metadata.Usage.PromptTokens != 0 {
 		t.Fatalf("compaction entered the turn usage ledger: %+v", cold.Metadata.Usage)
+	}
+}
+
+func TestArchiveBlockedByRecoveryReportsOnce(t *testing.T) {
+	ctx := testContext(t)
+	var kinds []string
+	report := func(component, kind string) { kinds = append(kinds, component+"/"+kind) }
+	service, store, root := fileService(t, ctx, Options{OnArchiveRecovery: func() { report("store", "write_uncertain") }})
+	store.ObserveErrors(func(kind string) { report("store", kind) })
+	for _, tc := range []struct {
+		id, metadata, intent, data string
+		want                       error
+	}{
+		{"pending", `{"session_name":"pending"}`, ".wing-history-append", `{"previous_size":0}`, ErrBusy},
+		{"listed", `{"session_name":"listed"}`, ".wing-binding-intent", `{`, ErrBusy},
+		{"untitled", `{}`, ".wing-binding-intent", `{`, storage.ErrInvalidRecord},
+		{"missing-meta", ``, ".wing-binding-intent", `{`, storage.ErrInvalidRecord},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			kinds = nil
+			seedHistory(t, root, tc.id, tc.metadata, `{"uuid":"first","role":"user","content":"seed"}`)
+			if tc.metadata == "" {
+				if err := os.Remove(filepath.Join(root, tc.id, "metadata.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(root, tc.id, tc.intent), []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.RequiresRecovery(tc.id); len(kinds) != 0 {
+				t.Fatalf("query counted %v: %v", err, kinds)
+			}
+			if result, err := service.Archive(ctx, tc.id, true); result.Changed || !errors.Is(err, tc.want) {
+				t.Fatalf("blocked archive: %+v %v", result, err)
+			}
+			if !slices.Equal(kinds, []string{"store/write_uncertain"}) {
+				t.Fatal(kinds)
+			}
+		})
 	}
 }

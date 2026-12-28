@@ -61,6 +61,19 @@ func TestBootAndLookup(t *testing.T) {
 	if id, ok := config.Identify("probe", "probe-upstream"); !ok || id != "probe-public" {
 		t.Fatalf("identify = %q, %t", id, ok)
 	}
+	for _, tc := range []struct {
+		provider, model           string
+		knownProvider, knownModel bool
+	}{
+		{"probe", "probe-upstream", true, true},
+		{"probe", "probe-public", true, true},
+		{"probe", " probe-public ", true, false},
+		{"retired", "probe-public", false, false},
+	} {
+		if p, m := config.MatchModel(tc.provider, tc.model); p != tc.knownProvider || m != tc.knownModel {
+			t.Errorf("MatchModel(%q, %q) = %t, %t", tc.provider, tc.model, p, m)
+		}
+	}
 	if agent := config.DefaultAgent(); agent.Name != "custom" || len(agent.Tools) != 1 {
 		t.Fatalf("agent = %+v", agent)
 	}

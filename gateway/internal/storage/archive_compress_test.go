@@ -91,7 +91,12 @@ func TestCompressArchiveRestoresExactBytesAndKeepsIndexedTime(t *testing.T) {
 func TestArchiveDualFormsAndCorruptGzip(t *testing.T) {
 	store := openFileStore(t)
 	corruptions := 0
-	store.ObserveArchiveCorruption(func() { corruptions++ })
+	store.ObserveErrors(func(kind string) {
+		if kind != "archive_corrupt" {
+			t.Errorf("unexpected store error %s", kind)
+		}
+		corruptions++
+	})
 	root := pathIn(store.root, archiveDir)
 	plain := []byte("{\"role\":\"user\",\"content\":\"usable title\"}\n")
 	packed := packedBytes(t, plain)

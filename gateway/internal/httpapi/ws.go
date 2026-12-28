@@ -33,21 +33,24 @@ type ConnectResponse struct {
 }
 
 type outbound struct {
-	frames [][]byte
-	bytes  int
-	sent   chan struct{}
-	chunks int64
-	ctx    context.Context
+	frames    [][]byte
+	scheduled time.Time
+	partial   []int // Non-final frame indices. Unchunked batches need no extra allocation.
+	bytes     int
+	sent      chan struct{}
+	chunks    int64
+	ctx       context.Context
 }
 
 // Client identifies a particular connection. Keep this handle for subscriptions
 // and directed events so a replacement using the same ID cannot inherit them.
 type Client struct {
-	id, role string
-	declared bool
-	stats    *wsCounters
-	ctx      context.Context
-	cancel   context.CancelFunc
+	id, role   string
+	declared   bool
+	stats      *wsCounters
+	onDelivery func(time.Duration)
+	ctx        context.Context
+	cancel     context.CancelFunc
 
 	mu         sync.Mutex
 	ready      bool
@@ -106,18 +109,25 @@ func encodeEvents(events []Event) (outbound, error) {
 		if err != nil {
 			return outbound{}, err
 		}
-		if len(frames) > 1 {
-			batch.chunks++
-		}
-		batch.frames = append(batch.frames, frames...)
-		for _, frame := range frames {
-			batch.bytes += len(frame)
-		}
+		batch.addEvent(frames)
 		if batch.bytes > queueBytes {
 			return outbound{}, errQueueFull
 		}
 	}
 	return batch, nil
+}
+
+func (batch *outbound) addEvent(frames [][]byte) {
+	if len(frames) > 1 {
+		batch.chunks++
+		for i := range len(frames) - 1 {
+			batch.partial = append(batch.partial, len(batch.frames)+i)
+		}
+	}
+	batch.frames = append(batch.frames, frames...)
+	for _, frame := range frames {
+		batch.bytes += len(frame)
+	}
 }
 
 // Broadcast sends one event to each currently ready event client.
@@ -152,6 +162,7 @@ func (c *Client) enqueue(batch outbound) bool {
 		if batch.sent == nil {
 			c.eventBytes += batch.bytes
 			c.stats.eventsChunked.Add(batch.chunks)
+			batch.scheduled = time.Now()
 		}
 		c.out = append(c.out, batch)
 		select {
@@ -230,7 +241,8 @@ func (s *Server) reserve(r *http.Request, id, role string) *Client {
 		}
 	}
 	ctx, cancel := context.WithCancel(r.Context())
-	c := &Client{id: id, role: role, declared: declared, stats: &s.wsStats, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+	c := &Client{id: id, role: role, declared: declared, stats: &s.wsStats, onDelivery: s.options.OnWebSocketDelivery,
+		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
 	s.peers[id] = c
 	return c
 }
@@ -353,7 +365,7 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 		c.out = c.out[1:]
 		c.mu.Unlock()
 		if batch.ctx == nil || batch.ctx.Err() == nil {
-			for _, frame := range batch.frames {
+			for i, frame := range batch.frames {
 				if c.ctx.Err() != nil || (batch.ctx != nil && batch.ctx.Err() != nil) {
 					break
 				}
@@ -370,6 +382,11 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 				if batch.sent == nil {
 					c.stats.outboundFrames.Add(1)
 					c.stats.outboundBytes.Add(int64(len(frame)))
+					if len(batch.partial) > 0 && batch.partial[0] == i {
+						batch.partial = batch.partial[1:]
+					} else if c.onDelivery != nil {
+						c.onDelivery(time.Since(batch.scheduled))
+					}
 				}
 			}
 			if batch.sent != nil && c.ctx.Err() == nil && (batch.ctx == nil || batch.ctx.Err() == nil) {
@@ -515,10 +532,8 @@ func (c *Client) sendFrameError(err error, session, request string) {
 	if err != nil {
 		return
 	}
-	batch := outbound{frames: frames}
-	for _, data := range frames {
-		batch.bytes += len(data)
-	}
+	var batch outbound
+	batch.addEvent(frames)
 	c.enqueue(batch)
 }
 

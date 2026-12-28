@@ -36,6 +36,10 @@ type Options struct {
 	// OnWebSocketError receives "invalid_frame" once for each malformed /ws frame.
 	// It runs synchronously and may be called concurrently across connections.
 	OnWebSocketError func(kind string)
+
+	OnWebSocketDelivery func(time.Duration)
+	OnMediaUpload       func(bytes int64)
+
 	Sessions         Sessions
 	RemoteTools      RemoteTools
 	SessionList      SessionListSource

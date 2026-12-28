@@ -270,6 +270,8 @@ func TestFileBindingPublicationSync(t *testing.T) {
 			log, err := store.OpenLog(bindingTestID)
 			must(t, err)
 			appendRecord(t, log, oldRecord)
+			var batches []int64
+			store.ObserveAppend(func(_ time.Duration, n int64) { batches = append(batches, n) })
 			dir := filepath.Join(store.root, bindingTestID)
 			syncFault := errors.New("directory sync failed after rename")
 			attempts := 0
@@ -318,6 +320,9 @@ func TestFileBindingPublicationSync(t *testing.T) {
 				if state == nil || state.staged {
 					t.Fatalf("retry cleared unconfirmed intent: %+v", state)
 				}
+				if len(batches) != 0 {
+					t.Fatalf("counted unconfirmed binding: %v", batches)
+				}
 				must(t, confirmer.ConfirmBinding())
 			} else {
 				if outcome != Committed || err != nil || attempts != tc.syncFailures+1 {
@@ -326,6 +331,9 @@ func TestFileBindingPublicationSync(t *testing.T) {
 				if (state != nil) != tc.cleanupFailed {
 					t.Fatalf("unexpected intent after confirmed rename: %+v", state)
 				}
+			}
+			if !slices.Equal(batches, []int64{int64(len(newRecord) + 1)}) {
+				t.Fatalf("binding bytes: %v", batches)
 			}
 			requireBinding(t, store, log, []string{"Read", "Write"}, oldRecord, newRecord)
 			log.Seal()
@@ -354,6 +362,7 @@ func TestFileBindingColdPublicationRequiresSync(t *testing.T) {
 	}
 	fresh, err := NewFile(store.root)
 	must(t, err)
+	fresh.ObserveAppend(func(time.Duration, int64) { t.Error("counted a previous process publication") })
 	fault := errors.New("cold directory sync denied")
 	fresh.syncBindingDir = func(string) error { return fault }
 	reopened, err := fresh.OpenLog(bindingTestID)
@@ -372,4 +381,91 @@ func TestFileBindingColdPublicationRequiresSync(t *testing.T) {
 	fresh.syncBindingDir = syncDirectory
 	requireBinding(t, fresh, reopened, []string{"Read", "Write"}, oldRecord, newRecord)
 	requireBindingFilesCleared(t, dir)
+}
+
+func TestSealedBindingCountsOnlyAfterColdConfirmation(t *testing.T) {
+	for _, via := range []string{"read", "write", "archive", "missing intent", "no observer"} {
+		t.Run(via, func(t *testing.T) {
+			store := openFileStore(t)
+			log, err := store.OpenLog(bindingTestID)
+			must(t, err)
+			appendRecord(t, log, oldRecord)
+			var batches []int64
+			if via != "no observer" {
+				store.ObserveAppend(func(_ time.Duration, n int64) {
+					if !store.layout.TryLock() {
+						t.Error("cold observer ran under the layout lock")
+					} else {
+						store.layout.Unlock()
+					}
+					batches = append(batches, n)
+				})
+			}
+			store.syncBindingDir = func(dir string) error {
+				state, err := liveBindingState(dir)
+				if err != nil {
+					return err
+				}
+				if state != nil && !state.staged {
+					return fs.ErrPermission
+				}
+				return syncDirectory(dir)
+			}
+			outcome, err := commitTestBinding(log, bindingMetadata("Read"), newRecord)
+			if outcome != Indeterminate || !errors.Is(err, ErrBindingUnconfirmed) {
+				t.Fatalf("commit = %v, %v", outcome, err)
+			}
+			log.Seal()
+			other, err := store.OpenLog(bindingTestID)
+			must(t, err)
+			other.Seal()
+			if pub := store.bindingPublication(bindingTestID); pub.owner != nil || pub.batch.bytes != int64(len(newRecord)+1) {
+				t.Errorf("sealed binding lost its batch or retained its owner: %+v", pub)
+			}
+			confirm := func() error {
+				switch via {
+				case "write":
+					return store.SaveMetadata(bindingTestID, bindingMetadata("Read"))
+				case "archive":
+					return store.Archive(bindingTestID, time.Now())
+				}
+				_, err := store.LoadMetadata(bindingTestID)
+				return err
+			}
+			if err := confirm(); !errors.Is(err, fs.ErrPermission) || len(batches) != 0 {
+				t.Fatalf("failed cold sync: %v, batches %v", err, batches)
+			}
+			store.syncBindingDir = syncDirectory
+			store.unlinkBindingIntent = func(string) error { return fs.ErrPermission }
+			if via == "missing intent" {
+				must(t, os.Remove(filepath.Join(store.root, bindingTestID, bindingIntentFile)))
+			}
+			err = confirm()
+			if via == "write" || via == "archive" {
+				if !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("cleanup failure: %v", err)
+				}
+			} else {
+				must(t, err)
+			}
+			store.unlinkBindingIntent = os.Remove
+			if via != "missing intent" && via != "no observer" && len(batches) != 1 {
+				t.Errorf("sync did not count before cleanup retry: %v", batches)
+			}
+			must(t, confirm())
+			if via != "archive" {
+				must(t, confirm())
+			}
+			if _, exists := store.bindingPublish.Load(bindingTestID); exists {
+				t.Error("stale publication after settlement")
+			}
+			if via == "missing intent" || via == "no observer" {
+				if len(batches) != 0 {
+					t.Fatalf("counted without witness: %v", batches)
+				}
+			} else if !slices.Equal(batches, []int64{int64(len(newRecord) + 1)}) {
+				t.Fatalf("cold batches = %v, want one of %d bytes", batches, len(newRecord)+1)
+			}
+		})
+	}
 }

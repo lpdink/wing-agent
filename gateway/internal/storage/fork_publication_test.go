@@ -12,6 +12,8 @@ import (
 
 func TestForkRejectsDamagedPrefixAndRetriesAfterHistorySyncFailure(t *testing.T) {
 	store := openFileStore(t)
+	var batches int
+	store.ObserveAppend(func(time.Duration, int64) { batches++ })
 	broken := forkFixture()
 	broken.Records = append(broken.Records, json.RawMessage(`{"content":"\ud800"}`))
 	type stager interface {
@@ -33,9 +35,15 @@ func TestForkRejectsDamagedPrefixAndRetriesAfterHistorySyncFailure(t *testing.T)
 	stage, err := store.StageFork(t.Context(), forkFixture())
 	must(t, err)
 	defer stage.Discard()
+	if batches != 0 {
+		t.Fatalf("observed %d unpublished forks", batches)
+	}
 	_, err = stage.Publish(t.Context(), "retry")
 	must(t, err)
 	assertCompleteFileFork(t, store, "retry")
+	if batches != 1 {
+		t.Fatalf("observed %d published forks", batches)
+	}
 }
 
 func TestForkCannotPublishWhileArchiveRootIsUnresolvable(t *testing.T) {

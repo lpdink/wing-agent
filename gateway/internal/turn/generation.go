@@ -95,7 +95,7 @@ func (r *Runner) generate(ctx context.Context, active *session.Turn, binding Bin
 		if attempt > policy.MaxRetries {
 			retry.Exhausted, retry.Delay = true, 0
 		}
-		r.observeRetry(ctx, retry)
+		r.observeRetry(ctx, &binding, "main", retry)
 		if retry.Exhausted {
 			return conversation.Message{}, false, err
 		}
@@ -172,12 +172,12 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 	var observed bool
 	var emitErr error
 	var accepted provider.Result
-	result, err := r.deps.Generate(requestCtx, binding.Provider, call, func(frame provider.Frame) {
+	result, err := r.callProvider(requestCtx, &binding, "main", call, func(frame provider.Frame) {
 		if emitErr != nil || ctx.Err() != nil {
 			return
 		}
 		if retry := frame.Retry; retry != nil {
-			r.observeRetry(ctx, *retry)
+			r.observeRetry(ctx, &binding, "main", *retry)
 			if !retry.Exhausted {
 				emitErr = active.Emit(ctx, "notice", retryEvent("_generate", retry.Attempt, retry.MaxRetries, retry.Delay, retry.Err))
 				if emitErr != nil {

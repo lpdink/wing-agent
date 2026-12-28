@@ -105,14 +105,53 @@ func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var kinds []string
+	inv := Invocation{OnToolError: func(kind string) { kinds = append(kinds, kind) }}
 	for i, want := range []string{"failed to dispatch: connection error: writer closed", "remote tool error", "recovered"} {
-		result := execute(t, snapshot, Invocation{}, "Ping", "")
+		result := execute(t, snapshot, inv, "Ping", "")
 		if result.Success != (i == 2) || !strings.Contains(result.Content, want) || len(calls) != i+1 || remote.Resolve(host, calls[i], "late", false) {
 			t.Fatalf("call %d: %+v, ids=%v", i, result, calls)
 		}
 	}
 	remote.Drop(host, "done")
-	if result := execute(t, snapshot, Invocation{}, "Ping", ""); result.Success || !strings.Contains(result.Content, "is not connected") || len(calls) != 3 {
+	if result := execute(t, snapshot, inv, "Ping", ""); result.Success || !strings.Contains(result.Content, "is not connected") || len(calls) != 3 {
 		t.Fatalf("disconnect: %+v, ids=%v", result, calls)
+	}
+	if !slices.Equal(kinds, []string{"remote_send_failed", "error", "error", "remote_unavailable", "error"}) {
+		t.Fatalf("dispatch and tool errors = %v", kinds)
+	}
+}
+
+func TestRemoteCancelledBeforeHostLookup(t *testing.T) {
+	registry := NewRegistry()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var host *Host
+	var remote *Remote
+	remote = NewRemote(registry, func() time.Duration {
+		// The call has passed Execute's first cancellation check.
+		cancel()
+		remote.Drop(host, "disconnected")
+		return time.Second
+	})
+	var err error
+	host, err = remote.Attach("notes", senderFunc(func(context.Context, RemoteRequest) error {
+		t.Fatal("cancelled call sent")
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("notes.Ping")
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := Invocation{OnToolError: func(kind string) { t.Errorf("cancelled call recorded %s", kind) }}
+	if _, err := snapshot.Execute(ctx, inv, Call{Name: "Ping"}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

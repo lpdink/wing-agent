@@ -34,6 +34,7 @@ import json
 
 import pytest
 
+from _log_helpers import is_python_gateway, wait_for_log
 from _compact_metrics import (
     assert_compaction_delta,
     compaction_metrics,
@@ -989,7 +990,8 @@ async def test_auto_compact_observes_provider_output(
     await session.chat("alpha")
     await session.chat("beta")
     before = await compaction_metrics(probe)
-    assert (await session.chat("gamma")).data["subtype"] == "success"
+    turn = await session.chat("gamma")
+    assert turn.data["subtype"] == "success"
 
     if summary is None:
         async with asyncio.timeout(15):
@@ -1011,6 +1013,14 @@ async def test_auto_compact_observes_provider_output(
             generation="provider_error",
             disposition="failed",
         )
+        if not is_python_gateway(probe):
+            logs = await wait_for_log(probe, "Model call failed")
+            assert "provider rejected request" not in logs
+            (failure,) = [
+                line for line in logs.splitlines() if "Model call failed" in line
+            ]
+            assert f"[{session.session_id} {turn.data['request_id']}]" in failure
+            assert '"operation"="compact"' in failure and '"status"="400"' in failure
         history = probe.history(session)
         assert history.aux(PENDING_KEY) is None
         assert [message["content"] for message in history.messages()][:2] == [
