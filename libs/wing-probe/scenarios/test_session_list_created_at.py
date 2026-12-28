@@ -1,7 +1,6 @@
 """会话列表 ``created_at`` 的 wire 形态：非 null、本地 naive ISO（无时区偏移）。
 
-#343（draft-first）起列表行开始携带 ``created_at``。Python 侧 ``datetime.now()``
-（naive 本地）经 pydantic 序列化为**无时区偏移**的 ISO 串——这是仓库既定的时间口径
+#343（draft-first）起列表行开始携带 ``created_at``，使用无时区偏移的本地 ISO 串
 （与 ``last_interaction`` / ``TagMeta.added_at`` 一致）。Rust 客户端按不透明可选字符串
 解码它（``SessionInfo.created_at: Option<String>``），不做时间解析。
 

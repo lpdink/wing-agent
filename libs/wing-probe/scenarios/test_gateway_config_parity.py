@@ -1,4 +1,4 @@
-"""Cross-backend coverage for typed settings, YAML preservation and agent previews."""
+"""Gateway coverage for typed settings, YAML preservation and agent previews."""
 
 import json
 

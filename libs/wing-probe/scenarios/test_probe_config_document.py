@@ -1,7 +1,7 @@
 """配置文档的**读面**（``GET /api/settings/{get,status}``）—— 盘上那份文件说了什么。
 
 settings 的既有场景钉的是「保存事务」、「密文只写不回显」、「分组/模板形态」；
-本文件补的是**文档读取本身的形态空间**（``config/document.py`` 的稀疏视图 / 掩码 /
+本文件补的是**文档读取本身的形态空间**（稀疏视图 / 掩码 /
 密文三态 / 问题定位），每一条都由一份**手写 config.yaml** 表达，断言锚在 HTTP 响应体
 与磁盘字节上：
 
@@ -9,7 +9,7 @@ settings 的既有场景钉的是「保存事务」、「密文只写不回显�
    把文件建出来（无 ``.bak``——没有旧文件可备份），``changed`` 精确到**叶子**
    （产品口径：缺席与空容器等价，``_diff`` 因此递归下钻）；
 2. ``null`` 文档（空的 YAML 文档）⇒ 空映射 ⇒ 降级启动 + 两条 ``empty_list`` 问题；
-3. 顶层不是映射 ⇒ ``ConfigDocumentError`` ⇒ ``get`` 返回 ``values={}`` + 一条
+3. 顶层不是映射 ⇒ ``get`` 返回 ``values={}`` + 一条
    ``path=None`` 的文档级问题（不是 500）；
 4. 密文三态：``set``（≥8 字符给末 4 位 hint）/ ``empty``（空串）/ 掩码把两者都写成
    ``null``，前端因此只靠 ``secrets`` 表区分；
@@ -268,7 +268,8 @@ async def test_handwritten_non_string_secret_values_are_classified_without_guess
 #: 一份「塞满各类错误」的配置：字段级与跨字段问题各若干条（每条都对应一个分支）。
 BROKEN_CONFIG = """\
 log: 5
-hooks: nope
+commands:
+  paths: nope
 gateway:
   auth:
     keys:
@@ -361,7 +362,7 @@ async def test_problem_list_covers_field_level_and_cross_field_checks(
         document = await _get(http)
         found = {(p["path"], p["kind"]) for p in document["problems"]}
 
-        # ① 字段级（pydantic 校验器）：调用名 / id / provider 名 / 数值下界。
+        # ① 字段级：调用名 / id / provider 名 / 数值下界。
         assert found >= {
             ("providers[0].name", "invalid_value"),
             ("providers[0].image_max_bytes", "invalid_value"),
@@ -376,6 +377,7 @@ async def test_problem_list_covers_field_level_and_cross_field_checks(
             ("agents[2].model", "invalid_value"),
             ("agents[3]", "invalid_value"),
             ("log", "invalid_value"),
+            ("commands.paths", "invalid_value"),
             ("tool_result_truncate.keep_chars", "invalid_value"),
             ("gateway.auth.keys[0].key", "invalid_value"),
             ("providers[4].name", "invalid_value"),
@@ -384,7 +386,7 @@ async def test_problem_list_covers_field_level_and_cross_field_checks(
             ("providers[7].models[1].id", "invalid_value"),
         }, sorted(found)
 
-        # ② 字符串模型声明的**写法建议**：pydantic 只说"要对象"，这里告诉用户怎么写。
+        # ② 字符串模型声明的**写法建议**：同时告诉用户怎么写。
         bare = [
             p for p in document["problems"] if p["path"] == "providers[2].models[0]"
         ]
@@ -428,6 +430,6 @@ async def test_problem_list_covers_field_level_and_cross_field_checks(
         assert receipt["ok"] is True, receipt
         assert receipt["setup_mode_exited"] is True, receipt
         assert "log" in receipt["changed"], receipt["changed"]
-        assert "hooks" in receipt["changed"], receipt["changed"]
+        assert "commands.paths" in receipt["changed"], receipt["changed"]
     finally:
         await http.close()

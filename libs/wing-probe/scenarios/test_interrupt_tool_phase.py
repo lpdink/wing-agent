@@ -1,17 +1,11 @@
 """工具执行期中断红线场景。
 
-被守的语义（`libs/core/wing/agent/tool_executor.py` + `react_loop.py`）：
-
-- 工具执行中被 interrupt：`ToolExecutor.execute` **不让 CancelledError 逃逸**——它收拢
-  每个调用的最终结果（已完成的用真实结果、被取消的用合成结果
-  `Tool call interrupted by user.`），抛 `InterruptedToolResults`；
-- ReActLoop 沿**正常路径**提交本轮消息（assistant + 逐条 tool 结果），然后再抛出原始
-  CancelledError 让 worker 终止——所以落盘链上 `assistant(tool_calls)` 与 tool 消息
-  **配对完整**，没有任何 call_id 悬空（红线 3 的直接形态）；
+- 工具执行中被打断，已完成调用保留真实结果，被取消的调用返回 `Tool call interrupted by user.`。
+- 落盘链上 `assistant(tool_calls)` 与 tool 消息配对完整，没有悬空的 call_id。
 - runtime 在旧 worker 补提交**之后**才落 `interrupted` 事件：链上事件节点必须位于
   补提交的 tool 消息之后（顺序反了就是补提交丢了）；
 - `ToolCallResultEvent`（合成结果、`success=False`）已广播——前端据此关掉工具卡片；
-- Bash 的 interrupt hook 杀掉工具子进程：被打断的命令不得留下**迟到副作用**。
+- 中断 Bash 时终止工具子进程：被打断的命令不得留下**迟到副作用**。
 
 断言面：事件时间线（`session.watch`）+ 落盘链（`session.history`）+ 下一轮请求体
 （`probe.context`）+ workspace 文件。
@@ -31,10 +25,10 @@ from wing_probe.history import message_semantics
 TOOL_PHASE_MODEL = "probe/interrupt-tool-phase"
 BATCH_MODEL = "probe/interrupt-tool-phase-batch"
 
-#: 被打断的工具调用写入的统一结果（`tool_executor.INTERRUPTED_RESULT`）。
+#: 被打断的工具调用写入的统一结果。
 INTERRUPTED_RESULT = "Tool call interrupted by user."
 
-#: 慢命令：`sleep` 的秒数就是打断窗口（进程被 interrupt hook 杀掉，场景不等待它）。
+#: 慢命令：`sleep` 的秒数就是打断窗口（进程被中断，场景不等待它）。
 LATE_SECONDS = 2
 LATE_FILE = "late.txt"
 SLOW_COMMAND = f"sleep {LATE_SECONDS} && printf late > {LATE_FILE}"
@@ -192,7 +186,7 @@ async def test_interrupt_during_tool_execution_synthesizes_result(
     assert replayed[0].content == INTERRUPTED_RESULT, follow_up.describe()
     assert replayed[0].tool_call_id == SLOW_CALL, follow_up.describe()
 
-    # ── 被动副作用红线：子进程被 interrupt hook 杀掉，sleep 之后的写入不会发生 ──
+    # ── 被动副作用红线：子进程终止，sleep 之后的写入不会发生 ──
     await _assert_never_appears(
         probe,
         LATE_FILE,

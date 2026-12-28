@@ -2,8 +2,7 @@
 
 四个格式的头都按字节现场拼，不引 base64 常量：被测解析器只读头部
 （PNG IHDR / GIF LSD / JPEG SOFn 段扫描 / WebP RIFF chunk），所以"合法"
-不需要可解码的像素数据。逐条解析分支的畸形头由 `libs/core/tests/test_media_header_edges.py`
-负责——这里只留集成面真的要用的那几种。
+不需要可解码的像素数据。
 """
 
 from __future__ import annotations

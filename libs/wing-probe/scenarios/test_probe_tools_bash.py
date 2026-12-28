@@ -1,6 +1,4 @@
-"""Bash 工具场景：输出形状、超时、白名单与危险命令确认的各种答复出口。
-
-被守的语义（`tools/builtin/bash.py` + `tools/internal/shell_safety.py`）：
+"""Bash 工具场景覆盖输出形状、超时与命令确认的各种答复。
 
 - **回执形状**：``[exit code: N | Ts]`` 打头，stdout 原文在下、stderr 加 ``[stderr] `` 前缀；
   非零退出是 `ToolError`（同一份形状，`tool_success=false`）——模型据此分流；
@@ -8,12 +6,11 @@
   (budget Ms).`` + 一句「可用更大的 ``timeout`` 重跑」（实测耗时与本次预算都写出来）
   与已读到的 partial stdout / stderr（半截输出不丢）；
 - **执行失败**（cwd 被删）：``[exit code: -1]\\nError executing command: …``；
-- **非 yolo 会话**：未命中 `safe_command_patterns` 的命令一律先问；答复各出口——
+- **非 yolo 会话**：每条非空命令一律先问；答复各出口——
   认不出的答复 → **重问**（不改写原问句，换成``⚠️ Please choose one of the options.``）、
   未答占位符 → 拒绝、取消哨兵 → 拒绝、``y`` → 执行、``yolo`` → 执行并把会话切成 yolo
   （此后不再问）；
-- **白名单**（`safe_command_patterns`，HOT 域）：命中正则的命令不问直接执行，未命中的
-  仍然问——"不问"必须由配置而不是运气造成。
+- **空白命令**不触发确认。旧配置不能授权任何非空命令。
 
 断言面：事件时间线（工具回执、ask 载荷与次数）、workspace 文件、配置保存回执。
 """
@@ -21,9 +18,9 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 import pytest
+import yaml
 
 from wing_probe import Probe, Session, ToolCall, Turn
 from wing_probe.watch import Event
@@ -31,7 +28,7 @@ from wing_probe.watch import Event
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 BASH_MODEL = "probe/tools-bash"
 BASH_CONFIRM_MODEL = "probe/tools-bash-confirm"
-BASH_WHITELIST_MODEL = "probe/tools-bash-whitelist"
+BASH_RELOAD_MODEL = "probe/tools-bash-reload"
 
 #: 前端在确认页点取消时回写的哨兵 / 未答占位符（提问协议的一部分，不是展示文案）。
 CANCEL_TOKEN = "__wing_ask_cancelled__"
@@ -230,6 +227,7 @@ async def test_dangerous_command_reask_unanswered_cancel_y_and_yolo(
     cancelled = session.watch.events(
         type="tool_call_result", where={"tool_call_id": second_ask.data["tool_call_id"]}
     )
+    assert cancelled[0].data["tool_success"] is False
     assert cancelled[0].data["tool_result"] == REJECTED, cancelled[0].data
     probe.files.assert_missing("two.txt")
 
@@ -263,6 +261,7 @@ async def test_dangerous_command_reask_unanswered_cancel_y_and_yolo(
     raw_rejected = session.watch.events(
         type="tool_call_result", where={"tool_call_id": raw_call_id}
     )
+    assert raw_rejected[0].data["tool_success"] is False
     assert raw_rejected[0].data["tool_result"] == REJECTED, raw_rejected[0].data
     probe.files.assert_missing("four.txt")
 
@@ -283,64 +282,84 @@ async def test_dangerous_command_reask_unanswered_cancel_y_and_yolo(
     session.watch.assert_never("error")
 
 
-@pytest.mark.probe_env(models=[BASH_WHITELIST_MODEL])
+@pytest.mark.probe_env(models=[BASH_RELOAD_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_safe_command_patterns_skips_the_confirmation(probe: Probe) -> None:
-    """`safe_command_patterns`（HOT 域）命中即放行，未命中的仍然问。
-
-    WHEN 非 yolo 会话在运行期把白名单改成 ``^printf ``（Setting API 保存）
-    THEN 下一条以 ``printf`` 开头的命令**不问**直接执行（workspace 文件出现、ask 计数不变）；
-    AND 下一条 ``echo`` 命令仍然触发确认（答 ``n`` → 拒绝），证明放行来自白名单而不是
-    "确认机制失效"。
-    """
+async def test_only_blank_commands_skip_confirmation_after_reload(probe: Probe) -> None:
+    """重载旧文件并保存无关设置后，每条非空命令仍须单独确认。"""
     probe.register(
-        BASH_WHITELIST_MODEL,
-        Turn.of(tool_calls=[ToolCall("Bash", {"command": "   "})]),
+        BASH_RELOAD_MODEL,
+        Turn.of(tool_calls=[ToolCall("Bash", {"command": "   "}, id="blank")]),
         Turn.of(text="blank handled"),
-        Turn.of(tool_calls=[ToolCall("Bash", {"command": "printf safe > safe.txt"})]),
-        Turn.of(text="safe handled"),
-        Turn.of(tool_calls=[ToolCall("Bash", {"command": "echo unsafe > unsafe.txt"})]),
-        Turn.of(text="unsafe handled"),
+        Turn.of(
+            tool_calls=[
+                ToolCall("Bash", {"command": "printf first > first.txt"}, id="first")
+            ]
+        ),
+        Turn.of(text="first handled"),
+        Turn.of(
+            tool_calls=[
+                ToolCall("Bash", {"command": "echo second > second.txt"}, id="second")
+            ]
+        ),
+        Turn.of(text="second handled"),
     )
-    session = await probe.session(model=BASH_WHITELIST_MODEL, tools=["Bash"])
-
-    http: Any = probe.driver_required.http
+    session = await probe.session(model=BASH_RELOAD_MODEL, tools=["Bash"], yolo=False)
+    http = probe.driver_required.http
+    path = probe.env.config_path
+    old = yaml.safe_load(path.read_bytes())
+    # 一个曾经会放行首条命令的规则和一个坏规则都不能改变确认流程。
+    old["safe_command_patterns"] = ["^printf ", "["]
+    path.write_text(yaml.safe_dump(old, sort_keys=False), encoding="utf-8")
+    reloaded = await http.reload()
+    assert reloaded["ok"], reloaded
     current = await http.request("GET", "/api/settings/get")
     document = current["values"]
-    document["safe_command_patterns"] = ["^printf "]
+    assert "safe_command_patterns" not in document
+    document["log"]["level"] = "WARNING"
     saved = await http.request(
         "POST",
         "/api/settings/set",
         body={"base": current["fingerprint"], "document": document},
     )
-    assert saved["ok"] is True, saved
-    assert any(path.startswith("safe_command_patterns") for path in saved["changed"]), (
-        saved
+    assert saved["ok"] and saved["reload"]["ok"], saved
+    assert saved["changed"] == ["log.level"], saved
+    assert (
+        yaml.safe_load(path.read_bytes())["safe_command_patterns"]
+        == old["safe_command_patterns"]
     )
 
     # ── 空白命令不算危险命令：不问，直接执行（零输出） ──
     blank = await session.chat("run a blank command", within=20)
     assert blank.data["subtype"] == "success", blank.data
-    blank_result = session.watch.events(type="tool_call_result")
-    assert blank_result[-1].data["tool_success"] is True, blank_result[-1].data
+    blank_result = _result(session, "blank")
+    assert blank_result.data["tool_success"] is True, blank_result.data
     assert re.fullmatch(
-        r"\[exit code: 0 \| \d+s\]", str(blank_result[-1].data["tool_result"])
-    ), blank_result[-1].data
+        r"\[exit code: 0 \| \d+s\]", str(blank_result.data["tool_result"])
+    ), blank_result.data
     assert _ask_count(session) == 0, [e.data for e in session.watch.events(type="ask")]
 
-    # ── 命中白名单：不问，直接执行 ──
-    first = await session.chat("write the safe file", within=20)
-    assert first.data["subtype"] == "success", first.data
-    probe.files.assert_content("safe.txt", equals="safe")
-    assert _ask_count(session) == 0, [e.data for e in session.watch.events(type="ask")]
-
-    # ── 未命中白名单：仍然问，答 n 即拒绝 ──
-    await session.send("write the unsafe file")
+    await session.send("write the first file")
     ask = await session.watch.expect("ask", within=15)
-    assert "echo unsafe > unsafe.txt" in ask.data["questions"][0]["question"], ask.data
+    assert ask.data["tool_call_id"] == "first"
+    assert "printf first > first.txt" in ask.data["questions"][0]["question"]
+    probe.files.assert_missing("first.txt")
+    await session.answer(ask, "  Y  ")
+    first = await session.watch.expect("turn_result", within=20)
+    assert first.data["subtype"] == "success", first.data
+    assert _result(session, "first").data["tool_success"] is True
+    probe.files.assert_content("first.txt", equals="first")
+
+    await session.send("write the second file")
+    ask = await session.watch.expect("ask", within=15)
+    assert ask.data["tool_call_id"] == "second"
+    assert "echo second > second.txt" in ask.data["questions"][0]["question"]
     await session.answer(ask, "n")
     second = await session.watch.expect("turn_result", within=20)
     assert second.data["subtype"] == "success", second.data
-    probe.files.assert_missing("unsafe.txt")
+    refused = _result(session, "second")
+    assert refused.data["tool_success"] is False
+    assert refused.data["tool_result"] == REJECTED
+    probe.files.assert_missing("second.txt")
+    assert _ask_count(session) == 2
     session.watch.assert_never("error")

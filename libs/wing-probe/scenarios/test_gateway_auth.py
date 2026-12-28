@@ -1,8 +1,6 @@
 """网关鉴权（opt-in API key）场景：401 / 403 / WS 拒绝与 tool_runtime 的边界。
 
-`gateway.auth.enabled=true` 是**默认关闭**的能力（probe 的其它场景都不打该标记），
-它的三条路径今天只有单测（`libs/core/tests/`）覆盖，重构网关中间件时容易悄悄
-放宽：
+开启 `gateway.auth.enabled`，经真实网关验证三条鉴权路径。
 
 1. **无 key / 坏 key → 401**：`AuthMiddleware` 拦在 handler 之前，`/api/health`
    是唯一免鉴权路径（"网关活着、只是拒绝"的成对证据）；

@@ -1,8 +1,5 @@
 """工具热切换红线场景。
 
-被守的语义（`libs/core/wing/context/manager.py` 的 `on_tools_changed` + 注入的
-System Reminder，策略归 CM）：
-
 - **链非空（热切换）= 冻结声明集 + 注入 reminder**：`POST /api/session/update`
   改 `tools` 后，LLM 可见的 `tools` 声明**保持旧集**（KV cache 前缀不碎），而
   模型被告知新工具（链上追加一条 user 角色的 System Reminder，带允许/禁止清单

@@ -1,8 +1,5 @@
 """用量聚合端点（``GET /api/usage``）的确定性场景：真网关 + 假 Provider。
 
-被守的契约（实现落点
-``libs/core/wing/{metrics,gateway/routes/usage.py}``）：
-
 - **数字是相对关系**：剧本给了多少次调用 / 多少 token，端点就报多少（不硬编码
   绝对量，剧本改了断言不用改）；可加度量的行和 == ``totals``（TOTAL 行可对账）；
 - **空数据永远 200**（不是 404、不是 500）：全零 totals + 稠密 rows；

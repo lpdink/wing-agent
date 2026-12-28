@@ -229,7 +229,7 @@ async def test_restart_through_tool_aside_interrupt_and_replay(probe: Probe) -> 
     ],
 )
 @pytest.mark.asyncio
-async def test_creation_payload_is_recoverable_without_a_user_hook(
+async def test_creation_payload_survives_restart_after_invalid_prompt(
     probe: Probe, protocol: str, thinking: bool
 ) -> None:
     http = probe.driver_required.http

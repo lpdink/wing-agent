@@ -1,7 +1,5 @@
 """会话列表的子集过滤（``GET /api/session/list`` 的 ``status`` / ``tag`` 参数）场景。
 
-被守的契约（`libs/core/wing/gateway/routes/session.py` 的 `/api/session/list`）：
-
 - ``status``：逗号分隔的状态过滤（``inactive`` / ``idle`` / ``working`` /
   ``waiting``）；``tag``：逗号分隔的标签过滤（AND —— 必须全部携带）；两者同时
   给出即 AND；
@@ -458,7 +456,7 @@ async def test_invalid_filter_values_are_rejected(probe: Probe) -> None:
                 await _list(observer, **filters)
             assert excinfo.value.status == 400, (filters, excinfo.value.call.response)
 
-        # 重复参数同样 400（FastAPI 默认 last-wins 会静默丢值）。
+        # 重复参数同样 400，防止只取末值而静默丢失条件。
         for name in ("status", "tag"):
             with pytest.raises(DriverHttpError) as excinfo:
                 await observer.request(

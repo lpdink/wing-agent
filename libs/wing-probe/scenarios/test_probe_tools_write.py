@@ -1,14 +1,10 @@
 """Write 工具场景：写入目标政策、旧内容读取失败、错误面与无残留。
 
-被守的语义（`tools/builtin/write.py` + `tools/internal/write_target.py` +
-`tools/internal/io_errors.py`）：
-
 - **覆盖**既有文件的旧内容读不出来时（二进制 / 非法 UTF-8）不失败：``old_text=None``
   （前端按"全新增"渲染）、行数按 0 计——"旧内容读不出"不是"写不进去"；
 - **写入目标政策**（与 Edit 共用 `resolve_write_target`）：符号链接写穿到真实目标
   （链接目标父目录不存在 → ``No such file or directory``）、既有但不可写的常规文件
-  拒绝（只读位拦不住 rename）；非常规文件的"就地写"由单测
-  ``libs/core/tests/test_write_tool.py`` 负责；
+  拒绝（只读位拦不住 rename）。
 - **错误面**逐类独立：只读 → ``Permission denied``、目录 → ``Is a directory``、
   父路径是文件 → ``Not a directory``、路径含 NUL 字节 → ``write: error writing …``
   （非 OSError 也不逃逸成异常）；失败时**目标目录零残留**（tmp 被丢弃）；

@@ -30,7 +30,6 @@ import time
 from pathlib import Path
 
 import pytest
-from _log_helpers import is_python_gateway
 from _metrics_helpers import delta, scrape_metrics
 
 from wing_probe import Probe, Turn
@@ -316,25 +315,24 @@ async def test_archive_conflicts_memory_backend_and_create_or_adopt(
     session_id = session.session_id
     driver = _driver(probe)
     await driver.http.unsubscribe(session_id, driver.client_id)
-    if not is_python_gateway(probe):
-        intent = session.session_dir / ".wing-binding-intent"
-        intent.write_bytes(b"{")
-        before = await scrape_metrics(driver.http)
-        with pytest.raises(DriverHttpError) as blocked:
-            await _archive(probe, session_id, archived=True)
-        assert blocked.value.status == 409
-        after = await scrape_metrics(driver.http)
-        assert (
-            delta(
-                before,
-                after,
-                "wing_errors_total",
-                component="store",
-                kind="write_uncertain",
-            )
-            == 1
+    intent = session.session_dir / ".wing-binding-intent"
+    intent.write_bytes(b"{")
+    before = await scrape_metrics(driver.http)
+    with pytest.raises(DriverHttpError) as blocked:
+        await _archive(probe, session_id, archived=True)
+    assert blocked.value.status == 409
+    after = await scrape_metrics(driver.http)
+    assert (
+        delta(
+            before,
+            after,
+            "wing_errors_total",
+            component="store",
+            kind="write_uncertain",
         )
-        intent.unlink()
+        == 1
+    )
+    intent.unlink()
     assert (await _archive(probe, session_id, archived=True))["changed"] is True
 
     # create-or-adopt 撞归档 id：报"已归档"，绝不新建同 id 的 live 会话。

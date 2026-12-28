@@ -1,7 +1,5 @@
 """压缩节点模板：槽位渲染的红线场景。
 
-被守的语义（`libs/core/wing/context/compaction.py`）：
-
 - **模板**：节点正文 = ``[Compact]`` 摘要 + ``last-user-message`` / ``read-files`` /
   ``modified-files`` 三个可选块，块间一个空行、顺序固定；
 - **空槽整块省略**（不是渲染成空标签）——没有文件就没有那两个块，没有可继承的

@@ -1,12 +1,9 @@
 """危险命令确认场景（工具链路面 · 覆盖点 4）。
 
-被守的语义（`tools/bash.py` + `tools/shell_safety.py`）：
-
-- 非 yolo 会话里，未命中 `safe_command_patterns` 白名单的命令一律走**用户确认**
-  （probe 的 `safe_command_patterns=[]` → 任何非空命令都算危险）；
-- 确认走 `ctx.ask_feedback(AskEvent(...))`：单问题载荷，问句含命令原文、选项
+- 非 yolo 会话里，每条非空 Bash 调用都要单独确认。
+- 确认走 `ask` 事件，单问题载荷，问句含命令原文、选项
   `y` / `n` / `yolo`，并带**当前工具调用的 `tool_call_id`**（定向答复的地址）；
-- 答 `n` → `ToolError("❌ Command rejected by user.")`：命令**不执行**（零副作用）；
+- 答 `n` → `❌ Command rejected by user.`：命令**不执行**（零副作用）；
   答 `y` → 正常执行并返回结果。回答串台（把 y/n 送错调用）是这条路径的典型回归。
 
 断言面：事件时间线（Ask 载荷 + 归属）、工具结果（拒绝/执行）、workspace 文件、
@@ -16,6 +13,7 @@
 from __future__ import annotations
 
 import pytest
+from _metrics_helpers import delta, scrape_metrics
 
 from wing_probe import Probe, Session, ToolCall, Turn
 from wing_probe.watch import Event
@@ -27,7 +25,7 @@ CONFIRM_MODEL = "probe/dangerous-command"
 REJECTED_FILE = "denied.txt"
 APPROVED_FILE = "approved.txt"
 
-#: Ask 的锚点（`bash.py::_handle_dangerous_command`；问句带 ⚠️ 前缀与围栏里的命令原文）。
+#: Ask 的锚点（问句带 ⚠️ 前缀与围栏里的命令原文）。
 ASK_ANCHOR = "Dangerous command detected"
 REJECT_ANCHOR = "Command rejected by user."
 CHOICES = ["y", "n", "yolo"]
@@ -65,6 +63,8 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
         Turn.of(text="second command handled"),
     )
     session = await probe.session(model=CONFIRM_MODEL)
+    http = probe.driver_required.http
+    before = await scrape_metrics(http)
 
     # ── 第一次：答 n ──
     await session.send("run the first dangerous command")
@@ -106,6 +106,12 @@ async def test_dangerous_command_ask_deny_then_allow(probe: Probe) -> None:
     approved = _result_for(session, second_ask.data["tool_call_id"])
     assert approved.data["tool_success"] is True, approved.data
     probe.files.assert_content(APPROVED_FILE, equals="approved")
+    after = await scrape_metrics(http)
+    for outcome in ("error", "ok"):
+        assert (
+            delta(before, after, "wing_tool_calls_total", tool="Bash", outcome=outcome)
+            == 1
+        )
 
     # ── 归属与落盘：两条 ask 各归各的调用，链上配对完整 ──
     # 每条 ask 轮次落**两条不同类型**的记录：`ask`（提问）+ `ask_settled`（answered，带答复原文）。结算复用同一个

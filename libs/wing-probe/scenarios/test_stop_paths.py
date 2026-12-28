@@ -1,16 +1,7 @@
 """两条停机路径的**可观察差别**（``stop()`` 快 vs ``shutdown()`` 优雅）。
 
-fixture teardown 用的是快路径（``Probe.stop`` → SIGKILL，不跑 lifespan）。代价是
-「停机时发生的事」默认不会被验证——本文件把两条路径的差别钉在**外部可观察量**上，
-而不是钉在 probe 自己的意图上：
-
-- 快路径：退出码是 SIGKILL（``-9``），且 ``core/wing.db-wal`` 留在盘上——lifespan 收尾的
-  ``close_database()`` 根本没跑（SQLite 没机会 checkpoint + 删除 WAL）；
-- 优雅路径：退出码是 SIGTERM（uvicorn 捕获取消后按惯例 re-raise 捕获的信号，
-  ``capture_signals``），``-wal`` 被收掉——``close_database()`` 真的跑了。
-
-这也是「需要观察停机语义时怎么写」的活样例：在**场景体里**显式 ``probe.shutdown()``，
-不要指望 teardown。
+fixture teardown 默认调用 ``stop()``。SIGKILL 使 SQLite 来不及清理 WAL，文件留在盘上。
+显式调用 ``shutdown()`` 时，网关应完成清理并以 SIGTERM 退出，日志中也不应出现兜底信号。
 """
 
 from __future__ import annotations
@@ -22,8 +13,6 @@ import pytest
 
 from wing_probe import Probe, ProbeEnv
 
-#: 网关的退出码（子进程视角）：快路径吃 SIGKILL，优雅路径吃 SIGTERM（见文件头）。优雅路径的 ``-SIGTERM`` 是 uvicorn
-#: 的行为而非产品契约（``Server.capture_signals`` 会 re-raise），所以退出码只是佐证；主断言是 WAL 与兜底日志标记。
 SIGKILL_EXIT = -signal.SIGKILL
 SIGTERM_EXIT = -signal.SIGTERM
 
@@ -34,7 +23,7 @@ TOOL_RUNTIME_KEY = "probe-stop-tool"
 
 
 def _wal(env: ProbeEnv) -> Path:
-    """进程级 SQLite 的 WAL 边车文件（``close_database()`` 收掉它）。"""
+    """进程级 SQLite 的 WAL 边车文件。"""
     return env.wing_home / "core" / "wing.db-wal"
 
 
@@ -62,16 +51,14 @@ async def test_fast_stop_skips_the_lifespan_teardown(probe: Probe) -> None:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_shutdown_runs_the_lifespan_teardown(probe: Probe) -> None:
-    """``shutdown()``：网关自己走 lifespan 收尾，``close_database()`` 收掉 WAL。"""
+    """``shutdown()``：网关正常关闭数据库并清理 WAL。"""
     assert _wal(probe.env).exists(), "gateway never opened wing.db in WAL mode"
     process = probe.env.process
     assert process is not None and process.poll() is None
 
     await probe.shutdown()
 
-    assert not _wal(probe.env).exists(), (
-        "shutdown() left the WAL behind — close_database() never ran"
-    )
+    assert not _wal(probe.env).exists(), "shutdown() left the WAL behind"
     assert process.returncode == SIGTERM_EXIT, process.returncode
     log = probe.env.log_tail(max_lines=200)
     # 自己退干净的证据：没有落到 terminate()/kill() 兜底。
