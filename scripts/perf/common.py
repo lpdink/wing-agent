@@ -26,6 +26,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
@@ -44,7 +45,42 @@ _PROBE_ROOT = REPO_ROOT / "libs" / "wing-probe"
 if str(_PROBE_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROBE_ROOT))
 
-from wing_probe.procsample import write_json  # noqa: E402  (路径在上一行挂上)
+
+def write_json(path: Path, payload: Any) -> None:
+    # 渲染报告不需要加载 Probe 及其第三方依赖。
+    from wing_probe.procsample import write_json as write
+
+    write(path, payload)
+
+
+def gateway_problem(worktree: Path, binary: Path) -> str | None:
+    """核对每侧实际 Go 包与 Git 版本，防止 --no-prepare 误用另一侧的二进制。"""
+    if (
+        not binary.is_file()
+        or not os.access(binary, os.X_OK)
+        or binary.resolve() != worktree / "target/go/wing-gateway"
+    ):
+        return f"expected an executable at {worktree}/target/go/wing-gateway (make build-go)"
+    ci = str(REPO_ROOT / "scripts/ci")
+    if ci not in sys.path:
+        sys.path.insert(0, ci)
+    from go_probe import GATEWAY_PACKAGE
+
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True
+    ).strip()
+    build = subprocess.run(
+        ["go", "version", "-m", binary], cwd=worktree, capture_output=True, text=True
+    )
+    lines = build.stdout.splitlines()
+    if (
+        build.returncode
+        or f"\tpath\t{GATEWAY_PACKAGE}" not in lines
+        or f"\tbuild\tvcs.revision={revision}" not in lines
+    ):
+        return f"{binary} is not a Go gateway built at {revision} (make build-go)"
+    return None
+
 
 #: side 描述符（契约 §1）的必填字段。
 SIDE_FIELDS: tuple[str, ...] = (
@@ -52,7 +88,6 @@ SIDE_FIELDS: tuple[str, ...] = (
     "worktree",
     "wing_bin",
     "gateway_bin",
-    "python",
     "wing_home",
 )
 
@@ -155,7 +190,6 @@ class Side:
     worktree: Path
     wing_bin: Path
     gateway_bin: Path
-    python: Path
     wing_home: Path
 
     @classmethod
@@ -171,7 +205,6 @@ class Side:
             worktree=Path(str(payload["worktree"])),
             wing_bin=Path(str(payload["wing_bin"])),
             gateway_bin=Path(str(payload["gateway_bin"])),
-            python=Path(str(payload["python"])),
             wing_home=Path(str(payload["wing_home"])),
         )
 

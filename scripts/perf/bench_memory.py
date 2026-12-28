@@ -10,7 +10,6 @@ import os
 import platform
 import sqlite3
 import subprocess
-import sys
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, closing
@@ -20,27 +19,23 @@ from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import yaml
-from wing.memory.analyzer import index_text
-from wing.memory.sqlite import SQLiteKernel
-from wing.memory.types import (
-    CONTENT_LIMIT,
-    DreamNote,
-    ExplicitNote,
-    Source,
-    TraceSegment,
-)
-from wing.schema import Message
 from wing_probe import Probe, ProbeEnv, Turn
-from wing_probe.env import render_config_yaml
+from wing_probe.env import render_config_yaml, reserve_port
 from wing_probe.metrics_text import parse as parse_metrics
 from wing_probe.procsample import percentiles, write_json
 from wing_probe.sqlite import read_only_connect
 
+from common import gateway_problem
+
+REPO = Path(__file__).resolve().parents[2]
+GATEWAY = REPO / "target/go/wing-gateway"
+Source = Literal["explicit", "dream", "trace"]
+CONTENT_LIMIT = 8192
 MODEL = "probe/default"
 TS = "2026-06-01T12:00:00Z"
 DB = "core/memory/memory.db"
@@ -148,41 +143,55 @@ def corpus(count: int) -> tuple[list[Record], list[Question]]:
     return rows, questions
 
 
-async def store(kernel: SQLiteKernel, row: Record, history_root: str) -> int:
-    if row.source == "explicit":
-        note = await kernel.create(
-            ExplicitNote(summary=row.summary, content=row.content, ts=row.ts)
-        )
-        return note.id
-    origin = dict(
-        session_id=f"synthetic-{row.source}",
-        message_uuid=str(uuid5(NAMESPACE_URL, row.key)),
-        model_name=MODEL,
-        workspace=row.workspace,
-        ts=row.ts,
-        content=row.content,
-    )
-    if row.source == "dream":
-        return (await kernel.create(DreamNote(summary=row.summary, **origin))).id
-    result = await kernel.index_trace(
-        TraceSegment(history_root=history_root, segment=1, **origin)
-    )
-    assert result.inserted, row.key
-    return result.id
-
-
-async def seed(
-    env: ProbeEnv, rows: list[Record]
-) -> tuple[dict[str, int], dict[str, Any]]:
+def seed(env: ProbeEnv, rows: list[Record]) -> tuple[dict[str, int], dict[str, Any]]:
+    """准备合成库。由本树 Go 写入真实索引，建库和编译均在测量窗口之外。"""
     path = env.wing_home / DB
+    path.parent.mkdir(parents=True, exist_ok=True)
     history_root = str(env.sessions_path.resolve())
-    start = monotonic()
-    kernel = SQLiteKernel(path)
-    try:
-        ids = {row.key: await store(kernel, row, history_root) for row in rows}
-    finally:
-        await kernel.close()
-    elapsed = monotonic() - start
+    ids = {}
+    fixture = path.with_name("rows.jsonl")
+    with fixture.open("w", encoding="utf-8") as stream:
+        for number, row in enumerate(rows, 1):
+            ids[row.key] = number
+            detail: dict[str, str | int] = dict(
+                source=row.source, ts=row.ts, content=row.content
+            )
+            if row.source != "trace":
+                detail["summary"] = row.summary
+            else:
+                detail["segment"] = 1
+            if row.source != "explicit":
+                detail.update(
+                    session_id=f"synthetic-{row.source}",
+                    message_uuid=str(uuid5(NAMESPACE_URL, row.key)),
+                    model_name=MODEL,
+                    workspace=row.workspace,
+                )
+            stream.write(json.dumps(detail, ensure_ascii=False) + "\n")
+    seed_file = Path(__file__).with_name("memory_seed_test.go").resolve()
+    virtual = REPO / "gateway/internal/memory" / seed_file.name
+    overlay = path.with_name("overlay.json")
+    write_json(overlay, {"Replace": {str(virtual): str(seed_file)}})
+    subprocess.run(
+        [
+            "go",
+            "-C",
+            "gateway",
+            "test",
+            "-mod=readonly",
+            "-overlay",
+            str(overlay),
+            "-count=1",
+            "-run=^TestPerfSeed$",
+            "./internal/memory",
+        ],
+        cwd=REPO,
+        env=dict(
+            os.environ, PERF_SEED_DIR=str(path.parent), PERF_HISTORY_ROOT=history_root
+        ),
+        check=True,
+    )
+    fixture.unlink()
     raw_bytes = sum(
         len(row.content.encode()) + len(row.summary.encode()) for row in rows
     )
@@ -191,8 +200,7 @@ async def seed(
         raw_bytes=raw_bytes,
         db_bytes=path.stat().st_size,
         history_root_bytes=len(os.fsencode(history_root)),
-        seconds=elapsed,
-        records_per_second=len(rows) / elapsed,
+        seed="Go internal/memory (fixture only)",
     )
 
 
@@ -205,7 +213,7 @@ async def gateway(
         await env.start_provider()
         config = yaml.safe_load(
             render_config_yaml(
-                provider_base_url=env.provider.base_url, gateway_port=32523
+                provider_base_url=env.provider.base_url, gateway_port=reserve_port()
             )
         )
         config["gateway"]["metrics"] = {"enabled": True}
@@ -323,7 +331,7 @@ def write_backlog(root: Path, label: str, count: int, *, long_zh: bool) -> list[
                     content = f"{han_text(length, index)}\n{marker}"
                 else:
                     content = f"backfill progress {index} 队列追赶 {marker} finished with exit 0"
-                record = Message(
+                record = dict(
                     role="user",
                     sender="user",
                     uuid=identifier,
@@ -331,9 +339,7 @@ def write_backlog(root: Path, label: str, count: int, *, long_zh: bool) -> list[
                     content=content,
                     ts=TS,
                 )
-                staged.write(
-                    json.dumps(record.dump_for_history(), ensure_ascii=False) + "\n"
-                )
+                staged.write(json.dumps(record, ensure_ascii=False) + "\n")
                 parent = identifier
         (path / "staged.jsonl").replace(path / "history.jsonl")
     return sessions
@@ -473,24 +479,6 @@ async def measure_pages(
             "samples_ms": raw,
         }
     return results
-
-
-def measure_dense_analyzer() -> dict[str, Any]:
-    durations, token_counts, token_bytes = [], [], []
-    for seed in range(30):
-        text = han_text(CONTENT_LIMIT, seed)
-        started = monotonic()
-        _, words = index_text(None, text)
-        durations.append((monotonic() - started) * 1000)
-        token_counts.append(len(words.split()))
-        token_bytes.append(len(words.encode("utf-8")))
-    return {
-        "han_chars": CONTENT_LIMIT,
-        "tokens_min": min(token_counts),
-        "tokens_max": max(token_counts),
-        "token_bytes_max": max(token_bytes),
-        "latency": distribution(durations),
-    }
 
 
 async def stream(probe: Probe, origin: float) -> dict[str, Any]:
@@ -667,14 +655,11 @@ def lookup_keys(rows: list[Record]) -> list[str]:
 
 async def run(root: Path, settings: Settings) -> dict[str, Any]:
     documents, questions = corpus(settings.records)
-    dense_analyzer = measure_dense_analyzer() if settings.long_zh else None
     reports: dict[str, dict[str, Any]] = {}
     for name, layers in (("l1", 1), ("l1_l2", 2), ("all", 3)):
         rows = [row for row in documents if row.source in SOURCES[:layers]]
-        env = ProbeEnv(
-            root / name, gateway_bin=Path(sys.executable).parent / "wing-gateway"
-        )
-        ids, storage = await seed(env, rows)
+        env = ProbeEnv(root / name, gateway_bin=GATEWAY)
+        ids, storage = seed(env, rows)
         async with gateway(env, trace=name == "all") as (probe, http):
             reports[name] = {
                 "storage": storage,
@@ -693,9 +678,7 @@ async def run(root: Path, settings: Settings) -> dict[str, Any]:
                     if settings.long_zh
                     else product((False, True), (False, True), (1, 8))
                 )
-                if dense_analyzer is not None:
-                    reports[name]["analyzer_8192_han"] = dense_analyzer
-                else:
+                if not settings.long_zh:
                     time_order = sorted(
                         rows, key=lambda row: (row.ts, ids[row.key]), reverse=True
                     )
@@ -748,9 +731,10 @@ def main() -> None:
         settings = Settings(500, 12, 8, 256, 0.1)
     else:
         settings = Settings()
-    repo = Path(__file__).resolve().parents[2]
+    if problem := gateway_problem(REPO, GATEWAY):
+        parser.error(problem)
     revision = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        ["git", "-C", str(REPO), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
         check=True,
@@ -762,9 +746,10 @@ def main() -> None:
         args.out,
         {
             "revision": revision,
+            "gateway_bin": str(GATEWAY),
             "platform": platform.platform(),
-            "python": platform.python_version(),
-            "sqlite": sqlite3.sqlite_version,
+            "driver_python": platform.python_version(),
+            "observer_sqlite": sqlite3.sqlite_version,
             "initial_load": initial_load,
             "final_load": os.getloadavg(),
             "settings": asdict(settings),

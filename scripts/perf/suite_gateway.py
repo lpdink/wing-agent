@@ -2,7 +2,7 @@
 """perf-ci 的 gateway 套件：socket 级（无 TUI）的网关性能测量（05 步骤）。
 
 四个场景各自独立隔离（fresh ``WING_HOME`` + fresh 网关进程 + fresh 假 Provider），
-经公开 HTTP / WS 协议驱动**真网关**（``<side>/…/.venv/bin/wing-gateway``）与进程内
+经公开 HTTP / WS 协议驱动**真网关**（``<side>/target/go/wing-gateway``）与进程内
 假 Provider（``wing_probe``），产出契约 §4 的 8 个指标：
 
     fanout   1 prompt → 零延迟 N 帧        → complete_ms / gap_p99_us / cpu_ms_per_1k
@@ -44,7 +44,7 @@ for _entry in (HERE, REPO_ROOT / "libs" / "wing-probe"):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
-from common import Side, SuiteOutput, median  # noqa: E402  (同目录模块)
+from common import Side, SuiteOutput, gateway_problem, median  # noqa: E402  (同目录模块)
 from wing_probe.driver.session import Session  # noqa: E402
 from wing_probe.env import ProbeEnv  # noqa: E402
 from wing_probe.probe import Probe  # noqa: E402
@@ -673,17 +673,7 @@ def validate_side(side: Side) -> str | None:
             f"side {side.name}: wing_home must be an absolute path (contract §1), "
             f"got {side.wing_home}"
         )
-    if not side.gateway_bin.is_file():
-        return (
-            f"gateway binary not found: {side.gateway_bin} "
-            "(run ab.py with --prepare: `uv sync --frozen`)"
-        )
-    if not side.python.is_file():
-        return (
-            f"side python not found: {side.python} "
-            "(run ab.py with --prepare: `uv sync --frozen`)"
-        )
-    return None
+    return gateway_problem(side.worktree, side.gateway_bin)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -694,12 +684,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, RuntimeError) as exc:
         print(f"[gateway] error: {exc}", flush=True)
         return 2
+    out = SuiteOutput("gateway", side.name, args.round, quick=args.quick)
     problem = validate_side(side)
     if problem:
+        out.write(args.out, ok=False, error=problem)
         print(f"[gateway] error: {problem}", flush=True)
         return 2
 
-    out = SuiteOutput("gateway", side.name, args.round, quick=args.quick)
     record_settings(out, side, settings)
     print(
         f"[gateway] side={side.name} round={args.round} quick={args.quick} "

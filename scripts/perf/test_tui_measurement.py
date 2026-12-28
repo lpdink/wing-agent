@@ -51,8 +51,8 @@ def test_window(
 
     def sample(pid: int) -> float:
         assert pid == 10
-        assert not latency.os.kill.called
-        assert latency.os.write.call_args_list == [call(11, b"go\r")] * (
+        assert not fake_os.kill.called
+        assert fake_os.write.call_args_list == [call(11, b"go\r")] * (
             1 + int(resend and now >= 2)
         )
         sampled_at.append(now)
@@ -61,7 +61,7 @@ def test_window(
         if now == 3:
             tick(sample_delay)
             return final
-        return {1: 0.125, 2: 0.15}[now]
+        return {1.0: 0.125, 2.0: 0.15}[now]
 
     def select_pty(*args: object) -> tuple[list[int], list[int], list[int]]:
         if now == 2.9:
@@ -83,7 +83,8 @@ def test_window(
         tick(cleanup_delay)
 
     monkeypatch.setattr(latency, "time", Mock(perf_counter=lambda: now, sleep=tick))
-    monkeypatch.setattr(latency, "os", Mock(environ={}, read=read))
+    fake_os = Mock(environ={}, read=read)
+    monkeypatch.setattr(latency, "os", fake_os)
     monkeypatch.setattr(latency, "pty", Mock(fork=lambda: (10, 11)))
     monkeypatch.setattr(latency, "fcntl", Mock())
     monkeypatch.setattr(latency, "select", Mock(select=select_pty))
