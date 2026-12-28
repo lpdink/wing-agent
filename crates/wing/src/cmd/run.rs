@@ -205,6 +205,15 @@ fn ignored_on_resume_warnings(agent: Option<&str>, title: Option<&str>) -> Vec<&
 
 /// Entry point for `wing run`.
 pub async fn run(args: RunArgs, json: bool) -> ExitCode {
+    if args.tool_call_id.is_some() && args.resume.is_none() {
+        return common::fail(
+            "run",
+            "--tool-call-id requires -r/--resume with the original session ID. \
+             Use `wing run -r <sid> --tool-call-id <id> -p <answer>` \
+             (find the call ID with `wing asks <sid>`).",
+        );
+    }
+
     match run_inner(args).await {
         Ok(output) => {
             if json {
