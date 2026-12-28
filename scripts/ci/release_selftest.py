@@ -115,7 +115,7 @@ def fixture(directory: Path, project: str, defect: str = "") -> Path:
             )
         commit = "unknown" if defect == "commit" else HEAD[:7]
         identity = (
-            f"0.11.0-rc.1 ({commit}) built now [{gate.PLATFORMS[job]}]"
+            f"{gate.semver(VERSION)} ({commit}) built now [{gate.PLATFORMS[job]}]"
             if project == "wing_cli"
             else f"CGO_ENABLED=0\0{VERSION}\0{commit}\0"
         )
@@ -214,6 +214,21 @@ class WheelTests(unittest.TestCase):
             with zipfile.ZipFile(next(iter(files)), "a") as archive:
                 archive.comment = b"repacked"
             with self.assertRaisesRegex(ValueError, "SHA-256"):
+                gate.verify(self.dist, VERSION, local=False)
+
+    def test_verify_requires_five_wheels_at_the_same_full_head(self) -> None:
+        macos = self.dist / "macos"
+        next(macos.glob("wing_agent-*.whl")).unlink()
+        other = HEAD[:-1] + ("0" if HEAD[-1] != "0" else "1")
+        with patch.dict(os.environ, self.outputs):
+            for key, value in self.outputs.items():
+                with (
+                    patch.dict(os.environ, {key: value.replace(HEAD, other)}),
+                    self.assertRaisesRegex(ValueError, "HEAD"),
+                ):
+                    gate.verify(self.dist, VERSION, local=False)
+            next(macos.glob("wing_gateway-*.whl")).unlink()
+            with self.assertRaisesRegex(ValueError, "wheel set"):
                 gate.verify(self.dist, VERSION, local=False)
 
     def test_offline_retry(self) -> None:
@@ -374,6 +389,29 @@ class EventTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "event"),
             ):
                 ship.main()
+
+    @patch.dict(
+        os.environ,
+        GITHUB_EVENT_NAME="pull_request",
+        GITHUB_REF=TAG,
+        INPUT_VERSION=VERSION,
+    )
+    def test_pr_cannot_publish_even_with_tag_and_manual_input(self) -> None:
+        for command in ("pypi", "testpypi", "github"):
+            with (
+                self.subTest(command=command),
+                patch.object(
+                    sys, "argv", ["ship", command, "dist", "--version", VERSION]
+                ),
+                patch.object(ship, "verify") as verify,
+                patch.object(ship, "publish_index") as index,
+                patch.object(ship, "publish_release") as release,
+                self.assertRaisesRegex(ValueError, "expected a v"),
+            ):
+                ship.main()
+            verify.assert_not_called()
+            index.assert_not_called()
+            release.assert_not_called()
 
     @patch.dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_REF=TAG, GITHUB_SHA=HEAD)
     def test_tag_and_ancestry(self) -> None:
