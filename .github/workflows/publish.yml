@@ -36,8 +36,10 @@ jobs:
           python-version: "3.12"
       - id: resolve
         run: python scripts/ci/publish_wheels.py resolve
-      - name: Test wheel checks and publication recovery offline
-        run: python scripts/ci/assert_wheel_commit.py --selftest
+      - name: Test wheel builders, checks and publication recovery offline
+        run: |
+          python scripts/test_build_wheels.py -v
+          python scripts/ci/assert_wheel_commit.py --selftest
 
   build:
     needs: resolve

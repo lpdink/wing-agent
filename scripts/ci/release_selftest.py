@@ -37,8 +37,27 @@ def fixture(directory: Path, project: str, defect: str = "") -> Path:
         tag = "any"
     if defect == "platform":
         tag = "macosx_11_0_arm64" if job == "macos" else "linux_x86_64"
+    if defect == "glibc-limit":
+        tag = "manylinux_2_29_x86_64"
     path = directory / f"{stem}-py3-none-{tag}.whl"
     metadata = f"Metadata-Version: 2.4\nName: {project.replace('_', '-')}\nVersion: {VERSION}\nRequires-Python: >=3.12\n"
+    metadata += "License-Expression: Apache-2.0\nLicense-File: LICENSE\n"
+    if defect == "expression":
+        metadata = metadata.replace("Apache-2.0", "MIT")
+    if defect == "missing-expression":
+        metadata = metadata.replace("License-Expression: Apache-2.0\n", "")
+    if defect == "missing-file":
+        metadata = metadata.replace("License-File: LICENSE\n", "")
+    if defect == "file":
+        metadata = metadata.replace(
+            "License-File: LICENSE", "License-File: LICENSE.txt"
+        )
+    if defect == "duplicate-file":
+        metadata += "License-File: LICENSE\n"
+    if defect == "legacy-license":
+        metadata += "License: MIT\n"
+    if defect == "old-metadata":
+        metadata = metadata.replace("Metadata-Version: 2.4", "Metadata-Version: 2.3")
     if meta:
         metadata += f"Requires-Dist: wing-cli=={VERSION}\nRequires-Dist: wing-gateway=={VERSION}\n"
     if defect == "pins":
@@ -141,6 +160,14 @@ class WheelTests(unittest.TestCase):
 
     def test_dry_run_cli_and_native_manifest_verification(self) -> None:
         script = Path(ship.__file__)
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.dist),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        if sys.platform == "linux":
+            # setup-python can link the interpreter against libpython in its prefix.
+            env["LD_LIBRARY_PATH"] = str(Path(sys.base_prefix) / "lib")
         result = subprocess.check_output(
             [
                 sys.executable,
@@ -150,11 +177,7 @@ class WheelTests(unittest.TestCase):
                 "--version",
                 VERSION,
             ],
-            env={
-                "PATH": os.environ["PATH"],
-                "HOME": str(self.dist),
-                "PYTHONDONTWRITEBYTECODE": "1",
-            },
+            env=env,
             text=True,
         )
         planned = [
@@ -233,6 +256,13 @@ class WheelTests(unittest.TestCase):
                     "tag": "WHEEL tags",
                     "version": "expected Version",
                     "license": "LICENSE",
+                    "expression": "License-Expression",
+                    "missing-expression": "License-Expression",
+                    "file": "License-File",
+                    "missing-file": "License-File",
+                    "duplicate-file": "License-File",
+                    "legacy-license": "conflicting License",
+                    "old-metadata": "Metadata-Version",
                 }
                 if project == "wing_agent":
                     cases.update({"pins": "dependencies", "module": "wheel contents"})
@@ -251,6 +281,23 @@ class WheelTests(unittest.TestCase):
                         path = fixture(self.dist / job, project, defect)
                         with self.assertRaisesRegex(ValueError, message):
                             gate.check_wheel(path, job, VERSION, HEAD, "verify")
+
+    def test_manylinux_ceiling(self) -> None:
+        directory = self.dist / "linux"
+        next(directory.glob("wing_cli-*.whl")).unlink()
+        path = fixture(directory, "wing_cli", "glibc-limit")
+        for mode in ("local", "native", "verify"):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "manylinux_2_29"),
+            ):
+                gate.check_wheel(path, "linux", VERSION, HEAD, mode)
+        argv = ["ship", "dry-run", str(self.dist), "--version", VERSION]
+        with (
+            patch.object(sys, "argv", argv),
+            self.assertRaisesRegex(ValueError, "manylinux_2_29"),
+        ):
+            ship.main()
 
     def test_native_cli(self) -> None:
         path = next((self.dist / "linux").glob("wing_cli-*.whl"))
@@ -305,6 +352,8 @@ class EventTests(unittest.TestCase):
             "0.11.0+dev",
             "0.11.0\nx=y",
             "0.11.0;false",
+            f"{2**64}.0.1",
+            f"0.11.0rc{2**64}",
         ):
             with self.assertRaises(ValueError):
                 gate.semver(invalid)

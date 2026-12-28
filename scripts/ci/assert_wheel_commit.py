@@ -20,8 +20,8 @@ import platform
 import re
 import stat
 import struct
-import sys
 import subprocess
+import sys
 import tempfile
 import zipfile
 from email.message import Message
@@ -29,26 +29,18 @@ from email.parser import BytesParser
 from pathlib import Path
 from typing import Literal
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.sync_version import pep440_to_semver as semver
+
 Mode = Literal["native", "verify", "local"]
 
 PLATFORMS = {"linux": "x86_64-unknown-linux-gnu", "macos": "aarch64-apple-darwin"}
 COMMANDS = {"wing_cli": "wing", "wing_gateway": "wing-gateway"}
-NUMBER = r"(?:0|[1-9][0-9]*)"
-VERSION = rf"({NUMBER}\.{NUMBER}\.{NUMBER})(?:(a|b|rc|\.dev)({NUMBER}))?"
 
 
 def require(valid: bool, message: str) -> None:
     if not valid:
         raise ValueError(message)
-
-
-def semver(version: str) -> str:
-    match = re.fullmatch(VERSION, version)
-    if not match or version == "0.0.0":
-        raise ValueError(f"invalid release version: {version!r}")
-    base, kind, serial = match.groups()
-    suffix = {"a": "alpha", "b": "beta", "rc": "rc", ".dev": "dev"}
-    return f"{base}-{suffix[kind]}.{serial}" if kind else base
 
 
 def git(*args: str) -> str:
@@ -87,7 +79,7 @@ def check_macos(binary: bytes, tag: str) -> None:
     )
 
 
-def check_linux(binary: bytes, tag: str, path: Path, mode: Mode) -> None:
+def check_linux(binary: bytes, tag: str, path: Path) -> None:
     kind, machine = struct.unpack_from("<HH", binary, 16)
     require(
         binary.startswith(b"\x7fELF\x02\x01\x01") and machine == 62 and kind in (2, 3),
@@ -103,7 +95,7 @@ def check_linux(binary: bytes, tag: str, path: Path, mode: Mode) -> None:
         match = re.fullmatch(r"manylinux_2_([1-9][0-9]*)_x86_64", part)
         limit = int(match[1]) if match else {"manylinux2014_x86_64": 17}.get(part, 0)
         require(
-            0 < limit and required <= limit and (mode == "local" or limit <= 28),
+            0 < limit <= 28 and required <= limit,
             f"wrong manylinux tag {tag} for GLIBC_2.{required}",
         )
 
@@ -121,7 +113,7 @@ def check_binary(
         path = Path(tmp) / COMMANDS[project]
         path.write_bytes(binary)
         if job == "linux":
-            check_linux(binary, tag, path, mode)
+            check_linux(binary, tag, path)
         else:
             check_macos(binary, tag)
         if project == "wing_gateway":
@@ -203,16 +195,13 @@ def check_wheel(path: Path, job: str, version: str, head: str, mode: Mode) -> No
                     permissions & 0o777 == 0o755, f"wrong executable mode: {script}"
                 )
         files = {name: archive.read(name) for name in names}
-    licenses = [
-        name
-        for name in files
-        if re.fullmatch(re.escape(info) + r"(?:licenses/)?LICENSE", name)
-    ]
     require(
-        len(licenses) == 1 and files[licenses[0]] == Path("LICENSE").read_bytes(),
+        files.get(info + "licenses/LICENSE") == Path("LICENSE").read_bytes(),
         "wrong or missing LICENSE",
     )
-    expected = {info + name for name in ("WHEEL", "METADATA", "RECORD")} | set(licenses)
+    expected = {
+        info + name for name in ("WHEEL", "METADATA", "RECORD", "licenses/LICENSE")
+    }
     if script:
         expected.add(script)
     # Recent maturin versions include the Rust dependency inventory by default.
@@ -230,12 +219,15 @@ def check_wheel(path: Path, job: str, version: str, head: str, mode: Mode) -> No
             "Name": project.replace("_", "-"),
             "Version": version,
             "Requires-Python": ">=3.12",
+            "License-Expression": "Apache-2.0",
+            "License-File": "LICENSE",
         },
     )
+    require("License" not in metadata, "conflicting License header")
     metadata_versions = metadata.get_all("Metadata-Version", [])
     require(
         len(metadata_versions) == 1
-        and re.fullmatch(r"2\.[0-9]+", metadata_versions[0]) is not None,
+        and re.fullmatch(r"2\.(?:[4-9]|[1-9][0-9]+)", metadata_versions[0]) is not None,
         "invalid Metadata-Version",
     )
     requirements = sorted(
