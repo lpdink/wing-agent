@@ -9,10 +9,10 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/lpdink/wing-agent/gateway/internal/process"
-	"github.com/lpdink/wing-agent/gateway/internal/tools/pyregex"
 )
 
 const confirmHeader = "Dangerous command"
@@ -26,15 +26,9 @@ func bash(ctx context.Context, inv Invocation, raw json.RawMessage) (Output, err
 	if err := decodeArgs(raw, &args, "command"); err != nil {
 		return Output{}, err
 	}
-	if !inv.Yolo {
-		allowed, err := inv.BashRules.check(ctx, args.Command)
-		if err != nil {
+	if !inv.Yolo && args.Command != "" {
+		if err := confirmBash(ctx, inv, args.Command); err != nil {
 			return Output{}, err
-		}
-		if !allowed {
-			if err := confirmBash(ctx, inv, args.Command); err != nil {
-				return Output{}, err
-			}
 		}
 	}
 	budget := time.Duration(min(max(0, args.Timeout), math.MaxInt64/int64(time.Second))) * time.Second
@@ -102,6 +96,9 @@ func bashEnvironment(inv Invocation) []string {
 	return env
 }
 
+// Directed replies also treat the four ASCII information separators as whitespace.
+func feedbackSpace(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }
+
 func confirmBash(ctx context.Context, inv Invocation, command string) error {
 	question := Question{ID: "dangerous_command", Header: confirmHeader,
 		Question: "⚠️ Dangerous command detected:\n```bash\n" + command + "\n```\nProceed?",
@@ -119,7 +116,7 @@ func confirmBash(ctx context.Context, inv Invocation, command string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		feedback = strings.TrimFunc(feedback, pyregex.IsSpace)
+		feedback = strings.TrimFunc(feedback, feedbackSpace)
 		if feedback == AskCancelToken {
 			return rejected
 		}
@@ -127,18 +124,18 @@ func confirmBash(ctx context.Context, inv Invocation, command string) error {
 		var last string
 		unanswered := true
 		for _, line := range splitLines(feedback) {
-			line = strings.TrimFunc(line, pyregex.IsSpace)
+			line = strings.TrimFunc(line, feedbackSpace)
 			if line == "" {
 				continue
 			}
 			last = line
-			unanswered = unanswered && strings.TrimFunc(strings.TrimPrefix(line, prefix), pyregex.IsSpace) == UnansweredAnswer
+			unanswered = unanswered && strings.TrimFunc(strings.TrimPrefix(line, prefix), feedbackSpace) == UnansweredAnswer
 		}
 		if last != "" && unanswered {
 			return rejected
 		}
 		if answer, ok := strings.CutPrefix(last, prefix); ok {
-			switch strings.ToLower(strings.TrimFunc(answer, pyregex.IsSpace)) {
+			switch strings.ToLower(strings.TrimFunc(answer, feedbackSpace)) {
 			case "y":
 				return nil
 			case "n":

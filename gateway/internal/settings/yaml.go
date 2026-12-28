@@ -85,15 +85,10 @@ func (p *yamlProjection) value(value any) any {
 		return json.Number(strconv.FormatInt(value, 10))
 	case uint64:
 		return json.Number(strconv.FormatUint(value, 10))
+	case json.Number:
+		return json.Number(scalarText(value))
 	case float32:
 		return p.value(float64(value))
-	case json.Number:
-		if strings.ContainsAny(string(value), ".eE") {
-			if number, err := value.Float64(); err == nil {
-				return p.value(number)
-			}
-		}
-		return value
 	case float64:
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return nil
@@ -105,7 +100,7 @@ func (p *yamlProjection) value(value any) any {
 }
 
 func yamlType(value any) string {
-	switch value.(type) {
+	switch value := value.(type) {
 	case yamlvalue.Set:
 		return "set"
 	case []any:
@@ -115,6 +110,9 @@ func yamlType(value any) string {
 	case yamlvalue.Timestamp:
 		return "date"
 	case json.Number:
+		if strings.ContainsAny(value.String(), ".eE") {
+			return "float"
+		}
 		return "int"
 	case string:
 		return "str"
@@ -123,4 +121,38 @@ func yamlType(value any) string {
 	default:
 		return reflect.TypeOf(value).Name()
 	}
+}
+
+// Decimal equality ignores spelling changes by JSON editors, but preserves
+// negative zero and the distinction between integer and floating YAML tags.
+type decimalValue struct {
+	digits string
+	power  int
+}
+
+func splitDecimal(value json.Number) (decimalValue, bool) {
+	mantissa, exponent, scientific := strings.Cut(strings.ToLower(value.String()), "e")
+	unsigned, negative := strings.CutPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(unsigned, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		if negative {
+			return decimalValue{digits: "-0"}, true
+		}
+		return decimalValue{digits: "0"}, true
+	}
+	var power int64
+	if scientific {
+		var err error
+		power, err = strconv.ParseInt(exponent, 10, 32)
+		if err != nil {
+			return decimalValue{}, false
+		}
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	scale := int(power) - len(fraction) + len(digits) - len(trimmed)
+	if negative {
+		trimmed = "-" + trimmed
+	}
+	return decimalValue{trimmed, scale}, true
 }

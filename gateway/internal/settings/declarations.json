@@ -57,22 +57,19 @@
               "element": {"key": "[]", "path": "agents[].rules[]", "title": "[]", "doc": "", "kind": "str", "apply": "next_session"}
             },
             {"key": "max_turns", "path": "agents[].max_turns", "title": "max_turns", "doc": "单轮最大工具调用轮数", "notes": ["null = 不限制。"], "order": 7, "kind": "int", "nullable": true, "has_default": true, "apply": "next_session"},
-            {"key": "yolo", "path": "agents[].yolo", "title": "yolo", "doc": "该 agent 是否跳过危险命令确认", "notes": ["null = 跟随顶层 yolo。"], "order": 8, "kind": "bool", "nullable": true, "has_default": true, "apply": "next_session"}
+            {"key": "yolo", "path": "agents[].yolo", "title": "yolo", "doc": "该 agent 是否跳过 Bash 命令确认", "notes": ["null = 跟随顶层 yolo。"], "order": 8, "kind": "bool", "nullable": true, "has_default": true, "apply": "next_session"}
           ]
         }
       },
-      {"key": "safe_command_patterns", "path": "safe_command_patterns", "title": "safe_command_patterns", "doc": "自动放行的命令正则（不需要确认）", "notes": ["例：^git\\s+(status|log|diff)"], "order": 2, "kind": "list", "has_default": true, "apply": "hot",
-        "element": {"key": "[]", "path": "safe_command_patterns[]", "title": "[]", "doc": "", "kind": "str", "apply": "hot"}
-      },
-      {"key": "yolo", "path": "yolo", "title": "yolo", "doc": "跳过危险命令的安全检查", "notes": ["谨慎使用——所有命令不经确认直接执行。"], "order": 3, "kind": "bool", "default": false, "has_default": true, "apply": "next_session"},
-      {"key": "steer", "path": "steer", "title": "steer", "doc": "工具批次结束后，将排队的用户输入加入当前轮的下一次模型调用", "order": 4, "kind": "bool", "default": true, "has_default": true, "apply": "next_session"},
-      {"key": "tool_result_truncate", "path": "tool_result_truncate", "title": "tool_result_truncate", "doc": "工具结果截断策略", "order": 5, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "yolo", "path": "yolo", "title": "yolo", "doc": "跳过 Bash 命令确认", "notes": ["默认逐次确认非空 Bash 命令。开启后直接执行，请谨慎使用。"], "order": 2, "kind": "bool", "default": false, "has_default": true, "apply": "next_session"},
+      {"key": "steer", "path": "steer", "title": "steer", "doc": "工具批次结束后，将排队的用户输入加入当前轮的下一次模型调用", "order": 3, "kind": "bool", "default": true, "has_default": true, "apply": "next_session"},
+      {"key": "tool_result_truncate", "path": "tool_result_truncate", "title": "tool_result_truncate", "doc": "工具结果截断策略", "order": 4, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "max_length", "path": "tool_result_truncate.max_length", "title": "max_length", "doc": "触发截断的字符阈值", "notes": ["null 或负数 = 关闭截断。", "超限的完整结果存到临时文件，上下文里只留头尾。"], "kind": "int", "nullable": true, "default": 100000, "has_default": true, "apply": "hot"},
           {"key": "keep_chars", "path": "tool_result_truncate.keep_chars", "title": "keep_chars", "doc": "截断时头 / 尾各保留的字符数", "order": 1, "kind": "int", "default": 200, "has_default": true, "apply": "hot"}
         ]
       },
-      {"key": "images", "path": "images", "title": "images", "doc": "图片读入与请求期保留预算", "order": 6, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "images", "path": "images", "title": "images", "doc": "图片读入与请求期保留预算", "order": 5, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "max_bytes", "path": "images.max_bytes", "title": "max_bytes", "doc": "单图原始字节上限（默认 4.5 MiB）", "notes": ["两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400（客户端压缩目标要留在它之下）。", "4.5 MiB 是对多数 provider 服务端单图上限（约 5 MB 档）的保守取值；你的 provider 接受更大时可以调大。"], "kind": "int", "default": 4718592, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
           {"key": "max_edge", "path": "images.max_edge", "title": "max_edge", "doc": "单图长边像素上限（默认 8000）", "notes": ["两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400。", "只管新入链的图：已入链的越界图（含把上限调小之前的存量）不会被拦，出路是 compact / rewind。", "判据是**长边**，不是总像素 / 面积：8000x4000 这类面积大但长边在上限内的图不拦（面积 / 字节各有自己的闸门口径）。", "8000 是保守档（上游视觉模型的单图尺寸硬上限通常在 8k 像素级）：长边越线的图会被上游拒成空响应，而 wing 的重试阶梯试不出差别；你的 provider 接受更大时可以调大。"], "order": 1, "kind": "int", "default": 8000, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
@@ -82,12 +79,12 @@
           {"key": "evict_quantum_bytes", "path": "images.evict_quantum_bytes", "title": "evict_quantum_bytes", "doc": "字节驱逐量子（= 预算一半，与 DSH 同构）", "order": 5, "kind": "int", "default": 18874368, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"}
         ]
       },
-      {"key": "files", "path": "files", "title": "files", "doc": "用户上传文件的落盘预算", "order": 7, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "files", "path": "files", "title": "files", "doc": "用户上传文件的落盘预算", "order": 6, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "max_bytes", "path": "files.max_bytes", "title": "max_bytes", "doc": "单份上传文件的字节上限（默认 64 MiB）", "notes": ["两道闸门共用它：`Content-Length` 预检（声明超限不读 body）+ 真实字节兜底。", "只管用户上传的**文件**；图片走 images.max_bytes。"], "kind": "int", "default": 67108864, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"}
         ]
       },
-      {"key": "sessions", "path": "sessions", "title": "sessions", "doc": "会话管理", "order": 8, "kind": "object", "has_default": true, "apply": "restart",
+      {"key": "sessions", "path": "sessions", "title": "sessions", "doc": "会话管理", "order": 7, "kind": "object", "has_default": true, "apply": "restart",
         "children": [
           {"key": "eviction", "path": "sessions.eviction", "title": "eviction", "doc": "空闲会话逐出（只回收内存态，磁盘不动）", "notes": ["只有同时满足「没有轮次在跑、没有排队输入、没有客户端订阅、空闲超过阈值」才会被逐出；空闲计时器随会话状态变化重置。", "被逐出的会话在下次被需要时按需水合（resume / subscribe / send）。", "存储路径不是配置字段：由 WING_SESSIONS_PATH / WING_HOME 决定。", "想立刻回收某个会话用 `wing release <session-id>`。"], "kind": "object", "has_default": true, "apply": "restart",
             "children": [
@@ -105,13 +102,13 @@
           }
         ]
       },
-      {"key": "memory", "path": "memory", "title": "memory", "doc": "跨会话记忆（同一 WING_HOME 共享）", "order": 9, "kind": "object", "has_default": true, "apply": "restart",
+      {"key": "memory", "path": "memory", "title": "memory", "doc": "跨会话记忆（同一 WING_HOME 共享）", "order": 8, "kind": "object", "has_default": true, "apply": "restart",
         "children": [
           {"key": "dream_idle_seconds", "path": "memory.dream_idle_seconds", "title": "dream_idle_seconds", "doc": "累计六次已提交且确认正常结束的主调用后，连续空闲多少秒才整理记忆（null 关闭）", "notes": ["默认 null，开启须填大于 0 的有限秒数（如 270）。仅文件会话。每次整理会额外向当前模型发送上下文并可能产生费用。会话的 WS 订阅者可收到瞬态旁路生成事件，包括模型正文。旁路超时会通知；若 Provider 尚未退出，整理队列会暂停，退出后恢复。"], "kind": "float", "nullable": true, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "restart", "strict": true},
           {"key": "index_history", "path": "memory.index_history", "title": "index_history", "doc": "后台索引文件会话的历史轨迹", "notes": ["包括存量、归档和已回退的内容。可能含敏感信息，同一 WING_HOME 跨工作目录可查。已确认的历史前缀发生变化时暂停该会话，恢复原前缀后可续跑。关闭时停采，已入库的轨迹仍可查询，已暂停的来源除外。再次开启后从已确认的进度续读。"], "order": 1, "kind": "bool", "default": false, "has_default": true, "apply": "restart", "strict": true}
         ]
       },
-      {"key": "gateway", "path": "gateway", "title": "gateway", "doc": "网关服务配置", "order": 10, "kind": "object", "has_default": true, "apply": "restart",
+      {"key": "gateway", "path": "gateway", "title": "gateway", "doc": "网关服务配置", "order": 9, "kind": "object", "has_default": true, "apply": "restart",
         "children": [
           {"key": "host", "path": "gateway.host", "title": "host", "doc": "监听地址", "kind": "str", "default": "127.0.0.1", "has_default": true, "apply": "restart"},
           {"key": "port", "path": "gateway.port", "title": "port", "doc": "监听端口", "order": 1, "kind": "int", "default": 32523, "has_default": true, "apply": "restart"},
@@ -143,7 +140,7 @@
           {"key": "remote_tool_timeout", "path": "gateway.remote_tool_timeout", "title": "remote_tool_timeout", "doc": "远程工具调用总超时（秒）", "notes": ["安全网，非小超时：远程工具（如 Bash）可能执行很久，默认宽口径 30 分钟。", "断连是首要失败信号（WS 关闭立即 fail 在途调用），此值仅兜底客户端静默挂死。"], "order": 5, "kind": "float", "default": 1800.0, "has_default": true, "apply": "hot"}
         ]
       },
-      {"key": "fleet", "path": "fleet", "title": "fleet", "doc": "通过系统 SSH 发现并连接其他 Gateway", "order": 11, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "fleet", "path": "fleet", "title": "fleet", "doc": "通过系统 SSH 发现并连接其他 Gateway", "order": 10, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "enabled", "path": "fleet.enabled", "title": "enabled", "doc": "启用 SSH Fleet", "kind": "bool", "default": true, "has_default": true, "apply": "hot"},
           {"key": "include", "path": "fleet.include", "title": "include", "doc": "参与探测的别名 glob（留空探测全部已发现别名）", "order": 1, "kind": "list", "has_default": true, "apply": "hot",
@@ -167,22 +164,19 @@
           }
         ]
       },
-      {"key": "hooks", "path": "hooks", "title": "hooks", "doc": "hook 文件的 glob 模式", "notes": ["hook 是 Python 模块，经 wing hook API 注册处理器。"], "order": 12, "kind": "list", "has_default": true, "apply": "hot",
-        "element": {"key": "[]", "path": "hooks[]", "title": "[]", "doc": "", "kind": "str", "apply": "hot"}
-      },
-      {"key": "commands", "path": "commands", "title": "commands", "doc": "prompt 命令配置", "order": 13, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "commands", "path": "commands", "title": "commands", "doc": "prompt 命令配置", "order": 11, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "paths", "path": "commands.paths", "title": "paths", "doc": "prompt 命令定义文件的 glob 模式", "notes": ["每个 .md（YAML frontmatter: name/description/aliases；正文用 $ARGUMENTS）定义一个斜杠命令。例：~/.wing/commands/*.md", "按配置顺序处理各模式，每个 glob 内按匹配路径字符串升序加载。", "主名优先于别名。同名命令由最后一个有效定义整份替换，别名不从旧定义继承。多个有效定义声明同一别名时，加载较晚的定义优先。网关命令目录 /api/commands 的别名字段仅返回按上述规则保留的别名。"], "kind": "list", "has_default": true, "apply": "hot",
             "element": {"key": "[]", "path": "commands.paths[]", "title": "[]", "doc": "", "kind": "str", "apply": "hot"}
           }
         ]
       },
-      {"key": "log", "path": "log", "title": "log", "doc": "日志配置", "order": 14, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "log", "path": "log", "title": "log", "doc": "日志配置", "order": 12, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "level", "path": "log.level", "title": "level", "doc": "网关控制台日志级别", "notes": ["daemon 的 stdout/stderr（日志经 wing 侧重定向到 ~/.wing/core/logs/gateway.log）。", "每日文件日志（wing_YYYY-MM-DD.log）恒为 DEBUG，不受此项影响。"], "kind": "enum", "default": "WARNING", "has_default": true, "choices": [{"value": "DEBUG", "doc": "最详细（含第三方库）"}, {"value": "INFO", "doc": "常规运行信息"}, {"value": "WARNING", "doc": "警告与错误"}, {"value": "ERROR", "doc": "仅错误"}, {"value": "CRITICAL", "doc": "仅致命错误"}], "apply": "hot"}
         ]
       },
-      {"key": "user_agent", "path": "user_agent", "title": "user_agent", "doc": "HTTP User-Agent 预设", "order": 15, "kind": "object", "has_default": true, "apply": "hot",
+      {"key": "user_agent", "path": "user_agent", "title": "user_agent", "doc": "HTTP User-Agent 预设", "order": 13, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
           {"key": "preset", "path": "user_agent.preset", "title": "preset", "doc": "HTTP User-Agent 预设", "kind": "enum", "limited_choices": true, "default": "qwen-code", "has_default": true, "choices": [{"value": "opencode", "doc": "UA 形如 opencode/<版本>（system release; arch）"}, {"value": "qwen-code", "doc": "UA 形如 QwenCode/<版本>，并附带 X-DashScope-* 请求头"}], "apply": "hot"}
         ]
@@ -211,7 +205,6 @@
     "title": "Behavior",
     "doc": "Agent 行为与内置工具的通用开关（bash 安全 / 结果截断）",
     "members": [
-      "safe_command_patterns",
       "yolo",
       "steer",
       "tool_result_truncate"
@@ -268,9 +261,8 @@
   {
     "id": "advanced",
     "title": "Advanced",
-    "doc": "扩展点（hooks / prompt 命令）· 日志 · 低层少用开关",
+    "doc": "Prompt 命令· 日志 · 低层少用开关",
     "members": [
-      "hooks",
       "commands",
       "log",
       "user_agent"

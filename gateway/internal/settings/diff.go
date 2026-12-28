@@ -2,6 +2,7 @@ package settings
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -81,6 +82,9 @@ func sameYAML(left, right any, seen map[referencePair]bool) bool {
 	case yamlvalue.Mapping:
 		return equalMappings(left, asMapping(right), seen)
 	case map[string]any:
+		if other, ok := right.(map[string]any); ok {
+			return maps.EqualFunc(left, other, func(a, b any) bool { return sameYAML(a, b, seen) })
+		}
 		return equalMappings(asMapping(left), asMapping(right), seen)
 	case yamlvalue.Set:
 		other, ok := right.(yamlvalue.Set)
@@ -154,9 +158,10 @@ func diskNumber(value any) any {
 	switch value := value.(type) {
 	case json.Number:
 		if strings.ContainsAny(string(value), ".eE") {
-			if number, err := value.Float64(); err == nil {
-				return number
+			if decimal, ok := splitDecimal(value); ok {
+				return decimal
 			}
+			return json.Number(scalarText(value))
 		} else if number, err := strconv.Atoi(string(value)); err == nil {
 			return number
 		}
@@ -165,7 +170,11 @@ func diskNumber(value any) any {
 			return number
 		}
 	case float32:
-		return float64(value)
+		return diskNumber(float64(value))
+	case float64:
+		if !math.IsNaN(value) && !math.IsInf(value, 0) {
+			return diskNumber(json.Number(yamlvalue.String(value)))
+		}
 	}
 	return value
 }

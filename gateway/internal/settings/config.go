@@ -18,22 +18,20 @@ type Config struct {
 // Values is the effective configuration, with declared defaults and resolved types.
 // It contains credentials and is intended for runtime assembly.
 type Values struct {
-	Providers           []ProviderConfig         `json:"providers"`
-	Agents              []AgentConfig            `json:"agents"`
-	SafeCommandPatterns []string                 `json:"safe_command_patterns"`
-	Yolo                bool                     `json:"yolo"`
-	Steer               bool                     `json:"steer"`
-	ToolResultTruncate  ToolResultTruncateConfig `json:"tool_result_truncate"`
-	Images              ImagesConfig             `json:"images"`
-	Files               FilesConfig              `json:"files"`
-	Sessions            SessionsConfig           `json:"sessions"`
-	Memory              MemoryConfig             `json:"memory"`
-	Gateway             GatewayConfig            `json:"gateway"`
-	Fleet               FleetConfig              `json:"fleet"`
-	Hooks               []string                 `json:"hooks"`
-	Commands            CommandsConfig           `json:"commands"`
-	Log                 LogConfig                `json:"log"`
-	UserAgent           UserAgentConfig          `json:"user_agent"`
+	Providers          []ProviderConfig         `json:"providers"`
+	Agents             []AgentConfig            `json:"agents"`
+	Yolo               bool                     `json:"yolo"`
+	Steer              bool                     `json:"steer"`
+	ToolResultTruncate ToolResultTruncateConfig `json:"tool_result_truncate"`
+	Images             ImagesConfig             `json:"images"`
+	Files              FilesConfig              `json:"files"`
+	Sessions           SessionsConfig           `json:"sessions"`
+	Memory             MemoryConfig             `json:"memory"`
+	Gateway            GatewayConfig            `json:"gateway"`
+	Fleet              FleetConfig              `json:"fleet"`
+	Commands           CommandsConfig           `json:"commands"`
+	Log                LogConfig                `json:"log"`
+	UserAgent          UserAgentConfig          `json:"user_agent"`
 }
 
 type ProviderConfig struct {
@@ -281,12 +279,10 @@ func (c *Config) Values() Values {
 	for index := range v.Agents {
 		v.Agents[index] = v.Agents[index].clone()
 	}
-	v.SafeCommandPatterns = slices.Clone(v.SafeCommandPatterns)
 	v.ToolResultTruncate.MaxLength = clonePtr(v.ToolResultTruncate.MaxLength)
 	v.Memory.DreamIdleSeconds = clonePtr(v.Memory.DreamIdleSeconds)
 	v.Fleet = c.Fleet()
 	v.Gateway = c.Gateway()
-	v.Hooks = slices.Clone(v.Hooks)
 	v.Commands.Paths = slices.Clone(v.Commands.Paths)
 	return v
 }

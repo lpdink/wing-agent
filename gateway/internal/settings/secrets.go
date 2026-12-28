@@ -2,7 +2,6 @@ package settings
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
 )
@@ -196,5 +195,5 @@ func secretSentinels(node *SettingNode, value, candidate any, path string) []str
 func equalEditorValues(left, right any) bool {
 	projection := yamlProjection{}
 	previous := projection.value(right)
-	return !projection.pairs && reflect.DeepEqual(projectValue(left), previous)
+	return !projection.pairs && equalDiskValues(projectValue(left), previous)
 }

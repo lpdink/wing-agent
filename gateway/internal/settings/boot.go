@@ -27,6 +27,7 @@ type Endpoint struct {
 
 type BootResult struct {
 	Config   *Config
+	Warnings []string
 	Problems []Problem
 	Reason   BootFailure
 	Path     string
@@ -85,13 +86,15 @@ func boot(path string, create func(string, []byte) error) BootResult {
 	}
 	endpoint := endpointOf(mapping)
 	result.Endpoint = &endpoint
+	var extras []extraKey
+	values := splitKnown(catalog, mapping, "", &extras).(map[string]any)
+	result.Warnings = inactiveWarnings(extras, nil)
 	if bad := nonStringKeys(mapping); bad != "" {
 		result.Reason = InvalidConfig
 		result.Detail = "config.yaml 顶层键必须是字符串，实得：" + bad
 		result.Problems = append(result.Problems, documentProblem(result.Detail))
 		return result
 	}
-	values := splitKnown(catalog, mapping, "", nil).(map[string]any)
 	result.Config, result.Problems = Validate(values)
 	if !result.OK() {
 		result.Reason = InvalidConfig

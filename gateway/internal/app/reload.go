@@ -45,7 +45,7 @@ func setupFailure(result reloadResult) settings.Problem {
 	if last.Detail != nil {
 		detail = *last.Detail
 	}
-	hint := "检查运行环境（日志目录写权限 / hooks / store 路径）后重启；配置文件本身没有内容问题"
+	hint := "检查运行环境（日志目录写权限 / store 路径）后重启；配置文件本身没有内容问题"
 	return settings.Problem{Kind: settings.InvalidValue, Message: "配置合法但运行时装配失败：" + last.Name + ": " + detail, Hint: &hint}
 }
 
@@ -61,10 +61,7 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 	if !result.add("prompt commands", "", err) {
 		return result
 	}
-	_, err = a.inspectHooks(values.Hooks)
-	if err == nil {
-		err = a.storeErr
-	}
+	err = a.storeErr
 	if err == nil {
 		err = a.coreLock.prepareSessions(a.sessionsPath)
 	}
@@ -102,19 +99,21 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 
 func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult {
 	result := reloadResult{OK: true}
+	var detail string
 	if config == nil {
 		boot := settings.Boot(a.path)
+		a.warnSettings(boot.Warnings)
 		if !boot.OK() {
-			result.add("config.yaml", "", fmt.Errorf("%s", boot.Detail))
+			lines := append([]string{boot.Detail}, boot.Warnings...)
+			result.add("config.yaml", "", errors.New(strings.Join(lines, "\n")))
 			return result
 		}
+		detail = strings.Join(boot.Warnings, "\n")
 		config = boot.Config
 	}
-	result.add("config.yaml", "", nil)
+	result.add("config.yaml", detail, nil)
 	a.fleet.Reconcile(fleetConfig(config.Fleet()))
 	values := config.Values()
-	hookDetail, err := a.inspectHooks(values.Hooks)
-	result.add("hooks", hookDetail, err)
 	registry, err := a.loadCommands(values.Commands.Paths)
 	result.add("prompt commands", "", err)
 	count, err := a.resetProviders(values)
@@ -138,13 +137,10 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 	return result
 }
 
-func (a *App) inspectHooks(patterns []string) (string, error) {
-	diagnostics, err := settings.InspectHooks(a.cwd, patterns)
-	messages := diagnostics.Messages()
-	for _, message := range messages {
+func (a *App) warnSettings(warnings []string) {
+	for _, message := range warnings {
 		a.logger.Warn(message)
 	}
-	return strings.Join(messages, "\n"), err
 }
 
 func (a *App) loadCommands(paths []string) (*commands.Registry, error) {

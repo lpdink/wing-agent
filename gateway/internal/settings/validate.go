@@ -349,7 +349,7 @@ func asBool(raw any) (bool, bool) {
 	case []byte:
 		return asBool(string(value))
 	default:
-		number, ok := asFloat(value)
+		number, ok := asInt(value)
 		return number == 1, ok && (number == 0 || number == 1)
 	}
 	return false, false
@@ -367,12 +367,17 @@ func asInt(raw any) (int, bool) {
 		converted := int(value)
 		return converted, converted >= 0 && uint64(converted) == value
 	case json.Number:
-		if parsed, err := strconv.Atoi(string(value)); err == nil {
-			return parsed, true
+		if !strings.ContainsAny(value.String(), ".eE") {
+			n, err := strconv.Atoi(value.String())
+			return n, err == nil
 		}
-		if !strings.ContainsAny(string(value), ".eE") {
+		// A rounded fraction must never grant YOLO or change an integer setting.
+		d, ok := splitDecimal(value)
+		if !ok || d.power < 0 || d.power > 18 {
 			return 0, false
 		}
+		n, err := strconv.Atoi(d.digits + strings.Repeat("0", d.power))
+		return n, err == nil
 	case string:
 		text := strings.TrimSpace(value)
 		if !integerText.MatchString(text) {

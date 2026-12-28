@@ -281,9 +281,7 @@ func scalarText(value any) string {
 		return "false"
 	case json.Number:
 		if strings.ContainsAny(string(value), ".eE") {
-			if number, err := value.Float64(); err == nil {
-				return scalarText(number)
-			}
+			return yamlvalue.Decimal(value.String())
 		}
 		return string(value)
 	case float32:
@@ -298,11 +296,7 @@ func scalarText(value any) string {
 		if math.IsInf(value, -1) {
 			return "-.inf"
 		}
-		text := yamlvalue.String(value)
-		if whole, exponent, scientific := strings.Cut(text, "e"); scientific && !strings.Contains(whole, ".") {
-			return whole + ".0e" + exponent
-		}
-		return text
+		return yamlvalue.Decimal(yamlvalue.String(value))
 	case yamlvalue.Timestamp:
 		return value.ISO
 	case []byte:
