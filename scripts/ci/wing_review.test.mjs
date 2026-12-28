@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { createContext, runInContext } from 'node:vm';
 
 // 直接执行工作流中的 github-script，仅模拟 PR、评审和 Actions 上下文。
 const [workflow, ci, title] = JSON.parse(execFileSync('uv', [
@@ -125,6 +126,62 @@ test('read local PR objects without checking out the head and fail on missing or
   assert.throws(() => check(head, base));
 });
 
+// Execute the workflow's job predicates and interpolations with the Actions values used here.
+function ciRun({ event = 'pull_request', action, changes, pull = pr, run = '42', cancelled = false, body = '123' }) {
+  const github = { event_name: event, ref: 'refs/heads/develop', run_id: run, event: {
+    action, repository, pull_request: event === 'pull_request' ? pull : {},
+    changes: { ...changes, base: { ref: {}, ...changes?.base } },
+  } };
+  const context = createContext({
+    github, needs: { 'coverage-report': { outputs: { body_id: body } } },
+    always: () => true, cancelled: () => cancelled,
+    format: (pattern, id) => pattern.replace('{0}', id),
+  });
+  const evaluate = expr => runInContext(expr.replaceAll('needs.coverage-report', "needs['coverage-report']"), context);
+  const render = text => text.replaceAll(/\$\{\{(.*?)\}\}/gs, (_, expr) => evaluate(expr));
+  const jobs = Object.values(ci.jobs);
+  return {
+    group: render(ci.concurrency.group),
+    names: jobs.map(j => render(j.name)),
+    enabled: jobs.filter(j => !j.if || evaluate(j.if)).map(j => render(j.name)),
+  };
+}
+
+const gates = ['Python Check', 'Rust Check', 'Go Check', 'Probe Check'];
+const checks = [...gates, 'Coverage Report', 'Update Coverage Comment'];
+
+test('ordinary PR edits skip all jobs without cancelling CI or replacing required checks', () => {
+  for (const changes of [{ title: { from: 'old' } }, { body: { from: 'old' } }, {}, { base: { sha: { from: 'a' } } }]) {
+    const edit = { action: 'edited', changes };
+    const { group, names, enabled } = ciRun(edit);
+    assert.deepEqual(enabled, []);
+    assert.equal(group, 'ci-ignored-42');
+    assert.equal(ciRun({ ...edit, run: '43' }).group, 'ci-ignored-43');
+    for (const name of names) assert.ok(!checks.includes(name), `Skipped job reused ${name}`);
+  }
+});
+
+test('CI retains check names and cancellation for PR revisions, retargets, pushes and dispatches', () => {
+  const branches = ['develop', 'develop-v2'];
+  const actions = ['opened', 'reopened', 'synchronize'];
+  assert.deepEqual(ci.on.pull_request, { branches, types: [...actions, 'edited'] });
+  assert.deepEqual(ci.on.push, { branches });
+  assert.ok(ci.on.workflow_dispatch.inputs.ref);
+  assert.equal(ci.concurrency['cancel-in-progress'], 'true');
+  const retarget = { action: 'edited', changes: { base: { ref: { from: 'develop' } } } };
+  const combined = { ...retarget, changes: { ...retarget.changes, title: { from: 'old' } } };
+  for (const change of [...actions.map(action => ({ action })), retarget, combined]) {
+    assert.deepEqual(ciRun(change), { group: 'ci-7', names: checks, enabled: checks });
+  }
+  for (const event of ['push', 'workflow_dispatch']) {
+    assert.deepEqual(ciRun({ event }), { group: 'ci-refs/heads/develop', names: checks, enabled: gates });
+  }
+  const fork = { ...pr, head: { ...pr.head, repo: { id: 2 } } };
+  assert.deepEqual(ciRun({ ...retarget, pull: fork }).enabled, [...gates, 'Coverage Report']);
+  assert.deepEqual(ciRun({ ...retarget, body: '' }).enabled, [...gates, 'Coverage Report']);
+  assert.deepEqual(ciRun({ ...retarget, cancelled: true }).enabled, gates);
+});
+
 test('CI runs one strict Go probe, SDK tests, race and both patch gates against the event commit', () => {
   const jobs = Object.values(ci.jobs);
   const steps = jobs.flatMap(j => j.steps);
@@ -152,6 +209,7 @@ test('publish coverage from the trusted base client only for the same open PR re
   const report = ci.jobs['coverage-report'];
   assert.deepEqual(ci.permissions, { contents: 'read' });
   assert.deepEqual(Object.values(ci.jobs).filter(j => j.permissions?.['pull-requests'] === 'write'), [publish]);
+  for (const job of [report, publish]) assert.match(job.if, /always\(\)/);
   assert.match(publish.if, /head.repo.id == github.event.repository.id/);
   assert.equal(report.steps[0].with.ref, '${{ github.sha }}');
   assert.ok(report.steps.some(s => s.run?.includes('scripts/ci/coverage_report.py')));

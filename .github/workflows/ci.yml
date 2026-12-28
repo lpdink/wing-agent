@@ -21,12 +21,17 @@ permissions:
 # 「被取消的 run 不发」正是依赖这个取消语义；否则交叠的 run 会互相覆盖评论、
 # 甚至双 POST 留下永久陈旧的重复评论。
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # 普通编辑单独分组，避免取消运行中或挤掉排队中的有效检查。
+  group: >-
+    ci-${{ (github.event.action == 'edited' && !github.event.changes.base.ref.from &&
+    format('ignored-{0}', github.run_id)) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# GitHub 将跳过的同名作业视为满足 required check。普通编辑跳过全部作业时也要换名。
 jobs:
   python-check:
-    name: Python Check
+    name: Python Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
       UV_NO_SYNC: "1"
@@ -62,7 +67,8 @@ jobs:
   rust-check:
     outputs:
       artifact_id: ${{ steps.upload_rust.outputs.artifact-id }}
-    name: Rust Check
+    name: Rust Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
       # 每次都是干净 checkout，增量产物不会跨 run 复用（rust-cache 存缓存前会丢掉
@@ -127,7 +133,8 @@ jobs:
           retention-days: 14
 
   go-check:
-    name: Go Check
+    name: Go Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     outputs:
       unit_result: ${{ steps.go_unit.outcome }}
@@ -278,7 +285,8 @@ jobs:
           retention-days: 14
 
   probe-check:
-    name: Probe Check
+    name: Probe Check${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     env:
       UV_NO_SYNC: "1"
@@ -319,11 +327,13 @@ jobs:
 
   # The target commit may predate Go reporting. Execute the tested renderer only in this read-only job.
   coverage-report:
-    name: Coverage Report
+    name: Coverage Report${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [rust-check, go-check]
-    if: always() && !cancelled() && github.event_name == 'pull_request'
+    if: >-
+      always() && !cancelled() && github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from)
     outputs:
       body_id: ${{ steps.upload_body.outputs.artifact-id }}
     steps:
@@ -389,11 +399,12 @@ jobs:
           retention-days: 14
 
   publish-coverage:
-    name: Update Coverage Comment
+    name: Update Coverage Comment${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && ' (metadata only)' || '' }}
     needs: coverage-report
     if: >-
       always() && !cancelled() && needs.coverage-report.outputs.body_id != '' &&
-      github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+      github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+      github.event.pull_request.head.repo.id == github.event.repository.id
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
