@@ -19,7 +19,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _support import REPO_ROOT, fake_getconf_env
+from _repo_support import REPO_ROOT, fake_getconf_env
 
 SCRIPT = REPO_ROOT / "scripts" / "collect_output.sh"
 

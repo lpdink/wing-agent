@@ -20,7 +20,7 @@ import types
 from pathlib import Path
 
 import pytest
-from _support import REPO_ROOT
+from _repo_support import REPO_ROOT
 
 HOOK = REPO_ROOT / ".githooks" / "commit-msg"
 PR_TITLE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-title.yml"

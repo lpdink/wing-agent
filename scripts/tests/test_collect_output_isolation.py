@@ -32,7 +32,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _support import REPO_ROOT, fake_getconf_env, wait_until_sync
+from _repo_support import REPO_ROOT, fake_getconf_env, wait_until_sync
 
 SCRIPT = REPO_ROOT / "scripts" / "collect_output.sh"
 

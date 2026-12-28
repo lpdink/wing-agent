@@ -8,8 +8,7 @@
 2. 七条架构审查清单**只有一份**，住在 `wing-review`；`wing-scheduler` 派发 review
    时链接过去，不复制第二份——单一事实来源，改清单只改一处。
 
-`.agents/skills` 不在时跳过；`wing-review` 缺席时清单检查跳过。frontmatter 用产品同款的
-`python-frontmatter` 解析，读到的就是加载器读到的东西。
+`.agents/skills` 不在时跳过；`wing-review` 缺席时清单检查跳过。
 """
 
 from __future__ import annotations
@@ -17,9 +16,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import frontmatter as frontmatter_module
 import pytest
-from _support import REPO_ROOT
+import yaml
+from _repo_support import REPO_ROOT
 
 SKILLS_DIR = REPO_ROOT / ".agents" / "skills"
 
@@ -35,8 +34,12 @@ def skill_files() -> list[Path]:
 
 
 def metadata(path: Path) -> dict[str, object]:
-    """`SKILL.md` 的 frontmatter 元数据（与 `wing/context/resources.py` 同一个解析器）。"""
-    return frontmatter_module.load(str(path)).metadata
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines and lines[0] == "---", f"missing frontmatter in {path}"
+    end = lines.index("---", 1)
+    fields = yaml.safe_load("\n".join(lines[1:end]))
+    assert isinstance(fields, dict), f"invalid frontmatter in {path}"
+    return fields
 
 
 def numbered_checklist(text: str) -> list[str] | None:

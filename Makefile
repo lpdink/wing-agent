@@ -87,18 +87,18 @@ PYTEST_WORKER_ARGS = $(if $(filter 1,$(PYTEST_WORKERS)),,--dist loadfile -n $(PY
 # libs/wing_hooks/tests/conftest.py）。
 test-python:
 	uv run pytest libs/wing_hooks/tests/ $(PYTEST_WORKER_ARGS)
-	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ $(PYTEST_WORKER_ARGS)
+	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ scripts/tests/ $(PYTEST_WORKER_ARGS)
 
 test-python-cov:
 	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)
-	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov --cov-append \
+	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ scripts/tests/ --cov --cov-append \
 		$(PYTEST_WORKER_ARGS)
 
 # 覆盖率 HTML 报告（本地排查用；总量口径见 pyproject 的 [tool.coverage.*] ——
 # 总量只作参考，PR 门禁是增量覆盖率：make patch-cov-python）
 test-python-html:
 	uv run pytest libs/wing_hooks/tests/ --cov --cov-report= $(PYTEST_WORKER_ARGS)
-	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ --cov --cov-append \
+	uv run pytest libs/core/tests/ libs/wing-sdk/tests/ scripts/tests/ --cov --cov-append \
 		--cov-report=term-missing --cov-report=html:target/coverage-python \
 		$(PYTEST_WORKER_ARGS)
 

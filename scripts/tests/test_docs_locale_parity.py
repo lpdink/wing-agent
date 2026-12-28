@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from _markdown import heading_level, split_fences
-from _support import REPO_ROOT
+from _repo_support import REPO_ROOT
 
 LOCALES = {"en": REPO_ROOT / "docs" / "en", "zh": REPO_ROOT / "docs" / "zh"}
 

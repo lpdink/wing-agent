@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from _support import REPO_ROOT
+from _repo_support import REPO_ROOT
 
 README = REPO_ROOT / "README.md"
 CONSTANTS = REPO_ROOT / "crates" / "wing" / "src" / "shared" / "constants.rs"

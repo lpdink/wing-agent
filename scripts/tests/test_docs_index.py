@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 from _markdown import fence_flags, heading_level
-from _support import REPO_ROOT
+from _repo_support import REPO_ROOT
 
 AGENTS = REPO_ROOT / "AGENTS.md"
 DEV_DOCS = REPO_ROOT / "docs" / "dev"
@@ -91,7 +91,7 @@ def _resolves(base: Path, candidate: str) -> bool:
 
 
 def _header_bases(lines: list[str]) -> list[str]:
-    """小节标题里写明的模块基址（`### 后端：`libs/core/wing/``）。"""
+    """小节标题里写明的模块基址（`### 后端：`gateway/internal/``）。"""
     return [
         match.group(1)
         for line in lines
@@ -219,17 +219,17 @@ def test_structure_violations_flags_renamed_entry(
     monkeypatch.setattr(
         sys.modules[__name__],
         "REPO_ROOT",
-        _fake_repo(tmp_path, ["libs/core/wing/session/session.py"]),
+        _fake_repo(tmp_path, ["gateway/internal/session/session.go"]),
     )
     text = (
         "## 项目结构\n"
-        "### 后端：`libs/core/wing/`\n"
-        "`session/session.py` 在；`session/renamed.py` 不在；`/ws/term` 是路由不是文件。\n"
+        "### 后端：`gateway/internal/`\n"
+        "`session/session.go` 在；`session/renamed.go` 不在；`/ws/term` 是路由不是文件。\n"
         "`src/**` 是 glob 不是字面路径。\n"
         "## 下一节\n"
         "`nope/missing.py` 不在结构节里，不检查\n"
     )
-    assert structure_violations(text) == ["session/renamed.py"]
+    assert structure_violations(text) == ["session/renamed.go"]
 
 
 def test_structure_tree_inside_a_fence_is_still_checked(
@@ -243,18 +243,18 @@ def test_structure_tree_inside_a_fence_is_still_checked(
     monkeypatch.setattr(
         sys.modules[__name__],
         "REPO_ROOT",
-        _fake_repo(tmp_path, ["libs/core/wing/session/session.py"]),
+        _fake_repo(tmp_path, ["gateway/internal/session/session.go"]),
     )
     text = (
         "## 项目结构\n"
-        "### 后端：`libs/core/wing/`\n"
+        "### 后端：`gateway/internal/`\n"
         "```\n"
-        "├── `session/session.py`    # 存在\n"
-        "├── `session/renamed.py`    # 不存在\n"
+        "├── `session/session.go`    # 存在\n"
+        "├── `session/renamed.go`    # 不存在\n"
         "```\n"
         "## 下一节\n"
     )
-    assert structure_violations(text) == ["session/renamed.py"]
+    assert structure_violations(text) == ["session/renamed.go"]
 
 
 def test_headings_inside_a_fence_do_not_end_the_section() -> None:

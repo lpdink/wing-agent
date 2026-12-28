@@ -22,7 +22,7 @@ from urllib.parse import unquote
 
 import pytest
 from _markdown import fence_flags, strip_code
-from _support import ABSENT_TREE_ROOTS, REPO_ROOT, git_ls_files
+from _repo_support import ABSENT_TREE_ROOTS, REPO_ROOT, git_ls_files
 
 #: 只看 git 跟踪的文件；这些目录即便被跟踪也不在交付面内（vendored / 构建产物）。
 EXCLUDED_PARTS = frozenset({"node_modules", "target", "vendor", ".venv"})

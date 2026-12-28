@@ -21,7 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _support import ABSENT_TREE_ROOTS, REPO_ROOT, git_ls_files
+from _repo_support import ABSENT_TREE_ROOTS, REPO_ROOT, git_ls_files
 
 #: 会被整体移走的文档路径（目录带尾斜杠；单篇文档写全名）。只列代码里可能被引用的那些——
 #: 只被人读的 README 不进判据（读者不会顺着代码注释去找它们）。
@@ -42,11 +42,11 @@ REMOVED = (
 #: 这些路径字符串是门禁的输入，不是指路：它们必须逐字写出被检查 / 被禁止的路径。
 GATE_INPUTS = frozenset(
     {
-        "libs/core/tests/test_agent_skills.py",
-        "libs/core/tests/test_dangling_doc_refs.py",
-        "libs/core/tests/test_docs_index.py",
-        "libs/core/tests/test_docs_links.py",
-        "libs/core/tests/test_docs_locale_parity.py",
+        "scripts/tests/test_agent_skills.py",
+        "scripts/tests/test_dangling_doc_refs.py",
+        "scripts/tests/test_docs_index.py",
+        "scripts/tests/test_docs_links.py",
+        "scripts/tests/test_docs_locale_parity.py",
     }
 )
 
@@ -134,7 +134,7 @@ def test_this_gate_lists_itself_as_an_input() -> None:
 
 
 def test_document_trees_match_the_shared_absent_roots() -> None:
-    """文档树清单与 ``_support.ABSENT_TREE_ROOTS`` 是同一份知识，两个方向都要对得上。"""
+    """文档树清单与 ``_repo_support.ABSENT_TREE_ROOTS`` 是同一份知识，两个方向都要对得上。"""
     roots = {target.split("/")[0] for target in REMOVED if target.endswith("/")}
     assert roots <= ABSENT_TREE_ROOTS, (
         "这些树不在共用清单里（链接门禁不认为它们可以整体缺席）：\n"
@@ -168,11 +168,11 @@ def test_left_boundary_keeps_longer_paths_out(tmp_path: Path) -> None:
 def test_scan_flags_missing_tree_and_ignores_home_config(tmp_path: Path) -> None:
     """路径整个不在 ⇒ 真命中的文件红；带 `~/` 的 home 配置值与门禁输入文件不算。"""
     files = [
-        ("libs/core/wing/x.py", b"# why: see docs/dev/wake.md\n"),
-        ("libs/core/tests/test_config_emit.py", b'"~/.agents/skills/*/SKILL.md"\n'),
-        ("libs/core/tests/test_docs_links.py", b'"docs/dev/usage.md"\n'),
+        ("scripts/x.py", b"# why: see docs/dev/wake.md\n"),
+        ("scripts/tests/test_config.py", b'"~/.agents/skills/*/SKILL.md"\n'),
+        ("scripts/tests/test_docs_links.py", b'"docs/dev/usage.md"\n'),
     ]
-    assert dangling_hits(files, root=tmp_path) == ["libs/core/wing/x.py: docs/dev/"]
+    assert dangling_hits(files, root=tmp_path) == ["scripts/x.py: docs/dev/"]
 
 
 def test_scan_is_quiet_while_the_tree_exists(tmp_path: Path) -> None:
@@ -183,7 +183,7 @@ def test_scan_is_quiet_while_the_tree_exists(tmp_path: Path) -> None:
         "# demo\n", encoding="utf-8"
     )
     files = [
-        ("libs/core/wing/x.py", b"# why: see docs/dev/wake.md\n"),
+        ("scripts/x.py", b"# why: see docs/dev/wake.md\n"),
         ("scripts/demo/record.py", b"# see scripts/demo/README.md\n"),
     ]
     assert dangling_hits(files, root=tmp_path) == []
@@ -216,7 +216,7 @@ def test_git_ls_files_treats_a_missing_git_as_not_a_checkout(
     def missing_git(*args: object, **kwargs: object) -> None:
         raise OSError("git not found")
 
-    monkeypatch.setattr("_support.subprocess.run", missing_git)
+    monkeypatch.setattr("_repo_support.subprocess.run", missing_git)
     assert git_ls_files(root=tmp_path) is None
 
 
