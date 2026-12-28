@@ -859,6 +859,9 @@ async fn run_turn(
         };
         return match end {
             translate::TurnEnd::EndTurn => Ok(PromptResponse::new(StopReason::EndTurn)),
+            translate::TurnEnd::MaxTurnRequests => {
+                Ok(PromptResponse::new(StopReason::MaxTurnRequests))
+            }
             translate::TurnEnd::Cancelled => Ok(PromptResponse::new(StopReason::Cancelled)),
             translate::TurnEnd::Failed(message) => Err(Error::internal_error().data(message)),
         };
