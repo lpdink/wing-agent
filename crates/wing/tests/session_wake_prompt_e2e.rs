@@ -6,9 +6,8 @@ mod e2e;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use e2e::{read_request, request_path, send_json, start_fake_gateway, wing_command};
+use e2e::{RUN_TIMEOUT, read_request, request_path, send_json, start_fake_gateway, wing_command};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -168,8 +167,9 @@ async fn invoke(tag: &str, refresh: bool, args: &[&str], paths: &[&str]) -> (Str
     )
     .await;
     let home = Home(home);
+    // Isolate each process from inherited gateway settings and proxy variables.
     let output = tokio::time::timeout(
-        Duration::from_secs(5),
+        RUN_TIMEOUT,
         wing_command(args, &home.0)
             .env_clear()
             .env("WING_HOME", &home.0)
@@ -217,7 +217,7 @@ async fn json_receipts_preserve_session_wake_prompts() {
         (Entry::Resume, true),
     ] {
         for (index, input) in INPUTS.into_iter().enumerate() {
-            let mut args = entry.args();
+            let mut args: Vec<&str> = entry.args();
             args.push("--json");
             let flag = match entry {
                 Entry::Watch if index % 2 == 0 => "-p",
@@ -236,7 +236,8 @@ async fn json_receipts_preserve_session_wake_prompts() {
             let tag = format!("{entry:?}-{refresh}-{index}");
             let (stdout, requests) = invoke(&tag, refresh, &args, entry.paths()).await;
             request_count += requests.len();
-            let wake = wake_body(&requests);
+            let mut wake = wake_body(&requests).clone();
+            let sent_prompt = wake.as_object_mut().unwrap().remove("prompt");
             let expected = match index {
                 8..=10 => None,
                 _ => input.map(Value::from),
@@ -248,15 +249,9 @@ async fn json_receipts_preserve_session_wake_prompts() {
             if matches!(entry, Entry::Watch) {
                 fields["times"] = json!(3);
             }
-            if let Some(prompt) = wake.get("prompt") {
-                fields["prompt"] = prompt.clone();
-            }
-            assert_eq!(*wake, fields, "{tag}");
-            if wake.get("prompt") != expected.as_ref() {
-                changed.push(format!(
-                    "{tag}: expected {expected:?}, got {:?}",
-                    wake.get("prompt")
-                ));
+            assert_eq!(wake, fields, "{tag}");
+            if sent_prompt != expected {
+                changed.push(format!("{tag}: expected {expected:?}, got {sent_prompt:?}"));
             }
 
             let output: Value = serde_json::from_str(&stdout).unwrap();
@@ -270,8 +265,8 @@ async fn json_receipts_preserve_session_wake_prompts() {
             assert_eq!(receipt["id"], 7, "{tag}");
             assert_eq!(receipt["target_session_id"], "parent", "{tag}");
             assert_eq!(receipt["on_events"], "done,ask", "{tag}");
-            let stored = wake
-                .get("prompt")
+            let stored = sent_prompt
+                .as_ref()
                 .and_then(Value::as_str)
                 .or(refresh.then_some(OLD_PROMPT));
             let receipt_prompt = match (entry, stored) {
