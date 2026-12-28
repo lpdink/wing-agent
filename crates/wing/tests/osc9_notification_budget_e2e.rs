@@ -12,12 +12,13 @@ mod pty;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use wing::util::program_status::{self, BlockKind, State};
@@ -39,6 +40,7 @@ const QUESTION_TAIL: &str = "OscBudgetQuestionTail";
 struct Gateway {
     events: broadcast::Sender<Value>,
     requests: mpsc::UnboundedSender<Value>,
+    ws_drained: Arc<Notify>,
 }
 
 async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
@@ -66,7 +68,10 @@ async fn handle_connection(mut stream: TcpStream, gateway: Gateway) {
                                 }
                             }
                             Some(Ok(Message::Pong(_))) => {}
-                            _ => return,
+                            _ => {
+                                gateway.ws_drained.notify_one();
+                                return;
+                            }
                         },
                     }
                 }
@@ -262,12 +267,14 @@ async fn receive_request(requests: &mut mpsc::UnboundedReceiver<Value>) -> Value
 async fn capture(case: &Case<'_>) -> Vec<String> {
     let (events, _) = broadcast::channel(16);
     let (requests, mut inbound) = mpsc::unbounded_channel();
+    let ws_drained = Arc::new(Notify::new());
     let (home, port) = start_fake_gateway(
         "wing-osc9",
         case.name,
         Gateway {
             events: events.clone(),
             requests,
+            ws_drained: Arc::clone(&ws_drained),
         },
         handle_connection,
     )
@@ -377,21 +384,23 @@ async fn capture(case: &Case<'_>) -> Vec<String> {
         "{case_name}: {output:?}",
         case_name = case.name
     );
+    timeout(DEADLINE, ws_drained.notified())
+        .await
+        .expect("fake gateway did not finish reading the TUI WebSocket");
     assert!(
         inbound.try_recv().is_err(),
-        "{0}: sent more than one answer",
+        "{0}: sent an unexpected extra request",
         case.name
     );
 
-    let expected_status = match case.name {
-        "long-ask" | "focused-ask" => {
-            Some((State::Blocked(BlockKind::Question), "问".repeat(682), 2046))
-        }
-        "long-error" | "focused-error" => Some((State::Error, "E".repeat(2048), 2048)),
+    let state = match case.kind {
+        "ask" => Some(State::Blocked(BlockKind::Question)),
+        "error" => Some(State::Error),
         _ => None,
     };
-    if let Some((state, text, bytes)) = expected_status {
-        let expected_frame = program_status::format(state, Some(&text));
+    if let Some(state) = state.filter(|_| case.text.len() > 2048) {
+        let bytes = case.text.floor_char_boundary(2048);
+        let expected_frame = program_status::format(state, Some(&case.text[..bytes]));
         let expected_body = &expected_frame[OSC7501.len()..expected_frame.len() - ST.len()];
         let reports = frames(&terminal.output, OSC7501, ST);
         let report = reports
