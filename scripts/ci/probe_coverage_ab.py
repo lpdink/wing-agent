@@ -1,535 +1,363 @@
-#!/usr/bin/env python3
-"""集成（probe）覆盖率的 A/B 编排器：merge-base 与 PR head 两侧各测一遍。
-
-**为什么是 A/B，而不是与一个写死的基线比**：覆盖率基线的数字会随场景集、平台分支、
-Python 版本漂移；写进仓库的那份很快变成"没人知道它代表什么"。拿 merge-base 当基线，
-两侧在同一次 run、同一个 runner 镜像里跑（Python / OS / 依赖版本一致），差异才只剩
-「这个 PR 改的东西」。与 ``scripts/perf/ab.py`` 同一个范式，但不做交错多轮：
-覆盖率对「同一份代码 + 同一套场景」是确定性的（±0.1pt 来自时序相关场景），
-一轮足够，判定只看量级（见 ``probe_coverage_report.py`` 的持平阈值）。
-
-    # 本地：origin/develop 的 merge-base vs 当前工作区
-    uv run python scripts/ci/probe_coverage_ab.py --out-json probe-coverage-ab.json
-    # 两侧同 rev（验链路通不通，应得 ~0 差异）
-    uv run python scripts/ci/probe_coverage_ab.py --base-ref HEAD
-    # 离线自检（不建 worktree、不跑场景）
-    uv run python scripts/ci/probe_coverage_ab.py --selftest
-
-两侧都跑**各自那一版**的 ``make test-probe-cov``（同一份命令行见 Makefile 的
-``PROBE_PYTEST_ARGS``）：base 侧用的是自己那份场景集与网关。代价是"PR 新增场景"
-会同时出现在 head 的代码与场景里，收益是两侧都各自自洽（base 跑不动 head 的新场景）。
-
-场景红不算基础设施故障：产物照样导出（覆盖率最需要看的正是"红在哪"），失败次数进
-``notes``。缺产物（采集链路自己坏了）才让 CI 红。
-"""
+"""Compare line coverage from two verified, strict Go gateway probe runs."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
-from collections.abc import Callable
 from typing import Any
 
-from coverage_report import python_packages
+from go_probe_coverage import EXECUTION, PROFILE, check_spawns, verify_execution
+from patch_coverage import PatchResult, compute_counts, diff_lines, judge
+from patch_coverage_go import profile_line_counts
 
-HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parents[1]
-
-#: 两侧产物文件名（``make test-probe-cov`` 的 ``--out-json``）。
-ARTIFACT = "coverage-probe.json"
-#: 增量（改动行）判定：**复用单测增量门禁的同一份实现**，只是数据源换成集成覆盖率。
-#: 与门禁的区别只有一个：这里 ``--min 0``（不判定，只算数字）。
-PATCH_GATE = HERE / "patch_coverage.py"
-PATCH_ARTIFACT = "probe-patch.json"
-#: 基线侧 worktree 的落点（复用：同一 workdir 下重复跑只换 sha）。
-#: 必须与 `probe_coverage.py --data-dir`（单侧采集的临时目录，每轮整个 rmtree）**分开**：
-#: 两者撞在一起时，head 侧开跑前的清理会把 base worktree 连 .venv 一起删掉。
-DEFAULT_WORKDIR = "target/probe-coverage-ab"
-#: 两侧都要的 uv 安装命令（``wing-cli`` 是 maturin 编译，probe 不需要它）。
-UV_SYNC = ("uv", "sync", "--frozen", "--no-install-package", "wing-cli")
+COLLECTOR = Path(__file__).with_name("go_probe_coverage.py").resolve()
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+LineCounts = dict[str, dict[int, int]]
 
 
-def git(repo: Path, *args: str) -> str:
+def git(tree: Path, *args: str) -> str:
     result = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+        ["git", "-C", str(tree), *args], capture_output=True, check=False
     )
-    if result.returncode != 0:
-        raise SystemExit(f"git {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout.strip()
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"git {args[0]} failed: {detail}")
+    # Git delimits hunks with LF and can emit literal CR bytes inside source lines.
+    return result.stdout.decode("utf-8", errors="surrogateescape")
 
 
-def _short(sha: str) -> str:
-    return sha[:8]
-
-
-def relpath(path: str) -> str:
-    """覆盖率产物里的绝对路径 → 仓库相对路径（两侧 worktree 的路径不同，必须归一）。
-
-    ``.../<tree>/libs/core/wing/x.py`` → ``core/wing/x.py``。面外路径原样返回
-    （统计面由 pyproject 的 ``source`` 决定，这里不做过滤）。
-    """
-    if path.startswith("libs/"):
-        return path[len("libs/") :]
-    marker = "/libs/"
-    return path.split(marker, 1)[1] if marker in path else path
-
-
-def source_lines(tree: Path, rel: str) -> list[str] | None:
-    """一侧某文件的源码行（读不到返回 None：文件不在这一侧）。"""
+def load_measurement(
+    tree: Path, evidence: Path, sha: str
+) -> tuple[dict[str, int], LineCounts]:
+    report = json.loads((evidence / EXECUTION).read_text(encoding="utf-8"))
     try:
-        return (tree / "libs" / rel).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-
-
-def normalize(data: dict[str, Any]) -> dict[str, Any]:
-    """``coverage json`` → 与路径无关的形状（行集合 + 总数）。
-
-    行集合是**细节对比的唯一依据**：三个桶（新增未覆盖 / 掉落 / 新增覆盖）都要
-    逐行求差，光有覆盖率数字分不清"加了代码"与"场景变弱了"。
-    """
-    files: dict[str, Any] = {}
-    for path, entry in (data.get("files") or {}).items():
-        if not isinstance(entry, dict):
-            continue
-        executed = sorted(int(line) for line in entry.get("executed_lines", []))
-        missing = sorted(int(line) for line in entry.get("missing_lines", []))
-        files[relpath(path)] = {
-            "executed": executed,
-            "missing": missing,
-            "statements": len(executed) + len(missing),
-        }
-    totals = data.get("totals") or {}
+        nodes, scenarios = verify_execution(report)
+        coverage = report["coverage"]
+        records = coverage["processes"]
+        check_spawns(report, records)
+        if coverage["commit"] != sha or not re.fullmatch(
+            r"[0-9a-f]{64}", coverage["binary_sha256"]
+        ):
+            raise ValueError(f"expected gateway built from {sha}")
+        digest = coverage["profile_sha256"]
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid {EXECUTION}: {error}") from error
+    profile = evidence / PROFILE
+    with profile.open(encoding="utf-8") as stream:
+        if stream.readline() != "mode: atomic\n":
+            raise ValueError(f"{PROFILE}: expected atomic Go coverage")
+    if hashlib.sha256(profile.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"{PROFILE}: profile digest mismatch")
+    # Match the gateway build's file selection when go list resolves profile paths.
+    cgo = os.environ.get("CGO_ENABLED")
+    os.environ["CGO_ENABLED"] = "0"
+    try:
+        counts = profile_line_counts(tree, profile)
+    finally:
+        if cgo is None:
+            del os.environ["CGO_ENABLED"]
+        else:
+            os.environ["CGO_ENABLED"] = cgo
+    covered = sum(count > 0 for lines in counts.values() for count in lines.values())
+    if not covered:
+        raise ValueError(f"{PROFILE}: no executed Go lines")
     return {
-        "totals": {
-            key: totals.get(key)
-            for key in (
-                "percent_covered",
-                "percent_statements_covered",
-                "percent_branches_covered",
-                "num_statements",
-                "num_branches",
-            )
-        },
-        "files": files,
-        "packages": {name: percent for name, percent, _, _ in python_packages(data)},
-    }
+        "covered": covered,
+        "total": sum(map(len, counts.values())),
+        "files": len(counts),
+        "nodes": nodes,
+        "processes": len(records),
+        "scenarios": scenarios,
+    }, counts
 
 
-def _sets(entry: dict[str, Any] | None) -> tuple[set[int], set[int]]:
-    if not entry:
-        return set(), set()
-    return set(entry.get("executed", [])), set(entry.get("missing", []))
+def measure(tree: Path, evidence: Path, sha: str) -> tuple[dict[str, Any], LineCounts]:
+    side: dict[str, Any] = {"sha": sha, "evidence": evidence.name}
+    try:
+        evidence.mkdir()
+        env = dict(os.environ, UV_NO_SYNC="1", GO_PROBE_STRICT="1")
+        env.pop("UV_PROJECT_ENVIRONMENT", None)
+        with (evidence / "collection.log").open("w", encoding="utf-8") as log:
+            for cmd in (
+                ["uv", "sync", "--project", "libs/wing-probe", "--locked"],
+                [
+                    sys.executable,
+                    str(COLLECTOR),
+                    "--tree",
+                    str(tree),
+                    "--out-dir",
+                    str(evidence),
+                ],
+            ):
+                print(f"[{evidence.name} {sha}] {' '.join(cmd)}", file=log, flush=True)
+                result = subprocess.run(
+                    cmd,
+                    cwd=tree,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                )
+                if result.returncode:
+                    raise ValueError(
+                        f"{Path(cmd[0]).name} {cmd[1]} exited {result.returncode}"
+                    )
+            if git(tree, "rev-parse", "HEAD").strip() != sha or git(
+                tree, "status", "--porcelain"
+            ):
+                raise ValueError(f"source tree changed during measurement of {sha}")
+            totals, counts = load_measurement(tree, evidence, sha)
+            print(f"Verified {totals}", file=log)
+    except (OSError, ValueError) as error:
+        side["error"] = str(error)
+        print(f"[probe-ab] {evidence.name} {sha}: {error}", file=sys.stderr)
+        return side, {}
+    side["totals"] = totals
+    return side, counts
 
 
-def diff(
-    base: dict[str, Any],
-    head: dict[str, Any],
-    *,
-    same_text: Callable[[str], bool] | None = None,
+def source_changes(
+    tree: Path, merge_base: str, head: str
+) -> list[tuple[str, str, str]]:
+    fields = iter(
+        git(tree, "diff", "--name-status", "-z", "-M", merge_base, head).split("\0")
+    )
+    changes = []
+    for status in fields:
+        if not status:
+            break
+        path = next(fields)
+        previous = path
+        if status.startswith("R"):
+            path = next(fields)
+        changes.append((status[0], previous, path))
+    return changes
+
+
+def align(before: dict[int, int], diff: str) -> dict[int, int]:
+    """Project unchanged base lines onto head line numbers using zero-context hunks."""
+    aligned = {}
+    base_cursor = head_cursor = 1
+    for match in HUNK.finditer(diff):
+        old, old_count, new, new_count = (
+            int(value) if value is not None else 1 for value in match.groups()
+        )
+        old += old_count == 0
+        new += new_count == 0
+        for line in range(base_cursor, old):
+            if line in before:
+                aligned[head_cursor + line - base_cursor] = before[line]
+        base_cursor, head_cursor = old + old_count, new + new_count
+    aligned.update(
+        (head_cursor + line - base_cursor, count)
+        for line, count in before.items()
+        if line >= base_cursor
+    )
+    return aligned
+
+
+def gateway_source(path: str) -> bool:
+    return (
+        path.startswith("gateway/")
+        and path.endswith(".go")
+        and not path.endswith("_test.go")
+    )
+
+
+def compare(
+    tree: Path,
+    merge_base: str,
+    head_sha: str,
+    head: LineCounts,
+    base: LineCounts | None,
 ) -> dict[str, Any]:
-    """逐文件逐行求差 → 三个桶 + 只在单侧存在的文件。
+    if git(tree, "rev-parse", "HEAD").strip() != head_sha:
+        raise ValueError("head changed before computing coverage diff")
+    _, diff = diff_lines(tree, merge_base)
+    changes = source_changes(tree, merge_base, head_sha)
+    patch = judge(
+        PatchResult(
+            lang="go",
+            base=merge_base,
+            merge_base=merge_base,
+            min=0,
+            files=compute_counts(diff.added, head),
+        )
+    )
+    unmeasured = [
+        {"path": path, "lines": len(diff.added.get(path, ()))}
+        for kind, _, path in changes
+        if kind != "D" and gateway_source(path) and path not in head
+    ]
+    result: dict[str, Any] = {"patch": asdict(patch) | {"unmeasured": unmeasured}}
+    if base is None:
+        return result
 
-    - ``new_uncovered``：**head 才有的语句**且没被执行——"该补场景"的清单；
-    - ``regressed``：两侧都有、base 执行过、head 没执行——回归信号；
-    - ``gained``：base 没执行、head 执行了（含新语句被覆盖）——PR 打通的路径；
-    - ``changed``：**源码两侧不同**的文件，只给计数口径（语句 / 覆盖 / 未覆盖）。
-      行号只在「两侧源码逐字相同」的文件上可比：插一行就能让整份文件的行号错位，
-      按行号求差会把稳定的覆盖读成"掉了 + 新增"两堆假信号。``same_text`` 是判定口
-      （默认全按不可比处理，自检里显式给）。
-    - ``added_files`` / ``removed_files``：只在一侧存在的文件。
-
-    文件在面内而某一侧读不到源码（产物陈旧 / 树不完整）时按不可比处理。
-    """
-    base_files, head_files = base["files"], head["files"]
+    renames = {path: old for kind, old, path in changes if kind == "R"}
+    modified = {path for kind, _, path in changes if kind not in {"A", "D"}}
+    added = {path for kind, _, path in changes if kind == "A"}
     buckets: dict[str, list[dict[str, Any]]] = {
         "new_uncovered": [],
         "regressed": [],
         "gained": [],
-        "changed": [],
-        "added_files": [],
-        "removed_files": [],
+        "head_only_measured": [],
+        "base_only_measured": [],
     }
-    comparable = same_text or (lambda _path: False)
-    for path in sorted(set(base_files) | set(head_files)):
-        b_exec, b_miss = _sets(base_files.get(path))
-        h_exec, h_miss = _sets(head_files.get(path))
-        if path not in head_files:
-            buckets["removed_files"].append({"path": path})
-            continue
-        added = path not in base_files
-        if added:
-            buckets["added_files"].append({"path": path})
-        # 新增文件没有"跨版本对齐"问题（base 侧为空，全部语句都算新增）；只有
-        # 两侧都存在的文件才需要源码判等。
-        if not added and not comparable(path):
-            before = _counts(base_files[path])
-            after = _counts(head_files[path])
-            if before != after:
-                buckets["changed"].append({"path": path, "base": before, "head": after})
-            continue
-        b_stmts, h_stmts = b_exec | b_miss, h_exec | h_miss
-        new_uncovered = (h_stmts - b_stmts) & h_miss
-        regressed = (b_stmts & h_stmts) & b_exec & h_miss
-        gained = ((b_stmts & h_stmts) & b_miss & h_exec) | (
-            (h_stmts - b_stmts) & h_exec
-        )
-        for name, lines in (
-            ("new_uncovered", new_uncovered),
-            ("regressed", regressed),
-            ("gained", gained),
+    paired_base = set()
+    for path, after in sorted(head.items()):
+        old = renames.get(path, path)
+        before = base.get(old, {}) if path not in added else {}
+        if before:
+            paired_base.add(old)
+            if path in modified:
+                text = git(
+                    tree,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--unified=0",
+                    f"{merge_base}:{old}",
+                    f"{head_sha}:{path}",
+                )
+                before = align(before, text)
+        else:
+            buckets["head_only_measured"].append({"path": path})
+
+        new = after.keys() & diff.added.get(path, set())
+        comparable = (before.keys() & after.keys()) - new
+        for bucket, lines in (
+            ("new_uncovered", {line for line in new if after[line] == 0}),
+            (
+                "regressed",
+                {line for line in comparable if before[line] > 0 and after[line] == 0},
+            ),
+            (
+                "gained",
+                {line for line in comparable if before[line] == 0 and after[line] > 0}
+                | {line for line in new if after[line] > 0},
+            ),
         ):
             if lines:
-                buckets[name].append({"path": path, "lines": sorted(lines)})
-    for name in ("new_uncovered", "regressed", "gained"):
-        buckets[name].sort(key=lambda item: (-len(item["lines"]), item["path"]))
-    return buckets
+                buckets[bucket].append({"path": path, "lines": sorted(lines)})
+    buckets["base_only_measured"] = [
+        {"path": path} for path in sorted(base.keys() - paired_base)
+    ]
+    for bucket in ("new_uncovered", "regressed", "gained"):
+        buckets[bucket].sort(key=lambda entry: (-len(entry["lines"]), entry["path"]))
+    return result | {"changes": buckets}
 
 
-def _counts(entry: dict[str, Any]) -> dict[str, int]:
-    """一个文件的计数口径（行号不可比时的替代读法）。"""
-    executed, missing = _sets(entry)
-    return {
-        "statements": len(executed) + len(missing),
-        "covered": len(executed),
-        "missing": len(missing),
-    }
+def baseline_gap(tree: Path, sha: str) -> str | None:
+    paths = ("gateway/go.mod", "libs/wing-probe/uv.lock")
+    present = git(tree, "ls-tree", "--name-only", sha, "--", *paths).splitlines()
+    if paths[0] not in present:
+        return "no_gateway"
+    if paths[1] not in present:
+        return "pre_standalone_probe"
+    return None
 
 
-#: 跑一侧所需的子进程环境：`uv run` 默认会重新同步、把显式跳过的 wing-cli
-#: （maturin / Rust 编译）装回来 —— `UV_NO_SYNC=1` 是本仓库明文约定（ci.yml / perf.yml）。
-NO_SYNC_ENV = {"UV_NO_SYNC": "1"}
-
-
-def _run(
-    command: list[str], cwd: Path, label: str, env: dict[str, str] | None = None
-) -> int:
-    print(f"[probe-ab] {label}: {' '.join(command)} (cwd={cwd})", flush=True)
-    return subprocess.call(command, cwd=str(cwd), env=dict(os.environ, **(env or {})))
-
-
-def measure(side_dir: Path, artifact: Path) -> dict[str, Any]:
-    """一侧的采集：install → ``make test-probe-cov`` → 读产物。
-
-    **基线侧不可测是合法状态**：采集链路本身也是被引入的代码，第一次落地时
-    merge-base 上还没有 ``test-probe-cov`` 这个 target（更早的分支同理）。那时基线侧
-    返回 ``available: False``，报告退化成"只有本 PR 的读数"，而不是把它当成基础设施
-    故障——判断依据就是产物在不在：场景红照样有产物，链路缺失没有。
-    """
-    if _run(list(UV_SYNC), side_dir, "uv sync") != 0:
-        return {"available": False, "run_status": None, "reason": "uv sync failed"}
-    artifact.unlink(missing_ok=True)  # 残留的旧产物会让失败的一侧看起来"有数据"
-    status = _run(
-        ["make", "test-probe-cov"], side_dir, "probe coverage", env=NO_SYNC_ENV
+def run(args: argparse.Namespace) -> int:
+    tree = Path(args.head_worktree).resolve()
+    work = Path(args.workdir).resolve()
+    evidence = work / "evidence"
+    base_tree = (
+        Path(args.base_worktree).resolve() if args.base_worktree else work / "base"
     )
-    if not artifact.is_file():
-        return {
-            "available": False,
-            "run_status": status,
-            "reason": f"no {ARTIFACT} (make exit status {status})",
-        }
-    data = json.loads(artifact.read_text(encoding="utf-8"))
-    return {"available": True, "normalized": normalize(data), "run_status": status}
+    payload: dict[str, Any] = {"errors": []}
+    try:
+        evidence.mkdir(parents=True)
+        if not (tree / "libs/wing-probe/uv.lock").is_file():
+            raise ValueError("head requires a standalone locked Probe project")
+        head = git(
+            tree,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{args.head_ref}^{{commit}}",
+        ).strip()
+        payload["head_sha"] = head
+        if git(tree, "rev-parse", "HEAD").strip() != head or git(
+            tree, "status", "--porcelain"
+        ):
+            raise ValueError(
+                "Go probe A/B requires a clean worktree checked out at --head-ref"
+            )
 
-
-def materialize_worktree(repo: Path, path: Path, sha: str) -> None:
-    """``--detach`` 摆一份基线代码（与 ``scripts/perf/ab.py`` 同一套做法）。"""
-    if (path / ".git").is_file():
-        git(repo, "worktree", "remove", "--force", str(path))
-    elif path.exists() and (not path.is_dir() or any(path.iterdir())):
-        raise SystemExit(
-            f"Refusing to remove unregistered path {path}. Choose a fresh --workdir."
-        )
-    # A previous interrupted run may have left just the Git registration or an empty directory.
-    git(repo, "worktree", "add", "--detach", "--force", str(path), sha)
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="probe_coverage_ab.py",
-        description="Measure integration (probe) coverage on merge-base vs head.",
-        epilog=("example:\n  probe_coverage_ab.py --out-json probe-coverage-ab.json"),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        base_counts = {}
+        merge_base = None
+        try:
+            if re.fullmatch(r"[0-9a-f]{40}", args.base_ref):
+                payload["target_sha"] = args.base_ref
+            target = git(
+                tree,
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                f"{args.base_ref}^{{commit}}",
+            ).strip()
+            payload["target_sha"] = target
+            merge_base = git(tree, "merge-base", target, head).strip()
+            payload["merge_base"] = merge_base
+            gap = baseline_gap(tree, merge_base)
+            if gap:
+                payload["baseline_gap"] = gap
+                print(
+                    f"[probe-ab] {merge_base}: {gap}, measuring head only", flush=True
+                )
+            else:
+                if base_tree.exists():
+                    raise ValueError(f"base worktree path already exists: {base_tree}")
+                git(tree, "worktree", "add", "--detach", str(base_tree), merge_base)
+                try:
+                    payload["base"], base_counts = measure(
+                        base_tree, evidence / "base", merge_base
+                    )
+                finally:
+                    git(tree, "worktree", "remove", "--force", str(base_tree))
+        except (OSError, ValueError) as error:
+            payload["errors"].append(f"base worktree: {error}")
+        payload["head"], head_counts = measure(tree, evidence / "head", head)
+        for name in ("base", "head"):
+            if error := payload.get(name, {}).get("error"):
+                payload["errors"].append(f"{name}: {error}")
+        if merge_base and head_counts and "baseline_gap" not in payload:
+            payload.update(
+                compare(tree, merge_base, head, head_counts, base_counts or None)
+            )
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        payload["errors"].append(str(error))
+    Path(args.out_json).write_text(
+        json.dumps(payload, indent=1) + "\n", encoding="utf-8"
     )
-    parser.add_argument(
-        "--base-ref",
-        default="origin/develop",
-        help="baseline revision (default: origin/develop; `HEAD` = head, for a smoke run)",
-    )
-    parser.add_argument(
-        "--head-ref", default="HEAD", help="head revision (default: HEAD)"
-    )
-    parser.add_argument(
-        "--head-worktree",
-        default=str(REPO_ROOT),
-        help="worktree to measure as head (default: this repository)",
-    )
-    parser.add_argument(
-        "--workdir",
-        default=str(REPO_ROOT / DEFAULT_WORKDIR),
-        help="scratch dir for the base worktree + raw artifacts",
-    )
-    parser.add_argument("--backend", choices=("python", "go"), default="python")
-    parser.add_argument(
-        "--base-worktree", help="unused path for the Go baseline worktree"
-    )
-    parser.add_argument(
-        "--out-json", help="comparison payload (required unless --selftest)"
-    )
-    parser.add_argument(
-        "--selftest", action="store_true", help="offline self-checks, nothing measured"
-    )
-    return parser.parse_args(argv)
+    for error in payload["errors"]:
+        print(f"[probe-ab] {error}", file=sys.stderr)
+    return int(bool(payload["errors"]))
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    if args.selftest:
-        return _run_selftest()
-    if not args.out_json:
-        raise SystemExit("--out-json is required (unless --selftest)")
-    if args.backend == "go":
-        from probe_coverage_go_ab import run
-
-        return run(args)
-    if args.base_worktree:
-        raise SystemExit("--base-worktree requires --backend go")
-
-    repo = REPO_ROOT
-    head_dir = Path(args.head_worktree).resolve()
-    workdir = Path(args.workdir).resolve()
-    workdir.mkdir(parents=True, exist_ok=True)
-    base_dir = workdir / "base"
-
-    head_sha = git(head_dir, "rev-parse", args.head_ref)
-    base_sha = git(repo, "merge-base", args.base_ref, head_sha)
-    print(f"[probe-ab] base {args.base_ref} → {base_sha}", flush=True)
-    print(f"[probe-ab] head {args.head_ref} → {head_sha}", flush=True)
-
-    notes: list[str] = []
-    if git(head_dir, "status", "--porcelain", "--untracked-files=no"):
-        notes.append("head 工作区有未提交改动：head 侧数字对应工作区，不对应任何 sha")
-    materialize_worktree(repo, base_dir, base_sha)
-
-    print("[probe-ab] measuring base side …", flush=True)
-    base = measure(base_dir, base_dir / ARTIFACT)
-    print("[probe-ab] measuring head side …", flush=True)
-    head = measure(head_dir, head_dir / ARTIFACT)
-    patch: dict[str, Any] | None = None
-
-    if not head["available"]:
-        raise SystemExit(
-            f"head side produced no {ARTIFACT} ({head['reason']}) — "
-            "the probe coverage lane itself is broken"
-        )
-    # 增量（改动行 ∩ 集成覆盖率）：head 侧的产物 + merge-base 的 diff。口径与单测
-    # 增量门禁**完全一致**（复用 patch_coverage.py），差别只在数据源，以及本轮
-    # `--min 0`（只算数字、不判定）。
-    status = _run(
-        [
-            sys.executable,
-            str(head_dir / "scripts" / "ci" / "patch_coverage.py"),
-            "--lang",
-            "python",
-            "--coverage",
-            str(head_dir / ARTIFACT),
-            "--base",
-            base_sha,
-            "--min",
-            "0",
-            "--out-json",
-            str(workdir / PATCH_ARTIFACT),
-        ],
-        head_dir,
-        "incremental probe coverage",
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-ref", required=True, help="pinned PR target revision")
+    parser.add_argument("--head-ref", default="HEAD")
+    parser.add_argument("--head-worktree", type=Path, default=COLLECTOR.parents[2])
+    parser.add_argument(
+        "--base-worktree", type=Path, help="unused path for detached merge-base"
     )
-    patch_path = workdir / PATCH_ARTIFACT
-    if status == 0 and patch_path.is_file():
-        patch = json.loads(patch_path.read_text(encoding="utf-8"))
-    else:
-        notes.append(
-            "增量（集成）覆盖率没有算出来（`patch_coverage.py` 退出码 "
-            f"{status}）—— 未覆盖的改动行清单缺失"
-        )
-
-    if not base["available"]:
-        notes.append(
-            f"基线侧不可测（`{_short(base_sha)}` 上还没有采集链路：{base['reason']}）"
-            "——本轮只报本 PR 的读数，没有对比"
-        )
-    for side, name in ((base, "base"), (head, "head")):
-        if side["available"] and side["run_status"] != 0:
-            notes.append(
-                f"{name} 侧场景有失败（`make test-probe-cov` 退出码 {side['run_status']}）"
-                "——数字可能不完整，见该侧日志"
-            )
-
-    if base["available"]:
-
-        def same_text(rel: str) -> bool:
-            """行号可比 = 两侧同一文件的源码逐字相同。"""
-            before = source_lines(base_dir, rel)
-            after = source_lines(head_dir, rel)
-            return before is not None and before == after
-
-        changes = diff(base["normalized"], head["normalized"], same_text=same_text)
-        base_payload: dict[str, Any] | None = {
-            "sha": base_sha,
-            "ref": args.base_ref,
-            **base["normalized"],
-        }
-    else:
-        changes = {}
-        base_payload = None
-    payload = {
-        "base": base_payload,
-        "head": {"sha": head_sha, "ref": args.head_ref, **head["normalized"]},
-        "changes": changes,
-        "patch": patch,
-        "notes": notes,
-    }
-    Path(args.out_json).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    parser.add_argument(
+        "--workdir",
+        type=Path,
+        required=True,
+        help="fresh scratch and evidence directory",
     )
-    print(f"[probe-ab] wrote {args.out_json}", flush=True)
-    return 0
-
-
-# ─── 自检 ────────────────────────────────────────────────────────
-
-
-def _run_selftest() -> int:
-    """离线自检：路径归一 + 三个桶的行级判定（不建 worktree、不跑场景）。"""
-    failures: list[str] = []
-
-    def check(name: str, condition: bool, detail: str = "") -> None:
-        if condition:
-            print(f"[selftest] ok   {name}")
-        else:
-            failures.append(name)
-            print(f"[selftest] FAIL {name}: {detail}")
-
-    check(
-        "relpath strips the tree prefix",
-        relpath("/w/tree-a/libs/core/wing/x.py") == "core/wing/x.py",
-    )
-    check(
-        "relpath keeps out-of-face paths",
-        relpath("/w/tree-a/scripts/x.py") == "/w/tree-a/scripts/x.py",
-    )
-    check(
-        "relpath passes through json-relative keys",
-        relpath("libs/core/wing/x.py") == "core/wing/x.py",
-    )
-
-    def side(executed: dict[str, list[int]], missing: dict[str, list[int]]) -> dict:
-        paths = set(executed) | set(missing)
-        return {
-            "files": {
-                path: {
-                    "executed": executed.get(path, []),
-                    "missing": missing.get(path, []),
-                }
-                for path in paths
-            }
-        }
-
-    base = side({"a.py": [1, 2]}, {"a.py": [3], "b.py": [10]})
-    head = side(
-        {"a.py": [1], "b.py": [10], "c.py": [20]},
-        {"a.py": [2, 3], "c.py": [21]},
-    )
-    buckets = diff(base, head, same_text=lambda _path: True)
-    check(
-        "regressed line (covered in base, missing in head)",
-        buckets["regressed"] == [{"path": "a.py", "lines": [2]}],
-        str(buckets["regressed"]),
-    )
-    check(
-        "gained lines (missing in base, covered in head; incl. new covered statements)",
-        buckets["gained"]
-        == [{"path": "b.py", "lines": [10]}, {"path": "c.py", "lines": [20]}],
-        str(buckets["gained"]),
-    )
-    check(
-        "new uncovered line (new statement, not executed)",
-        buckets["new_uncovered"] == [{"path": "c.py", "lines": [21]}],
-        str(buckets["new_uncovered"]),
-    )
-    check(
-        "added file recorded",
-        buckets["added_files"] == [{"path": "c.py"}],
-        str(buckets["added_files"]),
-    )
-    check("no removed files", buckets["removed_files"] == [])
-
-    counts = diff(
-        side({"a.py": [1, 2, 3]}, {}),
-        side({"a.py": [1]}, {"a.py": [2, 3]}),
-        same_text=lambda _path: False,
-    )
-    check(
-        "changed file falls back to counts",
-        counts["changed"]
-        == [
-            {
-                "path": "a.py",
-                "base": {"statements": 3, "covered": 3, "missing": 0},
-                "head": {"statements": 3, "covered": 1, "missing": 2},
-            }
-        ],
-        str(counts["changed"]),
-    )
-    check("changed file produces no line buckets", counts["regressed"] == [])
-
-    class _Sides(dict):
-        """假的 base/head 源码（只实现 diff 需要的接口）。"""
-
-    removed = diff(side({"d.py": [1]}, {}), side({}, {}), same_text=lambda _p: True)
-    check(
-        "removed file recorded",
-        removed["removed_files"] == [{"path": "d.py"}],
-        str(removed["removed_files"]),
-    )
-    check("removed file is not a regression", removed["regressed"] == [])
-
-    normalized = normalize(
-        {
-            "totals": {"percent_covered": 50.0, "num_statements": 2},
-            "files": {
-                "/w/libs/core/wing/x.py": {
-                    "executed_lines": [3],
-                    "missing_lines": [4],
-                    "summary": {"covered_lines": 1, "num_statements": 2},
-                },
-                "libs/wing-sdk/wing_sdk/x.py": {
-                    "summary": {
-                        "covered_lines": 2,
-                        "num_statements": 2,
-                        "covered_branches": 1,
-                        "num_branches": 2,
-                    },
-                },
-            },
-        }
-    )
-    check(
-        "normalize keeps line sets and totals",
-        normalized["files"]["core/wing/x.py"]["missing"] == [4]
-        and normalized["totals"]["percent_covered"] == 50.0
-        and normalized["packages"] == {"wing": 50.0, "wing_sdk": 75.0},
-        str(normalized),
-    )
-
-    if failures:
-        print(f"[selftest] {len(failures)} failure(s)", file=sys.stderr)
-        return 1
-    print("[selftest] all checks passed")
-    return 0
+    parser.add_argument("--out-json", type=Path, required=True)
+    return run(parser.parse_args(argv))
 
 
 if __name__ == "__main__":
