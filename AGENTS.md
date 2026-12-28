@@ -6,7 +6,7 @@ Monorepo 包含 Python agent runtime 和默认 FastAPI 网关（`libs/core/wing/
 
 ## 开发
 
-开发门禁需要 uv、Rust stable（含 rustfmt 和 clippy）、`gateway/go.mod` 声明的 Go 工具链（最低 1.26.0）、`rg`、CPython 3.12，以及 Go race 所需的 CGO 和 C 编译器。Go 对照测试默认用本树 `.venv/bin/python`，也可用 `WING_TEST_PYTHON` 指定 CPython 3.12 的绝对路径。
+开发门禁需要 uv、Rust stable（含 rustfmt 和 clippy）、`gateway/go.mod` 声明的 Go 工具链（最低 1.27.5）、`rg`、CPython 3.12，以及 Go race 所需的 CGO 和 C 编译器。Go 对照测试默认用本树 `.venv/bin/python`，也可用 `WING_TEST_PYTHON` 指定 CPython 3.12 的绝对路径。
 
 ```bash
 uv sync --locked --no-install-package wing-cli
