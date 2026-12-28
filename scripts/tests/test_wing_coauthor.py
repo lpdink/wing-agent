@@ -8,6 +8,13 @@ import subprocess
 import pytest
 from _repo_support import REPO_ROOT
 
+HOOKS = [
+    REPO_ROOT / ".githooks" / name for name in ("prepare-commit-msg", "commit-msg")
+]
+pytestmark = pytest.mark.skipif(
+    not all(path.is_file() for path in HOOKS), reason="repository hooks absent"
+)
+
 SUBJECT = "feat(dev): add a feature"
 COMMIT = ("commit", "--allow-empty", "-m", SUBJECT)
 MESSAGE = ("log", "-1", "--format=%B")
@@ -35,11 +42,12 @@ def git(tmp_path):
     wing.write_text("#!/bin/sh\ntouch wing-called\nexit 1\n")
     wing.chmod(0o755)
 
-    def run(*args, check=True, **overrides):
+    def run(*args, check=True, stdin="", **overrides):
         result = subprocess.run(
             ["git", *args],
             cwd=tmp_path,
-            env=env | overrides,
+            env={k: v for k, v in (env | overrides).items() if v is not None},
+            input=stdin,
             timeout=5,
             check=check,
             text=True,
@@ -54,8 +62,8 @@ def git(tmp_path):
     run("init", "--template=", "-b", "main")
     hooks = tmp_path / ".git" / "hooks"
     hooks.mkdir()
-    for hook in ("prepare-commit-msg", "commit-msg"):
-        shutil.copy2(REPO_ROOT / ".githooks" / hook, hooks)
+    for hook in HOOKS:
+        shutil.copy2(hook, hooks)
     return run
 
 
@@ -90,11 +98,8 @@ def test_linked_worktree_uses_its_own_edit_message(git):
 
 def test_manual_and_generated_commits_are_unchanged(git, tmp_path):
     model = "gpt-6.3-astra"
-    git(
-        *COMMIT,
-        WING_SESSION_ID="",
-        WING_MODEL_NAME=model,
-    )
+    result = git(*COMMIT, WING_SESSION_ID=None, WING_MODEL_NAME=model)
+    assert "Wing:" not in result.stderr
     git("switch", "-c", "topic")
     (tmp_path / "change").write_text("change")
     git("add", "change")
@@ -111,6 +116,8 @@ def test_manual_and_generated_commits_are_unchanged(git, tmp_path):
 
 
 def test_only_valid_worktree_message_is_edited(git, tmp_path):
+    if git("hook", "run", "--ignore-missing", "pre-commit", check=False).returncode:
+        pytest.skip("git hook run is unavailable")
     path = tmp_path / ".git" / "COMMIT_EDITMSG"
     model = "private-provider/claude-sonnet-4-20250514"
     args = ("hook", "run", "commit-msg", "--")
@@ -135,13 +142,21 @@ def test_only_valid_worktree_message_is_edited(git, tmp_path):
     head = f"# template\r\n{SUBJECT}\r\n\r\nBody\r\n"
     tail = "\r\n# 注释\r\n# -------- >8 --------\r\n+ 中文 diff\r\n"
     path.write_bytes((head + tail).encode())
+    path.chmod(0o664)
     assert hook(path).returncode == 0
+    assert path.stat().st_mode & 0o777 == 0o664
     trailer = "Co-authored-by: Claude Sonnet 4-20250514 <claude-sonnet-4-20250514@users.noreply.github.com>"
     assert path.read_bytes() == (head + "\r\n" + trailer + "\r\n" + tail).encode()
     existing = f"{SUBJECT}\n\nCo-Authored-By: Alias <CLAUDE-SONNET-4-20250514@users.noreply.github.com>\n"
     path.write_text(existing)
     assert hook(path).returncode == 0
     assert path.read_text() == existing
+
+    path.write_text(SUBJECT)
+    marker = path.with_suffix(".wing-template")
+    marker.symlink_to(path)
+    assert hook(path).returncode == 0
+    assert path.read_text() == SUBJECT and not marker.is_symlink()
 
 
 def test_session_alone_does_not_query_a_gateway_or_credit_a_model(git):
@@ -156,7 +171,7 @@ def test_session_alone_does_not_query_a_gateway_or_credit_a_model(git):
             listener.accept()
 
 
-def test_untrusted_names_and_invalid_sessions_never_produce_trailers(git):
+def test_untrusted_names_never_produce_trailers(git):
     for name in (
         "Codex",
         "Wing Executor",
@@ -170,9 +185,28 @@ def test_untrusted_names_and_invalid_sessions_never_produce_trailers(git):
         result = git(*COMMIT, WING_MODEL_NAME=name)
         assert "跳过 Co-authored-by" in result.stderr
         assert git(*MESSAGE).stdout.strip() == SUBJECT
-    for session in ("", "  ", "bad\nsession", "x" * 129):
-        git(*COMMIT, WING_MODEL_NAME="gpt-6.3-astra", WING_SESSION_ID=session)
-    assert "Co-authored-by" not in git("log", "--format=%B").stdout
+
+
+def test_session_id_matches_cli_hygiene_without_disclosing_values(git):
+    for session in ("   ", "  private-session  ", "界" * 42 + "ab"):
+        result = git(*COMMIT, WING_MODEL_NAME="gpt-6.3-astra", WING_SESSION_ID=session)
+        assert "Wing:" not in result.stderr
+        assert git(*MESSAGE).stdout.strip() == f"{SUBJECT}\n\n{ASTRA}"
+    for session in (
+        "",
+        ".private-session",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "private-session\n",
+        "\t",
+        "a\x7f",
+        "界" * 43,
+        b"\xff",
+    ):
+        result = git(*COMMIT, WING_MODEL_NAME="gpt-6.3-astra", WING_SESSION_ID=session)
+        assert "WING_SESSION_ID 无效，跳过 Co-authored-by" in result.stderr
+        assert git(*MESSAGE).stdout.strip() == SUBJECT
 
 
 @pytest.mark.parametrize(
@@ -258,6 +292,35 @@ def test_editor_amend_with_custom_comments_keeps_all_trailers(git, tmp_path, ver
     )
 
 
+@pytest.mark.parametrize("prefix", ["//", "Co"])
+def test_multichar_comment_and_scissors_in_verbose_commit(git, tmp_path, prefix):
+    config = ("-c", f"core.commentString={prefix}")
+    if not git(*config, "stripspace", "--comment-lines", stdin="x\n").stdout.startswith(
+        prefix
+    ):
+        pytest.skip("Git does not support core.commentString")
+    (tmp_path / "change").write_text("中文 diff\n")
+    git("add", "change")
+    result = git(
+        *config,
+        *COMMIT,
+        "-e",
+        "-v",
+        "-m",
+        f"# keep this line\n{prefix} 中文注释",
+        GIT_EDITOR="true",
+        WING_MODEL_NAME="gpt-6.3-astra",
+    )
+    raw = (tmp_path / ".git" / "COMMIT_EDITMSG").read_text()
+    assert f"{prefix} ------------------------ >8" in raw and "+中文 diff" in raw
+    expected = f"{SUBJECT}\n\n# keep this line"
+    if prefix == "Co":
+        assert "注释前缀会隐藏署名" in result.stderr and ASTRA not in raw
+    else:
+        expected += f"\n\n{ASTRA}"
+    assert git(*MESSAGE).stdout.strip() == expected
+
+
 @pytest.mark.parametrize(
     "args", [("-c", "commit.template=template", "commit"), ("commit", "-t", "template")]
 )
@@ -286,6 +349,22 @@ def test_template_abort_preserves_index_and_edited_template_gets_credit(
     git(*args, GIT_EDITOR="echo 'fix(dev): edited' >", WING_MODEL_NAME=model)
     assert git(*MESSAGE).stdout.strip() == f"fix(dev): edited\n\n{ASTRA}"
     assert not (tmp_path / ".git" / "COMMIT_EDITMSG.wing-template").exists()
+
+
+def test_template_marker_failure_keeps_git_abort_and_reports_the_cause(git, tmp_path):
+    (tmp_path / "template").write_text(SUBJECT + "\n")
+    (tmp_path / ".git" / "COMMIT_EDITMSG.wing-template").mkdir()
+    result = git(
+        "commit",
+        "--allow-empty",
+        "-t",
+        "template",
+        GIT_EDITOR="true",
+        WING_MODEL_NAME="gpt-6.3-astra",
+        check=False,
+    )
+    assert result.returncode != 0 and "did not edit" in result.stderr
+    assert "无法处理模板摘要" in result.stderr and "无法添加" not in result.stderr
 
 
 def test_canceled_editor_does_not_affect_explicit_message(git, tmp_path):

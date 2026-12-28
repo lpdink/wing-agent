@@ -144,7 +144,7 @@ def commit_comment(path):
             return "#"
         raise
     prefix = os.fsdecode(values.split(b"\0")[-2].partition(b"\n")[2])
-    if prefix.lower() == "auto" or "Co-authored-by: ".startswith(prefix):
+    if prefix.lower() == "auto":
         if os.environ.get("WING_SESSION_ID"):
             print("Wing: 无法确定注释前缀，跳过 Co-authored-by。", file=sys.stderr)
         return None
@@ -152,7 +152,7 @@ def commit_comment(path):
 
 
 def template_digest(lines):
-    # Git 忽略只改空白、注释或追加 Signed-off-by 的模板编辑。
+    # 保守忽略空行、注释和签署行。只改段间空行时，Git 可提交，钩子不补署名。
     text = "\n".join(
         line.rstrip() for _, line in lines if not line.startswith("Signed-off-by:")
     )
@@ -167,21 +167,38 @@ def template_unchanged(path, lines, source):
             with marker.open("xb") as handle:
                 handle.write(template_digest(lines))
         return False
+    # 摘要链接不可信，既不读取目标，也不通过追加署名改变 Git 的模板判定。
+    if marker.is_symlink():
+        marker.unlink()
+        return True
     if not marker.is_file():
-        return False
+        return marker.exists()  # 只有摘要缺席时才按普通提交处理。
     try:
-        return marker.is_symlink() or marker.read_bytes() == template_digest(lines)
+        return marker.read_bytes() == template_digest(lines)
     finally:
         marker.unlink(missing_ok=True)
 
 
-def add_coauthor(path, message, end, subject):
-    session_id = os.environ.get("WING_SESSION_ID", "")
-    if not session_id.strip() or not subject or subject.startswith(GENERATED_PREFIXES):
+def valid_session_id(value):
+    # 与 crates/wing/src/cmd/common.rs 的 checked_session_id 及
+    # gateway/internal/httpapi/session.go 的 ValidateSessionID 一致，空格也是有效内容。
+    raw = os.fsencode(value)
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return 0 < len(raw) <= 128 and not re.search(rb"^\.|\.\.|[/\\\x00-\x1f\x7f]", raw)
+
+
+def add_coauthor(path, message, end, subject, comment):
+    session_id = os.environ.get("WING_SESSION_ID")
+    if session_id is None or not subject or subject.startswith(GENERATED_PREFIXES):
         return
-    if len(os.fsencode(session_id)) > 128 or re.search(
-        r"^\.|\.\.|[/\\\x00-\x1f\x7f]", session_id
-    ):
+    if not valid_session_id(session_id):
+        print("Wing: WING_SESSION_ID 无效，跳过 Co-authored-by。", file=sys.stderr)
+        return
+    if "Co-authored-by: ".startswith(comment):
+        print("Wing: Git 注释前缀会隐藏署名，跳过 Co-authored-by。", file=sys.stderr)
         return
     if any(
         (path.parent / head).exists()
@@ -228,6 +245,7 @@ def write_trailer(path, message, end, name, email):
     try:
         with tmp:
             tmp.write(body + tail)
+        os.chmod(tmp.name, path.stat().st_mode & 0o7777)
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
@@ -256,10 +274,16 @@ def main():
     if comment:
         try:
             unchanged = template_unchanged(path, lines, source)
-            if source is None and not found and not unchanged and lines:
-                add_coauthor(path, message, lines[-1][0], subject)
-        except (OSError, subprocess.SubprocessError):
-            print("Wing: 无法添加 Co-authored-by，保留原提交信息。", file=sys.stderr)
+        except OSError:
+            print("Wing: 无法处理模板摘要，保留原提交信息。", file=sys.stderr)
+            unchanged = True
+        if source is None and not found and not unchanged and lines:
+            try:
+                add_coauthor(path, message, lines[-1][0], subject, comment)
+            except (OSError, subprocess.SubprocessError):
+                print(
+                    "Wing: 无法添加 Co-authored-by，保留原提交信息。", file=sys.stderr
+                )
     if not found:
         return 0
 
