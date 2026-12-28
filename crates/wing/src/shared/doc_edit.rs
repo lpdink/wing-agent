@@ -45,6 +45,7 @@ use wing_api_client::models::PathStep;
 use wing_api_client::models::SettingKind;
 use wing_api_client::models::SettingNode;
 use wing_api_client::models::SettingProblem;
+use wing_api_client::models::SettingsGetResponse;
 use wing_api_client::models::parse_path;
 
 /// 两个使用者的 UX 策略 —— 每个入口的必填参数（语义差异显式，见模块文档的矩阵）。
@@ -68,41 +69,120 @@ pub(crate) fn invalid_bool_path<'a>(
         .then_some(path)
 }
 
-/// Validate the original input before handing it to the document editor. A
-/// `Value` alone cannot distinguish a long decimal rounded to 1.0 from 1.0.
-pub(crate) fn parse_setting_json(raw: &str) -> Result<Value, serde_json::Error> {
+/// A rejected boolean may be repaired explicitly. Both editors prevent
+/// submission until that field has been replaced or removed.
+pub(crate) fn decode_settings(
+    raw: &[u8],
+    catalog: &SettingNode,
+) -> serde_json::Result<SettingsGetResponse> {
+    use serde::de::Error;
+    let raw = std::str::from_utf8(raw).map_err(serde_json::Error::custom)?;
+    let state: SettingsGetResponse = serde_json::from_str(raw)
+        .map_err(|_| serde_json::Error::custom("设置无法解码，请直接编辑 config.yaml"))?;
+    check_setting_tokens(raw, |path, text| {
+        let [PathStep::Key(key), steps @ ..] = path else {
+            return Ok(());
+        };
+        if key == "values"
+            && !number_preserved(&state.values, steps, text)
+            && !state
+                .problems
+                .iter()
+                .filter_map(|p| invalid_bool_path(catalog, p))
+                .filter_map(parse_path)
+                .any(|repair| repair == steps)
+        {
+            return Err(precision_error());
+        }
+        Ok(())
+    })?;
+    Ok(state)
+}
+
+fn precision_error() -> serde_json::Error {
+    use serde::de::Error;
+    serde_json::Error::custom("数字无法无损保存，请直接编辑 config.yaml")
+}
+
+fn number_preserved(values: &Value, path: &[PathStep], original: &str) -> bool {
+    get_path(values, path)
+        .and_then(Value::as_number)
+        .is_some_and(|number| {
+            let encoded = number.to_string();
+            original == encoded || same_decimal(original, &encoded)
+        })
+}
+
+pub(crate) fn parse_setting_json(raw: &str) -> serde_json::Result<Value> {
+    use serde::de::Error;
+    let value = serde_json::from_str(raw).map_err(|error| {
+        // A private serde_json wrapper can cause a data error quoting its value.
+        if error.is_data() {
+            serde_json::Error::custom("设置值无法安全解码")
+        } else {
+            error
+        }
+    })?;
+    check_setting_tokens(raw, |path, text| {
+        if number_preserved(&value, path, text) {
+            Ok(())
+        } else {
+            Err(precision_error())
+        }
+    })?;
+    Ok(value)
+}
+
+/// Walk tokens in already decoded JSON. Exact keys and indices keep a rejected
+/// boolean from exempting siblings or lookalike keys inside a free-form map.
+fn check_setting_tokens(
+    raw: &str,
+    mut check_number: impl FnMut(&[PathStep], &str) -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
     use serde::de::Error;
     use std::sync::LazyLock;
-
-    // Only scan validated JSON. Consume whole strings so digits and escaped
-    // quotes inside them can never be mistaken for numeric tokens.
-    static TOKENS: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*"#).unwrap());
-    serde_json::from_str::<serde::de::IgnoredAny>(raw)?;
+    static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*|[\[\]{},]"#).unwrap()
+    });
+    let mut path = Vec::new();
     for token in TOKENS.find_iter(raw) {
         let text = token.as_str();
-        if text.starts_with('"') {
-            // serde_json can interpret these object keys as scalar values.
-            if raw[token.end()..].trim_start().starts_with(':')
-                && matches!(
-                    serde_json::from_str::<String>(text)?.as_str(),
-                    "$serde_json::private::RawValue" | "$serde_json::private::Number"
-                )
-            {
-                return Err(serde_json::Error::custom(
-                    "JSON 对象含有保留键，无法安全保存",
-                ));
+        match text.as_bytes()[0] {
+            b'{' => path.push(PathStep::Key(String::new())),
+            b'[' => path.push(PathStep::Index(0)),
+            b'}' | b']' => {
+                path.pop();
             }
-            continue;
-        }
-        let encoded = serde_json::from_str::<serde_json::Number>(text)?.to_string();
-        if text != encoded && !same_decimal(text, &encoded) {
-            return Err(serde_json::Error::custom(
-                "JSON 数字无法无损保存，请直接编辑 config.yaml",
-            ));
+            b',' => {
+                if let Some(PathStep::Index(i)) = path.last_mut() {
+                    *i += 1;
+                }
+            }
+            b'"' => {
+                if !raw[token.end()..].trim_start().starts_with(':') {
+                    continue;
+                }
+                let key = if text.contains('\\') {
+                    serde_json::from_str::<String>(text)?
+                } else {
+                    text[1..text.len() - 1].to_owned()
+                };
+                if matches!(
+                    key.as_str(),
+                    "$serde_json::private::RawValue" | "$serde_json::private::Number"
+                ) {
+                    return Err(serde_json::Error::custom(
+                        "对象含保留键，请直接编辑 config.yaml",
+                    ));
+                }
+                if let Some(PathStep::Key(name)) = path.last_mut() {
+                    *name = key;
+                }
+            }
+            _ => check_number(&path, text)?,
         }
     }
-    serde_json::from_str(raw)
+    Ok(())
 }
 
 fn same_decimal(left: &str, right: &str) -> bool {
@@ -640,6 +720,18 @@ mod tests {
             parse_setting_json(message).unwrap(),
             serde_json::from_str::<Value>(message).unwrap()
         );
+    }
+
+    #[test]
+    fn numeric_tokens_follow_escaped_keys_and_nested_array_indices() {
+        let raw = r#"{"a\u002Eb[1]": [true, ",1e-500", [{"\"": 0.125}, null], 0.01e2]}"#;
+        let value = parse_setting_json(raw).unwrap();
+        assert_eq!(value["a.b[1]"][2][0]["\""], 0.125);
+        assert_eq!(value["a.b[1]"][3], 1.0);
+        for token in ["0.125", "0.01e2"] {
+            let err = parse_setting_json(&raw.replace(token, "1.0e-500")).unwrap_err();
+            assert!(err.to_string().contains("直接编辑 config.yaml"));
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ mod release;
 pub mod reload;
 mod restart;
 pub mod run;
-mod settings_api;
+pub(crate) mod settings_api;
 pub(crate) mod setup;
 pub(crate) mod start;
 mod status;

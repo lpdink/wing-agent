@@ -1,21 +1,35 @@
 //! Setting API 门面：四个 `/api/settings/*` 操作的可注入窄接口。
 //!
-//! `wing config` 与首次运行向导（`cmd::setup`）是同一套端点上的两个界面，
-//! 共用这一份 trait；各自按需再加自己的本地 I/O 方法（见 `setup::SetupBackend`）。
+//! `wing config`、首次运行向导和 TUI 设置面板在同一入口检查整份配置是否可以安全回写。
 //!
-//! trait 保持 `pub(super)`：`async fn in trait` 的 lint 只针对公开 trait，静态分发即可（不用 `dyn`）。
+//! trait 保持 `pub(crate)`：`async fn in trait` 的 lint 只针对公开 trait，静态分发即可（不用 `dyn`）。
 
 use wing_api_client::models::{
-    SettingsGetResponse, SettingsSchemaResponse, SettingsSetRequest, SettingsSetResponse,
-    SettingsStatusResponse,
+    SettingNode, SettingsGetResponse, SettingsSchemaResponse, SettingsSetRequest,
+    SettingsSetResponse, SettingsStatusResponse,
 };
 use wing_api_client::{ApiClientError, GatewayClient as GatewayApiClient};
 
-pub(super) trait SettingsApi {
+pub(crate) fn load_error(error: &ApiClientError) -> String {
+    match error {
+        ApiClientError::Deserialize(e) => e.to_string(),
+        _ => format!("载入设置失败：{error}"),
+    }
+}
+
+pub(crate) trait SettingsApi {
+    async fn load_settings(
+        &self,
+    ) -> Result<(SettingsSchemaResponse, SettingsGetResponse), ApiClientError> {
+        let schema = self.schema().await?;
+        let state = self.get(&schema.root).await?;
+        Ok((schema, state))
+    }
+
     /// `GET /api/settings/schema`
     async fn schema(&self) -> Result<SettingsSchemaResponse, ApiClientError>;
     /// `GET /api/settings/get`
-    async fn get(&self) -> Result<SettingsGetResponse, ApiClientError>;
+    async fn get(&self, catalog: &SettingNode) -> Result<SettingsGetResponse, ApiClientError>;
     /// `GET /api/settings/status`
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError>;
     /// `POST /api/settings/set`
@@ -27,8 +41,9 @@ impl SettingsApi for GatewayApiClient {
         self.settings_schema().await
     }
 
-    async fn get(&self) -> Result<SettingsGetResponse, ApiClientError> {
-        self.settings_get().await
+    async fn get(&self, catalog: &SettingNode) -> Result<SettingsGetResponse, ApiClientError> {
+        self.settings_get_with(|raw| crate::shared::doc_edit::decode_settings(raw, catalog))
+            .await
     }
 
     async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {

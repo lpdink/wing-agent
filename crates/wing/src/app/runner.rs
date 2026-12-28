@@ -23,6 +23,7 @@ use crate::app::settings::PendingSettingsSave;
 use crate::app::settings::changed_leaf_paths;
 use crate::app::transport::Transport;
 use crate::app::transport::{GatewayEndpoint, Recovery, draft_request};
+use crate::cmd::settings_api::{SettingsApi, load_error};
 use crate::gateway::client::MessageWriteError;
 use crate::protocol::{ClientRequest, MediaRef};
 use crate::shared::pinning::{is_pinned, pin_tag_ops};
@@ -580,16 +581,13 @@ pub async fn execute_intent(
                 let session_id = app.session_id().unwrap_or_default().to_owned();
                 let tx = fetch_tx.clone();
                 tokio::spawn(async move {
-                    // schema 是静态目录、get 是当前文档：并发两个请求一次回齐
-                    // （面板打开 / 后台刷新 / R 重载三条路径共用这一份结果）。
-                    let (schema, state) = tokio::join!(http.settings_schema(), http.settings_get());
-                    let payload = match (schema, state) {
-                        (Ok(schema), Ok(state)) => FetchPayload::Settings {
+                    let payload = match http.load_settings().await {
+                        Ok((schema, state)) => FetchPayload::Settings {
                             schema: Box::new(schema),
                             state: Box::new(state),
                         },
-                        (Err(e), _) | (_, Err(e)) => FetchPayload::Toast {
-                            message: format!("载入设置失败：{e}"),
+                        Err(e) => FetchPayload::Toast {
+                            message: load_error(&e),
                             is_error: true,
                         },
                     };
