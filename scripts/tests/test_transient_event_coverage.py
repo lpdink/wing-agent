@@ -7,8 +7,8 @@ from wing_probe.history.invariants import DELTA_EVENT_TYPES, TRANSIENT_EVENT_TYP
 
 
 def test_probe_transient_events_match_gateway_policy() -> None:
-    # conversation/parity_test.go checks every policy against eventSchemas.
-    fixture = REPO_ROOT / "gateway/internal/conversation/testdata/parity.json"
+    # conversation/history_contract_test.go checks every policy against eventSchemas.
+    fixture = REPO_ROOT / "gateway/internal/conversation/testdata/history_contract.json"
     policies = json.loads(fixture.read_text(encoding="utf-8"))["event_policy"]
     transient = set()
     for name, policy in policies.items():
