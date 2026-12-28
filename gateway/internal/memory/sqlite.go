@@ -32,6 +32,8 @@ const (
 	documentFields    = fields + ", summary, content, history_root, segment"
 	visible           = `(d.source <> 'trace' OR NOT EXISTS (SELECT 1 FROM trace_cursors AS c
 		WHERE c.root = d.history_root AND c.session_id = d.session_id AND c.paused = 1))`
+	// A Unicode upgrade changes indexVersion and rebuilds the whole FTS index.
+	schemaMigrationTimeout = 15 * time.Minute
 )
 
 func indexVersion() int {
@@ -61,8 +63,6 @@ func New(path string, observe func(metric, source string)) *Store {
 }
 
 func (s *Store) Close() error {
-	s.opening.Lock()
-	defer s.opening.Unlock()
 	s.closed.Store(true)
 	if pools := s.pools.Swap(nil); pools != nil {
 		return errors.Join(pools.reader.Close(), pools.writer.Close())
@@ -148,7 +148,9 @@ func (s *Store) connect(ctx context.Context) (*connections, error) {
 		err = enableWAL(ctx, writer)
 	}
 	if err == nil && (index != indexVersion() || projection != projectionVersion) {
-		err = prepareSchema(ctx, writer)
+		migrate, cancel := context.WithTimeout(context.WithoutCancel(ctx), schemaMigrationTimeout)
+		defer cancel()
+		err = prepareSchema(migrate, writer)
 	}
 	if err != nil {
 		_ = reader.Close()
@@ -156,7 +158,19 @@ func (s *Store) connect(ctx context.Context) (*connections, error) {
 		return nil, err
 	}
 	pools := &connections{reader, writer}
+	if s.closed.Load() {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, errUnavailable
+	}
 	s.pools.Store(pools)
+	if s.closed.Load() {
+		if s.pools.CompareAndSwap(pools, nil) {
+			_ = reader.Close()
+			_ = writer.Close()
+		}
+		return nil, errUnavailable
+	}
 	return pools, nil
 }
 
