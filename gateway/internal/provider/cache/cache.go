@@ -3,12 +3,14 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"strings"
+	"encoding/json/jsontext"
+	"strconv"
 	"unicode/utf8"
 
-	"github.com/lpdink/wing-agent/gateway/internal/provider/internal/wirejson"
+	"github.com/lpdink/wing-agent/gateway/internal/conversation/wirejson"
 )
 
 // Source is captured by conversation while loading a rule or skill.
@@ -27,39 +29,52 @@ type Segment struct {
 }
 
 func Text(label, text string, source *Source) Segment {
-	var quoted strings.Builder
-	wirejson.AppendString(&quoted, text)
-	return Segment{Label: label, SHA: shortSHA(quoted.String()), Chars: utf8.RuneCountInString(text), Src: source}
+	quoted, _ := jsontext.AppendQuote(nil, text)
+	return Segment{Label: label, SHA: shortSHA(quoted), Chars: utf8.RuneCountInString(text), Src: source}
 }
 
 func Fingerprint(segments []Segment) string {
-	var keys strings.Builder
-	for i, segment := range segments {
-		if i != 0 {
-			keys.WriteByte('|')
-		}
-		keys.WriteString(segment.Label)
-		keys.WriteByte(':')
-		keys.WriteString(segment.SHA)
-	}
-	return shortSHA(keys.String())
+	fp, _ := FingerprintContext(context.Background(), segments)
+	return fp
 }
 
-// Object computes a protocol segment from its canonical JSON representation.
+// Frame both fields by byte length. A filename can contain colons, pipes and
+// even a complete label/digest pair. Keep writes bounded while SQLite is leased.
+func FingerprintContext(ctx context.Context, segments []Segment) (string, error) {
+	digest := sha256.New()
+	for _, segment := range segments {
+		for _, part := range [...]string{segment.Label, segment.SHA} {
+			_, _ = digest.Write(strconv.AppendInt(nil, int64(len(part)), 10))
+			_, _ = digest.Write([]byte{':'})
+			for len(part) > 0 {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				n := min(len(part), 32<<10)
+				_, _ = digest.Write([]byte(part[:n]))
+				part = part[n:]
+			}
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil)[:8]), ctx.Err()
+}
+
+// Object uses the order and number tokens sent to the provider. Native maps
+// have stable keys on marshal, while ordered schemas and inputs retain theirs.
 func Object(label string, value any) (Segment, error) {
 	raw, err := wirejson.Marshal(value)
 	if err != nil {
 		return Segment{}, err
 	}
-	canonical, err := wirejson.Canonical(raw)
+	encoded, err := jsontext.AppendFormat(raw[:0], raw)
 	if err != nil {
 		return Segment{}, err
 	}
-	return Segment{Label: label, SHA: shortSHA(canonical), Chars: utf8.RuneCountInString(canonical)}, nil
+	return Segment{Label: label, SHA: shortSHA(encoded), Chars: utf8.RuneCount(encoded)}, nil
 }
 
-func shortSHA(text string) string {
-	sum := sha256.Sum256([]byte(text))
+func shortSHA(text []byte) string {
+	sum := sha256.Sum256(text)
 	return hex.EncodeToString(sum[:8])
 }
 

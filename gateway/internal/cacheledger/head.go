@@ -17,7 +17,7 @@ import (
 
 const headVersion byte = 1
 
-// Python V6 stores the ordered segment keys and sparse file sources together
+// Schema V6 stores the ordered segment keys and sparse file sources together
 // as a version byte followed by compressed JSON.
 type headSource struct {
 	MTime *string `json:"mtime"`
@@ -185,7 +185,7 @@ func decodeHead(ctx context.Context, blob []byte, fingerprint string) ([]cache.S
 		}
 		return nil, errors.New("unexpected data after cache snapshot")
 	}
-	actual, err := hashSegments(ctx, segments)
+	actual, err := cache.FingerprintContext(ctx, segments)
 	if err != nil {
 		return nil, err
 	}

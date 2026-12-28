@@ -2,8 +2,7 @@ package provider
 
 import (
 	"encoding/json"
-	"strconv"
-	"unicode/utf8"
+	"encoding/json/jsontext"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 )
@@ -18,7 +17,7 @@ type argumentText struct {
 }
 
 func (a *argumentText) UnmarshalJSON(raw []byte) error {
-	*a = argumentText{invalidUTF8: !validToolUnicode(raw)}
+	*a = argumentText{invalidUTF8: !jsontext.Value(raw).IsValid()}
 	return json.Unmarshal(raw, &a.text)
 }
 
@@ -39,36 +38,4 @@ func finalizedToolText(id, name string, raw argumentText) conversation.Block {
 		block.InputError = &message
 	}
 	return block
-}
-
-// The caller has already validated the JSON syntax.
-func validToolUnicode(raw []byte) bool {
-	if !utf8.Valid(raw) {
-		return false
-	}
-	for i := 0; i+1 < len(raw); i++ {
-		if raw[i] != '\\' {
-			continue
-		}
-		i++
-		if raw[i] != 'u' {
-			continue
-		}
-		code, _ := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
-		i += 4
-		switch {
-		case code >= 0xdc00 && code <= 0xdfff:
-			return false
-		case code >= 0xd800 && code <= 0xdbff:
-			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
-				return false
-			}
-			low, _ := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
-			if low < 0xdc00 || low > 0xdfff {
-				return false
-			}
-			i += 6
-		}
-	}
-	return true
 }

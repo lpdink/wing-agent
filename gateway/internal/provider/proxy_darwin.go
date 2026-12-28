@@ -59,7 +59,6 @@ func parseSystemProxySettings(output []byte) (map[string]string, error) {
 		return nil, fmt.Errorf("incomplete macOS system proxy output")
 	}
 	settings := make(map[string]string)
-	// HTTPX takes HTTP/HTTPS proxy addresses from urllib's system mapping.
 	// Both schemes use an HTTP proxy, with CONNECT for HTTPS destinations.
 	for _, key := range []string{"HTTP", "HTTPS"} {
 		enabled, _ := strconv.ParseInt(fields[key+"Enable"], 10, 32)

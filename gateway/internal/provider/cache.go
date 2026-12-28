@@ -1,6 +1,11 @@
 package provider
 
-import "github.com/lpdink/wing-agent/gateway/internal/provider/cache"
+import (
+	"maps"
+
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/provider/cache"
+)
 
 // CacheSource is captured while loading a rule or skill.
 type CacheSource = cache.Source
@@ -14,10 +19,48 @@ func TextSegment(label, text string, source *CacheSource) CacheSegment {
 
 func Fingerprint(segments []CacheSegment) string { return cache.Fingerprint(segments) }
 
-func objectSegment(out []CacheSegment, label string, value any) []CacheSegment {
+func objectSegment(out []CacheSegment, label string, value any) ([]CacheSegment, error) {
 	segment, err := cache.Object(label, value)
 	if err != nil {
-		return out
+		return nil, err
 	}
-	return append(out, segment)
+	return append(out, segment), nil
+}
+
+// Route and effective model options qualify the prefix without adding to the
+// system text cost. Stream transport and moving cache markers are excluded.
+func (m *Min) systemSegment(body object, messages []object, declaredTools bool) (CacheSegment, error) {
+	options := maps.Clone(body)
+	delete(options, "messages")
+	delete(options, "stream")
+	delete(options, "stream_options")
+	if declaredTools {
+		delete(options, "tools")
+	}
+	var system any = body["system"]
+	if m.config.Protocol == Anthropic {
+		delete(options, "system")
+	} else {
+		systems := []object{}
+		for index, msg := range messages {
+			if msg["role"] == conversation.RoleSystem {
+				if index != len(systems) {
+					// A mid-conversation system message also depends on its position.
+					msg = object{"index": index, "message": msg}
+				}
+				systems = append(systems, msg)
+			}
+		}
+		system = systems
+	}
+	part, err := cache.Object(cache.SystemWire, system)
+	if err != nil {
+		return CacheSegment{}, err
+	}
+	qualified, err := cache.Object(cache.SystemWire, []any{m.config.Name, m.config.Protocol, m.endpoint, options, part.SHA})
+	if err != nil {
+		return CacheSegment{}, err
+	}
+	part.SHA = qualified.SHA
+	return part, nil
 }
