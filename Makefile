@@ -139,12 +139,8 @@ test-probe-cov:
 # clippy 带 --all-targets：默认目标集不含 benches / examples / 集成测试，
 # 少了它这些目标会无声腐烂（曾经的实例：benches 里 CellContext 缺字段，
 # 编译不过却谁也不知道）。代价是这几个目标也在门禁里编译一遍。
-check-rust:
-	@echo "🔍 Running cargo fmt..."; \
-	cargo fmt --check || { echo "❌ cargo fmt failed"; exit 1; }; \
-	echo "✅ cargo fmt passed"; \
-	echo ""; \
-	echo "🔍 Running cargo clippy (--all-targets)..."; \
+check-rust: fmt-check-rust
+	@echo "🔍 Running cargo clippy (--all-targets)..."; \
 	cargo clippy --all-targets --quiet -- -D warnings 2>&1 || { echo "❌ cargo clippy failed"; exit 1; }; \
 	echo "✅ cargo clippy passed"
 
@@ -152,7 +148,8 @@ fmt-rust:
 	cargo fmt
 
 fmt-check-rust:
-	cargo fmt --check
+	cargo fmt --check || { echo "❌ cargo fmt failed" >&2; exit 1; }
+	@echo "✅ cargo fmt passed"
 
 # ── 增量（patch）覆盖率门禁 ──────────────────────────────────────
 # CI 显式传入 PR 基线；本地比较已提交的改动。阈值由 CI 报告脚本按变量名读取。
