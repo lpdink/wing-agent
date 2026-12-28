@@ -315,12 +315,14 @@ func wsWireChunkSample(t *testing.T) [][]byte {
 func TestWSWireFixtures(t *testing.T) {
 	frames := wsWireFrames(t)
 	wsWireCheckEvents(t, frames)
-	samples := map[string]struct {
-		oldDigest string
-		lines     [][]byte
-	}{
-		"wire_events.jsonl":          {"420e5c9ffc08210ab36948ad0b9c30da32e0044665fddf68e3c525b8ebbc6099", frames},
-		"sync_session_chunked.jsonl": {"e7361ae6ce33c4a51c97b66ba349d7aed6e3897ff64d4939ffa1818f0b1e4c37", wsWireChunkSample(t)},
+	release := map[string]string{
+		"wire_events.jsonl":          "420e5c9ffc08210ab36948ad0b9c30da32e0044665fddf68e3c525b8ebbc6099",
+		"sync_session_chunked.jsonl": "e7361ae6ce33c4a51c97b66ba349d7aed6e3897ff64d4939ffa1818f0b1e4c37",
+	}
+	samples := map[string][][]byte{
+		"wire_events.jsonl":          frames,
+		"sync_session_chunked.jsonl": wsWireChunkSample(t),
+		"wire_numbers.jsonl":         wsWireNumbers(t),
 	}
 	// Go's test cache only tracks inputs under the module root. Keep both the
 	// directory scans and the file reads on the in-module testdata link.
@@ -335,7 +337,7 @@ func TestWSWireFixtures(t *testing.T) {
 			if !strings.HasSuffix(name, ".jsonl") {
 				continue
 			}
-			if _, ok := samples[name]; !ok {
+			if _, ok := samples[name]; !ok || (path != dir && release[name] == "") {
 				t.Fatalf("orphan WS fixture %s", filepath.Join(path, name))
 			}
 			if !file.Type().IsRegular() {
@@ -343,15 +345,18 @@ func TestWSWireFixtures(t *testing.T) {
 			}
 		}
 	}
-	for name, sample := range samples {
+	for name, digest := range release {
+		if samples[name] == nil {
+			t.Fatalf("missing producer for %s", name)
+		}
 		old, err := os.ReadFile(filepath.Join(dir, "v010", name))
-		if err != nil || fmt.Sprintf("%x", sha256.Sum256(old)) != sample.oldDigest {
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(old)) != digest {
 			t.Fatalf("v010/%s differs from the released sample: %v", name, err)
 		}
 	}
 	for name, sample := range samples {
 		path := filepath.Join(dir, name)
-		data := append(bytes.Join(sample.lines, []byte{'\n'}), '\n')
+		data := append(bytes.Join(sample, []byte{'\n'}), '\n')
 		if *wsWireUpdate && !t.Failed() {
 			if err := os.WriteFile(path, data, 0644); err != nil {
 				t.Fatal(err)
