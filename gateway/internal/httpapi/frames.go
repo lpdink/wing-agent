@@ -39,18 +39,22 @@ func randomID() string {
 }
 
 func eventFrames(raw []byte, kind string) ([][]byte, error) {
-	if len(raw) <= SoftFrameBytes {
+	return splitEventFrames(raw, kind, SoftFrameBytes, randomID)
+}
+
+func splitEventFrames(raw []byte, kind string, soft int, nextID func() string) ([][]byte, error) {
+	if len(raw) <= soft {
 		return [][]byte{raw}, nil
 	}
 	if len(raw) > queueBytes {
 		return nil, errQueueFull
 	}
-	frame := chunk{Type: "_chunk", ID: randomID(), OfType: kind, Index: len(raw), Count: len(raw)}
+	frame := chunk{Type: "_chunk", ID: nextID(), OfType: kind, Index: len(raw), Count: len(raw)}
 	header, err := encodeJSON(frame)
 	if err != nil {
 		return nil, err
 	}
-	budget := SoftFrameBytes - len(header)
+	budget := soft - len(header)
 	if budget < 6 {
 		return nil, errors.New("WebSocket event type exceeds frame budget")
 	}

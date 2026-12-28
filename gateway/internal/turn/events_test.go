@@ -31,7 +31,7 @@ func TestFrameEventsQuantizesMeasuredDuration(t *testing.T) {
 		{"one point nine milliseconds", 1900 * time.Microsecond, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			events := frameEvents(provider.Frame{Usage: usage}, "fixture", tc.elapsed, CacheAttribution{})
+			events := FrameEvents(provider.Frame{Usage: usage}, "fixture", tc.elapsed, CacheAttribution{})
 			if len(events) != 1 || events[0].Type != "llm_call_metrics" {
 				t.Fatalf("expected a usage event, got %+v", events)
 			}
@@ -43,7 +43,7 @@ func TestFrameEventsQuantizesMeasuredDuration(t *testing.T) {
 		})
 	}
 	for _, usage := range []*conversation.Usage{nil, {}} {
-		events := frameEvents(provider.Frame{Usage: usage, Text: "streaming"}, "fixture", time.Nanosecond, CacheAttribution{})
+		events := FrameEvents(provider.Frame{Usage: usage, Text: "streaming"}, "fixture", time.Nanosecond, CacheAttribution{})
 		if len(events) != 1 || events[0].Type != "text" {
 			t.Fatalf("elapsed without billable usage emitted a metrics event: %+v", events)
 		}
@@ -56,7 +56,7 @@ func TestFrameEventContentAndOrder(t *testing.T) {
 		ToolDeltas: []provider.ToolDelta{{ID: "id", ArgsFragment: "{"}},
 		Usage:      &conversation.Usage{PromptTokens: 1},
 	}
-	events := frameEvents(frame, "fixture", 0, CacheAttribution{})
+	events := FrameEvents(frame, "fixture", 0, CacheAttribution{})
 	want := []string{"reasoning", "text", "tool_call_stream", "llm_call_metrics"}
 	if len(events) != len(want) {
 		t.Fatalf("events: %+v", events)
@@ -142,7 +142,7 @@ func BenchmarkFrameEventFanout(b *testing.B) {
 				ctx := b.Context()
 				i := 0
 				for b.Loop() {
-					events := frameEvents(frames[i%2], "fixture", 0, CacheAttribution{})
+					events := FrameEvents(frames[i%2], "fixture", 0, CacheAttribution{})
 					if err := active.PublishStream(ctx, nil, nil, events...); err != nil {
 						b.Fatal(err)
 					}

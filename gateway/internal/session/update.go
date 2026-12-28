@@ -214,11 +214,21 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if err := st.commitBinding(meta, b, update.Tools != nil); err != nil {
 		return Snapshot{}, err
 	}
+	snapshot := st.snapshot(m.id)
+	if update.Agent != nil {
+		st.resetDreamProgress()
+	}
+	st.publish(update.StateEvent(snapshot, b.model, b.template.Name))
+	st.changed()
+	return snapshot, nil
+}
+
+// StateEvent projects only the fields affected by this live update.
+func (update UpdateOptions) StateEvent(snapshot Snapshot, model settings.ModelRef, agent string) Event {
 	fields := map[string]any{}
 	if update.ModelID != nil || update.Agent != nil {
-		fields["model"], fields["model_id"], fields["provider_name"], fields["model_display_name"] = b.model.Name, nonempty(b.model.ID), b.model.ProviderName, b.model.Spec.VisibleDisplayName()
+		fields["model"], fields["model_id"], fields["provider_name"], fields["model_display_name"] = model.Name, nonempty(model.ID), model.ProviderName, model.Spec.VisibleDisplayName()
 	}
-	snapshot := st.snapshot(m.id)
 	if update.Thinking != nil || update.Agent != nil {
 		fields["thinking"] = snapshot.Execution.EffectiveThinking
 	}
@@ -226,18 +236,15 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		fields["reasoning_effort"] = snapshot.Execution.EffectiveEffort
 	}
 	if update.Yolo != nil || update.Agent != nil {
-		fields["yolo"] = b.yolo
+		fields["yolo"] = snapshot.Execution.Yolo
 	}
 	if update.Title != nil {
-		fields["title"] = meta.SessionName
+		fields["title"] = snapshot.Metadata.SessionName
 	}
 	if update.Agent != nil {
-		st.resetDreamProgress()
-		fields["agent"] = b.template.Name
+		fields["agent"] = agent
 	}
-	st.publish(Event{Type: "session_state_changed", SessionID: m.id, Data: fields})
-	st.changed()
-	return snapshot, nil
+	return Event{Type: "session_state_changed", SessionID: snapshot.ID, Data: fields}
 }
 
 // SetYolo changes only the permission state of the loaded agent. A session

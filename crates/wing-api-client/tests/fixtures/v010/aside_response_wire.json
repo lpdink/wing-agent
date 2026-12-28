@@ -1,0 +1,3 @@
+{
+  "aside_response": "{\"ok\": true, \"request_id\": \"req-contract-aside-1\", \"content\": \"because the fixture is stale\", \"stop_reason\": \"end_turn\", \"tools_ignored\": [\"Bash\"], \"usage\": {\"prompt_tokens\": 1200, \"completion_tokens\": 80, \"cached_tokens\": 1000}, \"cache_expected_tokens\": 1000, \"cache_verdict\": \"hit\", \"duration_ms\": 1234}"
+}

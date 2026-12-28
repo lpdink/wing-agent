@@ -34,7 +34,7 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 			break
 		}
 		// Publish starts in model order, then let each tool run independently.
-		if err := active.Emit(ctx, "tool_call", fields{"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID}); err != nil {
+		if err := active.Emit(ctx, "tool_call", ToolCallEvent(call)); err != nil {
 			continue
 		}
 		launched++
@@ -73,7 +73,7 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 		if messages[index].Role != "" {
 			continue
 		}
-		out := interruptedResult()
+		out := InterruptedResult()
 		if completion, ok := hints[index]; ok {
 			out.Content = completion.hint + "\n" + out.Content
 			out.DurationMS = new(max(0, interruptedAt.Sub(completion.writeStarted).Milliseconds()))
@@ -138,9 +138,17 @@ func toolTiming(ctx context.Context, active *session.Turn, id string, timeout, e
 	if ctx.Err() != nil {
 		return
 	}
-	_ = active.Emit(ctx, "tool_execution_timing", fields{
+	_ = active.Emit(ctx, "tool_execution_timing", ToolTimingEvent(id, timeout, elapsed, running))
+}
+
+func ToolCallEvent(call conversation.ToolCall) fields {
+	return fields{"tool_name": call.Name, "tool_args": call.Arguments, "tool_call_id": call.ID}
+}
+
+func ToolTimingEvent(id string, timeout, elapsed time.Duration, running bool) fields {
+	return fields{
 		"tool_call_id": id, "timing": fields{"elapsed_ms": elapsed.Milliseconds(), "running": running, "timeout_secs": timeout.Seconds()},
-	})
+	}
 }
 
 type askAdapter struct{ active *session.Turn }
@@ -162,6 +170,11 @@ func toolMessage(call conversation.ToolCall, out tools.Result, truncate *Truncat
 }
 
 func emitToolResult(ctx context.Context, active *session.Turn, model string, call conversation.ToolCall, out tools.Result, interrupted bool) {
+	_ = active.Emit(ctx, "tool_call_result", ToolCallResultEvent(model, call, out))
+	_ = active.Emit(ctx, "tool_result_turn", ToolResultTurnEvent(call, out, interrupted, eventID()))
+}
+
+func ToolCallResultEvent(model string, call conversation.ToolCall, out tools.Result) fields {
 	media := make([]conversation.ReplayMediaRef, 0, len(out.Media))
 	for _, ref := range out.Media {
 		media = append(media, conversation.ReplayMediaRef(ref))
@@ -173,12 +186,15 @@ func emitToolResult(ctx context.Context, active *session.Turn, model string, cal
 	if out.DurationMS != nil {
 		data["duration_ms"] = *out.DurationMS
 	}
-	_ = active.Emit(ctx, "tool_call_result", data)
+	return data
+}
+
+func ToolResultTurnEvent(call conversation.ToolCall, out tools.Result, interrupted bool, uuid string) fields {
 	result := fields{
-		"uuid": eventID(), "tool_use_id": call.ID, "tool_name": call.Name, "content": out.Content, "is_error": !out.Success,
+		"uuid": uuid, "tool_use_id": call.ID, "tool_name": call.Name, "content": out.Content, "is_error": !out.Success,
 	}
 	if interrupted {
 		result["interrupted"] = true
 	}
-	_ = active.Emit(ctx, "tool_result_turn", result)
+	return result
 }

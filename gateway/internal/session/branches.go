@@ -23,6 +23,10 @@ func (s *Service) Branches(ctx context.Context, id string) ([]conversation.Branc
 	})
 }
 
+func BranchTargetsEvent(id string, targets []conversation.BranchTarget) Event {
+	return Event{Type: "branch_targets", SessionID: id, Data: map[string]any{"targets": targets}}
+}
+
 type rewindSyncSnapshot Snapshot
 
 func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error) {
@@ -69,7 +73,7 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		targets := st.chain.BranchTargets()
 		st.publish(Event{Type: "context_stats", SessionID: owner.id, Data: snap},
 			Event{Type: "sync_session", SessionID: owner.id, Data: rewindSyncSnapshot(snap)},
-			Event{Type: "branch_targets", SessionID: owner.id, Data: map[string]any{"targets": targets}})
+			BranchTargetsEvent(owner.id, targets))
 		return plan.Draft, nil
 	})
 }
