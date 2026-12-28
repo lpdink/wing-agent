@@ -63,11 +63,9 @@ from wing_probe.history.view import (
 #: spec 硬要求的最小黑名单：流式 delta 形态（正文 / 推理 / 工具参数增量）。
 DELTA_EVENT_TYPES: frozenset[str] = frozenset({"text", "reasoning", "tool_call_stream"})
 
-#: 扩展黑名单：产品中 ``persist=False`` 的全部事件类型（只读参考 ``libs/core/wing/event/*.py``）。语义是"只广播、
-#: 不落盘、无 Message 孪生"——出现在 ``history.jsonl`` 里即为持久化语义被破坏（比 spec 的最低要求更严）。
+#: 瞬态事件只广播，出现在 ``history.jsonl`` 里即为持久化语义被破坏。
 TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
     {
-        # event/react.py
         "tool_call",
         "tool_execution_timing",
         "tool_call_result",
@@ -78,19 +76,15 @@ TRANSIENT_EVENT_TYPES: frozenset[str] = DELTA_EVENT_TYPES | frozenset(
         "user_message_queued",
         "user_message_committed",
         "user_messages_dropped",
-        # event/state_change.py
         "sync_session",
         "session_history_refreshed",
         "session_state_changed",
         "session_init",
         "settings_changed",
-        # event/query_response.py
         "context_stats",
         "branch_targets",
-        # event/base.py
         "delivered",
         "notice",
-        # event/aside.py（旁路调用：只广播、永不重放）
         "aside_started",
         "aside_delta",
         "aside_done",
@@ -110,7 +104,7 @@ FORK_METADATA_FIELDS: tuple[str, ...] = (
 )
 
 #: 与源 session 的**当前** metadata 交叉对账的快照字段（`forked_from` 恒校验）。收录口径：fork 写入子记录时**必然**
-#: 等于源侧记录的字段。刻意不收 `append_system_prompt`（子记录 = 继承的源 append + 本次 hook 注入）与 `tools` /
+#: 等于源侧记录的字段。刻意不收 `append_system_prompt` 与 `tools` /
 #: `yolo`（子记录取 **live 有效值**，而源侧存在不落记录的 live 变更路径，live 与记录合法漂移）。
 FORK_SNAPSHOT_FIELDS: tuple[str, ...] = (
     "workspace",
@@ -512,8 +506,7 @@ def assert_no_transient_records(
 # ── 不变量 4：落盘规范形（null 不写 · 派生字段不写）────────
 
 
-#: assistant 记录的派生扁平字段：``content_blocks`` 的派生物，落盘恒不写
-#: （``store/records.py`` 的 ``canonical_record``；块数组是唯一存储）。
+#: assistant 记录的派生扁平字段：``content_blocks`` 的派生物，落盘恒不写。
 DERIVED_FLAT_FIELDS: frozenset[str] = frozenset(
     {"content", "reasoning_content", "tool_calls"}
 )

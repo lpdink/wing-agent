@@ -1,7 +1,6 @@
 """就绪握手：``/api/health`` 的 200 **不代表**应答者是我们起的那个进程。
 
-``reserve_port()`` 是 ``bind(0)`` 后立刻释放，从预留到子进程真正 bind 之间有窗口
-（子进程要跑完解释器启动 + ``import wing``，过载的 CI 上以秒计）。窗口里另一个
+``reserve_port()`` 是 ``bind(0)`` 后立刻释放，从预留到子进程真正 bind 之间有窗口。窗口里另一个
 probe env 拿到同一个端口后，那个端口上听的是别人的网关：``/api/health`` 无鉴权、
 照常 200。判错的代价不是红而是**假绿**——整套场景对着别人的 ``WING_HOME`` 跑断言
 （还会顺手改掉邻居的 config.yaml）。
@@ -84,7 +83,6 @@ async def test_a_neighbours_gateway_is_never_reported_as_ready(
             tmp_path / "victim",
             health_timeout=5.0,
             gateway_attempts=2,
-            env_overrides={"PYTHONIOENCODING": "utf-8"},
         )
         try:
             with pytest.raises(ProbeEnvError) as info:

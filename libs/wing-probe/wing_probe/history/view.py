@@ -1,9 +1,7 @@
 """history.jsonl 独立解析视图。
 
 **独立实现**：本模块不 import ``wing`` —— 落盘格式只被当作"外来生产者的产物"
-手写解析。被解析的格式（只读参考：
-
-``libs/core/wing/store/file.py`` / ``wing/chain.py``）：
+手写解析。被解析的格式如下。
 
 - 每行一条 JSON：Message 记录（``role ∈ system/user/assistant/tool``）与事件记录
   （``role="event"`` + ``type``）**混排**、共享链拓扑（``uuid`` / ``parent_uuid``）；
@@ -32,7 +30,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-#: 文件后端布局中的文件名（``store/file.py``）。
+#: 文件后端布局中的文件名。
 HISTORY_FILE = "history.jsonl"
 METADATA_FILE = "metadata.json"
 
@@ -208,7 +206,7 @@ def derive_flat_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     """assistant 记录的派生扁平字段（镜像实现：``content_blocks`` 是唯一真相）。
 
     落盘只存事实：assistant 记录不携带 ``content`` / ``reasoning_content`` /
-    ``tool_calls``（见 ``store/records.py`` 的 ``canonical_record``），读出来的值由实现按块
+    ``tool_calls``，读出来的值由实现按块
     数组现算。断言口径必须与实现同构——否则同一份上下文会呈现成两种语义。
 
     派生规则（与 ``Message.content`` / ``reasoning_content`` / ``tool_calls``
@@ -604,8 +602,7 @@ class HistoryView:
         :attr:`records` 的快照语义不同）：这是"待生效状态是否已落盘"的观测点，
         必须反映当下。
 
-        缺失返回 None；损坏 / 非对象返回 None（实现口径：损坏数据丢弃，见
-        ``store/file.py`` 的 ``read_aux``）。``key`` 越界（含 ``/``）直接报错
+        缺失、损坏或非对象返回 None。``key`` 越界（含 ``/``）直接报错
         ——aux key 是扁平标识符，路径拼接不静默越界。
         """
         path = self.aux_path(key)
