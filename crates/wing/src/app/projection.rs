@@ -435,9 +435,14 @@ impl App {
                 cache_expected_tokens,
                 ..
             } => {
-                self.status.session_prompt_tokens += prompt_tokens;
-                self.status.session_completion_tokens += completion_tokens;
-                self.status.session_cached_tokens += cached_tokens;
+                // Match session.addUsage in the gateway. Only the ledger ignores nonpositive deltas.
+                let add_usage = |total: i64, delta: i64| total.saturating_add(delta.max(0));
+                self.status.session_prompt_tokens =
+                    add_usage(self.status.session_prompt_tokens, prompt_tokens);
+                self.status.session_completion_tokens =
+                    add_usage(self.status.session_completion_tokens, completion_tokens);
+                self.status.session_cached_tokens =
+                    add_usage(self.status.session_cached_tokens, cached_tokens);
 
                 self.turn.usage = TurnUsage {
                     prompt_tokens,
@@ -618,7 +623,7 @@ impl App {
                 // so total = input + output (not input + output + cached).
                 let total_tokens = usage.as_ref().map(|u| {
                     let get = |key| u.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
-                    get("input_tokens") + get("output_tokens")
+                    get("input_tokens").saturating_add(get("output_tokens"))
                 });
 
                 // Store turn result for Done handler consumption.
