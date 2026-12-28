@@ -167,13 +167,19 @@ test('publish coverage from the trusted base client only for the same open PR re
   assert.equal(post.if, "steps.revision.outputs.current == 'true'");
   const AsyncFunction = (async () => {}).constructor;
   const check = new AsyncFunction('context', 'github', 'core', revision.with.script);
-  for (const change of [{}, { state: 'closed' }, { base: { ref: 'other' } }, { head: { ...pr.head, repo: null } },
-    { head: { ...pr.head, sha: pr.base.sha } }]) {
+  for (const change of [
+    {},
+    { state: 'closed' },
+    { base: { ...pr.base, ref: 'other' } },
+    { base: { ...pr.base, sha: 'c'.repeat(40) } },
+    { head: { ...pr.head, repo: null } },
+    { head: { ...pr.head, sha: pr.base.sha } },
+  ]) {
     let output;
     const get = params => { assert.deepEqual(params, target); return { data: { ...pr, ...change } }; };
     await check({ repo, payload: { repository, pull_request: pr } }, { rest: { pulls: { get } } }, {
       notice() {}, setOutput(name, value) { assert.equal(name, 'current'); output = value; },
     });
-    assert.equal(output, String(Object.keys(change).length === 0));
+    assert.equal(output, String(Object.keys(change).length === 0), JSON.stringify(change));
   }
 });

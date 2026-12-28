@@ -423,7 +423,8 @@ jobs:
             const expected = context.payload.pull_request;
             const {data: pr} = await github.rest.pulls.get({ ...context.repo, pull_number: expected.number });
             const current = pr.state === 'open' && pr.head.repo?.id === context.payload.repository.id &&
-              pr.base.ref === expected.base.ref && pr.head.sha === expected.head.sha;
+              pr.base.ref === expected.base.ref && pr.base.sha === expected.base.sha &&
+              pr.head.sha === expected.head.sha;
             if (!current) core.notice('Skipping stale coverage comment');
             core.setOutput('current', String(current));
 
