@@ -410,4 +410,5 @@ async fn cancel_keeps_a_concurrent_session_usable() {
         [(second.as_str(), "other session")]
     );
     client.shutdown().await;
+    assert_eq!(gateway.count("/api/session/interrupt"), 1);
 }

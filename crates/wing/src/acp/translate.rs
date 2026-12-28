@@ -21,7 +21,7 @@
 //! | `diff_content` | `ToolCallUpdate`（content 追加 `Diff`，锚定 tool_call_id） |
 //! | `session_state_changed{title}` | `SessionInfoUpdate` |
 //! | `context_stats` | `UsageUpdate`（窗口 <=0 跳过） |
-//! | `turn_result` / `interrupted` / `error` | 轮次终态（end_turn / cancelled / JSON-RPC error） |
+//! | `turn_result` / `interrupted` / `error` | 轮次终态（end_turn / max_turn_requests / cancelled / JSON-RPC error） |
 //! | 其余 | 零帧（debug 日志） |
 //!
 //! 子模块 [`replay`]：`session/load` 的历史回放投影（`sync_session` 快照 → update 序列）。它与实时
