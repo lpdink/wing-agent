@@ -1,0 +1,101 @@
+# Upgrading Wing from 0.10.0 to 0.11.0
+
+Wing keeps your YAML, file sessions and SQLite data in place. The new Go gateway
+can continue existing sessions and read archived history and memories. A first
+open may rebuild the memory search index. Provider cache hits may drop briefly
+(roughly a five-minute cache window). Finish active work first. In-flight turns
+and unanswered prompts cannot be carried across a process restart.
+
+## Stop and back up
+
+1. Check `wing status` and the configured host and port. Keep the same
+   `WING_HOME` (default `~/.wing`) and `WING_SESSIONS_PATH` throughout. Pause
+   automation, wait for active turns, and close clients that might restart the
+   service. Run `wing stop` with the old installation.
+2. Wait for the old process to exit and release its locks. An unreachable port
+   alone is insufficient. Keep a single writer even if two processes would use
+   different ports. Never remove a lock file to force a handoff.
+3. Make and verify a private cold copy of the entire Wing home **and** any
+   external session directory or symlink targets. Preserve permissions, hidden
+   files, and links. Include `core/config.yaml`, `core/wing.db`, `core/memory/`,
+   and any SQLite `-wal`, `-shm` or `-journal` files with their databases. The
+   session root (default `core/sessions` under Wing home) includes metadata,
+   JSONL history, attachments, media, and `.archive` with its index and gzip logs.
+   Keep the snapshot offline. It may contain keys and private conversations.
+
+## Install and check both commands
+
+There is no built-in updater. Once the 0.11.0 wheels are available, activate
+the environment that installed 0.10.0 and use **one** of these commands.
+Both were tested for fresh installs and in-place package upgrades on Linux x86-64.
+
+```sh
+python -m pip install --upgrade wing-agent==0.11.0
+# Alternative for uv-managed environments
+uv pip install --upgrade wing-agent==0.11.0
+```
+
+The [uv tool command](../README.md#quick-start) installs the two executable
+packages directly in a separate environment. Check for conflicting older tools
+before switching install methods. Installing a package does not stop the running
+gateway or copy a replacement to `$WING_HOME/bin`.
+
+`wing start` and commands that auto-start Wing **reuse a healthy gateway first**,
+even after an upgrade. For a fresh start, including the start phase of `wing restart`,
+Wing checks these locations in order.
+
+1. `WING_GATEWAY_CMD` if set. Give one executable path without arguments. An
+   invalid override fails immediately, including an empty value.
+2. `$WING_HOME/bin/wing-gateway`
+3. `$WING_HOME/venv/bin/wing-gateway`
+4. `wing-gateway` on `PATH`
+
+An old venv wins over a newly installed command on `PATH`. Upgrade that venv,
+retire the stale installation after backup, or export `WING_GATEWAY_CMD` with
+the absolute path of the new binary in the environment used for future starts.
+`command -v wing-gateway` checks the shell's lookup only.
+
+```sh
+command -v wing
+command -v wing-gateway
+wing --version
+wing start
+wing status
+wing ps --all --json
+wing archive --list --json
+wing memory list --json
+```
+
+Compare the client version and commit with the **running service** in `wing status`.
+Check a known session and its history before resuming automation. On failure,
+stop all writers and preserve the failed state separately. **In-place downgrade
+is not guaranteed.** To go back, restore the entire pre-upgrade snapshot to its
+original paths with the matching old software. Later writes stay in the newer
+copy. Wing does not merge them into the restored data.
+
+For provider options that require very large integers or high-precision decimals,
+edit `core/config.yaml` directly and check the result of `wing reload`. Avoid
+round-tripping those values through a client that may round JSON numbers.
+
+## Permissions and extensions
+
+- The top-level `yolo` defaults to `false`. An agent's `yolo` can override it
+  (`null` inherits). Without YOLO, each nonempty built-in Bash call, even
+  whitespace or a repeated command, requires approval. Rejection, cancellation
+  or no answer leaves it unexecuted. Approval covers the entire command string.
+- New `wing run` and stdio (`wing -p`) sessions force YOLO. Restrict tools before
+  dispatch. `wing run -r` keeps the session's YOLO setting. `wing resume` loads
+  an existing session without sending a new prompt.
+- The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
+  as extra fields. Nonempty values trigger warnings in the startup log
+  (`$WING_HOME/core/logs/gateway.log` for `wing start`), on reload and on save.
+  Neither key is an active setting. Replace allowlists with individual approvals
+  or knowingly enable YOLO in a trusted environment.
+- Wing no longer imports Python hooks. Move session setup, input filtering and
+  tool checks into your own scripts or [SDK client](../libs/wing-sdk/README.md).
+  Re-establish any redaction or access checks **before** resuming work. Remote
+  tools must enforce their own policy.
+- The three distributions no longer provide `import wing_agent` or the `wing`
+  Python runtime API. The separate `wing-hooks` package is retired. Use HTTP,
+  WebSocket or the SDK. For a pip or uv pip install, query `importlib.metadata.version("wing-agent")`
+  in the installation environment. `wing --version` also works for tool installs.
