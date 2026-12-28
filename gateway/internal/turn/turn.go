@@ -121,7 +121,7 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			result.Text = text
 		}
 		calls := message.ToolCalls()
-		if err := active.Emit(ctx, "assistant_turn", assistantEvent(message, binding.Model)); err != nil && ctx.Err() == nil {
+		if err := active.Emit(ctx, "assistant_turn", AssistantEvent(message, binding.Model, eventID())); err != nil && ctx.Err() == nil {
 			return err
 		}
 		var toolsOut []conversation.Message

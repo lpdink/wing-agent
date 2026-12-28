@@ -214,7 +214,7 @@ func (s *Session) generateDream(ctx context.Context, flight *dreamFlight, events
 		if ctx.Err() != nil || st.dream.flight != flight || st.closing {
 			return ErrAsideInterrupted
 		}
-		st.publish(events.event("aside_started", nil))
+		st.publish(events.wire().Started())
 		return nil
 	}); err != nil {
 		return AsideResult{}, err
@@ -252,7 +252,7 @@ func (s *Session) generateDream(ctx context.Context, flight *dreamFlight, events
 		if st.dream.flight != flight || ctx.Err() != nil || st.closing || timedOut {
 			err = ErrAsideInterrupted
 		}
-		st.publish(events.terminal(result, err))
+		st.publish(events.wire().Terminal(result, err))
 		return nil
 	})
 	if timedOut {

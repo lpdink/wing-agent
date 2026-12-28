@@ -199,7 +199,7 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 		if frame.Blocks != nil {
 			blocks = frame.Blocks
 		}
-		update := StreamUpdate{Blocks: blocks, Pending: pending, Events: frameEvents(frame, binding.Provider, elapsed, attribution)}
+		update := StreamUpdate{Blocks: blocks, Pending: pending, Events: FrameEvents(frame, binding.Provider, elapsed, attribution)}
 		emitErr = r.publishStream(ctx, active, update)
 		if emitErr != nil {
 			cancel()
@@ -256,17 +256,17 @@ func commitPartial(ctx context.Context, active *session.Turn, model string, assi
 	batch := make([]conversation.Message, 1, len(calls)+1)
 	batch[0] = assistant
 	for _, call := range calls {
-		batch = append(batch, toolMessage(call, interruptedResult(), nil))
+		batch = append(batch, toolMessage(call, InterruptedResult(), nil))
 	}
 	if err := active.Commit(ctx, batch); err != nil {
 		return err
 	}
 	for _, call := range calls {
-		emitToolResult(ctx, active, model, call, interruptedResult(), true)
+		emitToolResult(ctx, active, model, call, InterruptedResult(), true)
 	}
 	return nil
 }
 
-func interruptedResult() tools.Result {
+func InterruptedResult() tools.Result {
 	return tools.Result{Output: tools.Output{Content: "Tool call interrupted by user."}}
 }

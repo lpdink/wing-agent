@@ -37,6 +37,12 @@ type CompactResult struct {
 	CompressedTokens json.Number `json:"compressed_tokens"`
 }
 
+func (result CompactResult) Event(id, model string) Event {
+	return Event{Type: "compact_done", SessionID: id, Data: map[string]any{
+		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": model,
+	}}
+}
+
 type compactOperation struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -186,9 +192,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 	st.compactionOutcome("manual", "applied")
 	result := CompactResult{summary.Usage.PromptTokenCount(), summary.Usage.CompletionTokenCount()}
 	st.syncDeclarations()
-	st.publish(Event{Type: "compact_done", SessionID: st.managed.id, Data: map[string]any{
-		"original_tokens": result.OriginalTokens, "compressed_tokens": result.CompressedTokens, "model": st.managed.binding.model.Name,
-	}})
+	st.publish(result.Event(st.managed.id, st.managed.binding.model.Name))
 	st.publish(Event{Type: "context_stats", SessionID: st.managed.id, Data: st.contextStatsFields()})
 	return compactOutcome{result: result}
 }

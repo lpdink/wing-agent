@@ -9,6 +9,7 @@ import (
 
 	"github.com/lpdink/wing-agent/gateway/internal/commands"
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
@@ -138,13 +139,8 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) broadcastSettingsChange(saved settings.SaveResult, exited bool) {
-	const kind = "settings_changed"
-	a.wire.Broadcast(httpapi.Event{Type: kind, Value: map[string]any{
-		"type": kind, "timestamp": time.Now().Format("2006-01-02T15:04:05.999999"),
-		"changed": saved.Changed, "restart_required": saved.RestartRequired,
-		"setup_mode_exited": exited, "fingerprint": saved.Fingerprint,
-		"target": map[string]any{"scope": "global", "client_ids": []string{}},
-	}})
+	event := session.SettingsChanged(saved, exited)
+	a.wire.Broadcast(httpapi.Event{Type: event.Type, Value: event.Wire()})
 }
 
 func (a *App) reloadSettings(w http.ResponseWriter, _ *http.Request) {

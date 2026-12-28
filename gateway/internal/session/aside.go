@@ -74,7 +74,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 			st.asides = make(map[string]asideFlight)
 		}
 		st.asides[requestID] = flight
-		st.publish(events.event("aside_started", nil))
+		st.publish(events.wire().Started())
 		return st.asideRequest(requestID, purpose, tail), nil
 	})
 	if err != nil {
@@ -84,7 +84,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 	settleErr := change(context.WithoutCancel(ctx), owner, func(st *state) error {
 		defer close(flight.done)
 		delete(st.asides, requestID)
-		st.publish(events.terminal(result, runErr))
+		st.publish(events.wire().Terminal(result, runErr))
 		return nil
 	})
 	return result, errors.Join(runErr, settleErr)
@@ -100,26 +100,41 @@ type asideEvents struct {
 	requestID, purpose string
 }
 
-func (a asideEvents) event(kind string, fields map[string]any) Event {
+// AsideWire carries the routing identity shared by one aside's frames.
+type AsideWire struct {
+	SessionID, RequestID, Purpose string
+}
+
+func (a asideEvents) wire() AsideWire {
+	return AsideWire{a.owner.id, a.requestID, a.purpose}
+}
+
+func (a AsideWire) Started() Event { return a.event("aside_started", nil) }
+
+func (a AsideWire) Delta(kind, text string) Event {
+	return a.event("aside_delta", map[string]any{"kind": kind, "content": text})
+}
+
+func (a AsideWire) event(kind string, fields map[string]any) Event {
 	if fields == nil {
 		fields = make(map[string]any)
 	}
-	fields["purpose"] = a.purpose
-	return Event{Type: kind, SessionID: a.owner.id, RequestID: a.requestID, Data: fields}
+	fields["purpose"] = a.Purpose
+	return Event{Type: kind, SessionID: a.SessionID, RequestID: a.RequestID, Data: fields}
 }
 
 func (a asideEvents) delta(ctx context.Context) func(kind, text string) {
 	return func(kind, text string) {
 		_ = change(ctx, a.owner, func(st *state) error {
 			if ctx.Err() == nil {
-				st.publish(a.event("aside_delta", map[string]any{"kind": kind, "content": text}))
+				st.publish(a.wire().Delta(kind, text))
 			}
 			return nil
 		})
 	}
 }
 
-func (a asideEvents) terminal(result AsideResult, err error) Event {
+func (a AsideWire) Terminal(result AsideResult, err error) Event {
 	if err == nil {
 		return a.event("aside_done", result.eventFields())
 	}

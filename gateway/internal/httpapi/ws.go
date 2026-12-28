@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
@@ -316,7 +317,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.writeLoop(conn)
+		c.writeLoop(conn, s.options.Logger)
 	}()
 	s.readLoop(conn, c)
 	c.stop(websocket.CloseNormalClosure, "")
@@ -342,7 +343,23 @@ func writeClientFrame(conn *websocket.Conn, data []byte, budget context.Context)
 	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
-func (c *Client) writeLoop(conn *websocket.Conn) {
+// Read only identifiers, and only on failure. Never send frame contents to the log.
+func (c *Client) frameLogger(logger *slog.Logger, frame []byte) *slog.Logger {
+	var meta struct {
+		Type      string `json:"type"`
+		OfType    string `json:"of_type"`
+		ID        string `json:"id"`
+		SessionID string `json:"session_id"`
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(frame, &meta)
+	if meta.Type == "_chunk" {
+		return logger.With("client_id", c.id, "type", meta.OfType, "chunk_id", meta.ID)
+	}
+	return logger.With("client_id", c.id, "type", meta.Type, "session_id", meta.SessionID, "request_id", meta.RequestID)
+}
+
+func (c *Client) writeLoop(conn *websocket.Conn, logger *slog.Logger) {
 	defer conn.Close()
 	defer c.cancel()
 	defer func() {
@@ -369,6 +386,15 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 				if c.ctx.Err() != nil || (batch.ctx != nil && batch.ctx.Err() != nil) {
 					break
 				}
+				partial := len(batch.partial) > 0 && batch.partial[0] == i
+				if partial {
+					batch.partial = batch.partial[1:]
+				}
+				// Defense in depth if a producer ever bypasses the soft limit. RPCs check before enqueue.
+				if batch.sent == nil && len(frame) > HardFrameBytes {
+					c.frameLogger(logger, frame).Warn("Dropping oversized WebSocket frame", "size", len(frame), "limit", HardFrameBytes)
+					continue
+				}
 				if err := writeClientFrame(conn, frame, batch.ctx); err != nil {
 					var networkError net.Error
 					if errors.As(err, &networkError) && networkError.Timeout() {
@@ -376,15 +402,16 @@ func (c *Client) writeLoop(conn *websocket.Conn) {
 					} else {
 						c.recycle(&c.stats.recycledSendFailed)
 					}
+					if batch.sent == nil {
+						c.frameLogger(logger, frame).Error("WebSocket event write failed", "error", err)
+					}
 					c.writeClose(conn)
 					return
 				}
 				if batch.sent == nil {
 					c.stats.outboundFrames.Add(1)
 					c.stats.outboundBytes.Add(int64(len(frame)))
-					if len(batch.partial) > 0 && batch.partial[0] == i {
-						batch.partial = batch.partial[1:]
-					} else if c.onDelivery != nil {
+					if !partial && c.onDelivery != nil {
 						c.onDelivery(time.Since(batch.scheduled))
 					}
 				}
@@ -515,7 +542,11 @@ type ErrorFrame struct {
 }
 
 func (c *Client) sendFrameError(err error, session, request string) {
-	frame := ErrorFrame{Type: "error", CreatedAt: time.Now().Format("2006-01-02T15:04:05.000000"), Status: 500, Message: err.Error(), SessionID: session, RequestID: request}
+	c.sendFrameErrorAt(err, session, request, time.Now())
+}
+
+func (c *Client) sendFrameErrorAt(err error, session, request string, now time.Time) {
+	frame := ErrorFrame{Type: "error", CreatedAt: now.Format("2006-01-02T15:04:05.000000"), Status: 500, Message: err.Error(), SessionID: session, RequestID: request}
 	var apiErr *Error
 	if errors.As(err, &apiErr) {
 		switch apiErr.Status {
