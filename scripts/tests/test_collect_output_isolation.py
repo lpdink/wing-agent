@@ -8,7 +8,7 @@ worktree 的那一半；**同一个 checkout 内**的两轮曾经共用同一批
 「✅ 全部通过」。
 
 测试通过临时 checkout 和受控 Makefile 检查并行轮次、各门禁失败和日志保留策略。
-同树并发用例先等 A 启动 Python probe，B 完成后才放行 A，因此 A 的结论块在 B 写完
+同树并发用例先等 A 启动 Go probe，B 完成后才放行 A，因此 A 的结论块在 B 写完
 自己的 `.code` 之后才出。两轮的 Go 二进制和执行报告也必须各自保留。
 
 断言的四条边界（都是这条契约的看门人，缺一条就会有下一次无声的回归）：
@@ -38,7 +38,6 @@ SCRIPT = REPO_ROOT / "scripts" / "collect_output.sh"
 
 MAKEFILE = """\
 PY_CODE ?= 0
-PROBE_PY_CODE ?= 0
 PROBE_GO_CODE ?= 0
 GO_CODE ?= 0
 GO_RACE_CODE ?= 0
@@ -46,7 +45,7 @@ GO_CHECK_CODE ?= 0
 TRACE ?= /dev/null
 GO_OUT := $(CURDIR)/target/go
 
-.PHONY: test check test-python test-rust test-probe test-probe-go build-probe-wing build-go \\
+.PHONY: test check test-python test-rust test-probe build-probe-wing build-go \\
         test-go test-go-race check-python check-rust check-go
 
 test check:
@@ -79,24 +78,15 @@ check-go:
 build-probe-wing:
 \t@echo cli >> "$(TRACE)"
 
-test-probe: build-probe-wing
-\t@printf '%s\\n' '[wing-probe] Python'
-\t@echo 'python probe start' >> "$(TRACE)"
-\t@if [ -n "$$PROBE_READY" ]; then touch "$$PROBE_READY"; fi
-\t@while [ -n "$$WAIT_FOR" ] && [ ! -f "$$WAIT_FOR" ]; do sleep 0.05; done
-\t@printf '%s\\n' ' [wing-probe] Go' '[wing-probe] Go '
-\t@if [ $(PROBE_PY_CODE) -eq 0 ]; then echo '===== 17 passed in 0.01s ====='; fi
-\t@echo 'python probe end' >> "$(TRACE)"
-\t@exit $(PROBE_PY_CODE)
-
 build-go:
 \t@mkdir -p "$(GO_OUT)"
 \t@printf '%s\\n' "$${ROUND_NAME:-single}" > "$(GO_OUT)/wing-gateway"
 
-test-probe-go: build-go build-probe-wing
-\t@printf '%s\\n' '[wing-probe] Go'
+test-probe: build-go build-probe-wing
 \t@test "$(GO_PROBE_STRICT)" = 1
-\t@echo 'go probe' >> "$(TRACE)"
+\t@echo "probe:$${GOMAXPROCS:-unset}" >> "$(TRACE)"
+\t@if [ -n "$$PROBE_READY" ]; then touch "$$PROBE_READY"; fi
+\t@while [ -n "$$WAIT_FOR" ] && [ ! -f "$$WAIT_FOR" ]; do sleep 0.05; done
 \t@if [ $(PROBE_GO_CODE) -eq 2 ]; then exit 2; fi
 \t@printf '{"round":"%s"}\\n' "$$(cat "$(GO_OUT)/wing-gateway")" > "$(GO_OUT)/probe-go-execution.json"
 \t@if [ $(PROBE_GO_CODE) -eq 0 ]; then echo '29 passed, 1 skipped in 0.02s'; \\
@@ -134,7 +124,7 @@ def _env(tmp_path: Path, tmp_base: Path, **extra: str) -> dict[str, str]:
     """`TMPDIR` 指到 tmp（不碰宿主机真实的 `wing-*-logs-*`）；`fake_getconf_env` 顺带清掉
     `WING_TEST_SERIAL` / `WING_TEST_BUDGET_*` 等并行旋钮，免得宿主机环境影响时序。"""
     env = fake_getconf_env(tmp_path, 8)
-    for name in ("GOMAXPROCS", "MAKEFLAGS", "MFLAGS", "WING_TEST_REPORT"):
+    for name in ("GOMAXPROCS", "WING_TEST_REPORT"):
         env.pop(name, None)
     env.update(TMPDIR=str(tmp_base), **extra)
     return env
@@ -252,7 +242,7 @@ def test_concurrent_runs_do_not_share_exit_codes(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("serial", ["0", "1"])
-def test_test_runs_both_probes_in_one_make_and_reports_both(
+def test_strict_probe_uses_run_directory_and_reports_results(
     tmp_path: Path, serial: str
 ) -> None:
     checkout = _checkout(tmp_path)
@@ -272,13 +262,13 @@ def test_test_runs_both_probes_in_one_make_and_reports_both(
         PROBE_READY=str(tmp_path / "probe-ready") if serial == "0" else "",
     )
     assert run.returncode == 0, run.stdout + run.stderr
-    assert "make -k -j1 test-probe test-probe-go " in run.stdout
+    assert "make -k -j1 test-probe GO_OUT=" in run.stdout
     assert not default_out.exists()
     run_dir = _run_dir(run.stdout)
     assert run_dir.is_absolute() and run_dir.is_relative_to(tmp_base)
     assert (run_dir / "go" / "probe-go-execution.json").is_file()
     events = trace.read_text().splitlines()
-    probe_events = ["cli", "python probe start", "python probe end", "go probe"]
+    probe_events = ["cli", "probe:unset" if serial == "1" else "probe:2"]
     if serial == "1":
         assert events == [
             "python:unset",
@@ -300,7 +290,7 @@ def test_test_runs_both_probes_in_one_make_and_reports_both(
         group["label"]: group for group in json.loads(report.read_text())["groups"]
     }
     assert set(groups) == {"python", "probe", "rust", "go"}
-    stats = "Python: 17 passed in 0.01s | Go: 29 passed, 1 skipped in 0.02s"
+    stats = "29 passed, 1 skipped in 0.02s"
     assert stats in run.stdout
     assert groups["probe"]["stat"] == stats
     assert all(group["code"] == 0 and group["ms"] > 0 for group in groups.values())
@@ -311,7 +301,7 @@ def test_test_runs_both_probes_in_one_make_and_reports_both(
     [
         ("GO_CODE=1", "go"),
         ("GO_RACE_CODE=1", "go"),
-        ("PROBE_PY_CODE=1", "probe"),
+        ("PY_CODE=1", "python"),
         ("PROBE_GO_CODE=1", "probe"),
         ("PROBE_GO_CODE=2", "probe"),
     ],
@@ -331,15 +321,12 @@ def test_test_retains_each_failure_and_attempts_both_targets(
     assert (_run_dir(run.stdout) / f"{failed_group}.code").read_text().strip() != "0"
     events = trace.read_text().splitlines()
     assert events.index("go:2") < events.index("go-race:2")
-    assert events.index("python probe end") < events.index("go probe")
-    python_stats = (
-        "无 pytest 汇总" if failure == "PROBE_PY_CODE=1" else "17 passed in 0.01s"
-    )
+    assert events.index("cli") < events.index("probe:2")
     go_stats = {
         "PROBE_GO_CODE=1": "4 failed, 25 passed, 1 skipped in 0.02s",
         "PROBE_GO_CODE=2": "无 pytest 汇总",
     }.get(failure, "29 passed, 1 skipped in 0.02s")
-    assert f"Python: {python_stats} | Go: {go_stats}" in run.stdout
+    assert go_stats in run.stdout
 
 
 def test_check_runs_all_groups_and_reports_go_failure(tmp_path: Path) -> None:
@@ -374,7 +361,7 @@ def test_explicit_budgets_are_preserved(tmp_path: Path) -> None:
         WING_TEST_BUDGET_RUST="5",
     )
     assert run.returncode == 0, run.stdout + run.stderr
-    assert {"go:3", "go-race:3", "python:4", "rust:5"} <= set(
+    assert {"go:3", "go-race:3", "probe:3", "python:4", "rust:5"} <= set(
         trace.read_text().splitlines()
     )
 

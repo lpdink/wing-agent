@@ -42,11 +42,15 @@ def wait_until_sync(pred: Callable[[], bool], timeout: float = 3.0) -> bool:
 #: 并行度旋钮：宿主机上 export 过的取值不该渗进「按核数算并行度」的断言。
 #: 新增旋钮时加到这里（环境变量赢过 Makefile 的 `?=`，漏一个就是假红）。
 PARALLELISM_KNOBS = (
+    "MAKEFLAGS",
+    "MFLAGS",
     "WING_TEST_SERIAL",
     "WING_TEST_BUDGET_PYTEST",
     "WING_TEST_BUDGET_RUST",
     "PYTEST_WORKERS",
     "PROBE_WORKERS",
+    "GO_PROBE_ARGS",
+    "GO_PROBE_STRICT",
 )
 
 

@@ -1,10 +1,10 @@
 """`scripts/collect_output.sh --budget` 的分档公式。
 
-`make test` 三组并行时，python / rust 两组各自按「我独占整机」配并行度会把机器压到两倍以上
+`make test` 四组并行时，Python / Rust / Go 单测各自按「我独占整机」配并行度会把机器压到两倍以上
 超订，**每一组都变慢**。份额的算法只声明一次（`scripts/collect_output.sh` 的 `SHARE`），
 `--budget` 就是给这条公式留的出口（`scripts/bench_tests.py --selftest` 的消费口）。
 
-断言的边界（核数 → 份额）：1→2、6→2、12→4、64→4，即 `核数/3`、下界 2、上界 4；串行模式
+断言的边界（核数 → 份额）：1→2、6→2、9→3、12→4、64→4，即 `核数/3`、下界 2、上界 4；串行模式
 （`WING_TEST_SERIAL=1`）不设预算。核数用 PATH 前置的假 `getconf` 注入，`TMPDIR` 指到 tmp
 目录——`--budget` 也会建日志目录，不碰宿主机真实的 `/tmp/wing-*-logs-*`。
 
@@ -47,7 +47,9 @@ def _require_script() -> None:
         pytest.skip("bash is not installed")
 
 
-@pytest.mark.parametrize(("cores", "share"), [(1, "2"), (6, "2"), (12, "4"), (64, "4")])
+@pytest.mark.parametrize(
+    ("cores", "share"), [(1, "2"), (6, "2"), (9, "3"), (12, "4"), (64, "4")]
+)
 def test_share_has_a_floor_of_two_and_a_cap_of_four(
     tmp_path: Path, cores: int, share: str
 ) -> None:

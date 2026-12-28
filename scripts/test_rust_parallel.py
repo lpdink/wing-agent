@@ -10,7 +10,7 @@ cargo 逐个串行执行测试二进制（只有**单个二进制内部**才多�
 日志里**恰好出现一次**（通过的套件在完成时打印，失败的套件只出现在完整输出里），
 统计行按套件求和。构建失败时 rustc 诊断按 cargo 的渲染形式打印，退出码用 cargo 的。
 
-**并行度**：一个旋钮 ``--cores``（默认 = 核数；``WING_TEST_SERIAL=1`` 与另外两组
+**并行度**：一个旋钮 ``--cores``（默认 = 核数；``WING_TEST_SERIAL=1`` 与其他测试组
 同义 → 1；``--serial`` 同义），分两条规则花掉：
 
 1. 每个二进制的 libtest 线程数 = 它在全局用例数里的**份额** × 核数（下界
@@ -45,10 +45,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
-#: 与 ``scripts/collect_output.sh`` 的逃生舱同名：排查并发干扰时三组一起退化成串行。
+#: 与 ``scripts/collect_output.sh`` 的逃生舱同名：排查并发干扰时测试组依次运行。
 SERIAL_ENV = "WING_TEST_SERIAL"
 
-#: 三组并行时这一组分到的核数（由 `scripts/collect_output.sh` 导出）。与 `SERIAL_ENV`
+#: 组间并行时这一组分到的核数（由 `scripts/collect_output.sh` 导出）。与 `SERIAL_ENV`
 #: 正交——串行逃生舱优先级更高。
 BUDGET_ENV = "WING_TEST_BUDGET_RUST"
 
@@ -101,7 +101,7 @@ def _serial() -> bool:
 def _default_cores() -> int:
     """这个池子认为自己独占几个核（串行逃生舱下为 1）。``--cores`` 覆盖它。
 
-    ``WING_TEST_BUDGET_RUST`` 是 ``scripts/collect_output.sh`` 在三组并行时发的份额
+    ``WING_TEST_BUDGET_RUST`` 是 ``scripts/collect_output.sh`` 在组间并行时发的份额
     （数值，那一处是全仓唯一算它的地方：同一条公式各自再写一份必然分叉）。没有它就按独占算——
     单独跑 ``make test-rust`` 的人应该拿满机器。
     """

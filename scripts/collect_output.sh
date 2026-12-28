@@ -74,7 +74,7 @@ printf '%s\n' "$ROOT" >"$BASE_DIR/root"
 SERIAL="${WING_TEST_SERIAL:-0}"
 
 # ── 编队预算（唯一的定义处）────────────────────────────────────
-# 并行时 Python、Rust、Go 各取一个份额。probe 按既有规则取 worker，两端共用一个组。
+# 并行时 Python、Rust、Go 各取一个份额。Probe 另按延迟型负载分配 worker。
 # 串行或单项运行时沿用各工具的并发规则。
 CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 SHARE=$(( CORES / 3 ))
@@ -154,17 +154,17 @@ for i in "${!LABELS[@]}"; do
       go_out=${go_out//\"/\\\"}
       go_out=${go_out//\`/\\\`}
       go_out=${go_out//\$/\\\$\$}
-      cmd=(make -k -j1 "$target" test-probe-go "GO_OUT=$go_out" GO_PROBE_STRICT=1)
+      cmd=(make -k -j1 "$target" "GO_OUT=$go_out" GO_PROBE_STRICT=1)
       ;;
     go)
       if [ "$MODE" = "test" ]; then
         cmd=(make -k -j1 "$target" test-go-race)
       fi
-      if [ "$SERIAL" != "1" ]; then
-        cmd=(env "GOMAXPROCS=${GOMAXPROCS:-$SHARE}" "${cmd[@]}")
-      fi
       ;;
   esac
+  if [ "$SERIAL" != "1" ] && { [ "$label" = go ] || [ "$label" = probe ]; }; then
+    cmd=(env "GOMAXPROCS=${GOMAXPROCS:-$SHARE}" "${cmd[@]}")
+  fi
   printf '▶ %-6s' "$label"
   printf ' %q' "${cmd[@]}"
   printf '（日志：%s）\n' "$LOG_DIR/${label}.log"
@@ -212,19 +212,13 @@ done
 # ── 从日志里提取一句统计 ─────────────────────────────────────
 probe_stats() {
   awk '
-    $0 == "[wing-probe] Python" { backend = "Python" }
-    $0 == "[wing-probe] Go" { backend = "Go" }
-    backend && /^=* *(no tests ran|[0-9]+ (passed|failed|skipped|deselected|xfailed|xpassed|error|warning))/ {
+    /^=* *(no tests ran|[0-9]+ (passed|failed|skipped|deselected|xfailed|xpassed|error|warning))/ {
       line = $0
       sub(/^=* */, "", line)
       sub(/ *=* *$/, "", line)
-      stats[backend] = line
+      stats = line
     }
-    END {
-      printf "Python: %s | Go: %s\n", \
-        ("Python" in stats ? stats["Python"] : "无 pytest 汇总"), \
-        ("Go" in stats ? stats["Go"] : "无 pytest 汇总")
-    }
+    END { print stats ? stats : "无 pytest 汇总" }
   ' "$1" 2>/dev/null
 }
 
