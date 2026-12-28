@@ -10,7 +10,7 @@
   认不出的答复 → **重问**（不改写原问句，换成``⚠️ Please choose one of the options.``）、
   未答占位符 → 拒绝、取消哨兵 → 拒绝、``y`` → 执行、``yolo`` → 执行并把会话切成 yolo
   （此后不再问）；
-- **空白命令**不触发确认。旧配置不能授权任何非空命令。
+- 只有空串免问。全空白命令仍须确认，旧配置不能授权任何非空命令。
 
 断言面：事件时间线（工具回执、ask 载荷与次数）、workspace 文件、配置保存回执。
 """
@@ -285,10 +285,12 @@ async def test_dangerous_command_reask_unanswered_cancel_y_and_yolo(
 @pytest.mark.probe_env(models=[BASH_RELOAD_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_only_blank_commands_skip_confirmation_after_reload(probe: Probe) -> None:
+async def test_only_empty_command_skips_confirmation_after_reload(probe: Probe) -> None:
     """重载旧文件并保存无关设置后，每条非空命令仍须单独确认。"""
     probe.register(
         BASH_RELOAD_MODEL,
+        Turn.of(tool_calls=[ToolCall("Bash", {"command": ""}, id="empty")]),
+        Turn.of(text="empty handled"),
         Turn.of(tool_calls=[ToolCall("Bash", {"command": "   "}, id="blank")]),
         Turn.of(text="blank handled"),
         Turn.of(
@@ -308,7 +310,7 @@ async def test_only_blank_commands_skip_confirmation_after_reload(probe: Probe) 
     http = probe.driver_required.http
     path = probe.env.config_path
     old = yaml.safe_load(path.read_bytes())
-    # 一个曾经会放行首条命令的规则和一个坏规则都不能改变确认流程。
+    # 一个曾经会放行 printf 的规则和一个坏规则都不能改变确认流程。
     old["safe_command_patterns"] = ["^printf ", "["]
     path.write_text(yaml.safe_dump(old, sort_keys=False), encoding="utf-8")
     reloaded = await http.reload()
@@ -329,15 +331,32 @@ async def test_only_blank_commands_skip_confirmation_after_reload(probe: Probe) 
         == old["safe_command_patterns"]
     )
 
-    # ── 空白命令不算危险命令：不问，直接执行（零输出） ──
-    blank = await session.chat("run a blank command", within=20)
+    empty = await session.chat("run an empty command", within=20)
+    assert empty.data["subtype"] == "success", empty.data
+    empty_result = _result(session, "empty")
+    assert empty_result.data["tool_success"] is True, empty_result.data
+    assert re.fullmatch(
+        r"\[exit code: 0 \| \d+s\]", str(empty_result.data["tool_result"])
+    ), empty_result.data
+    session.watch.assert_never("ask")
+
+    # 命令保留原始空格，答复才会去掉首尾空白。
+    await session.send("run a whitespace-only command")
+    ask = await session.watch.expect("ask", within=15)
+    assert ask.data["tool_call_id"] == "blank"
+    assert "```bash\n   \n```" in ask.data["questions"][0]["question"]
+    assert not session.watch.events(
+        "tool_execution_timing", where={"tool_call_id": "blank"}
+    )
+    await session.answer(ask, "  y  ")
+    blank = await session.watch.expect("turn_result", within=20)
     assert blank.data["subtype"] == "success", blank.data
     blank_result = _result(session, "blank")
     assert blank_result.data["tool_success"] is True, blank_result.data
     assert re.fullmatch(
         r"\[exit code: 0 \| \d+s\]", str(blank_result.data["tool_result"])
     ), blank_result.data
-    assert _ask_count(session) == 0, [e.data for e in session.watch.events(type="ask")]
+    assert _ask_count(session) == 1
 
     await session.send("write the first file")
     ask = await session.watch.expect("ask", within=15)
@@ -361,5 +380,5 @@ async def test_only_blank_commands_skip_confirmation_after_reload(probe: Probe) 
     assert refused.data["tool_success"] is False
     assert refused.data["tool_result"] == REJECTED
     probe.files.assert_missing("second.txt")
-    assert _ask_count(session) == 2
+    assert _ask_count(session) == 3
     session.watch.assert_never("error")
