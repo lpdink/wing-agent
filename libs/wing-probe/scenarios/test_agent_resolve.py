@@ -1,4 +1,4 @@
-"""配置预览与真实会话 info 对账，并观测工作集、存储和 hook。"""
+"""配置预览与真实会话 info 对账，并观测工作集和存储。"""
 
 import pytest
 import yaml
@@ -155,28 +155,9 @@ async def test_resolve_uses_configuration_without_opening_a_provider(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "inject_hook",
-    [False, pytest.param(True, marks=pytest.mark.probe_env(hooks=["hooks/*.py"]))],
-)
-async def test_resolve_matches_creation_resources_by_workspace(
-    probe: Probe, inject_hook: bool
-) -> None:
+async def test_resolve_matches_creation_resources_by_workspace(probe: Probe) -> None:
     http = probe.driver_required.http
     root = probe.env.root
-    hook_log = root / "create-hook-ran"
-    if inject_hook:
-        (root / "hooks").mkdir()
-        (root / "hooks" / "marker.py").write_text(
-            "from pathlib import Path\n"
-            "from wing.hooks import hooks\n\n"
-            '@hooks.on("before_session_start")\n'
-            "def record_create(session, **context):\n"
-            '    session.context_manager.append_to_system_prompt("Injected by create hook")\n'
-            '    with Path("create-hook-ran").open("a", encoding="utf-8") as log:\n'
-            '        log.write(f"{session.session_id}\\n")\n',
-            encoding="utf-8",
-        )
     chosen = root / "selected"
     chosen.mkdir()
     for workspace, rule, skill in (
@@ -250,14 +231,12 @@ async def test_resolve_matches_creation_resources_by_workspace(
             f"Extra\n\n{rule_path}\n\n{rule_body}\n\n"
         )
         assert skill in preview["system_prompt"]
-        assert "Injected by create hook" not in preview["system_prompt"]
         assert skill in preview["skills_info"]
         assert "phantom: still the description" in preview["skills_info"]
         assert rule_path in preview["skills_info"]
         assert preview["skills"] == [skill]
         assert preview["rules"] == [rule_path]
     assert snapshot_probe_state(root) == before
-    assert not hook_log.exists()
     assert (await http.list_sessions())["sessions"] == []
     metrics = await scrape_metrics(http)
     for status in ("idle", "working", "waiting"):
@@ -285,7 +264,6 @@ async def test_resolve_matches_creation_resources_by_workspace(
             "detail": "LLM name collision: 'Read' is claimed by both Read and Read",
         }
     )
-    assert not hook_log.exists()
 
     created_ids = []
     for workspace, preview in (
@@ -310,16 +288,6 @@ async def test_resolve_matches_creation_resources_by_workspace(
         )["agent"]
         assert agent["skills"] == preview["skills"] == info["skills"]
         assert agent["rules"] == preview["rules"] == info["rules"]
-        expected = preview
-        if inject_hook:
-            expected = preview | {
-                "system_prompt": preview["system_prompt"].replace(
-                    "Extra\n\n", "Extra\nInjected by create hook\n\n", 1
-                )
-            }
-            assert expected["system_prompt"] != preview["system_prompt"]
-        assert {field: info[field] for field in preview} == expected
-    if inject_hook:
-        assert hook_log.read_text(encoding="utf-8").splitlines() == created_ids
-    else:
-        assert not hook_log.exists()
+        assert {field: info[field] for field in preview} == preview
+    assert len(set(created_ids)) == 3
+    assert (await scrape_metrics(http)).value("wing_sessions_live", status="idle") == 3

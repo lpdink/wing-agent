@@ -3,33 +3,15 @@
 **前缀身份**（缓存命中的前提）不只有消息：``system`` 段、``tools`` 声明与
 影响服务端处理的 body 开关（``enable_thinking`` / ``preserve_thinking`` /
 ``reasoning_effort``）都参与"前缀"。会话重建（fork 子会话构造、逐出后按需
-水合 resume）时它们必须逐字节复现。hook 注入的追加系统提示词只存在于内存，
-fork / resume 重建 CM 即丢失——system 段会从第 0 个 token 起与重建前不同，
-整个上下文无法命中缓存。
-
-覆盖：
-
-- ``test_hook_injected_append_survives_fork_and_rehydrate``：``before_session_start``
-  hook（经 ``POST /api/system/reload`` 加载，模拟 ~/.wing/hooks）注入的内容
-  在 fork 与逐出水合后仍在 system 段里，且请求前缀逐字节一致；
-- ``test_dynamic_state_and_overrides_survive_rehydrate``：创建 override
-  （system_prompt / append_system_prompt / tools / max_turns / effort / yolo）
-  与运行时开关（thinking）在水合后依旧生效，请求 body 逐字段一致。
-
-环境旋钮：``@pytest.mark.probe_env(hooks=["hooks/*.py"])``——相对路径按网关
-进程 cwd（``env.root``）解析，钩子文件由场景在 reload 前写入。
+水合 resume）时它们必须逐字节复现。
 """
 
 from __future__ import annotations
 
-import asyncio
-import time
-
 import pytest
-from _session_helpers import evict
+from _session_helpers import evict_and_wait_inactive
 
 from wing_probe import (
-    Driver,
     LoggedRequest,
     Probe,
     Session,
@@ -37,31 +19,9 @@ from wing_probe import (
     assert_fork_of,
 )
 
-#: hook 注入的环境标记（断言 system 段时逐字节对账的锚点）。
-HOOK_MARKER = "<probe-env>injected-at-create</probe-env>"
-
-#: 场景写入 ``<env.root>/hooks/`` 的 hook 源（模拟用户的 workspace_env_inject）。
-HOOK_SOURCE = '''"""probe hook：before_session_start 注入环境标记。"""
-
-from wing.hooks import hooks
-
-
-@hooks.on("before_session_start")
-def inject_env_marker(session, **ctx):
-    session.context_manager.append_to_system_prompt(
-        "<probe-env>injected-at-create</probe-env>"
-    )
-'''
-
-HOOK_MODEL = "probe/persist-hook"
+APPEND_MARKER = "<probe-env>appended-at-create</probe-env>"
+APPEND_MODEL = "probe/persist-append"
 STATE_MODEL = "probe/persist-state"
-
-
-def _install_hook(probe: Probe) -> None:
-    """把 hook 文件写进 ``<env.root>/hooks/``（reload 前调用）。"""
-    hook_dir = probe.env.root / "hooks"
-    hook_dir.mkdir(parents=True, exist_ok=True)
-    (hook_dir / "probe_inject.py").write_text(HOOK_SOURCE, encoding="utf-8")
 
 
 async def _hydrate(probe: Probe, session_id: str) -> Session:
@@ -75,26 +35,6 @@ async def _hydrate(probe: Probe, session_id: str) -> Session:
     session = await probe.resume(session_id)
     await driver.http.subscribe(session_id, driver.client_id)
     return session
-
-
-async def _wait_inactive(probe: Probe, session_id: str) -> None:
-    """轮询 ``/api/session/list`` 直到该会话转 ``inactive``。"""
-    driver: Driver = probe.driver_required
-    deadline = time.monotonic() + 20.0
-    while True:
-        payload = await driver.http.request("GET", "/api/session/list")
-        statuses = {
-            entry.get("id"): entry.get("status")
-            for entry in payload.get("sessions", [])
-        }
-        if statuses.get(session_id) == "inactive":
-            return
-        if time.monotonic() >= deadline:
-            raise AssertionError(
-                f"session {session_id} did not become inactive "
-                f"(last status={statuses.get(session_id)!r})"
-            )
-        await asyncio.sleep(0.2)
 
 
 def _prefix_flags(body: dict) -> dict:
@@ -141,8 +81,7 @@ def _assert_prefix_identity(
 ) -> None:
     """共享前缀逐项对账：system / tools 声明 / 处理开关 / 前 ``shared`` 条消息。
 
-    适用于**同一 session id** 的重建（逐出后水合 resume）：system 段必须逐字节
-    一致。fork 是新会话（见场景内注释），system 段按定义可以不同。
+    本场景的 fork 与 resume 均沿用创建时的系统提示词。
     """
     assert actual_req.body["messages"][0] == source_req.body["messages"][0], (
         "system 段必须逐字节一致"
@@ -151,58 +90,47 @@ def _assert_prefix_identity(
     _assert_message_prefix(source_req, actual_req, shared=shared)
 
 
-@pytest.mark.probe_env(models=[HOOK_MODEL], hooks=["hooks/*.py"])
+@pytest.mark.probe_env(models=[APPEND_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_hook_injected_append_survives_fork_and_rehydrate(probe: Probe) -> None:
-    """hook 注入的 append_system_prompt 在 fork / 逐出水合后逐字节不变。"""
+async def test_append_system_prompt_survives_fork_and_rehydrate(probe: Probe) -> None:
+    """创建时传入的 append_system_prompt 在 fork / 逐出水合后逐字节不变。"""
     probe.register(
-        HOOK_MODEL,
+        APPEND_MODEL,
         Turn.of(text="reply one"),
         Turn.of(text="reply two"),
         Turn.of(text="reply three"),
         Turn.of(text="reply four"),
     )
-    _install_hook(probe)
-    reload_result = await probe.driver_required.http.reload()
-    assert reload_result.get("ok") is True, reload_result
-
-    session = await probe.session(model=HOOK_MODEL)
+    session = await probe.session(
+        model=APPEND_MODEL, append_system_prompt=APPEND_MARKER
+    )
     await session.chat("alpha")
     await session.chat("beta")
 
-    # 创建时 hook 注入生效：system 段带标记
-    first = probe.context(HOOK_MODEL, 0)
-    assert HOOK_MARKER in (first.system or ""), first.describe()
+    first = probe.context(APPEND_MODEL, 0)
+    assert (first.system or "").count(APPEND_MARKER) == 1, first.describe()
 
-    # fork = 创建新 session（session id 变化）→ before_session_start 在子会话上
-    # 重新生效：system 段 = 继承的源内容 + 本次注入（hook 不自幂等时会叠一层，
-    # 属可接受——钩子系统重做时收口）。消息层前缀 / tools / 开关不受影响。
     child = await session.fork("current")
     child_view = probe.history(child)
     assert_fork_of(probe.history(session), child_view, "current")
     await child.chat("child-next")
-    source_req = probe.request(HOOK_MODEL, 1)  # 源会话 "beta" 请求
-    child_req = probe.request(HOOK_MODEL, 2)  # 子会话 "child-next" 请求
-    _assert_env_identity(source_req, child_req)
-    _assert_message_prefix(source_req, child_req, shared=3)
-    source_system = source_req.body["messages"][0]["content"]
-    child_system = child_req.body["messages"][0]["content"]
-    assert child_system.startswith(source_system), (source_system, child_system)
-    assert HOOK_MARKER in child_system, child_system
+    source_req = probe.request(APPEND_MODEL, 1)  # 源会话 "beta" 请求
+    child_req = probe.request(APPEND_MODEL, 2)  # 子会话 "child-next" 请求
+    _assert_prefix_identity(source_req, child_req, shared=3)
+    assert child_req.body["messages"][0]["content"].count(APPEND_MARKER) == 1
 
     # 逐出水合（resume 重建 agent）：同一会话的下一轮请求仍同前缀
-    await evict(probe, child.session_id)
-    await _wait_inactive(probe, child.session_id)
+    await evict_and_wait_inactive(probe, child.session_id)
     hydrated = await _hydrate(probe, child.session_id)
     await hydrated.chat("after-hydrate")
 
-    hydrated_req = probe.request(HOOK_MODEL, 3)
+    hydrated_req = probe.request(APPEND_MODEL, 3)
     # 水合前的全部消息都是水合后请求的前缀（含 system / tools / 开关）
     _assert_prefix_identity(
         child_req, hydrated_req, shared=len(child_req.context().messages)
     )
-    assert HOOK_MARKER in hydrated_req.body["messages"][0]["content"]
+    assert APPEND_MARKER in hydrated_req.body["messages"][0]["content"]
 
 
 @pytest.mark.probe_env(models=[STATE_MODEL])
@@ -236,8 +164,7 @@ async def test_dynamic_state_and_overrides_survive_rehydrate(probe: Probe) -> No
     assert before_req.body.get("enable_thinking") is False
 
     # 重启语义：逐出（丢内存态）→ 按需水合（resume 重建 agent）
-    await evict(probe, session.session_id)
-    await _wait_inactive(probe, session.session_id)
+    await evict_and_wait_inactive(probe, session.session_id)
     hydrated = await _hydrate(probe, session.session_id)
 
     info = await hydrated.info()
@@ -264,7 +191,7 @@ REBUILD_MODEL = "probe/persist-rebuild"
 async def test_recorded_switches_survive_provider_rebuild(probe: Probe) -> None:
     """`/api/system/reload` 换掉 provider 实例后，记录在案的开关重贴（前缀不漂移）。
 
-    reload 第 4 步按新配置重建活跃 provider：provider 级 extra_body 状态
+    reload 按新配置重建活跃 provider：provider 级 extra_body 状态
     （thinking / reasoning_effort）随之归零——不重贴就会悄悄退回配置默认，
     下一次请求的前缀与前一轮不一致（"重建后前缀漂移"的第三条路径），
     且与 metadata 记录失配。
