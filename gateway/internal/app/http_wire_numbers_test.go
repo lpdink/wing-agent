@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,7 +26,7 @@ func httpWireLargeUsage() conversation.Usage {
 	return usage
 }
 
-func httpWireNumbers(t *testing.T, h coverageGateway, root string, files *storage.FileStore) map[string]string {
+func httpWireNumbers(t *testing.T, h coverageGateway, files *storage.FileStore) map[string]string {
 	const id = httpWireNumbersID
 	const call = "call-numbers"
 	args := coverageJSON(t, coverageFields{
@@ -45,28 +44,24 @@ func httpWireNumbers(t *testing.T, h coverageGateway, root string, files *storag
 		{Role: conversation.RoleTool, ToolCallID: call, Content: new("retained result"), ToolSuccess: new(true)},
 		{Role: conversation.RoleAssistant, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "after tool"}}},
 	})
-	// Write numeric disk inputs with the JSON encoder, then cold-resume through
-	// the production reader. The public integer spelling may differ after load.
+	// Exercise the metadata writer and cold reader before projecting the counts.
 	responses := map[string]string{}
-	for _, tc := range []struct{ session, key, prompt, completion, projected string }{
-		{id, "info", "9223372036854775808.0", "17", "9223372036854775808"},
-		{"power", "info_power", "1e500", "17", "1" + strings.Repeat("0", 500)},
-		{"exponent", "info_exponent", "1e5000", "-9223372036854775809", "1e5000"},
+	for _, tc := range []struct{ session, key, prompt, completion string }{
+		{id, "info", "9223372036854775808", "17"},
+		{"power", "info_power", "1" + strings.Repeat("0", 500), "17"},
+		{"exponent", "info_exponent", "1e5000", "-9223372036854775809"},
 	} {
-		if err := files.SaveMetadata(tc.session, storage.Metadata{SessionName: new(tc.session)}); err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(root, tc.session, "metadata.json")
-		meta := storage.Metadata{SessionName: new(tc.session), TemplateName: new("default")}
-		disk := struct {
-			storage.Metadata
-			Usage map[string]json.Number `json:"usage"`
-		}{meta, map[string]json.Number{
+		counts := coverageJSON(t, map[string]json.Number{
 			"prompt_tokens": json.Number(tc.prompt), "completion_tokens": json.Number(tc.completion),
 			"cached_tokens": "9007199254740993", "llm_calls": "-9223372036854775808", "turns": "14",
 			"llm_time_ms": "9223372036854775807", "tool_time_ms": "1",
-		}}
-		if err := os.WriteFile(path, coverageJSON(t, disk), 0600); err != nil {
+		})
+		var usage storage.SessionUsage
+		if err := json.Unmarshal(counts, &usage); err != nil {
+			t.Fatal(err)
+		}
+		meta := storage.Metadata{SessionName: new(tc.session), TemplateName: new("default"), Usage: &usage}
+		if err := files.SaveMetadata(tc.session, meta); err != nil {
 			t.Fatal(err)
 		}
 		request := coverageJSON(t, coverageFields{"session_id": tc.session})
@@ -78,7 +73,7 @@ func httpWireNumbers(t *testing.T, h coverageGateway, root string, files *storag
 		var info struct {
 			Usage map[string]json.RawMessage `json:"usage"`
 		}
-		if err := json.Unmarshal(raw, &info); err != nil || string(info.Usage["prompt_tokens"]) != tc.projected ||
+		if err := json.Unmarshal(raw, &info); err != nil || string(info.Usage["prompt_tokens"]) != tc.prompt ||
 			string(info.Usage["completion_tokens"]) != tc.completion {
 			t.Fatalf("%s: unexpected exact counts: %s (%v)", tc.key, raw, err)
 		}

@@ -33,6 +33,12 @@ func TestMetadataFailureBlocksColdAdmission(t *testing.T) {
 		t.Fatal(issues)
 	}
 	for _, tc := range []struct{ name, field string }{
+		{"boolean_limit", `"max_turns":true`},
+		{"string_limit", `"max_turns":"3"`},
+		{"decimal_limit", `"max_turns":3.0`},
+		{"exponent_limit", `"max_turns":2e1`},
+		{"boolean_usage", `"usage":{"turns":true}`},
+		{"string_usage", `"usage":{"prompt_tokens":"1_024"}`},
 		{"turns", `"max_turns":2.00000000000000001`},
 		{"usage", `"usage":{"turns":3,"llm_calls":1e-400}`},
 		{"truncated", `"usage":`},
@@ -88,7 +94,7 @@ func TestMetadataFailureBlocksColdAdmission(t *testing.T) {
 					t.Fatalf("%s changed: %s %v", name, got, err)
 				}
 			}
-			valid := `{` + restrictedMetadata + `,"max_turns":2,"usage":{"prompt_tokens":9007199254740993.0}}`
+			valid := `{` + restrictedMetadata + `,"max_turns":2,"usage":{"prompt_tokens":9007199254740993}}`
 			if err := os.WriteFile(filepath.Join(root, id, "metadata.json"), []byte(valid), 0600); err != nil {
 				t.Fatal(err)
 			}

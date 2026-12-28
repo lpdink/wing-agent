@@ -38,7 +38,7 @@ func TestMetadataRepairPreservesHistoryAndExactUsage(t *testing.T) {
 		}
 		assertHistoryBytes(t, path, []byte(broken))
 	}
-	writeAt(t, path, []byte(`{"tools":["Read"],"yolo":"YES","max_turns":3.0,"usage":{"turns":2e1,"tool_calls":false,"prompt_tokens":9223372036854775811,"cached_tokens":9223372036854775822}}`))
+	writeAt(t, path, []byte(`{"tools":["Read"],"yolo":true,"max_turns":3,"usage":{"turns":20,"tool_calls":0,"prompt_tokens":9223372036854775811,"cached_tokens":9223372036854775822}}`))
 	meta, err := store.LoadMetadata(bindingTestID)
 	must(t, err)
 	if meta == nil || meta.Yolo == nil || !*meta.Yolo || meta.MaxTurns == nil || *meta.MaxTurns != 3 || meta.Usage == nil || meta.Usage.Turns != 20 || meta.Usage.ToolCalls != 0 {

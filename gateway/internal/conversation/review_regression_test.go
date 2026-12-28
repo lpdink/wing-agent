@@ -163,7 +163,7 @@ func TestPendingRecoveryAndSummaryInheritance(t *testing.T) {
 	}
 }
 
-func TestRecordCoercionAndNullPreservation(t *testing.T) {
+func TestRecordTypesAndNullPreservation(t *testing.T) {
 	for _, test := range []struct {
 		name, record string
 		valid        bool
@@ -174,8 +174,8 @@ func TestRecordCoercionAndNullPreservation(t *testing.T) {
 		{"flat invalid diagnostic", `{"role":"tool","tool_calls":[{"id":"a","name":"read","arguments":{},"arguments_error":23}]}`, false},
 		{"media null", `{"role":"user","media":[null]}`, false},
 		{"empty media", `{"role":"user","media":[]}`, true},
-		{"media coerced", `{"role":"user","media":[{"id":"id","mime":"image/gif","bytes":"1","width":"2.0","height":true}]}`, true},
-		{"usage coerced", `{"role":"assistant","usage":{"prompt_tokens":"9007199254740993","completion_tokens":"1e2","cached_tokens":false,"first_chunk_rt_ms":"1.25","tokens_per_sec":true}}`, true},
+		{"media coerced", `{"role":"user","media":[{"id":"id","mime":"image/gif","bytes":"1","width":"2.0","height":true}]}`, false},
+		{"usage coerced", `{"role":"assistant","usage":{"prompt_tokens":"9007199254740993","completion_tokens":"1e2","cached_tokens":false,"first_chunk_rt_ms":"1.25","tokens_per_sec":true}}`, false},
 		{"invalid usage number", `{"role":"assistant","usage":{"prompt_tokens":1e999999}}`, false},
 		{"invalid usage string", `{"role":"assistant","usage":{"model":null}}`, false},
 		{"invalid usage float", `{"role":"assistant","usage":{"first_chunk_rt_ms":"bad"}}`, false},

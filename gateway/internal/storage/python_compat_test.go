@@ -86,7 +86,7 @@ func TestColdPythonStorageFixture(t *testing.T) {
 	}
 }
 
-func TestMetadataDiskCoercionsAndExactKeys(t *testing.T) {
+func TestMetadataDiskTypesAndExactKeys(t *testing.T) {
 	for _, data := range []string{
 		`{"session_name":"discard","tools":[null]}`,
 		`{"session_name":"discard","usage":{"llm_calls":null}}`,
@@ -96,7 +96,7 @@ func TestMetadataDiskCoercionsAndExactKeys(t *testing.T) {
 			t.Fatalf("accepted invalid metadata: %s", data)
 		}
 	}
-	meta, err := decodeMetadata([]byte(`{"session_name":"canonical","SESSION_NAME":"unknown","model_id":"chosen","yolo":"off","thinking":1.0,"max_turns":" +3_000.0 ","tools":[],"usage":{"llm_calls":"2.0","LLM_CALLS":9000,"tool_calls":true},"tag_meta":{"wrong":null,"a":{"ADDED_AT":4},"b":{"added_at":4}}}`))
+	meta, err := decodeMetadata([]byte(`{"session_name":"canonical","SESSION_NAME":"unknown","model_id":"chosen","yolo":false,"thinking":true,"max_turns":3000,"tools":[],"usage":{"llm_calls":2,"LLM_CALLS":9000,"tool_calls":1},"tag_meta":{"wrong":null,"a":{"ADDED_AT":4},"b":{"added_at":4}}}`))
 	must(t, err)
 	if meta.SessionName == nil || *meta.SessionName != "canonical" || meta.ModelID == nil || *meta.ModelID != "chosen" ||
 		meta.Yolo == nil || *meta.Yolo || meta.Thinking == nil || !*meta.Thinking || meta.MaxTurns == nil || *meta.MaxTurns != 3000 ||
