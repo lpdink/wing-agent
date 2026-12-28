@@ -39,13 +39,15 @@ make install PREFIX="$HOME/.local"
 
 冷备要覆盖同一时点的整个数据根、外置会话和链接目标，保留隐藏文件、权限、配置备份、SQLite 库和旁文件、媒体、附件及 `.archive`。新网关可读取 0.10.0 的 YAML、JSON/JSONL、压缩历史、用量、记忆和唤醒记录。索引可能重建，约五分钟的缓存命中可能短暂变化。不要用旧程序直接打开升级后写过的数据来降级。回退时停写、另存现状、整套恢复原路径和旧版本，冷备后的新增写入不会自动合并。
 
+会话列表有时会从历史记录提取摘要，即使该会话已无法恢复执行。已有的 `metadata.json` 损坏、不可读或是软链接时，先停写并保留原件，检查权限或从同一会话的匹配备份恢复普通文件。不要删掉它绕过检查，缺少元数据的旧会话可能继承当前 YOLO 和工具权限。详见[会话修复](../docs/upgrade.md#if-a-session-appears-in-the-list-but-will-not-resume)。
+
 [存量数据回归](internal/app/upgrade_v010_test.go) 使用[合成样本](internal/app/testdata/v010/README.md)，覆盖读写、重启、归档、锁冲突、打断和冷备恢复。可用 `go -C gateway test -count=1 ./internal/app -run '^TestUpgradeV010'` 复跑，无需旧服务。
 
 ### 设置和授权
 
 配置声明见 [declarations.json](internal/settings/declarations.json)。保留未知键、密钥遮蔽和模型 ID 引用。修改后在 TUI 执行 `/reload`，按结果区分热生效、下次会话和需重启的设置。`hooks` 与 `safe_command_patterns` 作为旧 YAML 额外键保留，非空时在启动日志、重载和保存回执中提示失效。不要把警告里的键名当成可编辑项。网关不导入 Hook，不执行输入改写、脱敏、工具参数或结果过滤。依赖这些行为的流程须先在外部脚本或 [SDK](../libs/wing-sdk/README.md) 客户端实现相应检查。
 
-Rust 设置客户端校验整份文档。若 `extra_body` 等字段包含无法无损回写的数字，或对象含 `$serde_json::private::Number`、`$serde_json::private::RawValue` 保留键，`wing config get`、`wing config list`、写命令、TUI `/settings` 和首次设置向导都可能拒绝加载，连无关字段也受影响。`--force` 只跳过指纹检查。网关已明确标为无效的布尔字段可单独进入修复流程，提交前必须修正或移除它，其他精度问题仍会阻止加载。
+Rust API 客户端默认的 `settings_get` 校验整份文档。若 `extra_body` 等字段包含无法无损回写的数字，或对象含 `$serde_json::private::Number`、`$serde_json::private::RawValue` 保留键，`wing config get`、`wing config list`、写命令、TUI `/settings` 和首次设置向导都可能拒绝加载，连无关字段也受影响。`--force` 只跳过指纹检查。编辑器通过 `settings_get_for_repair` 读取网关明确标为无效的布尔字段，无法精确表示的数字按原文显示。提交前必须修正或移除该字段，其他精度问题仍会阻止加载。
 
 编辑保护不会中断配置有效的网关服务。`wing config path` 显示本地路径，`wing config doctor` 可查网关配置状态。直接编辑 `$WING_HOME/core/config.yaml` 后运行 `wing reload`，根据回执确认生效范围。若已进入 setup 模式，重载端点不可用，修好 YAML 后重启网关。
 
