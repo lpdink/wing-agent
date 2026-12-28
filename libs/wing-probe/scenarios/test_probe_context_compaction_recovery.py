@@ -28,7 +28,7 @@ from _compact_metrics import (
     compaction_metrics,
     register_compaction_script,
 )
-from _log_helpers import is_python_gateway, wait_for_log
+from _log_helpers import wait_for_log
 
 from wing_probe import (
     DriverHttpError,
@@ -178,17 +178,14 @@ async def test_failed_background_compact_leaves_no_pending_and_retries(
         after_failure.assert_chain_invariants()
         metrics_before = metrics_failed
 
-    if not is_python_gateway(probe):
-        logs = await wait_for_log(probe, "Model call failed")
-        failures = [line for line in logs.splitlines() if "Model call failed" in line]
-        assert len(failures) == 2
-        assert all(
-            '"operation"="compact"' in line and '"stage"="generation"' in line
-            for line in failures
-        )
-        assert (
-            BROKEN_SUMMARY_TEXT not in logs and "Background compact failed" not in logs
-        )
+    logs = await wait_for_log(probe, "Model call failed")
+    failures = [line for line in logs.splitlines() if "Model call failed" in line]
+    assert len(failures) == 2
+    assert all(
+        '"operation"="compact"' in line and '"stage"="generation"' in line
+        for line in failures
+    )
+    assert BROKEN_SUMMARY_TEXT not in logs and "Background compact failed" not in logs
 
     assert (await session.chat("epsilon")).data["subtype"] == "success"
     pending = await wait_pending(probe, session)
@@ -486,10 +483,9 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     # 恢复后 aux 已被删（加载期丢弃），且链上没有压缩节点。
     assert probe.history(resumed).aux("pending_compact") is None
     assert not aux_path.exists(), aux_path
-    if not is_python_gateway(probe):
-        logs = await wait_for_log(probe, "Could not load pending compaction")
-        assert '"operation"="load_pending" "kind"="invalid_pending"' in logs
-        assert "pending compaction missing" not in logs
+    logs = await wait_for_log(probe, "Could not load pending compaction")
+    assert '"operation"="load_pending" "kind"="invalid_pending"' in logs
+    assert "pending compaction missing" not in logs
     fourth = await resumed.chat("after the corrupt resume")
     assert fourth.data["subtype"] == "success", fourth.data
     context = _streamed(probe, CORRUPT_MODEL)[-1].context()
@@ -504,49 +500,19 @@ async def test_corrupt_pending_compact_is_dropped_on_resume(probe: Probe) -> Non
     resumed.watch.assert_never("error")
 
 
+@pytest.mark.probe_env(
+    models=[DISCARDED_MODEL],
+    context_window_tokens=CONTEXT_WINDOW,
+    keep_recent_tokens=KEEP_RECENT,
+)
 @pytest.mark.parametrize(
-    "fail_unlink",
-    [
-        pytest.param(
-            False,
-            id="normal-cleanup",
-            marks=pytest.mark.probe_env(
-                models=[DISCARDED_MODEL],
-                context_window_tokens=CONTEXT_WINDOW,
-                keep_recent_tokens=KEEP_RECENT,
-            ),
-        ),
-        pytest.param(
-            True,
-            id="unlink-failure",
-            marks=pytest.mark.probe_env(
-                models=[DISCARDED_MODEL],
-                context_window_tokens=CONTEXT_WINDOW,
-                keep_recent_tokens=KEEP_RECENT,
-                hooks=["hooks/*.py"],
-            ),
-        ),
-    ],
+    "block_cleanup", [False, True], ids=["normal-cleanup", "blocked-cleanup"]
 )
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_failed_manual_compact_cannot_revive_discarded_pending(
-    probe: Probe, monkeypatch: pytest.MonkeyPatch, fail_unlink: bool
+    probe: Probe, monkeypatch: pytest.MonkeyPatch, block_cleanup: bool
 ) -> None:
-    if fail_unlink:
-        hooks = probe.env.root / "hooks"
-        hooks.mkdir()
-        (hooks / "fail_pending_unlink.py").write_text(
-            "from pathlib import Path\n"
-            "unlink = Path.unlink\n"
-            "def fail_pending_unlink(path, *args, **kwargs):\n"
-            '    if path.name == "pending_compact.json":\n'
-            '        raise PermissionError("injected pending cleanup failure")\n'
-            "    return unlink(path, *args, **kwargs)\n"
-            "Path.unlink = fail_pending_unlink\n",
-            encoding="utf-8",
-        )
-        assert (await probe.driver_required.http.reload())["ok"] is True
     register_compaction_script(
         probe,
         monkeypatch,
@@ -566,6 +532,22 @@ async def test_failed_manual_compact_cannot_revive_discarded_pending(
     assert SUMMARY_TEXT in pending["compact_content"]
     window = _chain_uuid_sequence(probe, session)
     before_manual = await compaction_metrics(probe)
+    pending_path = probe.history(session).aux_path("pending_compact")
+    if block_cleanup:
+        # A directory blocks both unlink and the fallback atomic replacement.
+        saved = pending_path.rename(pending_path.with_suffix(".saved"))
+        pending_path.mkdir()
+        try:
+            with pytest.raises(DriverHttpError) as blocked:
+                await session.compact()
+            assert blocked.value.status == 409
+            assert "could not confirm pending compaction discard" in str(blocked.value)
+            assert _chain_uuid_sequence(probe, session) == window
+            assert len(_compact_requests(probe, DISCARDED_MODEL)) == 1
+        finally:
+            pending_path.rmdir()
+            saved.rename(pending_path)
+        assert probe.history(session).aux("pending_compact") == pending
 
     with pytest.raises(DriverHttpError) as failure:
         await session.compact()
@@ -573,20 +555,13 @@ async def test_failed_manual_compact_cannot_revive_discarded_pending(
     assert "can't extract summary" in str(failure.value)
     after_manual = await compaction_metrics(probe)
     assert _chain_uuid_sequence(probe, session) == window
-    pending_path = probe.history(session).aux_path("pending_compact")
-    if fail_unlink:
-        tombstone = probe.history(session).aux("pending_compact")
-        assert tombstone is not None and tombstone["discarded"]
-        assert "compact_content" not in tombstone
-    else:
-        assert not pending_path.exists()
+    assert not pending_path.exists()
 
     await probe.env.kill_gateway()
     await probe.restart_gateway()
     resumed = await probe.resume(session.session_id)
     assert _chain_uuid_sequence(probe, resumed) == window
-    if not fail_unlink:
-        assert not pending_path.exists()
+    assert not pending_path.exists()
     before_input = await compaction_metrics(probe)
     assert (await resumed.chat("delta")).data["result"] == "reply 4"
     after = probe.history(resumed)
