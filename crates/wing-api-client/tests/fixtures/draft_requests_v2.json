@@ -1,14 +1,113 @@
 {
-  "resolve_baseline": {"template": null, "agent": null, "thinking": null, "workspace": null},
-  "resolve_override": {"template": "draft-default", "agent": {"effort": "high"}, "thinking": false, "workspace": "/fixture"},
-  "create_baseline": {"thinking": null, "workspace": null},
-  "create_override": {"template_name": "draft-default", "agent": {"effort": "high"}, "thinking": false, "workspace": "/fixture"},
-  "send": {
+  "create_baseline": {},
+  "create_override": {
+    "agent": {
+      "effort": "high"
+    },
     "session_id": "fixture-session",
-    "content": "first message",
-    "request_id": "fixture-request",
-    "media": [{"id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "mime": "image/jpeg", "bytes": 32, "width": 8, "height": 8, "name": null}]
+    "template_name": "draft-default",
+    "thinking": false,
+    "workspace": "fixture"
   },
-  "resolved_override": {"thinking": false, "reasoning_effort": null, "model_id": null, "provider_name": null, "model_display_name": null},
-  "session_info": {"template_name": null, "total_tokens": 0, "workdir": "/fixture", "status": "idle", "context_stats": {"message_count": 0, "total_tokens": 0}}
+  "created_override": {
+    "session_id": "fixture-session",
+    "template_name": "draft-default",
+    "workspace": "fixture",
+    "backend": "file",
+    "parent_session_id": null,
+    "title": null
+  },
+  "resolve_baseline": {},
+  "resolve_override": {
+    "agent": {
+      "effort": "high"
+    },
+    "template": "draft-default",
+    "thinking": false,
+    "workspace": "fixture"
+  },
+  "resolved_override": {
+    "template_name": "draft-default",
+    "model": "draft-model-call",
+    "model_id": "draft-model-id",
+    "provider_name": "draft-provider",
+    "model_display_name": "Resolved Draft Model",
+    "api_url": "http://provider.invalid/v1",
+    "thinking": false,
+    "reasoning_effort": "high",
+    "yolo": false,
+    "tools": [
+      "Read"
+    ],
+    "context_window_tokens": 200000,
+    "keep_recent_tokens": 30000,
+    "system_prompt": "Fixture system prompt",
+    "skills_info": "📚 Skills patterns:\n  - SKILL.md\n\n暂无已加载的 Skills\n\nRules patterns:\n  - rules.md\n暂无已加载的 Rules 文件",
+    "skills": [],
+    "rules": []
+  },
+  "send": {
+    "content": "first message",
+    "media": [
+      {
+        "bytes": 72,
+        "height": 1,
+        "id": "92e4df97d44c9013ca0ff77adf848b5341354f94c804c34e962f22e49f48e8f3",
+        "mime": "image/png",
+        "name": null,
+        "width": 1
+      }
+    ],
+    "request_id": "fixture-request",
+    "session_id": "fixture-session"
+  },
+  "sent": {
+    "ok": true,
+    "request_id": "fixture-request"
+  },
+  "session_info": {
+    "api_url": "http://provider.invalid/v1",
+    "context_stats": {
+      "message_count": 0,
+      "total_tokens": 0
+    },
+    "context_window_tokens": 200000,
+    "keep_recent_tokens": 30000,
+    "last_turn_end": null,
+    "last_turn_subtype": null,
+    "model": "draft-model-call",
+    "model_display_name": "Resolved Draft Model",
+    "model_id": "draft-model-id",
+    "parent_session_id": null,
+    "provider_name": "draft-provider",
+    "reasoning_effort": "high",
+    "rules": [],
+    "session_name": null,
+    "skills": [],
+    "skills_info": "📚 Skills patterns:\n  - SKILL.md\n\n暂无已加载的 Skills\n\nRules patterns:\n  - rules.md\n暂无已加载的 Rules 文件",
+    "status": "idle",
+    "system_prompt": "Fixture system prompt",
+    "tag_meta": {},
+    "tags": [],
+    "template_name": "draft-default",
+    "thinking": false,
+    "tools": [
+      "Read"
+    ],
+    "total_tokens": 0,
+    "usage": {
+      "cached_tokens": 0,
+      "completion_tokens": 0,
+      "human_messages": 0,
+      "llm_calls": 0,
+      "llm_time_ms": 0,
+      "prompt_tokens": 0,
+      "tool_calls": 0,
+      "tool_time_ms": 0,
+      "turns": 0,
+      "user_messages": 0
+    },
+    "workdir": "fixture",
+    "yolo": false
+  }
 }

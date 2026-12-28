@@ -1134,17 +1134,20 @@ mod tests {
     }
 
     impl MockGateway {
-        async fn start(routes: Vec<(&'static str, u16, &'static str)>) -> Self {
+        async fn start(routes: Vec<(&'static str, u16, &str)>) -> Self {
             Self::start_with_delay(routes, Duration::ZERO).await
         }
 
-        async fn start_with_delay(
-            routes: Vec<(&'static str, u16, &'static str)>,
-            delay: Duration,
-        ) -> Self {
+        async fn start_with_delay(routes: Vec<(&'static str, u16, &str)>, delay: Duration) -> Self {
             use tokio::io::AsyncReadExt;
             use tokio::io::AsyncWriteExt;
 
+            let routes = std::sync::Arc::new(
+                routes
+                    .into_iter()
+                    .map(|(path, status, body)| (path, status, body.to_owned()))
+                    .collect::<Vec<_>>(),
+            );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1212,7 +1215,7 @@ mod tests {
                         let (status, body) = routes
                             .iter()
                             .find(|(route, _, _)| *route == route_path)
-                            .map(|(_, status, body)| (*status, *body))
+                            .map(|(_, status, body)| (*status, body.as_str()))
                             .unwrap_or((404, r#"{"error":"not_found"}"#));
                         let response = format!(
                             "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\n\
@@ -1272,81 +1275,99 @@ mod tests {
     #[tokio::test]
     async fn draft_v2_uses_shared_authenticated_http_and_preserves_false_and_media() {
         use serde_json::{Value, json};
-        const RESOLVED: &str = include_str!("../tests/fixtures/resolved_agent_v2.json");
-        let fixture: Value =
+        let go: Value =
             serde_json::from_str(include_str!("../tests/fixtures/draft_requests_v2.json")).unwrap();
-        let stub = MockGateway::start(vec![
-            ("/api/agent/resolve", 200, RESOLVED),
-            ("/api/session/create", 200, r#"{"session_id":"fixture-session","template_name":"draft-default","backend":"file"}"#),
-            ("/api/session/subscribe", 200, ""),
-            ("/api/session/send", 200, r#"{"ok":true,"request_id":"fixture-request"}"#),
-        ]).await;
-        let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
-        for key in ["resolve_baseline", "resolve_override"] {
-            let request = serde_json::from_value(fixture[key].clone()).unwrap();
-            let resolved = client.resolve_agent(&request).await.unwrap();
-            assert_eq!(
-                serde_json::to_value(resolved).unwrap(),
-                serde_json::from_str::<Value>(RESOLVED).unwrap()
-            );
-        }
-        for key in ["create_baseline", "create_override"] {
-            let request = serde_json::from_value(fixture[key].clone()).unwrap();
-            assert_eq!(
-                client.create_session(&request).await.unwrap().session_id,
-                "fixture-session"
-            );
-        }
-        client
-            .subscribe_with_replay("fixture-session", "fixture-client", Some(true))
-            .await
-            .unwrap();
-        let request = serde_json::from_value(fixture["send"].clone()).unwrap();
-        assert_eq!(
+        for (fixture, resolved_body) in [
+            (
+                &go,
+                include_str!("../tests/fixtures/resolved_agent_v2.json"),
+            ),
+            (
+                &serde_json::from_str(include_str!(
+                    "../tests/fixtures/v010/draft_requests_v2.json"
+                ))
+                .unwrap(),
+                include_str!("../tests/fixtures/v010/resolved_agent_v2.json"),
+            ),
+        ] {
+            let stub = MockGateway::start(vec![
+                ("/api/agent/resolve", 200, resolved_body),
+                (
+                    "/api/session/create",
+                    200,
+                    &go["created_override"].to_string(),
+                ),
+                ("/api/session/subscribe", 200, ""),
+                ("/api/session/send", 200, &go["sent"].to_string()),
+            ])
+            .await;
+            let client = GatewayClient::new(stub.url.clone(), Some("fixture-key")).unwrap();
+            for key in ["resolve_baseline", "resolve_override"] {
+                let request = serde_json::from_value(fixture[key].clone()).unwrap();
+                let resolved = client.resolve_agent(&request).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(resolved).unwrap(),
+                    serde_json::from_str::<Value>(resolved_body).unwrap()
+                );
+            }
+            for key in ["create_baseline", "create_override"] {
+                let request = serde_json::from_value(fixture[key].clone()).unwrap();
+                assert_eq!(
+                    client.create_session(&request).await.unwrap().session_id,
+                    "fixture-session"
+                );
+            }
             client
-                .send_message_request(&request)
+                .subscribe_with_replay("fixture-session", "fixture-client", Some(true))
                 .await
-                .unwrap()
-                .request_id,
-            "fixture-request"
-        );
+                .unwrap();
+            let request = serde_json::from_value(fixture["send"].clone()).unwrap();
+            assert_eq!(
+                client
+                    .send_message_request(&request)
+                    .await
+                    .unwrap()
+                    .request_id,
+                "fixture-request"
+            );
 
-        let requests = stub.recorded();
-        assert!(
-            requests
+            let requests = stub.recorded();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.authorization.as_deref() == Some("Bearer fixture-key"))
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| request.path.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "/api/agent/resolve",
+                    "/api/agent/resolve",
+                    "/api/session/create",
+                    "/api/session/create",
+                    "/api/session/subscribe",
+                    "/api/session/send",
+                ]
+            );
+            let bodies: Vec<Value> = requests
                 .iter()
-                .all(|request| request.authorization.as_deref() == Some("Bearer fixture-key"))
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.path.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "/api/agent/resolve",
-                "/api/agent/resolve",
-                "/api/session/create",
-                "/api/session/create",
-                "/api/session/subscribe",
-                "/api/session/send",
-            ]
-        );
-        let bodies: Vec<Value> = requests
-            .iter()
-            .map(|request| serde_json::from_str(&request.body).unwrap())
-            .collect();
-        assert_eq!(
-            bodies,
-            [
-                json!({}),
-                fixture["resolve_override"].clone(),
-                json!({}),
-                fixture["create_override"].clone(),
-                json!({"session_id":"fixture-session","replay":true}),
-                fixture["send"].clone()
-            ]
-        );
-        assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
+                .map(|request| serde_json::from_str(&request.body).unwrap())
+                .collect();
+            assert_eq!(
+                bodies,
+                [
+                    json!({}),
+                    fixture["resolve_override"].clone(),
+                    json!({}),
+                    fixture["create_override"].clone(),
+                    json!({"session_id":"fixture-session","replay":true}),
+                    fixture["send"].clone()
+                ]
+            );
+            assert_eq!(requests[4].client_id.as_deref(), Some("fixture-client"));
+        }
     }
 
     /// `/api/health` 的 gzip 版响应体（`gzip -9 -n` 自

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,7 +15,15 @@ import (
 
 const memoryPath = "/api/memory"
 
-func registerMemoryRoutes(router *httpapi.Router, store *memory.Store) {
+type memoryRouteStore interface {
+	Create(context.Context, string, string, *memory.Origin) (memory.Receipt, error)
+	Browse(context.Context, memory.Browse) (memory.Page, error)
+	Get(context.Context, int64) (memory.Detail, error)
+	Update(context.Context, int64, memory.Patch) (memory.Receipt, error)
+	Delete(context.Context, int64) error
+}
+
+func registerMemoryRoutes(router *httpapi.Router, store memoryRouteStore) {
 	routes := memoryRoutes{store}
 	router.HandleFunc(http.MethodPost, memoryPath, routes.create)
 	router.HandleFunc(http.MethodPost, memoryPath+"/list", routes.browse(false))
@@ -24,7 +33,7 @@ func registerMemoryRoutes(router *httpapi.Router, store *memory.Store) {
 	router.HandleFunc(http.MethodDelete, memoryPath+"/{id}", routes.delete)
 }
 
-type memoryRoutes struct{ store *memory.Store }
+type memoryRoutes struct{ store memoryRouteStore }
 
 func memoryError(w http.ResponseWriter, err error) {
 	var problem *memory.Error
@@ -47,12 +56,14 @@ func decodeMemory(w http.ResponseWriter, r *http.Request, into any, required ...
 	return memory.DecodeInput(raw, into, required...)
 }
 
+type memoryCreateBody struct {
+	Summary string          `json:"summary"`
+	Content string          `json:"content"`
+	Origin  json.RawMessage `json:"origin"`
+}
+
 func (m memoryRoutes) create(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Summary string          `json:"summary"`
-		Content string          `json:"content"`
-		Origin  json.RawMessage `json:"origin"`
-	}
+	var body memoryCreateBody
 	if err := decodeMemory(w, r, &body, "summary", "content"); err != nil {
 		memoryError(w, err)
 		return
