@@ -41,6 +41,7 @@ jobs:
       head_sha: ${{ steps.pr.outputs.head_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
       base_ref: ${{ steps.pr.outputs.base_ref }}
+      trusted_base: ${{ steps.pr.outputs.trusted_base }}
       is_fork: ${{ steps.pr.outputs.is_fork }}
       comparison_sha: ${{ steps.base.outputs.sha }}
     steps:
@@ -67,6 +68,9 @@ jobs:
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('base_sha', pr.base.sha);
             core.setOutput('base_ref', pr.base.ref);
+            // Dispatch bypasses the PR branch filter. Actions string comparisons ignore case.
+            const trustedBase = ['develop', 'develop-v2'].includes(pr.base.ref);
+            core.setOutput('trusted_base', String(trustedBase));
             core.setOutput('is_fork', String(pr.head.repo?.full_name !== repo));
 
       - uses: actions/checkout@v4
@@ -227,7 +231,8 @@ jobs:
     needs: [resolve, perf-report]
     if: >-
       always() && !cancelled() && needs.resolve.result == 'success' &&
-      needs.resolve.outputs.is_fork == 'false' && needs.perf-report.outputs.body_id != ''
+      needs.resolve.outputs.is_fork == 'false' &&
+      needs.resolve.outputs.trusted_base == 'true' && needs.perf-report.outputs.body_id != ''
     permissions:
       contents: read
       pull-requests: write
@@ -257,7 +262,9 @@ jobs:
               ...context.repo, pull_number: Number(process.env.PR_NUMBER),
             });
             const repo = `${context.repo.owner}/${context.repo.repo}`;
-            const current = pr.state === 'open' && (!pr.draft || context.eventName === 'workflow_dispatch') &&
+            // Actions compares strings case-insensitively. Require an exact ref before running the base script.
+            const current = ['develop', 'develop-v2'].includes(pr.base.ref) &&
+              pr.state === 'open' && (!pr.draft || context.eventName === 'workflow_dispatch') &&
               pr.head.sha === process.env.HEAD_SHA && pr.base.sha === process.env.BASE_SHA &&
               pr.base.ref === process.env.BASE_REF && pr.head.repo?.full_name === repo &&
               pr.base.repo?.full_name === repo;
