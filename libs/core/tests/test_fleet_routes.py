@@ -160,10 +160,10 @@ async def test_http_proxy_preserves_streams_and_filters_each_hop(gateway):
                 ("Connection", "X-Strip"),
                 ("X-Strip", "hop"),
                 ("Set-Cookie", "one=1"),
-                ("sEt-CoOkIe", "two=2"),
                 ("Date", "Sun, 06 Nov 1994 08:49:37 GMT"),
                 ("Server", "FleetOrigin/7.1"),
                 ("Content-Range", "bytes 0-11/20"),
+                ("sEt-CoOkIe", "two=2"),
             ],
         )
 
@@ -197,6 +197,13 @@ async def test_http_proxy_preserves_streams_and_filters_each_hop(gateway):
     assert response.headers.get_list("server") == ["FleetOrigin/7.1"]
     assert all(name == name.lower() for name, _ in response.headers.raw)
     assert "x-strip" not in response.headers
+    assert response.headers.raw == [
+        (b"set-cookie", b"one=1"),
+        (b"date", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+        (b"server", b"FleetOrigin/7.1"),
+        (b"content-range", b"bytes 0-11/20"),
+        (b"set-cookie", b"two=2"),
+    ]
     assert wire.closed
 
 

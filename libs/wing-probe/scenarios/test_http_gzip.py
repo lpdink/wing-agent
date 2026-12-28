@@ -37,7 +37,8 @@
    语义把这个头剥掉）→ hub **边收边压**、``content-length`` 被删；
    下游**不**协商 gzip（不发 AE）→ hub 也不压（明文回给客户端）——证明 hub 不会
    替客户端协商（上游请求没被 httpx 补上默认 ``Accept-Encoding``）；
-   三者解码后都与直连远端一致；
+   三者解码后都与直连远端一致。另用 Go 风格的首字母大写响应头复测已压透传、
+   明文流式压缩和 ``identity``，并检查带 Android Origin 时 CORS 头的替换与 ``Vary`` 合并；
 6. **已知的 Starlette 语义**：``Accept-Encoding: gzip;q=0`` 也会被压——Starlette 只做
    ``"gzip" in headers["Accept-Encoding"]`` 的**子串匹配**，不解析 q 值。今天没有
    客户端发 q 值；这一条把「已知行为」钉成断言，将来谁用 q 值关压缩时先看到它。
@@ -57,6 +58,8 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer as LoopbackServer
 from test_fleet_gateway import FleetHubEnv
 
 from wing_probe import Probe, ProbeEnv
@@ -262,23 +265,136 @@ async def test_http_gzip_negotiation(probe: Probe) -> None:
     assert gzip.decompress(svg.body) == vector_bytes
 
 
+def _gzip_hub(root: Path, remote_port: int) -> FleetHubEnv:
+    return FleetHubEnv(
+        root,
+        ssh_config="Host working\n HostName dev.test\n User builder\n",
+        fleet={
+            "enabled": True,
+            "remote_port": remote_port,
+            "connect_timeout_seconds": 2,
+            "probe_interval_seconds": 300,
+            "hosts": {"working": {}},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_fleet_proxy_title_case_gzip(probe: Probe, tmp_path: Path) -> None:
+    """用独立 HTTP 上游以 Go 风格的字段名返回真实网关的大 JSON 响应。"""
+    path = "/api/settings/schema"
+    origin = "https://localhost:46839"
+    health = await raw_get(
+        probe.env.gateway_url, "/api/health", extra={"Origin": origin}
+    )
+    plain = await raw_get(probe.env.gateway_url, path, accept_encoding="identity")
+    assert health.status == plain.status == 200
+    packed = gzip.compress(plain.body, mtime=0)
+    assert len(plain.body) > len(packed) > 1024
+
+    async def get_health(_: web.Request) -> web.Response:
+        return web.Response(body=health.body, content_type="application/json")
+
+    async def get_schema(request: web.Request) -> web.Response:
+        if request.headers.get("Accept-Encoding") == "gzip":
+            headers = {"Content-Encoding": "gzip"}
+            if request.headers.get("Origin") == origin:
+                headers.update(
+                    {
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Expose-Headers": "X-Upstream",
+                        "Vary": "Accept-Encoding",
+                    }
+                )
+            return web.Response(
+                body=packed, content_type="application/json", headers=headers
+            )
+        return web.Response(body=plain.body, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_get("/api/health", get_health)
+    app.router.add_get(path, get_schema)
+    async with LoopbackServer(app) as upstream:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            url = str(upstream.make_url(path))
+            direct = await client.get(
+                url, headers={"Accept-Encoding": "gzip", "Origin": origin}
+            )
+            uncompressed = await client.get(
+                url, headers={"Accept-Encoding": "identity"}
+            )
+        assert (
+            b"Content-Length",
+            str(len(plain.body)).encode(),
+        ) in uncompressed.headers.raw
+        assert "content-encoding" not in uncompressed.headers
+        assert uncompressed.content == plain.body
+        assert (b"Access-Control-Allow-Origin", b"*") in direct.headers.raw
+        assert (b"Access-Control-Expose-Headers", b"X-Upstream") in direct.headers.raw
+        assert (b"Vary", b"Accept-Encoding") in direct.headers.raw
+        assert (b"Content-Encoding", b"gzip") in direct.headers.raw
+        assert (b"Content-Length", str(len(packed)).encode()) in direct.headers.raw
+        assert direct.content == plain.body
+
+        assert upstream.port is not None
+        async with _gzip_hub(tmp_path / "hub", upstream.port) as hub:
+            await _wait_for_fleet_host(hub)
+            proxied = "/m/working" + path
+            await _check_hub_compression(hub, proxied, plain.body)
+
+            browser = await raw_get(
+                hub.gateway_url,
+                proxied,
+                accept_encoding="gzip",
+                extra={"Origin": origin},
+            )
+            assert browser.status == 200, browser.describe()
+            assert browser.values("access-control-allow-origin") == [origin], (
+                browser.describe()
+            )
+            exposed = browser.values("access-control-expose-headers")
+            assert len(exposed) == 1, browser.describe()
+            assert exposed == health.values("access-control-expose-headers"), (
+                browser.describe()
+            )
+            # RFC 9110 §5.2 允许 Vary 分行发送，两个字段名各应出现一次。
+            vary = [
+                token.strip().lower()
+                for value in browser.values("vary")
+                for token in value.split(",")
+            ]
+            assert sorted(vary) == ["accept-encoding", "origin"], browser.describe()
+
+            encoded = await raw_get(hub.gateway_url, proxied, accept_encoding="gzip")
+            assert encoded.status == 200, encoded.describe()
+            for response in (browser, encoded):
+                assert response.values("content-encoding") == ["gzip"], (
+                    response.describe()
+                )
+                assert response.values("content-length") == [str(len(packed))], (
+                    response.describe()
+                )
+                assert response.body == packed
+                assert gzip.decompress(response.body) == plain.body
+
+            identity = await raw_get(
+                hub.gateway_url, proxied, accept_encoding="identity"
+            )
+            assert identity.status == 200, identity.describe()
+            assert not identity.values("content-encoding"), identity.describe()
+            assert identity.values("content-length") == [str(len(plain.body))], (
+                identity.describe()
+            )
+            assert identity.body == plain.body
+
+
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_fleet_proxy_gzip(tmp_path: Path) -> None:
     """经 ``/m/{alias}`` 取回：协商 gzip 透传 / hub 边收边压 / 不协商就不压。"""
     async with ProbeEnv(tmp_path / "remote") as remote:
         assert remote.port is not None
-        async with FleetHubEnv(
-            tmp_path / "hub",
-            ssh_config="Host working\n HostName dev.test\n User builder\n",
-            fleet={
-                "enabled": True,
-                "remote_port": remote.port,
-                "connect_timeout_seconds": 2,
-                "probe_interval_seconds": 300,
-                "hosts": {"working": {}},
-            },
-        ) as hub:
+        async with _gzip_hub(tmp_path / "hub", remote.port) as hub:
             await _check_fleet_gzip(hub, remote)
 
 
@@ -305,9 +421,20 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
 
     # ② `Connection` 将 `Accept-Encoding` 标为逐跳头（RFC 9110 §7.6.1）。
     #    hub 剥离它，收到远端的明文后流式压缩，因而移除 Content-Length。
+    await _check_hub_compression(hub, "/m/working" + path, data)
+
+    # ③ 下游省略 Accept-Encoding：远端和 hub 都返回明文。
+    silent = await raw_get(hub.gateway_url, "/m/working" + path)
+    assert silent.status == 200, silent.describe()
+    assert silent.header("content-encoding") is None, silent.describe()
+    assert silent.has_accept_encoding_vary(), silent.describe()
+    assert silent.body == data
+
+
+async def _check_hub_compression(hub: ProbeEnv, proxied: str, data: bytes) -> None:
     hub_compressed = await raw_get(
         hub.gateway_url,
-        "/m/working" + path,
+        proxied,
         accept_encoding="gzip",
         connection="accept-encoding, close",
     )
@@ -316,14 +443,8 @@ async def _check_fleet_gzip(hub: ProbeEnv, remote: ProbeEnv) -> None:
         hub_compressed.describe()
     )
     assert hub_compressed.header("content-length") is None, hub_compressed.describe()
+    assert hub_compressed.has_accept_encoding_vary(), hub_compressed.describe()
     assert gzip.decompress(hub_compressed.body) == data
-
-    # ③ 下游省略 Accept-Encoding：远端和 hub 都返回明文。
-    silent = await raw_get(hub.gateway_url, "/m/working" + path)
-    assert silent.status == 200, silent.describe()
-    assert silent.header("content-encoding") is None, silent.describe()
-    assert silent.has_accept_encoding_vary(), silent.describe()
-    assert silent.body == data
 
 
 async def _wait_for_fleet_host(hub: ProbeEnv) -> None:
