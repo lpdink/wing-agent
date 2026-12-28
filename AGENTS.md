@@ -36,4 +36,7 @@ make fmt-check                   # pre-commit 共用的格式检查
   `git grep -nE '^[^:]+:[0-9]+:\s*(#|//) wing: long-comment-ok'`。Go 注释由评审人工把关。
 - commit message 英文，`type(scope): description` 格式（`.githooks/commit-msg` 强制；
   新克隆先 `git config core.hooksPath .githooks` 启用钩子，PR 标题用同一份判据）。
-- 0.x.x 不维护混用不同版本的运行时分支。升级须保全用户 YAML 和已有数据，历史读回、接续写入和冷备恢复均须验证。
+- 不留 legacy 兼容分支：0.x.x 阶段不为不一致版本做兼容。
+- 升级须保全用户 YAML 和已验证的存量文件。旧网关停写后由当前 Go 网关接管，禁止新旧运行时并行写入。
+  变更读写逻辑时，须注明正式版本及真实写入器，用其生成的[存量样本](gateway/internal/app/testdata/v010/README.md)验证当前 Go 网关读回、续写、重启复读和冷备恢复。不能仅凭旧解析器能接受某种输入就引入类型强转。
+- 存储回归须覆盖坏数据和权限拒绝。已有会话元数据损坏或不可读时，须拒绝恢复执行，禁止覆盖原件或按文件缺失回退到默认 YOLO 和工具权限。

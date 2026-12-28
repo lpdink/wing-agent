@@ -41,19 +41,20 @@ before switching install methods. Installing a package does not stop the running
 gateway or copy a replacement to `$WING_HOME/bin`.
 
 `wing start` and commands that auto-start Wing **reuse a healthy gateway first**,
-even after an upgrade. For a fresh start, including the start phase of `wing restart`,
-Wing checks these locations in order.
+even if you installed a new version or changed `WING_GATEWAY_CMD`. When Wing
+needs to launch a new process, including during `wing restart`, it checks
+these locations in order.
 
 1. `WING_GATEWAY_CMD` if set. Give one executable path without arguments. An
-   invalid override fails immediately, including an empty value.
+   empty or invalid value stops the launch without trying the next location.
 2. `$WING_HOME/bin/wing-gateway`
-3. `$WING_HOME/venv/bin/wing-gateway`
-4. `wing-gateway` on `PATH`
+3. The first executable `wing-gateway` on `PATH`.
 
-An old venv wins over a newly installed command on `PATH`. Upgrade that venv,
-retire the stale installation after backup, or export `WING_GATEWAY_CMD` with
-the absolute path of the new binary in the environment used for future starts.
-`command -v wing-gateway` checks the shell's lookup only.
+Before starting Wing, check for a stale override or a copy in `$WING_HOME/bin`.
+An older environment on `PATH` can still supply either command. Activate the
+upgraded environment and check both commands in the shell you will use to
+start Wing. `command -v wing-gateway` checks only the shell's lookup. To select
+a specific gateway, set `WING_GATEWAY_CMD` to its absolute path in that shell.
 
 ```sh
 command -v wing

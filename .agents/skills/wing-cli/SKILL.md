@@ -22,7 +22,9 @@ tags: [cli, orchestration, reference, wake, headless]
 
 ## 网关启动
 
-`wing status` 和 `wing stop` 不自启。`wing start` 与自动启动先复用健康服务，升级后用 `wing status` 核对运行中版本。冷启动和重启的启动阶段按 `WING_GATEWAY_CMD`、`$WING_HOME/bin/wing-gateway`、`$WING_HOME/venv/bin/wing-gateway`、`PATH` 查找。显式指定单一可执行路径，无效即报错。测试用本树产物及隔离端口，参见[网关说明](../../../gateway/README.md)。
+`wing status` 和 `wing stop` 不自启。`wing start` 与自动启动先复用健康服务，升级后用 `wing status` 核对运行中版本。
+
+冷启动（含 `wing restart` 的启动阶段）依次查 `WING_GATEWAY_CMD`、`$WING_HOME/bin/wing-gateway`、`PATH` 中的 `wing-gateway`。显式指定时只接受一个可执行文件路径，空值或无效路径直接报错，不再回退。测试用本树产物及隔离端口，参见[网关说明](../../../gateway/README.md#用-wing-管理网关)。
 
 ## 父子会话与通知
 
