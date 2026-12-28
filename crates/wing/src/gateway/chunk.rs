@@ -523,8 +523,16 @@ mod tests {
 
     #[test]
     fn gateway_wire_fixture_reassembles_before_the_live_event() {
-        // The Python frame test owns and regenerates these gateway wire bytes.
-        let mut lines = include_str!("../../tests/fixtures/sync_session_chunked.jsonl").lines();
+        for sample in [
+            include_str!("../../tests/fixtures/sync_session_chunked.jsonl"),
+            include_str!("../../tests/fixtures/v010/sync_session_chunked.jsonl"),
+        ] {
+            check_gateway_sample(sample);
+        }
+    }
+
+    fn check_gateway_sample(sample: &str) {
+        let mut lines = sample.lines();
         let payload = lines.next().unwrap();
         let expected: WingEvent = serde_json::from_str(payload).unwrap();
         assert_eq!(sync_content(&expected), Some(r#"中🙂 "quote" \ path"#));
@@ -546,6 +554,10 @@ mod tests {
             events.len(),
             2,
             "expected a snapshot followed by live text: {events:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap(),
+            serde_json::to_value(&expected).unwrap()
         );
         assert_eq!(events[0].session_id(), expected.session_id());
         assert_eq!(sync_content(&events[0]), sync_content(&expected));

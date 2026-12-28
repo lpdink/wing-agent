@@ -7,7 +7,16 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
 )
+
+// SettingsChanged is a global event. Routing stays outside its public envelope.
+func SettingsChanged(saved settings.SaveResult, exited bool) Event {
+	return stampEvent(Event{Type: "settings_changed", Data: map[string]any{
+		"changed": saved.Changed, "restart_required": saved.RestartRequired,
+		"setup_mode_exited": exited, "fingerprint": saved.Fingerprint,
+	}})
+}
 
 // Wire projects the same protocol envelope for live and recovered events.
 func (e Event) Wire() conversation.RawRecord {

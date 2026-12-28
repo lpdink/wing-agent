@@ -13,7 +13,7 @@ import (
 
 type fields map[string]any
 
-func frameEvents(frame provider.Frame, providerName string, elapsed time.Duration, cache CacheAttribution) []session.Event {
+func FrameEvents(frame provider.Frame, providerName string, elapsed time.Duration, cache CacheAttribution) []session.Event {
 	var events []session.Event
 	if frame.Thinking != "" {
 		events = append(events, session.Event{Type: "reasoning", Data: frame.Thinking})
@@ -49,13 +49,18 @@ func frameEvents(frame provider.Frame, providerName string, elapsed time.Duratio
 }
 
 func retryEvent(subject string, attempt, maxAttempts int, delay time.Duration, err error) fields {
+	message := fmt.Sprintf("%s 调用失败 (%d/%d): %v, %.0fs 后重试", subject, attempt, maxAttempts, err, delay.Seconds())
+	return RetryNotice(message, attempt, maxAttempts, delay)
+}
+
+func RetryNotice(message string, attempt, maxAttempts int, delay time.Duration) fields {
 	return fields{
-		"level": "warning", "message": fmt.Sprintf("%s 调用失败 (%d/%d): %v, %.0fs 后重试", subject, attempt, maxAttempts, err, delay.Seconds()),
+		"level": "warning", "message": message,
 		"attempt": attempt, "max_attempts": maxAttempts, "retry_in_s": delay.Seconds(),
 	}
 }
 
-func assistantEvent(message conversation.Message, model string) fields {
+func AssistantEvent(message conversation.Message, model, uuid string) fields {
 	blocks := make([]fields, 0, len(message.Blocks))
 	if reasoning := message.Reasoning(); reasoning != "" {
 		blocks = append(blocks, fields{"type": "thinking", "thinking": reasoning})
@@ -67,7 +72,7 @@ func assistantEvent(message conversation.Message, model string) fields {
 		blocks = append(blocks, fields{"type": "tool_use", "id": call.ID, "name": call.Name, "input": call.Arguments})
 	}
 	data := fields{
-		"uuid": eventID(), "content_blocks": blocks, "ts": message.Timestamp,
+		"uuid": uuid, "content_blocks": blocks, "ts": message.Timestamp,
 		"model": model, "stop_reason": claudeStopReason(message, len(message.ToolCalls()) != 0),
 	}
 	if u := message.Usage; u != nil {
