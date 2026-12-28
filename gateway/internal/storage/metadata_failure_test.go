@@ -9,8 +9,13 @@ import (
 )
 
 func TestMetadataFailurePreservesOriginal(t *testing.T) {
-	for _, kind := range []string{"invalid", "empty", "directory", "dangling", "permission"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct{ kind, data string }{
+		{"invalid", `{"yolo":false,"tools":[],"usage":{"turns":null}}`},
+		{"null-tools", `{"tools":null,"usage":{"turns":7}}`},
+		{"null-usage", `{"tools":[],"usage":null}`},
+		{"empty", ""}, {"directory", ""}, {"dangling", ""}, {"permission", `{"yolo":false,"tools":[]}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
 			store := openFileStore(t)
 			const id = "cold"
 			dir := pathIn(store.root, id)
@@ -18,8 +23,8 @@ func TestMetadataFailurePreservesOriginal(t *testing.T) {
 			history := pathIn(dir, historyFile)
 			writeAt(t, history, []byte(oldRecord+"\n"))
 			var cause error
-			var original []byte
-			switch kind {
+			original := []byte(tc.data)
+			switch tc.kind {
 			case "directory":
 				must(t, os.Mkdir(path, 0700))
 				cause = os.ErrInvalid
@@ -30,17 +35,13 @@ func TestMetadataFailurePreservesOriginal(t *testing.T) {
 				if os.Geteuid() == 0 {
 					t.Skip("requires unreadable file permissions")
 				}
-				original = []byte(`{"yolo":false,"tools":[]}`)
 				writeAt(t, path, original)
 				must(t, os.Chmod(path, 0))
 				cause = os.ErrPermission
 			default:
-				if kind == "invalid" {
-					original = []byte(`{"yolo":false,"tools":[],"usage":{"turns":null}}`)
-				}
 				writeAt(t, path, original)
 			}
-			if meta, err := store.LoadMetadata(id); meta != nil || err == nil || cause != nil && !errors.Is(err, cause) {
+			if meta, err := store.LoadMetadata(id); meta != nil || !errors.Is(err, ErrMetadataUnavailable) || cause != nil && !errors.Is(err, cause) {
 				t.Errorf("load: %+v %v", meta, err)
 			}
 			if listed, err := store.IsListedSession(id); err == nil || listed {
@@ -58,7 +59,7 @@ func TestMetadataFailurePreservesOriginal(t *testing.T) {
 				t.Fatal("moved damaged session")
 			}
 			assertHistoryBytes(t, history, []byte(oldRecord+"\n"))
-			switch kind {
+			switch tc.kind {
 			case "directory":
 				if info, err := os.Stat(path); err != nil || !info.IsDir() {
 					t.Fatal(err)

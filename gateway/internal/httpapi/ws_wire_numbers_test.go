@@ -119,18 +119,19 @@ func wsWireNumbers(t *testing.T) [][]byte {
 		emit(tc.request, wsWireSessionEvent("text", "after tool"), []byte("after tool"))
 	}
 	for _, tc := range []struct {
-		request    string
-		disk, wire json.Number
+		request   string
+		wire      json.Number
+		projected int64
 	}{
-		{"usage-control", "120", "120"},
-		{"usage-overflow", "9223372036854775808.0", "9223372036854775808"},
-		{"usage-exponent", "1e500", json.Number("1" + strings.Repeat("0", 500))},
+		{"usage-control", "120", 120},
+		{"usage-overflow", "9223372036854775808", math.MaxInt64},
+		{"usage-exponent", json.Number("1" + strings.Repeat("0", 500)), math.MaxInt64},
 	} {
 		var stored storage.SessionUsage
-		if err := json.Unmarshal(mustEncode(map[string]json.Number{"prompt_tokens": tc.disk, "completion_tokens": "7"}), &stored); err != nil {
+		if err := json.Unmarshal(mustEncode(map[string]json.Number{"prompt_tokens": tc.wire, "completion_tokens": "7"}), &stored); err != nil {
 			t.Fatal(err)
 		}
-		if stored.CompletionTokens != 7 || (tc.disk != tc.wire && stored.PromptTokens != math.MaxInt64) {
+		if stored.CompletionTokens != 7 || stored.PromptTokens != tc.projected {
 			t.Fatalf("%s: unexpected stored usage %+v", tc.request, stored)
 		}
 		snapshot := base

@@ -99,8 +99,7 @@ func encodeMetadata(meta Metadata) ([]byte, error) {
 }
 
 func decodeMetadata(data []byte) (Metadata, error) {
-	// Null means an unset override. Use a value rejected by every typed field
-	// for bare non-finite numbers, while still accepting old unknown diagnostics.
+	// A non-finite value must never turn into an unset override.
 	data = readObject(data, "[null]")
 	if data == nil || !validUnicodeEscapes(data) {
 		return Metadata{}, ErrInvalidRecord
@@ -127,15 +126,13 @@ func decodeMetadata(data []byte) (Metadata, error) {
 		}
 	}
 	for key, dest := range map[string]**bool{"thinking": &meta.Thinking, "yolo": &meta.Yolo} {
-		if value := raw[key]; present(value) {
-			flag, err := scalar.Bool(value)
-			if err != nil {
+		if value, ok := raw[key]; ok {
+			if err := json.Unmarshal(value, dest); err != nil || *dest == nil {
 				return Metadata{}, fmt.Errorf("%s: invalid boolean", key)
 			}
-			*dest = &flag
 		}
 	}
-	if value := raw["max_turns"]; present(value) {
+	if value, ok := raw["max_turns"]; ok {
 		integer, exact, err := diskInteger(value)
 		if err != nil {
 			return Metadata{}, fmt.Errorf("max_turns: %w", err)
@@ -149,7 +146,7 @@ func decodeMetadata(data []byte) (Metadata, error) {
 			return Metadata{}, fmt.Errorf("creation: %w", err)
 		}
 	}
-	if value := raw["tools"]; present(value) {
+	if value, ok := raw["tools"]; ok {
 		tools, err := diskStrings(value)
 		if err != nil {
 			return Metadata{}, fmt.Errorf("tools: %w", err)
@@ -162,10 +159,12 @@ func decodeMetadata(data []byte) (Metadata, error) {
 			return Metadata{}, fmt.Errorf("tags: %w", err)
 		}
 	}
-	if value := raw["usage"]; present(value) {
-		meta.Usage = &SessionUsage{}
-		if err := json.Unmarshal(value, meta.Usage); err != nil {
+	if value, ok := raw["usage"]; ok {
+		if err := json.Unmarshal(value, &meta.Usage); err != nil {
 			return Metadata{}, fmt.Errorf("usage: %w", err)
+		}
+		if meta.Usage == nil {
+			return Metadata{}, errors.New("usage: expected an object")
 		}
 	}
 	// Parse each tag independently so one damaged nested record stays local.
@@ -212,35 +211,18 @@ func diskStrings(raw json.RawMessage) ([]string, error) {
 }
 
 func diskInteger(value json.RawMessage) (int64, string, error) {
-	if !present(value) {
-		return 0, "", errors.New("missing integer")
-	}
-	var digits string
-	var err error
-	switch value[0] {
-	case 't':
-		return 1, "", nil
-	case 'f':
-		return 0, "", nil
-	case '"':
-		var text string
-		if err := json.Unmarshal(value, &text); err != nil {
-			return 0, "", err
+	// SaveMetadata writes decimal integers, except when preserving an exact
+	// count would require expanding more than 4096 trailing zeros.
+	token := string(value)
+	digits, err := scalar.Integer(token, 4096)
+	if err == strconv.ErrRange {
+		if value[0] == '-' {
+			return math.MinInt64, token, nil
 		}
-		digits, err = scalar.IntegerText(text)
-	default:
-		// Keep extreme exponents in their original notation instead of allocating
-		// an unbounded number of zeroes from a short metadata field.
-		digits, err = scalar.Integer(string(value), 4096)
-		if err == strconv.ErrRange {
-			if value[0] == '-' {
-				return math.MinInt64, string(value), nil
-			}
-			return math.MaxInt64, string(value), nil
-		}
+		return math.MaxInt64, token, nil
 	}
-	if err != nil {
-		return 0, "", err
+	if err != nil || digits != token {
+		return 0, "", errors.New("expected a JSON integer")
 	}
 	n, err := strconv.ParseInt(digits, 10, 64)
 	if errors.Is(err, strconv.ErrRange) {

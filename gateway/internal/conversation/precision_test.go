@@ -195,7 +195,7 @@ func TestInvalidJSONNeverBecomesNewHistoryOrReminder(t *testing.T) {
 }
 
 func TestMalformedRawCounterIsNotCoercedOnWrite(t *testing.T) {
-	for _, raw := range []string{"+1", "01", "-Infinity", "NaN"} {
+	for _, raw := range []string{"+1", "01", "-Infinity", "NaN", "true", `"1"`, "1.0", "1e2"} {
 		event := Event{Type: "compact_done", Payload: RawRecord{"original_tokens": json.RawMessage(raw), "compressed_tokens": json.RawMessage(`2`)}}
 		if _, err := NewChain(nil).PlanAppend([]Node{{Event: &event}}, fixtureIDs("bad"), fixtureTimestamp); err == nil {
 			t.Errorf("accepted malformed counter %s", raw)
@@ -223,6 +223,40 @@ func TestUnavailableHistoricalTimingKeepsUsageAndMessage(t *testing.T) {
 		}
 		if _, err := EncodePendingCompact(PendingCompact{Usage: node.Message.Usage}); err == nil {
 			t.Fatal("nonfinite timing entered pending summary")
+		}
+	}
+}
+
+func TestHistoryScalarTypes(t *testing.T) {
+	for _, row := range []string{
+		`{"role":"assistant","usage":{"prompt_tokens":VALUE}}`,
+		`{"role":"user","media":[{"id":"id","mime":"image/png","bytes":1,"width":VALUE,"height":2}]}`,
+		`{"role":"event","type":"turn_result","duration_ms":VALUE}`,
+		`{"role":"event","type":"compact_done","original_tokens":VALUE,"compressed_tokens":1}`,
+	} {
+		checkHistoryScalar(t, row, "3", "true", "false", `"3"`, `"1e2"`, "3.0", "2e1", "9007199254740993.0")
+	}
+	for _, row := range []string{
+		`{"role":"tool","tool_success":VALUE}`,
+		`{"role":"assistant","content_blocks":[{"type":"thinking","thinking":"test","redacted":VALUE}]}`,
+		`{"role":"event","type":"turn_result","is_error":VALUE}`,
+	} {
+		checkHistoryScalar(t, row, "false", "1", "0", `"false"`, `"yes"`)
+	}
+	for _, row := range []string{
+		`{"role":"assistant","usage":{"tokens_per_sec":VALUE}}`,
+		`{"role":"event","type":"llm_call_metrics","prompt_tokens":1,"completion_tokens":2,"cached_tokens":0,"first_chunk_rt_ms":VALUE,"tokens_per_sec":10}`,
+	} {
+		checkHistoryScalar(t, row, "1e-5", "true", "false", `"2.5"`, "1e400")
+	}
+}
+
+func checkHistoryScalar(t *testing.T, template, valid string, invalid ...string) {
+	t.Helper()
+	for _, value := range append(invalid, valid) {
+		row := strings.Replace(template, "VALUE", value, 1)
+		if _, err := DecodeNode(rawRow(t, row)); (err == nil) != (value == valid) {
+			t.Errorf("unexpected history validation for %s: %v", row, err)
 		}
 	}
 }

@@ -191,7 +191,7 @@ agents:
 	aside := h.request(t, "POST", "/api/session/aside", coverageJSON(t, question), "application/json", "", 200)
 	drafts, resolved := httpWireDrafts(t, h, accepted)
 	return map[string]any{
-		httpWireNumbersFile:         httpWireNumbers(t, h, root, files),
+		httpWireNumbersFile:         httpWireNumbers(t, h, files),
 		"session_list_wire.json":    map[string]string{"list_response": list, "snapshot": snapshot},
 		"session_info_wire.json":    map[string]string{"info_response": info, "info_response_legacy": legacy},
 		"session_status_wire.json":  map[string]string{"status_response": status},

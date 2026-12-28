@@ -91,7 +91,7 @@ async def test_broken_parent_separates_replay_but_fork_recovers_the_suffix(
             prompt_tokens=9999,
             completion_tokens=1,
             cached_tokens=0,
-            first_chunk_rt_ms="2.5",
+            first_chunk_rt_ms=2.5,
             tokens_per_sec=10,
         ),
         dict(

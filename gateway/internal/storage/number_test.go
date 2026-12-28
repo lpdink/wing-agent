@@ -11,7 +11,7 @@ import (
 
 func TestStoredNumbersSurviveMetadataRewrite(t *testing.T) {
 	huge := strings.Repeat("7", 5000)
-	raw := []byte(`{"session_name":"literal Infinity","max_turns":-92233720368547758080.0,"unused":NaN,"usage":{"llm_calls":90071992547409930e-1,"prompt_tokens":` + huge + `,"completion_tokens":1e999999999999999999999}}`)
+	raw := []byte(`{"session_name":"literal Infinity","max_turns":-92233720368547758080,"unused":NaN,"usage":{"llm_calls":9007199254740993,"prompt_tokens":` + huge + `,"completion_tokens":1e999999999999999999999}}`)
 	m, err := decodeMetadata(raw)
 	must(t, err)
 	if m.MaxTurns == nil || *m.MaxTurns != math.MinInt64 || m.Usage == nil || m.Usage.LLMCalls != 9007199254740993 || m.Usage.PromptTokens != math.MaxInt64 || m.Usage.CompletionTokens != math.MaxInt64 {
@@ -79,5 +79,40 @@ func TestOnlyDiskReadsAcceptNonfiniteNumbers(t *testing.T) {
 	entries, _, dirty := readArchiveIndex(index)
 	if dirty || len(entries) != 1 || entries[0].ArchivedAt == nil || *entries[0].ArchivedAt != "2026-01-01T15:30:01.123456" {
 		t.Fatalf("archive index %+v dirty=%t", entries, dirty)
+	}
+}
+
+func TestMetadataPreservesUnexpandedIntegers(t *testing.T) {
+	m, err := decodeMetadata([]byte(`{"max_turns":1e4097,"usage":{"cached_tokens":-1.3e5000}}`))
+	must(t, err)
+	if m.MaxTurns == nil || *m.MaxTurns != math.MaxInt || m.Usage == nil || m.Usage.CachedTokens != math.MinInt64 {
+		t.Fatalf("wrong bounds: %+v", m)
+	}
+	store := openFileStore(t)
+	must(t, store.SaveMetadata("exact", m))
+	saved, err := store.LoadMetadata("exact")
+	must(t, err)
+	data, err := encodeMetadata(*saved)
+	must(t, err)
+	if !bytes.Contains(data, []byte(`"max_turns":1e4097`)) || !bytes.Contains(data, []byte(`"cached_tokens":-1.3e5000`)) {
+		t.Fatalf("changed unexpanded integers: %s", data)
+	}
+}
+
+func TestMetadataRejectsNonWriterScalars(t *testing.T) {
+	for _, token := range []string{`null`, `true`, `false`, `"3"`, `" +3_000.0 "`, `3.0`, `2e1`, `1e4096`, `0e5000`, `90071992547409930e-1`, `9223372036854775811.0`} {
+		for _, input := range []string{`{"max_turns":` + token + `}`, `{"usage":{"turns":` + token + `}}`} {
+			if _, err := decodeMetadata([]byte(input)); err == nil {
+				t.Errorf("accepted %s", input)
+			}
+		}
+	}
+	for _, key := range []string{"yolo", "thinking"} {
+		for _, token := range []string{`null`, `"YES"`, `"off"`, `"true"`, `1`, `0`, `1.0`, `1e0`} {
+			input := `{"` + key + `":` + token + `}`
+			if _, err := decodeMetadata([]byte(input)); err == nil {
+				t.Errorf("accepted %s", input)
+			}
+		}
 	}
 }

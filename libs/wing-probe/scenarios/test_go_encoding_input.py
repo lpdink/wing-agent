@@ -143,9 +143,11 @@ async def test_session_resume_keeps_decimal_counters_and_original_history(
     history.write_bytes(original)
     metadata = directory / "metadata.json"
     metadata.write_text(
-        f'{{"model_id":"{MODEL}","max_turns":92233720368547758081.0,"usage":{{"prompt_tokens":90071992547409930e-1}}}}'
+        f'{{"model_id":"{MODEL}","max_turns":92233720368547758081,"usage":{{"prompt_tokens":9007199254740993}}}}'
     )
     session = await probe.resume(sid)
+    sync = (await session.watch.expect("sync_session")).data
+    assert sync["usage"]["prompt_tokens"] == 9007199254740993
     assert (await session.info())["usage"]["prompt_tokens"] == 9007199254740993
     assert (await session.chat("next")).data["result"] == "continued"
     assert [m.content for m in probe.context(MODEL, 0).messages] == [
@@ -170,4 +172,6 @@ async def test_session_resume_keeps_decimal_counters_and_original_history(
     assert copied[0]["content"] == "literal NaN"
     await probe.restart_gateway()
     resumed = await probe.resume(sid)
+    sync = (await resumed.watch.expect("sync_session")).data
+    assert sync["usage"]["prompt_tokens"] == 9007199254741000
     assert (await resumed.info())["usage"]["prompt_tokens"] == 9007199254741000

@@ -112,11 +112,11 @@ async def test_cold_metadata_repair_recovers_overrides_and_usage(probe: Probe) -
     await probe.env.kill_gateway()
     repaired = {
         **broken,
-        "max_turns": 3.0,
-        "yolo": "yes",
+        "max_turns": 3,
+        "yolo": True,
         "tags": ["keep"],
         "tag_meta": {"keep": {"added_at": "2026-01-01T00:00:00"}, "bad": 7},
-        "usage": {"turns": "2", "llm_calls": 2.0, "prompt_tokens": "1_024"},
+        "usage": {"turns": 2, "llm_calls": 2, "prompt_tokens": 1024},
     }
     metadata.write_text(json.dumps(repaired))
     await probe.restart_gateway()

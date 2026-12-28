@@ -312,19 +312,26 @@ async def test_cold_fork_keeps_readable_turn_and_interrupt_after_damaged_tail(
     )
     rows = original.history.records
     assistant = next(row for row in rows if row["role"] == "assistant")
-    assistant["usage"].update(prompt_tokens="125.0", first_chunk_rt_ms="1.25")
+    assistant["usage"].update(prompt_tokens=125, first_chunk_rt_ms=1.25)
     terminal = next(row for row in rows if row.get("type") == "turn_result")
-    terminal.update(duration_ms="42.0", is_error="false")
+    terminal.update(duration_ms=42, is_error=False)
     interrupted = rows[-1]
     assert interrupted["type"] == "interrupted"
     interrupted.update(created_at=1700000000000, session_id=source)
     damaged = [
         dict(assistant, uuid="bad-usage", usage={"stop_reason": []}),
+        dict(assistant, uuid="bool-count", usage={"prompt_tokens": True}),
+        dict(assistant, uuid="string-count", usage={"prompt_tokens": "125.0"}),
+        dict(assistant, uuid="decimal-count", usage={"prompt_tokens": 125.0}),
+        dict(assistant, uuid="string-time", usage={"first_chunk_rt_ms": "1.25"}),
+        dict(terminal, uuid="string-duration", duration_ms="42.0"),
+        dict(terminal, uuid="string-error", is_error="false"),
         dict(interrupted, uuid="bad-drop", dropped_request_ids=[None]),
     ]
     (directory / "history.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in [*rows, *damaged]), encoding="utf-8"
     )
+    before = (directory / "history.jsonl").read_bytes()
     http = probe.driver_required.http
     await http.resume_session(source)
     fork = await http.fork_session(source, "current")
@@ -336,6 +343,7 @@ async def test_cold_fork_keeps_readable_turn_and_interrupt_after_damaged_tail(
     assert interrupt["type"] == "interrupted"
     assert interrupt["created_at"] == "2023-11-14T22:13:20Z"
     assert interrupt["dropped_request_ids"] == []
+    assert (directory / "history.jsonl").read_bytes() == before
     assert len(child.history.records) == len(rows)
     assert (await child.info())["context_stats"]["total_tokens"] == 125
     assert (await child.chat("follow up")).data["result"] == "continued"
