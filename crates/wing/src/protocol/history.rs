@@ -1,9 +1,8 @@
 //! Session-history record types — the typed mirror of the Message projection.
 //!
-//! Mirrors `wing/session/session.py::serialize_message`: the per-message dict the
-//! backend sends as `SyncSessionEvent.messages` / `SyncSessionEvent.uncommitted`
-//! and as `GET /api/session/get` → `messages`. Fact-event nodes are not
-//! records — they decode through [`crate::protocol::WingEvent`].
+//! `conversation.ProjectMessage` supplies the records in `sync_session.messages`,
+//! `sync_session.uncommitted` and the `messages` array of `GET /api/session/get`.
+//! Event nodes decode separately through [`crate::protocol::WingEvent`].
 //!
 //! Decoding rules are deliberately the same as the decoders this module
 //! replaced (in-place shadow structs / raw `Value` sniffing): missing optional

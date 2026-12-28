@@ -628,8 +628,7 @@ async fn run_resident_loop(
             },
             message = pump.next_message(), if pump_open => match message {
                 Some(text) if text.is_empty() => {
-                    // 空消息在后端不会驱动任何一轮（`run_turn` 对空 content 直接
-                    // return，不发终态帧）——转发它会让 EOF 收尾永远等下去。
+                    // 网关拒绝无正文也无媒体的普通消息。跳过空输入，避免 EOF 时等待不存在的终态帧。
                     tracing::warn!("ignoring empty user message (it would never drive a turn, and its terminal frame would never come)");
                 }
                 Some(text) => {
@@ -798,8 +797,7 @@ async fn run_stdio_inner(args: StdioArgs) -> Result<ExitCode> {
         anyhow::bail!("no prompt provided");
     };
 
-    // Send prompt（首轮）。常驻模式下空文本 prompt 不发：后端对空 content 不起轮（`run_turn` 直接 return、
-    // 不发任何终态帧），发了就等于挂在这里等一个永不发生的终态。跳过它，后续消息照常成轮；一次性路径不变。
+    // 常驻模式跳过空 prompt。网关不会为它启动新轮次，后续消息仍可正常发送。
     let prompt_sent = if resident && prompt.is_empty() {
         tracing::warn!("empty prompt in resident mode: skipping the initial send");
         false

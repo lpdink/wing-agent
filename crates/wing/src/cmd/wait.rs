@@ -37,12 +37,13 @@
 //! every 1 second as a safety net (prevents starvation if the WS event is
 //! missed due to subscription timing).
 //!
-//! The poll asks the **lightweight** endpoint: it only ever reads `status`,
+//! The lightweight poll reads status and the last turn's outcome,
 //! and `/api/session/info` rebuilds the whole 45-field snapshot (system
 //! prompt, skills, context stats, ~8 KB) per call — at 1 Hz per pending
 //! session that was ~94% of the gateway's HTTP requests. Both endpoints share
-//! `require_session`, so the error surface (404 / `session_archived`) is the
-//! same. A gateway that predates `/api/session/status` answers 404 to the
+//! `findLoaded` in `gateway/internal/session/service.go` and report the same
+//! lookup failures (404 / `session_archived`). A gateway that predates
+//! `/api/session/status` answers 404 to the
 //! initial check below, which reports it as that session's failure (no retry
 //! loop) — there is no fallback to `/api/session/info`; 0.x does not carry
 //! compatibility branches for mismatched versions.

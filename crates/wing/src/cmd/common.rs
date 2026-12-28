@@ -240,7 +240,7 @@ pub fn in_agent_shell() -> bool {
 /// The env is a **soft signal**: absent (`None`) means "the user's own shell"
 /// → a root session / no reader row; a malformed value is dropped with a
 /// warning and never blocks anything. The hygiene gate mirrors the backend's
-/// `is_valid_session_id` (a bad value would be a 400 there anyway) — this
+/// `storage.ValidateSessionID` (a bad value would be a 400 there anyway) — this
 /// side just fails earlier and leaves a trace.
 pub fn session_id_from_env() -> Option<String> {
     checked_session_id(read_session_id_env())

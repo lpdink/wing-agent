@@ -1,6 +1,6 @@
 //! ConnectResponse — the first message Gateway sends after WS handshake.
 //!
-//! Mirrors: wing/gateway/protocol/ws.py ConnectResponse
+//! Mirrors `httpapi.ConnectResponse` in `gateway/internal/httpapi/ws.go`.
 
 use serde::Deserialize;
 use serde::Serialize;

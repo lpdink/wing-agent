@@ -1,4 +1,4 @@
-//! Run the actual memory CLI against a loopback gateway using Python wire fixtures.
+//! Run the memory CLI against a loopback test server using Go gateway HTTP fixtures.
 
 use std::path::PathBuf;
 use std::process::Stdio;

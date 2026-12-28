@@ -143,7 +143,7 @@ func identity() (string, string) {
 	return currentVersion, currentCommit
 }
 
-// Match the CLI, Python gateway and make build-go when no commit was injected.
+// Use the same seven-character revision as the CLI and make build-go when no commit was injected.
 func vcsCommit(settings []debug.BuildSetting) string {
 	for _, setting := range settings {
 		if setting.Key == "vcs.revision" {

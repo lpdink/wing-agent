@@ -14,7 +14,7 @@ use crate::models::*;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MEMORY_PATH: &str = "/api/memory";
 
-/// 手动压缩的请求预算：服务端给 1200s（`gateway/routes/session.py`），客户端留 100s
+/// 手动压缩的请求预算：网关给 1200s（`gateway/internal/session/compact.go`），客户端留 100s
 /// 余量——长压缩在客户端先超时会让前端以为失败，后端却已经把链换成了摘要。
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(1300);
 
@@ -1582,9 +1582,8 @@ mod tests {
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false}"#,
             ),
-            // `kinds` 只在有值时进请求体；键名与 Python 的 `SubscribeRequest`
-            // 同名同义（另一半断言见 `libs/core/tests/test_gateway_http.py` 的
-            // `TestSessionSubscribe` 与 `wait_fail_fast_e2e.rs` 的假网关）。
+            // `kinds` 仅在指定时发送。网关在 `gateway/internal/httpapi/session.go` 解码，
+            // `gateway/internal/session/subscription.go` 校验事件名。
             (
                 "/api/session/subscribe",
                 r#"{"session_id":"s1","replay":false,"kinds":["turn_result"]}"#,

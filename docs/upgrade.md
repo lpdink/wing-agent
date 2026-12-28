@@ -73,9 +73,20 @@ is not guaranteed.** To go back, restore the entire pre-upgrade snapshot to its
 original paths with the matching old software. Later writes stay in the newer
 copy. Wing does not merge them into the restored data.
 
-For provider options that require very large integers or high-precision decimals,
-edit `core/config.yaml` directly and check the result of `wing reload`. Avoid
-round-tripping those values through a client that may round JSON numbers.
+## When settings cannot be edited safely
+
+The Rust client checks the whole settings document before using it. A number it
+cannot preserve exactly (for example, a very small decimal in `extra_body`) or
+a reserved JSON key can block **`wing config get` and `wing config list`** as well
+as writes, the TUI `/settings` panel and the setup wizard. Even unrelated settings
+can be unavailable. `--force` only bypasses the concurrent edit check.
+
+A running gateway with a valid configuration continues serving requests. Use
+`wing config path` to locate the local YAML and `wing config doctor` to check its
+status. Edit `$WING_HOME/core/config.yaml` directly, preserving the intended values.
+Run `wing reload` and check its report. Restart for settings that require it.
+If the gateway is already in setup mode, fix the YAML and restart the gateway
+instead of relying on reload.
 
 ## Permissions and extensions
 
