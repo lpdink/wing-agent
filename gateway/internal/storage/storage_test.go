@@ -185,9 +185,8 @@ func TestColdHistoryAndMetadata(t *testing.T) {
 	}
 	writeAt(t, pathIn(dir, metadataFile), []byte(`{"model_id":2,"tags":["x"]}`))
 	meta, err = cold.LoadMetadata(id)
-	must(t, err)
-	if meta == nil || meta.ModelID != nil || len(meta.Tags) != 0 {
-		t.Fatalf("corrupt metadata did not degrade: %+v", meta)
+	if meta != nil || !errors.Is(err, ErrMetadataUnavailable) {
+		t.Fatalf("returned a snapshot for corrupt metadata: %+v %v", meta, err)
 	}
 }
 

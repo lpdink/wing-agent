@@ -229,3 +229,46 @@ func TestArchiveRecoveryMetricAcrossPreflightPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestMetadataFailureVisibleOnResumeAndRestore(t *testing.T) {
+	h := startCoverageGateway(t, "http://127.0.0.1:1", provider.OpenAI, nil)
+	const id = "broken"
+	target := coverageFields{"session_id": id}
+	h.post(t, "create", coverageFields{"session_id": id, "title": "original"})
+	h.post(t, "release", target)
+	for _, archived := range []bool{false, true} {
+		dir := h.sessions
+		action := "resume"
+		if archived {
+			h.post(t, "archive", target)
+			dir = filepath.Join(dir, ".archive")
+			action = "archive"
+			target["archived"] = false
+		}
+		path := filepath.Join(dir, id, "metadata.json")
+		valid, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const invalid = `{"session_name":"private-title","usage":{"llm_calls":1e-500}}`
+		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		failure := h.json(t, "POST", "/api/session/"+action, target, "", 500)
+		detail := failure["detail"].(string)
+		if !strings.Contains(detail, "metadata.json") || !strings.Contains(detail, "repair") || strings.Contains(detail, "private-title") || strings.Contains(detail, dir) {
+			t.Fatal(failure)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != invalid {
+			t.Fatalf("snapshot moved or changed %q %v", got, err)
+		}
+		if err := os.WriteFile(path, valid, 0600); err != nil {
+			t.Fatal(err)
+		}
+		h.post(t, action, target)
+	}
+	h.post(t, "resume", coverageFields{"session_id": id})
+	if info := h.json(t, "GET", "/api/session/info?session_id="+id, nil, "", 200); info["session_name"] != "original" {
+		t.Fatal(info)
+	}
+}

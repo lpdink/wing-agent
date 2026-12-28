@@ -191,7 +191,11 @@ func (s *Service) archiveReserved(ctx context.Context, target sessionLookup, aut
 		evictedID = key
 	}
 	if err := backend.Archive(key, time.Now()); err != nil {
-		return ArchiveResult{changedID: evictedID, evicted: evictedID != ""}, busyf("session '%s' could not be moved to the archive: %s", key, err)
+		result := ArchiveResult{changedID: evictedID, evicted: evictedID != ""}
+		if errors.Is(err, storage.ErrMetadataUnavailable) {
+			return result, err
+		}
+		return result, busyf("session '%s' could not be moved to the archive: %s", key, err)
 	}
 	return ArchiveResult{Archived: true, Changed: true, Detail: "archived", changedID: key, evicted: evictedID != ""}, nil
 }
@@ -216,6 +220,9 @@ func (s *Service) restoreReserved(id string, target sessionLookup) (ArchiveResul
 	}
 	archiveKey := target.id
 	if err := backend.Unarchive(archiveKey); err != nil {
+		if errors.Is(err, storage.ErrMetadataUnavailable) {
+			return ArchiveResult{}, err
+		}
 		return ArchiveResult{}, busyf("session '%s' could not be moved back from the archive: %s", archiveKey, err)
 	}
 	meta, err := backend.LoadMetadata(archiveKey)

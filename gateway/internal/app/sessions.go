@@ -279,6 +279,8 @@ func sessionError(err error) error {
 		return nil
 	}
 	switch {
+	case errors.Is(err, storage.ErrMetadataUnavailable):
+		return &httpapi.Error{Status: http.StatusInternalServerError, Detail: "Cannot read session metadata.json. Check file permissions and repair or restore the file before retrying."}
 	case errors.Is(err, session.ErrArchived):
 		detail := err.Error()
 		if !strings.Contains(detail, "restore") {

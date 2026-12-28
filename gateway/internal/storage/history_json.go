@@ -11,6 +11,10 @@ import (
 // records could contain bare non-finite numbers. Substitute null only in the
 // read view so offsets, checksums and the original file remain intact.
 func ReadObject(raw []byte) json.RawMessage {
+	return readObject(raw, "null")
+}
+
+func readObject(raw []byte, nonfinite string) json.RawMessage {
 	raw = bytes.Trim(raw, " \t\r\n")
 	if len(raw) == 0 || raw[0] != '{' || !utf8.Valid(raw) {
 		return nil
@@ -38,7 +42,7 @@ func ReadObject(raw []byte) json.RawMessage {
 					continue
 				}
 				normalized = append(normalized, raw[start:i]...)
-				normalized = append(normalized, "null"...)
+				normalized = append(normalized, nonfinite...)
 				i += len(token) - 1
 				start = i + 1
 				break

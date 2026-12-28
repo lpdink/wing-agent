@@ -131,12 +131,8 @@ func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessag
 		return Indeterminate, err
 	}
 	metaPath := pathIn(dir, metadataFile)
-	info, err := stat(metaPath)
-	if err != nil {
+	if _, err := loadMetadata(dir); err != nil {
 		return NotCommitted, err
-	}
-	if info != nil && !info.Mode().IsRegular() {
-		return NotCommitted, fmt.Errorf("metadata %q: %w", metaPath, fs.ErrInvalid)
 	}
 	if len(records) == 0 {
 		if err := atomicWrite(metaPath, data); err != nil {
@@ -146,7 +142,7 @@ func (l *fileLog) commitBinding(id string, data []byte, records []json.RawMessag
 	}
 	historyPath := pathIn(dir, historyFile)
 	previous := int64(noPreviousHistory)
-	info, err = stat(historyPath)
+	info, err := stat(historyPath)
 	if err != nil {
 		return NotCommitted, err
 	}

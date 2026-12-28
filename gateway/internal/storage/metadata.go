@@ -1,14 +1,16 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
-	"log/slog"
 	"math"
 	"os"
 	"strconv"
+	"syscall"
 
 	"github.com/lpdink/wing-agent/gateway/internal/scalar"
 )
@@ -97,7 +99,9 @@ func encodeMetadata(meta Metadata) ([]byte, error) {
 }
 
 func decodeMetadata(data []byte) (Metadata, error) {
-	data = ReadObject(data)
+	// Null means an unset override. Use a value rejected by every typed field
+	// for bare non-finite numbers, while still accepting old unknown diagnostics.
+	data = readObject(data, "[null]")
 	if data == nil || !validUnicodeEscapes(data) {
 		return Metadata{}, ErrInvalidRecord
 	}
@@ -295,33 +299,46 @@ func (usage *SessionUsage) fields() map[string]*int64 {
 	}
 }
 
-func loadMetadata(dir string) *Metadata {
-	directory, err := realDirectory(dir)
-	if err != nil {
-		slog.Warn("Could not inspect session metadata directory", "path", dir, "error", err)
-		return &Metadata{}
-	}
-	if !directory {
-		return nil
+// ErrMetadataUnavailable distinguishes unreadable snapshots from absent overrides.
+var ErrMetadataUnavailable = errors.New("session metadata unavailable")
+
+func loadMetadata(dir string) (*Metadata, error) {
+	if exists, err := realDirectory(dir); err != nil || !exists {
+		return nil, err
 	}
 	path := pathIn(dir, metadataFile)
-	data, err := os.ReadFile(path)
-	return metadataFromRead(path, data, err)
+	data, err := readMetadataFile(context.Background(), path, os.OpenFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w at %q: %w", ErrMetadataUnavailable, path, err)
+	}
+	if data == nil {
+		return nil, nil
+	}
+	meta, err := decodeMetadata(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w at %q: %w", ErrMetadataUnavailable, path, err)
+	}
+	return &meta, nil
 }
 
-func metadataFromRead(path string, data []byte, err error) *Metadata {
+// Only a missing directory entry permits a session to inherit its defaults.
+func readMetadataFile(ctx context.Context, path string, open func(string, int, fs.FileMode) (*os.File, error)) ([]byte, error) {
+	file, err := open(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
-	if err == nil {
-		var meta Metadata
-		meta, err = decodeMetadata(data)
-		if err == nil {
-			return &meta
-		}
+	if err != nil {
+		return nil, err
 	}
-	slog.Warn("Corrupted session metadata, treating as empty", "path", path, "error", err)
-	return &Metadata{}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+	return io.ReadAll(summaryReader{ctx, file})
 }
 
 func (s *FileStore) LoadMetadata(id string) (*Metadata, error) {
@@ -338,7 +355,7 @@ func (s *FileStore) LoadMetadata(id string) (*Metadata, error) {
 	dir := pathIn(s.root, id)
 	directory, err := realDirectory(dir)
 	if err != nil || !directory {
-		return loadMetadata(dir), nil
+		return nil, err
 	}
 	intent, err := liveBindingState(dir)
 	if err != nil {
@@ -347,7 +364,7 @@ func (s *FileStore) LoadMetadata(id string) (*Metadata, error) {
 	if err := s.confirmBindingRead(id, dir, intent, &confirmed); err != nil {
 		return nil, err
 	}
-	return loadMetadata(dir), nil
+	return loadMetadata(dir)
 }
 
 func (s *FileStore) SaveMetadata(id string, meta Metadata) error {
@@ -370,15 +387,11 @@ func (s *FileStore) SaveMetadata(id string, meta Metadata) error {
 	if err := s.settleBinding(id, dir, &confirmed); err != nil {
 		return err
 	}
-	if string(data) == "{}" {
-		directory, err := realDirectory(dir)
-		if err != nil || !directory {
-			return err
-		}
-		info, err := stat(path)
-		if err != nil || info == nil {
-			return err
-		}
+	// A loaded owner can outlive damage to its on-disk snapshot. Never replace
+	// an unreadable original with a title edit, tags or a usage flush.
+	current, err := loadMetadata(dir)
+	if err != nil || current == nil && string(data) == "{}" {
+		return err
 	}
 	return atomicWrite(path, data)
 }
