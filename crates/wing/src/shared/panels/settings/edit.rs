@@ -122,7 +122,15 @@ impl EditState {
 
     /// 这次提交与「打开时展示的值」等价吗（等价 = 该次提交视为无操作）。
     pub(crate) fn commits_unchanged(&self, committed: &Value) -> bool {
-        self.initial_value.as_ref() == Some(committed)
+        self.initial_value.as_ref().is_some_and(|initial| {
+            // Provider options distinguish object order and signed zero. Compact JSON ignores layout.
+            if matches!(self.kind, ScalarKind::Json | ScalarKind::Float) {
+                let compact = |value: &Value| serde_json::to_vec(value).expect("JSON value");
+                compact(initial) == compact(committed)
+            } else {
+                initial == committed
+            }
+        })
     }
 
     // ── 只读访问器（渲染层用） ────────────────────────────────
@@ -805,6 +813,13 @@ mod tests {
         assert_eq!(e.validate().unwrap_err(), "需要一个整数");
         let e = editor(ScalarKind::Int, "1.5");
         assert_eq!(e.validate().unwrap_err(), "需要一个整数");
+    }
+
+    #[test]
+    fn float_edits_distinguish_signed_zero_but_ignore_formatting() {
+        let edit = editor(ScalarKind::Float, "0.00");
+        assert!(edit.commits_unchanged(&Value::from(0.0)));
+        assert!(!edit.commits_unchanged(&Value::from(-0.0)));
     }
 
     #[test]
