@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 import coverage_report
-from patch_coverage_go_unit import _can_reuse, measure, resolve_merge_base
+from patch_coverage_go_unit import _baseline, _can_reuse, measure, resolve_merge_base
 
 
 class ReportTest(unittest.TestCase):
@@ -298,6 +299,55 @@ class RevisionTest(unittest.TestCase):
                 self.git("add", str(path))
                 sha = self.git("commit-tree", self.git("write-tree"), "-m", name)
                 self.assertFalse(_can_reuse(self.root, self.fork, sha))
+
+    def test_real_archive_make_and_linked_fixture(self) -> None:
+        repo = Path(__file__).resolve().parents[2]
+        shutil.copyfile(repo / "Makefile", self.root / "Makefile")
+        app = self.root / "gateway/internal/app"
+        link = app / "testdata/http_wire_api"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../../../crates/wing-api-client/tests/fixtures")
+        fixture = self.root / "crates/wing-api-client/tests/fixtures/value.txt"
+        fixture.parent.mkdir(parents=True)
+        (app / "code.go").write_text(
+            'package app\nfunc Read(value string) string {\n if value == "old" {\n'
+            '  value = "ok"\n }\n return value\n}\n'
+        )
+        (app / "code_test.go").write_text(
+            'package app\nimport ("os"; "testing")\nfunc TestRead(t *testing.T) {\n'
+            ' data, err := os.ReadFile("testdata/http_wire_api/value.txt")\n'
+            ' if err != nil || Read(string(data)) != "ok" { t.Fatal(err, string(data)) }\n}\n'
+        )
+        revisions = {}
+        for value in ("old", "ok"):
+            fixture.write_text(value)
+            self.git("add", "gateway", "crates")
+            revisions[value] = self.git(
+                "commit-tree", self.git("write-tree"), "-m", value
+            )
+        self.git("update-ref", "HEAD", revisions["ok"])
+        profile = self.root / "current.out"
+        subprocess.run(
+            ["go", "test", "-count=1", f"-coverprofile={profile}", "./..."],
+            cwd=self.root / "gateway",
+            check=True,
+        )
+        with self.subTest("fixture-only change invalidates reuse"):
+            self.assertFalse(_can_reuse(self.root, revisions["old"], revisions["ok"]))
+        with self.subTest("archived Go tests see the old fixture"):
+            report = measure(self.root, profile, revisions["old"])
+            self.assertNotIn("error", report["baseline"])
+            self.assertNotIn("reused", report["baseline"])
+            self.assertEqual(report["current"], {"covered": 2, "total": 3})
+            self.assertEqual(report["baseline"], {"covered": 3, "total": 3})
+        self.assertEqual(link.joinpath("value.txt").read_text(), "ok")
+
+    def test_archive_rejects_link_outside_repository(self) -> None:
+        (self.root / "outside").symlink_to("../external")
+        self.git("add", "outside")
+        sha = self.git("commit-tree", self.git("write-tree"), "-m", "outside")
+        with self.assertRaises(tarfile.LinkOutsideDestinationError):
+            _baseline(self.root, sha)
 
     def test_real_archive_make_and_embedded_readme(self) -> None:
         repo = Path(__file__).resolve().parents[2]

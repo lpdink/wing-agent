@@ -39,16 +39,9 @@ def _totals(root: Path, profile: Path) -> dict[str, int]:
 
 
 def _can_reuse(root: Path, merge_base: str, current: str) -> bool:
+    # Gateway tests read shared fixtures outside the module through testdata symlinks.
     changed = _git(
-        root,
-        "diff",
-        "--name-only",
-        "--no-renames",
-        "-z",
-        merge_base,
-        current,
-        "--",
-        "gateway",
+        root, "diff", "--name-only", "--no-renames", "-z", merge_base, current, "--"
     )
     if changed != b"gateway/README.md\0":
         return not changed
@@ -62,7 +55,7 @@ def _can_reuse(root: Path, merge_base: str, current: str) -> bool:
 def _baseline(root: Path, merge_base: str) -> dict[str, int]:
     with tempfile.TemporaryDirectory(prefix="wing-go-unit-base-") as tmp:
         baseline = Path(tmp)
-        archive = _git(root, "archive", merge_base, "gateway")
+        archive = _git(root, "archive", "--format=tar", "--", merge_base)
         with tarfile.open(fileobj=io.BytesIO(archive)) as sources:
             sources.extractall(baseline, filter="data")
         # Use the same test recipe, toolchain and flags as the current CI run.
