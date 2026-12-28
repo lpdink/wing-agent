@@ -77,6 +77,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Write;
@@ -499,8 +500,8 @@ fn subscription_error_result(sid: &str, error: &ApiClientError) -> Option<Sessio
     // An unknown endpoint can also return `not_found`.
     let ApiClientError::Api {
         status: 404,
+        detail,
         body: Some(body),
-        ..
     } = error
     else {
         return None;
@@ -513,7 +514,10 @@ fn subscription_error_result(sid: &str, error: &ApiClientError) -> Option<Sessio
         status: "unknown".into(),
         subtype: "error".into(),
         is_error: true,
-        result: format!("failed to subscribe: {error}; check the session ID and gateway endpoint"),
+        result: format!(
+            "failed to subscribe (404); check the session ID and gateway endpoint: {}",
+            common::single_line(detail)
+        ),
         num_messages: 0,
         last_turn_end: None,
         pending_asks: Vec::new(),
@@ -597,8 +601,8 @@ impl LastSeen {
 /// # Invariant
 ///
 /// A `timeout_at(deadline, …)` block can be dropped at any await, and when it
-/// is, **every session id is in exactly one of `pending` or `results`**: inside
-/// those blocks a `sid` must never sit in the "removed from `pending`, not yet
+/// is, **each successfully subscribed ID is in exactly one of `pending` or
+/// `results`**: inside those blocks a `sid` must never sit in the "removed from `pending`, not yet
 /// pushed to `results`" state across an `await`. That is why the sweeps compute
 /// first and write afterwards (`let res = idle_result(…).await;` then the
 /// synchronous `pending.remove` / `results.push`) — whoever lands here after a
@@ -631,10 +635,9 @@ fn mark_timeouts(
     }
 }
 
-/// The result of a session the poll found **gone**: the status endpoint answered
-/// 404, so the session is neither in memory nor on disk — waiting out
-/// `--timeout` on it would end in a `timeout` row indistinguishable from a
-/// session that is still working.
+/// The result of a session the poll found **gone** or the gateway reported as
+/// archived during subscription. Waiting out `--timeout` would give the same
+/// result as a session that is still working.
 ///
 /// `subtype` is one value (`not_found`) for both halves: an archived session is
 /// a 404 tagged `error="session_archived"`, and the difference lives in
@@ -644,9 +647,9 @@ fn mark_timeouts(
 /// Callers that need to tell the two apart read `result`; `status=gone` +
 /// `is_error` is enough to know that waiting again will not help.
 ///
-/// Synchronous on purpose: every call site pairs it with `pending.remove(&sid)`,
-/// and the invariant in [`mark_timeouts`] needs those writes to have no await
-/// between them.
+/// During polling, removing the pending ID and recording this result have no
+/// await between them (see [`mark_timeouts`]). A failed subscription never
+/// enters `pending`.
 fn gone_result(sid: &str, error: &ApiClientError) -> SessionResult {
     SessionResult {
         session_id: sid.to_string(),
@@ -941,8 +944,12 @@ fn print_text(output: &WaitOutput) {
         for ask in &r.pending_asks {
             println!("  tool_call_id:  {}", ask.tool_call_id);
         }
-        // Truncate long results for display.
-        let result_display = common::truncate_chars(&r.result, 200);
+        // Recovery hints can repeat a long ID in a command meant to be copied verbatim.
+        let result_display = if r.status == "gone" {
+            Cow::Borrowed(r.result.as_str())
+        } else {
+            Cow::Owned(common::truncate_chars(&r.result, 200))
+        };
         println!("  last_text:     {result_display}");
         println!();
     }

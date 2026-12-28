@@ -17,8 +17,8 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 mod e2e;
 
 use e2e::{
-    header_value, is_websocket_upgrade, read_request, request_path, request_target,
-    send_json_with_status, start_fake_gateway, upgrade_websocket, wing_command,
+    assert_live_subscription, header_value, is_websocket_upgrade, read_request, request_path,
+    request_target, send_json_with_status, start_fake_gateway, upgrade_websocket, wing_command,
 };
 
 const RUN_LIMIT: Duration = Duration::from_secs(5);
@@ -27,6 +27,10 @@ const CREATED_AT: &str = "2026-01-01T00:00:00+00:00";
 const LIVE_TEXT: &str = "all good";
 const IDLE_TEXT: &str = "the last closed turn";
 const ASK_ID: &str = "call_ask";
+const LONG_ARCHIVED_ID: &str = concat!(
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
@@ -115,14 +119,14 @@ async fn subscribe(gateway: &Gateway, request: &Value) -> Option<(&'static str, 
     }
 
     gateway.record(Route::Subscribe, sid);
-    assert_eq!(request["replay"], false);
-    assert_eq!(request["kinds"], json!(["turn_result", "ask"]));
+    assert_live_subscription(std::slice::from_ref(request), sid, &["turn_result", "ask"]);
     let response = match sid {
         "missing" => ("404 Not Found", error("not_found", "session not found")),
-        "archived" => (
+        "archived" | LONG_ARCHIVED_ID => (
             "404 Not Found",
             error("session_archived", "session archived"),
         ),
+        "long-detail" => ("404 Not Found", error("not_found", &"x".repeat(250))),
         "bare" => ("404 Not Found", json!({"detail": "bare 404"})),
         "unknown-code" => ("404 Not Found", error("other_error", "unrecognized code")),
         "bad-request" => (
@@ -266,6 +270,9 @@ impl Fixture {
             .env("WING_HOME", &self.home)
             .env("WING_GATEWAY_CMD", self.home.join("absent-gateway"))
             .current_dir(&self.home);
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
         command
     }
 
@@ -546,7 +553,9 @@ async fn local_failure_is_visible_before_working_session_settles() {
 async fn working_session_still_uses_the_wait_budget() {
     let fixture = Fixture::start().await;
     let ids = ["missing", "working"];
+    let start = std::time::Instant::now();
     let (code, stdout, stderr) = fixture.run(&ids, "1", true).await;
+    assert!(start.elapsed() >= Duration::from_millis(900));
     assert_eq!(code, 1, "{stderr}");
     let rows = results(&stdout, &ids);
     assert_local_error("missing", &rows[0]);
@@ -557,6 +566,26 @@ async fn working_session_still_uses_the_wait_budget() {
     );
     assert_eq!(fixture.gateway.ids(Route::Status), ["working"]);
     assert_eq!(fixture.gateway.ids(Route::Unsubscribe), ["working"]);
+}
+
+#[tokio::test]
+async fn text_keeps_subscription_recovery_hints_visible() {
+    let fixture = Fixture::start().await;
+    let ids = [LONG_ARCHIVED_ID, "long-detail"];
+    let (code, stdout, stderr) = fixture.run(&ids, "300", false).await;
+    assert_eq!(code, 1, "{stderr}");
+    let rows = text_results(&stdout, &ids);
+    assert!(
+        rows[0].contains(&format!("`wing archive --restore {LONG_ARCHIVED_ID}`")),
+        "{}",
+        rows[0]
+    );
+    assert!(
+        rows[1].contains("check the session ID and gateway endpoint"),
+        "{}",
+        rows[1]
+    );
+    assert_requests(&fixture.gateway, &ids, &[], &[], &[], &[]);
 }
 
 #[tokio::test]
