@@ -200,26 +200,13 @@ impl Reassembler {
             return self.start(env);
         }
 
-        match serde_json::from_str::<WingEvent>(text) {
-            // 未知类型是分片的入口信号（`WingEvent` 有 `#[serde(other)]` 兜底，
-            // 未知 type 不会解析失败）；不是信封就按既有行为放行。
+        match WingEvent::decode_wire(text) {
             Ok(WingEvent::Unknown) => match ChunkEnvelope::parse(text) {
                 Some(env) => self.start(env),
                 None => Outcome::Deliver(vec![WingEvent::Unknown]),
             },
             Ok(event) => Outcome::Deliver(vec![event]),
-            Err(e) => {
-                tracing::warn!("failed to parse event: {e}, raw: {}", truncate(text));
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
-                    && let Some(t) = val.get("type").and_then(|v| v.as_str())
-                {
-                    tracing::warn!("unparseable event type: {t}");
-                    if let Some(reset) = WingEvent::list_reset_on_parse_failure(&val) {
-                        return Outcome::Deliver(vec![reset]);
-                    }
-                }
-                Outcome::Deliver(Vec::new())
-            }
+            Err(detail) => Outcome::Fail(detail),
         }
     }
 
@@ -298,16 +285,13 @@ impl Reassembler {
 
         let pending = self.pending.take().expect("checked above");
         let joined = pending.parts.concat();
-        match serde_json::from_str::<WingEvent>(&joined) {
-            Ok(event) => {
-                let mut events = vec![event];
-                events.extend(self.flush());
-                Outcome::Deliver(events)
-            }
-            Err(e) => Outcome::Fail(format!(
-                "reassembled {:?} payload (id={}) is not a valid event: {e}",
-                pending.of_type, pending.id
-            )),
+        // Publish the window atomically. A failed decode must not let a later
+        // event overtake the missing frame, even when it is already buffered.
+        self.buffered_bytes = 0;
+        let window = std::iter::once(joined).chain(self.buffered.drain(..));
+        match window.map(|text| WingEvent::decode_wire(&text)).collect() {
+            Ok(events) => Outcome::Deliver(events),
+            Err(detail) => Outcome::Fail(detail),
         }
     }
 
@@ -325,42 +309,6 @@ impl Reassembler {
         self.buffered.push_back(text.to_string());
         Ok(())
     }
-
-    /// 窗口闭合后按到达序放行缓冲帧（解析失败与既有行为一致：warn + 丢弃）。
-    fn flush(&mut self) -> Vec<WingEvent> {
-        let mut events = Vec::with_capacity(self.buffered.len());
-        while let Some(text) = self.buffered.pop_front() {
-            self.buffered_bytes = self.buffered_bytes.saturating_sub(text.len());
-            match serde_json::from_str::<WingEvent>(&text) {
-                Ok(event) => events.push(event),
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to parse buffered event: {e}, raw: {}",
-                        truncate(&text)
-                    );
-                    if let Ok(value) = serde_json::from_str(&text)
-                        && let Some(reset) = WingEvent::list_reset_on_parse_failure(&value)
-                    {
-                        events.push(reset);
-                    }
-                }
-            }
-        }
-        events
-    }
-}
-
-/// 日志用截断（解析失败的原始帧可能很大，禁止整帧进日志）。
-fn truncate(text: &str) -> String {
-    const MAX: usize = 200;
-    if text.len() <= MAX {
-        return text.to_string();
-    }
-    let mut end = MAX;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}… ({} bytes)", &text[..end], text.len())
 }
 
 #[cfg(test)]
@@ -481,9 +429,11 @@ mod tests {
     }
 
     #[test]
-    fn malformed_json_is_dropped_without_delivery() {
-        let mut r = Reassembler::default();
-        assert!(delivered(r.on_text("{not json")).is_empty());
+    fn malformed_json_fails_without_delivery() {
+        for raw in ["{not json", r#"{"type":"sync_session","messages":["#] {
+            let detail = failure(Reassembler::default().on_text(raw));
+            assert!(detail.contains("not a valid event"), "{detail}");
+        }
     }
 
     #[test]
@@ -501,7 +451,8 @@ mod tests {
                 generation: Some(7)
             }]
         ));
-        assert!(delivered(r.on_text(r#"{"type":"text","content":false}"#)).is_empty());
+        let detail = failure(Reassembler::default().on_text(r#"{"type":"text","content":false}"#));
+        assert!(detail.contains("text is not a valid event"), "{detail}");
 
         let (first, last) = split_payload(&sync_payload(32), "list");
         assert!(is_pending(&r.on_text(&first)));
@@ -519,6 +470,67 @@ mod tests {
             ]
         ));
         assert_eq!(events[1].event_type(), "session_list_reset");
+    }
+
+    #[test]
+    fn opaque_numbers_do_not_hide_unknown_events_or_list_resets() {
+        let raw = include_str!("../../tests/fixtures/wire_numbers.jsonl")
+            .lines()
+            .find(|line| line.contains("1e400") && line.contains(r#""type":"tool_call""#))
+            .unwrap();
+        let mut reader = Reassembler::default();
+        let future = raw.replace(r#""type":"tool_call""#, r#""type":"future_event""#);
+        assert!(matches!(
+            delivered(reader.on_text(&future)).as_slice(),
+            [WingEvent::Unknown]
+        ));
+        let list = raw.replace(
+            r#""type":"tool_call""#,
+            r#""type":"session_list_changed","generation":7"#,
+        );
+        for (frame, generation) in [
+            (
+                list.replace(r#""generation":7"#, r#""generation":1e400"#),
+                None,
+            ),
+            (list, Some(7)),
+        ] {
+            assert!(matches!(delivered(reader.on_text(&frame)).as_slice(),
+                [WingEvent::SessionListReset { generation: got }] if *got == generation));
+        }
+    }
+
+    #[test]
+    fn known_event_failure_is_visible_without_echoing_values_on_all_paths() {
+        let valid = include_str!("../../tests/fixtures/wire_numbers.jsonl")
+            .lines()
+            .find(|line| line.contains("1e400") && line.contains(r#""type":"sync_session""#))
+            .unwrap();
+        let broken = valid
+            .replace("read.txt", "private-tool-path")
+            .replace("working", "private-status");
+        let check = |outcome| {
+            let detail = failure(outcome);
+            assert!(
+                detail.contains("sync_session is not a valid event"),
+                "{detail}"
+            );
+            assert!(!detail.contains("private"));
+            assert!(!detail.contains("1e400"));
+        };
+        check(Reassembler::default().on_text(&broken));
+        for (payload, buffer) in [(broken.as_str(), None), (valid, Some(broken.as_str()))] {
+            let mut reader = Reassembler::default();
+            let (first, last) = split_payload(payload, "broken");
+            assert!(is_pending(&reader.on_text(&first)));
+            if let Some(buffer) = buffer {
+                assert!(is_pending(&reader.on_text(buffer)));
+            }
+            check(reader.on_text(&last));
+            assert!(!reader.is_assembling());
+            assert!(reader.buffered.is_empty());
+            assert_eq!(reader.buffered_bytes, 0);
+        }
     }
 
     #[test]

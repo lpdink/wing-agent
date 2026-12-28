@@ -86,7 +86,8 @@ agents:
 		t.Fatal(err)
 	}
 	a.state.Store(&state{config: boot.Config})
-	files, err := storage.NewFile(t.TempDir())
+	root := t.TempDir()
+	files, err := storage.NewFile(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +103,13 @@ agents:
 			accepted <- history
 			return session.Result{Err: err}
 		},
-		RunAside: func(context.Context, session.AsideRequest, func(string, string)) (session.AsideResult, error) {
+		Summarize: func(context.Context, session.CompactRequest) (session.Summary, error) {
+			return session.Summary{Text: "<summary>tool result</summary>", Usage: httpWireLargeUsage()}, nil
+		},
+		RunAside: func(_ context.Context, req session.AsideRequest, _ func(string, string)) (session.AsideResult, error) {
+			if req.SessionID == httpWireNumbersID {
+				return session.AsideResult{Content: "large counts", ToolsIgnored: []string{}, Usage: httpWireLargeUsage()}, nil
+			}
 			return session.AsideResult{
 				Content: "because the fixture is stale", StopReason: new("end_turn"), ToolsIgnored: []string{"Bash"},
 				Usage:         conversation.Usage{PromptTokens: 1200, CompletionTokens: 80, CachedTokens: 1000},
@@ -184,6 +191,7 @@ agents:
 	aside := h.request(t, "POST", "/api/session/aside", coverageJSON(t, question), "application/json", "", 200)
 	drafts, resolved := httpWireDrafts(t, h, accepted)
 	return map[string]any{
+		httpWireNumbersFile:         httpWireNumbers(t, h, root, files),
 		"session_list_wire.json":    map[string]string{"list_response": list, "snapshot": snapshot},
 		"session_info_wire.json":    map[string]string{"info_response": info, "info_response_legacy": legacy},
 		"session_status_wire.json":  map[string]string{"status_response": status},
@@ -196,24 +204,27 @@ agents:
 }
 
 func httpWireHistory(t *testing.T, files *storage.FileStore) {
-	log, err := files.OpenLog(httpWireActive)
+	messages := make([]conversation.Message, 7)
+	for i := range 6 {
+		messages[i] = conversation.Message{Role: conversation.RoleUser, Content: new("question")}
+	}
+	messages[6] = conversation.Message{Role: conversation.RoleAssistant,
+		Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "answer"}},
+		Usage:  &conversation.Usage{PromptTokens: 4321},
+	}
+	httpWireSaveHistory(t, files, httpWireActive, messages)
+}
+
+func httpWireSaveHistory(t *testing.T, files *storage.FileStore, id string, messages []conversation.Message) {
+	log, err := files.OpenLog(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer log.Seal()
 	var lines []json.RawMessage
 	var parent string
-	for i := range 7 {
-		msg := conversation.Message{
-			UUID: fmt.Sprintf("%032x", i+1), ParentUUID: parent, Timestamp: httpWireInteracted,
-			Role: conversation.RoleUser, Content: new("question"),
-		}
-		if i == 6 {
-			msg.Role = conversation.RoleAssistant
-			msg.Content = nil
-			msg.Blocks = []conversation.Block{{Type: conversation.BlockText, Text: "answer"}}
-			msg.Usage = &conversation.Usage{PromptTokens: 4321}
-		}
+	for i, msg := range messages {
+		msg.UUID, msg.ParentUUID, msg.Timestamp = fmt.Sprintf("%032x", i+1), parent, httpWireInteracted
 		record, err := conversation.EncodeNode(conversation.Node{Message: &msg}, "")
 		if err != nil {
 			t.Fatal(err)

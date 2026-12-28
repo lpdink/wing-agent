@@ -57,6 +57,7 @@ const SLOW_HTTP: Duration = Duration::from_secs(5);
 enum Scenario {
     /// Kill the client's read task with a frame one byte over the limit.
     OversizedFrame,
+    InvalidTurnResult,
     /// Deliver a normal turn completion.
     TurnResult,
     /// The session is already `idle` and its last closed turn failed:
@@ -379,6 +380,20 @@ async fn drive_ws(mut ws: WebSocketStream<TcpStream>, gateway: Arc<WaitGateway>)
     // close when `wing wait` exits (`wait_for_ws_disconnect` ends on EOF).
     let frame = match gateway.scenario {
         Scenario::OversizedFrame => Some("x".repeat(FRAME_LIMIT + 1)),
+        Scenario::InvalidTurnResult => {
+            let frame = include_str!("fixtures/wire_numbers.jsonl")
+                .lines()
+                .find(|line| {
+                    line.contains(r#""type":"turn_result""#) && line.contains("usage-control")
+                })
+                .unwrap();
+            Some(
+                frame
+                    .replace("20260102-030405-a1b2c3d4", SESSION_ID)
+                    .replace("reply", "private-response")
+                    .replace(r#""num_turns":1"#, r#""num_turns":"private-counter""#),
+            )
+        }
         Scenario::TurnResult => Some(format!(
             r#"{{"type":"turn_result","subtype":"success","is_error":false,"result":"all good","num_turns":1,"duration_ms":12,"session_id":"{SESSION_ID}","created_at":"2026-01-01T00:00:00+00:00","request_id":"r"}}"#
         )),
@@ -530,6 +545,30 @@ async fn wait_fails_fast_with_reason_and_logs_when_stream_dies() {
     assert_light_probes_only(&gateway);
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn invalid_known_event_reports_its_type_without_response_values() {
+    let (home, _, gateway) = start_gateway(Scenario::InvalidTurnResult, "wait-invalid-event").await;
+    let (code, stdout, stderr) = run_wing(&["wait", SESSION_ID, "--timeout", "300"], &home).await;
+    assert_ne!(code, 0);
+    assert!(stderr.contains("gateway event stream closed"), "{stderr}");
+    assert!(
+        stderr.contains("turn_result is not a valid event"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(SESSION_ID), "{stderr}");
+    assert_light_probes_only(&gateway);
+    let mut logs = String::new();
+    for entry in std::fs::read_dir(home.join("tui/logs")).unwrap() {
+        logs.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
+    }
+    assert!(logs.contains("turn_result is not a valid event"));
+    for output in [stdout, stderr, logs] {
+        assert!(!output.contains("private-response"));
+        assert!(!output.contains("private-counter"));
+    }
+    let _ = std::fs::remove_dir_all(home);
 }
 
 /// Non-regression: a normal `TurnResult` still completes the wait successfully.

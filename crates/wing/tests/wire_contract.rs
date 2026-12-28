@@ -62,12 +62,18 @@ fn decode(source: &str, ty: &str, pick: impl Fn(&serde_json::Value) -> bool) -> 
 #[test]
 fn every_frame_decodes_to_a_known_variant() {
     for source in SOURCES {
+        let mut reader = wing::gateway::Reassembler::default();
         for frame in source.lines() {
             let event: WingEvent = serde_json::from_str(frame).unwrap();
             assert!(
                 !matches!(event, WingEvent::Unknown),
                 "unknown frame: {frame}"
             );
+            let wing::gateway::chunk::Outcome::Deliver(events) = reader.on_text(frame) else {
+                panic!("gateway reader rejected {}", event.event_type());
+            };
+            assert_eq!(events.len(), 1);
+            assert_eq!(wire(&events[0]), wire(&event));
         }
     }
 }

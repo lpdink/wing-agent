@@ -16,6 +16,7 @@
 mod client;
 mod error;
 pub mod models;
+pub mod session_json;
 pub mod settings;
 pub mod tool_host;
 
