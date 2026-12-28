@@ -101,7 +101,12 @@ fn corners(pixels: &RgbImage) -> String {
 #[derive(Default)]
 struct Requests {
     uploads: Vec<Upload>,
-    sends: Vec<Value>,
+    sends: Vec<Submission>,
+}
+
+struct Submission {
+    request: Value,
+    uploads_before_send: usize,
 }
 
 struct Upload {
@@ -161,17 +166,24 @@ async fn handle_connection(mut stream: TcpStream, gateway: Arc<Gateway>) {
                 let receipt = json!({"id":media_id_of(&body), "mime": JPEG,
                     "width": width, "height": height, "bytes": body.len(), "name": null});
                 let response = json!({"ok": true, "media": receipt}).to_string();
+                if send_json(&mut stream, &response).await.is_err() {
+                    return;
+                }
                 gateway.requests.lock().unwrap().uploads.push(Upload {
                     receipt,
                     bytes: body,
                 });
-                response
+                continue;
             }
             "/api/session/send" => {
                 assert!(head.starts_with("POST "));
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 let response = json!({"ok":true,"request_id":request["request_id"]}).to_string();
-                gateway.requests.lock().unwrap().sends.push(request);
+                {
+                    let mut requests = gateway.requests.lock().unwrap();
+                    let uploads_before_send = requests.uploads.len();
+                    requests.sends.push(Submission { request, uploads_before_send });
+                }
                 if send_json(&mut stream, &response).await.is_err() {
                     return;
                 }
@@ -308,8 +320,11 @@ fn wait_for_chip(fd: RawFd, valid: bool) -> String {
         }
         let (left, right) = text.split_once('×')?;
         let width = left.rsplit(|c: char| !c.is_ascii_digit()).next()?;
-        let height = right.split(|c: char| !c.is_ascii_digit()).next()?;
-        if width.is_empty() || height.is_empty() {
+        let (height, _) = right.split_once(' ')?;
+        if width.is_empty()
+            || height.is_empty()
+            || !height.bytes().all(|byte| byte.is_ascii_digit())
+        {
             return None;
         }
         Some(format!("{width}×{height}"))
@@ -413,13 +428,18 @@ async fn send_draft(channel: Channel, tag: &str, inputs: Vec<Input>) -> (Vec<Str
     let mut requests = gateway.requests.lock().unwrap();
     assert_eq!(requests.sends.len(), 1, "{tag}");
     let send = &requests.sends[0];
-    assert_eq!(send["content"], "test", "{tag}");
+    assert_eq!(
+        send.uploads_before_send,
+        requests.uploads.len(),
+        "{tag}: upload must finish before send"
+    );
+    assert_eq!(send.request["content"], "test", "{tag}");
     let receipts: Vec<&Value> = requests
         .uploads
         .iter()
         .map(|upload| &upload.receipt)
         .collect();
-    assert_eq!(send["media"], json!(receipts), "{tag}");
+    assert_eq!(send.request["media"], json!(receipts), "{tag}");
     (labels, std::mem::take(&mut requests.uploads))
 }
 
