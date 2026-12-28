@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
-"""Go、Python 和 Rust 覆盖率数据 → PR 评论 markdown。
+"""将 Go 和 Rust 覆盖率产物合成一条 sticky 评论。
 
-CI 的各语言 check job 产出机器可读覆盖率和增量门禁的 patch JSON。本脚本按
-PR 目标分支选取 Python + Rust 或 Go + Rust，合成一条 `<!-- wing-coverage -->`
-sticky 评论。Go 总量复用本轮单测数据，并与 PR base 和 head 的 merge-base 比较。
-Go 的改动行判定直接取 gate JSON，使用 PR base 到本轮合并提交的差异。
-数据源缺失时，对应行显示 `—` 并在「注意」里说明。
-
-    python3 scripts/ci/coverage_report.py \
-        --python-json coverage-python.json --rust-json coverage-rust.json \
-        --patch-python patch-python.json --patch-rust patch-rust.json \
-        --out-md comment-body.md --run-url https://github.com/.../actions/runs/123
+Go 单测总量比较 PR 两端的 merge-base 与实测合并提交。增量判定直接使用门禁
+对 PR base 到合并提交的测量结果。缺失、失败和不可比的指标单独说明。
 """
 
 from __future__ import annotations
@@ -66,54 +58,6 @@ def load_patch_min() -> float | None:
     return float(matched.group(1)) if matched else None
 
 
-def python_totals(data: dict[str, Any]) -> tuple[float, int, int] | None:
-    """Python 总计 → (覆盖率, 语句数, 分支数)。
-
-    口径与 `coverage report` 的 Cover 列一致：语句 + 分支合并
-    （(covered_lines + covered_branches) / (statements + branches)）；
-    `percent_covered` 已是该口径，这里只在聚合分包时重算。
-    """
-    totals = data.get("totals")
-    if not isinstance(totals, dict) or "percent_covered" not in totals:
-        return None
-    percent = totals.get("percent_covered")
-    if not isinstance(percent, int | float):
-        return None
-    return (
-        float(percent),
-        int(totals.get("num_statements", 0)),
-        int(totals.get("num_branches", 0)),
-    )
-
-
-def python_packages(data: dict[str, Any]) -> list[tuple[str, float, int, int]]:
-    """按包聚合（wing / wing_sdk）；返回 [(包名, 覆盖率, 语句数, 分支数)]，覆盖率升序。"""
-    files = data.get("files")
-    if not isinstance(files, dict):
-        return []
-    agg: dict[str, list[int]] = {}
-    for path, entry in files.items():
-        parts = Path(path).parts
-        if "wing_sdk" in parts:
-            package = "wing_sdk"
-        elif "wing" in parts:
-            package = "wing"
-        else:
-            continue
-        summary = entry.get("summary", {}) if isinstance(entry, dict) else {}
-        numbers = agg.setdefault(package, [0, 0, 0, 0])
-        numbers[0] += int(summary.get("covered_lines", 0))
-        numbers[1] += int(summary.get("num_statements", 0))
-        numbers[2] += int(summary.get("covered_branches", 0))
-        numbers[3] += int(summary.get("num_branches", 0))
-    rows = []
-    for package, (cov_lines, stmts, cov_branches, branches) in agg.items():
-        total = stmts + branches
-        percent = (cov_lines + cov_branches) * 100.0 / total if total else 0.0
-        rows.append((package, percent, stmts, branches))
-    return sorted(rows, key=lambda row: row[1])
-
-
 def rust_totals(data: dict[str, Any]) -> tuple[float, float] | None:
     """Rust 总计 → (行覆盖率, 区域覆盖率)。"""
     try:
@@ -161,7 +105,7 @@ def _fmt_lines(lines: list[int]) -> str:
     for line in lines:
         if start is None:
             start = prev = line
-        elif line == prev + 1:
+        elif prev is not None and line == prev + 1:
             prev = line
         else:
             entries.append(f"{start}" if start == prev else f"{start}-{prev}")
@@ -242,7 +186,7 @@ class GoUnitReport:
     merge_base: str
 
 
-def _go_numbers(data: Any) -> tuple[int, int] | None:
+def _numbers(data: Any) -> tuple[int, int] | None:
     if not isinstance(data, dict):
         return None
     covered, total = data.get("covered"), data.get("total")
@@ -251,22 +195,28 @@ def _go_numbers(data: Any) -> tuple[int, int] | None:
     return None
 
 
-def _go_patch(data: dict[str, Any] | None, base_sha: str) -> dict[str, Any] | None:
-    if not data or not base_sha or data.get("lang") != "go":
+def _validated_patch(
+    data: dict[str, Any] | None, base_sha: str, lang: str
+) -> dict[str, Any] | None:
+    if not data or not base_sha or data.get("lang") != lang:
         return None
-    if data.get("base") != base_sha or data.get("merge_base") != base_sha:
+    if data.get("base") != base_sha:
+        return None
+    if data.get("merge_base") != base_sha and not (
+        lang == "rust" and data.get("skipped")
+    ):
         return None
     if not isinstance(data.get("min"), int | float) or not isinstance(
         data.get("ok"), bool
     ):
         return None
-    numbers = _go_numbers(data)
+    numbers = _numbers(data)
     files = data.get("files")
     if numbers is None or not isinstance(files, list):
         return None
     for file in files:
         if (
-            _go_numbers(file) is None
+            _numbers(file) is None
             or not isinstance(file.get("path"), str)
             or not isinstance(file.get("missing"), list)
             or any(type(line) is not int for line in file["missing"])
@@ -282,6 +232,11 @@ def _go_patch_row(go: GoUnitReport, patch_min: float | None) -> str:
     threshold = patch["min"] if patch is not None else patch_min
     if patch is not None and patch.get("error"):
         return f"| Go 单测（行） | — | — | ≥ {_fmt(threshold, 1)} | ❌ 判定失败 |"
+    if patch is not None and patch.get("skipped"):
+        return (
+            f"| Go 单测（行） | {_fmt(patch.get('percent'), 1)} | "
+            f"{patch['covered']} / {patch['total']} | — | ⏭️ 增量不可比 |"
+        )
     if patch is not None and patch["total"] == 0:
         return f"| Go 单测（行） | — | 0 / 0 | ≥ {_fmt(threshold, 1)} | ✅ 无改动行 |"
     return _patch_row("Go 单测（行）", patch, threshold)
@@ -312,7 +267,7 @@ def _go_file_details(patch: dict[str, Any] | None) -> list[str]:
 
 
 def _go_sample(data: Any) -> tuple[str, float | None]:
-    numbers = _go_numbers(data)
+    numbers = _numbers(data)
     if numbers is None or numbers[1] == 0 or data.get("error"):
         return "—", None
     covered, total = numbers
@@ -333,6 +288,8 @@ def _go_totals(go: GoUnitReport) -> tuple[list[str], list[str]]:
     elif go.patch.get("error"):
         error = escape(str(go.patch["error"]).split("\n", 1)[0][:400])
         notes.append(f"- **Go**：增量门禁无法判定，<code>{error}</code>。")
+    elif go.patch.get("skipped"):
+        notes.append(f"- **Go**：{escape(str(go.patch['skipped']))}。")
     elif not go.patch["ok"]:
         notes.append("- **Go**：改动行覆盖率低于门禁，未覆盖行见上。")
     removed_tests = go.patch.get("removed_tests") if go.patch else None
@@ -371,7 +328,11 @@ def _go_totals(go: GoUnitReport) -> tuple[list[str], list[str]]:
     if current_pct is not None and baseline_pct is not None:
         delta = current_pct - baseline_pct
         diff = f"{delta:+.2f} pp{go_noise_note(delta)}"
-    if baseline_pct is not None and baseline.get("reused") is True:
+    if (
+        baseline_pct is not None
+        and isinstance(baseline, dict)
+        and baseline.get("reused") is True
+    ):
         baseline_text += "（复用本轮）"
     out = [
         "",
@@ -389,22 +350,17 @@ def _go_totals(go: GoUnitReport) -> tuple[list[str], list[str]]:
 
 
 def render(
-    python_data: dict[str, Any] | None,
+    go: GoUnitReport,
     rust_data: dict[str, Any] | None,
-    patch_python: dict[str, Any] | None,
     patch_rust: dict[str, Any] | None,
-    python_result: str | None,
     rust_result: str | None,
     run_url: str | None,
-    *,
-    go: GoUnitReport | None = None,
 ) -> str:
     patch_min = load_patch_min()
-    py_totals = python_totals(python_data) if python_data else None
     rs_totals = rust_totals(rust_data) if rust_data else None
 
     out: list[str] = [MARKER, "", "## 📊 覆盖率", ""]
-    if go is None and py_totals is None and rs_totals is None:
+    if not go.totals and not go.patch and not patch_rust and rs_totals is None:
         out += [
             "❌ 本轮没有取到覆盖率数据 —— 两个 job 都没有产出可读的覆盖率产物。",
             "",
@@ -416,23 +372,15 @@ def render(
         "| 语言 | 改动行覆盖 | 覆盖 / 可执行 | 门禁 | 状态 |",
         "| --- | --- | --- | --- | --- |",
     ]
-    if go is None:
-        out.append(_patch_row("Python（语句行）", patch_python, patch_min))
-    else:
-        out.append(_go_patch_row(go, patch_min))
-    out.append(_patch_row("Rust（行）", patch_rust, patch_min))
-    out += _patch_missing_details(patch_python, patch_rust)
-    if go is not None:
-        out += _go_file_details(go.patch)
+    out.append(_go_patch_row(go, patch_min))
+    rust_min = patch_rust["min"] if patch_rust else patch_min
+    out.append(_patch_row("Rust（行）", patch_rust, rust_min))
+    out += _patch_missing_details(patch_rust)
+    out += _go_file_details(go.patch)
 
     # 总量（参考）：不再是门禁，只看趋势。
     out += ["", "### 总量（参考）", ""]
     out += ["| 范围 | 指标 | 覆盖率 |", "| --- | --- | --- |"]
-    if go is None:
-        out.append(
-            "| Python（`wing` + `wing_sdk`） | 语句 + 分支 | "
-            f"{_fmt(py_totals[0] if py_totals else None, 1)} |"
-        )
     out.append(
         f"| Rust（workspace） | 行 | {_fmt(rs_totals[0] if rs_totals else None, 2)} |"
     )
@@ -440,28 +388,8 @@ def render(
         f"| Rust（workspace） | 区域 | {_fmt(rs_totals[1] if rs_totals else None, 2)} |"
     )
 
-    notes: list[str] = []
-    if go is not None:
-        totals, notes = _go_totals(go)
-        out += totals
-
-    if python_data:
-        packages = python_packages(python_data)
-        if packages:
-            files = len(python_data.get("files", {}))
-            out += [
-                "",
-                "<details>",
-                f"<summary>Python 分包（{files} 个文件）</summary>",
-                "",
-                "| 包 | 覆盖率 | 语句 | 分支 |",
-                "| --- | --- | --- | --- |",
-            ]
-            out += [
-                f"| `{package}` | {_fmt(percent, 1)} | {stmts} | {branches} |"
-                for package, percent, stmts, branches in packages
-            ]
-            out += ["", "</details>"]
+    totals, notes = _go_totals(go)
+    out += totals
 
     if rust_data:
         crates = rust_crates(rust_data)
@@ -481,66 +409,56 @@ def render(
             ]
             out += ["", "</details>"]
 
-    languages = [("Rust", rust_data, rust_result, patch_rust)]
-    if go is None:
-        languages.insert(0, ("Python", python_data, python_result, patch_python))
-    for name, data, result, patch in languages:
-        if data is None:
-            notes.append(
-                f"- **{name}**：没有找到覆盖率产物（job 结果：`{result or '未知'}`）"
-                " —— 见 run 日志。"
+    patch = patch_rust
+    if rs_totals is None:
+        notes.append(
+            f"- **Rust**：没有找到覆盖率产物（job 结果：`{rust_result or '未知'}`）"
+            " —— 见 run 日志。"
+        )
+    elif rust_result is not None and rust_result != "success":
+        notes.append(
+            f"- **Rust**：本轮 job 结果 `{rust_result}` —— 若为测试失败（而非覆盖率不达标），"
+            "数字可能不完整。"
+        )
+    if patch is None:
+        notes.append(
+            "- **Rust**：增量覆盖率未判定（缺少匹配的 patch 产物，见 job 日志）。"
+        )
+    elif patch.get("skipped"):
+        notes.append(f"- **Rust**：增量覆盖率未判定 —— `{patch['skipped']}`。")
+    elif not patch.get("ok"):
+        notes.append(
+            f"- **Rust**：增量覆盖率 {_fmt(float(patch['percent']), 1)} "
+            f"< 门禁 {_fmt(rust_min, 1)} —— 未覆盖行见上。"
+        )
+    if patch:
+        unmeasured = patch.get("unmeasured") or []
+        if unmeasured:
+            shown = "、".join(
+                f"`{f['path']}`（{f['lines']} 行）" for f in unmeasured[:6]
             )
-        elif result is not None and result != "success":
+            more = f"，另 {len(unmeasured) - 6} 个" if len(unmeasured) > 6 else ""
             notes.append(
-                f"- **{name}**：本轮 job 结果 `{result}` —— 若为测试失败（而非覆盖率不达标），"
-                "数字可能不完整。"
+                f"- **Rust**：{len(unmeasured)} 个改动的非测试文件不在覆盖率统计面内"
+                f"（**不参与判定**）：{shown}{more}。"
             )
-        if patch is None:
+        removed_tests = patch.get("removed_tests") or []
+        if removed_tests:
+            total = sum(int(f["lines"]) for f in removed_tests)
+            shown = "、".join(
+                f"`{f['path']}`（-{f['lines']}）" for f in removed_tests[:6]
+            )
             notes.append(
-                f"- **{name}**：增量覆盖率未判定（没有 patch 产物——门禁 step 未产出，"
-                "见 job 日志）。"
+                f"- **Rust**：净删除测试 {total} 行（{shown}）——删除行不进增量判定，"
+                "请人工确认。"
             )
-        elif patch.get("skipped"):
-            notes.append(f"- **{name}**：增量覆盖率未判定 —— `{patch['skipped']}`。")
-        elif not patch.get("ok"):
-            notes.append(
-                f"- **{name}**：增量覆盖率 {_fmt(float(patch['percent']), 1)} "
-                f"< 门禁 {_fmt(patch_min, 1)} —— 未覆盖行见上。"
-            )
-        if patch:
-            unmeasured = patch.get("unmeasured") or []
-            if unmeasured:
-                shown = "、".join(
-                    f"`{f['path']}`（{f['lines']} 行）" for f in unmeasured[:6]
-                )
-                more = f"，另 {len(unmeasured) - 6} 个" if len(unmeasured) > 6 else ""
-                notes.append(
-                    f"- **{name}**：{len(unmeasured)} 个改动的非测试文件不在覆盖率统计面内"
-                    f"（**不参与判定**）：{shown}{more}。"
-                )
-            removed_tests = patch.get("removed_tests") or []
-            if removed_tests:
-                total = sum(int(f["lines"]) for f in removed_tests)
-                shown = "、".join(
-                    f"`{f['path']}`（-{f['lines']}）" for f in removed_tests[:6]
-                )
-                notes.append(
-                    f"- **{name}**：净删除测试 {total} 行（{shown}）——删除行不进增量判定，"
-                    "请人工确认。"
-                )
     if notes:
         out += ["", "---", "", "### ⚠️ 注意", "", *notes]
 
     footer = (
-        "本地复现：`make test-python-cov` / `make test-rust-cov` 后跑 "
-        "`make patch-cov-python` / `make patch-cov-rust`"
-        "（基线 `PATCH_BASE`、阈值 `PATCH_COV_MIN`，都在 Makefile）"
+        "本地复现门禁：检出合并提交，运行 `make test-go-cov test-rust-cov`，"
+        "再运行 `make patch-cov-go patch-cov-rust PATCH_BASE=<PR base SHA>`。"
     )
-    if go is not None:
-        footer = (
-            "本地复现门禁：检出本轮合并提交，运行 `make test-go-cov` 后，"
-            "以 `PATCH_BASE=<PR base SHA>` 运行 `make patch-cov-go`。"
-        )
     if run_url:
         footer = f"[run 日志]({run_url}) · {footer}"
     out += ["", f"<sub>{footer}</sub>", ""]
@@ -551,21 +469,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="coverage_report.py",
         description="Render the sticky coverage comment from the coverage artifacts.",
-        epilog=(
-            "example:\n"
-            "  coverage_report.py --python-json coverage-python.json \\\n"
-            "      --rust-json coverage-rust.json --patch-python patch-python.json \\\n"
-            "      --patch-rust patch-rust.json --out-md comment-body.md"
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--python-json", metavar="PATH", help="coverage json artifact")
     parser.add_argument("--rust-json", metavar="PATH", help="llvm-cov export artifact")
-    parser.add_argument(
-        "--patch-python",
-        metavar="PATH",
-        help="patch verdict artifact (patch_coverage.py)",
-    )
     parser.add_argument(
         "--patch-rust",
         metavar="PATH",
@@ -579,17 +484,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--run-url", metavar="URL", help="link to the CI run")
     parser.add_argument(
-        "--python-result",
-        metavar="RESULT",
-        help="python-check job result (success / failure / ...), for the notes section",
-    )
-    parser.add_argument(
         "--rust-result",
         metavar="RESULT",
         help="rust-check job result (success / failure / ...), for the notes section",
-    )
-    parser.add_argument(
-        "--base-ref", choices=("develop", "develop-v2"), default="develop"
     )
     parser.add_argument("--go-json", metavar="PATH", help="Go unit totals artifact")
     parser.add_argument("--patch-go", metavar="PATH", help="Go gate verdict artifact")
@@ -605,34 +502,26 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    python_data = patch_python = go = None
-    if args.base_ref == "develop":
-        python_data = _read_json(args.python_json) if args.python_json else None
-        patch_python = _read_json(args.patch_python) if args.patch_python else None
-    else:
-        patch_go = _read_json(args.patch_go) if args.patch_go else None
-        go = GoUnitReport(
-            totals=_read_json(args.go_json) if args.go_json else None,
-            patch=_go_patch(patch_go, args.base_sha),
-            result=args.go_result,
-            unit_result=args.go_unit_result,
-            gate_result=args.go_gate_result,
-            current_sha=args.current_sha,
-            pr_head_sha=args.pr_head_sha,
-            base_sha=args.base_sha,
-            merge_base=args.merge_base,
-        )
+    patch_go = _read_json(args.patch_go) if args.patch_go else None
+    go = GoUnitReport(
+        totals=_read_json(args.go_json) if args.go_json else None,
+        patch=_validated_patch(patch_go, args.base_sha, "go"),
+        result=args.go_result,
+        unit_result=args.go_unit_result,
+        gate_result=args.go_gate_result,
+        current_sha=args.current_sha,
+        pr_head_sha=args.pr_head_sha,
+        base_sha=args.base_sha,
+        merge_base=args.merge_base,
+    )
     rust_data = _read_json(args.rust_json) if args.rust_json else None
     patch_rust = _read_json(args.patch_rust) if args.patch_rust else None
     body = render(
-        python_data,
+        go,
         rust_data,
-        patch_python,
-        patch_rust,
-        args.python_result,
+        _validated_patch(patch_rust, args.base_sha, "rust"),
         args.rust_result,
         args.run_url,
-        go=go,
     )
     Path(args.out_md).write_text(body, encoding="utf-8")
     print(f"comment body written to {args.out_md} ({len(body)} chars)")

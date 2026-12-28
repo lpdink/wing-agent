@@ -1,7 +1,6 @@
 name: Probe Coverage
 
-# develop 保留原来的路径和事件筛选。develop-v2 的 PR 使用严格 Go probe，覆盖所有改动路径。
-# 两侧固定为事件中的 PR head 与 merge-base。集成覆盖率单独出报告，阈值由主 CI 管理。
+# Run the workflow revision's tools in read-only jobs. The writer only runs the target's sticky client.
 on:
   pull_request:
     branches: [develop, develop-v2]
@@ -36,10 +35,10 @@ jobs:
       head_sha: ${{ steps.pr.outputs.head_sha }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
       base_ref: ${{ steps.pr.outputs.base_ref }}
-      backend: ${{ steps.pr.outputs.backend }}
+      trusted_base: ${{ steps.pr.outputs.trusted_base }}
       is_fork: ${{ steps.pr.outputs.is_fork }}
     steps:
-      - name: Resolve pinned revisions and target backend
+      - name: Resolve pinned PR revisions
         id: pr
         uses: actions/github-script@v8
         with:
@@ -66,19 +65,21 @@ jobs:
               }
             }
 
-            const backend = {develop: 'python', 'develop-v2': 'go'}[pr.base.ref];
-            if (backend !== 'python' && backend !== 'go') {
-              if (!fromPullRequest) core.setFailed(`Unsupported PR target: ${pr.base.ref}`);
+            if (fromPullRequest && context.payload.action === 'edited' &&
+                !context.payload.changes?.base?.ref?.from) return;
+            if (pr.base.repo?.full_name !== repoFullName ||
+                ![pr.head.sha, pr.base.sha].every(sha => /^[0-9a-f]{40}$/.test(sha))) {
+              core.setFailed('Missing or invalid PR revisions.');
               return;
             }
-            if (fromPullRequest && context.payload.action === 'edited' &&
-                (backend !== 'go' || !context.payload.changes?.base?.ref?.from)) return;
 
             core.setOutput('pr_number', String(pr.number));
             core.setOutput('head_sha', pr.head.sha);
             core.setOutput('base_sha', pr.base.sha);
             core.setOutput('base_ref', pr.base.ref);
-            core.setOutput('backend', backend);
+            // Dispatch bypasses the PR branch filter. Actions string comparisons ignore case.
+            const trustedBase = ['develop', 'develop-v2'].includes(pr.base.ref);
+            core.setOutput('trusted_base', String(trustedBase));
             core.setOutput('is_fork', String(pr.head.repo?.full_name !== repoFullName));
 
   measure:
@@ -86,16 +87,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     needs: resolve
-    if: needs.resolve.outputs.backend != ''
+    if: needs.resolve.outputs.head_sha != ''
     outputs:
-      eligible: ${{ steps.scope.outputs.eligible }}
       comparison_id: ${{ steps.upload.outputs.artifact-id }}
     defaults:
       run:
         working-directory: head
     env:
       UV_NO_SYNC: '1'
-      BACKEND: ${{ needs.resolve.outputs.backend }}
+      GO_PROBE_STRICT: '1'
       BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
       HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
     steps:
@@ -107,29 +107,7 @@ jobs:
           path: head
           persist-credentials: false
 
-      - name: Resolve merge-base and Python path scope
-        id: scope
-        run: |
-          set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}"; then
-            git fetch --no-tags origin "$BASE_SHA"
-          fi
-          merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          if [[ "$BACKEND" == python && "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            status=0
-            git diff --quiet --no-renames "$merge_base" "$HEAD_SHA" -- \
-              libs/core/ libs/wing-probe/ libs/wing-sdk/ ':(glob)scripts/ci/probe_coverage*' \
-              Makefile pyproject.toml uv.lock .github/workflows/probe-coverage.yml || status=$?
-            case "$status" in
-              0) echo 'eligible=false' >> "$GITHUB_OUTPUT"; exit 0 ;;
-              1) ;;
-              *) exit "$status" ;;
-            esac
-          fi
-          echo 'eligible=true' >> "$GITHUB_OUTPUT"
-
       - name: Checkout Go coverage tools at the workflow revision
-        if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -137,32 +115,26 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        if: steps.scope.outputs.eligible == 'true'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
 
       - name: Install ripgrep
-        if: steps.scope.outputs.eligible == 'true'
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.scope.outputs.eligible == 'true'
 
       - uses: actions/setup-go@v6
-        if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
         with:
           go-version-file: tools/gateway/go.mod
           cache: ${{ needs.resolve.outputs.is_fork == 'false' }}
           cache-dependency-path: tools/gateway/go.sum
 
       - uses: actions/setup-python@v6
-        if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
         with:
           python-version: '3.12'
 
       - name: Allocate short paths for probe sockets
-        if: steps.scope.outputs.eligible == 'true'
         id: scratch
         run: |
           set -euo pipefail
@@ -170,37 +142,23 @@ jobs:
           mkdir "$scratch/t"
           echo "path=$scratch" >> "$GITHUB_OUTPUT"
 
-      - name: Selftests (Python coverage plumbing)
-        if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'python'
-        run: |
-          set -euo pipefail
-          python3 scripts/ci/probe_coverage.py --selftest
-          python3 scripts/ci/probe_coverage_ab.py --selftest
-
       - name: Selftests (strict Go collection, A/B and rendering)
-        if: steps.scope.outputs.eligible == 'true' && needs.resolve.outputs.backend == 'go'
         working-directory: tools
         env:
           TMPDIR: ${{ steps.scratch.outputs.path }}/t
         run: |
           set -euo pipefail
-          uv sync --locked --no-install-package wing-cli
-          .venv/bin/python -m pytest -q --basetemp "$TMPDIR/selftest" scripts/ci/go_probe_coverage_selftest.py
+          uv sync --project libs/wing-probe --locked
+          libs/wing-probe/.venv/bin/python -m pytest -q --basetemp "$TMPDIR/selftest" scripts/ci/go_probe_coverage_selftest.py
 
-      - name: Measure both sides
-        if: steps.scope.outputs.eligible == 'true'
+      - name: Measure pinned Go coverage
+        if: "!cancelled() && steps.scratch.outcome == 'success'"
         env:
           SCRATCH: ${{ steps.scratch.outputs.path }}
           TMPDIR: ${{ steps.scratch.outputs.path }}/t
         run: |
           set -euo pipefail
-          driver=scripts/ci/probe_coverage_ab.py
-          args=()
-          if [[ "$BACKEND" == go ]]; then
-            driver="$GITHUB_WORKSPACE/tools/$driver"
-            args+=(--backend go)
-          fi
-          python3 "$driver" "${args[@]}" \
+          python3 "$GITHUB_WORKSPACE/tools/scripts/ci/probe_coverage_ab.py" \
             --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" \
             --head-worktree "$PWD" --workdir "$SCRATCH/ab" \
             --out-json "$SCRATCH/ab/probe-coverage-ab.json"
@@ -225,8 +183,7 @@ jobs:
     timeout-minutes: 10
     needs: [resolve, measure]
     if: >-
-      always() && !cancelled() && needs.resolve.outputs.backend != '' &&
-      needs.measure.outputs.eligible != 'false'
+      always() && !cancelled() && needs.resolve.outputs.head_sha != ''
     outputs:
       body_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -249,7 +206,8 @@ jobs:
       - name: Compose the comment body
         if: always() && !cancelled()
         env:
-          BACKEND: ${{ needs.resolve.outputs.backend }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
           MEASURE_RESULT: ${{ needs.measure.result }}
           DOWNLOAD_RESULT: ${{ steps.download.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -257,13 +215,14 @@ jobs:
           set -euo pipefail
           status=0
           python3 scripts/ci/probe_coverage_report.py \
-            --backend "$BACKEND" --json artifacts/probe-coverage-ab.json --out-md comment.md \
+            --head-sha "$HEAD_SHA" --base-sha "$BASE_SHA" \
+            --json artifacts/probe-coverage-ab.json --out-md comment.md \
             --measure-result "$MEASURE_RESULT" --download-result "$DOWNLOAD_RESULT" \
             --run-url "$RUN_URL" || status=$?
           if [[ ! -s comment.md ]]; then
             printf '%s\n' '<!-- wing-probe-coverage -->' '' \
               '### ❌ 无法生成集成覆盖率报告' '' \
-              "网关 $BACKEND · 测量 $MEASURE_RESULT · 下载 $DOWNLOAD_RESULT" '' \
+              "Go 网关 · 测量 $MEASURE_RESULT · 下载 $DOWNLOAD_RESULT" '' \
               "[run 日志]($RUN_URL)" > comment.md
             exit 1
           fi
@@ -290,7 +249,7 @@ jobs:
     needs: [resolve, report]
     if: >-
       always() && !cancelled() && needs.resolve.outputs.is_fork == 'false' &&
-      needs.report.outputs.body_id != ''
+      needs.resolve.outputs.trusted_base == 'true' && needs.report.outputs.body_id != ''
     permissions:
       contents: read
       pull-requests: write
@@ -316,6 +275,7 @@ jobs:
         env:
           PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
           BASE_REF: ${{ needs.resolve.outputs.base_ref }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
         with:
           script: |
@@ -328,6 +288,7 @@ jobs:
             const current = pr.state === 'open' &&
               (!pr.draft || context.eventName === 'workflow_dispatch') &&
               pr.base.ref === process.env.BASE_REF &&
+              pr.base.sha === process.env.BASE_SHA &&
               pr.head.sha === process.env.HEAD_SHA &&
               pr.base.repo?.full_name === repoFullName &&
               pr.head.repo?.full_name === repoFullName;
@@ -340,6 +301,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
         run: |
-          python3 scripts/ci/sticky_comment.py \
+          python3 -I scripts/ci/sticky_comment.py \
             --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" \
             --marker '<!-- wing-probe-coverage -->' --body-file artifacts/comment.md

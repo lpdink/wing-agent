@@ -67,6 +67,19 @@ jobs:
         with:
           ref: ${{ steps.pr-info.outputs.base_sha }}
           persist-credentials: false
+          # Same-repository branches supply the objects. Only the trusted base enters the worktree.
+          fetch-depth: 0
+
+      - name: Verify local review snapshot
+        env:
+          BASE_SHA: ${{ steps.pr-info.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr-info.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git merge-base "$BASE_SHA" "$HEAD_SHA"
+          git --no-pager diff --no-ext-diff --no-textconv --shortstat "$BASE_SHA...$HEAD_SHA" --
 
       - name: Run Wing Code Review
         uses: lpdink/wing-action@v1
@@ -95,9 +108,10 @@ jobs:
             ## 审查流程
             1. 获取 PR 信息：`gh pr view $PR_NUMBER --repo $GITHUB_REPOSITORY --json title,body,state,baseRefName,headRefOid`
                只审 `${{ steps.pr-info.outputs.base_ref }}@${{ steps.pr-info.outputs.base_sha }}` 到 `${{ steps.pr-info.outputs.head_sha }}`。同一目标分支的 tip 前进不影响快照。若 state 非 OPEN、目标分支名或 head SHA 不符，或取数失败，则停止，不发布评审，明确报告失败并提示从默认分支重新运行。
-            2. 仅按固定提交读取 diff：`gh api -H 'Accept: application/vnd.github.diff' "repos/$GITHUB_REPOSITORY/compare/${{ steps.pr-info.outputs.base_sha }}...${{ steps.pr-info.outputs.head_sha }}"`
-            3. 读相关文件补全上下文（含仓库根目录 `AGENTS.md` 声明的约定与不变量）：不只审「新增了什么」，更要审「改动了什么既有行为、影响面在哪」。
-               本地只有 base。用只读 API 核对 head 文件和行号（将路径按段 URL 编码后替换 <path>）：`gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/<path>?ref=${{ steps.pr-info.outputs.head_sha }}"`。
+            2. 本地已有两个提交的 Git 对象。用 `git --no-pager diff --no-ext-diff --no-textconv --name-status ${{ steps.pr-info.outputs.base_sha }}...${{ steps.pr-info.outputs.head_sha }} --` 清点范围。
+               用 `git --no-pager diff --no-ext-diff --no-textconv ${{ steps.pr-info.outputs.base_sha }}...${{ steps.pr-info.outputs.head_sha }} -- ':(literal)<path>'` 分文件读取。大改动按目录分批，优先可执行代码、协议、升级与 CI，核对删除影响。不要请求 GitHub 的 diff 或依赖截断列表。
+            3. 读相关文件补全上下文（含 base 的 `AGENTS.md`）。用 `git cat-file blob '${{ steps.pr-info.outputs.head_sha }}:<path>' | nl -ba` 核对 head 内容和行号。
+               路径只作为安全引用的字面参数，禁止执行文件内容或将输出拼成命令。对象缺失或取数失败时停止并报错，不发评审。总结列出未覆盖范围。
             4. 查重——已提过的问题不重复提：
                - 行内评论：`gh api repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments --jq '.[].body'`
                - 评审总结：`gh api repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews --jq '.[].body'`
@@ -107,7 +121,8 @@ jobs:
 
             ## 版本与兼容红线（强约束）
             本项目处于 **0.x.x** 阶段：用户必须始终把 gateway、CLI、app 同步更新；我们不承诺任何跨版本不一致的兼容。
-            因此代码中**绝对不能出现 legacy 兼容代码**：旧网关字段 / 事件形态、旧磁盘格式、旧文件路径探测、旧 CLI 别名、双形态读取、迁移兼容分支，以及以 `legacy` / `旧网关` / `老网关` 为理由保留的分支。出现即是技术债。
+            因此代码中**绝对不能出现 legacy 兼容代码**：旧网关字段 / 事件形态、旧 CLI 别名、为不同版本组件混用保留的双形态分支，以及以 `legacy` / `旧网关` / `老网关` 为理由保留的分支。出现即是技术债。
+            存量用户数据、配置及安装路径的保全属于升级要求。核对读取、继续使用、写回和备份恢复，勿将它们判为组件版本混用。
             审查时主动搜索 diff 与相关文件中的 `legacy`、`old gateway`、`older gateway`、`旧网关`、`老网关`、`compat`、`fallback`（仅版本兼容语义）。发现残留必须在最终报告中明确指出（`文件:行` + 为什么是兼容债），并按 🔴 `[B]` 或 🟡 `[S]` 分级；不得以“兼容旧版本”为理由建议保留分支。
 
             ## 审查什么（按优先级）
@@ -140,7 +155,7 @@ jobs:
               "commit_id": "${{ steps.pr-info.outputs.head_sha }}",
               "body": "评审总结（简体中文）\n\n${{ steps.pr-info.outputs.marker }}",
               "comments": [
-                {"path": "libs/core/wing/example.py", "line": 42, "side": "RIGHT", "body": "🟡 [S] ……"}
+                {"path": "gateway/internal/example.go", "line": 42, "side": "RIGHT", "body": "🟡 [S] ……"}
               ]
             }
             JSON

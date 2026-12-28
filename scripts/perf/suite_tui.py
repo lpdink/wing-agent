@@ -12,7 +12,7 @@ release wing），假 Provider 按 3000 tok/s 灌语料并每 400 帧插一行
 首帧可花 4s+），最多尝试 ``MAX_ATTEMPTS`` 次（= 1 次重跑）—— 那是 rig 的启动竞态、
 不是性能信号；重试仍失败才算 suite 失败。
 
-    uv run python scripts/perf/suite_tui.py \
+    uv run --project libs/wing-probe python scripts/perf/suite_tui.py \
         --side target/perf/sides/head.json --out /tmp/tui.json --round 1 --quick
 
 环境纪律（本次测量的所有子进程共享）：``WING_BIN`` / ``WING_GATEWAY_BIN`` 钉到 side；
@@ -27,6 +27,7 @@ import argparse
 import math
 import os
 import shutil
+import subprocess
 import sys
 import traceback
 from collections.abc import Mapping, Sequence
@@ -46,7 +47,9 @@ from common import (  # noqa: E402
     Side,
     SuiteOutput,
     finite,
+    gateway_problem,
     median,
+    run_command,
 )
 
 import latency  # noqa: E402  (scripts/demo/latency.py 的核心测量函数)
@@ -112,18 +115,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def check_side(side: Side) -> str | None:
     """side 描述符指向的可执行文件是否存在；返回 None = 就绪，否则是给 failures[] 的原因。"""
-    for label, path in (("wing", side.wing_bin), ("wing-gateway", side.gateway_bin)):
-        if not path.is_file():
-            return (
-                f"side {side.name}: missing {label} binary {path} — run with --prepare "
-                "(cargo build --release -p wing / uv sync --frozen)"
-            )
-    if not side.python.is_file():
-        return (
-            f"side {side.name}: missing venv python {side.python} — run without "
-            "--no-prepare (uv sync --frozen) or create it first"
-        )
-    return None
+    if (
+        not side.wing_bin.is_file()
+        or not os.access(side.wing_bin, os.X_OK)
+        or side.wing_bin.resolve() != side.worktree / "target/release/wing"
+    ):
+        return f"side {side.name}: missing release wing {side.wing_bin} — run with --prepare"
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=side.worktree, text=True
+    ).strip()
+    version = run_command([str(side.wing_bin), "--version"], timeout=15)
+    if version.rc or f"({revision[:7]})" not in version.tail:
+        return f"{side.wing_bin} was not built at {revision}: {version.tail}"
+    return gateway_problem(side.worktree, side.gateway_bin)
 
 
 def make_scratch(side: Side, round_no: int) -> Path:
@@ -139,6 +143,7 @@ def prepare_environment(side: Side, scratch: Path) -> None:
     """把 side 二进制与隔离 scratch 钉进 ``os.environ``：本次测量的子进程都继承它。"""
     os.environ["WING_BIN"] = str(side.wing_bin)
     os.environ["WING_GATEWAY_BIN"] = str(side.gateway_bin)
+    os.environ["WING_GATEWAY_CMD"] = str(side.gateway_bin)
     os.environ["DEMO_ROOT"] = str(scratch)
     os.environ["DEMO_WING_HOME"] = str(scratch / "home")
     os.environ["DEMO_WORKSPACE"] = str(scratch / "ws")
@@ -301,6 +306,8 @@ def run(args: argparse.Namespace) -> int:
     out_path = Path(args.out)
     out = SuiteOutput(suite="tui", side=side.name, round=args.round, quick=args.quick)
 
+    out.setting("wing_bin", str(side.wing_bin))
+    out.setting("gateway_bin", str(side.gateway_bin))
     problem = check_side(side)
     if problem:
         print(f"[suite_tui] error: {problem}", file=sys.stderr, flush=True)

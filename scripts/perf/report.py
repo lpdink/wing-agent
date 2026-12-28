@@ -6,7 +6,7 @@
 marker 查找并更新同一条。表格之后依次是 `<details>` 折叠的**逐轮原始值**（每指标每侧的各轮
 代表值；任一侧轮间漂移大时标题带 ⚠️）与套件失败区块。
 
-    uv run python scripts/perf/report.py --json target/perf/ab.json --out-md /tmp/comment.md
+    uv run --project libs/wing-probe python scripts/perf/report.py --json target/perf/ab.json --out-md /tmp/comment.md
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     comparisons: list[Any] = []
     failures: list[Any] = []
     notes: list[str] = []
+    head_only: set[str] = set()
     duration = 0.0
     stub = False
     revs: set[tuple[Any, Any]] = set()
@@ -72,6 +73,7 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         meta = report.get("meta") or {}
         if not isinstance(meta, Mapping):
             meta = {}
+        head_only.update(meta.get("head_only") or [])
         notes.extend(str(note) for note in (meta.get("notes") or []))
         duration += float(meta.get("duration_s") or 0.0)
         stub = stub or bool(meta.get("stub"))
@@ -104,6 +106,7 @@ def merge_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "notes": notes,
             "stub": stub,
             "sources": len(sources),
+            "head_only": sorted(head_only),
             # 合并进来的产物彼此不一致 → 表头必须放弃"轮数/档位"这类单值断言（否则误导）。
             "sha_mismatch": len(revs) > 1,
             "shape_mismatch": len(shapes) > 1,
@@ -147,7 +150,12 @@ def render_comment(
     else:
         rounds = report.get("rounds")
         if rounds:
-            header.append(f"{rounds} 轮交错 A/B")
+            if head_only := meta.get("head_only"):
+                header.append(
+                    f"{rounds} 轮（基线无 Go 网关，{'、'.join(head_only)} 不可比，仅测 head）"
+                )
+            else:
+                header.append(f"{rounds} 轮交错 A/B")
         if report.get("quick"):
             header.append("quick 档")
         if report.get("calibrate"):
@@ -383,6 +391,11 @@ def _footnote(
         "- **注意**：runner 噪声、样本量与并行负载都会影响数字；本评论只作参考，不是合并门禁。"
         "修正方向见 `scripts/perf/thresholds.json` 与 `--calibrate` 校准运行。",
     ]
+    if head_only := meta.get("head_only"):
+        bullets[0] = (
+            f"- {rounds_text}。{'、'.join(head_only)} 仅测 head，不计算差值。"
+            "可比套件在同一 runner 内逐轮交错测量 base 和 head，按轮间中位数判定。"
+        )
     if report.get("calibrate"):
         bullets.append(
             "- **校准运行**：两侧同 rev，理论上 Δ 应集中在 0 附近；偏大说明噪声地板偏高。"
@@ -473,11 +486,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--run-url", help="CI run / artifact URL rendered in the footer"
     )
+    parser.add_argument("--head-sha", help="reject results for another head")
+    parser.add_argument("--base-sha", help="reject results for another baseline")
     parser.add_argument("--label", help="extra header label, e.g. 'PR #12 · run 345'")
     args = parser.parse_args(argv)
 
     try:
         reports = [read_json(Path(path)) for path in args.json]
+        for path, report in zip(args.json, reports, strict=True):
+            if not isinstance(report, Mapping) or report.get("kind") != "wing-perf":
+                raise ValueError(f"{path}: not a wing-perf report")
+            for field in ("head_sha", "base_sha"):
+                expected = getattr(args, field)
+                if expected and report.get(field) != expected:
+                    raise ValueError(f"{path}: {field} does not match {expected}")
         merged = merge_reports(reports)
         markdown = render_comment(merged, run_url=args.run_url, label=args.label)
     except (CommandError, ValueError) as exc:

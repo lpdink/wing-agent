@@ -6,9 +6,9 @@ pty 字节流里找它首次出现。``lag`` 从 Provider 开始写 socket 算�
 量的是用户真正感受到的那条链：Provider → 网关 → WS → TUI 读任务 → 事件通道 →
 帧闸门(16ms) → 终端写出。标记独占一行（短行不折行），所以字节流里必然连续。
 
-    uv run python scripts/demo/latency.py                      # 默认阶梯
-    uv run python scripts/demo/latency.py --steps 3000,30000 --seconds 8
-    uv run python scripts/demo/latency.py --steps 3000 --json /tmp/lat.json
+    uv run --project libs/wing-probe python scripts/demo/latency.py                      # 默认阶梯
+    uv run --project libs/wing-probe python scripts/demo/latency.py --steps 3000,30000 --seconds 8
+    uv run --project libs/wing-probe python scripts/demo/latency.py --steps 3000 --json /tmp/lat.json
 
 怎么读：
 * ``p50/p99`` 是每个标记帧"从发射到画进终端"的时间；稳态下它不该随台阶上涨；
@@ -42,6 +42,7 @@ import termios
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,8 @@ sys.path.insert(0, str(REPO / "libs" / "wing-probe"))
 
 from wing_probe.procsample import CpuSampleError, process_cpu_seconds  # noqa: E402
 
-import env  # noqa: E402  (scripts/demo 内部共用模块：ready 行解析等)
+import env  # noqa: E402
+from env import wing_bin  # noqa: E402
 
 #: 探针代答的终端查询：真终端自己会答，PTY 里没人答，不答 TUI 首帧永远不来。
 REPLIES = {b"\x1b[6n": b"\x1b[1;1R", b"\x1b[c": b"\x1b[?62;1;6;22c"}
@@ -99,28 +101,19 @@ def cpu_percent(
     return 100 * cpu_elapsed / wall_elapsed
 
 
-def wing_bin() -> Path:
-    for key in ("WING_BIN", "DEMO_WING_BIN"):
-        if os.environ.get(key):
-            return Path(os.environ[key])
-    for candidate in (REPO / "target/release/wing", REPO / "target/debug/wing"):
-        if candidate.is_file():
-            return candidate
-    raise SystemExit(
-        "[latency] no wing binary — cargo build --release -p wing, or set $WING_BIN"
-    )
-
-
 class Provider:
     """跑一个 `stream.py`（假 Provider + 网关）子进程，读它的 ready 行。"""
 
     def __init__(self, tps: float, emit_log: Path, marker_every: int) -> None:
+        self.wing = wing_bin()
+        self.gateway = env.gateway_bin()
         self.emit_log = emit_log
         self.proc = subprocess.Popen(
             [
                 sys.executable,
                 "-u",
                 str(HERE / "stream.py"),
+                f"--tree={self.gateway.parents[2]}",
                 f"--tps={tps}",
                 f"--marker-every={marker_every}",
                 f"--emit-log={emit_log}",
@@ -132,7 +125,6 @@ class Provider:
             ],
             cwd=str(REPO),
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
             text=True,
         )
         self.info: dict[str, str] = {}
@@ -151,6 +143,7 @@ class Provider:
                 raise SystemExit("[latency] stream.py exited early")
             time.sleep(0.1)
         if "WING_GATEWAY_PORT" not in self.info:
+            self.stop()
             raise SystemExit("[latency] stream.py never became ready")
 
     def stop(self) -> None:
@@ -159,6 +152,15 @@ class Provider:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
+
+
+@dataclass
+class PendingReply:
+    due: float
+    mark: int
+    reply: bytes
+    tries: int = 0
 
 
 def run_rate(
@@ -186,9 +188,9 @@ def run_rate(
     （重复的消息只进会话 inbox，不形成第二个可见轮次，不污染被测指标）。
     """
     reply_log: list[bytes] = []
-    #: 待答的终端查询：``[应答时刻, 排队时的输出字节数, 已试次数]``。crossterm 读光标位置前会冲掉已到达的输入——
+    #: crossterm 读光标位置前会冲掉已到达的输入。
     #: 回包抢在它冲之前就白给，应用会卡满 2s 超时。所以"没人继续画"就补发，看到输出增长就撤掉。
-    pending: list[list[float]] = []
+    pending: list[PendingReply] = []
     emit = (
         emit_path
         if emit_path is not None
@@ -205,20 +207,24 @@ def run_rate(
 
     provider = Provider(rate, emit, marker_every)
     try:
-        env = dict(os.environ)
-        env.update(
+        child_env = env.child_environment()
+        child_env.update(
+            WING_GATEWAY_CMD=str(provider.gateway),
+            NO_PROXY="127.0.0.1,localhost",
+            no_proxy="127.0.0.1,localhost",
             WING_HOME=provider.info["WING_HOME"],
             TERM="xterm-256color",
             COLORTERM="truecolor",
         )
         pid, fd = pty.fork()
         if pid == 0:
-            binary = str(wing_bin())
+            binary = str(provider.wing)
+            os.chdir(provider.info["WING_WORKSPACE"])
             gateway = provider.info["WING_GATEWAY_PORT"]
             os.execve(
                 binary,
                 [binary, "tui", "--host", "127.0.0.1", "--port", gateway],
-                env,
+                child_env,
             )
         fcntl.ioctl(
             fd, termios.TIOCSWINSZ, struct.pack("HHHH", PROBE_ROWS, PROBE_COLS, 0, 0)
@@ -252,7 +258,9 @@ def run_rate(
                     window = carry + data
                     for needle, reply in REPLIES.items():
                         for _ in range(window.count(needle) - carry.count(needle)):
-                            pending.append([time.perf_counter(), total_bytes, 0, reply])
+                            pending.append(
+                                PendingReply(time.perf_counter(), total_bytes, reply)
+                            )
                     carry = data[-8:]
                     recent.extend(ANSI_RE.sub(b"", data))
                     del recent[:-8192]
@@ -260,14 +268,13 @@ def run_rate(
                 # 补答：应用没继续画（输出没长）就隔 200ms 再答一次，最多 15 次；
                 # 一旦看到它继续画，说明这条回包被读到了，撤销。
                 for item in list(pending):
-                    due, mark, tries, reply = item
-                    if total_bytes > mark + 200 or tries >= 15:
+                    if total_bytes > item.mark + 200 or item.tries >= 15:
                         pending.remove(item)
-                    elif time.perf_counter() >= due:
-                        os.write(fd, reply)
-                        reply_log.append(reply)
-                        item[0] = time.perf_counter() + 0.2
-                        item[2] = tries + 1
+                    elif time.perf_counter() >= item.due:
+                        os.write(fd, item.reply)
+                        reply_log.append(item.reply)
+                        item.due = time.perf_counter() + 0.2
+                        item.tries += 1
                 elapsed = time.perf_counter() - started
                 if not typed and (b"Esc " in recent or elapsed > 8.0):
                     os.write(fd, b"go\r")
@@ -296,6 +303,7 @@ def run_rate(
                     time.sleep(0.3)
                 except ProcessLookupError:
                     break
+            os.waitpid(pid, 0)
             try:
                 os.close(fd)
             except OSError:
@@ -435,6 +443,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    env.require_build()
     steps = [int(x) for x in args.steps.split(",")]
     print(f"标记每 {args.marker_every} 帧一行；lag = 标记出现在终端 − Provider 发射")
     print(

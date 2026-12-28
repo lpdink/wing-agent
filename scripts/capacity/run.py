@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """容量测量 CLI：阶梯扫描 N 个并发会话，产出 ``run.json`` + ``report.md`` + 每档原始样本。
 
-    uv run python scripts/capacity/run.py --scenario pure_stream \
+    uv run --project libs/wing-probe python scripts/capacity/run.py --scenario pure_stream \
         --levels 1,10,50,100 --rate 50 --dwell 20
 
 回答的是「网关能扛住多少个并发**活跃**会话、从哪里开始退化」——不是回归测量

@@ -2,16 +2,16 @@
 """Record the demo assets: real TUI in tmux → screen frames → cast → GIF/PNG.
 
     # ① 剧情回放（hero）：假 Provider 按剧本吐工具调用
-    uv run python scripts/demo/record.py
+    uv run --project libs/wing-probe python scripts/demo/record.py
 
     # ② 速度演示（渲染性能那一节）：同一份语料按不同 tok/s 灌进来（96 列是为了让
     #    状态栏那栏累积 token 让出去）
-    uv run python scripts/demo/record.py --serve stream.py --serve-arg=--tps=3000 \
+    uv run --project libs/wing-probe python scripts/demo/record.py --serve stream.py --serve-arg=--tps=3000 \
         --serve-arg=--usage-every=1 --seconds 8 --cols 96 --rows 24 --fps 10 \
-        --fps-cap 10 --name speed-3000 --release
+        --fps-cap 10 --name speed-3000
 
-    uv run python scripts/demo/record.py --no-render     # 只抓 cast
-    uv run python scripts/demo/record.py --inspect       # 抓完打印逐帧摘要（调镜头）
+    uv run --project libs/wing-probe python scripts/demo/record.py --no-render     # 只抓 cast
+    uv run --project libs/wing-probe python scripts/demo/record.py --inspect       # 抓完打印逐帧摘要（调镜头）
 
 Pipeline
 --------
@@ -151,7 +151,11 @@ def log(message: str) -> None:
 
 def tmux(*args: str, check: bool = True) -> str:
     result = subprocess.run(
-        ["tmux", *args], capture_output=True, text=True, check=False
+        ["tmux", "-L", f"wing-demo-{os.getpid()}", "-f", "/dev/null", *args],
+        env=env.child_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if check and result.returncode != 0:
         raise RuntimeError(f"tmux {' '.join(args)} failed: {result.stderr.strip()}")
@@ -220,7 +224,7 @@ class Terminal:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self.answer_queries()
-            if marker in self.text():
+            if marker in " ".join(self.text().split()):
                 return
             time.sleep(0.1)
         raise TimeoutError(f"marker not seen within {timeout}s: {marker!r}")
@@ -453,25 +457,6 @@ def gif_to_png(gif: Path, png: Path) -> bool:
 # ── 录制 ────────────────────────────────────────────────────────
 
 
-def wing_bin() -> Path:
-    for key in ("WING_BIN", "DEMO_WING_BIN"):
-        if os.environ.get(key):
-            return Path(os.environ[key])
-    for candidate in (
-        REPO / "target/release/wing",
-        REPO / "target/debug/wing",
-        REPO / ".venv/bin/wing",
-    ):
-        if candidate.is_file():
-            return candidate
-    found = shutil.which("wing")
-    if found:
-        return Path(found)
-    raise SystemExit(
-        "[record] no wing binary — cargo build --release -p wing, or set $WING_BIN"
-    )
-
-
 def start_demo(
     cfg: Config,
 ) -> tuple[subprocess.Popen[str], dict[str, str], threading.Event]:
@@ -481,7 +466,6 @@ def start_demo(
         [sys.executable, "-u", str(server), *cfg.server_args],
         cwd=str(REPO),
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
         text=True,
     )
     info: dict[str, str] = {}
@@ -510,6 +494,11 @@ def start_demo(
         time.sleep(0.1)
     if "ready" not in info:
         proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         raise SystemExit(f"[record] {cfg.server} did not become ready")
     return proc, info, exhausted
 
@@ -533,10 +522,13 @@ def session_idle(port: str) -> bool:
 
 
 def record(cfg: Config, out: Path) -> tuple[Path, Cast]:
+    env.require_build()
+    wing = env.wing_bin()
+    binary = env.gateway_bin()
+    if shutil.which("tmux") is None:
+        raise SystemExit("[record] tmux is required")
     serve, info, exhausted = start_demo(cfg)
-    tmux("kill-session", "-t", cfg.session, check=False)
     try:
-        wing = wing_bin()
         workspace = Path(info["workspace"])
         log(f"[record] wing → {wing}")
         term = Terminal(cfg.session, out / "pane.raw")
@@ -575,10 +567,16 @@ def record(cfg: Config, out: Path) -> tuple[Path, Cast]:
             "-e",
             f"WING_HOME={info['wing_home']}",
             "-e",
+            f"WING_GATEWAY_CMD={binary}",
+            "-e",
             "COLORTERM=truecolor",
             "-e",
             "TERM=xterm-256color",
-            "while [ ! -e {gate} ]; do sleep 0.05; done; cd {workspace} && exec {wing}".format(
+            (
+                "while [ ! -e {gate} ]; do sleep 0.05; done; cd {workspace} && "
+                "exec {wing} tui --host 127.0.0.1 --port {port}"
+            ).format(
+                port=int(info["port"]),
                 gate=shlex.quote(str(gate)),
                 workspace=shlex.quote(str(workspace)),
                 wing=shlex.quote(str(wing)),
@@ -658,6 +656,7 @@ def record(cfg: Config, out: Path) -> tuple[Path, Cast]:
             serve.wait(timeout=10)
         except subprocess.TimeoutExpired:
             serve.kill()
+            serve.wait()
 
 
 def render_stills(cfg: Config, cast: Cast, out: Path) -> list[Path]:
@@ -703,7 +702,7 @@ def parse_args() -> tuple[Config, argparse.Namespace]:
         action="append",
         default=[],
         metavar="ARG",
-        help="透传给假 Provider 脚本的参数（可重复，如 --serve-arg --tps=3000）",
+        help="透传给假 Provider 脚本的参数（可重复，如 --serve-arg=--tps=3000）",
     )
     parser.add_argument(
         "--prompt",
@@ -788,7 +787,7 @@ def parse_args() -> tuple[Config, argparse.Namespace]:
 
 def main() -> int:
     cfg, args = parse_args()
-    out = Path(args.out)
+    out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     cast_path, cast = record(cfg, out)

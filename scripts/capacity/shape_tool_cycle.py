@@ -42,8 +42,7 @@ TOOLS: Mapping[str, Mapping[str, Any]] = {
         "arguments": {"command": "echo wing"},
         "workspace_files": {},
         "agent": {"yolo": True},
-        # ``safe_command_patterns`` 为空时任何 Bash 命令都要人确认，而 headless
-        # 测量里没有人回答（feedback 等待 6000 s）。create 期 yolo 是公开路径。
+        # 无人值守的 Bash 负载在创建测试会话时显式开启 yolo。
     },
 }
 
