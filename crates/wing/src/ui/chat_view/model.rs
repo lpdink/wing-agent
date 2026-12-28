@@ -161,29 +161,20 @@ impl ChatView {
         self.pending.retain(|p| p.submission.is_none());
     }
 
-    fn pending_request_matches(
-        request_ids: &[String],
-        pending_len: usize,
-    ) -> impl Fn(&String) -> bool + '_ {
-        const DIRECT_SCAN_LIMIT: usize = 8;
-        let indexed = (pending_len.min(request_ids.len()) > DIRECT_SCAN_LIMIT).then(|| {
-            request_ids
-                .iter()
-                .map(String::as_str)
-                .collect::<HashSet<_>>()
-        });
-        move |id| match &indexed {
-            Some(ids) => ids.contains(id.as_str()),
-            None => request_ids.contains(id),
-        }
+    fn pending_request_index(request_ids: &[String], pending_len: usize) -> Option<HashSet<&str>> {
+        const DIRECT_SCAN_LIMIT: usize = 16;
+        (pending_len.min(request_ids.len()) > DIRECT_SCAN_LIMIT)
+            .then(|| request_ids.iter().map(String::as_str).collect())
     }
 
     pub(crate) fn remove_pending(&mut self, request_ids: &[String]) {
-        if self.pending.is_empty() || request_ids.is_empty() {
-            return;
+        if let Some(ids) = Self::pending_request_index(request_ids, self.pending.len()) {
+            self.pending
+                .retain(|p| !ids.contains(p.request_id.as_str()));
+        } else if !request_ids.is_empty() {
+            self.pending
+                .retain(|p| !request_ids.contains(&p.request_id));
         }
-        let matches = Self::pending_request_matches(request_ids, self.pending.len());
-        self.pending.retain(|p| !matches(&p.request_id));
     }
 
     /// Interrupted: the backend discarded the listed pending requests from
@@ -195,7 +186,14 @@ impl ChatView {
         if self.pending.is_empty() || request_ids.is_empty() {
             return;
         }
-        let matches = Self::pending_request_matches(request_ids, self.pending.len());
+        if let Some(ids) = Self::pending_request_index(request_ids, self.pending.len()) {
+            self.discard_pending_matching(|id| ids.contains(id.as_str()));
+        } else {
+            self.discard_pending_matching(|id| request_ids.contains(id));
+        }
+    }
+
+    fn discard_pending_matching(&mut self, matches: impl Fn(&String) -> bool) {
         let mut kept = Vec::with_capacity(self.pending.len());
         let mut discarded: Vec<media::UserMessageBody> = Vec::new();
         for msg in self.pending.drain(..) {
@@ -1668,7 +1666,7 @@ mod tests {
             }
         }
 
-        for size in [0, 1, 8, 9, 256] {
+        for size in [0, 1, 8, 16, 17, 256] {
             let queued: Vec<_> = (0..size).map(|i| format!("req-{i}")).collect();
             let reversed: Vec<_> = queued.iter().rev().cloned().collect();
             let absent: Vec<_> = queued.iter().map(|id| id.to_ascii_uppercase()).collect();
@@ -1708,14 +1706,14 @@ mod tests {
             queued
                 .into_iter()
                 .map(|(id, body)| (id.into(), body))
-                .chain((0..8).map(|i| (format!("filler-{i}"), "filler".into()))),
+                .chain((0..16).map(|i| (format!("filler-{i}"), "filler".into()))),
             false,
         );
         view.push_pending("d".into(), original.clone());
         let receipt = |ids: &[&str]| {
             ids.iter()
                 .map(|id| (*id).to_owned())
-                .chain((0..8).map(|i| format!("missing-{i}")))
+                .chain((0..16).map(|i| format!("missing-{i}")))
                 .collect::<Vec<_>>()
         };
         view.discard_pending(&receipt(&["b", "a", "b"]));
@@ -1732,7 +1730,7 @@ mod tests {
             .collect();
         assert_eq!(discarded, [photo, caption.clone(), "same text".into()]);
         let mut expected = vec!["A".to_owned()];
-        expected.extend((0..8).map(|i| format!("filler-{i}")));
+        expected.extend((0..16).map(|i| format!("filler-{i}")));
         expected.extend(["late".into(), "d".into()]);
         assert_eq!(
             view.pending
