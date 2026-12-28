@@ -9,6 +9,7 @@ use tokio::sync::OnceCell;
 
 use crate::error::{ApiClientError, extract_api_error};
 use crate::models::*;
+use crate::session_json::{self, Scope};
 
 /// 常规请求的 client 级超时。
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -448,7 +449,8 @@ impl GatewayClient {
         Self::send_json(req).await
     }
 
-    /// 获取指定 session 的完整状态。
+    /// 获取指定 session 的完整状态。为保留原始读数，工具参数中无法无损往返的数字
+    /// 以 `[number: 原文]` 字符串显示，不能将展示结果用于重新执行。
     pub async fn get_session(
         &self,
         session_id: &str,
@@ -457,14 +459,14 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/session/get"))
             .query(&[("session_id", session_id)]);
-        Self::send_json(request).await
+        Self::send_session(request, Scope::Get).await
     }
 
     // ============================================================
     // Session 查询
     // ============================================================
 
-    /// 获取 session 的运行时状态：模型、工具、token 用量等。
+    /// 获取 session 的运行时状态、模型、工具和用量。超出 i64 的累计值与网关一样饱和。
     pub async fn get_session_info(
         &self,
         session_id: &str,
@@ -473,7 +475,7 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/session/info"))
             .query(&[("session_id", session_id)]);
-        Self::send_json(request).await
+        Self::send_session(request, Scope::Info).await
     }
 
     /// 获取 session 的运行状态（轻量：4 个字段，给 1 Hz 状态轮询用）。
@@ -514,7 +516,7 @@ impl GatewayClient {
             .http
             .get(format!("{}{}", self.base_url, "/api/session/cache"))
             .query(&[("session_id", session_id), ("limit", limit.as_str())]);
-        Self::send_json(request).await
+        Self::send_session(request, Scope::Cache).await
     }
 
     // ============================================================
@@ -580,8 +582,14 @@ impl GatewayClient {
             session_id: session_id.to_owned(),
             instruction: instruction.map(str::to_owned),
         };
-        self.post_json_with_timeout("/api/session/compact", &body, Some(COMPACT_TIMEOUT))
-            .await
+        Self::send_session(
+            self.http
+                .post(format!("{}/api/session/compact", self.base_url))
+                .json(&body)
+                .timeout(COMPACT_TIMEOUT),
+            Scope::Compact,
+        )
+        .await
     }
 
     /// 旁路提问（`/btw`）：复用会话当前的请求前缀，只追加一条尾消息，做**一次**模型调用。
@@ -599,8 +607,14 @@ impl GatewayClient {
             content: content.to_owned(),
             request_id: request_id.map(str::to_owned),
         };
-        self.post_json_with_timeout("/api/session/aside", &body, Some(ASIDE_TIMEOUT))
-            .await
+        Self::send_session(
+            self.http
+                .post(format!("{}/api/session/aside", self.base_url))
+                .json(&body)
+                .timeout(ASIDE_TIMEOUT),
+            Scope::Aside,
+        )
+        .await
     }
 
     /// 中断 session 当前任务。
@@ -977,23 +991,10 @@ impl GatewayClient {
         path: &str,
         body: &Req,
     ) -> Result<Resp, ApiClientError> {
-        self.post_json_with_timeout(path, body, None).await
-    }
-
-    /// POST JSON body，按需覆盖 client 级的 60s 超时 → deserialize JSON response。
-    async fn post_json_with_timeout<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &Req,
-        timeout: Option<Duration>,
-    ) -> Result<Resp, ApiClientError> {
-        let mut request = self
+        let request = self
             .http
             .post(format!("{}{}", self.base_url, path))
             .json(body);
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
         Self::send_json(request).await
     }
 
@@ -1019,6 +1020,16 @@ impl GatewayClient {
             return Err(extract_api_error(response).await);
         }
         Ok(response)
+    }
+
+    async fn send_session<T: serde::de::DeserializeOwned>(
+        request: RequestBuilder,
+        scope: Scope,
+    ) -> Result<T, ApiClientError> {
+        let raw = Self::send_checked(request).await?.bytes().await?;
+        let text =
+            std::str::from_utf8(&raw).map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        Ok(session_json::decode(text, scope)?)
     }
 
     async fn send_json<T: serde::de::DeserializeOwned>(
@@ -1281,6 +1292,178 @@ mod tests {
             Some("Bearer fixture-key")
         );
         assert_eq!(recorded[0].body, serde_json::to_string(&request).unwrap());
+    }
+
+    fn numeric_responses() -> std::collections::HashMap<String, String> {
+        serde_json::from_str(include_str!("../tests/fixtures/session_numbers_wire.json")).unwrap()
+    }
+
+    async fn numeric_client(path: &'static str, body: &str) -> GatewayClient {
+        let server = MockGateway::start(vec![(path, 200, body)]).await;
+        GatewayClient::new(server.url, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn numeric_history_keeps_tool_identity_and_following_messages() {
+        let fixture = numeric_responses();
+        let server = MockGateway::start(vec![
+            ("/api/session/resume", 200, &fixture["resume"]),
+            ("/api/session/get", 200, &fixture["get"]),
+            ("/api/session/info", 200, &fixture["info"]),
+        ])
+        .await;
+        let client = GatewayClient::new(server.url, None).unwrap();
+        let resumed = client.resume_session("numbers").await.unwrap();
+        assert_eq!(resumed.session_id, "numbers");
+        let session = client.get_session(&resumed.session_id).await.unwrap();
+        let info = client.get_session_info(&resumed.session_id).await.unwrap();
+        assert_eq!(info.context_stats.message_count, 4);
+        assert_eq!(info.usage.unwrap().prompt_tokens, i64::MAX);
+        assert_eq!(session.session_id, "numbers");
+        let messages = session.messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["content"], "before tool");
+        let call = &messages[1]["tool_calls"][0];
+        assert_eq!(call["id"], "call-numbers");
+        assert_eq!(call["id"], messages[2]["tool_call_id"]);
+        assert_eq!(messages[2]["content"], "retained result");
+        assert_eq!(messages[3]["content"], "after tool");
+        let args = &call["arguments"];
+        assert_eq!(args["path"], "1e400");
+        assert_eq!(args["count"], 42);
+        assert_eq!(args["scale"], 0.125);
+        assert_eq!(args["precise"], "[number: 0.12345678901234567890123456789]");
+        assert_eq!(args["signed"], i64::MIN);
+        assert_eq!(args["usage"]["content"], "quoted \"1e-500\"");
+        assert_eq!(args["usage"]["prompt_tokens"], "[number: 1e500]");
+        assert_eq!(args["nested"][4], 1_u64 << 63);
+        for (index, token) in [
+            (0, "1e400"),
+            (1, "1e-500"),
+            (2, "1.00000000000000001"),
+            (3, "-1e400"),
+            (5, "18446744073709551616"),
+            (6, "-9223372036854775809"),
+            (7, "9223372036854775808.0"),
+            (8, "9007199254740993.0"),
+        ] {
+            assert_eq!(args["nested"][index], format!("[number: {token}]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_session_ledger_survives_cold_resume() {
+        let fixture = numeric_responses();
+        for (key, session, completion) in [
+            ("info", "numbers", 17),
+            ("info_power", "power", 17),
+            ("info_exponent", "exponent", i64::MIN),
+        ] {
+            let client = numeric_client("/api/session/info", &fixture[key]).await;
+            let info = client.get_session_info(session).await.unwrap();
+            assert_eq!(info.session_name.as_deref(), Some(session));
+            let usage = info.usage.unwrap();
+            assert_eq!(usage.prompt_tokens, i64::MAX);
+            assert_eq!(usage.completion_tokens, completion);
+            assert_eq!(usage.cached_tokens, 9_007_199_254_740_993);
+            assert_eq!(usage.llm_calls, i64::MIN);
+            assert_eq!(usage.turns, 14);
+            assert_eq!(usage.llm_time_ms, i64::MAX);
+            assert_eq!(usage.tool_time_ms, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_projection_rejects_malformed_counters_and_unrelated_overflow() {
+        let fixture = numeric_responses();
+        let info = &fixture["info"];
+        for invalid in [
+            "null",
+            "true",
+            "[]",
+            "{}",
+            r#""1e500""#,
+            "1.25",
+            "1e-500",
+            "1.00000000000000001",
+            "9223372036854775808.1",
+            "-9223372036854775809.1",
+            "1e+",
+            "01",
+        ] {
+            let body = info.replace("\"turns\":14", &format!("\"turns\":{invalid}"));
+            let client = numeric_client("/api/session/info", &body).await;
+            assert!(
+                client.get_session_info("numbers").await.is_err(),
+                "{invalid}"
+            );
+        }
+        let body = info.replace(
+            "\"message_count\":4",
+            "\"message_count\":9223372036854775808",
+        );
+        let client = numeric_client("/api/session/info", &body).await;
+        assert!(client.get_session_info("numbers").await.is_err());
+        let body = fixture["cache"].replace(
+            "\"prompt\":9223372036854775807",
+            "\"prompt\":9223372036854775808",
+        );
+        let client = numeric_client("/api/session/cache", &body).await;
+        assert!(client.get_cache_report("numbers", 20).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn numeric_history_handles_escaped_keys_without_rewriting_strings() {
+        let fixture = numeric_responses();
+        let get = fixture["get"].replace("arguments", r"argum\u0065nts");
+        let client = numeric_client("/api/session/get", &get).await;
+        let response = client.get_session("numbers").await.unwrap();
+        let args = &response.messages[1]["tool_calls"][0]["arguments"];
+        assert_eq!(args["nested"][0], "[number: 1e400]");
+        assert_eq!(args["path"], "1e400");
+        let malformed = get.replace("1e400,", "1e400 ");
+        let client = numeric_client("/api/session/get", &malformed).await;
+        assert!(client.get_session("numbers").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn numeric_aside_preserves_answer_and_other_counts() {
+        let fixture = numeric_responses();
+        let client = numeric_client("/api/session/aside", &fixture["aside"]).await;
+        let aside = client
+            .aside("numbers", "question", Some("numbers-aside"))
+            .await
+            .unwrap();
+        assert_eq!(aside.content, "large counts");
+        assert_eq!(
+            (
+                aside.usage.prompt_tokens,
+                aside.usage.completion_tokens,
+                aside.usage.cached_tokens
+            ),
+            (0, 0, 19)
+        );
+    }
+
+    #[tokio::test]
+    async fn numeric_compaction_keeps_the_confirmation() {
+        let fixture = numeric_responses();
+        let client = numeric_client("/api/session/compact", &fixture["compact"]).await;
+        let compact = client.compact_session("numbers", None).await.unwrap();
+        assert!(compact.ok);
+        assert_eq!((compact.original_tokens, compact.compressed_tokens), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn numeric_cache_aggregate_keeps_individual_calls() {
+        let fixture = numeric_responses();
+        let client = numeric_client("/api/session/cache", &fixture["cache"]).await;
+        let report = client.get_cache_report("numbers", 20).await.unwrap();
+        assert_eq!(report.summary.prompt_tokens, i64::MAX);
+        assert_eq!(report.summary.cached_tokens, i64::MAX);
+        assert_eq!(report.summary.expected_tokens, i64::MAX);
+        assert_eq!(report.calls.len(), 2);
+        assert_eq!(report.calls[0].prompt, i64::MAX);
     }
 
     #[tokio::test]

@@ -957,12 +957,12 @@ impl UsageMeasures {
 
     /// 这个桶消耗的 token（`prompt + completion`，含缓存重发）——排序与热力图的口径。
     pub fn tokens(&self) -> i64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
 
     /// 工时（`llm_time_ms + tool_time_ms`）：并行工具会重叠，是上界内的估算。
     pub fn work_time_ms(&self) -> i64 {
-        self.llm_time_ms + self.tool_time_ms
+        self.llm_time_ms.saturating_add(self.tool_time_ms)
     }
 
     /// 作用域差：`totals - 自身行` = 子孙的合计（`group_by=session&tree` 的用法）。
@@ -971,17 +971,19 @@ impl UsageMeasures {
     /// （每个会话要么是自己、要么是子孙），不能当成通用的可减值。
     pub fn sub(&self, other: &UsageMeasures) -> UsageMeasures {
         UsageMeasures {
-            sessions: self.sessions - other.sessions,
-            user_messages: self.user_messages - other.user_messages,
-            human_messages: self.human_messages - other.human_messages,
-            llm_calls: self.llm_calls - other.llm_calls,
-            tool_calls: self.tool_calls - other.tool_calls,
-            tool_errors: self.tool_errors - other.tool_errors,
-            prompt_tokens: self.prompt_tokens - other.prompt_tokens,
-            completion_tokens: self.completion_tokens - other.completion_tokens,
-            cached_tokens: self.cached_tokens - other.cached_tokens,
-            llm_time_ms: self.llm_time_ms - other.llm_time_ms,
-            tool_time_ms: self.tool_time_ms - other.tool_time_ms,
+            sessions: self.sessions.saturating_sub(other.sessions),
+            user_messages: self.user_messages.saturating_sub(other.user_messages),
+            human_messages: self.human_messages.saturating_sub(other.human_messages),
+            llm_calls: self.llm_calls.saturating_sub(other.llm_calls),
+            tool_calls: self.tool_calls.saturating_sub(other.tool_calls),
+            tool_errors: self.tool_errors.saturating_sub(other.tool_errors),
+            prompt_tokens: self.prompt_tokens.saturating_sub(other.prompt_tokens),
+            completion_tokens: self
+                .completion_tokens
+                .saturating_sub(other.completion_tokens),
+            cached_tokens: self.cached_tokens.saturating_sub(other.cached_tokens),
+            llm_time_ms: self.llm_time_ms.saturating_sub(other.llm_time_ms),
+            tool_time_ms: self.tool_time_ms.saturating_sub(other.tool_time_ms),
         }
     }
 }
@@ -2378,6 +2380,27 @@ mod tests {
         assert_eq!(back.model_id.as_deref(), Some("fancy-gpt"));
         assert_eq!(back.provider_name.as_deref(), Some("alt"));
         assert_eq!(back.model_display_name.as_deref(), Some("Fancy Flash"));
+    }
+
+    #[test]
+    fn usage_arithmetic_saturates_at_counter_bounds() {
+        let totals = UsageMeasures {
+            prompt_tokens: i64::MAX,
+            completion_tokens: 1,
+            llm_time_ms: i64::MAX,
+            tool_time_ms: 1,
+            cached_tokens: i64::MIN,
+            ..Default::default()
+        };
+        assert_eq!(totals.tokens(), i64::MAX);
+        assert_eq!(totals.work_time_ms(), i64::MAX);
+        let difference = totals.sub(&UsageMeasures {
+            prompt_tokens: -1,
+            cached_tokens: 1,
+            ..Default::default()
+        });
+        assert_eq!(difference.prompt_tokens, i64::MAX);
+        assert_eq!(difference.cached_tokens, i64::MIN);
     }
 
     #[test]

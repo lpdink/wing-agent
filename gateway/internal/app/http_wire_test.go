@@ -39,6 +39,22 @@ func TestHTTPWireFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 	api, cli := filepath.Join(root, "http_wire_api"), filepath.Join(root, "http_wire_cli")
+	// New HTTP cases have no corresponding release blob.
+	paths := map[string]string{httpWireNumbersFile: filepath.Join(api, httpWireNumbersFile)}
+	for name, digest := range httpWireRelease {
+		dir := api
+		if name == "memory_settings_wire.json" {
+			dir = cli
+		}
+		paths[name] = filepath.Join(dir, name)
+		frozen, err := os.ReadFile(filepath.Join(dir, "v010", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("%x", sha256.Sum256(frozen)); got != digest {
+			t.Fatalf("changed 0.10.0 fixture %s: got %s, want %s", name, got, digest)
+		}
+	}
 	for _, dir := range []string{api, cli} {
 		for _, version := range []string{"", "v010"} {
 			path := filepath.Join(dir, version)
@@ -54,7 +70,7 @@ func TestHTTPWireFixtures(t *testing.T) {
 				if dir == cli && !strings.HasPrefix(name, "memory_settings_") {
 					continue
 				}
-				if httpWireRelease[name] == "" || (name == "memory_settings_wire.json") != (dir == cli) {
+				if paths[name] != filepath.Join(dir, name) || (version == "v010" && httpWireRelease[name] == "") {
 					t.Fatalf("orphan HTTP fixture %s", filepath.Join(path, name))
 				}
 			}
@@ -77,24 +93,11 @@ func TestHTTPWireFixtures(t *testing.T) {
 	fixtures := httpWireSessions(t)
 	fixtures["memory_wire.json"] = httpWireMemory(t)
 	for name := range fixtures {
-		if _, ok := httpWireRelease[name]; !ok {
+		if paths[name] == "" {
 			t.Fatalf("untracked HTTP producer %s", name)
 		}
 	}
-	paths := make(map[string]string)
-	for name, digest := range httpWireRelease {
-		dir := api
-		if name == "memory_settings_wire.json" {
-			dir = cli
-		}
-		frozen, err := os.ReadFile(filepath.Join(dir, "v010", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := fmt.Sprintf("%x", sha256.Sum256(frozen)); got != digest {
-			t.Fatalf("changed 0.10.0 fixture %s: got %s, want %s", name, got, digest)
-		}
-		paths[name] = filepath.Join(dir, name)
+	for name := range paths {
 		if fixtures[name] == nil {
 			t.Fatalf("missing Go producer for %s", name)
 		}
