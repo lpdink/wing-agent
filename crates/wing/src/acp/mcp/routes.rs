@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Weak};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use wing_api_client::models::WsToolCallRequest;
 use wing_api_client::models::WsToolCallResult;
 
@@ -16,13 +16,26 @@ pub(in crate::acp) struct Bridge(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     connections: HashMap<String, Weak<AtomicBool>>,
-    prompts: HashMap<String, (String, Arc<Snapshot>)>,
+    prompts: HashMap<String, Route>,
     calls: HashMap<String, (String, Option<oneshot::Sender<()>>)>,
 }
 
+struct Route {
+    session: String,
+    snapshot: Arc<Snapshot>,
+    acknowledged: watch::Receiver<bool>,
+}
+
 pub(in crate::acp) struct Lease {
+    acknowledged: watch::Sender<bool>,
     bridge: Bridge,
     origin: String,
+}
+
+impl Lease {
+    pub fn acknowledged(&self) {
+        self.acknowledged.send_replace(true);
+    }
 }
 
 impl Drop for Lease {
@@ -76,10 +89,17 @@ impl Bridge {
 
     pub(super) fn publish(&self, sid: &str, origin: &str, snapshot: Arc<Snapshot>) -> Lease {
         let mut state = self.0.lock().unwrap();
-        state
-            .prompts
-            .insert(origin.to_owned(), (sid.to_owned(), snapshot));
+        let (acknowledged, ready) = watch::channel(false);
+        state.prompts.insert(
+            origin.to_owned(),
+            Route {
+                session: sid.to_owned(),
+                snapshot,
+                acknowledged: ready,
+            },
+        );
         Lease {
+            acknowledged,
             bridge: self.clone(),
             origin: origin.to_owned(),
         }
@@ -102,21 +122,33 @@ impl Bridge {
             return;
         };
         let mut state = self.0.lock().unwrap();
-        let Some((expected, snapshot)) = state.prompts.get(&origin) else {
+        let Some(route) = state.prompts.get(&origin) else {
             return;
         };
-        if *expected != sid || call.call_id.is_empty() || state.calls.contains_key(&call.call_id) {
+        if route.session != sid
+            || call.call_id.is_empty()
+            || state.calls.contains_key(&call.call_id)
+        {
             return;
         }
-        let Some(tool) = snapshot.routes.get(&call.name).cloned() else {
+        let Some(tool) = route.snapshot.routes.get(&call.name).cloned() else {
             return;
         };
+        let mut acknowledged = route.acknowledged.clone();
         let (stop, mut cancelled) = oneshot::channel();
         state
             .calls
             .insert(call.call_id.clone(), (origin, Some(stop)));
         let peer = peer.clone();
         tokio::spawn(async move {
+            // Private RPCs bypass the subscription queue. Never stall the pump that delivers the commit.
+            if peer.v2 {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    ready = acknowledged.wait_for(|sent| *sent) => if ready.is_err() { return; },
+                }
+            }
             let id = call.call_id;
             let execute = async {
                 if !call.arguments.is_object() {

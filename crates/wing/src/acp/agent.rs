@@ -738,6 +738,8 @@ async fn run_turn(
                 reply
                     .cast()
                     .respond(v2::PromptResponse::new(message_uuid))?;
+                // The echo and ACK now precede both queued Ask events and independently scheduled MCP calls.
+                turn.acknowledged();
             }
             continue;
         }

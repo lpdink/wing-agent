@@ -168,6 +168,7 @@ async def test_acp_t3_round_trip(probe: Probe, version: int) -> None:
 async def prompt_card(
     client: Acp, sid: str, version: int, method: str
 ) -> dict[str, Any]:
+    prior_echoes = len(client.events(sid, "user_message"))
     await client.send(
         "session/prompt", 3, sessionId=sid, prompt=[{"type": "text", "text": "run"}]
     )
@@ -177,10 +178,14 @@ async def prompt_card(
         if frame.get("method") == "session/update":
             continue
         if "method" not in frame:
+            assert not ack, frame
             assert version == 2 and frame["id"] == 3 and frame["result"]["messageId"]
+            (echo,) = client.events(sid, "user_message")[prior_echoes:]
+            assert echo["messageId"] == frame["result"]["messageId"]
+            assert echo["content"] == [{"type": "text", "text": "run"}]
             ack = True
             continue
-        assert ack == (version == 2)
+        assert ack == (version == 2), (method, frame.get("method"), sid)
         assert frame["method"] == method, frame
         assert frame["params"]["sessionId"] == sid
         return frame

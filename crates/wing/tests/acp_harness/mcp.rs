@@ -548,3 +548,139 @@ async fn mcp_disconnect_timeout_is_visible_on_close_and_entry_is_released() {
     assert_eq!(gateway.count("/api/session/unsubscribe"), 1);
     agent.shutdown().await;
 }
+
+fn private_call(sid: &str, prompt: &Value, id: &str) -> Value {
+    json!({"type":"tool_call_request", "session_id":sid, "request_id":prompt["request_id"],
+        "call_id":id, "name":prompt["scoped_tools"][0]["name"], "arguments":{"key":id}})
+}
+
+async fn wait_ack(agent: &mut RawAgent, sid: &str, id: u64, prompt: &Value) {
+    let message = format!("msg-{}", prompt["request_id"].as_str().unwrap());
+    let mut echoed = false;
+    loop {
+        let frame = agent.next_frame().await;
+        if frame["id"] == id {
+            assert!(echoed, "ACK missing its user echo: {frame}");
+            assert_eq!(frame["result"]["messageId"], message);
+            break;
+        }
+        assert_eq!(
+            frame["method"], "session/update",
+            "interaction before ACK: {frame}"
+        );
+        let update = &frame["params"]["update"];
+        if frame["params"]["sessionId"] == sid && update["sessionUpdate"] == "user_message" {
+            assert!(!echoed);
+            assert_eq!(update["messageId"], message);
+            assert_eq!(update["content"][0]["text"], prompt["content"]);
+            echoed = true;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_early_rpc_waits_for_its_own_ack_without_blocking_other_sessions() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let (mut agent, sid) = mcp_proxy(&home).await;
+    agent.send(json!({"jsonrpc":"2.0","method":"session/new","id":7,"params":{"cwd":home.path(),"mcpServers":[]}})).await;
+    let other = agent.response(7).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let send = |n, s: &str| json!({"jsonrpc":"2.0","method":"session/prompt","id":n,"params":{"sessionId":s,"prompt":[{"type":"text","text":s}]}});
+    agent.send(send(3, &sid)).await;
+    let first = gateway
+        .wait_ws_inbound("first prompt", |f| f["content"] == sid)
+        .await;
+    // Force the private RPC ahead of its ACK by withholding the commit until the other session is idle.
+    gateway.push(private_call(&sid, &first, "withdrawn"));
+    gateway.push(json!({"type":"tool_call_cancel","call_id":"withdrawn"}));
+    gateway.push(private_call(&sid, &first, "pending"));
+    gateway.push(private_call(&sid, &first, "pending"));
+    agent.send(send(4, &other)).await;
+    let second = gateway
+        .wait_ws_inbound("second prompt", |f| f["content"] == other)
+        .await;
+    let event = commit_prompt(&gateway, &other, &second);
+    gateway.push(event(turn_result()));
+    gateway.push(event(done()));
+    wait_ack(&mut agent, &other, 4, &second).await;
+    assert_eq!(agent.next_update().await["state"], "idle");
+    let event = commit_prompt(&gateway, &sid, &first);
+    wait_ack(&mut agent, &sid, 3, &first).await;
+    let card = agent.next_frame().await;
+    assert_eq!(card["method"], "session/request_permission");
+    assert_eq!(card["params"]["sessionId"], sid);
+    assert_eq!(
+        card["params"]["subject"]["toolCall"]["rawInput"]["arguments"]["key"],
+        "pending"
+    );
+    agent.send(json!({"jsonrpc":"2.0","id":card["id"],"result":{"outcome":{"outcome":"selected","optionId":"reject"}}})).await;
+    let reply = gateway
+        .wait_ws_inbound("denied", |f| f["call_id"] == "pending")
+        .await;
+    assert_eq!(reply["is_error"], true);
+    gateway.push(event(turn_result()));
+    gateway.push(event(done()));
+    assert_eq!(agent.next_update().await["state"], "idle");
+    assert_eq!(gateway.ws_inbound().len(), 3);
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_cancel_before_commit_still_acks_and_cannot_release_an_approval() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let (mut agent, sid) = mcp_proxy(&home).await;
+    let prompt = |id, text: &str| {
+        json!({"jsonrpc":"2.0","method":"session/prompt","id":id,
+        "params":{"sessionId":sid,"prompt":[{"type":"text","text":text}]}})
+    };
+    agent.send(prompt(3, "cancel")).await;
+    let first = gateway
+        .wait_ws_inbound("submitted", |f| f["content"] == "cancel")
+        .await;
+    gateway.push(private_call(&sid, &first, "cancelled"));
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}))
+        .await;
+    // The next inbound request is a dispatch barrier for the cancel notification.
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/list","id":8,"params":{}}))
+        .await;
+    assert!(agent.response(8).await["result"]["sessions"].is_array());
+    let (reached, release) = gateway.hold_next("/api/session/interrupt");
+    let event = commit_prompt(&gateway, &sid, &first);
+    wait_ack(&mut agent, &sid, 3, &first).await;
+    reached.await.unwrap();
+    release
+        .send(Some((503, json!({"detail":"unavailable"}))))
+        .unwrap();
+    let idle = agent.next_update().await;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["stopReason"], "error");
+    gateway.push(event(done()));
+    agent.send(prompt(4, "failed")).await;
+    let second = gateway
+        .wait_ws_inbound("failed submission", |f| f["content"] == "failed")
+        .await;
+    gateway.push(private_call(&sid, &second, "doomed"));
+    gateway.push(request_event(
+        &sid,
+        second["request_id"].as_str().unwrap(),
+        json!({"type":"error","message":"not committed"}),
+    ));
+    assert!(agent.response(4).await.get("error").is_some());
+    agent.send(prompt(5, "next")).await;
+    let last = gateway
+        .wait_ws_inbound("next prompt", |f| f["content"] == "next")
+        .await;
+    let event = commit_prompt(&gateway, &sid, &last);
+    wait_ack(&mut agent, &sid, 5, &last).await;
+    gateway.push(event(turn_result()));
+    gateway.push(event(done()));
+    assert_eq!(agent.next_update().await["state"], "idle");
+    assert_eq!(gateway.ws_inbound().len(), 3);
+    agent.shutdown().await;
+}

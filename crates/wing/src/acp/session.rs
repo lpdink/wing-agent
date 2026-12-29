@@ -986,6 +986,7 @@ impl SessionHub {
             return Err(HubError::Disconnected);
         }
         let request_id = crate::protocol::generate_request_id();
+        let awaiting_ack = echo.is_some();
         let Some(rx) = entry.arm_prompt(request_id.clone(), echo) else {
             // `close` 已决定回收（与 arm 同锁看到的决定）：消息不投递。
             return Err(HubError::UnknownSession(session_id.to_string()));
@@ -999,6 +1000,7 @@ impl SessionHub {
             rx,
             cancelled,
             origin: request_id,
+            awaiting_ack,
             interrupt_sent: false,
             deferred: VecDeque::new(),
             _gate: gate,
@@ -1812,6 +1814,7 @@ pub struct Turn {
     /// 本轮的「已请求取消」信号（见 [`SessionEntry::cancel`]）。
     cancelled: watch::Receiver<bool>,
     origin: String,
+    awaiting_ack: bool,
     interrupt_sent: bool,
     deferred: VecDeque<WingEvent>,
     /// 持有到轮次结束：同会话第二个 prompt 在 `begin_turn` 里排队等它。
@@ -1889,6 +1892,14 @@ impl Turn {
         Ok(true)
     }
 
+    pub(super) fn acknowledged(&mut self) {
+        self.awaiting_ack = false;
+        let state = self.entry.inner.lock().expect("entry mutex poisoned");
+        if let Some(lease) = state.prompt.as_ref().and_then(|p| p.lease.as_ref()) {
+            lease.acknowledged();
+        }
+    }
+
     pub(super) fn pending_command(&self, id: &str) -> Option<String> {
         let state = self.entry.inner.lock().expect("entry mutex poisoned");
         state.prompt.as_ref()?.commands.get(id)?.clone()
@@ -1931,7 +1942,8 @@ impl Turn {
                 tokio::select! {
                     biased;
                     event = self.rx.recv() => event.ok_or(HubError::Disconnected)?,
-                    _ = async { let _ = self.cancelled.wait_for(|cancelled| *cancelled).await; }, if !self.interrupt_sent => {
+                    // Dispatch can wake cancellation just before queuing the commit. ACK before interrupt can fail.
+                    _ = async { let _ = self.cancelled.wait_for(|cancelled| *cancelled).await; }, if !self.interrupt_sent && !self.awaiting_ack => {
                         self.interrupt_sent = true;
                         if self.entry.has_turn_in_flight() {
                             hub.http.interrupt_session(&self.session_id).await.map_err(|err| {
@@ -2131,6 +2143,36 @@ mod tests {
             "message_uuid": "msg", "origin_request_ids": [request],
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn v2_commit_must_reach_the_responder_before_an_interrupt_can_fail() {
+        let (hub, mut outbound) = hub_with_dead_http().await;
+        let entry = hub.register("s1");
+        let mut turn = hub.begin_prompt("s1", Some(Vec::new())).await.unwrap();
+        assert!(turn.submit(&hub, "local".into()).await.unwrap());
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
+        hub.request_cancel("s1");
+        // Drive the same wakeup as dispatch, pausing before it enqueues the committed event.
+        entry.cancel.send_replace(true);
+        {
+            let next = turn.next_event(&hub);
+            tokio::pin!(next);
+            assert!(futures_util::poll!(&mut next).is_pending());
+            assert!(entry.deliver(control("user_message_committed", &request_id)));
+            assert!(matches!(
+                next.await,
+                Ok(WingEvent::UserMessageCommitted { .. })
+            ));
+        }
+        turn.acknowledged();
+        assert!(
+            turn.next_event(&hub)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("interrupt failed")
+        );
     }
 
     #[tokio::test]

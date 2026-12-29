@@ -193,14 +193,14 @@ async fn v2_approval_is_bound_to_the_command_and_never_grants_session_permission
     ] {
         let inbound = agent.prompt(&gw, &sid, choice).await;
         let local = commit_prompt(&gw, &sid, &inbound);
+        let command = "touch requested";
+        gw.push(local(tool_call(choice, "Bash", json!({"command":command}))));
+        gw.push(local(command_confirmation(choice, command)));
         let ack = agent.response(3).await;
         assert_eq!(
             ack["result"]["messageId"],
             format!("msg-{}", inbound["request_id"].as_str().unwrap())
         );
-        let command = "touch requested";
-        gw.push(local(tool_call(choice, "Bash", json!({"command":command}))));
-        gw.push(local(command_confirmation(choice, command)));
         let mut needs_action = false;
         let request = loop {
             let frame = agent.next_frame().await;
