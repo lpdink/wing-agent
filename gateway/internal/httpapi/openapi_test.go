@@ -459,6 +459,9 @@ func (a *apiTest) exerciseSessions() {
 		t.Fatal("media did not round trip")
 	}
 	a.call("POST", "/api/session/files?session_id="+id+"&name=hello.txt", rawMedia, []byte("hello"), "FileUploadResponse")
+	a.exchange("POST", "/api/session/send", "SendMessageRequest", object{
+		"session_id": id, "content": "socket only", "request_id": "seed", "scoped_tools": []object{},
+	}, "ErrorResponse", http.StatusBadRequest)
 	post("send", "SendMessageRequest", object{
 		"session_id": id, "request_id": "seed", "content": "remember", "media": []object{media},
 		"origin_session_id": "parent", "tool_call_id": nil,

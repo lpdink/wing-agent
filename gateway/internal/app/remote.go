@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
+	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
@@ -62,6 +63,25 @@ func (r *remoteTools) Resolve(client *httpapi.Client, result httpapi.ToolCallRes
 	if !r.remote.Resolve(r.hosts[client], result.CallID, reply) {
 		r.log.Debug("ignored remote tool result", "client_id", client.ID(), "call_id", result.CallID)
 	}
+}
+
+func (r *remoteTools) scope(message httpapi.Message, input *session.Input) error {
+	client := message.Client
+	if client == nil || !client.ReceivesEvents() {
+		return fmt.Errorf("scoped_tools requires a user WebSocket")
+	}
+	r.mu.Lock()
+	host := r.hosts[client]
+	r.mu.Unlock()
+	specs := make([]tools.Declaration, len(message.ScopedTools))
+	for i, spec := range message.ScopedTools {
+		specs[i] = tools.Declaration{Name: spec.Name, Description: spec.Description, Parameters: spec.InputSchema}
+	}
+	bindings, err := r.remote.ScopedTools(host, message.RequestID, specs, client.CancelToolCall)
+	if err != nil {
+		return err
+	}
+	return input.SetScopedTools(client.Context(), message.SessionID, bindings)
 }
 
 type remoteSender struct{ client *httpapi.Client }

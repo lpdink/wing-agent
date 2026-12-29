@@ -1445,15 +1445,66 @@ pub struct RegisterToolsResponse {
 // 远程工具 WS 帧
 // ============================================================
 
-/// Gateway → tool host 的工具调用请求帧。
+/// Decode original JSON before buffering a tool list or arguments as a `Value`.
+/// Once a decoder rounds a number, reserializing that value cannot recover it.
+pub fn parse_tool_json(raw: &str) -> serde_json::Result<serde_json::Value> {
+    use serde::de::Error as _;
+    crate::settings::parse_checked_json(raw, |token| {
+        // serde_json's fast path can miss the nearest float. Use the standard
+        // parser only when its serialized decimal equals the original value.
+        let number = serde_json::Number::from_f64(token.parse().ok()?)?;
+        crate::settings::same_decimal(token, &number.to_string())
+            .then_some(serde_json::Value::Number(number))
+    }).map_err(|_| {
+        serde_json::Error::custom(
+            "lossless tool JSON decoding failed. Check JSON syntax, numeric precision and reserved keys",
+        )
+    })
+}
+
+fn deserialize_tool_object<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<serde_json::Value, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(decoder)?;
+    let value = parse_tool_json(raw.get()).map_err(serde::de::Error::custom)?;
+    if !value.is_object() {
+        return Err(serde::de::Error::custom("expected a tool JSON object"));
+    }
+    Ok(value)
+}
+
+/// One WebSocket prompt's model-visible tool. The schema is passed to the provider intact.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedToolSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(deserialize_with = "deserialize_tool_object")]
+    pub input_schema: serde_json::Value,
+}
+
+/// Decode the original WebSocket text to check tool arguments before rounding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsToolCallRequest {
     #[serde(rename = "type")]
     pub frame_type: String,
     pub call_id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_tool_object")]
     pub arguments: serde_json::Value,
+    /// Scoped calls carry both IDs. Match them to a live prompt on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Stop the task for this scoped RPC if it is still running.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsToolCallCancel {
+    #[serde(rename = "type")]
+    pub frame_type: String,
+    pub call_id: String,
 }
 
 /// An image supplied by a tool host. `data` is standard padded base64 without a URL prefix.

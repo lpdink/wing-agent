@@ -81,6 +81,9 @@ func (t *Turn) Steer(ctx context.Context) (bool, error) {
 		if err := t.context.Err(); err != nil {
 			return nil, err
 		}
+		if t.scopedTools() != nil || (len(st.inbox.queued) > 0 && st.inbox.queued[0].scope != nil) {
+			return nil, nil
+		}
 		return st.inbox.beginBatch(), nil
 	})
 	if err != nil || len(batch) == 0 {
@@ -155,6 +158,12 @@ func (t *Turn) append(
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// A queued prompt can lose its host or tool permissions before this append.
+		if scope := t.scopedTools(); input && scope != nil {
+			if err := scope.admit(st.managed, t.inputs[0]); err != nil {
+				return err
+			}
 		}
 		if input && st.managed != nil && st.managed.metadata.Workspace != nil {
 			messages[0].Workspace = nonempty(st.managed.binding.workspace)

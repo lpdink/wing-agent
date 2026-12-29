@@ -218,6 +218,25 @@ func recordedModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelR
 	return settings.ModelRef{}, false
 }
 
+// Scoped tools have no registry namespace and never enter the session binding.
+func projectToolDeclarations(snapshot tools.Snapshot, namespaces map[string]string) ([]conversation.ToolDeclaration, error) {
+	ordered := snapshot.Declarations()
+	declarations := make([]conversation.ToolDeclaration, 0, len(ordered))
+	for _, declaration := range ordered {
+		schema, err := json.Marshal(struct {
+			Type     string            `json:"type"`
+			Function tools.Declaration `json:"function"`
+		}{"function", declaration})
+		if err != nil {
+			return nil, err
+		}
+		declarations = append(declarations, conversation.ToolDeclaration{
+			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
+		})
+	}
+	return declarations, nil
+}
+
 func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLogger *slog.Logger) error {
 	requested := b.template.Tools
 	if refs != nil {
@@ -250,18 +269,9 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 		entry := tool.Entry()
 		namespaces[entry.LLMName] = entry.Namespace
 	}
-	declarations := make([]conversation.ToolDeclaration, 0, len(bindings))
-	for _, declaration := range snapshot.Declarations() {
-		schema, err := json.Marshal(struct {
-			Type     string            `json:"type"`
-			Function tools.Declaration `json:"function"`
-		}{"function", declaration})
-		if err != nil {
-			return err
-		}
-		declarations = append(declarations, conversation.ToolDeclaration{
-			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
-		})
+	declarations, err := projectToolDeclarations(snapshot, namespaces)
+	if err != nil {
+		return err
 	}
 	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
 	return nil
@@ -320,7 +330,13 @@ func (t *Turn) Execution(ctx context.Context) (Execution, error) {
 		if st.managed.binding.pendingPublication != nil {
 			return Execution{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 		}
-		return st.managed.binding.execution(st.managed), nil
+		execution := st.managed.binding.execution(st.managed)
+		if scope := t.scopedTools(); scope != nil {
+			if err := scope.apply(st.managed, &execution); err != nil {
+				return Execution{}, err
+			}
+		}
+		return execution, nil
 	})
 }
 

@@ -3,6 +3,7 @@ package tools
 import "encoding/json"
 
 type builtinState struct {
+	names    []string
 	fileSlot chan struct{}
 }
 
@@ -213,6 +214,7 @@ Returns:
 		if err != nil {
 			return err
 		}
+		state.names = append(state.names, binding.entry.Name)
 		bindings = append(bindings, binding)
 	}
 	registry.mu.Lock()

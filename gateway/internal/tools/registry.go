@@ -162,6 +162,7 @@ func newBinding(namespace string, spec Spec, handler Handler) (Binding, error) {
 
 // Snapshot preserves binding order and remains usable after catalog changes.
 type Snapshot struct {
+	scoped  bool
 	ordered []Binding
 	byName  map[string]Binding
 }
@@ -171,6 +172,9 @@ func Bind(bindings []Binding) (Snapshot, error) {
 	for _, binding := range bindings {
 		name := binding.entry.LLMName
 		if b, ok := s.byName[name]; ok {
+			if b.entry.Ref == "" || binding.entry.Ref == "" {
+				return Snapshot{}, fmt.Errorf("duplicate tool name %q", name)
+			}
 			return Snapshot{}, fmt.Errorf("LLM name collision: '%s' is claimed by both %s and %s", name, b.entry.Ref, binding.entry.Ref)
 		}
 		s.byName[name] = binding

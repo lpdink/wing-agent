@@ -537,6 +537,7 @@ impl RequestSender {
             tool_call_id,
             media,
             origin_session_id,
+            scoped_tools: Vec::new(),
         };
         self.tx
             .send(OutboundRequest {

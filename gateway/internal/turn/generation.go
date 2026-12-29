@@ -179,7 +179,7 @@ func (r *Runner) stream(ctx context.Context, active *session.Turn, binding Bindi
 		if retry := frame.Retry; retry != nil {
 			r.observeRetry(ctx, &binding, "main", *retry)
 			if !retry.Exhausted {
-				emitErr = active.Emit(ctx, "notice", retryEvent("_generate", retry.Attempt, retry.MaxRetries, retry.Delay, retry.Err))
+				emitErr = active.Emit(ctx, "notice", retryEvent("_generate", retry.Attempt, retry.MaxRetries, retry.Delay, binding.transportDiagnostic(retry.Err)))
 				if emitErr != nil {
 					cancel()
 				}

@@ -17,6 +17,7 @@ var (
 // Input is accepted by a session, independently of the client's connection.
 // A nonempty ToolCallID addresses a pending question instead of the turn queue.
 type Input struct {
+	scope           *promptTools
 	RequestID       string
 	Content         string
 	Media           []conversation.MediaRef
@@ -68,7 +69,19 @@ func (q *inbox) enqueue(in Input) error {
 }
 
 func (q *inbox) beginBatch() []Input {
-	q.preparing, q.queued = q.queued, nil
+	// A scoped prompt is a FIFO boundary in both directions, even on the same socket.
+	end := len(q.queued)
+	for i, in := range q.queued {
+		if in.scope != nil {
+			// Take the ordinary prefix, or the first scoped prompt alone when it leads.
+			end = max(i, 1)
+			break
+		}
+	}
+	q.preparing, q.queued = q.queued[:end:end], q.queued[end:]
+	if len(q.queued) == 0 {
+		q.queued = nil
+	}
 	return slices.Clone(q.preparing)
 }
 
@@ -97,6 +110,8 @@ func (q *inbox) release(inputs []Input) []string {
 			ids = append(ids, in.RequestID)
 		}
 	}
+	// A queued suffix may still share this array after a prompt boundary.
+	clear(inputs)
 	return ids
 }
 

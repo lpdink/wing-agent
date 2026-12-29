@@ -643,3 +643,73 @@ fn both_gateways_drive_tui_replay_and_stdio_rendering() {
         }
     }
 }
+
+#[test]
+fn scoped_tool_rpc_preserves_the_prompt_route() {
+    use wing::protocol::ClientRequest;
+    use wing_api_client::models::{WsToolCallCancel, WsToolCallRequest};
+
+    let mut frames = include_str!("fixtures/wire_scoped_tools.jsonl").lines();
+    let prompt = frames.next().unwrap();
+    let call = frames.next().unwrap();
+    let cancel = frames.next().unwrap();
+    assert!(frames.next().is_none());
+    let message: ClientRequest = serde_json::from_str(prompt).unwrap();
+    let request: WsToolCallRequest = serde_json::from_str(call).unwrap();
+    let stop: WsToolCallCancel = serde_json::from_str(cancel).unwrap();
+    assert_eq!(
+        wire(&message),
+        serde_json::from_str::<serde_json::Value>(prompt).unwrap()
+    );
+    assert_eq!(
+        wire(&request),
+        serde_json::from_str::<serde_json::Value>(call).unwrap()
+    );
+    assert_eq!(
+        wire(&stop),
+        serde_json::from_str::<serde_json::Value>(cancel).unwrap()
+    );
+    assert_eq!(message.scoped_tools[0].name, request.name);
+    assert_eq!(request.session_id.as_ref(), Some(&message.session_id));
+    assert_eq!(request.request_id.as_ref(), Some(&message.request_id));
+    assert_eq!(request.frame_type, "tool_call_request");
+    assert_eq!(request.call_id, stop.call_id);
+    assert_eq!(stop.frame_type, "tool_call_cancel");
+}
+
+#[test]
+fn scoped_tool_numbers_are_never_silently_rounded() {
+    use wing::protocol::ClientRequest;
+    use wing_api_client::models::WsToolCallRequest;
+
+    let mut frames = include_str!("fixtures/wire_scoped_numbers.jsonl").lines();
+    for number in ["18446744073709551617", "0.123456789012345678901"] {
+        let prompt = frames.next().unwrap();
+        let call = frames.next().unwrap();
+        assert!(prompt.contains(number) && call.contains(number));
+        let errors = [
+            serde_json::from_str::<ClientRequest>(prompt).unwrap_err(),
+            serde_json::from_str::<WsToolCallRequest>(call).unwrap_err(),
+        ];
+        for err in errors {
+            assert!(err.to_string().contains("lossless"), "{err}");
+        }
+    }
+    // The shortest decimal for this f64 is identical to the Go token.
+    let prompt: ClientRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let call: WsToolCallRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let limit = &prompt.scoped_tools[0].input_schema["properties"]["limit"]["const"];
+    assert_eq!(limit.to_string(), "90.33333333333333");
+    assert_eq!(call.arguments["bounds"][0].to_string(), "90.33333333333333");
+    assert!(frames.next().is_none());
+}
+
+#[test]
+fn scoped_tool_list_checks_the_original_mcp_json() {
+    use wing_api_client::models::parse_tool_json;
+    let raw = r#"{"tools":[{"name":"test","inputSchema":{"const":9007199254740993}}]}"#;
+    assert_eq!(parse_tool_json(raw).unwrap().to_string(), raw);
+    let bad = raw.replace("9007199254740993", "0.123456789012345678901");
+    let err = parse_tool_json(&bad).unwrap_err().to_string();
+    assert!(err.contains("numeric precision") && !err.contains("inputSchema"));
+}

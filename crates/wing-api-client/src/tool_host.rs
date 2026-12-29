@@ -362,16 +362,28 @@ impl ToolHost {
         &self.client_id
     }
 
-    /// 进入调用服务循环。WS 断连时返回。
-    ///
-    /// 每收到一个 `tool_call_request` 帧，spawn 一个 task 执行 handler 并回传结果。
-    /// 未知工具名以 is_error 回传。per-frame 解析错误不终止循环。
+    /// Dispatch calls until disconnect. Cancelled handlers are dropped, so they
+    /// should release resources even when their future is not polled to completion.
     pub async fn run(mut self) -> Result<(), ApiClientError> {
         let sink = self.ws_sink.clone();
         let handlers = Arc::new(self.handlers);
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = tokio::task::JoinSet::<String>::new();
+        let mut pending = HashMap::<String, (tokio::task::AbortHandle, bool)>::new();
 
-        while let Some(msg_result) = self.ws_stream.next().await {
+        let outcome = loop {
+            let msg_result = tokio::select! {
+                Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                    match done {
+                        Ok(id) => { pending.remove(&id); }
+                        Err(err) => pending.retain(|_, (task, _)| task.id() != err.id()),
+                    }
+                    continue;
+                }
+                frame = self.ws_stream.next() => match frame {
+                    Some(frame) => frame,
+                    None => break Ok(()),
+                },
+            };
             match msg_result {
                 Ok(Message::Text(text)) => {
                     if tracing::enabled!(tracing::Level::WARN)
@@ -382,24 +394,44 @@ impl ToolHost {
                         continue;
                     }
                     // 轻量过滤：先检查 type 字段，避免对事件帧做完整反序列化
-                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    // 取消帧只含通用 RPC 头。即使参数失真，仍可按原 call_id 回复。
+                    let Ok(header) = serde_json::from_str::<crate::models::WsToolCallCancel>(&text)
+                    else {
                         continue;
                     };
-                    if val.get("type").and_then(|t| t.as_str()) != Some("tool_call_request") {
+                    let call_id = header.call_id;
+                    if header.frame_type == "tool_call_cancel" {
+                        if let Some((task, _)) = pending.get(&call_id) {
+                            task.abort();
+                        }
                         continue;
                     }
-                    let Ok(request) = serde_json::from_value::<WsToolCallRequest>(val) else {
-                        tracing::warn!("malformed tool_call_request frame");
+                    if header.frame_type != "tool_call_request"
+                        || call_id.is_empty()
+                        || pending.contains_key(&call_id)
+                    {
+                        continue;
+                    }
+                    let Ok(request) = serde_json::from_str::<WsToolCallRequest>(&text) else {
+                        let failure = WsToolCallResult::error(
+                            &call_id,
+                            "Cannot decode tool arguments losslessly. Check object and number precision.".into(),
+                        );
+                        let frame = Message::Text(serde_json::to_string(&failure)?.into());
+                        if let Err(err) = sink.lock().await.send(frame).await {
+                            break Err(ApiClientError::Connection(format!(
+                                "WS write error: {err}"
+                            )));
+                        }
                         continue;
                     };
-
-                    let call_id = request.call_id.clone();
-                    let tool_name = request.name.clone();
-                    let arguments = request.arguments.clone();
+                    let scoped = request.session_id.is_some() || request.request_id.is_some();
+                    let tool_name = request.name;
+                    let arguments = request.arguments;
                     let sink = sink.clone();
                     let handlers = handlers.clone();
 
-                    tasks.spawn(async move {
+                    let task = tasks.spawn(async move {
                         let result = if let Some(handler) = handlers.get(&tool_name) {
                             let args = match arguments {
                                 Value::Object(map) => map.into_iter().collect(),
@@ -414,42 +446,216 @@ impl ToolHost {
                             Ok(j) => j,
                             Err(e) => {
                                 tracing::error!("failed to serialize tool result: {e}");
-                                return;
+                                return call_id;
                             }
                         };
                         let mut sink_guard = sink.lock().await;
                         if let Err(e) = sink_guard.send(Message::Text(json.into())).await {
                             tracing::error!("failed to send tool result: {e}");
                         }
+                        call_id
                     });
+                    pending.insert(request.call_id, (task, scoped));
                 }
                 Ok(Message::Close(frame)) => {
                     tracing::info!("gateway sent close frame: {frame:?}");
-                    break;
+                    break Ok(());
                 }
                 Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
                     // tungstenite 内部处理
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    // 等待在途 tasks 完成后返回错误
-                    while tasks.join_next().await.is_some() {}
-                    return Err(ApiClientError::Connection(format!("WS read error: {e}")));
-                }
+                Err(e) => break Err(ApiClientError::Connection(format!("WS read error: {e}"))),
+            }
+        };
+
+        // Only registered handlers may drain after losing the prompt owner.
+        for (task, scoped) in pending.into_values() {
+            if scoped {
+                task.abort();
             }
         }
-
-        // 等待在途 handler tasks 完成（优雅排水）
         while tasks.join_next().await.is_some() {}
-
         tracing::info!(client_id = %self.client_id, "tool host disconnected");
-        Ok(())
+        outcome
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{Duration, timeout};
+    use tokio_tungstenite::{WebSocketStream, accept_async, connect_async};
+
+    async fn loopback(builder: ToolHostBuilder) -> (ToolHost, WebSocketStream<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, gateway) = tokio::join!(connect_async(format!("ws://{address}")), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            accept_async(socket).await.unwrap()
+        });
+        let (sink, ws_stream) = client.unwrap().0.split();
+        let host = ToolHost {
+            client_id: builder.client_id,
+            ws_sink: Arc::new(Mutex::new(sink)),
+            ws_stream,
+            handlers: builder
+                .tools
+                .into_iter()
+                .map(|(spec, f)| (spec.name, f))
+                .collect(),
+        };
+        (host, gateway)
+    }
+
+    async fn receive(ws: &mut WebSocketStream<TcpStream>) -> Value {
+        let reply = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .expect("missing tool result")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&reply.into_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_reports_lossy_frames_then_serves_the_next_call() {
+        let (host, mut ws) = loopback(
+            ToolHost::builder("ordinary", "").tool(ToolSpec::new("enqueue", "enqueue"), |args| {
+                Box::pin(async move { Ok(args["bounds"][0].to_string()) })
+            }),
+        )
+        .await;
+        let running = tokio::spawn(host.run());
+        for frame in [
+            "{",
+            r#"{"type":"notice","message":"ready"}"#,
+            r#"{"type":"tool_call_request"}"#,
+        ] {
+            ws.send(Message::Text(frame.into())).await.unwrap();
+        }
+        let calls = include_str!("../../wing/tests/fixtures/wire_scoped_numbers.jsonl")
+            .lines()
+            .skip(1)
+            .step_by(2);
+        for (index, frame) in calls.enumerate() {
+            ws.send(Message::Text(frame.into())).await.unwrap();
+            let reply = receive(&mut ws).await;
+            assert_eq!(reply["type"], "tool_call_result");
+            assert_eq!(reply["call_id"], "c0de0000000000000000000000000011");
+            if index < 2 {
+                assert_eq!(reply["is_error"], true);
+                assert!(reply["result"].as_str().unwrap().contains("lossless"));
+                assert!(!reply.to_string().contains("bounds"));
+            } else {
+                assert_eq!(reply["is_error"], false);
+                assert_eq!(reply["result"], "90.33333333333333");
+            }
+        }
+        ws.send(Message::Text(
+            r#"{"type":"tool_call_request","name":"unknown","call_id":"ordinary"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let reply = receive(&mut ws).await;
+        assert_eq!(reply["call_id"], "ordinary");
+        assert_eq!(reply["is_error"], true);
+        assert_eq!(reply["result"], "unknown tool: unknown");
+        ws.close(None).await.unwrap();
+        running.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_checks_registered_arguments_before_dispatch() {
+        let (host, mut ws) = loopback(
+            ToolHost::builder("ordinary", "").tool(ToolSpec::new("echo", "echo"), |args| {
+                Box::pin(async move { Ok(args["x"].to_string()) })
+            }),
+        )
+        .await;
+        let running = tokio::spawn(host.run());
+        for frame in [
+            r#"{"type":"notice","call_id":"other"}"#,
+            r#"{"type":"tool_call_request","call_id":"","name":"echo"}"#,
+            r#"{"type":"tool_call_request","call_id":"bad","name":"echo","arguments":[]}"#,
+        ] {
+            ws.send(Message::Text(frame.into())).await.unwrap();
+        }
+        let reply = receive(&mut ws).await;
+        assert_eq!(reply["call_id"], "bad");
+        assert_eq!(reply["is_error"], true);
+        for (id, number, valid) in [
+            ("big", "18446744073709551617", false),
+            ("small", "1e-500", false),
+            ("overflow", "1e500", false),
+            ("max", "18446744073709551615", true),
+            ("exact", "90.33333333333333", true),
+        ] {
+            let frame = format!(
+                r#"{{"type":"tool_call_request","name":"echo","call_id":"{id}","arguments":{{"x":{number}}}}}"#
+            );
+            ws.send(Message::Text(frame.into())).await.unwrap();
+            let reply = receive(&mut ws).await;
+            assert_eq!(reply["call_id"], id);
+            assert_eq!(reply["is_error"], !valid);
+            if valid {
+                assert_eq!(reply["result"], number);
+            } else {
+                assert!(reply["result"].as_str().unwrap().contains("lossless"));
+            }
+        }
+        ws.close(None).await.unwrap();
+        running.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_cancels_only_the_target_and_releases_scoped_calls_on_close() {
+        use tokio::sync::{mpsc, oneshot};
+        let (tx, mut started) = mpsc::unbounded_channel();
+        let (host, mut ws) = loopback(ToolHost::builder("owner", "").tool(
+            ToolSpec::new("hold", "hold"),
+            move |_| {
+                let (release, wait) = oneshot::channel::<()>();
+                tx.send(release).unwrap();
+                Box::pin(async move {
+                    wait.await.unwrap();
+                    Ok("finished".to_owned())
+                })
+            },
+        ))
+        .await;
+        let running = tokio::spawn(host.run());
+        timeout(Duration::from_secs(5), async {
+            let mut calls = Vec::new();
+            for id in ["cancel", "keep", "disconnect"] {
+                let frame = serde_json::json!({
+                    "type": "tool_call_request", "name": "hold", "session_id": "s",
+                    "request_id": "r", "call_id": id, "arguments": {},
+                });
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+                calls.push(started.recv().await.unwrap());
+            }
+            for id in ["missing", "cancel", "cancel"] {
+                let frame = serde_json::json!({"type":"tool_call_cancel","call_id":id});
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            calls[0].closed().await;
+            calls.remove(1).send(()).unwrap();
+            let reply = receive(&mut ws).await;
+            assert_eq!(reply["call_id"], "keep");
+            assert_eq!(reply["result"], "finished");
+            ws.close(None).await.unwrap();
+            running.await.unwrap().unwrap();
+            assert!(calls[1].is_closed());
+        })
+        .await
+        .expect("cancel or disconnect left a handler running");
+    }
 
     #[test]
     fn tool_spec_builder_serialization() {

@@ -132,6 +132,13 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 		if len(calls) != 0 {
 			current, resolveErr := r.deps.Resolve(ctx, active)
 			if resolveErr != nil && ctx.Err() == nil {
+				if binding.Tools.HasScopedTools() {
+					// Settle streamed cards without committing an unexecuted assistant batch.
+					out := tools.Result{Output: tools.Output{Content: "Tool not executed: " + resolveErr.Error()}}
+					for _, call := range calls {
+						emitToolResult(context.WithoutCancel(ctx), active, binding.Model, call, out, false)
+					}
+				}
 				return resolveErr
 			}
 			// Model and cwd are the facts captured when this assistant call began.
@@ -221,7 +228,7 @@ func (binding Binding) call(id string, messages []conversation.Message, stream b
 	return provider.Call{
 		Model: binding.Model, Messages: messages, Tools: declarations, SessionID: id, Stream: stream,
 		Thinking: binding.Thinking, ReasoningEffort: binding.Effort, Media: binding.Media,
-		MediaPolicy: binding.MediaPolicy, Vision: binding.Invocation.Vision, ProbeCache: true, CacheParts: cacheParts,
+		MediaPolicy: binding.MediaPolicy, Vision: binding.Invocation.Vision, ProbeCache: !binding.Tools.HasScopedTools(), CacheParts: cacheParts,
 	}
 }
 

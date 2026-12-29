@@ -18,6 +18,40 @@ make install PREFIX="$HOME/.local"
 - `make gateway` 直接前台运行本树的 Go 程序。`make run` 在未设置 `WING_GATEWAY_CMD` 时把它设为本树网关路径。CLI 先探活，健康服务会被复用，包括安装前启动的旧版本。仅换二进制、环境变量或数据目录都不能隔离一个仍在监听的端点。
 - 本机验证优先使用下文的 Probe。手动演练请用临时 `HOME`、`WING_HOME`、独立会话根、回环端口和假 Provider，清除继承的 `WING_SESSION_ID`、`WING_WORKSPACE`、`WING_MODEL_NAME` 和凭据，关闭 Fleet。确认配置里的地址确实隔离后再启动客户端。可用独立网络命名空间避免误连。
 
+## WebSocket 单轮工具
+
+客户端可以为一条用户消息提供临时工具。用显式且唯一的 `client_id` 连接 `/ws`，例如 `/ws?client_id=editor-1`。开启鉴权后需要 `admin` 权限。拿到 `connected` 后，用同一条连接发用户帧并服务工具请求。要观察轮次结束、错误和中断，先通过 `/api/session/subscribe` 订阅该会话。
+
+```json
+{
+  "session_id": "20260102-030405-a1b2c3d4",
+  "request_id": "prompt-1",
+  "content": "查询队列",
+  "scoped_tools": [{
+    "name": "queue_status",
+    "description": "查询队列状态",
+    "input_schema": {"type": "object", "properties": {"limit": {"type": "integer"}}}
+  }]
+}
+```
+
+- 使用完整会话 ID 和显式 `request_id`。带此字段的帧不能代发或回复反馈。HTTP `/api/session/send` 即使提供 `X-Client-Id` 也会拒绝该字段。自动分配 ID 的连接和 `tool_runtime` 不能注入工具。
+- 非空清单要求模板已启用全部标准内置工具，单独选配的记忆工具不计入。创建、恢复或更新时显式覆盖会话 `tools` 的会话禁用临时工具，空表同样受保护。分叉子会话保存自己的显式清单。运行中收紧授权会阻止后续派发，已派发的批次按原快照结算。
+- `name` 是模型和宿主共用的名字，须匹配 `^[A-Za-z0-9_-]{1,64}$`。同轮内重名、覆盖内置工具或冲突于会话已绑定的模型名都会整批拒绝。`description` 可省略。`input_schema` 必填，根必须声明 `"type":"object"`，嵌套字段原样交给 Provider。网关仅要求调用参数是 JSON 对象，宿主负责参数验证和实际执行授权。单帧上限 16 MiB。
+- 每次都发送当次完整清单。省略 `scoped_tools` 或发送空数组表示普通消息。非空清单独立成轮，与前后消息都不会合批或合入正在进行的工具轮。未刷新完的旧调用使用各自的清单。临时声明不会注册到全局目录、写入会话设置或随历史恢复。该轮跳过本地前缀缓存账本记录。**实际调用名、参数和结果仍按普通会话事件与历史可见**，不要传入凭据或宿主启动环境。
+
+排队期间断线或工具权限被撤销时，网关在首次写历史前丢弃失效输入，发送 `user_messages_dropped` 和轮次错误。此前已提交的消息保留。模型生成调用后、派发前若授权已失效，网关为已展示的调用返回失败回执。私有轮的上游重试和终态错误保留传输阶段、错误类别、适用的 HTTP 状态和处置提示，省略可能回显声明的响应正文。
+
+Rust 客户端从原始 JSON 文本解码工具声明和调用。处理 MCP 清单时，在首次将每页结果转为 `Value` 前调用 `wing_api_client::models::parse_tool_json`。常驻和临时调用都从原始帧反序列化为 `WsToolCallRequest`。清单中的数值无法无损往返时应报告错误并放弃该清单。调用参数无法无损解码时，宿主立即在原连接按 `call_id` 返回 `is_error: true` 的 `tool_call_result`，跳过执行并继续处理下一帧。先解成普通 `Value` 再检查无法恢复已舍入的数值。
+
+网关只向原连接发送调用。临时调用带有两个归属字段，普通注册工具的调用没有这两个字段。宿主须按当前连接、`session_id`、`request_id` 和 `name` 查找该轮授权。仅凭工具名匹配可能把普通注册调用交给私有处理器。每次调用的 `call_id` 独立于模型的 `tool_call_id`。
+
+```json
+{"type":"tool_call_request","session_id":"20260102-030405-a1b2c3d4","request_id":"prompt-1","call_id":"rpc-1","name":"queue_status","arguments":{"limit":5}}
+```
+
+宿主在原连接按既有格式回复，例如 `{"type":"tool_call_result","call_id":"rpc-1","result":"队列为空","is_error":false}`。中断或 `gateway.remote_tool_timeout` 到期时，网关会在原连接排队发送 `{"type":"tool_call_cancel","call_id":"rpc-1"}`。宿主按 `call_id` 停止任务，忽略未知或已结束的 ID。迟到、重复或其他连接的回包无效。断线时宿主应清理全部在途任务，重用同一客户端 ID 也不能恢复旧工具或接手旧调用。
+
 ## 用 wing 管理网关
 
 `wing` 读取 `$WING_HOME/core/config.yaml` 的 `gateway.host` 和 `gateway.port`，用 `-H`、`-p` 启动网关。`WING_HOME` 默认 `~/.wing`。文件缺失或解析失败时 CLI 回落到 `127.0.0.1:32523`。`wing start` 和 `wing restart` 的 `--host`、`--port` 只影响本次命令，后续 `status`、`stop` 和自启仍读文件。`status` 和 `stop` 不自启。

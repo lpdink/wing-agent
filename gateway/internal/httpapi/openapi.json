@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Wing Gateway API",
-    "description": "Wing Agent Gateway API.\n\n## 协议\n\nGateway 同时提供两种协议：\n\n- **HTTP**（RPC 风格）：session 管理、订阅管理、消息发送\n- **WebSocket** (`/ws`)：实时事件流（ReAct 事件、状态变更事件）\n\n## 订阅模型\n\n1. 客户端建立 WS 连接，获取 `client_id`\n2. 通过 HTTP `POST /api/session/create` 创建 session\n3. 通过 HTTP `POST /api/session/subscribe`（携带 `X-Client-Id` header）订阅 session 事件：请求体的 `replay` 决定要不要订阅那一刻的会话快照，`kinds` 是这之后实时事件的 type 白名单（缺省 = 全部，`[]` = 一条都不收）\n4. 一个 WS 连接可以订阅多个 session\n",
+    "description": "Wing Agent Gateway API.\n\n## 协议\n\nGateway 同时提供两种协议：\n\n- **HTTP**（RPC 风格）：session 管理、订阅管理、消息发送\n- **WebSocket** (`/ws`)：实时事件流（ReAct 事件、状态变更事件）\n\n## 订阅模型\n\n1. 客户端建立 WS 连接，获取 `client_id`\n2. 通过 HTTP `POST /api/session/create` 创建 session\n3. 通过 HTTP `POST /api/session/subscribe`（携带 `X-Client-Id` header）订阅 session 事件：请求体的 `replay` 决定要不要订阅那一刻的会话快照，`kinds` 是这之后实时事件的 type 白名单（缺省 = 全部，`[]` = 一条都不收）\n4. 一个 WS 连接可以订阅多个 session\n\n## 单轮工具\n\n仅显式声明 `client_id` 且有用户消息权限的 `/ws` 连接可在直接用户帧携带 `scoped_tools`。指定完整 `session_id` 和 `request_id`，清单元素含模型名 `name`、可选 `description` 和 `type` 为 `object` 的 `input_schema`。仅本次输入可用，私有 `tool_call_request` 携带该会话和请求 ID。原连接按 `call_id` 回 `tool_call_result` 或接收 `tool_call_cancel`。\n",
     "version": "0.1.0"
   },
   "servers": [
@@ -332,7 +332,7 @@
             }
           },
           "400": {
-            "description": "请求标识无效或找不到指定的待回复工具调用",
+            "description": "请求标识无效、找不到指定的待回复工具调用或携带了仅限 WebSocket 的 scoped_tools",
             "content": {
               "application/json": {
                 "schema": {
@@ -5967,8 +5967,9 @@
           "session_id",
           "content"
         ],
+        "not": {"required": ["scoped_tools"]},
         "title": "SendMessageRequest",
-        "description": "向 session 发送消息的请求体。"
+        "description": "HTTP 消息不接受 scoped_tools，即使提供了 X-Client-Id 也会返回 400。"
       },
       "SendMessageResponse": {
         "properties": {
