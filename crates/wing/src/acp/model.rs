@@ -105,10 +105,7 @@ pub fn build_options(catalog: &ModelsResponse, current: &SessionModel) -> Vec<Se
                 continue;
             };
             if seen.iter().any(|value| value == id) {
-                tracing::debug!(
-                    value = id,
-                    "acp: duplicate model id in the catalog; skipped"
-                );
+                tracing::debug!("acp: duplicate model id in the catalog; skipped");
                 continue;
             }
             seen.push(id.to_string());
@@ -168,10 +165,9 @@ fn append_current(
             )),
         },
         // provider 缺席：值本身仍可发（就是 currentValue），但没有诚实的组放它。
-        None => tracing::debug!(
-            model = %current.model,
-            "acp: current model has no provider; not appended to the option values",
-        ),
+        None => {
+            tracing::debug!("acp: current model has no provider; not appended to the option values",)
+        }
     }
 }
 
@@ -267,7 +263,7 @@ pub async fn set_config_option(
     match fetch_state(hub, &session_id).await {
         Ok(current) => (model, effort) = current,
         Err(err) => {
-            tracing::warn!(session_id, error = %err, "acp: could not re-read the updated session")
+            tracing::warn!(error = %err, "acp: could not re-read the updated session")
         }
     }
     Ok(session_options(&catalog, &model, &effort))
@@ -298,8 +294,11 @@ fn check_request<'a>(
 /// `GET /api/models` → 目录。
 async fn fetch_catalog(hub: &SessionHub) -> Result<ModelsResponse, Error> {
     hub.http.get_models().await.map_err(|err| {
-        tracing::warn!(error = %err, "acp: /api/models failed");
-        failure("Could not fetch the gateway model catalog.")
+        config_error(
+            "/api/models",
+            &err,
+            failure("Could not fetch the gateway model catalog."),
+        )
     })
 }
 
@@ -321,29 +320,40 @@ async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<(SessionModel
     ))
 }
 
-/// 读会话状态失败 → JSON-RPC error（未知会话 = invalid params；其余 = internal error）。
-///
-/// 归档命中（404 + `session_archived`）**不是**未知会话：它是可行动的结论，
-/// 提示恢复而不是让调用方以为这个 id 从未存在。
+fn config_error(operation: &'static str, err: &ApiClientError, mut public: Error) -> Error {
+    let cause = super::wire::gateway_diagnostic(operation, err);
+    public.message = format!("{} ({cause})", public.message);
+    public
+}
+
 fn state_error(err: ApiClientError) -> Error {
-    if err.is_session_archived() {
-        return invalid("Session is archived. Restore it before changing configuration.");
-    }
-    if err.is_not_found() {
-        return invalid("unknown session. Open it first.");
-    }
-    failure("Could not read the session configuration from the gateway.")
+    let public = if err.is_session_archived() {
+        invalid("Session is archived. Restore it before changing configuration.")
+    } else if err.is_not_found() {
+        invalid("unknown session. Open it first.")
+    } else {
+        failure("Could not read the session configuration from the gateway.")
+    };
+    config_error("/api/session/info", &err, public)
 }
 
 fn update_error(err: ApiClientError) -> Error {
-    match err {
+    let public = match &err {
+        ApiClientError::Api {
+            status: 400,
+            detail,
+            ..
+        } if detail.starts_with("unknown model id ") => {
+            invalid("Unknown model ID. Choose a model from configOptions.")
+        }
         ApiClientError::Api {
             status: 400..=499, ..
         } => invalid(
             "Wing rejected the session setting. Check the model ID or effort against configOptions.",
         ),
         _ => failure("Could not update the session configuration. Check the gateway."),
-    }
+    };
+    config_error("/api/session/update", &err, public)
 }
 
 // ============================================================
@@ -835,5 +845,49 @@ mod tests {
             update_error(ApiClientError::Connection("reset".into())).code,
             ErrorCode::InternalError
         );
+    }
+
+    #[test]
+    fn config_failures_identify_operation_and_status_without_echoing_payloads() {
+        use std::io::Read as _;
+        let (mut log, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let api = |status| ApiClientError::Api {
+                status,
+                detail: "unknown model id 'private-marker'; available ids: hidden-catalog".into(),
+                body: None,
+            };
+            for (err, hint) in [
+                (state_error(api(503)), "503"),
+                (state_error(api(404)), "unknown session"),
+                (update_error(api(400)), "model ID"),
+                (update_error(api(502)), "502"),
+                (
+                    state_error(ApiClientError::Connection("private-marker".into())),
+                    "connection",
+                ),
+            ] {
+                assert!(err.message.contains(hint), "{err}");
+                let debug = format!("{err:?}");
+                assert!(!debug.contains("private-marker") && !debug.contains("hidden-catalog"));
+            }
+        });
+        let mut logged = String::new();
+        log.read_to_string(&mut logged).unwrap();
+        for expected in [
+            "session/info",
+            "session/update",
+            "503",
+            "400",
+            "502",
+            "connection",
+        ] {
+            assert!(logged.contains(expected), "{logged}");
+        }
+        assert!(!logged.contains("private-marker") && !logged.contains("hidden-catalog"));
     }
 }

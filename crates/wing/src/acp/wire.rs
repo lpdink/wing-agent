@@ -43,6 +43,25 @@ pub(super) fn failure(reason: &'static str) -> Error {
     Error::new(-32603, reason).data(reason)
 }
 
+/// Gateway bodies, transport URLs and error sources may contain private configuration.
+pub(super) fn gateway_diagnostic(
+    operation: &'static str,
+    err: &wing_api_client::ApiClientError,
+) -> String {
+    use wing_api_client::ApiClientError::*;
+    let cause = match err {
+        Api { status, .. } => format!("HTTP {status}"),
+        UnexpectedStatus { status, .. } => format!("unexpected HTTP {status}"),
+        Transport(err) if err.is_timeout() => "gateway timeout".into(),
+        Transport(_) | Connection(_) => "gateway connection failed".into(),
+        Deserialize(_) => "invalid gateway response".into(),
+        TooLarge { .. } => "gateway response too large".into(),
+        InvalidApiKey(_) => "invalid gateway authorization header".into(),
+    };
+    tracing::warn!(operation, %cause, "acp: gateway request failed");
+    cause
+}
+
 fn turn_failure(reason: &str) -> Error {
     let reason = reason.trim();
     let sensitive = [
@@ -87,6 +106,14 @@ fn turn_failure(reason: &str) -> Error {
         || !safe(reason)
         || reason.contains(['/', '=', ':', '{', '}', '\n', '\r'])
     {
+        let category = if reason.is_empty() {
+            "empty"
+        } else if !safe(reason) {
+            "sensitive"
+        } else {
+            "unstructured"
+        };
+        tracing::warn!(category, "acp: turn failed with a non-public reason");
         return failure("Wing could not complete this turn. Check the gateway and model provider.");
     } else {
         reason.chars().take(512).collect()
@@ -108,7 +135,7 @@ pub(super) fn convert<T: DeserializeOwned>(value: impl Serialize) -> Result<T, E
 }
 
 pub(super) fn initialize(params: Value) -> Result<(bool, v1::InitializeRequest), Error> {
-    // T3 sends both generations. Legacy v1 clients may offer a higher number without v2 info.
+    // T3 sends both generations. A v1 client can offer a higher protocolVersion without v2 info. Reply v1.
     if params["protocolVersion"].as_u64().is_some_and(|v| v >= 2) && params.get("info").is_some() {
         let request: v2::InitializeRequest = decode(params)?;
         let capabilities = v1::ClientCapabilities::new().elicitation(convert::<
@@ -517,5 +544,46 @@ impl Peer {
                 .send_notification(UntypedMessage::new("session/update", params)?);
         }
         self.send(id, idle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_errors_keep_provider_status_and_redact_private_reasons() {
+        use std::io::Read as _;
+        let (mut log, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let public = turn_failure(
+                "LLM API error 429 for url https://hidden?key=private-marker: rate-limited",
+            );
+            assert_eq!(
+                public.message,
+                "Model provider returned HTTP 429 (rate-limited)"
+            );
+            assert!(!public.to_string().contains("private-marker"));
+            for text in [
+                "LLM API error 403 for url https://private-marker: Authorization: Bearer private-marker",
+                "password=private-marker",
+                "\n",
+                "provider at /private-marker failed",
+            ] {
+                let err = turn_failure(text);
+                assert!(!format!("{err:?}").contains("private-marker"));
+            }
+            assert_eq!(turn_failure(&"x".repeat(600)).message.len(), 512);
+        });
+        let mut logged = String::new();
+        log.read_to_string(&mut logged).unwrap();
+        assert!(
+            logged.contains("turn failed") && !logged.contains("private-marker"),
+            "{logged}"
+        );
     }
 }

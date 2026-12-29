@@ -287,7 +287,8 @@ async fn handle(
             // A restored session or a different controller may have enabled YOLO. Keep history readable.
             let info = match hub.http.get_session_info(&id.0).await {
                 Ok(info) => info,
-                Err(_) => {
+                Err(err) => {
+                    wire::gateway_diagnostic("/api/session/info", &err);
                     return responder.respond_with_error(wire::failure(
                         "Could not read the session approval mode. Check Wing before retrying.",
                     ));
@@ -433,7 +434,6 @@ async fn model_options(
         }
         Err(err) => {
             tracing::warn!(
-                session_id,
                 error = %err,
                 "acp: model config options unavailable; not advertised"
             );
@@ -654,11 +654,7 @@ async fn session_facts(hub: &Arc<SessionHub>, session_id: &str) -> Vec<SessionUp
             info.context_window_tokens,
         ),
         Err(err) => {
-            tracing::warn!(
-                session_id,
-                error = %err,
-                "acp: /api/session/info failed; title/usage not sent",
-            );
+            wire::gateway_diagnostic("/api/session/info", &err);
             Vec::new()
         }
     }
