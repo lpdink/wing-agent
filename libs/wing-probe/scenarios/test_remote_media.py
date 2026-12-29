@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -250,12 +251,27 @@ async def test_interrupted_and_invalid_images_never_persist(probe: Probe) -> Non
         assert valid["data"] not in session.history.path.read_text()
 
 
-@pytest.mark.probe_env(models=[VISION])
-async def test_sdk_image_output_and_history_readback(probe: Probe) -> None:
-    from _sdk_helpers import client_for, host_running
+@pytest.mark.probe_env(
+    models=[VISION],
+    auth={
+        "enabled": True,
+        "keys": [
+            {"key": "probe-admin"},
+            {"key": "probe-camera", "role": "tool_runtime"},
+        ],
+    },
+    api_key="probe-admin",
+)
+async def test_sdk_image_output_and_history_readback(
+    probe: Probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from _sdk_helpers import host_running
     from wing_sdk import ToolHost, ToolImage, ToolOutput
+    from wing_sdk.http_client import GatewayClient
 
-    host = ToolHost("camera", probe.env.gateway_url)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    host = ToolHost("camera", probe.env.gateway_url, api_key="probe-camera")
     raw = png()
 
     @host.tool(name=TOOL)
@@ -265,7 +281,10 @@ async def test_sdk_image_output_and_history_readback(probe: Probe) -> None:
     probe.register(
         MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
     )
-    async with host_running(host), client_for(probe) as http:
+    async with (
+        host_running(host),
+        GatewayClient(probe.env.gateway_url, api_key="probe-admin") as http,
+    ):
         session = await probe.session(model=MODEL, tools=["camera.Capture"])
         assert (await session.chat("capture")).data["subtype"] == "success"
         response = await http.get_session(session.session_id)
@@ -274,3 +293,57 @@ async def test_sdk_image_output_and_history_readback(probe: Probe) -> None:
         (ref,) = tool["media"]
         assert ref["id"] == hashlib.sha256(raw).hexdigest()
         assert await http.read_media(session.session_id, ref["id"]) == raw
+        async with GatewayClient(
+            probe.env.gateway_url, api_key="probe-camera"
+        ) as runtime:
+            with pytest.raises(httpx.HTTPStatusError) as forbidden:
+                await runtime.read_media(session.session_id, ref["id"])
+            assert forbidden.value.response.status_code == 403
+
+
+@pytest.mark.probe_env(models=[VISION])
+@pytest.mark.parametrize("damage", ["corrupt", "unreadable", "symlink", "redirected"])
+async def test_remote_image_cannot_reuse_invalid_session_object(
+    probe: Probe, damage: str
+) -> None:
+    if damage == "unreadable" and os.geteuid() == 0:
+        pytest.skip("requires ordinary file permissions")
+    raw = png()
+    digest = hashlib.sha256(raw).hexdigest()
+    probe.register(
+        MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
+    )
+    async with connected_host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        call = await receive_call(ws)
+        obj = probe.env.session_dir(session.session_id) / "media" / digest
+        if damage == "redirected":
+            obj.parent.symlink_to(probe.workspace, target_is_directory=True)
+        else:
+            obj.parent.mkdir(exist_ok=True)
+        if damage == "symlink":
+            target = probe.workspace / "outside.png"
+            target.write_bytes(raw)
+            obj.symlink_to(target)
+        elif damage == "unreadable":
+            obj.write_bytes(raw)
+            obj.chmod(0)
+        elif damage == "corrupt":
+            obj.write_bytes(b"x" * len(raw))
+        try:
+            await ws.send(reply(call, result="capture", media=[image(raw)]))
+            await session.watch.expect("turn_result")
+            (event,) = session.watch.events("tool_call_result")
+            assert not event.data["tool_success"], damage
+            assert "failed to persist image" in event.data["tool_result"]
+            assert event.data["tool_media"] == []
+            assert digest not in session.history.path.read_text()
+            assert obj.is_symlink() is (damage == "symlink")
+        finally:
+            if damage == "unreadable":
+                obj.chmod(0o600)
+        if damage == "redirected":
+            assert not (probe.workspace / digest).exists()
+        else:
+            assert obj.read_bytes() == (b"x" * len(raw) if damage == "corrupt" else raw)
