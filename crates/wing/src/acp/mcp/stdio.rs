@@ -261,3 +261,40 @@ async fn observing_leader_exit_still_leaves_the_status_for_wait() {
     .unwrap();
     assert_eq!(child.wait().await.unwrap().code(), Some(23));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::mcp::{Activation, Connection, transport::Endpoint};
+
+    #[tokio::test]
+    async fn a_stalled_reaper_cannot_block_other_disconnects() {
+        let mut activation = Activation::default();
+        let mut stops = Vec::new();
+        for name in ["one", "two"] {
+            let (tx, _) = mpsc::channel(1);
+            let (stop, stopped) = watch::channel(());
+            stops.push(stopped);
+            activation.connections.push(Connection {
+                name: name.into(),
+                endpoint: Endpoint::Stdio(Process { tx, stop }),
+                changed: Arc::default(),
+            });
+        }
+        let slot = tokio::sync::Mutex::new(activation);
+        {
+            let close = Activation::close(&slot);
+            tokio::pin!(close);
+            assert!(futures_util::poll!(&mut close).is_pending());
+            assert!(stops.iter().all(|s| s.has_changed().unwrap()));
+        }
+        // Dropping the SDK driver mid-shutdown must leave the outer cleanup able to wait for both workers.
+        assert_eq!(slot.lock().await.connections.len(), 2);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(4), Activation::close(&slot))
+                .await
+                .unwrap();
+        assert_eq!(result, Err("MCP disconnect timed out"));
+        assert!(slot.lock().await.connections.is_empty());
+    }
+}

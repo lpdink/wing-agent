@@ -523,3 +523,28 @@ async fn mcp_failed_unsubscribe_keeps_the_existing_catalog_and_connection() {
     assert!(agent.response(7).await.get("result").is_some());
     agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_disconnect_timeout_is_visible_on_close_and_entry_is_released() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let (mut agent, sid) = mcp_proxy(&home).await;
+    let close = json!({"jsonrpc":"2.0","method":"session/close","id":8,"params":{"sessionId":sid}});
+    agent.send(close.clone()).await;
+    let disconnect = loop {
+        let frame = agent.next_frame().await;
+        if frame["method"] != "session/update" {
+            break frame;
+        }
+    };
+    assert_eq!(disconnect["method"], "mcp/disconnect");
+    let cancel = agent.next_frame().await;
+    assert_eq!(cancel["method"], "$/cancel_request");
+    assert_eq!(cancel["params"]["requestId"], disconnect["id"]);
+    let response = agent.response(8).await;
+    assert_eq!(response["error"]["message"], "MCP disconnect timed out");
+    agent.send(close).await;
+    assert!(agent.response(8).await.get("result").is_some());
+    assert_eq!(gateway.count("/api/session/unsubscribe"), 1);
+    agent.shutdown().await;
+}

@@ -1181,7 +1181,7 @@ impl SessionHub {
         // Keep the activation intact until we know the live subscription cannot be restored.
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
-                let _ = entry.mcp.lock().await.close().await;
+                let _ = mcp::Activation::close(&entry.mcp).await;
                 self.remove_entry(session_id);
                 return Err(HubError::Gateway(format!(
                     "unsubscribe failed: {err}; could not restore subscription: {restore}; reload session"
@@ -1190,7 +1190,7 @@ impl SessionHub {
             entry.inner.lock().expect("entry mutex poisoned").closing = false;
             return Err(gateway_error(err));
         }
-        let closed = entry.mcp.lock().await.close().await;
+        let closed = mcp::Activation::close(&entry.mcp).await;
         // 网关有其他订阅者时不能逐出，交给 reaper 即可。
         if let Err(err) = self.http.release_session(session_id).await {
             tracing::warn!(session_id, error = %err, "acp: release failed during close");
@@ -1213,7 +1213,7 @@ impl SessionHub {
             session.mark_closing();
         }
         futures_util::future::join_all(sessions.iter().map(|session| async {
-            let _ = session.mcp.lock().await.close().await;
+            let _ = mcp::Activation::close(&session.mcp).await;
         }))
         .await;
     }
@@ -1577,7 +1577,6 @@ impl Attached {
         peer: &Peer,
         servers: Vec<mcp::Server>,
     ) -> Result<(), Error> {
-        let mut activation = self.entry.mcp.lock().await;
         let cancel = Arc::clone(&self.entry);
         let closing = cancel.cancel_setup.notified();
         let result = if self.entry.is_closing() {
@@ -1587,16 +1586,16 @@ impl Attached {
                 biased;
                 () = closing => Err("Session closing"),
                 () = hub.stream_dead() => Err("MCP gateway disconnected"),
-                result = activation.replace(peer, &hub.bridge, servers) => result,
+                result = mcp::Activation::replace(&cancel.mcp, peer, &hub.bridge, servers) => result,
             }
         };
-        if result.is_err() {
-            let _ = activation.close().await;
-        }
-        drop(activation);
         if let Err(detail) = result {
+            let detail = mcp::Activation::close(&self.entry.mcp)
+                .await
+                .err()
+                .unwrap_or(detail);
             if self.created {
-                self.rollback(hub).await;
+                hub.rollback_subscription(&self.session_id).await;
             } else {
                 self.start_live(peer, || Ok(()))?;
             }
@@ -1642,7 +1641,7 @@ impl Attached {
     }
 
     pub async fn rollback(&self, hub: &SessionHub) {
-        let _ = self.entry.mcp.lock().await.close().await;
+        let _ = mcp::Activation::close(&self.entry.mcp).await;
         if self.created {
             hub.rollback_subscription(&self.session_id).await;
         }

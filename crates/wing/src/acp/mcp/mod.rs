@@ -16,7 +16,8 @@ pub(super) use policy::{Policy, Server};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::time::timeout;
+use tokio::sync::Mutex;
+use tokio::time::{Instant, timeout, timeout_at};
 use wing_api_client::models::{ScopedToolSpec, ToolImage, WsToolCallResult};
 
 use super::wire::Peer;
@@ -26,6 +27,7 @@ use transport::Endpoint;
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const TOO_LARGE: &str = "MCP tools and prompt exceed the 16 MiB WebSocket limit";
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -59,17 +61,20 @@ struct Tool {
 
 impl Activation {
     pub async fn replace(
-        &mut self,
+        slot: &Mutex<Self>,
         peer: &Peer,
         bridge: &Bridge,
         servers: Vec<Server>,
     ) -> Result<()> {
-        self.close().await?;
-        timeout(SETUP_TIMEOUT, self.open(peer, bridge, servers))
-            .await
-            .unwrap_or(Err("MCP initialization timed out"))?;
-        self.needs_reactivation = false;
-        Ok(())
+        timeout(SETUP_TIMEOUT, async {
+            Self::close(slot).await?;
+            let mut activation = slot.lock().await;
+            activation.open(peer, bridge, servers).await?;
+            activation.needs_reactivation = false;
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err("MCP initialization timed out"))
     }
 
     async fn open(&mut self, peer: &Peer, bridge: &Bridge, servers: Vec<Server>) -> Result<()> {
@@ -96,18 +101,18 @@ impl Activation {
         self.refresh().await
     }
 
-    pub async fn close(&mut self) -> Result<()> {
-        self.needs_reactivation = true;
-        self.snapshot = Arc::default();
-        self.refreshing = false;
-        let mut result = Ok(());
-        while let Some(connection) = self.connections.last() {
-            if connection.endpoint.close().await.is_err() {
-                result = Err("MCP disconnect failed");
-            }
-            self.connections.pop();
-        }
-        result
+    pub async fn close(slot: &Mutex<Self>) -> Result<()> {
+        let deadline = Instant::now() + DISCONNECT_TIMEOUT;
+        let timed_out = |_| "MCP disconnect timed out";
+        let mut activation = timeout_at(deadline, slot.lock()).await.map_err(timed_out)?;
+        activation.needs_reactivation = true;
+        activation.snapshot = Arc::default();
+        activation.refreshing = false;
+        // An interrupted shutdown must leave the workers reachable for the outer cleanup.
+        let stops = activation.connections.iter().map(|c| c.endpoint.close());
+        let results = timeout_at(deadline, futures_util::future::join_all(stops)).await;
+        activation.connections.clear();
+        results.map_err(timed_out)?.into_iter().collect()
     }
 
     async fn refresh(&mut self) -> Result<()> {

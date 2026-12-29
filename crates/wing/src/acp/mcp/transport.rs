@@ -1,9 +1,7 @@
 use std::sync::{Arc, atomic::AtomicBool};
-use std::time::Duration;
 
 use agent_client_protocol::UntypedMessage;
 use serde_json::{Value, json};
-use tokio::time::timeout;
 
 use super::input::INVALID_LIST;
 use super::stdio::Process;
@@ -79,12 +77,9 @@ impl Endpoint {
     pub async fn close(&self) -> Result<()> {
         match self {
             Self::Acp { peer, id } => {
-                timeout(
-                    Duration::from_secs(2),
-                    rpc(peer, "mcp/disconnect", json!({"connectionId":id})),
-                )
-                .await
-                .map_err(|_| "MCP disconnect timed out")??;
+                rpc(peer, "mcp/disconnect", json!({"connectionId":id}))
+                    .await
+                    .map_err(|_| "MCP disconnect failed")?;
             }
             Self::Stdio(child) => child.close().await,
         }
