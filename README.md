@@ -268,7 +268,7 @@ Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-p
 
 ## Editor integration (ACP)
 
-`wing acp` serves the Agent Client Protocol v1 on stdio, so editors and agent clients (Zed, omnigent, …) can drive wing directly.
+`wing acp` serves stable Agent Client Protocol v1 and draft v2 over stdio. In T3 Code, use the local command `wing` with `acp` as the first argument. See [T3 setup, supported options and limitations](docs/acp.md), including clients that supply MCP servers.
 
 ## Developing
 
