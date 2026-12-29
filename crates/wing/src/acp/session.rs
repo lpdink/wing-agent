@@ -1178,9 +1178,10 @@ impl SessionHub {
         if let Ok(active) = self.activation(session_id) {
             drop(active.token.lock().await);
         }
-        let closed = entry.mcp.lock().await.close().await;
+        // Keep the activation intact until we know the live subscription cannot be restored.
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
+                let _ = entry.mcp.lock().await.close().await;
                 self.remove_entry(session_id);
                 return Err(HubError::Gateway(format!(
                     "unsubscribe failed: {err}; could not restore subscription: {restore}; reload session"
@@ -1189,6 +1190,7 @@ impl SessionHub {
             entry.inner.lock().expect("entry mutex poisoned").closing = false;
             return Err(gateway_error(err));
         }
+        let closed = entry.mcp.lock().await.close().await;
         // 网关有其他订阅者时不能逐出，交给 reaper 即可。
         if let Err(err) = self.http.release_session(session_id).await {
             tracing::warn!(session_id, error = %err, "acp: release failed during close");

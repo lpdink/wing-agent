@@ -473,3 +473,53 @@ async fn mcp_rejects_untrusted_manifests_before_connecting() {
         check(&file, "Expected unique MCP").await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_failed_unsubscribe_keeps_the_existing_catalog_and_connection() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let (mut agent, sid) = mcp_proxy(&home).await;
+    let (reached, fail) = gateway.hold_next("/api/session/unsubscribe");
+    fail.send(Some((503, json!({"detail":"unavailable"}))))
+        .unwrap();
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/close","id":5,"params":{"sessionId":sid}}))
+        .await;
+    let response = agent.response(5).await;
+    assert_eq!(response["error"]["code"], -32603, "{response}");
+    reached.await.unwrap();
+    assert_eq!(gateway.count("/api/session/subscribe"), 2);
+    agent.send(json!({"jsonrpc":"2.0","method":"session/prompt","id":6,"params":{"sessionId":sid,"prompt":[{"type":"text","text":"recover"}]}})).await;
+    let prompt = gateway
+        .wait_ws_inbound("restored prompt", |f| f["content"] == "recover")
+        .await;
+    assert_eq!(prompt["scoped_tools"].as_array().unwrap().len(), 1);
+    let event = commit_prompt(&gateway, &sid, &prompt);
+    agent.until_response(6).await;
+    gateway.push(json!({"type":"tool_call_request","call_id":"recovered","name":prompt["scoped_tools"][0]["name"],"session_id":sid,"request_id":prompt["request_id"],"arguments":{}}));
+    let permission = agent.next_frame().await;
+    assert_eq!(permission["method"], "session/request_permission");
+    agent.send(json!({"jsonrpc":"2.0","id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})).await;
+    let request = agent.next_frame().await;
+    assert_eq!(request["params"]["connectionId"], "route");
+    assert_eq!(request["params"]["method"], "tools/call");
+    agent.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[{"type":"text","text":"ok"}]}})).await;
+    let reply = gateway
+        .wait_ws_inbound("restored RPC", |f| f["call_id"] == "recovered")
+        .await;
+    assert_eq!(reply["result"], "ok");
+    gateway.push(event(turn_result()));
+    gateway.push(event(done()));
+    while agent.next_update().await["state"] != "idle" {}
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/close","id":7,"params":{"sessionId":sid}}))
+        .await;
+    let disconnect = agent.next_frame().await;
+    assert_eq!(disconnect["method"], "mcp/disconnect");
+    assert_eq!(gateway.count("/api/session/unsubscribe"), 2);
+    agent
+        .send(json!({"jsonrpc":"2.0","id":disconnect["id"],"result":{}}))
+        .await;
+    assert!(agent.response(7).await.get("result").is_some());
+    agent.shutdown().await;
+}

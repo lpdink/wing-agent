@@ -1338,3 +1338,28 @@ async def test_acp_mcp_permission_preserves_backticks(probe: Probe) -> None:
             client, tool, result={"content": [{"type": "text", "text": "ok"}]}
         )
         assert (await client.idle(sid))["stopReason"] == "end_turn"
+
+
+async def test_acp_mcp_failed_resume_requires_reactivation(probe: Probe) -> None:
+    await _configure(probe)
+    probe.register(probe.env.model, Turn.of(text="recovered"))
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "old")
+        await client.send(
+            "session/resume", 5, sessionId=sid, cwd=client.cwd, mcpServers=[SERVER]
+        )
+        await disconnect(client, "old")
+        connect_request = await expect(client, "mcp/connect")
+        await answer_card(
+            client, connect_request, error={"code": -32603, "message": "private-marker"}
+        )
+        error = (await client.reply(5))["error"]
+        assert "MCP" in error["message"] and "private-marker" not in str(error)
+        await client.send("session/prompt", 6, sessionId=sid, prompt=PROMPT)
+        assert "Reactivate" in (await client.reply(6))["error"]["message"]
+        assert not probe.requests_for(probe.env.model)
+        assert await activate(client, "new", sessionId=sid) == sid
+        client.updates.clear()
+        await client.request(7, "session/prompt", sessionId=sid, prompt=PROMPT)
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        assert alias("t3-code", NAME) in probe.context(probe.env.model).tool_names

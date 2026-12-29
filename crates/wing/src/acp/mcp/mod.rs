@@ -34,6 +34,7 @@ pub(super) struct Activation {
     connections: Vec<Connection>,
     snapshot: Arc<Snapshot>,
     refreshing: bool,
+    needs_reactivation: bool,
 }
 
 struct Connection {
@@ -66,7 +67,9 @@ impl Activation {
         self.close().await?;
         timeout(SETUP_TIMEOUT, self.open(peer, bridge, servers))
             .await
-            .unwrap_or(Err("MCP initialization timed out"))
+            .unwrap_or(Err("MCP initialization timed out"))?;
+        self.needs_reactivation = false;
+        Ok(())
     }
 
     async fn open(&mut self, peer: &Peer, bridge: &Bridge, servers: Vec<Server>) -> Result<()> {
@@ -94,6 +97,7 @@ impl Activation {
     }
 
     pub async fn close(&mut self) -> Result<()> {
+        self.needs_reactivation = true;
         self.snapshot = Arc::default();
         self.refreshing = false;
         let mut result = Ok(());
@@ -136,6 +140,9 @@ impl Activation {
         bridge: &Bridge,
         request: &mut ClientRequest,
     ) -> Result<Option<Lease>> {
+        if self.needs_reactivation {
+            return Err("MCP activation failed. Reactivate the session before prompting.");
+        }
         if self
             .connections
             .iter()
