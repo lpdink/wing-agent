@@ -2,7 +2,9 @@ package metrics
 
 import (
 	"encoding/binary"
+	"os"
 	"runtime"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -10,6 +12,24 @@ import (
 func peakRSSBytes(usage unix.Rusage) float64 { return float64(usage.Maxrss) }
 func openFDs() (int, bool)                   { return countEntries("/dev/fd", 1) }
 func diskBlockSize(fs unix.Statfs_t) float64 { return float64(fs.Bsize) }
+
+func currentRSSBytes() (uint64, bool) {
+	// XNU bsd/sys/proc_info.h: proc_taskinfo has six uint64s followed by twelve int32s.
+	// The second field, pti_resident_size, is already in bytes on both Darwin architectures.
+	const procInfoCallPIDInfo, procPIDTaskInfo = 2, 4
+	var task struct {
+		_            uint64
+		residentSize uint64
+		_            [4]uint64
+		_            [12]int32
+	}
+	n, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(os.Getpid()), procPIDTaskInfo,
+		0, uintptr(unsafe.Pointer(&task)), unsafe.Sizeof(task))
+	if errno != 0 || n != unsafe.Sizeof(task) {
+		return 0, false
+	}
+	return task.residentSize, true
+}
 
 func threadCount() (int, bool) {
 	threads, _ := runtime.ThreadCreateProfile(nil)

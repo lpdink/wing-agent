@@ -134,6 +134,7 @@ uv run --project libs/wing-probe --locked python scripts/perf/ab.py \
 
 性能用 head 的驱动交错测量 `rust`、`tui` 和 `gateway`，看 `ab.json`、`comment.md` 和 `raw/` 的逐轮数据。没有 Go 的基线只比较可比的 Rust 项，其余只报 head。可单选 `--suites gateway` 对照另一个有 Go 的提交，记录 SHA、场景和工具链。`--calibrate` 用同版本估算噪声。完成后检查 `git worktree list`，仅清理本次创建的临时树。`make check-python` 包含 `scripts/perf` 自测。[记忆基准](../docs/memory.md#本地性能复测)单独运行。
 
+- **运行时监控**见[网关进程与 Go 运行时指标](metrics.md)，涵盖 `/metrics` 访问条件、当前与峰值 RSS、GC 暂停、调度等待、PromQL 示例和旧面板迁移。
 - **Go 基准**用 `make bench-go`，需要 `sha256sum` 或 `shasum`。`GO_TEST_PACKAGES`、`GO_BENCH`、`GO_BENCH_COUNT` 默认分别为 `./...`、`.`、`5`。正则用单引号，如 `GO_BENCH='^BenchmarkExample$/^Small$'`，换成实际名称。无样本会失败。两侧在同机同参数下分别设置 `GO_OUT`，保存 `bench-go.txt` 和 `bench-go-meta.txt`。PR 改 Go 生产文件时 CI 另跑一次 `-bench . -benchmem -benchtime=1x -count=1` 冒烟，允许零样本，执行出错则失败，归档 `go-benchmark-<SHA>` 并保留 30 天。
 - **容量**用 `make capacity-selftest` 或 `make capacity CAPACITY_ARGS='--levels 1,10,50 --dwell 5 --subscribers per-shard --json'`。两者自动构建本树 `target/go/wing-gateway`，不要覆盖 `GO_OUT`。单机串行测 `pure_stream`、`tool_cycle`、`idle`、`hydration`、`mixed`，用 `--scenario` 选择。`--backend memory|file` 仅指定会话存储，历史加载需文件存储。注意 fd 软限（`CAPACITY_NOFILE` 默认 8192）、CPU、RSS、投递延迟与低置信提示。
 - **演示**用 `make demo` 在 `target/demo/` 本地生成。录制需 tmux，渲染用 agg（可设 `DEMO_AGG`，缺少本地工具时可能联网下载），静态图需 sips 或 ImageMagick。`make demo DEMO_ARGS=--no-render` 只录 cast。仅获发布授权后才用 `make demo DEMO_ARGS=--release`，它通过 `gh` 上传并覆盖 `readme-assets` 同名资产。
