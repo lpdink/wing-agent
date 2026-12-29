@@ -37,6 +37,7 @@ pub mod ask;
 pub mod model;
 pub mod session;
 pub mod translate;
+mod wire;
 
 use std::ops::ControlFlow;
 use std::process::ExitCode;

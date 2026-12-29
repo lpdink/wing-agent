@@ -1,0 +1,315 @@
+//! ACP generations share method names. Decode only after connection negotiation.
+
+use std::path::PathBuf;
+
+use agent_client_protocol::schema::{ProtocolVersion, v1, v2};
+use agent_client_protocol::{Client, ConnectionTo, Error, UntypedMessage};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::translate;
+
+#[derive(Clone)]
+pub(super) struct Peer {
+    pub cx: ConnectionTo<Client>,
+    pub v2: bool,
+}
+
+pub(super) enum Request {
+    New(PathBuf),
+    Restore {
+        id: v1::SessionId,
+        cwd: PathBuf,
+        replay: bool,
+        load: bool,
+    },
+    List(v1::ListSessionsRequest),
+    Config(v1::SetSessionConfigOptionRequest),
+    Close(v1::SessionId),
+    Prompt {
+        id: v1::SessionId,
+        text: String,
+        echo: Option<Vec<v2::ContentBlock>>,
+    },
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
+    serde_json::from_value(value)
+        .map_err(|_| Error::invalid_params().data("invalid ACP request parameters"))
+}
+
+pub(super) fn encode(value: impl Serialize) -> Result<Value, Error> {
+    serde_json::to_value(value).map_err(Error::into_internal_error)
+}
+
+/// For fields with identical wire representations in both schemas.
+pub(super) fn convert<T: DeserializeOwned>(value: impl Serialize) -> Result<T, Error> {
+    serde_json::from_value(encode(value)?).map_err(Error::into_internal_error)
+}
+
+pub(super) fn initialize(params: Value) -> Result<(bool, v1::InitializeRequest), Error> {
+    // T3 sends both generations. Legacy v1 clients may offer a higher number without v2 info.
+    if params["protocolVersion"].as_u64().is_some_and(|v| v >= 2) && params.get("info").is_some() {
+        let request: v2::InitializeRequest = decode(params)?;
+        let capabilities = v1::ClientCapabilities::new().elicitation(convert::<
+            Option<v1::ElicitationCapabilities>,
+        >(
+            request.capabilities.elicitation,
+        )?);
+        Ok((
+            true,
+            v1::InitializeRequest::new(ProtocolVersion::V2)
+                .client_info(convert::<v1::Implementation>(request.info)?)
+                .client_capabilities(capabilities),
+        ))
+    } else {
+        Ok((false, decode(params)?))
+    }
+}
+
+fn fields(params: &Value, allowed: &[&str]) -> Result<(), Error> {
+    if let Some(key) = params
+        .as_object()
+        .into_iter()
+        .flat_map(|p| p.keys())
+        .find(|key| key.as_str() != "_meta" && !allowed.contains(&key.as_str()))
+    {
+        return Err(Error::invalid_params().data(format!("unsupported ACP parameter: {key}")));
+    }
+    Ok(())
+}
+
+// Both schemas default some malformed options and skip unknown MCP transports.
+// Validate the raw arrays before serde can turn them into empty lists.
+fn activation(params: &Value, new: bool, replay: bool) -> Result<(), Error> {
+    for key in ["mcpServers", "additionalDirectories"] {
+        if let Some(value) = params.get(key)
+            && !value.as_array().is_some_and(Vec::is_empty)
+        {
+            return Err(Error::invalid_params().data(format!("{key} not supported by this agent")));
+        }
+    }
+    if new {
+        fields(params, &["cwd", "mcpServers", "additionalDirectories"])
+    } else if replay {
+        fields(
+            params,
+            &[
+                "sessionId",
+                "cwd",
+                "mcpServers",
+                "additionalDirectories",
+                "replayFrom",
+            ],
+        )
+    } else {
+        fields(
+            params,
+            &["sessionId", "cwd", "mcpServers", "additionalDirectories"],
+        )
+    }
+}
+
+impl Peer {
+    pub fn decode(&self, msg: UntypedMessage) -> Result<Request, Error> {
+        let (method, params) = msg.into_parts();
+        match method.as_str() {
+            "session/new" => {
+                activation(&params, true, false)?;
+                Ok(Request::New(if self.v2 {
+                    decode::<v2::NewSessionRequest>(params)?.cwd.0
+                } else {
+                    decode::<v1::NewSessionRequest>(params)?.cwd
+                }))
+            }
+            "session/load" if !self.v2 => {
+                activation(&params, false, false)?;
+                let r: v1::LoadSessionRequest = decode(params)?;
+                Ok(Request::Restore {
+                    id: r.session_id,
+                    cwd: r.cwd,
+                    replay: true,
+                    load: true,
+                })
+            }
+            "session/resume" => {
+                activation(&params, false, self.v2)?;
+                let (id, cwd, replay) = if self.v2 {
+                    let replay = !params["replayFrom"].is_null();
+                    let r: v2::ResumeSessionRequest = decode(params)?;
+                    if replay && !matches!(r.replay_from, Some(v2::ReplayFrom::Start(_))) {
+                        return Err(
+                            Error::invalid_params().data("only replayFrom.type=start is supported")
+                        );
+                    }
+                    (v1::SessionId::new(r.session_id.0), r.cwd.0, replay)
+                } else {
+                    let r: v1::ResumeSessionRequest = decode(params)?;
+                    (r.session_id, r.cwd, false)
+                };
+                Ok(Request::Restore {
+                    id,
+                    cwd,
+                    replay,
+                    load: false,
+                })
+            }
+            "session/list" => {
+                fields(&params, &["cwd", "cursor"])?;
+                if self.v2 {
+                    let r: v2::ListSessionsRequest = decode(params)?;
+                    Ok(Request::List(
+                        v1::ListSessionsRequest::new()
+                            .cwd(r.cwd.map(|p| p.0))
+                            .cursor(r.cursor.map(|c| c.0.to_string())),
+                    ))
+                } else {
+                    Ok(Request::List(decode(params)?))
+                }
+            }
+            "session/close" => {
+                fields(&params, &["sessionId"])?;
+                Ok(Request::Close(if self.v2 {
+                    v1::SessionId::new(decode::<v2::CloseSessionRequest>(params)?.session_id.0)
+                } else {
+                    decode::<v1::CloseSessionRequest>(params)?.session_id
+                }))
+            }
+            "session/set_config_option" => {
+                fields(&params, &["sessionId", "configId", "type", "value"])?;
+                if self.v2 {
+                    let r: v2::SetSessionConfigOptionRequest = decode(params)?;
+                    let v2::SessionConfigOptionValue::Id { value } = r.value else {
+                        return Err(Error::invalid_params().data("expected config type id"));
+                    };
+                    Ok(Request::Config(v1::SetSessionConfigOptionRequest::new(
+                        r.session_id.0,
+                        r.config_id.0,
+                        v1::SessionConfigValueId::new(value.0),
+                    )))
+                } else {
+                    Ok(Request::Config(decode(params)?))
+                }
+            }
+            "session/prompt" => {
+                fields(&params, &["sessionId", "prompt"])?;
+                let (r, echo) = if self.v2 {
+                    let r: v2::PromptRequest = decode(params)?;
+                    (
+                        v1::PromptRequest::new(r.session_id.0, convert(&r.prompt)?),
+                        Some(r.prompt),
+                    )
+                } else {
+                    (decode::<v1::PromptRequest>(params)?, None)
+                };
+                let text = translate::flatten_prompt(&r.prompt).ok_or_else(|| {
+                    Error::invalid_params()
+                        .data("expected a non-empty text prompt or resource link")
+                })?;
+                Ok(Request::Prompt {
+                    id: r.session_id,
+                    text,
+                    echo,
+                })
+            }
+            _ => Err(Error::method_not_found()),
+        }
+    }
+
+    pub fn cancel_id(&self, params: Value) -> Result<String, Error> {
+        fields(&params, &["sessionId"])?;
+        if self.v2 {
+            Ok(decode::<v2::CancelSessionNotification>(params)?
+                .session_id
+                .to_string())
+        } else {
+            Ok(decode::<v1::CancelNotification>(params)?
+                .session_id
+                .to_string())
+        }
+    }
+
+    pub fn send(&self, id: &str, update: v2::SessionUpdate) -> Result<(), Error> {
+        self.cx
+            .send_notification(v2::UpdateSessionNotification::new(id, update))
+    }
+
+    pub fn update(&self, id: &v1::SessionId, update: v1::SessionUpdate) -> Result<(), Error> {
+        if !self.v2 {
+            return self
+                .cx
+                .send_notification(v1::SessionNotification::new(id.clone(), update));
+        }
+        let update = match update {
+            v1::SessionUpdate::ToolCall(call) => v2::SessionUpdate::ToolCallUpdate(convert(call)?),
+            v1::SessionUpdate::ConfigOptionUpdate(options) => {
+                v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(configs(
+                    options.config_options,
+                )?))
+            }
+            other => convert(other)?,
+        };
+        self.send(&id.0, update)
+    }
+}
+
+pub(super) fn configs(
+    options: Vec<v1::SessionConfigOption>,
+) -> Result<Vec<v2::SessionConfigOption>, Error> {
+    options
+        .into_iter()
+        .map(|option| {
+            let mut value = encode(option)?;
+            value["configId"] = value["id"].take();
+            if let Some(entries) = value["options"].as_array_mut() {
+                for entry in entries {
+                    if let Some(group) = entry.get_mut("group") {
+                        let id = group.take();
+                        entry["groupId"] = id;
+                    }
+                }
+            }
+            serde_json::from_value(value).map_err(Error::into_internal_error)
+        })
+        .collect()
+}
+
+impl Peer {
+    pub fn accepted(&self, id: &str, uuid: &str, echo: Vec<v2::ContentBlock>) -> Result<(), Error> {
+        self.send(
+            id,
+            v2::SessionUpdate::UserMessage(v2::UserMessage::new(uuid).content(echo)),
+        )?;
+        self.send(
+            id,
+            v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(v2::RunningStateUpdate::new())),
+        )
+    }
+
+    pub fn finish(
+        &self,
+        id: &str,
+        outcome: Result<v1::PromptResponse, Error>,
+    ) -> Result<(), Error> {
+        let (reason, error) = match outcome {
+            Ok(response) => (convert(response.stop_reason)?, None),
+            Err(error) => (v2::StopReason::Other("error".into()), Some(error)),
+        };
+        let idle = v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+            v2::IdleStateUpdate::new().stop_reason(reason),
+        ));
+        if let Some(mut error) = error {
+            // T3's alpha schema adds idle.error to the SDK's idle state.
+            if let Some(Value::String(message)) = &error.data {
+                error.message = message.clone();
+            }
+            let mut params = encode(v2::UpdateSessionNotification::new(id, idle))?;
+            params["update"]["error"] = encode(error)?;
+            return self
+                .cx
+                .send_notification(UntypedMessage::new("session/update", params)?);
+        }
+        self.send(id, idle)
+    }
+}

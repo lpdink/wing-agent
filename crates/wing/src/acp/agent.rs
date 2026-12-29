@@ -1,25 +1,7 @@
 //! ACP handler 注册与轮次驱动（`wing acp` 的协议面）。
 //!
-//! 方法（其余一律不注册，SDK 自动回 `method not found`）：
-//!
-//! | 方法 | 形态 | 要点 |
-//! |------|------|------|
-//! | `initialize` | request | 固定回 v1 + `agentInfo`；能力广告见 [`agent_capabilities`] |
-//! | `session/new` | request | 用客户端 `cwd` 建 wing 会话（workspace），忽略 `mcpServers` / `additionalDirectories`；应答后补发 `available_commands_update` |
-//! | `session/prompt` | request | 拍平 prompt → WS 投递 → 事件流转 update → 终态收口 |
-//! | `session/cancel` | notification | → HTTP interrupt；在途轮次等 `interrupted` 事件回 `stopReason: "cancelled"` |
-//! | `session/list` | request | 首屏查询网关并筛选，续页读取同一快照（[`list_sessions`]） |
-//! | `session/load` | request | resume 校验 → 挂载（arm + subscribe）→ 回放 `sync_session` 快照 → 标题/用量/命令 → 响应（[`restore_session`]） |
-//! | `session/resume` | request | 同 load，不回放 |
-//! | `session/close` | request | 在途轮次按 cancel 处理 → 回收 hub 条目 → unsubscribe + release（幂等成功） |
-//! | `session/set_config_option` | request | 只认 `model`（值 = 纯 model_id）→ `POST /api/session/update {model_id}` → 回**全量** options（见 [`super::model`]） |
-//!
-//! `session/new` / `session/load` / `session/resume` 的响应都带 `configOptions`
-//! （id=`model`；构造与解析全在 [`super::model`]）；外部改模型（TUI / 其它前端）触发
-//! `session_state_changed` 时，中继在 hub 的分流路径上（见 `super::session::SessionHub::dispatch`），
-//! 不在这里。
-//!
-//! （Ask 映射不注册新方法：它在 `session/prompt` 的轮次循环里分流，见 [`super::ask`]。）
+//! SDK 保留 JSON-RPC 分发与请求关联，wire 按连接协商的版本编解码。
+//! 新建、挂载、回放、配置与控制共用同一份会话表及轮次逻辑。
 //!
 //! 纪律：SDK 的 handler 在 dispatch loop 内执行并阻塞后续消息，因此**任何会等外部
 //! 事件的活都必须 `cx.spawn(...)` 出去**（`session/new` 的 HTTP 往返、整轮 prompt、
@@ -38,21 +20,15 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::AgentCapabilities;
 use agent_client_protocol::schema::v1::AvailableCommand;
 use agent_client_protocol::schema::v1::AvailableCommandsUpdate;
-use agent_client_protocol::schema::v1::CancelNotification;
-use agent_client_protocol::schema::v1::CloseSessionRequest;
 use agent_client_protocol::schema::v1::CloseSessionResponse;
 use agent_client_protocol::schema::v1::Implementation;
 use agent_client_protocol::schema::v1::InitializeRequest;
 use agent_client_protocol::schema::v1::InitializeResponse;
 use agent_client_protocol::schema::v1::ListSessionsRequest;
 use agent_client_protocol::schema::v1::ListSessionsResponse;
-use agent_client_protocol::schema::v1::LoadSessionRequest;
 use agent_client_protocol::schema::v1::LoadSessionResponse;
-use agent_client_protocol::schema::v1::NewSessionRequest;
 use agent_client_protocol::schema::v1::NewSessionResponse;
-use agent_client_protocol::schema::v1::PromptRequest;
 use agent_client_protocol::schema::v1::PromptResponse;
-use agent_client_protocol::schema::v1::ResumeSessionRequest;
 use agent_client_protocol::schema::v1::ResumeSessionResponse;
 use agent_client_protocol::schema::v1::SessionCapabilities;
 use agent_client_protocol::schema::v1::SessionCloseCapabilities;
@@ -60,10 +36,8 @@ use agent_client_protocol::schema::v1::SessionConfigOption;
 use agent_client_protocol::schema::v1::SessionId;
 use agent_client_protocol::schema::v1::SessionInfo as SessionListEntry;
 use agent_client_protocol::schema::v1::SessionListCapabilities;
-use agent_client_protocol::schema::v1::SessionNotification;
 use agent_client_protocol::schema::v1::SessionResumeCapabilities;
 use agent_client_protocol::schema::v1::SessionUpdate;
-use agent_client_protocol::schema::v1::SetSessionConfigOptionRequest;
 use agent_client_protocol::schema::v1::SetSessionConfigOptionResponse;
 use agent_client_protocol::schema::v1::StopReason;
 
@@ -77,7 +51,11 @@ use super::session::SessionHub;
 use super::session::Turn;
 use super::session::send_update;
 use super::translate;
+use super::wire::{self, Peer, Request, configs, encode};
 use crate::protocol::WingEvent;
+use agent_client_protocol::UntypedMessage;
+use agent_client_protocol::schema::v2;
+use serde_json::Value;
 
 mod list;
 
@@ -92,261 +70,57 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
         model: args.model,
     });
 
-    // 每个 handler 各持一份 Arc（闭包是 FnMut，且要求 'static）。
-    let hub_init = Arc::clone(&hub);
-    let hub_new = Arc::clone(&hub);
-    let hub_prompt = Arc::clone(&hub);
-    let hub_cancel = Arc::clone(&hub);
-    let hub_list = Arc::clone(&hub);
-    let session_lists = Arc::new(SessionLists::default());
-    let hub_load = Arc::clone(&hub);
-    let hub_resume = Arc::clone(&hub);
-    let hub_close = Arc::clone(&hub);
-    let hub_config = Arc::clone(&hub);
-
+    let requests = Arc::clone(&hub);
+    let notifications = Arc::clone(&hub);
+    let lists = Arc::new(SessionLists::default());
     Agent
         .builder()
+        // The SDK defaults to a v1-only guard. This endpoint routes both schemas in wire.
+        .without_acp_version_guard()
         .name("wing")
         .on_receive_request(
-            async move |request: InitializeRequest,
-                        responder: Responder<InitializeResponse>,
-                        _cx: ConnectionTo<Client>| {
-                hub_init.register_client(
-                    request.client_capabilities.clone(),
-                    request.client_info.clone(),
-                );
-                responder.respond(initialize_response(&request))
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: NewSessionRequest,
-                        responder: Responder<NewSessionResponse>,
+            async move |msg: UntypedMessage,
+                        responder: Responder<Value>,
                         cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_new);
-                let pending = hub.pending_reply();
+                if msg.method == "initialize" {
+                    return responder.respond_with_result(negotiate(&requests, cx, msg.params));
+                }
+                let Some(peer) = requests.client_connection() else {
+                    return responder
+                        .respond_with_error(Error::invalid_request().data("initialize first"));
+                };
+                let request = match peer.decode(msg) {
+                    Ok(request) => request,
+                    Err(error) => return responder.respond_with_error(error),
+                };
+                let hub = Arc::clone(&requests);
                 let defaults = Arc::clone(&defaults);
-                // `spawn` 自身要借用 `cx`，闭包里用的连接单独克隆一份。
-                let task_cx = cx.clone();
+                let lists = Arc::clone(&lists);
+                let pending = hub.pending_reply();
                 cx.spawn(async move {
-                    match create_session(&hub, &defaults, request).await {
-                        Ok((mut attached, response)) => {
-                            let session_id = response.session_id.clone();
-                            let mut pending_response = Some(responder);
-                            if let Err(error) = attached.start_live(&task_cx, || {
-                                pending_response
-                                    .take()
-                                    .expect("new response")
-                                    .respond(response)
-                            }) {
-                                attached.rollback(&hub).await;
-                                return match pending_response {
-                                    Some(responder) => responder.respond_with_error(error),
-                                    None => Err(error),
-                                };
-                            }
-                            // 应答之后再补发命令列表：此刻客户端已认识该 sessionId，
-                            // 通知不会落到「未知会话」上。
-                            if let Some(update) = available_commands_update(&hub).await {
-                                task_cx.send_notification(SessionNotification::new(
-                                    session_id,
-                                    SessionUpdate::AvailableCommandsUpdate(update),
-                                ))?;
-                            }
-                        }
-                        Err(error) => responder.respond_with_error(error)?,
-                    }
+                    let result = handle(&hub, &peer, &defaults, &lists, request, responder).await;
                     drop(pending);
-                    Ok(())
+                    result
                 })?;
                 Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: PromptRequest,
-                        responder: Responder<PromptResponse>,
-                        cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_prompt);
-                match translate::flatten_prompt(&request.prompt) {
-                    Some(text) => {
-                        // `spawn` 自身要借用 `cx`，闭包里用的连接单独克隆一份。
-                        let task_cx = cx.clone();
-                        // 在途响应凭据：应答之后才释放——WS 断开时进程要等它归零
-                        // 才退出，否则客户端看不到「为什么这轮消失了」（见 session.rs）。
-                        let pending = hub.pending_reply();
-                        cx.spawn(async move {
-                            match run_turn(&hub, &task_cx, request.session_id, text).await {
-                                Ok(response) => responder.respond(response)?,
-                                // `error` 事件终结轮次 = JSON-RPC error（与 stdio 前端同语义）。
-                                Err(error) => responder.respond_with_error(error)?,
-                            }
-                            drop(pending);
-                            Ok(())
-                        })?;
-                        Ok(())
-                    }
-                    None => {
-                        // 拍平后为空：没有任何可投递给模型的内容。
-                        responder
-                            .respond_with_error(Error::invalid_params().data(
-                                "prompt contains no usable content (text or resource links)",
-                            ))?;
-                        Ok(())
-                    }
-                }
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
-            async move |notification: CancelNotification, _cx: ConnectionTo<Client>| {
-                hub_cancel.request_cancel(&notification.session_id.to_string());
+            async move |msg: UntypedMessage, _cx: ConnectionTo<Client>| {
+                if msg.method == "session/cancel"
+                    && let Some(peer) = notifications.client_connection()
+                {
+                    match peer.cancel_id(msg.params) {
+                        Ok(id) => notifications.request_cancel(&id),
+                        Err(_) => tracing::warn!("acp: invalid session/cancel notification"),
+                    }
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .on_receive_request(
-            async move |request: ListSessionsRequest,
-                        responder: Responder<ListSessionsResponse>,
-                        cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_list);
-                let session_lists = Arc::clone(&session_lists);
-                cx.spawn(async move {
-                    match list_sessions(&hub, &session_lists, request).await {
-                        Ok(response) => responder.respond(response)?,
-                        Err(error) => responder.respond_with_error(error)?,
-                    }
-                    Ok(())
-                })?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: LoadSessionRequest,
-                        responder: Responder<LoadSessionResponse>,
-                        cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_load);
-                // 在途响应凭据：应答之后才释放——WS 断开时进程要等它归零才退出
-                // （与 session/prompt 同款，见 session.rs 的 PendingReplies）。
-                let pending = hub.pending_reply();
-                // `spawn` 自身要借用 `cx`，闭包里用的连接单独克隆一份。
-                let task_cx = cx.clone();
-                cx.spawn(async move {
-                    log_ignored_request_fields(
-                        request.mcp_servers.len(),
-                        request.additional_directories.len(),
-                    );
-                    let session_key = request.session_id.to_string();
-                    let result = restore_session(
-                        &hub,
-                        &task_cx,
-                        request.session_id,
-                        &request.cwd,
-                        HistoryReplay::Load,
-                    )
-                    .await;
-                    match result {
-                        Ok(attached) => {
-                            // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
-                            let options = model_options(&hub, &session_key).await;
-                            responder
-                                .respond(LoadSessionResponse::new().config_options(options))?;
-                            // 同会话 gate 持有至响应入队。
-                            drop(attached);
-                        }
-                        Err(error) => responder.respond_with_error(error)?,
-                    }
-                    drop(pending);
-                    Ok(())
-                })?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: ResumeSessionRequest,
-                        responder: Responder<ResumeSessionResponse>,
-                        cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_resume);
-                let pending = hub.pending_reply();
-                let task_cx = cx.clone();
-                cx.spawn(async move {
-                    log_ignored_request_fields(
-                        request.mcp_servers.len(),
-                        request.additional_directories.len(),
-                    );
-                    let session_key = request.session_id.to_string();
-                    let result = restore_session(
-                        &hub,
-                        &task_cx,
-                        request.session_id,
-                        &request.cwd,
-                        HistoryReplay::Skip,
-                    )
-                    .await;
-                    match result {
-                        Ok(attached) => {
-                            // 模型 options 与标题 / 用量 / 命令同批，在响应之前。
-                            let options = model_options(&hub, &session_key).await;
-                            responder
-                                .respond(ResumeSessionResponse::new().config_options(options))?;
-                            // 同会话 gate 持有至响应入队。
-                            drop(attached);
-                        }
-                        Err(error) => responder.respond_with_error(error)?,
-                    }
-                    drop(pending);
-                    Ok(())
-                })?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: SetSessionConfigOptionRequest,
-                        responder: Responder<SetSessionConfigOptionResponse>,
-                        cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_config);
-                // 在途响应凭据（与 load/resume 同款）：更新是一次 HTTP 往返，
-                // WS 万一断开，进程要等错误帧入队才收尾。
-                let pending = hub.pending_reply();
-                cx.spawn(async move {
-                    match model::set_config_option(&hub, &request).await {
-                        Ok(options) => {
-                            responder.respond(SetSessionConfigOptionResponse::new(options))?
-                        }
-                        Err(error) => responder.respond_with_error(error)?,
-                    }
-                    drop(pending);
-                    Ok(())
-                })?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_request(
-            async move |request: CloseSessionRequest,
-                        responder: Responder<CloseSessionResponse>,
-                        cx: ConnectionTo<Client>| {
-                let hub = Arc::clone(&hub_close);
-                let pending = hub.pending_reply();
-                cx.spawn(async move {
-                    match hub.close_session(&request.session_id.to_string()).await {
-                        Ok(()) => responder.respond(CloseSessionResponse::new())?,
-                        Err(error) => responder.respond_with_error(hub_error(error))?,
-                    }
-                    drop(pending);
-                    Ok(())
-                })?;
-                Ok(())
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
         .connect_with(Stdio::new(), async move |cx| {
-            // 把连接句柄留给 hub——模型变更中继从事件分流路径发 `config_option_update`
-            // （那条路径没有 handler 的 `cx`）。
-            hub.register_client_connection(cx.clone());
             // 客户端关连接时通知 hub：WS 断开的收尾窗口据此尽早退出
             // （不做这件事也不影响正确性，只是收尾要等满窗口）。
             let watcher = cx.clone();
@@ -377,17 +151,152 @@ struct SessionDefaults {
 // initialize
 // ============================================================
 
-/// 初始化应答：协议版本**固定回 v1**（不回显客户端请求的版本）+ 保守能力广告。
-///
-/// - 版本：本构建不做协议版本守卫——只开 `stdio` 时 SDK 的 `ProtocolCompat` 是
-///   `unstable_protocol_v2` 门后的空实现（实测 `initialize{protocolVersion:2}` 会被
-///   原样接受），所以这里自己把关。schema 对 `InitializeResponse.protocolVersion` 的
-///   定义是「客户端指定的版本（若 agent 支持），否则 agent 支持的最新版本」——只支持
-///   v1 就回 v1，客户端若不支持 v1，断不断由它判断。更高版本记 warn（不静默错答）。
-/// - `promptCapabilities` 全 false：不广告 image / audio / embeddedContext（收到
-///   未广告的 prompt 块会 warn 跳过，见 `translate::flatten_prompt`）；
-/// - 会话生命周期能力见 [`agent_capabilities`]；
-/// - `agentInfo` 是给客户端日志/关于页的可读身份。
+fn negotiate(hub: &SessionHub, cx: ConnectionTo<Client>, params: Value) -> Result<Value, Error> {
+    let (v2, request) = wire::initialize(params)?;
+    if hub
+        .client_connection()
+        .is_some_and(|current| current.v2 != v2)
+    {
+        return Err(
+            Error::invalid_params().data("cannot change ACP generation on an open connection")
+        );
+    }
+    let response = if v2 {
+        encode(
+            v2::InitializeResponse::new(
+                ProtocolVersion::V2,
+                v2::Implementation::new("wing", agent_version()),
+            )
+            .capabilities(v2::AgentCapabilities::new().session(v2::SessionCapabilities::new())),
+        )?
+    } else {
+        encode(initialize_response(&request))?
+    };
+    hub.register_client(request.client_capabilities, request.client_info);
+    hub.register_client_connection(Peer { cx, v2 });
+    Ok(response)
+}
+
+async fn handle(
+    hub: &Arc<SessionHub>,
+    peer: &Peer,
+    defaults: &SessionDefaults,
+    lists: &SessionLists,
+    request: Request,
+    responder: Responder<Value>,
+) -> Result<(), Error> {
+    match request {
+        Request::New(cwd) => {
+            let (mut attached, response) = match create_session(hub, defaults, cwd).await {
+                Ok(new) => new,
+                Err(error) => return responder.respond_with_error(error),
+            };
+            let id = response.session_id.clone();
+            let mut reply = Some(responder);
+            if let Err(error) = attached.start_live(peer, || {
+                let result = if peer.v2 {
+                    encode(
+                        v2::NewSessionResponse::new(id.0.clone())
+                            .config_options(configs(response.config_options.unwrap_or_default())?),
+                    )?
+                } else {
+                    encode(response)?
+                };
+                reply.take().expect("new response").respond(result)
+            }) {
+                attached.rollback(hub).await;
+                return match reply {
+                    Some(reply) => reply.respond_with_error(error),
+                    None => Err(error),
+                };
+            }
+            if let Some(commands) = available_commands_update(hub).await {
+                peer.update(&id, SessionUpdate::AvailableCommandsUpdate(commands))?;
+            }
+            Ok(())
+        }
+        Request::Restore {
+            id,
+            cwd,
+            replay,
+            load,
+        } => {
+            let key = id.to_string();
+            let replay = if replay {
+                HistoryReplay::Load
+            } else {
+                HistoryReplay::Skip
+            };
+            let _attached = match restore_session(hub, peer, id, &cwd, replay).await {
+                Ok(attached) => attached,
+                Err(error) => return responder.respond_with_error(error),
+            };
+            let options = model_options(hub, &key).await;
+            if peer.v2 {
+                responder.respond_with_result(configs(options.unwrap_or_default()).and_then(
+                    |options| encode(v2::ResumeSessionResponse::new().config_options(options)),
+                ))
+            } else if load {
+                responder
+                    .cast()
+                    .respond(LoadSessionResponse::new().config_options(options))
+            } else {
+                responder
+                    .cast()
+                    .respond(ResumeSessionResponse::new().config_options(options))
+            }
+        }
+        Request::List(r) => {
+            responder.respond_with_result(list_sessions(hub, lists, r).await.and_then(|page| {
+                if peer.v2 {
+                    encode(wire::convert::<v2::ListSessionsResponse>(page)?)
+                } else {
+                    encode(page)
+                }
+            }))
+        }
+        Request::Config(r) => responder.respond_with_result(
+            model::set_config_option(hub, &r).await.and_then(|options| {
+                if peer.v2 {
+                    encode(v2::SetSessionConfigOptionResponse::new(configs(options)?))
+                } else {
+                    encode(SetSessionConfigOptionResponse::new(options))
+                }
+            }),
+        ),
+        Request::Close(id) => responder.respond_with_result(
+            hub.close_session(&id.0)
+                .await
+                .map_err(hub_error)
+                .and_then(|()| {
+                    if peer.v2 {
+                        encode(v2::CloseSessionResponse::new())
+                    } else {
+                        encode(CloseSessionResponse::new())
+                    }
+                }),
+        ),
+        Request::Prompt { id, text, echo } => {
+            let mut turn = match hub.begin_prompt(&id.0, &text, echo).await {
+                Ok(turn) => turn,
+                Err(error) => return responder.respond_with_error(hub_error(error)),
+            };
+            let mut reply = Some(responder);
+            let outcome = run_turn(hub, peer, &id, &mut turn, &mut reply).await;
+            match reply {
+                Some(reply) if peer.v2 => {
+                    reply.respond_with_error(outcome.err().unwrap_or_else(|| {
+                        Error::internal_error().data("prompt was not committed")
+                    }))
+                }
+                Some(reply) => reply.cast().respond_with_result(outcome),
+                None => peer.finish(&id.0, outcome),
+            }
+        }
+    }
+}
+
+/// v1 uses the stable response shape even for a client offering a higher version without v2 info.
 fn initialize_response(request: &InitializeRequest) -> InitializeResponse {
     if request.protocol_version != ProtocolVersion::V1 {
         tracing::warn!(
@@ -439,14 +348,9 @@ fn agent_capabilities() -> AgentCapabilities {
 async fn create_session(
     hub: &Arc<SessionHub>,
     defaults: &SessionDefaults,
-    request: NewSessionRequest,
+    cwd: PathBuf,
 ) -> Result<(Attached, NewSessionResponse), Error> {
-    let cwd = validate_cwd(&request.cwd)?;
-    log_ignored_request_fields(
-        request.mcp_servers.len(),
-        request.additional_directories.len(),
-    );
-
+    let cwd = validate_cwd(&cwd)?;
     let attached = hub
         .new_session(NewSessionParams {
             workspace: cwd,
@@ -631,7 +535,7 @@ enum HistoryReplay {
 /// load 在响应前完成历史回放，resume 只订阅增量。
 async fn restore_session(
     hub: &Arc<SessionHub>,
-    cx: &ConnectionTo<Client>,
+    cx: &Peer,
     session_id: SessionId,
     cwd: &std::path::Path,
     replay: HistoryReplay,
@@ -724,22 +628,6 @@ async fn session_facts(hub: &Arc<SessionHub>, session_id: &str) -> Vec<SessionUp
     }
 }
 
-/// 记录本构建不桥接的请求字段（MCP / 额外工作目录）：明确记日志，别让客户端以为生效了。
-fn log_ignored_request_fields(mcp_servers: usize, additional_directories: usize) {
-    if mcp_servers > 0 {
-        tracing::info!(
-            count = mcp_servers,
-            "acp: mcpServers ignored (MCP bridge not implemented)"
-        );
-    }
-    if additional_directories > 0 {
-        tracing::info!(
-            count = additional_directories,
-            "acp: additionalDirectories ignored (single workspace per session)"
-        );
-    }
-}
-
 // ============================================================
 // session/prompt
 // ============================================================
@@ -758,18 +646,22 @@ enum AskReply {
 /// `turn_end` 判定终态（`turn_result` / `interrupted` / `error`）。
 async fn run_turn(
     hub: &Arc<SessionHub>,
-    cx: &ConnectionTo<Client>,
-    session_id: SessionId,
-    text: String,
+    cx: &Peer,
+    session_id: &SessionId,
+    turn: &mut Turn,
+    reply: &mut Option<Responder<Value>>,
 ) -> Result<PromptResponse, Error> {
     let session_key = session_id.to_string();
-    let mut turn: Turn = hub
-        .begin_turn(&session_key, &text)
-        .await
-        .map_err(hub_error)?;
-
     loop {
         let event = turn.next_event(hub).await.map_err(hub_error)?;
+        if let WingEvent::UserMessageCommitted { message_uuid, .. } = event {
+            if let Some(reply) = reply.take() {
+                reply
+                    .cast()
+                    .respond(v2::PromptResponse::new(message_uuid))?;
+            }
+            continue;
+        }
         if matches!(event, WingEvent::TurnStarted { .. }) {
             // 被打断的轮次没有 turn_result，后继 worker 已经开始新轮次。
             return Ok(PromptResponse::new(StopReason::Cancelled));
@@ -783,7 +675,7 @@ async fn run_turn(
                 // 优先处理网关已结算或取消的 Ask，避免回写迟到的答复。
                 biased;
                 ended = turn.ask_ended(tool_call_id) => { ended.map_err(hub_error)?; AskReply::Abandoned },
-                outcome = ask::resolve(hub, cx, &session_id, &event) => AskReply::Write(outcome),
+                outcome = ask::resolve(hub, &cx.cx, session_id, &event) => AskReply::Write(outcome),
                 () = hub.stream_dead() => {
                     tracing::warn!(
                         session_id = %session_key,

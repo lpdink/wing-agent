@@ -76,7 +76,7 @@ fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<Sess
             return Vec::new();
         }
     };
-    match message.role.as_str() {
+    let mut updates = match message.role.as_str() {
         "user" => super::user_chunk_with_media(&message.content, &message.media),
         "assistant" => assistant_updates(cards, &message),
         "tool" => tool_updates(cards, &message),
@@ -85,7 +85,25 @@ fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<Sess
             tracing::debug!(role, "acp: history message role skipped");
             Vec::new()
         }
+    };
+    for update in &mut updates {
+        let id = || {
+            message
+                .uuid
+                .clone()
+                .unwrap_or_else(crate::protocol::generate_request_id)
+        };
+        match update {
+            SessionUpdate::UserMessageChunk(chunk) | SessionUpdate::AgentMessageChunk(chunk) => {
+                chunk.message_id = Some(id().into())
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                chunk.message_id = Some(format!("{}:thought", id()).into())
+            }
+            _ => {}
+        }
     }
+    updates
 }
 
 /// assistant 消息 → 思考块 + 文本块 + 逐个工具卡片（创建）。
