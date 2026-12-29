@@ -455,7 +455,11 @@ func TestFollowupCacheIncludesOnlyDeliveredImageGroups(t *testing.T) {
 			for _, id := range []string{"one", "two"} {
 				call.Messages = append(call.Messages, conversation.Message{Role: conversation.RoleTool, UUID: id, ToolCallID: id, Content: new("result"), Media: []conversation.MediaRef{{ID: id, MIME: "image/png", Bytes: 3}}})
 			}
+			call.Messages[0].ToolSuccess = new(false)
 			grouped := prepare(t, client, call)
+			if protocol == provider.OpenAI && strings.Count(string(grouped.Body), "[tool error] result") != 1 {
+				t.Fatalf("failed image group needs its own marker: %s", grouped.Body)
+			}
 			if strings.Count(string(grouped.Body), "Images for tool call ") != 2 {
 				t.Fatalf("missing labels %s", grouped.Body)
 			}

@@ -56,6 +56,11 @@ func TestRemoteImageValidationBeforeWrites(t *testing.T) {
 			}
 		})
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if refs, err := remoteImages(ctx, &inv, remoteImageData(t, image)); refs != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: %+v %v", refs, err)
+	}
 	for _, raw := range []string{`null`, `{}`, `[null]`, `[42]`} {
 		if _, err := remoteImages(t.Context(), &inv, json.RawMessage(raw)); err == nil {
 			t.Errorf("accepted %s", raw)
@@ -83,7 +88,7 @@ func TestRemoteImageValidationBeforeWrites(t *testing.T) {
 }
 
 func TestRemoteImageTotalAndPartialWriteFailure(t *testing.T) {
-	data := make([]byte, remoteImageBytes/2, remoteImageBytes/2+1)
+	data := make([]byte, remoteImageBytes/2, remoteImageBytes/2+3)
 	copy(data, "GIF89a\x01\x00\x01\x00")
 	var writes int
 	inv := Invocation{Media: mediaFunc(func(context.Context, string, []byte) error {
@@ -96,6 +101,9 @@ func TestRemoteImageTotalAndPartialWriteFailure(t *testing.T) {
 	first := remoteGIF(data)
 	if refs, err := remoteImages(t.Context(), &inv, remoteImageData(t, first, remoteGIF(append(data, 1)))); err == nil || refs != nil || writes != 0 || !strings.Contains(err.Error(), "8388608 bytes") {
 		t.Fatalf("total: %+v %v writes=%d", refs, err, writes)
+	}
+	if refs, err := remoteImages(t.Context(), &inv, remoteImageData(t, first, remoteGIF(append(data, 1, 2, 3)))); err == nil || refs != nil || writes != 0 || !strings.Contains(err.Error(), "8388608 bytes") {
+		t.Fatalf("encoded size: %+v %v writes=%d", refs, err, writes)
 	}
 	data[len(data)-1] = 2
 	if refs, err := remoteImages(t.Context(), &inv, remoteImageData(t, first, remoteGIF(data))); err == nil || refs != nil || writes != 2 || !strings.Contains(err.Error(), "persist image") {
@@ -141,5 +149,48 @@ func TestRemoteImageWriteCancellationAndDeadline(t *testing.T) {
 		if err == nil || out.Media != nil || writes != 1 || timeout && !strings.Contains(err.Error(), "timed out") || !timeout && !errors.Is(err, context.Canceled) {
 			t.Fatalf("timeout=%v out=%+v err=%v writes=%d", timeout, out, err, writes)
 		}
+	}
+}
+
+func TestRemoteRejectsInvalidImageThenAcceptsNextCall(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	var host *Host
+	var err error
+	var calls int
+	valid := remoteGIF([]byte("GIF89a\x01\x00\x01\x00"))
+	host, err = remote.Attach("camera", senderFunc(func(_ context.Context, req RemoteRequest) error {
+		calls++
+		reply := RemoteReply{Result: "screen", Media: remoteImageData(t, valid)}
+		if calls == 1 {
+			reply.Media = remoteImageData(t, valid, remoteGIF([]byte("invalid")))
+		}
+		if !remote.Resolve(host, req.CallID, reply) || remote.Resolve(host, req.CallID, RemoteReply{Result: "duplicate"}) {
+			t.Fatal("incorrect settlement")
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Drop(host, "done")
+	refs, err := remote.RegisterBatch(host, []Spec{{Name: "Capture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, _ := registry.ResolveRefs(refs)
+	snapshot, err := Bind(bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	inv := Invocation{Media: mediaFunc(func(context.Context, string, []byte) error { writes++; return nil })}
+	bad := execute(t, snapshot, inv, "Capture", "")
+	if bad.Success || len(bad.Media) != 0 || writes != 0 || !strings.Contains(bad.Content, "remote tool image 2") {
+		t.Fatalf("invalid result %+v writes=%d", bad, writes)
+	}
+	good := execute(t, snapshot, inv, "Capture", "")
+	if !good.Success || len(good.Media) != 1 || writes != 1 || good.Content != "screen" {
+		t.Fatalf("retry result %+v writes=%d", good, writes)
 	}
 }

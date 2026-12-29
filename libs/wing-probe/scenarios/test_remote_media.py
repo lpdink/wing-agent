@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import pytest
-from _probe_media_images import png
+from _probe_media_images import png, png_padded
 from websockets.asyncio.client import ClientConnection, connect
 
 from wing_probe import Probe, ToolCall, Turn
@@ -302,11 +302,14 @@ async def test_sdk_image_output_and_history_readback(
 
 
 @pytest.mark.probe_env(models=[VISION])
-@pytest.mark.parametrize("damage", ["corrupt", "unreadable", "symlink", "redirected"])
+@pytest.mark.parametrize(
+    "damage",
+    ["corrupt", "truncated", "unreadable", "inaccessible", "symlink", "redirected"],
+)
 async def test_remote_image_cannot_reuse_invalid_session_object(
     probe: Probe, damage: str
 ) -> None:
-    if damage == "unreadable" and os.geteuid() == 0:
+    if damage in {"unreadable", "inaccessible"} and os.geteuid() == 0:
         pytest.skip("requires ordinary file permissions")
     raw = png()
     digest = hashlib.sha256(raw).hexdigest()
@@ -326,11 +329,13 @@ async def test_remote_image_cannot_reuse_invalid_session_object(
             target = probe.workspace / "outside.png"
             target.write_bytes(raw)
             obj.symlink_to(target)
-        elif damage == "unreadable":
+        elif damage in {"unreadable", "inaccessible"}:
             obj.write_bytes(raw)
-            obj.chmod(0)
+            (obj if damage == "unreadable" else obj.parent).chmod(0)
         elif damage == "corrupt":
             obj.write_bytes(b"x" * len(raw))
+        elif damage == "truncated":
+            obj.write_bytes(raw[:8])
         try:
             await ws.send(reply(call, result="capture", media=[image(raw)]))
             await session.watch.expect("turn_result")
@@ -339,12 +344,16 @@ async def test_remote_image_cannot_reuse_invalid_session_object(
             assert "failed to persist image" in event.data["tool_result"]
             assert event.data["tool_media"] == []
             assert digest not in session.history.path.read_text()
-            assert obj.is_symlink() is (damage == "symlink")
         finally:
             if damage == "unreadable":
                 obj.chmod(0o600)
+            if damage == "inaccessible":
+                obj.parent.chmod(0o700)
+        assert obj.is_symlink() is (damage == "symlink")
         if damage == "redirected":
             assert not (probe.workspace / digest).exists()
+        elif damage == "truncated":
+            assert obj.read_bytes() == raw[:8]
         else:
             assert obj.read_bytes() == (b"x" * len(raw) if damage == "corrupt" else raw)
 
@@ -442,3 +451,65 @@ async def test_remote_followup_groups_delivered_images_and_keeps_summary_errors(
         else:
             (failure,) = [m for m in summary if m.get("tool_call_id") == "left"]
             assert failure["content"] == "[tool error] left"
+
+
+@pytest.mark.probe_env(models=[VISION], images={"max_bytes": 128, "max_edge": 8})
+async def test_remote_rejects_invalid_images_without_poisoning_next_call(
+    probe: Probe,
+) -> None:
+    valid = image(png())
+    cases = [
+        (valid, "array"),
+        ([valid] * 9, "8 images"),
+        ([valid, image(png_padded(132))], "128 byte per-image limit"),
+        ([valid, image(png(width=9))], "8 px long-edge limit"),
+        ([valid, valid | {"data": "not base64"}], "invalid base64"),
+        ([valid, valid | {"mime": "image/gif"}], "MIME does not match"),
+    ]
+    probe.register(
+        MODEL,
+        *(
+            Turn.of(tool_calls=[ToolCall(TOOL, {}, id=f"capture-{i}")])
+            for i in range(len(cases) + 1)
+        ),
+        Turn.of(text="recovered"),
+    )
+    async with connected_host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        for images, diagnosis in cases:
+            await ws.send(reply(await receive_call(ws), result="invalid", media=images))
+            event = await session.watch.expect("tool_call_result")
+            assert (
+                event.data["tool_success"] is False and event.data["tool_media"] == []
+            )
+            assert diagnosis in event.data["tool_result"]
+            assert not list(
+                (probe.env.session_dir(session.session_id) / "media").glob("*")
+            )
+        await ws.send(reply(await receive_call(ws), result="good", media=[valid]))
+        final = await session.watch.expect("tool_call_result")
+        assert final.data["tool_success"] and len(final.data["tool_media"]) == 1
+        assert (await session.watch.expect("turn_result")).data["result"] == "recovered"
+
+
+@pytest.mark.probe_env(models=[VISION])
+@pytest.mark.parametrize("over", [1, 3])
+async def test_remote_rejects_total_image_overflow_before_any_write(
+    probe: Probe, over: int
+) -> None:
+    # One extra byte can still fit the same base64 length. Both must be rejected.
+    half = 4 * 1024 * 1024
+    images = [image(png_padded(half)), image(png_padded(half + over))]
+    probe.register(
+        MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
+    )
+    async with connected_host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        await ws.send(reply(await receive_call(ws), result="invalid", media=images))
+        await session.watch.expect("turn_result")
+        (event,) = session.watch.events("tool_call_result")
+        assert event.data["tool_success"] is False and event.data["tool_media"] == []
+        assert "8388608 bytes" in event.data["tool_result"]
+        assert not list((probe.env.session_dir(session.session_id) / "media").glob("*"))
