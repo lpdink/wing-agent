@@ -307,7 +307,7 @@ func render(snapshots []snapshot) string {
 }
 
 func escapeText(value string) string {
-	return strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(value)
+	return strings.ReplaceAll(strings.ReplaceAll(value, `\`, `\\`), "\n", `\n`)
 }
 
 func renderLabels(names, values []string) string {

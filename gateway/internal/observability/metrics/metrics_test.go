@@ -130,6 +130,17 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 	}
 }
 
+func TestEscapeText(t *testing.T) {
+	const plain = "Go scheduler delay samples at or above the threshold in seconds"
+	var got string
+	if n := testing.AllocsPerRun(10, func() { got = escapeText(plain) }); n != 0 || got != plain {
+		t.Errorf("plain HELP text = %q, allocations per call = %g", got, n)
+	}
+	if got := escapeText("\\n\n\\\n\"中文"); got != `\\n\n\\\n"中文` {
+		t.Errorf("escaped HELP text = %q", got)
+	}
+}
+
 func TestMetricsEscapesAndCapsFamilies(t *testing.T) {
 	r := New(Options{Version: "v\n\"\\one", Commit: "commit"})
 	for i := range MaxSeriesPerFamily + 4 {
