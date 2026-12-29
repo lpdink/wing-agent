@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	httpWireForkFile   = "session_fork_errors_wire.json"
 	httpWireActive     = "20260102-030405-a1b2c3d4"
 	httpWireLegacy     = "20251231-235959-ffffffff"
 	httpWireParent     = "20260101-000000-00000000"
@@ -192,6 +193,7 @@ agents:
 	drafts, resolved := httpWireDrafts(t, h, accepted)
 	return map[string]any{
 		httpWireNumbersFile:         httpWireNumbers(t, h, files),
+		httpWireForkFile:            httpWireForkErrors(t, h, files),
 		"session_list_wire.json":    map[string]string{"list_response": list, "snapshot": snapshot},
 		"session_info_wire.json":    map[string]string{"info_response": info, "info_response_legacy": legacy},
 		"session_status_wire.json":  map[string]string{"status_response": status},
@@ -200,6 +202,43 @@ agents:
 		"draft_requests_v2.json":    drafts,
 		"resolved_agent_v2.json":    resolved,
 		"memory_settings_wire.json": httpWireSettings(t, h),
+	}
+}
+
+func httpWireForkErrors(t *testing.T, h coverageGateway, files *storage.FileStore) map[string]json.RawMessage {
+	const id = "fork-source"
+	const eventID = "turn-done"
+	// A stable event ID lets the fixture retain the full detail from the real route.
+	plan, err := conversation.NewChain(nil).PlanAppend([]conversation.Node{
+		{Event: &conversation.Event{Type: "done", UUID: eventID}},
+	}, func() string { return "fork-request" }, httpWireInteracted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := plan.Records()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := files.OpenLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := log.AppendBatch([]json.RawMessage{coverageJSON(t, rows[0])})
+	log.Seal()
+	if err != nil || result != storage.Committed {
+		t.Fatalf("seed fork event: %v, %v", result, err)
+	}
+	fork := func(source, target string) json.RawMessage {
+		body := coverageJSON(t, coverageFields{"source_session_id": source, "target_uuid": target})
+		return h.request(t, "POST", "/api/session/fork", body, "application/json", "", http.StatusNotFound)
+	}
+	unloaded := fork(id, eventID)
+	h.post(t, "resume", coverageFields{"session_id": id})
+	return map[string]json.RawMessage{
+		"unloaded_source": unloaded,
+		"missing_source":  fork("missing-source", eventID),
+		"event_target":    fork(id, eventID),
+		"missing_target":  fork(id, " missing "),
 	}
 }
 

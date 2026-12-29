@@ -66,7 +66,7 @@ async def test_ghost_session_is_the_same_404_everywhere(probe: Probe) -> None:
         (
             "/api/session/fork",
             {"source_session_id": GHOST, "target_uuid": "any-uuid"},
-            "session or uuid not found",
+            "session not found",
         ),
         ("/api/session/subscribe", {"session_id": GHOST}, "session not found"),
         ("/api/session/interrupt", {"session_id": GHOST}, "session not found"),

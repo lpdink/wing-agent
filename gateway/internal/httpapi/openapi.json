@@ -157,7 +157,7 @@
             }
           },
           "404": {
-            "description": "源会话不存在或未加载、目标 UUID 未找到或指向事件时返回 `not_found`。源会话已归档时返回 `session_archived`。",
+            "description": "目标 UUID 未找到或指向事件时返回 `branch_target_not_found`，`detail` 包含请求的 UUID 和原因。请检查目标，无需重新加载源会话。源会话不存在或未加载时返回 `not_found`，已归档时返回 `session_archived`。",
             "content": {
               "application/json": {
                 "schema": {

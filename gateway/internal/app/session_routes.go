@@ -210,8 +210,10 @@ func (s *sessionTransport) fork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fork, err := s.service.Fork(r.Context(), *body.Source, *body.Target)
-	if errors.Is(err, session.ErrNotFound) {
-		httpapi.WriteError(w, &httpapi.Error{Status: 404, Detail: "session or uuid not found"})
+	if target, ok := errors.AsType[*conversation.BranchTargetNotFoundError](err); ok {
+		httpapi.WriteError(w, &httpapi.Error{
+			Status: http.StatusNotFound, Code: "branch_target_not_found", Detail: target.Error(),
+		})
 		return
 	}
 	if err != nil {

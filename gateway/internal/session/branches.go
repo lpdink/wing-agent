@@ -130,27 +130,22 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 			return forkSource{}, err
 		}
 	}
-	var scanErr error
 	plan, err := st.chain.PlanFork(func(yield func(json.RawMessage) bool) error {
 		if m.log == nil {
 			return nil
 		}
-		scanErr = m.log.Scan(func(line json.RawMessage) bool {
+		if err := m.log.Scan(func(line json.RawMessage) bool {
 			return ctx.Err() == nil && yield(line)
-		})
-		if scanErr == nil {
-			scanErr = ctx.Err()
+		}); err != nil {
+			return err
 		}
-		return scanErr
+		return ctx.Err()
 	}, target, messageID)
-	if scanErr != nil {
-		return forkSource{}, scanErr
-	}
 	if errors.Is(err, conversation.ErrOutsideWindow) {
 		return forkSource{}, invalidf("%s", err)
 	}
 	if err != nil {
-		return forkSource{}, fmt.Errorf("%w: %s", ErrNotFound, err)
+		return forkSource{}, err
 	}
 	binding := m.binding.execution(m)
 	meta := storage.Metadata{

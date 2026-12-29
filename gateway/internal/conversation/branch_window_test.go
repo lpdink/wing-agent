@@ -65,3 +65,31 @@ func TestForkAtActiveRootSkipsUnindexedRows(t *testing.T) {
 		t.Fatalf("exposed history before the root: %+v, %v", plan, err)
 	}
 }
+
+func TestPlanRewindChecksTheWindowRoot(t *testing.T) {
+	empty := NewChain(nil)
+	if plan, err := empty.PlanRewind("missing", "copy", fixtureTimestamp); err == nil || plan.Draft != nil || len(plan.nodes) != 0 {
+		t.Fatalf("empty window returned %+v, %v", plan, err)
+	}
+	cycle := NewChain([]Node{
+		typedRow(t, `{"role":"user","uuid":"a","parent_uuid":"b"}`),
+		typedRow(t, `{"role":"user","uuid":"b","parent_uuid":"a"}`),
+		typedRow(t, `{"role":"user","uuid":"leaf","parent_uuid":"b"}`),
+	})
+	for _, chain := range []*Chain{empty, cycle} {
+		plan, err := chain.PlanRewind("current", "", fixtureTimestamp)
+		if err != nil || plan.Draft != nil || plan.Tip() != chain.Tip() || len(plan.nodes) != 0 {
+			t.Fatalf("refresh at %q: %+v, %v", chain.Tip(), plan, err)
+		}
+	}
+	before := cycle.Active()
+	for _, id := range []string{"a", "b", "leaf"} {
+		plan, err := cycle.PlanRewind(id, "copy", fixtureTimestamp)
+		if err == nil || !strings.Contains(err.Error(), "cyclic") || plan.Draft != nil || len(plan.nodes) != 0 {
+			t.Fatalf("cyclic rewind to %q: %+v, %v", id, plan, err)
+		}
+	}
+	if cycle.Tip() != "leaf" || cycle.HasUUID("copy") || !reflect.DeepEqual(before, cycle.Active()) {
+		t.Fatal("rejected rewind changed the window")
+	}
+}

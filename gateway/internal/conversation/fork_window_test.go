@@ -107,8 +107,9 @@ func TestRootForkStillConfirmsItsCut(t *testing.T) {
 		json.RawMessage(`{"role":"user","uuid":"root","content":"live"}`),
 	}
 	source := restoreDamagedHistory(t, rows)
-	if _, err := source.PlanFork(scanRows(rows[:1]), "root", nil); err == nil {
-		t.Fatal("accepted shadowed root")
+	_, err := source.PlanFork(scanRows(rows[:1]), "root", nil)
+	if _, ok := errors.AsType[*BranchTargetNotFoundError](err); !ok || err.Error() != `UUID "root" not found in history` {
+		t.Fatalf("shadowed root: %v", err)
 	}
 	failed := func(yield func(json.RawMessage) bool) error {
 		yield(rows[0])

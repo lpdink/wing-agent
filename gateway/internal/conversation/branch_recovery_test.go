@@ -21,6 +21,9 @@ func TestForkMapCollisionLeavesNoPartialCopyAndCanRetry(t *testing.T) {
 	if err == nil || len(failed.Records) != 0 || failed.Draft != "" {
 		t.Fatalf("partially remapped fork: %+v, %v", failed, err)
 	}
+	if _, missing := errors.AsType[*BranchTargetNotFoundError](err); missing {
+		t.Fatalf("remapping failure reported as a missing target: %v", err)
+	}
 	branch, err := source.PlanFork(scan, "draft", fixtureIDs("child"))
 	if err != nil || branch.Draft != "next" || len(branch.Records) != 2 || len(branch.MediaIDs) != 0 {
 		t.Fatalf("fork retry: %+v, %v", branch, err)

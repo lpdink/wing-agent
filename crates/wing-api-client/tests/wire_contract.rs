@@ -50,6 +50,31 @@ fn assert_row_round_trips(row: &impl serde::Serialize, original: &serde_json::Va
 }
 
 #[test]
+fn fork_lookup_errors_distinguish_the_target_from_the_source() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/session_fork_errors_wire.json")).unwrap();
+    for (case, code, detail) in [
+        ("missing_source", "not_found", "session not found"),
+        ("unloaded_source", "not_found", "session not found"),
+        (
+            "event_target",
+            "branch_target_not_found",
+            r#"UUID "turn-done" is not a message node"#,
+        ),
+        (
+            "missing_target",
+            "branch_target_not_found",
+            r#"UUID " missing " not found in history"#,
+        ),
+    ] {
+        let body: ErrorResponse = serde_json::from_value(fixture[case].clone()).unwrap();
+        assert_row_round_trips(&body, &fixture[case]);
+        assert_eq!(body.error, code, "{case}");
+        assert_eq!(body.detail.as_deref(), Some(detail), "{case}");
+    }
+}
+
+#[test]
 fn session_list_response_decodes_real_gateway_rows() {
     for source in sources!("session_list_wire") {
         let raw = payload(source, "list_response");
