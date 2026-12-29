@@ -121,8 +121,11 @@ func TestRawLifecycleBranchesTagsAndArchive(t *testing.T) {
 		fork.Session.Execution.System.Append != "  retained\n" {
 		t.Fatalf("forked precedence or bindings differ: %+v", fork.Session)
 	}
-	if _, err := service.Fork(ctx, id, "e1"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("event target accepted: %v", err)
+	for _, target := range []string{"e1", "unknown"} {
+		_, err := service.Fork(ctx, id, target)
+		if _, ok := errors.AsType[*conversation.BranchTargetNotFoundError](err); !ok || errors.Is(err, ErrNotFound) {
+			t.Fatalf("fork target %q: %v", target, err)
+		}
 	}
 	draft, err := service.Rewind(ctx, id, "u2")
 	if err != nil || value(draft) != "draft two" {

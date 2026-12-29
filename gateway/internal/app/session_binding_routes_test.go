@@ -275,7 +275,7 @@ func TestArchiveRoutesKeepFilesAndBranchTargetsFrozenUntilRestore(t *testing.T) 
 	archived("POST", "/api/terminal/create", coverageFields{"session_id": id, "cols": 80, "rows": 24})
 	archived("POST", "/api/session/interrupt", target)
 	archived("POST", "/api/session/aside", coverageMessage(id, "aside", "hidden?"))
-	h.json(t, "POST", "/api/session/fork", fork, "", 404)
+	archived("POST", "/api/session/fork", fork)
 	if got := h.json(t, "GET", "/api/session/list", nil, "", 200)["sessions"].([]any); len(got) != 0 {
 		t.Fatal(got)
 	}
@@ -288,8 +288,9 @@ func TestArchiveRoutesKeepFilesAndBranchTargetsFrozenUntilRestore(t *testing.T) 
 	}
 	h.post(t, "resume", target)
 	missing := coverageFields{"source_session_id": id, "target_uuid": "gone"}
-	if got := h.json(t, "POST", "/api/session/fork", missing, "", 404); got["error"] != "not_found" {
-		t.Fatal(got)
+	problem := h.json(t, "POST", "/api/session/fork", missing, "", 404)
+	if problem["error"] != "branch_target_not_found" || problem["detail"] != `UUID "gone" not found in history` {
+		t.Fatal(problem)
 	}
 	child := h.post(t, "fork", fork)["session_id"].(string)
 	if child == id || child == "" {

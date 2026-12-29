@@ -115,3 +115,36 @@ async def test_sdk_branch_targets_during_and_after_compaction(
         child = await client.fork_session(sid, summary["uuid"])
         rewind = await client.rewind_session(sid, summary["uuid"])
         assert child["draft"] == rewind["draft"] == message["content"]
+
+
+@pytest.mark.asyncio
+async def test_sdk_distinguishes_fork_target_and_source_404(
+    probe: Probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    model = "probe/default"
+    probe.register(model, Turn.of(text="answer"))
+    session = await probe.session(model=model)
+    sid = session.session_id
+    await session.chat("original")
+    done = await session.watch.expect("done")
+    async with client_for(probe) as client:
+        before = await client.get_branches(sid)
+        message = before["targets"][0]["uuid"]
+        # Whitespace is part of an ID. Trimming here would fork at a real message.
+        for target, reason in (
+            (f" {message} ", "not found in history"),
+            (done.data["uuid"], "is not a message node"),
+        ):
+            with pytest.raises(httpx.HTTPStatusError) as failed:
+                await client.fork_session(sid, target)
+            response = failed.value.response
+            assert response.status_code == 404
+            assert response.json()["error"] == "branch_target_not_found"
+            assert response.json()["detail"] == f'UUID "{target}" {reason}'
+        assert await client.get_branches(sid) == before
+        with pytest.raises(httpx.HTTPStatusError) as missing:
+            await client.fork_session("no-such-source", message)
+        assert missing.value.response.status_code == 404
+        assert missing.value.response.json()["error"] == "not_found"
+        assert missing.value.response.json()["detail"] == "session not found"

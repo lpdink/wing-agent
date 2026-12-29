@@ -72,6 +72,19 @@ func (chain *Chain) BranchTargets() []BranchTarget {
 
 var ErrOutsideWindow = errors.New("target is outside the active window; refresh branch targets")
 
+// BranchTargetNotFoundError identifies a failed message lookup within a known session.
+type BranchTargetNotFoundError struct {
+	uuid  string
+	event bool
+}
+
+func (e *BranchTargetNotFoundError) Error() string {
+	if e.event {
+		return fmt.Sprintf("UUID %q is not a message node", e.uuid)
+	}
+	return fmt.Sprintf("UUID %q not found in history", e.uuid)
+}
+
 // Direct callers may also address assistant, tool and textless messages.
 func (chain *Chain) branchMessage(id string) (Node, error) {
 	if trimSpace(id) == "" {
@@ -80,10 +93,10 @@ func (chain *Chain) branchMessage(id string) (Node, error) {
 	node, indexed := chain.Find(id)
 	wasMessage, retired := chain.retired[id]
 	if !indexed && !retired {
-		return Node{}, fmt.Errorf("UUID %q not found in history", id)
+		return Node{}, &BranchTargetNotFoundError{uuid: id}
 	}
 	if node.Message == nil && !wasMessage {
-		return Node{}, fmt.Errorf("UUID %q is not a message node", id)
+		return Node{}, &BranchTargetNotFoundError{uuid: id, event: true}
 	}
 	if retired || !slices.Contains(chain.active, node) {
 		return Node{}, fmt.Errorf("UUID %q: %w", id, ErrOutsideWindow)
@@ -487,7 +500,7 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 		return ForkPlan{}, err
 	}
 	if !found {
-		return ForkPlan{}, fmt.Errorf("UUID %q not found in history", target)
+		return ForkPlan{}, &BranchTargetNotFoundError{uuid: target}
 	}
 	pending, plan.window, err = decoder.forkPrefix(pending, window, cut == nil)
 	if err != nil {

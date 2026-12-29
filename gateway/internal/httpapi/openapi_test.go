@@ -515,21 +515,26 @@ func (a *apiTest) exerciseSessions() {
 	}
 	post("compact", "CompactRequest", object{"session_id": id, "instruction": "preserve"}, "CompactResponse")
 	for _, tc := range []struct {
-		uuid         string
-		forkStatus   int
-		rewindDetail string
+		uuid       string
+		forkStatus int
+		detail     string
 	}{
 		{expired, 400, "active window"},
 		{"  ", 400, "blank UUID"},
-		{eventID, 404, "not a message"},
-		{"unknown", 404, "not found"},
+		{eventID, 404, "is not a message node"},
+		{"unknown", 404, "not found in history"},
 	} {
-		a.checkExchange("POST", "/api/session/fork", "ForkSessionRequest",
+		forkError := a.checkExchange("POST", "/api/session/fork", "ForkSessionRequest",
 			object{"source_session_id": id, "target_uuid": tc.uuid}, "ErrorResponse", tc.forkStatus, true)
 		refused := a.checkExchange("POST", "/api/session/rewind", "RewindRequest",
 			object{"session_id": id, "target_uuid": tc.uuid}, "ErrorResponse", 400, true)
-		if !strings.Contains(refused["detail"].(string), tc.rewindDetail) {
-			t.Fatalf("wrong rejection for %q: %v", tc.uuid, refused)
+		code := "bad_request"
+		if tc.forkStatus == 404 {
+			code = "branch_target_not_found"
+		}
+		if forkError["error"] != code || refused["error"] != "bad_request" || forkError["detail"] != refused["detail"] ||
+			!strings.Contains(refused["detail"].(string), tc.detail) {
+			t.Errorf("wrong rejection for %q: fork=%v rewind=%v", tc.uuid, forkError, refused)
 		}
 	}
 	checkUnavailable := func(code string) {
@@ -541,8 +546,8 @@ func (a *apiTest) exerciseSessions() {
 			a.checkExchange("POST", "/api/session/rewind", "RewindRequest",
 				object{"session_id": id, "target_uuid": "current"}, "ErrorResponse", 404, true),
 		} {
-			if body["error"] != code {
-				t.Fatalf("expected %s, got %v", code, body)
+			if body["error"] != code || (code == "not_found" && body["detail"] != "session not found") {
+				t.Errorf("expected %s, got %v", code, body)
 			}
 		}
 	}

@@ -151,8 +151,12 @@ func TestFailedHistoryScanPublishesNeitherForkNorColdOwner(t *testing.T) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if branch, err := service.Fork(ctx, id, "current"); err == nil || errors.Is(err, ErrNotFound) || branch.Session.ID != "" {
-		t.Fatalf("fork lost read error: %q, %v", branch.Session.ID, err)
+	for _, target := range []string{"current", "u"} {
+		branch, err := service.Fork(ctx, id, target)
+		_, missing := errors.AsType[*conversation.BranchTargetNotFoundError](err)
+		if err == nil || errors.Is(err, ErrNotFound) || missing || branch.Session.ID != "" {
+			t.Fatalf("fork to %q lost read error: %q, %v", target, branch.Session.ID, err)
+		}
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 || entries[0].Name() != id {
 		t.Fatalf("unexpected child: %v, %v", entries, err)

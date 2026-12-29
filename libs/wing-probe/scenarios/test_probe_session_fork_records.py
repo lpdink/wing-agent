@@ -124,28 +124,31 @@ async def _fork(probe: Probe, source_id: str, target_uuid: str) -> dict:
 async def test_fork_target_pointing_at_unreadable_or_missing_nodes(
     probe: Probe,
 ) -> None:
-    """fork 点是事件记录 / 不存在的 uuid / 已逐出的源会话 → 一律 404。"""
+    """事件、未知 UUID 与已逐出的源会话都返回 404，错误码区分目标和来源。"""
     probe.register(MODEL, Turn.of(text="reply"))
     session = await probe.session(model=MODEL)
     await session.chat("hello")
     http = probe.driver_required.http
-    recorded = session.history.records
-
-    targets = {
-        "event-node": next(
-            record["uuid"] for record in recorded if record.get("role") == "event"
-        ),
-        "missing-node": "no-such-uuid-at-all",
-    }
-    for label, target in targets.items():
+    await session.watch.expect("done")
+    history = session.history
+    original = history.path.read_bytes()
+    directories = set(probe.env.sessions_path.iterdir())
+    event = next(r["uuid"] for r in history.records if r["role"] == "event")
+    for target, reason in (
+        (event, "is not a message node"),
+        ("no-such-uuid-at-all", "not found in history"),
+    ):
         with pytest.raises(DriverHttpError) as excinfo:
             await http.request(
                 "POST",
                 "/api/session/fork",
                 body={"source_session_id": session.session_id, "target_uuid": target},
             )
-        assert excinfo.value.status == 404, (label, excinfo.value)
-        assert excinfo.value.call.response["detail"] == "session or uuid not found"
+        assert excinfo.value.status == 404, (target, excinfo.value)
+        assert excinfo.value.call.response["error"] == "branch_target_not_found"
+        assert excinfo.value.call.response["detail"] == f'UUID "{target}" {reason}'
+    assert history.path.read_bytes() == original
+    assert set(probe.env.sessions_path.iterdir()) == directories
 
     # 逐出之后 fork 不做隐式水合：源会话不在内存 → 同样 404。
     driver = probe.driver_required
@@ -161,6 +164,9 @@ async def test_fork_target_pointing_at_unreadable_or_missing_nodes(
             },
         )
     assert excinfo.value.status == 404, excinfo.value
+    assert excinfo.value.call.response["error"] == "not_found"
+    assert excinfo.value.call.response["detail"] == "session not found"
+    assert (await http.release_session(session.session_id))["released"] is False
 
 
 @pytest.mark.timeout(120)
