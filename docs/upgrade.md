@@ -118,14 +118,27 @@ instead of relying on reload.
 
 ## Permissions and extensions
 
-- The built-in `Read` now covers text and images. Remove the former image-only
-  entry from `agents[].tools`, `--tools` and API overrides. Keep `Read` once
-  if the agent may read both. If the agent had image-only access, adding `Read`
-  would grant text access too. For that case, leave it out and attach selected
-  images as user input. Wing does not rewrite your YAML or past tool calls.
-- Template lists skip unknown names. Explicit overrides reject them. Use
-  `wing tools` to check available names and `wing info SESSION_ID` to check a
-  session. `wing update SESSION_ID --tools Read,Glob` replaces the entire list.
+The built-in `Read` now covers text and images. Keep `Read` once if the agent
+may read both. For an agent previously limited to images, adding `Read` would
+grant text access too. Attach selected images as user input instead. Wing
+preserves your YAML and past tool calls. Use `wing tools` to see available names.
+
+Remove the former image-only entry from explicit tool lists. If it was the
+last entry, keep the list explicitly empty to avoid inheriting wider access.
+
+- In `agents[].tools`, set `tools: []` on a restricted template. Template lists
+  skip unknown names. Explicit API overrides reject them.
+- When creating a session through the API, send `{"agent":{"tools":[]}}`.
+  Omitting `agent.tools` inherits the template's tools.
+- For a new stdio session, select the empty template by name, for example
+  `wing -p "Summarize this" --agent restricted`. Omitting `--tools`, passing
+  `--tools ""` and passing `--tools default` all inherit the template's tools.
+  Check the template first because new stdio sessions enable YOLO.
+- For an existing session, run `wing update SESSION_ID --tools ""` to clear
+  all tools. Verify the result with `wing info SESSION_ID` before continuing.
+
+### Other permission and extension changes
+
 - The top-level `yolo` defaults to `false`. An agent's `yolo` can override it
   (`null` inherits). Without YOLO, each nonempty built-in Bash call, even
   whitespace or a repeated command, requires approval. Rejection, cancellation
