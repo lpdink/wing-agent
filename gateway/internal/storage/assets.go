@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"syscall"
 )
 
 const (
@@ -49,10 +51,16 @@ func (s *FileStore) WriteMedia(id, mediaID string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	if directory {
+		directory, err = realDirectory(pathIn(pathIn(s.root, id), mediaDir))
+		if err != nil {
+			return err
+		}
+	}
 	var info fs.FileInfo
 	if directory {
-		info, err = stat(path)
-		if err != nil {
+		info, err = os.Lstat(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
@@ -67,15 +75,23 @@ func (s *FileStore) WriteMedia(id, mediaID string, data []byte) error {
 	}
 	defer unlock()
 	path, _ = mediaPath(s.root, id, mediaID)
-	current, err := stat(path)
-	if err != nil {
+	dir := pathIn(pathIn(s.root, id), mediaDir)
+	if err := mkdirDirectory(dir); err != nil {
+		// A non-directory occupying this component must still report ENOTDIR.
+		if errors.Is(err, fs.ErrExist) {
+			return &os.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+		}
 		return err
 	}
-	if current != nil {
-		if current.Mode().IsRegular() {
-			return nil
+	current, err := os.Lstat(path)
+	if err == nil {
+		if !current.Mode().IsRegular() {
+			return fmt.Errorf("media path %q is not a regular file", path)
 		}
-		return fmt.Errorf("media path %q is not a regular file", path)
+		return verifyStoredMedia(path, mediaID, int64(len(data)))
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	if info != nil {
 		if err := checkMediaContent(mediaID, data); err != nil {
@@ -83,6 +99,31 @@ func (s *FileStore) WriteMedia(id, mediaID string, data []byte) error {
 		}
 	}
 	return atomicWrite(path, data)
+}
+
+// Reuse only a readable object that still matches its content address. Never
+// repair a damaged object in place: other history records may reference it.
+func verifyStoredMedia(path, id string, size int64) error {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != size {
+		return errors.New("invalid stored media object")
+	}
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, file, size); err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", hash.Sum(nil)) != id {
+		return errors.New("stored media content-address mismatch")
+	}
+	return nil
 }
 
 func (s *FileStore) ReadMedia(id, mediaID string) ([]byte, error) {

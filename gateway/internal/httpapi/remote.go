@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
@@ -43,9 +44,10 @@ type ToolCallRequest struct {
 }
 
 type ToolCallResult struct {
-	CallID  string `json:"call_id"`
-	Result  string `json:"result"`
-	IsError bool   `json:"is_error"`
+	CallID  string          `json:"call_id"`
+	Result  string          `json:"result"`
+	IsError bool            `json:"is_error"`
+	Media   json.RawMessage `json:"media,omitempty"`
 }
 
 // SendToolCall writes one unchunked RPC frame. A nil result confirms the write,
@@ -220,8 +222,25 @@ func paramType(kind string) bool {
 	}
 }
 
+// The type is optional when call_id is present. Explicit results without an
+// ID still need a result-specific rejection, even on a general client socket.
+func isToolResult(fields map[string]json.RawMessage) bool {
+	if fields["call_id"] != nil {
+		return true
+	}
+	var kind string
+	raw := fields["type"]
+	return raw != nil && json.Unmarshal(raw, &kind) == nil && kind == "tool_call_result"
+}
+
 func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json.RawMessage) {
-	for _, field := range []string{"type", "call_id", "result", "is_error"} {
+	for _, field := range []string{"call_id", "result"} {
+		if fields[field] == nil {
+			s.rejectMalformedFrame(c, errors.New("invalid tool call result: "+field+" required"))
+			return
+		}
+	}
+	for _, field := range []string{"type", "call_id", "result", "is_error", "media"} {
 		if bytes.Equal(fields[field], []byte("null")) {
 			s.rejectMalformedFrame(c, errors.New("invalid tool call result: "+field))
 			return
@@ -231,7 +250,7 @@ func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json
 		Type string `json:"type"`
 		ToolCallResult
 	}{Type: "tool_call_result"}
-	if err := json.Unmarshal(raw, &body); err != nil || body.Type != "tool_call_result" || invalidUnicode(raw) {
+	if err := jsonv2.Unmarshal(raw, &body, jsonv2.RejectUnknownMembers(true)); err != nil || body.Type != "tool_call_result" {
 		s.rejectMalformedFrame(c, errors.New("invalid tool call result"))
 		return
 	}

@@ -528,3 +528,68 @@ async def test_extract_description_stops_at_args_without_blank_line():
         return x
 
     assert _extract_description(fn) == "One liner."
+
+
+async def test_host_replaces_oversize_output_without_dropping_call(monkeypatch):
+    from wing_sdk import ToolImage, ToolOutput
+
+    monkeypatch.setattr(host_mod, "WS_MAX_SIZE", 250)
+    host = ToolHost("camera")
+    ws = _FakeWS("", [])
+
+    @host.tool(name="capture")
+    async def capture():
+        return ToolOutput("图" * 75, [ToolImage("image/png", b"bytes")])
+
+    await host._dispatch(ws, "rpc-id", "capture", {})
+    (reply,) = ws.sent
+    assert reply["call_id"] == "rpc-id" and reply["is_error"]
+    assert "media" not in reply and "WebSocket limit" in reply["result"]
+    assert "250 byte" in reply["result"]
+
+
+async def test_host_warns_on_gateway_rejection_and_keeps_serving(caplog):
+    host = ToolHost("camera")
+    ws = _FakeWS(
+        "",
+        [
+            _frame({"type": "notice", "message": "unrelated"}),
+            _frame({"type": "error", "message": "call_id required", "data": "private"}),
+            _tool_call("next", "capture", text="ok"),
+        ],
+    )
+
+    @host.tool(name="capture")
+    async def capture(text: str):
+        return text
+
+    with pytest.raises(ConnectionClosed):
+        await host._serve(ws)
+    (reply,) = ws.sent
+    assert reply["call_id"] == "next" and reply["result"] == "ok"
+    (warning,) = caplog.records
+    assert warning.levelname == "WARNING" and "call_id required" in warning.message
+    assert "private" not in warning.message
+
+
+async def test_host_checks_media_budgets_before_encoding(caplog):
+    from wing_sdk import ToolImage, ToolOutput
+
+    host = ToolHost("camera")
+    ws = _FakeWS("", [])
+    small = ToolImage("image/png", b"x")
+    half = ToolImage("image/png", bytes(4 * 1024 * 1024))
+
+    @host.tool(name="capture")
+    async def capture(count: int):
+        return ToolOutput("ok", [small] * count if count else [half, half, small])
+
+    for count in (9, 0, 8):
+        await host._dispatch(ws, str(count), "capture", {"count": count})
+    for reply, rpc in zip(ws.sent[:2], ["9", "0"], strict=True):
+        assert reply["call_id"] == rpc and reply["is_error"] and "media" not in reply
+        assert reply["result"] == (
+            "invalid remote tool output (expected text and up to 8 images, 8 MiB total)"
+        )
+    assert [record.message for record in caplog.records] == [ws.sent[0]["result"]] * 2
+    assert not ws.sent[2]["is_error"] and len(ws.sent[2]["media"]) == 8

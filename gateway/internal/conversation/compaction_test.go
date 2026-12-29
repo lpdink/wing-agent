@@ -91,3 +91,20 @@ func TestCompactionDecisionPendingEndpoints(t *testing.T) {
 		t.Fatalf("plan with event endpoint: %v", err)
 	}
 }
+
+func TestSummaryPreservesImageFailureWithoutChangingHistory(t *testing.T) {
+	for _, text := range []string{"diagnostic", ""} {
+		source := Message{Role: RoleTool, ToolCallID: "call", Content: &text, ToolSuccess: new(false), Media: []MediaRef{{ID: "image"}}}
+		summary := summaryMessage(source)
+		if len(summary.Media) > 0 || !summary.FailedToolWithMedia() || summary.ToolCallID != source.ToolCallID || summary.Text() == "" {
+			t.Fatalf("summary: %+v", summary)
+		}
+		if len(source.Media) != 1 || source.Text() != text || !source.FailedToolWithMedia() {
+			t.Fatalf("history changed: %+v", source)
+		}
+		source.Media = nil
+		if summaryMessage(source).FailedToolWithMedia() {
+			t.Fatal("plain text failure acquired an image marker")
+		}
+	}
+}

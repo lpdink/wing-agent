@@ -1456,6 +1456,14 @@ pub struct WsToolCallRequest {
     pub arguments: serde_json::Value,
 }
 
+/// An image supplied by a tool host. `data` is standard padded base64 without a URL prefix.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolImage {
+    pub mime: String,
+    pub data: String,
+}
+
 /// tool host → Gateway 的工具调用结果帧。
 #[derive(Debug, Clone, Serialize)]
 pub struct WsToolCallResult {
@@ -1464,6 +1472,8 @@ pub struct WsToolCallResult {
     pub call_id: String,
     pub result: String,
     pub is_error: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<ToolImage>,
 }
 
 impl WsToolCallResult {
@@ -1472,6 +1482,7 @@ impl WsToolCallResult {
             frame_type: "tool_call_result".to_owned(),
             call_id: call_id.to_owned(),
             result,
+            media: Vec::new(),
             is_error: false,
         }
     }
@@ -1481,8 +1492,42 @@ impl WsToolCallResult {
             frame_type: "tool_call_result".to_owned(),
             call_id: call_id.to_owned(),
             result,
+            media: Vec::new(),
             is_error: true,
         }
+    }
+
+    pub fn with_media(mut self, images: Vec<ToolImage>) -> Self {
+        self.media = images;
+        self
+    }
+
+    /// The gateway accepts a single unchunked RPC. Return a small error on overflow
+    /// so a large result cannot disconnect unrelated calls on the same host.
+    pub fn to_ws_text(&self) -> serde_json::Result<String> {
+        const MAX_IMAGES: usize = 8;
+        const MAX_MEDIA_MIB: usize = 8;
+        const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+        // Count six bits per non-padding character, rounding down per image.
+        // The gateway validates the base64 alphabet, padding and image format.
+        let decoded_bytes =
+            |image: &ToolImage| image.data.trim_end_matches('=').len().saturating_mul(3) / 4;
+        let reason = if self.media.len() > MAX_IMAGES
+            || self.media.iter().map(decoded_bytes).sum::<usize>() > MAX_MEDIA_MIB * 1024 * 1024
+        {
+            format!(
+                "invalid remote tool output (expected text and up to {MAX_IMAGES} images, {MAX_MEDIA_MIB} MiB total)"
+            )
+        } else {
+            let text = serde_json::to_string(self)?;
+            if text.len() <= MAX_FRAME_BYTES {
+                return Ok(text);
+            }
+            format!("remote tool result exceeds the {MAX_FRAME_BYTES} byte WebSocket limit")
+        };
+        tracing::warn!("{reason}");
+        serde_json::to_string(&Self::error(&self.call_id, reason))
     }
 }
 

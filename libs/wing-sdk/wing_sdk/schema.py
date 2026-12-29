@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -48,3 +49,23 @@ class RemoteToolSpec:
         if self.params:
             d["params"] = [p.to_dict() for p in self.params]
         return d
+
+
+@dataclass(frozen=True)
+class ToolImage:
+    """Raw image bytes to be validated and stored by the gateway."""
+
+    mime: str
+    data: bytes
+
+    def to_dict(self) -> dict[str, str]:
+        return {"mime": self.mime, "data": base64.b64encode(self.data).decode("ascii")}
+
+
+@dataclass
+class ToolOutput:
+    """A tool reply can contain images even when execution failed."""
+
+    result: str = ""
+    media: list[ToolImage] = field(default_factory=list)
+    is_error: bool = False

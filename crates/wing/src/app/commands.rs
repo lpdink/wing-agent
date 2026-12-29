@@ -705,7 +705,15 @@ impl App {
         if let FetchPayload::MediaBytes { media_id, result } = payload {
             match result {
                 Ok(bytes) => self.images.supply_media(&media_id, bytes),
-                Err(_) => self.images.media_failed(&media_id),
+                Err(_) => {
+                    self.images.media_failed(&media_id);
+                    if self.session_id() == Some(session_id.as_str()) {
+                        self.show_toast(Toast::warning(
+                            "Image unavailable",
+                            std::time::Duration::from_secs(4),
+                        ));
+                    }
+                }
             }
             return;
         }

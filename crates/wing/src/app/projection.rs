@@ -187,6 +187,11 @@ impl App {
                 self.chat.discard_pending(&origin_request_ids);
             }
             WingEvent::Done { .. } => {
+                if !self.turn.resumed_tools.is_empty() {
+                    self.chat.push(ChatCell::WarningMessage(
+                        "Some tool results were missing after reconnect. Use /sync to refresh history.".into(),
+                    ));
+                }
                 self.finish_turn();
                 self.clear_ask_state();
                 // Restore idle title — but if the user is not focused and a
@@ -323,7 +328,7 @@ impl App {
                     return None;
                 }
 
-                if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
+                if let Some(idx) = self.chat.pending_tool_call_index(&tool_call_id) {
                     // Update existing streaming cell — O(1) append; the
                     // parse waits for the frame boundary. `is_final` forces
                     // a flush so the completed args materialize now.
@@ -359,7 +364,7 @@ impl App {
                     return None;
                 }
 
-                if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
+                if let Some(idx) = self.chat.pending_tool_call_index(&tool_call_id) {
                     self.chat.update_tool_args_by_index(idx, tool_args);
                     self.chat.set_tool_status_by_index(idx, ToolStatus::Pending);
                 } else {
@@ -385,8 +390,10 @@ impl App {
                 tool_call_id,
                 tool_result,
                 tool_success,
+                tool_media,
                 ..
             } => {
+                self.turn.resumed_tools.remove(&tool_call_id);
                 // AskUserQuestion 的卡由 ask 事件负责（结算记录已经收口）：结果既不是
                 // 卡，也不该走"拿到结果就移除 ask 卡"——那会把刚渲染好的问答记录删掉。
                 // Bash 危险命令确认保持既有行为（它的确认卡是工具卡之外的临时卡）。
@@ -399,6 +406,7 @@ impl App {
                     tool_call_id,
                     tool_result,
                     tool_success,
+                    tool_media,
                 );
             }
 
@@ -843,7 +851,17 @@ impl App {
         // 2. Uncommitted assistant Message projection — SAME replay path
         //    (a single Message payload, not a list). Never fed to
         //    handle_event as a pseudo-event.
+        self.turn.resumed_tools.clear();
         if let Some(uncommitted_msg) = &uncommitted {
+            if status.turn_in_flight()
+                && let Some(calls) = uncommitted_msg.get("tool_calls").and_then(|v| v.as_array())
+            {
+                self.turn.resumed_tools.extend(
+                    calls
+                        .iter()
+                        .filter_map(|call| call.get("id")?.as_str().map(str::to_owned)),
+                );
+            }
             replay::replay_messages(
                 &mut self.chat,
                 std::slice::from_ref(uncommitted_msg),
@@ -961,20 +979,21 @@ impl App {
         tool_call_id: String,
         tool_result: String,
         tool_success: bool,
+        tool_media: Vec<crate::protocol::MediaRef>,
     ) {
-        // `AskUserQuestion` has no tool card (its card is the ask event's), so
-        // its result must not resurrect one: the unified path below would
-        // append an orphan cell. The ask event already settled the card.
-        if !super::draws_tool_card(&tool_name) {
+        // Native questions do not return images. A same-name image result
+        // belongs to a remote tool and needs a normal card.
+        if !super::draws_tool_card(&tool_name) && tool_media.is_empty() {
             return;
         }
 
-        if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
+        if let Some(idx) = self.chat.pending_tool_call_index(&tool_call_id) {
             self.chat
-                .set_tool_result_by_index(idx, tool_result, tool_success);
+                .set_tool_result_by_index(idx, tool_result, tool_success, tool_media);
         } else {
             let mut block = ToolCallBlock::new(tool_name, tool_args, tool_call_id);
             block.set_result(tool_result, tool_success);
+            block.media = tool_media;
             self.chat.push(ChatCell::ToolCall(block));
         }
     }

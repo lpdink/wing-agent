@@ -2261,6 +2261,13 @@ fn a_failed_media_receipt_keeps_the_caption_and_stops_asking() {
             result: Err("404 media not found".into()),
         },
     });
+    assert!(
+        app.toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Image unavailable")
+    );
     let buf = frame(&mut app, &mut term);
     assert!(!has_placeholder(&buf));
     assert!(row_with(&buf, "▢ Image #1 · 200×150").is_some());
@@ -2394,5 +2401,47 @@ fn a_media_receipt_survives_a_session_switch() {
         "the picture after the switch",
         |_, buf| has_placeholder(buf),
     );
+    assert!(placeholder_rect(&buf).is_some());
+}
+
+#[test]
+fn a_failed_tool_card_fetches_and_draws_its_session_image() {
+    use crate::app::intent::{AppIntent, FetchPayload, FetchResult};
+    use crate::protocol::{EventMeta, WingEvent};
+
+    let bytes = png_bytes(200, 150);
+    let picture = crate::protocol::predicted_ref(&bytes, "image/png", 200, 150);
+    let mut app = app_with_images(ImagesMode::Auto, kitty(), None);
+    app.handle_event(WingEvent::ToolCallResult {
+        tool_name: "Capture".into(),
+        tool_args: serde_json::json!({}),
+        tool_call_id: "shot".into(),
+        tool_result: "partial".into(),
+        tool_success: false,
+        tool_media: vec![picture.clone()],
+        model: String::new(),
+        meta: EventMeta {
+            created_at: String::new(),
+            session_id: Some("test-session".into()),
+            request_id: "request".into(),
+        },
+    });
+    let mut term = test_terminal(60, 40);
+    let buf = frame(&mut app, &mut term);
+    assert!(row_with(&buf, "partial").unwrap() < row_with(&buf, "▢ Image #1 · 200×150").unwrap());
+    assert!(app.drain_intents().iter().any(|intent| matches!(intent,
+        AppIntent::LoadMedia { session_id, media_ids }
+            if session_id == "test-session" && media_ids == std::slice::from_ref(&picture.id)
+    )));
+    app.handle_fetch_result(FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::MediaBytes {
+            media_id: picture.id,
+            result: Ok(std::sync::Arc::new(bytes)),
+        },
+    });
+    let buf = draw_until(&mut app, &mut term, "tool image", |_, buf| {
+        has_placeholder(buf)
+    });
     assert!(placeholder_rect(&buf).is_some());
 }

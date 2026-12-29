@@ -297,3 +297,61 @@ func TestLoadCanonicalArchivedMetadataUsesDirectLookup(t *testing.T) {
 		t.Fatalf("missing metadata file: %+v, %v", meta, err)
 	}
 }
+
+func TestMediaDirectoryOccupiedByFile(t *testing.T) {
+	store := openFileStore(t)
+	const id = "media-failure"
+	const key = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	path := pathIn(pathIn(store.root, id), mediaDir)
+	original := []byte("preserve this file")
+	writeAt(t, path, original)
+	if err := store.WriteMedia(id, key, []byte("abc")); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("occupied media directory: %v", err)
+	}
+	assertHistoryBytes(t, path, original)
+	must(t, os.Remove(path))
+	must(t, store.WriteMedia(id, key, []byte("abc")))
+	assertHistoryBytes(t, pathIn(path, key), []byte("abc"))
+}
+
+func TestMediaReuseRequiresIntactReadableBytes(t *testing.T) {
+	const key = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	for _, tc := range []struct {
+		name, existing string
+		deny           string
+	}{
+		{"truncated", "ab", ""},
+		{"same size different bytes", "xyz", ""},
+		{"unreadable", "abc", "file"},
+		{"unsearchable directory", "abc", "dir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.deny != "" && os.Geteuid() == 0 {
+				t.Skip("requires ordinary file permissions")
+			}
+			store := openFileStore(t)
+			dir := pathIn(pathIn(store.root, "session"), mediaDir)
+			path := pathIn(dir, key)
+			writeAt(t, path, []byte(tc.existing))
+			denied := path
+			if tc.deny == "dir" {
+				denied = dir
+			}
+			if tc.deny != "" {
+				must(t, os.Chmod(denied, 0))
+			}
+			err := store.WriteMedia("session", key, []byte("abc"))
+			if tc.deny != "" {
+				must(t, os.Chmod(denied, 0o700))
+			}
+			if err == nil || tc.deny != "" && !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("unexpected reuse result: %v", err)
+			}
+			got, err := os.ReadFile(path)
+			must(t, err)
+			if string(got) != tc.existing {
+				t.Fatalf("damaged original was replaced: %q", got)
+			}
+		})
+	}
+}

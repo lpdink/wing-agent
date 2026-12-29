@@ -43,7 +43,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::client::GatewayClient;
 use crate::error::ApiClientError;
-use crate::models::{RemoteToolSpec, ToolParam, WsToolCallRequest, WsToolCallResult};
+use crate::models::{RemoteToolSpec, ToolImage, ToolParam, WsToolCallRequest, WsToolCallResult};
 
 /// WS sink 类型别名（避免重复书写长泛型）。
 type WsSink = futures_util::stream::SplitSink<
@@ -73,11 +73,27 @@ fn ws_url_with_client_id(ws_url: &str, client_id: &str) -> String {
 }
 
 /// 工具调用 handler 类型——可捕获环境的闭包（Arc 共享，Send+Sync）。
-pub type ToolHandler = Arc<
-    dyn Fn(HashMap<String, Value>) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
-        + Send
-        + Sync,
->;
+pub type ToolHandler<T = Result<String, String>> =
+    Arc<dyn Fn(HashMap<String, Value>) -> Pin<Box<dyn Future<Output = T> + Send>> + Send + Sync>;
+
+/// A host handler can return diagnostic images on either success or failure.
+#[derive(Debug, Default)]
+pub struct ToolOutput {
+    pub result: String,
+    pub is_error: bool,
+    pub media: Vec<ToolImage>,
+}
+
+impl ToolOutput {
+    fn into_frame(self, call_id: &str) -> WsToolCallResult {
+        let frame = if self.is_error {
+            WsToolCallResult::error(call_id, self.result)
+        } else {
+            WsToolCallResult::success(call_id, self.result)
+        };
+        frame.with_media(self.media)
+    }
+}
 
 /// 工具规格 builder。
 #[derive(Debug, Clone)]
@@ -176,13 +192,13 @@ pub struct ToolHostBuilder {
     client_id: String,
     ws_url: String,
     api_key: Option<String>,
-    tools: Vec<(ToolSpec, ToolHandler)>,
+    tools: Vec<(ToolSpec, ToolHandler<ToolOutput>)>,
 }
 
 impl ToolHostBuilder {
     /// 注册一个工具及其 handler。
     pub fn tool(
-        mut self,
+        self,
         spec: ToolSpec,
         handler: impl Fn(
             HashMap<String, Value>,
@@ -191,7 +207,30 @@ impl ToolHostBuilder {
         + Sync
         + 'static,
     ) -> Self {
-        self.tools.push((spec, Arc::new(handler)));
+        self.tool_output(spec, move |args| {
+            let task = handler(args);
+            async move {
+                let result = task.await;
+                ToolOutput {
+                    is_error: result.is_err(),
+                    result: result.unwrap_or_else(|err| err),
+                    media: Vec::new(),
+                }
+            }
+        })
+    }
+
+    /// Register an asynchronous text and image handler. The host owns the RPC call ID.
+    pub fn tool_output<F>(
+        mut self,
+        spec: ToolSpec,
+        handler: impl Fn(HashMap<String, Value>) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = ToolOutput> + Send + 'static,
+    {
+        self.tools
+            .push((spec, Arc::new(move |args| Box::pin(handler(args)))));
         self
     }
 
@@ -271,7 +310,7 @@ impl ToolHostBuilder {
         }
 
         // 4. Build handler map
-        let mut handlers: HashMap<String, ToolHandler> = HashMap::new();
+        let mut handlers: HashMap<String, ToolHandler<ToolOutput>> = HashMap::new();
         for (spec, handler) in &self.tools {
             handlers.insert(spec.name.clone(), handler.clone());
         }
@@ -296,7 +335,15 @@ pub struct ToolHost {
     client_id: String,
     ws_sink: Arc<Mutex<WsSink>>,
     ws_stream: WsStream,
-    handlers: HashMap<String, ToolHandler>,
+    handlers: HashMap<String, ToolHandler<ToolOutput>>,
+}
+
+// Decode only the diagnostic fields. Do not retain or log request arguments.
+#[derive(serde::Deserialize)]
+struct GatewayNotice {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
 }
 
 impl ToolHost {
@@ -327,6 +374,13 @@ impl ToolHost {
         while let Some(msg_result) = self.ws_stream.next().await {
             match msg_result {
                 Ok(Message::Text(text)) => {
+                    if tracing::enabled!(tracing::Level::WARN)
+                        && let Ok(notice) = serde_json::from_str::<GatewayNotice>(&text)
+                        && notice.kind == "error"
+                    {
+                        tracing::warn!(detail = ?notice.message, "tool host received gateway error");
+                        continue;
+                    }
                     // 轻量过滤：先检查 type 字段，避免对事件帧做完整反序列化
                     let Ok(val) = serde_json::from_str::<Value>(&text) else {
                         continue;
@@ -351,15 +405,12 @@ impl ToolHost {
                                 Value::Object(map) => map.into_iter().collect(),
                                 _ => HashMap::new(),
                             };
-                            match handler(args).await {
-                                Ok(output) => WsToolCallResult::success(&call_id, output),
-                                Err(e) => WsToolCallResult::error(&call_id, e),
-                            }
+                            handler(args).await.into_frame(&call_id)
                         } else {
                             WsToolCallResult::error(&call_id, format!("unknown tool: {tool_name}"))
                         };
 
-                        let json = match serde_json::to_string(&result) {
+                        let json = match result.to_ws_text() {
                             Ok(j) => j,
                             Err(e) => {
                                 tracing::error!("failed to serialize tool result: {e}");
@@ -441,6 +492,7 @@ mod tests {
         assert_eq!(json["call_id"], "call_1");
         assert_eq!(json["result"], "hello world");
         assert_eq!(json["is_error"], false);
+        assert!(json.get("media").is_none());
     }
 
     #[test]
@@ -449,6 +501,69 @@ mod tests {
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["is_error"], true);
         assert_eq!(json["result"], "not found");
+    }
+
+    #[test]
+    fn ws_tool_call_result_media() {
+        use crate::models::ToolImage;
+        let result =
+            WsToolCallResult::error("call_3", "partial".into()).with_media(vec![ToolImage {
+                mime: "image/png".into(),
+                data: "AQI=".into(),
+            }]);
+        let wire: Value = serde_json::from_str(&result.to_ws_text().unwrap()).unwrap();
+        assert_eq!(wire["call_id"], "call_3");
+        assert_eq!(wire["is_error"], true);
+        assert_eq!(wire["media"][0]["data"], "AQI=");
+        assert_eq!(wire["media"][0]["mime"], "image/png");
+    }
+
+    #[test]
+    fn ws_tool_call_result_caps_the_serialized_frame() {
+        let result = WsToolCallResult::success("call_4", "\n".repeat(8 * 1024 * 1024));
+        let text = result.to_ws_text().unwrap();
+        assert!(text.len() < 1024);
+        let wire: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(wire["call_id"], "call_4");
+        assert_eq!(
+            wire["result"],
+            "remote tool result exceeds the 16777216 byte WebSocket limit"
+        );
+        assert_eq!(wire["is_error"], true);
+        assert!(wire.get("media").is_none());
+    }
+
+    #[test]
+    fn ws_tool_call_result_preflights_both_media_limits() {
+        let image = |data: String| ToolImage {
+            mime: "image/png".into(),
+            data,
+        };
+        let send = |media| {
+            let frame = WsToolCallResult::success("images", "ok".into()).with_media(media);
+            serde_json::from_str::<Value>(&frame.to_ws_text().unwrap()).unwrap()
+        };
+        let small = image("AA==".into());
+        let accepted = send(vec![small.clone(); 8]);
+        assert_eq!(accepted["media"].as_array().unwrap().len(), 8);
+        let rejected = send(vec![small; 9]);
+        assert_eq!(rejected["call_id"], "images");
+        assert_eq!(rejected["is_error"], true);
+        assert!(rejected.get("media").is_none());
+        assert_eq!(
+            rejected["result"],
+            "invalid remote tool output (expected text and up to 8 images, 8 MiB total)"
+        );
+
+        // Two padded blocks total exactly 8 MiB. One extra byte fits the same encoded length.
+        let mut block = "AAAA".repeat((4 * 1024 * 1024) / 3);
+        block.push_str("AA==");
+        let at_limit = send(vec![image(block.clone()); 2]);
+        assert_eq!(at_limit["is_error"], false);
+        assert_eq!(at_limit["media"].as_array().unwrap().len(), 2);
+        let first = image(block.clone());
+        block.replace_range(block.len() - 2.., "A=");
+        assert_eq!(send(vec![first, image(block)]), rejected);
     }
 
     #[test]

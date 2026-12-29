@@ -8,7 +8,7 @@
 //! - fact-event nodes (`events`) → [`WingEvent`], the same typed decoder as
 //!   the live stream (unknown types fall back to `Unknown`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use serde::Deserialize as _;
 
@@ -201,10 +201,9 @@ pub fn replay_messages(
     messages: &[serde_json::Value],
     anchors: &mut AskAnchors,
 ) {
-    // `tool_call_id`s of AskUserQuestion calls: they get no tool card (the ask
-    // event owns the card), so their results must not fall through to the
-    // orphan branch below — same rule as the live `handle_tool_result`.
-    let mut ask_calls: HashSet<String> = HashSet::new();
+    // A remote alias may share the question tool's name. Retain only this
+    // batch's deferred calls until the matching result establishes which it is.
+    let mut deferred = HashMap::new();
     for msg_val in messages {
         // Decoded through the shared SessionMessage mirror: missing optional
         // fields default, null optional fields count as absent, and a payload
@@ -258,13 +257,12 @@ pub fn replay_messages(
                 }
 
                 // Tool calls.
+                deferred.clear();
                 let mut call_ids: Vec<String> = Vec::new();
                 for tc in tool_calls.unwrap_or_default() {
                     if !super::draws_tool_card(&tc.name) {
-                        // 一张 ask 只留一张卡：AskUserQuestion 的工具卡在两条路径
-                        // 都不出现（它的卡来自 ask 事件）。
-                        ask_calls.insert(tc.id.clone());
-                        call_ids.push(tc.id);
+                        call_ids.push(tc.id.clone());
+                        deferred.insert(tc.id.clone(), tc);
                         continue;
                     }
                     let block = ToolCallBlock::new(
@@ -289,18 +287,26 @@ pub fn replay_messages(
                 let Some(tool_call_id) = tool_call_id else {
                     continue;
                 };
-                if ask_calls.contains(&tool_call_id) {
-                    // 它的调用没有卡（见上），结果也没有地方落——不是孤儿。
-                    continue;
+                if let Some(tc) = deferred.remove(&tool_call_id) {
+                    if media.is_empty() {
+                        continue;
+                    }
+                    chat.push(ChatCell::ToolCall(ToolCallBlock::new(
+                        tc.name,
+                        tc.arguments.unwrap_or(serde_json::Value::Null),
+                        tc.id,
+                    )));
                 }
-                let Some(idx) = chat.tool_call_index(&tool_call_id) else {
-                    // Orphan tool result — render as system message.
+                let Some(idx) = chat.pending_tool_call_index(&tool_call_id) else {
+                    // An orphan has no card on which to anchor pictures.
+                    let content =
+                        media::text_with_labels(&content, &media::labels_of_media(&media));
                     chat.push(ChatCell::SystemMessage(format!(
                         "Tool result (orphan): {content}"
                     )));
                     continue;
                 };
-                chat.set_tool_result_by_index(idx, content, tool_success.unwrap_or(true));
+                chat.set_tool_result_by_index(idx, content, tool_success.unwrap_or(true), media);
             }
             _ => {
                 tracing::debug!("Unknown role in replay: {role}");

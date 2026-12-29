@@ -190,12 +190,14 @@ func summaryMessage(message Message) Message {
 		return message
 	}
 	if message.Text() != "" {
+		message.summaryOmittedMedia = true
 		message.Media = nil
 		return message
 	}
 	marker := ImageMessage
 	return Message{
 		Role: message.Role, Content: &marker, ToolCallID: message.ToolCallID, OriginSessionID: message.OriginSessionID,
+		ToolSuccess: message.ToolSuccess, summaryOmittedMedia: true,
 		Sender: message.Sender, emptyToolCall: message.emptyToolCall, emptyOrigin: message.emptyOrigin,
 	}
 }

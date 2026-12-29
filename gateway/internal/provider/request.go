@@ -310,7 +310,12 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 	messages = make([]object, 0, len(call.Messages))
 	anthropic := m.config.Protocol == Anthropic
 	followup := m.config.ImageDelivery == Followup
-	var pending []object
+	type followupTool struct {
+		index  int
+		wire   object
+		images []object
+	}
+	var pending []followupTool
 	var systems []string
 	appendWire := func(wire object) {
 		if anthropic && len(messages) > 0 {
@@ -322,11 +327,48 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 		}
 		messages = append(messages, wire)
 	}
-	flush := func() {
-		if len(pending) > 0 {
-			appendWire(object{"role": conversation.RoleUser, "content": append([]object{textPart(followupGuide)}, pending...)})
-			pending = nil
+	// Fingerprint each message and its own delivered images before merging roles.
+	emit := func(msg *conversation.Message, wire object, delivered []object) error {
+		if call.ProbeCache && msg.Role != conversation.RoleSystem {
+			var observed any = wire
+			if len(delivered) != 0 {
+				observed = []any{wire, followupGuide, delivered}
+			}
+			history, err = objectSegment(history, cache.HistoryLabel(msg.UUID, string(msg.Role)), observed)
+			if err != nil {
+				return err
+			}
 		}
+		appendWire(wire)
+		return nil
+	}
+	// Only images which survived the budget and the storage read participate.
+	flush := func() error {
+		groups := 0
+		for _, tool := range pending {
+			if len(tool.images) != 0 {
+				groups++
+			}
+		}
+		var parts []object
+		for _, tool := range pending {
+			msg := &call.Messages[tool.index]
+			start := len(parts)
+			if len(tool.images) != 0 {
+				if groups > 1 {
+					parts = append(parts, textPart(fmt.Sprintf("Images for tool call %q", msg.ToolCallID)))
+				}
+				parts = append(parts, tool.images...)
+			}
+			if err := emit(msg, tool.wire, parts[start:]); err != nil {
+				return err
+			}
+		}
+		if len(parts) > 0 {
+			appendWire(object{"role": conversation.RoleUser, "content": append([]object{textPart(followupGuide)}, parts...)})
+		}
+		pending = nil
+		return nil
 	}
 	for index, msg := range call.Messages {
 		if ctx.Err() != nil {
@@ -338,17 +380,18 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 			}
 			continue
 		}
-		if msg.Role != conversation.RoleTool {
-			flush()
+		if msg.Role != conversation.RoleTool && len(pending) > 0 {
+			if err := flush(); err != nil {
+				return nil, "", nil, err
+			}
 		}
-		var extra []object
-		before := len(pending)
+		var extra, delivered []object
 		for len(plans) > 0 && plans[0].MessageIndex == index {
 			plan := plans[0]
 			plans = plans[1:]
 			part, image := projectImage(ctx, call.Media, msg.Role, plan, images, anthropic)
 			if followup && msg.Role == conversation.RoleTool && image {
-				pending = append(pending, part)
+				delivered = append(delivered, part)
 			} else {
 				extra = append(extra, part)
 			}
@@ -365,19 +408,17 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 		if wire == nil {
 			continue
 		}
-		if call.ProbeCache && msg.Role != conversation.RoleSystem {
-			var observed any = wire
-			if len(pending) > before {
-				observed = []any{wire, followupGuide, pending[before:]}
-			}
-			history, err = objectSegment(history, cache.HistoryLabel(msg.UUID, string(msg.Role)), observed)
-			if err != nil {
-				return nil, "", nil, err
-			}
+		if len(delivered) != 0 || len(pending) != 0 {
+			pending = append(pending, followupTool{index: index, wire: wire, images: delivered})
+			continue
 		}
-		appendWire(wire)
+		if err := emit(&msg, wire, nil); err != nil {
+			return nil, "", nil, err
+		}
 	}
-	flush()
+	if err := flush(); err != nil {
+		return nil, "", nil, err
+	}
 	return messages, strings.Join(systems, "\n\n"), history, nil
 }
 
@@ -422,6 +463,11 @@ func openAIMessage(msg conversation.Message, extra []object) (object, error) {
 	text := value(msg.Content)
 	if msg.Role == conversation.RoleUser {
 		text = msg.UserTextWithOrigin()
+	}
+	// Chat Completions has no tool error bit. An image can depict a partial result;
+	// identify failures on the source tool message without changing text-only replies.
+	if msg.FailedToolWithMedia() {
+		text = "[tool error] " + text
 	}
 	if msg.Role == conversation.RoleAssistant {
 		var body, thought strings.Builder
@@ -491,7 +537,11 @@ func anthropicMessage(msg conversation.Message, extra []object) (object, error) 
 		if len(extra) > 0 {
 			content = appendText(value(msg.Content), extra)
 		}
-		blocks = []object{{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": content}}
+		result := object{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": content}
+		if msg.ToolSuccess != nil && !*msg.ToolSuccess {
+			result["is_error"] = true
+		}
+		blocks = []object{result}
 	case conversation.RoleUser:
 		blocks = appendText(msg.UserTextWithOrigin(), extra)
 	}

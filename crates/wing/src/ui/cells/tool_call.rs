@@ -318,6 +318,7 @@ pub struct ToolCallBlock {
     pub tool_call_id: String,
     pub status: ToolStatus,
     pub result: Option<String>,
+    pub media: Vec<crate::protocol::MediaRef>,
     /// Local monotonic anchor derived from the last running timing update.
     pub started_at: Option<Instant>,
     /// Server-measured duration for a completed call, in whole seconds.
@@ -357,6 +358,7 @@ impl ToolCallBlock {
             tool_call_id,
             status: ToolStatus::Pending,
             result: None,
+            media: Vec::new(),
             started_at: None,
             duration_secs: None,
             timeout_secs: None,
@@ -379,6 +381,7 @@ impl ToolCallBlock {
             tool_call_id,
             status: ToolStatus::Streaming,
             result: None,
+            media: Vec::new(),
             started_at: None,
             duration_secs: None,
             timeout_secs: None,

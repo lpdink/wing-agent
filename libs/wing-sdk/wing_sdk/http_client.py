@@ -180,6 +180,20 @@ class GatewayClient:
     async def get_session(self, session_id: str) -> dict:
         return await self._get("/api/session/get", params={"session_id": session_id})
 
+    async def read_media(self, session_id: str, media_id: str) -> bytes:
+        """Read a session image by reference, bounded like the Rust client."""
+        params = {"session_id": session_id, "media_id": media_id}
+        async with self._client.stream(
+            "GET", "/api/session/media", params=params
+        ) as response:
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > 16 * 1024 * 1024:
+                    raise ValueError("media response exceeds 16 MiB")
+                data.extend(chunk)
+            return bytes(data)
+
     async def get_session_info(self, session_id: str) -> dict:
         return await self._get("/api/session/info", params={"session_id": session_id})
 

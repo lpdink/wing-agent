@@ -191,15 +191,21 @@ impl ChatView {
 
     /// Find the cell index of the ToolCall block with the given id.
     ///
-    /// Reverse scan (most recent first); tool_call_ids are unique per
-    /// session. This is the ONLY supported way to address tool call cells:
-    /// indices must be computed and consumed within one handler frame,
-    /// never stored across events — anchored insertion below moves cells,
-    /// so any cached index would silently go stale.
+    /// IDs may recur in later batches. Return the latest occurrence, including
+    /// a completed one for derived cells. Anchored insertion can move cells,
+    /// so consume the index within the current handler.
     pub fn tool_call_index(&self, tool_call_id: &str) -> Option<usize> {
         self.cells.iter().rposition(
             |c| matches!(c.cell(), ChatCell::ToolCall(block) if block.tool_call_id == tool_call_id),
         )
+    }
+
+    /// A stream, call or result can only update the latest still-open occurrence.
+    pub(crate) fn pending_tool_call_index(&self, tool_call_id: &str) -> Option<usize> {
+        self.tool_call_index(tool_call_id).filter(|&index| {
+            matches!(self.cells[index].cell(), ChatCell::ToolCall(block)
+                if matches!(block.status, ToolStatus::Streaming | ToolStatus::Pending))
+        })
     }
 
     /// Anchor a diff directly after the ToolCall cell that produced it.
@@ -730,13 +736,20 @@ impl ChatView {
     }
 
     /// Set the result on a tool call block by index (from RenderContext).
-    pub fn set_tool_result_by_index(&mut self, index: usize, result: String, success: bool) {
+    pub fn set_tool_result_by_index(
+        &mut self,
+        index: usize,
+        result: String,
+        success: bool,
+        media: Vec<crate::protocol::MediaRef>,
+    ) {
         if let Some(cached) = self.cell_mut(index)
             && matches!(cached.cell(), ChatCell::ToolCall(_))
         {
             cached.mutate(|cell| {
                 if let ChatCell::ToolCall(block) = cell {
                     block.set_result(result, success);
+                    block.media = media;
                 }
             });
         } else {
@@ -1056,7 +1069,7 @@ mod tests {
         view.push(ChatCell::ToolCall(block));
 
         let idx = view.len() - 1;
-        view.set_tool_result_by_index(idx, "file contents".into(), true);
+        view.set_tool_result_by_index(idx, "file contents".into(), true, Vec::new());
         if let ChatCell::ToolCall(block) = view.cells[idx].cell() {
             assert!(block.result.is_some());
         }
@@ -1307,7 +1320,12 @@ mod tests {
         assert_eq!(view.cells[idx].generation(), before + 1);
 
         // Interrupted turns synthesize a failed result. The timer must stop once the cell leaves Pending.
-        view.set_tool_result_by_index(idx, "Tool call interrupted by user.".into(), false);
+        view.set_tool_result_by_index(
+            idx,
+            "Tool call interrupted by user.".into(),
+            false,
+            Vec::new(),
+        );
         let frozen = view.cells[idx].generation();
         view.tick_bash_timers();
         assert_eq!(view.cells[idx].generation(), frozen);

@@ -735,15 +735,15 @@ mod tests {
             );
             view.push(ChatCell::ToolCall(tool));
         }
-        view.set_tool_result_by_index(1, "first\nsecond".into(), true);
+        view.set_tool_result_by_index(1, "first\nsecond".into(), true, Vec::new());
         view.push(ChatCell::UserMessage("visible tail".into()));
         let before = render_view(&mut view, 40, 3);
         let before_height = view.content_height();
         let before_offset = view.scroll_position();
         assert!(buffer_text(&before).contains("visible tail"));
 
-        view.set_tool_result_by_index(0, "first\nsecond\nthird".into(), true);
-        view.set_tool_result_by_index(1, "shorter".into(), true);
+        view.set_tool_result_by_index(0, "first\nsecond\nthird".into(), true, Vec::new());
+        view.set_tool_result_by_index(1, "shorter".into(), true, Vec::new());
         let after = render_view(&mut view, 40, 3);
         assert_eq!(after, before);
         assert_eq!(view.content_height(), before_height + 2);

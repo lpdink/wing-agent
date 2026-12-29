@@ -121,7 +121,7 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 	if first.Name != "Echo" || string(first.Arguments) != string(call.Arguments) {
 		t.Fatalf("request %+v", first)
 	}
-	if remote.Resolve(other, first.CallID, "stolen", false) {
+	if remote.Resolve(other, first.CallID, RemoteReply{Result: "stolen"}) {
 		t.Fatal("accepted cross-host result")
 	}
 	remote.Drop(old, "connection closed")
@@ -141,7 +141,7 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 	}
 	go invoke()
 	second := readChannel(t, requests)
-	if second.CallID == first.CallID || remote.Resolve(old, second.CallID, "stolen", false) || !remote.Resolve(fresh, second.CallID, "ok", false) || remote.Resolve(fresh, second.CallID, "twice", false) {
+	if second.CallID == first.CallID || remote.Resolve(old, second.CallID, RemoteReply{Result: "stolen"}) || !remote.Resolve(fresh, second.CallID, RemoteReply{Result: "ok"}) || remote.Resolve(fresh, second.CallID, RemoteReply{Result: "twice"}) {
 		t.Fatal("incorrect connection generation or settlement")
 	}
 	if result := readChannel(t, results); !result.Success || result.Content != "ok" {
@@ -187,7 +187,7 @@ func TestRemoteCancellationDuringSendAndReply(t *testing.T) {
 			if cancelCall && len(kinds) != 0 || !cancelCall && (len(kinds) != 1 || kinds[0] != "remote_timeout") {
 				t.Fatalf("blockSend=%t cancel=%t errors=%v", blockSend, cancelCall, kinds)
 			}
-			if remote.Resolve(host, request.CallID, "late", false) || len(host.pending) != 0 {
+			if remote.Resolve(host, request.CallID, RemoteReply{Result: "late"}) || len(host.pending) != 0 {
 				t.Fatal("pending call leaked")
 			}
 		}
@@ -206,7 +206,7 @@ func TestRemoteSharesSendAndReplyDeadline(t *testing.T) {
 			sendDeadline, _ = ctx.Deadline()
 			if lateReply {
 				<-ctx.Done()
-				lateAccepted = remote.Resolve(host, request.CallID, "too late", false)
+				lateAccepted = remote.Resolve(host, request.CallID, RemoteReply{Result: "too late"})
 				return ctx.Err()
 			}
 			time.Sleep(180 * time.Millisecond)
@@ -237,7 +237,7 @@ func TestRemoteAcceptsReplyDuringSend(t *testing.T) {
 	var host *Host
 	var err error
 	host, err = remote.Attach("fast", senderFunc(func(_ context.Context, request RemoteRequest) error {
-		if !remote.Resolve(host, request.CallID, "fast reply", false) {
+		if !remote.Resolve(host, request.CallID, RemoteReply{Result: "fast reply"}) {
 			t.Fatal("rejected reply before sender acknowledgement")
 		}
 		return nil

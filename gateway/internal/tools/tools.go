@@ -180,7 +180,8 @@ func (s Snapshot) Execute(ctx context.Context, inv Invocation, call Call) (Resul
 		var toolErr ToolError
 		if errors.As(err, &toolErr) {
 			inv.recordError("error")
-			out = Output{Content: toolErr.Error()}
+			// An explicit tool failure can still include diagnostic images.
+			out.Content = toolErr.Error()
 		} else {
 			inv.recordError("exception")
 			out = Output{Content: fmt.Sprintf("Error executing tool '%s': %v", call.Name, err)}

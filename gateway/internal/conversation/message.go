@@ -86,6 +86,12 @@ type Message struct {
 	FlatToolCalls []ToolCall
 
 	emptyUUID, emptyParent, emptyUnzip, emptyBoundary, emptyOrigin, emptyToolCall bool
+	summaryOmittedMedia                                                           bool
+}
+
+// FailedToolWithMedia includes text-only summary copies of image-bearing failures.
+func (m Message) FailedToolWithMedia() bool {
+	return m.Role == RoleTool && m.ToolSuccess != nil && !*m.ToolSuccess && (len(m.Media) > 0 || m.summaryOmittedMedia)
 }
 
 type MessageSender string

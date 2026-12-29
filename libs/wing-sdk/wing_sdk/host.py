@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import re
 from typing import Any, Callable
 from urllib.parse import quote
@@ -15,16 +16,18 @@ from urllib.parse import quote
 import httpx
 import websockets
 
-from wing_sdk.schema import RemoteToolSpec, ToolParam
+from wing_sdk.schema import RemoteToolSpec, ToolOutput, ToolParam
 
 
 class ConnectionClosed(Exception):
     """WS 连接关闭。"""
 
 
-# WS 消息上限——与 uvicorn 默认 ws_max_size (16MB) 对齐。websockets 默认
-# 1MB 会拒收大 Write 参数 / 大工具结果帧，直接断连。
+# Remote RPC frames are unchunked in both directions.
 WS_MAX_SIZE = 16 * 1024 * 1024
+_MAX_IMAGES = 8
+_MAX_MEDIA_MIB = 8
+_LOG = logging.getLogger(__name__)
 
 
 class ToolHost:
@@ -157,6 +160,13 @@ class ToolHost:
                 if not isinstance(payload, dict):
                     continue
 
+                if payload.get("type") == "error":
+                    message = payload.get("message")
+                    _LOG.warning(
+                        "Tool host received gateway error: %r",
+                        message if isinstance(message, str) else None,
+                    )
+                    continue
                 if payload.get("type") != "tool_call_request":
                     continue
 
@@ -183,25 +193,56 @@ class ToolHost:
     ) -> None:
         entry = self._tools.get(tool_name)
         if entry is None:
-            await self._send_result(ws, call_id, f"unknown tool: {tool_name}", True)
-            return
+            output = ToolOutput(f"unknown tool: {tool_name}", is_error=True)
+        else:
+            try:
+                result = await entry.handler(**arguments)
+                output = (
+                    result
+                    if isinstance(result, ToolOutput)
+                    else ToolOutput(str(result))
+                )
+            except Exception as e:
+                output = ToolOutput(str(e), is_error=True)
+        await ws.send(_result_text(call_id, output))
 
-        try:
-            result = await entry.handler(**arguments)
-            await self._send_result(ws, call_id, str(result), False)
-        except Exception as e:
-            await self._send_result(ws, call_id, str(e), True)
 
-    async def _send_result(
-        self, ws: Any, call_id: str, result: str, is_error: bool
-    ) -> None:
-        frame = {
+def _result_text(call_id: str, output: ToolOutput) -> str:
+    frame: dict[str, Any] = {
+        "type": "tool_call_result",
+        "call_id": call_id,
+        "result": output.result,
+        "is_error": output.is_error,
+    }
+    try:
+        if not isinstance(output.result, str) or not isinstance(output.is_error, bool):
+            raise TypeError("invalid tool result")
+        if output.media:
+            if (
+                len(output.media) > _MAX_IMAGES
+                or sum(len(image.data) for image in output.media)
+                > _MAX_MEDIA_MIB * 1024 * 1024
+            ):
+                raise ValueError("media limit exceeded")
+            frame["media"] = [image.to_dict() for image in output.media]
+        text = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+        if len(text.encode("utf-8")) <= WS_MAX_SIZE:
+            return text
+        reason = f"remote tool result exceeds the {WS_MAX_SIZE} byte WebSocket limit"
+    except (AttributeError, TypeError, ValueError):
+        reason = (
+            f"invalid remote tool output (expected text and up to {_MAX_IMAGES} images, "
+            f"{_MAX_MEDIA_MIB} MiB total)"
+        )
+    _LOG.warning("%s", reason)
+    return json.dumps(
+        {
             "type": "tool_call_result",
             "call_id": call_id,
-            "result": result,
-            "is_error": is_error,
+            "result": reason,
+            "is_error": True,
         }
-        await ws.send(json.dumps(frame))
+    )
 
 
 # ── 内部 ──────────────────────────────────────────────────────

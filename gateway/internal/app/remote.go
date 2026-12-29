@@ -58,7 +58,8 @@ func (r *remoteTools) Register(_ context.Context, client *httpapi.Client, specs 
 func (r *remoteTools) Resolve(client *httpapi.Client, result httpapi.ToolCallResult) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.remote.Resolve(r.hosts[client], result.CallID, result.Result, result.IsError) {
+	reply := tools.RemoteReply{Result: result.Result, IsError: result.IsError, Media: result.Media}
+	if !r.remote.Resolve(r.hosts[client], result.CallID, reply) {
 		r.log.Debug("ignored remote tool result", "client_id", client.ID(), "call_id", result.CallID)
 	}
 }

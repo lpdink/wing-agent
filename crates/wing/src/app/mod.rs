@@ -48,13 +48,8 @@ use ratatui::layout::Layout;
 use ratatui::layout::Rect;
 use ratatui::widgets::Widget as _;
 
-/// Whether a tool call of this name draws a tool card of its own.
-///
-/// `AskUserQuestion` does not: its card **is** the ask event's (`ask` for the
-/// live one, `ask_settled` for the record). The suppression has six sites — the
-/// live stream / call / result paths, `handle_tool_result`, and the replay's
-/// call loop + result lookup — so the rule lives here once: a seventh site that
-/// forgets it would be invisible (this path already lost a site to exactly that).
+/// The built-in question tool has its own ask card. Defer same-name calls
+/// until a media result identifies a remote alias.
 pub(crate) fn draws_tool_card(tool_name: &str) -> bool {
     tool_name != crate::shared::constants::TOOL_ASK
 }
