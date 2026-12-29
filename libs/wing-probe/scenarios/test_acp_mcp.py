@@ -740,3 +740,55 @@ async def test_acp_mcp_oversized_catalog_does_not_disconnect_others(
         assert "16 MiB" in str((await client.reply(3))["error"])
         assert not probe.requests_for(probe.env.model)
         await client.request(6, "session/close", sessionId=other)
+
+
+async def test_acp_mcp_gateway_loss_revokes_call_and_reaps_process(
+    probe: Probe,
+) -> None:
+    await _configure(probe)
+    path, entry = stdio_fixture(probe, 2)
+    marker = probe.env.root / "pid"
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall(alias("fixture", "local"), {"hold": True})]),
+    )
+    env = probe.env.env_vars()
+    env["WING_GATEWAY_CMD"] = str(probe.env.root / "no-autostart")
+    env.pop("WING_SESSION_ID", None)
+    child = await asyncio.create_subprocess_exec(
+        os.environ["WING_BIN"],
+        "acp",
+        "--trust-mcp-stdio",
+        path,
+        env=env,
+        cwd=probe.workspace,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        client = Acp(child, probe.workspace)
+        await client.initialize(2)
+        sid = (
+            await client.request(2, "session/new", cwd=client.cwd, mcpServers=[entry])
+        )["sessionId"]
+        pid = int(marker.read_text())
+        await decide(
+            client,
+            await prompt_card(client, sid, 2, "session/request_permission"),
+            "allow_once",
+        )
+        async with asyncio.timeout(10):
+            while not marker.with_suffix(".calls").exists():
+                await asyncio.sleep(0.01)
+            await probe.env.kill_gateway()
+            assert await child.wait() == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert child.stderr
+        assert b"synthetic-private" not in await child.stderr.read()
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    await probe.restart_gateway()
