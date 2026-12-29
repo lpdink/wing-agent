@@ -479,37 +479,36 @@ async def test_fleet_hides_only_online_aliases_of_this_gateway(tmp_path: Path) -
         ) as ws:
             assert json.loads(await ws.recv())["type"] == "connected"
 
-        async def create(prefix: str) -> str:
+        # Independent gateways can have identical nonempty session ID lists.
+        sid = "fleet-shared"
+        for prefix, tag in (("/m/mini", "local"), ("/m/dev", "remote")):
             created = await client.post(
-                prefix + "/api/session/create", json={"workspace": str(tmp_path)}
+                prefix + "/api/session/create",
+                json={"workspace": str(tmp_path), "session_id": sid, "tags": [tag]},
             )
-            sid = created.raise_for_status().json()["session_id"]
-            tagged = await client.post(
-                prefix + "/api/session/tag", json={"session_id": sid, "add": ["fleet"]}
-            )
-            tagged.raise_for_status()
-            return sid
+            assert created.raise_for_status().json()["session_id"] == sid
 
-        async def sessions(prefix: str) -> list[str]:
+        async def check_session(prefix: str, tag: str) -> None:
             listing = await client.get(prefix + "/api/session/list")
-            return [row["id"] for row in listing.raise_for_status().json()["sessions"]]
+            [row] = listing.raise_for_status().json()["sessions"]
+            assert (row["id"], row["tags"]) == (sid, [tag])
 
-        local = await create("/m/mini")
-        other = await create("/m/dev")
-        assert await sessions("") == await sessions("/m/mini") == [local]
-        assert await sessions("/m/dev") == [other]
+        await check_hosts("local", "dev")
+        await check_session("", "local")
+        await check_session("/m/mini", "local")
+        await check_session("/m/dev", "remote")
 
         # Repoint the same alias to the independent gateway, then back to the hub.
         document = yaml.safe_load(hub.config_path.read_text())
         for port, aliases, expected in (
-            (remote.port, ("local", "dev", "mini"), other),
-            (hub.port, ("local", "dev"), local),
+            (remote.port, ("local", "dev", "mini"), "remote"),
+            (hub.port, ("local", "dev"), "local"),
         ):
             document["fleet"]["remote_port"] = port
             hub.config_path.write_text(yaml.safe_dump(document, sort_keys=False))
             assert (await client.post("/api/system/reload")).json()["ok"]
             await check_hosts(*aliases)
-            assert await sessions("/m/mini") == [expected]
+            await check_session("/m/mini", expected)
 
 
 @pytest.mark.asyncio

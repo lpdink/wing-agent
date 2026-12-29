@@ -166,9 +166,17 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("proxy failure did not retire the tunnel")
 	}
+	// A new tunnel can reach another gateway without any SSH config change.
+	reconnected := refresh()
+	hosts := s.Hosts()
+	if reconnected == nil || reconnected == third || len(hosts) != 1 || hosts[0].Alias != "dev" ||
+		hosts[0].Status != "online" || hosts[0].Error != nil {
+		t.Fatalf("reconnected gateway not visible: %+v", hosts)
+	}
+	<-opened
 	writeTestFile(t, s.sshConfig, "Host dev\nHostName recovered.example\n")
-	if target := refresh(); target == nil || target == third || s.Hosts()[0].Error != nil {
-		t.Fatal("proxy failure survived reconnection")
+	if target := refresh(); target == nil || target == reconnected || s.Hosts()[0].Error != nil {
+		t.Fatal("changed host did not replace the recovered connection")
 	}
 	recovered := <-opened
 	config.Enabled = false
