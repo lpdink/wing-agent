@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::MessageSender;
 use super::media::tool_media_refs;
-use wing_api_client::models::SessionUsage;
 use wing_api_client::models::{MediaRef, SessionListDelta};
+use wing_api_client::models::{SessionUsage, WsToolCallRequest};
 
 // HTTP and WS share these nested payloads.
 pub use wing_api_client::models::{AgentInfo, BranchTargetInfo, CommandInfo};
@@ -882,10 +882,6 @@ impl WingEvent {
     /// Decode a complete frame before serde's internally tagged enum buffers
     /// free-form numbers. Invalid events must reach the transport's close reason.
     pub(crate) fn decode_wire(text: &str) -> Result<Self, String> {
-        if let Ok(event) = wing_api_client::session_json::decode_event::<WingEvent>(text) {
-            return Ok(event);
-        }
-
         // Reading just the tag skips even numbers outside f64 range. Never log
         // the frame or serde's error text, which can contain argument values.
         #[derive(Deserialize)]
@@ -899,6 +895,14 @@ impl WingEvent {
                 text.len()
             ));
         };
+        // The display decoder buffers numbers in an internally tagged enum. Host calls
+        // must validate the original bytes, including frames released after reassembly.
+        if kind == "tool_call_request" {
+            return Self::decode_tool_call(text);
+        }
+        if let Ok(event) = wing_api_client::session_json::decode_event::<WingEvent>(text) {
+            return Ok(event);
+        }
         if matches!(kind.as_str(), "session_list_changed" | "session_list_reset") {
             #[derive(Deserialize)]
             struct Generation {
@@ -922,6 +926,28 @@ impl WingEvent {
             "{kind} is not a valid event ({} bytes)",
             text.len()
         ))
+    }
+
+    fn decode_tool_call(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Route {
+            call_id: String,
+            name: String,
+            session_id: Option<String>,
+            request_id: Option<String>,
+        }
+        let route: Route = serde_json::from_str(text).map_err(|_| "invalid tool call route")?;
+        // Keep the route for one failed result. Only validated objects may reach approval.
+        let arguments = serde_json::from_str::<WsToolCallRequest>(text)
+            .map(|request| request.arguments)
+            .unwrap_or(serde_json::Value::Null);
+        Ok(Self::ToolCallRequest {
+            call_id: route.call_id,
+            name: route.name,
+            arguments,
+            session_id: route.session_id,
+            request_id: route.request_id,
+        })
     }
 
     /// Returns the `type` discriminator string for this event.

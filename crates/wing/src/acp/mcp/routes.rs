@@ -122,6 +122,10 @@ impl Bridge {
                         value.and_then(|v|result(&id, v))
                     }
                 }
+            } else if !call.arguments.is_object() {
+                Err(
+                    "MCP call not executed. Arguments must be a lossless JSON object. Check numeric precision and reserved keys.",
+                )
             } else {
                 Err("MCP tool permission denied")
             };

@@ -690,6 +690,25 @@ fn scoped_tool_numbers_are_never_silently_rounded() {
     use wing::protocol::ClientRequest;
     use wing_api_client::models::WsToolCallRequest;
 
+    fn check_event(raw: &str, expected: &serde_json::Value) {
+        let wing::gateway::chunk::Outcome::Deliver(events) =
+            wing::gateway::Reassembler::default().on_text(raw)
+        else {
+            panic!("an unrepresentable argument must not disconnect the gateway");
+        };
+        let [
+            WingEvent::ToolCallRequest {
+                call_id, arguments, ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("lost the private route")
+        };
+        let frame: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(frame["call_id"], call_id.as_str());
+        assert_eq!(arguments, expected);
+    }
+
     let mut frames = include_str!("fixtures/wire_scoped_numbers.jsonl").lines();
     for number in ["18446744073709551617", "0.123456789012345678901"] {
         let prompt = frames.next().unwrap();
@@ -702,13 +721,16 @@ fn scoped_tool_numbers_are_never_silently_rounded() {
         for err in errors {
             assert!(err.to_string().contains("lossless"), "{err}");
         }
+        check_event(call, &serde_json::Value::Null);
     }
     // The shortest decimal for this f64 is identical to the Go token.
     let prompt: ClientRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
-    let call: WsToolCallRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let raw = frames.next().unwrap();
+    let call: WsToolCallRequest = serde_json::from_str(raw).unwrap();
     let limit = &prompt.scoped_tools[0].input_schema["properties"]["limit"]["const"];
     assert_eq!(limit.to_string(), "90.33333333333333");
     assert_eq!(call.arguments["bounds"][0].to_string(), "90.33333333333333");
+    check_event(raw, &call.arguments);
     assert!(frames.next().is_none());
 }
 

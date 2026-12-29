@@ -792,3 +792,59 @@ async def test_acp_mcp_gateway_loss_revokes_call_and_reaps_process(
             child.kill()
             await child.wait()
     await probe.restart_gateway()
+
+
+LOSSY = ["18446744073709551617", "0.123456789012345678901", "1.0e-500"]
+
+
+@pytest.mark.parametrize("number", LOSSY)
+async def test_acp_mcp_lossy_arguments_are_call_errors(
+    probe: Probe, number: str
+) -> None:
+    await _configure(probe)
+    model = probe.env.model
+    name = alias("t3-code", NAME)
+    probe.register(
+        model,
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    name,
+                    '{"before":null,"bounds":[' + number + "]}",
+                    id="invalid-number",
+                )
+            ]
+        ),
+        Turn.of(text="rejected"),
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    name, {"before": None, "bounds": [9007199254740993]}, id="exact"
+                )
+            ]
+        ),
+        Turn.of(text="recovered"),
+    )
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "precision")
+        await client.request(3, "session/prompt", sessionId=sid, prompt=PROMPT)
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        result = next(
+            c
+            for c in client.events(sid, "tool_call_update")
+            if c.get("status") == "failed"
+        )
+        assert result["toolCallId"] == "invalid-number" and "lossless" in str(result)
+        assert "lossless" in str(probe.request(model, 1).body["messages"])
+        client.updates.clear()
+        card = await prompt_card(client, sid, 2, "session/request_permission")
+        assert card["params"]["subject"]["toolCall"]["rawInput"]["arguments"][
+            "bounds"
+        ] == [9007199254740993]
+        await decide(client, card, "allow_once")
+        call = await rpc(client, "precision", "tools/call")
+        assert call["params"]["params"]["arguments"]["bounds"] == [9007199254740993]
+        await answer_card(
+            client, call, result={"content": [{"type": "text", "text": "ok"}]}
+        )
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
