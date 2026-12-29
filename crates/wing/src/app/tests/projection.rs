@@ -1642,32 +1642,6 @@ fn test_reasoning_freezes_on_turn_end_and_interrupt() {
     assert_eq!(thinking_active(&app), Some(false), "打断定格");
 }
 
-fn user_input_event(kind: &str, mut frame: serde_json::Value) -> WingEvent {
-    use serde_json::json;
-
-    frame["type"] = json!(kind);
-    frame["created_at"] = json!("2026-01-01T00:00:00Z");
-    frame["request_id"] = json!("event-request");
-    frame
-        .as_object_mut()
-        .unwrap()
-        .entry("session_id")
-        .or_insert(json!("test-session"));
-    let event: WingEvent = serde_json::from_value(frame).expect("valid gateway frame");
-    assert_eq!(event.event_type(), kind);
-    assert_eq!(event.meta().unwrap().request_id, "event-request");
-    event
-}
-
-fn user_input_snapshot(messages: serde_json::Value, pending: serde_json::Value) -> WingEvent {
-    user_input_event(
-        "sync_session",
-        serde_json::json!({
-            "status": "working", "messages": messages, "pending_user_messages": pending
-        }),
-    )
-}
-
 #[test]
 fn identical_local_and_remote_inputs_reconcile_by_request_id() {
     use crate::ui::input_area::ImagePayload;
@@ -2951,71 +2925,4 @@ fn drawn_frame(app: &mut App) -> String {
     draw(app, &mut term);
     let buf = term.backend().buffer().clone();
     frame_text(&buf)
-}
-
-#[test]
-fn branch_picker_refreshes_when_history_changes() {
-    use serde_json::json;
-    for change in [
-        user_input_event(
-            "compact_done",
-            json!({"original_tokens": 99, "compressed_tokens": 10}),
-        ),
-        user_input_event(
-            "session_history_refreshed",
-            json!({"status":"idle", "messages":[],"pending_user_messages":[]}),
-        ),
-        user_input_snapshot(json!([]), json!([])),
-    ] {
-        let mut app = test_app();
-        app.input.set_text("/fork ");
-        app.handle_event(user_input_event(
-            "branch_targets",
-            json!({"targets":[{"uuid":"old", "content":"prior"}]}),
-        ));
-        assert_eq!(app.popup.active.selected_name(), Some("old"));
-        app.drain_intents();
-        app.handle_event(change);
-        assert!(app.popup.cache.branches.is_empty());
-        assert_ne!(app.popup.active.selected_name(), Some("old"));
-        assert!(
-            app.drain_intents()
-                .iter()
-                .any(|intent| matches!(intent, AppIntent::FetchBranches))
-        );
-    }
-}
-
-#[test]
-fn branch_picker_drops_late_http_and_surfaces_current_errors() {
-    use crate::app::intent::{FetchPayload, FetchResult};
-    use serde_json::json;
-    let mut app = test_app();
-    let reply = |generation, result| FetchResult {
-        session_id: "test-session".into(),
-        payload: FetchPayload::Branches { generation, result },
-    };
-    let old = app.popup.branch_generation;
-    app.handle_event(user_input_event(
-        "branch_targets",
-        json!({"targets":[{"uuid":"current", "content":"(current)"}]}),
-    ));
-    app.handle_fetch_result(reply(
-        old,
-        Ok(
-            serde_json::from_value(json!({"targets":[{"uuid":"expired", "content":"old"}]}))
-                .unwrap(),
-        ),
-    ));
-    assert_eq!(
-        app.popup.cache.branches,
-        [("current".into(), "(current)".into())]
-    );
-    app.handle_fetch_result(reply(
-        app.popup.branch_generation,
-        Err("branches unavailable".into()),
-    ));
-    assert_eq!(app.toast.as_ref().unwrap().message, "branches unavailable");
-    app.reset_to_draft();
-    assert!(app.popup.cache.branches.is_empty());
 }

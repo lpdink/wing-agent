@@ -29,7 +29,7 @@ use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::todo_msg::TodoMessage;
 use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::cells::tool_call::ToolStatus;
-use crate::ui::chat_view::{ChatCell, UserMessageBody};
+use crate::ui::chat_view::{ChatCell, Submission, UserMessageBody};
 use crate::ui::status_bar::TurnUsage;
 use crate::ui::toast::Toast;
 use crate::ui::welcome::SessionFacts;
@@ -90,7 +90,6 @@ impl App {
             }
             WingEvent::SyncSession(snapshot) => {
                 if Some(snapshot.session_id.as_str()) == self.subscription_target() {
-                    self.pending_session_snapshot = None;
                     self.apply_sync_session(snapshot);
                 }
                 return;
@@ -649,10 +648,15 @@ impl App {
     }
 
     pub(super) fn adopt_session_identity(&mut self, session_id: String) -> bool {
+        let fork_draft = self.end_snapshot_wait(&session_id);
         if self.session_id() == Some(&session_id) {
+            self.invalidate_branch_targets();
             return false;
         }
         self.view = super::draft::SessionView::session(session_id);
+        if let Some(draft) = fork_draft {
+            self.restore_draft(Submission::text(draft));
+        }
         self.first_send = None;
         self.popup.close_active();
         self.invalidate_branch_targets();
@@ -683,12 +687,13 @@ impl App {
     }
 
     pub(super) fn use_live_session(&mut self) {
-        let Some(pending) = self.pending_session_snapshot.take() else {
+        let Some(pending) = self.pending_session_snapshot.as_ref() else {
             return;
         };
+        let session_id = pending.session_id.clone();
         self.clear_ask_state();
         self.close_model_panel();
-        if self.adopt_session_identity(pending.session_id) {
+        if self.adopt_session_identity(session_id) {
             self.chat.clear();
             self.status = crate::ui::status_bar::StatusData {
                 connected: self.connected,
@@ -739,9 +744,6 @@ impl App {
             ..
         } = snapshot;
         let switched = self.adopt_session_identity(session_id);
-        if !switched {
-            self.invalidate_branch_targets();
-        }
         self.history_incomplete = false;
         // 快照是一次完整替换，而旁路卡片不在它的重放材料里（`persist=False`）：一次
         // sync 就丢掉卡片（不假装它还在）。丢弃要留一条 trace —— 用户可能正等着这张卡

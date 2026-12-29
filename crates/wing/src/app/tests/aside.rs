@@ -195,10 +195,7 @@ fn test_btw_is_not_held_by_the_deferral_gates() {
         (
             "snapshot pending",
             Box::new(|app: &mut App| {
-                app.pending_session_snapshot = Some(crate::app::PendingSessionSnapshot {
-                    session_id: "test-session".into(),
-                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                });
+                app.await_session_snapshot("test-session".into());
             }),
         ),
     ] {

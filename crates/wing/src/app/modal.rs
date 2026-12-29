@@ -756,6 +756,21 @@ impl App {
         if !self.popup.active.is_active() || !self.popup.active.has_items() {
             return false;
         }
+        if matches!(
+            key.code,
+            crossterm::event::KeyCode::Tab | crossterm::event::KeyCode::Enter
+        ) {
+            if self.popup.unseen_branch().is_some() {
+                return true;
+            }
+            // Retry the loading placeholder without rewriting the filter or forgetting the selection.
+            if self.popup.drawn_branch.is_some()
+                && matches!(self.popup.active, ActivePopup::Command { .. })
+            {
+                self.update_popup();
+                return true;
+            }
+        }
         match key.code {
             crossterm::event::KeyCode::Up => {
                 self.popup.active.move_up();
@@ -811,9 +826,13 @@ impl App {
                             }
                         }
                     }
-                    self.popup.close_active();
                     let text = self.input.expand_and_get_text();
-                    let text = text.trim().to_string();
+                    let text = if self.popup.drawn_branch.is_some() {
+                        text
+                    } else {
+                        text.trim().to_owned()
+                    };
+                    self.popup.close_active();
                     self.input.clear();
                     if !text.is_empty() {
                         // 命令补全只提交文本：改写草稿的那一步已经用文本重建过

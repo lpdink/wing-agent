@@ -303,6 +303,7 @@ pub async fn execute_intent(
         }
         AppIntent::FetchBranches => {
             let Some(session_id) = app.session_id().map(str::to_owned) else {
+                report_no_session(app);
                 return;
             };
             let Some(t) = transport.as_ref() else {
@@ -383,7 +384,7 @@ pub async fn execute_intent(
             {
                 match t.http.fork_session(&old_session_id, &target_uuid).await {
                     Ok(resp) => {
-                        adopt_new_session(
+                        let switched = adopt_new_session(
                             app,
                             t,
                             Some(old_session_id),
@@ -391,6 +392,9 @@ pub async fn execute_intent(
                             Switch::Fork,
                         )
                         .await;
+                        if switched && let Some(pending) = app.pending_session_snapshot.as_mut() {
+                            pending.fork_draft = resp.draft.filter(|draft| !draft.is_empty());
+                        }
                     }
                     Err(e) => report_switch_failure(app, Switch::Fork, e),
                 }
@@ -455,6 +459,9 @@ pub async fn execute_intent(
             {
                 match t.http.rewind_session(id, &target_uuid).await {
                     Ok(_) => {
+                        if target_uuid != "current" {
+                            app.invalidate_branch_targets();
+                        }
                         app.show_toast(Toast::info(
                             "Session rewound",
                             std::time::Duration::from_secs(2),
