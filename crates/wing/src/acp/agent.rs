@@ -561,6 +561,7 @@ async fn attach_existing(
     cwd: &std::path::Path,
     replay: HistoryReplay,
 ) -> Result<Attached, Error> {
+    validate_cwd(cwd)?;
     let resumed = hub.http.resume_session(session_id).await.map_err(|err| {
         if err.is_session_archived() {
             // 已归档不是"未知"：会话还在，只是冻着——给出可行动的指引
@@ -576,17 +577,11 @@ async fn attach_existing(
             hub_error(HubError::Gateway(err.to_string()))
         }
     })?;
-    if let Some(workspace) = resumed.workspace.as_deref().map(PathBuf::from)
-        && workspace.is_absolute()
-        && workspace.as_path() != cwd
-    {
-        // 路径写法差异（符号链接 / 尾斜杠）不该打断打开线程：只记日志。
-        tracing::info!(
-            session_id,
-            requested = %cwd.display(),
-            workspace = %workspace.display(),
-            "acp: load/resume cwd differs from the session workspace",
-        );
+    let matches = resumed.workspace.as_deref().map(std::path::Path::new).is_some_and(|workspace| {
+        workspace.is_absolute() && (workspace == cwd || matches!((workspace.canonicalize(), cwd.canonicalize()), (Ok(actual), Ok(requested)) if actual == requested))
+    });
+    if !matches {
+        return Err(Error::invalid_params().data("cwd does not match the session workspace"));
     }
 
     let attached = hub

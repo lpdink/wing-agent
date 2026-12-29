@@ -178,6 +178,9 @@ impl Peer {
             }
             "session/set_config_option" => {
                 fields(&params, &["sessionId", "configId", "type", "value"])?;
+                if !self.v2 && params.get("type").is_some() && params["type"] != "id" {
+                    return Err(Error::invalid_params().data("expected a select option ID"));
+                }
                 if self.v2 {
                     let r: v2::SetSessionConfigOptionRequest = decode(params)?;
                     let v2::SessionConfigOptionValue::Id { value } = r.value else {
@@ -194,6 +197,16 @@ impl Peer {
             }
             "session/prompt" => {
                 fields(&params, &["sessionId", "prompt"])?;
+                let blocks = params["prompt"]
+                    .as_array()
+                    .ok_or_else(Error::invalid_params)?;
+                if blocks
+                    .iter()
+                    .any(|block| !matches!(block["type"].as_str(), Some("text" | "resource_link")))
+                {
+                    return Err(Error::invalid_params()
+                        .data("unsupported prompt content; use text or resource_link"));
+                }
                 let (r, echo) = if self.v2 {
                     let r: v2::PromptRequest = decode(params)?;
                     (
@@ -251,6 +264,20 @@ impl Peer {
         }
         let update = match update {
             v1::SessionUpdate::ToolCall(call) => v2::SessionUpdate::ToolCallUpdate(convert(call)?),
+            v1::SessionUpdate::ToolCallUpdate(mut call) => {
+                // v2 silently skips invalid content entries, including v1's oldText/newText diffs.
+                let content = call.fields.content.take();
+                let mut update: v2::ToolCallUpdate = convert(call)?;
+                if let Some(entries) = content {
+                    update = update.content(
+                        entries
+                            .into_iter()
+                            .map(tool_content)
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                }
+                v2::SessionUpdate::ToolCallUpdate(update)
+            }
             v1::SessionUpdate::ConfigOptionUpdate(options) => {
                 v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(configs(
                     options.config_options,
@@ -260,6 +287,32 @@ impl Peer {
         };
         self.send(&id.0, update)
     }
+}
+
+fn tool_content(entry: v1::ToolCallContent) -> Result<v2::ToolCallContent, Error> {
+    let v1::ToolCallContent::Diff(diff) = entry else {
+        return convert(entry);
+    };
+    let path = diff.path.to_string_lossy().replace(['\r', '\n'], " ");
+    let (change, old_path) = if diff.old_text.is_some() {
+        (
+            v2::DiffChange::modify(diff.path),
+            format!("a/{}", path.trim_start_matches('/')),
+        )
+    } else {
+        (v2::DiffChange::add(diff.path), "/dev/null".to_string())
+    };
+    let new_path = format!("b/{}", path.trim_start_matches('/'));
+    let patch = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(20))
+        .diff_lines(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text)
+        .unified_diff()
+        .header(&old_path, &new_path)
+        .to_string();
+    Ok(v2::ToolCallContent::Diff(v2::Diff::patch(
+        patch,
+        vec![change],
+    )))
 }
 
 pub(super) fn configs(

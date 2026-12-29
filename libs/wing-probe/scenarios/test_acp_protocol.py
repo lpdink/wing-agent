@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -102,7 +102,7 @@ class Acp:
 
 
 @asynccontextmanager
-async def acp(probe: Probe, version: int, *args: str) -> AsyncIterator[Acp]:
+async def acp(probe: Probe, version: int, *args: str) -> AsyncGenerator[Acp]:
     env = probe.env.env_vars()
     env["WING_GATEWAY_CMD"] = str(probe.env.root / "no-autostart")
     env.pop("WING_SESSION_ID", None)
@@ -558,3 +558,147 @@ async def test_acp_unsupported_flags(probe: Probe, args: tuple[str, ...]) -> Non
         stdout,
         stderr,
     )
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_unsupported_requests(probe: Probe, version: int) -> None:
+    probe.register(probe.env.model, Turn.of(text="should not run"))
+    async with acp(probe, version) as client:
+        for extra in [
+            {"mcpServers": [{"type": "acp", "name": "t3-code", "serverId": "t3-code"}]},
+            {
+                "mcpServers": [
+                    {
+                        "command": "/usr/bin/false",
+                        "args": [],
+                        "env": [],
+                        "name": "stdio",
+                    }
+                ]
+            },
+            {"mcpServers": [{"type": "unknown", "token": "not-for-errors"}]},
+            {"additionalDirectories": [client.cwd]},
+            {"additionalDirectories": [42]},
+            {"systemPrompt": {"text": "not-for-errors"}},
+        ]:
+            await client.send(
+                "session/new", 2, **({"cwd": client.cwd, "mcpServers": []} | extra)
+            )
+            error = (await client.reply(2))["error"]
+            assert error["code"] == -32602 and "not-for-errors" not in str(error)
+        sid = (
+            await client.request(
+                3,
+                "session/new",
+                cwd=client.cwd,
+                mcpServers=[],
+                _meta={"client": "test"},
+            )
+        )["sessionId"]
+        for method in [
+            "session/delete",
+            "session/fork",
+            "session/set_mode",
+            "session/set_model",
+            "providers/list",
+        ]:
+            await client.send(method, 4, sessionId=sid)
+            assert (await client.reply(4))["error"]["code"] == -32601
+        await client.send(
+            "session/resume",
+            5,
+            sessionId=sid,
+            cwd=client.cwd,
+            replayFrom={"type": "unknown"},
+        )
+        assert (await client.reply(5))["error"]["code"] == -32602
+        if version == 2:
+            await client.send(
+                "session/load", 6, sessionId=sid, cwd=client.cwd, mcpServers=[]
+            )
+            assert (await client.reply(6))["error"]["code"] == -32601
+        for kind in ["image", "audio", "resource", "future"]:
+            await client.send(
+                "session/prompt",
+                7,
+                sessionId=sid,
+                prompt=[
+                    {"type": "text", "text": "never send partial prompt"},
+                    {
+                        "type": kind,
+                        "data": "YQ==",
+                        "mimeType": "image/png",
+                        "resource": {"uri": "file:///a", "text": "abc"},
+                    },
+                ],
+            )
+            assert (await client.reply(7))["error"]["code"] == -32602
+        assert not probe.requests_for(probe.env.model)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_restore_workspace(probe: Probe, version: int) -> None:
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        await client.request(3, "session/close", sessionId=sid)
+        for cwd in [".", str(probe.workspace.parent)]:
+            await client.send(
+                "session/resume", 4, sessionId=sid, cwd=cwd, mcpServers=[]
+            )
+            assert (await client.reply(4))["error"]["code"] == -32602
+        alias = probe.workspace.parent / "alias"
+        alias.symlink_to(probe.workspace, target_is_directory=True)
+        await client.request(
+            5, "session/resume", sessionId=sid, cwd=str(alias), mcpServers=[]
+        )
+
+
+async def test_acp_v2_diff(probe: Probe) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    "Write", {"path": "sample.txt", "content": "created\n"}, id="create"
+                )
+            ]
+        ),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, 2) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        await client.request(
+            3,
+            "session/prompt",
+            sessionId=sid,
+            prompt=[{"type": "text", "text": "write"}],
+        )
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        for phase in ["live", "replay"]:
+            if phase == "replay":
+                await client.request(4, "session/close", sessionId=sid)
+                client.updates.clear()
+                await client.request(
+                    5,
+                    "session/resume",
+                    sessionId=sid,
+                    cwd=client.cwd,
+                    replayFrom={"type": "start"},
+                )
+            patches = [
+                block
+                for update in client.events(sid, "tool_call_update")
+                for block in update.get("content", [])
+                if block["type"] == "diff"
+            ]
+            assert patches, client.updates
+            assert patches[-1]["changes"][0]["operation"] == "add"
+            assert (
+                Path(patches[-1]["changes"][0]["path"])
+                == probe.workspace / "sample.txt"
+            )
+            assert "+created" in patches[-1]["patch"]["text"]

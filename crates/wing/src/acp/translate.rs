@@ -578,49 +578,34 @@ pub fn turn_end(event: &WingEvent) -> Option<TurnEnd> {
 ///   换行会改变原文）；
 /// - `ResourceLink` 追加一行路径（`file://` 前缀去掉、百分号编码还原），仅用于让
 ///   模型看到路径；前一行不是换行结尾时先补一个换行；
-/// - `Image` / `Audio` / `Resource`（本步未广告的能力）记 warn 跳过；
-/// - 拍平后 trim 为空 → `None`（调用方回 invalid params）。
+/// - 其它 URI 保留原文，不把远端主机映射成本地路径；不支持的块拒绝整个请求。
 pub fn flatten_prompt(prompt: &[ContentBlock]) -> Option<String> {
     let mut out = String::new();
     for block in prompt {
         match block {
             ContentBlock::Text(text) => out.push_str(&text.text),
-            ContentBlock::ResourceLink(link) => match file_uri_to_path(&link.uri) {
-                Some(path) => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push_str(&path);
+            ContentBlock::ResourceLink(link) if !link.uri.trim().is_empty() => {
+                if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
-                // 客户端内部 uri（`zed://…` 之类）：追加进 prompt 只会给模型一行
-                // 无意义文本，跳过（`file://` 主路径不受影响）。
-                None => tracing::debug!(
-                    uri = %link.uri,
-                    "acp: non-file resource link skipped"
-                ),
-            },
-            other => {
-                tracing::warn!(
-                    block = content_block_name(other),
-                    "acp: prompt block not advertised; skipped"
-                );
+                let path = file_uri_to_path(&link.uri);
+                out.push_str(path.as_deref().unwrap_or(&link.uri));
+                out.push('\n');
             }
+            _ => return None,
         }
     }
-    let trimmed = out.trim_end();
-    if trimmed.trim().is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    if matches!(prompt.last(), Some(ContentBlock::ResourceLink(_))) {
+        out.pop();
     }
+    (!out.trim().is_empty()).then_some(out)
 }
 
-/// `file://` URI → 本地路径；`None` = 不是本地文件链接（调用方跳过不追加）。
+/// `file://` URI → 本地路径；`None` = 不是本地文件链接（保留 URI）。
 ///
 /// scheme 大小写不敏感（URI 规范）；主机段只接受空主机（`file:///abs`，主流客户端都
 /// 这么发）与 `localhost`（`file://localhost/abs`，URI 规范里等价于空主机）；其它主机是
-/// **另一台机器**上的路径，拼进 prompt 只会误导模型 → 跳过。
+/// **另一台机器**上的路径，因此不可丢弃主机名。
 fn file_uri_to_path(uri: &str) -> Option<String> {
     // 前 7 字节是 ASCII scheme 才继续（`get(..7)` 对非 ASCII 边界返回 None，切片安全）。
     let rest = match uri.get(..7) {
@@ -664,17 +649,6 @@ fn percent_decode_minimal(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn content_block_name(block: &ContentBlock) -> &'static str {
-    match block {
-        ContentBlock::Text(_) => "text",
-        ContentBlock::Image(_) => "image",
-        ContentBlock::Audio(_) => "audio",
-        ContentBlock::ResourceLink(_) => "resource_link",
-        ContentBlock::Resource(_) => "resource",
-        _ => "unknown",
-    }
 }
 
 // ============================================================
@@ -1623,23 +1597,25 @@ mod tests {
     }
 
     #[test]
-    fn flatten_prompt_skips_unadvertised_blocks() {
+    fn flatten_prompt_rejects_mixed_unadvertised_blocks() {
         use agent_client_protocol::schema::v1::ImageContent;
         let prompt = vec![
             ContentBlock::Image(ImageContent::new("aGk=", "image/png")),
             text_block("描述这张图"),
         ];
-        assert_eq!(flatten_prompt(&prompt).as_deref(), Some("描述这张图"));
+        assert_eq!(flatten_prompt(&prompt), None);
     }
 
     #[test]
-    fn flatten_prompt_skips_non_file_links() {
-        // 客户端内部 uri（zed://…）不追加：模型不该看到一行无意义文本。
+    fn flatten_prompt_retains_non_file_links() {
         assert_eq!(
             flatten_prompt(&[text_block("hi"), link("zed://thread/42")]).as_deref(),
-            Some("hi")
+            Some("hi\nzed://thread/42")
         );
-        assert_eq!(flatten_prompt(&[link("zed://thread/42")]), None);
+        assert_eq!(
+            flatten_prompt(&[link("zed://thread/42")]).as_deref(),
+            Some("zed://thread/42")
+        );
         // `file://` 主路径不受影响。
         assert_eq!(
             flatten_prompt(&[link("file:///tmp/a.rs")]).as_deref(),
@@ -1657,16 +1633,15 @@ mod tests {
     }
 
     #[test]
-    fn flatten_prompt_maps_localhost_and_skips_remote_hosts() {
+    fn flatten_prompt_maps_localhost_and_retains_remote_hosts() {
         // `localhost` = 空主机的等价写法（URI 规范）：路径照常追加。
         assert_eq!(
             flatten_prompt(&[link("file://localhost/tmp/a.rs")]).as_deref(),
             Some("/tmp/a.rs")
         );
-        // 其它主机是另一台机器上的路径：跳过（不拼出一个 `host/path` 相对路径）。
-        assert_eq!(flatten_prompt(&[link("file://build-box/tmp/a.rs")]), None);
-        // 没有路径的 `file://localhost` 同样没有内容可追加。
-        assert_eq!(flatten_prompt(&[link("file://localhost")]), None);
+        for uri in ["file://build-box/tmp/a.rs", "file://localhost"] {
+            assert_eq!(flatten_prompt(&[link(uri)]).as_deref(), Some(uri));
+        }
     }
 
     #[test]

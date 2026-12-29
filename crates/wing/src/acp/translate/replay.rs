@@ -652,7 +652,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|message| message_updates(stepwise, message))
+            .filter_map(|message| SessionMessage::from_json(message).ok())
+            .flat_map(|message| message_updates(stepwise, &message))
             .collect();
         for (index, value) in events.iter().enumerate() {
             if let Ok(event @ WingEvent::DiffContent { .. }) = WingEvent::deserialize(value) {
