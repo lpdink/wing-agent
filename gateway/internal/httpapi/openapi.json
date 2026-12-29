@@ -1594,6 +1594,10 @@
           "tools"
         ],
         "summary": "注册远程工具",
+        "description": "先连接 /ws?client_id=…，用同一 client_id 注册。网关在该连接发送 tool_call_request，宿主按 RemoteToolCallResult 通过原连接应答。每个调用只接受一次结果。",
+        "x-websocket-result": {
+          "$ref": "#/components/schemas/RemoteToolCallResult"
+        },
         "operationId": "register_tools_api_tools_register_post",
         "parameters": [
           {
@@ -4605,7 +4609,8 @@
               "$ref": "#/components/schemas/MediaRef"
             },
             "type": "array",
-            "title": "Media"
+            "title": "Media",
+            "description": "用户或工具消息的会话图片引用，按出现顺序排列。工具失败时也可携带图片。"
           },
           "origin_session_id": {
             "type": "string",
@@ -5380,6 +5385,69 @@
         ],
         "title": "ReloadResultItem",
         "description": "reload 端点中每一项重载的结果。"
+      },
+      "RemoteToolCallResult": {
+        "type": "object",
+        "description": "宿主向网关发送的单个 WebSocket 文本消息。序列化后最多 16 MiB。保留工具返回文本，图片总计最多 8 MiB 原始字节。不能使用事件分片。",
+        "required": [
+          "call_id",
+          "result"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_call_result",
+            "default": "tool_call_result"
+          },
+          "call_id": {
+            "type": "string",
+            "description": "原连接 tool_call_request 的一次性 RPC 标识。"
+          },
+          "result": {
+            "type": "string",
+            "description": "文本。仅返回图片时传空字符串。"
+          },
+          "is_error": {
+            "type": "boolean",
+            "default": false,
+            "description": "工具执行失败时为 true，仍可附带诊断图片。"
+          },
+          "media": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/RemoteToolImage"
+            }
+          }
+        }
+      },
+      "RemoteToolImage": {
+        "type": "object",
+        "description": "单张图片的原始数据，网关按内容检查格式、尺寸及 images.max_bytes 和 images.max_edge 限制。",
+        "required": [
+          "mime",
+          "data"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "mime": {
+            "type": "string",
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "image/webp"
+            ]
+          },
+          "data": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "minLength": 4,
+            "maxLength": 11184812,
+            "description": "标准 base64，按需填充，单行，无 data URL 前缀。"
+          }
+        }
       },
       "RemoteToolSpec": {
         "properties": {

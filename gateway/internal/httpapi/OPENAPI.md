@@ -39,6 +39,10 @@ go -C gateway test ./internal/httpapi -run '^TestWSWireFixtures$' -count=1 -args
 git diff -- crates/wing-api-client/tests/fixtures crates/wing/tests/fixtures
 ```
 
+### 远程工具图片样本
+
+[wire_remote_media.jsonl](../../../crates/wing/tests/fixtures/wire_remote_media.jsonl) 也由 `TestWSWireFixtures` 生成。[Go 生产器](ws_wire_remote_test.go) 经实际宿主连接捕获工具请求和解码过的失败回包，再用同一张合成 PNG 生成会话结果事件和历史消息。第二行对照 `RemoteToolCallResult`，第四行对照 `HistoryMessage`。[Rust 回环测试](../../../crates/wing/tests/ws_remote_media.rs) 检查宿主实际收发、即时事件及回放，真实网关的完整调用链见 [Probe](../../../libs/wing-probe/scenarios/test_remote_media.py)。
+
 ### 会话数字样本
 
 上述命令也更新两份当前样本。`gateway/internal/app/http_wire_numbers_test.go` 通过冷恢复、真实 HTTP 路由和 SQLite 生成 `crates/wing-api-client/tests/fixtures/session_numbers_wire.json`。`gateway/internal/httpapi/ws_wire_numbers_test.go` 通过实际发送队列与分片器生成 `crates/wing/tests/fixtures/wire_numbers.jsonl`。这两份都不写入 `v010/`。
@@ -55,7 +59,7 @@ git diff -- crates/wing-api-client/tests/fixtures crates/wing/tests/fixtures
 go -C gateway test -count=1 ./internal/app ./internal/httpapi ./internal/session ./internal/turn
 cargo test --locked -p wing-api-client --lib -- numeric_ session_json::
 cargo test --locked -p wing-api-client -p wing --test wire_contract --test memory_settings_wire --test memory_e2e --test tui_draft_e2e
-cargo test --locked -p wing --test ws_numbers --test ws_frame_chunking --test wait_fail_fast_e2e
+cargo test --locked -p wing --test ws_numbers --test ws_remote_media --test ws_frame_chunking --test wait_fail_fast_e2e
 uv sync --project libs/wing-probe --locked
 make test-python
 make test-probe GO_PROBE_STRICT=0 GO_PROBE_ARGS='scenarios/test_go_contract_openapi.py scenarios/test_go_contract_ws.py scenarios/test_frame_chunking.py scenarios/test_sdk_http_client.py'

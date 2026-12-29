@@ -58,7 +58,7 @@ type schema struct {
 	Enum                               []any
 	Const                              any
 	Minimum, Maximum, ExclusiveMinimum *float64
-	MaxLength                          *int
+	MaxLength, MaxItems                *int
 }
 
 func (m models) validate(s *schema, value any) error {
@@ -122,6 +122,9 @@ func (m models) validate(s *schema, value any) error {
 		}
 	case []any:
 		if s.Type == "array" {
+			if s.MaxItems != nil && len(v) > *s.MaxItems {
+				return fmt.Errorf("array exceeds maxItems")
+			}
 			for i, elem := range v {
 				if err := m.validate(s.Items, elem); err != nil {
 					return fmt.Errorf("[%d]: %w", i, err)
@@ -193,6 +196,7 @@ func checkDocument(t *testing.T, doc document) {
 		}
 	}
 	checkModels(t, doc.Components.Schemas)
+	checkRemoteReply(t, doc.Components.Schemas)
 	ids := map[string]string{}
 	for path, methods := range doc.Paths {
 		for method, op := range methods {
@@ -327,5 +331,36 @@ func checkParameters(t *testing.T, op operation, method, target string) {
 	}
 	if len(query) > 0 || header || memoryID {
 		t.Fatalf("%s undocumented parameters: query=%v header=%v id=%v", target, query, header, memoryID)
+	}
+}
+
+func checkRemoteReply(t *testing.T, schemas models) {
+	t.Helper()
+	data, err := os.ReadFile("testdata/ws_wire_cli/wire_remote_media.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame, history map[string]any
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 4 || json.Unmarshal([]byte(lines[1]), &frame) != nil || json.Unmarshal([]byte(lines[3]), &history) != nil {
+		t.Fatal("invalid remote media fixture")
+	}
+	result := schemas["RemoteToolCallResult"]
+	if err := schemas.validate(result, frame); err != nil {
+		t.Fatalf("tool reply: %v", err)
+	}
+	if err := schemas.validate(schemas["HistoryMessage"], history); err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	item := frame["media"].([]any)[0]
+	for _, invalid := range []any{nil, history["media"], []any{item, item, item, item, item, item, item, item, item}} {
+		frame["media"] = invalid
+		if err := schemas.validate(result, frame); err == nil {
+			t.Fatalf("invalid host media: %v", invalid)
+		}
+	}
+	delete(frame, "media")
+	if err := schemas.validate(result, frame); err != nil {
+		t.Fatalf("plain text reply: %v", err)
 	}
 }

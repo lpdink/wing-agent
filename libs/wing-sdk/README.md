@@ -45,6 +45,32 @@ asyncio.run(host.run())
 参数 schema 从函数签名（名称、类型、默认值）与 Google-style docstring
 的 Args section 推断；显式 `params=[ToolParam(...)]` 可覆盖。
 
+### 图片结果
+
+普通工具继续返回字符串。需要图像或显式报告失败时，返回 `ToolOutput`。示例在宿主工作目录预先放好允许分享的 `screen.png`，会话选用 `camera.Capture`。
+
+```python
+import asyncio
+from pathlib import Path
+from wing_sdk import ToolHost, ToolImage, ToolOutput
+
+host = ToolHost(client_id="camera")
+
+
+@host.tool(name="Capture")
+async def capture() -> ToolOutput:
+    """返回已保存的屏幕截图。"""
+    data = await asyncio.to_thread(Path("screen.png").read_bytes)
+    return ToolOutput("当前屏幕", media=[ToolImage("image/png", data)])
+
+
+asyncio.run(host.run())
+```
+
+`ToolImage` 接收原始 `bytes`，SDK 负责 base64 编码。`ToolOutput("未完成", media=[...], is_error=True)` 可同时报告错误和诊断图。仅传图片可省 `result`。每次最多 8 张、合计 8 MiB，单图和尺寸还受网关配置限制。每帧最多 16 MiB，SDK 对超限结果发送小型错误回复。旧网关可能忽略媒体，请使用配套版本。完整约束见[网关说明](../../gateway/README.md#远程工具的图片结果)。
+
+有权查看会话的客户端可通过 `await client.get_session(session_id)` 读取 `messages`。工具记录中 `media` 按出现顺序列出引用，`await client.read_media(session_id, ref["id"])` 返回原始字节，读取上限 16 MiB。仅持 `tool_runtime` 密钥的宿主没有会话读取权限。
+
 ### 标准工具
 
 SDK 提供六个与网关内置工具同名的标准工具（Bash/Read/Write/Edit/Glob/Grep），

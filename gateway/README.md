@@ -61,6 +61,24 @@ Rust API 客户端默认的 `settings_get` 校验整份文档。若 `extra_body`
 
 内置 Bash 在有效 YOLO 下直接执行，否则每个非空命令（含纯空白）逐次确认，不按 shell 子句或正则免问。拒绝、取消或无回答都不执行。`y` 只批准本次，`yolo` 同时开启会话内免问。默认 `yolo: false`，`agents[].yolo` 为 null 时继承。`wing run` 与 `wing -p` 新建时强制开启，`wing run -r` 保留原会话策略，`wing resume` 只加载会话。远程工具的权限由宿主控制。
 
+### 远程工具的图片结果
+
+宿主先连接 `/ws?client_id=...`，再用同一个 `X-Client-Id` 调用 `POST /api/tools/register`。会话通过 `namespace.name` 选择工具。`tool_runtime` 角色可在原连接上直接返回图片，无需上传权限。宿主负责判断工具能否执行以及哪些内容可发给模型。使用支持图片的宿主和配套网关，旧网关可能忽略额外字段。
+
+收到 `tool_call_request` 后，把其中的 `call_id` 原样放入同一连接的 `tool_call_result`。使用 [Python SDK](../libs/wing-sdk/README.md#图片结果) 或 Rust 的 `wing_api_client::tool_host::ToolHost`。手动构帧时参见 [OpenAPI](internal/httpapi/openapi.json) 的 `RemoteToolCallResult` 及 [Go 样本](../crates/wing/tests/fixtures/wire_remote_media.jsonl)。
+
+| 字段 | 约定 |
+| --- | --- |
+| `type`、`call_id` | `tool_call_result` 和原请求的 RPC ID。模型的 `tool_call_id` 用于事件及历史。 |
+| `result` | 必填字符串。仅有图片时传空串。 |
+| `is_error` | 可省，默认 `false`。失败也可带图，空错误文案显示 `remote tool error`。 |
+| `media` | 可省，数组最多 8 张。每项只含 `mime` 和 `data`。后者为单行标准 base64，按需填充，不加 data URL 前缀。 |
+
+- 图片按内容识别 `image/png`、`image/jpeg`、`image/gif` 或 `image/webp` 并核对声明。沿用上传入口的文件头与尺寸检查，未做完整像素解码。每张受 `images.max_bytes` 和 `images.max_edge` 限制，默认 4,718,592 字节、长边 8000 像素。每次返回解码后合计最多 8 MiB，包括重复图片。整个 UTF-8 JSON 消息最多 16 MiB，上行不支持 `_chunk`，超出硬限制会断开连接。
+- 调用只结算一次。其他连接、重复、取消或超时后的回复无效。信封缺字段、含额外键、重复键或显式 `null` 会在宿主连接报错，可在原截止时间内更正。已认领的结果若含无效图片或存储失败，本次调用失败，不发布部分引用。网关在写入前校验整批图片，按内容计算 ID，仅写入调用会话。部分写入后若中断，可能留下未被引用的对象。路径、URL 和既存引用不能用作图片输入。
+- 即时事件提供 `tool_result`、`tool_media` 和 `tool_success`。历史 `role=tool` 提供 `content`、可选 `media` 和 `tool_success`，文字沿用截断策略，图片只留引用。获准读取会话的客户端用 `GET /api/session/media?session_id=...&media_id=...` 取字节。TUI 按调用卡片显示，关闭图片时保留标签。`tool_result_turn` 仍是文本和状态。
+- 模型收到文本和有序图片，不保留交错位置。OpenAI 默认在连续工具消息后追加图片，带图失败的工具文本加 `[tool error]`。Anthropic 默认把图内联到 `tool_result`，失败时写入 `is_error: true`。非视觉模型收到省略原因，模型请求的图片限额与驱逐策略仍然生效。
+
 ## 工程验证
 
 按 [AGENTS.md](../AGENTS.md#开发) 准备工具。保留完整检出和测试符号链接，Go 测试会读 Rust 仓内样本。Python 只用于独立 SDK、Probe 和工程工具，锁与虚拟环境在 `libs/wing-probe/`，无需根环境。
