@@ -210,6 +210,9 @@ async def test_content_failures_are_attributed_separately(probe: Probe) -> None:
     )
 
     truncated = failure_message(results["truncated.png"])
+    assert truncated.startswith(
+        f"read_file: {expected_path(probe, 'truncated.png')}: "
+    ), truncated
     assert "image header is truncated or corrupt" in truncated, truncated
     assert "cannot parse png dimensions" in truncated, truncated
 
@@ -315,6 +318,7 @@ async def test_no_vision_message_suggests_a_sibling_vision_model(
     message = failure_message(read_results(session)["pic.png"])
     assert f"model '{TEXT_MODEL}' does not declare vision capability" in message
     assert "No image was stored." in message, message
+    assert message.startswith("read_file: images require vision."), message
     assert "vision" in message[:47], message
     assert "capabilities: {vision: true}" in message, message
     assert (
