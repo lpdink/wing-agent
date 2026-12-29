@@ -48,7 +48,7 @@ func TestColdCompactHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := full.Chain()
-	if len(want.Full()) != 5 || !reflect.DeepEqual(got.Active(), want.Active()) || got.Tip() != want.Tip() {
+	if len(want.RetainedHistory()) != 5 || !reflect.DeepEqual(got.Active(), want.Active()) || got.Tip() != want.Tip() {
 		t.Fatalf("full and active views disagree, tip %q", got.Tip())
 	}
 	if !reflect.DeepEqual(got.BranchTargets(), want.BranchTargets()) {

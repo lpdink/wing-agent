@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"slices"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -32,12 +31,7 @@ func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*convers
 		return nil, nil, err
 	}
 	if chain == nil {
-		chain = decoder.Chain()
-		for _, node := range slices.Backward(chain.Full()) {
-			if result = node.TurnEnd(); result != nil {
-				break
-			}
-		}
+		chain, result = decoder.Restore()
 	}
 	return chain, result, nil
 }

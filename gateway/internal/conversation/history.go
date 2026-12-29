@@ -237,6 +237,11 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 	if err != nil {
 		return RewindPlan{}, err
 	}
+	// An active walk can stop at a missing parent or a cycle. In the latter
+	// case a copied parent would lead back into the discarded suffix.
+	if _, cycle := chain.Find(chain.active[0].predecessor(false)); cycle {
+		return RewindPlan{}, fmt.Errorf("cannot rewind a cyclic active window")
+	}
 	draft := target.Message.Text()
 	marker := "[rewind_to_root]"
 	message := Message{Role: RoleSystem, Content: &marker}
@@ -270,6 +275,7 @@ type ForkPlan struct {
 	Records  []RawRecord
 	Draft    string
 	MediaIDs []string
+	window   []int // Physical positions of the source ancestors in Records, in active order.
 }
 
 // HistoryDecoder follows rejected calls along parent links in one append-order
@@ -335,15 +341,16 @@ func (d *HistoryDecoder) observeAssistant(row RawRecord, readable bool) {
 	}
 }
 
-func (d *HistoryDecoder) decode(row RawRecord) (Node, *rejectedCalls, error) {
-	node, err := DecodeNode(row)
+// Observe only rows inside the selected prefix. Unreadable rows still
+// propagate rejected call IDs through the parent links of tools and events.
+func (d *HistoryDecoder) observeCalls(row RawRecord, node Node) *rejectedCalls {
 	role := textField(row, "role")
 	if role != string(RoleTool) && role != "event" {
 		d.unlinked = nil
 		if role == string(RoleAssistant) {
-			d.observeAssistant(row, err == nil)
+			d.observeAssistant(row, node.Message != nil)
 		}
-		return node, nil, err
+		return nil
 	}
 	group := d.byParent[textField(row, "parent_uuid")]
 	if absent(row["parent_uuid"]) {
@@ -353,11 +360,11 @@ func (d *HistoryDecoder) decode(row RawRecord) (Node, *rejectedCalls, error) {
 		if uuid := textField(row, "uuid"); uuid != "" {
 			d.byParent[uuid] = group
 		}
-		if err == nil && role == string(RoleTool) && group.ids[node.Message.ToolCallID] {
-			return node, group, nil
+		if node.Message != nil && role == string(RoleTool) && group.ids[node.Message.ToolCallID] {
+			return group
 		}
 	}
-	return node, nil, err
+	return nil
 }
 
 // A readable copy may follow the result. Decide only at the end of the selected prefix.
@@ -366,7 +373,8 @@ func (d *HistoryDecoder) orphan(group *rejectedCalls) bool {
 }
 
 func (d *HistoryDecoder) Append(row RawRecord) error {
-	node, group, err := d.decode(row)
+	node, err := DecodeNode(row)
+	group := d.observeCalls(row, node)
 	if err != nil {
 		return err
 	}
@@ -390,7 +398,27 @@ func (d *HistoryDecoder) Chain() *Chain {
 			kept = append(kept, node)
 		}
 	}
-	return NewChain(kept)
+	chain := NewChain(kept)
+	// Fork scans stop at the selected occurrence, before orphan filtering.
+	// Only results before the winner count, even if more follow it.
+	dropped := make(map[string]int)
+	for _, node := range d.nodes {
+		id, _, _ := node.links()
+		if d.orphan(d.candidates[node.Message]) {
+			dropped[id]++
+		} else if n := dropped[id]; n != 0 && node == chain.indexed[id] {
+			chain.countEarlier(id, n)
+		}
+	}
+	return chain
+}
+
+type forkRecord struct {
+	row        RawRecord
+	id, parent string
+	media      []MediaRef
+	candidate  *rejectedCalls
+	shadowed   bool
 }
 
 // PlanFork consumes a readable prefix using the same callback shape as the
@@ -398,50 +426,57 @@ func (d *HistoryDecoder) Chain() *Chain {
 func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
 	var plan ForkPlan
 	var cut *Message
-	var skip map[string]int
+	window := chain.active
 	if target != "current" {
 		node, err := chain.branchMessage(target)
 		if err != nil {
 			return ForkPlan{}, err
 		}
 		cut = node.Message
-		skip = maps.Clone(chain.shadowed)
+		window = window[:slices.Index(window, node)]
 		plan.Draft = cut.Text()
 	}
 	found := cut == nil
+	root := cut != nil && len(window) == 0
+	skip := maps.Clone(chain.shadowed)
 	decoder := HistoryDecoder{fork: true}
-	type forkRecord struct {
-		row       RawRecord
-		media     []MediaRef
-		candidate *rejectedCalls
-	}
 	var pending []forkRecord
+	parse := ParseRecord
+	if root {
+		parse = decoder.lines.borrow
+	}
 	err := scan(func(line json.RawMessage) bool {
-		row, err := ParseRecord(line)
+		row, err := parse(line)
 		if err != nil {
 			return true
 		}
-		if cut != nil {
-			id := textField(row, "uuid")
-			// Match the last readable occurrence, even when an older draft has identical text.
-			if skip[id] > 0 {
-				if _, err := DecodeNode(row); err == nil {
-					skip[id]--
-					return true
-				}
-			} else if id == target {
-				if node, err := DecodeNode(row); err == nil {
-					m := node.Message
-					found = m != nil && m.ParentUUID == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft
-					return false
-				}
-			}
-		}
-		node, group, err := decoder.decode(row)
-		if err != nil {
+		// At the window root only the cut needs verification. Nothing before
+		// it can be inherited, including media on old branches.
+		if root && textField(row, "uuid") != target {
 			return true
 		}
-		entry := forkRecord{row: canonicalRecord(row), candidate: group}
+		node, err := DecodeNode(row)
+		id, parent, _ := node.links()
+		shadowed := skip[id] > 0
+		if shadowed {
+			skip[id]--
+		} else if cut != nil && id == target {
+			m := node.Message
+			found = m != nil && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft
+			return false
+		}
+		// A skipped assistant cannot rescue a tool result. A skipped tool
+		// or event can still propagate the rejection to later descendants.
+		omit := cut != nil && shadowed
+		if omit && node.Message != nil && node.Message.Role != RoleTool {
+			decoder.unlinked = nil
+			return true
+		}
+		group := decoder.observeCalls(row, node)
+		if err != nil || omit {
+			return true
+		}
+		entry := forkRecord{row: canonicalRecord(row), id: id, parent: parent, candidate: group, shadowed: shadowed}
 		if node.Message != nil {
 			entry.media = node.Message.Media
 		}
@@ -454,21 +489,9 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 	if !found {
 		return ForkPlan{}, fmt.Errorf("UUID %q not found in history", target)
 	}
-	pending = slices.DeleteFunc(pending, func(entry forkRecord) bool { return decoder.orphan(entry.candidate) })
-	// A summary or a rewind copy may immediately follow a discarded branch.
-	// Trim only the detached suffix. An ancestor can follow its child in a repaired log.
-	if cut != nil && len(pending) != 0 && (cut.ParentUUID == "" || textField(pending[len(pending)-1].row, "uuid") != cut.ParentUUID) {
-		ancestors := make(map[string]bool)
-		for _, node := range chain.active {
-			if node.Message == cut {
-				break
-			}
-			id, _, _ := node.links()
-			ancestors[id] = true
-		}
-		for len(pending) != 0 && !ancestors[textField(pending[len(pending)-1].row, "uuid")] {
-			pending = pending[:len(pending)-1]
-		}
+	pending, plan.window, err = decoder.forkPrefix(pending, window, cut == nil)
+	if err != nil {
+		return ForkPlan{}, err
 	}
 	seenMedia := make(map[string]bool)
 	plan.Records = make([]RawRecord, 0, len(pending))
@@ -481,35 +504,98 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 			}
 		}
 	}
-	if err := remapFork(plan.Records, newID); err != nil {
+	if err := plan.remapFork(newID); err != nil {
 		return ForkPlan{}, err
 	}
 	return plan, nil
 }
 
-func remapFork(records []RawRecord, newID func() string) error {
-	ids := make(map[string]string, len(records))
-	seen := make(map[string]bool, len(records))
-	last := ""
-	for _, row := range records {
-		if !absent(row["uuid"]) {
-			last = textField(row, "uuid")
+func (d *HistoryDecoder) forkPrefix(records []forkRecord, window []Node, current bool) ([]forkRecord, []int, error) {
+	// Map source ancestors to their winning physical occurrences. Checking
+	// UUIDs alone would also accept an older copy after tool filtering.
+	wanted := make(map[string]int, len(window))
+	for i, node := range window {
+		id, _, _ := node.links()
+		wanted[id] = i
+	}
+	positions := make([]int, len(window))
+	for i := range positions {
+		positions[i] = -1
+	}
+	for i, row := range records {
+		if at, ok := wanted[row.id]; ok && !row.shadowed && positions[at] < 0 {
+			positions[at] = i
+		}
+	}
+	last := -1
+	var tip string
+	for i, pos := range positions {
+		if pos < 0 || d.orphan(records[pos].candidate) {
+			// A repaired assistant after the cut cannot rescue a result within
+			// it. Only a contiguous prefix of the same window can survive.
+			if current || i == 0 {
+				return nil, nil, fmt.Errorf("missing fork ancestor: %w", ErrOutsideWindow)
+			}
+			positions = positions[:i]
+			break
+		}
+		last, tip = pos, records[pos].id
+	}
+	kept := records[:0]
+	for i, row := range records {
+		if d.orphan(row.candidate) {
+			continue
+		}
+		// An ancestor can occur physically after the desired tip. A detached
+		// child referencing that tip would prevent it from being a leaf.
+		if at, ok := wanted[row.id]; ok && at < len(positions) && positions[at] == i {
+			positions[at] = len(kept)
+		} else if !current && (i > last || row.parent == tip) {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	return kept, positions, nil
+}
+
+// Child verifies the actual encoded records with the same leaf selection as
+// cold recovery. Do this before staging a directory or publishing a session.
+func (plan ForkPlan) Child(nodes []Node) (*Chain, error) {
+	chain := NewChain(nodes)
+	if len(nodes) != len(plan.Records) || !slices.EqualFunc(plan.window, chain.active, func(index int, node Node) bool {
+		return index < len(nodes) && nodes[index] == node
+	}) {
+		return nil, fmt.Errorf("fork would select another branch: %w", ErrOutsideWindow)
+	}
+	return chain, nil
+}
+
+func (plan *ForkPlan) remapFork(newID func() string) error {
+	ids := make(map[string]string, len(plan.Records))
+	seen := make(map[string]bool, len(plan.Records))
+	for _, row := range plan.Records {
+		if old := textField(row, "uuid"); old != "" {
 			id := newID()
 			if id == "" || seen[id] {
 				return fmt.Errorf("invalid or duplicate fork UUID %q", id)
 			}
-			ids[last], seen[id] = id, true
+			ids[old], seen[id] = id, true
 		}
 	}
-	for _, row := range records {
+	var tip string
+	if len(plan.window) != 0 {
+		last := plan.window[len(plan.window)-1]
+		tip = ids[textField(plan.Records[last], "uuid")]
+	}
+	for _, row := range plan.Records {
 		for _, key := range []string{"uuid", "parent_uuid", "unzip_last_uuid", "usage_boundary_uuid"} {
 			var old string
-			if absent(row[key]) || json.Unmarshal(row[key], &old) != nil {
+			if absent(row[key]) || json.Unmarshal(row[key], &old) != nil || (old == "" && key != "usage_boundary_uuid") {
 				continue
 			}
 			mapped := ids[old]
 			if key == "usage_boundary_uuid" && mapped == "" {
-				mapped = ids[last]
+				mapped = tip
 			}
 			setText(row, key, mapped)
 		}

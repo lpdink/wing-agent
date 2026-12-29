@@ -296,6 +296,12 @@ func (a *apiTest) checkRequired(method, target, request string, body object) {
 }
 
 func (a *apiTest) exchange(method, target, request string, input any, response string, status int) object {
+	a.t.Helper()
+	return a.checkExchange(method, target, request, input, response, status, status < 400)
+}
+
+// A schema-valid request can fail when the session window has changed.
+func (a *apiTest) checkExchange(method, target, request string, input any, response string, status int, validInput bool) object {
 	t := a.t
 	t.Helper()
 	path, _, _ := strings.Cut(target, "?")
@@ -326,7 +332,7 @@ func (a *apiTest) exchange(method, target, request string, input any, response s
 		if err != nil {
 			t.Fatal(err)
 		}
-		a.checkJSON(key, *op.RequestBody, request, payload, status < 400)
+		a.checkJSON(key, *op.RequestBody, request, payload, validInput)
 	}
 	headers, data := a.request(method, target, payload, media, status)
 	result, ok := op.Responses[strconv.Itoa(status)]
@@ -457,19 +463,21 @@ func (a *apiTest) exerciseSessions() {
 		"session_id": id, "request_id": "seed", "content": "remember", "media": []object{media},
 		"origin_session_id": "parent", "tool_call_id": nil,
 	}, "SendMessageResponse")
+	var eventID string
 	for {
 		frame := read()
 		if frame["type"] == "error" {
 			t.Fatal(frame)
 		}
 		if frame["type"] == "done" {
+			eventID = frame["uuid"].(string)
 			break
 		}
 	}
 	post("unsubscribe", "UnsubscribeRequest", target, "OkResponse")
 	for path, name := range map[string]string{
 		"get": "SessionGetResponse", "info": "SessionInfoResponse", "status": "SessionStatusResponse",
-		"branches": "BranchesResponse", "cache": "SessionCacheResponse",
+		"cache": "SessionCacheResponse",
 	} {
 		suffix := "?session_id=" + id
 		if path == "cache" {
@@ -494,14 +502,57 @@ func (a *apiTest) exerciseSessions() {
 	a.call("POST", "/api/wake/cancel", "WakeCancelRequest", object{"id": wake["wake"].(object)["id"]}, "WakeCancelResponse")
 	post("aside", "AsideRequest", object{"session_id": id, "content": "details?", "request_id": "side"}, "AsideResponse")
 	post("interrupt", "InterruptRequest", target, "OkResponse")
-	post("fork", "ForkSessionRequest", object{"source_session_id": id, "target_uuid": "current"}, "ForkSessionResponse")
-	post("rewind", "RewindRequest", object{"session_id": id, "target_uuid": "current"}, "RewindResponse")
+	const branches = "/api/session/branches?session_id=" + id
+	choices := a.call("GET", branches, "", nil, "BranchesResponse")["targets"].([]any)
+	if len(choices) != 2 || choices[0].(object)["content"] != "remember" || choices[1].(object)["uuid"] != "current" {
+		t.Fatalf("unexpected branch targets: %v", choices)
+	}
+	expired := choices[0].(object)["uuid"].(string)
+	fork := post("fork", "ForkSessionRequest", object{"source_session_id": id, "target_uuid": "current"}, "ForkSessionResponse")
+	rewind := post("rewind", "RewindRequest", object{"session_id": id, "target_uuid": "current"}, "RewindResponse")
+	if fork["draft"] != "" || rewind["draft"] != nil {
+		t.Fatalf("unexpected current drafts: fork=%v rewind=%v", fork, rewind)
+	}
 	post("compact", "CompactRequest", object{"session_id": id, "instruction": "preserve"}, "CompactResponse")
+	for _, tc := range []struct {
+		uuid         string
+		forkStatus   int
+		rewindDetail string
+	}{
+		{expired, 400, "active window"},
+		{"  ", 400, "blank UUID"},
+		{eventID, 404, "not a message"},
+		{"unknown", 404, "not found"},
+	} {
+		a.checkExchange("POST", "/api/session/fork", "ForkSessionRequest",
+			object{"source_session_id": id, "target_uuid": tc.uuid}, "ErrorResponse", tc.forkStatus, true)
+		refused := a.checkExchange("POST", "/api/session/rewind", "RewindRequest",
+			object{"session_id": id, "target_uuid": tc.uuid}, "ErrorResponse", 400, true)
+		if !strings.Contains(refused["detail"].(string), tc.rewindDetail) {
+			t.Fatalf("wrong rejection for %q: %v", tc.uuid, refused)
+		}
+	}
+	checkUnavailable := func(code string) {
+		t.Helper()
+		for _, body := range []object{
+			a.exchange("GET", branches, "", nil, "ErrorResponse", 404),
+			a.checkExchange("POST", "/api/session/fork", "ForkSessionRequest",
+				object{"source_session_id": id, "target_uuid": "current"}, "ErrorResponse", 404, true),
+			a.checkExchange("POST", "/api/session/rewind", "RewindRequest",
+				object{"session_id": id, "target_uuid": "current"}, "ErrorResponse", 404, true),
+		} {
+			if body["error"] != code {
+				t.Fatalf("expected %s, got %v", code, body)
+			}
+		}
+	}
 	post("release", "ReleaseRequest", target, "ReleaseResponse")
+	checkUnavailable("not_found")
 	post("resume", "ResumeSessionRequest", object{"session_id": id, "agent": object{"model_id": "demo"}}, "ResumeSessionResponse")
 	if result := post("archive", "ArchiveRequest", target, "ArchiveResponse"); result["archived"] != true {
 		t.Fatal(result)
 	}
+	checkUnavailable("session_archived")
 	a.call("GET", "/api/session/archive", "", nil, "ArchivedSessionsResponse")
 	post("archive", "ArchiveRequest", object{"session_id": id, "archived": false}, "ArchiveResponse")
 }
