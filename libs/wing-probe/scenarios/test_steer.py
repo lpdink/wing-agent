@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import pytest
 import yaml
 from wing_probe import (
+    ContextView,
     Driver,
     DriverHttpError,
     Probe,
@@ -613,6 +614,49 @@ async def test_empty_ordinary_input_is_rejected_on_both_transports(
     assert (await session.chat("valid")).data["result"] == "recovered"
 
 
+def _assert_single_tool_image(context: ContextView) -> None:
+    images = [
+        part["image_url"]["url"]
+        for message in context.body["messages"]
+        if isinstance(message["content"], list)
+        for part in message["content"]
+        if part.get("type") == "image_url"
+    ]
+    assert [base64.b64decode(url.split(",", 1)[1]) for url in images] == [PNG]
+
+
+@pytest.mark.probe_env(models=[VISION_MODEL])
+async def test_interrupt_keeps_only_the_completed_read_attachment(probe: Probe) -> None:
+    (probe.workspace / "capture").write_bytes(PNG)
+    probe.register(
+        MODEL,
+        Turn.of(
+            tool_calls=[_ask_call(), ToolCall("Read", {"path": "capture"}, id="pic")]
+        ),
+        Turn.of(text="continued"),
+    )
+    session = await probe.session(model=MODEL, tools=["AskUserQuestion", "Read"])
+    await session.send("read while waiting")
+    done = await session.watch.expect("tool_call_result", where={"tool_call_id": "pic"})
+    assert done.data["tool_success"] is True, done.data
+    (ref,) = done.data["tool_media"]
+    assert (await session.interrupt())["ok"] is True
+    await session.watch.expect("interrupted")
+    _, canceled = session.watch.events("tool_call_result")
+    assert canceled.data["tool_call_id"] == "call_ask"
+    assert canceled.data["tool_success"] is False and canceled.data["tool_media"] == []
+    await probe.restart_gateway()
+    resumed = await probe.resume(session.session_id)
+    messages = (await resumed.get())["messages"]
+    ask, pic = [m for m in messages if m["role"] == "tool"]
+    assert ask["tool_call_id"] == "call_ask" and not ask.get("media")
+    assert pic["tool_call_id"] == "pic" and pic["media"] == [ref]
+    assert (await resumed.chat("continue")).data["result"] == "continued"
+    context = probe.context(MODEL, 1)
+    context.assert_tool_pairing()
+    _assert_single_tool_image(context)
+
+
 @pytest.mark.probe_env(models=[VISION_MODEL])
 async def test_rewind_to_steer_preserves_tool_media(probe: Probe) -> None:
     (probe.workspace / "tool.png").write_bytes(PNG)
@@ -664,14 +708,7 @@ async def test_rewind_to_steer_preserves_tool_media(probe: Probe) -> None:
         "call_image",
         image_tool["content"],
     )
-    images = [
-        part["image_url"]["url"]
-        for message in context.body["messages"]
-        if isinstance(message["content"], list)
-        for part in message["content"]
-        if part.get("type") == "image_url"
-    ]
-    assert [base64.b64decode(url.split(",", 1)[1]) for url in images] == [PNG]
+    _assert_single_tool_image(context)
 
 
 async def _send_http(session: Session, request_id: str, content: str) -> dict:
