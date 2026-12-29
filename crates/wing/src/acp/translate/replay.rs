@@ -37,6 +37,14 @@ use super::ToolCards;
 ///
 /// 非 `sync_session` 事件 → 空序列（调用方只会在快照上调用它）。
 pub fn replay_updates(cards: &mut ToolCards, event: &WingEvent) -> Vec<SessionUpdate> {
+    project(cards, event, &mut Vec::new())
+}
+
+pub(in crate::acp) fn project(
+    cards: &mut ToolCards,
+    event: &WingEvent,
+    images: &mut Vec<(usize, Vec<crate::protocol::MediaRef>)>,
+) -> Vec<SessionUpdate> {
     let WingEvent::SyncSession(SessionSnapshot {
         messages,
         uncommitted,
@@ -58,35 +66,33 @@ pub fn replay_updates(cards: &mut ToolCards, event: &WingEvent) -> Vec<SessionUp
 
     let mut updates = Vec::new();
     for message in messages {
-        updates.extend(message_updates(cards, message));
+        let index = updates.len();
+        let Ok(message) = SessionMessage::from_json(message) else {
+            tracing::debug!("acp: skipping undecodable history record");
+            continue;
+        };
+        updates.extend(message_updates(cards, &message));
+        if message.role == "tool" && !message.media.is_empty() && updates.len() > index {
+            images.push((index, message.media));
+        }
     }
     replay_fact_events(cards, events, &mut updates);
     updates
 }
 
 /// 一条历史 Message 投影（`SessionMessage`）→ update 序列。
-fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<SessionUpdate> {
-    let message = match SessionMessage::from_json(value) {
-        Ok(message) => message,
-        Err(err) => {
-            tracing::debug!(
-                error = %err,
-                "acp: history record skipped (not a Message projection)",
-            );
-            return Vec::new();
-        }
-    };
+fn message_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<SessionUpdate> {
     let mut updates = match message.role.as_str() {
         "user" => super::user_chunk_with_media(&message.content, &message.media),
-        "assistant" => assistant_updates(cards, &message),
-        "tool" => tool_updates(cards, &message),
+        "assistant" => assistant_updates(cards, message),
+        "tool" => tool_updates(cards, message),
         role => {
             // system / 空 role / 未知角色：ACP 侧没有对应物。
             tracing::debug!(role, "acp: history message role skipped");
             Vec::new()
         }
     };
-    if let Some(id) = message.uuid {
+    if let Some(id) = &message.uuid {
         for update in &mut updates {
             match update {
                 SessionUpdate::UserMessageChunk(chunk)
@@ -131,6 +137,7 @@ fn tool_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<SessionU
         tool_call_id,
         &message.content,
         message.tool_success.unwrap_or(true),
+        &message.media,
     )
 }
 

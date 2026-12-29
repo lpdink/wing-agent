@@ -118,6 +118,7 @@ pub struct GatewayState {
     infos: Mutex<HashMap<String, SessionInfoState>>,
     models: Mutex<Value>,
     commands: Mutex<Value>,
+    images: Mutex<HashMap<(String, String), Bytes>>,
 }
 
 impl GatewayState {
@@ -135,6 +136,7 @@ impl GatewayState {
             infos: Mutex::new(HashMap::new()),
             models: Mutex::new(json!({"providers": []})),
             commands: Mutex::new(json!({"commands": []})),
+            images: Mutex::default(),
         }
     }
 
@@ -301,6 +303,13 @@ impl FakeGateway {
         );
     }
 
+    pub fn set_image(&self, session_id: &str, id: &str, data: &[u8]) {
+        self.state.images.lock().unwrap().insert(
+            (session_id.to_owned(), id.to_owned()),
+            Bytes::copy_from_slice(data),
+        );
+    }
+
     // ---- 运行时 ----
 
     /// 向客户端推一帧（WS 未连接时排队，连接后立即冲刷）。
@@ -453,6 +462,16 @@ async fn handle_http(
         body: body.clone(),
     });
 
+    if method == "GET"
+        && path == "/api/session/media"
+        && let (Some(sid), Some(id)) = (
+            query_param(&query, "session_id"),
+            query_param(&query, "media_id"),
+        )
+        && let Some(bytes) = state.images.lock().unwrap().get(&(sid, id))
+    {
+        return Ok(Response::new(Full::new(bytes.clone())));
+    }
     let (status, payload) = route(&method, &path, &query, body.as_ref(), &state);
     let response = Response::builder()
         .status(status)

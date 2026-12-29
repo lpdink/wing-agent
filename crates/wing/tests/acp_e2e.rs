@@ -2238,3 +2238,95 @@ fn command_confirmation(id: &str, command: &str) -> Value {
     ask["questions"][0]["id"] = json!("dangerous_command");
     ask
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_images_are_session_scoped_and_replay_with_failures() {
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 50, 9, 3, 0, 0,
+        248, 0, 157, 204, 106, 33, 120, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const IMAGE_ID: &str = "4258699ba0181027db1c32e7d9360339ccf87658015a24cd1424a0a5bd1b329c";
+    const ENCODED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
+    let harness = Harness::start().await;
+    let gw = Arc::clone(&harness.gateway);
+    let ws = harness.workspace();
+    let recorder = Recorder::new();
+    let rec = Arc::clone(&recorder);
+    let client = async move |connection: ConnectionTo<Agent>| {
+        initialize(&connection, false).await?;
+        let new = connection
+            .send_request(NewSessionRequest::new(ws.clone()))
+            .block_task()
+            .await?;
+        let sid = new.session_id.to_string();
+        gw.set_image(&sid, IMAGE_ID, PNG);
+        let media =
+            json!([{"id":IMAGE_ID,"mime":"image/png","width":1,"height":1,"bytes":PNG.len()}]);
+        let prompt = spawn_prompt(&connection, new.session_id.clone(), "show")?;
+        let inbound = gw
+            .wait_ws_inbound("prompt", |f| {
+                f["session_id"] == sid && f["content"] == "show"
+            })
+            .await;
+        let local = commit_prompt(&gw, &sid, &inbound);
+        gw.push(local(tool_call("view", "View", json!({}))));
+        let mut result = tool_call_result("view", "View", "partial", false);
+        result["tool_media"] = media.clone();
+        gw.push(local(result));
+        gw.push(local(turn_result()));
+        prompt.await.unwrap()?;
+        let verify = |id: &str, present: bool| {
+            let updates = rec.updates_for(id);
+            let failed = updates.iter().find(|u| u["status"] == "failed").unwrap();
+            assert_eq!(failed["rawOutput"], "partial");
+            let content = updates
+                .iter()
+                .rev()
+                .find(|u| u["toolCallId"] == "view" && u["content"].is_array())
+                .unwrap()["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(content[0]["content"]["text"], "partial");
+            if present {
+                assert!(
+                    content.iter().any(|c| c["content"]["type"] == "image"
+                        && c["content"]["data"] == ENCODED
+                        && c["content"]["mimeType"] == "image/png"),
+                    "{content:?}"
+                );
+            } else {
+                assert!(content.iter().all(|c| c["content"]["type"] != "image"));
+                assert!(content.iter().any(|c| {
+                    c["content"]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Image #1") && s.contains("unavailable"))
+                }));
+            }
+        };
+        verify(&sid, true);
+        for id in ["history", "different"] {
+            gw.add_resumable(id, Some(&ws));
+            if id == "history" {
+                gw.set_image(id, IMAGE_ID, PNG);
+            }
+            let message = json!({"role":"tool", "content":"partial", "tool_call_id":"view", "tool_success":false, "media":media});
+            gw.set_subscription_frames(id, vec![sync_session(id, json!([message]), json!([]))]);
+            connection
+                .send_request(LoadSessionRequest::new(id, ws.clone()))
+                .block_task()
+                .await?;
+            verify(id, id == "history");
+        }
+        Ok(())
+    };
+    run_client(
+        harness.agent(),
+        recorder,
+        PermissionScript::new(),
+        ElicitationScript::new(),
+        client,
+    )
+    .await
+    .unwrap();
+}

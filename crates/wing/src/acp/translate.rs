@@ -49,9 +49,9 @@ use agent_client_protocol::schema::v1::ToolKind;
 use agent_client_protocol::schema::v1::Usage;
 use agent_client_protocol::schema::v1::UsageUpdate;
 
+use super::media;
 use crate::protocol::MediaRef;
 use crate::protocol::WingEvent;
-use crate::util::format::image_label;
 
 // ============================================================
 // 常量
@@ -92,6 +92,7 @@ struct Card {
     command: Option<String>,
     /// `tool_call_result` 的文本（已截断的展示副本）。
     result: Option<String>,
+    captions: Vec<String>,
     /// `diff_content` 送来的文件改动（按到达顺序，最多 [`MAX_DIFFS_PER_CARD`] 条）。
     diffs: Vec<Diff>,
     /// 「diff 到顶」是否已报过（warn 一次化：到顶后每条被丢弃的 diff 不再刷屏）。
@@ -124,6 +125,7 @@ impl Card {
                 agent_client_protocol::schema::v1::Content::new(result.clone()),
             ));
         }
+        content.extend(self.captions.iter().cloned().map(ToolCallContent::from));
         content
     }
 }
@@ -165,8 +167,9 @@ impl ToolCards {
                 tool_call_id,
                 tool_result,
                 tool_success,
+                tool_media,
                 ..
-            } => self.apply_result(tool_call_id, tool_result, *tool_success),
+            } => self.apply_result(tool_call_id, tool_result, *tool_success, tool_media),
             WingEvent::DiffContent {
                 path,
                 old_text,
@@ -267,6 +270,7 @@ impl ToolCards {
         tool_call_id: &str,
         tool_result: &str,
         tool_success: bool,
+        images: &[MediaRef],
     ) -> Vec<SessionUpdate> {
         if tool_call_id.is_empty() {
             tracing::debug!("acp: tool_call_result without tool_call_id; dropped");
@@ -280,6 +284,11 @@ impl ToolCards {
         }
         let card = self.card_mut(tool_call_id);
         card.command = None;
+        card.captions = images
+            .iter()
+            .enumerate()
+            .map(|(i, image)| media::label(i, image))
+            .collect();
         card.result = Some(shown.clone());
         let content = card.content();
         let fields = ToolCallUpdateFields::new()
@@ -351,6 +360,13 @@ impl ToolCards {
         }
         card.diffs.push(diff);
         true
+    }
+
+    pub(super) fn media_update(&self, id: &str) -> Option<SessionUpdate> {
+        self.cards
+            .get(id)
+            .filter(|card| !card.captions.is_empty())
+            .map(|_| self.diff_update(id))
     }
 
     /// `append_diff` 接纳后调用。历史 events 扫描期间不会新建或淘汰卡片。
@@ -429,20 +445,7 @@ fn user_chunk_with_media(content: &str, media: &[MediaRef]) -> Vec<SessionUpdate
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        let number = index + 1;
-        let MediaRef {
-            width,
-            height,
-            bytes,
-            ..
-        } = *image;
-        // The shared formatter adds 512 when rounding bytes to KB.
-        let label = if bytes.checked_add(512).is_some() {
-            image_label(number, width, height, bytes)
-        } else {
-            format!("[Image #{number} {width}×{height}]")
-        };
-        text.push_str(&label);
+        text.push_str(&media::label(index, image));
     }
     vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
         ContentBlock::from(text),

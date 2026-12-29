@@ -41,6 +41,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::media::Previews;
 use super::wire::Peer;
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::ClientCapabilities;
@@ -512,9 +513,21 @@ impl SessionEntry {
         }
         if !state.closing
             && let Some(cx) = hub.client_connection()
-            && state.publish(&cx, &self.id, &event).is_err()
         {
-            hub.mark_stream_dead();
+            if state.publish(&cx, &self.id, &event).is_err() {
+                hub.mark_stream_dead();
+                return;
+            }
+            // Publish text and status immediately. Read media on the owning turn, outside the WS pump.
+            if let WingEvent::ToolCallResult {
+                tool_media, meta, ..
+            } = &event
+                && !tool_media.is_empty()
+                && state.prompt.as_ref().and_then(Prompt::turn_id) == Some(meta.request_id.as_str())
+                && !self.enqueue(&state, event)
+            {
+                hub.mark_stream_dead();
+            }
         }
     }
 
@@ -935,7 +948,15 @@ impl SessionHub {
                     .await
                     .map_err(gateway_error)?;
                 let snapshot = attached.read_snapshot(SNAPSHOT_TIMEOUT).await?;
-                attached.history = attached.replay_updates(&snapshot);
+                let mut images = Vec::new();
+                attached.history = {
+                    let mut state = attached.entry.inner.lock().expect("entry mutex poisoned");
+                    super::translate::replay::project(&mut state.tools, &snapshot, &mut images)
+                };
+                let mut previews = Previews::new(&self.http, session_id);
+                for (index, media) in images {
+                    previews.append(&mut attached.history[index], &media).await;
+                }
             } else if created {
                 self.http
                     .subscribe_live(session_id, &self.client_id)
@@ -1559,6 +1580,30 @@ impl Turn {
                 }
             };
             match &event {
+                WingEvent::ToolCallResult {
+                    tool_call_id,
+                    tool_media,
+                    ..
+                } => {
+                    let update = self
+                        .entry
+                        .inner
+                        .lock()
+                        .expect("entry mutex poisoned")
+                        .tools
+                        .media_update(tool_call_id);
+                    if let (Some(mut update), Some(peer)) = (update, hub.client_connection()) {
+                        let mut previews = Previews::new(&hub.http, &self.session_id);
+                        tokio::select! {
+                            _ = self.cancelled.wait_for(|cancelled| *cancelled) => {},
+                            () = hub.stream_dead() => {},
+                            () = previews.append(&mut update, tool_media) => {
+                                send_update(&peer, &SessionId::new(self.session_id.clone()), update).map_err(|_| HubError::Disconnected)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 WingEvent::Interrupted {
                     dropped_request_ids,
                     ..
@@ -1627,7 +1672,9 @@ impl Turn {
                     });
                 }
                 // 真正打断工具的网关会先结算 Ask。迟到的会话中断不能关掉新权限卡。
-                WingEvent::Ask { .. } | WingEvent::Interrupted { .. } => {
+                WingEvent::Ask { .. }
+                | WingEvent::Interrupted { .. }
+                | WingEvent::ToolCallResult { .. } => {
                     if self.deferred.len() >= EVENT_BUFFER {
                         return Err(HubError::Gateway("too many pending prompt events".into()));
                     }

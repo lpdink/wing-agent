@@ -4328,6 +4328,7 @@ version = "0.0.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "clap",
