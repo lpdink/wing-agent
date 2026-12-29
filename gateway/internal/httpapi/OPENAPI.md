@@ -16,9 +16,20 @@ go -C gateway test ./internal/httpapi -count=1 -run '^TestGatewayServesCompleteO
 
 ## HTTP、WebSocket 与分片
 
-当前样本由 Go 真实路由、队列、事件投影和分片编码路径生成，Rust 从 [API 客户端](../../../crates/wing-api-client/tests/fixtures) 和 [CLI](../../../crates/wing/tests/fixtures) 的 `tests/fixtures` 消费。完整检出须保留 `internal/app/testdata/http_wire_api`、`http_wire_cli` 和 `internal/httpapi/testdata/ws_wire_cli` 三个相对符号链接。两处 `v010/` 是带摘要保护的 0.10.0 读回样本，保留原件。
+当前样本由 Go 真实路由、队列、事件投影和分片编码路径生成，Rust 从 [API 客户端](../../../crates/wing-api-client/tests/fixtures) 和 [CLI](../../../crates/wing/tests/fixtures) 的 `tests/fixtures` 消费。完整检出须保留 `internal/app/testdata/http_wire_api`、`http_wire_cli` 和 `internal/httpapi/testdata/ws_wire_cli` 三个相对符号链接。两处 `v010/` 的 0.10.0 读回样本均由固定摘要保护。当前协议更新只生成当前样本，禁止覆盖历史样本或随之修改校验值。
 
-`crates/wing/tests/fixtures/v010/wire_events.jsonl` 由 0.10.0（`3969411147d84ad89946a90a1cc1a3e16a94dc95`）的 `libs/core/tests/test_wire_contract_fixtures.py` 生成。在该版本的隔离副本中使用原 `uv.lock` 和 Python 3.12，先在隔离的 `$WING_HOME/core/config.yaml` 配置合成 provider、模型和 agent（可复制 `gateway/internal/app/testdata/v010/core/config.yaml`）。仅将 `_tool_history_messages()` 的 `tc-history-b` 输入改为 `name="Bash", input={"command": "false", "timeout": 5}`。运行原生成器，取 `crates/wing/tests/fixtures/wire_events.jsonl`。仅 `sync_session` 和 `session_history_refreshed` 的这次调用有差异。其余 `v010/` 样本来自原发布提交。
+### 0.10.0 读回样本来源
+
+除下述单个合成样本外，`v010/` 均保留发布原件。#606 为清理退役工具标识，批准一次合成输入替换，范围仅限 `crates/wing/tests/fixtures/v010/wire_events.jsonl` 的 `tc-history-b`。发布原件仍可从 `3969411147d84ad89946a90a1cc1a3e16a94dc95:crates/wing/tests/fixtures/wire_events.jsonl` 取证。
+
+当次验证在 0.10.0 的隔离副本中使用原 `uv.lock`、Python 3.12、合成 provider、模型和 agent 配置，先用 `libs/core/tests/test_wire_contract_fixtures.py` 复现发布原件，再仅将 `_tool_history_messages()` 中该调用的输入换为 `name="Bash", input={"command": "false", "timeout": 5}`。原生成器两次输出一致，只有 `sync_session` 和 `session_history_refreshed` 中该调用的名称与参数改变，工具结果的顺序和三态保持不变。
+
+| 来源 | SHA-256 |
+|---|---|
+| 0.10.0 发布原件 | `420e5c9ffc08210ab36948ad0b9c30da32e0044665fddf68e3c525b8ebbc6099` |
+| #606 合成输入替换后由 `TestWSWireFixtures` 保护的样本 | `e80fe79afd710a455f22ef30a63c4911658db59679f5a761bc7d7cced8632c8a` |
+
+### 当前样本更新
 
 首次给公开字段填非 null 值也要按协议变更审查。先补生产路径的真实输入和接收端断言，核对时间、数字、可选字段、错误包络、事件登记和增量顺序。分片改动同时检查 UTF-8、大小限制、重组、写失败和取消。确认协议变化有意后才重新生成当前样本，禁止手写 JSON/JSONL 冒充序列化结果。
 

@@ -118,18 +118,18 @@ instead of relying on reload.
 
 ## Permissions and extensions
 
-The built-in `Read` now covers text and images. Keep `Read` once if the agent
-may read both. For an agent previously limited to images, adding `Read` would
-grant text access too. Attach selected images as user input instead. Wing
-preserves your YAML and past tool calls. Use `wing tools` to see available names.
+Wing no longer registers the separate image reader or the task-list tool.
+Use `wing tools` to check the available names and remove retired entries from
+your tool lists. Keep `Read` once if the agent may read both text and images.
+For image-only access, leave out `Read` and attach selected images as user
+input. Wing preserves your YAML and past tool calls.
 
-Remove the former image-only entry from explicit tool lists. If it was the
-last entry, keep the list explicitly empty to avoid inheriting wider access.
-
-- In `agents[].tools`, set `tools: []` on a restricted template. Template lists
-  skip unknown names. Explicit API overrides reject them.
-- When creating a session through the API, send `{"agent":{"tools":[]}}`.
-  Omitting `agent.tools` inherits the template's tools.
+- In `agents[].tools`, list only the tools the template may use. Unknown
+  names are skipped. Omitting the key and setting `tools: []` both grant
+  zero tools.
+- On a new session, omitting `agent.tools` inherits the template's tools.
+  To grant no tools, send `{"agent":{"tools":[]}}` in the create request.
+  Explicit overrides containing an unknown name fail with HTTP 400.
 - For a new stdio session, select the empty template by name, for example
   `wing -p "Summarize this" --agent restricted`. Omitting `--tools`, passing
   `--tools ""` and passing `--tools default` all inherit the template's tools.
@@ -149,9 +149,12 @@ last entry, keep the list explicitly empty to avoid inheriting wider access.
 - A session without an explicit tool list inherits its template. On resume,
   an explicit list grants only the tools that still resolve. The session runs
   without tools if the list is empty, all entries are unavailable, or two
-  entries have the same name in the model request. The gateway warns about
-  missing or conflicting tools and preserves the saved list. Check `wing info <id>`
-  and use `wing update <id> --tools Read,Glob` to replace the list if needed.
+  entries have the same name in the model request. The gateway preserves the
+  saved list and warns subscribers about missing or conflicting tools. The TUI
+  shows the warning in the session, `wing -p` writes it to stderr, and ACP
+  sends a message marked `[Wing warning]`. These notices are transient.
+  Check `wing info <id>` for the active tools. To replace the entire list,
+  run `wing update <id> --tools Read,Glob`.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
   as extra fields. Nonempty values trigger warnings in the startup log
   (`$WING_HOME/core/logs/gateway.log` for `wing start`), on reload and on save.
