@@ -39,7 +39,10 @@ pub enum FetchPayload {
         directory: GatewayDirectory,
     },
     /// Branch targets for fork/rewind.
-    Branches(BranchesResponse),
+    Branches {
+        generation: u64,
+        result: Result<BranchesResponse, String>,
+    },
     /// Session list.
     SessionListWatch {
         generation: u64,

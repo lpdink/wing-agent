@@ -2952,3 +2952,70 @@ fn drawn_frame(app: &mut App) -> String {
     let buf = term.backend().buffer().clone();
     frame_text(&buf)
 }
+
+#[test]
+fn branch_picker_refreshes_when_history_changes() {
+    use serde_json::json;
+    for change in [
+        user_input_event(
+            "compact_done",
+            json!({"original_tokens": 99, "compressed_tokens": 10}),
+        ),
+        user_input_event(
+            "session_history_refreshed",
+            json!({"status":"idle", "messages":[],"pending_user_messages":[]}),
+        ),
+        user_input_snapshot(json!([]), json!([])),
+    ] {
+        let mut app = test_app();
+        app.input.set_text("/fork ");
+        app.handle_event(user_input_event(
+            "branch_targets",
+            json!({"targets":[{"uuid":"old", "content":"prior"}]}),
+        ));
+        assert_eq!(app.popup.active.selected_name(), Some("old"));
+        app.drain_intents();
+        app.handle_event(change);
+        assert!(app.popup.cache.branches.is_empty());
+        assert_ne!(app.popup.active.selected_name(), Some("old"));
+        assert!(
+            app.drain_intents()
+                .iter()
+                .any(|intent| matches!(intent, AppIntent::FetchBranches))
+        );
+    }
+}
+
+#[test]
+fn branch_picker_drops_late_http_and_surfaces_current_errors() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use serde_json::json;
+    let mut app = test_app();
+    let reply = |generation, result| FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::Branches { generation, result },
+    };
+    let old = app.popup.branch_generation;
+    app.handle_event(user_input_event(
+        "branch_targets",
+        json!({"targets":[{"uuid":"current", "content":"(current)"}]}),
+    ));
+    app.handle_fetch_result(reply(
+        old,
+        Ok(
+            serde_json::from_value(json!({"targets":[{"uuid":"expired", "content":"old"}]}))
+                .unwrap(),
+        ),
+    ));
+    assert_eq!(
+        app.popup.cache.branches,
+        [("current".into(), "(current)".into())]
+    );
+    app.handle_fetch_result(reply(
+        app.popup.branch_generation,
+        Err("branches unavailable".into()),
+    ));
+    assert_eq!(app.toast.as_ref().unwrap().message, "branches unavailable");
+    app.reset_to_draft();
+    assert!(app.popup.cache.branches.is_empty());
+}
