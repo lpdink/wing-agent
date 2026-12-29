@@ -8,7 +8,7 @@
 //! | `session/new` | request | 用客户端 `cwd` 建 wing 会话（workspace），忽略 `mcpServers` / `additionalDirectories`；应答后补发 `available_commands_update` |
 //! | `session/prompt` | request | 拍平 prompt → WS 投递 → 事件流转 update → 终态收口 |
 //! | `session/cancel` | notification | → HTTP interrupt；在途轮次等 `interrupted` 事件回 `stopReason: "cancelled"` |
-//! | `session/list` | request | `GET /api/session/list` → 过滤 / 分页 / 映射（[`list_page`]） |
+//! | `session/list` | request | 首屏查询网关并筛选，续页读取同一快照（[`list_sessions`]） |
 //! | `session/load` | request | resume 校验 → 挂载（arm + subscribe）→ 回放 `sync_session` 快照 → 标题/用量/命令 → 响应（[`restore_session`]） |
 //! | `session/resume` | request | 同 load，不回放 |
 //! | `session/close` | request | 在途轮次按 cancel 处理 → 回收 hub 条目 → unsubscribe + release（幂等成功） |
@@ -79,6 +79,10 @@ use super::session::send_update;
 use super::translate;
 use crate::protocol::WingEvent;
 
+mod list;
+
+use list::SessionLists;
+
 /// 本步实现的 ACP 服务端（跑在 stdio 上，直到客户端关闭连接）。
 ///
 /// 返回 `Ok(())` = stdin EOF（客户端关连接，干净退出）；`Err` = 网关断开或内部错误。
@@ -94,6 +98,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
     let hub_prompt = Arc::clone(&hub);
     let hub_cancel = Arc::clone(&hub);
     let hub_list = Arc::clone(&hub);
+    let session_lists = Arc::new(SessionLists::default());
     let hub_load = Arc::clone(&hub);
     let hub_resume = Arc::clone(&hub);
     let hub_close = Arc::clone(&hub);
@@ -205,8 +210,9 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         responder: Responder<ListSessionsResponse>,
                         cx: ConnectionTo<Client>| {
                 let hub = Arc::clone(&hub_list);
+                let session_lists = Arc::clone(&session_lists);
                 cx.spawn(async move {
-                    match list_sessions(&hub, request).await {
+                    match list_sessions(&hub, &session_lists, request).await {
                         Ok(response) => responder.respond(response)?,
                         Err(error) => responder.respond_with_error(error)?,
                     }
@@ -538,71 +544,28 @@ async fn available_commands_update(hub: &Arc<SessionHub>) -> Option<AvailableCom
 // session/list
 // ============================================================
 
-/// `session/list` 的一页大小（任务书允许 ≤100；Zed 逐页请求，缺 `nextCursor` 即结束）。
-const LIST_PAGE_SIZE: usize = 100;
-
-/// `GET /api/session/list` → 过滤 / 分页 / 映射。
-///
-/// 网关已给出排序（活跃优先 + 时间降序），这里只做协议侧的形状转换。
+/// `GET /api/session/list` → 按网关顺序筛选并分页。续页只读当前连接保存的投影。
 async fn list_sessions(
-    hub: &Arc<SessionHub>,
+    hub: &SessionHub,
+    lists: &SessionLists,
     request: ListSessionsRequest,
 ) -> Result<ListSessionsResponse, Error> {
+    if let Some(cursor) = request.cursor.as_deref() {
+        return lists.next(cursor, request.cwd.as_deref());
+    }
     let response = hub.http.list_sessions().await.map_err(|err| {
         tracing::warn!(error = %err, "acp: /api/session/list failed");
         hub_error(HubError::Gateway(err.to_string()))
     })?;
-    list_page(
-        response.sessions,
-        request.cwd.as_deref(),
-        request.cursor.as_deref(),
-    )
-}
-
-/// `session/list` 的过滤 / 分页 / 映射（纯函数，便于单测）。
-///
-/// - `cwd` 存在时按 workspace **精确匹配**（`PathBuf` 按组件比较：尾斜杠、冗余分隔符
-///   不影响判定）；
-/// - `workspace` 缺失或不是绝对路径 → 跳过（ACP 要求 `cwd` 是绝对路径）并记 debug；
-/// - `cursor` 是不透明字符串（本实现 = 十进制 offset）；非法 → invalid params；
-/// - 页大小 [`LIST_PAGE_SIZE`]；还有余量时回 `nextCursor`，否则缺省 = 结束。
-///
-/// **已知取舍**：每页都重新拉全量列表再按 offset 切——页间列表若发生变动
-/// （网关按「活跃优先 + 时间降序」排序，新会话或活跃度变化都会重排），会出现重复项或漏项。
-/// 会话规模小的时候无感；要更稳就把游标换成「上一页最后一条的 session_id」这类稳定锚点
-/// （需要定义锚点消失时的回退语义），暂不做。
-fn list_page(
-    sessions: Vec<wing_api_client::models::SessionInfo>,
-    cwd: Option<&std::path::Path>,
-    cursor: Option<&str>,
-) -> Result<ListSessionsResponse, Error> {
-    let offset = parse_list_cursor(cursor)?;
-    let entries: Vec<SessionListEntry> = sessions
+    let cwd = request.cwd.as_deref();
+    let entries = response
+        .sessions
         .iter()
-        .filter_map(|session| session_entry(session, cwd))
-        .collect();
-    let total = entries.len();
-    let page: Vec<SessionListEntry> = entries
-        .into_iter()
-        .skip(offset)
-        .take(LIST_PAGE_SIZE)
-        .collect();
-    let consumed = offset + page.len();
-    let next_cursor = (consumed < total).then(|| consumed.to_string());
-    Ok(ListSessionsResponse::new(page).next_cursor(next_cursor))
+        .filter_map(|session| session_entry(session, cwd));
+    lists.start(cwd, entries)
 }
 
-/// 不透明 cursor → offset（十进制；非法 → invalid params）。
-fn parse_list_cursor(cursor: Option<&str>) -> Result<usize, Error> {
-    match cursor {
-        None => Ok(0),
-        Some(raw) => raw
-            .parse::<usize>()
-            .map_err(|_| Error::invalid_params().data(format!("invalid cursor: {raw}"))),
-    }
-}
-
-/// 一条网关会话 → ACP `SessionInfo`；`None` = 跳过（见 [`list_page`]）。
+/// 一条网关会话 → ACP `SessionInfo`，只有绝对 workspace 可以列出。
 fn session_entry(
     session: &wing_api_client::models::SessionInfo,
     cwd: Option<&std::path::Path>,
@@ -885,7 +848,6 @@ fn hub_error(error: HubError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::ErrorCode;
     use agent_client_protocol::schema::v1::SessionConfigSelectOption;
     use agent_client_protocol::schema::v1::SessionConfigSelectOptions;
     use serde_json::json;
@@ -1059,9 +1021,21 @@ mod tests {
         }
     }
 
+    fn project_first_page(
+        sessions: Vec<wing_api_client::models::SessionInfo>,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<ListSessionsResponse, Error> {
+        SessionLists::default().start(
+            cwd,
+            sessions
+                .iter()
+                .filter_map(|session| session_entry(session, cwd)),
+        )
+    }
+
     #[test]
     fn list_maps_fields_and_skips_sessions_without_an_absolute_workspace() {
-        let response = list_page(
+        let response = project_first_page(
             vec![
                 api_session(
                     "s1",
@@ -1078,7 +1052,6 @@ mod tests {
                 api_session("s3", None, Some("relative/dir"), None),
                 api_session("s4", Some("空 workspace"), Some("   "), None),
             ],
-            None,
             None,
         )
         .expect("no cursor → Ok");
@@ -1109,14 +1082,13 @@ mod tests {
 
     #[test]
     fn list_keeps_sessions_with_unparsable_timestamps_and_blank_names() {
-        let response = list_page(
+        let response = project_first_page(
             vec![api_session(
                 "s1",
                 Some("   "),
                 Some("/tmp/x"),
                 Some("not-a-timestamp"),
             )],
-            None,
             None,
         )
         .expect("no cursor → Ok");
@@ -1137,63 +1109,25 @@ mod tests {
             ]
         };
 
-        let all = list_page(sessions(), None, None).expect("no cursor");
+        let all = project_first_page(sessions(), None).expect("no cursor");
         assert_eq!(all.sessions.len(), 3, "不带 cwd = 不过滤");
 
-        let filtered =
-            list_page(sessions(), Some(std::path::Path::new("/work/a")), None).expect("no cursor");
+        let filtered = project_first_page(sessions(), Some(std::path::Path::new("/work/a")))
+            .expect("no cursor");
         assert_eq!(filtered.sessions.len(), 1);
         assert_eq!(filtered.sessions[0].session_id.to_string(), "s1");
 
         // `PathBuf` 按组件比较：尾斜杠 / 冗余分隔符不影响匹配。
-        let sloppy =
-            list_page(sessions(), Some(std::path::Path::new("/work/a/")), None).expect("no cursor");
+        let sloppy = project_first_page(sessions(), Some(std::path::Path::new("/work/a/")))
+            .expect("no cursor");
         assert_eq!(sloppy.sessions.len(), 1);
         assert_eq!(sloppy.sessions[0].session_id.to_string(), "s1");
 
         // 前缀不匹配（`/work/a` 不会命中 `/work/a/sub`）。
-        let sub = list_page(sessions(), Some(std::path::Path::new("/work/a/sub")), None)
+        let sub = project_first_page(sessions(), Some(std::path::Path::new("/work/a/sub")))
             .expect("no cursor");
         assert_eq!(sub.sessions.len(), 1);
         assert_eq!(sub.sessions[0].session_id.to_string(), "s3");
-    }
-
-    #[test]
-    fn list_paginates_with_an_opaque_cursor() {
-        let sessions: Vec<_> = (0..LIST_PAGE_SIZE + 3)
-            .map(|i| api_session(&format!("s{i:03}"), None, Some("/work/a"), None))
-            .collect();
-
-        let first = list_page(sessions.clone(), None, None).expect("first page");
-        assert_eq!(first.sessions.len(), LIST_PAGE_SIZE);
-        assert_eq!(first.sessions[0].session_id.to_string(), "s000");
-        assert_eq!(
-            first.next_cursor.as_deref(),
-            Some(LIST_PAGE_SIZE.to_string().as_str()),
-            "还有余量 → 回 nextCursor"
-        );
-
-        let second =
-            list_page(sessions.clone(), None, first.next_cursor.as_deref()).expect("second page");
-        assert_eq!(second.sessions.len(), 3);
-        assert_eq!(
-            second.sessions[0].session_id.to_string(),
-            format!("s{LIST_PAGE_SIZE:03}")
-        );
-        assert!(second.next_cursor.is_none(), "最后一页不带上游 cursor");
-
-        // offset 超出总数：空页 + 结束（不是错误）。
-        let beyond = list_page(sessions, None, Some("1000")).expect("beyond the end");
-        assert!(beyond.sessions.is_empty());
-        assert!(beyond.next_cursor.is_none());
-    }
-
-    #[test]
-    fn list_rejects_an_invalid_cursor() {
-        let err = list_page(vec![], None, Some("not-a-cursor")).expect_err("invalid cursor");
-        assert_eq!(err.code, ErrorCode::InvalidParams);
-        // 空串同样非法（cursor 是网关发出的不透明值，不会为空）。
-        assert!(list_page(vec![], None, Some("")).is_err());
     }
 
     #[test]
