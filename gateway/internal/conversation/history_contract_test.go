@@ -82,7 +82,7 @@ func TestHistoryContract(t *testing.T) {
 			{"m", "fork", fixture.ForkDraft, fixture.Fork},
 			{"current", "full", "", fixture.ForkCurrent},
 		} {
-			plan, err := PlanFork(scanRows(fixture.Rows), test.target, fixtureIDs(test.id))
+			plan, err := NewChain(nodes).PlanFork(scanRows(fixture.Rows), test.target, fixtureIDs(test.id))
 			if err != nil || plan.Draft != test.draft || len(plan.MediaIDs) != 1 {
 				t.Fatalf("fork %q: draft=%q media=%v, %v", test.target, plan.Draft, plan.MediaIDs, err)
 			}

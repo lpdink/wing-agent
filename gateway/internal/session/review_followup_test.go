@@ -375,7 +375,7 @@ func TestManualCompactCancellationUsesAuthorizationBoundary(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				chain, err := loadChain(log, service.options.Logger, id)
+				chain, _, err := loadChain(log, service.options.Logger, id)
 				if err != nil || chain.Tip() != "u1" {
 					t.Fatalf("canceled summary changed confirmed history: %v, %v", chain, err)
 				}

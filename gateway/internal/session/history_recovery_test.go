@@ -78,8 +78,7 @@ func TestUncertainHistoryEditsKeepTheConfirmedWindowUntilRetry(t *testing.T) {
 		t.Fatalf("cold window: %+v, %v", cold.Messages, err)
 	}
 	targets, err := service.Branches(ctx, id)
-	if err != nil || len(targets) != 3 || targets[0].UUID != "u" ||
-		targets[1].UUID != cold.Messages[0].UUID || targets[2].UUID != "current" {
+	if err != nil || len(targets) != 2 || targets[0].UUID != cold.Messages[0].UUID || targets[1].UUID != "current" {
 		t.Fatalf("cold targets: %+v, %v", targets, err)
 	}
 }

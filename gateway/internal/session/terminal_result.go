@@ -1,7 +1,6 @@
 package session
 
 import (
-	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -80,23 +79,15 @@ func (result Result) withTerminalWriteError(err error) Result {
 // A fresh store can confirm an abandoned completion after the previous owner
 // reported it as unknown. The newest confirmed result can advance metadata,
 // but a newer live failure report still owns its metadata timestamp.
-func reconcileTurnMetadata(meta *storage.Metadata, chain *conversation.Chain) bool {
-	recorded, _ := sessionEpoch("", meta.LastTurnEnd, time.Local)
-	for _, node := range slices.Backward(chain.Full()) {
-		event := node.Event
-		if event == nil || event.Type != "turn_result" {
-			continue
-		}
-		finished, ok := sessionEpoch("", &event.Timestamp, time.Local)
-		if !ok || !finished.After(recorded) {
-			return false
-		}
-		var subtype string
-		if json.Unmarshal(event.Payload["subtype"], &subtype) != nil || subtype == "" {
-			return false
-		}
-		meta.LastTurnEnd, meta.LastTurnSubtype = ptr(event.Timestamp), ptr(subtype)
-		return true
+func reconcileTurnMetadata(meta *storage.Metadata, result *conversation.TurnEnd) bool {
+	if result == nil || result.Subtype == "" {
+		return false
 	}
-	return false
+	recorded, _ := sessionEpoch("", meta.LastTurnEnd, time.Local)
+	finished, ok := sessionEpoch("", &result.Timestamp, time.Local)
+	if !ok || !finished.After(recorded) {
+		return false
+	}
+	meta.LastTurnEnd, meta.LastTurnSubtype = ptr(result.Timestamp), ptr(result.Subtype)
+	return true
 }

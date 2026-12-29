@@ -12,6 +12,8 @@ pub struct PopupState {
     pub active: ActivePopup,
     /// Cached sub-command candidates.
     pub cache: CandidateCache,
+    /// Discard in-flight HTTP targets after a history change or a newer WS list.
+    pub branch_generation: u64,
     /// 会话面板的层视图状态（从根层逐层进入的路径）。
     pub level_view: LevelView,
 }

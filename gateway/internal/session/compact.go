@@ -338,7 +338,7 @@ func (st *state) loadPending() {
 			return
 		}
 		if err == nil {
-			if _, applied := st.chain.Find(pending.NodeID()); applied {
+			if st.chain.HasUUID(pending.NodeID()) {
 				st.clearPending()
 			} else {
 				st.pendingCompact = &pending

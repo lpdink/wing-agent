@@ -612,6 +612,31 @@ impl App {
         self.popup.cache.invalidate_sessions();
     }
 
+    pub(super) fn invalidate_branch_targets(&mut self) {
+        self.popup.branch_generation = self.popup.branch_generation.wrapping_add(1);
+        self.popup.cache.branches.clear();
+        if self.popup.active.is_active()
+            && matches!(
+                parse_slash_input(&self.input.text()),
+                Some(("/fork" | "/rewind", _))
+            )
+        {
+            self.update_popup();
+        }
+    }
+
+    pub(super) fn apply_branch_targets(
+        &mut self,
+        targets: Vec<wing_api_client::models::BranchTargetInfo>,
+    ) {
+        self.popup.branch_generation = self.popup.branch_generation.wrapping_add(1);
+        self.popup.cache.branches = targets
+            .into_iter()
+            .map(|t| (t.uuid, truncate_by_chars(&t.content, 80)))
+            .collect();
+        self.update_popup();
+    }
+
     pub(super) fn apply_popup_sessions(&mut self, candidates: &[SessionCandidate]) {
         let anchor = self.popup.active.selected_name().map(str::to_owned);
         self.popup
@@ -826,16 +851,16 @@ impl App {
                     // takes priority over the stale fetch result.
                 }
             }
-            FetchPayload::Branches(resp) => {
-                self.popup.cache.branches = resp
-                    .targets
-                    .into_iter()
-                    .map(|t| {
-                        let preview = truncate_by_chars(&t.content, 80);
-                        (t.uuid, preview)
-                    })
-                    .collect();
-                self.update_popup();
+            FetchPayload::Branches { generation, result } => {
+                if generation != self.popup.branch_generation {
+                    return;
+                }
+                match result {
+                    Ok(resp) => self.apply_branch_targets(resp.targets),
+                    Err(message) => {
+                        self.show_toast(Toast::error(message, std::time::Duration::from_secs(3)))
+                    }
+                }
             }
             FetchPayload::Directory {
                 directory: GatewayDirectory::Agents(resp),

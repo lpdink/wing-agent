@@ -5,9 +5,11 @@ import "slices"
 // Chain indexes a confirmed history prefix. Session owns mutations. Returned
 // nodes and their nested message and event values are read-only snapshots.
 type Chain struct {
-	indexed map[string]Node
-	active  []Node
-	tip     string
+	indexed  map[string]Node
+	shadowed map[string]int  // Earlier readable occurrences of duplicate UUIDs only.
+	retired  map[string]bool // Before the projected window, true for a message and false for an event.
+	active   []Node
+	tip      string
 }
 
 // NewChain restores the last leaf in physical append order. Duplicate IDs
@@ -18,6 +20,12 @@ func NewChain(nodes []Node) *Chain {
 	for _, node := range nodes {
 		id, parent, _ := node.links()
 		if id != "" {
+			if _, duplicate := chain.indexed[id]; duplicate {
+				if chain.shadowed == nil {
+					chain.shadowed = make(map[string]int)
+				}
+				chain.shadowed[id]++
+			}
 			chain.indexed[id] = node
 			parents[parent] = true
 			chain.tip = id
@@ -71,6 +79,13 @@ func (chain *Chain) walk(tip string, acrossCompact bool) []Node {
 
 func (chain *Chain) Tip() string { return chain.tip }
 
+// HasUUID also covers recorded IDs outside a restored window.
+func (chain *Chain) HasUUID(uuid string) bool {
+	_, indexed := chain.indexed[uuid]
+	_, retired := chain.retired[uuid]
+	return indexed || retired
+}
+
 func (chain *Chain) Find(uuid string) (Node, bool) {
 	node, ok := chain.indexed[uuid]
 	return node, ok
@@ -78,6 +93,8 @@ func (chain *Chain) Find(uuid string) (Node, bool) {
 
 func (chain *Chain) Active() []Node { return slices.Clone(chain.active) }
 
+// Full follows unzip links through the retained nodes. Use HistoryDecoder on
+// the durable log for the complete history of a projected session.
 func (chain *Chain) Full() []Node { return chain.walk(chain.tip, true) }
 
 // Window projects the active chain to model messages in chain order.

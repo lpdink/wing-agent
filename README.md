@@ -254,6 +254,17 @@ the work moves forward — all three are in the demo at the top of this page.
 
 Type `/` in the TUI to see available commands.
 
+Use `/rewind` to edit and resend a message or `/fork` to start a separate
+session. Both pick from the active context window. After compaction the
+summary is the earliest choice. Selecting it returns the summary as a draft
+with no earlier conversation in context. Earlier records remain in the source
+history. After a rewind, messages on the discarded branch also become
+unavailable as targets.
+
+Run `wing branches <session-id>` to refresh the list of UUIDs before using
+`wing fork --at` or `wing rewind --to`. The `current` option copies the full
+history when forking and leaves the session unchanged when rewinding.
+
 ## Headless mode (stdio)
 
 `wing` also runs headless with a Claude Code compatible stdio protocol — alias `wing` as `claude` to plug into external orchestrators, or drive it from scripts:

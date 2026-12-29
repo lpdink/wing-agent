@@ -672,8 +672,8 @@ async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) ->
         VISION_MODEL,
         Turn.of(text=reply),
         Turn.of(text="second reply"),
-        Turn.of(text="<summary>two turns folded</summary>"),
         Turn.of(text="reply after rewind"),
+        Turn.of(text="<summary>two turns folded</summary>"),
     )
     session = await probe.session(model=VISION_MODEL)
     data = png(30, 30)
@@ -708,14 +708,6 @@ async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) ->
     )
     target = (await session.get())["messages"][2]["uuid"]
 
-    assert (await session.compact())["ok"] is True
-    await session.watch.expect("context_stats")
-    compacted = (await session.get())["messages"]
-    assert len(compacted) == 1
-    summary = compacted[0]["content"]
-    assert summary.startswith(COMPACT_PREFIX), summary
-    await assert_stats(1, text_score("user", summary))
-
     assert (await session.rewind(target))["draft"] == "fold these turns"
     await session.watch.expect("context_stats")
     await assert_stats(2, first_turn)
@@ -727,7 +719,7 @@ async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) ->
         + text_score("user", "continue")
         + text_score("assistant", "reply after rewind"),
     )
-    request = probe.context(VISION_MODEL, 3)
+    request = probe.context(VISION_MODEL, 2)
     conversation = [m for m in messages_of(request.body) if m["role"] != "system"]
     assert [m["role"] for m in conversation] == ["user", "assistant", "user"]
     restored_user, restored_assistant, continued = conversation
@@ -739,3 +731,17 @@ async def test_local_context_stats_follow_compaction_and_rewind(probe: Probe) ->
     assert [(part["type"], part["text"]) for part in content_parts(continued)] == [
         ("text", "continue")
     ]
+
+    continued_uuid = (await session.get())["messages"][-2]["uuid"]
+    assert (await session.compact())["ok"] is True
+    await session.watch.expect("context_stats")
+    compacted = (await session.get())["messages"]
+    assert len(compacted) == 1
+    summary = compacted[0]["content"]
+    assert summary.startswith(COMPACT_PREFIX), summary
+    await assert_stats(1, text_score("user", summary))
+
+    with pytest.raises(DriverHttpError) as expired:
+        await session.rewind(continued_uuid)
+    assert expired.value.status == 400
+    await assert_stats(1, text_score("user", summary))

@@ -99,7 +99,7 @@ def _seed_malformed_session(probe: Probe, *, extra_media: bool = False) -> list[
             "role": "user",
             "content": "fork here",
             "uuid": "u2",
-            "parent_uuid": "e-unknown",
+            "parent_uuid": "e-compact",
         },
     ]
     (directory / "history.jsonl").write_text(
@@ -190,7 +190,7 @@ async def test_fork_with_a_missing_media_object_still_succeeds(probe: Probe) -> 
 
 @pytest.mark.timeout(120)
 async def test_fork_edge_targets(probe: Probe) -> None:
-    """fork 在边角目标上：首条记录（空前缀）/ 不可读记录（draft 降级）/ 前缀外父引用。"""
+    """fork 在边角目标上：首条记录（空前缀）/ 不可读记录（拒绝）/ 坏记录之后的合法切点。"""
     _seed_malformed_session(probe)
     http = probe.driver_required.http
     await http.request("POST", "/api/session/resume", body={"session_id": SOURCE_ID})
@@ -204,10 +204,13 @@ async def test_fork_edge_targets(probe: Probe) -> None:
         probe.env.session_dir(empty_fork["session_id"]) / "history.jsonl"
     ).exists()
 
-    # ② 目标是**不可读**的缺少内容块的记录：draft 降级为空串（不当成可发送文本），前缀照常复制。
-    dirty_fork = await _fork(probe, SOURCE_ID, "malformed-a2")
-    assert dirty_fork["draft"] == "", dirty_fork
-    dirty_view = probe.history(dirty_fork["session_id"])
+    with pytest.raises(DriverHttpError) as unreadable:
+        await _fork(probe, SOURCE_ID, "malformed-a2")
+    assert unreadable.value.status == 404
+    fork = await _fork(probe, SOURCE_ID, "u2")
+    assert fork["draft"] == "fork here"
+    dirty_view = probe.history(fork["session_id"])
+    assert [row["role"] for row in dirty_view.records] == ["user", "assistant", "event"]
     assert [message["role"] for message in dirty_view.messages()] == [
         "user",
         "assistant",

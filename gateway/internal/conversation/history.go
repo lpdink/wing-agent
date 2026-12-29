@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 )
 
@@ -48,7 +49,7 @@ func (message Message) ToolCalls() []ToolCall {
 	return calls
 }
 
-// BranchTarget identifies a selectable point on the complete history walk.
+// BranchTarget identifies a selectable user message in the active window or current.
 type BranchTarget struct {
 	UUID    string `json:"uuid"`
 	Content string `json:"content"`
@@ -57,14 +58,37 @@ type BranchTarget struct {
 
 func (chain *Chain) BranchTargets() []BranchTarget {
 	var targets []BranchTarget
-	for _, node := range chain.Full() {
-		if node.Message != nil && node.Message.Role == RoleUser {
-			if text := node.Message.Text(); text != "" {
-				targets = append(targets, BranchTarget{UUID: node.Message.UUID, Content: truncateRunes(text, 100), Role: RoleUser})
-			}
+	for _, node := range chain.active {
+		m := node.Message
+		if m == nil || m.Role != RoleUser || m.UUID == "current" || trimSpace(m.UUID) == "" {
+			continue
+		}
+		if text := m.Text(); text != "" {
+			targets = append(targets, BranchTarget{UUID: m.UUID, Content: truncateRunes(text, 100), Role: RoleUser})
 		}
 	}
 	return append(targets, BranchTarget{UUID: "current", Content: "(current)", Role: RoleUser})
+}
+
+var ErrOutsideWindow = errors.New("target is outside the active window; refresh branch targets")
+
+// Direct callers may also address assistant, tool and textless messages.
+func (chain *Chain) branchMessage(id string) (Node, error) {
+	if trimSpace(id) == "" {
+		return Node{}, fmt.Errorf("blank UUID: %w", ErrOutsideWindow)
+	}
+	node, indexed := chain.Find(id)
+	wasMessage, retired := chain.retired[id]
+	if !indexed && !retired {
+		return Node{}, fmt.Errorf("UUID %q not found in history", id)
+	}
+	if node.Message == nil && !wasMessage {
+		return Node{}, fmt.Errorf("UUID %q is not a message node", id)
+	}
+	if retired || !slices.Contains(chain.active, node) {
+		return Node{}, fmt.Errorf("UUID %q: %w", id, ErrOutsideWindow)
+	}
+	return node, nil
 }
 
 func truncateRunes(text string, limit int) string {
@@ -159,7 +183,7 @@ func (chain *Chain) validate(plan HistoryPlan) error {
 			return errors.New("history plan requires a message or an event")
 		}
 		id, parent, _ := node.links()
-		if _, exists := chain.indexed[id]; id == "" || exists || seen[id] {
+		if id == "" || chain.HasUUID(id) || seen[id] {
 			return fmt.Errorf("invalid or duplicate history UUID %q", id)
 		}
 		if (index != 0 || !plan.replace) && parent != tip {
@@ -209,9 +233,9 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 	if targetUUID == "current" {
 		return RewindPlan{HistoryPlan: HistoryPlan{baseTip: chain.tip, tip: chain.tip}}, nil
 	}
-	target, ok := chain.Find(targetUUID)
-	if !ok || target.Message == nil {
-		return RewindPlan{}, fmt.Errorf("UUID %q is not a message in history", targetUUID)
+	target, err := chain.branchMessage(targetUUID)
+	if err != nil {
+		return RewindPlan{}, err
 	}
 	draft := target.Message.Text()
 	marker := "[rewind_to_root]"
@@ -251,6 +275,7 @@ type ForkPlan struct {
 // HistoryDecoder follows rejected calls along parent links in one append-order
 // scan. A call ID can be reused on another branch or in a later turn.
 type HistoryDecoder struct {
+	lines      recordDecoder
 	nodes      []Node
 	readable   map[string]bool
 	byParent   map[string]*rejectedCalls
@@ -370,10 +395,20 @@ func (d *HistoryDecoder) Chain() *Chain {
 
 // PlanFork consumes a readable prefix using the same callback shape as the
 // history store. A read error invalidates the whole prefix.
-func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
+func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
 	var plan ForkPlan
-	found := target == "current"
-	var targetErr error
+	var cut *Message
+	var skip map[string]int
+	if target != "current" {
+		node, err := chain.branchMessage(target)
+		if err != nil {
+			return ForkPlan{}, err
+		}
+		cut = node.Message
+		skip = maps.Clone(chain.shadowed)
+		plan.Draft = cut.Text()
+	}
+	found := cut == nil
 	decoder := HistoryDecoder{fork: true}
 	type forkRecord struct {
 		row       RawRecord
@@ -386,15 +421,21 @@ func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID 
 		if err != nil {
 			return true
 		}
-		role := textField(row, "role")
-		if target != "current" && fieldEquals(row["uuid"], target) {
-			found = true
-			if role == "event" {
-				targetErr = fmt.Errorf("UUID %q belongs to an event", target)
-			} else if node, err := DecodeNode(row); err == nil {
-				plan.Draft = node.Message.Text()
+		if cut != nil {
+			id := textField(row, "uuid")
+			// Match the last readable occurrence, even when an older draft has identical text.
+			if skip[id] > 0 {
+				if _, err := DecodeNode(row); err == nil {
+					skip[id]--
+					return true
+				}
+			} else if id == target {
+				if node, err := DecodeNode(row); err == nil {
+					m := node.Message
+					found = m != nil && m.ParentUUID == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft
+					return false
+				}
 			}
-			return false
 		}
 		node, group, err := decoder.decode(row)
 		if err != nil {
@@ -410,18 +451,28 @@ func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID 
 	if err != nil {
 		return ForkPlan{}, err
 	}
-	if targetErr != nil {
-		return ForkPlan{}, targetErr
-	}
 	if !found {
 		return ForkPlan{}, fmt.Errorf("UUID %q not found in history", target)
+	}
+	pending = slices.DeleteFunc(pending, func(entry forkRecord) bool { return decoder.orphan(entry.candidate) })
+	// A summary or a rewind copy may immediately follow a discarded branch.
+	// Trim only the detached suffix. An ancestor can follow its child in a repaired log.
+	if cut != nil && len(pending) != 0 && (cut.ParentUUID == "" || textField(pending[len(pending)-1].row, "uuid") != cut.ParentUUID) {
+		ancestors := make(map[string]bool)
+		for _, node := range chain.active {
+			if node.Message == cut {
+				break
+			}
+			id, _, _ := node.links()
+			ancestors[id] = true
+		}
+		for len(pending) != 0 && !ancestors[textField(pending[len(pending)-1].row, "uuid")] {
+			pending = pending[:len(pending)-1]
+		}
 	}
 	seenMedia := make(map[string]bool)
 	plan.Records = make([]RawRecord, 0, len(pending))
 	for _, entry := range pending {
-		if decoder.orphan(entry.candidate) {
-			continue
-		}
 		plan.Records = append(plan.Records, entry.row)
 		for _, ref := range entry.media {
 			if !seenMedia[ref.ID] {
@@ -434,11 +485,6 @@ func PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID 
 		return ForkPlan{}, err
 	}
 	return plan, nil
-}
-
-func fieldEquals(raw json.RawMessage, text string) bool {
-	var value *string
-	return json.Unmarshal(raw, &value) == nil && value != nil && *value == text
 }
 
 func remapFork(records []RawRecord, newID func() string) error {

@@ -44,15 +44,6 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		if target != "current" && (st.willRunAgain() || st.replacing != nil || st.writeDone != nil) {
 			return nil, busyf("wait or interrupt before rewinding")
 		}
-		if target != "current" {
-			node, ok := st.chain.Find(target)
-			if !ok {
-				return nil, invalidf("UUID '%s' not found in history", target)
-			}
-			if node.Event != nil {
-				return nil, invalidf("UUID '%s' is not a message node", target)
-			}
-		}
 		plan, err := st.chain.PlanRewind(target, messageID(), stamp(time.Now()))
 		if err != nil {
 			return nil, invalidf("%s", err)
@@ -125,6 +116,9 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	if st.closing {
 		return forkSource{}, ErrClosed
 	}
+	if target != "current" && st.compact != nil {
+		return forkSource{}, busyf("session is compacting; wait for it to finish before forking at a message")
+	}
 	if st.writeDone != nil {
 		return forkSource{wait: st.writeDone}, nil
 	}
@@ -137,7 +131,7 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 		}
 	}
 	var scanErr error
-	plan, err := conversation.PlanFork(func(yield func(json.RawMessage) bool) error {
+	plan, err := st.chain.PlanFork(func(yield func(json.RawMessage) bool) error {
 		if m.log == nil {
 			return nil
 		}
@@ -151,6 +145,9 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	}, target, messageID)
 	if scanErr != nil {
 		return forkSource{}, scanErr
+	}
+	if errors.Is(err, conversation.ErrOutsideWindow) {
+		return forkSource{}, invalidf("%s", err)
 	}
 	if err != nil {
 		return forkSource{}, fmt.Errorf("%w: %s", ErrNotFound, err)

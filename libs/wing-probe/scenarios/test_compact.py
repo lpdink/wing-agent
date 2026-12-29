@@ -600,6 +600,11 @@ async def test_rewind_refused_during_manual_compact(probe: Probe) -> None:
         await session.rewind(alpha_uuid)
     assert refused.value.status == 409, refused.value
 
+    with pytest.raises(DriverHttpError) as fork_refused:
+        await session.fork(alpha_uuid)
+    assert fork_refused.value.status == 409
+    assert "compacting" in fork_refused.value.call.response["detail"]
+
     await compacting
     await session.watch.expect("compact_done", within=15)
     after = probe.history(session)

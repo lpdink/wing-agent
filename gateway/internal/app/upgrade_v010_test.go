@@ -354,8 +354,13 @@ func TestUpgradeV010(t *testing.T) {
 			t.Fatal("lost or duplicated compacted history")
 		}
 		branches := h.json(t, "GET", "/api/session/branches?session_id="+v010Long, nil, "", 200)["targets"].([]any)
-		if len(branches) == 0 || !strings.HasPrefix(branches[0].(coverageFields)["content"].(string), "Q000 ") {
-			t.Fatal("lost pre-compaction branch targets")
+		if len(branches) != 4 {
+			t.Fatalf("unexpected active targets: %d", len(branches))
+		}
+		for i, uuid := range []string{*m[0].UUID, *m[1].UUID, *m[3].UUID, "current"} {
+			if branches[i].(coverageFields)["uuid"] != uuid {
+				t.Fatalf("target %d: got %v, want %s", i, branches[i], uuid)
+			}
 		}
 		archived := h.json(t, "GET", "/api/session/archive", nil, "", 200)["sessions"].([]any)
 		if len(archived) != 0 {

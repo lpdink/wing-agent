@@ -177,6 +177,7 @@ impl App {
                 origin_session_id,
                 ..
             } => {
+                self.invalidate_branch_targets();
                 self.chat.remove_pending(&origin_request_ids);
                 self.chat.push_committed_user_message(
                     Some(message_uuid),
@@ -518,26 +519,10 @@ impl App {
     }
 
     /// 状态族：候选列表 / 上下文统计 / 会话状态 / 设置变更 / 快照 / 轮次结果。
-    ///
-    /// 兜底的 `_ =>` 在这里：新增事件类型时编译器不会提醒。四个 TUI 不消费的变体
-    /// 走这一条——`AssistantTurn` / `ToolResultTurn` / `SessionInit` 是 stdio 的词汇，
-    /// `CompactDone` 的数据 TUI 从 `/compact` 的 HTTP 回执拿（事件只服务 audit）。
     fn handle_state(&mut self, event: WingEvent) {
         match event {
-            // ---- Candidate list events (for popup) ----
-            // Note: CommandList, ModelList, AgentList, SessionList removed — now via HTTP.
-            // BranchTargets is still emitted by /rewind <uuid> after execution.
-            WingEvent::BranchTargets { targets, .. } => {
-                self.popup.cache.branches = targets
-                    .iter()
-                    .map(|t| {
-                        let preview =
-                            crate::ui::cells::tool_call::truncate_by_chars(&t.content, 80);
-                        (t.uuid.clone(), preview)
-                    })
-                    .collect();
-                self.update_popup();
-            }
+            WingEvent::BranchTargets { targets, .. } => self.apply_branch_targets(targets),
+            WingEvent::CompactDone { .. } => self.invalidate_branch_targets(),
 
             // ---- State events ----
             WingEvent::ContextStats {
@@ -670,6 +655,7 @@ impl App {
         self.view = super::draft::SessionView::session(session_id);
         self.first_send = None;
         self.popup.close_active();
+        self.invalidate_branch_targets();
         self.draft_recovery_epoch = self.draft_recovery_epoch.wrapping_add(1);
         self.status.pinned = false;
         self.push_intent(AppIntent::FetchInfo);
@@ -753,6 +739,9 @@ impl App {
             ..
         } = snapshot;
         let switched = self.adopt_session_identity(session_id);
+        if !switched {
+            self.invalidate_branch_targets();
+        }
         self.history_incomplete = false;
         // 快照是一次完整替换，而旁路卡片不在它的重放材料里（`persist=False`）：一次
         // sync 就丢掉卡片（不假装它还在）。丢弃要留一条 trace —— 用户可能正等着这张卡
