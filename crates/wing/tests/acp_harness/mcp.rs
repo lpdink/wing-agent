@@ -256,6 +256,12 @@ async fn mcp_stdio_grant_pagination_cancellation_and_failed_media() {
         agent.send(json!({"jsonrpc":"2.0","method":"session/new","id":2,"params":{"cwd":home.path(),"mcpServers":denied}})).await;
         let error = agent.response(2).await;
         assert_eq!(error["error"]["code"], -32602, "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("mcpServers")
+        );
         assert!(!error.to_string().contains("untrusted"));
     }
     assert_eq!(gateway.count("/api/session/create"), 0);

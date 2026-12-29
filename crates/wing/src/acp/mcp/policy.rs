@@ -110,25 +110,28 @@ impl Policy {
         };
         let entries = raw
             .as_array()
-            .ok_or_else(|| Error::new(-32602, "Expected an MCP server array"))?;
+            .ok_or_else(|| Error::new(-32602, "mcpServers must be an array of MCP servers."))?;
         let mut names = HashSet::new();
         let mut servers = Vec::new();
         for entry in entries {
             let invalid = || {
                 Error::new(
                     -32602,
-                    "Unsupported or unauthorized MCP server. For stdio, check --trust-mcp-stdio and the exact launch specification.",
+                    "Unsupported or unauthorized MCP server in mcpServers. For stdio, check --trust-mcp-stdio and the exact launch specification.",
                 )
             };
             let name = entry["name"].as_str().ok_or_else(invalid)?;
             if !names.insert(name) {
-                return Err(Error::new(-32602, "Duplicate MCP server name"));
+                return Err(Error::new(
+                    -32602,
+                    "Duplicate MCP server name in mcpServers.",
+                ));
             }
             if v2 && entry == &json!({"type":"acp","name":"t3-code","serverId":"t3-code"}) {
                 if !self.t3 {
                     return Err(Error::new(
                         -32602,
-                        "MCP access denied. Trust this T3 client explicitly with --trust-mcp-acp t3-code.",
+                        "MCP access denied for t3-code in mcpServers. Trust this T3 client explicitly with --trust-mcp-acp t3-code.",
                     ));
                 }
                 servers.push(Server::T3);
