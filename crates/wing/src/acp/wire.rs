@@ -300,12 +300,16 @@ impl Peer {
         id: &str,
         outcome: Result<v1::PromptResponse, Error>,
     ) -> Result<(), Error> {
-        let (reason, error) = match outcome {
-            Ok(response) => (convert(response.stop_reason)?, None),
-            Err(error) => (v2::StopReason::Other("error".into()), Some(error)),
+        let (reason, usage, error) = match outcome {
+            Ok(response) => (
+                convert(response.stop_reason)?,
+                response.usage.map(convert::<v2::Usage>).transpose()?,
+                None,
+            ),
+            Err(error) => (v2::StopReason::Other("error".into()), None, Some(error)),
         };
         let idle = v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
-            v2::IdleStateUpdate::new().stop_reason(reason),
+            v2::IdleStateUpdate::new().stop_reason(reason).usage(usage),
         ));
         if let Some(mut error) = error {
             // T3's alpha schema adds idle.error to the SDK's idle state.

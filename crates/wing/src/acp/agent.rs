@@ -729,14 +729,15 @@ async fn run_turn(
         let Some(end) = translate::turn_end(&event) else {
             continue;
         };
-        return match end {
-            translate::TurnEnd::EndTurn => Ok(PromptResponse::new(StopReason::EndTurn)),
-            translate::TurnEnd::MaxTurnRequests => {
-                Ok(PromptResponse::new(StopReason::MaxTurnRequests))
+        let reason = match end {
+            translate::TurnEnd::EndTurn => StopReason::EndTurn,
+            translate::TurnEnd::MaxTurnRequests => StopReason::MaxTurnRequests,
+            translate::TurnEnd::Cancelled => StopReason::Cancelled,
+            translate::TurnEnd::Failed(message) => {
+                return Err(Error::internal_error().data(message));
             }
-            translate::TurnEnd::Cancelled => Ok(PromptResponse::new(StopReason::Cancelled)),
-            translate::TurnEnd::Failed(message) => Err(Error::internal_error().data(message)),
         };
+        return Ok(PromptResponse::new(reason).usage(translate::turn_usage(&event)));
     }
 }
 

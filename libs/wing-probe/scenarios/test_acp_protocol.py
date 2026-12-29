@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import Probe, ToolCall, Turn
+from wing_probe import Probe, ScriptedHTTPError, ToolCall, Turn, Usage
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -294,3 +294,161 @@ async def test_acp_form(probe: Probe, version: int) -> None:
         )
         result = await completed_tool(client, sid, version)
         assert result["rawOutput"] == "alice Tags: wrong\ntwo, one"
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_usage_and_replay(probe: Probe, version: int) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[ToolCall("Read", {"path": "note.txt"}, id="read")],
+            usage=Usage(51, 4, 3),
+        ),
+        Turn.of(text="read it", chunk=2, usage=Usage(80, 9, 11)),
+    )
+    (probe.workspace / "note.txt").write_text("real text")
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        response = await client.request(
+            3,
+            "session/prompt",
+            sessionId=sid,
+            prompt=[{"type": "text", "text": "read"}],
+        )
+        end = await client.idle(sid) if version == 2 else response
+        assert end["stopReason"] == "end_turn"
+        assert end["usage"] == {
+            "inputTokens": 131,
+            "outputTokens": 13,
+            "totalTokens": 144,
+            "cachedReadTokens": 14,
+        }
+        usage = client.events(sid, "usage_update")
+        assert usage and usage[-1]["used"] > 0 and usage[-1]["size"] > 0
+        assert all("cost" not in u for u in usage)
+        if version == 2:
+            assert (
+                len({u["messageId"] for u in client.events(sid, "agent_message_chunk")})
+                == 1
+            )
+            assert not client.events(sid, "tool_call")
+        listed = await client.request(4, "session/list", cwd=client.cwd)
+        assert any(s["sessionId"] == sid for s in listed["sessions"])
+        await client.request(5, "session/close", sessionId=sid)
+        client.updates.clear()
+        setup = {"sessionId": sid, "cwd": client.cwd, "mcpServers": []}
+        if version == 2:
+            await client.request(
+                6, "session/resume", **setup, replayFrom={"type": "start"}
+            )
+        else:
+            await client.request(6, "session/load", **setup)
+        (user,) = client.events(sid, "user_message_chunk")
+        if version == 2:
+            assert user["messageId"] == response["messageId"]
+        assert user["content"]["text"] == "read"
+        assert (
+            client.events(sid, "agent_message_chunk")[0]["content"]["text"] == "read it"
+        )
+        assert any(
+            e.get("status") == "completed" and "real text" in e["rawOutput"]
+            for e in client.events(sid, "tool_call_update")
+        )
+        await client.request(7, "session/close", sessionId=sid)
+        client.updates.clear()
+        await client.request(8, "session/resume", **setup)
+        assert not client.events(sid, "user_message_chunk") and not client.events(
+            sid, "agent_message_chunk"
+        )
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_parallel_cancel_discards_late_permission(
+    probe: Probe, version: int
+) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall("Bash", {"command": "touch late"}, id="shell")]),
+        Turn.of(text="unrelated"),
+        Turn.of(text="recovered"),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        card = await prompt_card(client, sid, version, "session/request_permission")
+        other = (await client.request(4, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        prompt = [{"type": "text", "text": "hi"}]
+        response = await client.request(
+            5, "session/prompt", sessionId=other, prompt=prompt
+        )
+        end = await client.idle(other) if version == 2 else response
+        assert end["stopReason"] == "end_turn"
+        assert (
+            client.events(other, "agent_message_chunk")[0]["content"]["text"]
+            == "unrelated"
+        )
+        await client.send("session/cancel", sessionId=sid)
+        while True:
+            frame = await client.read()
+            if frame.get("method") == "$/cancel_request":
+                continue
+            if frame.get("method") == "session/update":
+                if frame["params"]["update"].get("state") == "idle":
+                    assert version == 2 and frame["params"]["sessionId"] == sid
+                    end = frame["params"]["update"]
+                    break
+            else:
+                assert version == 1 and frame["id"] == 3
+                end = frame["result"]
+                break
+        assert end["stopReason"] == "cancelled"
+        await answer_card(
+            client,
+            card,
+            result={"outcome": {"outcome": "selected", "optionId": "allow"}},
+        )
+        client.updates.clear()
+        await client.request(6, "session/prompt", sessionId=sid, prompt=prompt)
+        if version == 2:
+            assert (await client.idle(sid))["stopReason"] == "end_turn"
+        assert not (probe.workspace / "late").exists()
+        assert (
+            client.events(sid, "agent_message_chunk")[0]["content"]["text"]
+            == "recovered"
+        )
+        assert len(probe.requests_for(probe.env.model)) == 3
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_error_and_turn_limit(probe: Probe, version: int) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "missing"})]),
+        Turn.of(http_error=ScriptedHTTPError(400, "provider-rejected")),
+    )
+    session = await probe.session(model=probe.env.model, max_turns=1, yolo=False)
+    sid = session.session_id
+    async with acp(probe, version) as client:
+        await client.request(
+            2, "session/resume", sessionId=sid, cwd=client.cwd, mcpServers=[]
+        )
+        prompt = [{"type": "text", "text": "run"}]
+        result = await client.request(3, "session/prompt", sessionId=sid, prompt=prompt)
+        end = await client.idle(sid) if version == 2 else result
+        assert end["stopReason"] == "max_turn_requests"
+        client.updates.clear()
+        await client.send("session/prompt", 4, sessionId=sid, prompt=prompt)
+        failed = await client.reply(4)
+        if version == 2:
+            assert failed["result"]["messageId"]
+            failed = await client.idle(sid)
+            assert failed["stopReason"] == "error"
+        assert (
+            failed["error"]["code"] == -32603
+            and "provider-rejected" in failed["error"]["data"]
+        )

@@ -46,6 +46,7 @@ use agent_client_protocol::schema::v1::ToolCallStatus;
 use agent_client_protocol::schema::v1::ToolCallUpdate;
 use agent_client_protocol::schema::v1::ToolCallUpdateFields;
 use agent_client_protocol::schema::v1::ToolKind;
+use agent_client_protocol::schema::v1::Usage;
 use agent_client_protocol::schema::v1::UsageUpdate;
 
 use crate::protocol::MediaRef;
@@ -513,6 +514,29 @@ pub enum TurnEnd {
     Cancelled,
     /// 执行失败的 `turn_result` 或独立 `error` → JSON-RPC error。
     Failed(String),
+}
+
+/// The gateway sums model calls in turn_result. Cache reads are already included in input_tokens.
+pub(super) fn turn_usage(event: &WingEvent) -> Option<Usage> {
+    let WingEvent::TurnResult {
+        usage: Some(usage), ..
+    } = event
+    else {
+        return None;
+    };
+    let input = usage["input_tokens"].as_u64()?;
+    let output = usage["output_tokens"].as_u64()?;
+    let total = input.checked_add(output)?;
+    if total == 0 {
+        return None;
+    }
+    Some(
+        Usage::new(total, input, output).cached_read_tokens(
+            usage["cached_tokens"]
+                .as_u64()
+                .filter(|value| *value <= input),
+        ),
+    )
 }
 
 /// 从交给轮次的事件取终态。答复被拒事件已由 SessionHub 在分流时处理。
