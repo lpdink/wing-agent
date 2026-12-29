@@ -410,7 +410,7 @@ pub enum Command {
         session_id: String,
     },
 
-    /// Fork a session at a message node — the new session keeps the prefix.
+    /// Fork at a message in the active window. The new session keeps the prefix.
     ///
     /// The node's own text is returned as `draft` (it is left out of the new
     /// session so it can be re-sent, edited). Get uuids from `wing branches`;
@@ -423,7 +423,7 @@ pub enum Command {
         at: String,
     },
 
-    /// Rewind a session to just before a message node.
+    /// Rewind to just before a message in the active window.
     ///
     /// The cut message comes back as `draft` for re-sending. Get uuids from
     /// `wing branches`; `--to current` is a no-op (already the latest state).
@@ -435,7 +435,7 @@ pub enum Command {
         to: String,
     },
 
-    /// List a session's forkable / rewindable message nodes (the uuids `fork` / `rewind` take).
+    /// List fork and rewind targets in the active context window.
     Branches {
         /// Session ID.
         session_id: String,
