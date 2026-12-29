@@ -6,12 +6,11 @@
 //! Header examples:
 //!   ⦁ Bash(ls -la) 3s/30s        — execution elapsed/timeout
 //!   ⦁ Read(wing/src/main.rs)
-//!   ⦁ ReadImage(shot.png)   — basename only
 //!   ⦁ Glob(src/**/*.ts, **/*.py)
 //!
 //! Result strategies:
-//!   Hidden    — success result suppressed (Read, Write, Edit, Glob, Grep)
-//!   Truncated — head/tail with ellipsis (Bash, ReadImage, fallback)
+//!   Hidden    — success result suppressed (text Read, Write, Edit, Glob, Grep)
+//!   Truncated — head/tail with ellipsis (Bash, image summaries, fallback)
 //!   Failed    — always truncated to 50 chars
 //!
 //! `AskUserQuestion` has no renderer here on purpose: an ask is drawn by its own
@@ -228,9 +227,6 @@ pub enum ResultStrategy {
 enum ToolRenderer {
     Bash,
     Read,
-    /// ReadImage — like Read's family, but the image envelope is shown as a
-    /// regular (single-line) result and the header shows the basename only.
-    ReadImage,
     Write,
     Edit,
     Glob,
@@ -243,7 +239,6 @@ impl ToolRenderer {
         match name {
             constants::TOOL_BASH => Self::Bash,
             constants::TOOL_READ => Self::Read,
-            constants::TOOL_READ_IMAGE => Self::ReadImage,
             constants::TOOL_WRITE => Self::Write,
             constants::TOOL_EDIT => Self::Edit,
             constants::TOOL_GLOB => Self::Glob,
@@ -283,20 +278,6 @@ impl ToolRenderer {
                     format!("({path})")
                 }
             }
-            // ReadImage: basename only — the envelope carries the absolute
-            // path, and the card header is one short line.
-            Self::ReadImage => {
-                let name = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(read_image_basename)
-                    .unwrap_or_default();
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!("({name})")
-                }
-            }
             Self::Glob | Self::Grep => {
                 let path = args
                     .get("path")
@@ -316,14 +297,13 @@ impl ToolRenderer {
     }
 
     /// Result display strategy for successful tool calls.
-    fn result_strategy(&self) -> ResultStrategy {
+    fn result_strategy(&self, result: &str) -> ResultStrategy {
         match self {
+            Self::Read if result.starts_with("[image: ") => ResultStrategy::Truncated,
             Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep => {
                 ResultStrategy::Hidden
             }
-            // ReadImage: the envelope is a single text line the user should see (mime / dimensions / size / id).
-            // Truncated keeps it visible whole for short results and still folds head/tail if a future envelope grows.
-            Self::Bash | Self::ReadImage | Self::Fallback => ResultStrategy::Truncated,
+            Self::Bash | Self::Fallback => ResultStrategy::Truncated,
         }
     }
 }
@@ -703,7 +683,7 @@ impl ToolCallBlock {
                     let truncated = truncate_by_chars(result, FAILED_RESULT_MAX_CHARS);
                     lines.push(result_line(&truncated, "  └ ", palette));
                 }
-                ToolStatus::Success => match renderer.result_strategy() {
+                ToolStatus::Success => match renderer.result_strategy(result) {
                     ResultStrategy::Hidden => {
                         // No result lines.
                     }
@@ -745,23 +725,6 @@ fn truncate_path_segments(path: &str, n: usize) -> String {
         return path.to_string();
     }
     segments[segments.len() - n..].join("/")
-}
-
-/// Basename for the ReadImage card title.
-///
-/// The model occasionally emits padded strings or Windows-style paths, so
-/// this is stricter than `truncate_path_segments(_, 1)`: whitespace is
-/// trimmed, `\` normalized to `/`, then the last segment is taken
-/// (`/abs/dir/` → `dir`, mirroring POSIX `basename`). Empty when no usable
-/// segment is left — the caller then renders no parentheses.
-fn read_image_basename(path: &str) -> String {
-    let normalized = path.trim().replace('\\', "/");
-    normalized
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// Collapse a multi-line command into a single line without truncation.
@@ -1085,7 +1048,7 @@ mod tests {
     #[test]
     fn test_read_success_no_result() {
         let mut block =
-            ToolCallBlock::new("Read".into(), json!({"path": "/a/b/c.rs"}), "tc4".into());
+            ToolCallBlock::new("Read".into(), json!({"path": "/a/b/c.png"}), "tc4".into());
         block.set_result("file contents here".into(), true);
         let text = lines_text(&block.to_lines(&p(), 10));
         assert!(text.contains("Read"), "missing tool name: {text}");
@@ -1096,65 +1059,9 @@ mod tests {
     }
 
     #[test]
-    fn test_read_image_header_uses_basename() {
-        let block = ToolCallBlock::new(
-            "ReadImage".into(),
-            json!({"path": "/Users/abiter/shots/retina-shot.png"}),
-            "tc_ri1".into(),
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(
-            text.contains("ReadImage(retina-shot.png)"),
-            "header must show the basename: {text}"
-        );
-        assert!(
-            !text.contains("/Users/abiter"),
-            "directories stay out of the header: {text}"
-        );
-    }
-
-    #[test]
-    fn test_read_image_basename_edges() {
-        assert_eq!(read_image_basename("/abs/dir/shot.png"), "shot.png");
-        assert_eq!(
-            read_image_basename("/abs/dir/"),
-            "dir",
-            "trailing slash → POSIX basename"
-        );
-        assert_eq!(read_image_basename("C:\\Users\\x\\shot.png"), "shot.png");
-        assert_eq!(read_image_basename("  /a/b/shot.png  "), "shot.png");
-        assert_eq!(read_image_basename("/"), "");
-        assert_eq!(read_image_basename("   "), "");
-        assert_eq!(read_image_basename(""), "");
-    }
-
-    #[test]
-    fn test_read_image_header_normalizes_backslashes_and_whitespace() {
-        let block = ToolCallBlock::new(
-            "ReadImage".into(),
-            json!({"path": "  C:\\Users\\x\\shot.png  "}),
-            "tc_ri5".into(),
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(
-            text.contains("ReadImage(shot.png)"),
-            "windows path / padding normalized: {text}"
-        );
-
-        // 纯空白路径：没有可用末段 → 无括号、不渲染空白。
-        let blank = ToolCallBlock::new("ReadImage".into(), json!({"path": "   "}), "tc_ri6".into());
-        let text = lines_text(&blank.to_lines(&p(), 10));
-        assert!(text.contains("ReadImage"), "missing tool name: {text}");
-        assert!(
-            !text.contains("ReadImage("),
-            "blank path must not produce empty parens: {text}"
-        );
-    }
-
-    #[test]
-    fn test_read_image_success_shows_envelope() {
+    fn test_read_shows_image_envelope() {
         let mut block = ToolCallBlock::new(
-            "ReadImage".into(),
+            "Read".into(),
             json!({"path": "/tmp/shot.png"}),
             "tc_ri2".into(),
         );
@@ -1169,20 +1076,23 @@ mod tests {
     }
 
     #[test]
-    fn test_read_image_missing_path_has_no_parens() {
-        let block = ToolCallBlock::new("ReadImage".into(), json!({}), "tc_ri3".into());
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("ReadImage"), "missing tool name: {text}");
-        assert!(
-            !text.contains("()"),
-            "empty parens should not appear: {text}"
+    fn test_unregistered_tool_keeps_historical_image_summary() {
+        let mut block = ToolCallBlock::new(
+            "FormerTool".into(),
+            json!({"path": "snapshot"}),
+            "past-call".into(),
         );
+        let summary = "[image: snapshot | png 4x2 | 80 bytes | id aabbccdd | mtime 100]";
+        block.set_result(summary.into(), true);
+        let text = lines_text(&block.to_lines(&p(), 10));
+        assert!(text.contains("FormerTool path=snapshot"), "{text}");
+        assert!(text.contains(summary), "{text}");
     }
 
     #[test]
-    fn test_read_image_failure_truncated_like_other_tools() {
+    fn test_read_failure_truncated_like_other_tools() {
         let mut block = ToolCallBlock::new(
-            "ReadImage".into(),
+            "Read".into(),
             json!({"path": "/tmp/x.png"}),
             "tc_ri4".into(),
         );

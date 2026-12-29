@@ -382,7 +382,7 @@ pub enum WingEvent {
         tool_success: bool,
         #[serde(default)]
         model: String,
-        /// 工具产生的媒体引用（如 ReadImage 的图片）。键必填（空表 = 没有媒体）；
+        /// 工具产生的媒体引用（如 Read 返回的图片）。键必填（空表 = 没有媒体）；
         /// 条目级宽容：一条坏引用只跳过该条，整帧结果照常解码。
         #[serde(deserialize_with = "tool_media_refs")]
         tool_media: Vec<MediaRef>,
@@ -1721,47 +1721,6 @@ mod tests {
                 assert!(!is_final);
             }
             _ => panic!("expected ToolCallStream"),
-        }
-    }
-
-    // ── tool_call_result 追加字段 tool_media（读图） ─────────────
-
-    #[test]
-    fn deserialize_tool_call_result_with_media() {
-        let json = r#"{
-            "type": "tool_call_result",
-            "tool_name": "ReadImage",
-            "tool_args": {"path": "/tmp/shot.png"},
-            "tool_call_id": "tc_img_1",
-            "tool_result": "[image: /tmp/shot.png | png 2880x1800 | 2.4 MB | id 9f3c1a2b | mtime 1789000000]",
-            "tool_success": true,
-            "tool_media": [
-                {"id": "9f3c1a2bde44", "mime": "image/png", "bytes": 123456,
-                 "width": 2880, "height": 1800, "name": "shot.png"}
-            ],
-            "created_at": "2025-01-01T00:00:00",
-            "session_id": "abc123",
-            "request_id": "req20"
-        }"#;
-        let event: WingEvent = serde_json::from_str(json).unwrap();
-        assert_eq!(event.event_type(), "tool_call_result");
-        match event {
-            WingEvent::ToolCallResult {
-                tool_name,
-                tool_media,
-                ..
-            } => {
-                assert_eq!(tool_name, "ReadImage");
-                assert_eq!(tool_media.len(), 1);
-                let media = &tool_media[0];
-                assert_eq!(media.id, "9f3c1a2bde44");
-                assert_eq!(media.mime, "image/png");
-                assert_eq!(media.bytes, 123456);
-                assert_eq!(media.width, 2880);
-                assert_eq!(media.height, 1800);
-                assert_eq!(media.name.as_deref(), Some("shot.png"));
-            }
-            _ => panic!("expected ToolCallResult"),
         }
     }
 

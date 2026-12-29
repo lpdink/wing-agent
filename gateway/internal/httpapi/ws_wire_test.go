@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/media"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -194,6 +195,13 @@ func wsWireSessionEvents(t *testing.T) []session.Event {
 			{UUID: wsWireID(0x24), Content: "hello from the fixture", Role: conversation.RoleUser},
 			{UUID: wsWireID(0x25), Content: "another rewind point", Role: conversation.RoleAssistant},
 		}))
+
+	const path = "/tmp/shot.png"
+	read := conversation.ToolCall{ID: "tc-read", Name: "Read", Arguments: mustEncode(map[string]string{"path": path})}
+	refs := wsWireMedia()
+	image := tools.Output{Content: media.ImageEnvelope(path, refs[0], wsWireTime().Unix()), Media: refs}
+	add("tool_call_result", turn.ToolCallResultEvent(wsWireModel, read, tools.Result{Success: true, Output: image}))
+
 	for i := range events {
 		e := &events[i]
 		e.CreatedAt, e.RequestID, e.SessionID = wsWireCreated, wsWireRequest, wsWireSession
