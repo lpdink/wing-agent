@@ -110,11 +110,18 @@ var eventSchemas = map[string]eventSchema{
 
 func decodeEvent(raw RawRecord) (Event, error) {
 	event := Event{Type: textField(raw, "type"), Timestamp: textField(raw, "ts")}
-	diskTime := event.Timestamp
-	if _, ok := normalizeEventTime(jsonString(diskTime)); !ok {
-		diskTime = "1970-01-01T00:00:00Z"
+	fields := raw
+	_, hasTime := raw["created_at"]
+	_, hasRequest := raw["request_id"]
+	if !hasTime || !hasRequest {
+		diskTime := event.Timestamp
+		if !hasTime {
+			if _, ok := normalizeEventTime(jsonString(diskTime)); !ok {
+				diskTime = "1970-01-01T00:00:00Z"
+			}
+		}
+		fields = eventDefaults(raw, diskTime, func() string { return requestID(textField(raw, "uuid")) })
 	}
-	fields := eventDefaults(raw, diskTime, func() string { return requestID(textField(raw, "uuid")) })
 	payload, err := normalizeEvent(event.Type, fields)
 	if err != nil {
 		return Event{}, err

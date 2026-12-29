@@ -77,14 +77,15 @@ func (chain *Chain) branchMessage(id string) (Node, error) {
 	if trimSpace(id) == "" {
 		return Node{}, fmt.Errorf("blank UUID: %w", ErrOutsideWindow)
 	}
-	node, ok := chain.Find(id)
-	if !ok {
+	node, indexed := chain.Find(id)
+	wasMessage, retired := chain.retired[id]
+	if !indexed && !retired {
 		return Node{}, fmt.Errorf("UUID %q not found in history", id)
 	}
-	if node.Message == nil {
+	if node.Message == nil && !wasMessage {
 		return Node{}, fmt.Errorf("UUID %q is not a message node", id)
 	}
-	if !slices.Contains(chain.active, node) {
+	if retired || !slices.Contains(chain.active, node) {
 		return Node{}, fmt.Errorf("UUID %q: %w", id, ErrOutsideWindow)
 	}
 	return node, nil
@@ -182,7 +183,7 @@ func (chain *Chain) validate(plan HistoryPlan) error {
 			return errors.New("history plan requires a message or an event")
 		}
 		id, parent, _ := node.links()
-		if _, exists := chain.indexed[id]; id == "" || exists || seen[id] {
+		if id == "" || chain.HasUUID(id) || seen[id] {
 			return fmt.Errorf("invalid or duplicate history UUID %q", id)
 		}
 		if (index != 0 || !plan.replace) && parent != tip {
@@ -274,6 +275,7 @@ type ForkPlan struct {
 // HistoryDecoder follows rejected calls along parent links in one append-order
 // scan. A call ID can be reused on another branch or in a later turn.
 type HistoryDecoder struct {
+	lines      recordDecoder
 	nodes      []Node
 	readable   map[string]bool
 	byParent   map[string]*rejectedCalls
