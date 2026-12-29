@@ -187,19 +187,36 @@ pub(super) fn render_body(
         }
         return ComposedLines::plain(lines);
     }
-    let text_width = width.saturating_sub(TEXT_WIDTH_SUB);
-    let cell = images.cell_pixels();
-
     let mut lines = plain_lines(&body.text, style);
     if let Some(label) = body.sender_label() {
         // 先插标注再算图片锚点：`ImageSpan.line` 是数组下标，插在后面就全错位。
         lines.insert(0, Line::from(Span::styled(label, label_style)));
     }
+    append_media(
+        lines,
+        &body.media,
+        style,
+        LEFT_INSET,
+        width.saturating_sub(TEXT_WIDTH_SUB),
+        images,
+    )
+}
+
+/// Tool cards and user messages share session fetches, geometry and fallback labels.
+pub(super) fn append_media(
+    mut lines: Vec<Line<'static>>,
+    refs: &[MediaRef],
+    style: Style,
+    column: u16,
+    text_width: u16,
+    images: &ImageOpts,
+) -> ComposedLines {
+    let cell = images.cell_pixels();
     let mut spans: Vec<Vec<ImageSpan>> = vec![Vec::new(); lines.len()];
-    for (index, media) in body.media.iter().enumerate() {
+    for (index, media) in refs.iter().enumerate() {
         let number = index + 1;
         let shape = ImageShape::new(media.width, media.height);
-        if !is_media_id(&media.id) || !shape.is_usable() {
+        if !images.is_enabled() || !is_media_id(&media.id) || !shape.is_usable() {
             // 不可锚定：这张图保持标签形态（不占图块的行，也就没有空盒子）。
             lines.push(Line::from(Span::styled(
                 format::image_label(number, media.width, media.height, media.bytes),
@@ -216,7 +233,7 @@ pub(super) fn render_body(
         )));
         spans.push(vec![ImageSpan {
             line,
-            column: LEFT_INSET,
+            column,
             cols: text_width,
             rows,
             source: PictureSource::Media(media.id.clone()),

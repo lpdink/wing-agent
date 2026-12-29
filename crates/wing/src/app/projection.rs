@@ -385,6 +385,7 @@ impl App {
                 tool_call_id,
                 tool_result,
                 tool_success,
+                tool_media,
                 ..
             } => {
                 // AskUserQuestion 的卡由 ask 事件负责（结算记录已经收口）：结果既不是
@@ -399,6 +400,7 @@ impl App {
                     tool_call_id,
                     tool_result,
                     tool_success,
+                    tool_media,
                 );
             }
 
@@ -970,6 +972,7 @@ impl App {
         tool_call_id: String,
         tool_result: String,
         tool_success: bool,
+        tool_media: Vec<crate::protocol::MediaRef>,
     ) {
         // `AskUserQuestion` has no tool card (its card is the ask event's), so
         // its result must not resurrect one: the unified path below would
@@ -980,10 +983,11 @@ impl App {
 
         if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
             self.chat
-                .set_tool_result_by_index(idx, tool_result, tool_success);
+                .set_tool_result_by_index(idx, tool_result, tool_success, tool_media);
         } else {
             let mut block = ToolCallBlock::new(tool_name, tool_args, tool_call_id);
             block.set_result(tool_result, tool_success);
+            block.media = tool_media;
             self.chat.push(ChatCell::ToolCall(block));
         }
     }

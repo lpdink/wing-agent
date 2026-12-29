@@ -294,13 +294,15 @@ pub fn replay_messages(
                     continue;
                 }
                 let Some(idx) = chat.tool_call_index(&tool_call_id) else {
-                    // Orphan tool result — render as system message.
+                    // An orphan has no card on which to anchor pictures.
+                    let content =
+                        media::text_with_labels(&content, &media::labels_of_media(&media));
                     chat.push(ChatCell::SystemMessage(format!(
                         "Tool result (orphan): {content}"
                     )));
                     continue;
                 };
-                chat.set_tool_result_by_index(idx, content, tool_success.unwrap_or(true));
+                chat.set_tool_result_by_index(idx, content, tool_success.unwrap_or(true), media);
             }
             _ => {
                 tracing::debug!("Unknown role in replay: {role}");

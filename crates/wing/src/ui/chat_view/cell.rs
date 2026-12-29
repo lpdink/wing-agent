@@ -139,7 +139,22 @@ impl ChatCell {
                 ComposedLines::plain(notice_lines(text, NoticeLevel::Error, width, palette))
             }
             Self::ToolCall(block) => {
-                ComposedLines::plain(block.to_lines(palette, ctx.layout.tool_output_max))
+                let mut lines = block.to_lines(palette, ctx.layout.tool_output_max);
+                if block.media.is_empty() {
+                    return ComposedLines::plain(lines);
+                }
+                // Keep the card separator after its images.
+                lines.pop();
+                let mut composed = media::append_media(
+                    lines,
+                    &block.media,
+                    Style::default().fg(palette.dim),
+                    0,
+                    width,
+                    ctx.images,
+                );
+                composed.push_blank();
+                composed
             }
             Self::Diff(view) => ComposedLines::plain(view.to_lines(palette, width)),
             Self::Ask(msg) => ComposedLines::plain(msg.to_lines(palette, width)),

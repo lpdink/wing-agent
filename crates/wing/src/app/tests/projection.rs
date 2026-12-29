@@ -2964,3 +2964,57 @@ fn drawn_frame(app: &mut App) -> String {
     let buf = term.backend().buffer().clone();
     frame_text(&buf)
 }
+
+#[test]
+fn remote_tool_images_render_on_the_same_card_live_and_on_replay() {
+    use crate::config::rendering::ThinkingMode;
+    use crate::config::{LayoutConfig, ThemePalette};
+    use crate::render::fit::CellPixels;
+    use crate::render::markdown::ImageOpts;
+    use crate::render::picture::PictureSource;
+    use crate::render::renderable::CellContext;
+    use serde_json::{Value, json};
+
+    let mut frames = include_str!("../../../tests/fixtures/wire_remote_media.jsonl")
+        .lines()
+        .skip(2);
+    let mut live: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let saved: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
+    live["session_id"] = json!("test-session");
+    let calls = json!({"role":"assistant", "content":"", "tool_calls":[
+        {"id":live["tool_call_id"],"name":live["tool_name"],"arguments":live["tool_args"]},
+        {"id":"other","name":"Capture","arguments":{}}
+    ]});
+    let mut app = test_app();
+    app.handle_event(user_input_snapshot(json!([calls]), json!([])));
+    app.handle_event(serde_json::from_value(live).unwrap());
+    let text = transcript_lines(&mut app);
+    assert!(text.iter().any(|line| line.contains("partial")), "{text:?}");
+    assert!(
+        text.iter().any(|line| line.contains("[Image #1 3×2")),
+        "{text:?}"
+    );
+    let images = ImageOpts::anchor(None, Vec::new(), CellPixels::new(10, 20));
+    let ctx = CellContext {
+        palette: &ThemePalette::default(),
+        thinking_mode: ThinkingMode::Visible,
+        thinking_expanded: None,
+        layout: &LayoutConfig::default(),
+        images: &images,
+    };
+    let check = |app: &App| {
+        let rendered = app.chat.cells[0].cell().render_lines(80, &ctx);
+        let anchors: Vec<_> = rendered.images().iter().flatten().collect();
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].line > 0);
+        assert_eq!(
+            anchors[0].source,
+            PictureSource::Media(saved["media"][0]["id"].as_str().unwrap().into())
+        );
+        assert!(!app.chat.cells[1].cell().render_lines(80, &ctx).has_images());
+    };
+    check(&app);
+    app.handle_event(user_input_snapshot(json!([calls, saved]), json!([])));
+    assert_eq!(transcript_lines(&mut app), text);
+    check(&app);
+}
