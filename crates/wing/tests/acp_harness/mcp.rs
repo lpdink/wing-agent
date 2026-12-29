@@ -136,14 +136,7 @@ async fn mcp_proxy_retries_dirty_pages_and_rejects_lossy_calls_before_approval()
     agent.send(changed.clone()).await;
     agent.send(prompt.clone()).await;
     for n in 0..3 {
-        let request = loop {
-            let frame = agent.next_frame().await;
-            if frame["method"] != "session/update" {
-                break frame;
-            }
-        };
-        assert_eq!(request["params"]["method"], "tools/list");
-        assert_eq!(request["params"]["params"], json!({}));
+        let request = next_list(&mut agent).await;
         agent.send(changed.clone()).await;
         agent
             .send(json!({"jsonrpc":"2.0","id":request["id"],"result":page(&format!("stale-{n}"))}))
@@ -158,8 +151,7 @@ async fn mcp_proxy_retries_dirty_pages_and_rejects_lossy_calls_before_approval()
     );
     assert!(gateway.ws_inbound().is_empty());
     agent.send(prompt).await;
-    let list = agent.next_frame().await;
-    assert_eq!(list["params"]["method"], "tools/list");
+    let list = next_list(&mut agent).await;
     agent
         .send(json!({"jsonrpc":"2.0","id":list["id"],"result":page("fresh`tool`")}))
         .await;
@@ -341,4 +333,73 @@ async fn mcp_stdio_grant_pagination_cancellation_and_failed_media() {
     );
     assert_eq!(gateway.ws_inbound().len(), 3);
     agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_cancel_refresh_is_distinct_from_a_bad_page() {
+    use tokio::io::AsyncWriteExt;
+
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let (mut agent, sid) = mcp_proxy(&home).await;
+    let prompt = json!({"jsonrpc":"2.0","method":"session/prompt","id":5,"params":{
+        "sessionId":sid,"prompt":[{"type":"text","text":"not submitted"}]
+    }});
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"mcp/message","params":{
+            "connectionId":"route","method":"notifications/tools/list_changed","params":{}
+        }}))
+        .await;
+    agent.send(prompt.clone()).await;
+    let waiting = next_list(&mut agent).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}))
+        .await;
+    let cancel = agent.next_frame().await;
+    assert_eq!(cancel["method"], "$/cancel_request");
+    assert_eq!(cancel["params"]["requestId"], waiting["id"]);
+    assert_eq!(agent.response(5).await["error"]["code"], -32800);
+    for (page, detail) in [
+        (
+            r#"{"tools":[{"name":"overflow","inputSchema":{"type":"object","const":1e500}}]}"#,
+            "lossless",
+        ),
+        (
+            r#"{"tools":[{"name":"bad","inputSchema":{"type":"array"}}]}"#,
+            "inputSchema",
+        ),
+        (
+            r#"{"tools":[{"name":"dup","inputSchema":{"type":"object"}},{"name":"dup","inputSchema":{"type":"object"}}]}"#,
+            "Duplicate",
+        ),
+        (r#"{"tools":[],"nextCursor":""}"#, "cursor"),
+    ] {
+        agent.send(prompt.clone()).await;
+        let id = &next_list(&mut agent).await["id"];
+        let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{page}}}\n");
+        agent.stdin.write_all(line.as_bytes()).await.unwrap();
+        let failure = agent.response(5).await;
+        assert_eq!(failure["error"]["code"], -32603);
+        assert!(
+            failure["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(detail),
+            "{failure}"
+        );
+    }
+    assert!(gateway.ws_inbound().is_empty());
+    agent.shutdown().await;
+}
+
+async fn next_list(agent: &mut RawAgent) -> Value {
+    loop {
+        let frame = agent.next_frame().await;
+        if frame["method"] == "session/update" {
+            continue;
+        }
+        assert_eq!(frame["params"]["method"], "tools/list");
+        assert_eq!(frame["params"]["params"], json!({}));
+        return frame;
+    }
 }
