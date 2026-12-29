@@ -45,7 +45,8 @@ async def test_tool_call_id_reuse_between_batches_survives_restart(
     assert (await session.chat("look up first")).data["result"] == "found"
     await session.watch.expect("done")
     hot = (await session.get())["messages"]
-    assert [m["tool_success"] for m in hot if m["role"] == "tool"] == [False, True]
+    hot_tools = [m for m in hot if m["role"] == "tool"]
+    assert [m["tool_success"] for m in hot_tools] == [False, True]
 
     await probe.restart_gateway()
     resumed = await probe.resume(session.session_id)
@@ -56,6 +57,7 @@ async def test_tool_call_id_reuse_between_batches_survives_restart(
     assert [m.call_ids for m in context.messages if m.tool_calls] == [("lookup",)] * 3
     failed, first, second = context.messages_of("tool")
     assert failed.tool_call_id == first.tool_call_id == second.tool_call_id == "lookup"
+    assert [failed.content, first.content] == [m["content"] for m in hot_tools]
     assert "first result" in first.content and "second result" in second.content
     assert probe.check_invariants() == []
     context.assert_tool_pairing()

@@ -192,11 +192,40 @@ def test_tool_pairing_rejects_result_before_call_and_missing_tail() -> None:
     assert "missing paired tool message" in str(excinfo.value)
 
 
-def test_tool_pairing_rejects_calls_outside_assistant() -> None:
-    body = make_body()
-    body["messages"][2]["role"] = "user"
-    with pytest.raises(ContextAssertionError, match="unexpected tool_calls"):
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_tool_pairing_rejects_calls_outside_assistant(role: str) -> None:
+    call, result = make_body()["messages"][2:4]
+    call["role"] = role
+    call["tool_calls"][0]["function"]["arguments"] = "["
+    view = ContextView({"messages": [{"role": "user"}] * 20 + [call, result]})
+    with pytest.raises(ContextAssertionError, match="unexpected tool_calls") as excinfo:
+        view.assert_tool_pairing()
+    report = str(excinfo.value)
+    assert f"{role} message[20] call 'call_0_0'" in report
+    assert "not a valid JSON object" in report and "orphan" in report
+    with pytest.raises(ContextAssertionError, match="unexpected tool_calls") as excinfo:
+        view.assert_tool_pairing(require_json_args=False)
+    assert "not a valid JSON object" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("call_id", ["call_0_0", "other"])
+def test_tool_pairing_requires_arguments_in_each_batch(call_id: str) -> None:
+    assistant, result = make_body()["messages"][2:4]
+    retry, reply = make_body()["messages"][2:4]
+    retry["tool_calls"][0]["id"] = reply["tool_call_id"] = call_id
+    body = {"messages": [assistant, result, retry, reply]}
+    function = retry["tool_calls"][0]["function"]
+    for valid in ("{}", '{"key":null}'):
+        function["arguments"] = valid
         ContextView(body).assert_tool_pairing()
+    for fields in ({}, {"arguments": None}):
+        retry["tool_calls"][0]["function"] = {"name": "Read", **fields}
+        view = ContextView(body)
+        with pytest.raises(
+            ContextAssertionError, match=r"message\[2\].*not a valid JSON"
+        ):
+            view.assert_tool_pairing()
+        view.assert_tool_pairing(require_json_args=False)
 
 
 def test_tool_pairing_reports_missing_pair_with_call_id_and_index() -> None:

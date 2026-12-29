@@ -463,9 +463,35 @@ def test_tool_pairing_rejects_reordered_results(tmp_path: Path) -> None:
 
 def test_tool_pairing_rejects_blank_id(tmp_path: Path) -> None:
     records = paired_history()
-    records[1]["content_blocks"][0]["id"] = records[2]["tool_call_id"] = "  "
-    with pytest.raises(HistoryAssertionError, match="missing call id"):
+    block = records[1]["content_blocks"][0]
+    block["id"] = records[2]["tool_call_id"] = "  "
+    block["input_error"] = "broken args"
+    view = view_of(tmp_path, records)
+    with pytest.raises(HistoryAssertionError, match="missing call id") as excinfo:
+        view.assert_tool_pairing()
+    assert "arguments_error recorded ('broken args')" in str(excinfo.value)
+    with pytest.raises(HistoryAssertionError, match="missing call id") as excinfo:
+        view.assert_tool_pairing(allow_arguments_error=True)
+    assert "arguments_error recorded" not in str(excinfo.value)
+    block["input"] = "["
+    with pytest.raises(HistoryAssertionError, match="arguments are not valid JSON"):
+        view_of(tmp_path, records).assert_tool_pairing(allow_arguments_error=True)
+
+
+@pytest.mark.parametrize("call_id", ["call_1", "other"])
+def test_tool_pairing_validates_block_input(tmp_path: Path, call_id: str) -> None:
+    records = paired_history()
+    block = {"type": "tool_use", "id": call_id, "name": "Read"}
+    records[-1]["content_blocks"] = [block]
+    records.append(message("tool", uuid="t3", parent="a2", tool_call_id=call_id))
+    view_of(tmp_path, records).assert_tool_pairing()
+    for valid in ({}, {"key": None}):
+        block["input"] = valid
         view_of(tmp_path, records).assert_tool_pairing()
+    for invalid in ([], None, False, 0, "", "{}"):
+        block["input"] = invalid
+        with pytest.raises(HistoryAssertionError, match=r"chain\[4\].*arguments"):
+            view_of(tmp_path, records).assert_tool_pairing()
 
 
 def test_tool_pairing_detects_missing_pair(tmp_path: Path) -> None:

@@ -241,7 +241,7 @@ def derive_flat_fields(record: Mapping[str, Any]) -> dict[str, Any]:
                 {
                     "id": mapping.get("id"),
                     "name": mapping.get("name"),
-                    "arguments": mapping.get("input") or {},
+                    "arguments": mapping.get("input", {}),
                     "arguments_error": mapping.get("input_error"),
                 }
             )

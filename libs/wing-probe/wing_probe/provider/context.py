@@ -175,11 +175,12 @@ def _tool_call_views(raw_message: Mapping[str, Any]) -> tuple[ToolCallView, ...]
         arguments_text = (
             arguments
             if isinstance(arguments, str)
-            else json.dumps(
-                arguments if arguments is not None else {}, ensure_ascii=False
-            )
+            else json.dumps(arguments, ensure_ascii=False)
         )
-        args, error = _parse_args(arguments_text)
+        if "arguments" in function:
+            args, error = _parse_args(arguments_text)
+        else:
+            args, error = None, "missing function.arguments"
         views.append(
             ToolCallView(
                 index=index,
@@ -452,24 +453,19 @@ class ContextView:
         problems: list[str] = []
         batch = ToolBatch(problems)
         for message in self.all_messages:
+            where = f"{message.role} message[{message.index}]"
+            if message.role != "tool":
+                batch.finish()
             if message.role != "assistant" and message.tool_calls:
-                problems.append(
-                    f"{message.role} message[{message.index}]: unexpected tool_calls"
-                )
-            if message.role == "tool":
-                call_id = message.tool_call_id
-                if not call_id or not call_id.strip():
-                    problems.append(
-                        f"tool message[{message.index}]: missing tool_call_id"
-                    )
-                else:
-                    batch.result(call_id, f"tool message[{message.index}]")
-                continue
-            batch.finish()
-            if message.role != "assistant":
-                continue
-            where = f"assistant message[{message.index}]"
+                problems.append(f"{where}: unexpected tool_calls")
             for call in message.tool_calls:
+                if require_json_args and call.args is None:
+                    problems.append(
+                        f"{where} call {call.id!r} ({call.name}): arguments are not "
+                        f"a valid JSON object: {call.arguments!r} ({call.error})"
+                    )
+                if message.role != "assistant":
+                    continue
                 if not call.id.strip():
                     problems.append(
                         f"{where} tool_calls[{call.index}]: missing call id"
@@ -478,11 +474,12 @@ class ContextView:
                     problems.append(f"{where} call {call.id!r}: duplicate call_id")
                 else:
                     batch.calls[call.id] = (where, call.name)
-                if require_json_args and call.args is None:
-                    problems.append(
-                        f"{where} call {call.id!r} ({call.name}): arguments are not "
-                        f"a valid JSON object: {call.arguments!r} ({call.error})"
-                    )
+            if message.role == "tool":
+                call_id = message.tool_call_id
+                if not call_id or not call_id.strip():
+                    problems.append(f"{where}: missing tool_call_id")
+                else:
+                    batch.result(call_id, where)
         batch.finish()
         if problems:
             raise ContextAssertionError(

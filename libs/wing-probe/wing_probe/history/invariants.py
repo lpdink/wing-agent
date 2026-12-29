@@ -303,13 +303,14 @@ def _arguments_problems(
     *,
     where: str,
     call: Mapping[str, Any],
+    from_block: bool,
     allow_arguments_error: bool,
 ) -> list[str]:
     problems: list[str] = []
+    arguments = call.get("arguments")
     if "arguments" not in call:
         problems.append(f"{where}: missing 'arguments' field (工具参数缺失/半截块)")
-    arguments = call.get("arguments")
-    if isinstance(arguments, str):
+    elif isinstance(arguments, str):
         try:
             parsed = json.loads(arguments)
         except ValueError as exc:
@@ -323,12 +324,15 @@ def _arguments_problems(
                     f"{where}: arguments decode to {type(parsed).__name__}, "
                     f"expected a JSON object ({truncate(arguments, 200)!r})"
                 )
-    elif arguments is None or not isinstance(arguments, Mapping):
-        if arguments is not None:
-            problems.append(
-                f"{where}: arguments has unexpected type "
-                f"{type(arguments).__name__} ({truncate(repr(arguments), 120)})"
-            )
+            elif from_block:
+                problems.append(
+                    f"{where}: tool_use arguments must be an object, got str"
+                )
+    elif not isinstance(arguments, Mapping):
+        problems.append(
+            f"{where}: arguments has unexpected type "
+            f"{type(arguments).__name__} ({truncate(repr(arguments), 120)})"
+        )
     error = call.get("arguments_error")
     if isinstance(error, str) and error and not allow_arguments_error:
         problems.append(
@@ -385,13 +389,14 @@ def assert_tool_pairing(
                     continue
                 call_id = raw_call.get("id")
                 name = str(raw_call.get("name") or "")
+                label = f"call {call_id!r}"
                 if not isinstance(call_id, str) or not call_id.strip():
+                    label = f"tool_calls[{call_position}]"
                     problems.append(
-                        f"{where} tool_calls[{call_position}] ({name}): missing call id "
+                        f"{where} {label} ({name}): missing call id "
                         "—— 无 id 的调用无法被配对"
                     )
-                    continue
-                if call_id in batch.calls:
+                elif call_id in batch.calls:
                     problems.append(
                         f"{where} call {call_id!r}: duplicated call_id "
                         f"(first at chain[{position}])"
@@ -400,8 +405,9 @@ def assert_tool_pairing(
                     batch.calls[call_id] = (where, name)
                 problems.extend(
                     _arguments_problems(
-                        where=f"{where} call {call_id!r} ({name})",
+                        where=f"{where} {label} ({name})",
                         call=raw_call,
+                        from_block=isinstance(record.get("content_blocks"), list),
                         allow_arguments_error=allow_arguments_error,
                     )
                 )
