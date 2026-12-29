@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from collections.abc import AsyncGenerator
@@ -906,3 +907,133 @@ async def test_acp_external_answer_clears_action(probe: Probe) -> None:
         await client.request(4, "session/close", sessionId=sid)
         assert not (probe.workspace / "elsewhere").exists()
         assert len(probe.requests_for(probe.env.model)) == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_repeated_replay_rebuilds_cards(probe: Probe, version: int) -> None:
+    name = "new file.txt"
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[
+                ToolCall("Write", {"path": name, "content": "first\n"}, id="add")
+            ]
+        ),
+        Turn.of(
+            tool_calls=[
+                ToolCall("Write", {"path": name, "content": "next\n"}, id="modify")
+            ]
+        ),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        result = await client.request(
+            3,
+            "session/prompt",
+            sessionId=sid,
+            prompt=[{"type": "text", "text": "write"}],
+        )
+        end = await client.idle(sid) if version == 2 else result
+        assert end["stopReason"] == "end_turn"
+        for i in range(4):
+            if i:
+                client.updates.clear()
+                if version == 2:
+                    await client.request(
+                        3 + i,
+                        "session/resume",
+                        sessionId=sid,
+                        cwd=client.cwd,
+                        replayFrom={"type": "start"},
+                    )
+                else:
+                    await client.request(
+                        3 + i,
+                        "session/load",
+                        sessionId=sid,
+                        cwd=client.cwd,
+                        mcpServers=[],
+                    )
+                    assert len(client.events(sid, "tool_call")) == 2
+            for call in ["add", "modify"]:
+                last = [
+                    event
+                    for event in client.events(sid, "tool_call_update")
+                    if event["toolCallId"] == call and event.get("content")
+                ][-1]
+                (diff,) = [
+                    block for block in last["content"] if block["type"] == "diff"
+                ]
+                if version == 2:
+                    path = str(probe.workspace / name)
+                    assert diff["changes"] == [{"path": path, "operation": call}]
+                    patch = diff["patch"]["text"]
+                    assert diff["patch"]["format"] == "git_patch"
+                    assert patch.startswith(f'diff --git "{path}" "{path}"\n')
+                    assert f'+++ "{path}"\n' in patch
+                    if call == "add":
+                        assert "--- /dev/null\n" in patch and "+first" in patch
+                    else:
+                        assert f'--- "{path}"\n' in patch and "-first\n+next" in patch
+
+
+@pytest.mark.probe_env(models=[{"name": "vision", "capabilities": {"vision": True}}])
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_mixed_batch_captions(probe: Probe, version: int) -> None:
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC"
+    )
+    probe.register("vision", Turn.of(text="first"), Turn.of(text="mixed"))
+    async with acp(probe, version, "--model", "vision") as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        external = await probe.driver_required.attach(sid)
+        media = (await external.driver.http.upload_media(sid, png))["media"]
+        with probe.provider.hold_first_content("vision") as reached:
+            await external.send("start")
+            await asyncio.wait_for(reached.wait(), 5)
+            for text in ["", "caption"]:
+                req = await external.send(text, media=[media])
+                await external.watch.expect(
+                    "user_message_queued", where={"origin_request_id": req}
+                )
+            await client.send(
+                "session/prompt",
+                3,
+                sessionId=sid,
+                prompt=[{"type": "text", "text": "LOCAL"}],
+            )
+            await external.watch.expect(
+                "user_message_queued", where={"content": "LOCAL"}
+            )
+        response = (await client.reply(3))["result"]
+        end = await client.idle(sid) if version == 2 else response
+        assert end["stopReason"] == "end_turn"
+        chunks = client.events(sid, "user_message_chunk")
+        rendered = "\n".join(chunk["content"]["text"] for chunk in chunks)
+        if version == 2:
+            (notice,) = client.events(sid, "notice")
+            rendered += notice["title"]
+        assert rendered.count("[Image #1 ") == rendered.count("[Image #2 ") == 1
+        assert rendered.count("caption") == 1 and "LOCAL" not in rendered
+        if version == 2:
+            assert all(chunk["messageId"] != response["messageId"] for chunk in chunks)
+            assert len(client.events(sid, "user_message")) == 1
+            assert (
+                client.events(sid, "agent_message_chunk")[-1]["content"]["text"]
+                == "mixed"
+            )
+            assert (
+                len(
+                    [
+                        s
+                        for s in client.events(sid, "state_update")
+                        if s["state"] == "idle"
+                    ]
+                )
+                == 1
+            )

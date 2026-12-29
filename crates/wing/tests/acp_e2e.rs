@@ -2467,3 +2467,49 @@ async fn activation_rejects_mismatched_canonical_id_before_subscribing() {
         agent.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn failed_replay_keeps_the_live_card_table() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let mut agent = RawAgent::initialized(&home, 1).await;
+    let sid = "old";
+    let params = json!({"sessionId":sid,"cwd":home.path(),"mcpServers":[]});
+    gateway.add_resumable(sid, home.path().to_str());
+    agent
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":params}))
+        .await;
+    agent.response(2).await;
+    gateway.push(wing_event(
+        sid,
+        tool_call("edit", "Edit", json!({"path":"/tmp/file"})),
+    ));
+    assert_eq!(agent.next_update().await["toolCallId"], "edit");
+    let diff = wing_event(sid, diff_content("edit", "/tmp/file", Some("old"), "new"));
+    gateway.push(diff.clone());
+    assert_eq!(
+        agent.next_update().await["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (reached, release) = gateway.hold_next("/api/session/subscribe");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"session/load","params":params}))
+        .await;
+    reached.await.unwrap();
+    release
+        .send(Some((503, json!({"detail":"failed"}))))
+        .unwrap();
+    assert!(agent.response(3).await.get("error").is_some());
+    gateway.push(diff);
+    assert_eq!(
+        agent.next_update().await["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    agent.shutdown().await;
+}

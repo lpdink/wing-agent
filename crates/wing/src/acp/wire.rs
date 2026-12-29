@@ -293,26 +293,55 @@ fn tool_content(entry: v1::ToolCallContent) -> Result<v2::ToolCallContent, Error
     let v1::ToolCallContent::Diff(diff) = entry else {
         return convert(entry);
     };
-    let path = diff.path.to_string_lossy().replace(['\r', '\n'], " ");
-    let (change, old_path) = if diff.old_text.is_some() {
-        (
-            v2::DiffChange::modify(diff.path),
-            format!("a/{}", path.trim_start_matches('/')),
-        )
+    let change = if diff.old_text.is_some() {
+        v2::DiffChange::modify(diff.path.clone())
     } else {
-        (v2::DiffChange::add(diff.path), "/dev/null".to_string())
+        v2::DiffChange::add(diff.path.clone())
     };
-    let new_path = format!("b/{}", path.trim_start_matches('/'));
-    let patch = similar::TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(20))
-        .diff_lines(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text)
-        .unified_diff()
-        .header(&old_path, &new_path)
-        .to_string();
-    Ok(v2::ToolCallContent::Diff(v2::Diff::patch(
-        patch,
-        vec![change],
-    )))
+    let mut output = v2::Diff::new(vec![change]);
+    if diff.path.is_absolute()
+        && let Some(path) = diff.path.to_str()
+        && !path.contains('\0')
+    {
+        let path = git_path(path);
+        let old_path = if diff.old_text.is_some() {
+            path.as_str()
+        } else {
+            "/dev/null"
+        };
+        let hunks = similar::TextDiff::configure()
+            .timeout(std::time::Duration::from_millis(20))
+            .diff_lines(diff.old_text.as_deref().unwrap_or_default(), &diff.new_text)
+            .unified_diff()
+            .header(old_path, &path)
+            .to_string();
+        if !hunks.is_empty() {
+            output = output.with_patch(v2::DiffPatch::new(format!(
+                "diff --git {path} {path}\n{hunks}"
+            )));
+        }
+    }
+    Ok(v2::ToolCallContent::Diff(output))
+}
+
+fn git_path(path: &str) -> String {
+    use std::fmt::Write as _;
+    if !path.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\')) {
+        return path.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    for byte in path.bytes() {
+        match byte {
+            b'"' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(char::from(byte));
+            }
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => write!(quoted, "\\{byte:03o}").expect("writing to a string"),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 pub(super) fn configs(
@@ -337,6 +366,22 @@ pub(super) fn configs(
 }
 
 impl Peer {
+    pub fn mixed_images(&self, id: &str, labels: String) -> Result<(), Error> {
+        if self.v2 {
+            self.send(
+                id,
+                v2::SessionUpdate::Notice(v2::Notice::new(v2::NoticeSeverity::Info, labels)),
+            )
+        } else {
+            self.update(
+                &v1::SessionId::new(id.to_owned()),
+                v1::SessionUpdate::UserMessageChunk(v1::ContentChunk::new(v1::ContentBlock::from(
+                    labels,
+                ))),
+            )
+        }
+    }
+
     pub fn accepted(&self, id: &str, uuid: &str, echo: Vec<v2::ContentBlock>) -> Result<(), Error> {
         self.send(
             id,

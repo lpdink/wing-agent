@@ -471,6 +471,7 @@ impl SessionEntry {
                 }
                 WingEvent::UserMessageCommitted {
                     message_uuid,
+                    media,
                     origin_request_ids,
                     meta,
                     ..
@@ -481,6 +482,21 @@ impl SessionEntry {
                         prompt.input = Input::Committed(meta.request_id.clone());
                         if prompt.cancel_pending {
                             self.cancel.send_replace(true);
+                        }
+                        if prompt.mixed
+                            && !media.is_empty()
+                            && let Some(peer) = hub.client_connection()
+                        {
+                            // accepted strips media. T3 consumes the local echo ID and ignores further user chunks.
+                            let labels = media
+                                .iter()
+                                .enumerate()
+                                .map(|(i, image)| super::media::label(i, image))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if peer.mixed_images(&self.id, labels).is_err() {
+                                hub.mark_stream_dead();
+                            }
                         }
                         // v2 echoes the original blocks at commit, before any subsequent output.
                         if let Some(echo) = prompt.echo.take()
@@ -982,10 +998,10 @@ impl SessionHub {
                     .map_err(gateway_error)?;
                 let snapshot = attached.read_snapshot(SNAPSHOT_TIMEOUT).await?;
                 let mut images = Vec::new();
-                attached.history = {
-                    let mut state = attached.entry.inner.lock().expect("entry mutex poisoned");
-                    super::translate::replay::project(&mut state.tools, &snapshot, &mut images)
-                };
+                let mut cards = ToolCards::default();
+                attached.history =
+                    super::translate::replay::project(&mut cards, &snapshot, &mut images);
+                attached.rebuilt = Some(cards);
                 let mut previews = Previews::new(&self.http, session_id);
                 for (index, media) in images {
                     previews.append(&mut attached.history[index], &media).await;
@@ -1062,6 +1078,7 @@ impl SessionHub {
                 created,
                 prefix: Vec::new(),
                 history: Vec::new(),
+                rebuilt: None,
                 rx,
                 _gate: gate,
             },
@@ -1427,6 +1444,7 @@ pub struct Attached {
     created: bool,
     prefix: Vec<WingEvent>,
     history: Vec<SessionUpdate>,
+    rebuilt: Option<ToolCards>,
     session_id: String,
     entry: Arc<SessionEntry>,
     rx: mpsc::Receiver<WingEvent>,
@@ -1466,11 +1484,21 @@ impl Attached {
         for update in self.history.drain(..) {
             send_update(cx, &session_id, update)?;
         }
-        for event in self.prefix.drain(..) {
-            state.publish(cx, &self.session_id, &event)?;
-        }
-        while let Ok(event) = self.rx.try_recv() {
-            state.publish(cx, &self.session_id, &event)?;
+        let previous = self
+            .rebuilt
+            .take()
+            .map(|cards| std::mem::replace(&mut state.tools, cards));
+        for event in self
+            .prefix
+            .drain(..)
+            .chain(std::iter::from_fn(|| self.rx.try_recv().ok()))
+        {
+            if let Err(error) = state.publish(cx, &self.session_id, &event) {
+                if let Some(cards) = previous {
+                    state.tools = cards;
+                }
+                return Err(error);
+            }
         }
         state.attach_armed = false;
         Ok(())

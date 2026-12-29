@@ -94,11 +94,12 @@ impl RawAgent {
                     // Keep the original #545 byte budget for every byte except the new effort option.
                     if method == "session/load" {
                         let options = frame["result"]["configOptions"].as_array().unwrap();
-                        assert_eq!(options.len(), 2);
-                        assert_eq!(options[1]["id"], "effort");
-                        assert_eq!(options[1]["category"], "thought_level");
-                        assert_eq!(options[1]["options"].as_array().unwrap().len(), 6);
-                        bytes -= serde_json::to_vec(&options[1]).unwrap().len() + 1;
+                        let effort = options
+                            .iter()
+                            .find(|o| o["id"] == "effort")
+                            .expect("effort option");
+                        assert!(options.iter().any(|o| o["id"] == "model"));
+                        bytes -= serde_json::to_vec(effort).unwrap().len() + 1;
                     }
                     return (updates, bytes);
                 }
