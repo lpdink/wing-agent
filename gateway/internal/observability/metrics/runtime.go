@@ -50,7 +50,9 @@ func collectRuntime(read func([]runtimemetrics.Sample), put func(Metric, float64
 // Go's disjoint buckets include their lower bound. A suffix sum at a native
 // edge is exact, even when many observations equal the threshold.
 func collectLatency(h *runtimemetrics.Float64Histogram, total, atLeast Metric, put func(Metric, float64, ...string), failed func(...Metric)) {
-	if h == nil || len(h.Counts) == 0 || len(h.Buckets) != len(h.Counts)+1 {
+	// Both runtime latency distributions include underflow and overflow buckets.
+	if h == nil || len(h.Counts) == 0 || len(h.Buckets) != len(h.Counts)+1 ||
+		!math.IsInf(h.Buckets[0], -1) || !math.IsInf(h.Buckets[len(h.Counts)], 1) {
 		failed(total, atLeast)
 		return
 	}

@@ -83,9 +83,17 @@ func TestLatencyUsesExactInclusiveLowerBounds(t *testing.T) {
 	check(t, h, map[string]float64{"total": 511}, GoGCPausesAtLeast)
 	check(t, nil, nil, GoGCPauses, GoGCPausesAtLeast)
 	for name, corrupt := range map[string]func(*runtimemetrics.Float64Histogram){
+		"missing overflow": func(h *runtimemetrics.Float64Histogram) {
+			h.Buckets = h.Buckets[:len(h.Buckets)-1]
+			h.Counts = h.Counts[:len(h.Counts)-1]
+		},
+		"missing underflow": func(h *runtimemetrics.Float64Histogram) {
+			h.Buckets = h.Buckets[1:]
+			h.Counts = h.Counts[1:]
+		},
 		"truncated": func(h *runtimemetrics.Float64Histogram) { h.Counts = h.Counts[:6] },
 		"duplicate": func(h *runtimemetrics.Float64Histogram) { h.Buckets[3] = h.Buckets[2] },
-		"NaN":       func(h *runtimemetrics.Float64Histogram) { h.Buckets[0] = math.NaN() },
+		"NaN":       func(h *runtimemetrics.Float64Histogram) { h.Buckets[4] = math.NaN() },
 		"overflow":  func(h *runtimemetrics.Float64Histogram) { h.Counts[0] = math.MaxUint64 },
 	} {
 		t.Run(name, func(t *testing.T) {
