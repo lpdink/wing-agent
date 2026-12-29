@@ -1363,3 +1363,26 @@ async def test_acp_mcp_failed_resume_requires_reactivation(probe: Probe) -> None
         await client.request(7, "session/prompt", sessionId=sid, prompt=PROMPT)
         assert (await client.idle(sid))["stopReason"] == "end_turn"
         assert alias("t3-code", NAME) in probe.context(probe.env.model).tool_names
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix process group and inherited pipes")
+async def test_acp_stdio_reaps_helpers_after_leader_exit(probe: Probe) -> None:
+    path, entry = stdio_fixture(probe, 2)
+    script = probe.env.root / "server.py"
+    script.write_text(
+        STDIO.replace(
+            'if method=="initialize":',
+            """if method=="initialize":
+        import subprocess
+        helper=subprocess.Popen([sys.executable,"-I","-c","import time;time.sleep(15)"])
+        with open(sys.argv[1]+".helper","w") as h:h.write(str(helper.pid))
+        sys.exit(1)""",
+        )
+    )
+    async with acp(probe, 2, "--trust-mcp-stdio", path) as client:
+        await client.send("session/new", 2, cwd=client.cwd, mcpServers=[entry])
+        error = (await client.reply(2))["error"]
+        assert "disconnected" in error["message"]
+        for filename in ("pid", "pid.helper"):
+            await wait_reaped(int((probe.env.root / filename).read_text()))
+        await client.request(3, "session/new", cwd=client.cwd, mcpServers=[])

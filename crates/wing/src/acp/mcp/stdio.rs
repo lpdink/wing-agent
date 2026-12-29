@@ -60,7 +60,11 @@ impl Process {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(unix)]
-        command.process_group(0);
+        let exits = {
+            command.process_group(0);
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+                .map_err(|_| "Cannot monitor MCP process")?
+        };
         let mut child = command
             .spawn()
             .map_err(|_| "Cannot start authorized MCP process")?;
@@ -70,20 +74,22 @@ impl Process {
         let (stop, mut stopped) = watch::channel(());
         tokio::spawn(async move {
             #[cfg(unix)]
-            let group = child.id();
+            let pid = child.id().expect("new child has a PID");
+            #[cfg(unix)]
+            let exited = leader_exited(pid, exits);
+            #[cfg(not(unix))]
+            let exited = child.wait();
             tokio::select! {
                 _ = stopped.changed() => (),
-                _ = child.wait() => (),
+                _ = exited => (),
                 _ = serve(input, output, rx, changed) => (),
             }
             #[cfg(unix)]
-            if let Some(pid) = group {
-                // SAFETY: the new child is its own process-group leader. A negative PID targets only that group.
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+            // SAFETY: process_group(0) made the child its own leader. WNOWAIT keeps its PID reserved until wait below.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             let _ = child.wait().await;
             drop(stopped);
         });
@@ -123,6 +129,20 @@ impl Process {
         let result = rx.await.map_err(|_| CLOSED)?;
         pending.id = None;
         result
+    }
+}
+
+// A helper can keep both pipes open after the leader exits. Observe SIGCHLD without reaping the leader.
+#[cfg(unix)]
+async fn leader_exited(pid: u32, mut exits: tokio::signal::unix::Signal) {
+    while exits.recv().await.is_some() {
+        // SAFETY: waitid accepts a zeroed output buffer. WNOHANG leaves si_signo zero for an unrelated exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        let status = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        if status != 0 || info.si_signo != 0 {
+            return;
+        }
     }
 }
 
@@ -222,4 +242,22 @@ fn receive(
     };
     let _ = reply.send(result);
     None
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn observing_leader_exit_still_leaves_the_status_for_wait() {
+    let exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exit 23"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        leader_exited(child.id().unwrap(), exits),
+    )
+    .await
+    .unwrap();
+    assert_eq!(child.wait().await.unwrap().code(), Some(23));
 }
