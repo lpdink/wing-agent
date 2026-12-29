@@ -215,7 +215,8 @@ def derive_flat_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     - ``content``：拼接全部 ``text`` 块，无内容为 None；
     - ``reasoning_content``：拼接非 redacted、非空的 ``thinking`` 块，无则 None；
     - ``tool_calls``：``tool_use`` 块 → ``{id, name, arguments, arguments_error}``，
-      无则 None。
+      无则 None。仅当 ``input`` 缺省时，``arguments`` 补为 ``{}``。显式 ``null``
+      （Python ``None``）和其他非对象值原样保留，交由 ``assert_tool_pairing`` 报错。
 
     记录没有 ``content_blocks`` 时返回空 dict。
     """

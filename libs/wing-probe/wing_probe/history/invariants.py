@@ -398,8 +398,8 @@ def assert_tool_pairing(
                     )
                 elif call_id in batch.calls:
                     problems.append(
-                        f"{where} call {call_id!r}: duplicated call_id "
-                        f"(first at chain[{position}])"
+                        f"{where} tool_calls[{call_position}] call {call_id!r}: "
+                        "duplicated call_id"
                     )
                 else:
                     batch.calls[call_id] = (where, name)

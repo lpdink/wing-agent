@@ -76,7 +76,7 @@ def truncate(text: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class ToolCallView:
-    """一条结构化 tool_call（id / name / 原始 arguments / 解析结果）。"""
+    """一条结构化 tool_call。缺失的 ``arguments`` 用空串表示，原因见 ``error``。"""
 
     index: int
     id: str
@@ -171,7 +171,7 @@ def _tool_call_views(raw_message: Mapping[str, Any]) -> tuple[ToolCallView, ...]
         if entry_map is None:
             continue
         function = _as_mapping(entry_map.get("function")) or {}
-        arguments = function.get("arguments")
+        arguments = function.get("arguments", "")
         arguments_text = (
             arguments
             if isinstance(arguments, str)
@@ -447,8 +447,8 @@ class ContextView:
     def assert_tool_pairing(self, *, require_json_args: bool = True) -> None:
         """每条 assistant 的 tool_calls 独立与后续 tool 消息按顺序配对。
 
-        ``require_json_args`` 同时要求 assistant 侧参数是合法 JSON 对象
-        （半截参数不该出现在请求里）。
+        扫描 ``all_messages``，包括 system 和 developer 消息。任何非 tool 消息
+        都结束前一批。``require_json_args`` 要求每个调用的参数都是合法 JSON 对象。
         """
         problems: list[str] = []
         batch = ToolBatch(problems)
@@ -471,7 +471,9 @@ class ContextView:
                         f"{where} tool_calls[{call.index}]: missing call id"
                     )
                 elif call.id in batch.calls:
-                    problems.append(f"{where} call {call.id!r}: duplicate call_id")
+                    problems.append(
+                        f"{where} tool_calls[{call.index}] call {call.id!r}: duplicate call_id"
+                    )
                 else:
                     batch.calls[call.id] = (where, call.name)
             if message.role == "tool":

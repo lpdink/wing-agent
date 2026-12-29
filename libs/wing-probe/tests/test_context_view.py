@@ -228,6 +228,20 @@ def test_tool_pairing_requires_arguments_in_each_batch(call_id: str) -> None:
         view.assert_tool_pairing(require_json_args=False)
 
 
+def test_missing_tool_arguments_do_not_match_explicit_null() -> None:
+    body = make_body()
+    function = body["messages"][2]["tool_calls"][0]["function"]
+    del function["arguments"]
+    missing = ContextView(body).messages[1]
+    function["arguments"] = None
+    explicit = ContextView(body).messages[1]
+    spec = {"tool_calls": [{"arguments": "null"}]}
+    assert missing.tool_calls[0].arguments == ""
+    assert missing.tool_calls[0].error == "missing function.arguments"
+    assert match_message(missing, spec) is not None
+    assert match_message(explicit, spec) is None
+
+
 def test_tool_pairing_reports_missing_pair_with_call_id_and_index() -> None:
     view = ContextView(_drop_message(make_body(), 3), source="request #1")
     with pytest.raises(ContextAssertionError) as excinfo:
@@ -311,8 +325,9 @@ def test_tool_pairing_reports_duplicate_call_id() -> None:
             {"role": "tool", "tool_call_id": "call_x", "content": "x"},
         ]
     )
-    with pytest.raises(ContextAssertionError, match="duplicate call_id"):
+    with pytest.raises(ContextAssertionError, match="duplicate call_id") as excinfo:
         ContextView(body).assert_tool_pairing()
+    assert "assistant message[0] tool_calls[1] call 'call_x'" in str(excinfo.value)
 
 
 def test_tool_pairing_reports_duplicate_tool_message() -> None:

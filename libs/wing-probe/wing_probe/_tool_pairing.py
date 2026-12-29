@@ -1,4 +1,8 @@
-"""One assistant message owns the following run of tool results."""
+"""每条助手消息与紧随其后的工具结果组成一批。
+
+网关允许工具并发完成，按调用下标装配结果后与助手消息一起提交，
+见 ``gateway/internal/turn/tools.go`` 的 ``executeTools`` 和 ``turn.go`` 的 ``run``。
+"""
 
 
 class ToolBatch:
@@ -27,12 +31,12 @@ class ToolBatch:
                     f"{where} call {call_id!r} ({name}): missing paired tool message "
                     f"with tool_call_id={call_id!r}"
                 )
-        # Concurrent tools may finish in any order. The gateway commits in call order.
+        # result() 只登记本批每个 ID 的首个结果。缺项已单报，只比较已配对项的相对顺序。
         expected = (key for key in self.calls if key in self.results)
-        for want, got in zip(expected, self.results, strict=True):
+        for want, (got, where) in zip(expected, self.results.items()):
             if want != got:
                 self.problems.append(
-                    f"{self.results[got]}: tool results out of order "
+                    f"{where}: tool results out of order "
                     f"(expected {want!r}, got {got!r})"
                 )
                 break
