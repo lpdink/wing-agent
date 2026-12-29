@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	runtimemetrics "runtime/metrics"
 	"slices"
 	"time"
 	"unicode/utf8"
@@ -113,6 +114,7 @@ func (r *Registry) Render(sources Sources) string {
 			failed(ProviderInflight)
 		}
 	}
+	collectRuntime(runtimemetrics.Read, put, failed)
 	if rss, ok := currentRSSBytes(); ok {
 		put(ProcessRSS, float64(rss))
 	} else {

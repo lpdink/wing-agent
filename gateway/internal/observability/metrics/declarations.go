@@ -24,6 +24,22 @@ const (
 	ProcessOpenFDs         Metric = "wing_process_open_fds"
 	ProcessMaxFDs          Metric = "wing_process_max_fds"
 	ProcessThreads         Metric = "wing_process_threads"
+
+	GoHeapLiveBytes              Metric = "wing_go_heap_live_bytes"
+	GoHeapObjectsBytes           Metric = "wing_go_heap_objects_bytes"
+	GoHeapGoalBytes              Metric = "wing_go_heap_goal_bytes"
+	GoHeapReleasedBytes          Metric = "wing_go_heap_released_bytes"
+	GoHeapObjects                Metric = "wing_go_heap_objects"
+	GoHeapAllocatedBytes         Metric = "wing_go_heap_allocated_bytes_total"
+	GoHeapFreedBytes             Metric = "wing_go_heap_freed_bytes_total"
+	GoGCCycles                   Metric = "wing_go_gc_cycles_total"
+	GoGoroutines                 Metric = "wing_go_goroutines"
+	GoMaxProcs                   Metric = "wing_go_gomaxprocs"
+	GoGCPauses                   Metric = "wing_go_gc_pauses_total"
+	GoGCPausesAtLeast            Metric = "wing_go_gc_pauses_at_least_total"
+	GoSchedLatencySamples        Metric = "wing_go_sched_latency_samples_total"
+	GoSchedLatencySamplesAtLeast Metric = "wing_go_sched_latency_samples_at_least_total"
+
 	HostLoad               Metric = "wing_host_loadavg"
 	HostMemoryTotal        Metric = "wing_host_memory_total_bytes"
 	HostMemoryAvailable    Metric = "wing_host_memory_available_bytes"
@@ -119,6 +135,20 @@ func declarations() []declaration {
 		readout(ProcessOpenFDs, "Open process file descriptors"),
 		readout(ProcessMaxFDs, "Process file descriptor soft limit"),
 		readout(ProcessThreads, "Active gateway threads"),
+		readout(GoHeapLiveBytes, "Heap bytes marked live by the previous Go GC"),
+		readout(GoHeapObjectsBytes, "Heap bytes occupied by live or unswept Go objects"),
+		readout(GoHeapGoalBytes, "Go heap size target in bytes for the end of the GC cycle"),
+		readout(GoHeapReleasedBytes, "Free Go heap bytes returned to the operating system"),
+		readout(GoHeapObjects, "Live or unswept objects on the Go heap"),
+		cumulativeReadout(GoHeapAllocatedBytes, "Total bytes allocated on the Go heap"),
+		cumulativeReadout(GoHeapFreedBytes, "Total Go heap bytes freed by the garbage collector"),
+		cumulativeReadout(GoGCCycles, "Completed Go garbage collection cycles"),
+		readout(GoGoroutines, "Live Go goroutines"),
+		readout(GoMaxProcs, "Maximum number of OS threads that can execute Go code simultaneously"),
+		cumulativeReadout(GoGCPauses, "Go GC-related stop-the-world pauses"),
+		cumulativeReadout(GoGCPausesAtLeast, "Go GC-related stop-the-world pauses at or above the threshold in seconds", "ge_seconds"),
+		cumulativeReadout(GoSchedLatencySamples, "Samples of Go scheduler delay from runnable to running"),
+		cumulativeReadout(GoSchedLatencySamplesAtLeast, "Go scheduler delay samples at or above the threshold in seconds", "ge_seconds"),
 		readout(HostLoad, "Host load average", "period"),
 		readout(HostMemoryTotal, "Total host memory in bytes"),
 		readout(HostMemoryAvailable, "Available host memory in bytes"),
