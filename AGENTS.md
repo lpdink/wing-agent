@@ -26,6 +26,7 @@ make fmt-check                   # pre-commit 共用的格式检查
 
 - 改网关行为要在 `libs/wing-probe/scenarios/` 加断言场景（本树真网关 + 假 Provider，经公开 HTTP/WS）。隔离 HOME、WING_HOME、会话根和端口，清除继承的编排身份，不接触用户网关和数据。
 - 首次给公开协议字段填非 null 值与新增字段同样审查，核对 Go 编解码、Rust 镜像、SDK 和其他消费端。当前契约样本由真实 Go 序列化生成，不手写 JSON，不覆盖 0.10.0 读回样本。
+  #606 仅批准一次合成输入替换，范围与发布原件摘要见[样本来源](gateway/internal/httpapi/OPENAPI.md#0100-读回样本来源)。现有样本和固定摘要继续受保护，禁止随当前协议更新重算。
 - 失败可见性：订阅 / 取数失败不得静默死路（永久重试而无信号）；用户可见信号不能只藏在默认折叠的 UI 里。
 - **注释块 ≤3 行 × ≤120 显示列**：判据、扫描面与自检都在 `scripts/ci/comment_budget.py`（`make check` 会跑：
   连续纯注释行超 3 行或任一行超宽即红）。扫描面 = `git ls-files` 的全部 `.py` / `.rs`；`///`、`//!` 文档注释与

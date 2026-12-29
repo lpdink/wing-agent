@@ -312,29 +312,44 @@ async def test_bad_option_group_is_model_visible_before_a_corrected_question(
     session.watch.assert_never("error")
 
 
-async def test_rejected_todo_batch_keeps_all_pending_tasks_for_retry(
-    probe: Probe,
-) -> None:
-    pending = [
-        {"content": name, "status": "pending"} for name in ("plan", "build", "ship")
-    ]
-    done = [dict(item, status="completed") for item in pending]
+async def test_rejected_edit_preserves_all_matches_for_retry(probe: Probe) -> None:
+    args = {"path": "report", "old_string": "draft", "new_string": "final"}
     probe.register(
         MODEL,
-        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": pending}, id="queue")]),
         Turn.of(
-            tool_calls=[ToolCall("TodoWrite", {"todos": [done[0], None]}, id="broken")]
+            tool_calls=[
+                ToolCall(
+                    "Write",
+                    {"path": "report", "content": "draft\ndraft\n"},
+                    id="create",
+                )
+            ]
         ),
-        Turn.of(tool_calls=[ToolCall("TodoWrite", {"todos": done}, id="retry")]),
+        Turn.of(
+            tool_calls=[ToolCall("Edit", {**args, "replace_all": None}, id="broken")]
+        ),
+        Turn.of(
+            tool_calls=[ToolCall("Edit", {**args, "replace_all": True}, id="retry")]
+        ),
         Turn.of(text="finished"),
     )
-    session = await probe.session(model=MODEL, tools=["TodoWrite"])
-    result = await session.chat("complete the checklist")
+    session = await probe.session(model=MODEL, tools=["Write", "Edit"])
+    result = await session.chat("finalize both entries")
     assert result.data["subtype"] == "success", result.data
-    assert "Next task: plan" in _result(session, "queue", success=True)
+    created = _result(session, "create", success=True)
     failure = _result(session, "broken", success=False)
-    assert failure.startswith("Error executing tool 'TodoWrite':")
-    assert probe.context(MODEL, 2).texts("tool")[-1] == failure
-    assert "marked 3 tasks" in _result(session, "retry", success=True)
+    assert (
+        failure == "Error executing tool 'Edit': invalid null argument: 'replace_all'"
+    )
+    assert probe.context(MODEL, 2).texts("tool") == [created, failure]
+    assert _result(session, "retry", success=True).startswith(
+        "edit: ok (2 replacements)"
+    )
+    assert [e.data["tool_call_id"] for e in session.watch.events("diff_content")] == [
+        "create",
+        "retry",
+        "retry",
+    ]
+    probe.files.assert_content("report", equals="final\nfinal\n")
     session.history.assert_tool_pairing()
     session.watch.assert_never("error")

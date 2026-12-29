@@ -78,7 +78,7 @@ type ImageHeader struct {
 	AppleCgBI     bool
 }
 
-// ModelProvider gives ReadImage the config providers that declare the active
+// ModelProvider gives Read the config providers that declare the active
 // model, in config order. VisionSibling is the first alternative, if any.
 type ModelProvider struct {
 	Name, VisionSibling string

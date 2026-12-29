@@ -86,7 +86,6 @@ DEFAULT_AGENT_TOOLS: tuple[str, ...] = (
     "Glob",
     "Grep",
     "AskUserQuestion",
-    "TodoWrite",
 )
 
 #: 网关重试次数：语义重试场景（无效轮次）需要它 >0；保持有界、可数

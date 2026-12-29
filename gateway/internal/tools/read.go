@@ -62,17 +62,15 @@ func readFile(ctx context.Context, inv Invocation, raw json.RawMessage) (Output,
 		return Output{}, err
 	}
 	var probe [8192]byte
-	n, err := io.ReadFull(file, probe[:])
+	n, err := io.ReadFull(contextReader{ctx, file}, probe[:])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return Output{}, fail("read_file: %s: %v", path, err)
 	}
+	if media.SniffImageMIME(probe[:n]) != "" {
+		return attachImage(ctx, inv, file, info, probe[:n])
+	}
 	if bytes.IndexByte(probe[:n], 0) >= 0 {
-		kind := binaryMIME(path)
-		hint := ""
-		if isImageMIME(kind) || media.SniffImageMIME(probe[:n]) != "" {
-			hint = " — use ReadImage to view images"
-		}
-		return Output{}, fail("read_file: %s: Binary file (%s)%s", path, kind, hint)
+		return Output{}, fail("read_file: %s: Binary file (%s)", path, binaryMIME(path))
 	}
 	if info.Size() > maxReadBytes {
 		return Output{}, readTooLarge(path, info.Size())

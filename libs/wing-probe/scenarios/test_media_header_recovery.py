@@ -26,7 +26,7 @@ MODEL = "probe/media-header-recovery"
 async def test_invalid_headers_do_not_leak_refs_before_a_corrected_read(
     probe: Probe,
 ) -> None:
-    session = await probe.session(model=MODEL, tools=["ReadImage"])
+    session = await probe.session(model=MODEL, tools=["Read"])
     http = probe.driver_required.http
     # The SOF following SOS belongs to scan data. The short SOF must not borrow bytes from the next segment.
     bad_scan = jpeg(extras=b"\xff\xda\x00\x02")
@@ -47,12 +47,12 @@ async def test_invalid_headers_do_not_leak_refs_before_a_corrected_read(
         ), call.render()
     assert object_names(probe, session.session_id) == []
     path = write_workspace_file(probe, "camera's shot.png", cgbi_png())
-    read = ToolCall("ReadImage", {"path": path.name}, id="bad")
+    read = ToolCall("Read", {"path": path.name}, id="bad")
     probe.register(
         MODEL,
         Turn.of(tool_calls=[read]),
         Turn.of(text="convert it"),
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": path.name}, id="fixed")]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": path.name}, id="fixed")]),
         Turn.of(text="seen"),
     )
     assert (await session.chat("view the shot")).data["subtype"] == "success"

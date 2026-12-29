@@ -318,13 +318,6 @@ fn tool_args(rng: &mut Rng, name: &str) -> Value {
             "new_string": code_line(rng, "rust"),
         }),
         "Write" => json!({"path": file_path(rng), "content": code_block(rng)}),
-        "TodoWrite" => json!({
-            "todos": [
-                {"content": rng.pick(SENTENCES), "status": "completed"},
-                {"content": rng.pick(SENTENCES), "status": "in_progress"},
-                {"content": rng.pick(SENTENCES), "status": "pending"},
-            ]
-        }),
         _ => json!({}),
     }
 }
@@ -386,7 +379,6 @@ fn tool_result(rng: &mut Rng, name: &str) -> String {
             out
         }
         "Write" => format!("File created successfully at: {}", file_path(rng)),
-        "TodoWrite" => "Todo list updated.".to_string(),
         _ => code_block(rng),
     }
 }
@@ -456,7 +448,7 @@ fn bundle_size(rng: &mut Rng, remaining: usize) -> usize {
 
 /// Every tool call of one turn: `(tool_call_id, tool_name)`.
 fn tool_calls(rng: &mut Rng, turn: usize, count: usize) -> Vec<(String, String)> {
-    let pool = ["Read", "Bash", "Grep", "Edit", "Write", "TodoWrite", "Glob"];
+    let pool = ["Read", "Bash", "Grep", "Edit", "Write", "Glob"];
     (0..count)
         .map(|i| {
             (

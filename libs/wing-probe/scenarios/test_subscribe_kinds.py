@@ -95,7 +95,7 @@ async def test_stdio_whitelists_route_tool_events_and_failure(
         Turn.of(http_error=ScriptedHTTPError(400, diagnostic)),
     )
     session = await probe.session(model=STDIO_FAILURE_MODEL, tools=["Read"], yolo=True)
-    kinds = ["turn_started", "error", "done", "interrupted", "turn_result"]
+    kinds = ["turn_started", "notice", "error", "done", "interrupted", "turn_result"]
     message_kinds = ["assistant_turn", "tool_result_turn"]
     delta_kinds = ["text", "reasoning", "tool_call_stream"]
     if stream:

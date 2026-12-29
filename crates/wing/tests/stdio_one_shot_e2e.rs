@@ -27,6 +27,7 @@ use common::e2e::{
 const SESSION_ID: &str = "20260101-000000-one-shot";
 const TURN_KINDS: &[&str] = &[
     "turn_started",
+    "notice",
     "error",
     "done",
     "interrupted",
@@ -352,6 +353,40 @@ async fn text_reports_the_missing_terminal_frame_when_no_error_preceded_done() {
 // ============================================================
 // 正常路径：逐字节不变
 // ============================================================
+
+#[tokio::test]
+async fn warnings_only_reach_stderr_and_retry_details_stay_private() {
+    let (code, stdout, stderr) = run(
+        || {
+            let mut warning = meta("notice");
+            warning["level"] = json!("warning");
+            warning["message"] = json!("Saved tool names conflict.");
+            let mut retry = warning.clone();
+            retry["message"] = json!("private retry detail");
+            retry["attempt"] = json!(1);
+            vec![
+                warning,
+                turn_started(),
+                retry,
+                turn_result("success", false),
+                done(),
+            ]
+        },
+        "warning",
+        &["-p", "hello", "--output-format", "json"],
+        Some(TURN_KINDS),
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("wing warning: Saved tool names conflict."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private retry detail"), "{stderr}");
+    assert!(!stdout.contains("Saved tool names") && !stdout.contains("private retry detail"));
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["result"], "hello there");
+}
 
 /// 成功轮：`turn_result` 收口 → 退出码 0，且只产出一条 `result` 帧。
 ///

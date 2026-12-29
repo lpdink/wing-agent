@@ -19,10 +19,6 @@
 
 > **⚠️ Experimental** — Expect breaking changes until v1.0.
 
-<p align="center">
-  <img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/demo.gif" alt="wing's TUI running a task: thinking streams in, an Edit fills in a colored diff, the test suite goes from red to green, and the todo list checks itself off" width="920">
-</p>
-
 Wing pairs a Rust terminal client (`wing`) with a native Go service (`wing-gateway`).
 Both run without a Python interpreter. [Install Wing](#quick-start) or
 [upgrade from 0.10.0](docs/upgrade.md).
@@ -110,7 +106,7 @@ agents:
   - name: default
     model: main
     default: true
-    tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep, AskUserQuestion, TodoWrite]
+    tools: [Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion]
 ```
 
 ## Configuration
@@ -219,14 +215,27 @@ Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
 | Tool | Description |
 |------|-------------|
 | `Bash` | Run shell commands under the session’s approval policy |
-| `Read` | Read file contents with line range |
+| `Read` | Read lines of text or attach a local image to a vision model |
 | `Write` | Create or overwrite files |
 | `Edit` | Surgical string replacement in files |
 | `Glob` | Find files by pattern |
 | `Grep` | Search file contents with regex |
-| `ReadImage` | Feed an image (screenshot, diagram, chart) to a vision model |
 | `AskUserQuestion` | Ask the user a question |
-| `TodoWrite` | Track task progress |
+
+`Read` detects PNG, JPEG, GIF and WebP by their headers, even without a file
+extension. Relative paths start in the session workspace. For example, these
+calls read the last 20 lines of a log and attach a screenshot.
+
+```python
+Read(path="build.log", offset=-20, limit=20, line_numbers=True)
+Read(path="artifacts/screenshot.png")
+```
+
+Line options apply only to text. Images require `capabilities: {vision: true}`
+on the model. The gateway checks `images.max_bytes` (default 4.5 MiB) and
+`images.max_edge` (default 8000 pixels) before storing an image in the session.
+The result includes a short summary and a media reference. See the
+[upgrade guide](docs/upgrade.md#permissions-and-extensions) for existing tool lists.
 
 Memory tools are opt-in in an agent's `tools` list. `MemoryQuery` lists summaries,
 searches with `text`, or opens a detail with `id` alone. `MemoryWrite` creates,
@@ -248,12 +257,12 @@ A terminal UI that renders what the model actually produces, not a log of it: st
 markdown with syntax highlighting, LaTeX (`$…$`, `$$…$$`, AMS environments) composed into
 the character grid, and local images drawn inline where the terminal speaks a graphics
 protocol (kitty / iTerm2) or clickable where it doesn't. The same goes the other way:
-`ReadImage` hands a screenshot or chart to a vision model without ever putting image bytes
+`Read` hands a screenshot or chart to a vision model without ever putting image bytes
 in the transcript.
 
-Tool calls render where they happen: an `Edit` grows a syntax-highlighted diff against the
-real file, a `Bash` run shows its real output, and `TodoWrite` keeps the plan visible while
-the work moves forward — all three are in the demo at the top of this page.
+An `Edit` shows a syntax-highlighted diff against the real file. A `Bash` call
+shows the command and its output. The [local demo](scripts/demo/serve.py) uses
+both to fix a failing test suite and verify the change.
 
 ## Magic Commands
 

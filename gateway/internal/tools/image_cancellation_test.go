@@ -13,7 +13,7 @@ import (
 )
 
 func TestCanceledInspectionDoesNotPublishOrPersistImage(t *testing.T) {
-	s := builtinsForTest(t, "Read", "ReadImage")
+	s := builtinsForTest(t, "Read")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	inv := Invocation{CWD: t.TempDir(), Vision: true}
@@ -35,17 +35,14 @@ func TestCanceledInspectionDoesNotPublishOrPersistImage(t *testing.T) {
 	if err := os.WriteFile(path, []byte("unfinished\x00"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := execute(t, s, inv, "Read", args); r.Success || !strings.Contains(r.Content, "Binary file (image/png) — use ReadImage") {
-		t.Fatalf("image hint: %+v", r)
-	}
-	if r := execute(t, s, inv, "ReadImage", args); r.Success || len(r.Media) != 0 || !strings.Contains(r.Content, "not a supported image") {
+	if r := execute(t, s, inv, "Read", args); r.Success || len(r.Media) != 0 || !strings.Contains(r.Content, "Binary file (image/png)") {
 		t.Fatalf("bad signature: %+v", r)
 	}
 	const header = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x03\x00\x00\x00\x05"
 	if err := os.WriteFile(path, []byte(header), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.Execute(ctx, inv, Call{Name: "ReadImage", Arguments: json.RawMessage(args)})
+	r, err := s.Execute(ctx, inv, Call{Name: "Read", Arguments: json.RawMessage(args)})
 	if !errors.Is(err, context.Canceled) || r.Success || len(r.Media) != 0 || r.Content != "" {
 		t.Fatalf("canceled image: %+v, %v", r, err)
 	}

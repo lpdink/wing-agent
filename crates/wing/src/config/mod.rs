@@ -98,8 +98,8 @@ impl Appearance {
     /// palette that is a step down; on a light one it washes an already-quiet
     /// hue out (and the terminal's own dimming may also shift the hue). So the
     /// intent is applied on dark and left to the slot's own colour on light —
-    /// the single rule every "secondary" style (todo marks, quote bar, image
-    /// captions) goes through.
+    /// the single rule every "secondary" style (quote bar, image captions)
+    /// goes through.
     pub fn quiet(self, style: Style) -> Style {
         match self {
             Self::Dark => style.add_modifier(Modifier::DIM),

@@ -1,18 +1,7 @@
-"""注册表面与"存量配置容忍"场景（追加项）。
+"""工具注册表、配置和会话覆盖。
 
-两条相关但**不同**的路径：
-
-- **配置路径**（`agents[].tools`，`AgentTemplate.from_agent_config`）：不可解析的名字
-  **静默丢弃**——配置里留着已退役的工具名不该让会话起不来；声明集因此恒等于
-  "配置名 ∩ 注册表名"，
-  而注册表名由 `GET /api/tools` 实时给出（探针不写死任何名字清单）；
-- **显式覆盖路径**（`AgentOverride.tools` → `WingAgent.set_tools`）：**严格**——不可解析
-  的名字是 400（"你要的东西不存在"是调用方的错误，不能静默吞掉）。
-
-断言面：`GET /api/tools`（注册表视图）、请求体声明集、HTTP 状态码、workspace 文件。
-
-> **删除钉子**：本场景断言 `Explorer` / `BetterEdit` **不在**注册表里——它们是已退役的
-> 工具名，配置里留着不再让会话起不来（静默丢弃），而显式覆盖路径仍严格拒绝。
+配置中的未知名称仍可从设置读取，运行时仅声明已注册的工具。
+显式覆盖若指定未知名称，创建会话返回 400。
 """
 
 from __future__ import annotations
@@ -55,10 +44,18 @@ async def test_config_retired_tool_names_are_tolerated(probe: Probe) -> None:
     可解析的一个不少、不可解析的一个不多）。
     """
     registry = await _registry_names(probe)
-    assert {"Bash", "Read", "Write"} <= registry, registry
-    # 删除钉子：两个已删工具名真的不在注册表里——
-    # 与上面"配置里留着它们也不炸"的容忍契约是**两个方向**的断言。
-    assert not ({"Explorer", "BetterEdit"} & registry), registry
+    assert registry == {
+        "AskUserQuestion",
+        "Bash",
+        "Edit",
+        "Glob",
+        "Grep",
+        "Read",
+        "Write",
+        "MemoryQuery",
+        "MemoryWrite",
+    }
+    original = probe.env.config_path.read_bytes()
     expected = sorted(name for name in CONFIG_TOOLS if name in registry)
 
     probe.register(
@@ -81,7 +78,9 @@ async def test_config_retired_tool_names_are_tolerated(probe: Probe) -> None:
         f"声明集必须与注册表实时对账（配置名 ∩ /api/tools）\n"
         f"config: {list(CONFIG_TOOLS)}\nregistry: {sorted(registry)}"
     )
-    assert "GhostTool" not in declared, declared
+    settings = await probe.driver_required.http.request("GET", "/api/settings/get")
+    assert settings["values"]["agents"][0]["tools"] == list(CONFIG_TOOLS)
+    assert probe.env.config_path.read_bytes() == original
     probe.files.assert_content(WRITTEN_FILE, equals="tolerated")
 
     # 会话自身可用（不可解析名没有把它留在"半初始化"状态）。

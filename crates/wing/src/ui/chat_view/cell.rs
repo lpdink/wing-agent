@@ -37,7 +37,6 @@ use crate::ui::cells::model_picker::model_picker_lines;
 use crate::ui::cells::notice::NoticeLevel;
 use crate::ui::cells::notice::notice_lines;
 use crate::ui::cells::thinking::ThinkingBlock;
-use crate::ui::cells::todo_msg::TodoMessage;
 use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::chat_view::media;
 use crate::ui::chat_view::media::UserMessageBody;
@@ -79,8 +78,6 @@ pub enum ChatCell {
     ToolCall(ToolCallBlock),
     /// File diff view.
     Diff(DiffView),
-    /// Todo list.
-    Todo(TodoMessage),
     /// Agent question.
     Ask(AskMessage),
     /// `/model` picker (transient — removed when applied or closed).
@@ -145,7 +142,6 @@ impl ChatCell {
                 ComposedLines::plain(block.to_lines(palette, ctx.layout.tool_output_max))
             }
             Self::Diff(view) => ComposedLines::plain(view.to_lines(palette, width)),
-            Self::Todo(msg) => ComposedLines::plain(msg.to_lines(palette)),
             Self::Ask(msg) => ComposedLines::plain(msg.to_lines(palette, width)),
             Self::ModelPicker(panel) => {
                 ComposedLines::plain(model_picker_lines(panel, width, palette))
@@ -348,7 +344,6 @@ mod tests {
     #[test]
     fn plain_chat_cells_preserve_styled_lines_without_side_channels() {
         use crate::shared::panels::ask::AskPanel;
-        use crate::ui::cells::todo_msg::TodoItem;
 
         let (palette, layout) = test_ctx();
         let ctx = make_ctx(&palette, &layout);
@@ -367,11 +362,6 @@ mod tests {
             3,
             3,
         );
-        let todo = TodoMessage::new(vec![TodoItem {
-            content: "Check output".into(),
-            status: "in_progress".into(),
-            active_form: Some("Checking output".into()),
-        }]);
         let ask = AskMessage::new(AskPanel::new(
             "ask-1".into(),
             vec![crate::protocol::AskQuestion {
@@ -400,11 +390,6 @@ mod tests {
                 "diff",
                 ChatCell::Diff(diff.clone()),
                 diff.to_lines(&palette, width),
-            ),
-            (
-                "todo",
-                ChatCell::Todo(todo.clone()),
-                todo.to_lines(&palette),
             ),
             (
                 "ask",

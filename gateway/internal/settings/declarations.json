@@ -1,7 +1,7 @@
 {
   "root": {"key": "config", "path": "config", "title": "Wing 配置", "doc": "wing-agent 后端配置（模型 / Agent / 网关 / 日志）", "kind": "object", "apply": "restart",
     "children": [
-      {"key": "providers", "path": "providers", "title": "providers", "doc": "LLM provider 声明（模型目录的唯一来源）", "notes": ["至少一个；providers[].models 声明的 id 是全局唯一的模型引用词。", "每个 provider 声明协议（openai / anthropic）、端点与凭据；models 至少一个", "（没有远端 /models 发现），每项是对象：", "  - name: dfmodel-2026             # 每项都是对象；id 缺省 = 调用名", "    display_name: DeepSeek-Flash", "  - id: ds-flash                   # 显式 id（全局唯一引用词）", "    name: dfmodel-2026             # 实际发给上游的调用名", "    capabilities: {vision: true}   # 未声明 = 纯文本（ReadImage 不附图）", "    context_window_tokens: 128000  # 缺省 256000；keep_recent_tokens 缺省 50000", "Anthropic 协议最小示例（max_tokens 必填；image_delivery 默认 inline）：", "  - name: claude", "    protocol: anthropic", "    base_url: https://api.anthropic.com", "    api_key: sk-ant-xxx", "    anthropic_version: \"2023-06-01\"", "    max_tokens: 8192", "    models:  # 每项是对象", "      - name: claude-sonnet-4-20250514", "    extra_body: {thinking: {type: enabled, budget_tokens: 4096}}"], "kind": "list", "required": true, "min_items": 1, "apply": "next_session", "summary_fields": ["name", "protocol", "base_url"], "identity_field": "name",
+      {"key": "providers", "path": "providers", "title": "providers", "doc": "LLM provider 声明（模型目录的唯一来源）", "notes": ["至少一个；providers[].models 声明的 id 是全局唯一的模型引用词。", "每个 provider 声明协议（openai / anthropic）、端点与凭据；models 至少一个", "（没有远端 /models 发现），每项是对象：", "  - name: dfmodel-2026             # 每项都是对象；id 缺省 = 调用名", "    display_name: DeepSeek-Flash", "  - id: ds-flash                   # 显式 id（全局唯一引用词）", "    name: dfmodel-2026             # 实际发给上游的调用名", "    capabilities: {vision: true}   # 未声明 = 纯文本（Read 不附图）", "    context_window_tokens: 128000  # 缺省 256000；keep_recent_tokens 缺省 50000", "Anthropic 协议最小示例（max_tokens 必填；image_delivery 默认 inline）：", "  - name: claude", "    protocol: anthropic", "    base_url: https://api.anthropic.com", "    api_key: sk-ant-xxx", "    anthropic_version: \"2023-06-01\"", "    max_tokens: 8192", "    models:  # 每项是对象", "      - name: claude-sonnet-4-20250514", "    extra_body: {thinking: {type: enabled, budget_tokens: 4096}}"], "kind": "list", "required": true, "min_items": 1, "apply": "next_session", "summary_fields": ["name", "protocol", "base_url"], "identity_field": "name",
         "element": {"key": "[]", "path": "providers[]", "title": "[]", "doc": "", "kind": "object", "apply": "next_session",
           "children": [
             {"key": "name", "path": "providers[].name", "title": "name", "doc": "Provider 标识（全局唯一）", "notes": ["只接受 [a-zA-Z0-9_-]+；它是运行期事实维度，不是模型引用词。"], "kind": "str", "required": true, "pattern": "^[a-zA-Z0-9_-]+$", "apply": "next_session"},
@@ -29,7 +29,7 @@
                   {"key": "keep_recent_tokens", "path": "providers[].models[].keep_recent_tokens", "title": "keep_recent_tokens", "doc": "压缩后的保留区目标（触发点 = 窗口 − 它）", "notes": ["触发点（窗口 − 保留区）启动后台压缩，窗口处换入：换入后留下来的就是这两点之间新增的那段（≈ 它）。这份余量同时要装压缩 prompt 与摘要 completion。", "必须小于 context_window_tokens。"], "order": 5, "kind": "int", "default": 50000, "has_default": true, "min": 0.0, "apply": "next_session"},
                   {"key": "capabilities", "path": "providers[].models[].capabilities", "title": "capabilities", "doc": "能力声明（未声明 = 全 false 的安全默认）", "order": 6, "kind": "object", "has_default": true, "apply": "hot",
                     "children": [
-                      {"key": "vision", "path": "providers[].models[].capabilities.vision", "title": "vision", "doc": "是否接受图片输入（本期唯一能力）", "notes": ["未声明或 false 时，ReadImage 不会为该模型附图片（请求里只留占位文本）。"], "kind": "bool", "default": false, "has_default": true, "apply": "hot"}
+                      {"key": "vision", "path": "providers[].models[].capabilities.vision", "title": "vision", "doc": "是否接受图片输入（本期唯一能力）", "notes": ["未声明或 false 时，Read 仍可读文本，遇到图片时提示开启视觉能力，不存图。已有图片在请求中用占位文本表示。"], "kind": "bool", "default": false, "has_default": true, "apply": "hot"}
                     ]
                   }
                 ]
@@ -71,8 +71,8 @@
       },
       {"key": "images", "path": "images", "title": "images", "doc": "图片读入与请求期保留预算", "order": 5, "kind": "object", "has_default": true, "apply": "hot",
         "children": [
-          {"key": "max_bytes", "path": "images.max_bytes", "title": "max_bytes", "doc": "单图原始字节上限（默认 4.5 MiB）", "notes": ["两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400（客户端压缩目标要留在它之下）。", "4.5 MiB 是对多数 provider 服务端单图上限（约 5 MB 档）的保守取值；你的 provider 接受更大时可以调大。"], "kind": "int", "default": 4718592, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
-          {"key": "max_edge", "path": "images.max_edge", "title": "max_edge", "doc": "单图长边像素上限（默认 8000）", "notes": ["两个入口同口径：ReadImage 读时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400。", "只管新入链的图：已入链的越界图（含把上限调小之前的存量）不会被拦，出路是 compact / rewind。", "判据是**长边**，不是总像素 / 面积：8000x4000 这类面积大但长边在上限内的图不拦（面积 / 字节各有自己的闸门口径）。", "8000 是保守档（上游视觉模型的单图尺寸硬上限通常在 8k 像素级）：长边越线的图会被上游拒成空响应，而 wing 的重试阶梯试不出差别；你的 provider 接受更大时可以调大。"], "order": 1, "kind": "int", "default": 8000, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+          {"key": "max_bytes", "path": "images.max_bytes", "title": "max_bytes", "doc": "单图原始字节上限（默认 4.5 MiB）", "notes": ["两个入口同口径：Read 读图时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400（客户端压缩目标要留在它之下）。", "4.5 MiB 是对多数 provider 服务端单图上限（约 5 MB 档）的保守取值；你的 provider 接受更大时可以调大。"], "kind": "int", "default": 4718592, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
+          {"key": "max_edge", "path": "images.max_edge", "title": "max_edge", "doc": "单图长边像素上限（默认 8000）", "notes": ["两个入口同口径：Read 读图时拒绝 + 降采样提示；上传端点（POST /api/session/media）超限即 400。", "只管新入链的图：已入链的越界图（含把上限调小之前的存量）不会被拦，出路是 compact / rewind。", "判据是**长边**，不是总像素 / 面积：8000x4000 这类面积大但长边在上限内的图不拦（面积 / 字节各有自己的闸门口径）。", "8000 是保守档（上游视觉模型的单图尺寸硬上限通常在 8k 像素级）：长边越线的图会被上游拒成空响应，而 wing 的重试阶梯试不出差别；你的 provider 接受更大时可以调大。"], "order": 1, "kind": "int", "default": 8000, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
           {"key": "max_images", "path": "images.max_images", "title": "max_images", "doc": "计数高水位（≤0 = 关闭计数驱逐）", "notes": ["默认 -1（关闭）：重读图会话里计数高水位会让请求图片集合周期性变化，从首个受影响 token 起打断前缀 / KV cache。", "设为正数时，从最旧开始按 count_quantum 批量丢（KV-cache 友好）。"], "order": 2, "kind": "int", "default": -1, "has_default": true, "apply": "hot"},
           {"key": "count_quantum", "path": "images.count_quantum", "title": "count_quantum", "doc": "计数驱逐量子（每次超限批量丢这么多张；max_images > 0 时生效）", "order": 3, "kind": "int", "default": 8, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
           {"key": "request_budget_bytes", "path": "images.request_budget_bytes", "title": "request_budget_bytes", "doc": "请求内图片累计字节高水位（base64 口径）", "notes": ["36 MiB ≈ DeepSeek 48 MiB 的 75%。"], "order": 4, "kind": "int", "default": 37748736, "has_default": true, "min": 0.0, "exclusive_min": true, "apply": "hot"},
@@ -213,7 +213,7 @@
   {
     "id": "images",
     "title": "Images",
-    "doc": "ReadImage 与请求期图片投影（预算按请求生效）",
+    "doc": "Read 读图与请求期图片投影（预算按请求生效）",
     "members": [
       "images"
     ]

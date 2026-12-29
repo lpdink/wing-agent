@@ -632,11 +632,11 @@ async def test_missing_image_bytes_degrade_to_a_placeholder_block(probe: Probe) 
     write_workspace_file(probe, "gone.png", data)
     probe.register(
         MEDIA_NAME,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "gone.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "gone.png"})]),
         Turn.of(text="first ok"),
         Turn.of(text="second ok"),
     )
-    session = await probe.session(model=MEDIA_NAME, tools=["ReadImage"])
+    session = await probe.session(model=MEDIA_NAME, tools=["Read"])
     await session.chat("look")
 
     # 删掉会话私有的媒体对象：字节读不出 → 线上退化为占位文本（请求仍必须能发出去）

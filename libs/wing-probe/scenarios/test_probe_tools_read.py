@@ -1,6 +1,6 @@
 """Read 工具场景：分段读取 / 编码 / 二进制 / 错误面。
 
-被守的语义（`tools/builtin/read.py`）：
+被守的语义：
 
 - 回执**头部**是结构化事实：``[file: PATH | lines START-END/TOTAL | ENCODING | mtime N]``，
   截断时尾部追加 ``[... N more lines]``，空文件是 ``[file: PATH | empty | ENCODING]``，
@@ -8,8 +8,7 @@
 - 行号选项 ``line_numbers`` 产出 ``N→正文``（前端/模型都不再自行编号）；
 - **编码**：BOM 走 ``utf-8-sig``（ENCODING 报 ``utf-8``）、不是 UTF-8 时回落 ``latin-1``
   并如实报出编码（二进制不可读时不假装是文本）；
-- **二进制**：前 8 KiB 有 NUL 即拒绝；能按扩展名认成支持格式的图片时附
-  ``use ReadImage to view images`` 指引，其它保持 ``Binary file (<mime>)``；
+- **图片与二进制**：内容命中图片签名时检查视觉能力，其余前 8 KiB 含 NUL 的文件拒绝；
 - **错误面**：缺文件、目录、非常规文件和打开期权限被拒各有独立文案；
 - **原子替换**：同轮 Read / Write 的 Read 回执来自一个完整版本，下一轮读到写入结果；
 - 相对路径按会话 workspace 解析，绝对路径原样使用；
@@ -45,7 +44,7 @@ READ_STREAM_MODEL = "probe/tools-read-stream"
 LINES = "one\ntwo\nthree\nfour\nfive\n"
 BOM_TEXT = "\ufefffirst\nsecond\n"
 LATIN1_BYTES = b"caf\xe9\n"
-#: PNG 签名 + NUL：走"二进制 + 图片指引"分支（扩展名与 magic bytes 都说它是图片）。
+#: PNG 签名 + NUL：非视觉模型应在尝试解析尺寸之前得到能力提示。
 PNG_WITH_NUL = b"\x89PNG\r\n\x1a\n" + b"\x00" * 12
 #: 无扩展名的二进制：mime 猜不出 → ``Binary file (unknown)``。
 BLOB_WITH_NUL = b"\x00\x01\x02binary"
@@ -217,11 +216,12 @@ async def test_read_segments_encodings_and_binary_guard(probe: Probe) -> None:
         boundary,
     ), boundary[:120]
 
-    # ── 二进制：图片指引 vs unknown ──
-    assert _error(session, "read_png_bytes") == (
-        f"read_file: {root}/pic.png: Binary file (image/png) — "
-        "use ReadImage to view images"
+    message = _error(session, "read_png_bytes")
+    assert f"model '{READ_MODEL}' does not declare vision capability" in message, (
+        message
     )
+    assert "No image was stored." in message, message
+    assert _result(session, "read_png_bytes").data["tool_media"] == []
     assert _error(session, "read_blob") == (
         f"read_file: {root}/blob: Binary file (unknown)"
     )

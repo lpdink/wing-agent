@@ -43,6 +43,7 @@ type Execution struct {
 	System            conversation.SystemPrompt
 	SystemCache       []conversation.SystemCachePart
 	Tools             tools.Snapshot
+	toolWarning       string
 	Declarations      []conversation.ToolDeclaration
 	Workspace         string
 	WorkDir           string
@@ -66,6 +67,7 @@ type binding struct {
 	limits               *conversation.CompactLimits
 	resources            conversation.Resources
 	tools                tools.Snapshot
+	toolWarning          string
 	executable           []conversation.ToolDeclaration
 	declarations         conversation.Declarations
 	workspace            string
@@ -226,14 +228,18 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 		return invalidf("cannot resolve tool reference: '%s'", missing[0])
 	}
 	snapshot, err := tools.Bind(bindings)
+	var warning string
+	// A recorded list caps permissions, even when none of its tools remain available.
 	if restoreLogger != nil && refs != nil {
 		if len(missing) != 0 {
 			restoreLogger.Warn("Skipping unresolved recorded tools", "template", b.template.Name, "refs", missing)
+			warning = fmt.Sprintf("Unavailable saved tools: %d (first: %.100q). Tools enabled: %d. Set a new tool list if needed.", len(missing), missing[0], len(bindings))
 		}
-		if err != nil || (len(requested) != 0 && len(bindings) == 0) {
-			restoreLogger.Warn("Restoring template tools", "template", b.template.Name, "refs", requested, "error", err)
-			bindings, _ = registry.ResolveRefs(b.template.Tools)
-			snapshot, err = tools.Bind(bindings)
+		if err != nil {
+			restoreLogger.Warn("Disabling conflicting recorded tools", "template", b.template.Name, "refs", requested, "error", err)
+			warning = "Saved tool names conflict. No tools enabled. Set a new tool list to restore access."
+			bindings = nil
+			snapshot, err = tools.Bind(nil)
 		}
 	}
 	if err != nil {
@@ -257,7 +263,7 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
 		})
 	}
-	b.tools, b.executable = snapshot, declarations
+	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
 	return nil
 }
 
@@ -267,10 +273,12 @@ func (b binding) execution(m *managedSession) Execution {
 	providerURL := ""
 	model := b.model
 	model.Spec.DisplayName = nil
+	model.Spec.Capabilities.Vision = false
 	if cfg, err := m.service.config(); err == nil {
 		if provider, ok := cfg.LookupProvider(model.ProviderName); ok {
-			spec, _ := provider.LookupModel(model.Name)
+			spec, declared := provider.LookupModel(model.Name)
 			model.Spec.DisplayName = spec.VisibleDisplayName()
+			model.Spec.Capabilities.Vision = declared && spec.Capabilities.Vision
 			providerURL = provider.APIURL()
 			effectiveThinking = provider.ConfiguredThinking()
 			if effort == nil {
@@ -296,7 +304,8 @@ func (b binding) execution(m *managedSession) Execution {
 	}
 	return Execution{
 		Model: model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
-		Tools: b.tools, Declarations: b.declarations.Tools(), Workspace: b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
+		Tools: b.tools, Declarations: b.declarations.Tools(), toolWarning: b.toolWarning,
+		Workspace: b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
 		Effort: copyPtr(m.metadata.ReasoningEffort), Yolo: b.yolo, MaxTurns: copyPtr(maxTurns), Steer: b.steer,
 		Media: MediaAccess{store: m.store, id: m.id}, Limits: copyPtr(b.limits),
 		EffectiveThinking: effectiveThinking, EffectiveEffort: effort, ProviderURL: providerURL,

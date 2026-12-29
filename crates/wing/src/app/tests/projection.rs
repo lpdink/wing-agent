@@ -107,7 +107,7 @@ fn test_notice_missing_level_degrades_to_system_message() {
 #[test]
 fn test_notice_without_retry_fields_renders_message_only() {
     let mut app = test_app();
-    app.handle_event(WingEvent::Notice {
+    let warning = WingEvent::Notice {
         level: "warning".into(),
         message: "degraded".into(),
         attempt: None,
@@ -118,7 +118,20 @@ fn test_notice_without_retry_fields_renders_message_only() {
             session_id: Some("test-session".into()),
             request_id: "r".into(),
         },
-    });
+    };
+    for _ in 0..2 {
+        app.handle_event(sync_event(vec![], None, vec![], vec![], None));
+        app.handle_event(warning.clone());
+    }
+    assert_eq!(
+        app.chat
+            .cells
+            .iter()
+            .filter(|c| matches!(c.cell(), ChatCell::WarningMessage(_)))
+            .count(),
+        1,
+        "a fresh snapshot replaces the previous subscription warning"
+    );
     match app.chat.cells.last().map(|c| c.cell()) {
         Some(ChatCell::WarningMessage(text)) => assert_eq!(text, "degraded"),
         other => panic!("expected WarningMessage, got {other:?}"),
@@ -161,7 +174,6 @@ fn cell_kinds(app: &App) -> Vec<&'static str> {
             ChatCell::ToolCall(_) => "tool_call",
             ChatCell::Diff(_) => "diff",
             ChatCell::Ask(_) => "ask",
-            ChatCell::Todo(_) => "todo",
             ChatCell::Separator => "separator",
             ChatCell::WarningMessage(_) => "warning",
             _ => "other",

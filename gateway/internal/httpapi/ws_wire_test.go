@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/media"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -95,8 +96,7 @@ func wsWireSnapshot(t *testing.T, working bool) session.Snapshot {
 	}
 	calls := conversation.Message{Role: conversation.RoleAssistant, Blocks: []conversation.Block{
 		{Type: conversation.BlockToolUse, ID: "tc-history-a", Name: "Read", Input: mustEncode(map[string]string{"path": "a.txt"})},
-		{Type: conversation.BlockToolUse, ID: "tc-history-b", Name: "TodoWrite",
-			Input: mustEncode(map[string]any{"todos": []map[string]string{{"content": "check the result", "status": "pending"}}})},
+		{Type: conversation.BlockToolUse, ID: "tc-history-b", Name: "Bash", Input: mustEncode(map[string]any{"command": "false", "timeout": 5})},
 		{Type: conversation.BlockToolUse, ID: "tc-history-c", Name: "Read", Input: mustEncode(map[string]string{"path": "c.txt"})},
 	}}
 	messages := []conversation.Message{first, calls}
@@ -195,6 +195,13 @@ func wsWireSessionEvents(t *testing.T) []session.Event {
 			{UUID: wsWireID(0x24), Content: "hello from the fixture", Role: conversation.RoleUser},
 			{UUID: wsWireID(0x25), Content: "another rewind point", Role: conversation.RoleAssistant},
 		}))
+
+	const path = "/tmp/shot.png"
+	read := conversation.ToolCall{ID: "tc-read", Name: "Read", Arguments: mustEncode(map[string]string{"path": path})}
+	refs := wsWireMedia()
+	image := tools.Output{Content: media.ImageEnvelope(path, refs[0], wsWireTime().Unix()), Media: refs}
+	add("tool_call_result", turn.ToolCallResultEvent(wsWireModel, read, tools.Result{Success: true, Output: image}))
+
 	for i := range events {
 		e := &events[i]
 		e.CreatedAt, e.RequestID, e.SessionID = wsWireCreated, wsWireRequest, wsWireSession
@@ -310,13 +317,12 @@ func wsWireChunkSample(t *testing.T) [][]byte {
 	return append([][]byte{payload}, frames...)
 }
 
-// The old release is immutable even during regeneration. These digests match
-// 3969411147d84ad89946a90a1cc1a3e16a94dc95:crates/wing/tests/fixtures/.
+// Regeneration never writes the 0.10.0 samples. See OPENAPI.md for their provenance.
 func TestWSWireFixtures(t *testing.T) {
 	frames := wsWireFrames(t)
 	wsWireCheckEvents(t, frames)
 	release := map[string]string{
-		"wire_events.jsonl":          "420e5c9ffc08210ab36948ad0b9c30da32e0044665fddf68e3c525b8ebbc6099",
+		"wire_events.jsonl":          "e80fe79afd710a455f22ef30a63c4911658db59679f5a761bc7d7cced8632c8a",
 		"sync_session_chunked.jsonl": "e7361ae6ce33c4a51c97b66ba349d7aed6e3897ff64d4939ffa1818f0b1e4c37",
 	}
 	samples := map[string][][]byte{
@@ -351,7 +357,7 @@ func TestWSWireFixtures(t *testing.T) {
 		}
 		old, err := os.ReadFile(filepath.Join(dir, "v010", name))
 		if err != nil || fmt.Sprintf("%x", sha256.Sum256(old)) != digest {
-			t.Fatalf("v010/%s differs from the released sample: %v", name, err)
+			t.Fatalf("v010/%s differs from the pinned 0.10.0 sample: %v", name, err)
 		}
 	}
 	for name, sample := range samples {
