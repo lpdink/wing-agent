@@ -18,6 +18,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from wing_probe._tool_pairing import ToolBatch
+
 #: role 视作 system（不进入 ``messages``）的取值。
 SYSTEM_ROLES: frozenset[str] = frozenset({"system", "developer"})
 
@@ -74,7 +76,7 @@ def truncate(text: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class ToolCallView:
-    """一条结构化 tool_call（id / name / 原始 arguments / 解析结果）。"""
+    """一条结构化 tool_call。缺失的 ``arguments`` 用空串表示，原因见 ``error``。"""
 
     index: int
     id: str
@@ -169,15 +171,16 @@ def _tool_call_views(raw_message: Mapping[str, Any]) -> tuple[ToolCallView, ...]
         if entry_map is None:
             continue
         function = _as_mapping(entry_map.get("function")) or {}
-        arguments = function.get("arguments")
+        arguments = function.get("arguments", "")
         arguments_text = (
             arguments
             if isinstance(arguments, str)
-            else json.dumps(
-                arguments if arguments is not None else {}, ensure_ascii=False
-            )
+            else json.dumps(arguments, ensure_ascii=False)
         )
-        args, error = _parse_args(arguments_text)
+        if "arguments" in function:
+            args, error = _parse_args(arguments_text)
+        else:
+            args, error = None, "missing function.arguments"
         views.append(
             ToolCallView(
                 index=index,
@@ -442,53 +445,44 @@ class ContextView:
     # ── 断言 ────────────────────────────────────────────────
 
     def assert_tool_pairing(self, *, require_json_args: bool = True) -> None:
-        """tool 配对不变量：每个 tool_call 有配对 tool 消息，且无孤儿。
+        """每条 assistant 的 tool_calls 独立与后续 tool 消息按顺序配对。
 
-        ``require_json_args`` 同时要求 assistant 侧参数是合法 JSON 对象
-        （半截参数不该出现在请求里）。
+        扫描 ``all_messages``，包括 system 和 developer 消息。任何非 tool 消息
+        都结束前一批。``require_json_args`` 要求每个调用的参数都是合法 JSON 对象。
         """
         problems: list[str] = []
-        calls: dict[str, tuple[int, str]] = {}
-        paired: dict[str, int] = {}
-        for message in self.messages:
-            if message.role == "tool":
-                call_id = message.tool_call_id
-                if call_id is None:
-                    problems.append(
-                        f"tool message[{message.index}]: missing tool_call_id"
-                    )
-                elif call_id not in calls:
-                    problems.append(
-                        f"tool message[{message.index}] tool_call_id={call_id!r}: "
-                        "orphan (no preceding assistant tool_call)"
-                    )
-                elif call_id in paired:
-                    problems.append(
-                        f"tool message[{message.index}] tool_call_id={call_id!r}: "
-                        f"duplicate (already paired at message[{paired[call_id]}])"
-                    )
-                else:
-                    paired[call_id] = message.index
+        batch = ToolBatch(problems)
+        for message in self.all_messages:
+            where = f"{message.role} message[{message.index}]"
+            if message.role != "tool":
+                batch.finish()
+            if message.role != "assistant" and message.tool_calls:
+                problems.append(f"{where}: unexpected tool_calls")
             for call in message.tool_calls:
-                key = call.id or f"<no-id#{message.index}.{call.index}>"
-                if key in calls:
-                    problems.append(
-                        f"assistant message[{message.index}] call {key!r}: "
-                        "duplicate call_id"
-                    )
-                calls[key] = (message.index, call.name)
                 if require_json_args and call.args is None:
                     problems.append(
-                        f"assistant message[{message.index}] call {key!r} "
-                        f"({call.name}): arguments are not a valid JSON object: "
-                        f"{call.arguments!r} ({call.error})"
+                        f"{where} call {call.id!r} ({call.name}): arguments are not "
+                        f"a valid JSON object: {call.arguments!r} ({call.error})"
                     )
-        for call_id, (assistant_index, name) in calls.items():
-            if call_id not in paired:
-                problems.append(
-                    f"assistant message[{assistant_index}] call {call_id!r} ({name}): "
-                    f"missing paired tool message with tool_call_id={call_id!r}"
-                )
+                if message.role != "assistant":
+                    continue
+                if not call.id.strip():
+                    problems.append(
+                        f"{where} tool_calls[{call.index}]: missing call id"
+                    )
+                elif call.id in batch.calls:
+                    problems.append(
+                        f"{where} tool_calls[{call.index}] call {call.id!r}: duplicate call_id"
+                    )
+                else:
+                    batch.calls[call.id] = (where, call.name)
+            if message.role == "tool":
+                call_id = message.tool_call_id
+                if not call_id or not call_id.strip():
+                    problems.append(f"{where}: missing tool_call_id")
+                else:
+                    batch.result(call_id, where)
+        batch.finish()
         if problems:
             raise ContextAssertionError(
                 self._failure("tool pairing violated", problems)

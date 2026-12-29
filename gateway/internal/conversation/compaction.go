@@ -342,21 +342,25 @@ func lastUserText(interval []Message) string {
 }
 
 func collectFileOps(interval []Message) (read, modified []string) {
-	calls := make(map[string]ToolCall)
-	for _, message := range interval {
-		if message.Role == RoleAssistant {
-			for _, call := range message.ToolCalls() {
-				calls[call.ID] = call
-			}
-		}
-	}
 	var touches []string
 	modifiedPaths := make(map[string]bool)
+	calls := make(map[string]ToolCall)
 	for _, message := range interval {
-		if message.Role != RoleTool || message.ToolSuccess == nil || !*message.ToolSuccess {
+		// Call IDs are local to one assistant message and its following tool results.
+		if message.Role != RoleTool {
+			clear(calls)
+			if message.Role == RoleAssistant {
+				for _, call := range message.ToolCalls() {
+					calls[call.ID] = call
+				}
+			}
 			continue
 		}
 		call := calls[message.ToolCallID]
+		delete(calls, message.ToolCallID)
+		if message.ToolSuccess == nil || !*message.ToolSuccess {
+			continue
+		}
 		if call.Name != "Read" && call.Name != "Edit" && call.Name != "Write" {
 			continue
 		}

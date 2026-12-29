@@ -403,6 +403,116 @@ def test_tool_pairing_passes_on_healthy_history(tmp_path: Path) -> None:
     view.assert_tool_pairing()
 
 
+def test_tool_pairing_allows_reuse_across_batches_with_events(tmp_path: Path) -> None:
+    records = paired_history()[:-1]
+    records.extend(
+        [
+            message(
+                "assistant",
+                uuid="a2",
+                parent="t2",
+                tool_calls=[call("call_1", "Read", {})],
+            ),
+            event("e", parent="a2", type_="diff_content"),
+            message("tool", uuid="t3", parent="e", tool_call_id="call_1"),
+        ]
+    )
+    view_of(tmp_path, records).assert_tool_pairing()
+
+
+@pytest.mark.parametrize("role", ["user", "system", "assistant"])
+def test_tool_result_cannot_cross_a_message_boundary(tmp_path: Path, role: str) -> None:
+    records = paired_history()[:-1]
+    records.insert(3, message(role, uuid="boundary", parent="t1", content="next"))
+    records[-1]["parent_uuid"] = "boundary"
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        view_of(tmp_path, records).assert_tool_pairing()
+    report = str(excinfo.value)
+    assert "missing paired tool message with tool_call_id='call_2'" in report
+    assert "tool_call_id='call_2': orphan" in report
+
+
+def test_tool_pairing_checks_both_batches_on_reuse(tmp_path: Path) -> None:
+    records = paired_history(second_call_result=False)[:-1]
+    records.extend(
+        [
+            message(
+                "assistant",
+                uuid="a2",
+                parent="t1",
+                tool_calls=[call("call_2", "Read", {})],
+            ),
+            message("tool", uuid="t2", parent="a2", tool_call_id="call_2"),
+            message("tool", uuid="tx", parent="t2", tool_call_id="call_2"),
+        ]
+    )
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        view_of(tmp_path, records).assert_tool_pairing()
+    report = str(excinfo.value)
+    assert "missing paired tool message with tool_call_id='call_2'" in report
+    assert "duplicate tool result" in report
+    assert "duplicated call_id" not in report
+
+
+def test_tool_pairing_rejects_reordered_results(tmp_path: Path) -> None:
+    records = paired_history()
+    records[2]["tool_call_id"], records[3]["tool_call_id"] = "call_2", "call_1"
+    with pytest.raises(HistoryAssertionError, match="out of order"):
+        view_of(tmp_path, records).assert_tool_pairing()
+
+
+def test_tool_pairing_locates_reordering_with_missing_and_orphan_results(
+    tmp_path: Path,
+) -> None:
+    records = paired_history()
+    records[1]["content_blocks"].append(
+        {"type": "tool_use", "id": "call_3", "name": "Read", "input": {}}
+    )
+    records[2]["tool_call_id"] = "orphan"
+    records[-1] = message("tool", uuid="t3", parent="t2", tool_call_id="call_1")
+    with pytest.raises(
+        HistoryAssertionError, match=r"chain\[3\].*out of order"
+    ) as excinfo:
+        view_of(tmp_path, records).assert_tool_pairing()
+    report = str(excinfo.value)
+    assert "tool_call_id='orphan': orphan" in report
+    assert "missing paired tool message with tool_call_id='call_3'" in report
+    assert "expected 'call_1', got 'call_2'" in report
+
+
+def test_tool_pairing_rejects_blank_id(tmp_path: Path) -> None:
+    records = paired_history()
+    block = records[1]["content_blocks"][0]
+    block["id"] = records[2]["tool_call_id"] = "  "
+    block["input_error"] = "broken args"
+    view = view_of(tmp_path, records)
+    with pytest.raises(HistoryAssertionError, match="missing call id") as excinfo:
+        view.assert_tool_pairing()
+    assert "arguments_error recorded ('broken args')" in str(excinfo.value)
+    with pytest.raises(HistoryAssertionError, match="missing call id") as excinfo:
+        view.assert_tool_pairing(allow_arguments_error=True)
+    assert "arguments_error recorded" not in str(excinfo.value)
+    block["input"] = "["
+    with pytest.raises(HistoryAssertionError, match="arguments are not valid JSON"):
+        view_of(tmp_path, records).assert_tool_pairing(allow_arguments_error=True)
+
+
+@pytest.mark.parametrize("call_id", ["call_1", "other"])
+def test_tool_pairing_validates_block_input(tmp_path: Path, call_id: str) -> None:
+    records = paired_history()
+    block = {"type": "tool_use", "id": call_id, "name": "Read"}
+    records[-1]["content_blocks"] = [block]
+    records.append(message("tool", uuid="t3", parent="a2", tool_call_id=call_id))
+    view_of(tmp_path, records).assert_tool_pairing()
+    for valid in ({}, {"key": None}):
+        block["input"] = valid
+        view_of(tmp_path, records).assert_tool_pairing()
+    for invalid in ([], None, False, 0, "", "{}"):
+        block["input"] = invalid
+        with pytest.raises(HistoryAssertionError, match=r"chain\[4\].*arguments"):
+            view_of(tmp_path, records).assert_tool_pairing()
+
+
 def test_tool_pairing_detects_missing_pair(tmp_path: Path) -> None:
     view = view_of(tmp_path, paired_history(second_call_result=False))
     with pytest.raises(HistoryAssertionError) as excinfo:
@@ -503,8 +613,8 @@ def test_tool_pairing_detects_duplicate_call_id(tmp_path: Path) -> None:
     with pytest.raises(HistoryAssertionError) as excinfo:
         view.assert_tool_pairing()
     text = str(excinfo.value)
-    assert "call 'call_1': duplicated call_id" in text
-    assert "(first at chain[1])" in text
+    assert "chain[1]" in text and "uuid=a1" in text
+    assert "tool_calls[2] call 'call_1': duplicated call_id" in text
 
 
 def test_tool_pairing_detects_tool_message_without_id(tmp_path: Path) -> None:
@@ -562,6 +672,18 @@ def test_fact_events_are_not_flagged(tmp_path: Path) -> None:
 
 
 # ── 落盘规范形：派生字段 / null 不落盘 ──────────────────────────
+
+
+def test_derive_flat_fields_defaults_only_omitted_tool_input() -> None:
+    blocks = [
+        {"type": "tool_use", "id": str(i), "name": "Read", **fields}
+        for i, fields in enumerate(
+            [{}, {"input": None}, {"input": []}, {"input": {"key": None}}]
+        )
+    ]
+    record = {"role": "assistant", "content_blocks": blocks}
+    calls = derive_flat_fields(record)["tool_calls"]
+    assert [c["arguments"] for c in calls] == [{}, None, [], {"key": None}]
 
 
 def test_derive_flat_fields_mirrors_message_accessors() -> None:
