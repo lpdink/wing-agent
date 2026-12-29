@@ -582,8 +582,11 @@ impl ToolCallBlock {
             Span::styled(status.bullet(), Style::default().fg(status.color(palette))),
             Span::raw(" "),
             Span::styled(self.tool_name.clone(), name_style),
-            Span::styled(args_part, dim),
         ];
+        if renderer == ToolRenderer::Fallback && !args_part.is_empty() {
+            header_spans.push(Span::raw(" "));
+        }
+        header_spans.push(Span::styled(args_part, dim));
 
         // Bash timer: appended as dim text after args.
         if renderer == ToolRenderer::Bash {

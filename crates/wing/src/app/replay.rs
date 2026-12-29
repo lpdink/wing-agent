@@ -719,10 +719,7 @@ mod tests {
             assert_eq!(block.tool_call_id, id);
             let lines = block.to_lines(&crate::config::ThemePalette::default(), 10);
             let header = lines[0].to_string();
-            assert!(
-                header.contains("Lookup") && header.contains(args),
-                "{header}"
-            );
+            assert!(header.contains(&format!("Lookup {args}")), "{header}");
             assert!(lines[1].to_string().contains(output), "{lines:?}");
         }
     }

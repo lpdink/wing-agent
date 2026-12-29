@@ -125,6 +125,12 @@ instead of relying on reload.
 - New `wing run` and stdio (`wing -p`) sessions force YOLO. Restrict tools before
   dispatch. `wing run -r` keeps the session's YOLO setting. `wing resume` loads
   an existing session without sending a new prompt.
+- A session without an explicit tool list inherits its template. On resume,
+  an explicit list grants only the tools that still resolve. The session runs
+  without tools if the list is empty, all entries are unavailable, or two
+  entries have the same name in the model request. The gateway warns about
+  missing or conflicting tools and preserves the saved list. Check `wing info <id>`
+  and use `wing update <id> --tools Read,Glob` to replace the list if needed.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
   as extra fields. Nonempty values trigger warnings in the startup log
   (`$WING_HOME/core/logs/gateway.log` for `wing start`), on reload and on save.
