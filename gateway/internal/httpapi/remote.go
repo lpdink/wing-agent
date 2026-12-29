@@ -43,9 +43,10 @@ type ToolCallRequest struct {
 }
 
 type ToolCallResult struct {
-	CallID  string `json:"call_id"`
-	Result  string `json:"result"`
-	IsError bool   `json:"is_error"`
+	CallID  string          `json:"call_id"`
+	Result  string          `json:"result"`
+	IsError bool            `json:"is_error"`
+	Media   json.RawMessage `json:"media,omitempty"`
 }
 
 // SendToolCall writes one unchunked RPC frame. A nil result confirms the write,
@@ -221,8 +222,18 @@ func paramType(kind string) bool {
 }
 
 func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json.RawMessage) {
-	for _, field := range []string{"type", "call_id", "result", "is_error"} {
-		if bytes.Equal(fields[field], []byte("null")) {
+	if fields["result"] == nil {
+		s.rejectMalformedFrame(c, errors.New("invalid tool call result: result required"))
+		return
+	}
+	for field, value := range fields {
+		switch field {
+		case "type", "call_id", "result", "is_error", "media":
+		default:
+			s.rejectMalformedFrame(c, errors.New("unexpected tool call result field"))
+			return
+		}
+		if bytes.Equal(value, []byte("null")) {
 			s.rejectMalformedFrame(c, errors.New("invalid tool call result: "+field))
 			return
 		}

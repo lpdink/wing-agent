@@ -42,10 +42,17 @@ type pendingCall struct {
 	done     chan remoteResult
 }
 
+// RemoteReply carries untrusted image data until the owning invocation accepts it.
+type RemoteReply struct {
+	Result  string
+	IsError bool
+	Media   json.RawMessage
+}
+
 type remoteResult struct {
-	kind string
-	text string
-	err  error
+	kind  string
+	reply RemoteReply
+	err   error
 }
 
 // Remote owns connection attachments and in-flight calls. Timeout is read
@@ -176,7 +183,7 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 
 // Resolve accepts at most one result from the exact connection to which the
 // request was sent. Late, duplicate and cross-connection replies return false.
-func (r *Remote) Resolve(host *Host, callID, result string, isError bool) bool {
+func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
 	if host == nil {
 		return false
 	}
@@ -189,13 +196,7 @@ func (r *Remote) Resolve(host *Host, callID, result string, isError bool) bool {
 	if call == nil || call.ctx.Err() != nil || !time.Now().Before(call.deadline) {
 		return false
 	}
-	if isError {
-		if result == "" {
-			result = "remote tool error"
-		}
-		return settle(host, callID, remoteResult{err: ToolError(result)})
-	}
-	return settle(host, callID, remoteResult{text: result})
+	return settle(host, callID, remoteResult{reply: reply})
 }
 
 func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage) (Output, error) {
@@ -247,7 +248,31 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	if outcome.kind != "" {
 		inv.recordError(outcome.kind)
 	}
-	return Output{Content: outcome.text}, outcome.err
+	if outcome.err != nil {
+		return Output{}, outcome.err
+	}
+	reply := outcome.reply
+	out := Output{Content: reply.Result}
+	if len(reply.Media) != 0 {
+		out.Media, err = remoteImages(budget, inv, reply.Media)
+		if budget.Err() != nil {
+			failure := remoteFailure(ctx, deadline, timeout, name, nil)
+			if failure.kind != "" {
+				inv.recordError(failure.kind)
+			}
+			return Output{}, failure.err
+		}
+		if err != nil {
+			return Output{}, err
+		}
+	}
+	if reply.IsError {
+		if reply.Result == "" {
+			reply.Result = "remote tool error"
+		}
+		return out, ToolError(reply.Result)
+	}
+	return out, nil
 }
 
 func (r *Remote) finish(host *Host, id string, outcome remoteResult) {

@@ -79,11 +79,11 @@ func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
 		calls = append(calls, req.CallID)
 		switch len(calls) {
 		case 2:
-			if !remote.Resolve(host, req.CallID, "", true) {
+			if !remote.Resolve(host, req.CallID, RemoteReply{IsError: true}) {
 				t.Fatal("error reply rejected")
 			}
 		case 3:
-			if !remote.Resolve(host, req.CallID, "recovered", false) {
+			if !remote.Resolve(host, req.CallID, RemoteReply{Result: "recovered"}) {
 				t.Fatal("success reply rejected")
 			}
 		}
@@ -109,7 +109,7 @@ func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
 	inv := Invocation{OnToolError: func(kind string) { kinds = append(kinds, kind) }}
 	for i, want := range []string{"failed to dispatch: connection error: writer closed", "remote tool error", "recovered"} {
 		result := execute(t, snapshot, inv, "Ping", "")
-		if result.Success != (i == 2) || !strings.Contains(result.Content, want) || len(calls) != i+1 || remote.Resolve(host, calls[i], "late", false) {
+		if result.Success != (i == 2) || !strings.Contains(result.Content, want) || len(calls) != i+1 || remote.Resolve(host, calls[i], RemoteReply{Result: "late"}) {
 			t.Fatalf("call %d: %+v, ids=%v", i, result, calls)
 		}
 	}

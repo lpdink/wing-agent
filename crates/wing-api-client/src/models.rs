@@ -1456,6 +1456,14 @@ pub struct WsToolCallRequest {
     pub arguments: serde_json::Value,
 }
 
+/// An image supplied by a tool host. `data` is standard padded base64 without a URL prefix.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolImage {
+    pub mime: String,
+    pub data: String,
+}
+
 /// tool host → Gateway 的工具调用结果帧。
 #[derive(Debug, Clone, Serialize)]
 pub struct WsToolCallResult {
@@ -1464,6 +1472,8 @@ pub struct WsToolCallResult {
     pub call_id: String,
     pub result: String,
     pub is_error: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<ToolImage>,
 }
 
 impl WsToolCallResult {
@@ -1472,6 +1482,7 @@ impl WsToolCallResult {
             frame_type: "tool_call_result".to_owned(),
             call_id: call_id.to_owned(),
             result,
+            media: Vec::new(),
             is_error: false,
         }
     }
@@ -1481,8 +1492,27 @@ impl WsToolCallResult {
             frame_type: "tool_call_result".to_owned(),
             call_id: call_id.to_owned(),
             result,
+            media: Vec::new(),
             is_error: true,
         }
+    }
+
+    pub fn with_media(mut self, images: Vec<ToolImage>) -> Self {
+        self.media = images;
+        self
+    }
+
+    /// The gateway accepts a single unchunked RPC. Return a small error on overflow
+    /// so a large result cannot disconnect unrelated calls on the same host.
+    pub fn to_ws_text(&self) -> serde_json::Result<String> {
+        let text = serde_json::to_string(self)?;
+        if text.len() > 16 * 1024 * 1024 {
+            return serde_json::to_string(&Self::error(
+                &self.call_id,
+                "remote tool result exceeds the 16 MiB WebSocket limit".into(),
+            ));
+        }
+        Ok(text)
     }
 }
 

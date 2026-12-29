@@ -359,7 +359,7 @@ impl ToolHost {
                             WsToolCallResult::error(&call_id, format!("unknown tool: {tool_name}"))
                         };
 
-                        let json = match serde_json::to_string(&result) {
+                        let json = match result.to_ws_text() {
                             Ok(j) => j,
                             Err(e) => {
                                 tracing::error!("failed to serialize tool result: {e}");
@@ -441,6 +441,7 @@ mod tests {
         assert_eq!(json["call_id"], "call_1");
         assert_eq!(json["result"], "hello world");
         assert_eq!(json["is_error"], false);
+        assert!(json.get("media").is_none());
     }
 
     #[test]
@@ -449,6 +450,21 @@ mod tests {
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["is_error"], true);
         assert_eq!(json["result"], "not found");
+    }
+
+    #[test]
+    fn ws_tool_call_result_media() {
+        use crate::models::ToolImage;
+        let result =
+            WsToolCallResult::error("call_3", "partial".into()).with_media(vec![ToolImage {
+                mime: "image/png".into(),
+                data: "AQI=".into(),
+            }]);
+        let wire: Value = serde_json::from_str(&result.to_ws_text().unwrap()).unwrap();
+        assert_eq!(wire["call_id"], "call_3");
+        assert_eq!(wire["is_error"], true);
+        assert_eq!(wire["media"][0]["data"], "AQI=");
+        assert_eq!(wire["media"][0]["mime"], "image/png");
     }
 
     #[test]
