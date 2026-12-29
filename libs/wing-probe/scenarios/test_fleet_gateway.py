@@ -431,6 +431,87 @@ async def _check_media(client: httpx.AsyncClient, session_id: str) -> None:
         assert response.status_code == 200 and response.content == png
 
 
+class _SelfAliasHub(FleetHubEnv):
+    def _render_config(self, port: int) -> str:
+        self.fleet["remote_port"] = port
+        return super()._render_config(port)
+
+
+@pytest.mark.asyncio
+async def test_fleet_hides_only_online_aliases_of_this_gateway(tmp_path: Path) -> None:
+    async with (
+        ProbeEnv(tmp_path / "remote", auth=_HUB_AUTH) as remote,
+        _SelfAliasHub(
+            tmp_path / "hub",
+            auth=_HUB_AUTH,
+            ssh_config="Host dev mini\n HostName same.test\n User builder\n",
+            fleet={
+                "probe_interval_seconds": 300,
+                "hosts": {"dev": {"port": remote.port}},
+            },
+        ) as hub,
+        httpx.AsyncClient(
+            base_url=hub.gateway_url, headers=_HUB_HEADERS, trust_env=False, timeout=10
+        ) as client,
+    ):
+        assert hub.gateway_bin == remote.gateway_bin and hub.port != remote.port
+
+        async def check_hosts(*aliases: str) -> None:
+            for response in (
+                await client.post("/api/fleet/refresh"),
+                await client.get("/api/fleet/hosts"),
+            ):
+                response.raise_for_status()
+                hosts = response.json()["hosts"]
+                assert [h["alias"] for h in hosts] == list(aliases), hosts
+                assert all(h["status"] == "online" for h in hosts)
+                assert len({h["health"]["version"] for h in hosts}) == 1
+
+        await check_hosts("local", "dev")
+        path = "/m/mini/api/session/list"
+        async with httpx.AsyncClient(base_url=hub.gateway_url, trust_env=False) as anon:
+            assert (await anon.get(path)).status_code == 401
+            assert (
+                await anon.get(path, headers={"X-API-Key": "tool-only"})
+            ).status_code == 403
+        async with connect(
+            _ws_url(hub, "/m/mini/ws?api_key=fleet-hub-key"), proxy=None
+        ) as ws:
+            assert json.loads(await ws.recv())["type"] == "connected"
+
+        async def create(prefix: str) -> str:
+            created = await client.post(
+                prefix + "/api/session/create", json={"workspace": str(tmp_path)}
+            )
+            sid = created.raise_for_status().json()["session_id"]
+            tagged = await client.post(
+                prefix + "/api/session/tag", json={"session_id": sid, "add": ["fleet"]}
+            )
+            tagged.raise_for_status()
+            return sid
+
+        async def sessions(prefix: str) -> list[str]:
+            listing = await client.get(prefix + "/api/session/list")
+            return [row["id"] for row in listing.raise_for_status().json()["sessions"]]
+
+        local = await create("/m/mini")
+        other = await create("/m/dev")
+        assert await sessions("") == await sessions("/m/mini") == [local]
+        assert await sessions("/m/dev") == [other]
+
+        # Repoint the same alias to the independent gateway, then back to the hub.
+        document = yaml.safe_load(hub.config_path.read_text())
+        for port, aliases, expected in (
+            (remote.port, ("local", "dev", "mini"), other),
+            (hub.port, ("local", "dev"), local),
+        ):
+            document["fleet"]["remote_port"] = port
+            hub.config_path.write_text(yaml.safe_dump(document, sort_keys=False))
+            assert (await client.post("/api/system/reload")).json()["ok"]
+            await check_hosts(*aliases)
+            assert await sessions("/m/mini") == [expected]
+
+
 @pytest.mark.asyncio
 async def test_fleet_gateway(tmp_path: Path) -> None:
     remote = ProbeEnv(

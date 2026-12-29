@@ -198,6 +198,11 @@ selects all discovered aliases. OpenSSH can execute `ProxyCommand` and
 SSH discovery and close existing tunnels. The alias `local` is reserved for
 the hub itself. An SSH `Host local` entry is skipped.
 
+When a health probe confirms that an SSH alias points back to the running
+hub, both `/api/fleet/hosts` and `/api/fleet/refresh` list that gateway once
+as `local`. The alias still works at `/m/<alias>/`. Offline aliases and
+aliases for other gateway instances remain visible.
+
 The hub serves its local gateway at the usual origin and automatically proxies
 remote HTTP endpoints at `/m/<alias>/`. WebSocket proxying covers `/ws` and
 `/ws/term`. New remote WebSocket endpoints require registration in the hub.

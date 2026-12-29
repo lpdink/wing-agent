@@ -3,6 +3,7 @@ package fleet
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,9 @@ import (
 )
 
 const (
+	probeHeader    = "X-Wing-Fleet-Probe"
+	instanceHeader = "X-Wing-Gateway-Instance"
+
 	failureStreak = 6
 	maxFailures   = 16
 )
@@ -30,6 +34,7 @@ type Health struct {
 	Version string  `json:"version"`
 	Commit  *string `json:"commit"`
 	Uptime  float64 `json:"uptime"`
+	self    bool
 }
 
 type Host struct {
@@ -102,11 +107,12 @@ func (h *host) setOffline(detail string) {
 func probeTime() float64 { return float64(time.Now().UnixNano()) / float64(time.Second) }
 
 type Supervisor struct {
-	ctx       context.Context
-	config    Config
-	log       *slog.Logger
-	sshConfig string
-	open      func(context.Context, hostSpec, time.Duration) (tunnel, error)
+	instanceID string
+	ctx        context.Context
+	config     Config
+	log        *slog.Logger
+	sshConfig  string
+	open       func(context.Context, hostSpec, time.Duration) (tunnel, error)
 
 	// Reconciliation orders config snapshots and joins retired hosts without blocking readers.
 	reconcile sync.Mutex
@@ -124,7 +130,20 @@ func New(ctx context.Context, log *slog.Logger) *Supervisor {
 	if home != "" {
 		filename = filepath.Join(home, ".ssh", "config")
 	}
-	return &Supervisor{ctx: ctx, log: log, sshConfig: filename, open: openSSH}
+	return &Supervisor{instanceID: rand.Text(), ctx: ctx, log: log, sshConfig: filename, open: openSSH}
+}
+
+// SetHealthHeaders identifies this gateway only for Fleet probes arriving over loopback.
+func (s *Supervisor) SetHealthHeaders(header http.Header, r *http.Request) {
+	if r.Header.Get(probeHeader) != "1" {
+		return
+	}
+	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if !net.ParseIP(peer).IsLoopback() {
+		return
+	}
+	header.Set("Cache-Control", "no-store")
+	header.Set(instanceHeader, s.instanceID)
 }
 
 func (s *Supervisor) Reconcile(config Config) {
@@ -197,7 +216,12 @@ func (s *Supervisor) Hosts() []Host {
 	defer s.mu.Unlock()
 	hosts := make([]Host, 0, len(s.hosts))
 	for _, alias := range slices.Sorted(maps.Keys(s.hosts)) {
-		hosts = append(hosts, s.hosts[alias].snapshot)
+		snapshot := s.hosts[alias].snapshot
+		// Keep the tunnel routable. Losing health makes the alias visible again.
+		if snapshot.Status == "online" && snapshot.Health != nil && snapshot.Health.self {
+			continue
+		}
+		hosts = append(hosts, snapshot)
 	}
 	return hosts
 }
@@ -362,7 +386,7 @@ func (s *Supervisor) watchTunnel(ctx context.Context, h *host, link tunnel) (hea
 	}()
 	for {
 		consumeProbeRequest(h.requested)
-		health, err := probeHealth(ctx, probe, connection.Address, h.timeout)
+		health, err := s.probeHealth(ctx, probe, connection.Address, h.timeout)
 		select {
 		case <-link.done():
 			return healthy, errDisconnected
@@ -403,13 +427,14 @@ func (s *Supervisor) watchTunnel(ctx context.Context, h *host, link tunnel) (hea
 	}
 }
 
-func probeHealth(ctx context.Context, transport *http.Transport, address string, timeout time.Duration) (*Health, error) {
+func (s *Supervisor) probeHealth(ctx context.Context, transport *http.Transport, address string, timeout time.Duration) (*Health, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/api/health", nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set(probeHeader, "1")
 	response, err := transport.RoundTrip(req)
 	if err != nil {
 		return nil, err
@@ -439,5 +464,7 @@ func probeHealth(ctx context.Context, transport *http.Transport, address string,
 	if data.Version == nil || data.Uptime == nil || json.Unmarshal(data.Commit, &commit) != nil {
 		return nil, errors.New("invalid remote Gateway health fields")
 	}
-	return &Health{Version: *data.Version, Commit: commit, Uptime: *data.Uptime}, nil
+	ids := response.Header.Values(instanceHeader)
+	self := len(ids) == 1 && ids[0] == s.instanceID
+	return &Health{Version: *data.Version, Commit: commit, Uptime: *data.Uptime, self: self}, nil
 }

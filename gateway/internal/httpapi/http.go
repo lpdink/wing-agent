@@ -123,7 +123,10 @@ func New(options Options) *Server {
 	return s
 }
 
-func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if s.options.Fleet != nil {
+		s.options.Fleet.SetHealthHeaders(w.Header(), r)
+	}
 	var commit *string
 	if s.options.Commit != "" {
 		commit = &s.options.Commit

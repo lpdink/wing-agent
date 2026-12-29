@@ -25,10 +25,45 @@ func (t *testTunnel) close() error {
 	return nil
 }
 
+func TestFleetHealthInstanceScopedToLoopbackProbes(t *testing.T) {
+	s := New(t.Context(), quietLog)
+	defer s.Close()
+	for _, tc := range []struct {
+		peer, probe string
+		want        bool
+	}{
+		{"127.0.0.1:37713", "1", true},
+		{"[::1]:37713", "1", true},
+		{"127.0.0.1:37713", "", false},
+		{"192.0.2.1:37713", "1", false},
+		{"invalid", "1", false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+		r.RemoteAddr = tc.peer
+		if tc.probe != "" {
+			r.Header.Set(probeHeader, tc.probe)
+		}
+		header := make(http.Header)
+		s.SetHealthHeaders(header, r)
+		if tc.want {
+			if header.Get(instanceHeader) != s.instanceID || header.Get("Cache-Control") != "no-store" {
+				t.Errorf("missing probe headers for %s: %v", tc.peer, header)
+			}
+		} else if len(header) != 0 {
+			t.Errorf("unexpected probe headers for %s: %v", tc.peer, header)
+		}
+	}
+}
+
 func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	var unhealthy atomic.Bool
+	var instances atomic.Value
+	instances.Store([]string(nil))
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/health" || r.Header.Get("Authorization") != "" || unhealthy.Load() {
+		for _, id := range instances.Load().([]string) {
+			w.Header().Add(instanceHeader, id)
+		}
+		if r.URL.Path != "/api/health" || r.Header.Get("Authorization") != "" || r.Header.Get(instanceHeader) != "" || unhealthy.Load() {
 			w.WriteHeader(503)
 			return
 		}
@@ -86,6 +121,23 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	if _, target := s.Target("dev"); target != second {
 		t.Fatal("stale proxy failure took the replacement offline")
 	}
+	// Only the latest unambiguous match can hide an alias, even on the same tunnel.
+	for _, tc := range []struct {
+		ids  []string
+		want int
+	}{
+		{[]string{s.instanceID}, 0},
+		{nil, 1},
+		{[]string{s.instanceID, "other"}, 1},
+		{[]string{s.instanceID}, 0},
+		{[]string{"other"}, 1},
+		{[]string{s.instanceID}, 0},
+	} {
+		instances.Store(tc.ids)
+		if refresh() != second || len(s.Hosts()) != tc.want {
+			t.Fatalf("unexpected route or list for instance headers %v: %+v", tc.ids, s.Hosts())
+		}
+	}
 	unhealthy.Store(true)
 	if target := refresh(); target != nil || s.Hosts()[0].Error == nil || s.Hosts()[0].Health != nil {
 		t.Fatalf("failed health probe was not reflected in snapshot: %+v", s.Hosts())
@@ -97,11 +149,15 @@ func TestReconcileRefreshAndLostConnectionIdentity(t *testing.T) {
 	}
 	unhealthy.Store(false)
 	third := refresh()
-	if third == nil {
-		t.Fatal("manual refresh waited for automatic retry")
+	if third == nil || len(s.Hosts()) != 0 {
+		t.Fatal("manual refresh did not restore the self alias")
 	}
 	thirdTunnel := <-opened
 	s.Lost("dev", third)
+	if hosts := s.Hosts(); len(hosts) != 1 || hosts[0].Status != "offline" || hosts[0].Error == nil {
+		t.Fatalf("lost self alias not reported: %+v", hosts)
+	}
+	instances.Store([]string{"other"})
 	if known, target := s.Target("dev"); !known || target != nil || third.Context().Err() == nil {
 		t.Fatal("proxy failure left the target available")
 	}
@@ -147,6 +203,8 @@ func TestBackoffEscalation(t *testing.T) {
 }
 
 func TestRejectMalformedOrForeignHealth(t *testing.T) {
+	s := New(t.Context(), quietLog)
+	defer s.Close()
 	for _, body := range []string{
 		`{"service":"unrelated","status":"ok","version":"test","commit":null,"uptime":1}`,
 		`{"service":"wing-gateway","status":"ok","version":"test","uptime":1}`,
@@ -156,7 +214,7 @@ func TestRejectMalformedOrForeignHealth(t *testing.T) {
 			fmt.Fprint(w, body)
 		}))
 		transport := newTransport(time.Second)
-		health, err := probeHealth(t.Context(), transport, strings.TrimPrefix(server.URL, "http://"), time.Second)
+		health, err := s.probeHealth(t.Context(), transport, strings.TrimPrefix(server.URL, "http://"), time.Second)
 		transport.CloseIdleConnections()
 		server.Close()
 		if health != nil || err == nil {
