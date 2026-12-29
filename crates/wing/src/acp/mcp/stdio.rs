@@ -1,0 +1,195 @@
+//! One JSON-RPC stream per activation. The worker owns both pipes and reaps the process.
+
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::Result;
+use super::policy::Program;
+
+const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
+const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
+type Reply = oneshot::Sender<Result<Value>>;
+
+enum Outgoing {
+    Request(String, Value, Reply),
+    Notification(Value),
+    Cancel(String),
+}
+
+#[derive(Clone)]
+pub(super) struct Process {
+    tx: mpsc::Sender<Outgoing>,
+    stop: watch::Sender<()>,
+}
+
+struct Pending<'a> {
+    process: &'a Process,
+    id: Option<String>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        // If the child has stopped draining its pipe, revoke the connection instead.
+        if let Some(id) = self.id.take()
+            && self.process.tx.try_send(Outgoing::Cancel(id)).is_err()
+        {
+            self.process.stop.send_replace(());
+        }
+    }
+}
+
+impl Process {
+    pub fn spawn(program: &Program, changed: Arc<AtomicBool>) -> Result<Self> {
+        let mut command = Command::new(&program.command);
+        command
+            .args(&program.args)
+            .current_dir("/")
+            .env_clear()
+            .envs(program.env.iter().map(|v| (&v.name, &v.value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|_| "Cannot start authorized MCP process")?;
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (stop, mut stopped) = watch::channel(());
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            let group = child.id();
+            tokio::select! {
+                _ = stopped.changed() => (),
+                _ = child.wait() => (),
+                _ = serve(input, output, rx, changed) => (),
+            }
+            #[cfg(unix)]
+            if let Some(pid) = group {
+                // SAFETY: the new child is its own process-group leader. A negative PID targets only that group.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(stopped);
+        });
+        Ok(Self { tx, stop })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub async fn close(&self) {
+        self.stop.send_replace(());
+        self.stop.closed().await;
+    }
+
+    pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.tx
+            .send(Outgoing::Notification(
+                json!({"jsonrpc":"2.0","method":method,"params":params}),
+            ))
+            .await
+            .map_err(|_| CLOSED)
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = crate::protocol::generate_request_id();
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Outgoing::Request(id.clone(), request, tx))
+            .await
+            .map_err(|_| CLOSED)?;
+        let mut pending = Pending {
+            process: self,
+            id: Some(id),
+        };
+        let result = rx.await.map_err(|_| CLOSED)?;
+        pending.id = None;
+        result
+    }
+}
+
+async fn serve(
+    mut input: ChildStdin,
+    output: ChildStdout,
+    mut outgoing: mpsc::Receiver<Outgoing>,
+    changed: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let mut pending = HashMap::<String, Reply>::new();
+    let mut reader = BufReader::new(output);
+    let mut line = Vec::new();
+    loop {
+        // read_until retains partial bytes when a concurrent request wins the select.
+        let mut limited = (&mut reader).take(FRAME_LIMIT - line.len() as u64);
+        let message = tokio::select! {
+            next = outgoing.recv() => match next {
+                None => break,
+                Some(Outgoing::Notification(value)) => value,
+                Some(Outgoing::Request(id, request, reply)) => {
+                    if reply.is_closed() { continue; }
+                    pending.insert(id, reply);
+                    request
+                }
+                Some(Outgoing::Cancel(id)) => {
+                    if pending.remove(&id).is_none() { continue; }
+                    json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":id}})
+                }
+            },
+            bytes = limited.read_until(b'\n', &mut line) => {
+                if bytes? == 0 || !line.ends_with(b"\n") { break; }
+                let frame: Value = serde_json::from_slice(&line)?;
+                line.clear();
+                if frame["jsonrpc"] != "2.0" { break; }
+                let Some(response) = receive(frame, &mut pending, &changed) else { continue };
+                response
+            }
+        };
+        let mut bytes = serde_json::to_vec(&message)?;
+        bytes.push(b'\n');
+        input.write_all(&bytes).await?;
+    }
+    Ok(())
+}
+
+fn receive(
+    mut frame: Value,
+    pending: &mut HashMap<String, Reply>,
+    changed: &AtomicBool,
+) -> Option<Value> {
+    if let Some(method) = frame.get("method") {
+        if let Some(id) = frame.get("id") {
+            return Some(if method == "ping" {
+                json!({"jsonrpc":"2.0", "id":id, "result":{}})
+            } else {
+                json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601,"message":"Unsupported MCP request"}})
+            });
+        }
+        if method == "notifications/tools/list_changed" {
+            changed.store(true, Ordering::Release);
+        }
+        return None;
+    }
+    let reply = pending.remove(frame["id"].as_str()?)?;
+    let result = if frame.get("result").is_some() && frame.get("error").is_none() {
+        Ok(frame["result"].take())
+    } else {
+        Err("MCP server request failed")
+    };
+    let _ = reply.send(result);
+    None
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -384,3 +385,204 @@ async def test_acp_mcp_gateway_timeout(probe: Probe) -> None:
         assert any(
             c.get("status") == "failed" for c in client.events(sid, "tool_call_update")
         )
+
+
+STDIO = r"""
+import json, os, sys
+assert set(os.environ) <= {"FIXTURE_KEY", "LC_CTYPE"}
+assert os.environ["FIXTURE_KEY"] == "synthetic-private-value"
+assert os.getcwd()=="/"
+print(os.environ["FIXTURE_KEY"],file=sys.stderr)
+with open(sys.argv[1],"w") as marker:
+    marker.write(str(os.getpid()))
+def send(**obj):
+    print(json.dumps({"jsonrpc":"2.0",**obj}),flush=True)
+for line in sys.stdin:
+    request=json.loads(line)
+    method=request["method"]
+    if method=="initialize":
+        result={"serverInfo":{"name":"local","version":"1"},"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":True}}}
+    elif method=="notifications/initialized":
+        continue
+    elif method=="tools/list":
+        result={"tools":[{"name":"local","inputSchema":{"type":"object"}}]}
+    elif method=="tools/call":
+        assert request["params"]["name"]=="local"
+        args=request["params"]["arguments"]
+        with open(sys.argv[1]+".calls","a") as log:
+            log.write(request["id"]+"\n")
+        if args.get("hold"): continue
+        if args.get("exit"): sys.exit(1)
+        result={"content":[{"type":"text","text":"local reply"}]}
+    elif method=="notifications/cancelled":
+        with open(sys.argv[1]+".cancelled","w") as log:
+            log.write(request["params"]["requestId"])
+        continue
+    else:
+        raise AssertionError(method)
+    send(id=request["id"],result=result)
+"""
+
+
+def stdio_fixture(probe: Probe, version: int) -> tuple[str, dict[str, Any]]:
+    import sys
+
+    script = probe.env.root / "server.py"
+    script.write_text(STDIO)
+    entry = {
+        "name": "fixture",
+        "command": sys.executable,
+        "args": ["-I", "-S", str(script), str(probe.env.root / "pid")],
+        "env": [{"name": "FIXTURE_KEY", "value": "synthetic-private-value"}],
+    }
+    manifest = probe.env.root / "trusted.json"
+    manifest.write_text(json.dumps([entry]))
+    manifest.chmod(0o600)
+    if version == 2:
+        entry["type"] = "stdio"
+    return str(manifest), entry
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_stdio_exact_grant_and_reap(
+    probe: Probe, version: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _configure(probe)
+    path, entry = stdio_fixture(probe, version)
+    monkeypatch.setenv("RUST_LOG", "trace")
+    monkeypatch.setenv("T3_ACP_MCP_AUTHORIZATION", "synthetic-inherited")
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall(alias("fixture", "local"), {}, id="local")]),
+        Turn.of(text="done"),
+    )
+    marker = probe.env.root / "pid"
+    async with acp(probe, version, "--trust-mcp-stdio", path) as client:
+        for change in [
+            {"name": "other"},
+            {"command": "python3"},
+            {"args": entry["args"] + ["extra"]},
+            {"env": []},
+            {"env": entry["env"] * 2},
+            {"env": [{"name": "FIXTURE_KEY", "value": "wrong"}]},
+            {"type": "sse"},
+            {"type": "http"},
+            {"extra": True},
+        ]:
+            await client.send(
+                "session/new", 2, cwd=client.cwd, mcpServers=[entry | change]
+            )
+            error = (await client.reply(2))["error"]
+            assert error["code"] == -32602 and "synthetic-private" not in str(error)
+        assert not marker.exists()
+        sid = (
+            await client.request(2, "session/new", cwd=client.cwd, mcpServers=[entry])
+        )["sessionId"]
+        pid = int(marker.read_text())
+        card = await prompt_card(client, sid, version, "session/request_permission")
+        assert "FIXTURE_KEY" not in str(card) and "synthetic-private" not in str(card)
+        assert not marker.with_suffix(".calls").exists()
+        await decide(client, card, "allow_once")
+        done = (
+            await client.idle(sid)
+            if version == 2
+            else (await client.reply(3))["result"]
+        )
+        assert done["stopReason"] == "end_turn"
+        assert "local reply" in str(client.events(sid, "tool_call_update"))
+        assert len(marker.with_suffix(".calls").read_text().splitlines()) == 1
+        if version == 1:
+            await client.request(4, "session/close", sessionId=sid)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert "synthetic-private" not in str(probe.last_request(probe.env.model).body)
+    assert "synthetic-private" not in str(client.updates)
+    for log in probe.env.root.rglob("*.log"):
+        assert "synthetic-private" not in log.read_text(errors="replace"), log
+
+
+async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
+    await _configure(probe)
+    path, entry = stdio_fixture(probe, 2)
+    alias_name = alias("fixture", "local")
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall(alias_name, {"hold": True}, id="held")]),
+        Turn.of(tool_calls=[ToolCall(alias_name, {"exit": True}, id="exit")]),
+        Turn.of(text="disconnected"),
+        Turn.of(tool_calls=[ToolCall(alias_name, {}, id="retry")]),
+        Turn.of(text="reconnected"),
+    )
+    marker = probe.env.root / "pid"
+    async with acp(probe, 2, "--trust-mcp-stdio", path) as client:
+        setup = {"cwd": client.cwd, "mcpServers": [entry]}
+        sid = (await client.request(2, "session/new", **setup))["sessionId"]
+        original = int(marker.read_text())
+        for expected in ["held", "exit", "retry"]:
+            client.updates.clear()
+            if expected == "retry":
+                await client.send("session/prompt", 4, sessionId=sid, prompt=PROMPT)
+                assert "disconnected" in str((await client.reply(4))["error"])
+                await client.request(5, "session/resume", sessionId=sid, **setup)
+                with pytest.raises(ProcessLookupError):
+                    os.kill(original, 0)
+                assert int(marker.read_text()) != original
+            await decide(
+                client,
+                await prompt_card(client, sid, 2, "session/request_permission"),
+                "allow_once",
+            )
+            if expected == "held":
+                async with asyncio.timeout(5):
+                    while not marker.with_suffix(".calls").exists():
+                        await asyncio.sleep(0.01)
+                    await client.send("session/cancel", sessionId=sid)
+                    assert (await client.idle(sid))["stopReason"] == "cancelled"
+                    while not marker.with_suffix(".cancelled").exists():
+                        await asyncio.sleep(0.01)
+                    assert (
+                        marker.with_suffix(".cancelled").read_text()
+                        == marker.with_suffix(".calls").read_text().strip()
+                    )
+            else:
+                assert (await client.idle(sid))["stopReason"] == "end_turn"
+                status = "failed" if expected == "exit" else "completed"
+                assert any(
+                    c.get("status") == status and c["toolCallId"] == expected
+                    for c in client.events(sid, "tool_call_update")
+                )
+        pid = int(marker.read_text())
+        await client.request(
+            6, "session/resume", sessionId=sid, cwd=client.cwd, mcpServers=[]
+        )
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("close", [True, False])
+async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> None:
+    path, entry = stdio_fixture(probe, 2)
+    marker = probe.env.root / "pid"
+    script = probe.env.root / "server.py"
+    script.write_text(
+        STDIO.replace(
+            'if method=="initialize":', 'if method=="initialize":\n        continue'
+        )
+    )
+    async with acp(probe, 2, "--trust-mcp-stdio", path) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        await client.send(
+            "session/resume", 3, sessionId=sid, cwd=client.cwd, mcpServers=[entry]
+        )
+        async with asyncio.timeout(5):
+            while not marker.exists() or not marker.read_text():
+                await asyncio.sleep(0.01)
+        pid = int(marker.read_text())
+        if close:
+            await client.send("session/close", 4, sessionId=sid)
+            assert "error" in await client.reply(3)
+            assert "result" in await client.reply(4)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

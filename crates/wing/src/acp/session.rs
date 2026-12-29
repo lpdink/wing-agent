@@ -452,12 +452,12 @@ impl SessionEntry {
     /// 落「本条目正在关闭」标记（`close_session` 在有界等待之前调用）。
     fn mark_closing(&self) -> bool {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
+        self.cancel_setup.notify_waiters();
         !std::mem::replace(&mut state.closing, true)
     }
 
     /// 本条目是否已被 `close` 决定回收（单测观察 `mark_closing` 的时序；生产路径不看这里
     /// ——arm 在同一把锁上直接查 `state.closing`）。
-    #[cfg(test)]
     fn is_closing(&self) -> bool {
         self.inner.lock().expect("entry mutex poisoned").closing
     }
@@ -1225,9 +1225,13 @@ impl SessionHub {
             .values()
             .cloned()
             .collect();
-        for session in sessions {
-            let _ = session.mcp.lock().await.close().await;
+        for session in &sessions {
+            session.mark_closing();
         }
+        futures_util::future::join_all(sessions.iter().map(|session| async {
+            let _ = session.mcp.lock().await.close().await;
+        }))
+        .await;
     }
 
     /// 取既有条目；不存在则建一个并入表（挂载路径用，幂等——重复挂载不丢卡片记忆）。
@@ -1372,6 +1376,7 @@ impl SessionHub {
             .cloned()
             .collect();
         for entry in sessions {
+            entry.cancel_setup.notify_waiters();
             entry.disarm();
         }
     }
@@ -1592,13 +1597,23 @@ impl Attached {
         peer: &Peer,
         servers: Vec<mcp::Server>,
     ) -> Result<(), Error> {
-        let result = self
-            .entry
-            .mcp
-            .lock()
-            .await
-            .replace(peer, &hub.bridge, servers)
-            .await;
+        let mut activation = self.entry.mcp.lock().await;
+        let cancel = Arc::clone(&self.entry);
+        let closing = cancel.cancel_setup.notified();
+        let result = if self.entry.is_closing() {
+            Err("Session closing")
+        } else {
+            tokio::select! {
+                biased;
+                () = closing => Err("Session closing"),
+                () = hub.stream_dead() => Err("MCP gateway disconnected"),
+                result = activation.replace(peer, &hub.bridge, servers) => result,
+            }
+        };
+        if result.is_err() {
+            let _ = activation.close().await;
+        }
+        drop(activation);
         if let Err(detail) = result {
             if self.created {
                 self.rollback(hub).await;

@@ -1,6 +1,8 @@
 //! An activation owns the connections. Each prompt publishes one immutable routing table.
 
+mod policy;
 mod routes;
+mod stdio;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
@@ -8,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agent_client_protocol::Error;
+pub(super) use policy::{Policy, Server};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,41 +23,6 @@ use transport::Endpoint;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 type Result<T> = std::result::Result<T, &'static str>;
-
-pub(crate) enum Server {
-    T3,
-}
-
-pub(super) fn servers(
-    params: &Value,
-    v2: bool,
-    trusted: bool,
-) -> std::result::Result<Vec<Server>, Error> {
-    let Some(raw) = params.get("mcpServers") else {
-        return Ok(Vec::new());
-    };
-    let Some(entries) = raw.as_array() else {
-        return Err(Error::new(-32602, "Expected an MCP server array"));
-    };
-    let mut servers = Vec::new();
-    for entry in entries {
-        if v2 && entry == &json!({"type":"acp", "name":"t3-code", "serverId":"t3-code"}) {
-            if !trusted {
-                return Err(Error::new(
-                    -32602,
-                    "MCP access denied. Trust this T3 client explicitly with --trust-mcp-acp t3-code.",
-                ));
-            }
-            if !servers.is_empty() {
-                return Err(Error::new(-32602, "Duplicate MCP server"));
-            }
-            servers.push(Server::T3);
-        } else {
-            return Err(Error::new(-32602, "Unsupported or unauthorized MCP server"));
-        }
-    }
-    Ok(servers)
-}
 
 #[derive(Default)]
 pub(super) struct Activation {
@@ -91,19 +58,19 @@ impl Activation {
         servers: Vec<Server>,
     ) -> Result<()> {
         self.close().await?;
-        let result = timeout(SETUP_TIMEOUT, self.open(peer, bridge, servers))
+        timeout(SETUP_TIMEOUT, self.open(peer, bridge, servers))
             .await
-            .unwrap_or(Err("MCP initialization timed out"));
-        if result.is_err() {
-            let _ = self.close().await;
-        }
-        result
+            .unwrap_or(Err("MCP initialization timed out"))
     }
 
     async fn open(&mut self, peer: &Peer, bridge: &Bridge, servers: Vec<Server>) -> Result<()> {
         for server in servers {
             let changed = Arc::new(AtomicBool::new(true));
             let (name, endpoint) = match server {
+                Server::Stdio(program) => (
+                    program.name.clone(),
+                    Endpoint::Stdio(stdio::Process::spawn(&program, Arc::clone(&changed))?),
+                ),
                 Server::T3 => (
                     "t3-code".to_owned(),
                     Endpoint::connect(peer, bridge, &changed).await?,
@@ -124,10 +91,11 @@ impl Activation {
         self.snapshot = Arc::default();
         self.refreshing = false;
         let mut result = Ok(());
-        for connection in self.connections.drain(..) {
+        while let Some(connection) = self.connections.last() {
             if connection.endpoint.close().await.is_err() {
                 result = Err("MCP disconnect failed");
             }
+            self.connections.pop();
         }
         result
     }
@@ -150,6 +118,13 @@ impl Activation {
         sid: &str,
         origin: &str,
     ) -> Result<(Vec<ScopedToolSpec>, Option<Lease>)> {
+        if self
+            .connections
+            .iter()
+            .any(|c| matches!(&c.endpoint,Endpoint::Stdio(process) if process.is_closed()))
+        {
+            return Err("MCP process disconnected. Reactivate the session to reconnect.");
+        }
         if self.refreshing
             || self
                 .connections

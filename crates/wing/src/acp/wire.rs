@@ -201,12 +201,12 @@ fn activation(params: &Value, new: bool, replay: bool) -> Result<(), Error> {
 }
 
 impl Peer {
-    pub fn decode(&self, msg: UntypedMessage, trusted: bool) -> Result<Request, Error> {
+    pub fn decode(&self, msg: UntypedMessage, policy: &mcp::Policy) -> Result<Request, Error> {
         let (method, params) = msg.into_parts();
         match method.as_str() {
             "session/new" => {
                 activation(&params, true, false)?;
-                let servers = mcp::servers(&params, self.v2, trusted)?;
+                let servers = policy.servers(&params, self.v2)?;
                 Ok(Request::New(
                     if self.v2 {
                         decode::<v2::NewSessionRequest>(params)?.cwd.0
@@ -218,7 +218,7 @@ impl Peer {
             }
             "session/load" if !self.v2 => {
                 activation(&params, false, false)?;
-                let servers = mcp::servers(&params, self.v2, trusted)?;
+                let servers = policy.servers(&params, self.v2)?;
                 let r: v1::LoadSessionRequest = decode(params)?;
                 Ok(Request::Restore {
                     servers,
@@ -230,7 +230,7 @@ impl Peer {
             }
             "session/resume" => {
                 activation(&params, false, self.v2)?;
-                let servers = mcp::servers(&params, self.v2, trusted)?;
+                let servers = policy.servers(&params, self.v2)?;
                 let (id, cwd, replay) = if self.v2 {
                     let replay = !params["replayFrom"].is_null();
                     let r: v2::ResumeSessionRequest = decode(params)?;

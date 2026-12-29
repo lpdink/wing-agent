@@ -1,12 +1,19 @@
-use super::*;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::Duration;
+
 use agent_client_protocol::UntypedMessage;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+use super::stdio::Process;
+use super::{Bridge, Peer, Result};
 
 // T3 effect-acp uses connectionId and the inner result directly. The SDK's native
 // serverId/requestId draft has no connect handshake and wraps the result again.
 #[derive(Clone)]
-pub(super) struct Endpoint {
-    peer: Peer,
-    id: String,
+pub(super) enum Endpoint {
+    Acp { peer: Peer, id: String },
+    Stdio(Process),
 }
 
 async fn rpc(peer: &Peer, method: &str, params: Value) -> Result<Value> {
@@ -26,40 +33,54 @@ impl Endpoint {
             .filter(|s| !s.is_empty())
             .ok_or("Invalid MCP connection ID")?;
         bridge.register(id, changed)?;
-        Ok(Self {
+        Ok(Self::Acp {
             peer: peer.clone(),
             id: id.to_owned(),
         })
     }
 
-    fn message(&self, method: &str, params: Value) -> Value {
-        json!({"connectionId":self.id,"method":method,"params":params})
-    }
-
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        rpc(&self.peer, "mcp/message", self.message(method, params)).await
+        match self {
+            Self::Acp { peer, id } => {
+                rpc(
+                    peer,
+                    "mcp/message",
+                    json!({"connectionId":id,"method":method,"params":params}),
+                )
+                .await
+            }
+            Self::Stdio(child) => child.request(method, params).await,
+        }
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let message = UntypedMessage::new("mcp/message", self.message(method, params))
-            .map_err(|_| "Invalid MCP notification")?;
-        self.peer
-            .cx
-            .send_notification(message)
-            .map_err(|_| "MCP client unavailable")
+        match self {
+            Self::Acp { peer, id } => {
+                let message = UntypedMessage::new(
+                    "mcp/message",
+                    json!({"connectionId":id,"method":method,"params":params}),
+                )
+                .map_err(|_| "Invalid MCP notification")?;
+                peer.cx
+                    .send_notification(message)
+                    .map_err(|_| "MCP client unavailable")
+            }
+            Self::Stdio(child) => child.notify(method, params).await,
+        }
     }
 
     pub async fn close(&self) -> Result<()> {
-        timeout(
-            Duration::from_secs(2),
-            rpc(
-                &self.peer,
-                "mcp/disconnect",
-                json!({"connectionId":self.id}),
-            ),
-        )
-        .await
-        .map_err(|_| "MCP disconnect timed out")??;
+        match self {
+            Self::Acp { peer, id } => {
+                timeout(
+                    Duration::from_secs(2),
+                    rpc(peer, "mcp/disconnect", json!({"connectionId":id})),
+                )
+                .await
+                .map_err(|_| "MCP disconnect timed out")??;
+            }
+            Self::Stdio(child) => child.close().await,
+        }
         Ok(())
     }
 }

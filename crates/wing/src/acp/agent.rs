@@ -64,7 +64,11 @@ use list::SessionLists;
 /// 本步实现的 ACP 服务端（跑在 stdio 上，直到客户端关闭连接）。
 ///
 /// 返回 `Ok(())` = stdin EOF（客户端关连接，干净退出）；`Err` = 网关断开或内部错误。
-pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
+pub(super) async fn serve(
+    hub: Arc<SessionHub>,
+    args: AcpArgs,
+    policy: super::mcp::Policy,
+) -> Result<(), Error> {
     let defaults = Arc::new(args);
     let requests = Arc::clone(&hub);
     let notifications = Arc::clone(&hub);
@@ -87,7 +91,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         "Initialize the ACP connection first.",
                     ));
                 };
-                let request = match peer.decode(msg, defaults.trust_mcp_acp.is_some()) {
+                let request = match peer.decode(msg, &policy) {
                     Ok(request) => request,
                     Err(error) => return responder.respond_with_error(error),
                 };
@@ -172,8 +176,11 @@ fn negotiate(hub: &SessionHub, cx: ConnectionTo<Client>, params: Value) -> Resul
             )
             .capabilities(
                 v2::AgentCapabilities::new().session(
-                    v2::SessionCapabilities::new()
-                        .mcp(v2::McpCapabilities::new().acp(v2::McpAcpCapabilities::new())),
+                    v2::SessionCapabilities::new().mcp(
+                        v2::McpCapabilities::new()
+                            .stdio(v2::McpStdioCapabilities::new())
+                            .acp(v2::McpAcpCapabilities::new()),
+                    ),
                 ),
             ),
         )?
