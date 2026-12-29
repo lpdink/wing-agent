@@ -37,6 +37,8 @@ pub struct TurnState {
     pub usage: TurnUsage,
     /// Whether a `turn_result` arrived for this turn (set on TurnResult, taken on Done).
     pub last_result: bool,
+    /// Calls in an uncommitted snapshot whose transient results may predate subscription.
+    pub resumed_tools: std::collections::HashSet<String>,
     /// Last title string written to terminal — used to deduplicate OSC 0 writes.
     pub last_title: Option<String>,
 }
@@ -54,6 +56,7 @@ impl TurnState {
 
     /// Exit working state (turn done/interrupted/error).
     pub fn finish(&mut self) {
+        self.resumed_tools.clear();
         self.working = false;
         self.started_at = None;
     }

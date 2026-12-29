@@ -1762,6 +1762,238 @@ fn identical_local_and_remote_inputs_reconcile_by_request_id() {
 }
 
 #[test]
+fn remote_tool_images_render_on_the_same_card_live_and_on_replay() {
+    use crate::config::rendering::ThinkingMode;
+    use crate::config::{LayoutConfig, ThemePalette};
+    use crate::render::fit::CellPixels;
+    use crate::render::markdown::ImageOpts;
+    use crate::render::picture::PictureSource;
+    use crate::render::renderable::CellContext;
+    use serde_json::{Value, json};
+
+    let mut frames = include_str!("../../../tests/fixtures/wire_remote_media.jsonl")
+        .lines()
+        .skip(2);
+    let mut live: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let saved: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
+    live["session_id"] = json!("test-session");
+    let calls = json!({"role":"assistant", "content":"", "tool_calls":[
+        {"id":live["tool_call_id"],"name":live["tool_name"],"arguments":live["tool_args"]},
+        {"id":"other","name":"Capture","arguments":{}}
+    ]});
+    let mut app = test_app();
+    app.handle_event(user_input_snapshot(json!([calls]), json!([])));
+    app.handle_event(serde_json::from_value(live).unwrap());
+    let text = transcript_lines(&mut app);
+    assert!(text.iter().any(|line| line.contains("partial")), "{text:?}");
+    assert!(
+        text.iter().any(|line| line.contains("[Image #1 3×2")),
+        "{text:?}"
+    );
+    let images = ImageOpts::anchor(None, Vec::new(), CellPixels::new(10, 20));
+    let ctx = CellContext {
+        palette: &ThemePalette::default(),
+        thinking_mode: ThinkingMode::Visible,
+        thinking_expanded: None,
+        layout: &LayoutConfig::default(),
+        images: &images,
+    };
+    let check = |app: &App| {
+        let rendered = app.chat.cells[0].cell().render_lines(80, &ctx);
+        let anchors: Vec<_> = rendered.images().iter().flatten().collect();
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].line > 0);
+        assert_eq!(
+            anchors[0].source,
+            PictureSource::Media(saved["media"][0]["id"].as_str().unwrap().into())
+        );
+        assert!(!app.chat.cells[1].cell().render_lines(80, &ctx).has_images());
+    };
+    check(&app);
+    app.handle_event(user_input_snapshot(json!([calls, saved]), json!([])));
+    assert_eq!(transcript_lines(&mut app), text);
+    check(&app);
+}
+
+#[test]
+fn remote_image_failure_under_an_ask_alias_has_a_live_and_replayed_card() {
+    use serde_json::json;
+    let mut app = test_app();
+    let call =
+        json!({"tool_name":"AskUserQuestion","tool_call_id":"alias","tool_args":{"screen":2}});
+    app.handle_event(user_input_event("tool_call", call.clone()));
+    let picture = crate::protocol::predicted_ref(b"diagnostic", "image/png", 7, 3);
+    let mut result = call;
+    result["tool_result"] = json!("remote diagnosis");
+    result["tool_success"] = json!(false);
+    result["tool_media"] = json!([picture]);
+    app.handle_event(user_input_event("tool_call_result", result));
+    let lines = transcript_lines(&mut app);
+    assert!(
+        lines.iter().any(|l| l.contains("remote diagnosis")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("[Image #1 7×3")),
+        "{lines:?}"
+    );
+    app.handle_event(user_input_snapshot(json!([
+        {"role":"assistant","content":"","tool_calls":[{"id":"alias","name":"AskUserQuestion","arguments":{"screen":2}}]},
+        {"role":"tool","tool_call_id":"alias","content":"remote diagnosis","tool_success":false,"media":[picture]}
+    ]),json!([])));
+    assert_eq!(transcript_lines(&mut app), lines);
+    assert!(
+        matches!(app.chat.cells[0].cell(), ChatCell::ToolCall(b) if b.status == crate::ui::cells::tool_call::ToolStatus::Failed && b.media == [picture])
+    );
+}
+
+#[test]
+fn remote_images_survive_a_reused_call_id_and_results_without_start_events() {
+    use serde_json::json;
+    for stream in [true, false] {
+        let mut app = test_app();
+        let mut messages = vec![];
+        for round in 0..2 {
+            let args = json!({"screen":round});
+            let diagnosis = format!("partial {round}");
+            let picture =
+                crate::protocol::predicted_ref(&[round], "image/png", 7 + u32::from(round), 3);
+            app.handle_event(turn_started_event());
+            if stream {
+                app.handle_event(WingEvent::ToolCallStream {
+                    tool_call_id: "same".into(),
+                    tool_name: "Capture".into(),
+                    args_fragment: args.to_string(),
+                    is_final: false,
+                    meta: event_meta(),
+                });
+                let idx = app.chat.tool_call_index("same").unwrap();
+                assert!(
+                    matches!(app.chat.cells[idx].cell(),ChatCell::ToolCall(b) if b.media.is_empty() && b.result.is_none())
+                );
+                app.handle_event(WingEvent::ToolCall {
+                    tool_call_id: "same".into(),
+                    tool_name: "Capture".into(),
+                    tool_args: args.clone(),
+                    meta: event_meta(),
+                });
+            }
+            app.handle_event(WingEvent::ToolCallResult {
+                tool_call_id: "same".into(),
+                tool_name: "Capture".into(),
+                tool_args: args.clone(),
+                meta: event_meta(),
+                tool_result: diagnosis.clone(),
+                tool_success: false,
+                tool_media: vec![picture.clone()],
+                model: String::new(),
+            });
+            app.handle_event(WingEvent::Text {
+                content: "after".into(),
+                meta: event_meta(),
+            });
+            app.handle_event(WingEvent::Done { meta: event_meta() });
+            messages.extend([
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"same","name":"Capture","arguments":args}]}),
+                json!({"role":"tool","tool_call_id":"same","content":diagnosis,"tool_success":false,"media":[picture]}),
+                json!({"role":"assistant","content":"after"}),
+            ]);
+        }
+        let text = transcript_lines(&mut app);
+        let cards: Vec<_> = app
+            .chat
+            .cells
+            .iter()
+            .filter_map(|c| match c.cell() {
+                ChatCell::ToolCall(b) => Some((b.result.as_deref(), b.media[0].width)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards, [(Some("partial 0"), 7), (Some("partial 1"), 8)]);
+        app.handle_event(user_input_snapshot(json!(messages), json!([])));
+        assert_eq!(transcript_lines(&mut app), text);
+    }
+}
+
+#[test]
+fn read_result_keeps_image_labels_after_truncation_live_and_on_replay() {
+    use serde_json::json;
+    let mut app = test_app();
+    let pic = crate::protocol::predicted_ref(b"sample", "image/png", 80, 60);
+    let full = "long text ".repeat(1000);
+    let shortened = "head\n... [truncated, original length: 10000 chars]\ntail";
+    app.handle_event(WingEvent::ToolCallResult {
+        tool_name: "Read".into(),
+        tool_args: json!({"path":"chart.png"}),
+        tool_call_id: "read".into(),
+        tool_result: full,
+        tool_success: true,
+        model: String::new(),
+        tool_media: vec![pic.clone()],
+        meta: event_meta(),
+    });
+    assert!(
+        transcript_lines(&mut app)
+            .iter()
+            .any(|l| l.contains("[Image #1 80×60"))
+    );
+    app.handle_event(user_input_snapshot(json!([
+        {"role":"assistant","content":"","tool_calls":[{"id":"read","name":"Read","arguments":{"path":"chart.png"}}]},
+        {"role":"tool","tool_call_id":"read","content":shortened,"tool_success":true,"media":[pic]}
+    ]),json!([])));
+    assert!(
+        matches!(app.chat.cells[0].cell(),ChatCell::ToolCall(b) if b.result.as_deref()==Some(shortened) && b.media==[pic])
+    );
+    assert!(
+        transcript_lines(&mut app)
+            .iter()
+            .any(|l| l.contains("[Image #1 80×60"))
+    );
+}
+
+#[test]
+fn a_mid_batch_snapshot_warns_only_for_tool_results_still_missing_at_done() {
+    use serde_json::json;
+    for missing in [true, false] {
+        let mut app = test_app();
+        let calls = json!({"role":"assistant","content":"","tool_calls":[
+            {"id":"early","name":"Capture","arguments":{}}, {"id":"late","name":"Capture","arguments":{}}
+        ]});
+        app.handle_event(sync_event(vec![], Some(calls), vec![], vec![], None));
+        for id in ["early", "late"] {
+            if missing && id == "early" {
+                continue;
+            }
+            app.handle_event(WingEvent::ToolCallResult {
+                tool_name: "Capture".into(),
+                tool_call_id: id.into(),
+                tool_args: json!({}),
+                tool_result: "done".into(),
+                tool_success: true,
+                tool_media: vec![],
+                model: String::new(),
+                meta: event_meta(),
+            });
+        }
+        app.handle_event(WingEvent::Done { meta: event_meta() });
+        assert_eq!(
+            transcript_lines(&mut app)
+                .iter()
+                .any(|line| line.contains("/sync")),
+            missing
+        );
+        app.handle_event(WingEvent::Done { meta: event_meta() });
+        assert_eq!(
+            transcript_lines(&mut app)
+                .iter()
+                .filter(|line| line.contains("/sync"))
+                .count(),
+            usize::from(missing)
+        );
+    }
+}
+
+#[test]
 fn a_steer_commit_sits_between_tool_results_and_next_generation() {
     use serde_json::json;
 
@@ -2963,58 +3195,4 @@ fn drawn_frame(app: &mut App) -> String {
     draw(app, &mut term);
     let buf = term.backend().buffer().clone();
     frame_text(&buf)
-}
-
-#[test]
-fn remote_tool_images_render_on_the_same_card_live_and_on_replay() {
-    use crate::config::rendering::ThinkingMode;
-    use crate::config::{LayoutConfig, ThemePalette};
-    use crate::render::fit::CellPixels;
-    use crate::render::markdown::ImageOpts;
-    use crate::render::picture::PictureSource;
-    use crate::render::renderable::CellContext;
-    use serde_json::{Value, json};
-
-    let mut frames = include_str!("../../../tests/fixtures/wire_remote_media.jsonl")
-        .lines()
-        .skip(2);
-    let mut live: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
-    let saved: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
-    live["session_id"] = json!("test-session");
-    let calls = json!({"role":"assistant", "content":"", "tool_calls":[
-        {"id":live["tool_call_id"],"name":live["tool_name"],"arguments":live["tool_args"]},
-        {"id":"other","name":"Capture","arguments":{}}
-    ]});
-    let mut app = test_app();
-    app.handle_event(user_input_snapshot(json!([calls]), json!([])));
-    app.handle_event(serde_json::from_value(live).unwrap());
-    let text = transcript_lines(&mut app);
-    assert!(text.iter().any(|line| line.contains("partial")), "{text:?}");
-    assert!(
-        text.iter().any(|line| line.contains("[Image #1 3×2")),
-        "{text:?}"
-    );
-    let images = ImageOpts::anchor(None, Vec::new(), CellPixels::new(10, 20));
-    let ctx = CellContext {
-        palette: &ThemePalette::default(),
-        thinking_mode: ThinkingMode::Visible,
-        thinking_expanded: None,
-        layout: &LayoutConfig::default(),
-        images: &images,
-    };
-    let check = |app: &App| {
-        let rendered = app.chat.cells[0].cell().render_lines(80, &ctx);
-        let anchors: Vec<_> = rendered.images().iter().flatten().collect();
-        assert_eq!(anchors.len(), 1);
-        assert!(anchors[0].line > 0);
-        assert_eq!(
-            anchors[0].source,
-            PictureSource::Media(saved["media"][0]["id"].as_str().unwrap().into())
-        );
-        assert!(!app.chat.cells[1].cell().render_lines(80, &ctx).has_images());
-    };
-    check(&app);
-    app.handle_event(user_input_snapshot(json!([calls, saved]), json!([])));
-    assert_eq!(transcript_lines(&mut app), text);
-    check(&app);
 }
