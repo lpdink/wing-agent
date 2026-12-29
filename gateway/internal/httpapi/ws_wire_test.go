@@ -329,6 +329,7 @@ func TestWSWireFixtures(t *testing.T) {
 		"wire_events.jsonl":          frames,
 		"sync_session_chunked.jsonl": wsWireChunkSample(t),
 		"wire_numbers.jsonl":         wsWireNumbers(t),
+		"wire_remote_media.jsonl":    wsWireRemoteMedia(t),
 	}
 	// Go's test cache only tracks inputs under the module root. Keep both the
 	// directory scans and the file reads on the in-module testdata link.

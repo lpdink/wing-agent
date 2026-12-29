@@ -43,7 +43,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::client::GatewayClient;
 use crate::error::ApiClientError;
-use crate::models::{RemoteToolSpec, ToolParam, WsToolCallRequest, WsToolCallResult};
+use crate::models::{RemoteToolSpec, ToolImage, ToolParam, WsToolCallRequest, WsToolCallResult};
 
 /// WS sink 类型别名（避免重复书写长泛型）。
 type WsSink = futures_util::stream::SplitSink<
@@ -73,11 +73,27 @@ fn ws_url_with_client_id(ws_url: &str, client_id: &str) -> String {
 }
 
 /// 工具调用 handler 类型——可捕获环境的闭包（Arc 共享，Send+Sync）。
-pub type ToolHandler = Arc<
-    dyn Fn(HashMap<String, Value>) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
-        + Send
-        + Sync,
->;
+pub type ToolHandler<T = Result<String, String>> =
+    Arc<dyn Fn(HashMap<String, Value>) -> Pin<Box<dyn Future<Output = T> + Send>> + Send + Sync>;
+
+/// A host handler can return diagnostic images on either success or failure.
+#[derive(Debug, Default)]
+pub struct ToolOutput {
+    pub result: String,
+    pub is_error: bool,
+    pub media: Vec<ToolImage>,
+}
+
+impl ToolOutput {
+    fn into_frame(self, call_id: &str) -> WsToolCallResult {
+        let frame = if self.is_error {
+            WsToolCallResult::error(call_id, self.result)
+        } else {
+            WsToolCallResult::success(call_id, self.result)
+        };
+        frame.with_media(self.media)
+    }
+}
 
 /// 工具规格 builder。
 #[derive(Debug, Clone)]
@@ -176,13 +192,13 @@ pub struct ToolHostBuilder {
     client_id: String,
     ws_url: String,
     api_key: Option<String>,
-    tools: Vec<(ToolSpec, ToolHandler)>,
+    tools: Vec<(ToolSpec, ToolHandler<ToolOutput>)>,
 }
 
 impl ToolHostBuilder {
     /// 注册一个工具及其 handler。
     pub fn tool(
-        mut self,
+        self,
         spec: ToolSpec,
         handler: impl Fn(
             HashMap<String, Value>,
@@ -191,7 +207,30 @@ impl ToolHostBuilder {
         + Sync
         + 'static,
     ) -> Self {
-        self.tools.push((spec, Arc::new(handler)));
+        self.tool_output(spec, move |args| {
+            let task = handler(args);
+            async move {
+                let result = task.await;
+                ToolOutput {
+                    is_error: result.is_err(),
+                    result: result.unwrap_or_else(|err| err),
+                    media: Vec::new(),
+                }
+            }
+        })
+    }
+
+    /// Register an asynchronous text and image handler. The host owns the RPC call ID.
+    pub fn tool_output<F>(
+        mut self,
+        spec: ToolSpec,
+        handler: impl Fn(HashMap<String, Value>) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = ToolOutput> + Send + 'static,
+    {
+        self.tools
+            .push((spec, Arc::new(move |args| Box::pin(handler(args)))));
         self
     }
 
@@ -271,7 +310,7 @@ impl ToolHostBuilder {
         }
 
         // 4. Build handler map
-        let mut handlers: HashMap<String, ToolHandler> = HashMap::new();
+        let mut handlers: HashMap<String, ToolHandler<ToolOutput>> = HashMap::new();
         for (spec, handler) in &self.tools {
             handlers.insert(spec.name.clone(), handler.clone());
         }
@@ -296,7 +335,7 @@ pub struct ToolHost {
     client_id: String,
     ws_sink: Arc<Mutex<WsSink>>,
     ws_stream: WsStream,
-    handlers: HashMap<String, ToolHandler>,
+    handlers: HashMap<String, ToolHandler<ToolOutput>>,
 }
 
 impl ToolHost {
@@ -351,10 +390,7 @@ impl ToolHost {
                                 Value::Object(map) => map.into_iter().collect(),
                                 _ => HashMap::new(),
                             };
-                            match handler(args).await {
-                                Ok(output) => WsToolCallResult::success(&call_id, output),
-                                Err(e) => WsToolCallResult::error(&call_id, e),
-                            }
+                            handler(args).await.into_frame(&call_id)
                         } else {
                             WsToolCallResult::error(&call_id, format!("unknown tool: {tool_name}"))
                         };
@@ -465,6 +501,17 @@ mod tests {
         assert_eq!(wire["is_error"], true);
         assert_eq!(wire["media"][0]["data"], "AQI=");
         assert_eq!(wire["media"][0]["mime"], "image/png");
+    }
+
+    #[test]
+    fn ws_tool_call_result_caps_the_serialized_frame() {
+        let result = WsToolCallResult::success("call_4", "\n".repeat(8 * 1024 * 1024));
+        let text = result.to_ws_text().unwrap();
+        assert!(text.len() < 1024);
+        let wire: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(wire["call_id"], "call_4");
+        assert_eq!(wire["is_error"], true);
+        assert!(wire.get("media").is_none());
     }
 
     #[test]

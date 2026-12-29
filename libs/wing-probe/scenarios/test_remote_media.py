@@ -6,7 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 import pytest
@@ -23,7 +23,9 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(60)]
 
 
 @asynccontextmanager
-async def host(probe: Probe, owner: str = "camera") -> AsyncIterator[ClientConnection]:
+async def connected_host(
+    probe: Probe, owner: str = "camera"
+) -> AsyncGenerator[ClientConnection]:
     url = probe.env.gateway_url
     async with connect(f"{ws_url(url)}?client_id={owner}", proxy=None) as ws:
         assert json.loads(await ws.recv())["type"] == "connected"
@@ -67,7 +69,7 @@ async def test_remote_image_reply(probe: Probe, failed: bool) -> None:
     probe.register(
         MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
     )
-    async with host(probe) as ws:
+    async with connected_host(probe) as ws:
         session = await probe.session(model=MODEL, tools=["camera.Capture"])
         await session.send("capture")
         call_id = await receive_call(ws)
@@ -109,7 +111,7 @@ async def test_remote_failure_images_survive_restart(probe: Probe) -> None:
     probe.register(
         MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {}, id="snap")]), Turn.of(text="done")
     )
-    async with host(probe) as ws:
+    async with connected_host(probe) as ws:
         session = await probe.session(model=MODEL, tools=["camera.Capture"])
         await session.send("capture")
         await ws.send(
@@ -134,7 +136,7 @@ async def test_remote_failure_images_survive_restart(probe: Probe) -> None:
         ]
     await probe.env.kill_gateway()
     await probe.restart_gateway()
-    async with host(probe):
+    async with connected_host(probe):
         resumed = await probe.resume(session.session_id)
         replay = (await resumed.watch.expect("sync_session")).data["messages"]
         assert replay == (await resumed.get())["messages"]
@@ -155,7 +157,7 @@ async def test_remote_image_without_vision(probe: Probe) -> None:
     probe.register(
         MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
     )
-    async with host(probe) as ws:
+    async with connected_host(probe) as ws:
         session = await probe.session(model=MODEL, tools=["camera.Capture"])
         await session.send("capture")
         await ws.send(reply(await receive_call(ws), result="", media=[image(png())]))
@@ -180,7 +182,7 @@ async def test_remote_images_bound_to_invoking_session(probe: Probe) -> None:
         Turn.of(text="second"),
         Turn.of(text="first"),
     )
-    async with host(probe) as owner, host(probe, "other") as other:
+    async with connected_host(probe) as owner, connected_host(probe, "other") as other:
         first = await probe.session(model=MODEL, tools=["camera.Capture"])
         second = await probe.session(model=MODEL, tools=["camera.Capture"])
         await first.send("first")
@@ -221,7 +223,7 @@ async def test_interrupted_and_invalid_images_never_persist(probe: Probe) -> Non
         Turn.of(tool_calls=[ToolCall(TOOL, {})]),
         Turn.of(text="done"),
     )
-    async with host(probe) as ws:
+    async with connected_host(probe) as ws:
         session = await probe.session(model=MODEL, tools=["camera.Capture"])
         await session.send("cancel this")
         old = await receive_call(ws)
@@ -246,3 +248,29 @@ async def test_interrupted_and_invalid_images_never_persist(probe: Probe) -> Non
         assert "remote tool image 2" in bad.data["tool_result"]
         assert not list((probe.env.session_dir(session.session_id) / "media").glob("*"))
         assert valid["data"] not in session.history.path.read_text()
+
+
+@pytest.mark.probe_env(models=[VISION])
+async def test_sdk_image_output_and_history_readback(probe: Probe) -> None:
+    from _sdk_helpers import client_for, host_running
+    from wing_sdk import ToolHost, ToolImage, ToolOutput
+
+    host = ToolHost("camera", probe.env.gateway_url)
+    raw = png()
+
+    @host.tool(name=TOOL)
+    async def capture() -> ToolOutput:
+        return ToolOutput("partial", media=[ToolImage("image/png", raw)], is_error=True)
+
+    probe.register(
+        MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
+    )
+    async with host_running(host), client_for(probe) as http:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        assert (await session.chat("capture")).data["subtype"] == "success"
+        response = await http.get_session(session.session_id)
+        (tool,) = [msg for msg in response["messages"] if msg["role"] == "tool"]
+        assert tool["content"] == "partial" and not tool["tool_success"]
+        (ref,) = tool["media"]
+        assert ref["id"] == hashlib.sha256(raw).hexdigest()
+        assert await http.read_media(session.session_id, ref["id"]) == raw

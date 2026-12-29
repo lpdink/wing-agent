@@ -528,3 +528,20 @@ async def test_extract_description_stops_at_args_without_blank_line():
         return x
 
     assert _extract_description(fn) == "One liner."
+
+
+async def test_host_replaces_oversize_output_without_dropping_call(monkeypatch):
+    from wing_sdk import ToolImage, ToolOutput
+
+    monkeypatch.setattr(host_mod, "WS_MAX_SIZE", 250)
+    host = ToolHost("camera")
+    ws = _FakeWS("", [])
+
+    @host.tool(name="capture")
+    async def capture():
+        return ToolOutput("图" * 75, [ToolImage("image/png", b"bytes")])
+
+    await host._dispatch(ws, "rpc-id", "capture", {})
+    (reply,) = ws.sent
+    assert reply["call_id"] == "rpc-id" and reply["is_error"]
+    assert "media" not in reply and "WebSocket limit" in reply["result"]
