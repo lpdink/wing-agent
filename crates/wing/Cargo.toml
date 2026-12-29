@@ -47,7 +47,8 @@ dirs = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 url = { workspace = true }
-regex = { version = "1", default-features = false, features = ["std", "unicode-gencat"] }
+# The lossless JSON token check scans multi-MiB MCP pages, including long description strings.
+regex = { version = "1", default-features = false, features = ["std", "unicode-gencat", "perf-dfa"] }
 chrono = { workspace = true }
 wing-api-client = { path = "../wing-api-client" }
 wing-math = { path = "../wing-math" }
