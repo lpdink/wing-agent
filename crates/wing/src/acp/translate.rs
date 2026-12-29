@@ -21,7 +21,7 @@
 //! | `diff_content` | `ToolCallUpdate`（content 追加 `Diff`，锚定 tool_call_id） |
 //! | `session_state_changed{title}` | `SessionInfoUpdate` |
 //! | `context_stats` | `UsageUpdate`（窗口 <=0 跳过） |
-//! | `turn_result` / `interrupted` / `error` | 轮次终态（end_turn / cancelled / JSON-RPC error） |
+//! | `turn_result` / `interrupted` / `error` | 轮次终态（end_turn / max_turn_requests / cancelled / JSON-RPC error） |
 //! | 其余 | 零帧（debug 日志） |
 //!
 //! 子模块 [`replay`]：`session/load` 的历史回放投影（`sync_session` 快照 → update 序列）。它与实时
@@ -487,31 +487,43 @@ pub fn session_info_updates(
 // 轮次终态
 // ============================================================
 
+const TURN_FAILURE_REASON_MAX_CHARS: usize = 512;
+
 /// 一轮 prompt 的终态（由 `turn_result` / `interrupted` / `error` 触发）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnd {
-    /// `turn_result`（正常/失败收口都是它；`is_error=true` 只记日志）。
+    /// `turn_result` 报告成功且无错误标志。
     EndTurn,
+    /// `turn_result` 报告已达到模型调用轮数上限。
+    MaxTurnRequests,
     /// `interrupted`（`session/cancel` 的结果）→ `stopReason: "cancelled"`。
     Cancelled,
-    /// `error` → JSON-RPC error：JSON-RPC 请求必须有应答，所以这里收口（stdio 不在此列
-    /// ——它只把 `error` 渲染成一行错误，不终结轮次）。
+    /// 执行失败的 `turn_result` 或独立 `error` → JSON-RPC error。
     Failed(String),
 }
 
 /// 从交给轮次的事件取终态。答复被拒事件已由 SessionHub 在分流时处理。
 pub fn turn_end(event: &WingEvent) -> Option<TurnEnd> {
-    match event {
-        WingEvent::TurnResult { is_error, .. } => {
-            if *is_error {
-                tracing::warn!("acp: turn_result carries is_error=true; ending as end_turn");
-            }
-            Some(TurnEnd::EndTurn)
+    let end = match event {
+        WingEvent::TurnResult { subtype, .. } if subtype == "error_max_turns" => {
+            TurnEnd::MaxTurnRequests
         }
-        WingEvent::Interrupted { .. } => Some(TurnEnd::Cancelled),
-        WingEvent::Error { message, .. } => Some(TurnEnd::Failed(message.clone())),
-        _ => None,
-    }
+        WingEvent::TurnResult {
+            subtype, is_error, ..
+        } if subtype == "success" && !is_error => TurnEnd::EndTurn,
+        WingEvent::TurnResult { errors, .. } => {
+            let reason = errors
+                .iter()
+                .map(|error| error.trim())
+                .find(|reason| !reason.is_empty())
+                .unwrap_or("Wing turn failed without an error reason");
+            TurnEnd::Failed(truncate_chars(reason, TURN_FAILURE_REASON_MAX_CHARS))
+        }
+        WingEvent::Interrupted { .. } => TurnEnd::Cancelled,
+        WingEvent::Error { message, .. } => TurnEnd::Failed(message.clone()),
+        _ => return None,
+    };
+    Some(end)
 }
 
 // ============================================================
@@ -1321,11 +1333,7 @@ mod tests {
             "session_id": "s1",
             "request_id": "req-13",
         }));
-        assert_eq!(
-            turn_end(&failed_turn),
-            Some(TurnEnd::EndTurn),
-            "is_error 仍收 end_turn（只记日志）"
-        );
+        assert_eq!(turn_end(&failed_turn), Some(TurnEnd::Failed("boom".into())));
 
         let interrupted = event(json!({
             "type": "interrupted",
@@ -1350,6 +1358,63 @@ mod tests {
 
         // 非终态事件。
         assert_eq!(turn_end(&text_event("hi")), None);
+    }
+
+    #[test]
+    fn turn_end_requires_success_and_prioritizes_the_turn_limit() {
+        let mut frame = json!({
+            "type": "turn_result",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "session_id": "s1",
+            "request_id": "req-12",
+        });
+        assert_eq!(turn_end(&event(frame.clone())), Some(TurnEnd::EndTurn));
+
+        frame["subtype"] = json!("future_failure");
+        frame["errors"] = json!([" \t", "  first reason  ", "later reason"]);
+        assert_eq!(
+            turn_end(&event(frame.clone())),
+            Some(TurnEnd::Failed("first reason".into()))
+        );
+        frame["errors"] = json!([" ", "\n"]);
+        assert_eq!(
+            turn_end(&event(frame.clone())),
+            Some(TurnEnd::Failed(
+                "Wing turn failed without an error reason".into()
+            ))
+        );
+
+        frame["subtype"] = json!("error_max_turns");
+        for is_error in [false, true] {
+            frame["is_error"] = json!(is_error);
+            assert_eq!(
+                turn_end(&event(frame.clone())),
+                Some(TurnEnd::MaxTurnRequests)
+            );
+        }
+    }
+
+    #[test]
+    fn turn_end_bounds_the_failure_reason_in_characters() {
+        let result = |reason: &str| {
+            event(json!({
+                "type": "turn_result",
+                "is_error": true,
+                "errors": [reason],
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "session_id": "s1",
+                "request_id": "req-12",
+            }))
+        };
+        let full = "界".repeat(512);
+        assert_eq!(
+            turn_end(&result(&full)),
+            Some(TurnEnd::Failed(full.clone()))
+        );
+        assert_eq!(
+            turn_end(&result(&format!("{full}尾"))),
+            Some(TurnEnd::Failed(format!("{full}…")))
+        );
     }
 
     #[test]
