@@ -759,11 +759,18 @@ impl SessionHub {
             return Err(HubError::Disconnected);
         }
         let request = CreateSessionRequest {
-            template_name: params.template,
+            template_name: params.defaults.agent,
             workspace: Some(params.workspace.to_string_lossy().to_string()),
             // 模板或全局配置可能默认开启 YOLO。ACP 新会话始终逐次请求授权。
             agent: Some(AgentOverride {
-                model_id: params.model,
+                model_id: params.defaults.model,
+                effort: params.defaults.effort,
+                tools: params
+                    .defaults
+                    .tools
+                    .as_deref()
+                    .map(crate::cmd::args::parse_tool_list),
+                max_turns: params.defaults.max_turns,
                 yolo: Some(false),
                 ..Default::default()
             }),
@@ -1300,10 +1307,7 @@ async fn pump(
 pub struct NewSessionParams {
     /// 工作目录（会话 workspace；必须绝对路径且存在）。
     pub workspace: PathBuf,
-    /// 会话模板名（`--agent`）。
-    pub template: Option<String>,
-    /// 初始模型覆盖（`--model`；值 = 引用词 model_id）。
-    pub model: Option<String>,
+    pub defaults: super::AcpArgs,
 }
 
 // ============================================================
@@ -2360,8 +2364,7 @@ mod tests {
         let err = hub
             .new_session(NewSessionParams {
                 workspace: PathBuf::from("/tmp"),
-                template: None,
-                model: None,
+                defaults: Default::default(),
             })
             .await
             .err()

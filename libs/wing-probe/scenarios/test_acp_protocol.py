@@ -452,3 +452,109 @@ async def test_acp_error_and_turn_limit(probe: Probe, version: int) -> None:
             failed["error"]["code"] == -32603
             and "provider-rejected" in failed["error"]["data"]
         )
+
+
+@pytest.mark.probe_env(models=["first", "second"])
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_defaults_and_config(probe: Probe, version: int) -> None:
+    probe.register("second", Turn.of(text="selected"))
+    key = "configId" if version == 2 else "id"
+
+    def options(response: dict[str, Any]) -> dict[str, Any]:
+        return {o[key]: o for o in response["configOptions"]}
+
+    async with acp(
+        probe,
+        version,
+        "-m",
+        "first",
+        "--effort",
+        "medium",
+        "--tools",
+        "Read",
+        "--max-turns",
+        "2",
+    ) as client:
+        created = await client.request(2, "session/new", cwd=client.cwd, mcpServers=[])
+        sid = created["sessionId"]
+        initial = options(created)
+        assert initial["model"]["currentValue"] == "first"
+        assert initial["effort"]["category"] == "thought_level"
+        assert initial["effort"]["currentValue"] == "medium"
+        assert "high" in [v["value"] for v in initial["effort"]["options"]]
+        extra = {"type": "id"} if version == 2 else {}
+        for i, (config, value) in enumerate(
+            [("model", "second"), ("effort", "high")], 3
+        ):
+            changed = await client.request(
+                i,
+                "session/set_config_option",
+                sessionId=sid,
+                configId=config,
+                value=value,
+                **extra,
+            )
+            assert options(changed)[config]["currentValue"] == value
+        await client.send(
+            "session/set_config_option",
+            5,
+            sessionId=sid,
+            configId="effort",
+            value="not-a-level",
+            **extra,
+        )
+        assert (await client.reply(5))["error"]["code"] == -32602
+        await client.request(6, "session/close", sessionId=sid)
+        loaded = await client.request(
+            7, "session/resume", sessionId=sid, cwd=client.cwd, mcpServers=[]
+        )
+        assert options(loaded)["model"]["currentValue"] == "second"
+        assert options(loaded)["effort"]["currentValue"] == "high"
+        result = await client.request(
+            8,
+            "session/prompt",
+            sessionId=sid,
+            prompt=[{"type": "text", "text": "confirm"}],
+        )
+        end = await client.idle(sid) if version == 2 else result
+        assert end["stopReason"] == "end_turn"
+        assert probe.last_request("second").body["reasoning_effort"] == "high"
+        session = await probe.driver_required.attach(sid)
+        info = await session.info()
+        assert info["tools"] == ["Read"]
+        assert info["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--model", "first", "acp"),
+        ("--tools", "Read", "acp"),
+        ("--effort", "low", "acp"),
+        ("--yolo", "acp"),
+        ("acp", "--effort", "unknown"),
+        ("acp", "--permission-mode", "default"),
+        ("acp", "--max-turns", "0"),
+        ("acp", "--mcp-config", "private"),
+        ("acp", "--input-format", "stream-json"),
+    ],
+)
+async def test_acp_unsupported_flags(probe: Probe, args: tuple[str, ...]) -> None:
+    env = probe.env.env_vars()
+    env["WING_GATEWAY_CMD"] = str(probe.env.root / "no-autostart")
+    child = await asyncio.create_subprocess_exec(
+        str(Path(os.environ["WING_BIN"]).resolve(strict=True)),
+        *args,
+        cwd=probe.workspace,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(child.communicate(), 10)
+    assert child.returncode != 0 and not stdout and b"error" in stderr, (
+        args,
+        child.returncode,
+        stdout,
+        stderr,
+    )

@@ -91,6 +91,15 @@ impl RawAgent {
                 bytes += len;
                 if frame["id"] == id {
                     assert!(frame.get("result").is_some(), "{method} failed: {frame}");
+                    // Keep the original #545 byte budget for every byte except the new effort option.
+                    if method == "session/load" {
+                        let options = frame["result"]["configOptions"].as_array().unwrap();
+                        assert_eq!(options.len(), 2);
+                        assert_eq!(options[1]["id"], "effort");
+                        assert_eq!(options[1]["category"], "thought_level");
+                        assert_eq!(options[1]["options"].as_array().unwrap().len(), 6);
+                        bytes -= serde_json::to_vec(&options[1]).unwrap().len() + 1;
+                    }
                     return (updates, bytes);
                 }
                 updates.push(session_update(&frame).clone());
@@ -211,7 +220,7 @@ fn assert_diff(update: &Value, windows: usize) {
 #[allow(clippy::print_stdout)]
 async fn load_history_sends_one_complete_diff_per_run() {
     let mut results = Vec::new();
-    // Byte ceilings include LF and the load response. The large cases keep the approved savings thresholds.
+    // Byte ceilings include LF and the original load response, independent of new config options.
     for (windows, max_bytes) in [
         (0, 1259),
         (1, 2568),
@@ -231,7 +240,7 @@ async fn load_history_sends_one_complete_diff_per_run() {
             .map(|diff| diff["content"].as_array().unwrap().len() - 1)
             .sum();
         println!(
-            "windows={windows} diff_frames={} diff_items={items} load_bytes={bytes}",
+            "windows={windows} diff_frames={} diff_items={items} load_bytes_excluding_effort={bytes}",
             diffs.len()
         );
         if let Some(last) = diffs.last() {

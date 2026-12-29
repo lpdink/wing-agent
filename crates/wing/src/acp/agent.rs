@@ -65,11 +65,7 @@ use list::SessionLists;
 ///
 /// 返回 `Ok(())` = stdin EOF（客户端关连接，干净退出）；`Err` = 网关断开或内部错误。
 pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
-    let defaults = Arc::new(SessionDefaults {
-        template: args.agent,
-        model: args.model,
-    });
-
+    let defaults = Arc::new(args);
     let requests = Arc::clone(&hub);
     let notifications = Arc::clone(&hub);
     let lists = Arc::new(SessionLists::default());
@@ -141,12 +137,6 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
         .await
 }
 
-/// `session/new` 的进程级默认值。
-struct SessionDefaults {
-    template: Option<String>,
-    model: Option<String>,
-}
-
 // ============================================================
 // initialize
 // ============================================================
@@ -180,7 +170,7 @@ fn negotiate(hub: &SessionHub, cx: ConnectionTo<Client>, params: Value) -> Resul
 async fn handle(
     hub: &Arc<SessionHub>,
     peer: &Peer,
-    defaults: &SessionDefaults,
+    defaults: &AcpArgs,
     lists: &SessionLists,
     request: Request,
     responder: Responder<Value>,
@@ -347,15 +337,14 @@ fn agent_capabilities() -> AgentCapabilities {
 /// 命令列表由调用方在应答之后补发（见 handler）。
 async fn create_session(
     hub: &Arc<SessionHub>,
-    defaults: &SessionDefaults,
+    defaults: &AcpArgs,
     cwd: PathBuf,
 ) -> Result<(Attached, NewSessionResponse), Error> {
     let cwd = validate_cwd(&cwd)?;
     let attached = hub
         .new_session(NewSessionParams {
             workspace: cwd,
-            template: defaults.template.clone(),
-            model: defaults.model.clone(),
+            defaults: defaults.clone(),
         })
         .await
         .map_err(hub_error)?;

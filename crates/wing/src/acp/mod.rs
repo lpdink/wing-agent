@@ -51,12 +51,23 @@ use crate::gateway::GatewayClient;
 use self::session::SessionHub;
 
 /// `wing acp` 的启动参数（进程级默认值，作用于之后创建的每个 ACP 会话）。
-#[derive(Debug, Clone, Default)]
+#[derive(clap::Args, Debug, Clone, Default)]
 pub struct AcpArgs {
-    /// 会话模板名（`config.yaml` 的 `agents:` 条目）；None = 网关默认模板。
+    /// Agent template for new sessions (default: gateway default template).
+    #[arg(long)]
     pub agent: Option<String>,
-    /// 初始模型覆盖；None = 模板模型（客户端仍可经 `/model` config option 改）。
+    /// Initial model ID for new sessions.
+    #[arg(short, long)]
     pub model: Option<String>,
+    /// Initial reasoning effort for OpenAI-compatible providers.
+    #[arg(long, value_parser = model::EFFORTS)]
+    pub effort: Option<String>,
+    /// Comma-separated tool names for new sessions. Empty disables tools.
+    #[arg(long)]
+    pub tools: Option<String>,
+    /// Limit model calls per user turn in new sessions.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_turns: Option<u32>,
 }
 
 /// `wing acp` 入口：连接网关、建立 hub，然后把 stdio 交给 ACP 服务循环。
