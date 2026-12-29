@@ -253,14 +253,17 @@ pub(super) async fn allow_mcp(
     tool: &str,
     args: &serde_json::Value,
 ) -> bool {
+    let input = serde_json::json!({"server":server,"tool":tool,"arguments":args});
+    // T3 treats the first backtick pair in an execute title as the entire command.
+    let description = input.to_string().replace('`', r"\u0060");
     let call = ToolCallUpdate::new(
         // The WebSocket RPC ID is private to the gateway connection.
         ToolCallId::new(crate::protocol::generate_request_id()),
         ToolCallUpdateFields::new()
             .name(tool.to_owned())
-            .title(format!("Run MCP tool {server} / {tool}?\n{args}"))
+            .title(format!("Run MCP tool?\n{description}"))
             .kind(ToolKind::Execute)
-            .raw_input(serde_json::json!({"server":server,"tool":tool,"arguments":args})),
+            .raw_input(input),
     );
     let request = RequestPermissionRequest::new(
         SessionId::new(sid),

@@ -452,6 +452,8 @@ for line in sys.stdin:
         args=request["params"]["arguments"]
         with open(sys.argv[1]+".calls","a") as log:
             log.write(request["id"]+"\n")
+        if "n" in args:
+            assert args["n"] == 9007199254740993
         if args.get("notify"):
             open(sys.argv[1]+".refresh","w").close()
             send(method="notifications/tools/list_changed",params={})
@@ -872,7 +874,12 @@ async def test_acp_mcp_lossy_arguments_are_call_errors(
         Turn.of(
             tool_calls=[
                 ToolCall(
-                    name, {"before": None, "bounds": [9007199254740993]}, id="exact"
+                    name,
+                    {
+                        "before": None,
+                        "bounds": [9007199254740991, -9007199254740991, 0.375],
+                    },
+                    id="exact",
                 )
             ]
         ),
@@ -893,10 +900,14 @@ async def test_acp_mcp_lossy_arguments_are_call_errors(
         card = await prompt_card(client, sid, 2, "session/request_permission")
         assert card["params"]["subject"]["toolCall"]["rawInput"]["arguments"][
             "bounds"
-        ] == [9007199254740993]
+        ] == [9007199254740991, -9007199254740991, 0.375]
         await decide(client, card, "allow_once")
         call = await rpc(client, "precision", "tools/call")
-        assert call["params"]["params"]["arguments"]["bounds"] == [9007199254740993]
+        assert call["params"]["params"]["arguments"]["bounds"] == [
+            9007199254740991,
+            -9007199254740991,
+            0.375,
+        ]
         await answer_card(
             client, call, result={"content": [{"type": "text", "text": "ok"}]}
         )
@@ -1257,3 +1268,64 @@ async def test_acp_mcp_refresh_gateway_loss(probe: Probe, version: int) -> None:
             and "Gateway connection lost" in response["error"]["message"]
         )
     await probe.restart_gateway()
+
+
+@pytest.mark.parametrize(
+    "number", [9007199254740992, -9007199254740992, 9007199254740993, 1e20, -0.0]
+)
+async def test_acp_t3_numbers_rejected_before_approval(
+    probe: Probe, number: float
+) -> None:
+    await _configure(probe)
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    alias("t3-code", NAME), {"nested": [{"v": number}]}, id="unsafe"
+                )
+            ]
+        ),
+        Turn.of(text="not executed"),
+    )
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "numbers")
+        await client.request(3, "session/prompt", sessionId=sid, prompt=PROMPT)
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        result = next(
+            c
+            for c in client.events(sid, "tool_call_update")
+            if c.get("status") == "failed"
+        )
+        assert "JavaScript" in str(result)
+
+
+async def test_acp_mcp_permission_preserves_backticks(probe: Probe) -> None:
+    await _configure(probe)
+    args = {
+        "action": "echo",
+        "nested": [{"`key`": r"Please read `README.md` and \u0060"}],
+    }
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall(alias("t3-code", NAME), args, id="quotes")]),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "quotes")
+        card = await prompt_card(client, sid, 2, "session/request_permission")
+        call = card["params"]["subject"]["toolCall"]
+        title = call["title"]
+        assert "`" not in title and title == card["params"]["title"]
+        assert (
+            json.loads(title.split("\n", 1)[1])
+            == call["rawInput"]
+            == {"server": "t3-code", "tool": NAME, "arguments": args}
+        )
+        await decide(client, card, "allow_once")
+        tool = await rpc(client, "quotes", "tools/call")
+        assert tool["params"]["params"] == {"name": NAME, "arguments": args}
+        await answer_card(
+            client, tool, result={"content": [{"type": "text", "text": "ok"}]}
+        )
+        assert (await client.idle(sid))["stopReason"] == "end_turn"

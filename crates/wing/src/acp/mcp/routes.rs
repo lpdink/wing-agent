@@ -1,4 +1,4 @@
-use super::{Peer, Result, Snapshot, result};
+use super::{Peer, Result, Snapshot, result, transport::Endpoint};
 use crate::acp::ask;
 use crate::gateway::RequestSender;
 use serde_json::{Value, json};
@@ -30,6 +30,19 @@ impl Drop for Lease {
         let mut state = self.bridge.0.lock().unwrap();
         state.prompts.remove(&self.origin);
         state.calls.retain(|_, (origin, _)| origin != &self.origin);
+    }
+}
+
+// T3 parses JSON into JavaScript Numbers, then stringifies the object for the MCP
+// endpoint. Even an exactly representable unsafe integer can change on this hop.
+fn js_numbers(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|x| {
+            x.abs() <= 9_007_199_254_740_991.0 && !(x == 0.0 && x.is_sign_negative())
+        }),
+        Value::Array(items) => items.iter().all(js_numbers),
+        Value::Object(fields) => fields.values().all(js_numbers),
+        _ => true,
     }
 }
 
@@ -105,29 +118,28 @@ impl Bridge {
         let peer = peer.clone();
         tokio::spawn(async move {
             let id = call.call_id;
-            let allowed = call.arguments.is_object()
-                && tokio::select! {
-                    biased;
-                    _ = &mut cancelled => return,
-                    allowed = ask::allow_mcp(
-                        &peer, &sid, &tool.server, &tool.name, &call.arguments,
-                    ) => allowed,
-                };
-            let outcome = if allowed {
-                let params = json!({"name": tool.name, "arguments": call.arguments});
-                tokio::select! {
-                    biased;
-                    _ = &mut cancelled => return,
-                    value = tool.endpoint.request("tools/call", params) => {
-                        value.and_then(|v|result(&id, v))
-                    }
+            let execute = async {
+                if !call.arguments.is_object() {
+                    return Err(
+                        "MCP call not executed. Arguments must be a lossless JSON object. Check numeric precision and reserved keys.",
+                    );
                 }
-            } else if !call.arguments.is_object() {
-                Err(
-                    "MCP call not executed. Arguments must be a lossless JSON object. Check numeric precision and reserved keys.",
-                )
-            } else {
-                Err("MCP tool permission denied")
+                if matches!(tool.endpoint, Endpoint::Acp { .. }) && !js_numbers(&call.arguments) {
+                    return Err(
+                        "MCP call not executed. Use JavaScript safe integers and avoid negative zero for T3.",
+                    );
+                }
+                if !ask::allow_mcp(&peer, &sid, &tool.server, &tool.name, &call.arguments).await {
+                    return Err("MCP tool permission denied");
+                }
+                let params = json!({"name": tool.name, "arguments": call.arguments});
+                let value = tool.endpoint.request("tools/call", params).await?;
+                result(&id, value)
+            };
+            let outcome = tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                reply = execute => reply,
             };
             let reply = outcome.unwrap_or_else(|e| WsToolCallResult::error(&id, e.into()));
             if sender.send_tool_result(reply).await.is_err() {
