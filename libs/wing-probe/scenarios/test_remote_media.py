@@ -63,6 +63,25 @@ def reply(call_id: str, **fields: object) -> str:
 
 
 @pytest.mark.probe_env(models=[VISION])
+async def test_remote_missing_call_id_is_correctable(probe: Probe) -> None:
+    probe.register(
+        MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
+    )
+    async with connected_host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        call_id = await receive_call(ws)
+        await ws.send(json.dumps({"type": "tool_call_result", "result": "wrong"}))
+        rejected = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        assert rejected["type"] == "error" and "call_id required" in rejected["message"]
+        await ws.send(reply(call_id, result="corrected", media=[image(png())]))
+        await session.watch.expect("turn_result")
+        (event,) = session.watch.events("tool_call_result")
+        assert event.data["tool_success"] and event.data["tool_result"] == "corrected"
+        assert len(event.data["tool_media"]) == 1
+
+
+@pytest.mark.probe_env(models=[VISION])
 @pytest.mark.parametrize("failed", [False, True])
 async def test_remote_image_reply(probe: Probe, failed: bool) -> None:
     raw = png()

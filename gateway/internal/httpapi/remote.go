@@ -222,10 +222,23 @@ func paramType(kind string) bool {
 	}
 }
 
+// The type is optional when call_id is present. Explicit results without an
+// ID still need a result-specific rejection, even on a general client socket.
+func isToolResult(fields map[string]json.RawMessage) bool {
+	if fields["call_id"] != nil {
+		return true
+	}
+	var kind string
+	raw := fields["type"]
+	return raw != nil && json.Unmarshal(raw, &kind) == nil && kind == "tool_call_result"
+}
+
 func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json.RawMessage) {
-	if fields["result"] == nil {
-		s.rejectMalformedFrame(c, errors.New("invalid tool call result: result required"))
-		return
+	for _, field := range []string{"call_id", "result"} {
+		if fields[field] == nil {
+			s.rejectMalformedFrame(c, errors.New("invalid tool call result: "+field+" required"))
+			return
+		}
 	}
 	for _, field := range []string{"type", "call_id", "result", "is_error", "media"} {
 		if bytes.Equal(fields[field], []byte("null")) {

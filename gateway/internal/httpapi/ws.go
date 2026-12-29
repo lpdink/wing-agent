@@ -477,7 +477,7 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 			s.rejectMalformedFrame(c, err)
 			continue
 		}
-		if _, isResult := fields["call_id"]; isResult {
+		if isToolResult(fields) {
 			s.receiveToolResult(c, data, fields)
 			continue
 		}

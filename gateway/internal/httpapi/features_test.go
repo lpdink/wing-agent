@@ -233,7 +233,16 @@ func TestToolRuntimeTransport(t *testing.T) {
 	if request.Type != "tool_call_request" || request.CallID != "call" || string(request.Arguments) != `{"message":"hello"}` {
 		t.Fatalf("incorrect call frame: %+v", request)
 	}
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"tool_call_result","result":"ok"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var missingID ErrorFrame
+	readWS(t, ws, &missingID)
+	if missingID.Type != "error" || !strings.Contains(missingID.Message, "call_id required") || len(p.resolved) != 0 {
+		t.Fatalf("missing call_id: %+v, resolved=%d", missingID, len(p.resolved))
+	}
 	for _, malformed := range []string{
+		`{"call_id":null,"result":"ok"}`,
 		`{"call_id":"call","result":42}`,
 		`{"call_id":"call","content":[]}`,
 		`{"call_id":"call","result":"ok","media":null}`,
