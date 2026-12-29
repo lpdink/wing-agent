@@ -14,11 +14,9 @@ use serde::Deserialize as _;
 
 use crate::protocol::SessionMessage;
 use crate::protocol::WingEvent;
-use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
 use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::thinking::ThinkingBlock;
-use crate::ui::cells::todo_msg::TodoMessage;
 use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::chat_view::media;
 use crate::ui::chat_view::{ChatCell, ChatView};
@@ -302,18 +300,7 @@ pub fn replay_messages(
                     )));
                     continue;
                 };
-
-                let success = tool_success.unwrap_or(true);
-                chat.set_tool_result_by_index(idx, content, success);
-
-                if success
-                    && let ChatCell::ToolCall(block) = chat.cells[idx].cell()
-                    && block.tool_name == TOOL_TODO
-                    && let Some(todo) = TodoMessage::from_tool_args(&block.tool_args)
-                    && let Ok(at) = chat.insert_after_tool_call(&tool_call_id, ChatCell::Todo(todo))
-                {
-                    anchors.shift(at);
-                }
+                chat.set_tool_result_by_index(idx, content, tool_success.unwrap_or(true));
             }
             _ => {
                 tracing::debug!("Unknown role in replay: {role}");
@@ -692,7 +679,6 @@ mod tests {
             .iter()
             .filter_map(|cell| match cell.cell() {
                 ChatCell::ToolCall(block) => Some(block),
-                ChatCell::Todo(_) => panic!("failed TodoWrite created a todo list"),
                 _ => None,
             })
             .collect();
@@ -702,144 +688,43 @@ mod tests {
             assert_eq!(block.status, status, "{id}");
             assert_eq!(block.result.as_deref(), Some("fixture tool output"), "{id}");
             if status == ToolStatus::Failed {
-                assert_eq!(block.tool_name, TOOL_TODO);
-                assert!(TodoMessage::from_tool_args(&block.tool_args).is_some());
-            }
-        }
-    }
-
-    #[test]
-    fn test_replay_todo_write_renders_tool_call_and_todo_message() {
-        let mut chat = ChatView::new();
-        let messages = vec![
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": "tc_todo",
-                    "name": "TodoWrite",
-                    "arguments": {
-                        "todos": [
-                            {"content": "task 1", "status": "completed"},
-                            {"content": "task 2", "status": "in_progress"}
-                        ]
-                    }
-                }]
-            }),
-            json!({
-                "role": "tool",
-                "tool_call_id": "tc_todo",
-                "content": "Todo updated."
-            }),
-        ];
-        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
-        assert_eq!(chat.len(), 2);
-        // First: ToolCallBlock (shows tool name + status).
-        assert!(
-            matches!(chat.cells[0].cell(), ChatCell::ToolCall(_)),
-            "Expected ToolCallBlock"
-        );
-        // Second: TodoMessage (shows the list).
-        assert!(
-            matches!(chat.cells[1].cell(), ChatCell::Todo(_)),
-            "Expected TodoMessage"
-        );
-    }
-
-    #[test]
-    fn test_replay_todo_anchored_under_out_of_order_results() {
-        // Concurrent execution: results are persisted in completion order
-        // (Bash finished first), but the Todo cell must still land directly
-        // after its own TodoWrite ToolCall cell.
-        let mut chat = ChatView::new();
-        let messages = vec![
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "tc_todo",
-                        "name": "TodoWrite",
-                        "arguments": {
-                            "todos": [{"content": "task", "status": "pending"}]
-                        }
-                    },
-                    {
-                        "id": "tc_bash",
-                        "name": "Bash",
-                        "arguments": {"command": "ls"}
-                    }
-                ]
-            }),
-            // Bash result arrives first (faster completion).
-            json!({
-                "role": "tool",
-                "tool_call_id": "tc_bash",
-                "content": "file.txt"
-            }),
-            json!({
-                "role": "tool",
-                "tool_call_id": "tc_todo",
-                "content": "Todo updated."
-            }),
-        ];
-        replay_messages(&mut chat, &messages, &mut AskAnchors::default());
-        assert_eq!(chat.len(), 3);
-        // Order: ToolCall(TodoWrite), Todo, ToolCall(Bash).
-        match chat.cells[0].cell() {
-            ChatCell::ToolCall(block) => assert_eq!(block.tool_name, "TodoWrite"),
-            other => panic!("Expected TodoWrite ToolCall, got {other:?}"),
-        }
-        assert!(
-            matches!(chat.cells[1].cell(), ChatCell::Todo(_)),
-            "Todo cell must be anchored directly after its ToolCall"
-        );
-        match chat.cells[2].cell() {
-            ChatCell::ToolCall(block) => {
                 assert_eq!(block.tool_name, "Bash");
-                assert!(block.result.is_some(), "Bash result must still be set");
+                assert_eq!(block.tool_args, json!({"command": "false", "timeout": 5}));
             }
-            other => panic!("Expected Bash ToolCall, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_replay_multiple_todos_out_of_order() {
-        // Two TodoWrites + one Bash, results persisted in reverse completion
-        // order — each todo list must land under its own ToolCall cell.
+    fn replay_unknown_tool_keeps_arguments_and_out_of_order_results_on_each_card() {
         let mut chat = ChatView::new();
-        let todo_args = |task: &str| json!({"todos": [{"content": task, "status": "pending"}]});
-        let messages = vec![
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {"id": "tc_todo1", "name": "TodoWrite", "arguments": todo_args("first")},
-                    {"id": "tc_bash", "name": "Bash", "arguments": {"command": "ls"}},
-                    {"id": "tc_todo2", "name": "TodoWrite", "arguments": todo_args("second")}
-                ]
-            }),
-            json!({"role": "tool", "tool_call_id": "tc_todo2", "content": "ok"}),
-            json!({"role": "tool", "tool_call_id": "tc_bash", "content": "ok"}),
-            json!({"role": "tool", "tool_call_id": "tc_todo1", "content": "ok"}),
+        let messages = [
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "name": "Lookup", "arguments": {"keys": [1, 2]}},
+                {"id": "b", "name": "Lookup", "arguments": {"keys": [3]}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "b", "content": "missing", "tool_success": false}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "found", "tool_success": true}),
         ];
         replay_messages(&mut chat, &messages, &mut AskAnchors::default());
 
-        // Order: TC(todo1), Todo1, TC(bash), TC(todo2), Todo2.
-        assert_eq!(chat.len(), 5);
-        let names: Vec<String> = chat
+        assert_eq!(chat.len(), 2);
+        for (cell, (id, args, output)) in chat
             .cells
             .iter()
-            .map(|c| match c.cell() {
-                ChatCell::ToolCall(b) => format!("TC({})", b.tool_name),
-                ChatCell::Todo(_) => "Todo".to_string(),
-                _ => "?".to_string(),
-            })
-            .collect();
-        assert_eq!(
-            names,
-            vec!["TC(TodoWrite)", "Todo", "TC(Bash)", "TC(TodoWrite)", "Todo"]
-        );
+            .zip([("a", "keys=[1,2]", "found"), ("b", "keys=[3]", "missing")])
+        {
+            let ChatCell::ToolCall(block) = cell.cell() else {
+                panic!("expected a tool card for {id}");
+            };
+            assert_eq!(block.tool_call_id, id);
+            let lines = block.to_lines(&crate::config::ThemePalette::default(), 10);
+            let header = lines[0].to_string();
+            assert!(
+                header.contains("Lookup") && header.contains(args),
+                "{header}"
+            );
+            assert!(lines[1].to_string().contains(output), "{lines:?}");
+        }
     }
 
     // ── replay_events：事件重放（diff 锚定）─────────────

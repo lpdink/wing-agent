@@ -5,5 +5,4 @@ pub mod diff_view;
 pub mod model_picker;
 pub mod notice;
 pub mod thinking;
-pub mod todo_msg;
 pub mod tool_call;

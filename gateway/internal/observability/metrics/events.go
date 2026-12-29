@@ -86,7 +86,7 @@ func (r *Registry) RecordTurn(subtype string, rounds int, duration *time.Duratio
 
 func (r *Registry) RecordTool(name string, success bool, duration *time.Duration) {
 	switch name {
-	case "Bash", "Read", "Write", "Edit", "Glob", "Grep", "ReadImage", "AskUserQuestion", "TodoWrite", "MemoryWrite", "MemoryQuery":
+	case "Bash", "Read", "Write", "Edit", "Glob", "Grep", "ReadImage", "AskUserQuestion", "MemoryWrite", "MemoryQuery":
 	default:
 		name = "other"
 	}

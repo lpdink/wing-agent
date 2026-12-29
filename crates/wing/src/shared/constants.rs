@@ -29,4 +29,3 @@ pub const TOOL_EDIT: &str = "Edit";
 pub const TOOL_GLOB: &str = "Glob";
 pub const TOOL_GREP: &str = "Grep";
 pub const TOOL_ASK: &str = "AskUserQuestion";
-pub const TOOL_TODO: &str = "TodoWrite";

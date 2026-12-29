@@ -161,7 +161,6 @@ fn cell_kinds(app: &App) -> Vec<&'static str> {
             ChatCell::ToolCall(_) => "tool_call",
             ChatCell::Diff(_) => "diff",
             ChatCell::Ask(_) => "ask",
-            ChatCell::Todo(_) => "todo",
             ChatCell::Separator => "separator",
             ChatCell::WarningMessage(_) => "warning",
             _ => "other",

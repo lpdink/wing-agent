@@ -55,8 +55,6 @@ use wing::shared::panels::ask::AskPanel;
 use wing::ui::cells::ask_msg::AskMessage;
 use wing::ui::cells::diff_view::DiffView;
 use wing::ui::cells::thinking::ThinkingBlock;
-use wing::ui::cells::todo_msg::TodoItem;
-use wing::ui::cells::todo_msg::TodoMessage;
 use wing::ui::cells::tool_call::ToolCallBlock;
 use wing::ui::chat_view::ChatCell;
 use wing::ui::html;
@@ -264,10 +262,6 @@ fn build(config: &AppConfig, palette: &ThemePalette, width: u16) -> Vec<Line<'st
     section(&mut lines, "tool calls", width, palette);
     tools(&mut lines, &ctx, width);
 
-    // ── todo / diff / ask ───────────────────────────────────────
-    section(&mut lines, "todo", width, palette);
-    lines.extend(ChatCell::Todo(sample_todo()).to_lines(width, &ctx));
-
     section(&mut lines, "diff", width, palette);
     lines.extend(ChatCell::Diff(sample_diff()).to_lines(width, &ctx));
 
@@ -431,26 +425,6 @@ fn tools(lines: &mut Vec<Line<'static>>, ctx: &CellContext<'_>, width: u16) {
     );
     edit.flush_pending_args(ctx.palette.syntax);
     lines.extend(ChatCell::ToolCall(edit).to_lines(width, ctx));
-}
-
-fn sample_todo() -> TodoMessage {
-    TodoMessage::new(vec![
-        TodoItem {
-            content: "收敛灰阶 ramp".into(),
-            status: "completed".into(),
-            active_form: None,
-        },
-        TodoItem {
-            content: "tool 行三级层级".into(),
-            status: "in_progress".into(),
-            active_form: Some("拆 tool 行层级".into()),
-        },
-        TodoItem {
-            content: "gallery 自检".into(),
-            status: "pending".into(),
-            active_form: None,
-        },
-    ])
 }
 
 fn sample_diff() -> DiffView {

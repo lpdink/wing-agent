@@ -19,10 +19,6 @@
 
 > **⚠️ Experimental** — Expect breaking changes until v1.0.
 
-<p align="center">
-  <img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/demo.gif" alt="wing's TUI running a task: thinking streams in, an Edit fills in a colored diff, the test suite goes from red to green, and the todo list checks itself off" width="920">
-</p>
-
 Wing pairs a Rust terminal client (`wing`) with a native Go service (`wing-gateway`).
 Both run without a Python interpreter. [Install Wing](#quick-start) or
 [upgrade from 0.10.0](docs/upgrade.md).
@@ -110,7 +106,7 @@ agents:
   - name: default
     model: main
     default: true
-    tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep, AskUserQuestion, TodoWrite]
+    tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep, AskUserQuestion]
 ```
 
 ## Configuration
@@ -221,7 +217,6 @@ Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
 | `Grep` | Search file contents with regex |
 | `ReadImage` | Feed an image (screenshot, diagram, chart) to a vision model |
 | `AskUserQuestion` | Ask the user a question |
-| `TodoWrite` | Track task progress |
 
 Memory tools are opt-in in an agent's `tools` list. `MemoryQuery` lists summaries,
 searches with `text`, or opens a detail with `id` alone. `MemoryWrite` creates,
@@ -246,9 +241,9 @@ protocol (kitty / iTerm2) or clickable where it doesn't. The same goes the other
 `ReadImage` hands a screenshot or chart to a vision model without ever putting image bytes
 in the transcript.
 
-Tool calls render where they happen: an `Edit` grows a syntax-highlighted diff against the
-real file, a `Bash` run shows its real output, and `TodoWrite` keeps the plan visible while
-the work moves forward — all three are in the demo at the top of this page.
+An `Edit` shows a syntax-highlighted diff against the real file. A `Bash` call
+shows the command and its output. The [local demo](scripts/demo/serve.py) uses
+both to fix a failing test suite and verify the change.
 
 ## Magic Commands
 

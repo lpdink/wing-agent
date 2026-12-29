@@ -616,7 +616,6 @@ fn tool_title(tool_name: &str, args: &serde_json::Value) -> String {
                 }
             }
         }
-        "todowrite" => "Update todos".to_string(),
         "askuserquestion" => "Ask user".to_string(),
         _ => tool_name.to_string(),
     }
@@ -900,9 +899,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_and_ask_titles() {
-        assert_eq!(tool_kind("TodoWrite"), ToolKind::Other);
-        assert_eq!(tool_title("TodoWrite", &json!({})), "Update todos");
+    fn ask_title_and_kind() {
         assert_eq!(tool_kind("AskUserQuestion"), ToolKind::Other);
         assert_eq!(tool_title("AskUserQuestion", &json!({})), "Ask user");
     }

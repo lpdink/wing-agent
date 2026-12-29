@@ -1,20 +1,14 @@
 package tools
 
-import (
-	"encoding/json"
-	"sync"
-)
+import "encoding/json"
 
 type builtinState struct {
 	fileSlot chan struct{}
-	todoMu   sync.Mutex
-	todos    map[string][]todoItem
 }
 
-// InstallBuiltins installs the nine product tools and creates the state owned
-// by this catalog. Invoke once when assembling a gateway runtime.
+// InstallBuiltins installs the product tools with a shared lock for file updates.
 func InstallBuiltins(registry *Registry) error {
-	state := &builtinState{fileSlot: make(chan struct{}, 1), todos: make(map[string][]todoItem)}
+	state := &builtinState{fileSlot: make(chan struct{}, 1)}
 	definitions := []struct {
 		spec    Spec
 		handler Handler
@@ -210,34 +204,6 @@ Errors: "read_file: PATH: No such file|Is a directory|Permission denied|Not a re
 			"    with the image attached.", Params: []Param{
 			{Name: "path", Type: "string"},
 		}}, readImage},
-		{Spec{Name: "TodoWrite", Description: "Update the todo list for the current session. Use proactively for complex multi-step tasks (3+ steps). Rules: keep exactly ONE task as in_progress at a time; mark completed IMMEDIATELY after finishing; remove irrelevant tasks; provide content (imperative) and optionally activeForm (present continuous).", Params: []Param{
-			{Name: "todos", Type: "array", Description: "The updated todo list (replaces the entire previous list)", Items: json.RawMessage(`{
-  "type": "object",
-  "properties": {
-    "content": {
-      "type": "string",
-      "description": "Task description in imperative form (e.g. 'Run tests')"
-    },
-    "status": {
-      "type": "string",
-      "enum": [
-        "pending",
-        "in_progress",
-        "completed"
-      ],
-      "description": "Task state: pending = not started, in_progress = currently working, completed = done"
-    },
-    "activeForm": {
-      "type": "string",
-      "description": "Present continuous form (e.g. 'Running tests'). Optional — defaults to content if omitted."
-    }
-  },
-  "required": [
-    "content",
-    "status"
-  ]
-}`)},
-		}}, state.todo},
 		{Spec{Name: "Write", Description: `Write content to file (overwrite).
 
 Args:

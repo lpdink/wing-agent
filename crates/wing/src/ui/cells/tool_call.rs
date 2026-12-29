@@ -33,8 +33,6 @@ use crate::render::markdown::types::MarkdownLine;
 use crate::render::markdown::types::SegmentKind;
 use crate::render::syntax;
 use crate::shared::constants;
-use crate::ui::cells::todo_msg::TodoMessage;
-use crate::ui::cells::todo_msg::render_todo_items;
 
 /// Maximum characters for failed result display.
 const FAILED_RESULT_MAX_CHARS: usize = 50;
@@ -237,10 +235,6 @@ enum ToolRenderer {
     Edit,
     Glob,
     Grep,
-    /// Mostly unreachable in `result_strategy` — TodoWrite results are
-    /// intercepted by `App::handle_tool_result` and rendered as `TodoMessage`
-    /// cells. Only the pending state briefly uses this variant.
-    TodoWrite,
     Fallback,
 }
 
@@ -254,7 +248,6 @@ impl ToolRenderer {
             constants::TOOL_EDIT => Self::Edit,
             constants::TOOL_GLOB => Self::Glob,
             constants::TOOL_GREP => Self::Grep,
-            constants::TOOL_TODO => Self::TodoWrite,
             _ => Self::Fallback,
         }
     }
@@ -318,20 +311,6 @@ impl ToolRenderer {
                     (false, false) => format!("({path}, {pattern})"),
                 }
             }
-            Self::TodoWrite => {
-                let Some(todos) = args.get("todos").and_then(|v| v.as_array()) else {
-                    return String::new();
-                };
-                let total = todos.len();
-                if total == 0 {
-                    return String::new();
-                }
-                let open = todos
-                    .iter()
-                    .filter(|t| t.get("status").and_then(|s| s.as_str()) != Some("completed"))
-                    .count();
-                format!("({total} items · {open} open)")
-            }
             Self::Fallback => fallback_args_summary(args),
         }
     }
@@ -339,7 +318,7 @@ impl ToolRenderer {
     /// Result display strategy for successful tool calls.
     fn result_strategy(&self) -> ResultStrategy {
         match self {
-            Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep | Self::TodoWrite => {
+            Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep => {
                 ResultStrategy::Hidden
             }
             // ReadImage: the envelope is a single text line the user should see (mime / dimensions / size / id).
@@ -370,8 +349,6 @@ pub struct ToolCallBlock {
     pub stream_highlight: Option<WriteHighlightCache>,
     /// Edit streaming: old_string lines (rendered red, no highlight).
     edit_old_lines: Vec<String>,
-    /// TodoWrite streaming: partial todo list parsed from streaming args.
-    todo_stream: Option<TodoMessage>,
     /// Raw args text accumulated from streaming fragments. Cleared when
     /// authoritative args arrive (`set_final_args`) to release memory.
     args_buffer: String,
@@ -405,7 +382,6 @@ impl ToolCallBlock {
             timeout_secs: None,
             stream_highlight: None,
             edit_old_lines: Vec::new(),
-            todo_stream: None,
             args_buffer: String::new(),
             args_dirty: false,
             timer_shown_secs: None,
@@ -428,7 +404,6 @@ impl ToolCallBlock {
             timeout_secs: None,
             stream_highlight: None,
             edit_old_lines: Vec::new(),
-            todo_stream: None,
             args_buffer: String::new(),
             args_dirty: false,
             timer_shown_secs: None,
@@ -534,7 +509,6 @@ impl ToolCallBlock {
         self.args_dirty = false;
         self.stream_highlight = None;
         self.edit_old_lines.clear();
-        self.todo_stream = None;
         self.tool_args = args;
     }
 
@@ -583,9 +557,6 @@ impl ToolCallBlock {
                         syntax,
                     );
                 }
-            }
-            constants::TOOL_TODO => {
-                self.todo_stream = TodoMessage::from_tool_args(&args);
             }
             _ => {}
         }
@@ -719,14 +690,6 @@ impl ToolCallBlock {
                     lines.push(Line::from(spans));
                 }
             }
-        }
-
-        // TodoWrite streaming: render partial todo list.
-        if status == ToolStatus::Streaming
-            && renderer == ToolRenderer::TodoWrite
-            && let Some(ref todo) = self.todo_stream
-        {
-            lines.extend(render_todo_items(&todo.items, palette));
         }
 
         // Result rendering.
@@ -1315,18 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn test_todo_write_no_args() {
-        let block = ToolCallBlock::new(
-            "TodoWrite".into(),
-            json!({"todos": [{"content": "test", "status": "pending"}]}),
-            "tc11".into(),
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("TodoWrite"), "missing tool name: {text}");
-        assert!(!text.contains("todos"), "should not show args: {text}");
-    }
-
-    #[test]
     fn test_fallback_generic() {
         let block = ToolCallBlock::new(
             "CustomTool".into(),
@@ -1839,60 +1790,5 @@ mod tests {
         assert!(text.contains("- line1"), "CRLF stripped: {text}");
         assert!(text.contains("- line2"), "CRLF stripped: {text}");
         assert!(!text.contains('\r'), "no stray \\r: {text}");
-    }
-
-    // ── TodoWrite streaming tests ────────────────────────────────
-
-    #[test]
-    fn test_todo_streaming_partial_items() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t1".into());
-        stream_args(
-            &mut block,
-            r#"{"todos": [{"content": "task 1", "status": "completed"}, {"content": "task 2", "status": "in_progress", "activeForm": "Doing task 2"}"#,
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("◌"), "streaming bullet: {text}");
-        assert!(text.contains("TodoWrite"), "tool name: {text}");
-        assert!(text.contains("✓"), "completed icon: {text}");
-        assert!(text.contains("task 1"), "completed content: {text}");
-        assert!(text.contains("●"), "in_progress icon: {text}");
-        assert!(text.contains("Doing task 2"), "activeForm: {text}");
-    }
-
-    #[test]
-    fn test_todo_streaming_header_stats() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t2".into());
-        stream_args(
-            &mut block,
-            r#"{"todos": [{"content": "a", "status": "completed"}, {"content": "b", "status": "pending"}, {"content": "c", "status": "in_progress"}]}"#,
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        // 3 items, 2 open (pending + in_progress are both "open").
-        assert!(text.contains("(3 items · 2 open)"), "header stats: {text}");
-    }
-
-    #[test]
-    fn test_todo_streaming_disappears_on_pending() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t3".into());
-        stream_args(
-            &mut block,
-            r#"{"todos": [{"content": "x", "status": "pending"}]}"#,
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("○"), "visible during streaming: {text}");
-
-        block.set_final_args(json!({"todos": [{"content": "x", "status": "pending"}]}));
-        assert!(block.todo_stream.is_none(), "todo_stream cleared");
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(!text.contains("○"), "preview gone after pending: {text}");
-    }
-
-    #[test]
-    fn test_todo_streaming_empty_todos() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t4".into());
-        stream_args(&mut block, r#"{"todos": ["#);
-        let text = lines_text(&block.to_lines(&p(), 10));
-        // No items yet — just header, no crash.
-        assert!(text.contains("TodoWrite"), "tool name: {text}");
     }
 }
