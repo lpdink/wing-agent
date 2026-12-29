@@ -11,6 +11,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::Result;
+use super::input::{INVALID_LIST, rejected_page};
 use super::policy::Program;
 
 const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
@@ -152,7 +153,14 @@ async fn serve(
             },
             bytes = limited.read_until(b'\n', &mut line) => {
                 if bytes? == 0 || !line.ends_with(b"\n") { break; }
-                let frame: Value = serde_json::from_slice(&line)?;
+                let raw=std::str::from_utf8(&line).map_err(std::io::Error::other)?;
+                if let Some(id) = rejected_page(raw) {
+                    let id=serde_json::from_str::<String>(id.get())?;
+                    if let Some(reply)=pending.remove(&id){let _=reply.send(Err(INVALID_LIST));}
+                    line.clear();
+                    continue;
+                }
+                let frame: Value = serde_json::from_str(raw)?;
                 line.clear();
                 if frame["jsonrpc"] != "2.0" { break; }
                 let Some(response) = receive(frame, &mut pending, &changed) else { continue };

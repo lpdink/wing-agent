@@ -15,7 +15,6 @@ use agent_client_protocol::Client;
 use agent_client_protocol::ConnectionTo;
 use agent_client_protocol::Error;
 use agent_client_protocol::Responder;
-use agent_client_protocol::Stdio;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::AgentCapabilities;
 use agent_client_protocol::schema::v1::AvailableCommand;
@@ -69,6 +68,7 @@ pub(super) async fn serve(
     args: AcpArgs,
     policy: super::mcp::Policy,
 ) -> Result<(), Error> {
+    let transport = super::mcp::acp_transport(args.trust_mcp_acp.is_some());
     let defaults = Arc::new(args);
     let requests = Arc::clone(&hub);
     let notifications = Arc::clone(&hub);
@@ -131,7 +131,7 @@ pub(super) async fn serve(
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_with(Stdio::new(), async move |cx| {
+        .connect_with(transport, async move |cx| {
             // 客户端关连接时通知 hub：WS 断开的收尾窗口据此尽早退出
             // （不做这件事也不影响正确性，只是收尾要等满窗口）。
             let watcher = cx.clone();

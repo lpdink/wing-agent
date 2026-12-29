@@ -5,6 +5,7 @@ use agent_client_protocol::UntypedMessage;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+use super::input::INVALID_LIST;
 use super::stdio::Process;
 use super::{Bridge, Peer, Result};
 
@@ -22,7 +23,13 @@ async fn rpc(peer: &Peer, method: &str, params: Value) -> Result<Value> {
         .send_request(request)
         .block_task()
         .await
-        .map_err(|_| "MCP client request failed")
+        .map_err(|error| {
+            if error.message == INVALID_LIST {
+                INVALID_LIST
+            } else {
+                "MCP client request failed"
+            }
+        })
 }
 
 impl Endpoint {

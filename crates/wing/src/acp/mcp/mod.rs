@@ -1,5 +1,6 @@
 //! An activation owns the connections. Each prompt publishes one immutable routing table.
 
+mod input;
 mod policy;
 mod routes;
 mod stdio;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(super) use input::transport as acp_transport;
 pub(super) use policy::{Policy, Server};
 use serde::Deserialize;
 use serde_json::{Value, json};

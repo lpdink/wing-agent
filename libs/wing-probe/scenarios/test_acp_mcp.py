@@ -35,7 +35,11 @@ def alias(server: str, name: str) -> str:
 
 
 def spec(name: str = NAME) -> dict[str, Any]:
-    return {"name": name, "description": "test item", "inputSchema": SCHEMA}
+    return {
+        "name": name,
+        "description": "test item",
+        "inputSchema": SCHEMA | {"examples": [{"bounds": [9007199254740993]}]},
+    }
 
 
 async def expect(client: Acp, method: str) -> dict[str, Any]:
@@ -158,7 +162,7 @@ async def test_acp_mcp_result_replay_and_clear(probe: Probe, failed: bool) -> No
             for t in probe.request(MODEL, 0).body["tools"]
         }
         assert (
-            specs[name]["parameters"] == SCHEMA
+            specs[name]["parameters"] == spec()["inputSchema"]
             and alias("t3-code", "queue_item") in specs
         )
         assert image in json.dumps(probe.request(MODEL, 1).body)
@@ -431,6 +435,10 @@ for line in sys.stdin:
     elif method=="notifications/initialized":
         continue
     elif method=="tools/list":
+        if os.path.exists(sys.argv[1]+".page"):
+            with open(sys.argv[1]+".page") as page:
+                print(page.read().replace('"REQUEST_ID"',json.dumps(request["id"])),flush=True)
+            continue
         result={"tools":[{"name":"local","inputSchema":{"type":"object"}}]}
     elif method=="tools/call":
         assert request["params"]["name"]=="local"
@@ -794,7 +802,7 @@ async def test_acp_mcp_gateway_loss_revokes_call_and_reaps_process(
     await probe.restart_gateway()
 
 
-LOSSY = ["18446744073709551617", "0.123456789012345678901", "1.0e-500"]
+LOSSY = ["18446744073709551617", "0.123456789012345678901", "1.0e-500", "1.0e500"]
 
 
 @pytest.mark.parametrize("number", LOSSY)
@@ -848,3 +856,53 @@ async def test_acp_mcp_lossy_arguments_are_call_errors(
             client, call, result={"content": [{"type": "text", "text": "ok"}]}
         )
         assert (await client.idle(sid))["stopReason"] == "end_turn"
+
+
+@pytest.mark.parametrize("number", LOSSY)
+@pytest.mark.parametrize("transport", ["stdio", "acp"])
+async def test_acp_mcp_list_precision_at_first_decode(
+    probe: Probe, number: str, transport: str
+) -> None:
+    await _configure(probe)
+    path, entry = stdio_fixture(probe, 2)
+
+    # Write the token verbatim so even a Python float or int conversion cannot change the test.
+    def raw_page(request_id: str) -> str:
+        item = spec() | {
+            "inputSchema": {"type": "object", "properties": {"n": {"const": "RAW"}}}
+        }
+        return json.dumps(
+            {"jsonrpc": "2.0", "id": request_id, "result": {"tools": [item]}}
+        ).replace('"RAW"', number)
+
+    (probe.env.root / "pid.page").write_text(raw_page("REQUEST_ID"))
+    async with acp(probe, 2, *TRUST, "--trust-mcp-stdio", path) as client:
+        if transport == "stdio":
+            await client.send("session/new", 2, cwd=client.cwd, mcpServers=[entry])
+        else:
+            await connect(client, "precision")
+            hello = await rpc(client, "precision", "initialize")
+            await answer_card(
+                client,
+                hello,
+                result={
+                    "serverInfo": {"name": "test", "version": "1"},
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                },
+            )
+            await rpc(client, "precision", "notifications/initialized")
+            page = await rpc(client, "precision", "tools/list")
+            await answer_card(
+                client, page, result={"tools": [spec("first")], "nextCursor": "next"}
+            )
+            page = await rpc(client, "precision", "tools/list")
+            line = raw_page(page["id"])
+            assert client.process.stdin
+            client.process.stdin.write(line.encode() + b"\n")
+            await client.process.stdin.drain()
+            await disconnect(client, "precision")
+        error = (await client.reply(2))["error"]
+        assert "lossless" in str(error) and number not in str(error)
+        assert not probe.requests_for(probe.env.model)
+        await client.request(9, "session/new", cwd=client.cwd, mcpServers=[])

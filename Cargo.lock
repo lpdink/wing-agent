@@ -4329,6 +4329,7 @@ dependencies = [
  "agent-client-protocol",
  "anyhow",
  "base64 0.22.1",
+ "blocking",
  "bytes",
  "chrono",
  "clap",

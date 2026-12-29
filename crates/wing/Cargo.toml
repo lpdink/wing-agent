@@ -19,10 +19,11 @@ print_stderr = "deny"
 [dependencies]
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["io", "sink"] }
+blocking = "1"
 base64 = "0.22"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 # Already in Cargo.lock via transitive dependencies. Used directly by the streaming preview parser.
 memchr = "2"
 serde_yaml_ng = { workspace = true }
