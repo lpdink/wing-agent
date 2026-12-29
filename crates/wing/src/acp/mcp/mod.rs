@@ -121,7 +121,7 @@ impl Activation {
         if self
             .connections
             .iter()
-            .any(|c| matches!(&c.endpoint,Endpoint::Stdio(process) if process.is_closed()))
+            .any(|c| matches!(&c.endpoint, Endpoint::Stdio(process) if process.is_closed()))
         {
             return Err("MCP process disconnected. Reactivate the session to reconnect.");
         }
@@ -234,6 +234,7 @@ struct Output {
     #[serde(default)]
     is_error: bool,
     content: Vec<Block>,
+    structured_content: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +253,9 @@ enum Block {
 fn result(id: &str, value: Value) -> Result<WsToolCallResult> {
     let output: Output = serde_json::from_value(value)
         .map_err(|_| "Unsupported MCP content. Expected inline text or image data.")?;
+    if output.content.is_empty() && output.structured_content.is_some() {
+        return Err("Unsupported structured-only MCP result. Provide text or image content.");
+    }
     let mut texts = Vec::new();
     let mut images = Vec::new();
     for item in output.content {

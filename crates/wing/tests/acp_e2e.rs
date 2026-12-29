@@ -2683,6 +2683,10 @@ async fn mcp_calls_need_both_prompt_ids_and_a_fresh_private_call_id() {
     gateway.push(valid.clone());
     let permission = agent.next_frame().await;
     assert_eq!(permission["method"], "session/request_permission");
+    assert_ne!(
+        permission["params"]["subject"]["toolCall"]["toolCallId"],
+        valid["call_id"]
+    );
     assert_eq!(
         permission["params"]["subject"]["toolCall"]["rawInput"]["arguments"],
         valid["arguments"]

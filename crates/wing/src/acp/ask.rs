@@ -249,13 +249,13 @@ pub(super) async fn resolve(
 pub(super) async fn allow_mcp(
     peer: &Peer,
     sid: &str,
-    id: &str,
     server: &str,
     tool: &str,
     args: &serde_json::Value,
 ) -> bool {
     let call = ToolCallUpdate::new(
-        ToolCallId::new(id),
+        // The WebSocket RPC ID is private to the gateway connection.
+        ToolCallId::new(crate::protocol::generate_request_id()),
         ToolCallUpdateFields::new()
             .name(tool.to_owned())
             .title(format!("Run MCP tool {server} / {tool}?\n{args}"))
@@ -271,7 +271,8 @@ pub(super) async fn allow_mcp(
         ],
     );
     let answer = ConnectionAsk { connection: peer }.permission(request).await;
-    matches!(answer.map(|r|r.outcome),Ok(RequestPermissionOutcome::Selected(selected)) if selected.option_id.0.as_ref()=="allow")
+    matches!(answer.map(|r| r.outcome), Ok(RequestPermissionOutcome::Selected(selected))
+        if selected.option_id.0.as_ref() == "allow")
 }
 
 /// The Go Bash executor recognizes exactly these prefixed answers. Never accept client-provided text.

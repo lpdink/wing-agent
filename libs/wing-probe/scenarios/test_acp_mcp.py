@@ -243,7 +243,17 @@ async def test_acp_mcp_parallel_sessions_and_cancel(probe: Probe) -> None:
 
 
 @pytest.mark.parametrize(
-    "action", ["reject_once", "unavailable", "cancel", "resource", "path", "audio"]
+    "action",
+    [
+        "reject_once",
+        "unavailable",
+        "cancel",
+        "resource",
+        "path",
+        "audio",
+        "structured",
+        "rpc_error",
+    ],
 )
 async def test_acp_mcp_fail_closed(probe: Probe, action: str) -> None:
     await _configure(probe)
@@ -272,18 +282,34 @@ async def test_acp_mcp_fail_closed(probe: Probe, action: str) -> None:
         else:
             await decide(client, card, "allow_once")
             execute = await rpc(client, "route", "tools/call")
-            await answer_card(
-                client,
-                execute,
-                result={
-                    "content": [
-                        {
-                            "type": "image" if action == "path" else action,
-                            "path": "synthetic-private",
-                        }
-                    ]
-                },
-            )
+            if action == "rpc_error":
+                await answer_card(
+                    client,
+                    execute,
+                    error={"code": -32603, "message": "synthetic-private"},
+                )
+            elif action == "structured":
+                await answer_card(
+                    client,
+                    execute,
+                    result={
+                        "content": [],
+                        "structuredContent": {"value": "synthetic-private"},
+                    },
+                )
+            else:
+                await answer_card(
+                    client,
+                    execute,
+                    result={
+                        "content": [
+                            {
+                                "type": "image" if action == "path" else action,
+                                "path": "synthetic-private",
+                            }
+                        ]
+                    },
+                )
         assert (await client.idle(sid))["stopReason"] == "end_turn"
         final = next(
             c
@@ -586,3 +612,50 @@ async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> Non
             assert "result" in await client.reply(4)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+async def test_acp_mcp_restricted_template(probe: Probe) -> None:
+    async with acp(probe, 2, *TRUST, "--tools", "Read") as client:
+        sid = await activate(client, "narrow")
+        await client.send("session/prompt", 3, sessionId=sid, prompt=PROMPT)
+        assert "scoped" in str((await client.reply(3))["error"])
+        assert not probe.requests_for(probe.env.model)
+
+
+async def test_acp_mcp_failed_activation_cleans_up(probe: Probe) -> None:
+    path, entry = stdio_fixture(probe, 2)
+    async with acp(probe, 2, *TRUST, "--trust-mcp-stdio", path) as client:
+        await client.send(
+            "session/new", 2, cwd=client.cwd, mcpServers=[entry, SERVER, SERVER]
+        )
+        assert (await client.reply(2))["error"]["code"] == -32602
+        assert not (probe.env.root / "pid").exists()
+        await client.send("session/new", 3, cwd=client.cwd, mcpServers=[entry, SERVER])
+        await answer_card(
+            client, await expect(client, "mcp/connect"), result={"connectionId": "test"}
+        )
+        pid = int((probe.env.root / "pid").read_text())
+        request = await rpc(client, "test", "initialize")
+        await answer_card(
+            client,
+            request,
+            result={
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "test", "version": "1"},
+            },
+        )
+        await rpc(client, "test", "notifications/initialized")
+        await answer_card(
+            client,
+            await rpc(client, "test", "tools/list"),
+            result={"tools": [spec(), spec()]},
+        )
+        await disconnect(client, "test")
+        assert "Duplicate" in str((await client.reply(3))["error"])
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        sid = await activate(client, "fresh")
+        await client.send("session/close", 4, sessionId=sid)
+        await disconnect(client, "fresh")
+        assert "result" in await client.reply(4)

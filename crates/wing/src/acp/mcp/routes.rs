@@ -1,8 +1,14 @@
-use super::*;
+use super::{Peer, Result, Snapshot, result};
+use crate::acp::ask;
 use crate::gateway::RequestSender;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Weak};
 use tokio::sync::oneshot;
 use wing_api_client::models::WsToolCallRequest;
+use wing_api_client::models::WsToolCallResult;
 
 #[derive(Clone, Default)]
 pub(in crate::acp) struct Bridge(Arc<Mutex<State>>);
@@ -103,8 +109,8 @@ impl Bridge {
                 && tokio::select! {
                     biased;
                     _ = &mut cancelled => return,
-                    allowed = super::super::ask::allow_mcp(
-                        &peer, &sid, &id, &tool.server, &tool.name, &call.arguments,
+                    allowed = ask::allow_mcp(
+                        &peer, &sid, &tool.server, &tool.name, &call.arguments,
                     ) => allowed,
                 };
             let outcome = if allowed {
