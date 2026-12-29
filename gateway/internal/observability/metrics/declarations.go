@@ -19,6 +19,7 @@ const (
 	ProviderInflight       Metric = "wing_provider_inflight"
 	ProcessStartTime       Metric = "wing_process_start_time_seconds"
 	ProcessCPU             Metric = "wing_process_cpu_seconds_total"
+	ProcessRSS             Metric = "wing_process_resident_memory_bytes"
 	ProcessPeakRSS         Metric = "wing_process_resident_memory_peak_bytes"
 	ProcessOpenFDs         Metric = "wing_process_open_fds"
 	ProcessMaxFDs          Metric = "wing_process_max_fds"
@@ -113,6 +114,7 @@ func declarations() []declaration {
 		readout(ProviderInflight, "In-flight LLM calls including retries", "provider"),
 		readout(ProcessStartTime, "Gateway start time in Unix seconds"),
 		cumulativeReadout(ProcessCPU, "Process CPU time in seconds"),
+		readout(ProcessRSS, "Current process resident memory in bytes"),
 		readout(ProcessPeakRSS, "Peak process resident memory in bytes"),
 		readout(ProcessOpenFDs, "Open process file descriptors"),
 		readout(ProcessMaxFDs, "Process file descriptor soft limit"),

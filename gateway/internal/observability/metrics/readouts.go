@@ -113,6 +113,11 @@ func (r *Registry) Render(sources Sources) string {
 			failed(ProviderInflight)
 		}
 	}
+	if rss, ok := currentRSSBytes(); ok {
+		put(ProcessRSS, float64(rss))
+	} else {
+		failed(ProcessRSS)
+	}
 	for metric, value := range systemReadings(r.options.Home) {
 		if metric == HostLoad {
 			for i, period := range []string{"1m", "5m", "15m"} {
