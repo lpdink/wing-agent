@@ -48,3 +48,25 @@ func TestScrapeOmitsFailedCollectorsAndRecoversWithoutStaleSamples(t *testing.T)
 		`wing_db_size_bytes 7`, `wing_sessions_live{status="working"} 3`, `wing_asks_open 2`,
 		`wing_event_bus_subscribers 5`, `wing_metrics_collector_errors_total{collector="wing_db_size_bytes"} 1`)
 }
+
+func TestScrapeOmitsUnavailableRSSAndRecovers(t *testing.T) {
+	const failure = `wing_metrics_collector_errors_total{collector="wing_process_resident_memory_bytes"} `
+	registry := New(Options{})
+	scrape := func(rss uint64, ok bool) string {
+		t.Helper()
+		body := registry.renderWithRSS(Sources{}, func() (uint64, bool) { return rss, ok })
+		if !strings.Contains(body, "\nwing_process_resident_memory_peak_bytes ") {
+			t.Error("missing peak RSS sample")
+		}
+		return body
+	}
+	requireLines(t, scrape(4096, true), "wing_process_resident_memory_bytes 4096")
+	for _, count := range []string{"1", "2"} {
+		body := scrape(0, false)
+		if strings.Contains(body, "\nwing_process_resident_memory_bytes") {
+			t.Error("reported current RSS despite failed read")
+		}
+		requireLines(t, body, failure+count)
+	}
+	requireLines(t, scrape(8192, true), "wing_process_resident_memory_bytes 8192", failure+"2")
+}

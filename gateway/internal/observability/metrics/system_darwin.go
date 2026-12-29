@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"os"
 	"runtime"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -24,9 +23,12 @@ func currentRSSBytes() (uint64, bool) {
 		_            [4]uint64
 		_            [12]int32
 	}
-	n, _, errno := syscall.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(os.Getpid()), procPIDTaskInfo,
+	n, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(os.Getpid()), procPIDTaskInfo,
 		0, uintptr(unsafe.Pointer(&task)), unsafe.Sizeof(task))
-	return task.residentSize, errno == 0 && n == unsafe.Sizeof(task)
+	if errno != 0 || n != unsafe.Sizeof(task) {
+		return 0, false
+	}
+	return task.residentSize, true
 }
 
 func threadCount() (int, bool) {

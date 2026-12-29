@@ -15,7 +15,7 @@
 | `wing_go_heap_live_bytes` | gauge，字节 | 上次 GC 标记的存活堆，首次标记前可为零 |
 | `wing_go_heap_objects_bytes` | gauge，字节 | 当前堆对象占用，包括尚未清扫的死对象 |
 | `wing_go_heap_objects` | gauge，个 | 当前堆对象数量，同样包括未清扫对象 |
-| `wing_go_heap_goal_bytes` | gauge，字节 | 本轮 GC 结束时的目标堆大小，不能据此推断进程内存上限 |
+| `wing_go_heap_goal_bytes` | gauge，字节 | 本轮 GC 结束时的目标堆大小，不能据此推断进程内存上限。`GOGC=off` 且 `GOMEMLIMIT=off` 时目标值极大，不宜用于告警。设置有限的 `GOMEMLIMIT` 后，内存软限仍会影响目标。观察实际堆占用可用 `wing_go_heap_objects_bytes` |
 | `wing_go_heap_released_bytes` | gauge，字节 | 当前已归还给操作系统且仍有地址映射的空闲堆空间，可随复用下降 |
 | `wing_go_heap_allocated_bytes_total` | counter，字节 | 程序累计分配到堆的字节数 |
 | `wing_go_heap_freed_bytes_total` | counter，字节 | GC 累计释放的堆对象字节数 |

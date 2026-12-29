@@ -164,6 +164,9 @@ jobs:
       - name: Go format, module verification, vet and staticcheck
         run: make check-go
 
+      - name: Cross-compile Go gateway for macOS arm64
+        run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C gateway build -mod=readonly ./...
+
       - name: Go patch coverage selftest
         run: python3 scripts/ci/patch_coverage.py --selftest-go
 

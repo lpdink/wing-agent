@@ -2,6 +2,7 @@
 
 import asyncio
 import mmap
+import sys
 
 import pytest
 from _metrics_helpers import delta, scrape_metrics
@@ -73,7 +74,8 @@ def _assert_snapshot(metrics: MetricsText, procs: int) -> None:
     # The two OS readouts are not atomic and Linux reports approximate RSS.
     for name in (RSS, PEAK):
         assert metrics.value(name) > 0
-        assert metrics.value(name) % mmap.PAGESIZE == 0
+        if sys.platform == "linux":
+            assert metrics.value(name) % mmap.PAGESIZE == 0
     assert metrics.value("wing_go_gomaxprocs") == procs
     assert metrics.value("wing_go_goroutines") > 0
     assert metrics.value("wing_go_heap_objects") > 0
@@ -111,8 +113,8 @@ async def test_runtime_metrics_across_turns(probe: Probe) -> None:
     before = await scrape_metrics(http)
     _assert_snapshot(before, procs=2)
     previous = before
-    # Each scrape wakes the same session owner. Go 1.27 samples every eighth
-    # transition out of running or syscall, with a random initial phase.
+    # Each scrape wakes the same session owner. Go 1.27's newproc1 seeds trackingSeq
+    # with cheaprand(). Exercise one gTrackingPeriod (8 exits from running or syscall).
     for _ in range(8):
         current = await scrape_metrics(http)
         _assert_snapshot(current, procs=2)
