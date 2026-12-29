@@ -55,14 +55,21 @@ fn init_logging_in(dir: PathBuf) -> Option<WorkerGuard> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("wing=warn,tokio_tungstenite=warn"));
 
-    let subscriber = tracing_subscriber::registry().with(filter).with(
-        fmt::layer()
-            .with_writer(non_blocking)
-            .with_timer(LocalTimer)
-            .with_target(true)
-            .with_thread_ids(true)
-            .with_ansi(false),
-    );
+    // The ACP SDK logs entire JSON-RPC messages, including MCP headers and child environments.
+    let safe_targets = tracing_subscriber::filter::filter_fn(|metadata| {
+        !metadata.target().starts_with("agent_client_protocol")
+    });
+    let subscriber = tracing_subscriber::registry()
+        .with(safe_targets)
+        .with(filter)
+        .with(
+            fmt::layer()
+                .with_writer(non_blocking)
+                .with_timer(LocalTimer)
+                .with_target(true)
+                .with_thread_ids(true)
+                .with_ansi(false),
+        );
 
     // `try_init` instead of `init`: a global subscriber may already exist
     // (another component, or a second path within this process) — logging must

@@ -1598,7 +1598,7 @@ async fn cold_start_keeps_the_first_stdout_line_json() {
     let script = home.path().join("fake-gateway.sh");
     std::fs::write(
         &script,
-        "#!/bin/sh\n# acp_e2e 冷启动占位：被 wing acp 拉起后只负责存活。\necho $$ > \"$WING_E2E_FAKE_GATEWAY_PID\"\nexec sleep 120\n",
+        "#!/bin/sh\n# acp_e2e 冷启动占位：被 wing acp 拉起后只负责存活。\nif env | grep -q 'synthetic-thread-value'; then touch \"$WING_HOME/unsafe-environment\"; fi\necho $$ > \"$WING_E2E_FAKE_GATEWAY_PID\"\nexec sleep 120\n",
     )
     .expect("write placeholder gateway script");
     {
@@ -1615,6 +1615,10 @@ async fn cold_start_keeps_the_first_stdout_line_json() {
         .arg("acp")
         .env("WING_HOME", home.path())
         .env("WING_GATEWAY_CMD", &script)
+        .env("T3_ACP_MCP_AUTHORIZATION", "synthetic-thread-value")
+        .env("T3_ACP_MCP_FUTURE_FIELD", "synthetic-thread-value")
+        .env("T3CODE_THREAD_ID", "synthetic-thread-value")
+        .env("RUST_LOG", "trace")
         .env("WING_E2E_FAKE_GATEWAY_PID", &pidfile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1661,6 +1665,10 @@ async fn cold_start_keeps_the_first_stdout_line_json() {
     assert_eq!(frame["result"]["agentInfo"]["name"], "wing");
     assert_eq!(frame["result"]["protocolVersion"], 1);
 
+    stdin.write_all(br#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/","mcpServers":[{"type":"http","headers":[{"name":"Authorization","value":"fixture-authorization-only"}]}]}}
+"#).await.unwrap();
+    let rejection = stdout_lines.next_line().await.unwrap().unwrap();
+    assert!(rejection.contains("error") && !rejection.contains("fixture-authorization-only"));
     // 6) 拉起消息保留、且落在 stderr 上。
     wait_until("stderr 出现拉起消息", || {
         stderr_lines
@@ -1686,9 +1694,22 @@ async fn cold_start_keeps_the_first_stdout_line_json() {
     );
 
     // 7) 收尾：杀被测进程与占位网关（脚本 `exec sleep`，文件里的 PID 即进程）。
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let _ = child.kill().await;
     kill_placeholder_gateway(&pidfile);
     let _ = stderr_task.await;
+    for file in std::fs::read_dir(home.path().join("tui/logs")).unwrap() {
+        let log = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(
+            !log.contains("fixture-authorization-only"),
+            "MCP headers leaked through trace logging"
+        );
+    }
+    assert!(
+        !home.path().join("unsafe-environment").exists(),
+        "gateway inherited T3 environment"
+    );
     // 假网关的 accept 循环随测试进程退出，无需显式收口。
     drop(gateway);
 }

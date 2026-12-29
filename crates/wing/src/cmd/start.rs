@@ -90,6 +90,13 @@ async fn start(host: &str, port: u16, automatic: bool) -> anyhow::Result<()> {
     let log_err = log_out.try_clone()?;
 
     let mut cmd = std::process::Command::new(&gateway_bin);
+    // The daemon and its tools can outlive the T3 thread that launched Wing.
+    for (name, _) in std::env::vars_os() {
+        let key = name.as_encoded_bytes();
+        if key.starts_with(b"T3_ACP_MCP_") || key == b"T3CODE_THREAD_ID" {
+            cmd.env_remove(name);
+        }
+    }
     cmd.args(["-H", host, "-p", &port.to_string()])
         .stdin(Stdio::null())
         .stdout(log_out)
