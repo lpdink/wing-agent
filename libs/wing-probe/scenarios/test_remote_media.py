@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -513,3 +514,79 @@ async def test_remote_rejects_total_image_overflow_before_any_write(
         assert event.data["tool_success"] is False and event.data["tool_media"] == []
         assert "8388608 bytes" in event.data["tool_result"]
         assert not list((probe.env.session_dir(session.session_id) / "media").glob("*"))
+
+
+@pytest.mark.probe_env(models=[VISION])
+@pytest.mark.skipif(
+    not hasattr(fcntl, "F_SETLEASE"), reason="requires Linux file leases"
+)
+async def test_remote_deadline_includes_reusing_an_image(probe: Probe) -> None:
+    http = probe.driver_required.http
+    config = await http.request("GET", "/api/settings/get")
+    document = config["values"]
+    document["gateway"]["remote_tool_timeout"] = 2
+    updated = await http.request(
+        "POST",
+        "/api/settings/set",
+        body={"base": config["fingerprint"], "document": document},
+    )
+    assert updated["ok"] and updated["reload"]["ok"]
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall(TOOL, {}, id="blocked")]),
+        Turn.of(tool_calls=[ToolCall(TOOL, {}, id="retry")]),
+        Turn.of(text="recovered"),
+    )
+    async with connected_host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        first = await receive_call(ws)
+        raw, extra = png(tint=5), png(tint=6)
+        store = probe.env.session_dir(session.session_id) / "media"
+        store.mkdir(exist_ok=True)
+        obj = store / hashlib.sha256(raw).hexdigest()
+        obj.write_bytes(raw)
+        # Re-uploading an identical file reads it under the session lock. Hold
+        # that read until the remote result's persistence deadline has passed.
+        lock_file = store.parent / "files" / "busy"
+        lock_file.parent.mkdir(exist_ok=True)
+        lock_file.write_bytes(b"busy")
+        async with asyncio.TaskGroup() as tasks:
+            with lock_file.open("r+b") as locked:
+                fcntl.fcntl(locked, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                # Poll the lease instead of sending SIGIO.
+                fcntl.fcntl(locked, fcntl.F_SETOWN, 0)
+                upload = tasks.create_task(
+                    http.request(
+                        "POST",
+                        "/api/session/files",
+                        params={
+                            "session_id": session.session_id,
+                            "name": lock_file.name,
+                        },
+                        content=b"busy",
+                    )
+                )
+                async with asyncio.timeout(5):
+                    while fcntl.fcntl(locked, fcntl.F_GETLEASE) == fcntl.F_WRLCK:
+                        await asyncio.sleep(0.01)
+                await ws.send(
+                    reply(first, result="late", media=[image(raw), image(extra)])
+                )
+                await asyncio.sleep(2.1)
+                assert not upload.done()
+        assert upload.result()["file"]["name"] == lock_file.name
+        failed = await session.watch.expect("tool_call_result")
+        assert failed.data["tool_call_id"] == "blocked"
+        assert not failed.data["tool_success"] and failed.data["tool_media"] == []
+        assert "timed out after 2s" in failed.data["tool_result"]
+        assert list(store.iterdir()) == [obj] and obj.read_bytes() == raw
+        await ws.send(reply(await receive_call(ws), result="fresh", media=[image(raw)]))
+        retry = await session.watch.expect("tool_call_result")
+        assert retry.data["tool_success"] and retry.data["tool_call_id"] == "retry"
+        assert [ref["id"] for ref in retry.data["tool_media"]] == [obj.name]
+        await session.watch.expect("turn_result")
+        first_tool, second_tool = [
+            m for m in session.history.messages() if m["role"] == "tool"
+        ]
+        assert not first_tool.get("media") and second_tool["media"][0]["id"] == obj.name
