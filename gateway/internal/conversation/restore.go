@@ -140,8 +140,8 @@ type recordDecoder struct {
 	row, block RawRecord
 }
 
-// borrow returns field views valid until the next read. Legacy escape
-// sequences rejected by jsontext still go through the full parser.
+// borrow returns field views valid until the next read. Stored history may
+// contain escapes that jsontext rejects but ParseRecord can still read.
 func (d *recordDecoder) borrow(line []byte) (RawRecord, error) {
 	if d.read(line, false) {
 		return d.row, nil

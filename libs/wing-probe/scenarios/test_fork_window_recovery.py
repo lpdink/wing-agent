@@ -82,8 +82,8 @@ async def test_fork_keeps_the_visible_prefix_after_resume(
         assert snapshot["messages"] == hot
     hot_targets = (await http.get_branches(child))["targets"]
     assert (await http.release_session(child))["released"]
-    # A child can retain a deliberately unindexed legacy row. Verify its
-    # physical ID separately from both the replay and the provider request.
+    # A child can retain a stored row with an empty UUID. Verify it
+    # separately from both the replay and the provider request.
     reader = await Driver.connect(probe.env)
     try:
         resumed = await reader.resume(child)

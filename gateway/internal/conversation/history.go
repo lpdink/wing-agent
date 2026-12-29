@@ -239,8 +239,10 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 	}
 	// An active walk can stop at a missing parent or a cycle. In the latter
 	// case a copied parent would lead back into the discarded suffix.
-	if _, cycle := chain.Find(chain.active[0].predecessor(false)); cycle {
-		return RewindPlan{}, fmt.Errorf("cannot rewind a cyclic active window")
+	if len(chain.active) > 0 {
+		if _, cycle := chain.Find(chain.active[0].predecessor(false)); cycle {
+			return RewindPlan{}, fmt.Errorf("cannot rewind a cyclic active window")
+		}
 	}
 	draft := target.Message.Text()
 	marker := "[rewind_to_root]"

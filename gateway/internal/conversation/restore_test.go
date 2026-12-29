@@ -1,6 +1,7 @@
 package conversation
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"reflect"
@@ -179,5 +180,103 @@ func TestProjectionNeedsCompleteRootInBoundedTail(t *testing.T) {
 		if chain != nil || end != nil || err != nil {
 			t.Fatalf("unexpected projection: %v, %v, %v", chain, end, err)
 		}
+	}
+}
+
+func TestWindowProjectionMarkerInMessage(t *testing.T) {
+	encode := func(node Node) string {
+		t.Helper()
+		row, err := EncodeNode(node, fixtureTimestamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line, err := EncodeRecord(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(string(line), "\n")
+	}
+	const marker = `"unzip_last_uuid"`
+	body, quoted := "unzip_last_uuid", `Paste "unzip_last_uuid" here`
+	value := Message{Role: RoleUser, UUID: "last", Content: &body}
+	paste := Message{Role: RoleUser, UUID: "last", Content: &quoted}
+	nested := Message{Role: RoleAssistant, UUID: "last", Blocks: []Block{{
+		Type: BlockToolUse, ID: "call", Name: "Read", Input: json.RawMessage(`{"unzip_last_uuid":"older"}`),
+	}}}
+	// A real compaction links to the last message. Its preceding result is
+	// reachable only through that link. Keep the tail small but probe a full MiB.
+	prefix := []Node{
+		{Message: &Message{Role: RoleAssistant, UUID: "large", Blocks: []Block{{Type: BlockText, Text: strings.Repeat("x", 1<<20)}}}},
+		{Event: &Event{Type: "turn_result", UUID: "r", ParentUUID: "large", Payload: RawRecord{
+			"request_id": jsonString("req"), "created_at": jsonString(fixtureTimestamp), "subtype": jsonString("interrupted"),
+		}}},
+		{Message: &Message{Role: RoleUser, UUID: "older", ParentUUID: "r", Content: &quoted}},
+	}
+	source := NewChain(prefix)
+	plan, err := source.PlanManualCommit(source.PlanManualCompact(), "[Compact] summary", "root", fixtureTimestamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := encode(plan.nodes[0])
+	assistant := encode(Node{Message: &Message{
+		Role: RoleAssistant, UUID: "root", UnzipLastUUID: "older", Blocks: []Block{{Type: BlockText, Text: "saved"}},
+	}})
+	var history []string
+	for _, node := range prefix {
+		history = append(history, encode(node))
+	}
+	for _, tc := range []struct {
+		name, root    string
+		last          Message
+		hint, project bool
+	}{
+		{"body only", "", value, true, false},
+		{"nested key only", "", nested, true, false},
+		{"body hides summary", root, value, true, false},
+		{"nested key hides summary", root, nested, true, false},
+		{"escaped quotes only", "", paste, false, false},
+		{"escaped quotes leave summary visible", root, paste, false, true},
+		{"non-user root", assistant, paste, false, true},
+		{"escaped summary key", strings.Replace(root, marker, `"\u0075nzip_last_uuid"`, 1), paste, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := slices.Clone(history)
+			last := tc.last
+			var want []Node
+			var wantEnd *TurnEnd
+			if tc.root != "" {
+				lines = append(lines, tc.root)
+				last.ParentUUID = "root"
+				want = append(want, typedRow(t, tc.root))
+				wantEnd = &TurnEnd{Timestamp: fixtureTimestamp, Subtype: "interrupted"}
+			}
+			line := encode(Node{Message: &last})
+			if strings.Contains(line, marker) != tc.hint || (!tc.hint && !strings.Contains(line, `\"unzip_last_uuid\"`)) {
+				t.Fatalf("unexpected marker bytes in %s", line)
+			}
+			if tc.hint && len(compactSuffix([]byte(line))) != 0 {
+				t.Fatal("message body or tool input became a compact root")
+			}
+			want = append(want, typedRow(t, line))
+			lines = append(lines, line)
+			file := strings.NewReader(strings.Join(lines, "\n") + "\n")
+			got, end, err := TryRestoreWindow(io.NewSectionReader(file, 0, file.Size()))
+			if err != nil || (got != nil) != tc.project || (got == nil && end != nil) {
+				t.Fatalf("projected=%v end=%+v err=%v", got != nil, end, err)
+			}
+			var decoder HistoryDecoder
+			for _, row := range lines {
+				if err := decoder.AppendLine([]byte(row)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			full, fullEnd := decoder.Restore()
+			if full.Tip() != last.UUID || !reflect.DeepEqual(full.Active(), want) || !reflect.DeepEqual(fullEnd, wantEnd) {
+				t.Fatalf("full tip=%q, active count=%d, result=%+v", full.Tip(), len(full.Active()), fullEnd)
+			}
+			if got != nil && (got.Tip() != full.Tip() || !reflect.DeepEqual(got.Active(), full.Active()) || !reflect.DeepEqual(end, fullEnd)) {
+				t.Fatal("projected history and full decode disagree")
+			}
+		})
 	}
 }
