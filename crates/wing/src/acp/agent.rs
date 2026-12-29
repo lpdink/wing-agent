@@ -87,7 +87,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         "Initialize the ACP connection first.",
                     ));
                 };
-                let request = match peer.decode(msg) {
+                let request = match peer.decode(msg, defaults.trust_mcp_acp.is_some()) {
                     Ok(request) => request,
                     Err(error) => return responder.respond_with_error(error),
                 };
@@ -113,7 +113,9 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
         )
         .on_receive_notification(
             async move |msg: UntypedMessage, _cx: ConnectionTo<Client>| {
-                if msg.method == "session/cancel"
+                if msg.method == "mcp/message" {
+                    notifications.bridge.notify(msg.params);
+                } else if msg.method == "session/cancel"
                     && let Some(peer) = notifications.client_connection()
                 {
                     match peer.cancel_id(msg.params) {
@@ -137,11 +139,13 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
             })?;
 
             // 两个终止条件：stdin EOF（正常收尾，退 0）与 WS 断开（报错，退 1）。
-            tokio::select! {
+            let result = tokio::select! {
                 () = cx.incoming_closed() => Ok(()),
                 () = hub.closed() => Err(Error::internal_error()
                     .data("session event stream unavailable; wing acp is exiting")),
-            }
+            };
+            hub.shutdown_mcp().await;
+            result
         })
         .await
 }
@@ -166,7 +170,12 @@ fn negotiate(hub: &SessionHub, cx: ConnectionTo<Client>, params: Value) -> Resul
                 ProtocolVersion::V2,
                 v2::Implementation::new("wing", agent_version()),
             )
-            .capabilities(v2::AgentCapabilities::new().session(v2::SessionCapabilities::new())),
+            .capabilities(
+                v2::AgentCapabilities::new().session(
+                    v2::SessionCapabilities::new()
+                        .mcp(v2::McpCapabilities::new().acp(v2::McpAcpCapabilities::new())),
+                ),
+            ),
         )?
     } else {
         encode(initialize_response(&request))?
@@ -185,11 +194,14 @@ async fn handle(
     responder: Responder<Value>,
 ) -> Result<(), Error> {
     match request {
-        Request::New(cwd) => {
+        Request::New(cwd, servers) => {
             let (mut attached, response) = match create_session(hub, defaults, cwd).await {
                 Ok(new) => new,
                 Err(error) => return responder.respond_with_error(error),
             };
+            if let Err(error) = attached.prepare_mcp(hub, peer, servers).await {
+                return responder.respond_with_error(error);
+            }
             let id = response.session_id.clone();
             let mut reply = Some(responder);
             if let Err(error) = attached.start_live(peer, || {
@@ -220,6 +232,7 @@ async fn handle(
             cwd,
             replay,
             load,
+            servers,
         } => {
             let key = id.to_string();
             let replay = if replay {
@@ -227,7 +240,7 @@ async fn handle(
             } else {
                 HistoryReplay::Skip
             };
-            let attached = match restore_session(hub, peer, id, &cwd, replay).await {
+            let attached = match restore_session(hub, peer, id, &cwd, replay, servers).await {
                 Ok(attached) => attached,
                 Err(error) => return responder.respond_with_error(error),
             };
@@ -300,20 +313,21 @@ async fn handle(
             if info.yolo {
                 return responder.respond_with_error(Error::new(-32602, "YOLO skips command approval. Disable YOLO in Wing before prompting this session through ACP."));
             }
-            if turn.cancelled_before_submit() {
-                return if peer.v2 {
-                    responder.respond_with_error(Error::new(
-                        -32800,
-                        "Prompt cancelled before submission",
-                    ))
-                } else {
-                    responder
-                        .cast()
-                        .respond(PromptResponse::new(StopReason::Cancelled))
-                };
-            }
-            if let Err(error) = turn.submit(text).await {
-                return responder.respond_with_error(hub_error(error));
+            match turn.submit(text).await {
+                Err(error) => return responder.respond_with_error(hub_error(error)),
+                Ok(true) => (),
+                Ok(false) => {
+                    return if peer.v2 {
+                        responder.respond_with_error(Error::new(
+                            -32800,
+                            "Prompt cancelled before submission",
+                        ))
+                    } else {
+                        responder
+                            .cast()
+                            .respond(PromptResponse::new(StopReason::Cancelled))
+                    };
+                }
             }
             let mut reply = Some(responder);
             let outcome = run_turn(hub, peer, &id, &mut turn, &mut reply)
@@ -578,9 +592,11 @@ async fn restore_session(
     session_id: SessionId,
     cwd: &std::path::Path,
     replay: HistoryReplay,
+    servers: Vec<super::mcp::Server>,
 ) -> Result<Attached, Error> {
     let key = session_id.to_string();
     let mut attached = attach_existing(hub, &key, cwd, replay).await?;
+    attached.prepare_mcp(hub, cx, servers).await?;
     if let Err(error) = attached.start_live(cx, || Ok(())) {
         attached.rollback(hub).await;
         return Err(error);

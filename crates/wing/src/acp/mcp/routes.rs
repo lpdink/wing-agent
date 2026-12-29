@@ -1,0 +1,128 @@
+use super::*;
+use crate::gateway::RequestSender;
+use std::sync::{Mutex, Weak};
+use tokio::sync::oneshot;
+use wing_api_client::models::WsToolCallRequest;
+
+#[derive(Clone, Default)]
+pub(in crate::acp) struct Bridge(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    connections: HashMap<String, Weak<AtomicBool>>,
+    prompts: HashMap<String, (String, Arc<Snapshot>)>,
+    calls: HashMap<String, (String, Option<oneshot::Sender<()>>)>,
+}
+
+pub(in crate::acp) struct Lease {
+    bridge: Bridge,
+    origin: String,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.bridge.0.lock().unwrap();
+        state.prompts.remove(&self.origin);
+        state.calls.retain(|_, (origin, _)| origin != &self.origin);
+    }
+}
+
+impl Bridge {
+    pub(super) fn register(&self, id: &str, changed: &Arc<AtomicBool>) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.connections.retain(|_, flag| flag.strong_count() != 0);
+        if state.connections.contains_key(id) {
+            return Err("Duplicate MCP connection ID");
+        }
+        state
+            .connections
+            .insert(id.to_owned(), Arc::downgrade(changed));
+        Ok(())
+    }
+
+    pub fn notify(&self, params: Value) {
+        if params["method"] == "notifications/tools/list_changed"
+            && let Some(id) = params["connectionId"].as_str()
+            && let Some(flag) = self
+                .0
+                .lock()
+                .unwrap()
+                .connections
+                .get(id)
+                .and_then(Weak::upgrade)
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn publish(&self, sid: &str, origin: &str, snapshot: Arc<Snapshot>) -> Lease {
+        let mut state = self.0.lock().unwrap();
+        state
+            .prompts
+            .insert(origin.to_owned(), (sid.to_owned(), snapshot));
+        Lease {
+            bridge: self.clone(),
+            origin: origin.to_owned(),
+        }
+    }
+
+    pub fn cancel(&self, id: &str) {
+        if let Some((_, stop)) = self.0.lock().unwrap().calls.get_mut(id) {
+            stop.take();
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.prompts.clear();
+        state.calls.clear();
+    }
+
+    pub fn dispatch(&self, peer: &Peer, sender: RequestSender, call: WsToolCallRequest) {
+        let (Some(sid), Some(origin)) = (call.session_id, call.request_id) else {
+            return;
+        };
+        let mut state = self.0.lock().unwrap();
+        let Some((expected, snapshot)) = state.prompts.get(&origin) else {
+            return;
+        };
+        if *expected != sid || call.call_id.is_empty() || state.calls.contains_key(&call.call_id) {
+            return;
+        }
+        let Some(tool) = snapshot.routes.get(&call.name).cloned() else {
+            return;
+        };
+        let (stop, mut cancelled) = oneshot::channel();
+        state
+            .calls
+            .insert(call.call_id.clone(), (origin, Some(stop)));
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let id = call.call_id;
+            let allowed = call.arguments.is_object()
+                && tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    allowed = super::super::ask::allow_mcp(
+                        &peer, &sid, &id, &tool.server, &tool.name, &call.arguments,
+                    ) => allowed,
+                };
+            let outcome = if allowed {
+                let params = json!({"name": tool.name, "arguments": call.arguments});
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return,
+                    value = tool.endpoint.request("tools/call", params) => {
+                        value.and_then(|v|result(&id, v))
+                    }
+                }
+            } else {
+                Err("MCP tool permission denied")
+            };
+            let reply = outcome.unwrap_or_else(|e| WsToolCallResult::error(&id, e.into()));
+            if sender.send_tool_result(reply).await.is_err() {
+                tracing::warn!("acp: MCP result channel closed");
+            }
+        });
+    }
+}

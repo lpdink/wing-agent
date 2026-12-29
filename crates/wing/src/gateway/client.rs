@@ -18,6 +18,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::{CapacityError, ProtocolError};
 
+use wing_api_client::models::WsToolCallResult;
+
 use crate::gateway::chunk::Limits;
 use crate::gateway::chunk::Outcome;
 use crate::gateway::chunk::Reassembler;
@@ -128,8 +130,13 @@ pub(crate) enum MessageWriteError {
     Uncertain(String),
 }
 
+enum Frame {
+    Message(ClientRequest),
+    ToolResult(WsToolCallResult),
+}
+
 struct OutboundRequest {
-    request: ClientRequest,
+    request: Frame,
     receipt: Option<oneshot::Sender<Result<(), MessageWriteError>>>,
 }
 
@@ -258,7 +265,14 @@ impl GatewayClient {
                         request
                     },
                 };
-                let json = match serde_json::to_string(&request) {
+                let (request_id, encoded) = match request {
+                    Frame::Message(message) => {
+                        let json = serde_json::to_string(&message);
+                        (message.request_id, json)
+                    }
+                    Frame::ToolResult(reply) => (reply.call_id.clone(), reply.to_ws_text()),
+                };
+                let json = match encoded {
                     Ok(json) => json,
                     Err(error) => {
                         tracing::error!(%error, "failed to serialize request");
@@ -287,9 +301,9 @@ impl GatewayClient {
                 };
                 let write_failed = result.is_err();
                 if let Err(error) = &result {
-                    tracing::error!(?error, request_id = %request.request_id, "failed to write request");
+                    tracing::error!(?error, %request_id, "failed to write request");
                 } else {
-                    tracing::debug!(request_id = %request.request_id, "sent request");
+                    tracing::debug!(%request_id, "sent request");
                 }
                 if let Some(receipt) = receipt {
                     let _ = receipt.send(result);
@@ -539,6 +553,14 @@ impl RequestSender {
             origin_session_id,
             scoped_tools: Vec::new(),
         };
+        self.enqueue(Frame::Message(request)).await
+    }
+
+    pub(crate) async fn send_tool_result(&self, reply: WsToolCallResult) -> Result<()> {
+        self.enqueue(Frame::ToolResult(reply)).await
+    }
+
+    async fn enqueue(&self, request: Frame) -> Result<()> {
         self.tx
             .send(OutboundRequest {
                 request,
@@ -556,7 +578,7 @@ impl RequestSender {
         let (receipt, written) = oneshot::channel();
         self.tx
             .send(OutboundRequest {
-                request,
+                request: Frame::Message(request),
                 receipt: Some(receipt),
             })
             .await

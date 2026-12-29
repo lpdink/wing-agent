@@ -29,7 +29,7 @@ class Acp:
         self.cwd = str(cwd)
         self.updates: list[dict[str, Any]] = []
 
-    async def send(self, method: str, i: int | None = None, **params: Any) -> None:
+    async def send(self, method: str, i: int | None = None, /, **params: Any) -> None:
         frame = {"jsonrpc": "2.0", "method": method, "params": params}
         if i is not None:
             frame["id"] = i
