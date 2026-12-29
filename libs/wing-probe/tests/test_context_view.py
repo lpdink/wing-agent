@@ -160,6 +160,45 @@ def test_tool_pairing_passes_for_complete_body() -> None:
     ContextView(make_body()).assert_tool_pairing()
 
 
+def test_tool_pairing_checks_arguments_on_reuse() -> None:
+    body = make_body()
+    assistant, result = body["messages"][2:4]
+    retry = make_body()["messages"][2]
+    body["messages"] = [assistant, result, retry, result]
+    ContextView(body).assert_tool_pairing()
+    retry["tool_calls"][0]["function"]["arguments"] = "["
+    with pytest.raises(ContextAssertionError, match=r"message\[2\].*not a valid JSON"):
+        ContextView(body).assert_tool_pairing()
+    ContextView(body).assert_tool_pairing(require_json_args=False)
+
+
+@pytest.mark.parametrize("role", ["assistant", "user", "system"])
+def test_tool_pairing_rejects_late_result(role: str) -> None:
+    body = make_body()
+    body["messages"].insert(3, {"role": role, "content": "next"})
+    with pytest.raises(ContextAssertionError) as excinfo:
+        ContextView(body).assert_tool_pairing()
+    assert "missing paired tool message" in str(excinfo.value)
+    assert "orphan" in str(excinfo.value)
+
+
+def test_tool_pairing_rejects_result_before_call_and_missing_tail() -> None:
+    body = make_body()
+    assistant, result = body["messages"][2:4]
+    body["messages"] = [result, assistant]
+    with pytest.raises(ContextAssertionError) as excinfo:
+        ContextView(body).assert_tool_pairing()
+    assert "orphan" in str(excinfo.value)
+    assert "missing paired tool message" in str(excinfo.value)
+
+
+def test_tool_pairing_rejects_calls_outside_assistant() -> None:
+    body = make_body()
+    body["messages"][2]["role"] = "user"
+    with pytest.raises(ContextAssertionError, match="unexpected tool_calls"):
+        ContextView(body).assert_tool_pairing()
+
+
 def test_tool_pairing_reports_missing_pair_with_call_id_and_index() -> None:
     view = ContextView(_drop_message(make_body(), 3), source="request #1")
     with pytest.raises(ContextAssertionError) as excinfo:

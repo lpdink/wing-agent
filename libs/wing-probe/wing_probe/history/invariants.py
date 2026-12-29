@@ -43,6 +43,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from wing_probe._tool_pairing import ToolBatch
 from wing_probe.history.view import (
     COMPACT_PREFIX,
     MESSAGE_ROLES,
@@ -300,18 +301,11 @@ def assert_chain_invariants(view: HistoryView) -> None:
 
 def _arguments_problems(
     *,
-    position: int,
-    record: Mapping[str, Any],
-    call_id: str,
-    name: str,
+    where: str,
     call: Mapping[str, Any],
     allow_arguments_error: bool,
 ) -> list[str]:
     problems: list[str] = []
-    where = (
-        f"chain[{position}] {_record_ref(record, position=position)} "
-        f"call {call_id!r} ({name})"
-    )
     if "arguments" not in call:
         problems.append(f"{where}: missing 'arguments' field (工具参数缺失/半截块)")
     arguments = call.get("arguments")
@@ -350,9 +344,9 @@ def assert_tool_pairing(
 ) -> None:
     """活跃链上的 tool 配对不变量。
 
-    断言：每个 ``assistant.tool_calls`` 的 call_id 都被**其后**的 tool 消息配对；
-    没有孤儿 tool 消息（``tool_call_id`` 无前序 assistant tool_call）；没有重复
-    call_id / 重复 tool 结果；每个 tool_call 的参数是完整合法 JSON 对象
+    每条 ``assistant.tool_calls`` 独立成批，紧随其后的 tool 消息按调用顺序
+    一一配对，跳过事件。批内 ID 唯一，后续批次可以复用。无孤儿或重复结果。
+    每个 tool_call 的参数是完整合法 JSON 对象
     （无半截块）；``arguments_error`` 默认视为违规（见 ``allow_arguments_error``）。
 
     Args:
@@ -364,87 +358,62 @@ def assert_tool_pairing(
     """
     chain = view.active_chain()
     problems: list[str] = []
-    calls: dict[str, tuple[int, str]] = {}
-    paired: dict[str, int] = {}
+    batch = ToolBatch(problems)
 
     for position, record in enumerate(chain):
         if not is_message(record):
             continue
         role = record.get("role")
+        if role != "tool":
+            batch.finish()
         if role == "assistant":
             raw_calls = record.get("tool_calls")
-            if raw_calls is not None and not isinstance(raw_calls, list):
+            if raw_calls is None:
+                continue
+            where = f"chain[{position}] {_record_ref(record, position=position)}"
+            if not isinstance(raw_calls, list):
                 problems.append(
-                    f"chain[{position}] {_record_ref(record, position=position)}: "
-                    f"tool_calls is not a list ({type(raw_calls).__name__})"
+                    f"{where}: tool_calls is not a list ({type(raw_calls).__name__})"
                 )
                 continue
-            for call_position, raw_call in enumerate(raw_calls or []):
+            for call_position, raw_call in enumerate(raw_calls):
                 if not isinstance(raw_call, Mapping):
                     problems.append(
-                        f"chain[{position}] {_record_ref(record, position=position)} "
-                        f"tool_calls[{call_position}]: not an object "
+                        f"{where} tool_calls[{call_position}]: not an object "
                         f"({type(raw_call).__name__})"
                     )
                     continue
                 call_id = raw_call.get("id")
                 name = str(raw_call.get("name") or "")
-                if not isinstance(call_id, str) or not call_id:
+                if not isinstance(call_id, str) or not call_id.strip():
                     problems.append(
-                        f"chain[{position}] {_record_ref(record, position=position)} "
-                        f"tool_calls[{call_position}] ({name}): missing call id "
+                        f"{where} tool_calls[{call_position}] ({name}): missing call id "
                         "—— 无 id 的调用无法被配对"
                     )
                     continue
-                if call_id in calls:
+                if call_id in batch.calls:
                     problems.append(
-                        f"chain[{position}] {_record_ref(record, position=position)} "
-                        f"call {call_id!r}: duplicated call_id "
-                        f"(first at chain[{calls[call_id][0]}])"
+                        f"{where} call {call_id!r}: duplicated call_id "
+                        f"(first at chain[{position}])"
                     )
-                    continue
-                calls[call_id] = (position, name)
+                else:
+                    batch.calls[call_id] = (where, name)
                 problems.extend(
                     _arguments_problems(
-                        position=position,
-                        record=record,
-                        call_id=call_id,
-                        name=name,
+                        where=f"{where} call {call_id!r} ({name})",
                         call=raw_call,
                         allow_arguments_error=allow_arguments_error,
                     )
                 )
         elif role == "tool":
             call_id = record.get("tool_call_id")
-            if not isinstance(call_id, str) or not call_id:
-                problems.append(
-                    f"chain[{position}] {_record_ref(record, position=position)}: "
-                    "tool message without tool_call_id"
-                )
-            elif call_id not in calls:
-                problems.append(
-                    f"chain[{position}] {_record_ref(record, position=position)} "
-                    f"tool_call_id={call_id!r}: orphan "
-                    "(无前序 assistant tool_call)"
-                )
-            elif call_id in paired:
-                problems.append(
-                    f"chain[{position}] {_record_ref(record, position=position)} "
-                    f"tool_call_id={call_id!r}: duplicate tool result "
-                    f"(already paired at chain[{paired[call_id]}])"
-                )
+            where = f"chain[{position}] {_record_ref(record, position=position)}"
+            if not isinstance(call_id, str) or not call_id.strip():
+                problems.append(f"{where}: tool message without tool_call_id")
             else:
-                paired[call_id] = position
+                batch.result(call_id, where)
 
-    for call_id, (position, name) in calls.items():
-        if call_id not in paired:
-            record = chain[position]
-            problems.append(
-                f"chain[{position}] {_record_ref(record, position=position)} "
-                f"call {call_id!r} ({name}): missing paired tool message "
-                f"with tool_call_id={call_id!r}"
-            )
-
+    batch.finish()
     if problems:
         raise HistoryAssertionError(
             _failure(

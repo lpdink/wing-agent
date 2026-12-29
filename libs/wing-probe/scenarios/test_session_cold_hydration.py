@@ -25,6 +25,42 @@ LONG_TEXT = '{"uuid":"decoy","parent_uuid":"old"}\n正文 ' + "文" * (240 * 102
 pytestmark = [pytest.mark.asyncio, pytest.mark.probe_env(models=[MODEL])]
 
 
+async def test_tool_call_id_reuse_between_batches_survives_restart(
+    probe: Probe,
+) -> None:
+    def read(path: str) -> Turn:
+        return Turn.of(tool_calls=[ToolCall("Read", {"path": path}, id="lookup")])
+
+    (probe.workspace / "first").write_text("first result", encoding="utf-8")
+    (probe.workspace / "second").write_text("second result", encoding="utf-8")
+    probe.register(
+        MODEL,
+        read("missing"),
+        read("first"),
+        Turn.of(text="found"),
+        read("second"),
+        Turn.of(text="continued"),
+    )
+    session = await probe.session(model=MODEL, tools=["Read"], yolo=True)
+    assert (await session.chat("look up first")).data["result"] == "found"
+    await session.watch.expect("done")
+    hot = (await session.get())["messages"]
+    assert [m["tool_success"] for m in hot if m["role"] == "tool"] == [False, True]
+
+    await probe.restart_gateway()
+    resumed = await probe.resume(session.session_id)
+    assert (await resumed.watch.expect("sync_session")).data["messages"] == hot
+    assert (await resumed.chat("look up second")).data["result"] == "continued"
+    await resumed.watch.expect("done")
+    context = probe.last_request(MODEL).context()
+    assert [m.call_ids for m in context.messages if m.tool_calls] == [("lookup",)] * 3
+    failed, first, second = context.messages_of("tool")
+    assert failed.tool_call_id == first.tool_call_id == second.tool_call_id == "lookup"
+    assert "first result" in first.content and "second result" in second.content
+    assert probe.check_invariants() == []
+    context.assert_tool_pairing()
+
+
 async def test_concurrent_resume_and_subscribe_share_the_compacted_window(
     probe: Probe,
 ) -> None:

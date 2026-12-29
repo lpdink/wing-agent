@@ -403,6 +403,71 @@ def test_tool_pairing_passes_on_healthy_history(tmp_path: Path) -> None:
     view.assert_tool_pairing()
 
 
+def test_tool_pairing_allows_reuse_across_batches_with_events(tmp_path: Path) -> None:
+    records = paired_history()[:-1]
+    records.extend(
+        [
+            message(
+                "assistant",
+                uuid="a2",
+                parent="t2",
+                tool_calls=[call("call_1", "Read", {})],
+            ),
+            event("e", parent="a2", type_="diff_content"),
+            message("tool", uuid="t3", parent="e", tool_call_id="call_1"),
+        ]
+    )
+    view_of(tmp_path, records).assert_tool_pairing()
+
+
+@pytest.mark.parametrize("role", ["user", "system", "assistant"])
+def test_tool_result_cannot_cross_a_message_boundary(tmp_path: Path, role: str) -> None:
+    records = paired_history()[:-1]
+    records.insert(3, message(role, uuid="boundary", parent="t1", content="next"))
+    records[-1]["parent_uuid"] = "boundary"
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        view_of(tmp_path, records).assert_tool_pairing()
+    report = str(excinfo.value)
+    assert "missing paired tool message with tool_call_id='call_2'" in report
+    assert "tool_call_id='call_2': orphan" in report
+
+
+def test_tool_pairing_checks_both_batches_on_reuse(tmp_path: Path) -> None:
+    records = paired_history(second_call_result=False)[:-1]
+    records.extend(
+        [
+            message(
+                "assistant",
+                uuid="a2",
+                parent="t1",
+                tool_calls=[call("call_2", "Read", {})],
+            ),
+            message("tool", uuid="t2", parent="a2", tool_call_id="call_2"),
+            message("tool", uuid="tx", parent="t2", tool_call_id="call_2"),
+        ]
+    )
+    with pytest.raises(HistoryAssertionError) as excinfo:
+        view_of(tmp_path, records).assert_tool_pairing()
+    report = str(excinfo.value)
+    assert "missing paired tool message with tool_call_id='call_2'" in report
+    assert "duplicate tool result" in report
+    assert "duplicated call_id" not in report
+
+
+def test_tool_pairing_rejects_reordered_results(tmp_path: Path) -> None:
+    records = paired_history()
+    records[2]["tool_call_id"], records[3]["tool_call_id"] = "call_2", "call_1"
+    with pytest.raises(HistoryAssertionError, match="out of order"):
+        view_of(tmp_path, records).assert_tool_pairing()
+
+
+def test_tool_pairing_rejects_blank_id(tmp_path: Path) -> None:
+    records = paired_history()
+    records[1]["content_blocks"][0]["id"] = records[2]["tool_call_id"] = "  "
+    with pytest.raises(HistoryAssertionError, match="missing call id"):
+        view_of(tmp_path, records).assert_tool_pairing()
+
+
 def test_tool_pairing_detects_missing_pair(tmp_path: Path) -> None:
     view = view_of(tmp_path, paired_history(second_call_result=False))
     with pytest.raises(HistoryAssertionError) as excinfo:
