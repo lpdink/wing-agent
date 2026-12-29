@@ -297,3 +297,19 @@ func TestLoadCanonicalArchivedMetadataUsesDirectLookup(t *testing.T) {
 		t.Fatalf("missing metadata file: %+v, %v", meta, err)
 	}
 }
+
+func TestMediaDirectoryOccupiedByFile(t *testing.T) {
+	store := openFileStore(t)
+	const id = "media-failure"
+	const key = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	path := pathIn(pathIn(store.root, id), mediaDir)
+	original := []byte("preserve this file")
+	writeAt(t, path, original)
+	if err := store.WriteMedia(id, key, []byte("abc")); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("occupied media directory: %v", err)
+	}
+	assertHistoryBytes(t, path, original)
+	must(t, os.Remove(path))
+	must(t, store.WriteMedia(id, key, []byte("abc")))
+	assertHistoryBytes(t, pathIn(path, key), []byte("abc"))
+}

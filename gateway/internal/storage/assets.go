@@ -75,7 +75,12 @@ func (s *FileStore) WriteMedia(id, mediaID string, data []byte) error {
 	}
 	defer unlock()
 	path, _ = mediaPath(s.root, id, mediaID)
-	if err := mkdirDirectory(pathIn(pathIn(s.root, id), mediaDir)); err != nil {
+	dir := pathIn(pathIn(s.root, id), mediaDir)
+	if err := mkdirDirectory(dir); err != nil {
+		// A non-directory occupying this component must still report ENOTDIR.
+		if errors.Is(err, fs.ErrExist) {
+			return &os.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+		}
 		return err
 	}
 	current, err := os.Lstat(path)
