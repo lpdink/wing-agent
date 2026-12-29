@@ -42,7 +42,7 @@ make install PREFIX="$HOME/.local"
 
 排队期间断线或工具权限被撤销时，网关在首次写历史前丢弃失效输入，发送 `user_messages_dropped` 和轮次错误。此前已提交的消息保留。模型生成调用后、派发前若授权已失效，网关为已展示的调用返回失败回执。私有轮的上游重试和终态错误保留传输阶段、错误类别、适用的 HTTP 状态和处置提示，省略可能回显声明的响应正文。
 
-Rust 客户端从原始 JSON 文本解码工具声明和调用。处理 MCP 清单时，在首次将每页结果转为 `Value` 前调用 `wing_api_client::models::parse_tool_json`。私有调用直接从原始帧反序列化为 `WsToolCallRequest`。数值无法无损往返时应报告错误并放弃该清单或按 `call_id` 返回调用失败。先解成普通 `Value` 再检查无法恢复已舍入的数值。
+Rust 客户端从原始 JSON 文本解码工具声明和调用。处理 MCP 清单时，在首次将每页结果转为 `Value` 前调用 `wing_api_client::models::parse_tool_json`。常驻和临时调用都从原始帧反序列化为 `WsToolCallRequest`。清单中的数值无法无损往返时应报告错误并放弃该清单。调用参数无法无损解码时，宿主立即在原连接按 `call_id` 返回 `is_error: true` 的 `tool_call_result`，跳过执行并继续处理下一帧。先解成普通 `Value` 再检查无法恢复已舍入的数值。
 
 网关只向原连接发送调用。临时调用带有两个归属字段，普通注册工具的调用没有这两个字段。宿主须按当前连接、`session_id`、`request_id` 和 `name` 查找该轮授权。仅凭工具名匹配可能把普通注册调用交给私有处理器。每次调用的 `call_id` 独立于模型的 `tool_call_id`。
 

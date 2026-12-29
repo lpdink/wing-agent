@@ -682,25 +682,25 @@ fn scoped_tool_numbers_are_never_silently_rounded() {
     use wing::protocol::ClientRequest;
     use wing_api_client::models::WsToolCallRequest;
 
-    fn exact<T: serde::de::DeserializeOwned + serde::Serialize>(line: &str, number: &str) {
-        assert!(line.contains(number));
-        match serde_json::from_str::<T>(line) {
-            Ok(frame) => assert!(
-                serde_json::to_string(&frame).unwrap().contains(number),
-                "lost {number}"
-            ),
-            Err(err) => assert!(err.to_string().contains("lossless"), "{err}"),
+    let mut frames = include_str!("fixtures/wire_scoped_numbers.jsonl").lines();
+    for number in ["18446744073709551617", "0.123456789012345678901"] {
+        let prompt = frames.next().unwrap();
+        let call = frames.next().unwrap();
+        assert!(prompt.contains(number) && call.contains(number));
+        let errors = [
+            serde_json::from_str::<ClientRequest>(prompt).unwrap_err(),
+            serde_json::from_str::<WsToolCallRequest>(call).unwrap_err(),
+        ];
+        for err in errors {
+            assert!(err.to_string().contains("lossless"), "{err}");
         }
     }
-    let mut frames = include_str!("fixtures/wire_scoped_numbers.jsonl").lines();
-    for number in [
-        "18446744073709551617",
-        "0.123456789012345678901",
-        "90.33333333333333",
-    ] {
-        exact::<ClientRequest>(frames.next().unwrap(), number);
-        exact::<WsToolCallRequest>(frames.next().unwrap(), number);
-    }
+    // The shortest decimal for this f64 is identical to the Go token.
+    let prompt: ClientRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let call: WsToolCallRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
+    let limit = &prompt.scoped_tools[0].input_schema["properties"]["limit"]["const"];
+    assert_eq!(limit.to_string(), "90.33333333333333");
+    assert_eq!(call.arguments["bounds"][0].to_string(), "90.33333333333333");
     assert!(frames.next().is_none());
 }
 

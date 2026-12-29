@@ -33,14 +33,16 @@ pub(crate) fn decode_settings(
             return Ok(());
         }
         check_number(&mut state.values, steps, text, || {
-            repair_catalog.is_some_and(|catalog| {
-                state
-                    .problems
-                    .iter()
-                    .filter_map(|p| invalid_bool_path(catalog, p))
-                    .filter_map(parse_path)
-                    .any(|repair| repair == steps)
-            })
+            repair_catalog
+                .is_some_and(|catalog| {
+                    state
+                        .problems
+                        .iter()
+                        .filter_map(|p| invalid_bool_path(catalog, p))
+                        .filter_map(parse_path)
+                        .any(|repair| repair == steps)
+                })
+                .then(|| Value::String(text.to_owned()))
         })
     })?;
     Ok(state)
@@ -50,7 +52,7 @@ fn check_number(
     values: &mut Value,
     path: &[PathStep],
     original: &str,
-    repairable: impl FnOnce() -> bool,
+    repair: impl FnOnce() -> Option<Value>,
 ) -> serde_json::Result<()> {
     let value = path.iter().try_fold(values, |value, step| match step {
         PathStep::Key(key) => value.get_mut(key),
@@ -62,9 +64,8 @@ fn check_number(
         if original == encoded || same_decimal(original, &encoded) {
             return Ok(());
         }
-        if repairable() {
-            // Keep the rejected token invalid even if an editor echoes it verbatim.
-            *value = Value::String(original.to_owned());
+        if let Some(replacement) = repair() {
+            *value = replacement;
             return Ok(());
         }
     }
@@ -75,6 +76,13 @@ fn check_number(
 
 /// Decode an editor's JSON input without rounding numeric settings.
 pub fn parse_setting_json(raw: &str) -> serde_json::Result<Value> {
+    parse_checked_json(raw, |_| None)
+}
+
+pub(crate) fn parse_checked_json(
+    raw: &str,
+    repair: impl Fn(&str) -> Option<Value>,
+) -> serde_json::Result<Value> {
     let mut value = serde_json::from_str(raw).map_err(|error| {
         // A private serde_json wrapper can cause a data error quoting its value.
         if error.is_data() {
@@ -84,7 +92,7 @@ pub fn parse_setting_json(raw: &str) -> serde_json::Result<Value> {
         }
     })?;
     check_setting_tokens(raw, |path, text| {
-        check_number(&mut value, path, text, || false)
+        check_number(&mut value, path, text, || repair(text))
     })?;
     Ok(value)
 }
@@ -140,7 +148,7 @@ fn check_setting_tokens(
     Ok(())
 }
 
-fn same_decimal(left: &str, right: &str) -> bool {
+pub(crate) fn same_decimal(left: &str, right: &str) -> bool {
     // Preserve the YAML integer/float distinction and signed zero. No powers
     // of ten are materialized, even for extremely small exponents.
     fn parts(text: &str) -> Option<(bool, String, i64)> {
