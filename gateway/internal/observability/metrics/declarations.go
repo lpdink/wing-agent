@@ -74,7 +74,6 @@ const (
 	AuthRejections         Metric = "wing_auth_rejections_total"
 	EventBusEvents         Metric = "wing_event_bus_events_total"
 	EventBusFanout         Metric = "wing_event_bus_fanout_seconds"
-	EventBusErrors         Metric = "wing_event_bus_subscriber_errors_total"
 	EventBusSubscribers    Metric = "wing_event_bus_subscribers"
 	WSClientsRecycled      Metric = "wing_ws_clients_recycled_total"
 	WSOutboundBytes        Metric = "wing_ws_outbound_bytes_total"
@@ -169,8 +168,6 @@ func declarations() []declaration {
 		counter(AuthRejections, "HTTP requests rejected by gateway auth", "reason"),
 		counter(EventBusEvents, "Events emitted through the event bus", "type"),
 		histogram(EventBusFanout, "Time spent invoking event bus subscribers for one event", []float64{.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1}),
-		// Retain the public metric declaration. Watchers report delivery verdicts.
-		counter(EventBusErrors, "Exceptions raised by event bus subscribers"),
 		readout(EventBusSubscribers, "Current subscribers of the process event bus"),
 		cumulativeReadout(WSClientsRecycled, "Event WS connections recycled", "reason"),
 		cumulativeReadout(WSOutboundBytes, "UTF-8 bytes sent by the event WS sender"),
