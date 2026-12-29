@@ -669,6 +669,14 @@ fn scoped_tool_rpc_preserves_the_prompt_route() {
         wire(&stop),
         serde_json::from_str::<serde_json::Value>(cancel).unwrap()
     );
+    for frame in [call, cancel] {
+        let event: WingEvent = serde_json::from_str(frame).unwrap();
+        assert_eq!(
+            wire(&event),
+            serde_json::from_str::<serde_json::Value>(frame).unwrap()
+        );
+        assert!(event.meta().is_none());
+    }
     assert_eq!(message.scoped_tools[0].name, request.name);
     assert_eq!(request.session_id.as_ref(), Some(&message.session_id));
     assert_eq!(request.request_id.as_ref(), Some(&message.request_id));

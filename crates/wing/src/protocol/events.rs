@@ -811,6 +811,20 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
+    /// Private host RPCs bypass session subscriptions, including the live event projector.
+    #[serde(rename = "tool_call_request")]
+    ToolCallRequest {
+        call_id: String,
+        name: String,
+        arguments: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    #[serde(rename = "tool_call_cancel")]
+    ToolCallCancel { call_id: String },
+
     /// Catch-all for unknown event types — prevents deserialization failures
     /// when wing adds new event types.
     #[serde(other)]
@@ -950,6 +964,8 @@ impl WingEvent {
             Self::SessionInit { .. } => "session_init",
             Self::SessionListChanged(_) => "session_list_changed",
             Self::SessionListReset { .. } => "session_list_reset",
+            Self::ToolCallRequest { .. } => "tool_call_request",
+            Self::ToolCallCancel { .. } => "tool_call_cancel",
             Self::Unknown => "unknown",
         }
     }
@@ -993,7 +1009,11 @@ impl WingEvent {
             Self::SyncSession(snapshot) | Self::SessionHistoryRefreshed(snapshot) => {
                 Some(&snapshot.meta)
             }
-            Self::SessionListChanged(_) | Self::SessionListReset { .. } | Self::Unknown => None,
+            Self::ToolCallRequest { .. }
+            | Self::ToolCallCancel { .. }
+            | Self::SessionListChanged(_)
+            | Self::SessionListReset { .. }
+            | Self::Unknown => None,
         }
     }
 
