@@ -240,8 +240,16 @@ func New(ctx context.Context, options Options) (*App, error) {
 			}
 		},
 	})
+	remote := tools.NewRemote(registry, func() time.Duration {
+		if cfg := a.state.Load().config; cfg != nil {
+			return seconds(cfg.Gateway().RemoteToolTimeout)
+		}
+		return tools.DefaultRemoteTimeout
+	})
+	remoteAdapter := &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)}
 	if transport, ok := a.services.Sessions.(*sessionTransport); ok {
 		transport.providerOptions = a.pool.Peek
+		transport.remote = remoteAdapter
 	}
 	if boot.OK() {
 		result := a.enterOperational(boot.Config)
@@ -268,13 +276,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 		a.metrics.observeTerminalReaped(reason)
 		logger.Info("terminal reaped", "id", id, "reason", reason)
 	})
-	remote := tools.NewRemote(registry, func() time.Duration {
-		if cfg := a.state.Load().config; cfg != nil {
-			return seconds(cfg.Gateway().RemoteToolTimeout)
-		}
-		return tools.DefaultRemoteTimeout
-	})
-	remoteAdapter := &remoteTools{remote: remote, log: logger, hosts: make(map[*httpapi.Client]*tools.Host)}
 	a.wire = httpapi.New(httpapi.Options{
 		Host: policyHost, Version: options.Version, Commit: options.Commit, Started: started,
 		Origins: origins, Logger: logger, Policy: func() httpapi.Policy { return a.state.Load().policy },

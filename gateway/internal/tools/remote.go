@@ -19,6 +19,8 @@ type RemoteRequest struct {
 	CallID    string          `json:"call_id"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+	SessionID string          `json:"session_id,omitempty"`
+	RequestID string          `json:"request_id,omitempty"`
 }
 
 // Sender queues or sends via the connection's single writer. It must be safe
@@ -199,6 +201,10 @@ func (r *Remote) Resolve(host *Host, callID, result string, isError bool) bool {
 }
 
 func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage) (Output, error) {
+	return r.dispatchWithScope(ctx, inv, clientID, name, args, nil)
+}
+
+func (r *Remote) dispatchWithScope(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage, scope *promptHost) (Output, error) {
 	timeout := DefaultRemoteTimeout
 	if r.timeout != nil {
 		timeout = r.timeout()
@@ -212,7 +218,7 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	call := &pendingCall{ctx: ctx, deadline: deadline, done: make(chan remoteResult, 1)}
 	r.registry.mu.Lock()
 	host := r.hosts[clientID]
-	if host == nil {
+	if host == nil || (scope != nil && host != scope.host) {
 		r.registry.mu.Unlock()
 		if ctx.Err() == nil {
 			inv.recordError("remote_unavailable")
@@ -230,17 +236,28 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 		cancelSend()
 	}
 	err := sendCtx.Err()
-	if err == nil {
-		err = host.sender.SendToolCall(sendCtx, RemoteRequest{CallID: callID, Name: name, Arguments: args})
+	attempted := err == nil
+	if attempted {
+		request := RemoteRequest{CallID: callID, Name: name, Arguments: args}
+		if scope != nil {
+			request.SessionID, request.RequestID = inv.SessionID, scope.requestID
+		}
+		err = host.sender.SendToolCall(sendCtx, request)
+	}
+	finish := func(err error) {
+		outcome := remoteFailure(ctx, deadline, timeout, name, err)
+		if r.finish(host, callID, outcome) && scope != nil && attempted {
+			scope.cancel(callID)
+		}
 	}
 	if err != nil || budget.Err() != nil {
-		r.finish(host, callID, remoteFailure(ctx, deadline, timeout, name, err))
+		finish(err)
 	}
 	var outcome remoteResult
 	select {
 	case outcome = <-call.done:
 	case <-budget.Done():
-		r.finish(host, callID, remoteFailure(ctx, deadline, timeout, name, nil))
+		finish(nil)
 		outcome = <-call.done
 	}
 	// A reply or disconnect can win settlement even when the send returned an error.
@@ -250,10 +267,10 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	return Output{Content: outcome.text}, outcome.err
 }
 
-func (r *Remote) finish(host *Host, id string, outcome remoteResult) {
+func (r *Remote) finish(host *Host, id string, outcome remoteResult) bool {
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	settle(host, id, outcome)
+	return settle(host, id, outcome)
 }
 
 // settle is called with the registry lock held. A buffered result lets the

@@ -245,6 +245,15 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 	if err != nil {
 		return invalidf("%s", err)
 	}
+	declarations, err := toolDeclarations(bindings, snapshot)
+	if err != nil {
+		return err
+	}
+	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
+	return nil
+}
+
+func toolDeclarations(bindings []tools.Binding, snapshot tools.Snapshot) ([]conversation.ToolDeclaration, error) {
 	namespaces := make(map[string]string, len(bindings))
 	for _, tool := range bindings {
 		entry := tool.Entry()
@@ -257,14 +266,13 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 			Function tools.Declaration `json:"function"`
 		}{"function", declaration})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		declarations = append(declarations, conversation.ToolDeclaration{
 			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
 		})
 	}
-	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
-	return nil
+	return declarations, nil
 }
 
 func (b binding) execution(m *managedSession) Execution {
@@ -320,7 +328,13 @@ func (t *Turn) Execution(ctx context.Context) (Execution, error) {
 		if st.managed.binding.pendingPublication != nil {
 			return Execution{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 		}
-		return st.managed.binding.execution(st.managed), nil
+		execution := st.managed.binding.execution(st.managed)
+		if scope := t.scopedTools(); scope != nil {
+			if err := scope.apply(st.managed, &execution); err != nil {
+				return Execution{}, err
+			}
+		}
+		return execution, nil
 	})
 }
 

@@ -15,6 +15,7 @@ import (
 )
 
 type sessionTransport struct {
+	remote          *remoteTools
 	ctx             context.Context
 	service         *session.Service
 	config          func() *settings.Config
@@ -34,6 +35,11 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 	}
 	if message.ToolCallID != nil {
 		input.ToolCallID = *message.ToolCallID
+	}
+	if len(message.ScopedTools) > 0 {
+		if err := s.remote.scope(message, &input); err != nil {
+			return &httpapi.Error{Status: http.StatusBadRequest, Detail: err.Error()}
+		}
 	}
 	err := s.service.Post(ctx, message.SessionID, input)
 	if errors.Is(err, session.ErrInactiveAsk) {

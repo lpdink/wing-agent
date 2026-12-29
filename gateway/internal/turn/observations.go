@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
@@ -79,5 +80,30 @@ func (r *Runner) callProvider(ctx context.Context, b *Binding, operation string,
 	if err != nil {
 		r.logFailure(ctx, b, operation, "transport", max(1, result.Attempt), false, err)
 	}
-	return result, err
+	return result, b.transportDiagnostic(err)
+}
+
+// Upstream validators may quote the entire private declaration in an HTTP or
+// stream error. Project only after retry decisions and bounded telemetry.
+func (b *Binding) transportDiagnostic(err error) error {
+	if err == nil || !b.Tools.HasScopedTools() || err == context.Canceled || err == provider.ErrClosed {
+		return err
+	}
+	class := provider.ErrorClass(err)
+	var httpErr *provider.HTTPError
+	if errors.As(err, &httpErr) {
+		action := "check the model and scoped tool schemas"
+		switch {
+		case httpErr.StatusCode == 401 || httpErr.StatusCode == 403:
+			action = "check provider credentials and access"
+		case httpErr.StatusCode == 429 || httpErr.StatusCode >= 500:
+			action = "check provider availability and rate limits before retrying"
+		}
+		return fmt.Errorf("provider transport failure (%s, HTTP %d): %s", class, httpErr.StatusCode, action)
+	}
+	var timeout *provider.TimeoutError
+	if errors.As(err, &timeout) {
+		return fmt.Errorf("provider transport failure (%s): %w", class, timeout)
+	}
+	return fmt.Errorf("provider transport failure (%s): check provider connectivity and scoped tool support", class)
 }

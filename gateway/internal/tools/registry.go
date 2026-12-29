@@ -162,6 +162,7 @@ func newBinding(namespace string, spec Spec, handler Handler) (Binding, error) {
 
 // Snapshot preserves binding order and remains usable after catalog changes.
 type Snapshot struct {
+	scoped  bool
 	ordered []Binding
 	byName  map[string]Binding
 }
