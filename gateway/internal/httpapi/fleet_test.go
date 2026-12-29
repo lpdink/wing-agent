@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -13,6 +14,33 @@ import (
 
 	"github.com/lpdink/wing-agent/gateway/internal/fleet"
 )
+
+func TestFleetHealthInstanceIsPerGateway(t *testing.T) {
+	newGateway := func() *Server {
+		supervisor := fleet.New(t.Context(), slog.Default())
+		t.Cleanup(supervisor.Close)
+		server := New(Options{Fleet: supervisor})
+		t.Cleanup(server.Close)
+		return server
+	}
+	instance := func(server *Server) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+		r.RemoteAddr = "127.0.0.1:37713"
+		r.Header.Set("X-Wing-Fleet-Probe", "1")
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		id := w.Header().Get("X-Wing-Gateway-Instance")
+		if w.Code != 200 || id == "" || strings.Contains(w.Body.String(), id) {
+			t.Fatalf("unexpected health response: %d %v %s", w.Code, w.Header(), w.Body)
+		}
+		return id
+	}
+	hub := newGateway()
+	if id := instance(hub); instance(hub) != id || instance(newGateway()) == id {
+		t.Fatal("expected a stable, per-gateway instance ID")
+	}
+}
 
 func TestFleetProxyAuthorityAndRawTarget(t *testing.T) {
 	for _, tc := range []struct {
