@@ -7,7 +7,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
-// promptTools travels with exactly one queued input. It never enters binding,
+// promptTools travels with exactly one queued input. It never enters the session binding,
 // which also supplies fork, compaction, session snapshots and stored metadata.
 type promptTools struct {
 	lifetime             context.Context
@@ -21,11 +21,11 @@ func (in *Input) SetScopedTools(lifetime context.Context, sessionID string, bind
 	if err != nil {
 		return invalidf("invalid scoped_tools: %s", err)
 	}
-	declarations, err := toolDeclarations(bindings, snapshot)
-	if err != nil {
+	var local binding
+	if err := local.installTools(bindings, snapshot, ""); err != nil {
 		return err
 	}
-	in.scope = &promptTools{lifetime, sessionID, in.RequestID, snapshot, declarations}
+	in.scope = &promptTools{lifetime, sessionID, in.RequestID, local.tools, local.executable}
 	return nil
 }
 

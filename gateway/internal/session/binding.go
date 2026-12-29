@@ -245,15 +245,10 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 	if err != nil {
 		return invalidf("%s", err)
 	}
-	declarations, err := toolDeclarations(bindings, snapshot)
-	if err != nil {
-		return err
-	}
-	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
-	return nil
+	return b.installTools(bindings, snapshot, warning)
 }
 
-func toolDeclarations(bindings []tools.Binding, snapshot tools.Snapshot) ([]conversation.ToolDeclaration, error) {
+func (b *binding) installTools(bindings []tools.Binding, snapshot tools.Snapshot, warning string) error {
 	namespaces := make(map[string]string, len(bindings))
 	for _, tool := range bindings {
 		entry := tool.Entry()
@@ -266,13 +261,14 @@ func toolDeclarations(bindings []tools.Binding, snapshot tools.Snapshot) ([]conv
 			Function tools.Declaration `json:"function"`
 		}{"function", declaration})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		declarations = append(declarations, conversation.ToolDeclaration{
 			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
 		})
 	}
-	return declarations, nil
+	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
+	return nil
 }
 
 func (b binding) execution(m *managedSession) Execution {
