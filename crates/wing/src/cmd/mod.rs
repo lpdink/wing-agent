@@ -630,15 +630,7 @@ pub enum Command {
 
     /// Serve ACP (Agent Client Protocol) on stdio — for ACP clients (editors,
     /// agent orchestrators). Bridges every ACP session to a local wing session.
-    Acp {
-        /// Agent template for new sessions (default: gateway default template).
-        #[arg(long)]
-        agent: Option<String>,
-
-        /// Initial model override for new sessions (clients can change it later).
-        #[arg(long)]
-        model: Option<String>,
-    },
+    Acp(crate::acp::AcpArgs),
 }
 
 /// Error message when the top-level `--tag` is used outside stdio mode.
@@ -802,6 +794,24 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
     ];
     if let Some(message) = misplaced.into_iter().flatten().next() {
         eprintln!("wing error: {message}");
+        return ExitCode::FAILURE;
+    }
+
+    if matches!(cli.command, Some(Command::Acp(_)))
+        && (cli.model.is_some()
+            || cli.tools.is_some()
+            || cli.resume.is_some()
+            || cli.effort.is_some()
+            || cli.max_turns.is_some()
+            || cli.system_prompt.is_some()
+            || cli.append_system_prompt.is_some()
+            || cli.yolo
+            || cli.input_format != "text"
+            || cli.output_format != "text")
+    {
+        eprintln!(
+            "wing error: top-level stdio options do not apply to ACP. See `wing acp --help` for session defaults after the subcommand."
+        );
         return ExitCode::FAILURE;
     }
 
@@ -969,9 +979,7 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
             Command::Models => crate::cmd::query::run_models(cli.json).await,
             Command::Tools => crate::cmd::query::run_tools(cli.json).await,
             Command::Agents => crate::cmd::query::run_agents(cli.json).await,
-            Command::Acp { agent, model } => {
-                crate::acp::run_acp(crate::acp::AcpArgs { agent, model }).await
-            }
+            Command::Acp(args) => crate::acp::run_acp(args).await,
         },
         None => {
             // Smart default: auto-start gateway if needed, then enter TUI.

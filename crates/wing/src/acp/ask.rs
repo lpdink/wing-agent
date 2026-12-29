@@ -1,9 +1,10 @@
 //! Ask 映射：`ask` 事件（`questions` 形态）→ ACP 的正式交互面。
 //!
-//! 两径分流：
+//! 按网关调用和客户端能力分流：
 //!
 //! | 情形 | 出路 |
 //! |------|------|
+//! | Bash 授权 | `session/request_permission`，仅允许一次或拒绝一次 |
 //! | 客户端有 elicitation 能力 | `elicitation/create`（form 模式，**能力门控**） |
 //! | 客户端无 elicitation 能力（或回 `-32601`） | 回退：逐题串行 `session/request_permission` |
 //!
@@ -21,10 +22,10 @@
 //! 可测性：整条流程（`resolve_with`）只依赖 [`AskInteraction`] 这一小片交互面，
 //! 单测用脚本化 mock 驱动，不需要真实连接。
 
+use std::borrow::Cow;
 use std::future::Future;
 
-use agent_client_protocol::Client;
-use agent_client_protocol::ConnectionTo;
+use super::wire::{Peer, convert};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::CreateElicitationRequest;
 use agent_client_protocol::schema::v1::CreateElicitationResponse;
@@ -49,6 +50,7 @@ use agent_client_protocol::schema::v1::ToolCallId;
 use agent_client_protocol::schema::v1::ToolCallUpdate;
 use agent_client_protocol::schema::v1::ToolCallUpdateFields;
 use agent_client_protocol::schema::v1::ToolKind;
+use agent_client_protocol::schema::v2;
 
 use crate::protocol::AskQuestion;
 use crate::protocol::WingEvent;
@@ -138,22 +140,44 @@ pub trait AskInteraction {
 /// `block_task` 要求调用方**已在 dispatch loop 之外**（cookbook 的用法约定）——
 /// ask 处理跑在 `cx.spawn` 出去的轮次任务里，满足前提。
 struct ConnectionAsk<'a> {
-    connection: &'a ConnectionTo<Client>,
+    connection: &'a Peer,
 }
 
 impl AskInteraction for ConnectionAsk<'_> {
-    fn permission(
+    async fn permission(
         &self,
         request: RequestPermissionRequest,
-    ) -> impl Future<Output = Result<RequestPermissionResponse, Error>> + Send {
-        self.connection.send_request(request).block_task()
+    ) -> Result<RequestPermissionResponse, Error> {
+        let peer = self.connection;
+        if !peer.v2 {
+            return peer.cx.send_request(request).block_task().await;
+        }
+        let title = request
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "Permission".to_string());
+        let subject: v2::ToolCallUpdate = convert(request.tool_call)?;
+        let request = v2::RequestPermissionRequest::new(
+            request.session_id.0,
+            title,
+            convert(request.options)?,
+        )
+        .subject(v2::RequestPermissionSubject::from(subject));
+        convert(peer.cx.send_request(request).block_task().await?)
     }
 
-    fn elicitation(
+    async fn elicitation(
         &self,
         request: CreateElicitationRequest,
-    ) -> impl Future<Output = Result<CreateElicitationResponse, Error>> + Send {
-        self.connection.send_request(request).block_task()
+    ) -> Result<CreateElicitationResponse, Error> {
+        let peer = self.connection;
+        if !peer.v2 {
+            return peer.cx.send_request(request).block_task().await;
+        }
+        let request: v2::CreateElicitationRequest = convert(request)?;
+        convert(peer.cx.send_request(request).block_task().await?)
     }
 }
 
@@ -183,14 +207,33 @@ impl AskOutcome {
 /// 处理一条 `ask` 事件：分类 → 表单 / 回退 → 返回要回写的答案。
 ///
 /// `None` = 该事件不可应答（非 `ask` / 空 `tool_call_id`，已记 warn）。
-pub async fn resolve(
+pub(super) async fn resolve(
     hub: &SessionHub,
-    connection: &ConnectionTo<Client>,
+    connection: &Peer,
     session_id: &SessionId,
     event: &WingEvent,
+    command: Option<String>,
 ) -> Option<AskOutcome> {
     let (tool_call_id, questions) = classify(event)?;
     let interaction = ConnectionAsk { connection };
+    if tool_call_id.trim().is_empty() {
+        return None;
+    }
+    let confirmation =
+        matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command");
+    if confirmation || command.is_some() {
+        // Confirm only the exact command in the Bash waiter's question. A follow-up without
+        // the original command cannot independently establish consent.
+        let command = command?;
+        if !confirmation
+            || command.trim().is_empty()
+            || questions[0].question
+                != format!("⚠️ Dangerous command detected:\n```bash\n{command}\n```\nProceed?")
+        {
+            return None;
+        }
+        return Some(confirm_command(&interaction, session_id, tool_call_id, command).await);
+    }
     Some(
         resolve_with(
             &interaction,
@@ -201,6 +244,41 @@ pub async fn resolve(
         )
         .await,
     )
+}
+
+/// The Go Bash executor recognizes exactly these prefixed answers. Never accept client-provided text.
+async fn confirm_command(
+    interaction: &impl AskInteraction,
+    session_id: &SessionId,
+    id: &str,
+    command: String,
+) -> AskOutcome {
+    let call = ToolCallUpdate::new(
+        ToolCallId::new(id),
+        ToolCallUpdateFields::new()
+            .name("Bash")
+            .title(format!("Run command?\n{command}"))
+            .kind(ToolKind::Execute)
+            .raw_input(serde_json::json!({"command": command})),
+    );
+    let request = RequestPermissionRequest::new(
+        session_id.clone(),
+        call,
+        vec![
+            PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject", "Reject once", PermissionOptionKind::RejectOnce),
+        ],
+    );
+    let result = interaction.permission(request).await;
+    let answer = match result.as_ref().map(|r| &r.outcome) {
+        Ok(RequestPermissionOutcome::Selected(selected)) => match selected.option_id.0.as_ref() {
+            "allow" => "Dangerous command: y",
+            "reject" => "Dangerous command: n",
+            _ => ASK_CANCEL_CONTENT,
+        },
+        _ => ASK_CANCEL_CONTENT,
+    };
+    AskOutcome::answer(answer)
 }
 
 /// [`resolve`] 的内层：与 hub / 真实连接无关的应答流程（单测直接驱动这一层）。
@@ -397,37 +475,71 @@ fn elicitation_answer(questions: &[AskQuestion], response: &CreateElicitationRes
     }
 }
 
-/// 逐题一行 `header: answer`。
-///
-/// **逐字契约**：格式与 TUI 的 `AskPanel::build_response` 一致，未答占位直接复用它的
-/// 常量（`shared::panels::ask`）——一致由同一份常量保证，不靠两处字符串巧合相等。
+/// 多题表单的每道题占一行，供后端按行配对。单题保留原有多行答复。
 fn answer_lines(
     questions: &[AskQuestion],
     content: Option<&std::collections::BTreeMap<String, ElicitationContentValue>>,
 ) -> String {
+    let single_line = questions.len() > 1;
     questions
         .iter()
-        .map(|question| {
+        .enumerate()
+        .map(|(index, question)| {
             let value = content.and_then(|content| content.get(&question.id));
-            format!("{}: {}", question.tab_label(), answer_text(value))
+            let answer = answer_text(value, single_line);
+            let label = question.tab_label();
+            if single_line && label.contains(answer_line_break) {
+                // The consumer accepts an unprefixed answer and cannot strip a rewritten label.
+                unprefixed_answer(answer, index, questions.len())
+            } else {
+                format!("{label}: {answer}")
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// 单题答案文本：`StringArray`（多选）过滤空项后以 `", "` 连接（与 TUI 的多选同格式）；
-/// `String` 原样；缺失 / 空 / 空白 / 类型不符 → 未答占位。
-fn answer_text(value: Option<&ElicitationContentValue>) -> String {
+fn unprefixed_answer(mut answer: String, index: usize, question_count: usize) -> String {
+    // Preserve positional answers even at the trimmed edges of a multiline reply.
+    let edge = index == 0 || index + 1 == question_count;
+    if edge && answer.chars().all(|c| c.is_whitespace() || c == '\u{1f}') {
+        return UNANSWERED_PLACEHOLDER.to_string();
+    }
+    if index == 0 && answer.starts_with('/') {
+        // Gateways expand commands before the consumer strips leading whitespace.
+        answer.insert(0, ' ');
+    }
+    answer
+}
+
+// Match splitLines in gateway/internal/tools/ask.go.
+fn answer_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}'
+            ..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn answer_field(text: &str, single_line: bool) -> Cow<'_, str> {
+    if single_line && text.contains(answer_line_break) {
+        let folded = text.replace("\r\n", "\n").replace(answer_line_break, " ");
+        Cow::Owned(folded.trim().to_owned())
+    } else {
+        Cow::Borrowed(text.trim())
+    }
+}
+
+/// 多选逐项格式化并过滤空项。空白、缺失或不支持的值类型使用未答占位。
+fn answer_text(value: Option<&ElicitationContentValue>, single_line: bool) -> String {
     let text = match value {
         Some(ElicitationContentValue::StringArray(labels)) => labels
             .iter()
-            .map(|label| label.trim())
+            .map(|label| answer_field(label, single_line))
             .filter(|label| !label.is_empty())
             .collect::<Vec<_>>()
             .join(", "),
-        Some(ElicitationContentValue::String(text)) => text.trim().to_string(),
-        // number / integer / boolean 与未来的变体：wing 的题型只有选择与自由文本，
-        // 对不上的值一律按未答（不猜）。
+        Some(ElicitationContentValue::String(text)) => answer_field(text, single_line).into_owned(),
         _ => String::new(),
     };
     if text.is_empty() {
@@ -473,12 +585,12 @@ async fn fallback_questions(
     while answers.len() < questions.len() {
         answers.push(UNANSWERED_PLACEHOLDER.to_string());
     }
-    questions
+    let content = questions
         .iter()
         .zip(answers)
-        .map(|(question, answer)| format!("{}: {}", question.tab_label(), answer))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|(q, answer)| (q.id.clone(), ElicitationContentValue::String(answer)))
+        .collect();
+    answer_lines(questions, Some(&content))
 }
 
 /// 单题一张权限卡片；`None` = 客户端取消了轮次（不追问后续题目）。
@@ -1070,6 +1182,97 @@ mod tests {
         let response = accepted(&[("features", json!(["多选"]))]);
         let lines = elicitation_answer(questions, &response);
         assert!(lines.contains("features: 多选"), "{lines}");
+    }
+
+    #[test]
+    fn elicitation_multiline_answers_follow_question_order() {
+        let event = questions_ask();
+        let questions = questions_of(&event);
+        let response = accepted(&[
+            ("name", json!("李\r\n明")),
+            (
+                "features",
+                json!(["预览, 快速\u{85}模式", "\u{1c}", "多选\n\t中"]),
+            ),
+            ("theme", json!("深\n\n色\\n")),
+        ]);
+        assert_eq!(
+            elicitation_answer(questions, &response),
+            "配色: 深  色\\n\nfeatures: 预览, 快速 模式, 多选 \t中\n名字: 李 明"
+        );
+    }
+
+    #[test]
+    fn elicitation_omits_multiline_labels_and_looks_up_original_ids() {
+        let event = questions_ask();
+        let mut questions = questions_of(&event).to_vec();
+        questions[0].header = "配\u{2028}色".to_string();
+        questions[1].id = "features\r\noriginal".to_string();
+        let mut fourth = questions[2].clone();
+        fourth.id = "extra".to_string();
+        fourth.header = "补充".to_string();
+        questions.push(fourth);
+
+        let response = accepted(&[
+            ("extra", json!(false)),
+            ("features original", json!(["wrong ID"])),
+            ("features\r\noriginal", json!(["预览\n模式"])),
+            ("theme", json!("深\u{1d}色")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            "深 色\n预览 模式\n名字: (user did not answer)\n补充: (user did not answer)"
+        );
+    }
+
+    #[test]
+    fn elicitation_preserves_unprefixed_content_through_reply_boundary_handling() {
+        let event = questions_ask();
+        let mut questions = questions_of(&event).to_vec();
+        for question in &mut questions {
+            question.header = "Line\nLabel".to_string();
+        }
+        let response = accepted(&[
+            ("theme", json!("/first")),
+            ("features", json!("\u{1f}")),
+            ("name", json!("a\u{1f}b")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            " /first\n\u{1f}\na\u{1f}b"
+        );
+        let response = accepted(&[
+            ("theme", json!("\u{1f} \u{1f}")),
+            ("features", json!("/middle")),
+            ("name", json!("\u{1f}")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            "(user did not answer)\n/middle\n(user did not answer)"
+        );
+    }
+
+    #[test]
+    fn elicitation_distinguishes_single_answers_from_two_question_forms() {
+        let event = questions_ask();
+        let questions = questions_of(&event);
+        let response = accepted(&[
+            ("features", json!(["先\r\n后", "\t", "末尾"])),
+            ("name", json!("\r\n\u{1e}\u{85}")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions[1..], &response),
+            "features: 先 后, 末尾\n名字: (user did not answer)"
+        );
+        assert_eq!(
+            elicitation_answer(&questions[1..2], &response),
+            "features: 先\r\n后, 末尾"
+        );
+        let response = accepted(&[("name", json!("李\r\n 明"))]);
+        assert_eq!(
+            elicitation_answer(&questions[2..], &response),
+            "名字: 李\r\n 明"
+        );
     }
 
     // ---- ② 回退 ----

@@ -4,7 +4,7 @@ The `wing` binary for [wing-agent](https://github.com/lpdink/wing-agent) — one
 
 - **TUI** (default): interactive, human-in-the-loop session
 - **stdio** (`wing -p`): headless, Claude Code compatible NDJSON, so external orchestrators can drive wing
-- **ACP** (`wing acp`): an Agent Client Protocol v1 server on stdio, so editors and agent clients (Zed, omnigent, …) can drive wing
+- **ACP** (`wing acp`): a stdio server for stable v1 and draft v2. See the [T3 and ACP guide](https://github.com/lpdink/wing-agent/blob/develop/docs/acp.md)
 - **Orchestration CLI**: background tasks (`wing run` / `wait` / `ps` / `info` / `tail` / `head`) and gateway lifecycle (`wing start` / `stop` / `restart` / `status`)
 
 Install the same version of the Rust client and the native Go gateway with

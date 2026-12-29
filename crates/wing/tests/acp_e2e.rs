@@ -243,7 +243,7 @@ async fn prompt_streams_in_order_and_reports_end_turn() {
                 .await?;
             let sid = new.session_id.to_string();
 
-            // 建会话请求体：workspace = 客户端 cwd；**不设 yolo**（危险操作要在 ACP 可见）。
+            // 建会话请求体：workspace = 客户端 cwd；显式关闭 yolo（危险操作要在 ACP 可见）。
             let create = gw
                 .wait_request("session/create", |r| r.path == "/api/session/create")
                 .await;
@@ -251,8 +251,8 @@ async fn prompt_streams_in_order_and_reports_end_turn() {
             let create_body = create.body.expect("create 请求体");
             assert_eq!(create_body["workspace"], ws.as_str());
             assert!(
-                create_body["agent"].get("yolo").is_none(),
-                "acp 前端不得设置 yolo：{create_body}"
+                create_body["agent"]["yolo"] == false,
+                "acp 必须关闭 yolo：{create_body}"
             );
 
             // 订阅带 X-Client-Id（与 WS 握手一致）。
@@ -489,8 +489,8 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
     let gw = Arc::clone(&gateway);
     let ws = workspace.clone();
 
-    permissions.push(PermissionReply::Select("__wing_opt_0_0".to_string()));
-    permissions.push(PermissionReply::Select("__wing_opt_0_1".to_string()));
+    permissions.push(PermissionReply::Select("allow".to_string()));
+    permissions.push(PermissionReply::Select("reject".to_string()));
     permissions.push(PermissionReply::Cancel);
 
     run_client(
@@ -507,13 +507,18 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
             let sid = new.session_id.to_string();
 
             for (turn, command, tool_call_id, expected) in [
-                (1, "rm -rf /tmp/wing-e2e-scratch", "tc-bash-1", "Bash: y"),
-                (2, "git push --force", "tc-bash-2", "Bash: yolo"),
+                (
+                    1,
+                    "rm -rf /tmp/wing-e2e-scratch",
+                    "tc-bash-1",
+                    "Dangerous command: y",
+                ),
+                (2, "git push --force", "tc-bash-2", "Dangerous command: n"),
                 (
                     3,
                     "mkfs.ext4 /dev/disk9",
                     "tc-bash-3",
-                    "Bash: (user did not answer)",
+                    "__wing_ask_cancelled__",
                 ),
             ] {
                 let prompt = spawn_prompt(&connection, new.session_id.clone(), command)?;
@@ -530,30 +535,17 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
                     "Bash",
                     json!({"command": command}),
                 )));
-                gw.push(local(single_choice_ask(
-                    tool_call_id,
-                    "Bash",
-                    &format!("Allow running: {command}?"),
-                    &["y", "yolo", "n"],
-                )));
-
-                // 权限卡片：逐题 id + 保留 optionId（label 原样展示）+ Skip。
+                gw.push(local(command_confirmation(tool_call_id, command)));
                 let request = rec.wait_permission("permission 请求", turn).await;
                 assert_eq!(request["sessionId"], sid.as_str());
-                assert_eq!(
-                    request["toolCall"]["toolCallId"],
-                    format!("{tool_call_id}:confirm"),
-                    "逐题合成的卡片 id"
-                );
+                assert_eq!(request["toolCall"]["toolCallId"], tool_call_id);
+                assert_eq!(request["toolCall"]["rawInput"]["command"], command);
                 assert_eq!(
                     request["options"],
                     json!([
-                        {"optionId": "__wing_opt_0_0", "name": "y", "kind": "allow_once"},
-                        {"optionId": "__wing_opt_0_1", "name": "yolo", "kind": "allow_once"},
-                        {"optionId": "__wing_opt_0_2", "name": "n", "kind": "allow_once"},
-                        {"optionId": "__wing_skip__", "name": "Skip", "kind": "reject_once"},
-                    ]),
-                    "逐题 permission 的 optionId / kind 映射"
+                        {"optionId":"allow", "name":"Allow once", "kind":"allow_once"},
+                        {"optionId":"reject", "name":"Reject once", "kind":"reject_once"},
+                    ])
                 );
 
                 // 回写：WS ClientRequest{content, tool_call_id}（定向 resolve feedback waiter）。
@@ -972,7 +964,7 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
             assert_eq!(relay["configOptions"][0]["id"], "model");
             assert_eq!(relay["configOptions"][0]["currentValue"], "echo-3");
 
-            // 未知 model id：网关 400（含 available ids）→ invalid params 带原文。
+            // 未知 model id：明确指出配置错误，避免回传输入和网关目录。
             let error = connection
                 .send_request(SetSessionConfigOptionRequest::new(
                     new.session_id.clone(),
@@ -984,8 +976,8 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 .expect_err("未知 model id 必须报错");
             assert_eq!(error.code, ErrorCode::InvalidParams);
             let text = format!("{error:?}");
-            assert!(text.contains("unknown model id 'nope'"), "{text}");
-            assert!(text.contains("echo-1"), "available ids 带上: {text}");
+            assert!(error.message.contains("model ID") && error.message.contains("configOptions"));
+            assert!(!text.contains("nope") && !text.contains("echo-1"), "{text}");
 
             // 未知 config id：invalid params（不静默接受一个不存在的 option）。
             let error = connection
@@ -1089,26 +1081,165 @@ async fn session_list_maps_filters_and_paginates() {
                 .await?;
             assert!(other.sessions.is_empty(), "前缀不命中");
 
-            // 越界 offset：空页 + 无游标（不是错误）。
-            let beyond = connection
-                .send_request(ListSessionsRequest::new().cursor("999"))
-                .block_task()
-                .await?;
-            assert!(beyond.sessions.is_empty());
-            assert!(beyond.next_cursor.is_none());
-
-            // 非法游标：invalid params。
-            let error = connection
-                .send_request(ListSessionsRequest::new().cursor("not-a-cursor"))
-                .block_task()
-                .await
-                .expect_err("非法 cursor 必须报错");
-            assert_eq!(error.code, ErrorCode::InvalidParams);
+            for cursor in ["999", "not-a-cursor", ""] {
+                let error = connection
+                    .send_request(ListSessionsRequest::new().cursor(cursor))
+                    .block_task()
+                    .await
+                    .expect_err("未签发的游标必须报错");
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(error.message.contains("Omit cursor"));
+            }
             Ok(())
         },
     )
     .await
     .expect("session/list 场景");
+    assert_eq!(gateway.requests_for("/api/session/list").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_interleaves_filtered_snapshots_and_retries_over_stdio() {
+    const A: &str = "/synthetic/a";
+    const B: &str = "/synthetic/b";
+    const LIST: &str = "/api/session/list";
+    const TIME: &str = "2026-01-02T03:04:05";
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let timestamp = chrono::NaiveDateTime::parse_from_str(TIME, "%Y-%m-%dT%H:%M:%S")
+        .unwrap()
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .unwrap()
+        .to_rfc3339();
+    let row = |i: usize, cwd: &str| {
+        session_row(
+            &format!("s{i:04}"),
+            Some(&format!("标题 {i}")),
+            Some(cwd),
+            Some(TIME),
+        )
+    };
+    let entry = |i: usize, cwd: &str| {
+        json!({"sessionId": format!("s{i:04}"), "title": format!("标题 {i}"),
+               "cwd": cwd, "updatedAt": timestamp})
+    };
+    let mut rows: Vec<_> = (0..101)
+        .flat_map(|i| [row(i, A), row(i + 101, B)])
+        .collect();
+    rows.extend([
+        session_row("missing", None, None, None),
+        session_row("relative", None, Some("relative/dir"), None),
+    ]);
+    gateway.set_sessions(rows.clone());
+
+    let init = |id| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "initialize",
+                            "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+    };
+    let list = |id: u64, params| json!({"jsonrpc": "2.0", "id": id, "method": "session/list", "params": params});
+    let mut agent = RawAgent::spawn(&home);
+    agent.send(init(1)).await;
+    assert!(agent.next_frame().await.get("result").is_some());
+    agent.send(list(2, json!({"cwd": A}))).await;
+    let old = agent.next_frame().await;
+    assert_eq!(old["id"], 2);
+    assert_eq!(
+        old["result"]["sessions"],
+        json!((0..100).map(|i| entry(i, A)).collect::<Vec<_>>())
+    );
+    let cursor = old["result"]["nextCursor"].as_str().unwrap();
+    assert_eq!(gateway.requests_for(LIST).len(), 1);
+
+    let mut promoted = rows.remove(200);
+    promoted["status"] = json!("idle");
+    rows.insert(0, promoted);
+    gateway.set_sessions(rows);
+    agent.send(list(3, json!({"cwd": A}))).await;
+    agent.send(list(4, json!({"cwd": B}))).await;
+    agent.send(list(5, json!({"cursor": cursor}))).await;
+    agent
+        .send(list(6, json!({"cursor": cursor, "cwd": format!("{A}/")})))
+        .await;
+    let mut received = BTreeMap::new();
+    for _ in 0..4 {
+        let frame = agent.next_frame().await;
+        assert!(
+            received
+                .insert(frame["id"].as_u64().unwrap(), frame)
+                .is_none()
+        );
+    }
+    let new_a = &received[&3]["result"];
+    let first_b = &received[&4]["result"];
+    assert_eq!(
+        new_a["sessions"],
+        json!(
+            std::iter::once(100)
+                .chain(0..99)
+                .map(|i| entry(i, A))
+                .collect::<Vec<_>>()
+        )
+    );
+    assert_eq!(
+        first_b["sessions"],
+        json!((101..201).map(|i| entry(i, B)).collect::<Vec<_>>())
+    );
+    assert_eq!(received[&5]["result"], json!({"sessions": [entry(100, A)]}));
+    assert_eq!(received[&6]["result"], received[&5]["result"]);
+    assert_eq!(gateway.requests_for(LIST).len(), 3);
+
+    for (id, page, last, cwd) in [(7, new_a, 99, A), (8, first_b, 201, B)] {
+        let next = page["nextCursor"].as_str().unwrap();
+        assert_ne!(next, cursor);
+        agent.send(list(id, json!({"cursor": next}))).await;
+        let frame = agent.next_frame().await;
+        assert_eq!(frame["id"], id);
+        assert_eq!(frame["result"], json!({"sessions": [entry(last, cwd)]}));
+    }
+    let assert_invalid_cursor = |response: Value, id: u64| {
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], -32602);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Omit cursor")
+        );
+    };
+    for (id, cwd) in [(9, B), (10, "/synthetic/a/sub")] {
+        agent
+            .send(list(id, json!({"cursor": cursor, "cwd": cwd})))
+            .await;
+        assert_invalid_cursor(agent.next_frame().await, id);
+    }
+    agent.send(list(11, json!({"cursor": cursor}))).await;
+    assert_eq!(agent.next_frame().await["result"], received[&5]["result"]);
+    assert_eq!(gateway.requests_for(LIST).len(), 3);
+
+    for id in [12, 13] {
+        agent.send(list(id, json!({"cwd": A}))).await;
+        let frame = agent.next_frame().await;
+        assert_eq!(frame["id"], id);
+        assert_eq!(frame["result"]["sessions"], new_a["sessions"]);
+    }
+    agent
+        .send(list(14, json!({"cursor": new_a["nextCursor"]})))
+        .await;
+    assert_invalid_cursor(agent.next_frame().await, 14);
+    agent.send(list(15, json!({"cursor": cursor}))).await;
+    assert_eq!(agent.next_frame().await["result"], received[&5]["result"]);
+    agent.shutdown().await;
+
+    let mut next_connection = RawAgent::spawn(&home);
+    next_connection.send(init(1)).await;
+    assert!(next_connection.next_frame().await.get("result").is_some());
+    next_connection
+        .send(list(2, json!({"cursor": cursor})))
+        .await;
+    assert_invalid_cursor(next_connection.next_frame().await, 2);
+    assert_eq!(gateway.requests_for(LIST).len(), 5);
+    next_connection.shutdown().await;
 }
 
 // ============================================================
@@ -1636,14 +1767,9 @@ async fn cancel_during_an_ask_discards_the_late_answer() {
                 "Bash",
                 json!({"command": command}),
             )));
-            gw.push(local(single_choice_ask(
-                "tc-cancel-ask",
-                "Bash",
-                &format!("Allow running: {command}?"),
-                &["y", "n", "yolo"],
-            )));
+            gw.push(local(command_confirmation("tc-cancel-ask", command)));
             let request = rec.wait_permission("permission 请求", 1).await;
-            assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask:confirm");
+            assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask");
 
             // 取消在途轮次：interrupt →（测试推）interrupted。
             connection.send_notification(CancelNotification::new(new.session_id.clone()))?;
@@ -2106,3 +2232,355 @@ async fn an_external_interrupt_needs_an_ordered_idle_snapshot() {
     assert!(agent.next_frame().await.get("result").is_some());
     agent.shutdown().await;
 }
+
+fn command_confirmation(id: &str, command: &str) -> Value {
+    let question = format!("⚠️ Dangerous command detected:\n```bash\n{command}\n```\nProceed?");
+    let mut ask = single_choice_ask(id, "Dangerous command", &question, &["y", "n", "yolo"]);
+    ask["questions"][0]["id"] = json!("dangerous_command");
+    ask
+}
+
+const PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 50, 9, 3, 0, 0, 248, 0,
+    157, 204, 106, 33, 120, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const IMAGE_ID: &str = "4258699ba0181027db1c32e7d9360339ccf87658015a24cd1424a0a5bd1b329c";
+const ENCODED: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_images_are_session_scoped_and_replay_with_failures() {
+    let harness = Harness::start().await;
+    let gw = Arc::clone(&harness.gateway);
+    let ws = harness.workspace();
+    let recorder = Recorder::new();
+    let rec = Arc::clone(&recorder);
+    let client = async move |connection: ConnectionTo<Agent>| {
+        initialize(&connection, false).await?;
+        let new = connection
+            .send_request(NewSessionRequest::new(ws.clone()))
+            .block_task()
+            .await?;
+        let sid = new.session_id.to_string();
+        gw.set_image(&sid, IMAGE_ID, PNG);
+        let media =
+            json!([{"id":IMAGE_ID,"mime":"image/png","width":1,"height":1,"bytes":PNG.len()}]);
+        let prompt = spawn_prompt(&connection, new.session_id.clone(), "show")?;
+        let inbound = gw
+            .wait_ws_inbound("prompt", |f| {
+                f["session_id"] == sid && f["content"] == "show"
+            })
+            .await;
+        let local = commit_prompt(&gw, &sid, &inbound);
+        gw.push(local(tool_call("view", "View", json!({}))));
+        let mut result = tool_call_result("view", "View", "partial", false);
+        result["tool_media"] = media.clone();
+        gw.push(local(result));
+        gw.push(local(turn_result()));
+        prompt.await.unwrap()?;
+        let verify = |id: &str, present: bool| {
+            let updates = rec.updates_for(id);
+            let failed = updates.iter().find(|u| u["status"] == "failed").unwrap();
+            assert_eq!(failed["rawOutput"], "partial");
+            let content = updates
+                .iter()
+                .rev()
+                .find(|u| u["toolCallId"] == "view" && u["content"].is_array())
+                .unwrap()["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(content[0]["content"]["text"], "partial");
+            if present {
+                assert!(
+                    content.iter().any(|c| c["content"]["type"] == "image"
+                        && c["content"]["data"] == ENCODED
+                        && c["content"]["mimeType"] == "image/png"),
+                    "{content:?}"
+                );
+            } else {
+                assert!(content.iter().all(|c| c["content"]["type"] != "image"));
+                assert!(content.iter().any(|c| {
+                    c["content"]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Image #1") && s.contains("unavailable"))
+                }));
+            }
+        };
+        verify(&sid, true);
+        for id in ["history", "different"] {
+            gw.add_resumable(id, Some(&ws));
+            if id == "history" {
+                gw.set_image(id, IMAGE_ID, PNG);
+            }
+            let message = json!({"role":"tool", "content":"partial", "tool_call_id":"view", "tool_success":false, "media":media});
+            gw.set_subscription_frames(id, vec![sync_session(id, json!([message]), json!([]))]);
+            connection
+                .send_request(LoadSessionRequest::new(id, ws.clone()))
+                .block_task()
+                .await?;
+            verify(id, id == "history");
+        }
+        Ok(())
+    };
+    run_client(
+        harness.agent(),
+        recorder,
+        PermissionScript::new(),
+        ElicitationScript::new(),
+        client,
+    )
+    .await
+    .unwrap();
+}
+
+impl RawAgent {
+    async fn initialized(home: &TempHome, version: u8) -> Self {
+        let mut agent = Self::spawn(home);
+        agent.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":version,"info":{"name":"fixture","version":"1"},"capabilities":{},"clientCapabilities":{}
+        }})).await;
+        assert_eq!(
+            agent.next_frame().await["result"]["protocolVersion"],
+            version
+        );
+        agent
+    }
+
+    async fn response(&mut self, id: u64) -> Value {
+        loop {
+            let frame = self.next_frame().await;
+            if frame["id"] == id {
+                return frame;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+        }
+    }
+
+    async fn change_effort(&mut self, id: u64) {
+        self.send(
+            json!({"jsonrpc":"2.0","method":"session/set_config_option","id":id,
+            "params":{"sessionId":"old","type":"id","configId":"effort","value":"high"}}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn activation_immediate_cancel_while_commands_are_held() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        let (reached, release) = gateway.hold_next("/api/commands");
+        agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.path(),"mcpServers":[]}})).await;
+        let sid = agent.response(2).await["result"]["sessionId"].clone();
+        reached.await.expect("expected the optional command lookup");
+        // Commands may still be loading. Keep the pre-submit check pending until the
+        // following invalid request acknowledges dispatch of the preceding cancel.
+        let (checking, submit) = gateway.hold_next("/api/session/info");
+        agent.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"stop"}]}})).await;
+        checking
+            .await
+            .expect("prompt must reach preflight while commands are held");
+        agent
+            .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}))
+            .await;
+        agent
+            .send(
+                json!({"jsonrpc":"2.0","id":5,"method":"session/list","params":{"cwd":"relative"}}),
+            )
+            .await;
+        assert_eq!(agent.response(5).await["error"]["code"], -32602);
+        submit.send(None).expect("preflight must still be pending");
+        let reply = tokio::time::timeout(Duration::from_secs(3), agent.response(3))
+            .await
+            .expect("cancelled prompt did not finish after preflight");
+        if version == 1 {
+            assert_eq!(reply["result"]["stopReason"], "cancelled");
+        } else {
+            assert_eq!(reply["error"]["code"], -32800);
+        }
+        assert!(gateway.ws_inbound().is_empty());
+        agent
+            .send(
+                json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":sid}}),
+            )
+            .await;
+        assert!(agent.response(4).await.get("result").is_some());
+        release.send(None).unwrap();
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn activation_config_requires_successful_subscribe() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        gateway.add_resumable("old", home.path().to_str());
+        let (reached, release) = gateway.hold_next("/api/session/subscribe");
+        agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"old","cwd":home.path()}})).await;
+        reached.await.unwrap();
+        agent.change_effort(3).await;
+        assert_eq!(agent.response(3).await["error"]["code"], -32602);
+        release
+            .send(Some((503, json!({"detail":"failed"}))))
+            .unwrap();
+        assert!(agent.response(2).await.get("error").is_some());
+        assert!(gateway.requests_for("/api/session/update").is_empty());
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn activation_config_cannot_cross_close_and_reopen() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        gateway.add_resumable("old", home.path().to_str());
+        let params = json!({"sessionId":"old","cwd":home.path()});
+        agent
+            .send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":params}))
+            .await;
+        assert!(agent.response(2).await.get("result").is_some());
+        let (reached, release) = gateway.hold_next("/api/models");
+        agent.change_effort(3).await;
+        reached.await.unwrap();
+        agent.send(json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"old"}})).await;
+        assert!(agent.response(4).await.get("result").is_some());
+        agent
+            .send(json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":params}))
+            .await;
+        assert!(agent.response(5).await.get("result").is_some());
+        release.send(None).unwrap();
+        assert_eq!(agent.response(3).await["error"]["code"], -32602);
+        assert!(gateway.requests_for("/api/session/update").is_empty());
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn activation_rejects_mismatched_canonical_id_before_subscribing() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        let (reached, release) = gateway.hold_next("/api/session/resume");
+        agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"OLD","cwd":home.path()}})).await;
+        reached.await.unwrap();
+        release
+            .send(Some((
+                200,
+                json!({"session_id":"old", "workspace":home.path()}),
+            )))
+            .unwrap();
+        assert_eq!(agent.response(2).await["error"]["code"], -32602);
+        assert!(gateway.requests_for("/api/session/subscribe").is_empty());
+        assert!(gateway.ws_inbound().is_empty());
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_replay_keeps_the_live_card_table() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let mut agent = RawAgent::initialized(&home, 1).await;
+    let sid = "old";
+    let params = json!({"sessionId":sid,"cwd":home.path(),"mcpServers":[]});
+    gateway.add_resumable(sid, home.path().to_str());
+    agent
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":params}))
+        .await;
+    agent.response(2).await;
+    gateway.push(wing_event(
+        sid,
+        tool_call("edit", "Edit", json!({"path":"/tmp/file"})),
+    ));
+    assert_eq!(agent.next_update().await["toolCallId"], "edit");
+    let diff = wing_event(sid, diff_content("edit", "/tmp/file", Some("old"), "new"));
+    gateway.push(diff.clone());
+    assert_eq!(
+        agent.next_update().await["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (reached, release) = gateway.hold_next("/api/session/subscribe");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"session/load","params":params}))
+        .await;
+    reached.await.unwrap();
+    release
+        .send(Some((503, json!({"detail":"failed"}))))
+        .unwrap();
+    assert!(agent.response(3).await.get("error").is_some());
+    gateway.push(diff);
+    assert_eq!(
+        agent.next_update().await["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn unmatched_bash_confirmation_fails_without_an_approval_card() {
+    for version in [1, 2] {
+        for id in ["command", ""] {
+            let gw = FakeGateway::start();
+            let home = TempHome::new(gw.port());
+            let mut agent = RawAgent::initialized(&home, version).await;
+            agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.path(),"mcpServers":[]}})).await;
+            let created = agent.response(2).await;
+            let sid = created["result"]["sessionId"].as_str().unwrap();
+            agent.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"test"}]}})).await;
+            let inbound = gw
+                .wait_ws_inbound("prompt", |frame| frame["content"] == "test")
+                .await;
+            let local = commit_prompt(&gw, sid, &inbound);
+            gw.push(local(tool_call(
+                id,
+                "Bash",
+                json!({"command":"echo different"}),
+            )));
+            gw.push(local(command_confirmation(id, "echo original")));
+            let response = agent.response(3).await;
+            if version == 1 {
+                assert!(
+                    response["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("answer")
+                );
+            } else {
+                assert!(response["result"]["messageId"].is_string());
+                loop {
+                    let update = agent.next_update().await;
+                    if update["state"] == "idle" {
+                        assert_eq!(update["stopReason"], "error");
+                        assert!(
+                            update["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("answer")
+                        );
+                        break;
+                    }
+                }
+            }
+            assert_eq!(gw.requests_for("/api/session/interrupt").len(), 1);
+            assert_eq!(gw.ws_inbound().len(), 1);
+            agent.shutdown().await;
+        }
+    }
+}
+
+#[path = "acp_harness/protocol.rs"]
+mod protocol;

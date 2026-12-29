@@ -300,3 +300,64 @@ func TestInterruptPairsCompletedCallsAndDropsPendingArguments(t *testing.T) {
 		t.Errorf("invalid interrupted result: %+v", result)
 	}
 }
+
+func TestInvalidCallBatchCannotPublishOrDispatch(t *testing.T) {
+	for name, id := range map[string]string{"empty": "", "blank": " \t", "duplicate": "save"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bound, decls := fixtureTool(t, "Write")
+			binding := Binding{Model: "writer", Tools: bound, Declarations: decls, Invocation: tools.Invocation{CWD: dir, Yolo: true}}
+			call := conversation.Block{Type: conversation.BlockToolUse, Name: "Write", ID: "save", Input: json.RawMessage(`{"path":"note","content":"saved"}`)}
+			other := call
+			other.ID = id
+			batches := [][]conversation.Block{{call, other}, {call}, {{Type: conversation.BlockText, Text: "done"}}}
+			runner := New(Dependencies{
+				Resolve: func(context.Context, *session.Turn) (Binding, error) { return binding, nil },
+				Generate: func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error) {
+					if len(batches) == 0 {
+						return provider.Result{}, fmt.Errorf("unexpected generation")
+					}
+					blocks := batches[0]
+					batches = batches[1:]
+					return provider.Result{Final: true, Blocks: blocks}, nil
+				},
+			})
+			ctx, owner, events := localSession(t, runner.Run, nil)
+			if err := owner.Post(ctx, session.Input{RequestID: "bad", Content: "write"}); err != nil {
+				t.Fatal(err)
+			}
+			var failed bool
+			for !failed {
+				select {
+				case event := <-events:
+					switch event.Type {
+					case "assistant_turn", "tool_call_result", "tool_result_turn":
+						t.Fatalf("invalid batch published %s", event.Type)
+					case "turn_result":
+						result := event.Data.(session.Result)
+						var reasons []string
+						if err := json.Unmarshal(event.Wire()["errors"], &reasons); err != nil || len(reasons) != 1 || !strings.Contains(reasons[0], "tool call ID") || result.Subtype != "error_during_execution" || result.Err == nil {
+							t.Fatalf("unexpected terminal: %+v, reasons %v, err %v", result, reasons, err)
+						}
+						failed = true
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			awaitEvent(t, ctx, events, "done")
+			path := filepath.Join(dir, "note")
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("invalid batch touched note: %v", err)
+			}
+			if err := owner.Post(ctx, session.Input{RequestID: "good", Content: "try again"}); err != nil {
+				t.Fatal(err)
+			}
+			receipt := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
+			result := awaitEvent(t, ctx, events, "done").Data.(session.Result)
+			if data, err := os.ReadFile(path); err != nil || string(data) != "saved" || receipt["tool_call_id"] != "save" || receipt["tool_success"] != true || result.Subtype != "success" || result.Text != "done" {
+				t.Fatalf("valid reuse: %+v, %v, file %q, %v", result, receipt, data, err)
+			}
+		})
+	}
+}

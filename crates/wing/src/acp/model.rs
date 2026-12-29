@@ -1,26 +1,5 @@
-//! 模型选择：`model` session config option 的构造、热切换与外部变更中继。
-//!
-//! ACP 的模型选择 = **session config option**（`category: "model"` 的 select）：客户端从
-//! `session/new` / `session/load` / `session/resume` 响应的 `configOptions` 里渲染下拉，用户选中
-//! 某一项 → `session/set_config_option`；本模块把值翻译成 `POST /api/session/update {model_id}`，
-//! 成功后回**全量** options（协议语义）。
-//!
-//! # 值域
-//!
-//! 广告出去的值 id **就是 model_id**（全局唯一引用词，`providers[].models` 的 `id`）——不用
-//! provider 前缀消歧：同名模型跨 provider 各自有独立 id，值原样回送即命中。label = 声明的
-//! `display_name`（缺省回落调用名），group = provider（展示分组）。
-//! `currentValue`（[`SessionModel::current_value_id`]）= 会话当前的 model_id；为空（metadata 无 id
-//! 无 id 且反查不中）时回落调用名，**不编任何前缀**。
-//!
-//! 未命中 id 的校验在**网关**（400，错误文案含 available ids 与 name 提示）——前端只做「非空值」
-//! 的本地检查，不猜、不回落、不解析字符串结构。
-//!
-//! # 当前状态的数据源
-//!
-//! `GET /api/session/get` 的 `agent: AgentInfo`——`model_id` / `provider_name` /
-//! `model_display_name` 都在这里（info 端点有 `model_id` + `provider_name`，但 agent 才是本模块一直
-//! 对账的那一份）。
+//! ACP session configuration. The gateway resolves model IDs and reports the effective effort.
+//! Both the initial response and subsequent changes use the same model catalog and session info.
 //!
 //! # 中继
 //!
@@ -45,12 +24,31 @@ use wing_api_client::models::UpdateSessionRequest;
 use crate::protocol::WingEvent;
 
 use super::session::SessionHub;
+use super::wire::{failure, invalid};
 
-/// `model` config option 的 id（客户端的 `configId`；也是我们自己唯一的 option）。
+/// `model` config option 的 id（客户端的 `configId`）。
 pub const CONFIG_ID: &str = "model";
 
 /// option 的人读名字（客户端菜单里的标题）。
 const CONFIG_NAME: &str = "Model";
+const EFFORT_ID: &str = "effort";
+pub(super) const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn effort_option(current: &str) -> SessionConfigOption {
+    let mut values = vec![SessionConfigSelectOption::new("", "No explicit effort")];
+    values.extend(EFFORTS.map(|level| SessionConfigSelectOption::new(level, level)));
+    if !current.is_empty() && !EFFORTS.contains(&current) {
+        values.push(SessionConfigSelectOption::new(current.to_owned(), current));
+    }
+    SessionConfigOption::select(
+        EFFORT_ID,
+        "Reasoning effort (OpenAI)",
+        current.to_owned(),
+        values,
+    )
+    .category(SessionConfigOptionCategory::ThoughtLevel)
+    .description("Stored with this session. Sent to OpenAI-compatible providers only.")
+}
 
 // ============================================================
 // 领域取值
@@ -107,10 +105,7 @@ pub fn build_options(catalog: &ModelsResponse, current: &SessionModel) -> Vec<Se
                 continue;
             };
             if seen.iter().any(|value| value == id) {
-                tracing::debug!(
-                    value = id,
-                    "acp: duplicate model id in the catalog; skipped"
-                );
+                tracing::debug!("acp: duplicate model id in the catalog; skipped");
                 continue;
             }
             seen.push(id.to_string());
@@ -170,10 +165,9 @@ fn append_current(
             )),
         },
         // provider 缺席：值本身仍可发（就是 currentValue），但没有诚实的组放它。
-        None => tracing::debug!(
-            model = %current.model,
-            "acp: current model has no provider; not appended to the option values",
-        ),
+        None => {
+            tracing::debug!("acp: current model has no provider; not appended to the option values",)
+        }
     }
 }
 
@@ -185,9 +179,13 @@ fn append_current(
 pub fn is_model_change(event: &WingEvent) -> bool {
     match event {
         WingEvent::SessionStateChanged {
-            model_id, model, ..
+            model_id,
+            model,
+            reasoning_effort,
+            ..
         } => {
-            model_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+            reasoning_effort.is_some()
+                || model_id.as_deref().is_some_and(|id| !id.trim().is_empty())
                 || model.as_deref().is_some_and(|m| !m.trim().is_empty())
         }
         _ => false,
@@ -213,86 +211,82 @@ pub async fn options_for(
     hub: &SessionHub,
     session_id: &str,
 ) -> Result<Vec<SessionConfigOption>, Error> {
-    let current = fetch_state(hub, session_id).await?;
+    let (model, effort) = fetch_state(hub, session_id).await?;
     let catalog = fetch_catalog(hub).await?;
-    Ok(build_options(&catalog, &current))
+    Ok(session_options(&catalog, &model, &effort))
 }
 
-/// `session/set_config_option` 的全流程：校验 → 更新网关 → 全量 options。
-///
-/// 值就是 model_id，直接下发——不解析、不补 provider、不回落。未知 id 由网关报 400
-/// （错误文案含 available ids + name 提示），映射为 JSON-RPC invalid_params 原文回给客户端。
+fn session_options(
+    catalog: &ModelsResponse,
+    model: &SessionModel,
+    effort: &str,
+) -> Vec<SessionConfigOption> {
+    let mut options = build_options(catalog, model);
+    options.push(effort_option(effort));
+    options
+}
+
+/// Validate before mutating, then return all options, including changes made by another frontend.
 pub async fn set_config_option(
     hub: &SessionHub,
     request: &SetSessionConfigOptionRequest,
 ) -> Result<Vec<SessionConfigOption>, Error> {
     let session_id = request.session_id.to_string();
-    if !hub.knows(&session_id) {
-        return Err(Error::invalid_params().data(format!("unknown session: {session_id}")));
-    }
-    let model_id = check_request(request.config_id.0.as_ref(), &request.value)?.to_string();
-
-    // 目录先取：它只用于构造返回的**值列表**（不含任何解析），失败就不进入变更——
-    // 反向顺序（update 成功、目录失败）会让客户端以为没切成。
+    let activation = hub.activation(&session_id)?;
+    let id = request.config_id.0.as_ref();
+    let value = check_request(id, &request.value)?;
     let catalog = fetch_catalog(hub).await?;
-
-    let update = UpdateSessionRequest {
+    let _commit = activation.begin_write().await?;
+    let (mut model, mut effort) = fetch_state(hub, &session_id).await?;
+    let mut update = UpdateSessionRequest {
         session_id: session_id.clone(),
-        model_id: Some(model_id.clone()),
         ..Default::default()
     };
+    if id == EFFORT_ID {
+        if !value.is_empty() && value != effort && !EFFORTS.contains(&value) {
+            return Err(invalid("unsupported reasoning effort"));
+        }
+        effort = value.to_owned();
+        update.reasoning_effort = Some(effort.clone());
+    } else {
+        model = SessionModel {
+            model_id: Some(value.to_owned()),
+            ..Default::default()
+        };
+        update.model_id = model.model_id.clone();
+    }
     hub.http
         .update_session(&update)
         .await
         .map_err(update_error)?;
-    tracing::info!(session_id, model_id = %model_id, "acp: model switched");
-
-    // 成功 → 全量 options。**重新取**会话状态：网关是权威（随后还有 `session_state_changed` 中继兜底）。
-    // 重取失败**不报错**：切换已生效，回 JSON-RPC error 会让客户端以为没切成（omnigent 还会据此把
-    // 「本进程不支持模型切换」永久关掉）；用请求值兜底 + warn，中继会纠正成权威值。
-    let current = match fetch_state(hub, &session_id).await {
-        Ok(current) => current,
+    // An update already applied must not look like a failed write if only the re-read fails.
+    match fetch_state(hub, &session_id).await {
+        Ok(current) => (model, effort) = current,
         Err(err) => {
-            tracing::warn!(
-                session_id,
-                error = %err,
-                "acp: could not re-read the session state after the switch; echoing the requested value"
-            );
-            SessionModel {
-                model_id: Some(model_id),
-                // 调用名未知（重取失败）：留空让 append 守卫跳过值列表补项——
-                // currentValue 仍是请求的 id，客户端照着原值回送即可再次命中。
-                model: String::new(),
-                display_name: None,
-                provider: None,
-            }
+            tracing::warn!(error = %err, "acp: could not re-read the updated session")
         }
-    };
-    Ok(build_options(&catalog, &current))
+    }
+    Ok(session_options(&catalog, &model, &effort))
 }
 
-/// 请求头的校验（不含要 HTTP 的步骤）：config id 必须是我们广告的 `model`，值必须非空。
-///
-/// 客户端发来的 `value` 有两种线上形状（ACP schema：无 `type` = 值 id；`type: "boolean"` =
-/// 布尔）——我们只广告 select，收到布尔值只能是客户端用错了 id。
 fn check_request<'a>(
     config_id: &str,
     value: &'a agent_client_protocol::schema::v1::SessionConfigOptionValue,
 ) -> Result<&'a str, Error> {
-    if config_id != CONFIG_ID {
-        return Err(Error::invalid_params().data(format!("unknown config option: {config_id}")));
+    if !matches!(config_id, CONFIG_ID | EFFORT_ID) {
+        return Err(invalid("unknown config option. Choose model or effort."));
     }
     let value = value
         .as_value_id()
-        .map(|value| value.0.as_ref())
-        .ok_or_else(|| {
-            Error::invalid_params().data(format!(
-                "config option '{CONFIG_ID}' is a select; a boolean value is not accepted"
-            ))
-        })?;
+        .ok_or_else(|| invalid("expected a select value"))?
+        .0
+        .as_ref();
+    if config_id == EFFORT_ID {
+        return Ok(value);
+    }
     let value = value.trim();
     if value.is_empty() {
-        return Err(Error::invalid_params().data("empty model value"));
+        return Err(invalid("empty model value"));
     }
     Ok(value)
 }
@@ -300,59 +294,66 @@ fn check_request<'a>(
 /// `GET /api/models` → 目录。
 async fn fetch_catalog(hub: &SessionHub) -> Result<ModelsResponse, Error> {
     hub.http.get_models().await.map_err(|err| {
-        tracing::warn!(error = %err, "acp: /api/models failed");
-        Error::internal_error().data(format!("the gateway did not list its models: {err}"))
+        config_error(
+            "/api/models",
+            &err,
+            failure("Could not fetch the gateway model catalog."),
+        )
     })
 }
 
-/// `GET /api/session/get` → 会话当前的模型身份。
-async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<SessionModel, Error> {
-    let state = hub.http.get_session(session_id).await.map_err(|err| {
-        tracing::warn!(session_id, error = %err, "acp: /api/session/get failed");
-        state_error(session_id, err)
-    })?;
-    let Some(agent) = state.agent else {
-        return Err(
-            Error::internal_error().data(format!("session {session_id} carries no agent info"))
-        );
+/// session/info has both current settings and does not load the entire transcript.
+async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<(SessionModel, String), Error> {
+    let info = hub
+        .http
+        .get_session_info(session_id)
+        .await
+        .map_err(state_error)?;
+    Ok((
+        SessionModel {
+            model_id: info.model_id,
+            model: info.model,
+            display_name: info.model_display_name,
+            provider: info.provider_name,
+        },
+        info.reasoning_effort.unwrap_or_default(),
+    ))
+}
+
+fn config_error(operation: &'static str, err: &ApiClientError, mut public: Error) -> Error {
+    let cause = super::wire::gateway_diagnostic(operation, err);
+    public.message = format!("{} ({cause})", public.message);
+    public
+}
+
+fn state_error(err: ApiClientError) -> Error {
+    let public = if err.is_session_archived() {
+        invalid("Session is archived. Restore it before changing configuration.")
+    } else if err.is_not_found() {
+        invalid("unknown session. Open it first.")
+    } else {
+        failure("Could not read the session configuration from the gateway.")
     };
-    Ok(SessionModel {
-        model_id: agent.model_id,
-        model: agent.model_name,
-        display_name: agent.model_display_name,
-        provider: agent.provider_name,
-    })
+    config_error("/api/session/info", &err, public)
 }
 
-/// 读会话状态失败 → JSON-RPC error（未知会话 = invalid params；其余 = internal error）。
-///
-/// 归档命中（404 + `session_archived`）**不是**未知会话：它是可行动的结论，
-/// 提示恢复而不是让调用方以为这个 id 从未存在。
-fn state_error(session_id: &str, err: ApiClientError) -> Error {
-    if err.is_session_archived() {
-        return Error::invalid_params().data(format!(
-            "session {session_id} is archived; restore it with \
-             `wing archive --restore {session_id}`"
-        ));
-    }
-    if err.is_not_found() {
-        return Error::invalid_params().data(format!("unknown session: {session_id}"));
-    }
-    Error::internal_error().data(format!("could not read session {session_id}: {err}"))
-}
-
-/// `POST /api/session/update` 失败 → JSON-RPC error（带网关原文）。
-///
-/// 4xx = 客户端给的值有问题（未知 model id / 会话不存在）→ invalid params；5xx 与传输层
-/// → internal error。错误文本一律带上，别让「为什么不生效」变成黑盒——网关的错误文案
-/// （含 available ids + name 提示）是外部编排方唯一的自诊断素材。
 fn update_error(err: ApiClientError) -> Error {
-    if let ApiClientError::Api { status, .. } = &err
-        && (400..500).contains(status)
-    {
-        return Error::invalid_params().data(err.to_string());
-    }
-    Error::internal_error().data(err.to_string())
+    let public = match &err {
+        ApiClientError::Api {
+            status: 400,
+            detail,
+            ..
+        } if detail.starts_with("unknown model id ") => {
+            invalid("Unknown model ID. Choose a model from configOptions.")
+        }
+        ApiClientError::Api {
+            status: 400..=499, ..
+        } => invalid(
+            "Wing rejected the session setting. Check the model ID or effort against configOptions.",
+        ),
+        _ => failure("Could not update the session configuration. Check the gateway."),
+    };
+    config_error("/api/session/update", &err, public)
 }
 
 // ============================================================
@@ -815,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn update_errors_map_4xx_to_invalid_params_and_keep_the_gateway_text() {
+    fn update_errors_keep_status_without_echoing_values() {
         let bad_request = ApiClientError::Api {
             status: 400,
             detail: "unknown model id 'nope'; available ids: ds-flash, ds-pro".into(),
@@ -823,10 +824,9 @@ mod tests {
         };
         let error = update_error(bad_request);
         assert_eq!(error.code, ErrorCode::InvalidParams);
-        assert!(
-            error.to_string().contains("unknown model id 'nope'"),
-            "网关原文必须带上: {error}"
-        );
+        assert!(error.message.contains("model ID"));
+        assert!(!error.to_string().contains("nope"));
+        assert!(!error.to_string().contains("ds-flash"));
 
         let not_found = ApiClientError::Api {
             status: 404,
@@ -845,5 +845,49 @@ mod tests {
             update_error(ApiClientError::Connection("reset".into())).code,
             ErrorCode::InternalError
         );
+    }
+
+    #[test]
+    fn config_failures_identify_operation_and_status_without_echoing_payloads() {
+        use std::io::Read as _;
+        let (mut log, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let api = |status| ApiClientError::Api {
+                status,
+                detail: "unknown model id 'private-marker'; available ids: hidden-catalog".into(),
+                body: None,
+            };
+            for (err, hint) in [
+                (state_error(api(503)), "503"),
+                (state_error(api(404)), "unknown session"),
+                (update_error(api(400)), "model ID"),
+                (update_error(api(502)), "502"),
+                (
+                    state_error(ApiClientError::Connection("private-marker".into())),
+                    "connection",
+                ),
+            ] {
+                assert!(err.message.contains(hint), "{err}");
+                let debug = format!("{err:?}");
+                assert!(!debug.contains("private-marker") && !debug.contains("hidden-catalog"));
+            }
+        });
+        let mut logged = String::new();
+        log.read_to_string(&mut logged).unwrap();
+        for expected in [
+            "session/info",
+            "session/update",
+            "503",
+            "400",
+            "502",
+            "connection",
+        ] {
+            assert!(logged.contains(expected), "{logged}");
+        }
+        assert!(!logged.contains("private-marker") && !logged.contains("hidden-catalog"));
     }
 }

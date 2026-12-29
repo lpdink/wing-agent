@@ -15,7 +15,7 @@
 //!
 //! # prompt 串行化
 //!
-//! 每个会话一把 `tokio::sync::Mutex`（gate）。[`SessionHub::begin_turn`] 先排队拿 gate（等前一轮
+//! 每个会话一把 `tokio::sync::Mutex`（gate）。[`SessionHub::begin_prompt`] 先排队拿 gate（等前一轮
 //! 终态），再装事件通道、投递用户消息；[`Turn`] 持有 gate guard 与事件接收端，Drop 时一并释放。
 //! 同会话第二个 prompt 因此天然排队（不拒绝、不丢弃）。
 //! 网关只能中断整个会话。ACP 输入排在外端长轮次之后时，取消会等到该输入提交并起轮才发送，
@@ -41,14 +41,14 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use agent_client_protocol::Client;
-use agent_client_protocol::ConnectionTo;
+use super::media::Previews;
+use super::wire::{Completion, Peer};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::ClientCapabilities;
 use agent_client_protocol::schema::v1::Implementation;
 use agent_client_protocol::schema::v1::SessionId;
-use agent_client_protocol::schema::v1::SessionNotification;
 use agent_client_protocol::schema::v1::SessionUpdate;
+use agent_client_protocol::schema::v2;
 use tokio::sync::Notify;
 use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc;
@@ -165,10 +165,14 @@ struct SessionEntry {
 
 #[derive(Default)]
 struct EntryState {
+    // The routing entry exists before subscribe succeeds. Only a published activation may write.
+    activation: Option<Arc<tokio::sync::Mutex<()>>>,
     /// 挂载缓存或本地 prompt 控制帧的接收口。
     events: Option<mpsc::Sender<WingEvent>>,
     /// 会话级工具卡片记忆（跨轮次）。
     tools: ToolCards,
+    stream: Option<(bool, String)>,
+    observed: Option<ObservedTurn>,
     /// 有一轮 **prompt** 已 armed：`session/cancel` / `close` 据此决定发不发 interrupt
     /// （挂载窗口没有后端轮次，对空闲会话 interrupt 是多余行为）。
     prompt: Option<Prompt>,
@@ -183,6 +187,11 @@ struct EntryState {
     model_relay_dirty: bool,
 }
 
+struct ObservedTurn {
+    request_id: String,
+    last_stop: Option<String>,
+}
+
 struct Prompt {
     /// 本次 ACP 输入自身的 request_id，用于排除回显。
     origin: String,
@@ -192,6 +201,10 @@ struct Prompt {
     mixed: bool,
     /// 提交前到达的取消意图在提交时生效。
     cancel_pending: bool,
+    // Only complete tool calls from this turn may authorize a command. Display cards are replayable.
+    commands: HashMap<String, Option<String>>,
+    answers: HashMap<String, String>,
+    echo: Option<Vec<v2::ContentBlock>>,
 }
 
 enum Input {
@@ -226,7 +239,8 @@ impl Prompt {
                         .any(|input| input.origin_request_id == self.origin)
             }
             WingEvent::SyncSession(snapshot) => snapshot.agent.is_some(),
-            WingEvent::Ask { .. }
+            WingEvent::AssistantTurn { .. }
+            | WingEvent::Ask { .. }
             | WingEvent::AskSettled { .. }
             | WingEvent::TurnResult { .. }
             | WingEvent::Error { .. } => {
@@ -239,24 +253,69 @@ impl Prompt {
 
 /// 发一条 `session/update` 通知（失败记 warn 后继续向上抛：连接坏掉时调用方收口）。
 pub(super) fn send_update(
-    cx: &ConnectionTo<Client>,
+    cx: &Peer,
     session_id: &SessionId,
     update: SessionUpdate,
 ) -> Result<(), Error> {
-    cx.send_notification(SessionNotification::new(session_id.clone(), update))
-        .map_err(|err| {
-            tracing::warn!(error = %err, "acp: failed to send session/update");
-            err
-        })
+    cx.update(session_id, update).map_err(|err| {
+        tracing::warn!(error = %err, "acp: failed to send session/update");
+        err
+    })
 }
 
 impl EntryState {
-    fn publish(
+    /// T3 offers a continuation when a foreign turn produces visible output. Its terminal
+    /// idle must not resolve a local prompt already awaiting acceptance in the same session.
+    fn observe(
         &mut self,
-        cx: &ConnectionTo<Client>,
+        peer: &Peer,
         id: &str,
         event: &WingEvent,
+        visible: bool,
     ) -> Result<(), Error> {
+        let Some(request) = event.request_id() else {
+            return Ok(());
+        };
+        if self.prompt.as_ref().and_then(Prompt::turn_id) == Some(request) {
+            return Ok(());
+        }
+        if visible
+            && matches!(
+                event,
+                WingEvent::UserMessageCommitted { .. }
+                    | WingEvent::Text { .. }
+                    | WingEvent::Reasoning { .. }
+                    | WingEvent::ToolCall { .. }
+                    | WingEvent::ToolCallStream { .. }
+                    | WingEvent::ToolCallResult { .. }
+            )
+            && self
+                .observed
+                .as_ref()
+                .is_none_or(|turn| turn.request_id != request)
+        {
+            self.observed = Some(ObservedTurn {
+                request_id: request.to_owned(),
+                last_stop: None,
+            });
+        }
+        if let Some(turn) = &mut self.observed
+            && turn.request_id == request
+        {
+            if let WingEvent::AssistantTurn { stop_reason, .. } = event {
+                turn.last_stop = stop_reason.clone();
+            }
+            if let Some(outcome) = Completion::from_event(event, turn.last_stop.as_deref()) {
+                self.observed = None;
+                if self.prompt.is_none() {
+                    peer.finish(id, outcome)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, cx: &Peer, id: &str, event: &WingEvent) -> Result<(), Error> {
         let updates = match event {
             // 混合批次无法从提交正文中按身份拆分，改用紧随其后的逐输入确认。
             WingEvent::UserMessageAccepted {
@@ -272,7 +331,41 @@ impl EntryState {
             }
             _ => self.tools.apply(event),
         };
-        for update in updates {
+        if cx.v2 {
+            self.observe(cx, id, event, !updates.is_empty())?;
+        }
+        if matches!(
+            event,
+            WingEvent::AssistantTurn { .. }
+                | WingEvent::UserMessageCommitted { .. }
+                | WingEvent::TurnStarted { .. }
+        ) {
+            self.stream = None;
+        }
+        for mut update in updates {
+            if cx.v2 {
+                let thought = matches!(update, SessionUpdate::AgentThoughtChunk(_));
+                match &mut update {
+                    SessionUpdate::AgentMessageChunk(chunk)
+                    | SessionUpdate::AgentThoughtChunk(chunk) => {
+                        if self.stream.as_ref().is_none_or(|(old, _)| *old != thought) {
+                            self.stream = Some((thought, crate::protocol::generate_request_id()));
+                        }
+                        chunk.message_id =
+                            Some(self.stream.as_ref().expect("assigned").1.clone().into());
+                    }
+                    SessionUpdate::UserMessageChunk(chunk) => {
+                        let key = match event {
+                            WingEvent::UserMessageCommitted { message_uuid, .. } => {
+                                message_uuid.clone()
+                            }
+                            _ => crate::protocol::generate_request_id(),
+                        };
+                        chunk.message_id = Some(key.into());
+                    }
+                    _ => {}
+                }
+            }
             send_update(cx, &SessionId::new(id), update)?;
         }
         Ok(())
@@ -305,7 +398,16 @@ impl SessionEntry {
     /// 同时复位「已请求取消」信号：新一轮从「未取消」开始（复位与 arm 同锁，取消不会被
     /// 带到新轮次；更早的 `session/cancel` 已被 `request_cancel` 的 `prompt` 判据挡在
     /// 轮次之外）。
+    #[cfg(test)]
     fn arm_turn(&self, origin: String) -> Option<mpsc::Receiver<WingEvent>> {
+        self.arm_prompt(origin, None)
+    }
+
+    fn arm_prompt(
+        &self,
+        origin: String,
+        echo: Option<Vec<v2::ContentBlock>>,
+    ) -> Option<mpsc::Receiver<WingEvent>> {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
         if state.closing {
             return None;
@@ -317,6 +419,9 @@ impl SessionEntry {
             input: Input::Sent,
             mixed: false,
             cancel_pending: false,
+            commands: HashMap::new(),
+            answers: HashMap::new(),
+            echo,
         });
         Some(rx)
     }
@@ -407,6 +512,12 @@ impl SessionEntry {
 
     fn dispatch(&self, hub: &Arc<SessionHub>, event: WingEvent) {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
+        if matches!(
+            event,
+            WingEvent::UserMessageCommitted { .. } | WingEvent::AssistantTurn { .. }
+        ) {
+            state.stream = None;
+        }
         if state.attach_armed {
             if !self.enqueue(&state, event) {
                 // 只终止本次挂载，其他会话仍能使用同一个 WS。
@@ -423,6 +534,8 @@ impl SessionEntry {
                     return;
                 }
                 WingEvent::UserMessageCommitted {
+                    message_uuid,
+                    media,
                     origin_request_ids,
                     meta,
                     ..
@@ -434,6 +547,30 @@ impl SessionEntry {
                         if prompt.cancel_pending {
                             self.cancel.send_replace(true);
                         }
+                        if prompt.mixed
+                            && !media.is_empty()
+                            && let Some(peer) = hub.client_connection()
+                        {
+                            // accepted strips media. T3 consumes the local echo ID and ignores further user chunks.
+                            let labels = media
+                                .iter()
+                                .enumerate()
+                                .map(|(i, image)| super::media::label(i, image))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if peer.mixed_images(&self.id, labels).is_err() {
+                                hub.mark_stream_dead();
+                            }
+                        }
+                        // v2 echoes the original blocks at commit, before any subsequent output.
+                        if let Some(echo) = prompt.echo.take()
+                            && let Some(peer) = hub.client_connection()
+                            && (peer.accepted(&self.id, message_uuid, echo).is_err()
+                                || !self.enqueue(&state, event))
+                        {
+                            hub.mark_stream_dead();
+                        }
+                        state.observed = None;
                         return;
                     }
                 }
@@ -444,7 +581,34 @@ impl SessionEntry {
                     // 提交失败的合批，随后的失败终态沿用首条输入的 request_id。
                     prompt.input = Input::Dropped(meta.request_id.clone());
                 }
+                WingEvent::ToolCall {
+                    tool_call_id,
+                    tool_name,
+                    tool_args,
+                    meta,
+                } if prompt.turn_id() == Some(&meta.request_id) && tool_name == "Bash" => {
+                    prompt
+                        .commands
+                        .entry(tool_call_id.clone())
+                        .and_modify(|command| *command = None)
+                        .or_insert_with(|| tool_args["command"].as_str().map(str::to_owned));
+                }
+                WingEvent::ToolCallResult {
+                    tool_call_id, meta, ..
+                } if prompt.turn_id() == Some(&meta.request_id) => {
+                    prompt.commands.remove(tool_call_id);
+                }
+                WingEvent::Error { meta, .. } if prompt.answers.contains_key(&meta.request_id) => {
+                    // A directed send can fail after delivered, before ask_settled.
+                    if !self.enqueue(&state, event) {
+                        hub.mark_stream_dead();
+                    }
+                    return;
+                }
                 _ if prompt.owns(&event) => {
+                    if let WingEvent::AskSettled { tool_call_id, .. } = &event {
+                        prompt.answers.retain(|_, tool| tool != tool_call_id);
+                    }
                     if matches!(
                         event,
                         WingEvent::TurnResult { .. }
@@ -464,9 +628,21 @@ impl SessionEntry {
         }
         if !state.closing
             && let Some(cx) = hub.client_connection()
-            && state.publish(&cx, &self.id, &event).is_err()
         {
-            hub.mark_stream_dead();
+            if state.publish(&cx, &self.id, &event).is_err() {
+                hub.mark_stream_dead();
+                return;
+            }
+            // Publish text and status immediately. Read media on the owning turn, outside the WS pump.
+            if let WingEvent::ToolCallResult {
+                tool_media, meta, ..
+            } = &event
+                && !tool_media.is_empty()
+                && state.prompt.as_ref().and_then(Prompt::turn_id) == Some(meta.request_id.as_str())
+                && !self.enqueue(&state, event)
+            {
+                hub.mark_stream_dead();
+            }
         }
     }
 
@@ -576,7 +752,7 @@ pub struct SessionHub {
     /// 客户端关连接信号（收尾窗口的提前退出条件）。
     client_closed: Arc<ClientClosed>,
     /// 事件流已死（粘性）：WS 泵退出前置位，此后任何新 turn 一律立刻失败
-    /// （见 [`SessionHub::begin_turn`]——绝不 arm 一个「没人投递」的 turn）。
+    /// （见 [`SessionHub::begin_prompt`]——绝不 arm 一个「没人投递」的 turn）。
     stream_dead: AtomicBool,
     /// 「事件流已死」的唤醒信号（与 `stream_dead` 配对：先登记再复查，见
     /// [`SessionHub::stream_dead`]）。
@@ -586,7 +762,7 @@ pub struct SessionHub {
     /// 模型变更中继从**事件分流**路径发 `config_option_update`——那条路径没有 handler
     /// 的 `cx`，所以连接得在 hub 里留一份。一个进程只服务一个 ACP 连接（stdio 传输性质），
     /// 一份就够（同一前提）。
-    client: Mutex<Option<ConnectionTo<Client>>>,
+    client: Mutex<Option<Peer>>,
     state: Mutex<HubState>,
 }
 
@@ -662,7 +838,7 @@ impl SessionHub {
     ///
     /// 只在**事件分流**路径里用：模型变更中继要从 `dispatch` 发
     /// `config_option_update`，而那里没有 handler 的 `cx`（见 [`SessionHub::client_connection`]）。
-    pub fn register_client_connection(&self, client: ConnectionTo<Client>) {
+    pub(super) fn register_client_connection(&self, client: Peer) {
         *self.client.lock().expect("hub mutex poisoned") = Some(client);
     }
 
@@ -670,7 +846,7 @@ impl SessionHub {
     ///
     /// 一个进程只服务一个 ACP 连接：这一份是全部。`initialize` 之前的 `session/new` 不可能
     /// 发生（协议先 initialize），所以注册时机不构成竞态。
-    pub fn client_connection(&self) -> Option<ConnectionTo<Client>> {
+    pub(super) fn client_connection(&self) -> Option<Peer> {
         self.client.lock().expect("hub mutex poisoned").clone()
     }
 
@@ -711,11 +887,19 @@ impl SessionHub {
             return Err(HubError::Disconnected);
         }
         let request = CreateSessionRequest {
-            template_name: params.template,
+            template_name: params.defaults.agent,
             workspace: Some(params.workspace.to_string_lossy().to_string()),
-            // 明确不设 yolo：危险操作要在 ACP 客户端里可见（映射为权限询问）。
+            // 模板或全局配置可能默认开启 YOLO。ACP 新会话始终逐次请求授权。
             agent: Some(AgentOverride {
-                model_id: params.model,
+                model_id: params.defaults.model,
+                effort: params.defaults.effort,
+                tools: params
+                    .defaults
+                    .tools
+                    .as_deref()
+                    .map(crate::cmd::args::parse_tool_list),
+                max_turns: params.defaults.max_turns,
+                yolo: Some(false),
                 ..Default::default()
             }),
             thinking: None,
@@ -753,6 +937,18 @@ impl SessionHub {
             .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))
     }
 
+    pub(super) fn activation(&self, id: &str) -> Result<Activation, Error> {
+        let entry = self.entry(id).map_err(|_| inactive())?;
+        let token = entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .activation
+            .clone()
+            .ok_or_else(inactive)?;
+        Ok(Activation { entry, token })
+    }
+
     /// 是否认识该会话（`session/cancel` 等通知的静默忽略判据）。
     pub fn knows(&self, session_id: &str) -> bool {
         self.state
@@ -767,7 +963,18 @@ impl SessionHub {
     /// 同会话串行化：拿 gate 会排队等前一轮终态（这是「每会话至多一个在途 prompt」的
     /// 实现）；排队期间客户端断开 / 进程收尾时任务被 drop，guard 随 [`Turn`] 一起释放，
     /// 不会有人卡死。
+    #[cfg(test)]
     pub async fn begin_turn(&self, session_id: &str, text: &str) -> Result<Turn, HubError> {
+        let turn = self.begin_prompt(session_id, None).await?;
+        turn.submit(text.to_owned()).await?;
+        Ok(turn)
+    }
+
+    pub(super) async fn begin_prompt(
+        &self,
+        session_id: &str,
+        echo: Option<Vec<v2::ContentBlock>>,
+    ) -> Result<Turn, HubError> {
         let entry = self.entry(session_id)?;
         let gate = Arc::clone(&entry.gate).lock_owned().await;
         // 拿到 gate 之后再复查条目仍在表内（见 [`SessionHub::is_current_entry`]）；
@@ -782,7 +989,7 @@ impl SessionHub {
             return Err(HubError::Disconnected);
         }
         let request_id = crate::protocol::generate_request_id();
-        let Some(rx) = entry.arm_turn(request_id.clone()) else {
+        let Some(rx) = entry.arm_prompt(request_id.clone(), echo) else {
             // `close` 已决定回收（与 arm 同锁看到的决定）：消息不投递。
             return Err(HubError::UnknownSession(session_id.to_string()));
         };
@@ -794,25 +1001,11 @@ impl SessionHub {
             outbound: self.outbound.clone(),
             rx,
             cancelled,
-            origin: request_id.clone(),
+            origin: request_id,
             interrupt_sent: false,
             deferred: VecDeque::new(),
             _gate: gate,
         };
-        if self
-            .outbound
-            .send(Outbound::Message {
-                request_id,
-                session_id: session_id.to_string(),
-                content: text.to_string(),
-                tool_call_id: None,
-            })
-            .await
-            .is_err()
-        {
-            // 出站队列关闭 = 泵已退出：drop turn 收刀（卸下事件通道、放 gate）。
-            return Err(HubError::Disconnected);
-        }
         Ok(turn)
     }
 
@@ -869,7 +1062,15 @@ impl SessionHub {
                     .await
                     .map_err(gateway_error)?;
                 let snapshot = attached.read_snapshot(SNAPSHOT_TIMEOUT).await?;
-                attached.history = attached.replay_updates(&snapshot);
+                let mut images = Vec::new();
+                let mut cards = ToolCards::default();
+                attached.history =
+                    super::translate::replay::project(&mut cards, &snapshot, &mut images);
+                attached.rebuilt = Some(cards);
+                let mut previews = Previews::new(&self.http, session_id);
+                for (index, media) in images {
+                    previews.append(&mut attached.history[index], &media).await;
+                }
             } else if created {
                 self.http
                     .subscribe_live(session_id, &self.client_id)
@@ -924,13 +1125,25 @@ impl SessionHub {
             // 而它必然 `remove_entry`）。
             return Err(HubError::UnknownSession(session_id.to_string()));
         };
+        let previous = entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .activation
+            .take();
+        // Drain a write that already passed its final identity check, without blocking prompts during normal edits.
+        if let Some(token) = &previous {
+            drop(token.lock().await);
+        }
         Ok((
             Attached {
+                previous,
                 session_id: session_id.to_string(),
                 entry,
                 created,
                 prefix: Vec::new(),
                 history: Vec::new(),
+                rebuilt: None,
                 rx,
                 _gate: gate,
             },
@@ -964,6 +1177,9 @@ impl SessionHub {
         };
         if !self.is_current_entry(session_id, &entry) {
             return Ok(());
+        }
+        if let Ok(active) = self.activation(session_id) {
+            drop(active.token.lock().await);
         }
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
@@ -1205,6 +1421,7 @@ async fn pump(
                             .await
                         {
                             tracing::warn!(session_id = %session_id, error = %err, "acp: send_message failed");
+                            break;
                         }
                     }
                     // hub 被丢弃 = 进程收尾。
@@ -1241,21 +1458,58 @@ async fn pump(
 pub struct NewSessionParams {
     /// 工作目录（会话 workspace；必须绝对路径且存在）。
     pub workspace: PathBuf,
-    /// 会话模板名（`--agent`）。
-    pub template: Option<String>,
-    /// 初始模型覆盖（`--model`；值 = 引用词 model_id）。
-    pub model: Option<String>,
+    pub defaults: super::AcpArgs,
 }
 
 // ============================================================
 // 挂载句柄（session/load · session/resume）
 // ============================================================
 
+fn inactive() -> Error {
+    Error::new(
+        -32602,
+        "Session is not active on this connection. Open it first.",
+    )
+}
+
+pub(super) struct Activation {
+    entry: Arc<SessionEntry>,
+    token: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Activation {
+    fn current(&self, state: &EntryState) -> bool {
+        !state.closing
+            && state
+                .activation
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+    }
+
+    pub(super) async fn begin_write(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        let guard = self.token.lock().await;
+        if !self.current(&self.entry.inner.lock().expect("entry mutex poisoned")) {
+            return Err(inactive());
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn update(&self, peer: &Peer, update: SessionUpdate) -> Result<(), Error> {
+        let state = self.entry.inner.lock().expect("entry mutex poisoned");
+        if self.current(&state) {
+            peer.update(&SessionId::new(self.entry.id.clone()), update)?;
+        }
+        Ok(())
+    }
+}
+
 /// 挂载期间暂存实时事件。回放后在同一把锁内排空缓存、切换为直接推送。
 pub struct Attached {
+    previous: Option<Arc<tokio::sync::Mutex<()>>>,
     created: bool,
     prefix: Vec<WingEvent>,
     history: Vec<SessionUpdate>,
+    rebuilt: Option<ToolCards>,
     session_id: String,
     entry: Arc<SessionEntry>,
     rx: mpsc::Receiver<WingEvent>,
@@ -1264,10 +1518,25 @@ pub struct Attached {
 }
 
 impl Attached {
+    /// Publish the successful activation and release the prompt gate before optional lookups.
+    pub(super) fn activate(mut self) -> Activation {
+        let token = Arc::new(tokio::sync::Mutex::new(()));
+        self.previous = None;
+        self.entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .activation = Some(Arc::clone(&token));
+        Activation {
+            entry: Arc::clone(&self.entry),
+            token,
+        }
+    }
+
     /// 在同一把锁内确认缓存完整、排入 new 响应或回放，并切换到直接推送。
-    pub fn start_live(
+    pub(super) fn start_live(
         &mut self,
-        cx: &ConnectionTo<Client>,
+        cx: &Peer,
         ready: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut state = self.entry.inner.lock().expect("entry mutex poisoned");
@@ -1280,11 +1549,21 @@ impl Attached {
         for update in self.history.drain(..) {
             send_update(cx, &session_id, update)?;
         }
-        for event in self.prefix.drain(..) {
-            state.publish(cx, &self.session_id, &event)?;
-        }
-        while let Ok(event) = self.rx.try_recv() {
-            state.publish(cx, &self.session_id, &event)?;
+        let previous = self
+            .rebuilt
+            .take()
+            .map(|cards| std::mem::replace(&mut state.tools, cards));
+        for event in self
+            .prefix
+            .drain(..)
+            .chain(std::iter::from_fn(|| self.rx.try_recv().ok()))
+        {
+            if let Err(error) = state.publish(cx, &self.session_id, &event) {
+                if let Some(cards) = previous {
+                    state.tools = cards;
+                }
+                return Err(error);
+            }
         }
         state.attach_armed = false;
         Ok(())
@@ -1345,6 +1624,13 @@ impl Attached {
 
 impl Drop for Attached {
     fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            self.entry
+                .inner
+                .lock()
+                .expect("entry mutex poisoned")
+                .activation = Some(previous);
+        }
         self.entry.disarm();
     }
 }
@@ -1461,9 +1747,63 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// 本轮的 ACP sessionId（= wing 会话 id）。
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub(super) fn cancelled_before_submit(&self) -> bool {
+        self.entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.cancel_pending)
+    }
+
+    pub(super) async fn submit(&self, content: String) -> Result<(), HubError> {
+        self.outbound
+            .send(Outbound::Message {
+                request_id: self.origin.clone(),
+                session_id: self.session_id.clone(),
+                content,
+                tool_call_id: None,
+            })
+            .await
+            .map_err(|_| HubError::Disconnected)
+    }
+
+    pub(super) fn pending_command(&self, id: &str) -> Option<String> {
+        let state = self.entry.inner.lock().expect("entry mutex poisoned");
+        state.prompt.as_ref()?.commands.get(id)?.clone()
+    }
+
+    pub(super) fn answer_failed(&self, event: &WingEvent) -> bool {
+        let WingEvent::Error { meta, .. } = event else {
+            return false;
+        };
+        self.entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.answers.contains_key(&meta.request_id))
+    }
+
+    pub(super) async fn abort_feedback(&self, hub: &SessionHub) -> Error {
+        if self.entry.has_turn_in_flight()
+            && hub.http.interrupt_session(&self.session_id).await.is_err()
+        {
+            return Error::new(
+                -32603,
+                "Could not deliver the answer or interrupt the turn. Check the session in Wing.",
+            );
+        }
+        Error::new(
+            -32603,
+            "Could not route the answer. Check the session in Wing.",
+        )
     }
 
     /// interrupt 只在持有本轮 gate 的任务内发送。已收到终态时不再对后续轮次发请求。
@@ -1487,6 +1827,30 @@ impl Turn {
                 }
             };
             match &event {
+                WingEvent::ToolCallResult {
+                    tool_call_id,
+                    tool_media,
+                    ..
+                } => {
+                    let update = self
+                        .entry
+                        .inner
+                        .lock()
+                        .expect("entry mutex poisoned")
+                        .tools
+                        .media_update(tool_call_id);
+                    if let (Some(mut update), Some(peer)) = (update, hub.client_connection()) {
+                        let mut previews = Previews::new(&hub.http, &self.session_id);
+                        tokio::select! {
+                            _ = self.cancelled.wait_for(|cancelled| *cancelled) => {},
+                            () = hub.stream_dead() => {},
+                            () = previews.append(&mut update, tool_media) => {
+                                send_update(&peer, &SessionId::new(self.session_id.clone()), update).map_err(|_| HubError::Disconnected)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 WingEvent::Interrupted {
                     dropped_request_ids,
                     ..
@@ -1541,21 +1905,30 @@ impl Turn {
     }
 
     /// 外端可以先回答权限请求。同轮其他 Ask 保持 FIFO，已经结算的请求不再回写。
-    pub async fn ask_ended(&mut self, id: &str) -> Result<(), HubError> {
+    pub async fn ask_ended(&mut self, id: &str) -> Result<bool, HubError> {
         loop {
             let event = tokio::select! {
-                _ = self.cancelled.wait_for(|cancelled| *cancelled) => return Ok(()),
+                _ = self.cancelled.wait_for(|cancelled| *cancelled) => return Ok(false),
                 event = self.rx.recv() => event.ok_or(HubError::Disconnected)?,
             };
             match event {
-                WingEvent::AskSettled { tool_call_id, .. } if tool_call_id == id => return Ok(()),
+                WingEvent::AskSettled {
+                    tool_call_id,
+                    state,
+                    ..
+                } if tool_call_id == id => {
+                    return Ok(!matches!(state, crate::protocol::AskEndState::Interrupted));
+                }
                 WingEvent::AskSettled { tool_call_id, .. } => {
                     self.deferred.retain(|e| {
                         !matches!(e, WingEvent::Ask { tool_call_id: pending, .. } if pending == &tool_call_id)
                     });
                 }
                 // 真正打断工具的网关会先结算 Ask。迟到的会话中断不能关掉新权限卡。
-                WingEvent::Ask { .. } | WingEvent::Interrupted { .. } => {
+                WingEvent::Ask { .. }
+                | WingEvent::AssistantTurn { .. }
+                | WingEvent::Interrupted { .. }
+                | WingEvent::ToolCallResult { .. } => {
                     if self.deferred.len() >= EVENT_BUFFER {
                         return Err(HubError::Gateway("too many pending prompt events".into()));
                     }
@@ -1566,7 +1939,7 @@ impl Turn {
                 | WingEvent::TurnResult { .. }
                 | WingEvent::Error { .. } => {
                     self.deferred.push_front(event);
-                    return Ok(());
+                    return Ok(false);
                 }
                 _ => continue,
             }
@@ -1578,9 +1951,22 @@ impl Turn {
     /// 答案格式：`header: answer` 逐行 / 多选逗号 / 未答占位 / 取消哨兵
     /// （契约见 `shared::panels::ask`；三径分流见 `ask.rs`）。
     pub async fn answer_ask(&self, tool_call_id: &str, content: &str) -> Result<(), HubError> {
+        let request_id = crate::protocol::generate_request_id();
+        {
+            let mut state = self.entry.inner.lock().expect("entry mutex poisoned");
+            let Some(prompt) = &mut state.prompt else {
+                return Ok(());
+            };
+            if prompt.cancel_pending {
+                return Ok(());
+            }
+            prompt
+                .answers
+                .insert(request_id.clone(), tool_call_id.to_owned());
+        }
         self.outbound
             .send(Outbound::Message {
-                request_id: crate::protocol::generate_request_id(),
+                request_id,
                 session_id: self.session_id.clone(),
                 content: content.to_string(),
                 tool_call_id: Some(tool_call_id.to_string()),
@@ -2292,8 +2678,7 @@ mod tests {
         let err = hub
             .new_session(NewSessionParams {
                 workspace: PathBuf::from("/tmp"),
-                template: None,
-                model: None,
+                defaults: Default::default(),
             })
             .await
             .err()

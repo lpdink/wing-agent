@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -121,6 +122,9 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 			result.Text = text
 		}
 		calls := message.ToolCalls()
+		if err := validateCallIDs(calls); err != nil {
+			return err
+		}
 		if err := active.Emit(ctx, "assistant_turn", AssistantEvent(message, binding.Model, eventID())); err != nil && ctx.Err() == nil {
 			return err
 		}
@@ -171,19 +175,29 @@ func (r *Runner) run(ctx context.Context, active *session.Turn, result *session.
 	}
 }
 
+// Feedback waiters are keyed by tool call ID. Validate the entire batch before any dispatch.
+func validateCallIDs(calls []conversation.ToolCall) error {
+	seen := make(map[string]struct{}, len(calls))
+	for _, call := range calls {
+		if strings.TrimSpace(call.ID) == "" {
+			return errors.New("model returned an empty tool call ID")
+		}
+		if _, duplicate := seen[call.ID]; duplicate {
+			return errors.New("model returned a duplicate tool call ID in one batch")
+		}
+		seen[call.ID] = struct{}{}
+	}
+	return nil
+}
+
 func toolResultsMatch(calls []conversation.ToolCall, results []conversation.Message) bool {
 	if len(calls) != len(results) {
 		return false
 	}
-	seen := make(map[string]struct{}, len(calls))
 	for i, call := range calls {
-		if call.ID == "" || results[i].ToolCallID != call.ID {
+		if results[i].ToolCallID != call.ID {
 			return false
 		}
-		if _, duplicate := seen[call.ID]; duplicate {
-			return false
-		}
-		seen[call.ID] = struct{}{}
 	}
 	return true
 }

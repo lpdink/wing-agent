@@ -12,7 +12,7 @@
 //!
 //! | wing 事件 | ACP 输出 |
 //! |-----------|----------|
-//! | `user_message_committed`（外部） | `UserMessageChunk(TextContent)` |
+//! | `user_message_committed`（外部） | `UserMessageChunk(TextContent)`，附图片标签 |
 //! | `text` | `AgentMessageChunk(TextContent)` |
 //! | `reasoning` | `AgentThoughtChunk(TextContent)` |
 //! | `tool_call_stream` | `ToolCall`（创建，status=pending；同 id 只创建一次） |
@@ -21,7 +21,7 @@
 //! | `diff_content` | `ToolCallUpdate`（content 追加 `Diff`，锚定 tool_call_id） |
 //! | `session_state_changed{title}` | `SessionInfoUpdate` |
 //! | `context_stats` | `UsageUpdate`（窗口 <=0 跳过） |
-//! | `turn_result` / `interrupted` / `error` | 轮次终态（end_turn / cancelled / JSON-RPC error） |
+//! | `turn_result` / `interrupted` / `error` | 轮次终态（end_turn / max_turn_requests / cancelled / JSON-RPC error） |
 //! | 其余 | 零帧（debug 日志） |
 //!
 //! 子模块 [`replay`]：`session/load` 的历史回放投影（`sync_session` 快照 → update 序列）。它与实时
@@ -46,8 +46,11 @@ use agent_client_protocol::schema::v1::ToolCallStatus;
 use agent_client_protocol::schema::v1::ToolCallUpdate;
 use agent_client_protocol::schema::v1::ToolCallUpdateFields;
 use agent_client_protocol::schema::v1::ToolKind;
+use agent_client_protocol::schema::v1::Usage;
 use agent_client_protocol::schema::v1::UsageUpdate;
 
+use super::media;
+use crate::protocol::MediaRef;
 use crate::protocol::WingEvent;
 
 // ============================================================
@@ -73,7 +76,7 @@ const MAX_TRACKED_CALLS: usize = 512;
 /// 单张工具卡片的 diff 条数上限（超出丢弃后到的，见 [`Card::diffs`]）。
 ///
 /// `replace_all` 这类工具「每个匹配位置一条 `diff_content`」，而 ACP 的 content 是
-/// 整表替换语义 → 每条 diff 都要重发一份完整列表，流量与内存都是 O(N²)/O(N)。
+/// 整表替换语义 → 实时路径为每条接纳的 diff 重发完整列表。
 /// 上限取 64（远大于人工可读的规模），到顶后列表冻结——稳定前缀比「追赶最新」更省
 /// 流量，也不会有内容抖动。
 const MAX_DIFFS_PER_CARD: usize = 64;
@@ -87,10 +90,16 @@ const MAX_DIFFS_PER_CARD: usize = 64;
 struct Card {
     /// `tool_call_result` 的文本（已截断的展示副本）。
     result: Option<String>,
+    captions: Vec<String>,
     /// `diff_content` 送来的文件改动（按到达顺序，最多 [`MAX_DIFFS_PER_CARD`] 条）。
     diffs: Vec<Diff>,
     /// 「diff 到顶」是否已报过（warn 一次化：到顶后每条被丢弃的 diff 不再刷屏）。
     cap_warned: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Card {
@@ -100,6 +109,9 @@ impl Card {
     /// （Zed `acp_thread::apply_patch` 按位置对齐后 `truncate`），只发增量会把之前的
     /// content 抹掉。顺序与 TUI 的视觉一致：diff 在前，结果行在后。
     fn content(&self) -> Vec<ToolCallContent> {
+        #[cfg(test)]
+        CONTENT_BUILDS.set(CONTENT_BUILDS.get() + 1);
+
         let mut content: Vec<ToolCallContent> = self
             .diffs
             .iter()
@@ -111,6 +123,7 @@ impl Card {
                 agent_client_protocol::schema::v1::Content::new(result.clone()),
             ));
         }
+        content.extend(self.captions.iter().cloned().map(ToolCallContent::from));
         content
     }
 }
@@ -148,8 +161,9 @@ impl ToolCards {
                 tool_call_id,
                 tool_result,
                 tool_success,
+                tool_media,
                 ..
-            } => self.apply_result(tool_call_id, tool_result, *tool_success),
+            } => self.apply_result(tool_call_id, tool_result, *tool_success, tool_media),
             WingEvent::DiffContent {
                 path,
                 old_text,
@@ -244,6 +258,7 @@ impl ToolCards {
         tool_call_id: &str,
         tool_result: &str,
         tool_success: bool,
+        images: &[MediaRef],
     ) -> Vec<SessionUpdate> {
         if tool_call_id.is_empty() {
             tracing::debug!("acp: tool_call_result without tool_call_id; dropped");
@@ -256,6 +271,11 @@ impl ToolCards {
             tracing::debug!(tool_call_id, "acp: tool_call_result for an unseen card");
         }
         let card = self.card_mut(tool_call_id);
+        card.captions = images
+            .iter()
+            .enumerate()
+            .map(|(i, image)| media::label(i, image))
+            .collect();
         card.result = Some(shown.clone());
         let content = card.content();
         let fields = ToolCallUpdateFields::new()
@@ -272,11 +292,7 @@ impl ToolCards {
         ))]
     }
 
-    /// `diff_content`：把文件改动追加到已存在的卡片上（content 重新整表发送）。
-    ///
-    /// 锚定规则：`tool_call_id` 为空或从未见过该卡片 → 丢弃 + debug 日志。
-    /// 客户端对未知 id 的 update 会补一张 “Tool call not found” 假卡片——宁可丢一次
-    /// diff，也不要污染 UI。
+    /// 实时 diff 在接纳每个窗口后立即发送完整列表。
     fn apply_diff(
         &mut self,
         path: &str,
@@ -284,12 +300,27 @@ impl ToolCards {
         new_text: &str,
         tool_call_id: &str,
     ) -> Vec<SessionUpdate> {
+        if self.append_diff(path, old_text, new_text, tool_call_id) {
+            vec![self.diff_update(tool_call_id)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 接纳一个窗口，供实时和历史投影共用。未知 id 会被客户端补成假卡片，故丢弃。
+    fn append_diff(
+        &mut self,
+        path: &str,
+        old_text: Option<&str>,
+        new_text: &str,
+        tool_call_id: &str,
+    ) -> bool {
         if tool_call_id.is_empty() {
             tracing::debug!(
                 path,
                 "acp: diff_content without tool_call_id; dropped (no anchor)"
             );
-            return Vec::new();
+            return false;
         }
         let Some(card) = self.cards.get_mut(tool_call_id) else {
             tracing::debug!(
@@ -297,7 +328,7 @@ impl ToolCards {
                 tool_call_id,
                 "acp: diff_content for an untracked tool call; dropped"
             );
-            return Vec::new();
+            return false;
         };
         if card.diffs.len() >= MAX_DIFFS_PER_CARD {
             if !card.cap_warned {
@@ -308,18 +339,30 @@ impl ToolCards {
                     "acp: tool card diff cap reached; later diffs are dropped"
                 );
             }
-            return Vec::new();
+            return false;
         }
         let mut diff = Diff::new(path, new_text);
         if let Some(old) = old_text {
             diff = diff.old_text(old);
         }
         card.diffs.push(diff);
-        let content = card.content();
-        vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        true
+    }
+
+    pub(super) fn media_update(&self, id: &str) -> Option<SessionUpdate> {
+        self.cards
+            .get(id)
+            .filter(|card| !card.captions.is_empty())
+            .map(|_| self.diff_update(id))
+    }
+
+    /// `append_diff` 接纳后调用。历史 events 扫描期间不会新建或淘汰卡片。
+    fn diff_update(&self, tool_call_id: &str) -> SessionUpdate {
+        let card = &self.cards[tool_call_id];
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             ToolCallId::new(tool_call_id),
-            ToolCallUpdateFields::new().content(content),
-        ))]
+            ToolCallUpdateFields::new().content(card.content()),
+        ))
     }
 
     // ---- 容量有界的存取 ----
@@ -353,7 +396,9 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
         return text_update(&format!("[Wing warning] {message}\n\n"), false);
     }
     match event {
-        WingEvent::UserMessageCommitted { content, .. } => user_chunk(content),
+        WingEvent::UserMessageCommitted { content, media, .. } => {
+            user_chunk_with_media(content, media)
+        }
         WingEvent::Text { content, .. } => text_update(content, false),
         WingEvent::Reasoning { content, .. } => text_update(content, true),
         WingEvent::SessionStateChanged {
@@ -376,13 +421,25 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
     }
 }
 
-/// user 消息 → `UserMessageChunk`（空内容不产帧，与实时文本映射同口径）。
+/// 混合批次使用逐输入确认的外部文本。
 pub(super) fn user_chunk(content: &str) -> Vec<SessionUpdate> {
-    if content.is_empty() {
+    user_chunk_with_media(content, &[])
+}
+
+/// 已提交的用户消息保留为一帧，正文后逐行附上图片标签。
+fn user_chunk_with_media(content: &str, media: &[MediaRef]) -> Vec<SessionUpdate> {
+    if content.is_empty() && media.is_empty() {
         return Vec::new();
     }
+    let mut text = content.to_owned();
+    for (index, image) in media.iter().enumerate() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&media::label(index, image));
+    }
     vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
-        ContentBlock::from(content.to_string()),
+        ContentBlock::from(text),
     ))]
 }
 
@@ -438,31 +495,66 @@ pub fn session_info_updates(
 // 轮次终态
 // ============================================================
 
+const TURN_FAILURE_REASON_MAX_CHARS: usize = 512;
+
 /// 一轮 prompt 的终态（由 `turn_result` / `interrupted` / `error` 触发）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnd {
-    /// `turn_result`（正常/失败收口都是它；`is_error=true` 只记日志）。
+    /// `turn_result` 报告成功且无错误标志。
     EndTurn,
+    /// `turn_result` 报告已达到模型调用轮数上限。
+    MaxTurnRequests,
     /// `interrupted`（`session/cancel` 的结果）→ `stopReason: "cancelled"`。
     Cancelled,
-    /// `error` → JSON-RPC error：JSON-RPC 请求必须有应答，所以这里收口（stdio 不在此列
-    /// ——它只把 `error` 渲染成一行错误，不终结轮次）。
+    /// 执行失败的 `turn_result` 或独立 `error` → JSON-RPC error。
     Failed(String),
+}
+
+/// The gateway sums model calls in turn_result. Cache reads are already included in input_tokens.
+pub(super) fn turn_usage(event: &WingEvent) -> Option<Usage> {
+    let WingEvent::TurnResult {
+        usage: Some(usage), ..
+    } = event
+    else {
+        return None;
+    };
+    let input = usage["input_tokens"].as_u64()?;
+    let output = usage["output_tokens"].as_u64()?;
+    let total = input.checked_add(output)?;
+    if total == 0 {
+        return None;
+    }
+    Some(
+        Usage::new(total, input, output).cached_read_tokens(
+            usage["cached_tokens"]
+                .as_u64()
+                .filter(|value| *value <= input),
+        ),
+    )
 }
 
 /// 从交给轮次的事件取终态。答复被拒事件已由 SessionHub 在分流时处理。
 pub fn turn_end(event: &WingEvent) -> Option<TurnEnd> {
-    match event {
-        WingEvent::TurnResult { is_error, .. } => {
-            if *is_error {
-                tracing::warn!("acp: turn_result carries is_error=true; ending as end_turn");
-            }
-            Some(TurnEnd::EndTurn)
+    let end = match event {
+        WingEvent::TurnResult { subtype, .. } if subtype == "error_max_turns" => {
+            TurnEnd::MaxTurnRequests
         }
-        WingEvent::Interrupted { .. } => Some(TurnEnd::Cancelled),
-        WingEvent::Error { message, .. } => Some(TurnEnd::Failed(message.clone())),
-        _ => None,
-    }
+        WingEvent::TurnResult {
+            subtype, is_error, ..
+        } if subtype == "success" && !is_error => TurnEnd::EndTurn,
+        WingEvent::TurnResult { errors, .. } => {
+            let reason = errors
+                .iter()
+                .map(|error| error.trim())
+                .find(|reason| !reason.is_empty())
+                .unwrap_or("Wing turn failed without an error reason");
+            TurnEnd::Failed(truncate_chars(reason, TURN_FAILURE_REASON_MAX_CHARS))
+        }
+        WingEvent::Interrupted { .. } => TurnEnd::Cancelled,
+        WingEvent::Error { message, .. } => TurnEnd::Failed(message.clone()),
+        _ => return None,
+    };
+    Some(end)
 }
 
 // ============================================================
@@ -477,49 +569,34 @@ pub fn turn_end(event: &WingEvent) -> Option<TurnEnd> {
 ///   换行会改变原文）；
 /// - `ResourceLink` 追加一行路径（`file://` 前缀去掉、百分号编码还原），仅用于让
 ///   模型看到路径；前一行不是换行结尾时先补一个换行；
-/// - `Image` / `Audio` / `Resource`（本步未广告的能力）记 warn 跳过；
-/// - 拍平后 trim 为空 → `None`（调用方回 invalid params）。
+/// - 其它 URI 保留原文，不把远端主机映射成本地路径；不支持的块拒绝整个请求。
 pub fn flatten_prompt(prompt: &[ContentBlock]) -> Option<String> {
     let mut out = String::new();
     for block in prompt {
         match block {
             ContentBlock::Text(text) => out.push_str(&text.text),
-            ContentBlock::ResourceLink(link) => match file_uri_to_path(&link.uri) {
-                Some(path) => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    out.push_str(&path);
+            ContentBlock::ResourceLink(link) if !link.uri.trim().is_empty() => {
+                if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
-                // 客户端内部 uri（`zed://…` 之类）：追加进 prompt 只会给模型一行
-                // 无意义文本，跳过（`file://` 主路径不受影响）。
-                None => tracing::debug!(
-                    uri = %link.uri,
-                    "acp: non-file resource link skipped"
-                ),
-            },
-            other => {
-                tracing::warn!(
-                    block = content_block_name(other),
-                    "acp: prompt block not advertised; skipped"
-                );
+                let path = file_uri_to_path(&link.uri);
+                out.push_str(path.as_deref().unwrap_or(&link.uri));
+                out.push('\n');
             }
+            _ => return None,
         }
     }
-    let trimmed = out.trim_end();
-    if trimmed.trim().is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    if matches!(prompt.last(), Some(ContentBlock::ResourceLink(_))) {
+        out.pop();
     }
+    (!out.trim().is_empty()).then_some(out)
 }
 
-/// `file://` URI → 本地路径；`None` = 不是本地文件链接（调用方跳过不追加）。
+/// `file://` URI → 本地路径；`None` = 不是本地文件链接（保留 URI）。
 ///
 /// scheme 大小写不敏感（URI 规范）；主机段只接受空主机（`file:///abs`，主流客户端都
 /// 这么发）与 `localhost`（`file://localhost/abs`，URI 规范里等价于空主机）；其它主机是
-/// **另一台机器**上的路径，拼进 prompt 只会误导模型 → 跳过。
+/// **另一台机器**上的路径，因此不可丢弃主机名。
 fn file_uri_to_path(uri: &str) -> Option<String> {
     // 前 7 字节是 ASCII scheme 才继续（`get(..7)` 对非 ASCII 边界返回 None，切片安全）。
     let rest = match uri.get(..7) {
@@ -563,17 +640,6 @@ fn percent_decode_minimal(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn content_block_name(block: &ContentBlock) -> &'static str {
-    match block {
-        ContentBlock::Text(_) => "text",
-        ContentBlock::Image(_) => "image",
-        ContentBlock::Audio(_) => "audio",
-        ContentBlock::ResourceLink(_) => "resource_link",
-        ContentBlock::Resource(_) => "resource",
-        _ => "unknown",
-    }
 }
 
 // ============================================================
@@ -668,13 +734,80 @@ mod tests {
     use super::*;
     use agent_client_protocol::schema::v1::ContentBlock;
     use agent_client_protocol::schema::v1::ResourceLink;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// 从事件 JSON 解码（fixture = 真实网关线上的形状）。
     fn event(value: serde_json::Value) -> WingEvent {
         let rendered = value.clone();
         serde_json::from_value(value)
             .unwrap_or_else(|err| panic!("fixture must decode: {err}\n{rendered}"))
+    }
+
+    #[test]
+    fn committed_user_projection_matches_history_for_media_and_text() {
+        let a = json!({
+            "id": "a".repeat(64), "mime": "image/png", "name": "sample.png",
+            "width": 640, "height": 480, "bytes": 512,
+        });
+        let mut b = a.clone();
+        b["bytes"] = json!(u64::MAX - 512);
+        let mut c = a.clone();
+        c["bytes"] = json!(u64::MAX - 511);
+        let mut d = a.clone();
+        d["bytes"] = json!(u64::MAX);
+        let cases = [
+            ("", Some(json!([])), None),
+            (" \t", None, Some(" \t")),
+            ("text\n", Some(Value::Null), Some("text\n")),
+            ("text", Some(json!({"unexpected": true})), Some("text")),
+            (
+                " \t",
+                Some(json!([a, {"id": "missing-dimensions"}, a])),
+                Some(" \t\n[Image #1 640×480 512B]\n[Image #2 640×480 512B]"),
+            ),
+            (
+                "line 1\n[Image #1 640×480 512B]\n\n",
+                Some(json!([a])),
+                Some("line 1\n[Image #1 640×480 512B]\n\n[Image #1 640×480 512B]"),
+            ),
+            (
+                "",
+                Some(json!([b, c, d])),
+                Some(
+                    "[Image #1 640×480 17592186044416.0MB]\n[Image #2 640×480]\n[Image #3 640×480]",
+                ),
+            ),
+        ];
+        let mut cards = ToolCards::default();
+        for (content, media, expected) in cases {
+            let mut live = json!({
+                "type": "user_message_committed", "content": content,
+                "message_uuid": "message-1", "origin_request_ids": ["external"],
+                "created_at": "2026-01-01T00:00:00+00:00", "session_id": "s1", "request_id": "req-1",
+            });
+            let mut history = json!({"role": "user", "content": content});
+            if let Some(media) = media {
+                live["media"] = media.clone();
+                history["media"] = media;
+            }
+            let snapshot = event(json!({
+                "type": "sync_session", "session_id": "s1", "status": "idle", "messages": [history],
+                "pending_user_messages": [],
+                "created_at": "2026-01-01T00:00:00+00:00", "request_id": "req-sync",
+            }));
+            for updates in [
+                cards.apply(&event(live)),
+                replay::replay_updates(&mut cards, &snapshot),
+            ] {
+                match (expected, updates.as_slice()) {
+                    (Some(text), [SessionUpdate::UserMessageChunk(chunk)]) => {
+                        assert_eq!(chunk.content, ContentBlock::from(text.to_owned()));
+                    }
+                    (None, []) => (),
+                    _ => panic!("expected one chunk with {expected:?} or none, got {updates:?}"),
+                }
+            }
+        }
     }
 
     fn text_event(content: &str) -> WingEvent {
@@ -1204,11 +1337,7 @@ mod tests {
             "session_id": "s1",
             "request_id": "req-13",
         }));
-        assert_eq!(
-            turn_end(&failed_turn),
-            Some(TurnEnd::EndTurn),
-            "is_error 仍收 end_turn（只记日志）"
-        );
+        assert_eq!(turn_end(&failed_turn), Some(TurnEnd::Failed("boom".into())));
 
         let interrupted = event(json!({
             "type": "interrupted",
@@ -1233,6 +1362,63 @@ mod tests {
 
         // 非终态事件。
         assert_eq!(turn_end(&text_event("hi")), None);
+    }
+
+    #[test]
+    fn turn_end_requires_success_and_prioritizes_the_turn_limit() {
+        let mut frame = json!({
+            "type": "turn_result",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "session_id": "s1",
+            "request_id": "req-12",
+        });
+        assert_eq!(turn_end(&event(frame.clone())), Some(TurnEnd::EndTurn));
+
+        frame["subtype"] = json!("future_failure");
+        frame["errors"] = json!([" \t", "  first reason  ", "later reason"]);
+        assert_eq!(
+            turn_end(&event(frame.clone())),
+            Some(TurnEnd::Failed("first reason".into()))
+        );
+        frame["errors"] = json!([" ", "\n"]);
+        assert_eq!(
+            turn_end(&event(frame.clone())),
+            Some(TurnEnd::Failed(
+                "Wing turn failed without an error reason".into()
+            ))
+        );
+
+        frame["subtype"] = json!("error_max_turns");
+        for is_error in [false, true] {
+            frame["is_error"] = json!(is_error);
+            assert_eq!(
+                turn_end(&event(frame.clone())),
+                Some(TurnEnd::MaxTurnRequests)
+            );
+        }
+    }
+
+    #[test]
+    fn turn_end_bounds_the_failure_reason_in_characters() {
+        let result = |reason: &str| {
+            event(json!({
+                "type": "turn_result",
+                "is_error": true,
+                "errors": [reason],
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "session_id": "s1",
+                "request_id": "req-12",
+            }))
+        };
+        let full = "界".repeat(512);
+        assert_eq!(
+            turn_end(&result(&full)),
+            Some(TurnEnd::Failed(full.clone()))
+        );
+        assert_eq!(
+            turn_end(&result(&format!("{full}尾"))),
+            Some(TurnEnd::Failed(format!("{full}…")))
+        );
     }
 
     #[test]
@@ -1421,23 +1607,25 @@ mod tests {
     }
 
     #[test]
-    fn flatten_prompt_skips_unadvertised_blocks() {
+    fn flatten_prompt_rejects_mixed_unadvertised_blocks() {
         use agent_client_protocol::schema::v1::ImageContent;
         let prompt = vec![
             ContentBlock::Image(ImageContent::new("aGk=", "image/png")),
             text_block("描述这张图"),
         ];
-        assert_eq!(flatten_prompt(&prompt).as_deref(), Some("描述这张图"));
+        assert_eq!(flatten_prompt(&prompt), None);
     }
 
     #[test]
-    fn flatten_prompt_skips_non_file_links() {
-        // 客户端内部 uri（zed://…）不追加：模型不该看到一行无意义文本。
+    fn flatten_prompt_retains_non_file_links() {
         assert_eq!(
             flatten_prompt(&[text_block("hi"), link("zed://thread/42")]).as_deref(),
-            Some("hi")
+            Some("hi\nzed://thread/42")
         );
-        assert_eq!(flatten_prompt(&[link("zed://thread/42")]), None);
+        assert_eq!(
+            flatten_prompt(&[link("zed://thread/42")]).as_deref(),
+            Some("zed://thread/42")
+        );
         // `file://` 主路径不受影响。
         assert_eq!(
             flatten_prompt(&[link("file:///tmp/a.rs")]).as_deref(),
@@ -1455,16 +1643,15 @@ mod tests {
     }
 
     #[test]
-    fn flatten_prompt_maps_localhost_and_skips_remote_hosts() {
+    fn flatten_prompt_maps_localhost_and_retains_remote_hosts() {
         // `localhost` = 空主机的等价写法（URI 规范）：路径照常追加。
         assert_eq!(
             flatten_prompt(&[link("file://localhost/tmp/a.rs")]).as_deref(),
             Some("/tmp/a.rs")
         );
-        // 其它主机是另一台机器上的路径：跳过（不拼出一个 `host/path` 相对路径）。
-        assert_eq!(flatten_prompt(&[link("file://build-box/tmp/a.rs")]), None);
-        // 没有路径的 `file://localhost` 同样没有内容可追加。
-        assert_eq!(flatten_prompt(&[link("file://localhost")]), None);
+        for uri in ["file://build-box/tmp/a.rs", "file://localhost"] {
+            assert_eq!(flatten_prompt(&[link(uri)]).as_deref(), Some(uri));
+        }
     }
 
     #[test]
