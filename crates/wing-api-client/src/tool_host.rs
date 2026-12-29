@@ -405,6 +405,52 @@ impl ToolHost {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn host_skips_unrelated_and_lossy_frames_then_serves_the_next_call() {
+        use std::time::Duration;
+        use tokio_tungstenite::{accept_async, connect_async};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            for frame in [
+                "{",
+                r#"{"type":"notice","message":"ready"}"#,
+                r#"{"type":"tool_call_request","name":"unknown","call_id":"bad","session_id":"s","request_id":"r","arguments":{"n":18446744073709551617}}"#,
+                r#"{"type":"tool_call_request","name":"unknown","call_id":"ordinary"}"#,
+            ] {
+                ws.send(Message::Text(frame.into())).await.unwrap();
+            }
+            let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["type"], "tool_call_result");
+            assert_eq!(reply["call_id"], "ordinary");
+            assert_eq!(reply["is_error"], true);
+            assert_eq!(reply["result"], "unknown tool: unknown");
+            ws.close(None).await.unwrap();
+        };
+        let host = async {
+            let (ws, _) = connect_async(format!("ws://{address}")).await.unwrap();
+            let (sink, ws_stream) = ws.split();
+            ToolHost {
+                client_id: "ordinary".into(),
+                ws_sink: Arc::new(Mutex::new(sink)),
+                ws_stream,
+                handlers: HashMap::new(),
+            }
+            .run()
+            .await
+            .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(gateway, host);
+        })
+        .await
+        .expect("host failed to process the next call");
+    }
+
     #[test]
     fn tool_spec_builder_serialization() {
         let spec = ToolSpec::new("Bash", "Execute a shell command")
