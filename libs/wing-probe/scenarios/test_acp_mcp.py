@@ -40,7 +40,8 @@ def spec(name: str = NAME) -> dict[str, Any]:
     return {
         "name": name,
         "description": "test item",
-        "inputSchema": SCHEMA | {"examples": [{"bounds": [9007199254740993]}]},
+        "inputSchema": SCHEMA
+        | {"examples": [{"bounds": [9007199254740993, 90.33333333333333]}]},
     }
 
 
@@ -446,7 +447,8 @@ for line in sys.stdin:
             with open(sys.argv[1]+".page") as page:
                 print(page.read().replace('"REQUEST_ID"',json.dumps(request["id"])),flush=True)
             continue
-        result={"tools":[{"name":"local","inputSchema":{"type":"object"}}]}
+        schema={"type":"object","properties":{"limit":{"const":90.33333333333333}}}
+        result={"tools":[{"name":"local","inputSchema":schema}]}
     elif method=="tools/call":
         assert request["params"]["name"]=="local"
         args=request["params"]["arguments"]
@@ -552,6 +554,13 @@ async def test_acp_stdio_exact_grant_and_reap(
         )
         assert done["stopReason"] == "end_turn"
         assert "local reply" in str(client.events(sid, "tool_call_update"))
+        declarations = probe.request(probe.env.model, 0).body["tools"]
+        [schema] = [
+            t["function"]["parameters"]
+            for t in declarations
+            if t["function"]["name"] == alias("fixture", "local")
+        ]
+        assert schema["properties"]["limit"]["const"] == 90.33333333333333
         assert len(marker.with_suffix(".calls").read_text().splitlines()) == 1
         if version == 1:
             await client.request(4, "session/close", sessionId=sid)
@@ -859,6 +868,7 @@ async def test_acp_mcp_lossy_arguments_are_call_errors(
     await _configure(probe)
     model = probe.env.model
     name = alias("t3-code", NAME)
+    bounds = [9007199254740991, -9007199254740991, 0.375, 90.33333333333333]
     probe.register(
         model,
         Turn.of(
@@ -872,16 +882,7 @@ async def test_acp_mcp_lossy_arguments_are_call_errors(
         ),
         Turn.of(text="rejected"),
         Turn.of(
-            tool_calls=[
-                ToolCall(
-                    name,
-                    {
-                        "before": None,
-                        "bounds": [9007199254740991, -9007199254740991, 0.375],
-                    },
-                    id="exact",
-                )
-            ]
+            tool_calls=[ToolCall(name, {"before": None, "bounds": bounds}, id="exact")]
         ),
         Turn.of(text="recovered"),
     )
@@ -898,16 +899,11 @@ async def test_acp_mcp_lossy_arguments_are_call_errors(
         assert "lossless" in str(probe.request(model, 1).body["messages"])
         client.updates.clear()
         card = await prompt_card(client, sid, 2, "session/request_permission")
-        assert card["params"]["subject"]["toolCall"]["rawInput"]["arguments"][
-            "bounds"
-        ] == [9007199254740991, -9007199254740991, 0.375]
+        approved = card["params"]["subject"]["toolCall"]["rawInput"]["arguments"]
+        assert approved["bounds"] == bounds
         await decide(client, card, "allow_once")
         call = await rpc(client, "precision", "tools/call")
-        assert call["params"]["params"]["arguments"]["bounds"] == [
-            9007199254740991,
-            -9007199254740991,
-            0.375,
-        ]
+        assert call["params"]["params"]["arguments"]["bounds"] == bounds
         await answer_card(
             client, call, result={"content": [{"type": "text", "text": "ok"}]}
         )

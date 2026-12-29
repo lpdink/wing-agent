@@ -23,7 +23,8 @@ futures-util = { workspace = true, features = ["io", "sink"] }
 blocking = "1"
 base64 = "0.22"
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+# The ACP SDK and stdio decode validated MCP pages again. Keep round-trippable decimals exact.
+serde_json = { workspace = true, features = ["raw_value", "float_roundtrip"] }
 # Already in Cargo.lock via transitive dependencies. Used directly by the streaming preview parser.
 memchr = "2"
 serde_yaml_ng = { workspace = true }
