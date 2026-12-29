@@ -2234,7 +2234,8 @@ async fn an_external_interrupt_needs_an_ordered_idle_snapshot() {
 }
 
 fn command_confirmation(id: &str, command: &str) -> Value {
-    let mut ask = single_choice_ask(id, "Dangerous command", command, &["y", "n", "yolo"]);
+    let question = format!("⚠️ Dangerous command detected:\n```bash\n{command}\n```\nProceed?");
+    let mut ask = single_choice_ask(id, "Dangerous command", &question, &["y", "n", "yolo"]);
     ask["questions"][0]["id"] = json!("dangerous_command");
     ask
 }
@@ -2512,4 +2513,56 @@ async fn failed_replay_keeps_the_live_card_table() {
         2
     );
     agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn unmatched_bash_confirmation_fails_without_an_approval_card() {
+    for version in [1, 2] {
+        for id in ["command", ""] {
+            let gw = FakeGateway::start();
+            let home = TempHome::new(gw.port());
+            let mut agent = RawAgent::initialized(&home, version).await;
+            agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.path(),"mcpServers":[]}})).await;
+            let created = agent.response(2).await;
+            let sid = created["result"]["sessionId"].as_str().unwrap();
+            agent.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"test"}]}})).await;
+            let inbound = gw
+                .wait_ws_inbound("prompt", |frame| frame["content"] == "test")
+                .await;
+            let local = commit_prompt(&gw, sid, &inbound);
+            gw.push(local(tool_call(
+                id,
+                "Bash",
+                json!({"command":"echo different"}),
+            )));
+            gw.push(local(command_confirmation(id, "echo original")));
+            let response = agent.response(3).await;
+            if version == 1 {
+                assert!(
+                    response["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("answer")
+                );
+            } else {
+                assert!(response["result"]["messageId"].is_string());
+                loop {
+                    let update = agent.next_update().await;
+                    if update["state"] == "idle" {
+                        assert_eq!(update["stopReason"], "error");
+                        assert!(
+                            update["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("answer")
+                        );
+                        break;
+                    }
+                }
+            }
+            assert_eq!(gw.requests_for("/api/session/interrupt").len(), 1);
+            assert_eq!(gw.ws_inbound().len(), 1);
+            agent.shutdown().await;
+        }
+    }
 }

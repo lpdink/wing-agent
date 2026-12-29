@@ -670,7 +670,7 @@ async fn session_facts(hub: &Arc<SessionHub>, session_id: &str) -> Vec<SessionUp
 
 /// 在途 ask 的收口方式（[`run_turn`] 的等待结果）。
 enum AskReply {
-    /// 需要回写这个答案（`None` = 事件不可应答，只记日志）。
+    /// 需要回写这个答案（`None` = 无法确认归属，终止等待）。
     Write(Option<ask::AskOutcome>),
     /// 已由外端作答、取消或收到终态，不回写。
     Abandoned,
@@ -718,17 +718,8 @@ async fn run_turn(
         if turn.answer_failed(&event) {
             return Err(turn.abort_feedback(hub).await);
         }
-        if let WingEvent::Ask {
-            tool_call_id,
-            questions,
-            ..
-        } = &event
-        {
+        if let WingEvent::Ask { tool_call_id, .. } = &event {
             let command = turn.pending_command(tool_call_id);
-            let confirmation = matches!(questions.as_slice(), [q] if q.id == "dangerous_command" && q.header == "Dangerous command");
-            if tool_call_id.trim().is_empty() || confirmation != command.is_some() {
-                return Err(turn.abort_feedback(hub).await);
-            }
             if cx.v2 {
                 cx.send(
                     &session_key,
@@ -751,7 +742,7 @@ async fn run_turn(
                     AskReply::Write(ask::default_answer(&event))
                 }
             };
-            if cx.v2 && !matches!(reply, AskReply::Abandoned) {
+            if cx.v2 && matches!(reply, AskReply::Write(Some(_)) | AskReply::Settled) {
                 cx.send(
                     &session_key,
                     v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(

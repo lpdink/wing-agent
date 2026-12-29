@@ -216,14 +216,23 @@ pub(super) async fn resolve(
 ) -> Option<AskOutcome> {
     let (tool_call_id, questions) = classify(event)?;
     let interaction = ConnectionAsk { connection };
-    if let Some(command) = command {
-        return Some(
-            confirm_command(&interaction, session_id, tool_call_id, command, questions).await,
-        );
+    if tool_call_id.trim().is_empty() {
+        return None;
     }
-    // A confirmation without a matching live call cannot use the form fallback.
-    if matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command") {
-        return Some(AskOutcome::answer(ASK_CANCEL_CONTENT));
+    let confirmation =
+        matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command");
+    if confirmation || command.is_some() {
+        // Confirm only the exact command in the Bash waiter's question. A follow-up without
+        // the original command cannot independently establish consent.
+        let command = command?;
+        if !confirmation
+            || command.trim().is_empty()
+            || questions[0].question
+                != format!("⚠️ Dangerous command detected:\n```bash\n{command}\n```\nProceed?")
+        {
+            return None;
+        }
+        return Some(confirm_command(&interaction, session_id, tool_call_id, command).await);
     }
     Some(
         resolve_with(
@@ -243,13 +252,7 @@ async fn confirm_command(
     session_id: &SessionId,
     id: &str,
     command: String,
-    questions: &[AskQuestion],
 ) -> AskOutcome {
-    if !matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command")
-        || command.trim().is_empty()
-    {
-        return AskOutcome::answer(ASK_CANCEL_CONTENT);
-    }
     let call = ToolCallUpdate::new(
         ToolCallId::new(id),
         ToolCallUpdateFields::new()
