@@ -8,6 +8,8 @@
 //!   [`restore_default`]——读端一走内核在 `write` 里终止进程（shell 看到 141，
 //!   与 `seq` / `grep` 一致），`cmd` 下的 `print!` / `println!` 与 stdio 的帧口
 //!   都不用各自处理 EPIPE。
+//! - ACP 受信 stdio 子进程可以单独关闭管道。该模式暂时忽略 SIGPIPE，
+//!   若确为 ACP stdout 断开，回收进程组后再触发 SIGPIPE。
 //! - **终端 owner**（TUI / 首次运行向导）：stdout 是 tty（tty 只会 `EIO`，不会
 //!   EPIPE），进程里会撞上 EPIPE 的是**别的**管道——剪贴板 helper 的 stdin
 //!   （[`crate::util::clipboard`]）、stdin 接驳的 stop pipe

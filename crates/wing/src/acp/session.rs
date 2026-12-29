@@ -106,6 +106,8 @@ pub enum HubError {
     UnknownSession(String),
     /// 网关拒绝了请求（HTTP 4xx/5xx、连接失败……）。
     Gateway(String),
+    /// Only static, locally authored diagnostics may be shown in the permission client.
+    Mcp(&'static str),
     /// WS 事件流已断（网关进程没了 / 连接被回收）。
     Disconnected,
     /// 有界等待超时（回放快照 / 关闭收口）；字段是给用户看的诊断。
@@ -117,6 +119,7 @@ impl fmt::Display for HubError {
         match self {
             Self::UnknownSession(id) => write!(f, "unknown session: {id}"),
             Self::Gateway(detail) => write!(f, "gateway request failed: {detail}"),
+            Self::Mcp(detail) => f.write_str(detail),
             Self::Disconnected => write!(f, "gateway connection lost"),
             Self::Timeout(detail) => write!(f, "timed out: {detail}"),
         }
@@ -1192,7 +1195,7 @@ impl SessionHub {
             tracing::warn!(session_id, error = %err, "acp: release failed during close");
         }
         self.remove_entry(session_id);
-        closed.map_err(|e| HubError::Gateway(e.into()))
+        closed.map_err(HubError::Mcp)
     }
 
     pub(super) async fn shutdown_mcp(&self) {
@@ -1849,7 +1852,7 @@ impl Turn {
             biased;
             () = cancelled => return Ok(false),
             result = activation.publish(&self.bridge, &mut request) => {
-                result.map_err(|e| HubError::Gateway(e.into()))?
+                result.map_err(HubError::Mcp)?
             }
         };
         drop(activation);

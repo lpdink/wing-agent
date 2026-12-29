@@ -1,6 +1,6 @@
 //! One JSON-RPC stream per activation. The worker owns both pipes and reaps the process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,7 @@ use super::input::{INVALID_LIST, rejected_page};
 use super::policy::Program;
 
 const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
+const QUEUE_LIMIT: usize = 64;
 const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
 type Reply = oneshot::Sender<Result<Value>>;
 
@@ -65,7 +66,7 @@ impl Process {
             .map_err(|_| "Cannot start authorized MCP process")?;
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(QUEUE_LIMIT);
         let (stop, mut stopped) = watch::channel(());
         tokio::spawn(async move {
             #[cfg(unix)]
@@ -134,10 +135,25 @@ async fn serve(
     let mut pending = HashMap::<String, Reply>::new();
     let mut reader = BufReader::new(output);
     let mut line = Vec::new();
+    let mut frames = VecDeque::<Vec<u8>>::new();
+    let mut offset = 0;
     loop {
         // read_until retains partial bytes when a concurrent request wins the select.
         let mut limited = (&mut reader).take(FRAME_LIMIT - line.len() as u64);
+        let current = frames.front().map_or(&[][..], |frame| &frame[offset..]);
         let message = tokio::select! {
+            // Only write is cancellation safe. Retain the exact suffix across reads.
+            written = input.write(current), if !current.is_empty() => {
+                let n = written?;
+                if n == 0 { break; }
+                if n == current.len() {
+                    frames.pop_front();
+                    offset = 0;
+                } else {
+                    offset += n;
+                }
+                continue;
+            }
             next = outgoing.recv() => match next {
                 None => break,
                 Some(Outgoing::Notification(value)) => value,
@@ -148,6 +164,9 @@ async fn serve(
                 }
                 Some(Outgoing::Cancel(id)) => {
                     if pending.remove(&id).is_none() { continue; }
+                    // A blocked pipe cannot accept a cancellation without first completing
+                    // a possibly revoked request. Retire this stream and its process group.
+                    if !frames.is_empty() { break; }
                     json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":id}})
                 }
             },
@@ -169,7 +188,10 @@ async fn serve(
         };
         let mut bytes = serde_json::to_vec(&message)?;
         bytes.push(b'\n');
-        input.write_all(&bytes).await?;
+        if frames.len() == QUEUE_LIMIT {
+            break;
+        }
+        frames.push_back(bytes);
     }
     Ok(())
 }

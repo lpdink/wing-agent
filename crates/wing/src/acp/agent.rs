@@ -68,12 +68,18 @@ pub(super) async fn serve(
     args: AcpArgs,
     policy: super::mcp::Policy,
 ) -> Result<(), Error> {
-    let transport = super::mcp::acp_transport(args.trust_mcp_acp.is_some());
+    let broken_stdout = args.trust_mcp_stdio.as_ref().map(|_| {
+        // A child can close its stdin independently of the ACP client's stdout reader.
+        crate::util::sigpipe::ignore();
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    });
+    let transport = super::mcp::acp_transport(args.trust_mcp_acp.is_some(), broken_stdout.clone());
     let defaults = Arc::new(args);
     let requests = Arc::clone(&hub);
     let notifications = Arc::clone(&hub);
     let lists = Arc::new(SessionLists::default());
-    Agent
+    let owner = Arc::clone(&hub);
+    let result = Agent
         .builder()
         // The SDK defaults to a v1-only guard. This endpoint routes both schemas in wire.
         .without_acp_version_guard()
@@ -151,7 +157,18 @@ pub(super) async fn serve(
             hub.shutdown_mcp().await;
             result
         })
-        .await
+        .await;
+    // A driver error can drop the foreground future in the middle of shutdown.
+    owner.shutdown_mcp().await;
+    if let Some(broken) = broken_stdout {
+        crate::util::sigpipe::restore_default();
+        #[cfg(unix)]
+        if broken.load(std::sync::atomic::Ordering::Acquire) {
+            // SAFETY: SIGPIPE is valid and has its default disposition again.
+            unsafe { libc::raise(libc::SIGPIPE) };
+        }
+    }
+    result
 }
 
 // ============================================================
@@ -816,6 +833,7 @@ fn hub_error(error: HubError) -> Error {
         HubError::UnknownSession(_) => {
             wire::invalid("unknown session. Open it on this connection first.")
         }
+        HubError::Mcp(detail) => wire::failure(detail),
         HubError::Disconnected => {
             wire::failure("Gateway connection lost. Reconnect and reload the session.")
         }

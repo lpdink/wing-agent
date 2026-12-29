@@ -117,6 +117,7 @@ async def acp(
         env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        limit=2 * 1024 * 1024,
     )
     try:
         client = Acp(process, probe.workspace)
