@@ -9,13 +9,12 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-import httpx
 import pytest
 from _probe_media_images import png
 from websockets.asyncio.client import ClientConnection, connect
 
 from wing_probe import Probe, ToolCall, Turn
-from wing_probe.driver import ws_url
+from wing_probe.driver import DriverHttpError, ws_url
 
 MODEL = "probe/remote-media"
 VISION = {"name": MODEL, "capabilities": {"vision": True}}
@@ -28,17 +27,17 @@ async def host(probe: Probe, owner: str = "camera") -> AsyncIterator[ClientConne
     url = probe.env.gateway_url
     async with connect(f"{ws_url(url)}?client_id={owner}", proxy=None) as ws:
         assert json.loads(await ws.recv())["type"] == "connected"
-        async with httpx.AsyncClient(trust_env=False) as http:
-            response = await http.post(
-                f"{url}/api/tools/register",
-                headers={"X-Client-Id": owner},
-                json={
-                    "tools": [
-                        {"name": TOOL, "description": "take screenshot", "params": []}
-                    ]
-                },
-            )
-            assert response.json()["registered"] == [f"{owner}.{TOOL}"]
+        response = await probe.driver_required.http.request(
+            "POST",
+            "/api/tools/register",
+            headers={"X-Client-Id": owner},
+            body={
+                "tools": [
+                    {"name": TOOL, "description": "take screenshot", "params": []}
+                ]
+            },
+        )
+        assert response["registered"] == [f"{owner}.{TOOL}"]
         yield ws
 
 
@@ -70,10 +69,10 @@ async def test_remote_image_reply(probe: Probe, failed: bool) -> None:
     )
     async with host(probe) as ws:
         session = await probe.session(model=MODEL, tools=["camera.Capture"])
-        chat = asyncio.create_task(session.chat("capture"))
+        await session.send("capture")
         call_id = await receive_call(ws)
         await ws.send(reply(call_id, result="screen", is_error=failed, media=[payload]))
-        assert (await chat).data["subtype"] == "success"
+        assert (await session.watch.expect("turn_result")).data["subtype"] == "success"
         (event,) = session.watch.events(type="tool_call_result")
         assert event.data["tool_success"] is not failed
         assert event.data["tool_result"] == "screen"
@@ -93,8 +92,157 @@ async def test_remote_image_reply(probe: Probe, failed: bool) -> None:
         assert message["tool_success"] is not failed
         assert payload["data"] not in session.history.path.read_text()
         messages = probe.request(MODEL, 1).body["messages"]
-        assert messages[-2]["role"] == "tool" and messages[-2]["content"] == "screen"
+        assert messages[-2]["role"] == "tool"
+        assert messages[-2]["content"] == (
+            "[tool error] screen" if failed else "screen"
+        )
         assert (
             messages[-1]["content"][-1]["image_url"]["url"]
             == "data:image/png;base64," + payload["data"]
         )
+
+
+@pytest.mark.probe_env(models=[VISION], provider_extra={"protocol": "anthropic"})
+async def test_remote_failure_images_survive_restart(probe: Probe) -> None:
+    data = [png(tint=1), png(tint=2)]
+    payloads = [image(item) for item in data]
+    probe.register(
+        MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {}, id="snap")]), Turn.of(text="done")
+    )
+    async with host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        await ws.send(
+            reply(
+                await receive_call(ws), result="partial", is_error=True, media=payloads
+            )
+        )
+        await session.watch.expect("turn_result")
+        (event,) = session.watch.events("tool_call_result")
+        refs = event.data["tool_media"]
+        assert [r["id"] for r in refs] == [
+            hashlib.sha256(item).hexdigest() for item in data
+        ]
+        assert not event.data["tool_success"]
+        (block,) = probe.request(MODEL, 1).body["messages"][-1]["content"]
+        assert block["type"] == "tool_result" and block["tool_use_id"] == "snap"
+        assert block["is_error"] is True
+        text, *images = block["content"]
+        assert text["text"] == "partial"
+        assert [item["source"]["data"] for item in images] == [
+            item["data"] for item in payloads
+        ]
+    await probe.env.kill_gateway()
+    await probe.restart_gateway()
+    async with host(probe):
+        resumed = await probe.resume(session.session_id)
+        replay = (await resumed.watch.expect("sync_session")).data["messages"]
+        assert replay == (await resumed.get())["messages"]
+        (saved,) = [m for m in replay if m["role"] == "tool"]
+        assert saved["media"] == refs and saved["tool_success"] is False
+        assert saved["tool_call_id"] == "snap" and saved["content"] == "partial"
+        for ref, raw in zip(refs, data, strict=True):
+            _, body = await resumed.driver.http.request_raw(
+                "GET",
+                "/api/session/media",
+                params={"session_id": resumed.session_id, "media_id": ref["id"]},
+            )
+            assert body == raw
+
+
+@pytest.mark.probe_env(models=[{"name": MODEL, "capabilities": {"vision": False}}])
+async def test_remote_image_without_vision(probe: Probe) -> None:
+    probe.register(
+        MODEL, Turn.of(tool_calls=[ToolCall(TOOL, {})]), Turn.of(text="done")
+    )
+    async with host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("capture")
+        await ws.send(reply(await receive_call(ws), result="", media=[image(png())]))
+        await session.watch.expect("turn_result")
+        (event,) = session.watch.events("tool_call_result")
+        assert event.data["tool_success"] and len(event.data["tool_media"]) == 1
+        last = probe.request(MODEL, 1).body["messages"][-1]
+        assert last["role"] == "tool"
+        (placeholder,) = last["content"]
+        assert placeholder["type"] == "text"
+        assert (
+            placeholder["text"]
+            == "(image omitted: this model does not accept image input)"
+        )
+
+
+@pytest.mark.probe_env(models=[VISION])
+async def test_remote_images_bound_to_invoking_session(probe: Probe) -> None:
+    probe.register(
+        MODEL,
+        *(Turn.of(tool_calls=[ToolCall(TOOL, {})]) for _ in range(2)),
+        Turn.of(text="second"),
+        Turn.of(text="first"),
+    )
+    async with host(probe) as owner, host(probe, "other") as other:
+        first = await probe.session(model=MODEL, tools=["camera.Capture"])
+        second = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await first.send("first")
+        one = await receive_call(owner)
+        await second.send("second")
+        two = await receive_call(owner)
+        assert one != two
+        foreign = image(png(tint=1))
+        await other.send(reply(one, result="wrong host", media=[foreign]))
+        # Wait for the next frame to be processed on the foreign connection.
+        await other.send(reply(one, content=[foreign]))
+        assert json.loads(await other.recv())["type"] == "error"
+        await owner.send(reply(two, result="second", media=[image(png(tint=2))]))
+        await owner.send(reply(two, result="duplicate", media=[foreign]))
+        await owner.send(reply(one, result="first", media=[image(png(tint=3))]))
+        for session, label, tint in [(second, "second", 2), (first, "first", 3)]:
+            await session.watch.expect("turn_result")
+            (event,) = session.watch.events("tool_call_result")
+            assert event.data["tool_result"] == label
+            digest = hashlib.sha256(png(tint=tint)).hexdigest()
+            assert [r["id"] for r in event.data["tool_media"]] == [digest]
+            store = probe.env.session_dir(session.session_id) / "media"
+            assert [p.name for p in store.iterdir()] == [digest]
+        with pytest.raises(DriverHttpError) as missing:
+            await second.driver.http.request_raw(
+                "GET",
+                "/api/session/media",
+                params={"session_id": second.session_id, "media_id": digest},
+            )
+        assert missing.value.status == 404
+
+
+@pytest.mark.probe_env(models=[VISION])
+async def test_interrupted_and_invalid_images_never_persist(probe: Probe) -> None:
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall(TOOL, {})]),
+        Turn.of(tool_calls=[ToolCall(TOOL, {})]),
+        Turn.of(text="done"),
+    )
+    async with host(probe) as ws:
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        await session.send("cancel this")
+        old = await receive_call(ws)
+        await session.interrupt()
+        interrupted = await session.watch.expect("interrupted")
+        await session.send("new call")
+        current = await receive_call(ws)
+        valid = image(png())
+        await ws.send(reply(old, result="late", media=[valid]))
+        await ws.send(
+            reply(
+                current,
+                result="bad",
+                media=[valid, valid | {"path": "/tmp/file", "id": "0" * 64}],
+            )
+        )
+        await session.watch.expect("turn_result")
+        cancelled, bad = session.watch.events("tool_call_result")
+        assert cancelled.index < interrupted.index < bad.index
+        for event in (cancelled, bad):
+            assert not event.data["tool_success"] and event.data["tool_media"] == []
+        assert "remote tool image 2" in bad.data["tool_result"]
+        assert not list((probe.env.session_dir(session.session_id) / "media").glob("*"))
+        assert valid["data"] not in session.history.path.read_text()

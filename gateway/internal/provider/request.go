@@ -423,6 +423,11 @@ func openAIMessage(msg conversation.Message, extra []object) (object, error) {
 	if msg.Role == conversation.RoleUser {
 		text = msg.UserTextWithOrigin()
 	}
+	// Chat Completions has no tool error bit. An image can depict a partial result;
+	// identify failures on the source tool message without changing text-only replies.
+	if msg.Role == conversation.RoleTool && len(msg.Media) != 0 && msg.ToolSuccess != nil && !*msg.ToolSuccess {
+		text = "[tool error] " + text
+	}
 	if msg.Role == conversation.RoleAssistant {
 		var body, thought strings.Builder
 		var tools []object
@@ -491,7 +496,11 @@ func anthropicMessage(msg conversation.Message, extra []object) (object, error) 
 		if len(extra) > 0 {
 			content = appendText(value(msg.Content), extra)
 		}
-		blocks = []object{{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": content}}
+		result := object{"type": "tool_result", "tool_use_id": msg.ToolCallID, "content": content}
+		if msg.ToolSuccess != nil && !*msg.ToolSuccess {
+			result["is_error"] = true
+		}
+		blocks = []object{result}
 	case conversation.RoleUser:
 		blocks = appendText(msg.UserTextWithOrigin(), extra)
 	}
