@@ -1505,14 +1505,29 @@ impl WsToolCallResult {
     /// The gateway accepts a single unchunked RPC. Return a small error on overflow
     /// so a large result cannot disconnect unrelated calls on the same host.
     pub fn to_ws_text(&self) -> serde_json::Result<String> {
-        let text = serde_json::to_string(self)?;
-        if text.len() > 16 * 1024 * 1024 {
-            return serde_json::to_string(&Self::error(
-                &self.call_id,
-                "remote tool result exceeds the 16 MiB WebSocket limit".into(),
-            ));
-        }
-        Ok(text)
+        const MAX_IMAGES: usize = 8;
+        const MAX_MEDIA_MIB: usize = 8;
+        const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+        // Count six bits per non-padding character, rounding down per image.
+        // The gateway validates the base64 alphabet, padding and image format.
+        let decoded_bytes =
+            |image: &ToolImage| image.data.trim_end_matches('=').len().saturating_mul(3) / 4;
+        let reason = if self.media.len() > MAX_IMAGES
+            || self.media.iter().map(decoded_bytes).sum::<usize>() > MAX_MEDIA_MIB * 1024 * 1024
+        {
+            format!(
+                "invalid remote tool output (expected text and up to {MAX_IMAGES} images, {MAX_MEDIA_MIB} MiB total)"
+            )
+        } else {
+            let text = serde_json::to_string(self)?;
+            if text.len() <= MAX_FRAME_BYTES {
+                return Ok(text);
+            }
+            format!("remote tool result exceeds the {MAX_FRAME_BYTES} byte WebSocket limit")
+        };
+        tracing::warn!("{reason}");
+        serde_json::to_string(&Self::error(&self.call_id, reason))
     }
 }
 

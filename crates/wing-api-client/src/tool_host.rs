@@ -338,6 +338,14 @@ pub struct ToolHost {
     handlers: HashMap<String, ToolHandler<ToolOutput>>,
 }
 
+// Decode only the diagnostic fields. Do not retain or log request arguments.
+#[derive(serde::Deserialize)]
+struct GatewayNotice {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
 impl ToolHost {
     /// 创建 builder。
     pub fn builder(client_id: impl Into<String>, ws_url: impl Into<String>) -> ToolHostBuilder {
@@ -366,6 +374,13 @@ impl ToolHost {
         while let Some(msg_result) = self.ws_stream.next().await {
             match msg_result {
                 Ok(Message::Text(text)) => {
+                    if tracing::enabled!(tracing::Level::WARN)
+                        && let Ok(notice) = serde_json::from_str::<GatewayNotice>(&text)
+                        && notice.kind == "error"
+                    {
+                        tracing::warn!(detail = ?notice.message, "tool host received gateway error");
+                        continue;
+                    }
                     // 轻量过滤：先检查 type 字段，避免对事件帧做完整反序列化
                     let Ok(val) = serde_json::from_str::<Value>(&text) else {
                         continue;
@@ -510,8 +525,45 @@ mod tests {
         assert!(text.len() < 1024);
         let wire: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(wire["call_id"], "call_4");
+        assert_eq!(
+            wire["result"],
+            "remote tool result exceeds the 16777216 byte WebSocket limit"
+        );
         assert_eq!(wire["is_error"], true);
         assert!(wire.get("media").is_none());
+    }
+
+    #[test]
+    fn ws_tool_call_result_preflights_both_media_limits() {
+        let image = |data: String| ToolImage {
+            mime: "image/png".into(),
+            data,
+        };
+        let send = |media| {
+            let frame = WsToolCallResult::success("images", "ok".into()).with_media(media);
+            serde_json::from_str::<Value>(&frame.to_ws_text().unwrap()).unwrap()
+        };
+        let small = image("AA==".into());
+        let accepted = send(vec![small.clone(); 8]);
+        assert_eq!(accepted["media"].as_array().unwrap().len(), 8);
+        let rejected = send(vec![small; 9]);
+        assert_eq!(rejected["call_id"], "images");
+        assert_eq!(rejected["is_error"], true);
+        assert!(rejected.get("media").is_none());
+        assert_eq!(
+            rejected["result"],
+            "invalid remote tool output (expected text and up to 8 images, 8 MiB total)"
+        );
+
+        // Two padded blocks total exactly 8 MiB. One extra byte fits the same encoded length.
+        let mut block = "AAAA".repeat((4 * 1024 * 1024) / 3);
+        block.push_str("AA==");
+        let at_limit = send(vec![image(block.clone()); 2]);
+        assert_eq!(at_limit["is_error"], false);
+        assert_eq!(at_limit["media"].as_array().unwrap().len(), 2);
+        let first = image(block.clone());
+        block.replace_range(block.len() - 2.., "A=");
+        assert_eq!(send(vec![first, image(block)]), rejected);
     }
 
     #[test]

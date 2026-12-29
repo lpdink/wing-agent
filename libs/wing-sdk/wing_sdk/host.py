@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import re
 from typing import Any, Callable
 from urllib.parse import quote
@@ -24,6 +25,9 @@ class ConnectionClosed(Exception):
 
 # Remote RPC frames are unchunked in both directions.
 WS_MAX_SIZE = 16 * 1024 * 1024
+_MAX_IMAGES = 8
+_MAX_MEDIA_MIB = 8
+_LOG = logging.getLogger(__name__)
 
 
 class ToolHost:
@@ -156,6 +160,13 @@ class ToolHost:
                 if not isinstance(payload, dict):
                     continue
 
+                if payload.get("type") == "error":
+                    message = payload.get("message")
+                    _LOG.warning(
+                        "Tool host received gateway error: %r",
+                        message if isinstance(message, str) else None,
+                    )
+                    continue
                 if payload.get("type") != "tool_call_request":
                     continue
 
@@ -208,19 +219,22 @@ def _result_text(call_id: str, output: ToolOutput) -> str:
             raise TypeError("invalid tool result")
         if output.media:
             if (
-                len(output.media) > 8
-                or sum(len(image.data) for image in output.media) > 8 * 1024 * 1024
+                len(output.media) > _MAX_IMAGES
+                or sum(len(image.data) for image in output.media)
+                > _MAX_MEDIA_MIB * 1024 * 1024
             ):
                 raise ValueError("media limit exceeded")
             frame["media"] = [image.to_dict() for image in output.media]
         text = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
         if len(text.encode("utf-8")) <= WS_MAX_SIZE:
             return text
-        reason = "remote tool result exceeds the 16 MiB WebSocket limit"
+        reason = f"remote tool result exceeds the {WS_MAX_SIZE} byte WebSocket limit"
     except (AttributeError, TypeError, ValueError):
         reason = (
-            "invalid remote tool output (expected text and up to 8 images, 8 MiB total)"
+            f"invalid remote tool output (expected text and up to {_MAX_IMAGES} images, "
+            f"{_MAX_MEDIA_MIB} MiB total)"
         )
+    _LOG.warning("%s", reason)
     return json.dumps(
         {
             "type": "tool_call_result",

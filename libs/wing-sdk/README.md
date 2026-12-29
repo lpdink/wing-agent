@@ -67,7 +67,9 @@ async def capture() -> ToolOutput:
 asyncio.run(host.run())
 ```
 
-`ToolImage` 接收原始 `bytes`，SDK 负责 base64 编码。`ToolOutput("未完成", media=[...], is_error=True)` 可同时报告错误和诊断图。仅传图片可省 `result`。每次最多 8 张、合计 8 MiB，单图和尺寸还受网关配置限制。每帧最多 16 MiB，SDK 对超限结果发送小型错误回复。旧网关可能忽略媒体，请使用配套版本。完整约束见[网关说明](../../gateway/README.md#远程工具的图片结果)。
+`ToolImage` 接收原始 `bytes`，SDK 负责 base64 编码。`ToolOutput("未完成", media=[...], is_error=True)` 可同时报告错误和诊断图。仅传图片可省 `result`。每次最多 8 张、合计 8 MiB，单图和尺寸还受网关配置限制。每帧最多 16 MiB。图片数量、合计字节或整帧超限时，SDK 记录警告并按原 `call_id` 发送不带图的简短错误。旧网关可能忽略媒体，请使用配套版本。完整约束见[网关说明](../../gateway/README.md#远程工具的图片结果)。
+
+网关通过 `error` 帧拒绝格式错误的回复时，`wing_sdk.host` 记录警告并继续接收调用。SDK 不会自动重发，原调用的截止时间不变。
 
 有权查看会话的客户端可通过 `await client.get_session(session_id)` 读取 `messages`。工具记录中 `media` 按出现顺序列出引用，`await client.read_media(session_id, ref["id"])` 返回原始字节，读取上限 16 MiB。仅持 `tool_runtime` 密钥的宿主没有会话读取权限。
 

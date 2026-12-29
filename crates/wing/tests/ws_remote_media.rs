@@ -16,6 +16,15 @@ const FRAMES: &str = include_str!("fixtures/wire_remote_media.jsonl");
 
 #[tokio::test]
 async fn sdk_serves_go_request_and_matches_accepted_image_reply() {
+    use std::io::Read as _;
+
+    let (mut log, writer) = std::io::pipe().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
     let mut frames = FRAMES.lines();
     let request = frames.next().unwrap();
     let reply: Value = serde_json::from_str(frames.next().unwrap()).unwrap();
@@ -42,6 +51,14 @@ async fn sdk_serves_go_request_and_matches_accepted_image_reply() {
         ws.send(Message::Text(request.into())).await.unwrap();
         let response = ws.next().await.unwrap().unwrap().into_text().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), reply);
+        for frame in [
+            json!({"type":"notice", "message":"unrelated"}),
+            json!({"type":"error", "message":"call_id required", "data":"private"}),
+        ] {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
         // A subsequent plain success or failure must not inherit diagnostic images.
         for (id, failed, text) in [("ok", false, "ready"), ("err", true, "offline")] {
             let call = json!({"type":"tool_call_request", "call_id":id,
@@ -103,6 +120,15 @@ async fn sdk_serves_go_request_and_matches_accepted_image_reply() {
     })
     .await
     .unwrap();
+    drop(guard);
+    let mut warnings = String::new();
+    log.read_to_string(&mut warnings).unwrap();
+    assert_eq!(
+        warnings.matches("call_id required").count(),
+        1,
+        "{warnings}"
+    );
+    assert!(!warnings.contains("private") && !warnings.contains("unrelated"));
 }
 
 #[test]
