@@ -1,7 +1,7 @@
 //! Exercise the SDK host and both tool result decoders against the Go wire sample.
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use wing::protocol::{SessionMessage, WingEvent};
@@ -32,12 +32,31 @@ async fn sdk_serves_go_request_and_matches_accepted_image_reply() {
         assert_eq!(e2e::header_value(&head, "x-client-id"), Some("camera"));
         let registration: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(registration["tools"][0]["name"], "Capture");
-        e2e::send_json(&mut http, r#"{"ok":true,"registered":["camera.Capture"]}"#)
-            .await
-            .unwrap();
+        assert_eq!(registration["tools"][1]["name"], "Label");
+        e2e::send_json(
+            &mut http,
+            r#"{"ok":true,"registered":["camera.Capture","camera.Label"]}"#,
+        )
+        .await
+        .unwrap();
         ws.send(Message::Text(request.into())).await.unwrap();
         let response = ws.next().await.unwrap().unwrap().into_text().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), reply);
+        // A subsequent plain success or failure must not inherit diagnostic images.
+        for (id, failed, text) in [("ok", false, "ready"), ("err", true, "offline")] {
+            let call = json!({"type":"tool_call_request", "call_id":id,
+                "name":"Label", "arguments":{"offline":failed}});
+            ws.send(Message::Text(call.to_string().into()))
+                .await
+                .unwrap();
+            let response = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap(),
+                json!({
+                    "type":"tool_call_result", "call_id":id, "result":text, "is_error":failed,
+                })
+            );
+        }
         ws.close(None).await.unwrap();
     };
     let host = async {
@@ -58,6 +77,18 @@ async fn sdk_serves_go_request_and_matches_accepted_image_reply() {
                             media,
                         }
                     }
+                },
+            )
+            .tool(
+                ToolSpec::new("Label", "check status").param("offline", "boolean", "status"),
+                |args| {
+                    Box::pin(async move {
+                        if args["offline"] == true {
+                            Err("offline".into())
+                        } else {
+                            Ok("ready".into())
+                        }
+                    })
                 },
             )
             .build()
