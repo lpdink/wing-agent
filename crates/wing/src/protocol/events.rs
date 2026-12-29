@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use super::MessageSender;
 use super::media::tool_media_refs;
-use wing_api_client::models::SessionUsage;
 use wing_api_client::models::{MediaRef, SessionListDelta};
+use wing_api_client::models::{SessionUsage, WsToolCallRequest};
 
 // HTTP and WS share these nested payloads.
 pub use wing_api_client::models::{AgentInfo, BranchTargetInfo, CommandInfo};
@@ -811,6 +811,20 @@ pub enum WingEvent {
         meta: EventMeta,
     },
 
+    /// Private host RPCs bypass session subscriptions, including the live event projector.
+    #[serde(rename = "tool_call_request")]
+    ToolCallRequest {
+        call_id: String,
+        name: String,
+        arguments: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    #[serde(rename = "tool_call_cancel")]
+    ToolCallCancel { call_id: String },
+
     /// Catch-all for unknown event types — prevents deserialization failures
     /// when wing adds new event types.
     #[serde(other)]
@@ -868,10 +882,6 @@ impl WingEvent {
     /// Decode a complete frame before serde's internally tagged enum buffers
     /// free-form numbers. Invalid events must reach the transport's close reason.
     pub(crate) fn decode_wire(text: &str) -> Result<Self, String> {
-        if let Ok(event) = wing_api_client::session_json::decode_event::<WingEvent>(text) {
-            return Ok(event);
-        }
-
         // Reading just the tag skips even numbers outside f64 range. Never log
         // the frame or serde's error text, which can contain argument values.
         #[derive(Deserialize)]
@@ -885,6 +895,14 @@ impl WingEvent {
                 text.len()
             ));
         };
+        // The display decoder buffers numbers in an internally tagged enum. Host calls
+        // must validate the original bytes, including frames released after reassembly.
+        if kind == "tool_call_request" {
+            return Self::decode_tool_call(text);
+        }
+        if let Ok(event) = wing_api_client::session_json::decode_event::<WingEvent>(text) {
+            return Ok(event);
+        }
         if matches!(kind.as_str(), "session_list_changed" | "session_list_reset") {
             #[derive(Deserialize)]
             struct Generation {
@@ -908,6 +926,34 @@ impl WingEvent {
             "{kind} is not a valid event ({} bytes)",
             text.len()
         ))
+    }
+
+    fn decode_tool_call(text: &str) -> Result<Self, String> {
+        if let Ok(call) = serde_json::from_str::<WsToolCallRequest>(text) {
+            return Ok(Self::ToolCallRequest {
+                call_id: call.call_id,
+                name: call.name,
+                arguments: call.arguments,
+                session_id: call.session_id,
+                request_id: call.request_id,
+            });
+        }
+        // Recover only the route of a rejected request. A null argument cannot reach approval.
+        #[derive(Deserialize)]
+        struct Route {
+            call_id: String,
+            name: String,
+            session_id: Option<String>,
+            request_id: Option<String>,
+        }
+        let route: Route = serde_json::from_str(text).map_err(|_| "invalid tool call route")?;
+        Ok(Self::ToolCallRequest {
+            call_id: route.call_id,
+            name: route.name,
+            arguments: serde_json::Value::Null,
+            session_id: route.session_id,
+            request_id: route.request_id,
+        })
     }
 
     /// Returns the `type` discriminator string for this event.
@@ -950,6 +996,8 @@ impl WingEvent {
             Self::SessionInit { .. } => "session_init",
             Self::SessionListChanged(_) => "session_list_changed",
             Self::SessionListReset { .. } => "session_list_reset",
+            Self::ToolCallRequest { .. } => "tool_call_request",
+            Self::ToolCallCancel { .. } => "tool_call_cancel",
             Self::Unknown => "unknown",
         }
     }
@@ -993,7 +1041,11 @@ impl WingEvent {
             Self::SyncSession(snapshot) | Self::SessionHistoryRefreshed(snapshot) => {
                 Some(&snapshot.meta)
             }
-            Self::SessionListChanged(_) | Self::SessionListReset { .. } | Self::Unknown => None,
+            Self::ToolCallRequest { .. }
+            | Self::ToolCallCancel { .. }
+            | Self::SessionListChanged(_)
+            | Self::SessionListReset { .. }
+            | Self::Unknown => None,
         }
     }
 

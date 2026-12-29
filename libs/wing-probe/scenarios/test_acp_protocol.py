@@ -29,7 +29,7 @@ class Acp:
         self.cwd = str(cwd)
         self.updates: list[dict[str, Any]] = []
 
-    async def send(self, method: str, i: int | None = None, **params: Any) -> None:
+    async def send(self, method: str, i: int | None = None, /, **params: Any) -> None:
         frame = {"jsonrpc": "2.0", "method": method, "params": params}
         if i is not None:
             frame["id"] = i
@@ -117,6 +117,7 @@ async def acp(
         env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        limit=2 * 1024 * 1024,
     )
     try:
         client = Acp(process, probe.workspace)
@@ -167,6 +168,7 @@ async def test_acp_t3_round_trip(probe: Probe, version: int) -> None:
 async def prompt_card(
     client: Acp, sid: str, version: int, method: str
 ) -> dict[str, Any]:
+    prior_echoes = len(client.events(sid, "user_message"))
     await client.send(
         "session/prompt", 3, sessionId=sid, prompt=[{"type": "text", "text": "run"}]
     )
@@ -176,10 +178,14 @@ async def prompt_card(
         if frame.get("method") == "session/update":
             continue
         if "method" not in frame:
+            assert not ack, frame
             assert version == 2 and frame["id"] == 3 and frame["result"]["messageId"]
+            (echo,) = client.events(sid, "user_message")[prior_echoes:]
+            assert echo["messageId"] == frame["result"]["messageId"]
+            assert echo["content"] == [{"type": "text", "text": "run"}]
             ack = True
             continue
-        assert ack == (version == 2)
+        assert ack == (version == 2), (method, frame.get("method"), sid)
         assert frame["method"] == method, frame
         assert frame["params"]["sessionId"] == sid
         return frame

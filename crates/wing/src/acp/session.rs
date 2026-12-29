@@ -5,7 +5,7 @@
 //! [`GatewayClient`] 不可 Clone，收事件要 `&mut self`（`recv_event`）、发消息只要 `&self`
 //! （`send_message`）——把引用散给多处会立刻撞上借用冲突。方案：**连接本体 move 进泵任务**，
 //! 泵里 `tokio::select!` 同时等「WS 事件」与「出站命令」；hub 其余部分只拿一个
-//! `mpsc::Sender<Outbound>`。（`select!` 在进入分支体前 drop 其余分支的 future，所以分支体里
+//! `mpsc::Sender<ClientRequest>`。（`select!` 在进入分支体前 drop 其余分支的 future，所以分支体里
 //! 可以对同一连接做共享借用——这是本设计的编译期前提。）
 //!
 //! # 事件分流
@@ -41,6 +41,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::mcp;
 use super::media::Previews;
 use super::wire::{Completion, Peer};
 use agent_client_protocol::Error;
@@ -55,11 +56,13 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 
 use crate::gateway::GatewayClient;
+use crate::protocol::ClientRequest;
 use crate::protocol::FEEDBACK_WAITER_INACTIVE;
 use crate::protocol::WingEvent;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::AgentOverride;
 use wing_api_client::models::CreateSessionRequest;
+use wing_api_client::models::WsToolCallRequest;
 
 use super::translate::ToolCards;
 
@@ -103,6 +106,8 @@ pub enum HubError {
     UnknownSession(String),
     /// 网关拒绝了请求（HTTP 4xx/5xx、连接失败……）。
     Gateway(String),
+    /// Only static, locally authored diagnostics may be shown in the permission client.
+    Mcp(&'static str),
     /// WS 事件流已断（网关进程没了 / 连接被回收）。
     Disconnected,
     /// 有界等待超时（回放快照 / 关闭收口）；字段是给用户看的诊断。
@@ -114,6 +119,7 @@ impl fmt::Display for HubError {
         match self {
             Self::UnknownSession(id) => write!(f, "unknown session: {id}"),
             Self::Gateway(detail) => write!(f, "gateway request failed: {detail}"),
+            Self::Mcp(detail) => f.write_str(detail),
             Self::Disconnected => write!(f, "gateway connection lost"),
             Self::Timeout(detail) => write!(f, "timed out: {detail}"),
         }
@@ -127,30 +133,13 @@ fn gateway_error(err: wing_api_client::ApiClientError) -> HubError {
 }
 
 // ============================================================
-// 出站命令
-// ============================================================
-
-/// 经 WS 发往网关的命令（泵任务消费）。
-#[derive(Debug, Clone)]
-enum Outbound {
-    /// 投递一条用户消息：`session/prompt` 的拍平文本，或 Ask 的应答。
-    ///
-    /// 两条路径共用同一条 WS 出站通道（`tool_call_id` 非空 = 定向 resolve 某个
-    /// feedback waiter，见 `gateway/internal/httpapi/ws.go` 和 `gateway/internal/session/ask.go`）。
-    Message {
-        request_id: String,
-        session_id: String,
-        content: String,
-        tool_call_id: Option<String>,
-    },
-}
-
-// ============================================================
 // 会话条目
 // ============================================================
 
 /// 一个 wing 会话在 ACP 侧的运行态。
 struct SessionEntry {
+    mcp: tokio::sync::Mutex<mcp::Activation>,
+    cancel_setup: Notify,
     id: String,
     /// prompt 串行化闸门（同会话第二个 prompt 排队等它）。
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -193,6 +182,7 @@ struct ObservedTurn {
 }
 
 struct Prompt {
+    lease: Option<mcp::Lease>,
     /// 本次 ACP 输入自身的 request_id，用于排除回显。
     origin: String,
     /// Committed / Dropped 记录整轮的 request_id，合批或 steer 时可能属于另一条输入。
@@ -376,6 +366,8 @@ impl SessionEntry {
     fn new(id: &str) -> Self {
         Self {
             id: id.to_string(),
+            mcp: Default::default(),
+            cancel_setup: Notify::new(),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             cancel: watch::channel(false).0,
             inner: Mutex::new(EntryState::default()),
@@ -415,6 +407,7 @@ impl SessionEntry {
         self.cancel.send_replace(false);
         let rx = Self::install_events(&mut state);
         state.prompt = Some(Prompt {
+            lease: None,
             origin,
             input: Input::Sent,
             mixed: false,
@@ -431,6 +424,8 @@ impl SessionEntry {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
         if let Some(prompt) = &mut state.prompt {
             prompt.cancel_pending = true;
+            prompt.lease.take();
+            self.cancel_setup.notify_waiters();
             if matches!(prompt.input, Input::Committed(_)) {
                 self.cancel.send_replace(true);
             }
@@ -440,12 +435,12 @@ impl SessionEntry {
     /// 落「本条目正在关闭」标记（`close_session` 在有界等待之前调用）。
     fn mark_closing(&self) -> bool {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
+        self.cancel_setup.notify_waiters();
         !std::mem::replace(&mut state.closing, true)
     }
 
     /// 本条目是否已被 `close` 决定回收（单测观察 `mark_closing` 的时序；生产路径不看这里
     /// ——arm 在同一把锁上直接查 `state.closing`）。
-    #[cfg(test)]
     fn is_closing(&self) -> bool {
         self.inner.lock().expect("entry mutex poisoned").closing
     }
@@ -738,12 +733,13 @@ impl SessionEntry {
 /// | load/resume 挂载 + 回收 | [`SessionHub::attach_and_subscribe`] / [`SessionHub::close_session`] |
 /// | 会话查询 | [`SessionHub::knows`]（列表走 `http.list_sessions`） |
 pub struct SessionHub {
+    pub(super) bridge: mcp::Bridge,
     /// 网关 HTTP 客户端（建会话 / 订阅 / interrupt；update/list/load 也用它）。
     pub(crate) http: GatewayApiClient,
     /// 本进程在网关侧的 client_id（订阅与事件路由的钥匙）。
     client_id: String,
     /// 出站命令队列（唯一写口是 WS 泵）。
-    outbound: mpsc::Sender<Outbound>,
+    outbound: mpsc::Sender<ClientRequest>,
     /// WS 事件流终止信号（`true` = 收尾已完成，前台 future 可以退出了）。
     closed: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
@@ -795,10 +791,11 @@ impl SessionHub {
     fn new_unstarted(
         http: GatewayApiClient,
         client_id: String,
-    ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
+    ) -> (Arc<Self>, mpsc::Receiver<ClientRequest>) {
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
         let (closed, closed_rx) = watch::channel(false);
         let hub = Arc::new(Self {
+            bridge: Default::default(),
             http,
             client_id,
             outbound,
@@ -966,7 +963,7 @@ impl SessionHub {
     #[cfg(test)]
     pub async fn begin_turn(&self, session_id: &str, text: &str) -> Result<Turn, HubError> {
         let turn = self.begin_prompt(session_id, None).await?;
-        turn.submit(text.to_owned()).await?;
+        assert!(turn.submit(self, text.to_owned()).await?);
         Ok(turn)
     }
 
@@ -989,6 +986,7 @@ impl SessionHub {
             return Err(HubError::Disconnected);
         }
         let request_id = crate::protocol::generate_request_id();
+        let awaiting_ack = echo.is_some();
         let Some(rx) = entry.arm_prompt(request_id.clone(), echo) else {
             // `close` 已决定回收（与 arm 同锁看到的决定）：消息不投递。
             return Err(HubError::UnknownSession(session_id.to_string()));
@@ -1002,6 +1000,7 @@ impl SessionHub {
             rx,
             cancelled,
             origin: request_id,
+            awaiting_ack,
             interrupt_sent: false,
             deferred: VecDeque::new(),
             _gate: gate,
@@ -1181,8 +1180,10 @@ impl SessionHub {
         if let Ok(active) = self.activation(session_id) {
             drop(active.token.lock().await);
         }
+        // Keep the activation intact until we know the live subscription cannot be restored.
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
+                let _ = mcp::Activation::close(&entry.mcp).await;
                 self.remove_entry(session_id);
                 return Err(HubError::Gateway(format!(
                     "unsubscribe failed: {err}; could not restore subscription: {restore}; reload session"
@@ -1191,12 +1192,32 @@ impl SessionHub {
             entry.inner.lock().expect("entry mutex poisoned").closing = false;
             return Err(gateway_error(err));
         }
+        let closed = mcp::Activation::close(&entry.mcp).await;
         // 网关有其他订阅者时不能逐出，交给 reaper 即可。
         if let Err(err) = self.http.release_session(session_id).await {
             tracing::warn!(session_id, error = %err, "acp: release failed during close");
         }
         self.remove_entry(session_id);
-        Ok(())
+        closed.map_err(HubError::Mcp)
+    }
+
+    pub(super) async fn shutdown_mcp(&self) {
+        self.bridge.stop();
+        let sessions: Vec<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        for session in &sessions {
+            session.mark_closing();
+        }
+        futures_util::future::join_all(sessions.iter().map(|session| async {
+            let _ = mcp::Activation::close(&session.mcp).await;
+        }))
+        .await;
     }
 
     /// 取既有条目；不存在则建一个并入表（挂载路径用，幂等——重复挂载不丢卡片记忆）。
@@ -1256,6 +1277,35 @@ impl SessionHub {
     /// 事件分流（WS 泵调用）：按 `meta.session_id` 投递到对应会话。
     ///
     /// 模型变更经 `claim_model_relay` 合并，其余交给会话条目按 WS 顺序投影。
+    fn receive(self: &Arc<Self>, ws: &GatewayClient, event: WingEvent) {
+        match event {
+            WingEvent::ToolCallRequest {
+                call_id,
+                name,
+                arguments,
+                session_id,
+                request_id,
+            } => {
+                if let Some(peer) = self.client_connection() {
+                    self.bridge.dispatch(
+                        &peer,
+                        ws.request_sender(),
+                        WsToolCallRequest {
+                            frame_type: "tool_call_request".into(),
+                            call_id,
+                            name,
+                            arguments,
+                            session_id,
+                            request_id,
+                        },
+                    );
+                }
+            }
+            WingEvent::ToolCallCancel { call_id } => self.bridge.cancel(&call_id),
+            event => self.dispatch(event),
+        }
+    }
+
     fn dispatch(self: &Arc<Self>, event: WingEvent) {
         if let WingEvent::Error {
             message,
@@ -1312,6 +1362,7 @@ impl SessionHub {
             .cloned()
             .collect();
         for entry in sessions {
+            entry.cancel_setup.notify_waiters();
             entry.disarm();
         }
     }
@@ -1384,7 +1435,7 @@ impl SessionHub {
 async fn pump(
     mut ws: GatewayClient,
     hub: Weak<SessionHub>,
-    mut outbound: mpsc::Receiver<Outbound>,
+    mut outbound: mpsc::Receiver<ClientRequest>,
 ) {
     loop {
         tokio::select! {
@@ -1392,7 +1443,7 @@ async fn pump(
                 match event {
                     Some(event) => match hub.upgrade() {
                         Some(hub) => {
-                            hub.dispatch(event);
+                            hub.receive(&ws, event);
                             if hub.stream_dead.load(Ordering::SeqCst) { break; }
                         }
                         // hub 已释放（进程正在收尾）：停止消费。
@@ -1406,21 +1457,9 @@ async fn pump(
             }
             command = outbound.recv() => {
                 match command {
-                    Some(Outbound::Message { session_id, content, tool_call_id, request_id }) => {
-                        // ACP 消息不带图片（图片入口是 TUI 的粘贴通道；契约字段 `None` = 无），
-                        // 也不声明发送方（与 TUI 同：由人在编辑器里打字）。
-                        if let Err(err) = ws
-                            .send_message(
-                                &session_id,
-                                &content,
-                                tool_call_id,
-                                request_id,
-                                None,
-                                None,
-                            )
-                            .await
-                        {
-                            tracing::warn!(session_id = %session_id, error = %err, "acp: send_message failed");
+                    Some(request) => {
+                        if let Err(err) = ws.request_sender().send_confirmed(request).await {
+                            tracing::warn!(error = ?err, "acp: send_message failed");
                             break;
                         }
                     }
@@ -1434,6 +1473,7 @@ async fn pump(
         // 收尾四步，顺序是语义的一部分（见 DRAIN_GRACE 与 stream_dead）：0. 置「事件流已死」（粘性，
         // 新 turn 立刻失败、在途 ask 醒来）；1. 让在途 prompt 立刻失败（接收端关闭）；2. 等它们把
         // JSON-RPC error 交给出站队列（有界）；3. 等客户端关连接（有界），再广播 closed 退出。
+        hub.bridge.stop();
         hub.mark_stream_dead();
         hub.fail_in_flight();
         if !hub.drain_pending_replies(DRAIN_GRACE).await {
@@ -1533,6 +1573,39 @@ impl Attached {
         }
     }
 
+    pub(super) async fn prepare_mcp(
+        &mut self,
+        hub: &SessionHub,
+        peer: &Peer,
+        servers: Vec<mcp::Server>,
+    ) -> Result<(), Error> {
+        let cancel = Arc::clone(&self.entry);
+        let closing = cancel.cancel_setup.notified();
+        let result = if self.entry.is_closing() {
+            Err("Session closing")
+        } else {
+            tokio::select! {
+                biased;
+                () = closing => Err("Session closing"),
+                () = hub.stream_dead() => Err("MCP gateway disconnected"),
+                result = mcp::Activation::replace(&cancel.mcp, peer, &hub.bridge, servers) => result,
+            }
+        };
+        if let Err(detail) = result {
+            let detail = mcp::Activation::close(&self.entry.mcp)
+                .await
+                .err()
+                .unwrap_or(detail);
+            if self.created {
+                hub.rollback_subscription(&self.session_id).await;
+            } else {
+                self.start_live(peer, || Ok(()))?;
+            }
+            return Err(Error::new(-32603, detail));
+        }
+        Ok(())
+    }
+
     /// 在同一把锁内确认缓存完整、排入 new 响应或回放，并切换到直接推送。
     pub(super) fn start_live(
         &mut self,
@@ -1570,6 +1643,7 @@ impl Attached {
     }
 
     pub async fn rollback(&self, hub: &SessionHub) {
+        let _ = mcp::Activation::close(&self.entry.mcp).await;
         if self.created {
             hub.rollback_subscription(&self.session_id).await;
         }
@@ -1735,11 +1809,12 @@ impl ClientClosed {
 pub struct Turn {
     session_id: String,
     entry: Arc<SessionEntry>,
-    outbound: mpsc::Sender<Outbound>,
+    outbound: mpsc::Sender<ClientRequest>,
     rx: mpsc::Receiver<WingEvent>,
     /// 本轮的「已请求取消」信号（见 [`SessionEntry::cancel`]）。
     cancelled: watch::Receiver<bool>,
     origin: String,
+    awaiting_ack: bool,
     interrupt_sent: bool,
     deferred: VecDeque<WingEvent>,
     /// 持有到轮次结束：同会话第二个 prompt 在 `begin_turn` 里排队等它。
@@ -1751,26 +1826,78 @@ impl Turn {
         &self.session_id
     }
 
-    pub(super) fn cancelled_before_submit(&self) -> bool {
-        self.entry
+    /// Returns false if cancelled before enqueue. A refresh has no gateway turn to interrupt yet.
+    pub(super) async fn submit(&self, hub: &SessionHub, content: String) -> Result<bool, HubError> {
+        let cancelled = self.entry.cancel_setup.notified();
+        let check_stream = || {
+            if hub.stream_dead.load(Ordering::SeqCst) {
+                return Err(HubError::Disconnected);
+            }
+            Ok(())
+        };
+        if self
+            .entry
             .inner
             .lock()
-            .expect("entry mutex poisoned")
+            .unwrap()
             .prompt
             .as_ref()
-            .is_some_and(|p| p.cancel_pending)
+            .is_none_or(|p| p.cancel_pending)
+        {
+            check_stream()?;
+            return Ok(false);
+        }
+        let mut request = ClientRequest {
+            request_id: self.origin.clone(),
+            session_id: self.session_id.clone(),
+            content,
+            tool_call_id: None,
+            media: None,
+            origin_session_id: None,
+            scoped_tools: Vec::new(),
+        };
+        let prepare = async {
+            let lease = self
+                .entry
+                .mcp
+                .lock()
+                .await
+                .publish(&hub.bridge, &mut request)
+                .await
+                .map_err(HubError::Mcp)?;
+            let permit = self
+                .outbound
+                .reserve()
+                .await
+                .map_err(|_| HubError::Disconnected)?;
+            Ok::<_, HubError>((lease, permit))
+        };
+        let (lease, permit) = tokio::select! {
+            biased;
+            () = hub.stream_dead() => return Err(HubError::Disconnected),
+            () = cancelled => {
+                // fail_in_flight also wakes cancel_setup, after setting the sticky flag.
+                check_stream()?;
+                return Ok(false);
+            },
+            ready = prepare => ready?,
+        };
+        let mut state = self.entry.inner.lock().unwrap();
+        check_stream()?;
+        let Some(prompt) = state.prompt.as_mut().filter(|p| !p.cancel_pending) else {
+            return Ok(false);
+        };
+        prompt.lease = lease;
+        permit.send(request);
+        Ok(true)
     }
 
-    pub(super) async fn submit(&self, content: String) -> Result<(), HubError> {
-        self.outbound
-            .send(Outbound::Message {
-                request_id: self.origin.clone(),
-                session_id: self.session_id.clone(),
-                content,
-                tool_call_id: None,
-            })
-            .await
-            .map_err(|_| HubError::Disconnected)
+    pub(super) fn acknowledged(&mut self) {
+        self.awaiting_ack = false;
+        let state = self.entry.inner.lock().expect("entry mutex poisoned");
+        if let Some(lease) = state.prompt.as_ref().and_then(|p| p.lease.as_ref()) {
+            lease.acknowledged();
+        }
     }
 
     pub(super) fn pending_command(&self, id: &str) -> Option<String> {
@@ -1815,7 +1942,8 @@ impl Turn {
                 tokio::select! {
                     biased;
                     event = self.rx.recv() => event.ok_or(HubError::Disconnected)?,
-                    _ = async { let _ = self.cancelled.wait_for(|cancelled| *cancelled).await; }, if !self.interrupt_sent => {
+                    // Dispatch can wake cancellation just before queuing the commit. ACK before interrupt can fail.
+                    _ = async { let _ = self.cancelled.wait_for(|cancelled| *cancelled).await; }, if !self.interrupt_sent && !self.awaiting_ack => {
                         self.interrupt_sent = true;
                         if self.entry.has_turn_in_flight() {
                             hub.http.interrupt_session(&self.session_id).await.map_err(|err| {
@@ -1965,11 +2093,14 @@ impl Turn {
                 .insert(request_id.clone(), tool_call_id.to_owned());
         }
         self.outbound
-            .send(Outbound::Message {
+            .send(ClientRequest {
                 request_id,
                 session_id: self.session_id.clone(),
                 content: content.to_string(),
                 tool_call_id: Some(tool_call_id.to_string()),
+                media: None,
+                origin_session_id: None,
+                scoped_tools: Vec::new(),
             })
             .await
             .map_err(|_| HubError::Disconnected)
@@ -2015,12 +2146,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_commit_must_reach_the_responder_before_an_interrupt_can_fail() {
+        let (hub, mut outbound) = hub_with_dead_http().await;
+        let entry = hub.register("s1");
+        let mut turn = hub.begin_prompt("s1", Some(Vec::new())).await.unwrap();
+        assert!(turn.submit(&hub, "local".into()).await.unwrap());
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
+        hub.request_cancel("s1");
+        // Drive the same wakeup as dispatch, pausing before it enqueues the committed event.
+        entry.cancel.send_replace(true);
+        {
+            let next = turn.next_event(&hub);
+            tokio::pin!(next);
+            assert!(futures_util::poll!(&mut next).is_pending());
+            assert!(entry.deliver(control("user_message_committed", &request_id)));
+            assert!(matches!(
+                next.await,
+                Ok(WingEvent::UserMessageCommitted { .. })
+            ));
+        }
+        turn.acknowledged();
+        assert!(
+            turn.next_event(&hub)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("interrupt failed")
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_cannot_escape_a_finished_or_uncommitted_turn() {
         let (hub, mut outbound, lines) = hub_with_recording_http().await;
         hub.register("s1");
         for kind in ["user_message_committed", "user_messages_dropped"] {
             let mut turn = hub.begin_turn("s1", "local").await.unwrap();
-            let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+            let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
             hub.dispatch(control(kind, &request_id));
             hub.request_cancel("s1");
             hub.dispatch(control("turn_result", &request_id));
@@ -2033,7 +2194,7 @@ mod tests {
         let (hub, mut outbound) = hub_with_dead_http().await;
         hub.register("s1");
         let mut turn = hub.begin_turn("s1", "local").await.unwrap();
-        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
         hub.dispatch(control("user_message_committed", &request_id));
         hub.request_cancel("s1");
         let error = turn
@@ -2048,7 +2209,7 @@ mod tests {
         let (hub, mut outbound) = test_hub();
         hub.register("s1");
         let mut turn = hub.begin_turn("s1", "local").await.unwrap();
-        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
         hub.dispatch(control("user_message_committed", &request_id));
         for (kind, id) in [
             ("ask", "second"),
@@ -2069,7 +2230,7 @@ mod tests {
             matches!(turn.next_event(&hub).await, Ok(WingEvent::Ask { tool_call_id, .. }) if tool_call_id == "third")
         );
         turn.answer_ask("third", "yes").await.unwrap();
-        let Outbound::Message { tool_call_id, .. } = outbound.recv().await.unwrap();
+        let ClientRequest { tool_call_id, .. } = outbound.recv().await.unwrap();
         assert_eq!(tool_call_id.as_deref(), Some("third"));
         hub.dispatch(control("turn_started", "next"));
         turn.ask_ended("last").await.unwrap();
@@ -2084,7 +2245,7 @@ mod tests {
         let (hub, mut outbound) = test_hub();
         hub.register("s1");
         let mut turn = hub.begin_turn("s1", "local").await.unwrap();
-        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
         let WingEvent::SyncSession(mut snapshot) = sync_event("s1") else {
             unreachable!()
         };
@@ -2122,7 +2283,7 @@ mod tests {
         }
         assert!(!hub.stream_dead.load(Ordering::SeqCst));
         assert!(attached.rx.is_closed());
-        let Outbound::Message { request_id, .. } = outbound.recv().await.unwrap();
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
         let mut terminal = control("turn_result", &request_id);
         if let WingEvent::TurnResult { meta, .. } = &mut terminal {
             meta.session_id = Some("other".into());
@@ -2182,7 +2343,7 @@ mod tests {
     ///
     /// 出站接收端由调用方持有并保持存活——否则「发送失败」会来自队列关闭，
     /// 掩盖我们要断言的那条路径（事件流已死）。
-    fn test_hub() -> (Arc<SessionHub>, mpsc::Receiver<Outbound>) {
+    fn test_hub() -> (Arc<SessionHub>, mpsc::Receiver<ClientRequest>) {
         let http = GatewayApiClient::new("http://127.0.0.1:9", None)
             .expect("reqwest client builds without a server");
         SessionHub::new_unstarted(http, "client-test".into())
@@ -2208,7 +2369,7 @@ mod tests {
     ///
     /// 用于 `close_session` 这类**真的会发 HTTP** 的路径：失败快速且确定（不依赖
     /// 9 端口/代理环境），断言只落在内存回收上（HTTP 是 best-effort，本来就不该影响结果）。
-    async fn hub_with_dead_http() -> (Arc<SessionHub>, mpsc::Receiver<Outbound>) {
+    async fn hub_with_dead_http() -> (Arc<SessionHub>, mpsc::Receiver<ClientRequest>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
@@ -2233,7 +2394,7 @@ mod tests {
     /// 返回的 `Arc<Mutex<Vec<String>>>` 是请求行（`"POST /api/session/… HTTP/1.1"`）。
     async fn hub_with_recording_http() -> (
         Arc<SessionHub>,
-        mpsc::Receiver<Outbound>,
+        mpsc::Receiver<ClientRequest>,
         Arc<Mutex<Vec<String>>>,
     ) {
         recording_http_failure("/api/session/subscribe").await
@@ -2243,7 +2404,7 @@ mod tests {
         fail_path: &'static str,
     ) -> (
         Arc<SessionHub>,
-        mpsc::Receiver<Outbound>,
+        mpsc::Receiver<ClientRequest>,
         Arc<Mutex<Vec<String>>>,
     ) {
         let fail_once = Arc::new(AtomicBool::new(true));
@@ -2882,7 +3043,7 @@ mod tests {
         drop(attached);
         let turn = hub.begin_turn("s1", "hi").await.expect("turn arms");
         hub.request_cancel("s1");
-        let Outbound::Message { request_id, .. } = outbound_rx.recv().await.unwrap();
+        let ClientRequest { request_id, .. } = outbound_rx.recv().await.unwrap();
         hub.dispatch(control("turn_result", "other"));
         assert!(lines.lock().unwrap().is_empty());
         hub.dispatch(control("user_message_committed", &request_id));

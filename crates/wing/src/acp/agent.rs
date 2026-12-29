@@ -15,7 +15,6 @@ use agent_client_protocol::Client;
 use agent_client_protocol::ConnectionTo;
 use agent_client_protocol::Error;
 use agent_client_protocol::Responder;
-use agent_client_protocol::Stdio;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::AgentCapabilities;
 use agent_client_protocol::schema::v1::AvailableCommand;
@@ -64,12 +63,23 @@ use list::SessionLists;
 /// 本步实现的 ACP 服务端（跑在 stdio 上，直到客户端关闭连接）。
 ///
 /// 返回 `Ok(())` = stdin EOF（客户端关连接，干净退出）；`Err` = 网关断开或内部错误。
-pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
+pub(super) async fn serve(
+    hub: Arc<SessionHub>,
+    args: AcpArgs,
+    policy: super::mcp::Policy,
+) -> Result<(), Error> {
+    let broken_stdout = args.trust_mcp_stdio.as_ref().map(|_| {
+        // A child can close its stdin independently of the ACP client's stdout reader.
+        crate::util::sigpipe::ignore();
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    });
+    let transport = super::mcp::acp_transport(args.trust_mcp_acp.is_some(), broken_stdout.clone());
     let defaults = Arc::new(args);
     let requests = Arc::clone(&hub);
     let notifications = Arc::clone(&hub);
     let lists = Arc::new(SessionLists::default());
-    Agent
+    let owner = Arc::clone(&hub);
+    let result = Agent
         .builder()
         // The SDK defaults to a v1-only guard. This endpoint routes both schemas in wire.
         .without_acp_version_guard()
@@ -87,7 +97,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                         "Initialize the ACP connection first.",
                     ));
                 };
-                let request = match peer.decode(msg) {
+                let request = match peer.decode(msg, &policy) {
                     Ok(request) => request,
                     Err(error) => return responder.respond_with_error(error),
                 };
@@ -113,7 +123,9 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
         )
         .on_receive_notification(
             async move |msg: UntypedMessage, _cx: ConnectionTo<Client>| {
-                if msg.method == "session/cancel"
+                if msg.method == "mcp/message" {
+                    notifications.bridge.notify(msg.params);
+                } else if msg.method == "session/cancel"
                     && let Some(peer) = notifications.client_connection()
                 {
                     match peer.cancel_id(msg.params) {
@@ -125,7 +137,7 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
-        .connect_with(Stdio::new(), async move |cx| {
+        .connect_with(transport, async move |cx| {
             // 客户端关连接时通知 hub：WS 断开的收尾窗口据此尽早退出
             // （不做这件事也不影响正确性，只是收尾要等满窗口）。
             let watcher = cx.clone();
@@ -137,13 +149,26 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
             })?;
 
             // 两个终止条件：stdin EOF（正常收尾，退 0）与 WS 断开（报错，退 1）。
-            tokio::select! {
+            let result = tokio::select! {
                 () = cx.incoming_closed() => Ok(()),
                 () = hub.closed() => Err(Error::internal_error()
                     .data("session event stream unavailable; wing acp is exiting")),
-            }
+            };
+            hub.shutdown_mcp().await;
+            result
         })
-        .await
+        .await;
+    // A driver error can drop the foreground future in the middle of shutdown.
+    owner.shutdown_mcp().await;
+    if let Some(broken) = broken_stdout {
+        crate::util::sigpipe::restore_default();
+        #[cfg(unix)]
+        if broken.load(std::sync::atomic::Ordering::Acquire) {
+            // SAFETY: SIGPIPE is valid and has its default disposition again.
+            unsafe { libc::raise(libc::SIGPIPE) };
+        }
+    }
+    result
 }
 
 // ============================================================
@@ -166,7 +191,15 @@ fn negotiate(hub: &SessionHub, cx: ConnectionTo<Client>, params: Value) -> Resul
                 ProtocolVersion::V2,
                 v2::Implementation::new("wing", agent_version()),
             )
-            .capabilities(v2::AgentCapabilities::new().session(v2::SessionCapabilities::new())),
+            .capabilities(
+                v2::AgentCapabilities::new().session(
+                    v2::SessionCapabilities::new().mcp(
+                        v2::McpCapabilities::new()
+                            .stdio(v2::McpStdioCapabilities::new())
+                            .acp(v2::McpAcpCapabilities::new()),
+                    ),
+                ),
+            ),
         )?
     } else {
         encode(initialize_response(&request))?
@@ -185,11 +218,14 @@ async fn handle(
     responder: Responder<Value>,
 ) -> Result<(), Error> {
     match request {
-        Request::New(cwd) => {
+        Request::New(cwd, servers) => {
             let (mut attached, response) = match create_session(hub, defaults, cwd).await {
                 Ok(new) => new,
                 Err(error) => return responder.respond_with_error(error),
             };
+            if let Err(error) = attached.prepare_mcp(hub, peer, servers).await {
+                return responder.respond_with_error(error);
+            }
             let id = response.session_id.clone();
             let mut reply = Some(responder);
             if let Err(error) = attached.start_live(peer, || {
@@ -220,6 +256,7 @@ async fn handle(
             cwd,
             replay,
             load,
+            servers,
         } => {
             let key = id.to_string();
             let replay = if replay {
@@ -227,7 +264,7 @@ async fn handle(
             } else {
                 HistoryReplay::Skip
             };
-            let attached = match restore_session(hub, peer, id, &cwd, replay).await {
+            let attached = match restore_session(hub, peer, id, &cwd, replay, servers).await {
                 Ok(attached) => attached,
                 Err(error) => return responder.respond_with_error(error),
             };
@@ -285,7 +322,12 @@ async fn handle(
                 Err(error) => return responder.respond_with_error(hub_error(error)),
             };
             // A restored session or a different controller may have enabled YOLO. Keep history readable.
-            let info = match hub.http.get_session_info(&id.0).await {
+            let info = tokio::select! {
+                biased;
+                () = hub.stream_dead() => return responder.respond_with_error(hub_error(HubError::Disconnected)),
+                info = hub.http.get_session_info(&id.0) => info,
+            };
+            let info = match info {
                 Ok(info) => info,
                 Err(err) => {
                     wire::gateway_diagnostic("/api/session/info", &err);
@@ -300,20 +342,21 @@ async fn handle(
             if info.yolo {
                 return responder.respond_with_error(Error::new(-32602, "YOLO skips command approval. Disable YOLO in Wing before prompting this session through ACP."));
             }
-            if turn.cancelled_before_submit() {
-                return if peer.v2 {
-                    responder.respond_with_error(Error::new(
-                        -32800,
-                        "Prompt cancelled before submission",
-                    ))
-                } else {
-                    responder
-                        .cast()
-                        .respond(PromptResponse::new(StopReason::Cancelled))
-                };
-            }
-            if let Err(error) = turn.submit(text).await {
-                return responder.respond_with_error(hub_error(error));
+            match turn.submit(hub, text).await {
+                Err(error) => return responder.respond_with_error(hub_error(error)),
+                Ok(true) => (),
+                Ok(false) => {
+                    return if peer.v2 {
+                        responder.respond_with_error(Error::new(
+                            -32800,
+                            "Prompt cancelled before submission",
+                        ))
+                    } else {
+                        responder
+                            .cast()
+                            .respond(PromptResponse::new(StopReason::Cancelled))
+                    };
+                }
             }
             let mut reply = Some(responder);
             let outcome = run_turn(hub, peer, &id, &mut turn, &mut reply)
@@ -578,9 +621,11 @@ async fn restore_session(
     session_id: SessionId,
     cwd: &std::path::Path,
     replay: HistoryReplay,
+    servers: Vec<super::mcp::Server>,
 ) -> Result<Attached, Error> {
     let key = session_id.to_string();
     let mut attached = attach_existing(hub, &key, cwd, replay).await?;
+    attached.prepare_mcp(hub, cx, servers).await?;
     if let Err(error) = attached.start_live(cx, || Ok(())) {
         attached.rollback(hub).await;
         return Err(error);
@@ -693,6 +738,8 @@ async fn run_turn(
                 reply
                     .cast()
                     .respond(v2::PromptResponse::new(message_uuid))?;
+                // The echo and ACK now precede both queued Ask events and independently scheduled MCP calls.
+                turn.acknowledged();
             }
             continue;
         }
@@ -793,6 +840,7 @@ fn hub_error(error: HubError) -> Error {
         HubError::UnknownSession(_) => {
             wire::invalid("unknown session. Open it on this connection first.")
         }
+        HubError::Mcp(detail) => wire::failure(detail),
         HubError::Disconnected => {
             wire::failure("Gateway connection lost. Reconnect and reload the session.")
         }

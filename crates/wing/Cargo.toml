@@ -19,10 +19,12 @@ print_stderr = "deny"
 [dependencies]
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["io", "sink"] }
+blocking = "1"
 base64 = "0.22"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# The ACP SDK and stdio decode validated MCP pages again. Keep round-trippable decimals exact.
+serde_json = { workspace = true, features = ["raw_value", "float_roundtrip"] }
 # Already in Cargo.lock via transitive dependencies. Used directly by the streaming preview parser.
 memchr = "2"
 serde_yaml_ng = { workspace = true }
@@ -45,7 +47,8 @@ dirs = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 url = { workspace = true }
-regex = { version = "1", default-features = false, features = ["std", "unicode-gencat"] }
+# The lossless JSON token check scans multi-MiB MCP pages, including long description strings.
+regex = { version = "1", default-features = false, features = ["std", "unicode-gencat", "perf-dfa"] }
 chrono = { workspace = true }
 wing-api-client = { path = "../wing-api-client" }
 wing-math = { path = "../wing-math" }

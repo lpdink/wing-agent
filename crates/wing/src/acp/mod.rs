@@ -34,6 +34,7 @@
 
 pub mod agent;
 pub mod ask;
+mod mcp;
 mod media;
 pub mod model;
 pub mod session;
@@ -69,6 +70,12 @@ pub struct AcpArgs {
     /// Limit model calls per user turn in new sessions.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_turns: Option<u32>,
+    /// Trust the ACP client to provide the named MCP server. Calls still require approval.
+    #[arg(long,value_parser=["t3-code"])]
+    pub trust_mcp_acp: Option<String>,
+    /// Absolute path to a private JSON file of exact trusted MCP launch specifications.
+    #[arg(long, value_name = "FILE")]
+    pub trust_mcp_stdio: Option<std::path::PathBuf>,
 }
 
 /// `wing acp` 入口：连接网关、建立 hub，然后把 stdio 交给 ACP 服务循环。
@@ -86,6 +93,7 @@ pub async fn run_acp(args: AcpArgs) -> ExitCode {
 }
 
 async fn run_acp_inner(args: AcpArgs) -> Result<ExitCode> {
+    let policy = mcp::Policy::load(&args)?;
     let (host, port) = ensure_gateway().await?;
     let HeadlessGateway {
         http,
@@ -100,6 +108,14 @@ async fn run_acp_inner(args: AcpArgs) -> Result<ExitCode> {
         ControlFlow::Break(code) => return Ok(code),
     };
 
+    let ws_url = if policy.enabled() {
+        format!(
+            "{ws_url}?client_id={}",
+            crate::protocol::generate_request_id()
+        )
+    } else {
+        ws_url
+    };
     let gateway = GatewayClient::connect(&ws_url, api_key.as_deref())
         .await
         .with_context(|| format!("failed to connect to gateway at {ws_url}"))?;
@@ -107,6 +123,8 @@ async fn run_acp_inner(args: AcpArgs) -> Result<ExitCode> {
 
     let hub = SessionHub::start(gateway, http, client_id);
 
-    agent::serve(hub, args).await.context("ACP serve failed")?;
+    agent::serve(hub, args, policy)
+        .await
+        .context("ACP serve failed")?;
     Ok(ExitCode::SUCCESS)
 }

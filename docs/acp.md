@@ -1,6 +1,6 @@
 # Use Wing as an ACP agent
 
-`wing acp` serves Agent Client Protocol over stdin and stdout. A single process can own several Wing sessions. The client launches the process and supplies the workspace for each session. Wing executes tools on the gateway host. Use a trusted client and a gateway on the same machine, with the same workspace paths.
+`wing acp` serves Agent Client Protocol over stdin and stdout. A single process can own several Wing sessions. The client launches the process and supplies the workspace for each session. Wing executes built-in tools on the gateway host. Injected MCP tools run through the ACP client or a trusted local program. Use a trusted client and a gateway on the same machine, with the same workspace paths.
 
 ## Connect T3 Code
 
@@ -28,11 +28,11 @@ The equivalent T3 provider settings fragment is shown below.
 }
 ```
 
-This configuration works with the local registry and adapter at T3 Code `84a68cf2` when `mcpServers` is empty. T3 can also supply a `t3-code` bridge automatically. This build rejects every nonempty MCP list, including that bridge, before activation. A client which always supplies the bridge needs MCP support to start a thread. A successful model probe alone cannot verify that path.
+This configuration works with the local registry and adapter at T3 Code `84a68cf2` when `mcpServers` is empty. T3 can also supply a `t3-code` bridge automatically. To trust that client and bridge, use `"commandArgs": ["acp", "--trust-mcp-acp", "t3-code"]`. Open a thread and check an actual tool call. T3 can automatically approve permission requests. See [MCP setup and limits](acp-mcp.md) before authorizing a bridge or local process.
 
 ## Startup options
 
-Place the options after `acp`. For example, an instance can use `commandArgs` of `["acp", "--agent", "editor", "--model", "local-a", "--effort", "high", "--tools", "Read,Glob,Grep", "--max-turns", "8"]` when those names exist in Wing. These defaults apply only to `session/new`. Reopening a session preserves its stored configuration.
+Place the options after `acp`. For example, an instance can use `commandArgs` of `["acp", "--agent", "editor", "--model", "local-a", "--effort", "high", "--tools", "Read,Glob,Grep", "--max-turns", "8"]` when those names exist in Wing. These session defaults apply only to `session/new`. Reopening a session preserves its stored configuration. MCP trust options apply to the ACP process and are checked on every activation.
 
 | Option | Behavior |
 | --- | --- |
@@ -41,6 +41,8 @@ Place the options after `acp`. For example, an instance can use `commandArgs` of
 | `--effort LEVEL` | Initial `low`, `medium`, `high`, `xhigh` or `max` session setting. Only the OpenAI-compatible transport forwards `reasoning_effort`. Model support depends on the provider. |
 | `--tools LIST` | Replace the tool set with comma-separated names. An empty string disables tools. Restrict tools at creation if the client should only read files. |
 | `--max-turns N` | Positive maximum number of model calls per user turn. |
+| `--trust-mcp-acp t3-code` | Trust T3’s built-in MCP-over-ACP bridge on the draft v2 connection. |
+| `--trust-mcp-stdio FILE` | Allow exact local program specifications from a private JSON file. Requires an absolute file path. |
 | `--json` | Global CLI flag. ACP uses JSON-RPC regardless of this flag. |
 
 T3's generic local driver supplies the configured argument array. `wing -p` and top-level `--input-format stream-json` select Wing's separate stdio interface. Keep prompt text, session IDs, resume flags, Claude-specific permission and MCP settings, system prompt overrides and output format flags out of the ACP command. ACP reads one JSON-RPC frame per line. A process waiting for input after manual startup is expected.
@@ -50,11 +52,12 @@ T3's generic local driver supplies the configured argument array. `wing -p` and 
 | Operation | Stable v1 | Draft v2 |
 | --- | --- | --- |
 | `initialize` | `clientInfo`, `clientCapabilities` → `agentInfo`, `agentCapabilities`, version 1 | Offer version 2 with `info` and `capabilities` → `info`, `capabilities.session`, version 2. T3 sends both generations of fields and detects v2 from `info`. |
-| `session/new` | Existing absolute `cwd`, `mcpServers: []` | Same, empty MCP list may be omitted. Returns `sessionId` and available configuration. Only a successful activation permits configuration writes. |
+| `session/new` | Existing absolute `cwd`, `mcpServers` array | Same, empty MCP list may be omitted. Returns `sessionId` and available configuration. Only a successful activation permits configuration writes. |
+| `mcpServers` | Empty or explicitly trusted stdio entries without `type`. | Empty or trusted `type: "stdio"` and T3 `type: "acp"` entries. HTTP and SSE are unsupported. |
 | `session/list` | Optional absolute workspace filter and opaque page cursor. Relative filters fail | Same. Pages have at most 100 entries. Keep cursors on the original connection. Refresh on expired cursors. |
-| `session/load` | `sessionId`, matching `cwd`, `mcpServers: []`. Replays committed messages and tool updates before responding. | Use `session/resume` with `replayFrom: {"type":"start"}`. |
-| `session/resume` | `sessionId`, matching `cwd`, optional empty `mcpServers`. Subscribes without replay. | Same by default. Unknown replay cursors fail. Use the exact session ID returned by `session/list`. |
-| `session/prompt` | `sessionId`, `prompt` array. Returns `stopReason` when done or a JSON-RPC error. | After the gateway commits, `messageId` acknowledges the message. The `user_message` echo has the same ID. Wait for `state_update` with `state: "idle"` for the outcome. |
+| `session/load` | `sessionId`, matching `cwd`, `mcpServers` array. Replays committed messages and tool updates before responding. | Use `session/resume` with `replayFrom: {"type":"start"}`. |
+| `session/resume` | `sessionId`, matching `cwd`, optional `mcpServers`. Subscribes without replay. | Same by default. Unknown replay cursors fail. Use the exact session ID returned by `session/list`. |
+| `session/prompt` | `sessionId`, `prompt` array. Returns `stopReason` when done or a JSON-RPC error. | After the gateway commits, `messageId` acknowledges the message. The `user_message` echo has the same ID. Both precede permission and elicitation requests for this prompt. Wait for `state_update` with `state: "idle"` for the outcome. |
 | `session/update` | Text and thought chunks, `tool_call` and `tool_call_update`, title, commands, configuration and context usage | Message IDs on chunks, `tool_call_update` for creation and changes, diff change lists and patches, plus `running`, `requires_action` and `idle` states for local prompts. |
 | `session/cancel` | Notification with `sessionId`. The active prompt ends with `cancelled`. | Same notification. An accepted prompt ends with idle `cancelled`. A cancellation before submission can return a request error without a message ID. |
 | `session/close` | Cancels an active local turn, unsubscribes and releases the session. Safe to repeat. | Same. History stays in Wing. |
@@ -66,6 +69,7 @@ The client may include `_meta`. Wing assigns it no execution semantics. Nonempty
 
 ## Permissions, usage and failures
 
+- Every activation supplies a fresh MCP list. No tools are injected by default. An explicit `--tools` override or a restricted template prevents injection. Launch grants permit connection and discovery. Each invocation still requests `allow_once` or `reject_once`. Never put credentials in tool arguments, descriptions, schemas or results. The model receives declarations and the session records actual tool use.
 - New ACP sessions disable YOLO. A restored YOLO session can be viewed, but Wing refuses prompts while YOLO is active. If you own the session and want approval prompts, run `wing update SESSION_ID --yolo off` in Wing. Avoid changing permissions through a second controller during a turn. Bash asks for a one-time decision with `session/request_permission`. Unknown choices, cancellation and client errors do not grant permission. Other built-in tools follow the Wing tool set and their own rules. The T3 runtime policy does not sandbox the gateway.
 - With `elicitation.form` Wing sends ordinary questions together using `elicitation/create`. Answers are matched by question ID. Clients without forms receive one permission card per question. This fallback can select one listed answer or leave the question unanswered. Use a form-capable client for free text and multiple choices.
 - `usage_update.used` and `size` are the current context occupancy and window. Per-turn `usage` is on the v1 prompt response or v2 idle update when the gateway reports counts. Input includes cache hits. `totalTokens` sums input and output across the turn's model calls. Wing supplies no estimated cost.
@@ -83,7 +87,8 @@ Build both binaries with `make build` and prepare the [Probe environment](../AGE
 ```sh
 WING_BIN="$PWD/target/debug/wing" WING_GATEWAY_BIN="$PWD/target/go/wing-gateway" \
   uv run --project libs/wing-probe --locked python -m pytest -q \
-  libs/wing-probe/scenarios/test_acp_protocol.py libs/wing-probe/scenarios/test_acp_live.py
+  libs/wing-probe/scenarios/test_acp_protocol.py libs/wing-probe/scenarios/test_acp_live.py \
+  libs/wing-probe/scenarios/test_acp_mcp.py
 ```
 
 The fixed frames exercise both generations, including the T3 initialization offer, permission outcomes, form answers, replay, tool diffs, concurrent cancellation and provider failure. The Rust `acp_e2e` suite separately covers gateway stream loss and session-specific image previews.

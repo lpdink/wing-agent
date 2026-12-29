@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::translate;
+use super::{mcp, translate};
 
 #[derive(Clone)]
 pub(super) struct Peer {
@@ -17,12 +17,13 @@ pub(super) struct Peer {
 }
 
 pub(super) enum Request {
-    New(PathBuf),
+    New(PathBuf, Vec<mcp::Server>),
     Restore {
         id: v1::SessionId,
         cwd: PathBuf,
         replay: bool,
         load: bool,
+        servers: Vec<mcp::Server>,
     },
     List(v1::ListSessionsRequest),
     Config(v1::SetSessionConfigOptionRequest),
@@ -171,16 +172,12 @@ fn fields(params: &Value, allowed: &[&str]) -> Result<(), Error> {
 // Both schemas default some malformed options and skip unknown MCP transports.
 // Validate the raw arrays before serde can turn them into empty lists.
 fn activation(params: &Value, new: bool, replay: bool) -> Result<(), Error> {
-    for key in ["mcpServers", "additionalDirectories"] {
-        if let Some(value) = params.get(key)
-            && !value.as_array().is_some_and(Vec::is_empty)
-        {
-            return Err(invalid(if key == "mcpServers" {
-                "mcpServers is unsupported. Open a session without MCP servers."
-            } else {
-                "additionalDirectories is unsupported. Use a single workspace."
-            }));
-        }
+    if let Some(value) = params.get("additionalDirectories")
+        && !value.as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(invalid(
+            "additionalDirectories is unsupported. Use a single workspace.",
+        ));
     }
     if new {
         fields(params, &["cwd", "mcpServers", "additionalDirectories"])
@@ -204,21 +201,27 @@ fn activation(params: &Value, new: bool, replay: bool) -> Result<(), Error> {
 }
 
 impl Peer {
-    pub fn decode(&self, msg: UntypedMessage) -> Result<Request, Error> {
+    pub fn decode(&self, msg: UntypedMessage, policy: &mcp::Policy) -> Result<Request, Error> {
         let (method, params) = msg.into_parts();
         match method.as_str() {
             "session/new" => {
                 activation(&params, true, false)?;
-                Ok(Request::New(if self.v2 {
-                    decode::<v2::NewSessionRequest>(params)?.cwd.0
-                } else {
-                    decode::<v1::NewSessionRequest>(params)?.cwd
-                }))
+                let servers = policy.servers(&params, self.v2)?;
+                Ok(Request::New(
+                    if self.v2 {
+                        decode::<v2::NewSessionRequest>(params)?.cwd.0
+                    } else {
+                        decode::<v1::NewSessionRequest>(params)?.cwd
+                    },
+                    servers,
+                ))
             }
             "session/load" if !self.v2 => {
                 activation(&params, false, false)?;
+                let servers = policy.servers(&params, self.v2)?;
                 let r: v1::LoadSessionRequest = decode(params)?;
                 Ok(Request::Restore {
+                    servers,
                     id: r.session_id,
                     cwd: r.cwd,
                     replay: true,
@@ -227,6 +230,7 @@ impl Peer {
             }
             "session/resume" => {
                 activation(&params, false, self.v2)?;
+                let servers = policy.servers(&params, self.v2)?;
                 let (id, cwd, replay) = if self.v2 {
                     let replay = !params["replayFrom"].is_null();
                     let r: v2::ResumeSessionRequest = decode(params)?;
@@ -239,6 +243,7 @@ impl Peer {
                     (r.session_id, r.cwd, false)
                 };
                 Ok(Request::Restore {
+                    servers,
                     id,
                     cwd,
                     replay,

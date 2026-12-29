@@ -20,6 +20,8 @@ make install PREFIX="$HOME/.local"
 
 ## WebSocket 单轮工具
 
+`wing acp` 使用该接口承接 T3 Code 和受信 stdio 服务器的工具。启动参数、逐次授权和限制见 [T3 与 MCP 接入说明](../docs/acp-mcp.md)。
+
 客户端可以为一条用户消息提供临时工具。用显式且唯一的 `client_id` 连接 `/ws`，例如 `/ws?client_id=editor-1`。开启鉴权后需要 `admin` 权限。拿到 `connected` 后，用同一条连接发用户帧并服务工具请求。要观察轮次结束、错误和中断，先通过 `/api/session/subscribe` 订阅该会话。
 
 ```json
