@@ -929,6 +929,16 @@ impl WingEvent {
     }
 
     fn decode_tool_call(text: &str) -> Result<Self, String> {
+        if let Ok(call) = serde_json::from_str::<WsToolCallRequest>(text) {
+            return Ok(Self::ToolCallRequest {
+                call_id: call.call_id,
+                name: call.name,
+                arguments: call.arguments,
+                session_id: call.session_id,
+                request_id: call.request_id,
+            });
+        }
+        // Recover only the route of a rejected request. A null argument cannot reach approval.
         #[derive(Deserialize)]
         struct Route {
             call_id: String,
@@ -937,14 +947,10 @@ impl WingEvent {
             request_id: Option<String>,
         }
         let route: Route = serde_json::from_str(text).map_err(|_| "invalid tool call route")?;
-        // Keep the route for one failed result. Only validated objects may reach approval.
-        let arguments = serde_json::from_str::<WsToolCallRequest>(text)
-            .map(|request| request.arguments)
-            .unwrap_or(serde_json::Value::Null);
         Ok(Self::ToolCallRequest {
             call_id: route.call_id,
             name: route.name,
-            arguments,
+            arguments: serde_json::Value::Null,
             session_id: route.session_id,
             request_id: route.request_id,
         })
