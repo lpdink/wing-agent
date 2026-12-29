@@ -362,19 +362,16 @@ pub async fn ensure_tags_applied(
 
 /// Run a session-scoped call with the CLI's **404 → resume → retry** convention.
 ///
-/// A 404 from a session endpoint means "not loaded **right now**" (evicted, or
-/// never hydrated since the gateway started) — not "does not exist": eviction
-/// only reclaims memory, the disk state is kept. Every command that reads a
-/// session follows the same rule, so an operator never has to know whether a
-/// session was evicted before running `wing tail|head|info|branches|fork|
-/// rewind|compact|update`.
+/// An evicted session may still be available on disk. A branch target miss
+/// identifies a message in a session the gateway already loaded, so expose
+/// its detail immediately and avoid repeating the mutation.
 ///
 /// The retry happens **once**: if the resumed call 404s again, or the resume
 /// itself 404s (the session is not on disk either), that error is the honest
 /// answer.
 ///
 /// `map_call_error` renders a failure of `call` itself — the first attempt when
-/// it is not a 404, and the single retry. The resume failure always goes
+/// no resume is needed, and the single retry. The resume failure always goes
 /// through [`session_error`] (that is the "evicted ≠ missing" case, and the
 /// archived hint). Commands differ only in this mapping: the control plane
 /// wants `session <id>: <detail>` everywhere ([`session_failed`]), while
@@ -392,14 +389,10 @@ where
 {
     match call().await {
         Ok(value) => Ok(value),
-        Err(first) if first.is_not_found() => {
-            // 404 = 不在内存 ⇒ 水合一次；磁盘上也没有才算真的不存在。
+        Err(first) if first.is_not_found() && !first.is_branch_target_not_found() => {
             http.resume_session(session_id)
                 .await
                 .map_err(|e| session_error(session_id, &e))?;
-            // 重试：会话此时已知在内存，再来 404 是**另一个 404**（fork / rewind
-            // 的 uuid 未命中就是这一种）——网关的 detail 才是答案，交给调用方的
-            // 映射原样带出，不在这里改写成"会话不存在"。
             call().await.map_err(map_call_error)
         }
         Err(e) => Err(map_call_error(e)),
