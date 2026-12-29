@@ -48,7 +48,7 @@ func FuzzPrefixDecoder(f *testing.F) {
 		id, parent, unzip := got.links()
 		wid, wparent, wunzip := want.links()
 		if id != wid || parent != wparent || unzip != wunzip || got.hasParentField() != want.hasParentField() ||
-			!reflect.DeepEqual(got.TurnEnd(), want.TurnEnd()) {
+			!reflect.DeepEqual(got.turnEnd(), want.turnEnd()) {
 			t.Fatalf("projection = %+v, decoded = %+v", got, want)
 		}
 	})
@@ -135,8 +135,15 @@ func TestColdWindowMatchesFullDecoder(t *testing.T) {
 				}
 			}
 			want := full.Chain()
-			if !reflect.DeepEqual(fallback.Chain(), want) {
-				t.Fatal("fallback changed the full history")
+			var fullEnd *TurnEnd
+			for _, node := range slices.Backward(want.RetainedHistory()) {
+				if fullEnd = node.turnEnd(); fullEnd != nil {
+					break
+				}
+			}
+			restored, restoredEnd := fallback.Restore()
+			if !reflect.DeepEqual(restored, want) || !reflect.DeepEqual(restoredEnd, fullEnd) {
+				t.Fatal("fallback changed the full history or last result")
 			}
 			if tc.name == "late readable parent" && want.Tip() != "tool" {
 				t.Fatalf("rescued tip = %q, want tool", want.Tip())
@@ -148,12 +155,6 @@ func TestColdWindowMatchesFullDecoder(t *testing.T) {
 			}
 			if got == nil {
 				return
-			}
-			var fullEnd *TurnEnd
-			for _, node := range slices.Backward(want.Full()) {
-				if fullEnd = node.TurnEnd(); fullEnd != nil {
-					break
-				}
 			}
 			if got.Tip() != want.Tip() || !reflect.DeepEqual(end, fullEnd) ||
 				!reflect.DeepEqual(got.Active(), want.Active()) || !reflect.DeepEqual(got.ContextStats(), want.ContextStats()) {

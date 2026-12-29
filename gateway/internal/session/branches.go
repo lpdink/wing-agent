@@ -216,6 +216,10 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		content.Records = append(content.Records, line)
 		nodes = append(nodes, node)
 	}
+	chain, err := source.plan.Child(nodes)
+	if err != nil {
+		return ForkResult{}, invalidf("%s", err)
+	}
 	id := generatedID()
 	reservation, err := s.reserveKey(ctx, reservationKey(id))
 	if err != nil {
@@ -234,7 +238,6 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	// An admitted fork may finish while Close waits for its reservation.
 	// Once published, its receipt comes from the prepared state, even if
 	// Close has already stopped admitting new hot owners.
-	chain := conversation.NewChain(nodes)
 	initial := state{inbox: newInbox(), chain: chain, managed: &managedSession{
 		service: s, store: source.backend, id: id, metadata: source.metadata,
 		binding: binding,

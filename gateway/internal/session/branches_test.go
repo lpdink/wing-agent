@@ -517,3 +517,54 @@ func TestForkUsesActiveOccurrenceAndParent(t *testing.T) {
 		t.Fatalf("rewind: %v, %v", draft, err)
 	}
 }
+
+func TestRewindRejectsInheritedParentCycle(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const id = "cycle"
+	seedHistory(t, root, id, `{}`,
+		`{"role":"user","uuid":"a","parent_uuid":"b","content":"first"}`,
+		`{"role":"user","uuid":"b","parent_uuid":"a","content":"second"}`,
+		`{"role":"user","uuid":"l","parent_uuid":"b","content":"leaf"}`)
+	before, events := coverageSubscription(t, ctx, service, id, "observer")
+	path := filepath.Join(root, id, "history.jsonl")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"a", "b", "l"} {
+		if draft, err := service.Rewind(ctx, id, target); !errors.Is(err, ErrInvalidInput) || draft != nil {
+			t.Errorf("rewind %q: %v, %v", target, draft, err)
+		}
+	}
+	if after, err := service.Get(ctx, id); err != nil || !reflect.DeepEqual(after.Messages, before.Messages) || len(events) != 0 {
+		t.Errorf("rejected rewind changed messages or published %d events: %v", len(events), err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("rewind changed source history: %v", err)
+	}
+}
+
+func TestForkRejectsChangedLeafBeforeStaging(t *testing.T) {
+	ctx, service, store, root := forkTestService(t, Options{})
+	store.stage = func(context.Context, storage.ForkContent) (storage.ForkStage, error) {
+		t.Fatal("staged a fork outside the selected window")
+		return nil, nil
+	}
+	// The durable snapshot has acquired a different leaf since Resume.
+	path := filepath.Join(root, forkTestParent, "history.jsonl")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := append(original, []byte(`{"role":"user","uuid":"outside","content":"old"}`+"\n")...)
+	if err := os.WriteFile(path, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if branch, err := service.Fork(ctx, forkTestParent, "current"); !errors.Is(err, ErrInvalidInput) || branch.Session.ID != "" {
+		t.Fatalf("published divergent child: %s, %v", branch.Session.ID, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, changed) {
+		t.Fatalf("changed source: %v", err)
+	}
+}

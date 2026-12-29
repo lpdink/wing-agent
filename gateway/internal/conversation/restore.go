@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"io"
 	"math"
+	"slices"
 )
 
 // TurnEnd holds only the facts needed to reconcile session metadata. Even a
@@ -16,11 +17,22 @@ type TurnEnd struct {
 	Subtype   string
 }
 
-func (node Node) TurnEnd() *TurnEnd {
+func (node Node) turnEnd() *TurnEnd {
 	if node.Event == nil || node.Event.Type != "turn_result" {
 		return nil
 	}
 	return &TurnEnd{node.Event.Timestamp, textField(node.Event.Payload, "subtype")}
+}
+
+// Restore determines the last reachable completion while the entire index is available.
+func (d *HistoryDecoder) Restore() (*Chain, *TurnEnd) {
+	chain := d.Chain()
+	for _, node := range slices.Backward(chain.RetainedHistory()) {
+		if end := node.turnEnd(); end != nil {
+			return chain, end
+		}
+	}
+	return chain, nil
 }
 
 // TryRestoreWindow recognizes a short, linear suffix rooted at a compact
@@ -103,20 +115,18 @@ func compactSuffix(suffix []byte) []Node {
 }
 
 // Each unique node with a previously seen parent becomes the newest leaf.
-// Inherit the last result across an absent parent, exactly as Full does.
+// Inherit the last result across an absent parent, as in a full walk.
 type turnEnds map[string]*TurnEnd
 
 func (results turnEnds) add(node Node) bool {
-	id, parent, unzip := node.links()
-	if !node.hasParentField() {
-		parent = unzip
-	}
+	id, _, _ := node.links()
+	parent := node.predecessor(true)
 	result, known := results[parent]
 	_, duplicate := results[id]
 	if id == "" || duplicate || (parent != "" && !known) {
 		return false
 	}
-	if end := node.TurnEnd(); end != nil {
+	if end := node.turnEnd(); end != nil {
 		result = end
 	}
 	results[id] = result
@@ -130,24 +140,29 @@ type recordDecoder struct {
 	row, block RawRecord
 }
 
-// AppendLine consumes an owned Scan record. Borrow its raw fields until the
-// typed decoder finishes instead of copying all the message bodies first.
-func (d *HistoryDecoder) AppendLine(line json.RawMessage) error {
-	if d.lines.read(line, false) {
-		// Event payloads can outlive the record. Keep small fields from
-		// pinning a whole line with large, ignored extensions.
-		if textField(d.lines.row, "role") == "event" {
-			for key, raw := range d.lines.row {
-				d.lines.row[key] = bytes.Clone(raw)
-			}
-		}
-		return d.Append(d.lines.row)
+// borrow returns field views valid until the next read. Legacy escape
+// sequences rejected by jsontext still go through the full parser.
+func (d *recordDecoder) borrow(line []byte) (RawRecord, error) {
+	if d.read(line, false) {
+		return d.row, nil
 	}
-	raw, err := ParseRecord(line)
+	return ParseRecord(line)
+}
+
+// AppendLine consumes an owned Scan record.
+func (d *HistoryDecoder) AppendLine(line json.RawMessage) error {
+	row, err := d.lines.borrow(line)
 	if err != nil {
 		return err
 	}
-	return d.Append(raw)
+	// Event payloads can outlive the record. Keep small fields from
+	// pinning a whole line with large, ignored extensions.
+	if textField(row, "role") == "event" {
+		for key, raw := range row {
+			row[key] = bytes.Clone(raw)
+		}
+	}
+	return d.Append(row)
 }
 
 func (d *recordDecoder) read(line []byte, project bool) bool {

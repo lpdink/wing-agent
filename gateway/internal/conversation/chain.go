@@ -6,7 +6,7 @@ import "slices"
 // nodes and their nested message and event values are read-only snapshots.
 type Chain struct {
 	indexed  map[string]Node
-	shadowed map[string]int  // Earlier readable occurrences of duplicate UUIDs only.
+	shadowed map[string]int  // Decodable occurrences before each winning UUID, including filtered results.
 	retired  map[string]bool // Before the projected window, true for a message and false for an event.
 	active   []Node
 	tip      string
@@ -21,10 +21,7 @@ func NewChain(nodes []Node) *Chain {
 		id, parent, _ := node.links()
 		if id != "" {
 			if _, duplicate := chain.indexed[id]; duplicate {
-				if chain.shadowed == nil {
-					chain.shadowed = make(map[string]int)
-				}
-				chain.shadowed[id]++
+				chain.countEarlier(id, 1)
 			}
 			chain.indexed[id] = node
 			parents[parent] = true
@@ -42,6 +39,13 @@ func NewChain(nodes []Node) *Chain {
 	return chain
 }
 
+func (chain *Chain) countEarlier(id string, n int) {
+	if chain.shadowed == nil {
+		chain.shadowed = make(map[string]int)
+	}
+	chain.shadowed[id] += n
+}
+
 func (node Node) links() (uuid, parent, unzip string) {
 	if node.Message != nil {
 		return node.Message.UUID, node.Message.ParentUUID, node.Message.UnzipLastUUID
@@ -57,6 +61,14 @@ func (node Node) hasParentField() bool {
 	return parent != "" || (node.Message != nil && node.Message.emptyParent) || (node.Event != nil && node.Event.emptyParent)
 }
 
+func (node Node) predecessor(acrossCompact bool) string {
+	_, parent, unzip := node.links()
+	if acrossCompact && !node.hasParentField() {
+		return unzip
+	}
+	return parent
+}
+
 func (chain *Chain) walk(tip string, acrossCompact bool) []Node {
 	result := make([]Node, 0)
 	seen := make(map[string]bool)
@@ -67,11 +79,7 @@ func (chain *Chain) walk(tip string, acrossCompact bool) []Node {
 		}
 		seen[tip] = true
 		result = append(result, node)
-		_, parent, unzip := node.links()
-		tip = parent
-		if acrossCompact && !node.hasParentField() {
-			tip = unzip
-		}
+		tip = node.predecessor(acrossCompact)
 	}
 	slices.Reverse(result)
 	return result
@@ -93,9 +101,9 @@ func (chain *Chain) Find(uuid string) (Node, bool) {
 
 func (chain *Chain) Active() []Node { return slices.Clone(chain.active) }
 
-// Full follows unzip links through the retained nodes. Use HistoryDecoder on
+// RetainedHistory follows unzip links through the retained nodes. Use HistoryDecoder on
 // the durable log for the complete history of a projected session.
-func (chain *Chain) Full() []Node { return chain.walk(chain.tip, true) }
+func (chain *Chain) RetainedHistory() []Node { return chain.walk(chain.tip, true) }
 
 // Window projects the active chain to model messages in chain order.
 func (chain *Chain) Window() []Message {

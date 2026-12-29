@@ -32,7 +32,7 @@ func TestBranchWindowDoesNotFollowUnzipOrDetachedLinks(t *testing.T) {
 			t.Errorf("rewind to active %q: %+v, %v", id, plan, err)
 		}
 	}
-	if full := chain.Full(); len(full) != 7 || full[0].Message.UUID != "old" || chain.Tip() != "a" {
+	if full := chain.RetainedHistory(); len(full) != 7 || full[0].Message.UUID != "old" || chain.Tip() != "a" {
 		t.Fatal("full history or tip changed")
 	}
 }
