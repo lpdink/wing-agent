@@ -111,7 +111,7 @@ func noVisionMessage(model string, providers []ModelProvider) string {
 		provider = providers[0].Name
 	}
 	var text strings.Builder
-	fmt.Fprintf(&text, "Read: model '%s' does not declare vision capability — images cannot be attached. No image was stored.\n", model)
+	fmt.Fprintf(&text, "Read: images require vision. The model '%s' does not declare vision capability. No image was stored.\n", model)
 	fmt.Fprintf(&text, "To enable it, declare vision for '%s' in config.yaml, e.g.:\n", model)
 	fmt.Fprintf(&text, "  providers:\n    - name: %s\n      models:\n        - name: %s\n          capabilities: {vision: true}", provider, quoteModel(model))
 	if len(providers) == 1 {

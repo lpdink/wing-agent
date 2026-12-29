@@ -315,6 +315,7 @@ async def test_no_vision_message_suggests_a_sibling_vision_model(
     message = failure_message(read_results(session)["pic.png"])
     assert f"model '{TEXT_MODEL}' does not declare vision capability" in message
     assert "No image was stored." in message, message
+    assert "vision" in message[:47], message
     assert "capabilities: {vision: true}" in message, message
     assert (
         f"Alternatively, switch to a model that declares vision (e.g. "

@@ -1096,10 +1096,10 @@ mod tests {
             json!({"path": "/tmp/x.png"}),
             "tc_ri4".into(),
         );
-        let long_error = "error: not an image ".to_string() + &"x".repeat(100);
+        let long_error = "Read: images require vision. The model ".to_string() + &"x".repeat(100);
         block.set_result(long_error, false);
         let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("error: not an image"), "{text}");
+        assert!(text.contains("Read: images require vision."), "{text}");
         assert!(text.contains("..."), "failure truncates: {text}");
     }
 
