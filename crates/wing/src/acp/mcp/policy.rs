@@ -37,6 +37,11 @@ pub(super) struct Variable {
     pub value: String,
 }
 
+#[cfg(unix)]
+fn private_manifest(mode: u32, owner: u32, user: u32) -> bool {
+    mode & 0o077 == 0 && (owner == user || owner == 0)
+}
+
 fn read_programs(path: &Path) -> anyhow::Result<Vec<Arc<Program>>> {
     anyhow::ensure!(
         path.is_absolute(),
@@ -58,7 +63,7 @@ fn read_programs(path: &Path) -> anyhow::Result<Vec<Arc<Program>>> {
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         anyhow::ensure!(
-            meta.mode() & 0o077 == 0 && (meta.uid() == uid || meta.uid() == 0),
+            private_manifest(meta.mode(), meta.uid(), uid),
             "Use a private MCP trust file (owner or root, chmod 600)"
         );
     }
@@ -153,4 +158,14 @@ impl Policy {
         }
         Ok(servers)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn trust_requires_a_private_manifest_owned_by_root_or_the_caller() {
+    assert!(private_manifest(0o600, 42, 42));
+    assert!(private_manifest(0o400, 0, 42));
+    assert!(!private_manifest(0o600, 43, 42));
+    assert!(!private_manifest(0o640, 0, 42));
+    assert!(!private_manifest(0o601, 42, 42));
 }

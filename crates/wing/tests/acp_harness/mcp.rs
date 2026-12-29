@@ -409,3 +409,67 @@ async fn next_list(agent: &mut RawAgent) -> Value {
         return frame;
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_rejects_untrusted_manifests_before_connecting() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let file = home.path().join("trust.json");
+    let link = home.path().join("link");
+    let marker = home.path().join("started");
+    let env = json!({"name":"TOKEN", "value":"private-marker"});
+    let entry = json!({"name":"local", "command":"/usr/bin/touch", "args":[marker], "env":[env]});
+    let check = async |path: &std::path::Path, detail: &str| {
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_wing"))
+                .kill_on_drop(true)
+                .current_dir(home.path())
+                .env("WING_HOME", home.path())
+                .args(["acp", "--trust-mcp-stdio"])
+                .arg(path)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(
+            error.contains(detail) && !error.contains("private-marker"),
+            "{error}"
+        );
+        assert!(!marker.exists());
+        assert!(gateway.requests().is_empty());
+    };
+    std::fs::write(&file, json!([entry]).to_string()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    check(&file, "chmod 600").await;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    check(file.file_name().unwrap().as_ref(), "absolute path").await;
+    symlink(&file, &link).unwrap();
+    check(&link, "wing error").await;
+    check(home.path(), "regular MCP trust file").await;
+    let fifo = home.path().join("pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    check(&fifo, "regular MCP trust file").await;
+    std::fs::write(&file, "[private-marker").unwrap();
+    check(&file, "Invalid MCP trust file").await;
+    let mut repeated = entry.clone();
+    repeated["env"] = json!([env, env]);
+    let mut relative = entry.clone();
+    relative["command"] = json!("touch");
+    for invalid in [json!([entry, entry]), json!([repeated]), json!([relative])] {
+        std::fs::write(&file, invalid.to_string()).unwrap();
+        check(&file, "Expected unique MCP").await;
+    }
+}
