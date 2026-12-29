@@ -347,3 +347,98 @@ async def test_remote_image_cannot_reuse_invalid_session_object(
             assert not (probe.workspace / digest).exists()
         else:
             assert obj.read_bytes() == (b"x" * len(raw) if damage == "corrupt" else raw)
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        pytest.param(
+            protocol,
+            marks=pytest.mark.probe_env(
+                models=[VISION],
+                images={"max_images": 3, "count_quantum": 1},
+                provider_extra={"protocol": protocol, "image_delivery": "followup"},
+            ),
+        )
+        for protocol in ["openai", "anthropic"]
+    ],
+)
+@pytest.mark.parametrize("split", [1, 2])
+async def test_remote_followup_groups_delivered_images_and_keeps_summary_errors(
+    probe: Probe, protocol: str, split: int
+) -> None:
+    from _sdk_helpers import host_running
+    from wing_sdk import ToolHost, ToolImage, ToolOutput
+
+    host = ToolHost("camera", probe.env.gateway_url)
+    raw = [png(tint=tint) for tint in range(4)]
+    groups = {"omitted": raw[:1], "left": raw[1 : 1 + split], "right": raw[1 + split :]}
+
+    @host.tool(name=TOOL)
+    async def capture(side: str) -> ToolOutput:
+        return ToolOutput(
+            side,
+            [ToolImage("image/png", data) for data in groups[side]],
+            is_error=side == "left",
+        )
+
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall(TOOL, {"side": key}, id=key) for key in groups]),
+        Turn.of(text="done"),
+        Turn.of(text="<summary>Capture complete</summary>"),
+    )
+    async with host_running(host):
+        session = await probe.session(model=MODEL, tools=["camera.Capture"])
+        assert (await session.chat("capture")).data["subtype"] == "success"
+        messages = probe.request(MODEL, 1).body["messages"]
+        content = messages[-1]["content"]
+        if protocol == "anthropic":
+            omitted, left, right, guide, *parts = content
+            assert [part["tool_use_id"] for part in (omitted, left, right)] == list(
+                groups
+            )
+            assert left["is_error"] and left["content"] == "left"
+        else:
+            omitted, left, right = messages[-4:-1]
+            assert [part["tool_call_id"] for part in (omitted, left, right)] == list(
+                groups
+            )
+            assert left["content"] == "[tool error] left"
+            guide, *parts = content
+        assert "image budget" in omitted["content"][-1]["text"]
+        assert (
+            guide["text"]
+            == "Images read by the preceding tool results are attached below."
+        )
+        for key in ["left", "right"]:
+            assert parts.pop(0)["text"] == f'Images for tool call "{key}"'
+            for data in groups[key]:
+                part = parts.pop(0)
+                encoded = image(data)["data"]
+                if protocol == "anthropic":
+                    assert part["source"]["data"] == encoded
+                else:
+                    assert (
+                        part["image_url"]["url"] == "data:image/png;base64," + encoded
+                    )
+        assert not parts
+        await session.compact()
+        await session.watch.expect("compact_done", within=15)
+        compact = probe.request(MODEL, 2)
+        assert not compact.stream
+        body = json.dumps(compact.body)
+        assert "Images for tool call" not in body
+        assert all(image(data)["data"] not in body for data in raw)
+        summary = compact.body["messages"]
+        if protocol == "anthropic":
+            (failure,) = [
+                part
+                for message in summary
+                for part in message["content"]
+                if part.get("tool_use_id") == "left"
+            ]
+            assert failure["is_error"] and failure["content"] == "left"
+        else:
+            (failure,) = [m for m in summary if m.get("tool_call_id") == "left"]
+            assert failure["content"] == "[tool error] left"

@@ -438,3 +438,42 @@ func TestInterleavedSystemMessagesChangeOpenAIPrefix(t *testing.T) {
 		t.Fatal("system message moved without breaking the prefix")
 	}
 }
+
+func TestFollowupCacheIncludesOnlyDeliveredImageGroups(t *testing.T) {
+	for _, protocol := range []provider.Protocol{provider.OpenAI, provider.Anthropic} {
+		t.Run(string(protocol), func(t *testing.T) {
+			client := newClient(t, provider.Config{Protocol: protocol, BaseURL: "https://example.test", ImageDelivery: provider.Followup})
+			second := []byte("two")
+			call := provider.Call{Vision: true, ProbeCache: true,
+				Media: provider.MediaAccess{Read: func(_ context.Context, id string) ([]byte, error) {
+					if id == "one" {
+						return []byte("one"), nil
+					}
+					return second, nil
+				}},
+			}
+			for _, id := range []string{"one", "two"} {
+				call.Messages = append(call.Messages, conversation.Message{Role: conversation.RoleTool, UUID: id, ToolCallID: id, Content: new("result"), Media: []conversation.MediaRef{{ID: id, MIME: "image/png", Bytes: 3}}})
+			}
+			grouped := prepare(t, client, call)
+			if strings.Count(string(grouped.Body), "Images for tool call ") != 2 {
+				t.Fatalf("missing labels %s", grouped.Body)
+			}
+			second = []byte("alt")
+			changed := prepare(t, client, call)
+			if len(changed.CacheSegments) != 3 || changed.CacheSegments[1].Label != "history:one:tool" || changed.CacheSegments[1].SHA != grouped.CacheSegments[1].SHA || changed.CacheSegments[2].SHA == grouped.CacheSegments[2].SHA {
+				t.Fatalf("wrong image owner: %+v vs %+v", grouped.CacheSegments, changed.CacheSegments)
+			}
+			second = nil
+			single := prepare(t, client, call)
+			if bytes.Contains(single.Body, []byte("Images for tool call ")) || !bytes.Contains(single.Body, []byte("image unavailable")) || single.CacheSegments[1].SHA == grouped.CacheSegments[1].SHA {
+				t.Fatalf("label or missing-image prefix not updated: %s %+v", single.Body, single.CacheSegments)
+			}
+			call.Messages = call.Messages[:1]
+			only := prepare(t, client, call)
+			if only.CacheSegments[1].SHA != single.CacheSegments[1].SHA {
+				t.Fatalf("single delivered group changed: %+v vs %+v", only.CacheSegments, single.CacheSegments)
+			}
+		})
+	}
+}
