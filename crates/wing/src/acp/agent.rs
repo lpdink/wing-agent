@@ -93,11 +93,18 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                 let defaults = Arc::clone(&defaults);
                 let lists = Arc::clone(&lists);
                 let pending = hub.pending_reply();
-                cx.spawn(async move {
+                let prompt = matches!(request, Request::Prompt { .. });
+                let mut job = Box::pin(async move {
                     let result = handle(&hub, &peer, &defaults, &lists, request, responder).await;
                     drop(pending);
                     result
-                })?;
+                });
+                // Enter the session gate in wire order. A cancel in the same stdin read must see this prompt.
+                if prompt && let std::task::Poll::Ready(result) = futures_util::poll!(job.as_mut())
+                {
+                    return result;
+                }
+                cx.spawn(job)?;
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -267,10 +274,36 @@ async fn handle(
                 }),
         ),
         Request::Prompt { id, text, echo } => {
-            let mut turn = match hub.begin_prompt(&id.0, &text, echo).await {
+            let mut turn = match hub.begin_prompt(&id.0, echo).await {
                 Ok(turn) => turn,
                 Err(error) => return responder.respond_with_error(hub_error(error)),
             };
+            // A restored session or a different controller may have enabled YOLO. Keep history readable.
+            let info = match hub.http.get_session_info(&id.0).await {
+                Ok(info) => info,
+                Err(error) => {
+                    return responder
+                        .respond_with_error(hub_error(HubError::Gateway(error.to_string())));
+                }
+            };
+            if info.yolo {
+                return responder.respond_with_error(Error::new(-32602, "YOLO skips command approval. Disable YOLO in Wing before prompting this session through ACP."));
+            }
+            if turn.cancelled_before_submit() {
+                return if peer.v2 {
+                    responder.respond_with_error(Error::new(
+                        -32800,
+                        "Prompt cancelled before submission",
+                    ))
+                } else {
+                    responder
+                        .cast()
+                        .respond(PromptResponse::new(StopReason::Cancelled))
+                };
+            }
+            if let Err(error) = turn.submit(text).await {
+                return responder.respond_with_error(hub_error(error));
+            }
             let mut reply = Some(responder);
             let outcome = run_turn(hub, peer, &id, &mut turn, &mut reply).await;
             match reply {

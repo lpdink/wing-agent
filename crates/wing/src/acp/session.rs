@@ -838,13 +838,14 @@ impl SessionHub {
     /// 不会有人卡死。
     #[cfg(test)]
     pub async fn begin_turn(&self, session_id: &str, text: &str) -> Result<Turn, HubError> {
-        self.begin_prompt(session_id, text, None).await
+        let turn = self.begin_prompt(session_id, None).await?;
+        turn.submit(text.to_owned()).await?;
+        Ok(turn)
     }
 
     pub(super) async fn begin_prompt(
         &self,
         session_id: &str,
-        text: &str,
         echo: Option<Vec<v2::ContentBlock>>,
     ) -> Result<Turn, HubError> {
         let entry = self.entry(session_id)?;
@@ -873,25 +874,11 @@ impl SessionHub {
             outbound: self.outbound.clone(),
             rx,
             cancelled,
-            origin: request_id.clone(),
+            origin: request_id,
             interrupt_sent: false,
             deferred: VecDeque::new(),
             _gate: gate,
         };
-        if self
-            .outbound
-            .send(Outbound::Message {
-                request_id,
-                session_id: session_id.to_string(),
-                content: text.to_string(),
-                tool_call_id: None,
-            })
-            .await
-            .is_err()
-        {
-            // 出站队列关闭 = 泵已退出：drop turn 收刀（卸下事件通道、放 gate）。
-            return Err(HubError::Disconnected);
-        }
         Ok(turn)
     }
 
@@ -1292,6 +1279,7 @@ async fn pump(
                             .await
                         {
                             tracing::warn!(session_id = %session_id, error = %err, "acp: send_message failed");
+                            break;
                         }
                     }
                     // hub 被丢弃 = 进程收尾。
@@ -1545,6 +1533,28 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub(super) fn cancelled_before_submit(&self) -> bool {
+        self.entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.cancel_pending)
+    }
+
+    pub(super) async fn submit(&self, content: String) -> Result<(), HubError> {
+        self.outbound
+            .send(Outbound::Message {
+                request_id: self.origin.clone(),
+                session_id: self.session_id.clone(),
+                content,
+                tool_call_id: None,
+            })
+            .await
+            .map_err(|_| HubError::Disconnected)
+    }
+
     pub(super) fn pending_command(&self, id: &str) -> Option<String> {
         self.entry
             .inner

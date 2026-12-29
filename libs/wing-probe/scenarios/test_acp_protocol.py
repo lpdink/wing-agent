@@ -702,3 +702,49 @@ async def test_acp_v2_diff(probe: Probe) -> None:
                 == probe.workspace / "sample.txt"
             )
             assert "+created" in patches[-1]["patch"]["text"]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_immediate_cancel(probe: Probe, version: int) -> None:
+    probe.register(probe.env.model, Turn.of(text="unwanted", first_delay=0.4))
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        await client.send(
+            "session/prompt",
+            3,
+            sessionId=sid,
+            prompt=[{"type": "text", "text": "stop"}],
+        )
+        await client.send("session/cancel", sessionId=sid)
+        response = await client.reply(3)
+        if version == 2 and "error" in response:
+            assert "cancel" in str(response["error"]).lower()
+        else:
+            end = await client.idle(sid) if version == 2 else response["result"]
+            assert end["stopReason"] == "cancelled"
+        assert not client.events(sid, "agent_message_chunk")
+
+
+async def test_acp_existing_yolo_session_stays_read_only(probe: Probe) -> None:
+    session = await probe.session(model=probe.env.model, yolo=True)
+    probe.register(probe.env.model, Turn.of(text="unwanted"))
+    async with acp(probe, 2) as client:
+        sid = session.session_id
+        await client.request(
+            2, "session/resume", sessionId=sid, cwd=client.cwd, mcpServers=[]
+        )
+        await client.send(
+            "session/prompt",
+            3,
+            sessionId=sid,
+            prompt=[{"type": "text", "text": "unsafe"}],
+        )
+        reply = await client.reply(3)
+        assert (
+            reply["error"]["code"] == -32602
+            and "yolo" in reply["error"]["message"].lower()
+        )
+        assert not probe.requests_for(probe.env.model)
+        assert (await session.info())["yolo"] is True
