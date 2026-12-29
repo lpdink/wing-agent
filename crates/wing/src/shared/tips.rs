@@ -100,11 +100,11 @@ pub const TIPS: &[Tip] = &[
     },
     Tip {
         group: TipGroup::Commands,
-        text: "/rewind 回到任意一轮，改完重发",
+        text: "/rewind 在当前窗口内回退重发",
     },
     Tip {
         group: TipGroup::Commands,
-        text: "/fork 从某条消息分叉出新会话",
+        text: "/fork 从当前窗口分叉新会话",
     },
     Tip {
         group: TipGroup::Commands,

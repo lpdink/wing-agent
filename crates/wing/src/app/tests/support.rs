@@ -78,6 +78,35 @@ pub(super) fn sync_event_with_status(
     })
 }
 
+pub(super) fn user_input_event(kind: &str, mut frame: serde_json::Value) -> WingEvent {
+    use serde_json::json;
+
+    frame["type"] = json!(kind);
+    frame["created_at"] = json!("2026-01-01T00:00:00Z");
+    frame["request_id"] = json!("event-request");
+    frame
+        .as_object_mut()
+        .unwrap()
+        .entry("session_id")
+        .or_insert(json!("test-session"));
+    let event: WingEvent = serde_json::from_value(frame).expect("valid gateway frame");
+    assert_eq!(event.event_type(), kind);
+    assert_eq!(event.meta().unwrap().request_id, "event-request");
+    event
+}
+
+pub(super) fn user_input_snapshot(
+    messages: serde_json::Value,
+    pending: serde_json::Value,
+) -> WingEvent {
+    user_input_event(
+        "sync_session",
+        serde_json::json!({
+            "status": "working", "messages": messages, "pending_user_messages": pending
+        }),
+    )
+}
+
 /// Provider group whose models have `id == name` (the存量配置 shape).
 pub(super) fn model_group(
     provider: &str,

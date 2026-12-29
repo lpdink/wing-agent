@@ -210,8 +210,10 @@ func (s *sessionTransport) fork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fork, err := s.service.Fork(r.Context(), *body.Source, *body.Target)
-	if errors.Is(err, session.ErrNotFound) {
-		httpapi.WriteError(w, &httpapi.Error{Status: 404, Detail: "session or uuid not found"})
+	if target, ok := errors.AsType[*conversation.BranchTargetNotFoundError](err); ok {
+		httpapi.WriteError(w, &httpapi.Error{
+			Status: http.StatusNotFound, Code: "branch_target_not_found", Detail: target.Error(),
+		})
 		return
 	}
 	if err != nil {
@@ -254,10 +256,6 @@ func (s *sessionTransport) rewind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	draft, err := s.service.Rewind(r.Context(), *body.ID, *body.Target)
-	if errors.Is(err, session.ErrInvalidInput) && strings.HasSuffix(err.Error(), " is not a message in history") {
-		httpapi.WriteError(w, &httpapi.Error{Status: 400, Detail: fmt.Sprintf("UUID %q not found in history", *body.Target)})
-		return
-	}
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return

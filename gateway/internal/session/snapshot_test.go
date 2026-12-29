@@ -42,7 +42,6 @@ func TestManualCompactAndRewindSnapshot(t *testing.T) {
 		t.Fatalf("compaction stats differ from snapshot projection: got %s, want %s", got, want)
 	}
 
-	first := conversation.BranchTarget{UUID: "u1", Content: "first request", Role: conversation.RoleUser}
 	current := conversation.BranchTarget{UUID: "current", Content: "(current)", Role: conversation.RoleUser}
 	summary := compacted.Messages[0]
 	for _, test := range []struct {
@@ -52,12 +51,10 @@ func TestManualCompactAndRewindSnapshot(t *testing.T) {
 		targets      []conversation.BranchTarget
 	}{
 		{"current", nil, 1, []conversation.BranchTarget{
-			first,
-			{UUID: "u2", Content: "draft request", Role: conversation.RoleUser},
 			{UUID: summary.UUID, Content: summary.Text(), Role: conversation.RoleUser},
 			current,
 		}},
-		{"u2", ptr("draft request"), 2, []conversation.BranchTarget{first, current}},
+		{summary.UUID, ptr(summary.Text()), 1, []conversation.BranchTarget{current}},
 	} {
 		if draft, err := service.Rewind(ctx, id, test.target); err != nil || !reflect.DeepEqual(draft, test.draft) {
 			t.Fatalf("rewind %s draft: %v, %v", test.target, draft, err)
@@ -92,7 +89,7 @@ func TestManualCompactAndRewindSnapshot(t *testing.T) {
 		}
 	}
 	rewound, err := service.Resume(ctx, id, Override{})
-	if err != nil || len(rewound.Replay) != 2 || rewound.Replay[0].Content != "first request" || rewound.Replay[1].Content != "first response" {
+	if err != nil || len(rewound.Replay) != 1 || rewound.Replay[0].Content != "[rewind_to_root]" {
 		t.Fatalf("resumed rewind replay: %+v, %v", rewound.Replay, err)
 	}
 }

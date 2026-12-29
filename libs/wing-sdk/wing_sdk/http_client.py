@@ -76,6 +76,12 @@ class GatewayClient:
         return await self._post("/api/session/resume", {"session_id": session_id})
 
     async def fork_session(self, source_session_id: str, target_uuid: str) -> dict:
+        """在活动窗口内分叉，原样传递目标 UUID 或 ``current``。
+
+        HTTP 404 时检查 ``HTTPStatusError.response.json()["error"]``。
+        ``branch_target_not_found`` 表示目标不存在或指向事件，重新加载源会话无效。
+        ``not_found`` 表示源会话不存在或未加载，``session_archived`` 表示已归档。
+        """
         return await self._post(
             "/api/session/fork",
             {"source_session_id": source_session_id, "target_uuid": target_uuid},

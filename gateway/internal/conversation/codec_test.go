@@ -82,7 +82,7 @@ func TestChainLeafAndCompactTraversal(t *testing.T) {
 		t.Fatalf("tip=%q active=%v window=%v", chain.Tip(), chain.Active(), chain.Window())
 	}
 	var got []string
-	for _, node := range chain.Full() {
+	for _, node := range chain.RetainedHistory() {
 		id, _, _ := node.links()
 		got = append(got, id)
 	}

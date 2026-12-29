@@ -102,7 +102,7 @@ func TestUsageBoundaryAndForkPin(t *testing.T) {
 		}
 		raw = append(raw, data)
 	}
-	fork, err := PlanFork(scanRows(raw), "tip", fixtureIDs("fork"))
+	fork, err := load(rows).PlanFork(scanRows(raw), "tip", fixtureIDs("fork"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,11 @@ func TestForkStopsAtTargetAndDropsUnusableTools(t *testing.T) {
 		t.Fatal("read past target")
 		return nil
 	}
-	plan, err := PlanFork(scan, "target", fixtureIDs("fork"))
+	node, err := DecodeNode(prefix[len(prefix)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := NewChain([]Node{node}).PlanFork(scan, "target", fixtureIDs("fork"))
 	if err != nil || plan.Draft != "draft" || len(plan.Records) != 0 {
 		t.Fatalf("fork=%+v, %v", plan, err)
 	}

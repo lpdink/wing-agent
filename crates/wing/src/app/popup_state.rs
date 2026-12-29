@@ -4,6 +4,7 @@ use crate::ui::popup::ActivePopup;
 use crate::ui::popup::command::CandidateCache;
 use crate::ui::popup::command::PopupAction;
 use crate::ui::popup::command::SessionQuery;
+use crate::ui::popup::command::candidate_request_for;
 
 /// Aggregated popup state: active popup and candidate cache.
 #[derive(Default)]
@@ -12,6 +13,10 @@ pub struct PopupState {
     pub active: ActivePopup,
     /// Cached sub-command candidates.
     pub cache: CandidateCache,
+    /// Discard in-flight HTTP targets after a history change or a newer WS list.
+    pub branch_generation: u64,
+    /// Last painted selection in this picker, retained through the loading placeholder.
+    pub(super) drawn_branch: Option<String>,
     /// 会话面板的层视图状态（从根层逐层进入的路径）。
     pub level_view: LevelView,
 }
@@ -23,6 +28,13 @@ impl PopupState {
     pub fn update_from_input(&mut self, text: &str, current: &str) -> Option<PopupAction> {
         let query = self.level_view.query(current);
         let action = self.active.update_from_input(text, &self.cache, query);
+        if let Some(id) = &self.drawn_branch {
+            if self.selected_branch().is_some() {
+                self.active.reselect(id);
+            } else if !matches!(action, Some(PopupAction::FetchBranches)) {
+                self.drawn_branch = None;
+            }
+        }
         // 面板不在会话子命令态（关掉了 / 换了个命令）→ 层状态归零：
         // `scope` 不跨面板记忆。搜索态与等待首帧的占位都仍算会话子命令态，
         // 所以清掉过滤词 / 订阅恢复能回到原来那一层。
@@ -30,6 +42,22 @@ impl PopupState {
             self.level_view.reset();
         }
         action
+    }
+
+    fn selected_branch(&self) -> Option<&str> {
+        let ActivePopup::SubCommand { command, .. } = &self.active else {
+            return None;
+        };
+        let PopupAction::FetchBranches = candidate_request_for(command)? else {
+            return None;
+        };
+        self.active.selected_name()
+    }
+
+    /// A fetch can change the highlighted UUID between terminal frames.
+    pub(super) fn unseen_branch(&self) -> Option<&str> {
+        self.selected_branch()
+            .filter(|id| Some(*id) != self.drawn_branch.as_deref())
     }
 
     /// Reset all popup state (e.g., on session switch).
@@ -41,6 +69,7 @@ impl PopupState {
     /// 关掉当前 popup —— 唯一的关闭口：层的状态随面板一起结束。
     pub fn close_active(&mut self) {
         self.active = ActivePopup::None;
+        self.drawn_branch = None;
         self.level_view.reset();
     }
 

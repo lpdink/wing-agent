@@ -14,8 +14,8 @@
 //!    no update fields).
 //! 3. **The uuid loop is closed by the CLI alone**: the uuids `fork` / `rewind`
 //!    take come from `wing branches` and are fed back verbatim.
-//! 4. **Hydration convention**: a 404 from a session-scoped command means
-//!    "evicted", so the CLI resumes once and retries (`branches` / `fork` /
+//! 4. **Hydration convention**: only a session miss calls for a resume.
+//!    The CLI retries once after hydration (`branches` / `fork` /
 //!    `rewind` / `compact` / `update`); `interrupt` deliberately does not —
 //!    there is nothing to interrupt in a session the gateway does not hold.
 //!
@@ -316,6 +316,7 @@ fn route(
     // POST endpoints carry the id in the body, GET endpoints in the query.
     let session_id = request["session_id"]
         .as_str()
+        .or_else(|| request["source_session_id"].as_str())
         .map(str::to_string)
         .or_else(|| query_param(query, "session_id"))
         .unwrap_or_else(|| SESSION_ID.to_string());
@@ -511,6 +512,12 @@ fn route(
         ),
 
         ("POST", "/api/session/fork") if state_404(state, path) => not_loaded(),
+        ("POST", "/api/session/fork") if matches!(request["target_uuid"].as_str(), Some(" missing " | "event-id")) => {
+            let target = request["target_uuid"].as_str().unwrap();
+            let reason = if target == "event-id" { "is not a message node" } else { "not found in history" };
+            let detail = format!("UUID {target:?} {reason}");
+            (404, json!({"error": "branch_target_not_found", "detail": detail}).to_string())
+        }
         ("POST", "/api/session/fork") => (
             200,
             json!({
@@ -957,6 +964,81 @@ async fn branches_fork_and_rewind_close_the_uuid_loop() {
         json!({"session_id": SESSION_ID, "target_uuid": target_uuid})
     );
 
+    let _ = std::fs::remove_dir_all(&stub.home);
+}
+
+#[tokio::test]
+async fn branch_target_errors_keep_the_uuid_and_never_resume_a_loaded_session() {
+    let stub = Stub::start("branch-target-404").await;
+    for (target, reason) in [
+        (" missing ", "not found in history"),
+        ("event-id", "not a message node"),
+    ] {
+        let before = stub.requests().len();
+        let (code, stdout, stderr) =
+            run_wing(&["fork", SESSION_ID, "--at", target], &stub.home).await;
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stdout.is_empty());
+        assert!(
+            stderr.contains(target) && stderr.contains(reason),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("session not found"), "{stderr}");
+        assert_eq!(body_of(&stub, "/api/session/fork")["target_uuid"], target);
+        assert_eq!(stub.requests().len() - before, 1, "{:?}", stub.trace());
+    }
+    let _ = std::fs::remove_dir_all(&stub.home);
+}
+
+#[tokio::test]
+async fn branch_session_misses_hydrate_once_and_preserve_the_exact_cli_arguments() {
+    let stub = Stub::start("branch-session-404").await;
+    for (command, flag, endpoint) in [
+        ("fork", "--at", "/api/session/fork"),
+        ("rewind", "--to", "/api/session/rewind"),
+    ] {
+        stub.with(|state| {
+            state.loaded = false;
+            state.hydrate_paths = vec![endpoint];
+        });
+        let before = stub.requests().len();
+        let target = " current ";
+        let (code, stdout, stderr) =
+            run_wing(&[command, SESSION_ID, flag, target, "--json"], &stub.home).await;
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(json_of(&stdout)["target_uuid"], target);
+        let requests = stub.requests();
+        let attempts = &requests[before..];
+        assert_eq!(
+            attempts
+                .iter()
+                .map(|r| (r.path.as_str(), r.status))
+                .collect::<Vec<_>>(),
+            [
+                (endpoint, 404),
+                ("/api/session/resume", 200),
+                (endpoint, 200)
+            ]
+        );
+        for call in [&attempts[0], &attempts[2]] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&call.body).unwrap()["target_uuid"],
+                target
+            );
+        }
+    }
+    let before = stub.requests().len();
+    let (code, _, stderr) = run_wing(&["fork", UNKNOWN_ID, "--at", "event-id"], &stub.home).await;
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains(UNKNOWN_ID) && stderr.contains("not on disk"),
+        "{stderr}"
+    );
+    assert_eq!(stub.requests().len() - before, 2);
+    assert_eq!(
+        body_of(&stub, "/api/session/resume")["session_id"],
+        UNKNOWN_ID
+    );
     let _ = std::fs::remove_dir_all(&stub.home);
 }
 

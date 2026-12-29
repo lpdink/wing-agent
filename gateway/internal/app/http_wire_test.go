@@ -40,7 +40,10 @@ func TestHTTPWireFixtures(t *testing.T) {
 	}
 	api, cli := filepath.Join(root, "http_wire_api"), filepath.Join(root, "http_wire_cli")
 	// New HTTP cases have no corresponding release blob.
-	paths := map[string]string{httpWireNumbersFile: filepath.Join(api, httpWireNumbersFile)}
+	paths := map[string]string{
+		httpWireNumbersFile: filepath.Join(api, httpWireNumbersFile),
+		httpWireForkFile:    filepath.Join(api, httpWireForkFile),
+	}
 	for name, digest := range httpWireRelease {
 		dir := api
 		if name == "memory_settings_wire.json" {

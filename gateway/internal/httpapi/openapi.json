@@ -123,6 +123,7 @@
           "session"
         ],
         "summary": "分叉 session",
+        "description": "在已加载的源会话中选择分叉点。指定消息时，子会话的活动窗口止于该消息之前，选择窗口首条摘要会得到空上下文和摘要草稿。`current` 复制已确认的完整历史，子会话仍从源会话的活动窗口继续。",
         "operationId": "fork_session_api_session_fork_post",
         "requestBody": {
           "content": {
@@ -141,6 +142,36 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ForkSessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "目标 UUID 为空字符串或仅含空白，或已知消息已离开活动窗口时返回 `bad_request`。请重新获取分支候选。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "目标 UUID 未找到或指向事件时返回 `branch_target_not_found`，`detail` 包含请求的 UUID 和原因。请检查目标，无需重新加载源会话。源会话不存在或未加载时返回 `not_found`，已归档时返回 `session_archived`。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "手动压缩期间指定消息分叉会返回 `conflict`。可用 `current`，或等待压缩结束后重新获取候选。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -847,6 +878,7 @@
           "session"
         ],
         "summary": "获取可回退/分叉的消息节点",
+        "description": "按活动窗口顺序列出有非空正文和非空白 UUID 的 `user` 消息，包括压缩后的摘要，末尾追加 `current`。与 `branch_targets` 事件采用相同规则。压缩或回退后旧候选可能失效，操作前可重新获取。",
         "operationId": "session_branches_api_session_branches_get",
         "parameters": [
           {
@@ -868,6 +900,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BranchesResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "会话不存在或未加载时返回 `not_found`，已归档时返回 `session_archived`。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1200,6 +1242,7 @@
           "session"
         ],
         "summary": "回退 session 到指定消息",
+        "description": "在已加载的会话中回退到目标消息之前，返回该消息的草稿。选择窗口首条摘要时不恢复压缩前的内容。`current` 刷新会话快照和分支候选，不改写历史。",
         "operationId": "rewind_session_api_session_rewind_post",
         "requestBody": {
           "content": {
@@ -1218,6 +1261,36 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RewindResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "目标 UUID 为空字符串、仅含空白、未找到、指向事件或窗口外的消息时返回 `bad_request`。请重新获取分支候选。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "会话不存在或未加载时返回 `not_found`，已归档时返回 `session_archived`。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "手动压缩期间所有回退请求（含 `current`）均返回 `conflict`。指定消息回退还需等待当前任务和写入结束。请在会话空闲后重新获取候选。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -3455,7 +3528,7 @@
           "content"
         ],
         "title": "BranchTargetInfo",
-        "description": "单个可分叉/回退的消息节点信息。"
+        "description": "活动窗口内的消息候选，正文预览最多 100 个字符。`current` 表示当前位置。"
       },
       "BranchesResponse": {
         "properties": {
@@ -3465,12 +3538,12 @@
             },
             "type": "array",
             "title": "Targets",
-            "description": "可回退/分叉的消息节点"
+            "description": "活动窗口内的消息候选和末尾的 `current`。"
           }
         },
         "type": "object",
         "title": "BranchesResponse",
-        "description": "GET /api/session/branches 响应——可回退/分叉的消息节点列表。"
+        "description": "当前分叉和回退候选的快照。执行操作时网关会重新校验目标。"
       },
       "CacheCallRow": {
         "properties": {
@@ -4467,7 +4540,7 @@
           "target_uuid": {
             "type": "string",
             "title": "Target Uuid",
-            "description": "分叉点消息的 UUID"
+            "description": "源会话活动窗口内的消息 UUID，或 `current`。压缩或回退可能使 UUID 失效。可直接指定未列为候选的助手、工具或无正文消息。"
           }
         },
         "type": "object",
@@ -4495,7 +4568,7 @@
               }
             ],
             "title": "Draft",
-            "description": "分叉点处的 draft 消息（如果有）"
+            "description": "目标消息的完整文本，`current` 返回空字符串。"
           }
         },
         "type": "object",
@@ -5689,7 +5762,7 @@
           "target_uuid": {
             "type": "string",
             "title": "Target Uuid",
-            "description": "要回退到的消息 UUID"
+            "description": "活动窗口内的消息 UUID，或 `current`。压缩或回退可能使 UUID 失效。可直接指定未列为候选的助手、工具或无正文消息。"
           }
         },
         "type": "object",
@@ -5718,7 +5791,7 @@
               }
             ],
             "title": "Draft",
-            "description": "回退点处的用户消息草稿"
+            "description": "目标消息的完整文本，`current` 返回 null。"
           }
         },
         "type": "object",

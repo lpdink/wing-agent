@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
@@ -60,9 +61,40 @@ func BenchmarkManagedSnapshot(b *testing.B) {
 			if err != nil || len(snapshot.Messages) != active || snapshot.Stats.MessageCount != active {
 				b.Fatalf("active window has %d messages, stats=%+v, err=%v", len(snapshot.Messages), snapshot.Stats, err)
 			}
+			history, err := invoke(ctx, service.owner(id), func(st *state) ([]conversation.Node, error) {
+				return st.chain.RetainedHistory(), nil
+			})
+			if err != nil || len(history) != ancestors+active {
+				b.Fatalf("retained history has %d nodes, want %d, err=%v", len(history), ancestors+active, err)
+			}
+			for i, node := range history[:ancestors] {
+				if node.Message == nil || node.Message.UUID != "older-"+strconv.Itoa(i) {
+					b.Fatalf("missing or misplaced ancestor older-%d", i)
+				}
+			}
+			var want []conversation.BranchTarget
+			for i, message := range snapshot.Messages {
+				uuid := "summary"
+				if i > 0 {
+					uuid = "active-" + strconv.Itoa(i-1)
+				}
+				retained := history[ancestors+i].Message
+				if message.UUID != uuid || retained == nil || retained.UUID != uuid {
+					b.Fatalf("expected %q at active position %d in snapshot and history", uuid, i)
+				}
+				if i%2 == 0 {
+					want = append(want, conversation.BranchTarget{UUID: uuid, Content: message.Text(), Role: conversation.RoleUser})
+				}
+			}
+			want = append(want, conversation.BranchTarget{UUID: "current", Content: "(current)", Role: conversation.RoleUser})
 			targets, err := service.Branches(ctx, id)
-			if err != nil || len(targets) != ancestors/2+active/2+1 {
-				b.Fatalf("full history has %d branch targets, err=%v", len(targets), err)
+			if err != nil || len(targets) != len(want) {
+				b.Fatalf("got %d branch targets, want %d, err=%v", len(targets), len(want), err)
+			}
+			for i, target := range targets {
+				if target != want[i] {
+					b.Fatalf("branch target %d = %+v, want %+v", i, target, want[i])
+				}
 			}
 			b.Run("get", func(b *testing.B) {
 				for b.Loop() {

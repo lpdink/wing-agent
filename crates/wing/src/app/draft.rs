@@ -136,6 +136,7 @@ impl App {
         self.clear_ask_state();
         self.close_model_panel();
         self.popup.close_active();
+        self.invalidate_branch_targets();
         self.cancel_selection();
         self.chat.clear();
         self.clear_aside();

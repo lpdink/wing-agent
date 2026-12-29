@@ -44,15 +44,6 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		if target != "current" && (st.willRunAgain() || st.replacing != nil || st.writeDone != nil) {
 			return nil, busyf("wait or interrupt before rewinding")
 		}
-		if target != "current" {
-			node, ok := st.chain.Find(target)
-			if !ok {
-				return nil, invalidf("UUID '%s' not found in history", target)
-			}
-			if node.Event != nil {
-				return nil, invalidf("UUID '%s' is not a message node", target)
-			}
-		}
 		plan, err := st.chain.PlanRewind(target, messageID(), stamp(time.Now()))
 		if err != nil {
 			return nil, invalidf("%s", err)
@@ -125,6 +116,9 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	if st.closing {
 		return forkSource{}, ErrClosed
 	}
+	if target != "current" && st.compact != nil {
+		return forkSource{}, busyf("session is compacting; wait for it to finish before forking at a message")
+	}
 	if st.writeDone != nil {
 		return forkSource{wait: st.writeDone}, nil
 	}
@@ -136,24 +130,22 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 			return forkSource{}, err
 		}
 	}
-	var scanErr error
-	plan, err := conversation.PlanFork(func(yield func(json.RawMessage) bool) error {
+	plan, err := st.chain.PlanFork(func(yield func(json.RawMessage) bool) error {
 		if m.log == nil {
 			return nil
 		}
-		scanErr = m.log.Scan(func(line json.RawMessage) bool {
+		if err := m.log.Scan(func(line json.RawMessage) bool {
 			return ctx.Err() == nil && yield(line)
-		})
-		if scanErr == nil {
-			scanErr = ctx.Err()
+		}); err != nil {
+			return err
 		}
-		return scanErr
+		return ctx.Err()
 	}, target, messageID)
-	if scanErr != nil {
-		return forkSource{}, scanErr
+	if errors.Is(err, conversation.ErrOutsideWindow) {
+		return forkSource{}, invalidf("%s", err)
 	}
 	if err != nil {
-		return forkSource{}, fmt.Errorf("%w: %s", ErrNotFound, err)
+		return forkSource{}, err
 	}
 	binding := m.binding.execution(m)
 	meta := storage.Metadata{
@@ -219,6 +211,10 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		content.Records = append(content.Records, line)
 		nodes = append(nodes, node)
 	}
+	chain, err := source.plan.Child(nodes)
+	if err != nil {
+		return ForkResult{}, invalidf("%s", err)
+	}
 	id := generatedID()
 	reservation, err := s.reserveKey(ctx, reservationKey(id))
 	if err != nil {
@@ -237,7 +233,6 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	// An admitted fork may finish while Close waits for its reservation.
 	// Once published, its receipt comes from the prepared state, even if
 	// Close has already stopped admitting new hot owners.
-	chain := conversation.NewChain(nodes)
 	initial := state{inbox: newInbox(), chain: chain, managed: &managedSession{
 		service: s, store: source.backend, id: id, metadata: source.metadata,
 		binding: binding,

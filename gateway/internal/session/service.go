@@ -434,12 +434,12 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	chain, err := loadChain(log, s.options.Logger, id)
+	chain, lastResult, err := loadChain(log, s.options.Logger, id)
 	if err != nil {
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	metadataChanged := reconcileTurnMetadata(meta, chain)
+	metadataChanged := reconcileTurnMetadata(meta, lastResult)
 	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&
 		(ref.ID != value(meta.ModelID) || ref.Name != value(meta.ModelName) || ref.ProviderName != value(meta.ProviderName)) {
 		meta.ModelID, meta.ModelName, meta.ProviderName = ptr(ref.ID), ptr(ref.Name), ptr(ref.ProviderName)

@@ -1654,32 +1654,6 @@ fn test_reasoning_freezes_on_turn_end_and_interrupt() {
     assert_eq!(thinking_active(&app), Some(false), "打断定格");
 }
 
-fn user_input_event(kind: &str, mut frame: serde_json::Value) -> WingEvent {
-    use serde_json::json;
-
-    frame["type"] = json!(kind);
-    frame["created_at"] = json!("2026-01-01T00:00:00Z");
-    frame["request_id"] = json!("event-request");
-    frame
-        .as_object_mut()
-        .unwrap()
-        .entry("session_id")
-        .or_insert(json!("test-session"));
-    let event: WingEvent = serde_json::from_value(frame).expect("valid gateway frame");
-    assert_eq!(event.event_type(), kind);
-    assert_eq!(event.meta().unwrap().request_id, "event-request");
-    event
-}
-
-fn user_input_snapshot(messages: serde_json::Value, pending: serde_json::Value) -> WingEvent {
-    user_input_event(
-        "sync_session",
-        serde_json::json!({
-            "status": "working", "messages": messages, "pending_user_messages": pending
-        }),
-    )
-}
-
 #[test]
 fn identical_local_and_remote_inputs_reconcile_by_request_id() {
     use crate::ui::input_area::ImagePayload;

@@ -43,7 +43,7 @@ func TestForkRejectedToolCallsStayOnTheirBranch(t *testing.T) {
 	if chain.Tip() != "last" || len(window) != 3 || window[0].UUID != "root" || window[1].UUID != "after" || window[2].UUID != "last" {
 		t.Fatalf("restored branch = %+v", window)
 	}
-	plan, err := PlanFork(scanRows(lines), "current", fixtureIDs("fork"))
+	plan, err := chain.PlanFork(scanRows(lines), "current", fixtureIDs("fork"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,11 +97,15 @@ func TestForkLateReadableAssistant(t *testing.T) {
 		{"after event", []json.RawMessage{user, bad, event, good, tool("e"), final}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prefix, err := PlanFork(scanRows(test.rows), "f", fixtureIDs("slice"))
+			source := restoreDamagedHistory(t, test.rows)
+			prefix, err := source.PlanFork(scanRows(test.rows), "f", fixtureIDs("slice"))
 			if err != nil || prefix.Draft != "found" || slices.Contains(prefix.MediaIDs, "picture") != test.inPrefix {
 				t.Fatalf("prefix=%+v err=%v", prefix, err)
 			}
-			plan, err := PlanFork(scanRows(test.rows), "current", fixtureIDs("fork"))
+			if test.inPrefix && len(prefix.Records) != len(test.rows)-2 {
+				t.Fatalf("fork dropped the readable assistant: %+v", prefix.Records)
+			}
+			plan, err := source.PlanFork(scanRows(test.rows), "current", fixtureIDs("fork"))
 			if err != nil || !slices.Equal(plan.MediaIDs, []string{"picture"}) {
 				t.Fatalf("media=%v err=%v", plan.MediaIDs, err)
 			}
@@ -113,7 +117,7 @@ func TestForkLateReadableAssistant(t *testing.T) {
 				}
 				nodes = append(nodes, node)
 			}
-			for _, chain := range []*Chain{restoreDamagedHistory(t, test.rows), NewChain(nodes)} {
+			for _, chain := range []*Chain{source, NewChain(nodes)} {
 				messages := chain.Window()
 				if len(chain.Active()) != len(test.rows)-1 || len(messages) != 4 ||
 					messages[0].Text() != "question" || messages[3].Text() != "found" {
@@ -152,7 +156,7 @@ func TestForkRejectedCallsWithBrokenLinks(t *testing.T) {
 			t.Fatalf("load lost %q", id)
 		}
 	}
-	plan, err := PlanFork(scanRows(rows), "current", fixtureIDs("fork"))
+	plan, err := chain.PlanFork(scanRows(rows), "current", fixtureIDs("fork"))
 	if err != nil {
 		t.Fatal(err)
 	}

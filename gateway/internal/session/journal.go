@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"time"
@@ -12,22 +13,27 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
-func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, error) {
+func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, *conversation.TurnEnd, error) {
 	var decoder conversation.HistoryDecoder
-	err := log.Scan(func(line json.RawMessage) bool {
-		raw, err := conversation.ParseRecord(line)
-		if err == nil {
-			err = decoder.Append(raw)
-		}
-		if err != nil {
+	var chain *conversation.Chain
+	var result *conversation.TurnEnd
+	err := storage.ScanWithProjection(log, func(snapshot *io.SectionReader) (bool, error) {
+		var err error
+		chain, result, err = conversation.TryRestoreWindow(snapshot)
+		return chain != nil, err
+	}, func(line json.RawMessage) bool {
+		if err := decoder.AppendLine(line); err != nil {
 			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
 		}
 		return true
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return decoder.Chain(), nil
+	if chain == nil {
+		chain, result = decoder.Restore()
+	}
+	return chain, result, nil
 }
 
 func appendPlan(log storage.MessageLog, plan conversation.HistoryPlan) error {

@@ -123,6 +123,15 @@ func TestColdBindingRollsBackTornHistory(t *testing.T) {
 			must(t, err)
 			log, err := fresh.OpenLog(bindingTestID)
 			must(t, err)
+			var projected string
+			must(t, ScanWithProjection(log, func(snapshot *io.SectionReader) (bool, error) {
+				data, err := io.ReadAll(snapshot)
+				projected = string(data)
+				return true, err
+			}, func(json.RawMessage) bool { t.Fatal("unexpected rescan"); return false }))
+			if projected != prefix {
+				t.Fatalf("projected unconfirmed rows: %q", projected)
+			}
 			requireBinding(t, fresh, log, []string{"Read"}, oldRecord)
 			if result, err := commitTestBinding(log, bindingMetadata("Read", "Write"), laterRecord); result != Committed || err != nil {
 				t.Fatalf("binding after restart: %v, %v", result, err)
@@ -277,5 +286,57 @@ func TestObstructedHistoryRejectsBothWritersBeforePublication(t *testing.T) {
 	requireBinding(t, store, log, []string{"Read"}, oldRecord)
 	if pending, err := store.RequiresRecovery(bindingTestID); pending || err != nil {
 		t.Fatalf("rejected write requires recovery: %t, %v", pending, err)
+	}
+}
+
+func TestProjectionFallbackUsesSameConfirmedSnapshot(t *testing.T) {
+	store := openFileStore(t)
+	log, err := store.OpenLog(bindingTestID)
+	must(t, err)
+	appendRecord(t, log, oldRecord)
+	var rows []string
+	must(t, ScanWithProjection(log, func(snapshot *io.SectionReader) (bool, error) {
+		_, err := io.Copy(io.Discard, snapshot)
+		must(t, err)
+		appendRecord(t, log, newRecord)
+		return false, nil
+	}, func(row json.RawMessage) bool {
+		rows = append(rows, string(row))
+		return true
+	}))
+	if !slices.Equal(rows, []string{oldRecord}) || !slices.Equal(readRecords(t, log), []string{oldRecord, newRecord}) {
+		t.Fatalf("fallback crossed append boundary: %v", rows)
+	}
+	err = ScanWithProjection(log, func(*io.SectionReader) (bool, error) {
+		return false, syscall.EIO
+	}, func(json.RawMessage) bool { t.Fatal("retried after read failure"); return false })
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("lost projection failure: %v", err)
+	}
+}
+
+func TestProjectionRequiresReadablePlainHistory(t *testing.T) {
+	store := openFileStore(t)
+	log, err := store.OpenLog(bindingTestID)
+	must(t, err)
+	dir := pathIn(store.root, bindingTestID)
+	scan := func() error {
+		return ScanWithProjection(log, func(*io.SectionReader) (bool, error) {
+			t.Fatal("unexpected access to raw history")
+			return false, nil
+		}, func(json.RawMessage) bool { return true })
+	}
+	packed := packedBytes(t, []byte(oldRecord+"\n"))
+	writeAt(t, pathIn(dir, historyGzip), packed)
+	must(t, scan())
+	writeAt(t, pathIn(dir, historyGzip), packed[:len(packed)-1])
+	if err := scan(); err == nil {
+		t.Fatal("accepted a truncated gzip trailer")
+	}
+	path := pathIn(dir, historyFile)
+	writeAt(t, path, []byte(oldRecord))
+	must(t, os.Chmod(path, 0))
+	if err := scan(); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("read inaccessible log: %v", err)
 	}
 }

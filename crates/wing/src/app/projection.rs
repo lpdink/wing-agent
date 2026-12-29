@@ -27,7 +27,7 @@ use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::cells::diff_view::DiffView;
 use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::cells::tool_call::ToolStatus;
-use crate::ui::chat_view::{ChatCell, UserMessageBody};
+use crate::ui::chat_view::{ChatCell, Submission, UserMessageBody};
 use crate::ui::status_bar::TurnUsage;
 use crate::ui::toast::Toast;
 use crate::ui::welcome::SessionFacts;
@@ -88,7 +88,6 @@ impl App {
             }
             WingEvent::SyncSession(snapshot) => {
                 if Some(snapshot.session_id.as_str()) == self.subscription_target() {
-                    self.pending_session_snapshot = None;
                     self.apply_sync_session(snapshot);
                 }
                 return;
@@ -175,6 +174,7 @@ impl App {
                 origin_session_id,
                 ..
             } => {
+                self.invalidate_branch_targets();
                 self.chat.remove_pending(&origin_request_ids);
                 self.chat.push_committed_user_message(
                     Some(message_uuid),
@@ -516,26 +516,10 @@ impl App {
     }
 
     /// 状态族：候选列表 / 上下文统计 / 会话状态 / 设置变更 / 快照 / 轮次结果。
-    ///
-    /// 兜底的 `_ =>` 在这里：新增事件类型时编译器不会提醒。四个 TUI 不消费的变体
-    /// 走这一条——`AssistantTurn` / `ToolResultTurn` / `SessionInit` 是 stdio 的词汇，
-    /// `CompactDone` 的数据 TUI 从 `/compact` 的 HTTP 回执拿（事件只服务 audit）。
     fn handle_state(&mut self, event: WingEvent) {
         match event {
-            // ---- Candidate list events (for popup) ----
-            // Note: CommandList, ModelList, AgentList, SessionList removed — now via HTTP.
-            // BranchTargets is still emitted by /rewind <uuid> after execution.
-            WingEvent::BranchTargets { targets, .. } => {
-                self.popup.cache.branches = targets
-                    .iter()
-                    .map(|t| {
-                        let preview =
-                            crate::ui::cells::tool_call::truncate_by_chars(&t.content, 80);
-                        (t.uuid.clone(), preview)
-                    })
-                    .collect();
-                self.update_popup();
-            }
+            WingEvent::BranchTargets { targets, .. } => self.apply_branch_targets(targets),
+            WingEvent::CompactDone { .. } => self.invalidate_branch_targets(),
 
             // ---- State events ----
             WingEvent::ContextStats {
@@ -662,12 +646,18 @@ impl App {
     }
 
     pub(super) fn adopt_session_identity(&mut self, session_id: String) -> bool {
+        let fork_draft = self.end_snapshot_wait(&session_id);
         if self.session_id() == Some(&session_id) {
+            self.invalidate_branch_targets();
             return false;
         }
         self.view = super::draft::SessionView::session(session_id);
+        if let Some(draft) = fork_draft {
+            self.restore_draft(Submission::text(draft));
+        }
         self.first_send = None;
         self.popup.close_active();
+        self.invalidate_branch_targets();
         self.draft_recovery_epoch = self.draft_recovery_epoch.wrapping_add(1);
         self.status.pinned = false;
         self.push_intent(AppIntent::FetchInfo);
@@ -695,12 +685,13 @@ impl App {
     }
 
     pub(super) fn use_live_session(&mut self) {
-        let Some(pending) = self.pending_session_snapshot.take() else {
+        let Some(pending) = self.pending_session_snapshot.as_ref() else {
             return;
         };
+        let session_id = pending.session_id.clone();
         self.clear_ask_state();
         self.close_model_panel();
-        if self.adopt_session_identity(pending.session_id) {
+        if self.adopt_session_identity(session_id) {
             self.chat.clear();
             self.status = crate::ui::status_bar::StatusData {
                 connected: self.connected,

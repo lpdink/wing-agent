@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from wing_probe import Driver, Probe, ToolCall, Turn
+from wing_probe import Driver, DriverHttpError, Probe, ToolCall, Turn
 from wing_probe.history import derive_flat_fields
 
 
@@ -157,7 +157,10 @@ async def test_late_readable_assistant(probe: Probe, order: str) -> None:
     assert [m["uuid"] for m in restored] == ["u", "a", "t", "f"]
     assert restored[2]["content"] == replay[2]["content"] == "confirmed result"
     if order == "broken-links":
-        assert (await child.rewind(mapped["safe"]))["draft"] == "unrelated"
-        assert (await child.rewind(mapped["late"]))["draft"] == "late copy"
+        for target, content in (("safe", "unrelated"), ("late", "late copy")):
+            assert child.history.by_uuid[mapped[target]]["content"] == content
+            with pytest.raises(DriverHttpError) as detached:
+                await child.rewind(mapped[target])
+            assert detached.value.status == 400
     assert probe.history(source).duplicate_uuids.keys() == {"a"}
     assert log.read_bytes() == original

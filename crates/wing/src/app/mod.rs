@@ -128,6 +128,8 @@ const SESSION_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_
 struct PendingSessionSnapshot {
     session_id: String,
     deadline: tokio::time::Instant,
+    /// Fork replies carry the draft over HTTP, outside the subscription snapshot.
+    fork_draft: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -722,15 +724,27 @@ impl App {
         std::mem::take(&mut self.intents)
     }
 
+    /// Consume the wait, carrying its draft only to the matching subscription.
+    fn end_snapshot_wait(&mut self, session_id: &str) -> Option<String> {
+        self.pending_session_snapshot
+            .take()
+            .filter(|pending| pending.session_id == session_id)
+            .and_then(|pending| pending.fork_draft)
+    }
+
     fn await_session_snapshot(&mut self, session_id: String) {
         if let Some(previous) = self.subscription_target().filter(|id| *id != session_id) {
             let previous = previous.to_owned();
             self.mark_send_stream_lost(Some(&previous));
         }
+        // A retry of the same subscription still owes the user its draft.
+        let fork_draft = self.end_snapshot_wait(&session_id);
         self.pending_session_snapshot = Some(PendingSessionSnapshot {
             session_id,
             deadline: tokio::time::Instant::now() + SESSION_SNAPSHOT_TIMEOUT,
+            fork_draft,
         });
+        self.invalidate_branch_targets();
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -782,12 +796,13 @@ impl App {
         if self.connected != connected {
             self.session_sidebar.connection_changed(connected);
         }
+        self.connected = connected;
+        self.status.connected = connected;
         if !connected {
             self.mark_send_stream_lost(None);
             self.chat.remove_optimistic_pending();
+            self.invalidate_branch_targets();
         }
-        self.connected = connected;
-        self.status.connected = connected;
     }
 
     /// Draw the UI.
@@ -1051,6 +1066,12 @@ impl App {
                     popup = popup.with_header(header);
                 }
                 frame.render_widget(popup, area);
+                if !area.is_empty()
+                    && self.settings_panel.is_none()
+                    && let Some(id) = self.popup.unseen_branch()
+                {
+                    self.popup.drawn_branch = Some(id.to_owned());
+                }
             }
 
             // Position the input cursor *inside* the render pass so ratatui owns cursor show/hide/move (a post-draw

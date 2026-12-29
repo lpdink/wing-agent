@@ -454,3 +454,117 @@ func forkTestService(t *testing.T, opts Options) (context.Context, *Service, *fo
 	}
 	return ctx, service, store, root
 }
+
+func TestStaleBranchTargetsHaveNoEffects(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const id = "window"
+	seedHistory(t, root, id, `{}`,
+		`{"uuid":"old","role":"user","content":"before compact"}`,
+		`{"uuid":"summary","role":"user","content":"[Compact] text","unzip_last_uuid":"old"}`,
+		`{"uuid":"gone","role":"assistant","parent_uuid":"summary","content_blocks":[]}`,
+		`{"uuid":"draft","role":"user","parent_uuid":"summary","content":"in window"}`)
+	before, events := coverageSubscription(t, ctx, service, id, "reader")
+	path := filepath.Join(root, id, "history.jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"old", "gone", "", " \t"} {
+		if child, err := service.Fork(ctx, id, target); !errors.Is(err, ErrInvalidInput) || child.Session.ID != "" || !strings.Contains(err.Error(), "active window") {
+			t.Errorf("fork to %q: %q, %v", target, child.Session.ID, err)
+		}
+		if draft, err := service.Rewind(ctx, id, target); !errors.Is(err, ErrInvalidInput) || draft != nil || !strings.Contains(err.Error(), "active window") {
+			t.Errorf("rewind to %q: %v, %v", target, draft, err)
+		}
+	}
+	if after, err := service.Get(ctx, id); err != nil || !reflect.DeepEqual(after.Messages, before.Messages) || len(events) != 0 {
+		t.Errorf("state changed: %+v, %d events, %v", after.Messages, len(events), err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(data, got) {
+		t.Errorf("source changed: %s, %v", got, err)
+	}
+	if list, err := service.List(ctx, ListFilter{}); err != nil || len(list) != 1 || list[0].ID != id {
+		t.Errorf("sessions: %+v, %v", list, err)
+	}
+	if dirs, err := os.ReadDir(root); err != nil || len(dirs) != 1 {
+		t.Errorf("fork created files: %v, %v", dirs, err)
+	}
+}
+
+func TestForkUsesActiveOccurrenceAndParent(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const id = "duplicate"
+	seedHistory(t, root, id, `{}`,
+		`{"uuid":"same","role":"user","content":"wrong draft"}`,
+		`{"uuid":"summary","role":"user","content":"[Compact] text","unzip_last_uuid":"same"}`,
+		`{"uuid":"old","role":"user","parent_uuid":"summary","content":"abandoned"}`,
+		`{"uuid":"same","role":"user","parent_uuid":"summary","content":"right draft"}`)
+	if _, err := service.Resume(ctx, id, Override{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target, draft string
+		size          int
+	}{{"same", "right draft", 1}, {"summary", "[Compact] text", 0}} {
+		fork, err := service.Fork(ctx, id, tc.target)
+		if err != nil || fork.Draft != tc.draft || len(fork.Session.Messages) != tc.size || tc.size == 1 && fork.Session.Messages[0].Text() != "[Compact] text" {
+			t.Errorf("fork at %q: %+v, %q, %v", tc.target, fork.Session.Messages, fork.Draft, err)
+		}
+	}
+	if draft, err := service.Rewind(ctx, id, "same"); err != nil || value(draft) != "right draft" {
+		t.Fatalf("rewind: %v, %v", draft, err)
+	}
+}
+
+func TestRewindRejectsInheritedParentCycle(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const id = "cycle"
+	seedHistory(t, root, id, `{}`,
+		`{"role":"user","uuid":"a","parent_uuid":"b","content":"first"}`,
+		`{"role":"user","uuid":"b","parent_uuid":"a","content":"second"}`,
+		`{"role":"user","uuid":"l","parent_uuid":"b","content":"leaf"}`)
+	before, events := coverageSubscription(t, ctx, service, id, "observer")
+	path := filepath.Join(root, id, "history.jsonl")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"a", "b", "l"} {
+		if draft, err := service.Rewind(ctx, id, target); !errors.Is(err, ErrInvalidInput) || draft != nil {
+			t.Errorf("rewind %q: %v, %v", target, draft, err)
+		}
+	}
+	if after, err := service.Get(ctx, id); err != nil || !reflect.DeepEqual(after.Messages, before.Messages) || len(events) != 0 {
+		t.Errorf("rejected rewind changed messages or published %d events: %v", len(events), err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("rewind changed source history: %v", err)
+	}
+}
+
+func TestForkRejectsChangedLeafBeforeStaging(t *testing.T) {
+	ctx, service, store, root := forkTestService(t, Options{})
+	store.stage = func(context.Context, storage.ForkContent) (storage.ForkStage, error) {
+		t.Fatal("staged a fork outside the selected window")
+		return nil, nil
+	}
+	// The durable snapshot has acquired a different leaf since Resume.
+	path := filepath.Join(root, forkTestParent, "history.jsonl")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := append(original, []byte(`{"role":"user","uuid":"outside","content":"old"}`+"\n")...)
+	if err := os.WriteFile(path, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if branch, err := service.Fork(ctx, forkTestParent, "current"); !errors.Is(err, ErrInvalidInput) || branch.Session.ID != "" {
+		t.Fatalf("published divergent child: %s, %v", branch.Session.ID, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, changed) {
+		t.Fatalf("changed source: %v", err)
+	}
+}

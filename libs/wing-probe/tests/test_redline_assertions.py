@@ -893,12 +893,10 @@ def test_fork_current_copies_whole_chain(tmp_path: Path) -> None:
 
 
 def test_fork_after_compact_keeps_region_out_of_the_chain(tmp_path: Path) -> None:
-    """compact 后 fork：被压缩区间随行走（记录保留）但**不上活跃链**。
+    """压缩后从 current 分叉，子会话保留可读的旧记录。
 
-    记录口径（append 顺序）：子会话保留压缩前全部记录——用户仍能回到压缩前的
-    User Message；活跃链由 tip 回溯自然停在压缩节点（parent_uuid=None），已摘要
-    内容不复活、请求前缀与源会话一致。压缩节点的 unzip 重映射到子记录集内部
-    （不悬空），fork 候选因此与源会话一致。
+    活跃链从摘要开始，压缩前的消息不能作为分叉或回退目标。
+    摘要的 unzip_last_uuid 重映射到子会话内部，完整历史仍可追溯。
     """
     source_records = background_compact_after(compact_before())
     write_session(tmp_path, SOURCE_SESSION, source_records, SOURCE_METADATA)
@@ -931,7 +929,7 @@ def test_fork_after_compact_keeps_region_out_of_the_chain(tmp_path: Path) -> Non
         "cx3",
     ]
     assert material["chain_length"] == 4
-    # 压缩节点的 unzip 指向子记录集内部（重映射后不悬空 → 仍能回到压缩前）
+    # 摘要的历史引用指向子会话中的旧记录。
     assert child.by_uuid["cc1"]["unzip_last_uuid"] == "cu2"
     child.assert_chain_invariants()
 

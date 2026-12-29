@@ -28,10 +28,10 @@
   ``parent_uuid`` 指向祖父（可能是事件节点）；target 及其后续不在活跃链但仍在
   记录集。target 上方只有事件（或无节点）时，实现写入哨兵节点
   ``role="system"`` / ``content="[rewind_to_root]"``（parent 为空）。
-- fork：子会话记录 == 源记录的**前缀**（append 顺序，到目标之前为止）的重映射
+- fork：子会话记录 == 源记录的**前缀**（截至活动父节点）的重映射
   副本（``uuid`` / ``parent_uuid`` / ``unzip_last_uuid`` 全量重映射、事件随行、
   引用全部落在子记录集内部）；活跃链由 tip 回溯自然得出——压缩节点是根，被压缩
-  区间随行但不进链（子会话仍能回到压缩前的 User Message，而已摘要内容不复活）；
+  区间随行但不进链，也不成为跳转目标；
   ``metadata.json`` 一次写全 ``forked_from`` / ``workspace`` / ``template_name`` /
   ``model_name`` / ``provider_name``（模型快照）以及系统提示词与动态状态快照。
 """
@@ -1308,10 +1308,8 @@ def assert_fork_of(
 
     断言（``child`` 须是 fork 之后、子 session 后续演进之前的快照）：
 
-    - **记录**：子记录 == 源记录的**前缀**（append 顺序，到 ``at_uuid`` 之前
-      为止，不含目标自身——它由响应里的 ``draft`` 重新发送），逐条语义等价
-      （剔除链拓扑与 ``ts``）。被压缩区间、rewind 留下的分叉都在前缀里
-      （子会话"回得去"的前提）；
+    - **记录**：子记录等于源记录截至目标活动父节点的物理前缀，逐条语义等价
+      （剔除链拓扑与 ``ts``）。根目标对应空前缀，``current`` 保留所有记录。
     - **uuid 全量重映射**：子记录集与源记录集**无交集**、单射，且每个链拓扑
       引用（``parent_uuid`` / ``unzip_last_uuid``）都落在子记录集内部——
       不留悬空 / 跨 session 引用（压缩节点的 unzip 因此仍指向区间末记录）；
@@ -1353,9 +1351,6 @@ def assert_fork_of(
     source_records = list(source.records)
     source_uuids = set(source.by_uuid)
 
-    # ── 期望前缀（记录口径：append 顺序，镜像 SessionManager._fork_slice） ──
-    # 子会话记录 = 源记录在 fork 点之前的**全部**记录（不含目标自身：它由响应里的 draft 重新发送）。被压缩区间、
-    # rewind 留下的分叉都在前缀里 —— 这是"子会话仍能回到之前的任何 User Message"的前提。
     if at_uuid == CURRENT_SENTINEL:
         expected_draft: str | None = ""
         expected = source_records
@@ -1387,12 +1382,12 @@ def assert_fork_of(
                 )
             )
         expected_draft = at.get("content") if isinstance(at.get("content"), str) else ""
-        index = next(
-            position
-            for position, record in enumerate(source_records)
-            if record_uuid(record) == at_uuid
-        )
-        expected = source_records[:index]
+        if at not in source.active_chain():
+            raise HistoryAssertionError(
+                f"fork target {at_uuid!r} outside the active window"
+            )
+        parent = source.by_uuid.get(at.get("parent_uuid"))
+        expected = source_records[: source_records.index(parent) + 1] if parent else []
 
     child_records = list(child.records)
     child_chain = child.active_chain()

@@ -105,6 +105,11 @@ impl ApiClientError {
         self.api_error_is(503, "setup_mode")
     }
 
+    /// The session was found, but the requested branch target was not a message.
+    pub fn is_branch_target_not_found(&self) -> bool {
+        self.api_error_is(404, "branch_target_not_found")
+    }
+
     /// 会话已被归档（404 + 结构化 `error="session_archived"`）。
     ///
     /// 与"真不存在"（404 `not_found`）区分：归档是一条**可行动**的结论
@@ -182,6 +187,18 @@ mod tests {
                 session_id: None,
                 uuid: None,
             }),
+        }
+    }
+
+    #[test]
+    fn branch_target_misses_require_the_status_and_structured_code() {
+        let code = "branch_target_not_found";
+        let target = api_err_with_body(404, code);
+        assert!(target.is_not_found() && target.is_branch_target_not_found());
+        assert!(!api_err_with_body(400, code).is_branch_target_not_found());
+        assert!(!api_err(404).is_branch_target_not_found());
+        for other in ["not_found", "session_archived"] {
+            assert!(!api_err_with_body(404, other).is_branch_target_not_found());
         }
     }
 

@@ -105,8 +105,7 @@ type CompactDecision struct {
 func (chain *Chain) DecideCompaction(limits *CompactLimits, pending *PendingCompact, running bool, next *Message) CompactDecision {
 	var decision CompactDecision
 	if pending != nil {
-		_, applied := chain.Find(pending.NodeID())
-		if !applied && chain.pendingEnd(*pending) >= 0 {
+		if !chain.HasUUID(pending.NodeID()) && chain.pendingEnd(*pending) >= 0 {
 			decision.ApplyPending = limits != nil && chain.contextStats(next).Tokens >= limits.WindowTokens
 			return decision
 		}
