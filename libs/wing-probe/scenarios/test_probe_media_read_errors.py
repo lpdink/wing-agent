@@ -1,9 +1,9 @@
-"""ReadImage 的失败面与能力门禁文案（真网关 + 假 Provider，公开协议取证）。
+"""Read 的失败面与能力门禁文案（真网关 + 假 Provider，公开协议取证）。
 
 被守的语义：
 
 - **失败一律 ``ToolError``**（``tool_success=false`` + 面向"下一步怎么做"的文案），
-  不是异常逃逸、不是空结果：文件不存在 / 权限不足 / 是目录 / 空文件 / 非支持格式 /
+  不是异常逃逸、不是空结果：文件不存在 / 权限不足 / 是目录 / 非支持格式 /
   头部截断 / CgBI 变体 / 入库失败；
 - **归因必须准确**：CgBI 变体不能说成"损坏"，非图片不能说成"尺寸不可解析"——
   三种失败对应三种不同的下一步动作（换路径 / 换文件 / 转换格式）；
@@ -36,9 +36,9 @@ from wing_probe import Probe, ToolCall, Turn
 
 # ── 模型与配置 ────────────────────────────────────────────────────
 
-VISION_MODEL = "probe/read-image-errors-vision"
-TEXT_MODEL = "probe/read-image-errors-text"
-SIBLING_MODEL = "probe/read-image-errors-sibling"
+VISION_MODEL = "probe/read-media-errors-vision"
+TEXT_MODEL = "probe/read-media-errors-text"
+SIBLING_MODEL = "probe/read-media-errors-sibling"
 
 VISION_SPEC: dict[str, Any] = {
     "name": VISION_MODEL,
@@ -57,17 +57,17 @@ SIBLING_SPEC: dict[str, Any] = {
     "capabilities": {"vision": True},
 }
 
-#: 中性 provider 占位（`read_image._UNKNOWN_PROVIDER`）——带尖括号，不是合法 provider 名。
+#: 中性 provider 占位——带尖括号，不是合法 provider 名。
 UNKNOWN_PROVIDER = "<your-provider>"
 
 
 ########## 取证助手
 
 
-def read_image_results(session: Any) -> dict[str, Any]:
-    """一次 turn 里每个 ReadImage 调用的结果，按工具入参 ``path`` 索引。"""
-    events = session.watch.events("tool_call_result", where={"tool_name": "ReadImage"})
-    calls = session.watch.events("tool_call", where={"tool_name": "ReadImage"})
+def read_results(session: Any) -> dict[str, Any]:
+    """一次 turn 里每个 Read 调用的结果，按工具入参 ``path`` 索引。"""
+    events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
+    calls = session.watch.events("tool_call", where={"tool_name": "Read"})
     by_call_id = {
         event.data["tool_call_id"]: str(event.data["tool_args"]["path"])
         for event in calls
@@ -90,43 +90,47 @@ def expected_path(probe: Probe, name: str) -> str:
     return str(Path(probe.workspace) / name)
 
 
-########## 场景 1：文件系统层面的四种失败
+########## 场景 1：文件系统层面的错误与空文件
 
 
 @pytest.mark.probe_env(models=[VISION_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_missing_directory_and_empty_targets_are_reported(probe: Probe) -> None:
-    """不存在 / 是目录 / 空文件：三条原因串各自可辨，且零媒体写入。
-
-    覆盖点：``os.stat`` 失败（``reason_of`` 的 ``No such file``）、stat 成功后
-    的目录判定、零字节判定——三者都在**读字节之前**，所以媒体目录不出现。
-    """
+    """缺失、目录与命名管道各自报错，空文件按文本处理。"""
     (probe.workspace / "a-directory").mkdir()
     write_workspace_file(probe, "empty.png", b"")
 
+    os.mkfifo(probe.workspace / "pipe.png")
     cases = [
         ("missing.png", "No such file"),
         ("a-directory", "Is a directory"),
-        ("empty.png", "empty file (0 bytes)"),
+        ("pipe.png", "Not a regular file"),
     ]
     probe.register(
         VISION_MODEL,
         Turn.of(
-            tool_calls=[ToolCall("ReadImage", {"path": name}) for name, _ in cases]
+            tool_calls=[ToolCall("Read", {"path": name}) for name, _ in cases]
+            + [ToolCall("Read", {"path": "empty.png"})]
         ),
-        Turn.of(text="all failed"),
+        Turn.of(text="done"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
-    result = await session.chat("try three bad targets")
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
+    result = await session.chat("read the targets")
     assert result.data["subtype"] == "success", result.data
 
-    results = read_image_results(session)
+    results = read_results(session)
+    empty = results.pop("empty.png").data
+    assert empty["tool_success"] is True and empty["tool_media"] == []
+    assert (
+        empty["tool_result"]
+        == f"[file: {expected_path(probe, 'empty.png')} | empty | utf-8]"
+    )
     assert len(results) == len(cases), results
     for name, reason in cases:
         event = results[name]
         message = failure_message(event)
-        assert message == f"ReadImage: {expected_path(probe, name)}: {reason}", message
+        assert message == f"read_file: {expected_path(probe, name)}: {reason}", message
 
     assert not media_dir(probe, session.session_id).exists(), (
         "读失败路径在会话媒体目录里留下了痕迹"
@@ -149,16 +153,18 @@ async def test_unreadable_file_reports_permission_denied(probe: Probe) -> None:
     path.chmod(0o000)
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "locked.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "locked.png"})]),
         Turn.of(text="denied"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     try:
         result = await session.chat("read the locked file")
         assert result.data["subtype"] == "success", result.data
-        message = failure_message(read_image_results(session)["locked.png"])
-        assert message == (
-            f"ReadImage: {expected_path(probe, 'locked.png')}: Permission denied"
+        message = failure_message(read_results(session)["locked.png"])
+        pathstr = expected_path(probe, "locked.png")
+        assert (
+            message
+            == f"read_file: {pathstr}: [Errno 13] Permission denied: {pathstr!r}"
         ), message
         assert not media_dir(probe, session.session_id).exists()
     finally:
@@ -178,7 +184,7 @@ async def test_content_failures_are_attributed_separately(probe: Probe) -> None:
     （CgBI 变体 vs 头部损坏）——
     CgBI 是合法可显示的 Apple 变体，报"损坏"会误导模型去换文件。
     """
-    write_workspace_file(probe, "notes.png", b"just some text, not an image")
+    write_workspace_file(probe, "notes.bin", b"\x00not an image")
     write_workspace_file(probe, "truncated.png", png_short_header())
     write_workspace_file(probe, "apple.png", cgbi_png())
 
@@ -186,22 +192,22 @@ async def test_content_failures_are_attributed_separately(probe: Probe) -> None:
         VISION_MODEL,
         Turn.of(
             tool_calls=[
-                ToolCall("ReadImage", {"path": name})
-                for name in ("notes.png", "truncated.png", "apple.png")
+                ToolCall("Read", {"path": name})
+                for name in ("notes.bin", "truncated.png", "apple.png")
             ]
         ),
         Turn.of(text="three attributions"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("read three broken images")
     assert result.data["subtype"] == "success", result.data
 
-    results = read_image_results(session)
-    unsupported = failure_message(results["notes.png"])
-    assert "not a supported image (gif/jpeg/png/webp expected; detected from file " in (
+    results = read_results(session)
+    unsupported = failure_message(results["notes.bin"])
+    assert (
         unsupported
-    ), unsupported
-    assert "sips -s format png" in unsupported, unsupported
+        == f"read_file: {expected_path(probe, 'notes.bin')}: Binary file (application/octet-stream)"
+    )
 
     truncated = failure_message(results["truncated.png"])
     assert "image header is truncated or corrupt" in truncated, truncated
@@ -211,6 +217,7 @@ async def test_content_failures_are_attributed_separately(probe: Probe) -> None:
     assert "Apple CgBI PNG variant" in cgbi, cgbi
     assert "the CgBI chunk precedes IHDR" in cgbi, cgbi
     assert "corrupt" not in cgbi, cgbi
+    assert "sips -s format png" in cgbi, cgbi
     # 三句文案互不相同（归因分流真的生效，而不是同一句模板）。
     assert len({unsupported, truncated, cgbi}) == 3
 
@@ -238,18 +245,18 @@ async def test_persist_failure_fails_the_tool_and_recovers(probe: Probe) -> None
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "first.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "first.png"})]),
         Turn.of(text="first ok"),
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "second.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "second.png"})]),
         Turn.of(text="second failed"),
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "second.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "second.png"})]),
         Turn.of(text="second ok"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("read the first image")
-    first_ref = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )[0].data["tool_media"][0]
+    first_ref = session.watch.events("tool_call_result", where={"tool_name": "Read"})[
+        0
+    ].data["tool_media"][0]
     assert object_names(probe, session.session_id) == [first_ref["id"]], (
         "第一张图应当入库"
     )
@@ -261,7 +268,7 @@ async def test_persist_failure_fails_the_tool_and_recovers(probe: Probe) -> None
     media.write_bytes(b"not a directory")
     try:
         await session.chat("read the second image")
-        message = failure_message(read_image_results(session)["second.png"])
+        message = failure_message(read_results(session)["second.png"])
         assert "failed to persist image bytes" in message, message
         assert "Not a directory" in message, message
     finally:
@@ -270,9 +277,7 @@ async def test_persist_failure_fails_the_tool_and_recovers(probe: Probe) -> None
 
     # 存储恢复后同一份字节照常入库（会话没被弄坏）。
     await session.chat("read it again")
-    last = session.watch.events("tool_call_result", where={"tool_name": "ReadImage"})[
-        -1
-    ]
+    last = session.watch.events("tool_call_result", where={"tool_name": "Read"})[-1]
     assert last.data["tool_success"] is True, last.data
     second_ref = last.data["tool_media"][0]
     assert second_ref["bytes"] == len(second), second_ref
@@ -300,16 +305,16 @@ async def test_no_vision_message_suggests_a_sibling_vision_model(
     write_workspace_file(probe, "pic.png", png(2, 2, tint=0x71))
     probe.register(
         TEXT_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "pic.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "pic.png"})]),
         Turn.of(text="text only"),
     )
-    session = await probe.session(model=TEXT_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=TEXT_MODEL, tools=["Read"])
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
-    message = failure_message(read_image_results(session)["pic.png"])
+    message = failure_message(read_results(session)["pic.png"])
     assert f"model '{TEXT_MODEL}' does not declare vision capability" in message
-    assert "No file was read." in message, message
+    assert "No image was stored." in message, message
     assert "capabilities: {vision: true}" in message, message
     assert (
         f"Alternatively, switch to a model that declares vision (e.g. "
@@ -336,14 +341,14 @@ async def test_no_vision_message_refuses_to_guess_a_provider(probe: Probe) -> No
     write_workspace_file(probe, "pic.png", png(2, 2, tint=0x72))
     probe.register(
         TEXT_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "pic.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "pic.png"})]),
         Turn.of(text="text only"),
     )
-    session = await probe.session(model="errors-p1", tools=["ReadImage"])
+    session = await probe.session(model="errors-p1", tools=["Read"])
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
-    message = failure_message(read_image_results(session)["pic.png"])
+    message = failure_message(read_results(session)["pic.png"])
     assert f"    - name: {UNKNOWN_PROVIDER}" in message, message
     assert (
         f"Note: '{TEXT_MODEL}' is declared by several providers — "
@@ -368,14 +373,14 @@ async def test_no_vision_message_without_a_sibling_only_shows_the_config_edit(
     write_workspace_file(probe, "pic.png", png(2, 2, tint=0x73))
     probe.register(
         TEXT_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "pic.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "pic.png"})]),
         Turn.of(text="text only"),
     )
-    session = await probe.session(model=TEXT_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=TEXT_MODEL, tools=["Read"])
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
-    message = failure_message(read_image_results(session)["pic.png"])
+    message = failure_message(read_results(session)["pic.png"])
     assert f"model '{TEXT_MODEL}' does not declare vision capability" in message
     assert "capabilities: {vision: true}" in message, message
     assert "Alternatively, switch to a model that declares vision" not in message, (

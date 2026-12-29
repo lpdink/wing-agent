@@ -51,7 +51,6 @@ async def test_config_retired_tool_names_are_tolerated(probe: Probe) -> None:
         "Glob",
         "Grep",
         "Read",
-        "ReadImage",
         "Write",
         "MemoryQuery",
         "MemoryWrite",

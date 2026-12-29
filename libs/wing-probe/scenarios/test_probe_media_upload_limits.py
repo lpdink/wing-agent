@@ -4,7 +4,7 @@
 
 - **不看声明只看真实字节**：``Content-Length`` 缺席（chunked 收包）时预检无从判断，
   字节闸门必须按真实字节兜底——声明值是优化，不是判据；
-- **长边是另一道闸门**：``images.max_edge`` 超限 400（与 ``ReadImage`` 同一口径），
+- **长边是另一道闸门**：``images.max_edge`` 超限 400（与 ``Read`` 同一口径），
   贴着上限的图照常入库——字节闸门管不到它（两张都是几百字节）；
 - **``name`` 是展示素材但有条数上限**：超限 400（在构造引用之前），恰好等于上限时
   照常入库；上限按**字符**计（CJK 名合法），不是字节；
@@ -168,7 +168,7 @@ async def test_name_length_boundary_is_counted_in_characters(probe: Probe) -> No
     )
 
 
-########## 场景 4：长边边界（`images.max_edge`，与 ReadImage 同一道闸门）
+########## 场景 4：长边边界（`images.max_edge`，与 Read 同一道闸门）
 
 
 @pytest.mark.probe_env(models=[VISION_SPEC], images=EDGE_LIMIT_IMAGES)
@@ -181,7 +181,7 @@ async def test_upload_refuses_long_edge_above_the_configured_bound(
 
     注入值刻意 ≠ 默认 8000：``320x100`` 在默认档下会被放行，被拒就说明**线上生效
     的是配置里的值**。字节闸门在这里无关（两张都只有几百字节）——这是与
-    ``ReadImage`` 同一个上限的 HTTP 入口（两处同口径，见 ``images.max_edge`` 的 notes）。
+    ``Read`` 同一个上限的 HTTP 入口（两处同口径，见 ``images.max_edge`` 的 notes）。
     """
     session = await probe.session(model=VISION_MODEL)
     http = probe.driver_required.http

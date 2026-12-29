@@ -49,7 +49,14 @@ func execute(t *testing.T, snapshot Snapshot, inv Invocation, name, raw string) 
 }
 
 func TestBuiltinDeclarationsAndResultBoundary(t *testing.T) {
-	refs := []string{"Write", "Bash", "AskUserQuestion", "Edit", "Glob", "Grep", "Read", "ReadImage"}
+	refs := []string{"Write", "Bash", "AskUserQuestion", "Edit", "Glob", "Grep", "Read"}
+	registry := NewRegistry()
+	if err := InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.List()) != len(refs) {
+		t.Fatalf("expected only %v, got %d tools", refs, len(registry.List()))
+	}
 	s := builtinsForTest(t, refs...)
 	if !reflect.DeepEqual(s.Refs(), refs) {
 		t.Fatalf("refs %v", s.Refs())
@@ -117,13 +124,9 @@ func TestBuiltinFilesystemDiffsAndModes(t *testing.T) {
 	}
 }
 
-func TestReadImageVisionAndStoredContent(t *testing.T) {
-	s := builtinsForTest(t, "ReadImage")
+func TestReadChecksVisionBeforeStoringImages(t *testing.T) {
+	s := builtinsForTest(t, "Read")
 	inv := Invocation{CWD: t.TempDir(), Model: "plain: model"}
-	denied := execute(t, s, inv, "ReadImage", `{"path":"missing"}`)
-	if denied.Success || !strings.Contains(denied.Content, "No file was read.") || !strings.Contains(denied.Content, `- name: "plain: model"`) {
-		t.Fatalf("vision gate %+v", denied)
-	}
 	var imageBytes bytes.Buffer
 	if err := png.Encode(&imageBytes, image.NewGray(image.Rect(0, 0, 123, 45))); err != nil {
 		t.Fatal(err)
@@ -131,6 +134,10 @@ func TestReadImageVisionAndStoredContent(t *testing.T) {
 	source := imageBytes.Bytes()
 	if err := os.WriteFile(filepath.Join(inv.CWD, "image.bin"), source, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	denied := execute(t, s, inv, "Read", `{"path":"image.bin"}`)
+	if denied.Success || !strings.Contains(denied.Content, "No image was stored.") || !strings.Contains(denied.Content, `- name: "plain: model"`) {
+		t.Fatalf("vision gate %+v", denied)
 	}
 	var data []byte
 	var id string
@@ -153,12 +160,12 @@ func TestReadImageVisionAndStoredContent(t *testing.T) {
 		return nil
 	})
 	inv.ImageMaxEdge = 122
-	oversize := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
+	oversize := execute(t, s, inv, "Read", `{"path":"image.bin"}`)
 	if oversize.Success || id != "" || !strings.Contains(oversize.Content, "123x45 exceeds the 122 px long-edge limit") || !strings.Contains(oversize.Content, "sips -Z 122 ") {
 		t.Fatalf("edge gate = %+v, stored=%q", oversize, id)
 	}
 	inv.ImageMaxEdge = 123
-	attached := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
+	attached := execute(t, s, inv, "Read", `{"path":"image.bin"}`)
 	if !attached.Success || len(attached.Media) != 1 || attached.Media[0].MIME != "image/png" || attached.Media[0].ID != id || len(id) != 64 || !slices.Equal(source, data) || attached.Content != fmt.Sprintf("png 123x45 | %d bytes", len(source)) {
 		t.Fatalf("image result %+v; bytes=%x", attached, data)
 	}

@@ -127,7 +127,7 @@ def png_padded(size: int, *, tint: int = 0xCC) -> bytes:
 
 
 def write_image(probe: Probe, name: str, data: bytes) -> Path:
-    """把图片字节写进 probe workspace（ReadImage 的相对路径基准）。"""
+    """把图片字节写进 probe workspace（Read 的相对路径基准）。"""
     path = probe.workspace / name
     path.write_bytes(data)
     return path
@@ -457,19 +457,17 @@ async def test_memory_backend_no_vision_placeholder_has_no_path(probe: Probe) ->
     write_image(probe, "mem.png", data)
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "mem.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "mem.png"})]),
         Turn.of(text="seen with vision"),
     )
     probe.register(TEXT_MODEL, Turn.of(text="text only"))
-    session = await probe.session(
-        model=VISION_MODEL, tools=["ReadImage"], backend="memory"
-    )
+    session = await probe.session(model=VISION_MODEL, tools=["Read"], backend="memory")
 
     result = await session.chat("look at mem.png")
     assert result.data["subtype"] == "success", result.data
-    call_event = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )[0]
+    call_event = session.watch.events("tool_call_result", where={"tool_name": "Read"})[
+        0
+    ]
     ref = call_event.data["tool_media"][0]
     assert ref["id"] == media_id(data), ref
 
@@ -507,10 +505,10 @@ async def test_budget_eviction_includes_user_images(probe: Probe) -> None:
     write_image(probe, "tool.png", tool_data)
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "tool.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "tool.png"})]),
         Turn.of(text="ok"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     ref = seed_media(probe, session.session_id, data, name="pasted.png")
 
     await session.send("look", media=[ref])

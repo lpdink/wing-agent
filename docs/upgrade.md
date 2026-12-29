@@ -118,6 +118,14 @@ instead of relying on reload.
 
 ## Permissions and extensions
 
+- The built-in `Read` now covers text and images. Remove the former image-only
+  entry from `agents[].tools`, `--tools` and API overrides. Keep `Read` once
+  if the agent may read both. If the agent had image-only access, adding `Read`
+  would grant text access too. For that case, leave it out and attach selected
+  images as user input. Wing does not rewrite your YAML or past tool calls.
+- Template lists skip unknown names. Explicit overrides reject them. Use
+  `wing tools` to check available names and `wing info SESSION_ID` to check a
+  session. `wing update SESSION_ID --tools Read,Glob` replaces the entire list.
 - The top-level `yolo` defaults to `false`. An agent's `yolo` can override it
   (`null` inherits). Without YOLO, each nonempty built-in Bash call, even
   whitespace or a repeated command, requires approval. Rejection, cancellation

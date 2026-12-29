@@ -1,11 +1,8 @@
-"""媒体契约的跨通道边界：Read 的图片指引、字节读失败降级、读端点、单图上限热更。
+"""媒体契约的跨通道边界：Read 的内容识别、字节读失败降级、读端点、单图上限热更。
 
 被守的语义：
 
-- **Read 撞上图片时把模型指向 ReadImage**：非文本文件仍是 ``Binary file (...)`` 错误，
-  只有在"确实是受支持格式"时追加 ``— use ReadImage to view images``。判定看**内容
-  magic bytes**；内容判不出但扩展名落在支持集合里时也给指引（让模型去 ReadImage 拿
-  明确的格式判定），其它二进制保持原文案；
+- **Read 按内容分流**：图片作为附件、文本照常分页，其余二进制拒绝；
 - **读取失败绝不打断请求**：媒体对象在盘上但读不出来（权限 / 损坏）时，请求降级为
   UNAVAILABLE 占位文本，轮次照常收口、对象不被删除（"任何对上下文的操作都不删字节"）；
 - **读端点信任字节而不信任 id**：对象字节嗅不出格式时回落 ``application/octet-stream``
@@ -47,7 +44,6 @@ VISION_SPEC: dict[str, Any] = {
 
 # ── 协议常量（冻结字符串） ──
 
-READ_IMAGE_HINT = " — use ReadImage to view images"
 TOO_LARGE_PLACEHOLDER = "(image omitted: exceeds this provider's per-image size limit)"
 UNAVAILABLE_PLACEHOLDER = (
     "(image unavailable: stored image bytes could not be read; "
@@ -57,21 +53,6 @@ NON_IMAGE_CAP = 100
 
 
 ########## 取证助手
-
-
-def tool_results(session: Any, tool_name: str) -> dict[str, str]:
-    """一次轮次里某工具调用的结果文本，按 ``path`` 入参索引。"""
-    calls = {
-        event.data["tool_call_id"]: str(event.data["tool_args"]["path"])
-        for event in session.watch.events("tool_call", where={"tool_name": tool_name})
-    }
-    return {
-        calls[event.data["tool_call_id"]]: str(event.data["tool_result"])
-        for event in session.watch.events(
-            "tool_call_result", where={"tool_name": tool_name}
-        )
-        if event.data["tool_call_id"] in calls
-    }
 
 
 def openai_image_parts(body: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -94,49 +75,79 @@ def openai_texts(body: Mapping[str, Any]) -> list[str]:
     ]
 
 
-########## 场景 1：Read 撞上图片 → 指向 ReadImage
-
-
 @pytest.mark.probe_env(models=[VISION_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_read_tool_points_the_model_at_read_image(probe: Probe) -> None:
-    """四份二进制：内容命中 / 扩展名命中都带指引，两者都不命中的不带。
-
-    覆盖点：``Read`` 的二进制分支与指引的两个来源——内容 magic bytes **或** 扩展名
-    落在支持集合里。``photo.bin``（真 PNG、扩展名不参与）是**内容臂的唯一观测点**：
-    去掉内容判定它就没有指引了，另两份 ``.png`` 仍会靠扩展名拿到指引、不会变红。
-    """
-    write_workspace_file(probe, "real.png", png(2, 2, tint=0x11))
-    write_workspace_file(probe, "photo.bin", png(2, 2, tint=0x12))
-    # 含 NUL 字节（走二进制分支）但 magic bytes 不是任何受支持格式 → 只能靠扩展名。
-    write_workspace_file(probe, "mystery.png", b"\x00\x01\x02not really an image")
-    write_workspace_file(probe, "blob.bin", b"\x00\x01\x02not really an image")
-
-    names = ("real.png", "photo.bin", "mystery.png", "blob.bin")
+async def test_read_routes_concurrent_calls_by_content(probe: Probe) -> None:
+    """同一批调用里按内容分流，只有图片写入媒体库并进入请求。"""
+    images = {
+        "real.png": png(2, 2, tint=0x11),
+        "photo.bin": png(2, 2, tint=0x12),
+        # 合法的 GIF 尺寸头可不含 NUL，不能进入文本分支。
+        "no-extension": b"GIF89a\x01\x01\x02\x01",
+    }
+    for name, data in images.items():
+        write_workspace_file(probe, name, data)
+    write_workspace_file(probe, "note.png", b"first\nsecond\n")
+    binary = {"mystery.png": "image/png", "blob.bin": "application/octet-stream"}
+    for name in binary:
+        write_workspace_file(probe, name, b"\x00\x01\x02not really an image")
+    names = [*images, "note.png", *binary]
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("Read", {"path": name}) for name in names]),
-        Turn.of(text="all binary"),
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    "Read",
+                    {"path": name, "offset": -1, "limit": 1, "line_numbers": True},
+                    id=f"call-{i}",
+                )
+                for i, name in enumerate(names)
+            ]
+        ),
+        Turn.of(text="done"),
     )
     session = await probe.session(model=VISION_MODEL, tools=["Read"])
-    result = await session.chat("try reading four binaries")
+    result = await session.chat("read the files")
     assert result.data["subtype"] == "success", result.data
-
-    results = tool_results(session, "Read")
-    assert len(results) == len(names), results
-    for name in ("real.png", "photo.bin", "mystery.png"):
-        message = results[name]
-        assert "Binary file (" in message, message
-        assert message.endswith(READ_IMAGE_HINT), message
-    # 文案里的 mime 仍是**扩展名**猜的那个（`.png` → image/png，`.bin` → 非图片）；
-    # 指引则来自内容嗅探——两者在同一条消息里各自成立，正是这条分支的形状。
-    assert "image/png" in results["real.png"], results["real.png"]
-    assert "image/png" not in results["photo.bin"], results["photo.bin"]
-
-    plain = results["blob.bin"]
-    assert "Binary file (" in plain, plain
-    assert READ_IMAGE_HINT not in plain, plain
+    entries = (await probe.driver_required.http.list_tools())["tools"]
+    readers = [
+        entry
+        for entry in entries
+        if entry["namespace"] == "default" and entry["name"].startswith("Read")
+    ]
+    assert [entry["llm_name"] for entry in readers] == ["Read"]
+    assert "PNG" in readers[0]["description"] and "offset" in readers[0]["description"]
+    assert probe.context(VISION_MODEL, 0).tool_names == ["Read"]
+    events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
+    assert len(events) == len(names)
+    by_id = {event.data["tool_call_id"]: event.data for event in events}
+    for i, name in enumerate(names):
+        event = by_id[f"call-{i}"]
+        assert event["tool_success"] is (name not in binary), event
+        message = event["tool_result"]
+        if name in images:
+            (ref,) = event["tool_media"]
+            assert (
+                ref["name"] == name
+                and ref["id"] == hashlib.sha256(images[name]).hexdigest()
+            )
+            assert message.startswith(f"[image: {probe.workspace / name} | "), message
+        else:
+            assert event["tool_media"] == [], event
+            if name in binary:
+                assert (
+                    message
+                    == f"read_file: {probe.workspace / name}: Binary file ({binary[name]})"
+                )
+            else:
+                assert "| lines 2-2/2 | utf-8 |" in message and message.endswith(
+                    "\n2→second"
+                )
+    directory = media_dir(probe, session.session_id)
+    assert {obj.read_bytes() for obj in directory.iterdir()} == set(images.values())
+    assert len(openai_image_parts(probe.context(VISION_MODEL, 1).body)) == len(images)
+    session.history.assert_tool_pairing()
 
 
 ########## 场景 2：媒体对象读不出来 → 占位文本（请求不失败）

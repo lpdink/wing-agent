@@ -1454,7 +1454,7 @@
           "system"
         ],
         "summary": "获取全局工具列表",
-        "description": "列出所有已注册工具（含内置 + 远程），平铺列表。",
+        "description": "列出所有已注册工具（含内置 + 远程），平铺列表。内置 Read 按内容识别文本和图片。文本支持行范围，图片需要视觉模型，引用通过 tool_call_result 的 tool_media 返回。",
         "operationId": "list_tools_api_tools_get",
         "responses": {
           "200": {

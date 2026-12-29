@@ -1,4 +1,4 @@
-"""read-image 链路 probe 场景。
+"""Read 读图链路 probe 场景。
 
 覆盖 16 条：正向读图（默认 followup）/ inline 形态 / 能力门禁 / 换模型降级（红线）/
 高水位量子驱逐（红线）/ 压缩剥离（红线）/ fork 后媒体可用 /
@@ -37,12 +37,12 @@ from wing_probe import Probe, Session, ToolCall, Turn
 
 # ── 模型名 / 配置（剧本按 model 名路由，场景之间零共享） ──────────────
 
-VISION_MODEL = "probe/read-image-vision"
-TEXT_MODEL = "probe/read-image-text"
+VISION_MODEL = "probe/read-media-vision"
+TEXT_MODEL = "probe/read-media-text"
 
 VISION_SPEC: dict[str, Any] = {
     "name": VISION_MODEL,
-    "display_name": "Read Image Vision",
+    "display_name": "Read Media Vision",
     "description": "declares vision capability",
     "capabilities": {"vision": True},
 }
@@ -326,17 +326,15 @@ async def test_positive_read_default_followup(probe: Probe) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "pic.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "pic.png"})]),
         Turn.of(text="I can see it"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("look at pic.png")
     assert result.data["subtype"] == "success", result.data
 
     # ① 事件：tool_call_result 带 tool_media（逐字段 == 文件事实），信封 == 工具文本。
-    call_events = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )
+    call_events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(call_events) == 1, [event.index for event in call_events]
     call_event = call_events[0]
     assert call_event.data["tool_success"] is True, call_event.data
@@ -400,10 +398,10 @@ async def test_inline_delivery_keeps_image_in_tool_message(probe: Probe) -> None
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "inline.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "inline.png"})]),
         Turn.of(text="inline ok"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     context = probe.context(VISION_MODEL, 1)
@@ -436,23 +434,21 @@ async def test_vision_gate_refuses_without_side_effects(probe: Probe) -> None:
 
     probe.register(
         TEXT_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "nope.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "nope.png"})]),
         Turn.of(text="cannot see it"),
     )
-    session = await probe.session(model=TEXT_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=TEXT_MODEL, tools=["Read"])
     result = await session.chat("look at nope.png")
     assert result.data["subtype"] == "success", result.data
 
-    call_events = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )
+    call_events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(call_events) == 1, [event.index for event in call_events]
     call_event = call_events[0]
     assert call_event.data["tool_success"] is False, call_event.data
     message = call_event.data["tool_result"]
     assert "does not declare vision capability" in message, message
     assert TEXT_MODEL in message, message
-    assert "No file was read." in message, message
+    assert "No image was stored." in message, message
     assert call_event.data["tool_media"] == [], call_event.data
 
     # 请求里没有任何 image part（含后续轮次）。
@@ -477,11 +473,11 @@ async def test_model_switch_downgrades_to_placeholder(probe: Probe) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "switch.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "switch.png"})]),
         Turn.of(text="seen with vision"),
     )
     probe.register(TEXT_MODEL, Turn.of(text="text-only reply"))
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     # 切换前基线：图片作为 image part 发射。
@@ -536,11 +532,11 @@ async def test_high_water_quantum_eviction(probe: Probe) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": name}) for name in names]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": name}) for name in names]),
         Turn.of(text="four images"),
         Turn.of(text="again"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("read four")
 
     context = probe.context(VISION_MODEL, 1)
@@ -593,12 +589,12 @@ async def test_compact_request_strips_media(probe: Probe) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "compact.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "compact.png"})]),
         Turn.of(text="seen"),
         Turn.of(text="<summary>Task: keep talking.</summary>"),
         Turn.of(text="post compact"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     # 基线：压缩前，媒体确实在线上（否则"剥离"断言没有意义）。
@@ -643,11 +639,11 @@ async def test_fork_keeps_media_usable(probe: Probe) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "fork.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "fork.png"})]),
         Turn.of(text="seen"),
         Turn.of(text="child reply"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     source = probe.history(session)
@@ -701,17 +697,15 @@ async def test_provider_image_max_bytes_degrades_too_large(probe: Probe) -> None
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "cap.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "cap.png"})]),
         Turn.of(text="noted"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("look")
     assert result.data["subtype"] == "success", result.data
 
     # ① 工具侧不受影响：成功事件、引用照带、字节照常入会话媒体目录。
-    call_events = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )
+    call_events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(call_events) == 1, [event.index for event in call_events]
     call_event = call_events[0]
     assert call_event.data["tool_success"] is True, call_event.data
@@ -749,16 +743,14 @@ async def test_images_max_bytes_refuses_read_without_writing(probe: Probe) -> No
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "too-big.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "too-big.png"})]),
         Turn.of(text="understood"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("look")
     assert result.data["subtype"] == "success", result.data
 
-    call_events = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )
+    call_events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(call_events) == 1, [event.index for event in call_events]
     call_event = call_events[0]
     assert call_event.data["tool_success"] is False, call_event.data
@@ -800,16 +792,14 @@ async def test_images_max_edge_refuses_read_without_writing(probe: Probe) -> Non
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "tall.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "tall.png"})]),
         Turn.of(text="understood"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("look")
     assert result.data["subtype"] == "success", result.data
 
-    call_events = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )
+    call_events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(call_events) == 1, [event.index for event in call_events]
     call_event = call_events[0]
     assert call_event.data["tool_success"] is False, call_event.data
@@ -855,19 +845,17 @@ async def test_images_max_edge_knob_gates_at_the_configured_edge(probe: Probe) -
         VISION_MODEL,
         Turn.of(
             tool_calls=[
-                ToolCall("ReadImage", {"path": "over-knob.png"}, id="over"),
-                ToolCall("ReadImage", {"path": "at-knob.png"}, id="at"),
+                ToolCall("Read", {"path": "over-knob.png"}, id="over"),
+                ToolCall("Read", {"path": "at-knob.png"}, id="at"),
             ]
         ),
         Turn.of(text="understood"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("look")
     assert result.data["subtype"] == "success", result.data
 
-    call_events = session.watch.events(
-        "tool_call_result", where={"tool_name": "ReadImage"}
-    )
+    call_events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(call_events) == 2, [event.index for event in call_events]
     # 并发工具按完成顺序发事件，上下文仍按调用顺序排列。
     by_id = {event.data["tool_call_id"]: event.data for event in call_events}
@@ -933,11 +921,11 @@ async def test_missing_media_object_degrades_to_unavailable(probe: Probe) -> Non
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "gone.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "gone.png"})]),
         Turn.of(text="seen"),
         Turn.of(text="still fine"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     # 基线：图片以 image part 发射（否则"降级"断言没有意义）。
@@ -983,16 +971,16 @@ async def test_default_max_bytes_refuses_read_without_writing(probe: Probe) -> N
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "over-default.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "over-default.png"})]),
         Turn.of(text="understood"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.send("look")
 
     # ① 事件：读时拒绝（tool_success=false、无引用），文案点名实际大小 / 默认上限 / 配置键——两个大小字符串必须可
     #    区分（5.0 MB vs 4.5 MB）。先于轮次结束断言：「默认值被放宽」这类变异会直接在这里变红。
     call_event = await session.watch.expect(
-        "tool_call_result", where={"tool_name": "ReadImage"}, within=30
+        "tool_call_result", where={"tool_name": "Read"}, within=30
     )
     assert call_event.data["tool_success"] is False, call_event.data
     message = call_event.data["tool_result"]
@@ -1029,10 +1017,10 @@ async def _read_all_and_assert_kept(probe: Probe, names: list[str]) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": name}) for name in names]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": name}) for name in names]),
         Turn.of(text="read them all"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("read all")
     assert result.data["subtype"] == "success", result.data
 
@@ -1098,10 +1086,10 @@ async def test_byte_eviction_still_applies_when_count_disabled(probe: Probe) -> 
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": name}) for name in names]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": name}) for name in names]),
         Turn.of(text="byte budget noted"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("read four")
 
     context = probe.context(VISION_MODEL, 1)

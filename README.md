@@ -106,7 +106,7 @@ agents:
   - name: default
     model: main
     default: true
-    tools: [Bash, Read, ReadImage, Write, Edit, Glob, Grep, AskUserQuestion]
+    tools: [Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion]
 ```
 
 ## Configuration
@@ -210,13 +210,27 @@ Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
 | Tool | Description |
 |------|-------------|
 | `Bash` | Run shell commands under the session’s approval policy |
-| `Read` | Read file contents with line range |
+| `Read` | Read lines of text or attach a local image to a vision model |
 | `Write` | Create or overwrite files |
 | `Edit` | Surgical string replacement in files |
 | `Glob` | Find files by pattern |
 | `Grep` | Search file contents with regex |
-| `ReadImage` | Feed an image (screenshot, diagram, chart) to a vision model |
 | `AskUserQuestion` | Ask the user a question |
+
+`Read` detects PNG, JPEG, GIF and WebP by their headers, even without a file
+extension. Relative paths start in the session workspace. For example, these
+calls read the last 20 lines of a log and attach a screenshot.
+
+```python
+Read(path="build.log", offset=-20, limit=20, line_numbers=True)
+Read(path="artifacts/screenshot.png")
+```
+
+Line options apply only to text. Images require `capabilities: {vision: true}`
+on the model. The gateway checks `images.max_bytes` (default 4.5 MiB) and
+`images.max_edge` (default 8000 pixels) before storing an image in the session.
+The result includes a short summary and a media reference. See the
+[upgrade guide](docs/upgrade.md#permissions-and-extensions) for existing tool lists.
 
 Memory tools are opt-in in an agent's `tools` list. `MemoryQuery` lists summaries,
 searches with `text`, or opens a detail with `id` alone. `MemoryWrite` creates,
@@ -238,7 +252,7 @@ A terminal UI that renders what the model actually produces, not a log of it: st
 markdown with syntax highlighting, LaTeX (`$…$`, `$$…$$`, AMS environments) composed into
 the character grid, and local images drawn inline where the terminal speaks a graphics
 protocol (kitty / iTerm2) or clickable where it doesn't. The same goes the other way:
-`ReadImage` hands a screenshot or chart to a vision model without ever putting image bytes
+`Read` hands a screenshot or chart to a vision model without ever putting image bytes
 in the transcript.
 
 An `Edit` shows a syntax-highlighted diff against the real file. A `Bash` call

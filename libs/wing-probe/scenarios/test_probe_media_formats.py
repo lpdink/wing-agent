@@ -2,7 +2,7 @@
 
 被守的语义（两个公开入口共用同一份纯函数面）：
 
-- **格式由内容判定，不看扩展名**：``POST /api/session/media`` 与 ``ReadImage``
+- **格式由内容判定，不看扩展名**：``POST /api/session/media`` 与 ``Read``
   对同一份字节给出同一个 mime；把 JPEG 存成 ``.png`` 读出来仍然是 ``jpeg``；
 - **尺寸只读头部**：PNG IHDR / GIF 逻辑屏 / JPEG SOFn 段扫描 / WebP 的
   VP8X·VP8L·VP8 三种 chunk——四个格式各自的真实宽高；
@@ -161,13 +161,13 @@ async def test_unrecognized_bytes_are_rejected_as_unsupported(probe: Probe) -> N
         await assert_rejected(probe, session.session_id, data, UNSUPPORTED_DETAIL)
 
 
-########## 场景 4：ReadImage 按内容判格式（扩展名不参与）
+########## 场景 4：Read 按内容判格式（扩展名不参与）
 
 
 @pytest.mark.probe_env(models=[VISION_SPEC])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_read_image_detects_format_by_content_not_extension(probe: Probe) -> None:
+async def test_read_detects_image_format_by_content_not_extension(probe: Probe) -> None:
     """三份"扩展名说谎"的图片：信封与 tool_media 的 mime 跟字节走。
 
     覆盖点：`sniff_image_mime` 三条臂 + `image_dimensions` 三路分派 +
@@ -184,16 +184,14 @@ async def test_read_image_detects_format_by_content_not_extension(probe: Probe) 
 
     probe.register(
         VISION_MODEL,
-        Turn.of(
-            tool_calls=[ToolCall("ReadImage", {"path": name}) for name, *_ in files]
-        ),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": name}) for name, *_ in files]),
         Turn.of(text="three formats"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("read all three")
     assert result.data["subtype"] == "success", result.data
 
-    events = session.watch.events("tool_call_result", where={"tool_name": "ReadImage"})
+    events = session.watch.events("tool_call_result", where={"tool_name": "Read"})
     assert len(events) == len(files), [event.index for event in events]
     by_name = {event.data["tool_media"][0]["name"]: event for event in events}
     for name, data, mime, label, width, height in files:

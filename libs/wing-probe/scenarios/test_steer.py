@@ -621,13 +621,13 @@ async def test_rewind_to_steer_preserves_tool_media(probe: Probe) -> None:
         Turn.of(
             tool_calls=[
                 _ask_call(),
-                ToolCall("ReadImage", {"path": "tool.png"}, id="call_image"),
+                ToolCall("Read", {"path": "tool.png"}, id="call_image"),
             ]
         ),
         Turn.of(text="steered"),
         Turn.of(text="after rewind"),
     )
-    session = await probe.session(model=MODEL, tools=["AskUserQuestion", "ReadImage"])
+    session = await probe.session(model=MODEL, tools=["AskUserQuestion", "Read"])
     await session.send("begin")
     ask = await session.watch.expect("ask")
     steer_id = await session.send("follow up")

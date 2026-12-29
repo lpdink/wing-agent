@@ -43,7 +43,7 @@ VISION_SPEC: dict[str, Any] = {
     "capabilities": {"vision": True},
 }
 
-#: 逐出场景的环境旋钮（与 test_read_image.py 同款：TTL 1s / 扫描 0.5s）。
+#: 逐出场景的环境旋钮（与 test_read_media.py 同款：TTL 1s / 扫描 0.5s）。
 FAST_EVICTION: dict[str, Any] = {
     "eviction": {"idle_ttl_seconds": 1.0, "sweep_interval_seconds": 0.5}
 }
@@ -76,7 +76,7 @@ def png(width: int = 2, height: int = 2, *, tint: int = 0xE0) -> bytes:
 
 
 def write_image(probe: Probe, name: str, data: bytes) -> Path:
-    """把图片字节写进 probe workspace（ReadImage 的相对路径基准）。"""
+    """把图片字节写进 probe workspace（Read 的相对路径基准）。"""
     path = probe.workspace / name
     path.write_bytes(data)
     return path
@@ -174,10 +174,10 @@ async def test_session_dir_copies_to_fresh_home_with_images(
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "pic.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "pic.png"})]),
         Turn.of(text="seen"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     # 前提：对象在会话目录内，root 下没有跨会话的媒体池。
@@ -219,11 +219,11 @@ async def test_fork_copies_media_into_child(probe: Probe) -> None:
 
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "fork.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "fork.png"})]),
         Turn.of(text="seen"),
         Turn.of(text="child reply"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     await session.chat("look")
 
     source_object = media_object_path(probe, session.session_id, ref_id)
