@@ -273,10 +273,12 @@ func (b binding) execution(m *managedSession) Execution {
 	providerURL := ""
 	model := b.model
 	model.Spec.DisplayName = nil
+	model.Spec.Capabilities.Vision = false
 	if cfg, err := m.service.config(); err == nil {
 		if provider, ok := cfg.LookupProvider(model.ProviderName); ok {
-			spec, _ := provider.LookupModel(model.Name)
+			spec, declared := provider.LookupModel(model.Name)
 			model.Spec.DisplayName = spec.VisibleDisplayName()
+			model.Spec.Capabilities.Vision = declared && spec.Capabilities.Vision
 			providerURL = provider.APIURL()
 			effectiveThinking = provider.ConfiguredThinking()
 			if effort == nil {

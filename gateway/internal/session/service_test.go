@@ -28,6 +28,31 @@ func serviceConfig(t testing.TB) *settings.Config {
 	return config
 }
 
+func TestExecutionChecksVisionForBoundProviderAndModel(t *testing.T) {
+	cfg := serviceConfig(t)
+	model, err := cfg.RequireModel("model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.Spec.Capabilities.Vision = true
+	for _, tc := range []struct {
+		provider, name string
+		config         *settings.Config
+	}{
+		{"probe", "model", cfg},
+		{"removed", "model", cfg},
+		{"probe", "removed", cfg},
+		{"probe", "model", nil},
+	} {
+		b := binding{model: model}
+		b.model.ProviderName, b.model.Name = tc.provider, tc.name
+		m := &managedSession{service: NewService(t.Context(), Options{Config: func() *settings.Config { return tc.config }})}
+		if b.execution(m).Model.Spec.Capabilities.Vision {
+			t.Errorf("%s/%s (config available: %t) kept stale vision capability", tc.provider, tc.name, tc.config != nil)
+		}
+	}
+}
+
 func TestServiceColdResumeContinuesConfirmedHistory(t *testing.T) {
 	ctx := testContext(t)
 	root := filepath.Join(t.TempDir(), "sessions")

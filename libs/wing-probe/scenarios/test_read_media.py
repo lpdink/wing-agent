@@ -459,6 +459,79 @@ async def test_vision_gate_refuses_without_side_effects(probe: Probe) -> None:
     assert not session_media_dir(probe, session.session_id).exists()
 
 
+@pytest.mark.parametrize(
+    "initial",
+    [
+        pytest.param(
+            enabled,
+            id=f"{protocol}-from-{enabled}",
+            marks=pytest.mark.probe_env(
+                models=[dict(VISION_SPEC, capabilities={"vision": enabled})],
+                provider_extra={"protocol": protocol},
+            ),
+        )
+        for protocol in ("openai", "anthropic")
+        for enabled in (True, False)
+    ],
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_read_follows_live_vision(probe: Probe, initial: bool) -> None:
+    """A hot session uses the current vision setting for new reads and stored images."""
+    files = {f"shot-{i}": png(3, 2, tint=i) for i in range(3)}
+    script = []
+    for name, data in files.items():
+        write_image(probe, name, data)
+        script.append(Turn.of(tool_calls=[ToolCall("Read", {"path": name}, id=name)]))
+        script.append(Turn.of(text="done"))
+    probe.register(VISION_MODEL, *script)
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
+    http = probe.driver_required.http
+    directory = session_media_dir(probe, session.session_id)
+    stored = []
+    for i, (name, data) in enumerate(files.items()):
+        enabled = initial if i != 1 else not initial
+        if i:
+            current = await http.request("GET", "/api/settings/get")
+            document = current["values"]
+            models = document["providers"][0]["models"]
+            model = next(m for m in models if m["name"] == VISION_MODEL)
+            model["capabilities"]["vision"] = enabled
+            saved = await http.request(
+                "POST",
+                "/api/settings/set",
+                body={"base": current["fingerprint"], "document": document},
+            )
+            assert (
+                saved["ok"] and saved["reload"]["ok"] and not saved["restart_required"]
+            ), saved
+
+        assert (await session.chat(name)).data["result"] == "done"
+        (event,) = session.watch.events(
+            "tool_call_result", where={"tool_call_id": name}
+        )
+        assert event.data["tool_success"] is enabled, event.data
+        refs = [expected_ref(name, data, 3, 2)] if enabled else []
+        assert event.data["tool_media"] == refs
+        if not enabled:
+            assert "vision" in event.data["tool_result"]
+        record = [m for m in session.history.messages() if m["role"] == "tool"][-1]
+        assert record["tool_call_id"] == name and record.get("media", []) == refs
+        previous = stored.copy()
+        if enabled:
+            stored.append(data)
+        for step, visible in enumerate((previous, stored)):
+            body = json.dumps(
+                probe.request(VISION_MODEL, i * 2 + step).body["messages"]
+            )
+            assert body.count(PLACEHOLDER_NO_VISION) == (0 if enabled else len(visible))
+            for payload in files.values():
+                encoded = base64.b64encode(payload).decode()
+                assert body.count(encoded) == int(enabled and payload in visible)
+        objects = {p.name: p.read_bytes() for p in directory.glob("*")}
+        assert objects == {media_id(payload): payload for payload in stored}
+
+
 # ── 场景 4：换模型降级（红线） ─────────────────────────────────────
 
 
