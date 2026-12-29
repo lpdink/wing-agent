@@ -152,8 +152,19 @@ async def test_acp_mcp_result_replay_and_clear(probe: Probe, failed: bool) -> No
             execute,
             result={
                 "content": [
-                    {"type": "text", "text": "one"},
-                    {"type": "image", "mimeType": "image/png", "data": image},
+                    {
+                        "type": "text",
+                        "text": "one",
+                        "annotations": {"audience": ["user"]},
+                        "_meta": {"note": "metadata-only"},
+                    },
+                    {
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": image,
+                        "annotations": {"priority": 0.75},
+                        "_meta": {"note": "metadata-only"},
+                    },
                     {"type": "text", "text": "two"},
                 ],
                 "isError": failed,
@@ -169,6 +180,8 @@ async def test_acp_mcp_result_replay_and_clear(probe: Probe, failed: bool) -> No
             and alias("t3-code", "queue_item") in specs
         )
         assert image in json.dumps(probe.request(MODEL, 1).body)
+        assert "metadata-only" not in json.dumps(probe.request(MODEL, 1).body)
+        assert "metadata-only" not in str(client.updates)
         status = "failed" if failed else "completed"
 
         def check_card() -> None:

@@ -275,11 +275,17 @@ struct Output {
 enum Block {
     Text {
         text: String,
+        #[serde(rename = "annotations")]
+        _annotations: Option<serde::de::IgnoredAny>,
+        _meta: Option<serde::de::IgnoredAny>,
     },
     Image {
         #[serde(rename = "mimeType")]
         mime: String,
         data: String,
+        #[serde(rename = "annotations")]
+        _annotations: Option<serde::de::IgnoredAny>,
+        _meta: Option<serde::de::IgnoredAny>,
     },
 }
 
@@ -293,8 +299,8 @@ fn result(id: &str, value: Value) -> Result<WsToolCallResult> {
     let mut images = Vec::new();
     for item in output.content {
         match item {
-            Block::Text { text } => texts.push(text),
-            Block::Image { mime, data } => images.push(ToolImage { mime, data }),
+            Block::Text { text, .. } => texts.push(text),
+            Block::Image { mime, data, .. } => images.push(ToolImage { mime, data }),
         }
     }
     let text = texts.join("\n");
@@ -304,4 +310,46 @@ fn result(id: &str, value: Value) -> Result<WsToolCallResult> {
         WsToolCallResult::success(id, text)
     }
     .with_media(images))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_metadata_is_never_forwarded_as_tool_output() {
+        for failed in [false, true] {
+            let value = json!({"isError":failed,"content":[
+                {"type":"text","text":"readable","annotations":{"audience":["user"]},"_meta":{"key":"private"}},
+                {"type":"image","mimeType":"image/png","data":"YQ==","annotations":{"priority":0.5},"_meta":{"note":"private"}}
+            ]});
+            let output = result("rpc", value).unwrap();
+            assert_eq!(output.is_error, failed);
+            assert_eq!(output.result, "readable");
+            assert_eq!(output.media.len(), 1);
+            assert!(!serde_json::to_string(&output).unwrap().contains("private"));
+        }
+    }
+
+    #[test]
+    fn invalid_content_rejects_the_entire_reply() {
+        for block in [
+            json!({"type":"audio","data":"YQ==","mimeType":"audio/wav"}),
+            json!({"type":"image","path":"/private"}),
+            json!({"type":"resource"}),
+        ] {
+            let value = json!({"content":[{"type":"text","text":"partial"},block]});
+            assert!(
+                result("rpc", value)
+                    .unwrap_err()
+                    .contains("Unsupported MCP content")
+            );
+        }
+        let value = json!({"content":[],"structuredContent":{"key":"private"}});
+        assert!(
+            result("rpc", value)
+                .unwrap_err()
+                .contains("structured-only")
+        );
+    }
 }
