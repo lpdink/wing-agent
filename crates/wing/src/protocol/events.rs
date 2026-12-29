@@ -848,6 +848,23 @@ fn default_notice_level() -> String {
 }
 
 impl WingEvent {
+    /// Warnings for headless clients. Retry progress can contain upstream diagnostics.
+    pub(crate) fn non_retry_warning(&self) -> Option<&str> {
+        match self {
+            Self::Notice {
+                level,
+                message,
+                attempt: None,
+                max_attempts: None,
+                retry_in_s: None,
+                ..
+            } if level.eq_ignore_ascii_case("warning") && !message.trim().is_empty() => {
+                Some(message)
+            }
+            _ => None,
+        }
+    }
+
     /// Decode a complete frame before serde's internally tagged enum buffers
     /// free-form numbers. Invalid events must reach the transport's close reason.
     pub(crate) fn decode_wire(text: &str) -> Result<Self, String> {

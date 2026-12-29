@@ -20,6 +20,7 @@ use crate::stdio::stream::StreamState;
 pub(super) fn live_kinds(format: &OutputFormat, partial: bool) -> Vec<&'static str> {
     let mut kinds = vec![
         "turn_started",
+        "notice",
         "error",
         "done",
         "interrupted",
@@ -261,6 +262,10 @@ impl StdioRenderer {
     /// call: the one-shot flow exits on it; the resident flow
     /// (`crate::stdio::ExitPolicy`) exits only once stdin is closed.
     pub fn handle_event(&mut self, event: &WingEvent) -> bool {
+        if let Some(message) = event.non_retry_warning() {
+            eprintln!("wing warning: {message}");
+            return false;
+        }
         // 每轮重置：`turn_started` 是后端给出的轮边界（每轮必发一次）。
         if matches!(event, WingEvent::TurnStarted { .. }) {
             self.begin_turn();
@@ -761,6 +766,7 @@ mod tests {
                 live_kinds(&format, true),
                 [
                     "turn_started",
+                    "notice",
                     "error",
                     "done",
                     "interrupted",

@@ -348,6 +348,10 @@ impl ToolCards {
 
 /// 不需要工具卡片记忆的事件映射。
 fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
+    // ACP permits an agent message when session notices have not been negotiated.
+    if let Some(message) = event.non_retry_warning() {
+        return text_update(&format!("[Wing warning] {message}\n\n"), false);
+    }
     match event {
         WingEvent::UserMessageCommitted { content, .. } => user_chunk(content),
         WingEvent::Text { content, .. } => text_update(content, false),
@@ -363,7 +367,7 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
             ..
         } => usage_update(*total_tokens, *context_window_tokens),
         other => {
-            // 其余事件（delivered / notice / done / llm_call_metrics / compact_done / session_init / unknown …）
+            // 其余事件（delivered / retry notices / done / llm_call_metrics / compact_done / session_init / unknown …）
             // 不产生 ACP 帧。`session_state_changed{model}` **不在这里**映射：它是会话级事实、与在途 prompt
             // 无关，模型变更的中继在 `session` 模块。
             tracing::debug!(event_type = other.event_type(), "acp: event not mapped");
@@ -1232,6 +1236,23 @@ mod tests {
     }
 
     #[test]
+    fn session_warning_is_labelled_and_nonterminal() {
+        let warning = event(json!({
+            "type": "notice", "level": "warning", "message": "Saved tool names conflict.",
+            "created_at": "c", "session_id": "s1", "request_id": "r",
+        }));
+        assert_eq!(turn_end(&warning), None);
+        let SessionUpdate::AgentMessageChunk(chunk) = single(ToolCards::default().apply(&warning))
+        else {
+            panic!("expected a warning message");
+        };
+        assert_eq!(
+            chunk.content,
+            ContentBlock::from("[Wing warning] Saved tool names conflict.\n\n".to_string())
+        );
+    }
+
+    #[test]
     fn ignored_events_produce_no_frames() {
         let mut cards = ToolCards::default();
         let ignored = [
@@ -1239,6 +1260,9 @@ mod tests {
             json!({"type": "done", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "turn_started", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "user_message_accepted", "content": "x", "origin_request_id": "r",
+                   "created_at": "c", "session_id": "s1", "request_id": "r"}),
+            json!({"type": "notice", "message": "private retry detail", "level": "warning",
+                   "attempt": 1, "max_attempts": 3, "retry_in_s": 2,
                    "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "notice", "message": "retrying", "created_at": "c",
                    "session_id": "s1", "request_id": "r"}),
