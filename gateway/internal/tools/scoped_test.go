@@ -91,3 +91,55 @@ func TestScopedCancelWhileSendingSettlesOnce(t *testing.T) {
 		remote.Drop(host, "closed")
 	}
 }
+
+func TestScopedToolsRequireInstalledTemplateAndLiveHost(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	if registry.AllowsScopedTools(Snapshot{}) {
+		t.Fatal("empty registry authorized new tools")
+	}
+	if err := InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	var refs []string
+	for _, entry := range registry.List() {
+		refs = append(refs, entry.Ref)
+	}
+	for _, names := range [][]string{refs, refs[1:]} {
+		bindings, _ := registry.ResolveRefs(names)
+		base, err := Bind(bindings)
+		if err != nil || registry.AllowsScopedTools(base) != (len(names) == len(refs)) {
+			t.Fatalf("template check failed for %v: %v", names, err)
+		}
+	}
+	host, err := remote.Attach("owner", senderFunc(func(context.Context, RemoteRequest) error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := Declaration{Name: "private", Parameters: json.RawMessage(`{"type":"object"}`)}
+	bind := func(spec Declaration) ([]Binding, error) {
+		return remote.ScopedTools(host, "r", []Declaration{spec}, func(string) {})
+	}
+	for _, bad := range []Declaration{{Name: "bad.name"}, {Name: "Read", Parameters: spec.Parameters}, {Name: "ok", Parameters: json.RawMessage(`{"type":"string"}`)}} {
+		if _, err := bind(bad); err == nil {
+			t.Fatalf("invalid scoped tool accepted: %v", bad)
+		}
+	}
+	bindings, err := bind(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := Bind(bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := builtinsForTest(t, "Read")
+	combined, err := base.WithScopedTools(private)
+	if err != nil || !combined.HasScopedTools() || base.HasScopedTools() || len(base.Refs()) != 1 || len(combined.Refs()) != 2 {
+		t.Fatalf("base binding mutated or scope absent: %v", err)
+	}
+	remote.Drop(host, "closed")
+	if _, err := bind(spec); err == nil {
+		t.Fatal("detached socket admitted a new prompt")
+	}
+}

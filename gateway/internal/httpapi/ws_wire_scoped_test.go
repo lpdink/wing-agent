@@ -58,3 +58,25 @@ func wsWireScopedNumbers(t *testing.T) [][]byte {
 	}
 	return samples
 }
+
+func TestScopedFrameErrorsStayOnTheSendingSocket(t *testing.T) {
+	posted := make(chan Message, 4)
+	_, server := testServer(t, Options{Sessions: acceptedMessages{wireSessions{posted: posted}}})
+	for _, suffix := range []string{"", "?client_id=owner"} {
+		ws := dial(t, server.URL+"/ws"+suffix, nil)
+		var hello ConnectResponse
+		readWS(t, ws, &hello)
+		bad := map[string]any{"session_id": wsWireSession, "request_id": wsWireRequest, "content": "hidden", "scoped_tools": []string{}}
+		if suffix != "" {
+			bad["scoped_tools"] = nil
+		}
+		if err := ws.WriteJSON(bad); err != nil {
+			t.Fatal(err)
+		}
+		var rejection ErrorFrame
+		readWS(t, ws, &rejection)
+		if rejection.Status != 400 || rejection.RequestID != wsWireRequest || rejection.SessionID != wsWireSession || len(posted) != 0 {
+			t.Fatalf("unexpected admission or uncorrelated error: %+v", rejection)
+		}
+	}
+}
