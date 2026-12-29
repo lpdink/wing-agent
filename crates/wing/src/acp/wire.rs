@@ -586,4 +586,40 @@ mod tests {
             "{logged}"
         );
     }
+
+    #[test]
+    fn git_diff_quotes_paths_and_keeps_changes_without_an_applicable_patch() {
+        let diff = |path: &str, old: Option<String>, new: &str| {
+            let input = v1::Diff::new(path, new).old_text(old);
+            encode(tool_content(v1::ToolCallContent::Diff(input)).unwrap()).unwrap()
+        };
+        let path = "/work/a b\t\"c\\d";
+        let created = diff(path, None, "hello\n");
+        assert_eq!(created["changes"][0]["operation"], "add");
+        assert_eq!(created["changes"][0]["path"], path);
+        let quoted = r#""/work/a b\011\"c\\d""#;
+        let patch = created["patch"]["text"].as_str().unwrap();
+        assert!(
+            patch.starts_with(&format!(
+                "diff --git {quoted} {quoted}\n--- /dev/null\n+++ {quoted}\n"
+            )),
+            "{patch}"
+        );
+        let modified = diff("/work/note", Some("old\n".into()), "new\n");
+        assert_eq!(modified["changes"][0]["operation"], "modify");
+        assert!(
+            modified["patch"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("-old\n+new\n")
+        );
+        for output in [
+            diff("relative", None, "new"),
+            diff("/bad\0path", None, "new"),
+            diff("/same", Some("old".into()), "old"),
+        ] {
+            assert!(output["patch"].is_null());
+            assert_eq!(output["changes"].as_array().unwrap().len(), 1);
+        }
+    }
 }

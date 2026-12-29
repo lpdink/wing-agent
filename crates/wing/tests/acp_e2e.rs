@@ -2240,15 +2240,17 @@ fn command_confirmation(id: &str, command: &str) -> Value {
     ask
 }
 
+const PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,
+    0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 50, 9, 3, 0, 0, 248, 0,
+    157, 204, 106, 33, 120, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const IMAGE_ID: &str = "4258699ba0181027db1c32e7d9360339ccf87658015a24cd1424a0a5bd1b329c";
+const ENCODED: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tool_images_are_session_scoped_and_replay_with_failures() {
-    const PNG: &[u8] = &[
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
-        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 16, 50, 9, 3, 0, 0,
-        248, 0, 157, 204, 106, 33, 120, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-    ];
-    const IMAGE_ID: &str = "4258699ba0181027db1c32e7d9360339ccf87658015a24cd1424a0a5bd1b329c";
-    const ENCODED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQMgkDAAD4AJ3MaiF4AAAAAElFTkSuQmCC";
     let harness = Harness::start().await;
     let gw = Arc::clone(&harness.gateway);
     let ws = harness.workspace();
@@ -2579,3 +2581,6 @@ async fn unmatched_bash_confirmation_fails_without_an_approval_card() {
         }
     }
 }
+
+#[path = "acp_harness/protocol.rs"]
+mod protocol;
