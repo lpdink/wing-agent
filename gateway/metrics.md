@@ -38,7 +38,9 @@ Linux 的 `statm` 为快速近似读数。当前值与峰值来自不同的系�
 
 ## PromQL 示例
 
-每个表达式按实例计算。窗口应覆盖多次抓取，跨实例汇总时先对各实例的 counter 求 `rate` 或 `increase`。下面的 `increase` 会外推到窗口边界，结果可能是小数。
+每个表达式按实例计算。窗口应覆盖多次抓取，跨实例汇总时先对各实例的 counter 求 `rate` 或 `increase`。`increase` 会外推到窗口边界，结果可能是小数。
+
+网关重启后若复用相同的抓取标签，新进程的计数在首次抓取时可能已追上旧值。Prometheus 看不到计数下降，任何 counter 的 `rate` 或 `increase` 都可能在跨重启的窗口内失真。可用 `wing_process_start_time_seconds` 的变化识别这类窗口。
 
 当前 RSS（MiB）和近五分钟平均分配速率（MiB/s）分别用以下查询。
 
@@ -50,12 +52,18 @@ wing_process_resident_memory_bytes / 1024 / 1024
 rate(wing_go_heap_allocated_bytes_total[5m]) / 1024 / 1024
 ```
 
-近五分钟的 GC 暂停中，持续至少 1.048576 毫秒的比例（0 到 1）。分母过滤掉没有暂停的窗口，`ignoring` 只忽略阈值标签。切换阈值时保留单个精确标签值。
+估算近五分钟内持续至少 1.048576 毫秒的 GC 暂停占比。选择一个精确阈值，除法只忽略 `ge_seconds` 标签。
 
 ```promql
-increase(wing_go_gc_pauses_at_least_total{ge_seconds="0.001048576"}[5m])
-  / ignoring (ge_seconds) (increase(wing_go_gc_pauses_total[5m]) > 0)
+(
+  increase(wing_go_gc_pauses_at_least_total{ge_seconds="0.001048576"}[5m])
+    / ignoring (ge_seconds) (increase(wing_go_gc_pauses_total[5m]) > 0)
+)
+and (changes(wing_process_start_time_seconds[5m]) == 0)
+and (count_over_time(wing_process_start_time_seconds[5m]) == count_over_time(wing_go_gc_pauses_total[5m]))
 ```
+
+窗口内启动时间有变化、没有启动时间样本，或启动时间与暂停总次数两条序列的样本数不一致时，该实例不返回结果。核对样本数可防止仅凭重启后的启动时间样本误判整个窗口。任一计数不足两个样本或暂停总次数未增加时也无结果。有暂停但都未达到阈值时，占比为零。
 
 近五分钟内等待至少 10.48576 毫秒的调度样本数估计值。
 
