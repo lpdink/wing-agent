@@ -691,15 +691,26 @@ impl App {
     fn handle_composer_key(&mut self, key: crossterm::event::KeyEvent) {
         use crossterm::event::{KeyCode, KeyModifiers};
 
-        if self.pending_session_snapshot.is_some()
-            && matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('\r' | '\n'))
             && !key
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
-            && frontend_command(self.input.expand_and_get_text().trim()).is_none()
         {
-            self.show_snapshot_wait();
-            return;
+            if self.pending_session_snapshot.is_some()
+                && frontend_command(self.input.expand_and_get_text().trim()).is_none()
+            {
+                self.show_snapshot_wait();
+                return;
+            }
+            // Reopen after Esc before submit trims the ID. Chips still need the regular submit gates.
+            let text = self.input.text();
+            if text.ends_with(char::is_whitespace)
+                && self.popup.cache.branch_argument(&text).is_some()
+                && text == self.input.expand_and_get_text()
+            {
+                self.update_popup_from_input();
+                return;
+            }
         }
         // The *rendered* chrome, not the terminal width: the draft wraps at the
         // columns the card really has (the float and any squeeze included).
@@ -764,8 +775,13 @@ impl App {
                 return true;
             }
             // Retry the loading placeholder without rewriting the filter or forgetting the selection.
-            if self.popup.drawn_branch.is_some()
-                && matches!(self.popup.active, ActivePopup::Command { .. })
+            if matches!(self.popup.active, ActivePopup::Command { .. })
+                && (self.popup.drawn_branch.is_some()
+                    || self
+                        .popup
+                        .cache
+                        .branch_argument(&self.input.text())
+                        .is_some())
             {
                 self.update_popup();
                 return true;
@@ -783,7 +799,11 @@ impl App {
             crossterm::event::KeyCode::Tab => {
                 if let Some(completion) = self.popup.active.completion_text() {
                     self.input.set_text(&completion);
-                    self.update_popup_from_input();
+                    if self.popup.drawn_branch.is_some() {
+                        self.update_popup();
+                    } else {
+                        self.update_popup_from_input();
+                    }
                 }
                 true
             }
@@ -926,7 +946,18 @@ impl App {
         if self.model_panel.is_some() {
             return;
         }
-        self.input.insert_str(text);
+        // A pasted branch ID can end in spaces. Keep them available for exact matching.
+        let line = text.trim_end_matches(['\r', '\n']);
+        let is_branch =
+            |text: &str| matches!(parse_slash_input(text), Some(("/fork" | "/rewind", _)));
+        if line.ends_with(char::is_whitespace)
+            && !line.contains(['\r', '\n'])
+            && (is_branch(&self.input.text()) || (self.input.is_empty() && is_branch(line)))
+        {
+            self.input.insert_literal(line);
+        } else {
+            self.input.insert_str(text);
+        }
         self.update_popup_from_input();
     }
 

@@ -1248,15 +1248,9 @@ fn reload_system(app: &mut App, _text: &str) -> bool {
     true
 }
 
-// The picker inserts exactly one separator. Trimming the UUID can address a different message.
-fn branch_target(text: &str) -> Option<String> {
-    let (_, uuid) = text.split_once(' ')?;
-    (!uuid.trim().is_empty()).then(|| uuid.to_owned())
-}
-
 /// `/fork <uuid>` — fork the session at a branch target.
 fn fork_session(app: &mut App, text: &str) -> bool {
-    match branch_target(text) {
+    match app.popup.cache.branch_argument(text).map(str::to_owned) {
         Some(uuid) => {
             app.push_intent(AppIntent::ForkSession { target_uuid: uuid });
         }
@@ -1272,7 +1266,7 @@ fn fork_session(app: &mut App, text: &str) -> bool {
 
 /// `/rewind <uuid>` — rewind the session to a branch target.
 fn rewind_session(app: &mut App, text: &str) -> bool {
-    match branch_target(text) {
+    match app.popup.cache.branch_argument(text).map(str::to_owned) {
         Some(uuid) => {
             app.push_intent(AppIntent::RewindSession { target_uuid: uuid });
         }

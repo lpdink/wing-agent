@@ -569,6 +569,28 @@ impl CandidateCache {
         !self.sessions.is_empty()
     }
 
+    /// A picker completion has one separator followed by the exact target ID.
+    /// For typed input, skip extra separators before treating trailing spaces as noise.
+    pub(crate) fn branch_argument<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let (command, raw) = text.trim_start().split_once(' ')?;
+        let PopupAction::FetchBranches = candidate_request_for(command)? else {
+            return None;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let known = |arg: &str| self.branches.iter().any(|(id, _)| id == arg);
+        let after_spaces = raw.trim_start();
+        if raw != after_spaces && known(raw) {
+            return Some(raw);
+        }
+        if after_spaces != trimmed && known(after_spaces) {
+            return Some(after_spaces);
+        }
+        Some(trimmed)
+    }
+
     /// Get candidates for a given command name (non-session commands).
     pub fn get_for_command(&self, cmd_name: &str) -> Option<&[(String, String)]> {
         match cmd_name {

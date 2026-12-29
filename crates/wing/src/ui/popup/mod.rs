@@ -171,6 +171,7 @@ impl ActivePopup {
         if let Some(action) = candidate_request_for(cmd) {
             // Check if candidates are cached.
             if let Some(candidates) = cache.get_for_command(cmd) {
+                let args = cache.branch_argument(text).unwrap_or(args);
                 // must-select 命令精确匹配时保持 popup 打开（Enter = 确认选择）；
                 // 非 must-select 命令精确匹配即隐藏。
                 if !command::is_must_select_command(cmd)
@@ -184,7 +185,13 @@ impl ActivePopup {
                 let count = rows.len();
                 let filter = args.to_string();
                 let mut state = SelectionState::new(count);
-                select_exact_match(&rows, args, &mut state);
+                if matches!(action, PopupAction::FetchBranches) {
+                    if let Some(index) = rows.iter().position(|row| row.name == args) {
+                        state.select(index);
+                    }
+                } else {
+                    select_exact_match(&rows, args, &mut state);
+                }
                 *self = Self::SubCommand {
                     command: cmd.to_string(),
                     filter,

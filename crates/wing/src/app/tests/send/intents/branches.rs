@@ -432,3 +432,157 @@ async fn rewind_posts_the_exact_selected_id_even_when_trimming_would_select_anot
         " message "
     );
 }
+
+async fn branch_recorder() -> FakeGateway {
+    FakeGateway::start_with_replies(HashMap::from([
+        (FORK, (200, r#"{"session_id":"child"}"#)),
+        (REWIND, (200, r#"{"ok":true}"#)),
+        ("/api/session/subscribe", (200, "{}")),
+        ("/api/session/unsubscribe", (200, "{}")),
+    ]))
+    .await
+}
+
+fn assert_branch_request(gateway: &FakeGateway, command: &str, target: &str) {
+    let mut requests = gateway.session_requests.lock().unwrap();
+    let (path, source) = if command == "/fork" {
+        (FORK, "source_session_id")
+    } else {
+        (REWIND, "session_id")
+    };
+    let writes: Vec<_> = requests
+        .drain(..)
+        .filter(|(path, _)| matches!(path.as_str(), FORK | REWIND))
+        .collect();
+    assert_eq!(
+        &writes[..],
+        &[(
+            path.into(),
+            json!({source: "test-session", "target_uuid":target})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn manual_branch_commands_allow_extra_separators_and_reject_empty_arguments() {
+    let gateway = branch_recorder().await;
+    for command in ["/fork", "/rewind"] {
+        let mut runner = Runner::connect(&gateway, test_app()).await;
+        for empty in ["", " ", "   \t "] {
+            runner.command(&format!("{command}{empty}")).await;
+            assert!(runner.app.toast.as_ref().unwrap().message.contains("Usage"));
+        }
+        assert!(gateway.session_requests.lock().unwrap().is_empty());
+        runner.command(&format!("{command}   beta \t")).await;
+        assert_branch_request(&gateway, command, "beta");
+    }
+}
+
+#[tokio::test]
+async fn branch_tab_and_enter_keep_the_exact_displayed_target() {
+    let gateway = branch_recorder().await;
+    for command in ["/fork", "/rewind"] {
+        for (other, chosen) in [
+            ("current", " current"),
+            ("current", "current "),
+            ("beta ", " beta "),
+            ("Current", "current"),
+        ] {
+            let mut runner = Runner::connect(&gateway, test_app()).await;
+            runner.app.handle_event(user_input_event(
+                "branch_targets",
+                json!({"targets":[
+                    {"uuid":other,"content":"other"}, {"uuid":chosen,"content":"chosen"}
+                ]}),
+            ));
+            runner.app.handle_paste(command);
+            runner.app.handle_key(key(KeyCode::Down));
+            assert!(runner.redraw().await.contains("chosen"));
+            assert_eq!(runner.app.popup.active.selected_name(), Some(chosen));
+            runner.app.handle_key(key(KeyCode::Tab));
+            assert_eq!(runner.app.input.text(), format!("{command} {chosen}"));
+            assert_eq!(runner.app.popup.active.selected_name(), Some(chosen));
+            runner.redraw().await;
+            runner.app.handle_key(key(KeyCode::Enter));
+            runner.flush().await;
+            assert_branch_request(&gateway, command, chosen);
+        }
+    }
+}
+
+#[tokio::test]
+async fn branch_paste_prefers_an_exact_id_then_ignores_separator_noise() {
+    let gateway = branch_recorder().await;
+    for command in ["/fork", "/rewind"] {
+        for (argument, target) in [
+            (" beta ", " beta "),
+            ("   beta  \r\n", "beta"),
+            ("   beta \r\n", "beta "),
+            (" beta", "beta"),
+            ("beta ", "beta "),
+            ("current", "current"),
+        ] {
+            let mut runner = Runner::connect(&gateway, test_app()).await;
+            runner.app.handle_event(user_input_event(
+                "branch_targets",
+                json!({"targets":[
+                    {"uuid":"beta","content":"plain"}, {"uuid":"beta ","content":"trailing"},
+                    {"uuid":" beta ","content":"both"}, {"uuid":"Current","content":"uppercase"},
+                    {"uuid":"current","content":"sentinel"}
+                ]}),
+            ));
+            runner.app.handle_paste(&format!("{command} {argument}"));
+            runner.redraw().await;
+            assert_eq!(runner.app.popup.active.selected_name(), Some(target));
+            runner.app.handle_key(key(KeyCode::Enter));
+            runner.flush().await;
+            assert_branch_request(&gateway, command, target);
+        }
+    }
+}
+
+#[tokio::test]
+async fn branch_paste_survives_loading_and_unseen_targets_still_require_a_frame() {
+    let gateway = FakeGateway::start_with_replies(HashMap::from([
+        (BRANCHES, (200, FRESH)),
+        (REWIND, (200, r#"{"ok":true}"#)),
+    ]))
+    .await;
+    let mut runner = Runner::connect(&gateway, test_app()).await;
+    runner.app.handle_paste("/rewind   current");
+    runner.flush().await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert_eq!(runner.app.input.text(), "/rewind   current");
+    runner.receive().await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    assert!(!runner.app.input.is_empty());
+    runner.redraw().await;
+    runner.app.handle_key(key(KeyCode::Enter));
+    runner.flush().await;
+    assert_branch_request(&gateway, "/rewind", "current");
+}
+
+#[tokio::test]
+async fn typed_branch_arguments_survive_closing_and_reopening_the_picker() {
+    let gateway = branch_recorder().await;
+    for command in ["/fork", "/rewind"] {
+        for (suffix, target) in [("   beta  ", "beta"), (" current ", "current ")] {
+            let mut runner = Runner::connect(&gateway, test_app()).await;
+            runner.app.handle_event(user_input_event("branch_targets", json!({"targets":[
+                {"uuid":"current","content":"sentinel"}, {"uuid":"current ","content":"separate"},
+                {"uuid":"beta","content":"plain"}
+            ]})));
+            for ch in format!("{command}{suffix}").chars() {
+                runner.app.handle_key(key(KeyCode::Char(ch)));
+            }
+            assert_eq!(runner.app.popup.active.selected_name(), Some(target));
+            runner.app.handle_key(key(KeyCode::Esc));
+            runner.app.handle_key(key(KeyCode::Enter));
+            assert_eq!(runner.app.popup.active.selected_name(), Some(target));
+            runner.redraw().await;
+            runner.app.handle_key(key(KeyCode::Enter));
+            runner.flush().await;
+            assert_branch_request(&gateway, command, target);
+        }
+    }
+}
