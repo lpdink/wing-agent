@@ -12,7 +12,7 @@
 //!
 //! | wing 事件 | ACP 输出 |
 //! |-----------|----------|
-//! | `user_message_committed`（外部） | `UserMessageChunk(TextContent)` |
+//! | `user_message_committed`（外部） | `UserMessageChunk(TextContent)`，附图片标签 |
 //! | `text` | `AgentMessageChunk(TextContent)` |
 //! | `reasoning` | `AgentThoughtChunk(TextContent)` |
 //! | `tool_call_stream` | `ToolCall`（创建，status=pending；同 id 只创建一次） |
@@ -48,7 +48,9 @@ use agent_client_protocol::schema::v1::ToolCallUpdateFields;
 use agent_client_protocol::schema::v1::ToolKind;
 use agent_client_protocol::schema::v1::UsageUpdate;
 
+use crate::protocol::MediaRef;
 use crate::protocol::WingEvent;
+use crate::util::format::image_label;
 
 // ============================================================
 // 常量
@@ -373,7 +375,9 @@ impl ToolCards {
 /// 不需要工具卡片记忆的事件映射。
 fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
     match event {
-        WingEvent::UserMessageCommitted { content, .. } => user_chunk(content),
+        WingEvent::UserMessageCommitted { content, media, .. } => {
+            user_chunk_with_media(content, media)
+        }
         WingEvent::Text { content, .. } => text_update(content, false),
         WingEvent::Reasoning { content, .. } => text_update(content, true),
         WingEvent::SessionStateChanged {
@@ -396,13 +400,38 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
     }
 }
 
-/// user 消息 → `UserMessageChunk`（空内容不产帧，与实时文本映射同口径）。
+/// 混合批次使用逐输入确认的外部文本。
 pub(super) fn user_chunk(content: &str) -> Vec<SessionUpdate> {
-    if content.is_empty() {
+    user_chunk_with_media(content, &[])
+}
+
+/// 已提交的用户消息保留为一帧，正文后逐行附上图片标签。
+fn user_chunk_with_media(content: &str, media: &[MediaRef]) -> Vec<SessionUpdate> {
+    if content.is_empty() && media.is_empty() {
         return Vec::new();
     }
+    let mut text = content.to_owned();
+    for (index, image) in media.iter().enumerate() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let number = index + 1;
+        let MediaRef {
+            width,
+            height,
+            bytes,
+            ..
+        } = *image;
+        // The shared formatter adds 512 when rounding bytes to KB.
+        let label = if bytes.checked_add(512).is_some() {
+            image_label(number, width, height, bytes)
+        } else {
+            format!("[Image #{number} {width}×{height}]")
+        };
+        text.push_str(&label);
+    }
     vec![SessionUpdate::UserMessageChunk(ContentChunk::new(
-        ContentBlock::from(content.to_string()),
+        ContentBlock::from(text),
     ))]
 }
 
@@ -691,13 +720,80 @@ mod tests {
     use super::*;
     use agent_client_protocol::schema::v1::ContentBlock;
     use agent_client_protocol::schema::v1::ResourceLink;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// 从事件 JSON 解码（fixture = 真实网关线上的形状）。
     fn event(value: serde_json::Value) -> WingEvent {
         let rendered = value.clone();
         serde_json::from_value(value)
             .unwrap_or_else(|err| panic!("fixture must decode: {err}\n{rendered}"))
+    }
+
+    #[test]
+    fn committed_user_projection_matches_history_for_media_and_text() {
+        let a = json!({
+            "id": "a".repeat(64), "mime": "image/png", "name": "sample.png",
+            "width": 640, "height": 480, "bytes": 512,
+        });
+        let mut b = a.clone();
+        b["bytes"] = json!(u64::MAX - 512);
+        let mut c = a.clone();
+        c["bytes"] = json!(u64::MAX - 511);
+        let mut d = a.clone();
+        d["bytes"] = json!(u64::MAX);
+        let cases = [
+            ("", Some(json!([])), None),
+            (" \t", None, Some(" \t")),
+            ("text\n", Some(Value::Null), Some("text\n")),
+            ("text", Some(json!({"unexpected": true})), Some("text")),
+            (
+                " \t",
+                Some(json!([a, {"id": "missing-dimensions"}, a])),
+                Some(" \t\n[Image #1 640×480 512B]\n[Image #2 640×480 512B]"),
+            ),
+            (
+                "line 1\n[Image #1 640×480 512B]\n\n",
+                Some(json!([a])),
+                Some("line 1\n[Image #1 640×480 512B]\n\n[Image #1 640×480 512B]"),
+            ),
+            (
+                "",
+                Some(json!([b, c, d])),
+                Some(
+                    "[Image #1 640×480 17592186044416.0MB]\n[Image #2 640×480]\n[Image #3 640×480]",
+                ),
+            ),
+        ];
+        let mut cards = ToolCards::default();
+        for (content, media, expected) in cases {
+            let mut live = json!({
+                "type": "user_message_committed", "content": content,
+                "message_uuid": "message-1", "origin_request_ids": ["external"],
+                "created_at": "2026-01-01T00:00:00+00:00", "session_id": "s1", "request_id": "req-1",
+            });
+            let mut history = json!({"role": "user", "content": content});
+            if let Some(media) = media {
+                live["media"] = media.clone();
+                history["media"] = media;
+            }
+            let snapshot = event(json!({
+                "type": "sync_session", "session_id": "s1", "status": "idle", "messages": [history],
+                "pending_user_messages": [],
+                "created_at": "2026-01-01T00:00:00+00:00", "request_id": "req-sync",
+            }));
+            for updates in [
+                cards.apply(&event(live)),
+                replay::replay_updates(&mut cards, &snapshot),
+            ] {
+                match (expected, updates.as_slice()) {
+                    (Some(text), [SessionUpdate::UserMessageChunk(chunk)]) => {
+                        assert_eq!(chunk.content, ContentBlock::from(text.to_owned()));
+                    }
+                    (None, []) => (),
+                    _ => panic!("expected one chunk with {expected:?} or none, got {updates:?}"),
+                }
+            }
+        }
     }
 
     fn text_event(content: &str) -> WingEvent {
