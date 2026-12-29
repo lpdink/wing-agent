@@ -234,6 +234,39 @@ async def test_system_reminder_is_not_a_user_words_slot(probe: Probe) -> None:
 
 
 @pytest.mark.probe_env(models=[SLOTS_MODEL])
+@pytest.mark.asyncio
+async def test_compact_file_list_with_reused_call_id(probe: Probe) -> None:
+    (probe.workspace / NOTES_FILE).write_text(NOTES_OLD, encoding="utf-8")
+    probe.register(
+        SLOTS_MODEL,
+        Turn.of(tool_calls=[ToolCall("Read", {"path": NOTES_FILE}, id="lookup")]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": GHOST_FILE}, id="lookup")]),
+        Turn.of(text="finished"),
+        Turn.of(text="<summary>checked</summary>"),
+    )
+    session = await probe.session(model=SLOTS_MODEL, tools=["Read"])
+    assert (await session.chat("check files")).data["result"] == "finished"
+    await session.watch.expect("done")
+    messages = (await session.get())["messages"]
+    assert [
+        (m["tool_call_id"], m["tool_success"]) for m in messages if m["role"] == "tool"
+    ] == [("lookup", True), ("lookup", False)]
+    assert probe.check_invariants() == []
+
+    assert (await session.compact())["ok"]
+    await session.watch.expect("compact_done")
+    probe.last_request(SLOTS_MODEL).context().assert_tool_pairing()
+    (summary,) = (await session.get())["messages"]
+    assert summary["content"] == (
+        "[Compact] checked\n\n<last-user-message>\ncheck files\n</last-user-message>\n\n"
+        f"<read-files>\n{NOTES_FILE}\n</read-files>"
+    )
+    await probe.restart_gateway()
+    resumed = await probe.resume(session.session_id)
+    assert (await resumed.watch.expect("sync_session")).data["messages"] == [summary]
+
+
+@pytest.mark.probe_env(models=[SLOTS_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_file_list_and_last_user_slots(probe: Probe) -> None:

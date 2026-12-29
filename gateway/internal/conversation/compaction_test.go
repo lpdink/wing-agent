@@ -6,6 +6,35 @@ import (
 	"testing"
 )
 
+func TestCollectFileOpsScopesResultsToAssistantBatch(t *testing.T) {
+	read := Block{Type: BlockToolUse, ID: "lookup", Name: "Read", Input: []byte(`{"path":"first"}`)}
+	write := Block{Type: BlockToolUse, ID: "other", Name: "Write", Input: []byte(`{"path":"saved"}`)}
+	missing := Block{Type: BlockToolUse, ID: "lookup", Name: "Read", Input: []byte(`{"path":"missing"}`)}
+	edit := Block{Type: BlockToolUse, ID: "lookup", Name: "Edit", Input: []byte(`{"path":"updated"}`)}
+	success := Message{Role: RoleTool, ToolCallID: "lookup", ToolSuccess: new(true)}
+	failed := Message{Role: RoleTool, ToolCallID: "lookup", ToolSuccess: new(false)}
+	batch := Message{Role: RoleAssistant, Blocks: []Block{read, write}}
+	interval := []Message{
+		batch, success, {Role: RoleTool, ToolCallID: "other", ToolSuccess: new(true)},
+		{Role: RoleAssistant, Blocks: []Block{missing}}, failed,
+		{Role: RoleAssistant, Blocks: []Block{edit}}, success,
+	}
+	reads, modified := collectFileOps(interval)
+	if !slices.Equal(reads, []string{"first"}) || !slices.Equal(modified, []string{"updated", "saved"}) {
+		t.Fatalf("read=%v modified=%v", reads, modified)
+	}
+	for _, broken := range [][]Message{
+		{success, batch},
+		{batch, {Role: RoleUser}, success},
+		{batch, {Role: RoleAssistant, Blocks: []Block{write}}, success},
+		{batch, failed, success},
+	} {
+		if reads, modified := collectFileOps(broken); len(reads)+len(modified) != 0 {
+			t.Fatalf("unmatched result counted in %v: read=%v modified=%v", broken, reads, modified)
+		}
+	}
+}
+
 func TestCompactionDecisionCut(t *testing.T) {
 	for _, test := range []struct {
 		name string
