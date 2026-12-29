@@ -31,7 +31,7 @@ func TestRemoteImageValidationBeforeWrites(t *testing.T) {
 	source := []byte("GIF89a\x01\x00\x02\x00")
 	image := remoteGIF(source)
 	inv := Invocation{ImageMaxEdge: 2, ImageMaxBytes: int64(len(source)), Media: mediaFunc(func(context.Context, string, []byte) error {
-		t.Fatal("invalid batch reached media store")
+		t.Error("invalid batch reached media store")
 		return nil
 	})}
 	for name, bad := range map[string]map[string]string{
@@ -41,6 +41,7 @@ func TestRemoteImageValidationBeforeWrites(t *testing.T) {
 		"extra":          {"mime": image["mime"], "data": image["data"], "url": "file:///tmp/local.gif"},
 		"mime":           {"mime": "image/png", "data": image["data"]},
 		"no mime":        {"data": image["data"]},
+		"wrong case":     {"MIME": image["mime"], "data": image["data"]},
 		"invalid base64": {"mime": image["mime"], "data": "???"},
 		"linebreak":      {"mime": image["mime"], "data": image["data"] + "\n"},
 		"truncated":      remoteGIF(source[:9]),

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
@@ -226,14 +227,8 @@ func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json
 		s.rejectMalformedFrame(c, errors.New("invalid tool call result: result required"))
 		return
 	}
-	for field, value := range fields {
-		switch field {
-		case "type", "call_id", "result", "is_error", "media":
-		default:
-			s.rejectMalformedFrame(c, errors.New("unexpected tool call result field"))
-			return
-		}
-		if bytes.Equal(value, []byte("null")) {
+	for _, field := range []string{"type", "call_id", "result", "is_error", "media"} {
+		if bytes.Equal(fields[field], []byte("null")) {
 			s.rejectMalformedFrame(c, errors.New("invalid tool call result: "+field))
 			return
 		}
@@ -242,7 +237,7 @@ func (s *Server) receiveToolResult(c *Client, raw []byte, fields map[string]json
 		Type string `json:"type"`
 		ToolCallResult
 	}{Type: "tool_call_result"}
-	if err := json.Unmarshal(raw, &body); err != nil || body.Type != "tool_call_result" || invalidUnicode(raw) {
+	if err := jsonv2.Unmarshal(raw, &body, jsonv2.RejectUnknownMembers(true)); err != nil || body.Type != "tool_call_result" {
 		s.rejectMalformedFrame(c, errors.New("invalid tool call result"))
 		return
 	}

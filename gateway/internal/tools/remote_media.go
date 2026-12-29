@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"strings"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -19,9 +21,8 @@ const (
 // Decode only after settlement, outside the registry lock. Validate the whole
 // batch before the first write, and publish references only after the last.
 func remoteImages(ctx context.Context, inv *Invocation, raw json.RawMessage) ([]conversation.MediaRef, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+	decoder := jsontext.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.ReadToken(); err != nil || token.Kind() != jsontext.KindBeginArray {
 		return nil, fail("remote tool media must be an array of images")
 	}
 	maxBytes, maxEdge := inv.ImageMaxBytes, inv.ImageMaxEdge
@@ -34,7 +35,7 @@ func remoteImages(ctx context.Context, inv *Invocation, raw json.RawMessage) ([]
 	remaining := remoteImageBytes
 	var refs []conversation.MediaRef
 	var images [][]byte
-	for decoder.More() {
+	for decoder.PeekKind() != jsontext.KindEndArray {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -46,11 +47,14 @@ func remoteImages(ctx context.Context, inv *Invocation, raw json.RawMessage) ([]
 			Data string `json:"data"`
 		}
 		index := len(refs) + 1
-		if decoder.Decode(&image) != nil || image.MIME == "" || image.Data == "" {
+		if jsonv2.UnmarshalDecode(decoder, &image, jsonv2.RejectUnknownMembers(true)) != nil || image.MIME == "" || image.Data == "" {
 			return nil, fail("remote tool image %d requires only mime and base64 data", index)
 		}
 		if len(image.Data) > base64.StdEncoding.EncodedLen(remaining) {
 			return nil, fail("remote tool media exceeds %d bytes", remoteImageBytes)
+		}
+		if maxBytes < int64(remaining) && len(image.Data) > base64.StdEncoding.EncodedLen(int(maxBytes)) {
+			return nil, fail("remote tool image %d exceeds the %d byte per-image limit", index, maxBytes)
 		}
 		data, err := base64.StdEncoding.Strict().DecodeString(image.Data)
 		if err != nil || strings.ContainsAny(image.Data, "\r\n") {

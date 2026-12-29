@@ -233,13 +233,23 @@ func TestToolRuntimeTransport(t *testing.T) {
 	if request.Type != "tool_call_request" || request.CallID != "call" || string(request.Arguments) != `{"message":"hello"}` {
 		t.Fatalf("incorrect call frame: %+v", request)
 	}
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"call_id":"call","result":42}`)); err != nil {
-		t.Fatal(err)
-	}
-	var rejection ErrorFrame
-	readWS(t, ws, &rejection)
-	if rejection.Type != "error" {
-		t.Fatalf("incorrect malformed result response: %+v", rejection)
+	for _, malformed := range []string{
+		`{"call_id":"call","result":42}`,
+		`{"call_id":"call","content":[]}`,
+		`{"call_id":"call","result":"ok","media":null}`,
+		`{"call_id":"call","result":"ok","is_error":null}`,
+		`{"call_id":"call","result":"ok","session_id":"other"}`,
+		`{"call_id":"other","call_id":"call","result":"ok"}`,
+		`{"call_id":"call","result":"ok","media":[],"media":[]}`,
+	} {
+		if err := ws.WriteMessage(websocket.TextMessage, []byte(malformed)); err != nil {
+			t.Fatal(err)
+		}
+		var rejection ErrorFrame
+		readWS(t, ws, &rejection)
+		if rejection.Type != "error" || len(p.resolved) != 0 {
+			t.Fatalf("incorrect malformed result response: %+v", rejection)
+		}
 	}
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"tool_call_result","call_id":"call","result":"hello"}`)); err != nil {
 		t.Fatal(err)
