@@ -711,6 +711,7 @@ async fn prepare_user_message(
         media,
         // 人在 TUI 里打字：不声明来源（见 `protocol::client_request` 的字段文档）。
         origin_session_id: None,
+        scoped_tools: Vec::new(),
     })
 }
 

@@ -328,13 +328,18 @@ impl ToolHost {
             match msg_result {
                 Ok(Message::Text(text)) => {
                     // 轻量过滤：先检查 type 字段，避免对事件帧做完整反序列化
-                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    #[derive(serde::Deserialize)]
+                    struct Header {
+                        #[serde(rename = "type")]
+                        kind: String,
+                    }
+                    let Ok(header) = serde_json::from_str::<Header>(&text) else {
                         continue;
                     };
-                    if val.get("type").and_then(|t| t.as_str()) != Some("tool_call_request") {
+                    if header.kind != "tool_call_request" {
                         continue;
                     }
-                    let Ok(request) = serde_json::from_value::<WsToolCallRequest>(val) else {
+                    let Ok(request) = serde_json::from_str::<WsToolCallRequest>(&text) else {
                         tracing::warn!("malformed tool_call_request frame");
                         continue;
                     };

@@ -1579,6 +1579,7 @@ async fn writer_failure_reports_uncertain_for_inflight_input_and_unsent_for_queu
         tool_call_id: None,
         media: None,
         origin_session_id: None,
+        scoped_tools: Vec::new(),
     });
     let mut queued = std::pin::pin!(queued);
     assert!(futures_util::poll!(&mut queued).is_pending());

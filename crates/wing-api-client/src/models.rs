@@ -1445,8 +1445,36 @@ pub struct RegisterToolsResponse {
 // 远程工具 WS 帧
 // ============================================================
 
-/// Gateway → tool host 的工具调用请求帧。
+/// Decode original JSON before buffering a tool list or arguments as a `Value`.
+/// Once a decoder rounds a number, reserializing that value cannot recover it.
+pub fn parse_tool_json(raw: &str) -> serde_json::Result<serde_json::Value> {
+    use serde::de::Error as _;
+    crate::settings::parse_setting_json(raw).map_err(|_| {
+        serde_json::Error::custom(
+            "lossless tool JSON decoding failed. Check JSON syntax, numeric precision and reserved keys",
+        )
+    })
+}
+
+fn deserialize_schema<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<serde_json::Value, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(decoder)?;
+    parse_tool_json(raw.get()).map_err(serde::de::Error::custom)
+}
+
+/// One WebSocket prompt's model-visible tool. The schema is passed to the provider intact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedToolSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(deserialize_with = "deserialize_schema")]
+    pub input_schema: serde_json::Value,
+}
+
+/// Decode the original WebSocket text to check scoped arguments before rounding.
+#[derive(Debug, Clone, Serialize)]
 pub struct WsToolCallRequest {
     #[serde(rename = "type")]
     pub frame_type: String,
@@ -1454,6 +1482,50 @@ pub struct WsToolCallRequest {
     pub name: String,
     #[serde(default)]
     pub arguments: serde_json::Value,
+    /// Scoped calls carry both IDs. Match them to a live prompt on this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for WsToolCallRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Request {
+            #[serde(rename = "type")]
+            frame_type: String,
+            call_id: String,
+            name: String,
+            arguments: Option<Box<serde_json::value::RawValue>>,
+            session_id: Option<String>,
+            request_id: Option<String>,
+        }
+        let req = Request::deserialize(decoder)?;
+        let arguments = match req.arguments {
+            Some(raw) if req.session_id.is_some() || req.request_id.is_some() => {
+                parse_tool_json(raw.get()).map_err(serde::de::Error::custom)?
+            }
+            Some(raw) => serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?,
+            None => serde_json::Value::Null,
+        };
+        Ok(Self {
+            frame_type: req.frame_type,
+            call_id: req.call_id,
+            name: req.name,
+            arguments,
+            session_id: req.session_id,
+            request_id: req.request_id,
+        })
+    }
+}
+
+/// Stop the task for this scoped RPC if it is still running.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsToolCallCancel {
+    #[serde(rename = "type")]
+    pub frame_type: String,
+    pub call_id: String,
 }
 
 /// tool host → Gateway 的工具调用结果帧。
