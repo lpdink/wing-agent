@@ -193,6 +193,9 @@ struct Prompt {
     mixed: bool,
     /// 提交前到达的取消意图在提交时生效。
     cancel_pending: bool,
+    // Only complete tool calls from this turn may authorize a command. Display cards are replayable.
+    commands: HashMap<String, Option<String>>,
+    answers: HashMap<String, String>,
     echo: Option<Vec<v2::ContentBlock>>,
 }
 
@@ -353,6 +356,8 @@ impl SessionEntry {
             input: Input::Sent,
             mixed: false,
             cancel_pending: false,
+            commands: HashMap::new(),
+            answers: HashMap::new(),
             echo,
         });
         Some(rx)
@@ -493,7 +498,34 @@ impl SessionEntry {
                     // 提交失败的合批，随后的失败终态沿用首条输入的 request_id。
                     prompt.input = Input::Dropped(meta.request_id.clone());
                 }
+                WingEvent::ToolCall {
+                    tool_call_id,
+                    tool_name,
+                    tool_args,
+                    meta,
+                } if prompt.turn_id() == Some(&meta.request_id) && tool_name == "Bash" => {
+                    prompt
+                        .commands
+                        .entry(tool_call_id.clone())
+                        .and_modify(|command| *command = None)
+                        .or_insert_with(|| tool_args["command"].as_str().map(str::to_owned));
+                }
+                WingEvent::ToolCallResult {
+                    tool_call_id, meta, ..
+                } if prompt.turn_id() == Some(&meta.request_id) => {
+                    prompt.commands.remove(tool_call_id);
+                }
+                WingEvent::Error { meta, .. } if prompt.answers.contains_key(&meta.request_id) => {
+                    // A directed send can fail after delivered, before ask_settled.
+                    if !self.enqueue(&state, event) {
+                        hub.mark_stream_dead();
+                    }
+                    return;
+                }
                 _ if prompt.owns(&event) => {
+                    if let WingEvent::AskSettled { tool_call_id, .. } = &event {
+                        prompt.answers.retain(|_, tool| tool != tool_call_id);
+                    }
                     if matches!(
                         event,
                         WingEvent::TurnResult { .. }
@@ -1556,17 +1588,36 @@ impl Turn {
     }
 
     pub(super) fn pending_command(&self, id: &str) -> Option<String> {
+        let state = self.entry.inner.lock().expect("entry mutex poisoned");
+        state.prompt.as_ref()?.commands.get(id)?.clone()
+    }
+
+    pub(super) fn answer_failed(&self, event: &WingEvent) -> bool {
+        let WingEvent::Error { meta, .. } = event else {
+            return false;
+        };
         self.entry
             .inner
             .lock()
             .expect("entry mutex poisoned")
-            .tools
-            .pending_command(id)
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.answers.contains_key(&meta.request_id))
     }
 
-    /// 本轮的 ACP sessionId（= wing 会话 id）。
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    pub(super) async fn abort_feedback(&self, hub: &SessionHub) -> Error {
+        if self.entry.has_turn_in_flight()
+            && hub.http.interrupt_session(&self.session_id).await.is_err()
+        {
+            return Error::new(
+                -32603,
+                "Could not deliver the answer or interrupt the turn. Check the session in Wing.",
+            );
+        }
+        Error::new(
+            -32603,
+            "Could not route the answer. Check the session in Wing.",
+        )
     }
 
     /// interrupt 只在持有本轮 gate 的任务内发送。已收到终态时不再对后续轮次发请求。
@@ -1668,14 +1719,20 @@ impl Turn {
     }
 
     /// 外端可以先回答权限请求。同轮其他 Ask 保持 FIFO，已经结算的请求不再回写。
-    pub async fn ask_ended(&mut self, id: &str) -> Result<(), HubError> {
+    pub async fn ask_ended(&mut self, id: &str) -> Result<bool, HubError> {
         loop {
             let event = tokio::select! {
-                _ = self.cancelled.wait_for(|cancelled| *cancelled) => return Ok(()),
+                _ = self.cancelled.wait_for(|cancelled| *cancelled) => return Ok(false),
                 event = self.rx.recv() => event.ok_or(HubError::Disconnected)?,
             };
             match event {
-                WingEvent::AskSettled { tool_call_id, .. } if tool_call_id == id => return Ok(()),
+                WingEvent::AskSettled {
+                    tool_call_id,
+                    state,
+                    ..
+                } if tool_call_id == id => {
+                    return Ok(!matches!(state, crate::protocol::AskEndState::Interrupted));
+                }
                 WingEvent::AskSettled { tool_call_id, .. } => {
                     self.deferred.retain(|e| {
                         !matches!(e, WingEvent::Ask { tool_call_id: pending, .. } if pending == &tool_call_id)
@@ -1695,7 +1752,7 @@ impl Turn {
                 | WingEvent::TurnResult { .. }
                 | WingEvent::Error { .. } => {
                     self.deferred.push_front(event);
-                    return Ok(());
+                    return Ok(false);
                 }
                 _ => continue,
             }
@@ -1707,9 +1764,22 @@ impl Turn {
     /// 答案格式：`header: answer` 逐行 / 多选逗号 / 未答占位 / 取消哨兵
     /// （契约见 `shared::panels::ask`；三径分流见 `ask.rs`）。
     pub async fn answer_ask(&self, tool_call_id: &str, content: &str) -> Result<(), HubError> {
+        let request_id = crate::protocol::generate_request_id();
+        {
+            let mut state = self.entry.inner.lock().expect("entry mutex poisoned");
+            let Some(prompt) = &mut state.prompt else {
+                return Ok(());
+            };
+            if prompt.cancel_pending {
+                return Ok(());
+            }
+            prompt
+                .answers
+                .insert(request_id.clone(), tool_call_id.to_owned());
+        }
         self.outbound
             .send(Outbound::Message {
-                request_id: crate::protocol::generate_request_id(),
+                request_id,
                 session_id: self.session_id.clone(),
                 content: content.to_string(),
                 tool_call_id: Some(tool_call_id.to_string()),

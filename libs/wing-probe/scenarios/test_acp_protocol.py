@@ -102,7 +102,9 @@ class Acp:
 
 
 @asynccontextmanager
-async def acp(probe: Probe, version: int, *args: str) -> AsyncGenerator[Acp]:
+async def acp(
+    probe: Probe, version: int, *args: str, crash: bool = False
+) -> AsyncGenerator[Acp]:
     env = probe.env.env_vars()
     env["WING_GATEWAY_CMD"] = str(probe.env.root / "no-autostart")
     env.pop("WING_SESSION_ID", None)
@@ -119,6 +121,8 @@ async def acp(probe: Probe, version: int, *args: str) -> AsyncGenerator[Acp]:
         client = Acp(process, probe.workspace)
         await client.initialize(version)
         yield client
+        if crash:
+            return
         assert process.stdin
         process.stdin.close()
         assert await asyncio.wait_for(process.wait(), timeout=10) == 0
@@ -794,3 +798,111 @@ async def test_acp_invalid_batch_has_no_side_effects(
         end = await client.idle(sid) if version == 2 else result
         assert end["stopReason"] == "end_turn"
         assert len(probe.requests_for(probe.env.model)) == 4
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_rejected_feedback_is_terminal(probe: Probe, version: int) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "touch rejected"}, id="command")]
+        ),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        session = await probe.driver_required.attach(sid)
+        card = await prompt_card(client, sid, version, "session/request_permission")
+        metadata = session.session_dir / "metadata.json"
+        saved = metadata.rename(metadata.with_suffix(".save"))
+        metadata.mkdir()
+        try:
+            await answer_card(
+                client,
+                card,
+                result={"outcome": {"outcome": "selected", "optionId": "reject"}},
+            )
+            async with asyncio.timeout(3):
+                end = await client.idle(sid) if version == 2 else await client.reply(3)
+            assert "answer" in end["error"]["message"].lower()
+            assert "metadata.json" not in str(end)
+        finally:
+            metadata.rmdir()
+            saved.rename(metadata)
+            if (await session.info())["status"] == "waiting":
+                await session.interrupt()
+        assert not (probe.workspace / "rejected").exists()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_restore_does_not_claim_waiter(probe: Probe, version: int) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "touch blocked"}, id="command")]
+        ),
+    )
+    async with acp(probe, version, crash=True) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        session = await probe.driver_required.attach(sid)
+        await prompt_card(client, sid, version, "session/request_permission")
+    assert client.process.returncode is not None
+    try:
+        async with acp(probe, version) as other:
+            await other.request(
+                2, "session/resume", sessionId=sid, cwd=other.cwd, mcpServers=[]
+            )
+            await other.send(
+                "session/prompt",
+                3,
+                sessionId=sid,
+                prompt=[{"type": "text", "text": "never queue"}],
+            )
+            async with asyncio.timeout(3):
+                reply = await other.reply(3)
+            assert "waiting" in reply["error"]["message"].lower()
+            assert (await session.info())["status"] == "waiting"
+            await other.request(4, "session/close", sessionId=sid)
+        await session.interrupt()
+        assert not (probe.workspace / "blocked").exists()
+        assert len(probe.requests_for(probe.env.model)) == 1
+    finally:
+        if (await session.info())["status"] == "waiting":
+            await session.interrupt()
+
+
+async def test_acp_external_answer_clears_action(probe: Probe) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[ToolCall("Bash", {"command": "touch elsewhere"}, id="command")]
+        ),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, 2) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        session = await probe.driver_required.attach(sid)
+        card = await prompt_card(client, sid, 2, "session/request_permission")
+        await session.answer("command", "Dangerous command: n")
+        while True:
+            frame = await client.read()
+            assert frame["method"] in {"$/cancel_request", "session/update"}
+            if frame["params"].get("update", {}).get("state") == "idle":
+                break
+        states = [e["state"] for e in client.events(sid, "state_update")]
+        assert states == ["running", "requires_action", "running", "idle"]
+        assert "settled" in client.events(sid, "notice")[0]["title"]
+        await answer_card(
+            client,
+            card,
+            result={"outcome": {"outcome": "selected", "optionId": "allow"}},
+        )
+        await client.request(4, "session/close", sessionId=sid)
+        assert not (probe.workspace / "elsewhere").exists()
+        assert len(probe.requests_for(probe.env.model)) == 2

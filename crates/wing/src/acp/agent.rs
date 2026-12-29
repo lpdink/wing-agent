@@ -286,6 +286,9 @@ async fn handle(
                         .respond_with_error(hub_error(HubError::Gateway(error.to_string())));
                 }
             };
+            if info.status == "waiting" {
+                return responder.respond_with_error(Error::new(-32602, "Session is waiting for input. Answer or interrupt the pending request in the original client first."));
+            }
             if info.yolo {
                 return responder.respond_with_error(Error::new(-32602, "YOLO skips command approval. Disable YOLO in Wing before prompting this session through ACP."));
             }
@@ -655,6 +658,7 @@ enum AskReply {
     Write(Option<ask::AskOutcome>),
     /// 已由外端作答、取消或收到终态，不回写。
     Abandoned,
+    Settled,
 }
 
 /// 驱动一轮 prompt，直到终态（或错误）。
@@ -687,8 +691,20 @@ async fn run_turn(
         // Ask 事件：elicitation 表单（或逐题 permission，见 `ask`）；答案经 WS `ClientRequest` 定向 resolve
         // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时
         // 等事件流终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。
-        if let WingEvent::Ask { tool_call_id, .. } = &event {
+        if turn.answer_failed(&event) {
+            return Err(turn.abort_feedback(hub).await);
+        }
+        if let WingEvent::Ask {
+            tool_call_id,
+            questions,
+            ..
+        } = &event
+        {
             let command = turn.pending_command(tool_call_id);
+            let confirmation = matches!(questions.as_slice(), [q] if q.id == "dangerous_command" && q.header == "Dangerous command");
+            if tool_call_id.trim().is_empty() || confirmation != command.is_some() {
+                return Err(turn.abort_feedback(hub).await);
+            }
             if cx.v2 {
                 cx.send(
                     &session_key,
@@ -700,7 +716,7 @@ async fn run_turn(
             let reply = tokio::select! {
                 // 优先处理网关已结算或取消的 Ask，避免回写迟到的答复。
                 biased;
-                ended = turn.ask_ended(tool_call_id) => { ended.map_err(hub_error)?; AskReply::Abandoned },
+                ended = turn.ask_ended(tool_call_id) => { if ended.map_err(hub_error)? { AskReply::Settled } else { AskReply::Abandoned } },
                 outcome = ask::resolve(hub, cx, session_id, &event, command) => AskReply::Write(outcome),
                 () = hub.stream_dead() => {
                     tracing::warn!(
@@ -711,7 +727,7 @@ async fn run_turn(
                     AskReply::Write(ask::default_answer(&event))
                 }
             };
-            if cx.v2 && matches!(reply, AskReply::Write(_)) {
+            if cx.v2 && !matches!(reply, AskReply::Abandoned) {
                 cx.send(
                     &session_key,
                     v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(
@@ -726,15 +742,22 @@ async fn run_turn(
                         // 此后所有 ask 直接走回退路径。
                         hub.downgrade_elicitation();
                     }
-                    if let Err(err) = turn.answer_ask(tool_call_id, &outcome.answer).await {
-                        tracing::warn!(error = %err, "acp: failed to answer ask");
+                    turn.answer_ask(tool_call_id, &outcome.answer)
+                        .await
+                        .map_err(hub_error)?;
+                }
+                AskReply::Write(None) => return Err(turn.abort_feedback(hub).await),
+                AskReply::Settled => {
+                    if cx.v2 {
+                        cx.send(
+                            &session_key,
+                            v2::SessionUpdate::Notice(v2::Notice::new(
+                                v2::NoticeSeverity::Info,
+                                "Request settled outside this client. No further answer is needed.",
+                            )),
+                        )?;
                     }
                 }
-                // 不可应答（空 tool_call_id —— `ask::classify` 已记 warn）。
-                AskReply::Write(None) => tracing::warn!(
-                    session_id = %session_key,
-                    "acp: ask event left unanswered"
-                ),
                 AskReply::Abandoned => tracing::debug!(
                     session_id = %session_key,
                     tool_call_id = %tool_call_id,

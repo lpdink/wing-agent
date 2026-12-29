@@ -221,7 +221,7 @@ pub(super) async fn resolve(
             confirm_command(&interaction, session_id, tool_call_id, command, questions).await,
         );
     }
-    // Missing tool_call (e.g. after eviction) must never fall through to a free-form approval.
+    // A confirmation without a matching live call cannot use the form fallback.
     if matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command") {
         return Some(AskOutcome::answer(ASK_CANCEL_CONTENT));
     }

@@ -80,7 +80,7 @@ sha2 = "0.11"
 # stdio 上按 initialize 协商 v1 或 draft v2；显式选择用量和 MCP 类型。
 # 钉 =3.0.0：5.x 把 ACP schema 挪了两个 major（1.10 -> 1.22），适配是独立工作。
 # 只在 lockfile 里钉不够——`cargo update` 会把 derive 与 schema 一起带上去。
-agent-client-protocol = { version = "=3.0.0", features = ["stdio", "unstable_protocol_v2", "unstable_end_turn_token_usage", "unstable_mcp_over_acp"] }
+agent-client-protocol = { version = "=3.0.0", features = ["stdio", "unstable_protocol_v2", "unstable_end_turn_token_usage", "unstable_session_notices", "unstable_mcp_over_acp"] }
 
 # Utilities
 # 跨平台 syscall 原语（pty / dup2 / termios / poll）：本就是 crossterm / ratatui / tokio 的
