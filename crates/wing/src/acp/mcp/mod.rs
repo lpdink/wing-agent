@@ -109,13 +109,26 @@ impl Activation {
     async fn refresh(&mut self) -> Result<()> {
         // A failed or cancelled page must be retried before a prompt can use this catalog.
         self.refreshing = true;
-        let mut snapshot = Snapshot::default();
-        for server in &self.connections {
-            server.list(&mut snapshot).await?;
+        // All attempts share the caller's setup deadline. Recheck *all* servers at commit,
+        // since a notification may also invalidate a server whose last page arrived earlier.
+        for _ in 0..3 {
+            let mut snapshot = Snapshot::default();
+            for server in &self.connections {
+                server.list(&mut snapshot).await?;
+            }
+            if !self.changed() {
+                self.snapshot = Arc::new(snapshot);
+                self.refreshing = false;
+                return Ok(());
+            }
         }
-        self.snapshot = Arc::new(snapshot);
-        self.refreshing = false;
-        Ok(())
+        Err("MCP tool list kept changing. Retry when the server has settled.")
+    }
+
+    fn changed(&self) -> bool {
+        self.connections
+            .iter()
+            .any(|c| c.changed.load(Ordering::Acquire))
     }
 
     pub async fn publish(
@@ -130,12 +143,7 @@ impl Activation {
         {
             return Err("MCP process disconnected. Reactivate the session to reconnect.");
         }
-        if self.refreshing
-            || self
-                .connections
-                .iter()
-                .any(|c| c.changed.load(Ordering::Acquire))
-        {
+        if self.refreshing || self.changed() {
             timeout(SETUP_TIMEOUT, self.refresh())
                 .await
                 .unwrap_or(Err("MCP refresh timed out"))?;

@@ -322,7 +322,12 @@ async fn handle(
                 Err(error) => return responder.respond_with_error(hub_error(error)),
             };
             // A restored session or a different controller may have enabled YOLO. Keep history readable.
-            let info = match hub.http.get_session_info(&id.0).await {
+            let info = tokio::select! {
+                biased;
+                () = hub.stream_dead() => return responder.respond_with_error(hub_error(HubError::Disconnected)),
+                info = hub.http.get_session_info(&id.0) => info,
+            };
+            let info = match info {
                 Ok(info) => info,
                 Err(err) => {
                     wire::gateway_diagnostic("/api/session/info", &err);
@@ -337,7 +342,7 @@ async fn handle(
             if info.yolo {
                 return responder.respond_with_error(Error::new(-32602, "YOLO skips command approval. Disable YOLO in Wing before prompting this session through ACP."));
             }
-            match turn.submit(text).await {
+            match turn.submit(hub, text).await {
                 Err(error) => return responder.respond_with_error(hub_error(error)),
                 Ok(true) => (),
                 Ok(false) => {

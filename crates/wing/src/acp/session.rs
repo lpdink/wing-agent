@@ -963,7 +963,7 @@ impl SessionHub {
     #[cfg(test)]
     pub async fn begin_turn(&self, session_id: &str, text: &str) -> Result<Turn, HubError> {
         let turn = self.begin_prompt(session_id, None).await?;
-        assert!(turn.submit(text.to_owned()).await?);
+        assert!(turn.submit(self, text.to_owned()).await?);
         Ok(turn)
     }
 
@@ -993,7 +993,6 @@ impl SessionHub {
         // 订阅「已请求取消」：arm 之后订阅，中间的取消不会丢（watch 保存当前值）。
         let cancelled = entry.cancel.subscribe();
         let turn = Turn {
-            bridge: self.bridge.clone(),
             session_id: session_id.to_string(),
             entry: Arc::clone(&entry),
             outbound: self.outbound.clone(),
@@ -1805,7 +1804,6 @@ impl ClientClosed {
 ///
 /// Drop = 收口（卸下事件通道、释放 gate，让排队的下一个 prompt 继续；在途计数递减）。
 pub struct Turn {
-    bridge: mcp::Bridge,
     session_id: String,
     entry: Arc<SessionEntry>,
     outbound: mpsc::Sender<ClientRequest>,
@@ -1825,8 +1823,14 @@ impl Turn {
     }
 
     /// Returns false if cancelled before enqueue. A refresh has no gateway turn to interrupt yet.
-    pub(super) async fn submit(&self, content: String) -> Result<bool, HubError> {
+    pub(super) async fn submit(&self, hub: &SessionHub, content: String) -> Result<bool, HubError> {
         let cancelled = self.entry.cancel_setup.notified();
+        let check_stream = || {
+            if hub.stream_dead.load(Ordering::SeqCst) {
+                return Err(HubError::Disconnected);
+            }
+            Ok(())
+        };
         if self
             .entry
             .inner
@@ -1836,6 +1840,7 @@ impl Turn {
             .as_ref()
             .is_none_or(|p| p.cancel_pending)
         {
+            check_stream()?;
             return Ok(false);
         }
         let mut request = ClientRequest {
@@ -1847,21 +1852,34 @@ impl Turn {
             origin_session_id: None,
             scoped_tools: Vec::new(),
         };
-        let mut activation = self.entry.mcp.lock().await;
-        let lease = tokio::select! {
-            biased;
-            () = cancelled => return Ok(false),
-            result = activation.publish(&self.bridge, &mut request) => {
-                result.map_err(HubError::Mcp)?
-            }
+        let prepare = async {
+            let lease = self
+                .entry
+                .mcp
+                .lock()
+                .await
+                .publish(&hub.bridge, &mut request)
+                .await
+                .map_err(HubError::Mcp)?;
+            let permit = self
+                .outbound
+                .reserve()
+                .await
+                .map_err(|_| HubError::Disconnected)?;
+            Ok::<_, HubError>((lease, permit))
         };
-        drop(activation);
-        let permit = self
-            .outbound
-            .reserve()
-            .await
-            .map_err(|_| HubError::Disconnected)?;
+        let (lease, permit) = tokio::select! {
+            biased;
+            () = hub.stream_dead() => return Err(HubError::Disconnected),
+            () = cancelled => {
+                // fail_in_flight also wakes cancel_setup, after setting the sticky flag.
+                check_stream()?;
+                return Ok(false);
+            },
+            ready = prepare => ready?,
+        };
         let mut state = self.entry.inner.lock().unwrap();
+        check_stream()?;
         let Some(prompt) = state.prompt.as_mut().filter(|p| !p.cancel_pending) else {
             return Ok(false);
         };

@@ -1162,3 +1162,98 @@ async def wait_reaped(pid: int) -> None:
             except ProcessLookupError:
                 return
             await asyncio.sleep(0.01)
+
+
+async def test_acp_mcp_unstable_catalog_retries_next_prompt(probe: Probe) -> None:
+    await _configure(probe)
+    probe.register(probe.env.model, Turn.of(text="stable"))
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "unstable")
+        await changed(client, "unstable")
+        await client.send("session/prompt", 4, sessionId=sid, prompt=PROMPT)
+        for n in range(3):
+            page = await rpc(client, "unstable", "tools/list")
+            assert page["params"]["params"] == {}
+            await changed(client, "unstable")
+            await answer_card(client, page, result={"tools": [spec(f"stale{n}")]})
+        assert "kept changing" in (await client.reply(4))["error"]["message"]
+        assert not probe.requests_for(probe.env.model)
+        await client.send("session/prompt", 5, sessionId=sid, prompt=PROMPT)
+        page = await rpc(client, "unstable", "tools/list")
+        await answer_card(client, page, result={"tools": [spec("final")]})
+        assert "result" in await client.reply(5)
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        assert {
+            n for n in probe.context(probe.env.model).tool_names if n.startswith("mcp_")
+        } == {alias("t3-code", "final")}
+
+
+async def test_acp_mcp_changed_during_pagination(probe: Probe) -> None:
+    await _configure(probe)
+    probe.register(probe.env.model, Turn.of(text="stable"))
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "changing")
+        await changed(client, "changing")
+        await client.send("session/prompt", 7, sessionId=sid, prompt=PROMPT)
+        await answer_card(
+            client,
+            await rpc(client, "changing", "tools/list"),
+            result={"tools": [spec("removed")], "nextCursor": "offset1"},
+        )
+        second = await rpc(client, "changing", "tools/list")
+        await changed(client, "changing")
+        await answer_card(client, second, result={"tools": [spec("new_second")]})
+        retry = await rpc(client, "changing", "tools/list")
+        assert retry["params"]["params"] == {}
+        await answer_card(
+            client, retry, result={"tools": [spec("new_first"), spec("new_second")]}
+        )
+        assert "result" in await client.reply(7)
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        assert {
+            n for n in probe.context(probe.env.model).tool_names if n.startswith("mcp_")
+        } == {alias("t3-code", n) for n in ["new_first", "new_second"]}
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_mcp_refresh_gateway_loss(probe: Probe, version: int) -> None:
+    await _configure(probe)
+    path, entry = stdio_fixture(probe, version)
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[
+                ToolCall(alias("fixture", "local"), {"notify": True}, id="refresh")
+            ]
+        ),
+        Turn.of(text="ready"),
+    )
+    async with acp(probe, version, "--trust-mcp-stdio", path, crash=True) as client:
+        sid = (
+            await client.request(2, "session/new", cwd=client.cwd, mcpServers=[entry])
+        )["sessionId"]
+        pid = int((probe.env.root / "pid").read_text())
+        await decide(
+            client,
+            await prompt_card(client, sid, version, "session/request_permission"),
+            "allow_once",
+        )
+        end = (
+            await client.idle(sid)
+            if version == 2
+            else (await client.reply(3))["result"]
+        )
+        assert end["stopReason"] == "end_turn"
+        await client.send("session/prompt", 7, sessionId=sid, prompt=PROMPT)
+        await wait_file(probe.env.root / "pid.refreshing")
+        await probe.env.kill_gateway()
+        response = await client.reply(7)
+        assert await asyncio.wait_for(client.process.wait(), 10) == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert len(probe.requests_for(probe.env.model)) == 2
+        assert (
+            response["error"]["code"] == -32603
+            and "Gateway connection lost" in response["error"]["message"]
+        )
+    await probe.restart_gateway()
