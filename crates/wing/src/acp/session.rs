@@ -165,6 +165,8 @@ struct SessionEntry {
 
 #[derive(Default)]
 struct EntryState {
+    // The routing entry exists before subscribe succeeds. Only a published activation may write.
+    activation: Option<Arc<tokio::sync::Mutex<()>>>,
     /// 挂载缓存或本地 prompt 控制帧的接收口。
     events: Option<mpsc::Sender<WingEvent>>,
     /// 会话级工具卡片记忆（跨轮次）。
@@ -854,6 +856,18 @@ impl SessionHub {
             .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))
     }
 
+    pub(super) fn activation(&self, id: &str) -> Result<Activation, Error> {
+        let entry = self.entry(id).map_err(|_| inactive())?;
+        let token = entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .activation
+            .clone()
+            .ok_or_else(inactive)?;
+        Ok(Activation { entry, token })
+    }
+
     /// 是否认识该会话（`session/cancel` 等通知的静默忽略判据）。
     pub fn knows(&self, session_id: &str) -> bool {
         self.state
@@ -1030,8 +1044,19 @@ impl SessionHub {
             // 而它必然 `remove_entry`）。
             return Err(HubError::UnknownSession(session_id.to_string()));
         };
+        let previous = entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .activation
+            .take();
+        // Drain a write that already passed its final identity check, without blocking prompts during normal edits.
+        if let Some(token) = &previous {
+            drop(token.lock().await);
+        }
         Ok((
             Attached {
+                previous,
                 session_id: session_id.to_string(),
                 entry,
                 created,
@@ -1070,6 +1095,9 @@ impl SessionHub {
         };
         if !self.is_current_entry(session_id, &entry) {
             return Ok(());
+        }
+        if let Ok(active) = self.activation(session_id) {
+            drop(active.token.lock().await);
         }
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
@@ -1355,8 +1383,47 @@ pub struct NewSessionParams {
 // 挂载句柄（session/load · session/resume）
 // ============================================================
 
+fn inactive() -> Error {
+    Error::new(
+        -32602,
+        "Session is not active on this connection. Open it first.",
+    )
+}
+
+pub(super) struct Activation {
+    entry: Arc<SessionEntry>,
+    token: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Activation {
+    fn current(&self, state: &EntryState) -> bool {
+        !state.closing
+            && state
+                .activation
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+    }
+
+    pub(super) async fn begin_write(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        let guard = self.token.lock().await;
+        if !self.current(&self.entry.inner.lock().expect("entry mutex poisoned")) {
+            return Err(inactive());
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn update(&self, peer: &Peer, update: SessionUpdate) -> Result<(), Error> {
+        let state = self.entry.inner.lock().expect("entry mutex poisoned");
+        if self.current(&state) {
+            peer.update(&SessionId::new(self.entry.id.clone()), update)?;
+        }
+        Ok(())
+    }
+}
+
 /// 挂载期间暂存实时事件。回放后在同一把锁内排空缓存、切换为直接推送。
 pub struct Attached {
+    previous: Option<Arc<tokio::sync::Mutex<()>>>,
     created: bool,
     prefix: Vec<WingEvent>,
     history: Vec<SessionUpdate>,
@@ -1368,6 +1435,21 @@ pub struct Attached {
 }
 
 impl Attached {
+    /// Publish the successful activation and release the prompt gate before optional lookups.
+    pub(super) fn activate(mut self) -> Activation {
+        let token = Arc::new(tokio::sync::Mutex::new(()));
+        self.previous = None;
+        self.entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .activation = Some(Arc::clone(&token));
+        Activation {
+            entry: Arc::clone(&self.entry),
+            token,
+        }
+    }
+
     /// 在同一把锁内确认缓存完整、排入 new 响应或回放，并切换到直接推送。
     pub(super) fn start_live(
         &mut self,
@@ -1449,6 +1531,13 @@ impl Attached {
 
 impl Drop for Attached {
     fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            self.entry
+                .inner
+                .lock()
+                .expect("entry mutex poisoned")
+                .activation = Some(previous);
+        }
         self.entry.disarm();
     }
 }

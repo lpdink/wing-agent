@@ -235,12 +235,11 @@ pub async fn set_config_option(
     request: &SetSessionConfigOptionRequest,
 ) -> Result<Vec<SessionConfigOption>, Error> {
     let session_id = request.session_id.to_string();
-    if !hub.knows(&session_id) {
-        return Err(Error::invalid_params().data(format!("unknown session: {session_id}")));
-    }
+    let activation = hub.activation(&session_id)?;
     let id = request.config_id.0.as_ref();
     let value = check_request(id, &request.value)?;
     let catalog = fetch_catalog(hub).await?;
+    let _commit = activation.begin_write().await?;
     let (mut model, mut effort) = fetch_state(hub, &session_id).await?;
     let mut update = UpdateSessionRequest {
         session_id: session_id.clone(),

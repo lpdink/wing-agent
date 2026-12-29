@@ -93,14 +93,14 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                 let defaults = Arc::clone(&defaults);
                 let lists = Arc::clone(&lists);
                 let pending = hub.pending_reply();
-                let prompt = matches!(request, Request::Prompt { .. });
+                let ordered = matches!(request, Request::Prompt { .. } | Request::Config(_));
                 let mut job = Box::pin(async move {
                     let result = handle(&hub, &peer, &defaults, &lists, request, responder).await;
                     drop(pending);
                     result
                 });
                 // Enter the session gate in wire order. A cancel in the same stdin read must see this prompt.
-                if prompt && let std::task::Poll::Ready(result) = futures_util::poll!(job.as_mut())
+                if ordered && let std::task::Poll::Ready(result) = futures_util::poll!(job.as_mut())
                 {
                     return result;
                 }
@@ -207,8 +207,9 @@ async fn handle(
                     None => Err(error),
                 };
             }
+            let active = attached.activate();
             if let Some(commands) = available_commands_update(hub).await {
-                peer.update(&id, SessionUpdate::AvailableCommandsUpdate(commands))?;
+                active.update(peer, SessionUpdate::AvailableCommandsUpdate(commands))?;
             }
             Ok(())
         }
@@ -224,24 +225,27 @@ async fn handle(
             } else {
                 HistoryReplay::Skip
             };
-            let _attached = match restore_session(hub, peer, id, &cwd, replay).await {
+            let attached = match restore_session(hub, peer, id, &cwd, replay).await {
                 Ok(attached) => attached,
                 Err(error) => return responder.respond_with_error(error),
             };
             let options = model_options(hub, &key).await;
-            if peer.v2 {
-                responder.respond_with_result(configs(options.unwrap_or_default()).and_then(
-                    |options| encode(v2::ResumeSessionResponse::new().config_options(options)),
-                ))
+            let response = if peer.v2 {
+                configs(options.unwrap_or_default()).and_then(|options| {
+                    encode(v2::ResumeSessionResponse::new().config_options(options))
+                })
             } else if load {
-                responder
-                    .cast()
-                    .respond(LoadSessionResponse::new().config_options(options))
+                encode(LoadSessionResponse::new().config_options(options))
             } else {
-                responder
-                    .cast()
-                    .respond(ResumeSessionResponse::new().config_options(options))
-            }
+                encode(ResumeSessionResponse::new().config_options(options))
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => return responder.respond_with_error(error),
+            };
+            responder.respond(response)?;
+            attached.activate();
+            Ok(())
         }
         Request::List(r) => {
             responder.respond_with_result(list_sessions(hub, lists, r).await.and_then(|page| {
@@ -613,6 +617,12 @@ async fn attach_existing(
             hub_error(HubError::Gateway(err.to_string()))
         }
     })?;
+    if resumed.session_id != session_id {
+        return Err(Error::new(
+            -32602,
+            "Session ID differs from its canonical ID. Use the ID from session/list.",
+        ));
+    }
     let matches = resumed.workspace.as_deref().map(std::path::Path::new).is_some_and(|workspace| {
         workspace.is_absolute() && (workspace == cwd || matches!((workspace.canonicalize(), cwd.canonicalize()), (Ok(actual), Ok(requested)) if actual == requested))
     });

@@ -36,7 +36,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -105,7 +105,13 @@ impl Default for SessionInfoState {
 }
 
 /// 假网关的可变状态（测试与连接任务共享）。
+struct Hold {
+    reached: oneshot::Sender<()>,
+    resume: oneshot::Receiver<Option<(u16, Value)>>,
+}
+
 pub struct GatewayState {
+    holds: Mutex<HashMap<String, Hold>>,
     requests: Mutex<Vec<RecordedRequest>>,
     ws_inbound: Mutex<Vec<Value>>,
     ws_tx: Mutex<Option<mpsc::UnboundedSender<Message>>>,
@@ -125,6 +131,7 @@ impl GatewayState {
     fn new() -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
+            holds: Mutex::default(),
             ws_inbound: Mutex::new(Vec::new()),
             ws_tx: Mutex::new(None),
             ws_pending: Mutex::new(Vec::new()),
@@ -303,6 +310,20 @@ impl FakeGateway {
         );
     }
 
+    pub fn hold_next(
+        &self,
+        path: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<Option<(u16, Value)>>) {
+        let (reached, wait) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state
+            .holds
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), Hold { reached, resume });
+        (wait, release)
+    }
+
     pub fn set_image(&self, session_id: &str, id: &str, data: &[u8]) {
         self.state.images.lock().unwrap().insert(
             (session_id.to_owned(), id.to_owned()),
@@ -472,7 +493,15 @@ async fn handle_http(
     {
         return Ok(Response::new(Full::new(bytes.clone())));
     }
-    let (status, payload) = route(&method, &path, &query, body.as_ref(), &state);
+    let hold = state.holds.lock().unwrap().remove(&path);
+    let replacement = if let Some(hold) = hold {
+        let _ = hold.reached.send(());
+        hold.resume.await.unwrap_or_default()
+    } else {
+        None
+    };
+    let (status, payload) =
+        replacement.unwrap_or_else(|| route(&method, &path, &query, body.as_ref(), &state));
     let response = Response::builder()
         .status(status)
         .header("content-type", "application/json")

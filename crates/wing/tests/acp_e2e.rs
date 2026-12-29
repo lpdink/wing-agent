@@ -2330,3 +2330,140 @@ async fn tool_images_are_session_scoped_and_replay_with_failures() {
     .await
     .unwrap();
 }
+
+impl RawAgent {
+    async fn initialized(home: &TempHome, version: u8) -> Self {
+        let mut agent = Self::spawn(home);
+        agent.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":version,"info":{"name":"fixture","version":"1"},"capabilities":{},"clientCapabilities":{}
+        }})).await;
+        assert_eq!(
+            agent.next_frame().await["result"]["protocolVersion"],
+            version
+        );
+        agent
+    }
+
+    async fn response(&mut self, id: u64) -> Value {
+        loop {
+            let frame = self.next_frame().await;
+            if frame["id"] == id {
+                return frame;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+        }
+    }
+
+    async fn change_effort(&mut self, id: u64) {
+        self.send(
+            json!({"jsonrpc":"2.0","method":"session/set_config_option","id":id,
+            "params":{"sessionId":"old","type":"id","configId":"effort","value":"high"}}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn activation_immediate_cancel_while_commands_are_held() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        let (reached, release) = gateway.hold_next("/api/commands");
+        agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.path(),"mcpServers":[]}})).await;
+        let sid = agent.response(2).await["result"]["sessionId"].clone();
+        reached.await.unwrap();
+        agent.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"stop"}]}})).await;
+        agent
+            .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}))
+            .await;
+        let reply = tokio::time::timeout(Duration::from_secs(3), agent.response(3))
+            .await
+            .unwrap();
+        if version == 1 {
+            assert_eq!(reply["result"]["stopReason"], "cancelled");
+        } else {
+            assert_eq!(reply["error"]["code"], -32800);
+        }
+        assert!(gateway.ws_inbound().is_empty());
+        agent
+            .send(
+                json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":sid}}),
+            )
+            .await;
+        assert!(agent.response(4).await.get("result").is_some());
+        release.send(None).unwrap();
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn activation_config_requires_successful_subscribe() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        gateway.add_resumable("old", home.path().to_str());
+        let (reached, release) = gateway.hold_next("/api/session/subscribe");
+        agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"old","cwd":home.path()}})).await;
+        reached.await.unwrap();
+        agent.change_effort(3).await;
+        assert_eq!(agent.response(3).await["error"]["code"], -32602);
+        release
+            .send(Some((503, json!({"detail":"failed"}))))
+            .unwrap();
+        assert!(agent.response(2).await.get("error").is_some());
+        assert!(gateway.requests_for("/api/session/update").is_empty());
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn activation_config_cannot_cross_close_and_reopen() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        gateway.add_resumable("old", home.path().to_str());
+        let params = json!({"sessionId":"old","cwd":home.path()});
+        agent
+            .send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":params}))
+            .await;
+        assert!(agent.response(2).await.get("result").is_some());
+        let (reached, release) = gateway.hold_next("/api/models");
+        agent.change_effort(3).await;
+        reached.await.unwrap();
+        agent.send(json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"old"}})).await;
+        assert!(agent.response(4).await.get("result").is_some());
+        agent
+            .send(json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":params}))
+            .await;
+        assert!(agent.response(5).await.get("result").is_some());
+        release.send(None).unwrap();
+        assert_eq!(agent.response(3).await["error"]["code"], -32602);
+        assert!(gateway.requests_for("/api/session/update").is_empty());
+        agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn activation_rejects_mismatched_canonical_id_before_subscribing() {
+    for version in [1, 2] {
+        let gateway = FakeGateway::start();
+        let home = TempHome::new(gateway.port());
+        let mut agent = RawAgent::initialized(&home, version).await;
+        let (reached, release) = gateway.hold_next("/api/session/resume");
+        agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"OLD","cwd":home.path()}})).await;
+        reached.await.unwrap();
+        release
+            .send(Some((
+                200,
+                json!({"session_id":"old", "workspace":home.path()}),
+            )))
+            .unwrap();
+        assert_eq!(agent.response(2).await["error"]["code"], -32602);
+        assert!(gateway.requests_for("/api/session/subscribe").is_empty());
+        assert!(gateway.ws_inbound().is_empty());
+        agent.shutdown().await;
+    }
+}
