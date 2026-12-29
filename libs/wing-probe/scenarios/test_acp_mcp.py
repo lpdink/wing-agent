@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+from contextlib import closing
 from typing import Any
 
 import pytest
@@ -14,7 +15,7 @@ from _probe_media_images import png
 from test_acp_protocol import Acp, acp, answer_card, prompt_card
 from test_scoped_tools import ARGS, SCHEMA, _configure
 
-from wing_probe import Probe, ToolCall, Turn
+from wing_probe import Probe, ToolCall, Turn, Usage, read_only_connect
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -487,8 +488,11 @@ async def test_acp_stdio_exact_grant_and_reap(
     monkeypatch.setenv("T3_ACP_MCP_AUTHORIZATION", "synthetic-inherited")
     probe.register(
         probe.env.model,
-        Turn.of(tool_calls=[ToolCall(alias("fixture", "local"), {}, id="local")]),
-        Turn.of(text="done"),
+        Turn.of(
+            tool_calls=[ToolCall(alias("fixture", "local"), {}, id="local")],
+            usage=Usage(100, 20),
+        ),
+        Turn.of(text="done", usage=Usage(150, 5)),
     )
     marker = probe.env.root / "pid"
     async with acp(probe, version, "--trust-mcp-stdio", path) as client:
@@ -529,10 +533,29 @@ async def test_acp_stdio_exact_grant_and_reap(
             await client.request(4, "session/close", sessionId=sid)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    assert "synthetic-private" not in str(probe.last_request(probe.env.model).body)
-    assert "synthetic-private" not in str(client.updates)
+
+    def check_private(data: object) -> None:
+        text = str(data)
+        assert "synthetic-private" not in text
+        assert "synthetic-inherited" not in text
+        assert "FIXTURE_KEY" not in text
+
+    check_private(card)
+    check_private(client.updates)
+    for request in probe.requests_for(probe.env.model):
+        check_private(request.body)
+    check_private((probe.env.session_dir(sid) / "history.jsonl").read_text())
+    usage = await probe.driver_required.http.request("GET", "/api/usage")
+    assert usage["totals"]["llm_calls"] == 2
     for log in probe.env.root.rglob("*.log"):
-        assert "synthetic-private" not in log.read_text(errors="replace"), log
+        check_private(log.read_text(errors="replace"))
+    with closing(read_only_connect(probe.env.wing_home / "core" / "wing.db")) as db:
+        for table in ("audit_user_message", "audit_llm_call", "audit_tool_call"):
+            rows = db.execute(
+                f"SELECT * FROM {table} WHERE session_id=?", (sid,)
+            ).fetchall()
+            assert rows, table
+            check_private([dict(row) for row in rows])
 
 
 async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
