@@ -21,6 +21,7 @@
 //! 可测性：整条流程（`resolve_with`）只依赖 [`AskInteraction`] 这一小片交互面，
 //! 单测用脚本化 mock 驱动，不需要真实连接。
 
+use std::borrow::Cow;
 use std::future::Future;
 
 use agent_client_protocol::Client;
@@ -397,37 +398,71 @@ fn elicitation_answer(questions: &[AskQuestion], response: &CreateElicitationRes
     }
 }
 
-/// 逐题一行 `header: answer`。
-///
-/// **逐字契约**：格式与 TUI 的 `AskPanel::build_response` 一致，未答占位直接复用它的
-/// 常量（`shared::panels::ask`）——一致由同一份常量保证，不靠两处字符串巧合相等。
+/// 多题表单的每道题占一行，供后端按行配对。单题保留原有多行答复。
 fn answer_lines(
     questions: &[AskQuestion],
     content: Option<&std::collections::BTreeMap<String, ElicitationContentValue>>,
 ) -> String {
+    let single_line = questions.len() > 1;
     questions
         .iter()
-        .map(|question| {
+        .enumerate()
+        .map(|(index, question)| {
             let value = content.and_then(|content| content.get(&question.id));
-            format!("{}: {}", question.tab_label(), answer_text(value))
+            let answer = answer_text(value, single_line);
+            let label = question.tab_label();
+            if single_line && label.contains(answer_line_break) {
+                // The consumer accepts an unprefixed answer and cannot strip a rewritten label.
+                unprefixed_answer(answer, index, questions.len())
+            } else {
+                format!("{label}: {answer}")
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// 单题答案文本：`StringArray`（多选）过滤空项后以 `", "` 连接（与 TUI 的多选同格式）；
-/// `String` 原样；缺失 / 空 / 空白 / 类型不符 → 未答占位。
-fn answer_text(value: Option<&ElicitationContentValue>) -> String {
+fn unprefixed_answer(mut answer: String, index: usize, question_count: usize) -> String {
+    // Python strips the entire reply before splitting, including U+001F at its edges.
+    let edge = index == 0 || index + 1 == question_count;
+    if edge && answer.chars().all(|c| c.is_whitespace() || c == '\u{1f}') {
+        return UNANSWERED_PLACEHOLDER.to_string();
+    }
+    if index == 0 && answer.starts_with('/') {
+        // Gateways expand commands before the consumer strips leading whitespace.
+        answer.insert(0, ' ');
+    }
+    answer
+}
+
+// Match Python's str.splitlines(), which assigns reply lines to questions.
+fn answer_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}'
+            ..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn answer_field(text: &str, single_line: bool) -> Cow<'_, str> {
+    if single_line && text.contains(answer_line_break) {
+        let folded = text.replace("\r\n", "\n").replace(answer_line_break, " ");
+        Cow::Owned(folded.trim().to_owned())
+    } else {
+        Cow::Borrowed(text.trim())
+    }
+}
+
+/// 多选逐项格式化并过滤空项。空白、缺失或不支持的值类型使用未答占位。
+fn answer_text(value: Option<&ElicitationContentValue>, single_line: bool) -> String {
     let text = match value {
         Some(ElicitationContentValue::StringArray(labels)) => labels
             .iter()
-            .map(|label| label.trim())
+            .map(|label| answer_field(label, single_line))
             .filter(|label| !label.is_empty())
             .collect::<Vec<_>>()
             .join(", "),
-        Some(ElicitationContentValue::String(text)) => text.trim().to_string(),
-        // number / integer / boolean 与未来的变体：wing 的题型只有选择与自由文本，
-        // 对不上的值一律按未答（不猜）。
+        Some(ElicitationContentValue::String(text)) => answer_field(text, single_line).into_owned(),
         _ => String::new(),
     };
     if text.is_empty() {
@@ -1070,6 +1105,97 @@ mod tests {
         let response = accepted(&[("features", json!(["多选"]))]);
         let lines = elicitation_answer(questions, &response);
         assert!(lines.contains("features: 多选"), "{lines}");
+    }
+
+    #[test]
+    fn elicitation_multiline_answers_follow_question_order() {
+        let event = questions_ask();
+        let questions = questions_of(&event);
+        let response = accepted(&[
+            ("name", json!("李\r\n明")),
+            (
+                "features",
+                json!(["预览, 快速\u{85}模式", "\u{1c}", "多选\n\t中"]),
+            ),
+            ("theme", json!("深\n\n色\\n")),
+        ]);
+        assert_eq!(
+            elicitation_answer(questions, &response),
+            "配色: 深  色\\n\nfeatures: 预览, 快速 模式, 多选 \t中\n名字: 李 明"
+        );
+    }
+
+    #[test]
+    fn elicitation_omits_multiline_labels_and_looks_up_original_ids() {
+        let event = questions_ask();
+        let mut questions = questions_of(&event).to_vec();
+        questions[0].header = "配\u{2028}色".to_string();
+        questions[1].id = "features\r\noriginal".to_string();
+        let mut fourth = questions[2].clone();
+        fourth.id = "extra".to_string();
+        fourth.header = "补充".to_string();
+        questions.push(fourth);
+
+        let response = accepted(&[
+            ("extra", json!(false)),
+            ("features original", json!(["wrong ID"])),
+            ("features\r\noriginal", json!(["预览\n模式"])),
+            ("theme", json!("深\u{1d}色")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            "深 色\n预览 模式\n名字: (user did not answer)\n补充: (user did not answer)"
+        );
+    }
+
+    #[test]
+    fn elicitation_preserves_unprefixed_content_through_reply_boundary_handling() {
+        let event = questions_ask();
+        let mut questions = questions_of(&event).to_vec();
+        for question in &mut questions {
+            question.header = "Line\nLabel".to_string();
+        }
+        let response = accepted(&[
+            ("theme", json!("/first")),
+            ("features", json!("\u{1f}")),
+            ("name", json!("a\u{1f}b")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            " /first\n\u{1f}\na\u{1f}b"
+        );
+        let response = accepted(&[
+            ("theme", json!("\u{1f} \u{1f}")),
+            ("features", json!("/middle")),
+            ("name", json!("\u{1f}")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions, &response),
+            "(user did not answer)\n/middle\n(user did not answer)"
+        );
+    }
+
+    #[test]
+    fn elicitation_distinguishes_single_answers_from_two_question_forms() {
+        let event = questions_ask();
+        let questions = questions_of(&event);
+        let response = accepted(&[
+            ("features", json!(["先\r\n后", "\t", "末尾"])),
+            ("name", json!("\r\n\u{1e}\u{85}")),
+        ]);
+        assert_eq!(
+            elicitation_answer(&questions[1..], &response),
+            "features: 先 后, 末尾\n名字: (user did not answer)"
+        );
+        assert_eq!(
+            elicitation_answer(&questions[1..2], &response),
+            "features: 先\r\n后, 末尾"
+        );
+        let response = accepted(&[("name", json!("李\r\n 明"))]);
+        assert_eq!(
+            elicitation_answer(&questions[2..], &response),
+            "名字: 李\r\n 明"
+        );
     }
 
     // ---- ② 回退 ----
