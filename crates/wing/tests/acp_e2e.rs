@@ -2373,14 +2373,27 @@ async fn activation_immediate_cancel_while_commands_are_held() {
         let (reached, release) = gateway.hold_next("/api/commands");
         agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.path(),"mcpServers":[]}})).await;
         let sid = agent.response(2).await["result"]["sessionId"].clone();
-        reached.await.unwrap();
+        reached.await.expect("expected the optional command lookup");
+        // Commands may still be loading. Keep the pre-submit check pending until the
+        // following invalid request acknowledges dispatch of the preceding cancel.
+        let (checking, submit) = gateway.hold_next("/api/session/info");
         agent.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"stop"}]}})).await;
+        checking
+            .await
+            .expect("prompt must reach preflight while commands are held");
         agent
             .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}))
             .await;
+        agent
+            .send(
+                json!({"jsonrpc":"2.0","id":5,"method":"session/list","params":{"cwd":"relative"}}),
+            )
+            .await;
+        assert_eq!(agent.response(5).await["error"]["code"], -32602);
+        submit.send(None).expect("preflight must still be pending");
         let reply = tokio::time::timeout(Duration::from_secs(3), agent.response(3))
             .await
-            .unwrap();
+            .expect("cancelled prompt did not finish after preflight");
         if version == 1 {
             assert_eq!(reply["result"]["stopReason"], "cancelled");
         } else {
