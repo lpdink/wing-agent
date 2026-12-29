@@ -1,0 +1,7 @@
+#!/bin/sh
+# 只有这里知道 -t / commit.template 来源。上次取消编辑或 --no-verify 可能留下摘要。
+if [ "$2" = template ] && [ -n "$WING_SESSION_ID" ] && [ -n "$WING_MODEL_NAME" ]; then
+    exec "${0%/*}/commit-msg" "$1" --prepare template
+elif [ -f "$1.wing-template" ]; then
+    exec "${0%/*}/commit-msg" "$1" --prepare cleanup
+fi
