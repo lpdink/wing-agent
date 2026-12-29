@@ -21,11 +21,14 @@ func (in *Input) SetScopedTools(lifetime context.Context, sessionID string, bind
 	if err != nil {
 		return invalidf("invalid scoped_tools: %s", err)
 	}
-	var local binding
-	if err := local.installTools(bindings, snapshot, ""); err != nil {
+	declarations, err := projectToolDeclarations(snapshot, nil)
+	if err != nil {
 		return err
 	}
-	in.scope = &promptTools{lifetime, sessionID, in.RequestID, local.tools, local.executable}
+	in.scope = &promptTools{
+		lifetime: lifetime, sessionID: sessionID, requestID: in.RequestID,
+		tools: snapshot, declarations: declarations,
+	}
 	return nil
 }
 

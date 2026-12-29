@@ -60,9 +60,15 @@ func (r *Registry) AllowsScopedTools(base Snapshot) bool {
 }
 
 func (s Snapshot) WithScopedTools(extra Snapshot) (Snapshot, error) {
+	if len(extra.ordered) == 0 {
+		return s, nil
+	}
 	combined, err := Bind(slices.Concat(s.ordered, extra.ordered))
+	if err != nil {
+		return Snapshot{}, err
+	}
 	combined.scoped = true
-	return combined, err
+	return combined, nil
 }
 
 func (s Snapshot) HasScopedTools() bool { return s.scoped }

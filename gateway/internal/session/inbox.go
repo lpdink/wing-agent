@@ -73,6 +73,7 @@ func (q *inbox) beginBatch() []Input {
 	end := len(q.queued)
 	for i, in := range q.queued {
 		if in.scope != nil {
+			// Take the ordinary prefix, or the first scoped prompt alone when it leads.
 			end = max(i, 1)
 			break
 		}

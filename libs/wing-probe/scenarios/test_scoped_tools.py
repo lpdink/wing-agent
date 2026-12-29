@@ -240,6 +240,8 @@ async def test_scoped_tools_reject_restrictions_and_bad_specs_atomically(
         ):
             error = await _reject(ws, _prompt(sid, "atomic", scoped_tools=specs))
             assert error["request_id"] == "atomic" and error["status_code"] == 400
+            if specs == [SPEC, SPEC]:
+                assert "duplicate" in error["message"] and NAME in error["message"]
         for extra in (
             {"tool_call_id": "answer"},
             {"origin_session_id": limited.session_id},

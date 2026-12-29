@@ -133,7 +133,13 @@ func TestScopedToolsRequireInstalledTemplateAndLiveHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if conflict, err := private.WithScopedTools(private); err == nil || conflict.HasScopedTools() || len(conflict.Refs()) != 0 {
+		t.Fatalf("conflict returned an authorized snapshot: %+v, %v", conflict, err)
+	}
 	base := builtinsForTest(t, "Read")
+	if unchanged, err := base.WithScopedTools(Snapshot{}); err != nil || unchanged.HasScopedTools() || len(unchanged.Refs()) != 1 {
+		t.Fatalf("empty prompt marked private: %v", err)
+	}
 	combined, err := base.WithScopedTools(private)
 	if err != nil || !combined.HasScopedTools() || base.HasScopedTools() || len(base.Refs()) != 1 || len(combined.Refs()) != 2 {
 		t.Fatalf("base binding mutated or scope absent: %v", err)

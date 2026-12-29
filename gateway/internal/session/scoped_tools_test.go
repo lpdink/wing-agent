@@ -71,8 +71,8 @@ func TestScopedToolsRecheckedAtCommitAndResolution(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := Input{RequestID: request, Content: request}
-		if err := in.SetScopedTools(lifetime, sid, slices.Concat(bindings, bindings)); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("duplicate accepted: %v", err)
+		if err := in.SetScopedTools(lifetime, sid, slices.Concat(bindings, bindings)); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "duplicate") || !strings.Contains(err.Error(), "lookup") {
+			t.Fatalf("missing scoped duplicate diagnostic: %v", err)
 		}
 		if err := in.SetScopedTools(lifetime, sid, bindings); err != nil {
 			t.Fatal(err)
@@ -147,4 +147,23 @@ func TestScopedToolsRecheckedAtCommitAndResolution(t *testing.T) {
 		t.Fatalf("revoked scope usable: %v", err)
 	}
 	finish <- struct{}{}
+}
+
+func TestScopedBatchPreservesTheWholeOrdinaryPrefix(t *testing.T) {
+	q := newInbox()
+	for _, id := range []string{"one", "two", "private", "next"} {
+		in := Input{Content: id, RequestID: id}
+		if id == "private" {
+			in.scope = &promptTools{requestID: id}
+		}
+		if err := q.enqueue(in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range [][]string{{"one", "two"}, {"private"}, {"next"}} {
+		q.beginBatch()
+		if got := q.commit(); !slices.Equal(got, want) {
+			t.Fatalf("unexpected prompt boundary: %v, want %v", got, want)
+		}
+	}
 }

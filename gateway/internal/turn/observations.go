@@ -86,8 +86,15 @@ func (r *Runner) callProvider(ctx context.Context, b *Binding, operation string,
 // Upstream validators may quote the entire private declaration in an HTTP or
 // stream error. Project only after retry decisions and bounded telemetry.
 func (b *Binding) transportDiagnostic(err error) error {
-	if err == nil || !b.Tools.HasScopedTools() || err == context.Canceled || err == provider.ErrClosed {
+	if err == nil || !b.Tools.HasScopedTools() {
 		return err
+	}
+	// Return just the sentinel. A wrapper or joined error can quote the private schema.
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, provider.ErrClosed) {
+		return provider.ErrClosed
 	}
 	class := provider.ErrorClass(err)
 	var httpErr *provider.HTTPError

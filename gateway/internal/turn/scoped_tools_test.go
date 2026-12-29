@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -90,5 +91,16 @@ func TestScopedRevocationSettlesCardsWithoutCommittingToolMessages(t *testing.T)
 	snapshot, err := owner.Snapshot(ctx)
 	if err != nil || len(snapshot.Messages) != 1 || snapshot.Messages[0].Role != conversation.RoleUser {
 		t.Fatalf("unexecuted batch became history: %+v %v", snapshot.Messages, err)
+	}
+}
+
+func TestScopedTransportPreservesWrappedCancellationWithoutEcho(t *testing.T) {
+	private := scopedBinding(t)
+	for _, cause := range []error{context.Canceled, provider.ErrClosed} {
+		for _, err := range []error{fmt.Errorf("private declaration: %w", cause), errors.Join(cause, &provider.StreamError{Message: "private declaration"})} {
+			if got := private.transportDiagnostic(err); !errors.Is(got, cause) || strings.Contains(got.Error(), "private declaration") {
+				t.Errorf("lost cancellation or echoed upstream detail: %v", got)
+			}
+		}
 	}
 }
