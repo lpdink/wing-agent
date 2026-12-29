@@ -22,11 +22,9 @@ use crate::protocol::EventMeta;
 use crate::protocol::FEEDBACK_WAITER_INACTIVE;
 use crate::protocol::SessionSnapshot;
 use crate::protocol::WingEvent;
-use crate::shared::constants::TOOL_TODO;
 use crate::shared::panels::ask::AskPanel;
 use crate::ui::cells::ask_msg::AskMessage;
 use crate::ui::cells::diff_view::DiffView;
-use crate::ui::cells::todo_msg::TodoMessage;
 use crate::ui::cells::tool_call::ToolCallBlock;
 use crate::ui::cells::tool_call::ToolStatus;
 use crate::ui::chat_view::{ChatCell, UserMessageBody};
@@ -961,7 +959,7 @@ impl App {
         }
     }
 
-    /// Handle tool call results with tool-specific routing.
+    /// Attach a result to its tool card, creating one if the call event was lost.
     ///
     /// Rendering decisions (hidden, full, truncated) are delegated to
     /// `ToolCallBlock::to_lines()` via the `ToolRenderer` strategy pattern.
@@ -980,34 +978,6 @@ impl App {
             return;
         }
 
-        // Special handling for TodoWrite — render as TodoMessage cell anchored directly after its ToolCall cell.
-        // Concurrent tool execution makes results arrive out of order, so appending would misplace the todo list
-        // below unrelated cells.
-        if tool_name == TOOL_TODO
-            && tool_success
-            && let Some(todo) = TodoMessage::from_tool_args(&tool_args)
-        {
-            let todo_cell = ChatCell::Todo(todo);
-            if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
-                // Mark the ToolCall cell Success (mirrors replay behavior;
-                // the early return previously left it Pending forever).
-                self.chat
-                    .set_tool_result_by_index(idx, tool_result, tool_success);
-                // Cannot fail — the ToolCall cell was just located above.
-                let _ = self.chat.insert_after_tool_call(&tool_call_id, todo_cell);
-            } else {
-                // Orphan result (lost ToolCall event) — mirror the unified
-                // path below: show the ToolCall block, then the todo list.
-                let mut block = ToolCallBlock::new(tool_name, tool_args, tool_call_id);
-                block.set_result(tool_result, tool_success);
-                self.chat.push(ChatCell::ToolCall(block));
-                self.chat.push(todo_cell);
-            }
-            tracing::debug!("todo updated");
-            return;
-        }
-
-        // Unified path: set result on existing ToolCallBlock, or create orphan.
         if let Some(idx) = self.chat.tool_call_index(&tool_call_id) {
             self.chat
                 .set_tool_result_by_index(idx, tool_result, tool_success);

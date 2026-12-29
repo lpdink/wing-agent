@@ -391,6 +391,10 @@ impl ToolCards {
 
 /// 不需要工具卡片记忆的事件映射。
 fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
+    // ACP permits an agent message when session notices have not been negotiated.
+    if let Some(message) = event.non_retry_warning() {
+        return text_update(&format!("[Wing warning] {message}\n\n"), false);
+    }
     match event {
         WingEvent::UserMessageCommitted { content, media, .. } => {
             user_chunk_with_media(content, media)
@@ -408,7 +412,7 @@ fn stateless_updates(event: &WingEvent) -> Vec<SessionUpdate> {
             ..
         } => usage_update(*total_tokens, *context_window_tokens),
         other => {
-            // 其余事件（delivered / notice / done / llm_call_metrics / compact_done / session_init / unknown …）
+            // 其余事件（delivered / retry notices / done / llm_call_metrics / compact_done / session_init / unknown …）
             // 不产生 ACP 帧。`session_state_changed{model}` **不在这里**映射：它是会话级事实、与在途 prompt
             // 无关，模型变更的中继在 `session` 模块。
             tracing::debug!(event_type = other.event_type(), "acp: event not mapped");
@@ -646,7 +650,7 @@ fn percent_decode_minimal(input: &str) -> String {
 fn tool_kind(tool_name: &str) -> ToolKind {
     match tool_name.to_ascii_lowercase().as_str() {
         "bash" => ToolKind::Execute,
-        "read" | "readimage" => ToolKind::Read,
+        "read" => ToolKind::Read,
         "write" | "edit" => ToolKind::Edit,
         "glob" | "grep" => ToolKind::Search,
         _ => ToolKind::Other,
@@ -666,9 +670,7 @@ fn tool_title(tool_name: &str, args: &serde_json::Value) -> String {
                 line
             }
         }
-        "read" | "readimage" | "write" | "edit" => {
-            str_arg(args, "path").unwrap_or_else(|| tool_name.to_string())
-        }
+        "read" | "write" | "edit" => str_arg(args, "path").unwrap_or_else(|| tool_name.to_string()),
         "glob" | "grep" => {
             let pattern = str_arg(args, "pattern").unwrap_or_default();
             match str_arg(args, "path") {
@@ -682,7 +684,6 @@ fn tool_title(tool_name: &str, args: &serde_json::Value) -> String {
                 }
             }
         }
-        "todowrite" => "Update todos".to_string(),
         "askuserquestion" => "Ask user".to_string(),
         _ => tool_name.to_string(),
     }
@@ -691,7 +692,7 @@ fn tool_title(tool_name: &str, args: &serde_json::Value) -> String {
 /// 工具影响的文件（客户端据此做 follow-along 跳转）。
 fn tool_locations(tool_name: &str, args: &serde_json::Value) -> Vec<ToolCallLocation> {
     match tool_name.to_ascii_lowercase().as_str() {
-        "read" | "readimage" | "write" | "edit" => match str_arg(args, "path") {
+        "read" | "write" | "edit" => match str_arg(args, "path") {
             Some(path) => vec![ToolCallLocation::new(path)],
             None => Vec::new(),
         },
@@ -991,16 +992,20 @@ mod tests {
     }
 
     #[test]
-    fn read_and_read_image_are_read_kind_with_location() {
+    fn read_has_read_kind_and_file_location() {
         assert_eq!(tool_kind("Read"), ToolKind::Read);
         assert_eq!(tool_kind("read"), ToolKind::Read);
-        assert_eq!(tool_kind("ReadImage"), ToolKind::Read);
         let args = json!({"path": "/tmp/a.rs"});
         assert_eq!(tool_title("Read", &args), "/tmp/a.rs");
         let locations = tool_locations("Read", &args);
         assert_eq!(locations.len(), 1);
         assert_eq!(locations[0].path.to_string_lossy(), "/tmp/a.rs");
-        assert_eq!(tool_locations("ReadImage", &args).len(), 1);
+        let shot = json!({"path": "/tmp/shot.png"});
+        assert_eq!(tool_title("Read", &shot), "/tmp/shot.png");
+        assert_eq!(
+            tool_locations("Read", &shot)[0].path.to_string_lossy(),
+            "/tmp/shot.png"
+        );
     }
 
     #[test]
@@ -1033,9 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_and_ask_titles() {
-        assert_eq!(tool_kind("TodoWrite"), ToolKind::Other);
-        assert_eq!(tool_title("TodoWrite", &json!({})), "Update todos");
+    fn ask_title_and_kind() {
         assert_eq!(tool_kind("AskUserQuestion"), ToolKind::Other);
         assert_eq!(tool_title("AskUserQuestion", &json!({})), "Ask user");
     }
@@ -1419,6 +1422,23 @@ mod tests {
     }
 
     #[test]
+    fn session_warning_is_labelled_and_nonterminal() {
+        let warning = event(json!({
+            "type": "notice", "level": "warning", "message": "Saved tool names conflict.",
+            "created_at": "c", "session_id": "s1", "request_id": "r",
+        }));
+        assert_eq!(turn_end(&warning), None);
+        let SessionUpdate::AgentMessageChunk(chunk) = single(ToolCards::default().apply(&warning))
+        else {
+            panic!("expected a warning message");
+        };
+        assert_eq!(
+            chunk.content,
+            ContentBlock::from("[Wing warning] Saved tool names conflict.\n\n".to_string())
+        );
+    }
+
+    #[test]
     fn ignored_events_produce_no_frames() {
         let mut cards = ToolCards::default();
         let ignored = [
@@ -1426,6 +1446,9 @@ mod tests {
             json!({"type": "done", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "turn_started", "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "user_message_accepted", "content": "x", "origin_request_id": "r",
+                   "created_at": "c", "session_id": "s1", "request_id": "r"}),
+            json!({"type": "notice", "message": "private retry detail", "level": "warning",
+                   "attempt": 1, "max_attempts": 3, "retry_in_s": 2,
                    "created_at": "c", "session_id": "s1", "request_id": "r"}),
             json!({"type": "notice", "message": "retrying", "created_at": "c",
                    "session_id": "s1", "request_id": "r"}),

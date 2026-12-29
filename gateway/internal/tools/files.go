@@ -75,7 +75,7 @@ func universalNewlines(text string) string {
 }
 
 func readText(ctx context.Context, path string) (string, error) {
-	raw, err := readBytes(ctx, path, -1)
+	raw, err := readBytes(ctx, path)
 	if err != nil {
 		return "", err
 	}
@@ -85,7 +85,7 @@ func readText(ctx context.Context, path string) (string, error) {
 	return universalNewlines(string(raw)), nil
 }
 
-func readBytes(ctx context.Context, path string, limit int64) ([]byte, error) {
+func readBytes(ctx context.Context, path string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -101,9 +101,6 @@ func readBytes(ctx context.Context, path string, limit int64) ([]byte, error) {
 			return nil, err
 		}
 		reader = fifoReader{ctx: ctx, conn: conn}
-	}
-	if limit >= 0 {
-		reader = io.LimitReader(reader, limit)
 	}
 	return io.ReadAll(reader)
 }

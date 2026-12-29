@@ -54,7 +54,7 @@ WS_RUN = (
 GATEWAY_LOG = WING_HOME / "gateway.log"
 
 #: 可见的工具集（速度演示里模型不调工具，但保持一致，配置形态才只有一处）。
-TOOLS = ("Bash", "Read", "Write", "Edit", "Glob", "Grep", "TodoWrite")
+TOOLS = ("Bash", "Read", "Write", "Edit", "Glob", "Grep")
 
 
 def _executable(path: Path, target: str) -> Path:

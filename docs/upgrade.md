@@ -118,6 +118,27 @@ instead of relying on reload.
 
 ## Permissions and extensions
 
+Wing no longer registers the separate image reader or the task-list tool.
+Use `wing tools` to check the available names and remove retired entries from
+your tool lists. Keep `Read` once if the agent may read both text and images.
+For image-only access, leave out `Read` and attach selected images as user
+input. Wing preserves your YAML and past tool calls.
+
+- In `agents[].tools`, list only the tools the template may use. Unknown
+  names are skipped. Omitting the key and setting `tools: []` both grant
+  zero tools.
+- On a new session, omitting `agent.tools` inherits the template's tools.
+  To grant no tools, send `{"agent":{"tools":[]}}` in the create request.
+  Explicit overrides containing an unknown name fail with HTTP 400.
+- For a new stdio session, select the empty template by name, for example
+  `wing -p "Summarize this" --agent restricted`. Omitting `--tools`, passing
+  `--tools ""` and passing `--tools default` all inherit the template's tools.
+  Check the template first because new stdio sessions enable YOLO.
+- For an existing session, run `wing update SESSION_ID --tools ""` to clear
+  all tools. Verify the result with `wing info SESSION_ID` before continuing.
+
+### Other permission and extension changes
+
 - The top-level `yolo` defaults to `false`. An agent's `yolo` can override it
   (`null` inherits). Without YOLO, each nonempty built-in Bash call, even
   whitespace or a repeated command, requires approval. Rejection, cancellation
@@ -125,6 +146,15 @@ instead of relying on reload.
 - New `wing run` and stdio (`wing -p`) sessions force YOLO. Restrict tools before
   dispatch. `wing run -r` keeps the session's YOLO setting. `wing resume` loads
   an existing session without sending a new prompt.
+- A session without an explicit tool list inherits its template. On resume,
+  an explicit list grants only the tools that still resolve. The session runs
+  without tools if the list is empty, all entries are unavailable, or two
+  entries have the same name in the model request. The gateway preserves the
+  saved list and warns subscribers about missing or conflicting tools. The TUI
+  shows the warning in the session, `wing -p` writes it to stderr, and ACP
+  sends a message marked `[Wing warning]`. These notices are transient.
+  Check `wing info <id>` for the active tools. To replace the entire list,
+  run `wing update <id> --tools Read,Glob`.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
   as extra fields. Nonempty values trigger warnings in the startup log
   (`$WING_HOME/core/logs/gateway.log` for `wing start`), on reload and on save.

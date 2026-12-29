@@ -180,12 +180,7 @@ pub(crate) fn product_groups() -> Vec<SettingGroup> {
             "Agent 行为与内置工具的通用开关",
             &["yolo", "steer", "tool_result_truncate"],
         ),
-        group(
-            "images",
-            "Images",
-            "ReadImage 与请求期图片投影",
-            &["images"],
-        ),
+        group("images", "Images", "Read 读图与请求期图片投影", &["images"]),
         group(
             "sessions",
             "Sessions",

@@ -35,6 +35,7 @@ use common::e2e::{
 const SESSION_ID: &str = "20260101-000000-resident";
 const STREAM_KINDS: &[&str] = &[
     "turn_started",
+    "notice",
     "error",
     "done",
     "interrupted",

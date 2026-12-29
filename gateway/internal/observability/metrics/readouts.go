@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	runtimemetrics "runtime/metrics"
 	"slices"
 	"time"
 	"unicode/utf8"
@@ -49,6 +50,10 @@ type Sources struct {
 // Render exposes Prometheus text 0.0.4. Scrape authorization and the metrics
 // enabled switch are enforced by the HTTP boundary before invoking this method.
 func (r *Registry) Render(sources Sources) string {
+	return r.renderWithRSS(sources, currentRSSBytes)
+}
+
+func (r *Registry) renderWithRSS(sources Sources, readRSS func() (uint64, bool)) string {
 	started := time.Now()
 	live := make(map[Metric][]reading)
 	put := func(metric Metric, value float64, labels ...string) {
@@ -112,6 +117,12 @@ func (r *Registry) Render(sources Sources) string {
 		if err != nil || !r.collectProviders(values, put) {
 			failed(ProviderInflight)
 		}
+	}
+	collectRuntime(runtimemetrics.Read, put, failed)
+	if rss, ok := readRSS(); ok {
+		put(ProcessRSS, float64(rss))
+	} else {
+		failed(ProcessRSS)
 	}
 	for metric, value := range systemReadings(r.options.Home) {
 		if metric == HostLoad {

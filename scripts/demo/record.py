@@ -89,7 +89,7 @@ def agg_url() -> str:
 #: 剧情模式默认抓的静态图：按**屏幕内容**挑帧（比按时间猜稳：转录快慢会抖）。
 #: 每项 = (帧里要出现的文本, 输出名)；``<last>`` 是特殊标记：取最后一帧。
 STILLS: list[tuple[str, str]] = [
-    ("Adding retry", "todos"),
+    ("FAILED (errors=2)", "failures"),
     ("+ def fetch(", "diff"),
     ("<last>", "final"),
 ]
@@ -99,7 +99,7 @@ SPEED_PROMPT = "walk me through the design of a reliable job queue"
 
 #: 录完之后必须在某一帧里出现的内容——没有就说明这次录制是坏的（工具 schema 漂了、
 #: 沙箱拦了 Bash、provider 没起来），此时**不能**把 GIF 写出去覆盖上一版资产。
-STORY_EXPECT = ("+ def fetch(", "OK", "All three tests pass.")
+STORY_EXPECT = ("FAILED (errors=2)", "+ def fetch(", "OK", "All three tests pass.")
 #: 速度图还要能看到「用户问的」和「模型答的」——问句打错或语料接错都会在这里断掉
 #: （曾经真的漏过：`--prompt` 的默认值吞掉了模式选择，四张图全是 hero 的问题配队列文档）。
 SPEED_EXPECT = (" t/s ", "walk me through", "job queue")

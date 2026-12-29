@@ -265,6 +265,34 @@ fn snapshot_history_decodes_the_optional_tool_outcome() {
 }
 
 #[test]
+fn read_result_keeps_the_image_summary_and_reference() {
+    let WingEvent::ToolCallResult {
+        tool_args,
+        tool_result,
+        tool_success,
+        tool_media,
+        ..
+    } = decode(GO_FRAMES, "tool_call_result", |raw| {
+        raw["tool_name"] == "Read"
+    })
+    else {
+        panic!("expected a tool result");
+    };
+    assert!(tool_success);
+    assert_eq!(tool_args["path"], "/tmp/shot.png");
+    assert!(
+        tool_result.starts_with("[image: /tmp/shot.png | png 640x480 | 4.0 KB | id 5f2a5f2a |")
+    );
+    assert_eq!(tool_media.len(), 1);
+    let image = &tool_media[0];
+    assert_eq!(image.id, "5f2a".repeat(16));
+    assert_eq!(image.mime, "image/png");
+    assert_eq!(image.bytes, 4096);
+    assert_eq!((image.width, image.height), (640, 480));
+    assert_eq!(image.name.as_deref(), Some("shot.png"));
+}
+
+#[test]
 fn event_metadata_keeps_the_naive_local_timestamp() {
     for source in SOURCES {
         let WingEvent::Text { content, meta } = decode(source, "text", |_| true) else {

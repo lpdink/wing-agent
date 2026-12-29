@@ -40,7 +40,7 @@ async def read(
     except PermissionError:
         return f"read_file: {path}: Permission denied"
 
-    # 二进制探测与核心 Read 一致（首 8KB 含 NUL 即判定）
+    # 远程文本工具按首 8 KiB 的 NUL 拒绝二进制文件。
     if b"\x00" in raw[:8192]:
         import mimetypes
 

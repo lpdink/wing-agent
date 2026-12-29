@@ -60,6 +60,9 @@ register_standard_tools(host, workspace="/path/to/workdir")
 asyncio.run(host.run())
 ```
 
+SDK 的远程 `Read` 读取文本。需要让视觉模型查看网关上的图片时，在会话的工具列表中选择内置 `Read`。
+图片摘要见 `tool_call_result.tool_result`，引用见 `tool_media`，读回历史时在工具消息的 `media` 中。
+
 路径类工具（Read/Write/Edit/Glob/Grep）受 workspace 约束（realpath 校验，
 拒绝逃逸）；**这不是安全边界**——Bash 工具不受限，可访问宿主任意资源。
 远程工具没有内置 Bash 的逐次审批路径，只应连接受信任的 Gateway，并在工具宿主自行实施授权和隔离。

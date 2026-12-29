@@ -1,10 +1,6 @@
 """恢复链上的「记录 → 运行态」：记录失效时的降级与切换模板后的会话级保留。
 
-被守的语义（session/session.py 的 ``_restore_persisted_*`` + session/model_binding.py
-+ session/override.py）：
-
-- 记录的**工具集**里已不可解析的 ref 被跳过并 WARN；**全部**不可解析时保留模板
-  工具集（不把会话变成"没有工具"）；
+- 显式工具记录只恢复仍能解析的权限，全失效或名称冲突时禁用工具并提醒用户；
 - 记录的**模型**三元组解析不出 provider 时：恢复回落到模板默认，但**记录保留**
   （配置修好后还能恢复）；冷列表（未加载）走同一条判定链给出同样的答案；
 - **追加系统提示词是会话级内容**：切换模板（重建 agent）之后仍在请求前缀里；
@@ -22,7 +18,7 @@ import yaml
 
 from _session_helpers import evict
 
-from wing_probe import Driver, Probe, Turn
+from wing_probe import Driver, DriverHttpError, Probe, ToolCall, ToolHost, Turn
 
 MODEL = "probe/resume-records"
 #: 模板默认模型（种子会话没有模型记录 → 恢复后落在它上面）。
@@ -35,8 +31,6 @@ pytestmark = [
     pytest.mark.probe_env(models=[MODEL, SWITCHED_MODEL]),
 ]
 
-SEEDED_TOOLS = "seeded-recorded-tools"
-SEEDED_NO_TOOLS = "seeded-unresolvable-tools"
 SEEDED_MODEL = "seeded-unrecordable-model"
 
 
@@ -79,25 +73,93 @@ async def test_cold_resume_preserves_on_disk_session_identity(
     assert [message["content"] for message in sync.data["messages"]] == [expected_text]
 
 
-@pytest.mark.timeout(120)
-async def test_recorded_tools_that_no_longer_resolve_are_skipped(probe: Probe) -> None:
-    """记录工具集里的失效 ref 被跳过；全失效时保留模板工具集。"""
-    probe.register(DEFAULT_MODEL, Turn.of(text="one"), Turn.of(text="two"))
-    _seed(probe, SEEDED_TOOLS, metadata_extra={"tools": ["Bash", "NoSuchTool"]})
-    _seed(probe, SEEDED_NO_TOOLS, metadata_extra={"tools": ["NoSuchTool"]})
-    driver = probe.driver_required
+@pytest.mark.parametrize(
+    ("recorded", "expected", "collision"),
+    [
+        (["archive.lookup"], [], False),
+        (["Read", "archive.lookup"], ["Read"], False),
+        ([], [], False),
+        (["Read", "archive.lookup"], [], True),
+    ],
+    ids=["missing", "partial", "empty", "collision"],
+)
+async def test_recorded_tools_that_no_longer_resolve_are_skipped(
+    probe: Probe, recorded: list[str], expected: list[str], collision: bool
+) -> None:
+    """真实会话重启后不扩大权限。用户可以重新授权，下一次冷恢复仍生效。"""
 
-    partial = await driver.resume(SEEDED_TOOLS)
-    assert (await partial.chat("first")).data["result"] == "one"
-    # 生效工具集 = 记录里**还能解析**的那部分（声明集直接跟随它）。
-    assert probe.request(DEFAULT_MODEL, index=0).context().tool_names == ["Bash"]
+    def host_with_name(name: str) -> ToolHost:
+        host = ToolHost("archive", probe.env.gateway_url)
+        host.add_tool("lookup", lambda: "record", llm_name=name)
+        return host
 
-    # 记录里一条都解析不出 → 保留模板工具集（而不是变成零工具）。
-    whole = await driver.resume(SEEDED_NO_TOOLS)
-    assert (await whole.chat("second")).data["result"] == "two"
-    template_tools = probe.request(DEFAULT_MODEL, index=1).context().tool_names
-    assert len(template_tools) > 1, template_tools
-    assert "Bash" in template_tools, template_tools
+    original = host_with_name("Lookup")
+    try:
+        await original.start()
+        session = await probe.session(model=MODEL, tools=recorded, yolo=True)
+        sid = session.session_id
+        metadata = session.session_dir / "metadata.json"
+        assert json.loads(metadata.read_bytes())["tools"] == recorded
+    finally:
+        await original.close()
+    await probe.restart_gateway()
+
+    replacement = host_with_name("Read") if collision else None
+    try:
+        if replacement:
+            await replacement.start()
+        restored = await probe.resume(sid)
+        sync = await restored.watch.expect("sync_session")
+        assert sync.data["agent"]["tools"] == expected
+        if recorded:
+            notice = await restored.watch.expect("notice")
+            assert notice.data["level"] == "warning"
+            assert ("conflict" if collision else "archive.lookup") in notice.data[
+                "message"
+            ]
+        assert (await restored.info())["yolo"] is True
+        assert (await restored.get())["agent"]["tools"] == expected
+        with pytest.raises(DriverHttpError) as rejected:
+            await restored.set_tools(["Write", "MissingTool"])
+        assert rejected.value.status == 400
+
+        write = ToolCall("Write", {"path": "output", "content": "authorized"})
+        probe.register(
+            MODEL,
+            Turn.of(
+                tool_calls=[write, ToolCall("Bash", {"command": "touch forbidden"})]
+            ),
+            Turn.of(text="denied"),
+            Turn.of(tool_calls=[write]),
+            Turn.of(text="allowed"),
+        )
+        assert (await restored.chat("try both tools")).data["result"] == "denied"
+        assert probe.context(MODEL, 0).tool_names == expected
+        results = restored.watch.events("tool_call_result")
+        assert {e.data["tool_name"] for e in results} == {"Bash", "Write"}
+        for event in results:
+            assert event.data["tool_success"] is False
+            assert "unknown tool" in event.data["tool_result"]
+        restored.watch.assert_never("ask")
+        if not recorded:
+            restored.watch.assert_never("notice")
+        probe.files.assert_missing("output")
+        probe.files.assert_missing("forbidden")
+        assert json.loads(metadata.read_bytes())["tools"] == recorded
+        await restored.set_tools(["Write"])
+        assert (await restored.get())["agent"]["tools"] == ["Write"]
+    finally:
+        if replacement:
+            await replacement.close()
+
+    await probe.restart_gateway()
+    rebound = await probe.resume(sid)
+    assert (await rebound.chat("write now")).data["result"] == "allowed"
+    assert probe.context(MODEL, 2).tool_names == ["Write"]
+    assert json.loads(metadata.read_bytes())["tools"] == ["Write"]
+    probe.files.assert_content("output", equals="authorized")
+    rebound.watch.assert_never("notice")
+    rebound.history.assert_tool_pairing()
 
 
 @pytest.mark.timeout(120)

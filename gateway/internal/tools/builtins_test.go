@@ -49,7 +49,14 @@ func execute(t *testing.T, snapshot Snapshot, inv Invocation, name, raw string) 
 }
 
 func TestBuiltinDeclarationsAndResultBoundary(t *testing.T) {
-	refs := []string{"Write", "Bash", "AskUserQuestion", "Edit", "Glob", "Grep", "Read", "ReadImage", "TodoWrite"}
+	refs := []string{"Write", "Bash", "AskUserQuestion", "Edit", "Glob", "Grep", "Read"}
+	registry := NewRegistry()
+	if err := InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.List()) != len(refs) {
+		t.Fatalf("expected only %v, got %d tools", refs, len(registry.List()))
+	}
 	s := builtinsForTest(t, refs...)
 	if !reflect.DeepEqual(s.Refs(), refs) {
 		t.Fatalf("refs %v", s.Refs())
@@ -117,13 +124,9 @@ func TestBuiltinFilesystemDiffsAndModes(t *testing.T) {
 	}
 }
 
-func TestReadImageVisionAndStoredContent(t *testing.T) {
-	s := builtinsForTest(t, "ReadImage")
+func TestReadChecksVisionBeforeStoringImages(t *testing.T) {
+	s := builtinsForTest(t, "Read")
 	inv := Invocation{CWD: t.TempDir(), Model: "plain: model"}
-	denied := execute(t, s, inv, "ReadImage", `{"path":"missing"}`)
-	if denied.Success || !strings.Contains(denied.Content, "No file was read.") || !strings.Contains(denied.Content, `- name: "plain: model"`) {
-		t.Fatalf("vision gate %+v", denied)
-	}
 	var imageBytes bytes.Buffer
 	if err := png.Encode(&imageBytes, image.NewGray(image.Rect(0, 0, 123, 45))); err != nil {
 		t.Fatal(err)
@@ -131,6 +134,10 @@ func TestReadImageVisionAndStoredContent(t *testing.T) {
 	source := imageBytes.Bytes()
 	if err := os.WriteFile(filepath.Join(inv.CWD, "image.bin"), source, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	denied := execute(t, s, inv, "Read", `{"path":"image.bin"}`)
+	if denied.Success || !strings.Contains(denied.Content, "No image was stored.") || !strings.Contains(denied.Content, `- name: "plain: model"`) {
+		t.Fatalf("vision gate %+v", denied)
 	}
 	var data []byte
 	var id string
@@ -153,12 +160,12 @@ func TestReadImageVisionAndStoredContent(t *testing.T) {
 		return nil
 	})
 	inv.ImageMaxEdge = 122
-	oversize := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
+	oversize := execute(t, s, inv, "Read", `{"path":"image.bin"}`)
 	if oversize.Success || id != "" || !strings.Contains(oversize.Content, "123x45 exceeds the 122 px long-edge limit") || !strings.Contains(oversize.Content, "sips -Z 122 ") {
 		t.Fatalf("edge gate = %+v, stored=%q", oversize, id)
 	}
 	inv.ImageMaxEdge = 123
-	attached := execute(t, s, inv, "ReadImage", `{"path":"image.bin"}`)
+	attached := execute(t, s, inv, "Read", `{"path":"image.bin"}`)
 	if !attached.Success || len(attached.Media) != 1 || attached.Media[0].MIME != "image/png" || attached.Media[0].ID != id || len(id) != 64 || !slices.Equal(source, data) || attached.Content != fmt.Sprintf("png 123x45 | %d bytes", len(source)) {
 		t.Fatalf("image result %+v; bytes=%x", attached, data)
 	}
@@ -170,37 +177,23 @@ func (f mediaFunc) WriteMedia(ctx context.Context, id string, data []byte) error
 	return f(ctx, id, data)
 }
 
-func TestBuiltinSearchAndTodo(t *testing.T) {
-	s := builtinsForTest(t, "Glob", "Grep", "TodoWrite")
-	inv := Invocation{CWD: t.TempDir(), SessionID: "a"}
-	if _, err := exec.LookPath("rg"); err == nil {
-		if err := os.WriteFile(filepath.Join(inv.CWD, "a.txt"), []byte("hello\nWorld!\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		for _, test := range []struct{ name, args, want string }{
-			{"Glob", `{"pattern":"*.txt"}`, "a.txt"},
-			{"Grep", `{"pattern":"world","path":"a.txt","i":true,"output_mode":"content"}`, "a.txt:2:World!"},
-			{"Grep", `{"pattern":"world","path":"a.txt","i":true,"output_mode":"count"}`, "a.txt: 1"},
-		} {
-			result := execute(t, s, inv, test.name, test.args)
-			if !result.Success || result.Content != test.want {
-				t.Fatalf("%s: %+v", test.name, result)
-			}
-		}
-	} else {
-		t.Log("ripgrep unavailable; search assertions require rg")
+func TestBuiltinSearch(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("search assertions require rg")
 	}
-	started := execute(t, s, inv, "TodoWrite", `{"todos":[{"content":"one","status":"in_progress"},{"content":"two","status":"in_progress"},{"content":"three","status":"pending"}]}`)
-	if !started.Success || !strings.Contains(started.Content, "Currently two") || !strings.Contains(started.Content, "Downgraded to pending: ['one']") {
-		t.Fatalf("started %+v", started)
+	s := builtinsForTest(t, "Glob", "Grep")
+	inv := Invocation{CWD: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(inv.CWD, "a.txt"), []byte("hello\nWorld!\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	const done = `{"todos":[{"content":"one","status":"completed"},{"content":"two","status":"completed"},{"content":"three","status":"completed"}]}`
-	other := inv
-	other.SessionID = "b"
-	for i, call := range []Invocation{other, inv, inv} {
-		result := execute(t, s, call, "TodoWrite", done)
-		if !result.Success || !strings.HasPrefix(result.Content, "All todos completed.") || strings.Contains(result.Content, "marked 3 tasks") != (i == 1) {
-			t.Fatalf("done %d: %+v", i, result)
+	for _, test := range []struct{ name, args, want string }{
+		{"Glob", `{"pattern":"*.txt"}`, "a.txt"},
+		{"Grep", `{"pattern":"world","path":"a.txt","i":true,"output_mode":"content"}`, "a.txt:2:World!"},
+		{"Grep", `{"pattern":"world","path":"a.txt","i":true,"output_mode":"count"}`, "a.txt: 1"},
+	} {
+		result := execute(t, s, inv, test.name, test.args)
+		if !result.Success || result.Content != test.want {
+			t.Fatalf("%s: %+v", test.name, result)
 		}
 	}
 }
@@ -413,32 +406,6 @@ func TestGrepSingleDashFilename(t *testing.T) {
 	}
 }
 
-func TestForgetSessionClearsOnlyThatTodoList(t *testing.T) {
-	r := NewRegistry()
-	if err := InstallBuiltins(r); err != nil {
-		t.Fatal(err)
-	}
-	binding, _ := r.Resolve("TodoWrite")
-	s, err := Bind([]Binding{binding})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const pending = `{"todos":[{"content":"one","status":"pending"},{"content":"two","status":"in_progress"},{"content":"three","status":"pending"}]}`
-	const done = `{"todos":[{"content":"one","status":"completed"},{"content":"two","status":"completed"},{"content":"three","status":"completed"}]}`
-	for _, session := range []string{"removed", "retained"} {
-		if result := execute(t, s, Invocation{SessionID: session}, "TodoWrite", pending); !result.Success {
-			t.Fatalf("start %+v", result)
-		}
-	}
-	r.ForgetSession("removed")
-	for _, session := range []string{"removed", "retained"} {
-		result := execute(t, s, Invocation{SessionID: session}, "TodoWrite", done)
-		if !result.Success || strings.Contains(result.Content, "marked 3 tasks") != (session == "retained") {
-			t.Fatalf("%s: %+v", session, result)
-		}
-	}
-}
-
 func TestReadReportsOpenPermissionDenied(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can open a mode 000 file")
@@ -453,28 +420,6 @@ func TestReadReportsOpenPermissionDenied(t *testing.T) {
 	want := fmt.Sprintf("read_file: %s: [Errno %d] Permission denied: '%s'", path, syscall.EACCES, path)
 	if result.Success || result.Content != want {
 		t.Fatalf("read = %+v, want %q", result, want)
-	}
-}
-
-func TestTodoRejectedBatchPreservesPendingWorkForRetry(t *testing.T) {
-	s := builtinsForTest(t, "TodoWrite")
-	inv := Invocation{SessionID: "retry"}
-	const pending = `{"todos":[{"content":"one","status":"pending"},{"content":"two","status":"pending"},{"content":"three","status":"pending"}]}`
-	if r := execute(t, s, inv, "TodoWrite", pending); !r.Success || !strings.Contains(r.Content, "Next task: one") {
-		t.Fatalf("queue: %+v", r)
-	}
-	const bad = `{"todos":[{"content":" ","status":"pending"},{"content":"one","status":"done"}]}`
-	r := execute(t, s, inv, "TodoWrite", bad)
-	if r.Success || !strings.Contains(r.Content, "No valid todo items") || !strings.Contains(r.Content, "missing or empty") || !strings.Contains(r.Content, "invalid status 'done'") {
-		t.Fatalf("invalid items: %+v", r)
-	}
-	const partial = `{"todos":[{"content":"one","status":"completed"},null]}`
-	if r := execute(t, s, inv, "TodoWrite", partial); r.Success || !strings.Contains(r.Content, "item 1 must be an object") {
-		t.Fatalf("malformed batch: %+v", r)
-	}
-	done := strings.ReplaceAll(pending, "pending", "completed")
-	if r := execute(t, s, inv, "TodoWrite", done); !r.Success || !strings.Contains(r.Content, "marked 3 tasks") {
-		t.Fatalf("retry lost pending items: %+v", r)
 	}
 }
 

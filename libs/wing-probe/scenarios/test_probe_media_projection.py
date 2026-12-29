@@ -400,11 +400,11 @@ async def test_anthropic_inline_keeps_the_image_inside_the_tool_result(
         # 真实形态：模型先说一句再调工具（assistant 消息里 text 块与 tool_use 块并存）。
         Turn.of(
             text="let me look",
-            tool_calls=[ToolCall("ReadImage", {"path": "inline.png"})],
+            tool_calls=[ToolCall("Read", {"path": "inline.png"})],
         ),
         Turn.of(text="seen inline"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("read it inline")
     assert result.data["subtype"] == "success", result.data
 
@@ -445,10 +445,10 @@ async def test_anthropic_followup_moves_images_after_the_tool_segment(
     write_workspace_file(probe, "followup.png", data)
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "followup.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "followup.png"})]),
         Turn.of(text="seen later"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     result = await session.chat("read it with followup")
     assert result.data["subtype"] == "success", result.data
 
@@ -499,10 +499,10 @@ async def test_anthropic_placeholders_are_text_blocks_for_both_roles(
     write_workspace_file(probe, "big-tool.png", big)
     probe.register(
         VISION_MODEL,
-        Turn.of(tool_calls=[ToolCall("ReadImage", {"path": "big-tool.png"})]),
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "big-tool.png"})]),
         Turn.of(text="nothing attached"),
     )
-    session = await probe.session(model=VISION_MODEL, tools=["ReadImage"])
+    session = await probe.session(model=VISION_MODEL, tools=["Read"])
     ref = (await probe.driver_required.http.upload_media(session.session_id, big))[
         "media"
     ]

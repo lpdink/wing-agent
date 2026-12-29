@@ -122,11 +122,22 @@ func TestMetricsUsesBoundedLabelsAndExactTokenAccumulation(t *testing.T) {
 	if count := strings.Count(body, "\n"+`wing_errors_total{component="wake",kind="dispatch_failed"} `); count != 1 {
 		t.Errorf("wake dispatch failure appeared %d times", count)
 	}
-	for _, invalid := range []string{`tool="external tool"`, `model="caller data"`, `class="unexpected"`, `kind="arbitrary request"`,
+	for _, invalid := range []string{`wing_event_bus_subscriber_errors_total`, `tool="external tool"`, `model="caller data"`, `class="unexpected"`, `kind="arbitrary request"`,
 		`wing_llm_duration_seconds_count{provider="probe",model="other"}`, `wing_tool_duration_seconds_count{tool="other"}`, `kind="prompt"} 0`, `wing_errors_total{component="wake",kind="dispatch_failed"} 1`} {
 		if strings.Contains(body, invalid) {
 			t.Error("unexpected sample:", invalid)
 		}
+	}
+}
+
+func TestEscapeText(t *testing.T) {
+	const plain = "Go scheduler delay samples at or above the threshold in seconds"
+	var got string
+	if n := testing.AllocsPerRun(10, func() { got = escapeText(plain) }); n != 0 || got != plain {
+		t.Errorf("plain HELP text = %q, allocations per call = %g", got, n)
+	}
+	if got := escapeText("\\n\n\\\n\"中文"); got != `\\n\n\\\n"中文` {
+		t.Errorf("escaped HELP text = %q", got)
 	}
 }
 

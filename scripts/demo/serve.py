@@ -66,11 +66,6 @@ FETCH_NEW = '''def fetch(
     raise TransientError(f"{url} unavailable after {attempts} attempts") from last_error
 '''
 
-#: 三件任务，按序推进（第 3 项的名字在收尾时复用）。
-T_RUN = "Run the suite to see what fails"
-T_ADD = "Add retry + exponential backoff to client.fetch"
-T_RERUN = "Re-run the suite"
-
 RUN_RED = "python3 -m unittest 2>&1 | tail -n 6"
 RUN_GREEN = "python3 -m unittest -v"
 
@@ -102,19 +97,6 @@ def call(name: str, arguments: dict, *, every: int | None = None) -> ToolCall:
     return ToolCall(name, payload, cut=cuts(payload, every))
 
 
-def todo(items: list[tuple[str, str]]) -> ToolCall:
-    """TodoWrite 调用：``[(content, status)]``。"""
-    payload = []
-    for content, status in items:
-        item: dict[str, object] = {"content": content, "status": status}
-        if status == "in_progress":
-            item["activeForm"] = content.replace("Add ", "Adding ").replace(
-                "Run ", "Running "
-            )
-        payload.append(item)
-    return call("TodoWrite", {"todos": payload}, every=90)
-
-
 class DemoScript(Script):
     """剧本 + 一个给录制器看的信号：最后一轮被消费时报出来。
 
@@ -130,51 +112,33 @@ class DemoScript(Script):
 
 
 def build_script() -> Script:
-    """剧本：8 轮带工具调用 + 1 轮纯文本收尾（每轮 = 一次请求 / 一次模型输出）。"""
+    """读测试、复现失败、查实现、修改并复测，最后一轮输出结论。"""
     return DemoScript(
-        # 1) 读完清单 → 建任务列表
+        # 1) 读测试
         Turn.of(
-            thinking=(
-                "Three tests pin the behaviour: the body comes back unchanged, "
-                "transient failures are retried with doubling backoff, and the last "
-                "attempt re-raises as TransientError."
-            ),
-            text=(
-                "Two of the three tests are red — `fetch` never retries. I'll add "
-                "attempts + exponential backoff, keeping the `_sleep` seam so the "
-                "tests stay deterministic."
-            ),
-            tool_calls=[
-                todo([(T_RUN, "in_progress"), (T_ADD, "pending"), (T_RERUN, "pending")])
-            ],
-            usage=Usage(prompt_tokens=2_640, completion_tokens=286),
+            text="I'll check what the tests expect, then run them before changing `fetch`.",
+            tool_calls=[call("Read", {"path": "test_client.py"})],
+            usage=Usage(prompt_tokens=2_640, completion_tokens=42),
             **FAST,
         ),
         # 2) 先跑一遍：红
         Turn.of(
-            thinking="Run it before touching anything — the failures are the spec.",
+            thinking=(
+                "The body should come back unchanged. Transient failures should trigger "
+                "doubling backoff, with a TransientError after the last attempt."
+            ),
             tool_calls=[call("Bash", {"command": RUN_RED, "timeout": 60}, every=40)],
             usage=Usage(prompt_tokens=3_180, cached_tokens=2_640, completion_tokens=94),
             **FAST,
         ),
-        # 3) 勾掉第一项
+        # 3) 读文件
         Turn.of(
-            tool_calls=[
-                todo(
-                    [(T_RUN, "completed"), (T_ADD, "in_progress"), (T_RERUN, "pending")]
-                )
-            ],
-            usage=Usage(prompt_tokens=3_420, cached_tokens=3_180, completion_tokens=72),
-            **ARGS,
-        ),
-        # 4) 读文件
-        Turn.of(
-            thinking="Both failures come straight out of urlopen raising URLError.",
+            text="Two tests fail with `URLError`. I'll check how `fetch` handles it.",
             tool_calls=[call("Read", {"path": "client.py"}, every=30)],
-            usage=Usage(prompt_tokens=3_640, cached_tokens=3_420, completion_tokens=78),
+            usage=Usage(prompt_tokens=3_640, cached_tokens=3_180, completion_tokens=78),
             **FAST,
         ),
-        # 5) 确认没有第二处调用点
+        # 4) 确认没有第二处调用点
         Turn.of(
             tool_calls=[
                 call("Grep", {"pattern": "_sleep", "output_mode": "content"}, every=30)
@@ -182,7 +146,7 @@ def build_script() -> Script:
             usage=Usage(prompt_tokens=3_860, cached_tokens=3_640, completion_tokens=64),
             **ARGS,
         ),
-        # 6) 改文件 → diff 逐行长出来
+        # 5) 改文件 → diff 逐行长出来
         Turn.of(
             thinking=(
                 "Keep the diff small: wrap the request in a loop, reuse the _sleep "
@@ -204,21 +168,11 @@ def build_script() -> Script:
             ),
             **FAST,
         ),
-        # 7) 再跑一遍：绿
+        # 6) 再跑一遍：绿
         Turn.of(
             tool_calls=[call("Bash", {"command": RUN_GREEN, "timeout": 60}, every=40)],
             usage=Usage(prompt_tokens=4_460, cached_tokens=4_120, completion_tokens=86),
             **FAST,
-        ),
-        # 8) 收尾：勾完 + 结论
-        Turn.of(
-            tool_calls=[
-                todo(
-                    [(T_RUN, "completed"), (T_ADD, "completed"), (T_RERUN, "completed")]
-                )
-            ],
-            usage=Usage(prompt_tokens=4_620, cached_tokens=4_460, completion_tokens=64),
-            **ARGS,
         ),
         Turn.of(
             text=(
@@ -230,7 +184,7 @@ def build_script() -> Script:
                 "- Both knobs are per-call: `fetch(url, attempts=5, backoff=0.1)`."
             ),
             usage=Usage(
-                prompt_tokens=4_780, cached_tokens=4_620, completion_tokens=212
+                prompt_tokens=4_780, cached_tokens=4_460, completion_tokens=212
             ),
             **FAST,
         ),

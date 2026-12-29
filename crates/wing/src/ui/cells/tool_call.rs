@@ -6,12 +6,11 @@
 //! Header examples:
 //!   ⦁ Bash(ls -la) 3s/30s        — execution elapsed/timeout
 //!   ⦁ Read(wing/src/main.rs)
-//!   ⦁ ReadImage(shot.png)   — basename only
 //!   ⦁ Glob(src/**/*.ts, **/*.py)
 //!
 //! Result strategies:
-//!   Hidden    — success result suppressed (Read, Write, Edit, Glob, Grep)
-//!   Truncated — head/tail with ellipsis (Bash, ReadImage, fallback)
+//!   Hidden    — success result suppressed (text Read, Write, Edit, Glob, Grep)
+//!   Truncated — head/tail with ellipsis (Bash, image summaries, fallback)
 //!   Failed    — always truncated to 50 chars
 //!
 //! `AskUserQuestion` has no renderer here on purpose: an ask is drawn by its own
@@ -33,8 +32,6 @@ use crate::render::markdown::types::MarkdownLine;
 use crate::render::markdown::types::SegmentKind;
 use crate::render::syntax;
 use crate::shared::constants;
-use crate::ui::cells::todo_msg::TodoMessage;
-use crate::ui::cells::todo_msg::render_todo_items;
 
 /// Maximum characters for failed result display.
 const FAILED_RESULT_MAX_CHARS: usize = 50;
@@ -230,17 +227,10 @@ pub enum ResultStrategy {
 enum ToolRenderer {
     Bash,
     Read,
-    /// ReadImage — like Read's family, but the image envelope is shown as a
-    /// regular (single-line) result and the header shows the basename only.
-    ReadImage,
     Write,
     Edit,
     Glob,
     Grep,
-    /// Mostly unreachable in `result_strategy` — TodoWrite results are
-    /// intercepted by `App::handle_tool_result` and rendered as `TodoMessage`
-    /// cells. Only the pending state briefly uses this variant.
-    TodoWrite,
     Fallback,
 }
 
@@ -249,12 +239,10 @@ impl ToolRenderer {
         match name {
             constants::TOOL_BASH => Self::Bash,
             constants::TOOL_READ => Self::Read,
-            constants::TOOL_READ_IMAGE => Self::ReadImage,
             constants::TOOL_WRITE => Self::Write,
             constants::TOOL_EDIT => Self::Edit,
             constants::TOOL_GLOB => Self::Glob,
             constants::TOOL_GREP => Self::Grep,
-            constants::TOOL_TODO => Self::TodoWrite,
             _ => Self::Fallback,
         }
     }
@@ -290,20 +278,6 @@ impl ToolRenderer {
                     format!("({path})")
                 }
             }
-            // ReadImage: basename only — the envelope carries the absolute
-            // path, and the card header is one short line.
-            Self::ReadImage => {
-                let name = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(read_image_basename)
-                    .unwrap_or_default();
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!("({name})")
-                }
-            }
             Self::Glob | Self::Grep => {
                 let path = args
                     .get("path")
@@ -318,33 +292,18 @@ impl ToolRenderer {
                     (false, false) => format!("({path}, {pattern})"),
                 }
             }
-            Self::TodoWrite => {
-                let Some(todos) = args.get("todos").and_then(|v| v.as_array()) else {
-                    return String::new();
-                };
-                let total = todos.len();
-                if total == 0 {
-                    return String::new();
-                }
-                let open = todos
-                    .iter()
-                    .filter(|t| t.get("status").and_then(|s| s.as_str()) != Some("completed"))
-                    .count();
-                format!("({total} items · {open} open)")
-            }
             Self::Fallback => fallback_args_summary(args),
         }
     }
 
     /// Result display strategy for successful tool calls.
-    fn result_strategy(&self) -> ResultStrategy {
+    fn result_strategy(&self, result: &str) -> ResultStrategy {
         match self {
-            Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep | Self::TodoWrite => {
+            Self::Read if result.starts_with("[image: ") => ResultStrategy::Truncated,
+            Self::Read | Self::Write | Self::Edit | Self::Glob | Self::Grep => {
                 ResultStrategy::Hidden
             }
-            // ReadImage: the envelope is a single text line the user should see (mime / dimensions / size / id).
-            // Truncated keeps it visible whole for short results and still folds head/tail if a future envelope grows.
-            Self::Bash | Self::ReadImage | Self::Fallback => ResultStrategy::Truncated,
+            Self::Bash | Self::Fallback => ResultStrategy::Truncated,
         }
     }
 }
@@ -370,8 +329,6 @@ pub struct ToolCallBlock {
     pub stream_highlight: Option<WriteHighlightCache>,
     /// Edit streaming: old_string lines (rendered red, no highlight).
     edit_old_lines: Vec<String>,
-    /// TodoWrite streaming: partial todo list parsed from streaming args.
-    todo_stream: Option<TodoMessage>,
     /// Raw args text accumulated from streaming fragments. Cleared when
     /// authoritative args arrive (`set_final_args`) to release memory.
     args_buffer: String,
@@ -405,7 +362,6 @@ impl ToolCallBlock {
             timeout_secs: None,
             stream_highlight: None,
             edit_old_lines: Vec::new(),
-            todo_stream: None,
             args_buffer: String::new(),
             args_dirty: false,
             timer_shown_secs: None,
@@ -428,7 +384,6 @@ impl ToolCallBlock {
             timeout_secs: None,
             stream_highlight: None,
             edit_old_lines: Vec::new(),
-            todo_stream: None,
             args_buffer: String::new(),
             args_dirty: false,
             timer_shown_secs: None,
@@ -534,7 +489,6 @@ impl ToolCallBlock {
         self.args_dirty = false;
         self.stream_highlight = None;
         self.edit_old_lines.clear();
-        self.todo_stream = None;
         self.tool_args = args;
     }
 
@@ -584,9 +538,6 @@ impl ToolCallBlock {
                     );
                 }
             }
-            constants::TOOL_TODO => {
-                self.todo_stream = TodoMessage::from_tool_args(&args);
-            }
             _ => {}
         }
         self.tool_args = args;
@@ -611,8 +562,11 @@ impl ToolCallBlock {
             Span::styled(status.bullet(), Style::default().fg(status.color(palette))),
             Span::raw(" "),
             Span::styled(self.tool_name.clone(), name_style),
-            Span::styled(args_part, dim),
         ];
+        if renderer == ToolRenderer::Fallback && !args_part.is_empty() {
+            header_spans.push(Span::raw(" "));
+        }
+        header_spans.push(Span::styled(args_part, dim));
 
         // Bash timer: appended as dim text after args.
         if renderer == ToolRenderer::Bash {
@@ -721,14 +675,6 @@ impl ToolCallBlock {
             }
         }
 
-        // TodoWrite streaming: render partial todo list.
-        if status == ToolStatus::Streaming
-            && renderer == ToolRenderer::TodoWrite
-            && let Some(ref todo) = self.todo_stream
-        {
-            lines.extend(render_todo_items(&todo.items, palette));
-        }
-
         // Result rendering.
         if let Some(ref result) = self.result {
             match status {
@@ -737,7 +683,7 @@ impl ToolCallBlock {
                     let truncated = truncate_by_chars(result, FAILED_RESULT_MAX_CHARS);
                     lines.push(result_line(&truncated, "  └ ", palette));
                 }
-                ToolStatus::Success => match renderer.result_strategy() {
+                ToolStatus::Success => match renderer.result_strategy(result) {
                     ResultStrategy::Hidden => {
                         // No result lines.
                     }
@@ -779,23 +725,6 @@ fn truncate_path_segments(path: &str, n: usize) -> String {
         return path.to_string();
     }
     segments[segments.len() - n..].join("/")
-}
-
-/// Basename for the ReadImage card title.
-///
-/// The model occasionally emits padded strings or Windows-style paths, so
-/// this is stricter than `truncate_path_segments(_, 1)`: whitespace is
-/// trimmed, `\` normalized to `/`, then the last segment is taken
-/// (`/abs/dir/` → `dir`, mirroring POSIX `basename`). Empty when no usable
-/// segment is left — the caller then renders no parentheses.
-fn read_image_basename(path: &str) -> String {
-    let normalized = path.trim().replace('\\', "/");
-    normalized
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// Collapse a multi-line command into a single line without truncation.
@@ -1119,7 +1048,7 @@ mod tests {
     #[test]
     fn test_read_success_no_result() {
         let mut block =
-            ToolCallBlock::new("Read".into(), json!({"path": "/a/b/c.rs"}), "tc4".into());
+            ToolCallBlock::new("Read".into(), json!({"path": "/a/b/c.png"}), "tc4".into());
         block.set_result("file contents here".into(), true);
         let text = lines_text(&block.to_lines(&p(), 10));
         assert!(text.contains("Read"), "missing tool name: {text}");
@@ -1130,65 +1059,9 @@ mod tests {
     }
 
     #[test]
-    fn test_read_image_header_uses_basename() {
-        let block = ToolCallBlock::new(
-            "ReadImage".into(),
-            json!({"path": "/Users/abiter/shots/retina-shot.png"}),
-            "tc_ri1".into(),
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(
-            text.contains("ReadImage(retina-shot.png)"),
-            "header must show the basename: {text}"
-        );
-        assert!(
-            !text.contains("/Users/abiter"),
-            "directories stay out of the header: {text}"
-        );
-    }
-
-    #[test]
-    fn test_read_image_basename_edges() {
-        assert_eq!(read_image_basename("/abs/dir/shot.png"), "shot.png");
-        assert_eq!(
-            read_image_basename("/abs/dir/"),
-            "dir",
-            "trailing slash → POSIX basename"
-        );
-        assert_eq!(read_image_basename("C:\\Users\\x\\shot.png"), "shot.png");
-        assert_eq!(read_image_basename("  /a/b/shot.png  "), "shot.png");
-        assert_eq!(read_image_basename("/"), "");
-        assert_eq!(read_image_basename("   "), "");
-        assert_eq!(read_image_basename(""), "");
-    }
-
-    #[test]
-    fn test_read_image_header_normalizes_backslashes_and_whitespace() {
-        let block = ToolCallBlock::new(
-            "ReadImage".into(),
-            json!({"path": "  C:\\Users\\x\\shot.png  "}),
-            "tc_ri5".into(),
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(
-            text.contains("ReadImage(shot.png)"),
-            "windows path / padding normalized: {text}"
-        );
-
-        // 纯空白路径：没有可用末段 → 无括号、不渲染空白。
-        let blank = ToolCallBlock::new("ReadImage".into(), json!({"path": "   "}), "tc_ri6".into());
-        let text = lines_text(&blank.to_lines(&p(), 10));
-        assert!(text.contains("ReadImage"), "missing tool name: {text}");
-        assert!(
-            !text.contains("ReadImage("),
-            "blank path must not produce empty parens: {text}"
-        );
-    }
-
-    #[test]
-    fn test_read_image_success_shows_envelope() {
+    fn test_read_shows_image_envelope() {
         let mut block = ToolCallBlock::new(
-            "ReadImage".into(),
+            "Read".into(),
             json!({"path": "/tmp/shot.png"}),
             "tc_ri2".into(),
         );
@@ -1203,27 +1076,31 @@ mod tests {
     }
 
     #[test]
-    fn test_read_image_missing_path_has_no_parens() {
-        let block = ToolCallBlock::new("ReadImage".into(), json!({}), "tc_ri3".into());
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("ReadImage"), "missing tool name: {text}");
-        assert!(
-            !text.contains("()"),
-            "empty parens should not appear: {text}"
+    fn test_unregistered_tool_keeps_historical_image_summary() {
+        let mut block = ToolCallBlock::new(
+            "FormerTool".into(),
+            json!({"path": "snapshot"}),
+            "past-call".into(),
         );
+        let summary = "[image: snapshot | png 4x2 | 80 bytes | id aabbccdd | mtime 100]";
+        block.set_result(summary.into(), true);
+        let text = lines_text(&block.to_lines(&p(), 10));
+        assert!(text.contains("FormerTool path=snapshot"), "{text}");
+        assert!(text.contains(summary), "{text}");
     }
 
     #[test]
-    fn test_read_image_failure_truncated_like_other_tools() {
+    fn test_read_failure_truncated_like_other_tools() {
         let mut block = ToolCallBlock::new(
-            "ReadImage".into(),
+            "Read".into(),
             json!({"path": "/tmp/x.png"}),
             "tc_ri4".into(),
         );
-        let long_error = "error: not an image ".to_string() + &"x".repeat(100);
+        let long_error =
+            "read_file: images require vision. The model ".to_string() + &"x".repeat(100);
         block.set_result(long_error, false);
         let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("error: not an image"), "{text}");
+        assert!(text.contains("read_file: images require vision."), "{text}");
         assert!(text.contains("..."), "failure truncates: {text}");
     }
 
@@ -1312,18 +1189,6 @@ mod tests {
         let text = lines_text(&block.to_lines(&p(), 10));
         assert!(text.contains("Grep"), "missing tool name: {text}");
         assert!(text.contains("fn main"), "missing pattern: {text}");
-    }
-
-    #[test]
-    fn test_todo_write_no_args() {
-        let block = ToolCallBlock::new(
-            "TodoWrite".into(),
-            json!({"todos": [{"content": "test", "status": "pending"}]}),
-            "tc11".into(),
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("TodoWrite"), "missing tool name: {text}");
-        assert!(!text.contains("todos"), "should not show args: {text}");
     }
 
     #[test]
@@ -1839,60 +1704,5 @@ mod tests {
         assert!(text.contains("- line1"), "CRLF stripped: {text}");
         assert!(text.contains("- line2"), "CRLF stripped: {text}");
         assert!(!text.contains('\r'), "no stray \\r: {text}");
-    }
-
-    // ── TodoWrite streaming tests ────────────────────────────────
-
-    #[test]
-    fn test_todo_streaming_partial_items() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t1".into());
-        stream_args(
-            &mut block,
-            r#"{"todos": [{"content": "task 1", "status": "completed"}, {"content": "task 2", "status": "in_progress", "activeForm": "Doing task 2"}"#,
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("◌"), "streaming bullet: {text}");
-        assert!(text.contains("TodoWrite"), "tool name: {text}");
-        assert!(text.contains("✓"), "completed icon: {text}");
-        assert!(text.contains("task 1"), "completed content: {text}");
-        assert!(text.contains("●"), "in_progress icon: {text}");
-        assert!(text.contains("Doing task 2"), "activeForm: {text}");
-    }
-
-    #[test]
-    fn test_todo_streaming_header_stats() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t2".into());
-        stream_args(
-            &mut block,
-            r#"{"todos": [{"content": "a", "status": "completed"}, {"content": "b", "status": "pending"}, {"content": "c", "status": "in_progress"}]}"#,
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        // 3 items, 2 open (pending + in_progress are both "open").
-        assert!(text.contains("(3 items · 2 open)"), "header stats: {text}");
-    }
-
-    #[test]
-    fn test_todo_streaming_disappears_on_pending() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t3".into());
-        stream_args(
-            &mut block,
-            r#"{"todos": [{"content": "x", "status": "pending"}]}"#,
-        );
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(text.contains("○"), "visible during streaming: {text}");
-
-        block.set_final_args(json!({"todos": [{"content": "x", "status": "pending"}]}));
-        assert!(block.todo_stream.is_none(), "todo_stream cleared");
-        let text = lines_text(&block.to_lines(&p(), 10));
-        assert!(!text.contains("○"), "preview gone after pending: {text}");
-    }
-
-    #[test]
-    fn test_todo_streaming_empty_todos() {
-        let mut block = ToolCallBlock::new_streaming("TodoWrite".into(), "tc_t4".into());
-        stream_args(&mut block, r#"{"todos": ["#);
-        let text = lines_text(&block.to_lines(&p(), 10));
-        // No items yet — just header, no crash.
-        assert!(text.contains("TodoWrite"), "tool name: {text}");
     }
 }

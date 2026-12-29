@@ -128,19 +128,12 @@ pub async fn run_wing_with_env(
     )
 }
 
-/// 一个**读端已经关掉**的管道，可作子进程的 stdout：写端在下发前就交出去，读端在
-/// 这里关掉，所以子进程的第一次写必定 EPIPE（不依赖「谁先跑」的竞态）。
+/// 子进程第一次写就应收到 SIGPIPE。标准库管道关闭 exec 继承，防止并行用例的子进程持有读端。
 #[cfg(unix)]
 pub fn closed_stdout() -> std::process::Stdio {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    let mut fds = [0i32; 2];
-    // SAFETY: 两个合法的 fd 槽位；失败即测试环境坏了。
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
-    // SAFETY: 读端不需要（也不该）留给任何人。
-    unsafe { libc::close(fds[0]) };
-    // SAFETY: `fds[1]` 是本进程独占的写端，所有权交给 `Stdio`。
-    std::process::Stdio::from(unsafe { OwnedFd::from_raw_fd(fds[1]) })
+    let (reader, writer) = std::io::pipe().expect("pipe creation failed");
+    drop(reader);
+    writer.into()
 }
 
 /// 读一条完整 HTTP/1.1 请求：`(head, body)`；连接关闭（或读失败）返回 `None`。

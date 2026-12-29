@@ -128,7 +128,7 @@ func toolArgument(call conversation.ToolCall) string {
 		if cmd := traceText(args["command"]); cmd != nil {
 			return "$ " + *cmd
 		}
-	case "Read", "ReadImage", "Write", "Edit":
+	case "Read", "Write", "Edit":
 		if path := traceText(args["path"]); path != nil {
 			return "path: " + *path
 		}

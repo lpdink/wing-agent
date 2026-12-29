@@ -202,7 +202,7 @@ impl ChatView {
         )
     }
 
-    /// Anchor a derived cell (Todo/Diff) directly after the ToolCall cell that produced it.
+    /// Anchor a diff directly after the ToolCall cell that produced it.
     ///
     /// Concurrent tool execution makes derived events arrive out of order; appending them would
     /// misplace them below unrelated cells. When the ToolCall already has anchored derived cells
@@ -229,7 +229,7 @@ impl ChatView {
         while self
             .cells
             .get(at + 1)
-            .is_some_and(|c| matches!(c.cell(), ChatCell::Diff(_) | ChatCell::Todo(_)))
+            .is_some_and(|c| matches!(c.cell(), ChatCell::Diff(_)))
         {
             at += 1;
         }
@@ -572,7 +572,7 @@ impl ChatView {
     /// 承接规则：
     /// * 最后一个 cell 是**未收尾**的思考块 → 继续这一段（重放半截块没有计时，第一个 live
     ///   delta 在这里补上开始时刻）；
-    /// * 否则开新块 —— 开之前先把还挂着的活跃块冻上：锚定插入（Diff / Todo）、`/model`
+    /// * 否则开新块 —— 开之前先把还挂着的活跃块冻上：锚定插入（Diff）、`/model`
     ///   面板、Ask 卡片都可能把"最后一块"与活跃块劈开，活跃块的冻结不能依赖"它是最后一个
     ///   cell"。
     pub fn append_to_last_thinking(&mut self, text: &str) {
@@ -1086,12 +1086,13 @@ mod tests {
 
     #[test]
     fn test_insert_after_tool_call_anchors_under_its_call() {
+        use crate::ui::cells::diff_view::DiffView;
         use crate::ui::cells::tool_call::ToolCallBlock;
         let mut view = ChatView::new();
         view.push(ChatCell::ToolCall(ToolCallBlock::new(
-            "TodoWrite".into(),
-            serde_json::json!({}),
-            "tc_todo".into(),
+            "Edit".into(),
+            serde_json::json!({"path": "a.txt"}),
+            "tc_edit".into(),
         )));
         view.push(ChatCell::ToolCall(ToolCallBlock::new(
             "Bash".into(),
@@ -1101,13 +1102,15 @@ mod tests {
 
         // Anchored insert lands between the two ToolCall cells even though
         // the event arrived "late" (concurrent out-of-order completion).
-        assert!(
-            view.insert_after_tool_call("tc_todo", ChatCell::SystemMessage("todo".into()))
-                .is_ok()
+        let diff = DiffView::new("a.txt".into(), None, "new".into(), 1, 1);
+        assert_eq!(
+            view.insert_after_tool_call("tc_edit", ChatCell::Diff(diff))
+                .unwrap(),
+            1
         );
 
         assert_eq!(view.len(), 3);
-        assert!(matches!(view.cells[1].cell(), ChatCell::SystemMessage(_)));
+        assert!(matches!(view.cells[1].cell(), ChatCell::Diff(_)));
         match view.cells[2].cell() {
             ChatCell::ToolCall(b) => assert_eq!(b.tool_call_id, "tc_bash"),
             other => panic!("expected Bash ToolCall, got {other:?}"),

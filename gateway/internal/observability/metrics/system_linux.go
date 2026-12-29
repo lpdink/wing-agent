@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -11,6 +12,26 @@ import (
 func peakRSSBytes(usage unix.Rusage) float64 { return float64(usage.Maxrss) * 1024 }
 func openFDs() (int, bool)                   { return countEntries("/proc/self/fd", 1) }
 func threadCount() (int, bool)               { return countEntries("/proc/self/task", 0) }
+
+func currentRSSBytes() (uint64, bool) {
+	data, err := os.ReadFile("/proc/self/statm")
+	if err != nil {
+		return 0, false
+	}
+	return statmRSSBytes(string(data), uint64(os.Getpagesize()))
+}
+
+func statmRSSBytes(data string, pageSize uint64) (uint64, bool) {
+	fields := strings.Fields(data)
+	if len(fields) < 2 || pageSize == 0 {
+		return 0, false
+	}
+	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil || pages > math.MaxUint64/pageSize {
+		return 0, false
+	}
+	return pages * pageSize, true
+}
 
 func diskBlockSize(fs unix.Statfs_t) float64 {
 	if fs.Frsize > 0 {
