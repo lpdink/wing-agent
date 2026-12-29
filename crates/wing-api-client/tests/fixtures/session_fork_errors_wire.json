@@ -1,0 +1,18 @@
+{
+  "event_target": {
+    "error": "branch_target_not_found",
+    "detail": "UUID \"turn-done\" is not a message node"
+  },
+  "missing_source": {
+    "error": "not_found",
+    "detail": "session not found"
+  },
+  "missing_target": {
+    "error": "branch_target_not_found",
+    "detail": "UUID \" missing \" not found in history"
+  },
+  "unloaded_source": {
+    "error": "not_found",
+    "detail": "session not found"
+  }
+}
