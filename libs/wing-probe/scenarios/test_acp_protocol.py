@@ -748,3 +748,49 @@ async def test_acp_existing_yolo_session_stays_read_only(probe: Probe) -> None:
         )
         assert not probe.requests_for(probe.env.model)
         assert (await session.info())["yolo"] is True
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("missing", [False, True])
+async def test_acp_invalid_batch_has_no_side_effects(
+    probe: Probe, version: int, missing: bool
+) -> None:
+    first = ToolCall("Write", {"path": "first", "content": "should not run"}, id="same")
+    invalid = ToolCall(
+        "Bash",
+        {"command": "touch second"},
+        id=None if missing else "same",
+        omit_id=missing,
+    )
+    valid = ToolCall("Read", {"path": "missing"}, id="same")
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[first, invalid]),
+        Turn.of(tool_calls=[valid]),
+        Turn.of(tool_calls=[valid]),
+        Turn.of(text="recovered"),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        prompt = [{"type": "text", "text": "test"}]
+        await client.send("session/prompt", 3, sessionId=sid, prompt=prompt)
+        async with asyncio.timeout(4):
+            failed = await client.reply(3)
+            if version == 2:
+                assert failed["result"]["messageId"]
+                failed = await client.idle(sid)
+                assert failed["stopReason"] == "error"
+        assert "tool call ID" in failed["error"]["data"]
+        assert not (probe.workspace / "first").exists()
+        assert not (probe.workspace / "second").exists()
+        assert not any(
+            u.get("status") in {"completed", "in_progress"}
+            for u in client.events(sid, "tool_call_update")
+        )
+        client.updates.clear()
+        result = await client.request(4, "session/prompt", sessionId=sid, prompt=prompt)
+        end = await client.idle(sid) if version == 2 else result
+        assert end["stopReason"] == "end_turn"
+        assert len(probe.requests_for(probe.env.model)) == 4
