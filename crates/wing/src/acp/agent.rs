@@ -51,7 +51,7 @@ use super::session::SessionHub;
 use super::session::Turn;
 use super::session::send_update;
 use super::translate;
-use super::wire::{self, Peer, Request, configs, encode};
+use super::wire::{self, Completion, Peer, Request, configs, encode};
 use crate::protocol::WingEvent;
 use agent_client_protocol::UntypedMessage;
 use agent_client_protocol::schema::v2;
@@ -312,14 +312,20 @@ async fn handle(
                 return responder.respond_with_error(hub_error(error));
             }
             let mut reply = Some(responder);
-            let outcome = run_turn(hub, peer, &id, &mut turn, &mut reply).await;
+            let outcome = run_turn(hub, peer, &id, &mut turn, &mut reply)
+                .await
+                .unwrap_or_else(Completion::failed);
             match reply {
                 Some(reply) if peer.v2 => {
-                    reply.respond_with_error(outcome.err().unwrap_or_else(|| {
+                    reply.respond_with_error(outcome.reason.err().unwrap_or_else(|| {
                         Error::internal_error().data("prompt was not committed")
                     }))
                 }
-                Some(reply) => reply.cast().respond_with_result(outcome),
+                Some(reply) => reply.cast().respond_with_result(
+                    outcome
+                        .reason
+                        .map(|reason| PromptResponse::new(reason).usage(outcome.usage)),
+                ),
                 None => peer.finish(&id.0, outcome),
             }
         }
@@ -681,7 +687,8 @@ async fn run_turn(
     session_id: &SessionId,
     turn: &mut Turn,
     reply: &mut Option<Responder<Value>>,
-) -> Result<PromptResponse, Error> {
+) -> Result<Completion, Error> {
+    let mut last_stop = None;
     let session_key = session_id.to_string();
     loop {
         let event = turn.next_event(hub).await.map_err(hub_error)?;
@@ -693,9 +700,16 @@ async fn run_turn(
             }
             continue;
         }
+        if let WingEvent::AssistantTurn { stop_reason, .. } = event {
+            last_stop = stop_reason;
+            continue;
+        }
         if matches!(event, WingEvent::TurnStarted { .. }) {
             // 被打断的轮次没有 turn_result，后继 worker 已经开始新轮次。
-            return Ok(PromptResponse::new(StopReason::Cancelled));
+            return Ok(Completion {
+                reason: Ok(StopReason::Cancelled),
+                usage: None,
+            });
         }
 
         // Ask 事件：elicitation 表单（或逐题 permission，见 `ask`）；答案经 WS `ClientRequest` 定向 resolve
@@ -776,18 +790,9 @@ async fn run_turn(
             }
         }
 
-        let Some(end) = translate::turn_end(&event) else {
-            continue;
-        };
-        let reason = match end {
-            translate::TurnEnd::EndTurn => StopReason::EndTurn,
-            translate::TurnEnd::MaxTurnRequests => StopReason::MaxTurnRequests,
-            translate::TurnEnd::Cancelled => StopReason::Cancelled,
-            translate::TurnEnd::Failed(message) => {
-                return Err(Error::internal_error().data(message));
-            }
-        };
-        return Ok(PromptResponse::new(reason).usage(translate::turn_usage(&event)));
+        if let Some(end) = Completion::from_event(&event, last_stop.as_deref()) {
+            return Ok(end);
+        }
     }
 }
 

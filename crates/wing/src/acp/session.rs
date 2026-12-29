@@ -42,7 +42,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::media::Previews;
-use super::wire::Peer;
+use super::wire::{Completion, Peer};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::ClientCapabilities;
 use agent_client_protocol::schema::v1::Implementation;
@@ -172,6 +172,7 @@ struct EntryState {
     /// 会话级工具卡片记忆（跨轮次）。
     tools: ToolCards,
     stream: Option<(bool, String)>,
+    observed: Option<ObservedTurn>,
     /// 有一轮 **prompt** 已 armed：`session/cancel` / `close` 据此决定发不发 interrupt
     /// （挂载窗口没有后端轮次，对空闲会话 interrupt 是多余行为）。
     prompt: Option<Prompt>,
@@ -184,6 +185,11 @@ struct EntryState {
     model_relay_in_flight: bool,
     /// 中继在途期间又收到模型变更（收尾时再跑一次，合并成「以最新状态为准」）。
     model_relay_dirty: bool,
+}
+
+struct ObservedTurn {
+    request_id: String,
+    last_stop: Option<String>,
 }
 
 struct Prompt {
@@ -233,7 +239,8 @@ impl Prompt {
                         .any(|input| input.origin_request_id == self.origin)
             }
             WingEvent::SyncSession(snapshot) => snapshot.agent.is_some(),
-            WingEvent::Ask { .. }
+            WingEvent::AssistantTurn { .. }
+            | WingEvent::Ask { .. }
             | WingEvent::AskSettled { .. }
             | WingEvent::TurnResult { .. }
             | WingEvent::Error { .. } => {
@@ -257,6 +264,57 @@ pub(super) fn send_update(
 }
 
 impl EntryState {
+    /// T3 offers a continuation when a foreign turn produces visible output. Its terminal
+    /// idle must not resolve a local prompt already awaiting acceptance in the same session.
+    fn observe(
+        &mut self,
+        peer: &Peer,
+        id: &str,
+        event: &WingEvent,
+        visible: bool,
+    ) -> Result<(), Error> {
+        let Some(request) = event.request_id() else {
+            return Ok(());
+        };
+        if self.prompt.as_ref().and_then(Prompt::turn_id) == Some(request) {
+            return Ok(());
+        }
+        if visible
+            && matches!(
+                event,
+                WingEvent::UserMessageCommitted { .. }
+                    | WingEvent::Text { .. }
+                    | WingEvent::Reasoning { .. }
+                    | WingEvent::ToolCall { .. }
+                    | WingEvent::ToolCallStream { .. }
+                    | WingEvent::ToolCallResult { .. }
+            )
+            && self
+                .observed
+                .as_ref()
+                .is_none_or(|turn| turn.request_id != request)
+        {
+            self.observed = Some(ObservedTurn {
+                request_id: request.to_owned(),
+                last_stop: None,
+            });
+        }
+        if let Some(turn) = &mut self.observed
+            && turn.request_id == request
+        {
+            if let WingEvent::AssistantTurn { stop_reason, .. } = event {
+                turn.last_stop = stop_reason.clone();
+            }
+            if let Some(outcome) = Completion::from_event(event, turn.last_stop.as_deref()) {
+                self.observed = None;
+                if self.prompt.is_none() {
+                    peer.finish(id, outcome)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn publish(&mut self, cx: &Peer, id: &str, event: &WingEvent) -> Result<(), Error> {
         let updates = match event {
             // 混合批次无法从提交正文中按身份拆分，改用紧随其后的逐输入确认。
@@ -273,6 +331,9 @@ impl EntryState {
             }
             _ => self.tools.apply(event),
         };
+        if cx.v2 {
+            self.observe(cx, id, event, !updates.is_empty())?;
+        }
         if matches!(
             event,
             WingEvent::AssistantTurn { .. }
@@ -451,7 +512,10 @@ impl SessionEntry {
 
     fn dispatch(&self, hub: &Arc<SessionHub>, event: WingEvent) {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
-        if matches!(event, WingEvent::UserMessageCommitted { .. }) {
+        if matches!(
+            event,
+            WingEvent::UserMessageCommitted { .. } | WingEvent::AssistantTurn { .. }
+        ) {
             state.stream = None;
         }
         if state.attach_armed {
@@ -506,6 +570,7 @@ impl SessionEntry {
                         {
                             hub.mark_stream_dead();
                         }
+                        state.observed = None;
                         return;
                     }
                 }
@@ -1857,6 +1922,7 @@ impl Turn {
                 }
                 // 真正打断工具的网关会先结算 Ask。迟到的会话中断不能关掉新权限卡。
                 WingEvent::Ask { .. }
+                | WingEvent::AssistantTurn { .. }
                 | WingEvent::Interrupted { .. }
                 | WingEvent::ToolCallResult { .. } => {
                     if self.deferred.len() >= EVENT_BUFFER {

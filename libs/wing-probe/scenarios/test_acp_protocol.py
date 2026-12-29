@@ -1037,3 +1037,81 @@ async def test_acp_mixed_batch_captions(probe: Probe, version: int) -> None:
                 )
                 == 1
             )
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("finish", ["length", "content_filter", "error"])
+async def test_acp_final_stop_and_usage(
+    probe: Probe, version: int, finish: str
+) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[ToolCall("Read", {"path": "missing"})], usage=Usage(51, 4, 3)
+        ),
+        Turn.of(http_error=ScriptedHTTPError(400, "failed after first call"))
+        if finish == "error"
+        else Turn.of(text="partial", finish=finish),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        await client.send(
+            "session/prompt", 3, sessionId=sid, prompt=[{"type": "text", "text": "run"}]
+        )
+        frame = await client.reply(3)
+        end = await client.idle(sid) if version == 2 else frame.get("result", frame)
+        if finish == "length":
+            assert end["stopReason"] == "max_tokens"
+        else:
+            assert end["error"]["code"] == -32603
+            if finish == "content_filter":
+                assert "filter" in end["error"]["message"].lower()
+            if version == 2:
+                assert end["stopReason"] == "error"
+        if version == 2 or finish == "length":
+            assert end["usage"] == {
+                "inputTokens": 51,
+                "outputTokens": 4,
+                "totalTokens": 55,
+                "cachedReadTokens": 3,
+            }
+
+
+@pytest.mark.parametrize("mode", ["ok", "error", "interrupt"])
+async def test_acp_external_terminal(probe: Probe, mode: str) -> None:
+    model = probe.env.model
+    probe.register(
+        model,
+        Turn.of(http_error=ScriptedHTTPError(400, "outside error"))
+        if mode == "error"
+        else Turn.of(text="outside", usage=Usage(18, 1, 2)),
+    )
+    async with acp(probe, 2) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        session = await probe.driver_required.attach(sid)
+        if mode == "interrupt":
+            with probe.provider.hold_first_content(model) as reached:
+                await session.send("outside")
+                await asyncio.wait_for(reached.wait(), 5)
+                await session.interrupt()
+        else:
+            await session.send("outside")
+        async with asyncio.timeout(4):
+            end = await client.idle(sid)
+        assert (
+            end["stopReason"]
+            == {"ok": "end_turn", "error": "error", "interrupt": "cancelled"}[mode]
+        )
+        if mode == "error":
+            assert end["error"]["code"] == -32603
+        if mode == "ok":
+            assert end["usage"]["totalTokens"] == 19
+        await client.request(3, "session/close", sessionId=sid)
+        assert (
+            len([u for u in client.events(sid, "state_update") if u["state"] == "idle"])
+            == 1
+        )

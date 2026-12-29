@@ -365,6 +365,43 @@ pub(super) fn configs(
         .collect()
 }
 
+/// A failed turn can still include usage from previous model calls.
+pub(super) struct Completion {
+    pub reason: Result<v1::StopReason, Error>,
+    pub usage: Option<v1::Usage>,
+}
+
+impl Completion {
+    pub fn from_event(event: &crate::protocol::WingEvent, last_stop: Option<&str>) -> Option<Self> {
+        use translate::TurnEnd;
+        let reason = match translate::turn_end(event)? {
+            TurnEnd::EndTurn => match last_stop {
+                Some("max_tokens") => Ok(v1::StopReason::MaxTokens),
+                // ACP refusal implies the prompt will be excluded from future context. Wing retains it.
+                Some("refusal") => Err(Error::new(
+                    -32603,
+                    "The provider filtered or refused this response. Wing retained the conversation.",
+                )),
+                _ => Ok(v1::StopReason::EndTurn),
+            },
+            TurnEnd::Cancelled => Ok(v1::StopReason::Cancelled),
+            TurnEnd::MaxTurnRequests => Ok(v1::StopReason::MaxTurnRequests),
+            TurnEnd::Failed(message) => Err(Error::internal_error().data(message)),
+        };
+        Some(Self {
+            reason,
+            usage: translate::turn_usage(event),
+        })
+    }
+
+    pub fn failed(error: Error) -> Self {
+        Self {
+            reason: Err(error),
+            usage: None,
+        }
+    }
+}
+
 impl Peer {
     pub fn mixed_images(&self, id: &str, labels: String) -> Result<(), Error> {
         if self.v2 {
@@ -393,19 +430,12 @@ impl Peer {
         )
     }
 
-    pub fn finish(
-        &self,
-        id: &str,
-        outcome: Result<v1::PromptResponse, Error>,
-    ) -> Result<(), Error> {
-        let (reason, usage, error) = match outcome {
-            Ok(response) => (
-                convert(response.stop_reason)?,
-                response.usage.map(convert::<v2::Usage>).transpose()?,
-                None,
-            ),
-            Err(error) => (v2::StopReason::Other("error".into()), None, Some(error)),
+    pub fn finish(&self, id: &str, outcome: Completion) -> Result<(), Error> {
+        let (reason, error) = match outcome.reason {
+            Ok(reason) => (convert(reason)?, None),
+            Err(error) => (v2::StopReason::Other("error".into()), Some(error)),
         };
+        let usage = outcome.usage.map(convert::<v2::Usage>).transpose()?;
         let idle = v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
             v2::IdleStateUpdate::new().stop_reason(reason).usage(usage),
         ));
