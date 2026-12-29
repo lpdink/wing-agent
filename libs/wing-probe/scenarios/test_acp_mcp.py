@@ -659,3 +659,84 @@ async def test_acp_mcp_failed_activation_cleans_up(probe: Probe) -> None:
         await client.send("session/close", 4, sessionId=sid)
         await disconnect(client, "fresh")
         assert "result" in await client.reply(4)
+
+
+async def test_acp_mcp_concurrent_approvals_and_reconnect(probe: Probe) -> None:
+    await _configure(probe)
+    name = alias("t3-code", NAME)
+    model = probe.env.model
+    probe.register(
+        model,
+        Turn.of(
+            tool_calls=[
+                ToolCall(name, {"before": "allow"}, id="one"),
+                ToolCall(name, {"before": "reject"}, id="two"),
+            ]
+        ),
+        Turn.of(text="done"),
+        Turn.of(tool_calls=[ToolCall(name, ARGS, id="three")]),
+        Turn.of(text="reconnected"),
+    )
+    async with acp(probe, 2, *TRUST) as client:
+        sid = await activate(client, "old")
+        cards = [
+            await prompt_card(client, sid, 2, "session/request_permission"),
+            await expect(client, "session/request_permission"),
+        ]
+        for card in reversed(cards):
+            decision = card["params"]["subject"]["toolCall"]["rawInput"]["arguments"][
+                "before"
+            ]
+            await decide(client, card, decision + "_once")
+        call = await rpc(client, "old", "tools/call")
+        assert call["params"]["params"]["arguments"] == {"before": "allow"}
+        await answer_card(
+            client, call, result={"content": [{"type": "text", "text": "permitted"}]}
+        )
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        outcomes = {
+            c["toolCallId"]: c["status"]
+            for c in client.events(sid, "tool_call_update")
+            if c.get("status") in ("completed", "failed")
+        }
+        assert outcomes == {"one": "completed", "two": "failed"}
+        await client.send("session/close", 4, sessionId=sid)
+        await disconnect(client, "old")
+        assert "result" in await client.reply(4)
+    async with acp(probe, 2, *TRUST) as client:
+        assert await activate(client, "new", sessionId=sid) == sid
+        await changed(client, "old")
+        card = await prompt_card(client, sid, 2, "session/request_permission")
+        await decide(client, card, "allow_once")
+        call = await rpc(client, "new", "tools/call")
+        await answer_card(
+            client,
+            call,
+            result={"content": [{"type": "text", "text": "new connection"}]},
+        )
+        assert (await client.idle(sid))["stopReason"] == "end_turn"
+        assert "new connection" in str(client.events(sid, "tool_call_update"))
+
+
+async def test_acp_mcp_oversized_catalog_does_not_disconnect_others(
+    probe: Probe,
+) -> None:
+    await _configure(probe)
+    async with acp(probe, 2, *TRUST) as client:
+        other = (await client.request(9, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        sid = await activate(client, "huge")
+        await changed(client, "huge")
+        await client.send("session/prompt", 3, sessionId=sid, prompt=PROMPT)
+        for n in range(5):
+            frame = await rpc(client, "huge", "tools/list")
+            tool = spec(str(n)) | {"description": "x" * 3_500_000}
+            await answer_card(
+                client,
+                frame,
+                result={"tools": [tool], "nextCursor": str(n) if n < 4 else None},
+            )
+        assert "16 MiB" in str((await client.reply(3))["error"])
+        assert not probe.requests_for(probe.env.model)
+        await client.request(6, "session/close", sessionId=other)

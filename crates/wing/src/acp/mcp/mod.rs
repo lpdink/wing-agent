@@ -18,9 +18,12 @@ use tokio::time::timeout;
 use wing_api_client::models::{ScopedToolSpec, ToolImage, WsToolCallResult};
 
 use super::wire::Peer;
+use crate::protocol::ClientRequest;
 pub(super) use routes::{Bridge, Lease};
 use transport::Endpoint;
 
+const FRAME_LIMIT: usize = 16 * 1024 * 1024;
+const TOO_LARGE: &str = "MCP tools and prompt exceed the 16 MiB WebSocket limit";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -40,6 +43,7 @@ struct Connection {
 #[derive(Default)]
 struct Snapshot {
     specs: Vec<ScopedToolSpec>,
+    spec_bytes: usize,
     routes: HashMap<String, Tool>,
 }
 
@@ -115,9 +119,8 @@ impl Activation {
     pub async fn publish(
         &mut self,
         bridge: &Bridge,
-        sid: &str,
-        origin: &str,
-    ) -> Result<(Vec<ScopedToolSpec>, Option<Lease>)> {
+        request: &mut ClientRequest,
+    ) -> Result<Option<Lease>> {
         if self
             .connections
             .iter()
@@ -135,10 +138,23 @@ impl Activation {
                 .await
                 .unwrap_or(Err("MCP refresh timed out"))?;
         }
-        let specs = self.snapshot.specs.clone();
-        let lease =
-            (!specs.is_empty()).then(|| bridge.publish(sid, origin, Arc::clone(&self.snapshot)));
-        Ok((specs, lease))
+        let snapshot = &self.snapshot;
+        if snapshot.specs.is_empty() {
+            return Ok(None);
+        }
+        // The empty request omits scoped_tools. spec_bytes includes one separator per spec.
+        let bytes = serde_json::to_vec(&request)
+            .map_err(|_| "Cannot encode MCP prompt")?
+            .len();
+        if bytes + br#","scoped_tools":[]"#.len() + snapshot.spec_bytes - 1 > FRAME_LIMIT {
+            return Err(TOO_LARGE);
+        }
+        request.scoped_tools = snapshot.specs.clone();
+        Ok(Some(bridge.publish(
+            &request.session_id,
+            &request.request_id,
+            Arc::clone(snapshot),
+        )))
     }
 }
 
@@ -192,11 +208,18 @@ impl Connection {
                 if snapshot.routes.insert(name.clone(), tool).is_some() {
                     return Err("Duplicate MCP tool name");
                 }
-                snapshot.specs.push(ScopedToolSpec {
+                let spec = ScopedToolSpec {
                     name,
                     description: item["description"].as_str().unwrap_or_default().to_owned(),
                     input_schema: item["inputSchema"].clone(),
-                });
+                };
+                snapshot.spec_bytes += 1 + serde_json::to_vec(&spec)
+                    .map_err(|_| "Cannot encode MCP declaration")?
+                    .len();
+                if snapshot.spec_bytes > FRAME_LIMIT {
+                    return Err(TOO_LARGE);
+                }
+                snapshot.specs.push(spec);
             }
             match page.get("nextCursor") {
                 None | Some(Value::Null) => return Ok(()),
