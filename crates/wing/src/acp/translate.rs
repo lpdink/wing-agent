@@ -73,7 +73,7 @@ const MAX_TRACKED_CALLS: usize = 512;
 /// 单张工具卡片的 diff 条数上限（超出丢弃后到的，见 [`Card::diffs`]）。
 ///
 /// `replace_all` 这类工具「每个匹配位置一条 `diff_content`」，而 ACP 的 content 是
-/// 整表替换语义 → 每条 diff 都要重发一份完整列表，流量与内存都是 O(N²)/O(N)。
+/// 整表替换语义 → 实时路径为每条接纳的 diff 重发完整列表。
 /// 上限取 64（远大于人工可读的规模），到顶后列表冻结——稳定前缀比「追赶最新」更省
 /// 流量，也不会有内容抖动。
 const MAX_DIFFS_PER_CARD: usize = 64;
@@ -93,6 +93,11 @@ struct Card {
     cap_warned: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONTENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Card {
     /// 客户端应看到的完整 content 列表。
     ///
@@ -100,6 +105,9 @@ impl Card {
     /// （Zed `acp_thread::apply_patch` 按位置对齐后 `truncate`），只发增量会把之前的
     /// content 抹掉。顺序与 TUI 的视觉一致：diff 在前，结果行在后。
     fn content(&self) -> Vec<ToolCallContent> {
+        #[cfg(test)]
+        CONTENT_BUILDS.set(CONTENT_BUILDS.get() + 1);
+
         let mut content: Vec<ToolCallContent> = self
             .diffs
             .iter()
@@ -272,11 +280,7 @@ impl ToolCards {
         ))]
     }
 
-    /// `diff_content`：把文件改动追加到已存在的卡片上（content 重新整表发送）。
-    ///
-    /// 锚定规则：`tool_call_id` 为空或从未见过该卡片 → 丢弃 + debug 日志。
-    /// 客户端对未知 id 的 update 会补一张 “Tool call not found” 假卡片——宁可丢一次
-    /// diff，也不要污染 UI。
+    /// 实时 diff 在接纳每个窗口后立即发送完整列表。
     fn apply_diff(
         &mut self,
         path: &str,
@@ -284,12 +288,27 @@ impl ToolCards {
         new_text: &str,
         tool_call_id: &str,
     ) -> Vec<SessionUpdate> {
+        if self.append_diff(path, old_text, new_text, tool_call_id) {
+            vec![self.diff_update(tool_call_id)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 接纳一个窗口，供实时和历史投影共用。未知 id 会被客户端补成假卡片，故丢弃。
+    fn append_diff(
+        &mut self,
+        path: &str,
+        old_text: Option<&str>,
+        new_text: &str,
+        tool_call_id: &str,
+    ) -> bool {
         if tool_call_id.is_empty() {
             tracing::debug!(
                 path,
                 "acp: diff_content without tool_call_id; dropped (no anchor)"
             );
-            return Vec::new();
+            return false;
         }
         let Some(card) = self.cards.get_mut(tool_call_id) else {
             tracing::debug!(
@@ -297,7 +316,7 @@ impl ToolCards {
                 tool_call_id,
                 "acp: diff_content for an untracked tool call; dropped"
             );
-            return Vec::new();
+            return false;
         };
         if card.diffs.len() >= MAX_DIFFS_PER_CARD {
             if !card.cap_warned {
@@ -308,18 +327,23 @@ impl ToolCards {
                     "acp: tool card diff cap reached; later diffs are dropped"
                 );
             }
-            return Vec::new();
+            return false;
         }
         let mut diff = Diff::new(path, new_text);
         if let Some(old) = old_text {
             diff = diff.old_text(old);
         }
         card.diffs.push(diff);
-        let content = card.content();
-        vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        true
+    }
+
+    /// `append_diff` 接纳后调用。历史 events 扫描期间不会新建或淘汰卡片。
+    fn diff_update(&self, tool_call_id: &str) -> SessionUpdate {
+        let card = &self.cards[tool_call_id];
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             ToolCallId::new(tool_call_id),
-            ToolCallUpdateFields::new().content(content),
-        ))]
+            ToolCallUpdateFields::new().content(card.content()),
+        ))
     }
 
     // ---- 容量有界的存取 ----

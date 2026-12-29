@@ -13,7 +13,7 @@
 //! | `role=assistant` | `reasoning_content` → `AgentThoughtChunk`；`content` → `AgentMessageChunk`；`tool_calls[]` → `ToolCall`（创建，in_progress） |
 //! | `role=tool` | 该 `tool_call_id` 的 `ToolCallUpdate`（completed / failed + content） |
 //! | `role=system` / 其它 / 解码失败 | 跳过（debug） |
-//! | `events` 组的 `diff_content` | 对应卡片的 `ToolCallUpdate`（content 追加 `Diff`） |
+//! | `events` 组的 `diff_content` | 每段连续同卡差异结束时发送完整的 `ToolCallUpdate` |
 //! | `events` 组的其它事件 | 忽略（debug） |
 //!
 //! 工具卡片写进**会话级** [`ToolCards`]（与实时映射共用同一份记忆与
@@ -60,9 +60,7 @@ pub fn replay_updates(cards: &mut ToolCards, event: &WingEvent) -> Vec<SessionUp
     for message in messages {
         updates.extend(message_updates(cards, message));
     }
-    for value in events {
-        updates.extend(fact_event_updates(cards, value));
-    }
+    replay_fact_events(cards, events, &mut updates);
     updates
 }
 
@@ -121,24 +119,48 @@ fn tool_updates(cards: &mut ToolCards, message: &SessionMessage) -> Vec<SessionU
     )
 }
 
-/// `events` 组（链上的 fact 事件）→ update 序列：**只认 `diff_content`**。
-///
-/// text / reasoning / tool_call / tool_call_result 都已经由 `messages` 组覆盖，
-/// 重复投递只会制造重复卡片；diff 是 Message 投影覆盖不到的 UI 事实，必须补。
-fn fact_event_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<SessionUpdate> {
-    match WingEvent::deserialize(value) {
-        Ok(event @ WingEvent::DiffContent { .. }) => cards.apply(&event),
-        Ok(event) => {
-            tracing::debug!(
-                event_type = event.event_type(),
-                "acp: history event skipped"
-            );
-            Vec::new()
+/// `events` 只补 `messages` 没有的 diff。相邻同卡窗口共享一次整表更新。
+fn replay_fact_events(
+    cards: &mut ToolCards,
+    events: &[serde_json::Value],
+    updates: &mut Vec<SessionUpdate>,
+) {
+    let mut pending: Option<String> = None;
+    for value in events {
+        let event = WingEvent::deserialize(value);
+        let next_id = match &event {
+            Ok(WingEvent::DiffContent { tool_call_id, .. }) => Some(tool_call_id.as_str()),
+            _ => None,
+        };
+        if let Some(id) = pending.take_if(|id| Some(id.as_str()) != next_id) {
+            updates.push(cards.diff_update(&id));
         }
-        Err(err) => {
-            tracing::debug!(error = %err, "acp: history event skipped (decode failed)");
-            Vec::new()
+
+        match event {
+            Ok(WingEvent::DiffContent {
+                path,
+                old_text,
+                new_text,
+                tool_call_id,
+                ..
+            }) => {
+                if cards.append_diff(&path, old_text.as_deref(), &new_text, &tool_call_id) {
+                    pending = Some(tool_call_id);
+                }
+            }
+            Ok(event) => {
+                tracing::debug!(
+                    event_type = event.event_type(),
+                    "acp: history event skipped"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "acp: history event skipped (decode failed)");
+            }
         }
+    }
+    if let Some(id) = pending {
+        updates.push(cards.diff_update(&id));
     }
 }
 
@@ -587,6 +609,149 @@ mod tests {
             }
             other => panic!("expected tool_call_update, got {other:?}"),
         }
+    }
+
+    fn history_diff(id: &str, old: Option<&str>, new: &str) -> serde_json::Value {
+        json!({
+            "type": "diff_content", "tool_call_id": id, "path": "a.rs",
+            "old_start_line": 1, "new_start_line": 1, "old_text": old, "new_text": new,
+            "created_at": "c", "request_id": "r",
+        })
+    }
+
+    fn assert_stepwise_replay(
+        cards: &mut ToolCards,
+        stepwise: &mut ToolCards,
+        messages: serde_json::Value,
+        events: Vec<serde_json::Value>,
+        retained: &[usize],
+    ) {
+        let mut expected: Vec<_> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message_updates(stepwise, message))
+            .collect();
+        for (index, value) in events.iter().enumerate() {
+            if let Ok(event @ WingEvent::DiffContent { .. }) = WingEvent::deserialize(value) {
+                let mut updates = stepwise.apply(&event);
+                if retained.contains(&index) {
+                    assert_eq!(
+                        updates.len(),
+                        1,
+                        "selected event {index} must emit an update"
+                    );
+                    expected.push(updates.pop().unwrap());
+                }
+            }
+        }
+        let replayed = replay_updates(cards, &sync_event(messages, json!(events)));
+        assert_eq!(
+            serde_json::to_value(replayed).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn diff_replay_keeps_each_contiguous_runs_stepwise_final_update() {
+        let messages = json!([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "name": "Edit"}, {"id": "b", "name": "Edit"}, {"id": "c", "name": "Write"}
+            ]},
+            {"role": "tool", "content": "applied", "tool_call_id": "a", "tool_success": true},
+            {"role": "tool", "content": "partial", "tool_call_id": "b", "tool_success": false},
+        ]);
+        let a = history_diff("a", Some("old"), "new");
+        let b = history_diff("b", Some("before"), "after");
+        let c = history_diff("c", None, "created");
+        let unknown = history_diff("missing", None, "unknown anchor");
+        let empty = history_diff("", None, "empty anchor");
+        let text = json!({"type": "text", "content": "covered by messages", "created_at": "c", "request_id": "r"});
+        let malformed = json!({"type": "diff_content"});
+        assert!(WingEvent::deserialize(&malformed).is_err());
+        let cases: &[(&[&serde_json::Value], &[usize])] = &[
+            (&[&a, &a, &b, &b, &a], &[1, 3, 4]),
+            (&[&a, &a, &unknown, &a, &a], &[1, 4]),
+            (&[&a, &b, &a, &b], &[0, 1, 2, 3]),
+            (&[&a, &empty, &a, &text, &a, &malformed, &a], &[0, 2, 4, 6]),
+            (&[&c, &c], &[1]),
+        ];
+        for &(events, retained) in cases {
+            let mut cards = ToolCards::default();
+            let mut stepwise = ToolCards::default();
+            for _ in 0..2 {
+                assert_stepwise_replay(
+                    &mut cards,
+                    &mut stepwise,
+                    messages.clone(),
+                    events.iter().map(|event| (*event).clone()).collect(),
+                    retained,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_replay_flushes_an_accepted_prefix_and_ignores_evicted_cards() {
+        use super::super::{MAX_DIFFS_PER_CARD, MAX_TRACKED_CALLS};
+
+        let mut cards = ToolCards::default();
+        let mut stepwise = ToolCards::default();
+        for state in [&mut cards, &mut stepwise] {
+            for index in 0..=MAX_TRACKED_CALLS {
+                state.upsert_call(&index.to_string(), "Edit", None);
+            }
+        }
+        let id = MAX_TRACKED_CALLS.to_string();
+        let prefix = (0..MAX_DIFFS_PER_CARD - 1)
+            .map(|index| history_diff(&id, None, &index.to_string()))
+            .collect();
+        assert_stepwise_replay(
+            &mut cards,
+            &mut stepwise,
+            json!([]),
+            prefix,
+            &[MAX_DIFFS_PER_CARD - 2],
+        );
+        assert_stepwise_replay(
+            &mut cards,
+            &mut stepwise,
+            json!([]),
+            vec![
+                history_diff(&id, None, "last accepted"),
+                history_diff(&id, None, "overflow 1"),
+                history_diff(&id, None, "overflow 2"),
+                history_diff("0", None, "evicted"),
+                history_diff(&id, None, "new run at capacity"),
+            ],
+            &[0],
+        );
+        assert!(cards.cards[&id].cap_warned);
+        assert!(!cards.cards.contains_key("0"));
+    }
+
+    #[test]
+    fn sixty_four_replayed_diffs_build_the_content_list_once_after_the_result() {
+        use super::super::{CONTENT_BUILDS, MAX_DIFFS_PER_CARD};
+
+        let messages = json!([
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "name": "Edit"}]},
+            {"role": "tool", "content": "applied", "tool_call_id": "a"},
+        ]);
+        let events: Vec<_> = (0..MAX_DIFFS_PER_CARD)
+            .map(|index| history_diff("a", None, &index.to_string()))
+            .collect();
+        let before = CONTENT_BUILDS.get();
+        let updates = replay_updates(
+            &mut ToolCards::default(),
+            &sync_event(messages, json!(events)),
+        );
+        assert_eq!(updates.len(), 3);
+        assert_eq!(
+            CONTENT_BUILDS.get() - before,
+            2,
+            "one result list and one diff list"
+        );
     }
 
     // ---- 半成品与入口守卫 ----
