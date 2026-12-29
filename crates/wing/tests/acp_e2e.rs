@@ -243,7 +243,7 @@ async fn prompt_streams_in_order_and_reports_end_turn() {
                 .await?;
             let sid = new.session_id.to_string();
 
-            // 建会话请求体：workspace = 客户端 cwd；**不设 yolo**（危险操作要在 ACP 可见）。
+            // 建会话请求体：workspace = 客户端 cwd；显式关闭 yolo（危险操作要在 ACP 可见）。
             let create = gw
                 .wait_request("session/create", |r| r.path == "/api/session/create")
                 .await;
@@ -251,8 +251,8 @@ async fn prompt_streams_in_order_and_reports_end_turn() {
             let create_body = create.body.expect("create 请求体");
             assert_eq!(create_body["workspace"], ws.as_str());
             assert!(
-                create_body["agent"].get("yolo").is_none(),
-                "acp 前端不得设置 yolo：{create_body}"
+                create_body["agent"]["yolo"] == false,
+                "acp 必须关闭 yolo：{create_body}"
             );
 
             // 订阅带 X-Client-Id（与 WS 握手一致）。
@@ -489,8 +489,8 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
     let gw = Arc::clone(&gateway);
     let ws = workspace.clone();
 
-    permissions.push(PermissionReply::Select("__wing_opt_0_0".to_string()));
-    permissions.push(PermissionReply::Select("__wing_opt_0_1".to_string()));
+    permissions.push(PermissionReply::Select("allow".to_string()));
+    permissions.push(PermissionReply::Select("reject".to_string()));
     permissions.push(PermissionReply::Cancel);
 
     run_client(
@@ -507,13 +507,18 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
             let sid = new.session_id.to_string();
 
             for (turn, command, tool_call_id, expected) in [
-                (1, "rm -rf /tmp/wing-e2e-scratch", "tc-bash-1", "Bash: y"),
-                (2, "git push --force", "tc-bash-2", "Bash: yolo"),
+                (
+                    1,
+                    "rm -rf /tmp/wing-e2e-scratch",
+                    "tc-bash-1",
+                    "Dangerous command: y",
+                ),
+                (2, "git push --force", "tc-bash-2", "Dangerous command: n"),
                 (
                     3,
                     "mkfs.ext4 /dev/disk9",
                     "tc-bash-3",
-                    "Bash: (user did not answer)",
+                    "__wing_ask_cancelled__",
                 ),
             ] {
                 let prompt = spawn_prompt(&connection, new.session_id.clone(), command)?;
@@ -530,30 +535,17 @@ async fn single_choice_ask_maps_to_a_permission_card_and_writes_the_answer_back(
                     "Bash",
                     json!({"command": command}),
                 )));
-                gw.push(local(single_choice_ask(
-                    tool_call_id,
-                    "Bash",
-                    &format!("Allow running: {command}?"),
-                    &["y", "yolo", "n"],
-                )));
-
-                // 权限卡片：逐题 id + 保留 optionId（label 原样展示）+ Skip。
+                gw.push(local(command_confirmation(tool_call_id, command)));
                 let request = rec.wait_permission("permission 请求", turn).await;
                 assert_eq!(request["sessionId"], sid.as_str());
-                assert_eq!(
-                    request["toolCall"]["toolCallId"],
-                    format!("{tool_call_id}:confirm"),
-                    "逐题合成的卡片 id"
-                );
+                assert_eq!(request["toolCall"]["toolCallId"], tool_call_id);
+                assert_eq!(request["toolCall"]["rawInput"]["command"], command);
                 assert_eq!(
                     request["options"],
                     json!([
-                        {"optionId": "__wing_opt_0_0", "name": "y", "kind": "allow_once"},
-                        {"optionId": "__wing_opt_0_1", "name": "yolo", "kind": "allow_once"},
-                        {"optionId": "__wing_opt_0_2", "name": "n", "kind": "allow_once"},
-                        {"optionId": "__wing_skip__", "name": "Skip", "kind": "reject_once"},
-                    ]),
-                    "逐题 permission 的 optionId / kind 映射"
+                        {"optionId":"allow", "name":"Allow once", "kind":"allow_once"},
+                        {"optionId":"reject", "name":"Reject once", "kind":"reject_once"},
+                    ])
                 );
 
                 // 回写：WS ClientRequest{content, tool_call_id}（定向 resolve feedback waiter）。
@@ -1775,14 +1767,9 @@ async fn cancel_during_an_ask_discards_the_late_answer() {
                 "Bash",
                 json!({"command": command}),
             )));
-            gw.push(local(single_choice_ask(
-                "tc-cancel-ask",
-                "Bash",
-                &format!("Allow running: {command}?"),
-                &["y", "n", "yolo"],
-            )));
+            gw.push(local(command_confirmation("tc-cancel-ask", command)));
             let request = rec.wait_permission("permission 请求", 1).await;
-            assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask:confirm");
+            assert_eq!(request["toolCall"]["toolCallId"], "tc-cancel-ask");
 
             // 取消在途轮次：interrupt →（测试推）interrupted。
             connection.send_notification(CancelNotification::new(new.session_id.clone()))?;
@@ -2244,4 +2231,10 @@ async fn an_external_interrupt_needs_an_ordered_idle_snapshot() {
         .await;
     assert!(agent.next_frame().await.get("result").is_some());
     agent.shutdown().await;
+}
+
+fn command_confirmation(id: &str, command: &str) -> Value {
+    let mut ask = single_choice_ask(id, "Dangerous command", command, &["y", "n", "yolo"]);
+    ask["questions"][0]["id"] = json!("dangerous_command");
+    ask
 }

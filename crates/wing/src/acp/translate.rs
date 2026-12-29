@@ -87,6 +87,8 @@ const MAX_DIFFS_PER_CARD: usize = 64;
 /// 一张工具卡片的记忆。
 #[derive(Debug, Default, Clone)]
 struct Card {
+    /// Only set from a live, complete Bash tool_call. A model can choose arbitrary Ask question IDs.
+    command: Option<String>,
     /// `tool_call_result` 的文本（已截断的展示副本）。
     result: Option<String>,
     /// `diff_content` 送来的文件改动（按到达顺序，最多 [`MAX_DIFFS_PER_CARD`] 条）。
@@ -137,6 +139,10 @@ pub struct ToolCards {
 }
 
 impl ToolCards {
+    pub(super) fn pending_command(&self, id: &str) -> Option<String> {
+        self.cards.get(id)?.command.clone()
+    }
+
     /// 把一个 wing 事件映射成待发送的 ACP update 列表；零帧 = 该事件不进 UI。
     ///
     /// 有状态的三类事件（工具卡片 / 结果 / diff）在这里落地；其余事件走无状态映射，
@@ -197,7 +203,13 @@ impl ToolCards {
         tool_name: &str,
         tool_args: &serde_json::Value,
     ) -> Vec<SessionUpdate> {
-        self.upsert_call(tool_call_id, tool_name, Some(tool_args.clone()))
+        let updates = self.upsert_call(tool_call_id, tool_name, Some(tool_args.clone()));
+        if let Some(card) = self.cards.get_mut(tool_call_id) {
+            card.command = (tool_name == "Bash")
+                .then(|| tool_args["command"].as_str().map(str::to_owned))
+                .flatten();
+        }
+        updates
     }
 
     /// 工具卡片的「创建或补齐」：实时 `tool_call` 与历史回放（[`replay`]）共用——
@@ -266,6 +278,7 @@ impl ToolCards {
             tracing::debug!(tool_call_id, "acp: tool_call_result for an unseen card");
         }
         let card = self.card_mut(tool_call_id);
+        card.command = None;
         card.result = Some(shown.clone());
         let content = card.content();
         let fields = ToolCallUpdateFields::new()

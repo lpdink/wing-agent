@@ -671,11 +671,20 @@ async fn run_turn(
         // feedback waiter。就地 await（同会话至多一个在途 agent→client 请求，后续 ask 排队）；等作答时**同时
         // 等事件流终止**：WS 一断就用默认答案收口（否则 `session/prompt` 只以连接消失告终）。
         if let WingEvent::Ask { tool_call_id, .. } = &event {
+            let command = turn.pending_command(tool_call_id);
+            if cx.v2 {
+                cx.send(
+                    &session_key,
+                    v2::SessionUpdate::StateUpdate(v2::StateUpdate::RequiresAction(
+                        v2::RequiresActionStateUpdate::new(),
+                    )),
+                )?;
+            }
             let reply = tokio::select! {
                 // 优先处理网关已结算或取消的 Ask，避免回写迟到的答复。
                 biased;
                 ended = turn.ask_ended(tool_call_id) => { ended.map_err(hub_error)?; AskReply::Abandoned },
-                outcome = ask::resolve(hub, &cx.cx, session_id, &event) => AskReply::Write(outcome),
+                outcome = ask::resolve(hub, cx, session_id, &event, command) => AskReply::Write(outcome),
                 () = hub.stream_dead() => {
                     tracing::warn!(
                         session_id = %session_key,
@@ -685,6 +694,14 @@ async fn run_turn(
                     AskReply::Write(ask::default_answer(&event))
                 }
             };
+            if cx.v2 && matches!(reply, AskReply::Write(_)) {
+                cx.send(
+                    &session_key,
+                    v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(
+                        v2::RunningStateUpdate::new(),
+                    )),
+                )?;
+            }
             match reply {
                 AskReply::Write(Some(outcome)) => {
                     if outcome.elicitation_unsupported {

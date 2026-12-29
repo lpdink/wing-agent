@@ -86,21 +86,18 @@ fn message_updates(cards: &mut ToolCards, value: &serde_json::Value) -> Vec<Sess
             Vec::new()
         }
     };
-    for update in &mut updates {
-        let id = || {
-            message
-                .uuid
-                .clone()
-                .unwrap_or_else(crate::protocol::generate_request_id)
-        };
-        match update {
-            SessionUpdate::UserMessageChunk(chunk) | SessionUpdate::AgentMessageChunk(chunk) => {
-                chunk.message_id = Some(id().into())
+    if let Some(id) = message.uuid {
+        for update in &mut updates {
+            match update {
+                SessionUpdate::UserMessageChunk(chunk)
+                | SessionUpdate::AgentMessageChunk(chunk) => {
+                    chunk.message_id = Some(id.clone().into())
+                }
+                SessionUpdate::AgentThoughtChunk(chunk) => {
+                    chunk.message_id = Some(format!("{id}:thought").into())
+                }
+                _ => {}
             }
-            SessionUpdate::AgentThoughtChunk(chunk) => {
-                chunk.message_id = Some(format!("{}:thought", id()).into())
-            }
-            _ => {}
         }
     }
     updates

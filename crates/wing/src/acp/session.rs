@@ -761,9 +761,10 @@ impl SessionHub {
         let request = CreateSessionRequest {
             template_name: params.template,
             workspace: Some(params.workspace.to_string_lossy().to_string()),
-            // 明确不设 yolo：危险操作要在 ACP 客户端里可见（映射为权限询问）。
+            // 模板或全局配置可能默认开启 YOLO。ACP 新会话始终逐次请求授权。
             agent: Some(AgentOverride {
                 model_id: params.model,
+                yolo: Some(false),
                 ..Default::default()
             }),
             thinking: None,
@@ -1519,6 +1520,15 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub(super) fn pending_command(&self, id: &str) -> Option<String> {
+        self.entry
+            .inner
+            .lock()
+            .expect("entry mutex poisoned")
+            .tools
+            .pending_command(id)
+    }
+
     /// 本轮的 ACP sessionId（= wing 会话 id）。
     pub fn session_id(&self) -> &str {
         &self.session_id

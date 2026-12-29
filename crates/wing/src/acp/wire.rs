@@ -235,11 +235,19 @@ impl Peer {
             .send_notification(v2::UpdateSessionNotification::new(id, update))
     }
 
-    pub fn update(&self, id: &v1::SessionId, update: v1::SessionUpdate) -> Result<(), Error> {
+    pub fn update(&self, id: &v1::SessionId, mut update: v1::SessionUpdate) -> Result<(), Error> {
         if !self.v2 {
             return self
                 .cx
                 .send_notification(v1::SessionNotification::new(id.clone(), update));
+        }
+        if let v1::SessionUpdate::UserMessageChunk(chunk)
+        | v1::SessionUpdate::AgentThoughtChunk(chunk)
+        | v1::SessionUpdate::AgentMessageChunk(chunk) = &mut update
+        {
+            chunk
+                .message_id
+                .get_or_insert_with(|| crate::protocol::generate_request_id().into());
         }
         let update = match update {
             v1::SessionUpdate::ToolCall(call) => v2::SessionUpdate::ToolCallUpdate(convert(call)?),

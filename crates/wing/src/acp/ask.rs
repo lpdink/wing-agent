@@ -1,9 +1,10 @@
 //! Ask 映射：`ask` 事件（`questions` 形态）→ ACP 的正式交互面。
 //!
-//! 两径分流：
+//! 按网关调用和客户端能力分流：
 //!
 //! | 情形 | 出路 |
 //! |------|------|
+//! | Bash 授权 | `session/request_permission`，仅允许一次或拒绝一次 |
 //! | 客户端有 elicitation 能力 | `elicitation/create`（form 模式，**能力门控**） |
 //! | 客户端无 elicitation 能力（或回 `-32601`） | 回退：逐题串行 `session/request_permission` |
 //!
@@ -24,8 +25,7 @@
 use std::borrow::Cow;
 use std::future::Future;
 
-use agent_client_protocol::Client;
-use agent_client_protocol::ConnectionTo;
+use super::wire::{Peer, convert};
 use agent_client_protocol::Error;
 use agent_client_protocol::schema::v1::CreateElicitationRequest;
 use agent_client_protocol::schema::v1::CreateElicitationResponse;
@@ -50,6 +50,7 @@ use agent_client_protocol::schema::v1::ToolCallId;
 use agent_client_protocol::schema::v1::ToolCallUpdate;
 use agent_client_protocol::schema::v1::ToolCallUpdateFields;
 use agent_client_protocol::schema::v1::ToolKind;
+use agent_client_protocol::schema::v2;
 
 use crate::protocol::AskQuestion;
 use crate::protocol::WingEvent;
@@ -139,22 +140,44 @@ pub trait AskInteraction {
 /// `block_task` 要求调用方**已在 dispatch loop 之外**（cookbook 的用法约定）——
 /// ask 处理跑在 `cx.spawn` 出去的轮次任务里，满足前提。
 struct ConnectionAsk<'a> {
-    connection: &'a ConnectionTo<Client>,
+    connection: &'a Peer,
 }
 
 impl AskInteraction for ConnectionAsk<'_> {
-    fn permission(
+    async fn permission(
         &self,
         request: RequestPermissionRequest,
-    ) -> impl Future<Output = Result<RequestPermissionResponse, Error>> + Send {
-        self.connection.send_request(request).block_task()
+    ) -> Result<RequestPermissionResponse, Error> {
+        let peer = self.connection;
+        if !peer.v2 {
+            return peer.cx.send_request(request).block_task().await;
+        }
+        let title = request
+            .tool_call
+            .fields
+            .title
+            .clone()
+            .unwrap_or_else(|| "Permission".to_string());
+        let subject: v2::ToolCallUpdate = convert(request.tool_call)?;
+        let request = v2::RequestPermissionRequest::new(
+            request.session_id.0,
+            title,
+            convert(request.options)?,
+        )
+        .subject(v2::RequestPermissionSubject::from(subject));
+        convert(peer.cx.send_request(request).block_task().await?)
     }
 
-    fn elicitation(
+    async fn elicitation(
         &self,
         request: CreateElicitationRequest,
-    ) -> impl Future<Output = Result<CreateElicitationResponse, Error>> + Send {
-        self.connection.send_request(request).block_task()
+    ) -> Result<CreateElicitationResponse, Error> {
+        let peer = self.connection;
+        if !peer.v2 {
+            return peer.cx.send_request(request).block_task().await;
+        }
+        let request: v2::CreateElicitationRequest = convert(request)?;
+        convert(peer.cx.send_request(request).block_task().await?)
     }
 }
 
@@ -184,14 +207,24 @@ impl AskOutcome {
 /// 处理一条 `ask` 事件：分类 → 表单 / 回退 → 返回要回写的答案。
 ///
 /// `None` = 该事件不可应答（非 `ask` / 空 `tool_call_id`，已记 warn）。
-pub async fn resolve(
+pub(super) async fn resolve(
     hub: &SessionHub,
-    connection: &ConnectionTo<Client>,
+    connection: &Peer,
     session_id: &SessionId,
     event: &WingEvent,
+    command: Option<String>,
 ) -> Option<AskOutcome> {
     let (tool_call_id, questions) = classify(event)?;
     let interaction = ConnectionAsk { connection };
+    if let Some(command) = command {
+        return Some(
+            confirm_command(&interaction, session_id, tool_call_id, command, questions).await,
+        );
+    }
+    // Missing tool_call (e.g. after eviction) must never fall through to a free-form approval.
+    if matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command") {
+        return Some(AskOutcome::answer(ASK_CANCEL_CONTENT));
+    }
     Some(
         resolve_with(
             &interaction,
@@ -202,6 +235,47 @@ pub async fn resolve(
         )
         .await,
     )
+}
+
+/// The Go Bash executor recognizes exactly these prefixed answers. Never accept client-provided text.
+async fn confirm_command(
+    interaction: &impl AskInteraction,
+    session_id: &SessionId,
+    id: &str,
+    command: String,
+    questions: &[AskQuestion],
+) -> AskOutcome {
+    if !matches!(questions, [q] if q.id == "dangerous_command" && q.header == "Dangerous command")
+        || command.trim().is_empty()
+    {
+        return AskOutcome::answer(ASK_CANCEL_CONTENT);
+    }
+    let call = ToolCallUpdate::new(
+        ToolCallId::new(id),
+        ToolCallUpdateFields::new()
+            .name("Bash")
+            .title(format!("Run command?\n{command}"))
+            .kind(ToolKind::Execute)
+            .raw_input(serde_json::json!({"command": command})),
+    );
+    let request = RequestPermissionRequest::new(
+        session_id.clone(),
+        call,
+        vec![
+            PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject", "Reject once", PermissionOptionKind::RejectOnce),
+        ],
+    );
+    let result = interaction.permission(request).await;
+    let answer = match result.as_ref().map(|r| &r.outcome) {
+        Ok(RequestPermissionOutcome::Selected(selected)) => match selected.option_id.0.as_ref() {
+            "allow" => "Dangerous command: y",
+            "reject" => "Dangerous command: n",
+            _ => ASK_CANCEL_CONTENT,
+        },
+        _ => ASK_CANCEL_CONTENT,
+    };
+    AskOutcome::answer(answer)
 }
 
 /// [`resolve`] 的内层：与 hub / 真实连接无关的应答流程（单测直接驱动这一层）。
@@ -423,7 +497,7 @@ fn answer_lines(
 }
 
 fn unprefixed_answer(mut answer: String, index: usize, question_count: usize) -> String {
-    // Python strips the entire reply before splitting, including U+001F at its edges.
+    // Preserve positional answers even at the trimmed edges of a multiline reply.
     let edge = index == 0 || index + 1 == question_count;
     if edge && answer.chars().all(|c| c.is_whitespace() || c == '\u{1f}') {
         return UNANSWERED_PLACEHOLDER.to_string();
@@ -435,7 +509,7 @@ fn unprefixed_answer(mut answer: String, index: usize, question_count: usize) ->
     answer
 }
 
-// Match Python's str.splitlines(), which assigns reply lines to questions.
+// Match splitLines in gateway/internal/tools/ask.go.
 fn answer_line_break(c: char) -> bool {
     matches!(
         c,
@@ -508,12 +582,12 @@ async fn fallback_questions(
     while answers.len() < questions.len() {
         answers.push(UNANSWERED_PLACEHOLDER.to_string());
     }
-    questions
+    let content = questions
         .iter()
         .zip(answers)
-        .map(|(question, answer)| format!("{}: {}", question.tab_label(), answer))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|(q, answer)| (q.id.clone(), ElicitationContentValue::String(answer)))
+        .collect();
+    answer_lines(questions, Some(&content))
 }
 
 /// 单题一张权限卡片；`None` = 客户端取消了轮次（不追问后续题目）。

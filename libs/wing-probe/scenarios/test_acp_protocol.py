@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import Probe, Turn
+from wing_probe import Probe, ToolCall, Turn
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -157,3 +157,140 @@ async def test_acp_t3_round_trip(probe: Probe, version: int) -> None:
         if version == 2:
             assert all(c["messageId"] for c in chunks)
         await client.request(4, "session/close", sessionId=sid)
+
+
+async def prompt_card(
+    client: Acp, sid: str, version: int, method: str
+) -> dict[str, Any]:
+    await client.send(
+        "session/prompt", 3, sessionId=sid, prompt=[{"type": "text", "text": "run"}]
+    )
+    ack = False
+    while True:
+        frame = await client.read()
+        if frame.get("method") == "session/update":
+            continue
+        if "method" not in frame:
+            assert version == 2 and frame["id"] == 3 and frame["result"]["messageId"]
+            ack = True
+            continue
+        assert ack == (version == 2)
+        assert frame["method"] == method, frame
+        assert frame["params"]["sessionId"] == sid
+        return frame
+
+
+async def answer_card(client: Acp, card: dict[str, Any], **payload: Any) -> None:
+    writer = client.process.stdin
+    assert writer
+    writer.write(
+        json.dumps({"jsonrpc": "2.0", "id": card["id"], **payload}).encode() + b"\n"
+    )
+    await writer.drain()
+
+
+async def completed_tool(client: Acp, sid: str, version: int) -> dict[str, Any]:
+    result = (
+        await client.idle(sid) if version == 2 else (await client.reply(3))["result"]
+    )
+    assert result["stopReason"] == "end_turn"
+    return next(
+        event
+        for event in client.events(sid, "tool_call_update")
+        if event.get("status") in {"completed", "failed"}
+    )
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    "choice", ["allow_once", "reject_once", "cancel", "unsupported", "unknown"]
+)
+async def test_acp_command_permission(probe: Probe, version: int, choice: str) -> None:
+    command = "printf ok > once.txt"
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall("Bash", {"command": command}, id="shell")]),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        card = await prompt_card(client, sid, version, "session/request_permission")
+        params = card["params"]
+        if version == 2:
+            assert (
+                params["subject"]["type"] == "tool_call" and command in params["title"]
+            )
+            call = params["subject"]["toolCall"]
+        else:
+            call = params["toolCall"]
+        assert call["toolCallId"] == "shell" and call["kind"] == "execute"
+        assert command in call["title"]
+        assert [o["kind"] for o in params["options"]] == ["allow_once", "reject_once"]
+        marker = probe.workspace / "once.txt"
+        assert not marker.exists()
+        if choice == "unsupported":
+            await answer_card(
+                client, card, error={"code": -32601, "message": "unsupported"}
+            )
+        elif choice == "cancel":
+            await answer_card(
+                client, card, result={"outcome": {"outcome": "cancelled"}}
+            )
+        else:
+            option_id = next(
+                (o["optionId"] for o in params["options"] if o["kind"] == choice),
+                "yolo",
+            )
+            await answer_card(
+                client,
+                card,
+                result={"outcome": {"outcome": "selected", "optionId": option_id}},
+            )
+        finished = await completed_tool(client, sid, version)
+        if choice == "allow_once":
+            assert finished["status"] == "completed" and marker.read_text() == "ok"
+        else:
+            assert finished["status"] == "failed" and not marker.exists()
+        assert not (await (await probe.driver_required.attach(sid)).info())["yolo"]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_form(probe: Probe, version: int) -> None:
+    questions = [
+        {"id": "name", "header": "Name", "question": "What name?"},
+        {
+            "id": "tags",
+            "header": "Tags",
+            "question": "Choose tags",
+            "options": ["one", "two"],
+            "multiSelect": True,
+        },
+    ]
+    probe.register(
+        probe.env.model,
+        Turn.of(
+            tool_calls=[
+                ToolCall("AskUserQuestion", {"questions": questions}, id="form")
+            ]
+        ),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        card = await prompt_card(client, sid, version, "elicitation/create")
+        assert card["params"]["mode"] == "form"
+        assert set(card["params"]["requestedSchema"]["properties"]) == {"name", "tags"}
+        await answer_card(
+            client,
+            card,
+            result={
+                "action": "accept",
+                "content": {"name": "alice\r\nTags: wrong", "tags": ["two", "one"]},
+            },
+        )
+        result = await completed_tool(client, sid, version)
+        assert result["rawOutput"] == "alice Tags: wrong\ntwo, one"
