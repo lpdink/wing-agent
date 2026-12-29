@@ -109,12 +109,14 @@ async fn rejected_parameters_cannot_open_or_mutate_a_session() {
             assert!(!error.to_string().contains("private-marker"));
         }
         assert!(
-            gw.requests_for("/api/session/new").is_empty()
+            gw.requests_for("/api/session/create").is_empty()
                 && gw.requests_for("/api/session/resume").is_empty()
         );
         assert!(gw.requests_for("/api/session/update").is_empty() && gw.ws_inbound().is_empty());
         let page = agent.rpc("session/list", json!({"cwd":home.path()})).await;
         assert!(page["result"]["sessions"].is_array(), "{page}");
+        assert!(!agent.new_session(&home).await.is_empty());
+        assert_eq!(gw.requests_for("/api/session/create").len(), 1);
         agent.shutdown().await;
     }
 }
