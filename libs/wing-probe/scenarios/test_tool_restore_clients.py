@@ -69,7 +69,10 @@ async def test_stdio_reports_reduced_tools_on_stderr(probe: Probe, output: str) 
 
 
 @pytest.mark.parametrize("method", ["session/load", "session/resume"])
-async def test_acp_reports_reduced_tools_on_attach(probe: Probe, method: str) -> None:
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_reports_reduced_tools_on_attach(
+    probe: Probe, method: str, version: int
+) -> None:
     sid = await _resume_target(probe)
     process = await asyncio.create_subprocess_exec(
         os.environ["WING_BIN"],
@@ -83,32 +86,67 @@ async def test_acp_reports_reduced_tools_on_attach(probe: Probe, method: str) ->
     assert writer and reader
     messages: list[str] = []
 
+    async def receive() -> dict[str, Any]:
+        reply = json.loads(await asyncio.wait_for(reader.readline(), timeout=10))
+        if "id" in reply:
+            return reply
+        assert (
+            reply["method"] == "session/update" and reply["params"]["sessionId"] == sid
+        ), reply
+        update = reply["params"]["update"]
+        if update["sessionUpdate"] == "agent_message_chunk":
+            messages.append(update["content"]["text"])
+        return reply
+
     async def request(i: int, name: str, **params: Any) -> dict[str, Any]:
         frame = {"jsonrpc": "2.0", "method": name, "id": i, "params": params}
         writer.write(json.dumps(frame).encode() + b"\n")
         await writer.drain()
         while True:
-            reply = json.loads(await asyncio.wait_for(reader.readline(), timeout=10))
-            if reply.get("id") == i:
-                assert "result" in reply, reply
+            reply = await receive()
+            if "id" in reply:
+                assert reply["id"] == i and "result" in reply, reply
                 return reply["result"]
-            assert (
-                reply["method"] == "session/update"
-                and reply["params"]["sessionId"] == sid
-            ), reply
-            update = reply["params"]["update"]
-            if update["sessionUpdate"] == "agent_message_chunk":
-                messages.append(update["content"]["text"])
 
     try:
-        await request(1, "initialize", protocolVersion=1, clientCapabilities={})
-        await request(2, method, sessionId=sid, cwd=str(probe.workspace), mcpServers=[])
+        init = await request(
+            1,
+            "initialize",
+            protocolVersion=version,
+            clientCapabilities={},
+            **(
+                {"info": {"name": "fixture", "version": "1"}, "capabilities": {}}
+                if version == 2
+                else {}
+            ),
+        )
+        assert init["protocolVersion"] == version
+        if version == 2 and method == "session/load":
+            await request(
+                2,
+                "session/resume",
+                sessionId=sid,
+                cwd=str(probe.workspace),
+                mcpServers=[],
+                replayFrom={"type": "start"},
+            )
+        else:
+            await request(
+                2, method, sessionId=sid, cwd=str(probe.workspace), mcpServers=[]
+            )
         result = await request(
             3,
             "session/prompt",
             sessionId=sid,
             prompt=[{"type": "text", "text": "continue"}],
         )
+        if version == 2:
+            assert result["messageId"]
+            while True:
+                update = (await receive())["params"]["update"]
+                if update.get("state") == "idle":
+                    result = update
+                    break
         assert result["stopReason"] == "end_turn"
         assert (
             messages[0].startswith("[Wing warning]") and "archive.lookup" in messages[0]
