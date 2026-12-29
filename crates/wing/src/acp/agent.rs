@@ -82,8 +82,10 @@ pub async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
                     return responder.respond_with_result(negotiate(&requests, cx, msg.params));
                 }
                 let Some(peer) = requests.client_connection() else {
-                    return responder
-                        .respond_with_error(Error::invalid_request().data("initialize first"));
+                    return responder.respond_with_error(Error::new(
+                        -32600,
+                        "Initialize the ACP connection first.",
+                    ));
                 };
                 let request = match peer.decode(msg) {
                     Ok(request) => request,
@@ -154,9 +156,9 @@ fn negotiate(hub: &SessionHub, cx: ConnectionTo<Client>, params: Value) -> Resul
         .client_connection()
         .is_some_and(|current| current.v2 != v2)
     {
-        return Err(
-            Error::invalid_params().data("cannot change ACP generation on an open connection")
-        );
+        return Err(wire::invalid(
+            "cannot change ACP generation on an open connection",
+        ));
     }
     let response = if v2 {
         encode(
@@ -285,9 +287,10 @@ async fn handle(
             // A restored session or a different controller may have enabled YOLO. Keep history readable.
             let info = match hub.http.get_session_info(&id.0).await {
                 Ok(info) => info,
-                Err(error) => {
-                    return responder
-                        .respond_with_error(hub_error(HubError::Gateway(error.to_string())));
+                Err(_) => {
+                    return responder.respond_with_error(wire::failure(
+                        "Could not read the session approval mode. Check Wing before retrying.",
+                    ));
                 }
             };
             if info.status == "waiting" {
@@ -318,7 +321,9 @@ async fn handle(
             match reply {
                 Some(reply) if peer.v2 => {
                     reply.respond_with_error(outcome.reason.err().unwrap_or_else(|| {
-                        Error::internal_error().data("prompt was not committed")
+                        wire::failure(
+                            "The prompt was not committed. Reload the session before retrying.",
+                        )
                     }))
                 }
                 Some(reply) => reply.cast().respond_with_result(
@@ -393,7 +398,10 @@ async fn create_session(
             defaults: defaults.clone(),
         })
         .await
-        .map_err(hub_error)?;
+        .map_err(|error| match error {
+            HubError::Gateway(_) => wire::failure("Could not create or subscribe to a Wing session. Check the agent, model and tools."),
+            other => hub_error(other),
+        })?;
 
     let session_id = attached.session_id();
     tracing::info!(session_id, "acp: session created");
@@ -437,14 +445,10 @@ async fn model_options(
 /// cwd 校验：ACP 要求绝对路径；相对/不存在都会让后续工具落到意外目录。
 fn validate_cwd(cwd: &std::path::Path) -> Result<PathBuf, Error> {
     if !cwd.is_absolute() {
-        return Err(Error::invalid_params()
-            .data(format!("cwd must be an absolute path: {}", cwd.display())));
+        return Err(wire::invalid("cwd must be an absolute path"));
     }
     if !cwd.is_dir() {
-        return Err(Error::invalid_params().data(format!(
-            "cwd does not exist or is not a directory: {}",
-            cwd.display()
-        )));
+        return Err(wire::invalid("cwd must be an existing directory"));
     }
     Ok(cwd.to_path_buf())
 }
@@ -494,7 +498,7 @@ async fn list_sessions(
     }
     let response = hub.http.list_sessions().await.map_err(|err| {
         tracing::warn!(error = %err, "acp: /api/session/list failed");
-        hub_error(HubError::Gateway(err.to_string()))
+        wire::failure("Could not fetch the session list from the gateway.")
     })?;
     let cwd = request.cwd.as_deref();
     let entries = response
@@ -610,17 +614,13 @@ async fn attach_existing(
     validate_cwd(cwd)?;
     let resumed = hub.http.resume_session(session_id).await.map_err(|err| {
         if err.is_session_archived() {
-            // 已归档不是"未知"：会话还在，只是冻着——给出可行动的指引
-            // （ACP 客户端把 data 展示给用户）。
-            Error::invalid_params().data(format!(
-                "session {session_id} is archived; restore it with \
-                 `wing archive --restore {session_id}`"
-            ))
+            wire::invalid(
+                "Session is archived. Restore it with `wing archive --restore SESSION_ID` first.",
+            )
         } else if err.is_not_found() {
-            // 未知会话：客户端拿 invalid params（与 hub 的 UnknownSession 同码）。
-            Error::invalid_params().data(format!("unknown session: {session_id}"))
+            wire::invalid("unknown session. Choose an ID from session/list.")
         } else {
-            hub_error(HubError::Gateway(err.to_string()))
+            wire::failure("Could not resume the session. Check the gateway and session metadata.")
         }
     })?;
     if resumed.session_id != session_id {
@@ -633,7 +633,7 @@ async fn attach_existing(
         workspace.is_absolute() && (workspace == cwd || matches!((workspace.canonicalize(), cwd.canonicalize()), (Ok(actual), Ok(requested)) if actual == requested))
     });
     if !matches {
-        return Err(Error::invalid_params().data("cwd does not match the session workspace"));
+        return Err(wire::invalid("cwd does not match the session workspace"));
     }
 
     let attached = hub
@@ -803,9 +803,26 @@ async fn run_turn(
 /// hub 层失败 → ACP JSON-RPC error（未知会话 = invalid params；其余 = internal error）。
 fn hub_error(error: HubError) -> Error {
     match error {
-        HubError::UnknownSession(_) => Error::invalid_params().data(error.to_string()),
-        HubError::Gateway(_) | HubError::Disconnected | HubError::Timeout(_) => {
-            Error::internal_error().data(error.to_string())
+        HubError::UnknownSession(_) => {
+            wire::invalid("unknown session. Open it on this connection first.")
+        }
+        HubError::Disconnected => {
+            wire::failure("Gateway connection lost. Reconnect and reload the session.")
+        }
+        HubError::Timeout(detail) if detail.contains("sync_session") => wire::failure(
+            "Timed out waiting for the sync_session snapshot. Retry loading the session.",
+        ),
+        HubError::Timeout(_) => {
+            wire::failure("Session operation timed out. Check its status before retrying.")
+        }
+        HubError::Gateway(detail) if detail.starts_with("interrupt failed") => {
+            wire::failure("Interrupt failed. The session may still be running.")
+        }
+        HubError::Gateway(detail) if detail.starts_with("input left the queue") => {
+            wire::failure("Input left the queue without a confirmed commit. Check session history.")
+        }
+        HubError::Gateway(_) => {
+            wire::failure("Wing gateway request failed. Check the session and gateway status.")
         }
     }
 }

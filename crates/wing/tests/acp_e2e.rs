@@ -964,7 +964,7 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
             assert_eq!(relay["configOptions"][0]["id"], "model");
             assert_eq!(relay["configOptions"][0]["currentValue"], "echo-3");
 
-            // 未知 model id：网关 400（含 available ids）→ invalid params 带原文。
+            // 未知 model id：明确指出配置错误，避免回传输入和网关目录。
             let error = connection
                 .send_request(SetSessionConfigOptionRequest::new(
                     new.session_id.clone(),
@@ -976,8 +976,8 @@ async fn set_config_option_updates_the_session_and_relays_external_changes() {
                 .expect_err("未知 model id 必须报错");
             assert_eq!(error.code, ErrorCode::InvalidParams);
             let text = format!("{error:?}");
-            assert!(text.contains("unknown model id 'nope'"), "{text}");
-            assert!(text.contains("echo-1"), "available ids 带上: {text}");
+            assert!(error.message.contains("model ID") && error.message.contains("configOptions"));
+            assert!(!text.contains("nope") && !text.contains("echo-1"), "{text}");
 
             // 未知 config id：invalid params（不静默接受一个不存在的 option）。
             let error = connection

@@ -34,9 +34,68 @@ pub(super) enum Request {
     },
 }
 
+/// Clients such as T3 present message directly. Never interpolate activation parameters or configuration.
+pub(super) fn invalid(reason: &'static str) -> Error {
+    Error::new(-32602, reason).data(reason)
+}
+
+pub(super) fn failure(reason: &'static str) -> Error {
+    Error::new(-32603, reason).data(reason)
+}
+
+fn turn_failure(reason: &str) -> Error {
+    let reason = reason.trim();
+    let sensitive = [
+        "authorization",
+        "bearer",
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "sk-",
+        "cookie",
+        "credential",
+    ];
+    let safe = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        !sensitive.iter().any(|key| lower.contains(key))
+    };
+    let public = if let Some((status, detail)) = reason
+        .strip_prefix("LLM API error ")
+        .and_then(|s| s.split_once(" for url "))
+        && status.len() == 3
+        && status.bytes().all(|b| b.is_ascii_digit())
+    {
+        // The transport includes the provider URL and an arbitrary response body. Keep short error codes only.
+        let mut message = format!("Model provider returned HTTP {status}");
+        if let Some((_, code)) = detail.split_once(": ")
+            && code.len() <= 64
+            && code.contains('-')
+            && safe(code)
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            message.push_str(" (");
+            message.push_str(code);
+            message.push(')');
+        }
+        message
+    } else if reason.is_empty()
+        || !safe(reason)
+        || reason.contains(['/', '=', ':', '{', '}', '\n', '\r'])
+    {
+        return failure("Wing could not complete this turn. Check the gateway and model provider.");
+    } else {
+        reason.chars().take(512).collect()
+    };
+    Error::new(-32603, public.clone()).data(public)
+}
+
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
-    serde_json::from_value(value)
-        .map_err(|_| Error::invalid_params().data("invalid ACP request parameters"))
+    serde_json::from_value(value).map_err(|_| invalid("invalid ACP request parameters"))
 }
 
 pub(super) fn encode(value: impl Serialize) -> Result<Value, Error> {
@@ -69,13 +128,15 @@ pub(super) fn initialize(params: Value) -> Result<(bool, v1::InitializeRequest),
 }
 
 fn fields(params: &Value, allowed: &[&str]) -> Result<(), Error> {
-    if let Some(key) = params
+    if params
         .as_object()
         .into_iter()
         .flat_map(|p| p.keys())
-        .find(|key| key.as_str() != "_meta" && !allowed.contains(&key.as_str()))
+        .any(|key| key.as_str() != "_meta" && !allowed.contains(&key.as_str()))
     {
-        return Err(Error::invalid_params().data(format!("unsupported ACP parameter: {key}")));
+        return Err(invalid(
+            "Unsupported ACP parameter. Check the method and negotiated protocol version.",
+        ));
     }
     Ok(())
 }
@@ -87,7 +148,11 @@ fn activation(params: &Value, new: bool, replay: bool) -> Result<(), Error> {
         if let Some(value) = params.get(key)
             && !value.as_array().is_some_and(Vec::is_empty)
         {
-            return Err(Error::invalid_params().data(format!("{key} not supported by this agent")));
+            return Err(invalid(if key == "mcpServers" {
+                "mcpServers is unsupported. Open a session without MCP servers."
+            } else {
+                "additionalDirectories is unsupported. Use a single workspace."
+            }));
         }
     }
     if new {
@@ -139,9 +204,7 @@ impl Peer {
                     let replay = !params["replayFrom"].is_null();
                     let r: v2::ResumeSessionRequest = decode(params)?;
                     if replay && !matches!(r.replay_from, Some(v2::ReplayFrom::Start(_))) {
-                        return Err(
-                            Error::invalid_params().data("only replayFrom.type=start is supported")
-                        );
+                        return Err(invalid("only replayFrom.type=start is supported"));
                     }
                     (v1::SessionId::new(r.session_id.0), r.cwd.0, replay)
                 } else {
@@ -157,6 +220,13 @@ impl Peer {
             }
             "session/list" => {
                 fields(&params, &["cwd", "cursor"])?;
+                if !params["cwd"].is_null()
+                    && !params["cwd"]
+                        .as_str()
+                        .is_some_and(|path| std::path::Path::new(path).is_absolute())
+                {
+                    return Err(invalid("session/list cwd must be an absolute path"));
+                }
                 if self.v2 {
                     let r: v2::ListSessionsRequest = decode(params)?;
                     Ok(Request::List(
@@ -179,12 +249,12 @@ impl Peer {
             "session/set_config_option" => {
                 fields(&params, &["sessionId", "configId", "type", "value"])?;
                 if !self.v2 && params.get("type").is_some() && params["type"] != "id" {
-                    return Err(Error::invalid_params().data("expected a select option ID"));
+                    return Err(invalid("expected a select option ID"));
                 }
                 if self.v2 {
                     let r: v2::SetSessionConfigOptionRequest = decode(params)?;
                     let v2::SessionConfigOptionValue::Id { value } = r.value else {
-                        return Err(Error::invalid_params().data("expected config type id"));
+                        return Err(invalid("expected config type id"));
                     };
                     Ok(Request::Config(v1::SetSessionConfigOptionRequest::new(
                         r.session_id.0,
@@ -199,13 +269,14 @@ impl Peer {
                 fields(&params, &["sessionId", "prompt"])?;
                 let blocks = params["prompt"]
                     .as_array()
-                    .ok_or_else(Error::invalid_params)?;
+                    .ok_or_else(|| invalid("Expected a prompt array."))?;
                 if blocks
                     .iter()
                     .any(|block| !matches!(block["type"].as_str(), Some("text" | "resource_link")))
                 {
-                    return Err(Error::invalid_params()
-                        .data("unsupported prompt content; use text or resource_link"));
+                    return Err(invalid(
+                        "unsupported prompt content; use text or resource_link",
+                    ));
                 }
                 let (r, echo) = if self.v2 {
                     let r: v2::PromptRequest = decode(params)?;
@@ -216,10 +287,8 @@ impl Peer {
                 } else {
                     (decode::<v1::PromptRequest>(params)?, None)
                 };
-                let text = translate::flatten_prompt(&r.prompt).ok_or_else(|| {
-                    Error::invalid_params()
-                        .data("expected a non-empty text prompt or resource link")
-                })?;
+                let text = translate::flatten_prompt(&r.prompt)
+                    .ok_or_else(|| invalid("expected a non-empty text prompt or resource link"))?;
                 Ok(Request::Prompt {
                     id: r.session_id,
                     text,
@@ -386,7 +455,7 @@ impl Completion {
             },
             TurnEnd::Cancelled => Ok(v1::StopReason::Cancelled),
             TurnEnd::MaxTurnRequests => Ok(v1::StopReason::MaxTurnRequests),
-            TurnEnd::Failed(message) => Err(Error::internal_error().data(message)),
+            TurnEnd::Failed(message) => Err(turn_failure(&message)),
         };
         Some(Self {
             reason,
@@ -439,11 +508,8 @@ impl Peer {
         let idle = v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
             v2::IdleStateUpdate::new().stop_reason(reason).usage(usage),
         ));
-        if let Some(mut error) = error {
+        if let Some(error) = error {
             // T3's alpha schema adds idle.error to the SDK's idle state.
-            if let Some(Value::String(message)) = &error.data {
-                error.message = message.clone();
-            }
             let mut params = encode(v2::UpdateSessionNotification::new(id, idle))?;
             params["update"]["error"] = encode(error)?;
             return self

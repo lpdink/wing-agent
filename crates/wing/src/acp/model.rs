@@ -24,6 +24,7 @@ use wing_api_client::models::UpdateSessionRequest;
 use crate::protocol::WingEvent;
 
 use super::session::SessionHub;
+use super::wire::{failure, invalid};
 
 /// `model` config option 的 id（客户端的 `configId`）。
 pub const CONFIG_ID: &str = "model";
@@ -247,7 +248,7 @@ pub async fn set_config_option(
     };
     if id == EFFORT_ID {
         if !value.is_empty() && value != effort && !EFFORTS.contains(&value) {
-            return Err(Error::invalid_params().data("unsupported reasoning effort"));
+            return Err(invalid("unsupported reasoning effort"));
         }
         effort = value.to_owned();
         update.reasoning_effort = Some(effort.clone());
@@ -277,11 +278,11 @@ fn check_request<'a>(
     value: &'a agent_client_protocol::schema::v1::SessionConfigOptionValue,
 ) -> Result<&'a str, Error> {
     if !matches!(config_id, CONFIG_ID | EFFORT_ID) {
-        return Err(Error::invalid_params().data(format!("unknown config option: {config_id}")));
+        return Err(invalid("unknown config option. Choose model or effort."));
     }
     let value = value
         .as_value_id()
-        .ok_or_else(|| Error::invalid_params().data("expected a select value"))?
+        .ok_or_else(|| invalid("expected a select value"))?
         .0
         .as_ref();
     if config_id == EFFORT_ID {
@@ -289,7 +290,7 @@ fn check_request<'a>(
     }
     let value = value.trim();
     if value.is_empty() {
-        return Err(Error::invalid_params().data("empty model value"));
+        return Err(invalid("empty model value"));
     }
     Ok(value)
 }
@@ -298,7 +299,7 @@ fn check_request<'a>(
 async fn fetch_catalog(hub: &SessionHub) -> Result<ModelsResponse, Error> {
     hub.http.get_models().await.map_err(|err| {
         tracing::warn!(error = %err, "acp: /api/models failed");
-        Error::internal_error().data(format!("the gateway did not list its models: {err}"))
+        failure("Could not fetch the gateway model catalog.")
     })
 }
 
@@ -308,7 +309,7 @@ async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<(SessionModel
         .http
         .get_session_info(session_id)
         .await
-        .map_err(|err| state_error(session_id, err))?;
+        .map_err(state_error)?;
     Ok((
         SessionModel {
             model_id: info.model_id,
@@ -324,31 +325,25 @@ async fn fetch_state(hub: &SessionHub, session_id: &str) -> Result<(SessionModel
 ///
 /// 归档命中（404 + `session_archived`）**不是**未知会话：它是可行动的结论，
 /// 提示恢复而不是让调用方以为这个 id 从未存在。
-fn state_error(session_id: &str, err: ApiClientError) -> Error {
+fn state_error(err: ApiClientError) -> Error {
     if err.is_session_archived() {
-        return Error::invalid_params().data(format!(
-            "session {session_id} is archived; restore it with \
-             `wing archive --restore {session_id}`"
-        ));
+        return invalid("Session is archived. Restore it before changing configuration.");
     }
     if err.is_not_found() {
-        return Error::invalid_params().data(format!("unknown session: {session_id}"));
+        return invalid("unknown session. Open it first.");
     }
-    Error::internal_error().data(format!("could not read session {session_id}: {err}"))
+    failure("Could not read the session configuration from the gateway.")
 }
 
-/// `POST /api/session/update` 失败 → JSON-RPC error（带网关原文）。
-///
-/// 4xx = 客户端给的值有问题（未知 model id / 会话不存在）→ invalid params；5xx 与传输层
-/// → internal error。错误文本一律带上，别让「为什么不生效」变成黑盒——网关的错误文案
-/// （含 available ids + name 提示）是外部编排方唯一的自诊断素材。
 fn update_error(err: ApiClientError) -> Error {
-    if let ApiClientError::Api { status, .. } = &err
-        && (400..500).contains(status)
-    {
-        return Error::invalid_params().data(err.to_string());
+    match err {
+        ApiClientError::Api {
+            status: 400..=499, ..
+        } => invalid(
+            "Wing rejected the session setting. Check the model ID or effort against configOptions.",
+        ),
+        _ => failure("Could not update the session configuration. Check the gateway."),
     }
-    Error::internal_error().data(err.to_string())
 }
 
 // ============================================================
@@ -811,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn update_errors_map_4xx_to_invalid_params_and_keep_the_gateway_text() {
+    fn update_errors_keep_status_without_echoing_values() {
         let bad_request = ApiClientError::Api {
             status: 400,
             detail: "unknown model id 'nope'; available ids: ds-flash, ds-pro".into(),
@@ -819,10 +814,9 @@ mod tests {
         };
         let error = update_error(bad_request);
         assert_eq!(error.code, ErrorCode::InvalidParams);
-        assert!(
-            error.to_string().contains("unknown model id 'nope'"),
-            "网关原文必须带上: {error}"
-        );
+        assert!(error.message.contains("model ID"));
+        assert!(!error.to_string().contains("nope"));
+        assert!(!error.to_string().contains("ds-flash"));
 
         let not_found = ApiClientError::Api {
             status: 404,

@@ -1115,3 +1115,54 @@ async def test_acp_external_terminal(probe: Probe, mode: str) -> None:
             len([u for u in client.events(sid, "state_update") if u["state"] == "idle"])
             == 1
         )
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_acp_public_errors_explain_without_echo(
+    probe: Probe, version: int
+) -> None:
+    secret = "private-marker-abc"
+    probe.register(
+        probe.env.model,
+        Turn.of(http_error=ScriptedHTTPError(400, "Authorization: Bearer " + secret)),
+    )
+    async with acp(probe, version) as client:
+        sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
+            "sessionId"
+        ]
+        for method, params, keyword in [
+            ("session/list", {"cwd": secret}, "absolute"),
+            ("session/new", {"cwd": secret, "mcpServers": []}, "cwd"),
+            (
+                "session/new",
+                {"cwd": client.cwd, "mcpServers": [{"command": secret}]},
+                "mcpServers",
+            ),
+            ("session/new", {"cwd": client.cwd, secret: secret}, "parameter"),
+            (
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "image", "data": secret}]},
+                "prompt",
+            ),
+            (
+                "session/set_config_option",
+                {"sessionId": sid, "configId": "model", "value": secret, "type": "id"},
+                "model",
+            ),
+            (
+                "session/set_config_option",
+                {"sessionId": sid, "configId": secret, "value": secret, "type": "id"},
+                "config",
+            ),
+        ]:
+            await client.send(method, 3, **params)
+            error = (await client.reply(3))["error"]
+            assert error["code"] == -32602 and keyword in error["message"]
+            assert secret not in str(error)
+        await client.send(
+            "session/prompt", 4, sessionId=sid, prompt=[{"type": "text", "text": "run"}]
+        )
+        frame = await client.reply(4)
+        end = await client.idle(sid) if version == 2 else frame
+        assert "400" in end["error"]["message"]
+        assert secret not in str(end) and "127.0.0.1" not in str(end)

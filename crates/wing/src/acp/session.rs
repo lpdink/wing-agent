@@ -1747,6 +1747,10 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub(super) fn cancelled_before_submit(&self) -> bool {
         self.entry
             .inner
