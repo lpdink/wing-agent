@@ -7,7 +7,7 @@
 | 场景 | 分叉事实 |
 |---|---|
 | `test_added_and_removed_skill_forks_are_external` | 新增 SKILL.md → `kind="insert"`；删掉它 → `kind="remove"` 且 label 是被删的那个段；两者 `blame="external"` + `avoidable=true`，`detail.path` 指回 skill 目录 |
-| `test_rewind_after_compaction_blames_the_compaction` | 压缩后 rewind 回到压缩前的状态：历史段重新成为前缀 → 分叉落在 `history:` 段上，`blame="compact"`（不是笼统的 composition），`avoidable=false` |
+| `test_rewind_after_compaction_blames_the_compaction` | 测试会话逐出并恢复压缩前快照后，在窗口内 rewind：历史段重新成为前缀 → 分叉落在 `history:` 段上，`blame="compact"`（不是笼统的 composition），`avoidable=false` |
 | `test_template_switch_forks_the_system_composition` | 切模板（system prompt 变、消息历史不变）→ 分叉落在 `system:` 段上，`blame="composition"`、`avoidable=false` |
 | `test_forks_and_calls_are_capped_by_the_limit_but_summary_is_whole` | `limit` 只截 `forks` / `calls` 两个列表；`summary` 永远覆盖整本账本 |
 | `test_unavailable_ledger_database_degrades_without_breaking_turns` | `wing.db` 打不开：记账返回 None（不发明归因）、端点回 200 空账本、轮次照常收尾 |
@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _session_helpers import evict
 
-from wing_probe import COMPACT_PREFIX, Probe, Turn, Usage
+from wing_probe import COMPACT_PREFIX, DriverHttpError, Probe, Turn, Usage
 
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 SKILL_MODEL = "probe/cache-forks-skill"
@@ -191,16 +192,7 @@ async def test_added_and_removed_skill_forks_are_external(probe: Probe) -> None:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_rewind_after_compaction_blames_the_compaction(probe: Probe) -> None:
-    """压缩后 rewind 回到旧前缀 → 分叉归因 `compact`（不是笼统的 composition）。
-
-    WHEN 三轮对话 → 手动压缩 → 再跑一轮 → rewind 回到第二轮的那条 user 消息 → 再跑一轮
-    THEN 新的一轮重新以第一轮的段列表为前缀（rewind 把历史还原成旧前缀），但分叉落在
-    `history:` 段上——参照调用与本次调用之间隔着一次压缩调用，归因因此必须是
-    `blame="compact"`、`avoidable=false`（压缩本身是用户的选择，不是可避免的碎片）。
-
-    这条同时钉住"压缩后再 rewind 仍然可用"：rewind 的目标在被压缩掉的区间里，
-    它仍能从全量记录里定位到（活跃链之外，但不丢）。
-    """
+    """在恢复的窗口内重用第一轮前缀，账本仍能识别中间的压缩调用。"""
     probe.register(
         REWIND_MODEL,
         Turn.of(text="reply one", usage=_usage(1000)),
@@ -220,6 +212,8 @@ async def test_rewind_after_compaction_blames_the_compaction(probe: Probe) -> No
     third = await session.chat("gamma")
     assert third.data["subtype"] == "success", third.data
 
+    history = session.session_dir / "history.jsonl"
+    prefix = history.read_bytes()
     beta_uuid = probe.history(session).messages()[2]["uuid"]
     receipt = await session.compact()
     assert receipt["ok"] is True, receipt
@@ -227,7 +221,17 @@ async def test_rewind_after_compaction_blames_the_compaction(probe: Probe) -> No
     fourth = await session.chat("delta")
     assert fourth.data["subtype"] == "success", fourth.data
 
-    # rewind 的目标已被摘要掉：它仍在全量记录里（活跃链之外）。
+    with pytest.raises(DriverHttpError) as expired:
+        await session.rewind(beta_uuid)
+    assert expired.value.status == 400
+    assert probe.history(session).messages()[0]["content"].startswith(COMPACT_PREFIX)
+
+    # 只恢复已逐出的合成会话日志，保留真实调用账本。旧前缀须重新成为活动窗口才能回退。
+    await evict(probe, session.session_id)
+    history.write_bytes(prefix)
+    session = await probe.resume(session.session_id)
+    await session.driver.http.subscribe(session.session_id, session.driver.client_id)
+    assert beta_uuid in [row["uuid"] for row in (await session.branches())["targets"]]
     rewind = await session.rewind(beta_uuid)
     assert rewind["ok"] is True, rewind
     after_rewind = probe.history(session)

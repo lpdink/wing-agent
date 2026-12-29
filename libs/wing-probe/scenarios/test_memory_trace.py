@@ -714,7 +714,10 @@ async def test_trace_excludes_rewind_copies_but_keeps_real_repeated_input(
     assert len(original_user["items"]) == len(original_reply["items"]) == 1
     active = await probe.resume(session.session_id)
     assert (await active.rewind(discarded["uuid"]))["ok"]
-    assert (await active.rewind(first_reply["uuid"]))["ok"]
+    copied_reply = probe.history(active).messages()[-1]
+    assert copied_reply["uuid"] != first_reply["uuid"]
+    assert copied_reply["content"] == first_reply["content"]
+    assert (await active.rewind(copied_reply["uuid"]))["ok"]
     assistant_copy, user_copy = probe.history(active).message_records()[-2:]
     assert [assistant_copy["role"], user_copy["role"]] == ["assistant", "user"]
     since_rewind = datetime.fromisoformat(assistant_copy["ts"]).astimezone().isoformat()

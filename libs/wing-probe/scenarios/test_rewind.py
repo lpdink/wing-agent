@@ -343,14 +343,8 @@ COMPACT_REWIND_SUMMARY = "Task: answer the user."
 @pytest.mark.probe_env(models=[COMPACT_REWIND_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_rewind_after_compact_keeps_region_reachable(probe: Probe) -> None:
-    """压缩后回退到"压缩后的第一条消息"：候选不塌、区间不复活（红线）。
-
-    WHEN 压缩（整窗 → 摘要节点）后回退到紧随摘要的那条消息
-    THEN 回退行 = 摘要节点的副本且**带上 unzip**：压缩前区间与 `[Compact]`
-    标记仍是回退 / 分叉候选（旧实现丢 unzip → 候选塌成只剩 `(current)`）；
-    同时活跃链只有回退行——被压缩区间在记录里、不在链上。
-    """
+async def test_rewind_after_compact_keeps_only_summary_in_window(probe: Probe) -> None:
+    """回退复制摘要时保留 unzip，历史可读，候选只剩新摘要与 current。"""
     probe.register(
         COMPACT_REWIND_MODEL,
         Turn.of(text="reply one"),
@@ -387,14 +381,13 @@ async def test_rewind_after_compact_keeps_region_reachable(probe: Probe) -> None
     # 会指向已被这次回退剪掉的节点，让 token 口径永久退回估算（issue #247）。
     assert rewind_row.get("usage_boundary_uuid") == rewind_row["uuid"], rewind_row
 
-    # 候选保持完整：压缩前的 User Message 与 [Compact] 标记都还在
-    targets_after = [
-        target["content"] for target in (await session.branches())["targets"]
-    ]
-    assert "alpha" in targets_after, (targets_before, targets_after)
-    assert any(target.startswith("[Compact]") for target in targets_after), (
-        targets_before,
-        targets_after,
+    assert targets_before == [rewind_row["content"][:100], "gamma", "(current)"]
+    targets = (await session.branches())["targets"]
+    assert [t["uuid"] for t in targets] == [rewind_row["uuid"], "current"]
+    assert (await session.watch.expect("branch_targets")).data["targets"] == targets
+    assert (
+        after.by_uuid[rewind_row["unzip_last_uuid"]]
+        == before.by_uuid[rewind_row["unzip_last_uuid"]]
     )
 
     # 活跃链 = 回退行（区间在记录里，不上链）

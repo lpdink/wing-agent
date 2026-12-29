@@ -5,9 +5,10 @@ import "slices"
 // Chain indexes a confirmed history prefix. Session owns mutations. Returned
 // nodes and their nested message and event values are read-only snapshots.
 type Chain struct {
-	indexed map[string]Node
-	active  []Node
-	tip     string
+	indexed  map[string]Node
+	shadowed map[string]int // Earlier readable occurrences of duplicate UUIDs only.
+	active   []Node
+	tip      string
 }
 
 // NewChain restores the last leaf in physical append order. Duplicate IDs
@@ -18,6 +19,12 @@ func NewChain(nodes []Node) *Chain {
 	for _, node := range nodes {
 		id, parent, _ := node.links()
 		if id != "" {
+			if _, duplicate := chain.indexed[id]; duplicate {
+				if chain.shadowed == nil {
+					chain.shadowed = make(map[string]int)
+				}
+				chain.shadowed[id]++
+			}
 			chain.indexed[id] = node
 			parents[parent] = true
 			chain.tip = id

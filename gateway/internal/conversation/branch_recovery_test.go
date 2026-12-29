@@ -15,12 +15,13 @@ func TestForkMapCollisionLeavesNoPartialCopyAndCanRetry(t *testing.T) {
 		json.RawMessage(`{"uuid":"summary","role":"user","sender":"compaction","content":"[Compact] first","unzip_last_uuid":"first","usage_boundary_uuid":"summary"}`),
 		json.RawMessage(`{"uuid":"draft","role":"user","parent_uuid":"summary","content":"next"}`),
 	}
+	source := restoreDamagedHistory(t, rows)
 	scan := scanRows(rows)
-	failed, err := PlanFork(scan, "draft", func() string { return "collision" })
+	failed, err := source.PlanFork(scan, "draft", func() string { return "collision" })
 	if err == nil || len(failed.Records) != 0 || failed.Draft != "" {
 		t.Fatalf("partially remapped fork: %+v, %v", failed, err)
 	}
-	branch, err := PlanFork(scan, "draft", fixtureIDs("child"))
+	branch, err := source.PlanFork(scan, "draft", fixtureIDs("child"))
 	if err != nil || branch.Draft != "next" || len(branch.Records) != 2 || len(branch.MediaIDs) != 0 {
 		t.Fatalf("fork retry: %+v, %v", branch, err)
 	}
@@ -38,8 +39,8 @@ func TestForkMapCollisionLeavesNoPartialCopyAndCanRetry(t *testing.T) {
 		active[0].UnzipLastUUID != nodes[0].Message.UUID || active[0].UsageBoundaryUUID != active[0].UUID {
 		t.Fatalf("remapped summary: %+v", active)
 	}
-	if targets := chain.BranchTargets(); len(targets) != 3 || targets[0].Content != "first" || targets[1].UUID != active[0].UUID {
-		t.Fatalf("missing compressed prefix: %+v", targets)
+	if targets := chain.BranchTargets(); len(targets) != 2 || targets[0].UUID != active[0].UUID || targets[1].UUID != "current" {
+		t.Fatalf("wrong active targets: %+v", targets)
 	}
 }
 
@@ -68,6 +69,12 @@ func TestPendingCompactRetryAfterTailIDCollision(t *testing.T) {
 	if len(after) != 3 || after[0].UUID != pending.NodeID() || after[0].UsageBoundaryUUID != after[2].UUID ||
 		after[1].Usage == nil || after[1].Usage.PromptTokens != 900 || after[2].Text() != "retained" {
 		t.Fatalf("retry window: %+v", after)
+	}
+	if _, err := chain.PlanRewind("follow", "rewind", fixtureTimestamp); !errors.Is(err, ErrOutsideWindow) {
+		t.Fatalf("old tail target accepted: %v", err)
+	}
+	if targets := chain.BranchTargets(); len(targets) != 3 || targets[1].UUID != after[2].UUID || targets[1].Content != "retained" {
+		t.Fatalf("relinked tail: %+v", targets)
 	}
 	if stats := chain.ContextStats(); stats.Anchor != nil || stats.DanglingBoundary != nil {
 		t.Fatalf("trusted pre-compact usage: %+v", stats)

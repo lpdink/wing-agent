@@ -311,6 +311,12 @@ func TestManualCompactQueuesInputAndRejectsRewind(t *testing.T) {
 	if _, err := service.Rewind(ctx, id, "current"); !errors.Is(err, ErrBusy) {
 		t.Fatalf("rewind against active compaction: %v", err)
 	}
+	if _, err := service.Fork(ctx, id, "u1"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("targeted fork against active compaction: %v", err)
+	}
+	if fork, err := service.Fork(ctx, id, "current"); err != nil || len(fork.Session.Messages) != 1 || fork.Session.Messages[0].Text() != "original" {
+		t.Fatalf("current fork during compaction: %+v, %v", fork.Session.Messages, err)
+	}
 	if err := service.Post(ctx, id, Input{RequestID: "after", Content: "after compact"}); err != nil {
 		t.Fatal(err)
 	}

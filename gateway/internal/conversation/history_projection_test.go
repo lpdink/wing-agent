@@ -23,12 +23,13 @@ func TestForkReplayKeepsSettlementsWithoutRevivingInterruptedQuestions(t *testin
 		json.RawMessage(`{"uuid":"error","role":"event","type":"error","created_at":999999999999999}`),
 		json.RawMessage(`{"uuid":"truncated"`),
 	}
+	source := restoreDamagedHistory(t, rows[:len(rows)-1])
 	for _, target := range []string{"stop", "missing"} {
-		if branch, err := PlanFork(scanRows(rows), target, fixtureIDs("child")); err == nil || len(branch.Records) != 0 {
+		if branch, err := source.PlanFork(scanRows(rows), target, fixtureIDs("child")); err == nil || len(branch.Records) != 0 {
 			t.Fatalf("invalid cut %q produced %+v, %v", target, branch, err)
 		}
 	}
-	branch, err := PlanFork(scanRows(rows), "current", fixtureIDs("child"))
+	branch, err := source.PlanFork(scanRows(rows), "current", fixtureIDs("child"))
 	if err != nil || len(branch.Records) != 6 {
 		t.Fatalf("fork: %+v, %v", branch, err)
 	}
@@ -136,7 +137,7 @@ func TestForkKeepsValidMediaWhenCorruptReplacementHasAnOversizedName(t *testing.
 		row("original", name), row("invalid", name+"x"),
 		json.RawMessage(`{"uuid":"answer","role":"assistant","parent_uuid":"photo","usage":{"prompt_tokens":9223372036854775808}}`),
 	}
-	branch, err := PlanFork(scanRows(rows), "current", fixtureIDs("copy"))
+	branch, err := restoreDamagedHistory(t, rows).PlanFork(scanRows(rows), "current", fixtureIDs("copy"))
 	if err != nil || len(branch.Records) != 2 || len(branch.MediaIDs) != 1 || branch.MediaIDs[0] != "original" {
 		t.Fatalf("media copied: %+v, %v", branch, err)
 	}

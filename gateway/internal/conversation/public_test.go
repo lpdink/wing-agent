@@ -119,12 +119,11 @@ func TestInvalidAppendRejectedBeforeStorage(t *testing.T) {
 }
 
 func TestForkReportsScanErrorsAndStopsAtTarget(t *testing.T) {
+	const root = `{"role":"user","uuid":"root"}`
+	const next = `{"role":"user","uuid":"next","parent_uuid":"root","content":"draft"}`
 	calls := 0
 	scan := func(yield func(json.RawMessage) bool) error {
-		for _, line := range []json.RawMessage{
-			json.RawMessage(`{"role":"user","uuid":"root"}`),
-			json.RawMessage(`{"role":"user","uuid":"next","parent_uuid":"root","content":"draft"}`),
-		} {
+		for _, line := range []json.RawMessage{json.RawMessage(root), json.RawMessage(next)} {
 			calls++
 			if !yield(line) {
 				return nil
@@ -132,12 +131,13 @@ func TestForkReportsScanErrorsAndStopsAtTarget(t *testing.T) {
 		}
 		return io.ErrUnexpectedEOF
 	}
-	plan, err := conversation.PlanFork(scan, "current", ids())
+	chain := conversation.NewChain([]conversation.Node{readNode(t, root), readNode(t, next)})
+	plan, err := chain.PlanFork(scan, "current", ids())
 	if !errors.Is(err, io.ErrUnexpectedEOF) || len(plan.Records) != 0 {
 		t.Fatalf("corrupt prefix yielded a plan: %+v, %v", plan, err)
 	}
 	calls = 0
-	plan, err = conversation.PlanFork(scan, "next", ids())
+	plan, err = chain.PlanFork(scan, "next", ids())
 	if err != nil || len(plan.Records) != 1 || plan.Draft != "draft" || calls != 2 {
 		t.Fatalf("cut fork=%+v calls=%d, %v", plan, calls, err)
 	}

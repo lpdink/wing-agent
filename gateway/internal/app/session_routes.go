@@ -254,10 +254,6 @@ func (s *sessionTransport) rewind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	draft, err := s.service.Rewind(r.Context(), *body.ID, *body.Target)
-	if errors.Is(err, session.ErrInvalidInput) && strings.HasSuffix(err.Error(), " is not a message in history") {
-		httpapi.WriteError(w, &httpapi.Error{Status: 400, Detail: fmt.Sprintf("UUID %q not found in history", *body.Target)})
-		return
-	}
 	if err != nil {
 		httpapi.WriteError(w, sessionError(err))
 		return

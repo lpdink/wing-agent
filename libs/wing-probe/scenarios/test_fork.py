@@ -24,6 +24,7 @@ import pytest
 
 from wing_probe import (
     FORK_METADATA_FIELDS,
+    DriverHttpError,
     HistoryView,
     Probe,
     Session,
@@ -294,16 +295,7 @@ COMPACT_FORK_SUMMARY = "Task: answer the user. State: two turns done."
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_fork_after_compact_keeps_region_out_of_context(probe: Probe) -> None:
-    """compact 后 fork：被压缩区间随行走（回得去）但不上链 / 不进请求（红线）。
-
-    WHEN 会话压缩（整窗 → 摘要节点）后 fork at ``current``
-    THEN 断言通过：
-    - 子会话**记录**含压缩前区间（fork 候选与源会话一致：仍能回到压缩前的
-      User Message）；
-    - 子会话**活跃链**从摘要节点起：请求里不出现压缩前区间的任何内容
-      （"复活已摘要历史 / 请求前缀与源会话分叉"的回归点——旧实现按
-      ``walk_full_chain`` 把区间捞回活跃链，或在内存里把拷贝列表直接当活跃链）。
-    """
+    """current 完整复制记录。子会话候选、活跃链和请求都从摘要开始。"""
     probe.register(
         COMPACT_FORK_MODEL,
         Turn.of(text="reply one"),
@@ -327,20 +319,18 @@ async def test_fork_after_compact_keeps_region_out_of_context(probe: Probe) -> N
     source_branches = [
         target["content"] for target in (await session.branches())["targets"]
     ]
-    assert "alpha" in source_branches and "beta" in source_branches, source_branches
-    # 压缩节点本身也是候选（user 消息，正文带 [Compact] 前缀；候选正文按 [:100] 截断）
-    assert compact_node["content"][:100] in source_branches, source_branches
+    assert source_branches == [compact_node["content"][:100], "gamma", "(current)"]
 
     child = await session.fork("current")
     assert_fork_of(source, probe.history(child), "current")
 
-    # 记录：压缩前区间随行走（可回退 / 可再分叉）
+    # 压缩前记录仍可读。
     child_view = probe.history(child)
     child_contents = [record["content"] for record in child_view.message_records()]
     assert {"alpha", "reply one", "beta", "reply two"} <= set(child_contents), (
         child_view.describe()
     )
-    # 回得去：fork 候选与源会话一致（含压缩前的 User Message 与 [Compact] 标记）
+    # 子会话同样只能选择摘要及后续消息。
     child_branches = [
         target["content"] for target in (await child.branches())["targets"]
     ]
@@ -404,14 +394,8 @@ PRECOMPACT_FORK_MODEL = "probe/fork-pre-compact"
 @pytest.mark.probe_env(models=[PRECOMPACT_FORK_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_fork_at_pre_compact_message_ignores_the_compaction(probe: Probe) -> None:
-    """从压缩前的 User Message fork：子会话里"压缩仿佛没发生过"（红线）。
-
-    WHEN 先压缩，再选压缩前的 user 消息 fork
-    THEN 子会话记录 = 该消息之前的记录（压缩节点是后来追加的 → 被切在前缀之外），
-    活跃链 = 压缩前的链（不带摘要节点），draft = 目标内容——「从任何一条 User
-    Message 都能 fork」的产品语义靠这条保证。
-    """
+async def test_fork_rejects_pre_compact_target_but_keeps_history(probe: Probe) -> None:
+    """旧候选失效。合法的窗口内分叉仍保留摘要之前的物理记录。"""
     probe.register(
         PRECOMPACT_FORK_MODEL,
         Turn.of(text="reply one"),
@@ -422,33 +406,35 @@ async def test_fork_at_pre_compact_message_ignores_the_compaction(probe: Probe) 
     session = await probe.session(model=PRECOMPACT_FORK_MODEL)
     await session.chat("alpha")
     await session.chat("beta")
+    beta = (await session.branches())["targets"][1]
+    assert beta["content"] == "beta"
     await session.compact()
     await session.watch.expect("compact_done", within=15)
     await session.chat("gamma")
 
     source = probe.history(session)
     targets = (await session.branches())["targets"]
-    beta = next(target for target in targets if target["content"] == "beta")
-
-    child = await session.fork(beta["uuid"])
-    assert child.response["draft"] == "beta"
-    assert_fork_of(source, probe.history(child), beta["uuid"])
-
-    child_view = probe.history(child)
-    # 活跃链 = 压缩前的链（alpha / reply one），不带摘要节点
-    assert [message["content"] for message in child_view.messages()] == [
+    assert beta not in targets
+    with pytest.raises(DriverHttpError) as expired:
+        await session.fork(beta["uuid"])
+    assert expired.value.status == 400
+    summary, gamma, current = targets
+    assert current["uuid"] == "current"
+    child = await session.fork(gamma["uuid"])
+    assert child.response["draft"] == gamma["content"] == "gamma"
+    view = probe.history(child)
+    assert_fork_of(source, view, gamma["uuid"])
+    assert [r["content"] for r in view.message_records()[:4]] == [
         "alpha",
         "reply one",
-    ], child_view.describe()
-    contents = [record["content"] for record in child_view.message_records()]
-    assert not any(
-        isinstance(content, str) and content.startswith("[Compact]")
-        for content in contents
-    ), child_view.describe()
-    assert [target["content"] for target in (await child.branches())["targets"]] == [
-        "alpha",
+        "beta",
+        "reply two",
+    ]
+    assert [m["content"][:100] for m in view.messages()] == [summary["content"]]
+    assert [t["content"] for t in (await child.branches())["targets"]] == [
+        summary["content"],
         "(current)",
-    ], child_view.describe()
+    ]
 
 
 @pytest.mark.probe_env(models=[COMPACT_FORK_MODEL])
@@ -481,7 +467,9 @@ async def test_fork_at_compact_node_carries_the_summary_as_draft(probe: Probe) -
 
     child = await session.fork(compact_node["uuid"])
     assert child.response["draft"] == compact_node["content"], child.response
-    # 目标自身不进前缀：子会话只有压缩之前的记录
+    # 摘要是活动根，目标之前的上下文为空。
+    assert (await child.get())["messages"] == []
+    assert [t["uuid"] for t in (await child.branches())["targets"]] == ["current"]
     assert_fork_of(source, probe.history(child), compact_node["uuid"])
 
 
