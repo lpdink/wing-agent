@@ -609,6 +609,85 @@ async def test_acp_stdio_cancel_exit_and_automatic_recovery(probe: Probe) -> Non
 
 
 @pytest.mark.probe_env(model=MODEL)
+@pytest.mark.parametrize(
+    ("version", "restore"),
+    [(1, "session/load"), (1, "session/resume"), (2, "session/resume")],
+)
+async def test_acp_stdio_restore_during_restart(
+    probe: Probe, version: int, restore: str
+) -> None:
+    await _configure(probe)
+    entry, marker = stdio_fixture(probe, version)
+    name = alias("fixture", "local", server_id=None)
+    ref = f"{HOST}.{name}"
+    http = probe.driver_required.http
+    probe.register(
+        MODEL,
+        Turn.of(text="chat while restarting"),
+        Turn.of(tool_calls=[ToolCall(name, {}, id="recovered")]),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, version, "--tools", "") as client:
+        params = {"cwd": client.cwd, "mcpServers": [entry]}
+        sid = (await client.request(2, "session/new", **params))["sessionId"]
+        assert (await http.get_session_info(sid))["tool_refs"] == [ref]
+        await close_session(client, 3, sid)
+        original = int(marker.read_text())
+        # Keep the replacement process in initialize until the restore and prompt have finished.
+        pause = marker.with_suffix(".pause")
+        pause.touch()
+        (probe.env.root / "server.py").write_text(
+            STDIO.replace(
+                'if method=="initialize":',
+                """if method=="initialize":
+        import time
+        open(sys.argv[1]+".restarting","w").close()
+        while os.path.exists(sys.argv[1]+".pause"): time.sleep(0.01)""",
+            )
+        )
+        os.kill(original, signal.SIGTERM)
+        await wait_reaped(original)
+        await wait_file(marker.with_suffix(".restarting"))
+        replacement = int(marker.read_text())
+        await wait_tool_listed(probe, name, present=False)
+        await client.request(4, restore, sessionId=sid, **params)
+        await client.send("session/new", 5, **params)
+        error = (await client.reply(5))["error"]
+        assert (
+            error["code"] == -32603
+            and "restarting" in error["message"]
+            and "retry" in error["message"]
+        )
+        assert "synthetic-private-value" not in str(error)
+        client.updates.clear()
+        await send_prompt(client, sid, request_id=6)
+        assert (await finish_prompt(client, sid, version, 6))[
+            "stopReason"
+        ] == "end_turn"
+        assert "chat while restarting" in str(client.events(sid, "agent_message_chunk"))
+        info = await http.get_session_info(sid)
+        assert info["tool_refs"] == [ref] and info["tools"] == []
+        assert probe.context(MODEL, 0).tool_names == [name]
+        pause.unlink()
+        await wait_tool_listed(probe, name)
+        assert int(marker.read_text()) == replacement
+        client.updates.clear()
+        await send_prompt(client, sid, request_id=7)
+        assert (await finish_prompt(client, sid, version, 7))[
+            "stopReason"
+        ] == "end_turn"
+        assert any(
+            update.get("toolCallId") == "recovered"
+            and update.get("status") == "completed"
+            and update["rawOutput"] == "local reply"
+            for update in client.events(sid, "tool_call_update")
+        )
+        assert (await http.get_session_info(sid))["tool_refs"] == [ref]
+        assert len(marker.with_suffix(".calls").read_text().splitlines()) == 1
+    await wait_reaped(replacement)
+
+
+@pytest.mark.probe_env(model=MODEL)
 async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
     await _configure(probe)
     model = probe.env.model

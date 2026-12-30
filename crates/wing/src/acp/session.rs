@@ -1612,29 +1612,37 @@ impl Attached {
                 return Err(Error::new(-32603, detail));
             }
         };
-        let refs = initialize_selection.then(|| hub.mcp.tool_refs_for_keys(&outcome.keys));
-        if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
+        if initialize_selection
+            && let Err(detail) = self.initialize_mcp_selection(hub, &outcome.keys).await
+        {
+            let cleanup = hub
+                .mcp
+                .rollback_session_attach(&self.session_id, &outcome)
+                .await;
+            hub.rollback_subscription(&self.session_id).await;
+            return Err(Error::new(-32603, cleanup.unwrap_or(detail)));
+        }
+        self.mcp_attach = Some(outcome);
+        Ok(())
+    }
+
+    async fn initialize_mcp_selection(
+        &self,
+        hub: &SessionHub,
+        keys: &[String],
+    ) -> Result<(), &'static str> {
+        let refs = hub.mcp.initial_tool_refs(keys)?;
+        if !refs.is_empty() {
             let request = UpdateSessionRequest {
                 session_id: self.session_id.clone(),
                 tools_add: Some(refs),
                 ..Default::default()
             };
-            if let Err(err) = hub.http.update_session(&request).await {
+            hub.http.update_session(&request).await.map_err(|err| {
                 super::wire::gateway_diagnostic("/api/session/update", &err);
-                let cleanup = hub
-                    .mcp
-                    .rollback_session_attach(&self.session_id, &outcome)
-                    .await;
-                hub.rollback_subscription(&self.session_id).await;
-                return Err(Error::new(
-                    -32603,
-                    cleanup.unwrap_or(
-                        "Could not update the session tool selection. Check Wing before retrying.",
-                    ),
-                ));
-            }
+                "Could not update the session tool selection. Check Wing before retrying."
+            })?;
         }
-        self.mcp_attach = Some(outcome);
         Ok(())
     }
 

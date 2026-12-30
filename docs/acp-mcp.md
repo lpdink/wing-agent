@@ -64,7 +64,7 @@ Within one process, sessions can reuse the same ACP server name and `serverId`, 
 
 `session/new` adds the tools supplied by that request to the new session, including when a template or `--tools` restricts the starting list. Loading or resuming an existing session can publish servers but preserves the session's tool references, even with an empty `mcpServers` list. Prompts and catalog changes never edit selections. Use `wing tools` to find the online `HOST.TOOL` reference. Select it with `wing update SESSION_ID --tools-add HOST.TOOL` or remove it with `wing update SESSION_ID --tools-remove HOST.TOOL`. An explicit removal persists across resume and reconnect.
 
-`notifications/tools/list_changed` triggers a background refresh. A change during initial discovery or refresh discards the candidate and restarts pagination. Up to three attempts share the setup budget. A failed initial discovery fails that activation. Background failures are logged and retried with backoff while the host is active. A refresh does not block chat or require another prompt.
+`notifications/tools/list_changed` triggers a background refresh. A change during initial discovery or refresh discards the candidate and restarts pagination. Up to three attempts share the setup budget. A failed initial discovery fails that activation. Wing logs failed catalog refreshes and retries them with backoff over the existing connection. A refresh does not block chat or require another prompt.
 
 Within an ACP process, Wing remembers each published alias's input schema across refreshes, removals and stdio restarts. If the schema changes, that tool is withheld until the server restores the original schema or uses a new name. Description changes and other tools can still refresh. The full registration, including all upstreams, must fit in 16 MiB. If an update exceeds that limit, Wing logs the combined catalog error, keeps compatible tools from the previous catalog and retries with backoff. After the gateway reports that a newer process has taken over, the old process stops publishing and can still finish calls already sent.
 
@@ -74,9 +74,21 @@ Each original JSON listing page and call is checked before conversion. A number 
 
 MCP tools execute directly through `tools/call`, including in non-YOLO sessions. Wing sends no `session/request_permission` for MCP discovery or calls and requires no `allow_once` or `reject_once` answer. Ordinary Bash confirmation, user questions (`elicitation/create` or its permission fallback), ACP submission confirmation and cancellation ordering are unchanged. Upstream MCP server interactions remain on their own transport between the server and the ACP client.
 
+## Recover an upstream connection
+
+**Local stdio server.** If a running child exits, Wing withdraws its tools and restarts the child in the background. You can load or resume an existing session with the same server settings and continue chatting during the restart. Its selected tools remain unchanged. A `session/new` request that needs this server fails while it is restarting. Check the server, wait for its catalog to reappear in `wing tools`, then retry `session/new`.
+
+**Client-side ACP proxy.** The proxy protocol has no dedicated signal for a lost upstream connection. A JSON-RPC error fails the individual request. Even if calls repeatedly return `MCP client request failed`, the catalog may remain visible in `wing tools`. A catalog refresh, load or resume in the same process reuses the proxy connection.
+
+If the client cannot restore the proxy connection itself, follow these steps.
+
+1. Restart `wing acp` through the client with the same logical `host_id`. Reuse the original `--host-id` or ensure the launcher supplies the same selected environment key and value.
+2. Resume the original session and supply the same `mcpServers` entry, including its `name` and `serverId`. The new process sends `mcp/connect` and registers the discovered tools.
+3. Verify recovery with a new, safe tool call. Matching references work for existing consumers without a session update. For an anonymous host, explicitly replace the old references as described under [Stable host names](#stable-host-names).
+
 ## Lifetime, disconnects and results
 
-- Closing a session leaves host-owned upstreams available to other consumers. Host exit, ACP EOF and gateway connection loss withdraw the host. A stdio process exit withdraws that upstream and Wing retries its launch in the background. In-flight calls can fail with an unknown outcome. Wing never resends them. A JSON-RPC error fails just that request, so later calls can use the same connection.
+- Closing a session leaves host-owned upstreams available to other consumers. Host exit, ACP EOF and gateway connection loss withdraw the host. In-flight calls can fail with an unknown outcome. Wing never resends them.
 - `GET /api/session/info` reports selected references in `tool_refs` and currently resolved names in `tools`. Offline tools remain selected. Calls while unavailable return a failed tool result and the agent can continue. When a matching tool returns, the next call can reach it without a session update. Ordinary chat also works during upstream failures.
 - Host availability does not change the model's tool declarations or add messages. An explicit change during an active conversation updates execution permissions and adds a system reminder. The model's declaration list stays fixed until a successful Compact adopts the current selection, including known offline declarations.
 - A failed close that restores the subscription keeps the existing catalog. If the subscription cannot be restored, reopen the session. A failed load or resume on an already attached session leaves its prior selection and prompt access intact.

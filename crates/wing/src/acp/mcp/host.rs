@@ -261,9 +261,6 @@ impl Host {
                     "MCP server name already in use with a different launch configuration",
                     None,
                 )),
-                Some(active) if matches!(&active.connection.endpoint, Endpoint::Stdio(p) if p.is_closed()) => {
-                    Err((DISCONNECTED_ERROR, None))
-                }
                 Some(_) => continue,
                 None => self.prepare_upstream(peer, server, deadline).await,
             };
@@ -472,17 +469,21 @@ impl Host {
         self.inner.lock().unwrap().sessions.remove(session_id);
     }
 
-    pub fn tool_refs_for_keys(&self, keys: &[String]) -> Vec<String> {
+    pub fn initial_tool_refs(&self, keys: &[String]) -> Result<Vec<String>> {
         let state = self.inner.lock().unwrap();
         let mut refs = std::collections::BTreeSet::new();
         for key in keys {
-            if let Some(upstream) = state.upstreams.get(key) {
-                for tool in &upstream.tools {
-                    refs.insert(format!("{}.{}", self.host_id, tool.spec.name));
-                }
+            let upstream = state.upstreams.get(key).ok_or(DISCONNECTED_ERROR)?;
+            if matches!(&upstream.connection.endpoint, Endpoint::Stdio(p) if p.is_closed()) {
+                return Err(
+                    "MCP stdio server is restarting. Check the server and retry session/new when its tools appear in wing tools.",
+                );
+            }
+            for tool in &upstream.tools {
+                refs.insert(format!("{}.{}", self.host_id, tool.spec.name));
             }
         }
-        refs.into_iter().collect()
+        Ok(refs.into_iter().collect())
     }
 
     async fn sync(&self) -> Result<()> {
@@ -1345,7 +1346,10 @@ mod tests {
         host.dispatch(sender.clone(), request("waiting", "echo", json!({})));
         source.tools[0] = tool("echo", 2);
         assert_eq!(host.replace(&mut source, 8), Refresh::Installed);
-        assert_eq!(host.tool_refs_for_keys(&["k".into()]), ["unit-host.other"]);
+        assert_eq!(
+            host.initial_tool_refs(&["k".into()]).unwrap(),
+            ["unit-host.other"]
+        );
         ack.send(true).unwrap();
         let receive =
             async |results: &mut tokio::sync::mpsc::UnboundedReceiver<WsToolCallResult>| {
