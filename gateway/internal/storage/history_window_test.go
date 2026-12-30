@@ -168,3 +168,60 @@ func TestHistorySnapshotScanFromReadsNormalizedRange(t *testing.T) {
 		t.Fatalf("scan read error = %v", err)
 	}
 }
+
+type eofReaderAt struct{ data []byte }
+
+func (r eofReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if n > 0 {
+		return n, io.EOF
+	}
+	return 0, io.EOF
+}
+
+func TestHistorySnapshotSizeReadAtAndReverseEdges(t *testing.T) {
+	data := []byte("head\ntail")
+	snapshot := NewHistorySnapshot(bytes.NewReader(data), int64(len(data)))
+	if snapshot.Size() != int64(len(data)) || snapshot.ReadBytes() != 0 {
+		t.Fatalf("size=%d read=%d", snapshot.Size(), snapshot.ReadBytes())
+	}
+	for _, off := range []int64{int64(len(data)), int64(len(data)) + 5} {
+		if n, err := snapshot.ReadAt(make([]byte, 2), off); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadAt(%d) = %d, %v", off, n, err)
+		}
+	}
+	buf := make([]byte, 8)
+	if n, err := snapshot.ReadAt(buf, int64(len(data)-4)); n != 4 || !errors.Is(err, io.EOF) || string(buf[:n]) != "tail" {
+		t.Fatalf("short ReadAt = %d, %q, %v", n, buf[:n], err)
+	}
+	if n, err := NewHistorySnapshot(eofReaderAt{data: data}, int64(len(data))).ReadAt(make([]byte, len(data)), 0); err != nil || n != len(data) {
+		t.Fatalf("full EOF ReadAt = %d, %v", n, err)
+	}
+
+	mid := "first\n" + strings.Repeat("m", 130<<10) + "\nlast\n"
+	rev := NewHistorySnapshot(bytes.NewReader([]byte(mid)), int64(len(mid)))
+	var lines []string
+	if err := rev.Reverse(func(line []byte, _ int64) bool {
+		lines = append(lines, string(line))
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 3 || lines[0] != "last" || lines[1] != strings.Repeat("m", 130<<10) || lines[2] != "first" {
+		t.Fatalf("cross-chunk reverse lines=%d", len(lines))
+	}
+	early := NewHistorySnapshot(bytes.NewReader([]byte("first\nlast")), int64(len("first\nlast")))
+	var seen []string
+	if err := early.Reverse(func(line []byte, _ int64) bool {
+		seen = append(seen, string(line))
+		return len(seen) < 2
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != "last" || seen[1] != "first" {
+		t.Fatalf("early stop final line = %q", seen)
+	}
+}

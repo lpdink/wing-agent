@@ -43,7 +43,8 @@ func TestHotCompactionReleasesOldBodies(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := chain.Apply(appendPlan); err != nil {
+				chain, err = chain.Install(appendPlan)
+				if err != nil {
 					t.Fatal(err)
 				}
 				wantActive := 1
@@ -68,7 +69,8 @@ func TestHotCompactionReleasesOldBodies(t *testing.T) {
 				if err != nil {
 					t.Fatalf("round %d plan: %v", round, err)
 				}
-				if err := chain.Apply(plan); err != nil {
+				chain, err = chain.Install(plan)
+				if err != nil {
 					t.Fatalf("round %d apply: %v", round, err)
 				}
 				if len(chain.Active()) != 1 || len(chain.indexed) != 1 || len(chain.shadowed) != 0 {

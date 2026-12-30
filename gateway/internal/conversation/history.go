@@ -195,6 +195,10 @@ func stampMessage(message *Message, timestamp string) {
 	}
 }
 
+// validate enforces UUID uniqueness inside the installed active window.
+// Active-only cold restore intentionally drops old-prefix indexes, so a new
+// UUID colliding only with a compacted prefix is not visible here (no full
+// history scan is allowed on the append path).
 func (chain *Chain) validate(plan HistoryPlan) error {
 	if plan.baseTip != chain.tip {
 		return errors.New("history plan base tip changed")
@@ -207,7 +211,7 @@ func (chain *Chain) validate(plan HistoryPlan) error {
 		}
 		id, parent, _ := node.links()
 		if id == "" || chain.HasUUID(id) || seen[id] {
-			return fmt.Errorf("invalid or duplicate history UUID %q", id)
+			return fmt.Errorf("invalid or duplicate active history UUID %q", id)
 		}
 		if (index != 0 || !plan.replace) && parent != tip {
 			return fmt.Errorf("history node %q must follow %q", id, tip)
@@ -267,19 +271,6 @@ func (chain *Chain) Install(plan HistoryPlan) (*Chain, error) {
 	}
 	slices.Reverse(path)
 	return installActive(path, plan.tip, chain.shadowed), nil
-}
-
-// Apply keeps direct callers mutation-compatible; session installs the fresh
-// replacement returned by Install instead of rewriting an older chain.
-func (chain *Chain) Apply(plan HistoryPlan) error {
-	next, err := chain.Install(plan)
-	if err != nil {
-		return err
-	}
-	if next != chain {
-		*chain = *next
-	}
-	return nil
 }
 
 // RewindPlan includes the target's draft. For current, Draft is nil and the

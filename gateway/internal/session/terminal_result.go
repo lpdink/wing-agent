@@ -94,9 +94,9 @@ func reconcileTurnMetadata(meta *storage.Metadata, result *conversation.TurnEnd)
 }
 
 // needsTurnResult reports whether older summary links may hold a completion
-// metadata has not recorded. A valid completion at or after LastInteraction
-// is trusted; missing fields, a newer accepted input, or a legacy metadata
-// row without LastInteraction stays eligible for one targeted lookup.
+// metadata has not recorded. Confirmed fields at or after LastInteraction are
+// trusted; metadata missing fields or an accepted input newer than the last
+// recorded turn stays eligible for one targeted lookup.
 func needsTurnResult(meta *storage.Metadata) bool {
 	if meta == nil {
 		return false
@@ -109,7 +109,7 @@ func needsTurnResult(meta *storage.Metadata) bool {
 		return true
 	}
 	if meta.LastInteraction == nil {
-		return true
+		return false
 	}
 	interaction, ok := sessionEpoch("", meta.LastInteraction, time.Local)
 	return !ok || interaction.After(lastTurn)

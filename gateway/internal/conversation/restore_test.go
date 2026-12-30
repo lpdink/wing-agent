@@ -44,13 +44,14 @@ func FuzzRecordBorrow(f *testing.F) {
 
 // restoreSource mirrors the storage snapshot surface for deterministic tests.
 type restoreSource struct {
-	data        []byte
-	reverseErr  error
-	scanErr     error
-	scanStart   int64
-	scanBytes   int64
-	reverseRead int64
-	lastStart   int64
+	data         []byte
+	reverseErr   error
+	scanErr      error
+	scanStart    int64
+	scanBytes    int64
+	reverseRead  int64
+	reverseCalls int
+	lastStart    int64
 }
 
 func (s *restoreSource) Size() int64 { return int64(len(s.data)) }
@@ -67,6 +68,7 @@ func (s *restoreSource) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s *restoreSource) Reverse(yield func(line []byte, start int64) bool) error {
+	s.reverseCalls++
 	if s.reverseErr != nil {
 		return s.reverseErr
 	}
@@ -200,7 +202,7 @@ func TestRestoreWindowMatchesActiveDecoder(t *testing.T) {
 		{"bad blocks", []string{`{"role":"assistant","uuid":"a","content_blocks":[{"type":"text","text":1}]}`, summary}},
 		{"damaged pair", []string{strings.Replace(badCall, `"uuid":"a"`, `"uuid":"a","parent_uuid":"large"`, 1), tool, summary}},
 		{"rescued pair", []string{summary, badCall, tool, strings.Replace(goodCall, `"uuid":"a"`, `"uuid":"a","parent_uuid":"s"`, 1), `{"role":"user","uuid":"final","parent_uuid":"s","content":"fin"}`}},
-		{"legacy timing", []string{`{"role":"assistant","uuid":"n","usage":{"tokens_per_sec":Infinity}}`, summary}},
+		{"nonfinite timing", []string{`{"role":"assistant","uuid":"n","usage":{"tokens_per_sec":Infinity}}`, summary}},
 		{"broken JSON", []string{`{"role":"user","uuid":"invalid"}garbage`, summary}},
 		{"orphan tool result", []string{strings.Replace(badCall, `"uuid":"a"`, `"uuid":"a","parent_uuid":"r"`, 1), tool}},
 		{"branch rows skipped", []string{summary, `{"role":"user","uuid":"other","parent_uuid":"s","content":"other"}`, `{"role":"user","uuid":"mine","parent_uuid":"s","content":"mine"}`}},

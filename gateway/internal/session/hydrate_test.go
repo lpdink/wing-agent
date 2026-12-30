@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -17,7 +18,7 @@ func TestColdCompactHistory(t *testing.T) {
 	ctx := testContext(t)
 	service, store, root := fileService(t, ctx, Options{})
 	const id = "cold-compact"
-	pending := conversation.PendingCompact{StartUUID: "summary", EndUUID: "question", Timestamp: "old"}
+	pending := conversation.PendingCompact{StartUUID: "old", EndUUID: "old", Timestamp: "old"}
 	seedHistory(t, root, id, `{"yolo":false,"tools":[]}`,
 		`{"role":"user","uuid":"old","media":[{"id":"first","mime":"image/png","bytes":41,"width":2,"height":3}],"content":"`+strings.Repeat("x", 2<<20)+`"}`,
 		`{"role":"event","uuid":"result","parent_uuid":"old","type":"turn_result","subtype":"interrupted","ts":"2026-01-01T12:00:00"}`,
@@ -53,10 +54,51 @@ func TestColdCompactHistory(t *testing.T) {
 	if !reflect.DeepEqual(got.BranchTargets(), want.BranchTargets()) {
 		t.Fatal("cold and full decoders disagree on branch targets")
 	}
-	for _, id := range []string{"old", "result", "unknown", pending.NodeID()} {
-		if _, ok := got.Find(id); ok {
-			t.Fatalf("cold window kept prefix node %q", id)
+	if !got.DecideCompaction(nil, &pending, false, nil).DiscardPending {
+		t.Fatal("cold window did not discard a pending candidate whose endpoints are outside the active window")
+	}
+	if _, err := got.PlanAppend([]conversation.Node{{Message: &conversation.Message{UUID: "summary", Role: conversation.RoleUser}}}, messageID, "now"); err == nil || !strings.Contains(err.Error(), "duplicate active history UUID") {
+		t.Fatalf("active UUID duplicate accepted: %v", err)
+	}
+	// Active-only restore has no old-prefix UUID index. Uniqueness is guarded
+	// against the active window only; checking the compacted prefix would
+	// require a whole-history scan, which the task brief excludes.
+	if _, err := got.PlanAppend([]conversation.Node{{Message: &conversation.Message{UUID: "old", Role: conversation.RoleUser}}}, messageID, "now"); err != nil {
+		t.Fatalf("old-prefix UUID unexpectedly checked without a history index: %v", err)
+	}
+	st := state{chain: got, managed: &managedSession{service: service, log: log, id: id}}
+	compareTarget := func(label string, gotErr, wantErr error) {
+		t.Helper()
+		if gotErr == nil || wantErr == nil {
+			t.Fatalf("%s errors = %v / %v", label, gotErr, wantErr)
 		}
+		gotMissing, gotIsMissing := errors.AsType[*conversation.BranchTargetNotFoundError](gotErr)
+		wantMissing, wantIsMissing := errors.AsType[*conversation.BranchTargetNotFoundError](wantErr)
+		if gotErr.Error() != wantErr.Error() ||
+			errors.Is(gotErr, conversation.ErrOutsideWindow) != errors.Is(wantErr, conversation.ErrOutsideWindow) ||
+			gotIsMissing != wantIsMissing || (gotIsMissing && wantIsMissing && gotMissing.IsEvent() != wantMissing.IsEvent()) {
+			t.Fatalf("%s classification = %v, full decoder = %v", label, gotErr, wantErr)
+		}
+	}
+	for _, target := range []string{"old", "result", "unknown", pending.NodeID()} {
+		if _, ok := got.Find(target); ok {
+			t.Fatalf("cold window kept prefix node %q", target)
+		}
+		_, gotFork := got.PlanFork(nil, target, messageID)
+		gotFork, scanErr := st.resolveAbsentBranchTarget(target, gotFork)
+		if scanErr != nil {
+			t.Fatalf("fork %q scan: %v", target, scanErr)
+		}
+		_, wantFork := want.PlanFork(nil, target, messageID)
+		compareTarget("fork "+target, gotFork, wantFork)
+
+		_, gotRewind := got.PlanRewind(target, "replacement", "now")
+		gotRewind, scanErr = st.resolveAbsentBranchTarget(target, gotRewind)
+		if scanErr != nil {
+			t.Fatalf("rewind %q scan: %v", target, scanErr)
+		}
+		_, wantRewind := want.PlanRewind(target, "replacement", "now")
+		compareTarget("rewind "+target, gotRewind, wantRewind)
 	}
 	current, err := got.PlanFork(log.Scan, "current", messageID)
 	if err != nil || len(current.Records) != 6 || !slices.Equal(current.MediaIDs, []string{"first", "img"}) {

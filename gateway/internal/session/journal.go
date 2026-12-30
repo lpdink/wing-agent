@@ -13,18 +13,16 @@ import (
 )
 
 func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, *conversation.TurnEnd, error) {
-	chain, result, _, err := loadChainRecovered(log, logger, id, nil)
-	return chain, result, err
+	return loadChainRecovered(log, logger, id, nil)
 }
 
 // loadChainRecovered restores the active window and, when metadata needs
 // reconciliation, follows summary links from the same fixed snapshot instead
 // of rescanning or re-decompressing the whole log.
-func loadChainRecovered(log storage.MessageLog, logger *slog.Logger, id string, meta *storage.Metadata) (*conversation.Chain, *conversation.TurnEnd, bool, error) {
+func loadChainRecovered(log storage.MessageLog, logger *slog.Logger, id string, meta *storage.Metadata) (*conversation.Chain, *conversation.TurnEnd, error) {
 	var decoder conversation.HistoryDecoder
 	var chain *conversation.Chain
 	var result *conversation.TurnEnd
-	var retainedChecked bool
 	skip := func(err error) {
 		if logger != nil {
 			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
@@ -44,7 +42,6 @@ func loadChainRecovered(log storage.MessageLog, logger *slog.Logger, id string, 
 			if err != nil {
 				return false, err
 			}
-			retainedChecked = true
 		}
 		return true, nil
 	}, func(line json.RawMessage) bool {
@@ -54,13 +51,12 @@ func loadChainRecovered(log storage.MessageLog, logger *slog.Logger, id string, 
 		return true
 	})
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	if chain == nil {
 		chain, result = decoder.Restore()
-		retainedChecked = true
 	}
-	return chain, result, retainedChecked, nil
+	return chain, result, nil
 }
 
 func appendPlan(log storage.MessageLog, plan conversation.HistoryPlan) error {
@@ -204,22 +200,17 @@ const (
 func scanBranchTarget(log storage.MessageLog, uuid string) (branchTargetKind, error) {
 	kind := branchTargetAbsent
 	err := log.Scan(func(line json.RawMessage) bool {
+		id, _, ok := conversation.DecodeHistoryIdentity(line)
+		if !ok || id != uuid {
+			return true
+		}
 		node, ok := conversation.DecodeHistoryLine(line)
 		if !ok {
 			return true
 		}
-		id := ""
-		if node.Message != nil {
-			id = node.Message.UUID
-		} else if node.Event != nil {
-			id = node.Event.UUID
-		}
-		if id != uuid {
-			return true
-		}
 		if node.Message != nil {
 			kind = branchTargetMessage
-		} else {
+		} else if node.Event != nil {
 			kind = branchTargetEvent
 		}
 		return true

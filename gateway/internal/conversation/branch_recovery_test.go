@@ -65,7 +65,8 @@ func TestPendingCompactRetryAfterTailIDCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := chain.Apply(plan); err != nil {
+	chain, err = chain.Install(plan)
+	if err != nil {
 		t.Fatal(err)
 	}
 	after := chain.Window()

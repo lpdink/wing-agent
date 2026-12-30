@@ -94,9 +94,11 @@ func TestLoadPendingWaitingCandidateSkipsHistoryScan(t *testing.T) {
 		chain:   conversation.NewChain([]conversation.Node{waiting}),
 		managed: &managedSession{service: service, log: wrapped, id: id},
 	}
-	if err := st.loadPending(); err != nil {
+	plan, err := service.preparePending(id, wrapped, st.chain)
+	if err != nil {
 		t.Fatal(err)
 	}
+	st.applyPendingPlan(plan)
 	if control.count() != 0 {
 		t.Fatalf("waiting pending candidate scanned history %d times", control.count())
 	}
@@ -301,7 +303,7 @@ func TestColdStaleMetadataAdvancesAcrossSummary(t *testing.T) {
 	service, _, root := fileService(t, ctx, Options{})
 	const id = "stale-summary-metadata"
 	seedHistory(t, root, id,
-		`{"last_turn_end":"2026-01-01T12:00:00","last_turn_subtype":"interrupted"}`,
+		`{"last_turn_end":"2026-01-01T12:00:00","last_turn_subtype":"interrupted","last_interaction":"2026-01-01T13:00:00"}`,
 		`{"role":"user","uuid":"u1","content":"first"}`,
 		`{"role":"event","type":"turn_result","uuid":"r1","parent_uuid":"u1","subtype":"success","ts":"2026-01-02T12:00:00"}`,
 		`{"role":"user","uuid":"u2","parent_uuid":"r1","content":"second"}`,
@@ -324,7 +326,10 @@ func TestNeedsTurnResultTrustsConfirmedMetadata(t *testing.T) {
 		{"missing", storage.Metadata{}, true},
 		{"missing subtype", storage.Metadata{LastTurnEnd: ptr("2026-01-01T12:00:00")}, true},
 		{"invalid timestamp", storage.Metadata{LastTurnEnd: ptr("bad"), LastTurnSubtype: ptr("success")}, true},
-		{"legacy no interaction", storage.Metadata{LastTurnEnd: ptr("2026-01-01T12:00:00"), LastTurnSubtype: ptr("success")}, true},
+		{"missing interaction trusted", storage.Metadata{LastTurnEnd: ptr("2026-01-01T12:00:00"), LastTurnSubtype: ptr("success")}, false},
+		{"invalid interaction", storage.Metadata{
+			LastTurnEnd: ptr("2026-01-01T12:00:00"), LastTurnSubtype: ptr("success"), LastInteraction: ptr("bad"),
+		}, true},
 		{"stale before interaction", storage.Metadata{
 			LastTurnEnd: ptr("2026-01-01T12:00:00"), LastTurnSubtype: ptr("success"), LastInteraction: ptr("2026-01-01T13:00:00"),
 		}, true},
@@ -337,6 +342,9 @@ func TestNeedsTurnResultTrustsConfirmedMetadata(t *testing.T) {
 				t.Fatalf("needsTurnResult = %v, want %v", got, tc.want)
 			}
 		})
+	}
+	if needsTurnResult(nil) {
+		t.Fatal("nil metadata requested a retained lookup")
 	}
 }
 

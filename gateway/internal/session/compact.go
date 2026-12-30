@@ -322,50 +322,76 @@ func (t *Turn) startBackground(st *state, request CompactRequest) {
 	}()
 }
 
-func (st *state) loadPending() error {
-	if st.managed == nil || st.managed.log == nil {
-		return nil
+type pendingAction uint8
+
+const (
+	pendingNone pendingAction = iota
+	pendingWait
+	pendingClear
+	pendingDiscard
+)
+
+type pendingPlan struct {
+	action      pendingAction
+	pending     conversation.PendingCompact
+	failureKind string
+}
+
+// preparePending resolves the pending aux entry without holding Service.mu.
+// Waiting candidates are recognized in the active window; only a candidate
+// whose endpoints are no longer selectable checks the durable log.
+func (s *Service) preparePending(id string, log storage.MessageLog, chain *conversation.Chain) (pendingPlan, error) {
+	if log == nil || chain == nil {
+		return pendingPlan{}, nil
 	}
-	data, err := st.managed.log.ReadAux(conversation.PendingCompactKey)
+	data, err := log.ReadAux(conversation.PendingCompactKey)
 	if err == nil && len(data) == 0 {
-		return nil
+		return pendingPlan{}, nil
 	}
-	kind := "invalid_pending"
 	if err != nil {
-		kind = compactStorageKind(err)
-	} else {
-		var pending conversation.PendingCompact
-		pending, err = conversation.DecodePendingCompact(data)
-		if errors.Is(err, conversation.ErrCompactionDiscarded) {
-			st.clearPending()
-			return nil
-		}
-		if err == nil {
-			if st.chain.HasUUID(pending.NodeID()) {
-				st.clearPending()
-				return nil
-			}
-			// A waiting candidate whose endpoints remain in the window is
-			// settled by compactDecision without reading older history.
-			if !st.chain.CanApplyPending(pending) {
-				kind, scanErr := scanBranchTarget(st.managed.log, pending.NodeID())
-				if scanErr != nil {
-					st.logCompactFailure("Could not load pending compaction", "load_pending", compactStorageKind(scanErr))
-					return fmt.Errorf("load pending compaction: %w", scanErr)
-				}
-				if kind != branchTargetAbsent {
-					st.clearPending()
-					return nil
-				}
-			}
-			st.pendingCompact = &pending
-			st.compactDecision(nil)
-			return nil
+		return pendingPlan{action: pendingClear, failureKind: compactStorageKind(err)}, nil
+	}
+	pending, err := conversation.DecodePendingCompact(data)
+	if errors.Is(err, conversation.ErrCompactionDiscarded) {
+		return pendingPlan{action: pendingClear}, nil
+	}
+	if err != nil {
+		return pendingPlan{action: pendingClear, failureKind: "invalid_pending"}, nil
+	}
+	if chain.HasUUID(pending.NodeID()) {
+		return pendingPlan{action: pendingClear}, nil
+	}
+	if chain.CanApplyPending(pending) {
+		return pendingPlan{action: pendingWait, pending: pending}, nil
+	}
+	kind, scanErr := scanBranchTarget(log, pending.NodeID())
+	if scanErr != nil {
+		s.options.Logger.Warn("Could not load pending compaction", "session_id", id, "operation", "load_pending", "kind", compactStorageKind(scanErr))
+		return pendingPlan{}, fmt.Errorf("load pending compaction: %w", scanErr)
+	}
+	if kind != branchTargetAbsent {
+		return pendingPlan{action: pendingClear}, nil
+	}
+	return pendingPlan{action: pendingDiscard, pending: pending}, nil
+}
+
+func (st *state) applyPendingPlan(plan pendingPlan) {
+	if plan.failureKind != "" {
+		st.logCompactFailure("Could not load pending compaction", "load_pending", plan.failureKind)
+	}
+	switch plan.action {
+	case pendingWait:
+		pending := plan.pending
+		st.pendingCompact = &pending
+	case pendingClear:
+		st.clearPending()
+	case pendingDiscard:
+		pending := plan.pending
+		st.pendingCompact = &pending
+		if err := st.discardPending(); err != nil {
+			st.reportCompactFailure("", "discard_pending", compactStorageKind(err))
 		}
 	}
-	st.logCompactFailure("Could not load pending compaction", "load_pending", kind)
-	st.clearPending()
-	return nil
 }
 
 func (st *state) clearPending() {

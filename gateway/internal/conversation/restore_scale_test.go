@@ -13,6 +13,7 @@ import (
 type observedWindow struct {
 	*storage.HistorySnapshot
 	file         *os.File
+	reverseCalls int
 	forwardRows  int
 	reverseLines int
 }
@@ -25,6 +26,7 @@ func (w *observedWindow) Close() {
 }
 
 func (w *observedWindow) Reverse(yield func(line []byte, start int64) bool) error {
+	w.reverseCalls++
 	return w.HistorySnapshot.Reverse(func(line []byte, start int64) bool {
 		w.reverseLines++
 		return yield(line, start)
@@ -304,9 +306,13 @@ func TestRetainedTurnEndWindowReadsOnlyTailOfSummaryLink(t *testing.T) {
 		t.Fatalf("restore: %v, %v", chain, err)
 	}
 	before := source.ReadBytes()
+	source.reverseCalls = 0
 	end, err := RetainedTurnEndWindow(source, chain)
 	if err != nil || end == nil || end.Subtype != "success" {
 		t.Fatalf("retained turn end = %+v, %v", end, err)
+	}
+	if source.reverseCalls != 1 {
+		t.Fatalf("retained lookup called Reverse %d times, want 1", source.reverseCalls)
 	}
 	added := source.ReadBytes() - before
 	if limit := info.tailBytes + info.summaryBytes + 3*64<<10; added > limit {

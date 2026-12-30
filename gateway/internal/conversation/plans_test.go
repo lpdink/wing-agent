@@ -153,7 +153,8 @@ func TestManualCommitChecksMessagesAndRejectsStaleWrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := chain.Apply(plan); err != nil {
+		chain, err = chain.Install(plan)
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -166,7 +167,7 @@ func TestManualCommitChecksMessagesAndRejectsStaleWrite(t *testing.T) {
 	if _, err := chain.PlanManualCommit(work, "[Compact] summary", "other", fixtureTimestamp); !errors.Is(err, ErrCompactionAborted) {
 		t.Fatalf("aborted=%v", err)
 	}
-	if err := chain.Apply(plan); err == nil || chain.Tip() != "u" {
+	if _, err := chain.Install(plan); err == nil || chain.Tip() != "u" {
 		t.Fatalf("stale apply: tip=%q err=%v", chain.Tip(), err)
 	}
 }

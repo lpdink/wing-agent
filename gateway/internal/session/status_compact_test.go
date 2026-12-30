@@ -49,7 +49,12 @@ func TestDiscardedCompactionCannotReturnAfterReload(t *testing.T) {
 	if err := json.Unmarshal(log.raw, &saved); err != nil || saved["discarded"] != pending.NodeID() {
 		t.Fatalf("discard marker %s: %v", log.raw, err)
 	}
-	_ = st.loadPending()
+	st.chain = conversation.NewChain(nil)
+	plan, err := service.preparePending(st.managed.id, st.managed.log, st.chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.applyPendingPlan(plan)
 	if st.pendingCompact != nil {
 		t.Fatalf("recovered a discarded candidate: %+v", st.pendingCompact)
 	}

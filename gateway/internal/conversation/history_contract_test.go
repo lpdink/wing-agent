@@ -98,7 +98,8 @@ func TestHistoryContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertEquivalentJSON(t, records[0], fixture.Rewind)
-		if err := chain.Apply(plan.HistoryPlan); err != nil {
+		chain, err = chain.Install(plan.HistoryPlan)
+		if err != nil {
 			t.Fatal(err)
 		}
 		assertEquivalentJSON(t, chain.BranchTargets(), fixture.Branches)
@@ -194,7 +195,8 @@ func TestHistoryContract(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertEquivalentJSON(t, records, fixture.Applied)
-		if err := chain.Apply(plan); err != nil || chain.ContextStats().Anchor != nil {
+		chain, err = chain.Install(plan)
+		if err != nil || chain.ContextStats().Anchor != nil {
 			t.Fatalf("applied stats=%+v, %v", chain.ContextStats(), err)
 		}
 	})

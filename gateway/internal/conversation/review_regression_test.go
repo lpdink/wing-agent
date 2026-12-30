@@ -86,7 +86,7 @@ func TestPlanRejectsDiscontinuousReplacement(t *testing.T) {
 		{Message: &Message{Role: RoleUser, UUID: "one"}},
 		{Message: &Message{Role: RoleUser, UUID: "two"}},
 	}, tip: "two", replace: true}
-	if err := chain.Apply(plan); err == nil || chain.Tip() != "" {
+	if _, err := chain.Install(plan); err == nil || chain.Tip() != "" {
 		t.Fatalf("discontinuous plan installed tip=%q, %v", chain.Tip(), err)
 	}
 }
@@ -237,7 +237,8 @@ func TestRewindRootAndRefreshPlans(t *testing.T) {
 	if err != nil || plan.Draft == nil || *plan.Draft != "draft" {
 		t.Fatalf("rewind=%+v, %v", plan, err)
 	}
-	if err := chain.Apply(plan.HistoryPlan); err != nil {
+	chain, err = chain.Install(plan.HistoryPlan)
+	if err != nil {
 		t.Fatal(err)
 	}
 	window := chain.Window()
