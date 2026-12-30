@@ -68,6 +68,8 @@ async def test_late_reply_cannot_complete_next_call_after_interrupt(
         old = await dispatch("old")
         assert (await session.interrupt())["ok"]
         interrupted = await session.watch.expect("interrupted")
+        cancel = json.loads(await host.recv())
+        assert cancel == {"type": "tool_call_cancel", "call_id": old}
         current = await dispatch("new")
         assert old != current
         await host.send(json.dumps({"call_id": old, "result": "late"}))

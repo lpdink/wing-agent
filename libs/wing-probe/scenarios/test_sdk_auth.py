@@ -188,7 +188,7 @@ async def test_key_extraction_paths(probe: Probe) -> None:
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
 async def test_tool_registration_rejections(probe: Probe) -> None:
-    """四条注册拒绝路径各自 400，且注册表内容不变（原子性）。"""
+    """缺头、无连接与请求内重名被拒；同命名空间再次注册整批替换旧目录。"""
     http = probe.driver_required.http
     spec = {"name": "Echo", "description": "echo", "params": []}
 
@@ -217,18 +217,14 @@ async def test_tool_registration_rejections(probe: Probe) -> None:
     host = ToolHost(TOOL_HOST_ID, probe.env.gateway_url)
     host.tool(name="Echo")(_echo)
     async with host_running(host):
-        # ③ 同一命名空间重注册同名工具。
-        with pytest.raises(DriverHttpError) as taken:
-            await http.request(
-                "POST",
-                "/api/tools/register",
-                body={"tools": [spec]},
-                headers={"X-Client-Id": TOOL_HOST_ID},
-            )
-        assert taken.value.status == 400, taken.value.call.render()
-        assert taken.value.call.response["detail"] == (
-            f"Tool 'Echo' already registered in namespace '{TOOL_HOST_ID}'"
+        # ③ 同一命名空间重注册同名工具：整批替换该命名空间，不报重名。
+        replaced = await http.request(
+            "POST",
+            "/api/tools/register",
+            body={"tools": [spec]},
+            headers={"X-Client-Id": TOOL_HOST_ID},
         )
+        assert replaced["registered"] == [f"{TOOL_HOST_ID}.Echo"]
 
         # ④ 请求内重名：整个请求被拒（不留半份注册）。
         with pytest.raises(DriverHttpError) as duplicate:

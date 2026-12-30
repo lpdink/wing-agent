@@ -28,6 +28,7 @@ class Acp:
         self.process = process
         self.cwd = str(cwd)
         self.updates: list[dict[str, Any]] = []
+        self.permission_requests: list[dict[str, Any]] = []
 
     async def send(self, method: str, i: int | None = None, /, **params: Any) -> None:
         frame = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -47,6 +48,8 @@ class Acp:
         frame = json.loads(line)
         if frame.get("method") == "session/update":
             self.updates.append(frame["params"])
+        elif frame.get("method") == "session/request_permission":
+            self.permission_requests.append(frame)
         return frame
 
     async def reply(self, i: int) -> dict[str, Any]:
@@ -575,23 +578,27 @@ async def test_acp_unsupported_flags(probe: Probe, args: tuple[str, ...]) -> Non
 async def test_acp_unsupported_requests(probe: Probe, version: int) -> None:
     probe.register(probe.env.model, Turn.of(text="should not run"))
     async with acp(probe, version) as client:
-        for extra in [
-            {"mcpServers": [{"type": "acp", "name": "t3-code", "serverId": "t3-code"}]},
+        unsupported = [
             {
                 "mcpServers": [
-                    {
-                        "command": "/usr/bin/false",
-                        "args": [],
-                        "env": [],
-                        "name": "stdio",
-                    }
+                    {"type": "http", "name": "remote", "url": "https://not-for-errors"}
+                ]
+            },
+            {
+                "mcpServers": [
+                    {"type": "sse", "name": "remote", "url": "https://not-for-errors"}
                 ]
             },
             {"mcpServers": [{"type": "unknown", "token": "not-for-errors"}]},
             {"additionalDirectories": [client.cwd]},
             {"additionalDirectories": [42]},
             {"systemPrompt": {"text": "not-for-errors"}},
-        ]:
+        ]
+        if version == 1:
+            unsupported.append(
+                {"mcpServers": [{"type": "acp", "name": "peer", "serverId": "custom"}]}
+            )
+        for extra in unsupported:
             await client.send(
                 "session/new", 2, **({"cwd": client.cwd, "mcpServers": []} | extra)
             )
