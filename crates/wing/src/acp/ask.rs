@@ -246,38 +246,6 @@ pub(super) async fn resolve(
     )
 }
 
-pub(super) async fn allow_mcp(
-    peer: &Peer,
-    sid: &str,
-    server: &str,
-    tool: &str,
-    args: &serde_json::Value,
-) -> bool {
-    let input = serde_json::json!({"server":server,"tool":tool,"arguments":args});
-    // T3 treats the first backtick pair in an execute title as the entire command.
-    let description = input.to_string().replace('`', r"\u0060");
-    let call = ToolCallUpdate::new(
-        // The WebSocket RPC ID is private to the gateway connection.
-        ToolCallId::new(crate::protocol::generate_request_id()),
-        ToolCallUpdateFields::new()
-            .name(tool.to_owned())
-            .title(format!("Run MCP tool?\n{description}"))
-            .kind(ToolKind::Execute)
-            .raw_input(input),
-    );
-    let request = RequestPermissionRequest::new(
-        SessionId::new(sid),
-        call,
-        vec![
-            PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
-            PermissionOption::new("reject", "Reject once", PermissionOptionKind::RejectOnce),
-        ],
-    );
-    let answer = ConnectionAsk { connection: peer }.permission(request).await;
-    matches!(answer.map(|r| r.outcome), Ok(RequestPermissionOutcome::Selected(selected))
-        if selected.option_id.0.as_ref() == "allow")
-}
-
 /// The Go Bash executor recognizes exactly these prefixed answers. Never accept client-provided text.
 async fn confirm_command(
     interaction: &impl AskInteraction,

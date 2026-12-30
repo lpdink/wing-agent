@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use agent_client_protocol::{Agent, DynConnectTo, Lines, Stdio};
+use agent_client_protocol::{Agent, DynConnectTo, Lines};
 use blocking::Unblock;
 use futures_util::StreamExt;
 use futures_util::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -56,19 +56,15 @@ fn checked(line: String) -> String {
     check_reply(&line).unwrap_or(line)
 }
 
-pub(in crate::acp) fn transport(
-    check_lists: bool,
-    broken_stdout: Option<Arc<AtomicBool>>,
-) -> DynConnectTo<Agent> {
-    if !check_lists && broken_stdout.is_none() {
-        return DynConnectTo::new(Stdio::new());
-    }
+pub(in crate::acp) fn transport() -> (DynConnectTo<Agent>, Arc<AtomicBool>) {
+    let broken = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&broken);
     // Match the SDK's blocking stdio adapter. A pending read must not prevent exit on WS loss.
     let input = BufReader::new(Unblock::new(io::stdin()))
         .lines()
-        .map(move |line| if check_lists { line.map(checked) } else { line });
+        .map(|line| line.map(checked));
     let output = futures_util::sink::unfold(
-        (Unblock::new(io::stdout()), broken_stdout),
+        (Unblock::new(io::stdout()), Some(broken)),
         |(mut out, broken), mut line: String| async move {
             line.push('\n');
             let write = async {
@@ -85,7 +81,7 @@ pub(in crate::acp) fn transport(
             Ok::<_, io::Error>((out, broken))
         },
     );
-    DynConnectTo::new(Lines::new(output, input))
+    (DynConnectTo::new(Lines::new(output, input)), flag)
 }
 
 #[cfg(test)]

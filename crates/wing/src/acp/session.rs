@@ -62,6 +62,7 @@ use crate::protocol::WingEvent;
 use wing_api_client::GatewayClient as GatewayApiClient;
 use wing_api_client::models::AgentOverride;
 use wing_api_client::models::CreateSessionRequest;
+use wing_api_client::models::UpdateSessionRequest;
 use wing_api_client::models::WsToolCallRequest;
 
 use super::translate::ToolCards;
@@ -139,6 +140,7 @@ fn gateway_error(err: wing_api_client::ApiClientError) -> HubError {
 /// 一个 wing 会话在 ACP 侧的运行态。
 struct SessionEntry {
     mcp: tokio::sync::Mutex<mcp::Activation>,
+    mcp_refs: Mutex<Vec<String>>,
     cancel_setup: Notify,
     id: String,
     /// prompt 串行化闸门（同会话第二个 prompt 排队等它）。
@@ -182,7 +184,6 @@ struct ObservedTurn {
 }
 
 struct Prompt {
-    lease: Option<mcp::Lease>,
     /// 本次 ACP 输入自身的 request_id，用于排除回显。
     origin: String,
     /// Committed / Dropped 记录整轮的 request_id，合批或 steer 时可能属于另一条输入。
@@ -367,6 +368,7 @@ impl SessionEntry {
         Self {
             id: id.to_string(),
             mcp: Default::default(),
+            mcp_refs: Mutex::new(Vec::new()),
             cancel_setup: Notify::new(),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             cancel: watch::channel(false).0,
@@ -407,7 +409,6 @@ impl SessionEntry {
         self.cancel.send_replace(false);
         let rx = Self::install_events(&mut state);
         state.prompt = Some(Prompt {
-            lease: None,
             origin,
             input: Input::Sent,
             mixed: false,
@@ -424,7 +425,6 @@ impl SessionEntry {
         let mut state = self.inner.lock().expect("entry mutex poisoned");
         if let Some(prompt) = &mut state.prompt {
             prompt.cancel_pending = true;
-            prompt.lease.take();
             self.cancel_setup.notify_waiters();
             if matches!(prompt.input, Input::Committed(_)) {
                 self.cancel.send_replace(true);
@@ -733,7 +733,7 @@ impl SessionEntry {
 /// | load/resume 挂载 + 回收 | [`SessionHub::attach_and_subscribe`] / [`SessionHub::close_session`] |
 /// | 会话查询 | [`SessionHub::knows`]（列表走 `http.list_sessions`） |
 pub struct SessionHub {
-    pub(super) bridge: mcp::Bridge,
+    pub(super) mcp: Arc<mcp::Host>,
     /// 网关 HTTP 客户端（建会话 / 订阅 / interrupt；update/list/load 也用它）。
     pub(crate) http: GatewayApiClient,
     /// 本进程在网关侧的 client_id（订阅与事件路由的钥匙）。
@@ -794,8 +794,9 @@ impl SessionHub {
     ) -> (Arc<Self>, mpsc::Receiver<ClientRequest>) {
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
         let (closed, closed_rx) = watch::channel(false);
+        let mcp = mcp::Host::new(http.clone(), client_id.clone());
         let hub = Arc::new(Self {
-            bridge: Default::default(),
+            mcp,
             http,
             client_id,
             outbound,
@@ -837,6 +838,55 @@ impl SessionHub {
     /// `config_option_update`，而那里没有 handler 的 `cx`（见 [`SessionHub::client_connection`]）。
     pub(super) fn register_client_connection(&self, client: Peer) {
         *self.client.lock().expect("hub mutex poisoned") = Some(client);
+    }
+
+    pub(super) fn note_mcp_change(&self, params: serde_json::Value) {
+        let _ = self.mcp.notify(&params);
+    }
+
+    async fn sync_session_mcp_refs(
+        &self,
+        entry: &Arc<SessionEntry>,
+        new_refs: Vec<String>,
+    ) -> Result<(), &'static str> {
+        let old = entry.mcp_refs.lock().unwrap().clone();
+        if old == new_refs {
+            return Ok(());
+        }
+        let info = self.http.get_session_info(&entry.id).await.map_err(|err| {
+            super::wire::gateway_diagnostic("/api/session/info", &err);
+            "Could not update the session tool selection. Check Wing before retrying."
+        })?;
+        let original = info.tool_refs;
+        let mut desired = Vec::with_capacity(original.len() + new_refs.len());
+        for reference in &original {
+            if old.contains(reference) && !new_refs.contains(reference) {
+                continue;
+            }
+            if !desired.contains(reference) {
+                desired.push(reference.clone());
+            }
+        }
+        for reference in &new_refs {
+            if !desired.contains(reference) {
+                desired.push(reference.clone());
+            }
+        }
+        if desired != original {
+            self.http
+                .update_session(&UpdateSessionRequest {
+                    session_id: entry.id.clone(),
+                    tools: Some(desired),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| {
+                    super::wire::gateway_diagnostic("/api/session/update", &err);
+                    "Could not update the session tool selection. Check Wing before retrying."
+                })?;
+        }
+        *entry.mcp_refs.lock().unwrap() = new_refs;
+        Ok(())
     }
 
     /// 客户端连接句柄（未注册时为 None）。
@@ -1183,7 +1233,7 @@ impl SessionHub {
         // Keep the activation intact until we know the live subscription cannot be restored.
         if let Err(err) = self.http.unsubscribe(session_id, &self.client_id).await {
             if let Err(restore) = self.http.subscribe_live(session_id, &self.client_id).await {
-                let _ = mcp::Activation::close(&entry.mcp).await;
+                let _ = mcp::Activation::close(&entry.mcp, Some(&self.mcp), session_id).await;
                 self.remove_entry(session_id);
                 return Err(HubError::Gateway(format!(
                     "unsubscribe failed: {err}; could not restore subscription: {restore}; reload session"
@@ -1192,7 +1242,7 @@ impl SessionHub {
             entry.inner.lock().expect("entry mutex poisoned").closing = false;
             return Err(gateway_error(err));
         }
-        let closed = mcp::Activation::close(&entry.mcp).await;
+        let closed = mcp::Activation::close(&entry.mcp, Some(&self.mcp), session_id).await;
         // 网关有其他订阅者时不能逐出，交给 reaper 即可。
         if let Err(err) = self.http.release_session(session_id).await {
             tracing::warn!(session_id, error = %err, "acp: release failed during close");
@@ -1202,7 +1252,7 @@ impl SessionHub {
     }
 
     pub(super) async fn shutdown_mcp(&self) {
-        self.bridge.stop();
+        self.mcp.stop();
         let sessions: Vec<_> = self
             .state
             .lock()
@@ -1215,7 +1265,7 @@ impl SessionHub {
             session.mark_closing();
         }
         futures_util::future::join_all(sessions.iter().map(|session| async {
-            let _ = mcp::Activation::close(&session.mcp).await;
+            let _ = mcp::Activation::close(&session.mcp, Some(&self.mcp), &session.id).await;
         }))
         .await;
     }
@@ -1283,11 +1333,9 @@ impl SessionHub {
                 call_id,
                 name,
                 arguments,
-                session_id,
-                request_id,
             } => {
                 if let Some(peer) = self.client_connection() {
-                    self.bridge.dispatch(
+                    self.mcp.dispatch(
                         &peer,
                         ws.request_sender(),
                         WsToolCallRequest {
@@ -1295,13 +1343,11 @@ impl SessionHub {
                             call_id,
                             name,
                             arguments,
-                            session_id,
-                            request_id,
                         },
                     );
                 }
             }
-            WingEvent::ToolCallCancel { call_id } => self.bridge.cancel(&call_id),
+            WingEvent::ToolCallCancel { call_id } => self.mcp.cancel(&call_id),
             event => self.dispatch(event),
         }
     }
@@ -1473,7 +1519,7 @@ async fn pump(
         // 收尾四步，顺序是语义的一部分（见 DRAIN_GRACE 与 stream_dead）：0. 置「事件流已死」（粘性，
         // 新 turn 立刻失败、在途 ask 醒来）；1. 让在途 prompt 立刻失败（接收端关闭）；2. 等它们把
         // JSON-RPC error 交给出站队列（有界）；3. 等客户端关连接（有界），再广播 closed 退出。
-        hub.bridge.stop();
+        hub.mcp.stop();
         hub.mark_stream_dead();
         hub.fail_in_flight();
         if !hub.drain_pending_replies(DRAIN_GRACE).await {
@@ -1588,11 +1634,18 @@ impl Attached {
                 biased;
                 () = closing => Err("Session closing"),
                 () = hub.stream_dead() => Err("MCP gateway disconnected"),
-                result = mcp::Activation::replace(&cancel.mcp, peer, &hub.bridge, servers) => result,
+                result = mcp::Activation::replace(&cancel.mcp, &hub.mcp, peer, &self.session_id, servers) => result,
             }
         };
+        let result = match result {
+            Ok(()) => {
+                let refs = cancel.mcp.lock().await.tool_refs(&hub.client_id);
+                hub.sync_session_mcp_refs(&cancel, refs).await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(detail) = result {
-            let detail = mcp::Activation::close(&self.entry.mcp)
+            let detail = mcp::Activation::close(&self.entry.mcp, Some(&hub.mcp), &self.session_id)
                 .await
                 .err()
                 .unwrap_or(detail);
@@ -1603,6 +1656,7 @@ impl Attached {
             }
             return Err(Error::new(-32603, detail));
         }
+        cancel.mcp.lock().await.mark_selection_synced();
         Ok(())
     }
 
@@ -1643,7 +1697,7 @@ impl Attached {
     }
 
     pub async fn rollback(&self, hub: &SessionHub) {
-        let _ = mcp::Activation::close(&self.entry.mcp).await;
+        let _ = mcp::Activation::close(&self.entry.mcp, Some(&hub.mcp), &self.session_id).await;
         if self.created {
             hub.rollback_subscription(&self.session_id).await;
         }
@@ -1847,32 +1901,37 @@ impl Turn {
             check_stream()?;
             return Ok(false);
         }
-        let mut request = ClientRequest {
+        let request = ClientRequest {
             request_id: self.origin.clone(),
             session_id: self.session_id.clone(),
             content,
             tool_call_id: None,
             media: None,
             origin_session_id: None,
-            scoped_tools: Vec::new(),
         };
         let prepare = async {
-            let lease = self
-                .entry
-                .mcp
-                .lock()
-                .await
-                .publish(&hub.bridge, &mut request)
-                .await
-                .map_err(HubError::Mcp)?;
+            {
+                let mut activation = self.entry.mcp.lock().await;
+                activation.ensure_ready().await.map_err(HubError::Mcp)?;
+                activation.publish(&hub.mcp).await.map_err(HubError::Mcp)?;
+                let dirty = activation.selection_dirty();
+                let refs = activation.tool_refs(&hub.client_id);
+                if dirty {
+                    drop(activation);
+                    hub.sync_session_mcp_refs(&self.entry, refs)
+                        .await
+                        .map_err(HubError::Mcp)?;
+                    self.entry.mcp.lock().await.mark_selection_synced();
+                }
+            }
             let permit = self
                 .outbound
                 .reserve()
                 .await
                 .map_err(|_| HubError::Disconnected)?;
-            Ok::<_, HubError>((lease, permit))
+            Ok::<_, HubError>(permit)
         };
-        let (lease, permit) = tokio::select! {
+        let permit = tokio::select! {
             biased;
             () = hub.stream_dead() => return Err(HubError::Disconnected),
             () = cancelled => {
@@ -1882,22 +1941,17 @@ impl Turn {
             },
             ready = prepare => ready?,
         };
-        let mut state = self.entry.inner.lock().unwrap();
+        let state = self.entry.inner.lock().unwrap();
         check_stream()?;
-        let Some(prompt) = state.prompt.as_mut().filter(|p| !p.cancel_pending) else {
+        if state.prompt.as_ref().is_none_or(|p| p.cancel_pending) {
             return Ok(false);
-        };
-        prompt.lease = lease;
+        }
         permit.send(request);
         Ok(true)
     }
 
     pub(super) fn acknowledged(&mut self) {
         self.awaiting_ack = false;
-        let state = self.entry.inner.lock().expect("entry mutex poisoned");
-        if let Some(lease) = state.prompt.as_ref().and_then(|p| p.lease.as_ref()) {
-            lease.acknowledged();
-        }
     }
 
     pub(super) fn pending_command(&self, id: &str) -> Option<String> {
@@ -2100,7 +2154,6 @@ impl Turn {
                 tool_call_id: Some(tool_call_id.to_string()),
                 media: None,
                 origin_session_id: None,
-                scoped_tools: Vec::new(),
             })
             .await
             .map_err(|_| HubError::Disconnected)

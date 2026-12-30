@@ -91,6 +91,7 @@ struct SessionInfoState {
     context_window_tokens: i64,
     /// 血缘（`SessionInfoResponse.parent_session_id`）：创建时请求里的值。
     parent_session_id: Option<String>,
+    tool_refs: Vec<String>,
 }
 
 impl Default for SessionInfoState {
@@ -100,6 +101,7 @@ impl Default for SessionInfoState {
             total_tokens: 42,
             context_window_tokens: 262_144,
             parent_session_id: None,
+            tool_refs: Vec::new(),
         }
     }
 }
@@ -567,6 +569,25 @@ fn route(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             register_session(state, &session_id, workspace.clone(), parent.clone());
+            let tool_refs = body
+                .and_then(|body| body.pointer("/agent/tools"))
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if let Some(info) = state
+                .infos
+                .lock()
+                .expect("gateway state")
+                .get_mut(&session_id)
+            {
+                info.tool_refs = tool_refs;
+            }
             (
                 200,
                 json!({
@@ -584,6 +605,20 @@ fn route(
             )
         }
         ("POST", "/api/session/send") => (200, json!({"ok": true, "request_id": "req-e2e"})),
+        ("POST", "/api/tools/register") => {
+            let names = body
+                .and_then(|body| body.get("tools"))
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (200, json!({"ok": true, "registered": names}))
+        }
         ("POST", "/api/session/resume") => {
             let session_id = body
                 .and_then(|body| body.get("session_id"))
@@ -648,6 +683,15 @@ fn route(
                     .get("session_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+                    let tool_refs = tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>();
+                    let mut infos = state.infos.lock().expect("gateway state");
+                    infos.entry(session_id.to_string()).or_default().tool_refs = tool_refs;
+                }
                 if let Some(model_id) = body.get("model_id").and_then(Value::as_str) {
                     let catalog = state.models.lock().expect("gateway state").clone();
                     match resolve_catalog_entry(&catalog, model_id) {
@@ -762,6 +806,7 @@ fn session_info_frame(state: &GatewayState, session_id: &str) -> Value {
         "model_display_name": current.display_name,
         "api_url": "http://fake-gateway",
         "tools": [],
+        "tool_refs": info.tool_refs,
         "total_tokens": info.total_tokens,
         "context_window_tokens": info.context_window_tokens,
         "thinking": false,

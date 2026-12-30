@@ -628,7 +628,7 @@ pub enum Command {
     /// List available agent templates.
     Agents,
 
-    /// Serve ACP (Agent Client Protocol) on stdio — for ACP clients (editors,
+    /// Serve ACP (Agent Client Protocol) on stdio — trusts the client's MCP servers — for ACP clients (editors,
     /// agent orchestrators). Bridges every ACP session to a local wing session.
     Acp(crate::acp::AcpArgs),
 }
