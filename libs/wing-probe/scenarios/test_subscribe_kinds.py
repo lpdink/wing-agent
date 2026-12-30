@@ -24,6 +24,7 @@ NARROW_MODEL = "probe/subscribe-kinds-narrow"
 STDIO_FAILURE_MODEL = "probe/subscribe-kinds-stdio-failure"
 EMPTY_MODEL = "probe/subscribe-kinds-empty"
 UNKNOWN_KIND_MODEL = "probe/subscribe-kinds-unknown"
+NOTICE_MODEL = "probe/subscribe-kinds-notice"
 
 SUBSCRIBE = "/api/session/subscribe"
 
@@ -188,3 +189,43 @@ async def test_unknown_kind_is_rejected_with_400(probe: Probe) -> None:
         await bystander.watch.expect_none("turn_result", within=0.5)
     finally:
         await other.close()
+
+
+@pytest.mark.probe_env(
+    models=[NOTICE_MODEL],
+    provider_extra={"max_retries": 1, "max_retry_delay": 0},
+)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_notice_kind_filtering_uses_current_failure_notice(probe: Probe) -> None:
+    """A current retry warning still follows the subscriber's `notice` filter."""
+    probe.register(
+        NOTICE_MODEL,
+        Turn.of(http_error=ScriptedHTTPError(503, "temporary upstream failure")),
+        Turn.of(text="recovered"),
+    )
+    session = await probe.session(model=NOTICE_MODEL)
+    sid = session.session_id
+    with_notice_driver = await Driver.connect(probe.env)
+    without_notice_driver = await Driver.connect(probe.env)
+    try:
+        with_notice = await with_notice_driver.attach(sid, subscribe=False)
+        without_notice = await without_notice_driver.attach(sid, subscribe=False)
+        await subscribe_raw(
+            with_notice_driver, sid, replay=False, kinds=["notice", "turn_result"]
+        )
+        await subscribe_raw(
+            without_notice_driver, sid, replay=False, kinds=["turn_result"]
+        )
+
+        result = await session.chat("retry then recover")
+        assert result.data["result"] == "recovered"
+        notice = await with_notice.watch.expect("notice")
+        assert notice.data["level"] == "warning"
+        assert notice.data["attempt"] == notice.data["max_attempts"] == 1
+        assert (await with_notice.watch.expect("turn_result")).data == result.data
+        assert (await without_notice.watch.expect("turn_result")).data == result.data
+        without_notice.watch.assert_never("notice")
+    finally:
+        await with_notice_driver.close()
+        await without_notice_driver.close()

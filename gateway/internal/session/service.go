@@ -573,11 +573,6 @@ func (s *Service) Subscribe(ctx, lifetime context.Context, id, key string, repla
 		}
 		events = append(events, Event{Type: "session_init", SessionID: owner.id, Data: snapshot},
 			Event{Type: "context_stats", SessionID: owner.id, Data: snapshot})
-		if _, wantsNotice := filter["notice"]; snapshot.Execution.toolWarning != "" && (filter == nil || wantsNotice) {
-			events = append(events, Event{Type: "notice", SessionID: owner.id, Data: map[string]any{
-				"level": "warning", "message": snapshot.Execution.toolWarning,
-			}})
-		}
 		for i := range events {
 			events[i] = stampEvent(events[i])
 		}

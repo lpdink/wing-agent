@@ -1,6 +1,6 @@
 """恢复链上的「记录 → 运行态」：记录失效时的降级与切换模板后的会话级保留。
 
-- 显式工具记录只恢复仍能解析的权限，全失效或名称冲突时禁用工具并提醒用户；
+- 显式工具记录只恢复仍能解析的权限，全失效或名称冲突时禁用工具；
 - 记录的**模型**三元组解析不出 provider 时：恢复回落到模板默认，但**记录保留**
   （配置修好后还能恢复）；冷列表（未加载）走同一条判定链给出同样的答案；
 - **追加系统提示词是会话级内容**：切换模板（重建 agent）之后仍在请求前缀里；
@@ -111,12 +111,7 @@ async def test_recorded_tools_that_no_longer_resolve_are_skipped(
         restored = await probe.resume(sid)
         sync = await restored.watch.expect("sync_session")
         assert sync.data["agent"]["tools"] == expected
-        if recorded:
-            notice = await restored.watch.expect("notice")
-            assert notice.data["level"] == "warning"
-            assert ("conflict" if collision else "archive.lookup") in notice.data[
-                "message"
-            ]
+        restored.watch.assert_never("notice")
         assert (await restored.info())["yolo"] is True
         assert (await restored.get())["agent"]["tools"] == expected
         with pytest.raises(DriverHttpError) as rejected:
@@ -140,9 +135,7 @@ async def test_recorded_tools_that_no_longer_resolve_are_skipped(
         for event in results:
             assert event.data["tool_success"] is False
             assert "unknown tool" in event.data["tool_result"]
-        restored.watch.assert_never("ask")
-        if not recorded:
-            restored.watch.assert_never("notice")
+        restored.watch.assert_never(["ask", "notice"])
         probe.files.assert_missing("output")
         probe.files.assert_missing("forbidden")
         assert json.loads(metadata.read_bytes())["tools"] == recorded

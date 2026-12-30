@@ -360,7 +360,7 @@ async fn warnings_only_reach_stderr_and_retry_details_stay_private() {
         || {
             let mut warning = meta("notice");
             warning["level"] = json!("warning");
-            warning["message"] = json!("Saved tool names conflict.");
+            warning["message"] = json!("后台上下文压缩失败，当前上下文已保留。");
             let mut retry = warning.clone();
             retry["message"] = json!("private retry detail");
             retry["attempt"] = json!(1);
@@ -379,11 +379,11 @@ async fn warnings_only_reach_stderr_and_retry_details_stay_private() {
     .await;
     assert_eq!(code, 0, "{stderr}");
     assert!(
-        stderr.contains("wing warning: Saved tool names conflict."),
+        stderr.contains("wing warning: 后台上下文压缩失败，当前上下文已保留。"),
         "{stderr}"
     );
     assert!(!stderr.contains("private retry detail"), "{stderr}");
-    assert!(!stdout.contains("Saved tool names") && !stdout.contains("private retry detail"));
+    assert!(!stdout.contains("后台上下文压缩失败") && !stdout.contains("private retry detail"));
     let result: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(result["result"], "hello there");
 }
