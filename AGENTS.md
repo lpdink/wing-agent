@@ -35,9 +35,13 @@ make fmt-check                   # pre-commit 共用的格式检查
   `EXCEPTION_CATEGORIES`：协议契约、表格式常量、逐条清单、vendored 出处）：在块内加一行带理由的
   `# wing: long-comment-ok <为什么必须长>`（Rust 用 `//`，须与块连在同一段）；全部例外一眼可查：
   `git grep -nE '^[^:]+:[0-9]+:\s*(#|//) wing: long-comment-ok'`。Go 注释由评审人工把关。
-- Wing 的普通提交和 `--amend` 通过检查后，钩子只在有 `WING_SESSION_ID` 和可识别的本批次 `WING_MODEL_NAME` 时补署名，
-  如 `Co-authored-by: GPT 6.3 Astra <gpt-6.3-astra@users.noreply.github.com>`。只公开模型名，按作者和共同作者邮箱去重。
-  仅有关联会话的手工终端、批次名缺失或未知时跳过，不查询网关。空消息、合并、回退、`fixup!` / `squash!` / `amend!` 和 PR 标题不补署名。
+- Wing 的普通提交和 `--amend` 通过检查后，钩子只在有 `WING_SESSION_ID` 和非空 `WING_MODEL_NAME` 时补署名，
+  如 `Co-authored-by: DeepSeek Flash <deepseek-flash@users.noreply.github.com>`。它经 `wing info --json` 读取
+  当前会话的 `model_display_name`，归一化（大小写、空格及 `-` / `_` 等价）后命中 `.githooks/commit-msg` 的
+  `MODEL_DISPLAY_NAMES` 白名单才写入；输出以白名单的大小写和空格为准，按作者和共同作者邮箱去重。
+  无 `WING_SESSION_ID` 或 `WING_MODEL_NAME` 的手工终端静默跳过；展示名缺失、查询失败或不在白名单时阻止提交，
+  提示 agent 先确认自己是谁、在 Wing 配置中设置规范 `display_name` 并把正规化名字加入白名单。
+  空消息、合并、回退、`fixup!` / `squash!` / `amend!` 和 PR 标题不补署名；确需绕过用 `git commit --no-verify`。
   - `prepare-commit-msg` 在 Git 私有目录暂存模板正文摘要，未改模板由 Git 决定是否中止。署名插在末尾注释和 scissors 前，
     支持固定的 `core.commentChar` / `core.commentString`。注释符为 `auto` 时跳过署名。
 - commit message 英文，`type(scope): description` 格式（`.githooks/commit-msg` 强制；

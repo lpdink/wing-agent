@@ -1,9 +1,11 @@
 """Run the repository commit-msg hook in disposable Git repositories."""
 
+import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 
 import pytest
 from _repo_support import REPO_ROOT
@@ -23,6 +25,21 @@ ASTRA = "Co-authored-by: GPT 6.3 Astra <gpt-6.3-astra@users.noreply.github.com>"
 SOL = "Co-authored-by: GPT 6.2 Sol <gpt-6.2-sol@users.noreply.github.com>"
 
 
+#: Legacy model call names used by tests below; new tests set FAKE_WING_DISPLAY directly.
+DISPLAY_BY_MODEL = {
+    "gpt-6.3-astra": "GPT 6.3 Astra",
+    "gpt-6.2-sol": "GPT 6.2 Sol",
+    "deepseek-flash": "DeepSeek Flash",
+}
+
+
+def display_for_model(model):
+    if not model:
+        return ""
+    leaf = model.rsplit("/", 1)[-1]
+    return DISPLAY_BY_MODEL.get(leaf, model)
+
+
 @pytest.fixture
 def git(tmp_path):
     env = {
@@ -37,25 +54,44 @@ def git(tmp_path):
         "GIT_COMMITTER_EMAIL": "dev@example.org",
         "WING_HOME": str(tmp_path / ".wing"),
         "WING_SESSION_ID": SESSION,
+        "FAKE_WING_LOG": str(tmp_path / "wing-calls.jsonl"),
     }
     wing = tmp_path / "wing"
-    wing.write_text("#!/bin/sh\ntouch wing-called\nexit 1\n")
+    wing.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "with Path(os.environ['FAKE_WING_LOG']).open('a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps({'argv': sys.argv[1:], 'session': os.environ.get('WING_SESSION_ID')}) + '\\n')\n"
+        "mode = os.environ.get('FAKE_WING_MODE', 'ok')\n"
+        "if mode == 'fail':\n"
+        "    sys.exit(1)\n"
+        "if mode == 'bad-json':\n"
+        "    print('not json')\n"
+        "    sys.exit(0)\n"
+        "display = os.environ.get('FAKE_WING_DISPLAY', '')\n"
+        "print(json.dumps({'model_display_name': display}))\n"
+    )
     wing.chmod(0o755)
 
     def run(*args, check=True, stdin="", **overrides):
+        values = dict(overrides)
+        if "FAKE_WING_DISPLAY" not in values:
+            values["FAKE_WING_DISPLAY"] = display_for_model(
+                values.get("WING_MODEL_NAME", env.get("WING_MODEL_NAME"))
+            )
         result = subprocess.run(
             ["git", *args],
             cwd=tmp_path,
-            env={k: v for k, v in (env | overrides).items() if v is not None},
+            env={k: v for k, v in (env | values).items() if v is not None},
             input=stdin,
-            timeout=5,
+            timeout=10,
             check=check,
             text=True,
             capture_output=True,
         )
         for private in ("private-session", "private-provider", "private-label"):
             assert private not in result.stdout + result.stderr
-        assert not (tmp_path / "wing-called").exists()
         assert not (tmp_path / "injected").exists()
         return result
 
@@ -103,7 +139,7 @@ def test_manual_and_generated_commits_are_unchanged(git, tmp_path):
     git("switch", "-c", "topic")
     (tmp_path / "change").write_text("change")
     git("add", "change")
-    git("commit", "-m", SUBJECT, WING_MODEL_NAME="gpt-4o")
+    git("commit", "-m", SUBJECT, WING_MODEL_NAME="gpt-6.2-sol")
     git("switch", "main")
     git("merge", "--no-ff", "topic", "-m", SUBJECT, WING_MODEL_NAME=model)
     git("revert", "--no-edit", "-m", "1", "HEAD", WING_MODEL_NAME=model)
@@ -112,14 +148,16 @@ def test_manual_and_generated_commits_are_unchanged(git, tmp_path):
         git("commit", "--allow-empty", "-m", prefix + SUBJECT, WING_MODEL_NAME=model)
     history = git("log", "--format=%B").stdout
     assert history.count("Co-authored-by:") == 1
-    assert "Co-authored-by: GPT 4o <gpt-4o@users.noreply.github.com>" in history
+    assert (
+        "Co-authored-by: GPT 6.2 Sol <gpt-6.2-sol@users.noreply.github.com>" in history
+    )
 
 
 def test_only_valid_worktree_message_is_edited(git, tmp_path):
     if git("hook", "run", "--ignore-missing", "pre-commit", check=False).returncode:
         pytest.skip("git hook run is unavailable")
     path = tmp_path / ".git" / "COMMIT_EDITMSG"
-    model = "private-provider/claude-sonnet-4-20250514"
+    model = "private-provider/gpt-6.3-astra"
     args = ("hook", "run", "commit-msg", "--")
 
     def hook(target):
@@ -145,9 +183,11 @@ def test_only_valid_worktree_message_is_edited(git, tmp_path):
     path.chmod(0o664)
     assert hook(path).returncode == 0
     assert path.stat().st_mode & 0o777 == 0o664
-    trailer = "Co-authored-by: Claude Sonnet 4-20250514 <claude-sonnet-4-20250514@users.noreply.github.com>"
+    trailer = ASTRA
     assert path.read_bytes() == (head + "\r\n" + trailer + "\r\n" + tail).encode()
-    existing = f"{SUBJECT}\n\nCo-Authored-By: Alias <CLAUDE-SONNET-4-20250514@users.noreply.github.com>\n"
+    existing = (
+        f"{SUBJECT}\n\nCo-Authored-By: Alias <GPT-6.3-ASTRA@users.noreply.github.com>\n"
+    )
     path.write_text(existing)
     assert hook(path).returncode == 0
     assert path.read_text() == existing
@@ -159,19 +199,20 @@ def test_only_valid_worktree_message_is_edited(git, tmp_path):
     assert path.read_text() == SUBJECT and not marker.is_symlink()
 
 
-def test_session_alone_does_not_query_a_gateway_or_credit_a_model(git):
+def test_session_alone_does_nothing_and_does_not_query_a_gateway(git, tmp_path):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.setblocking(False)
         result = git(*COMMIT, WING_GATEWAY_PORT=str(listener.getsockname()[1]))
-        assert "跳过 Co-authored-by" in result.stderr
+        assert result.stderr == ""
+        assert not (tmp_path / "wing-calls.jsonl").exists()
         assert git(*MESSAGE).stdout.strip() == SUBJECT
         with pytest.raises(BlockingIOError):
             listener.accept()
 
 
-def test_untrusted_names_never_produce_trailers(git):
+def test_untrusted_names_block_and_never_produce_trailers(git):
     for name in (
         "Codex",
         "Wing Executor",
@@ -182,9 +223,10 @@ def test_untrusted_names_never_produce_trailers(git):
         "gpt-6.3-sol <a@b>",
         "$(touch injected)/gpt-6.3-sol",
     ):
-        result = git(*COMMIT, WING_MODEL_NAME=name)
-        assert "跳过 Co-authored-by" in result.stderr
-        assert git(*MESSAGE).stdout.strip() == SUBJECT
+        result = git(*COMMIT, WING_MODEL_NAME=name, check=False)
+        assert result.returncode != 0
+        assert "阻止提交" in result.stderr
+        assert git("rev-parse", "--verify", "HEAD", check=False).returncode != 0
 
 
 def test_session_id_matches_cli_hygiene_without_disclosing_values(git):
@@ -213,35 +255,33 @@ def test_session_id_matches_cli_hygiene_without_disclosing_values(git):
     ("model", "name"),
     [
         ("deepseek-flash", "DeepSeek Flash"),
-        ("gpt-5.3-codex", "GPT 5.3 Codex"),
-        ("gpt-5.4", "GPT 5.4"),
-        ("gemini-2.5-flash", "Gemini 2.5 Flash"),
-        ("deepseek-v3.2", "DeepSeek V3.2"),
+        ("gpt-6.2-sol", "GPT 6.2 Sol"),
+        ("gpt-6.3-astra", "GPT 6.3 Astra"),
     ],
 )
-def test_full_model_names_keep_their_versions_and_suffixes(git, model, name):
+def test_whitelisted_model_names_keep_their_versions_and_suffixes(git, model, name):
     git(*COMMIT, WING_MODEL_NAME=f"private-provider/{model}")
     assert git(*MESSAGE).stdout.rstrip() == (
         f"{SUBJECT}\n\nCo-authored-by: {name} <{model}@users.noreply.github.com>"
     )
 
 
-def test_normalized_version_and_original_author_are_not_credited_twice(git):
-    git(*COMMIT, WING_MODEL_NAME="claude-sonnet-4-5")
+def test_normalized_display_and_original_author_are_not_credited_twice(git):
+    git(*COMMIT, WING_MODEL_NAME="alias", FAKE_WING_DISPLAY="GPT 6.3-Astra")
     git(
         "commit",
         "--allow-empty",
         "--amend",
         "--no-edit",
-        WING_MODEL_NAME="claude-sonnet-4.5",
+        WING_MODEL_NAME="alias",
+        FAKE_WING_DISPLAY="GPT 6.3 Astra",
     )
-    assert git(*MESSAGE).stdout.rstrip() == (
-        f"{SUBJECT}\n\nCo-authored-by: Claude Sonnet 4.5 <claude-sonnet-4.5@users.noreply.github.com>"
-    )
+    assert git(*MESSAGE).stdout.rstrip() == f"{SUBJECT}\n\n{ASTRA}"
     git(
         *COMMIT,
         "--author=Alias <GPT-6.3-ASTRA@users.noreply.github.com>",
-        WING_MODEL_NAME="gpt-6.3-astra",
+        WING_MODEL_NAME="alias",
+        FAKE_WING_DISPLAY="GPT 6.3 Astra",
     )
     assert git(*MESSAGE).stdout.strip() == SUBJECT
 
@@ -397,3 +437,57 @@ def test_ambiguous_comment_prefix_leaves_manual_credit_intact(git):
     )
     assert "跳过 Co-authored-by" in result.stderr
     assert git(*MESSAGE).stdout.strip() == f"{SUBJECT}\n\n{peer}"
+
+
+def test_display_name_comes_from_wing_info_not_model_name(git):
+    git(
+        *COMMIT,
+        WING_MODEL_NAME="private-provider/unknown-alias",
+        FAKE_WING_DISPLAY="DeepSeek Flash",
+    )
+    assert git(*MESSAGE).stdout.strip() == (
+        f"{SUBJECT}\n\n"
+        "Co-authored-by: DeepSeek Flash <deepseek-flash@users.noreply.github.com>"
+    )
+
+
+@pytest.mark.parametrize(
+    "display",
+    ["deepseek-flash", "DeepSeek-Flash", "  DEEPSEEK   FLASH  ", "DeepSeek_Flash"],
+)
+def test_display_names_normalize_to_whitelist_casing(git, display):
+    git(*COMMIT, WING_MODEL_NAME="anything", FAKE_WING_DISPLAY=display)
+    assert git(*MESSAGE).stdout.strip() == (
+        f"{SUBJECT}\n\n"
+        "Co-authored-by: DeepSeek Flash <deepseek-flash@users.noreply.github.com>"
+    )
+
+
+@pytest.mark.parametrize("display", ["", "private-label", "GPT 9", "DeepSeek Flash\n"])
+def test_missing_or_unlisted_display_name_blocks_commit_with_guidance(git, display):
+    result = git(
+        *COMMIT, WING_MODEL_NAME="anything", FAKE_WING_DISPLAY=display, check=False
+    )
+    assert result.returncode != 0
+    assert "已阻止提交" in result.stderr
+    assert "wing info" in result.stderr
+    assert "MODEL_DISPLAY_NAMES" in result.stderr
+    assert "DeepSeek Flash" in result.stderr
+    assert git("rev-parse", "--verify", "HEAD", check=False).returncode != 0
+
+
+@pytest.mark.parametrize("mode", ["fail", "bad-json"])
+def test_wing_info_failure_blocks_commit(git, mode):
+    result = git(*COMMIT, WING_MODEL_NAME="anything", FAKE_WING_MODE=mode, check=False)
+    assert result.returncode != 0
+    assert "已阻止提交" in result.stderr
+    assert git("rev-parse", "--verify", "HEAD", check=False).returncode != 0
+
+
+def test_hook_queries_wing_info_for_current_session(git, tmp_path):
+    git(*COMMIT, WING_MODEL_NAME="anything", FAKE_WING_DISPLAY="DeepSeek Flash")
+    calls = [
+        json.loads(line)
+        for line in (tmp_path / "wing-calls.jsonl").read_text().splitlines()
+    ]
+    assert calls == [{"argv": ["info", "--json", "--", SESSION], "session": SESSION}]
