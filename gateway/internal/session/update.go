@@ -79,7 +79,7 @@ func (s *Service) validateUpdate(cfg *settings.Config, update *UpdateOptions) er
 		}
 	}
 	if update.Tools != nil {
-		if err := (&binding{}).bindTools(s.options.Tools, update.Tools, nil); err != nil {
+		if err := (&binding{}).bindTools(s.options.Tools, update.Tools, false); err != nil {
 			return err
 		}
 	}

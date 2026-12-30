@@ -1,4 +1,4 @@
-"""Restore a real session after its tool host disappears and check the client output."""
+"""Restore a real session after its tool host disappears and check client output."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from wing_probe import Probe, ToolHost, Turn
+from wing_probe import Driver, Probe, ToolCall, ToolHost, Turn
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -20,21 +20,66 @@ pytestmark = [
 
 
 async def _resume_target(probe: Probe) -> str:
+    (probe.workspace / "note.txt").write_text("kept tool output", encoding="utf-8")
     host = ToolHost("archive", probe.env.gateway_url)
     host.add_tool("lookup", lambda: "record")
     try:
         await host.start()
-        session = await probe.session(tools=["archive.lookup"])
+        session = await probe.session(tools=["Read", "archive.lookup"])
     finally:
         await host.close()
+    sid = session.session_id
     await probe.restart_gateway()
-    probe.register(probe.env.model, Turn.of(text="continued"))
-    return session.session_id
+    return sid
+
+
+def _register_read_and_denied_lookup(probe: Probe) -> None:
+    probe.register(
+        probe.env.model,
+        Turn.of(tool_calls=[ToolCall("Read", {"path": "note.txt"}, id="read-note")]),
+        Turn.of(tool_calls=[ToolCall("archive.lookup", {}, id="gone-tool")]),
+        Turn.of(text="continued"),
+    )
+
+
+def _assert_valid_subset_and_denied_lookup(probe: Probe, sid: str) -> None:
+    assert probe.context(probe.env.model, 0).tool_names == ["Read"]
+    tool_contents = [
+        str(message["content"])
+        for message in probe.history(sid).messages()
+        if message["role"] == "tool"
+    ]
+    assert any("kept tool output" in content for content in tool_contents), (
+        tool_contents
+    )
+    denied = [
+        content
+        for content in tool_contents
+        if "unknown tool: archive.lookup" in content
+    ]
+    assert len(denied) == 1, tool_contents
+    probe.history(sid).assert_tool_pairing()
+
+
+async def test_reconnect_does_not_replay_restore_notice(probe: Probe) -> None:
+    sid = await _resume_target(probe)
+    for _ in range(2):
+        other = await Driver.connect(probe.env)
+        try:
+            attached = await other.attach(sid)
+            sync = await attached.watch.expect("sync_session")
+            assert sync.data["agent"]["tools"] == ["Read"]
+            await attached.watch.expect_none("notice", within=0.3)
+        finally:
+            await other.close()
 
 
 @pytest.mark.parametrize("output", ["text", "json", "stream-json"])
-async def test_stdio_reports_reduced_tools_on_stderr(probe: Probe, output: str) -> None:
+async def test_stdio_resumes_valid_tools_without_restore_warning(
+    probe: Probe, output: str
+) -> None:
     sid = await _resume_target(probe)
+    _register_read_and_denied_lookup(probe)
     process = await asyncio.create_subprocess_exec(
         os.environ["WING_BIN"],
         "-p",
@@ -56,24 +101,27 @@ async def test_stdio_reports_reduced_tools_on_stderr(probe: Probe, output: str) 
             process.kill()
             await process.wait()
     assert process.returncode == 0, stderr
-    assert stderr.count(b"archive.lookup") == 1 and b"Tools enabled: 0" in stderr, (
-        stderr
-    )
-    assert b"archive.lookup" not in stdout
+    combined = stdout + stderr
+    for forbidden in (b"wing warning", b"Wing warning"):
+        assert forbidden not in combined, combined
+    assert b"archive.lookup" not in stderr
     if output == "text":
         assert stdout.strip() == b"continued"
     else:
         frames = [json.loads(line) for line in stdout.splitlines()]
         assert frames[-1]["type"] == "result" and frames[-1]["result"] == "continued"
-    assert not probe.context(probe.env.model, 0).tool_names
+        if output == "json":
+            assert b"archive.lookup" not in stdout
+    _assert_valid_subset_and_denied_lookup(probe, sid)
 
 
 @pytest.mark.parametrize("method", ["session/load", "session/resume"])
 @pytest.mark.parametrize("version", [1, 2])
-async def test_acp_reports_reduced_tools_on_attach(
+async def test_acp_resumes_valid_tools_without_restore_warning(
     probe: Probe, method: str, version: int
 ) -> None:
     sid = await _resume_target(probe)
+    _register_read_and_denied_lookup(probe)
     process = await asyncio.create_subprocess_exec(
         os.environ["WING_BIN"],
         "acp",
@@ -148,12 +196,8 @@ async def test_acp_reports_reduced_tools_on_attach(
                     result = update
                     break
         assert result["stopReason"] == "end_turn"
-        assert (
-            messages[0].startswith("[Wing warning]") and "archive.lookup" in messages[0]
-        ), messages
-        assert (
-            "Tools enabled: 0" in messages[0] and "".join(messages[1:]) == "continued"
-        )
+        assert "".join(messages) == "continued", messages
+        assert "[Wing warning]" not in "".join(messages)
         writer.close()
         assert await asyncio.wait_for(process.wait(), timeout=10) == 0
         assert "archive.lookup" not in json.dumps(
@@ -163,3 +207,4 @@ async def test_acp_reports_reduced_tools_on_attach(
         if process.returncode is None:
             process.kill()
             await process.wait()
+    _assert_valid_subset_and_denied_lookup(probe, sid)

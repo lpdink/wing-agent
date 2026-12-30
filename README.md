@@ -123,8 +123,8 @@ By default the built-in `Bash` asks before **every nonempty command**. Approve
 once or reject. Choosing `yolo` runs it and skips future checks in that session.
 Use YOLO only with trusted inputs and tools. **New `wing run` and `wing -p`
 sessions enable YOLO automatically.** `wing run -r` keeps the existing setting.
-The old `safe_command_patterns` and `hooks` settings have no effect. See the
-[migration notes](docs/upgrade.md#permissions-and-extensions) before relying on automation.
+See the [migration notes](docs/upgrade.md#permissions-and-extensions) before
+relying on automation.
 
 ### Memory
 

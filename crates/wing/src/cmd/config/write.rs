@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn render_write_text_ok_includes_changed_restart_reload_and_backup() {
         let response = SettingsSetResponse {
-            warnings: vec!["已停用的配置仍保存在文件中".into()],
+            warnings: vec!["原配置文件无法解析，其中的密钥无法保留，请重新填写".into()],
             ok: true,
             fingerprint: "fp-2".to_string(),
             problems: Vec::new(),
@@ -1310,7 +1310,10 @@ mod tests {
         };
         let text = render_write_text(&response, Some("新增项：providers[1]"));
         assert!(text.contains("✓ 已保存（2 处变更）"), "{text}");
-        assert!(text.contains("⚠ 已停用的配置仍保存在文件中"), "{text}");
+        assert!(
+            text.contains("⚠ 原配置文件无法解析，其中的密钥无法保留，请重新填写"),
+            "{text}"
+        );
         assert!(text.contains("  · gateway.port"), "{text}");
         assert!(text.contains("新增项：providers[1]"), "{text}");
         assert!(text.contains("⚠ 需重启网关才生效：gateway.port"), "{text}");
@@ -1326,7 +1329,7 @@ mod tests {
     #[test]
     fn render_write_text_refused_lists_problems_and_never_writes() {
         let response = SettingsSetResponse {
-            warnings: vec!["旧设置已失效".into()],
+            warnings: vec!["原配置文件无法解析，其中的密钥无法保留，请重新填写".into()],
             ok: false,
             fingerprint: "fp-1".to_string(),
             problems: vec![problem(
@@ -1343,7 +1346,10 @@ mod tests {
         };
         let text = render_write_text(&response, None);
         assert!(text.contains("✗ 保存被拒绝"), "{text}");
-        assert!(text.contains("⚠ 旧设置已失效"), "{text}");
+        assert!(
+            text.contains("⚠ 原配置文件无法解析，其中的密钥无法保留，请重新填写"),
+            "{text}"
+        );
         assert!(
             text.contains("providers[0].models: 至少声明一个模型"),
             "{text}"

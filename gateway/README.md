@@ -89,7 +89,7 @@ go -C gateway test -count=1 ./internal/storage ./internal/session -run '^TestMet
 
 ### 设置和授权
 
-配置声明见 [declarations.json](internal/settings/declarations.json)。保留未知键、密钥遮蔽和模型 ID 引用。修改后在 TUI 执行 `/reload`，按结果区分热生效、下次会话和需重启的设置。`hooks` 与 `safe_command_patterns` 作为旧 YAML 额外键保留，非空时在启动日志、重载和保存回执中提示失效。不要把警告里的键名当成可编辑项。网关不导入 Hook，不执行输入改写、脱敏、工具参数或结果过滤。依赖这些行为的流程须先在外部脚本或 [SDK](../libs/wing-sdk/README.md) 客户端实现相应检查。
+配置声明见 [declarations.json](internal/settings/declarations.json)。保留未知键、密钥遮蔽和模型 ID 引用。修改后在 TUI 执行 `/reload`，按结果区分热生效、下次会话和需重启的设置。旧配置或外部扩展的迁移见[升级说明](../docs/upgrade.md#permissions-and-extensions)。
 
 Rust API 客户端默认的 `settings_get` 校验整份文档。若 `extra_body` 等字段包含无法无损回写的数字，或对象含 `$serde_json::private::Number`、`$serde_json::private::RawValue` 保留键，`wing config get`、`wing config list`、写命令、TUI `/settings` 和首次设置向导都可能拒绝加载，连无关字段也受影响。`--force` 只跳过指纹检查。编辑器通过 `settings_get_for_repair` 读取网关明确标为无效的布尔字段，无法精确表示的数字按原文显示。提交前必须修正或移除该字段，其他精度问题仍会阻止加载。
 

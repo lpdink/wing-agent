@@ -131,7 +131,7 @@ func (s *Store) Save(document map[string]any, base *string) (SaveResult, error) 
 	}
 	result := SaveResult{
 		Fingerprint: disk.fingerprint, Problems: []Problem{}, Changed: []string{},
-		RestartRequired: []string{}, Warnings: inactiveWarnings(disk.extra, document),
+		RestartRequired: []string{}, Warnings: []string{},
 	}
 	if disk.parseError != nil {
 		result.Warnings = append(result.Warnings, unparseableConfigWarning)

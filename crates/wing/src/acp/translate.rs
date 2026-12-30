@@ -1424,7 +1424,7 @@ mod tests {
     #[test]
     fn session_warning_is_labelled_and_nonterminal() {
         let warning = event(json!({
-            "type": "notice", "level": "warning", "message": "Saved tool names conflict.",
+            "type": "notice", "level": "warning", "message": "后台上下文压缩失败，当前上下文已保留。",
             "created_at": "c", "session_id": "s1", "request_id": "r",
         }));
         assert_eq!(turn_end(&warning), None);
@@ -1434,7 +1434,9 @@ mod tests {
         };
         assert_eq!(
             chunk.content,
-            ContentBlock::from("[Wing warning] Saved tool names conflict.\n\n".to_string())
+            ContentBlock::from(
+                "[Wing warning] 后台上下文压缩失败，当前上下文已保留。\n\n".to_string()
+            )
         );
     }
 

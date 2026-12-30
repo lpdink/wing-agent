@@ -130,7 +130,7 @@ fn test_notice_without_retry_fields_renders_message_only() {
             .filter(|c| matches!(c.cell(), ChatCell::WarningMessage(_)))
             .count(),
         1,
-        "a fresh snapshot replaces the previous subscription warning"
+        "a fresh snapshot replaces the previous warning cell"
     );
     match app.chat.cells.last().map(|c| c.cell()) {
         Some(ChatCell::WarningMessage(text)) => assert_eq!(text, "degraded"),

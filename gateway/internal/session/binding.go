@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -43,7 +42,6 @@ type Execution struct {
 	System            conversation.SystemPrompt
 	SystemCache       []conversation.SystemCachePart
 	Tools             tools.Snapshot
-	toolWarning       string
 	Declarations      []conversation.ToolDeclaration
 	Workspace         string
 	WorkDir           string
@@ -67,7 +65,6 @@ type binding struct {
 	limits               *conversation.CompactLimits
 	resources            conversation.Resources
 	tools                tools.Snapshot
-	toolWarning          string
 	executable           []conversation.ToolDeclaration
 	declarations         conversation.Declarations
 	workspace            string
@@ -112,11 +109,7 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	if err := b.applyOverride(cfg, meta, override); err != nil {
 		return binding{}, err
 	}
-	var restoreLogger *slog.Logger
-	if restore && override.Tools == nil {
-		restoreLogger = s.options.Logger
-	}
-	if err := b.bindTools(s.options.Tools, meta.Tools, restoreLogger); err != nil {
+	if err := b.bindTools(s.options.Tools, meta.Tools, restore && override.Tools == nil); err != nil {
 		return binding{}, err
 	}
 	b.declarations = conversation.SyncDeclarations(b.executable)
@@ -237,29 +230,20 @@ func projectToolDeclarations(snapshot tools.Snapshot, namespaces map[string]stri
 	return declarations, nil
 }
 
-func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLogger *slog.Logger) error {
+func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bool) error {
 	requested := b.template.Tools
 	if refs != nil {
 		requested = *refs
 	}
 	bindings, missing := registry.ResolveRefs(requested)
-	if restoreLogger == nil && refs != nil && len(missing) != 0 {
+	if !restore && refs != nil && len(missing) != 0 {
 		return invalidf("cannot resolve tool reference: '%s'", missing[0])
 	}
+	// A recorded list caps permissions: unresolved refs are skipped and a name conflict disables every tool.
 	snapshot, err := tools.Bind(bindings)
-	var warning string
-	// A recorded list caps permissions, even when none of its tools remain available.
-	if restoreLogger != nil && refs != nil {
-		if len(missing) != 0 {
-			restoreLogger.Warn("Skipping unresolved recorded tools", "template", b.template.Name, "refs", missing)
-			warning = fmt.Sprintf("Unavailable saved tools: %d (first: %.100q). Tools enabled: %d. Set a new tool list if needed.", len(missing), missing[0], len(bindings))
-		}
-		if err != nil {
-			restoreLogger.Warn("Disabling conflicting recorded tools", "template", b.template.Name, "refs", requested, "error", err)
-			warning = "Saved tool names conflict. No tools enabled. Set a new tool list to restore access."
-			bindings = nil
-			snapshot, err = tools.Bind(nil)
-		}
+	if restore && refs != nil && err != nil {
+		bindings = nil
+		snapshot, err = tools.Bind(nil)
 	}
 	if err != nil {
 		return invalidf("%s", err)
@@ -273,7 +257,7 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restoreLog
 	if err != nil {
 		return err
 	}
-	b.tools, b.executable, b.toolWarning = snapshot, declarations, warning
+	b.tools, b.executable = snapshot, declarations
 	return nil
 }
 
@@ -314,7 +298,7 @@ func (b binding) execution(m *managedSession) Execution {
 	}
 	return Execution{
 		Model: model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
-		Tools: b.tools, Declarations: b.declarations.Tools(), toolWarning: b.toolWarning,
+		Tools: b.tools, Declarations: b.declarations.Tools(),
 		Workspace: b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
 		Effort: copyPtr(m.metadata.ReasoningEffort), Yolo: b.yolo, MaxTurns: copyPtr(maxTurns), Steer: b.steer,
 		Media: MediaAccess{store: m.store, id: m.id}, Limits: copyPtr(b.limits),
@@ -427,7 +411,7 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 		return ErrBusy
 	}
 	m := st.managed
-	if err := next.bindTools(m.service.options.Tools, meta.Tools, nil); err != nil {
+	if err := next.bindTools(m.service.options.Tools, meta.Tools, false); err != nil {
 		return err
 	}
 	// A retry can arrive after the original reminder has just been confirmed.

@@ -1,4 +1,4 @@
-"""Bash decisions and retired settings observed from a running gateway."""
+"""Bash decisions and unknown settings observed from a running gateway."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ RETIRED = {
 }
 
 
-def _assert_warnings(text: str) -> None:
-    assert "safe_command_patterns 已失效" in text and "YOLO" in text
-    assert "hooks 已失效" in text and "SDK" in text
+def _assert_clean(text: str) -> None:
+    assert "已失效" not in text
+    assert "safe_command_patterns" not in text and "hooks" not in text
     assert "private-" not in text
 
 
@@ -38,7 +38,7 @@ async def test_retired_settings_survive_restart_reload_and_save(probe: Probe) ->
     )
     probe.env.config_text = yaml.safe_dump(document, sort_keys=False)
     await probe.restart_gateway()
-    _assert_warnings(probe.env.log_path.read_text(encoding="utf-8"))
+    _assert_clean(probe.env.log_path.read_text(encoding="utf-8"))
     http = probe.driver_required.http
     schema = await http.request("GET", "/api/settings/schema")
     current = await http.request("GET", "/api/settings/get")
@@ -52,9 +52,8 @@ async def test_retired_settings_survive_restart_reload_and_save(probe: Probe) ->
     reload = await http.request("POST", "/api/system/reload")
     assert reload["ok"] is True
     steps = {item["name"]: item["detail"] for item in reload["results"]}
-    assert "hooks" not in steps
-    _assert_warnings(steps["config.yaml"])
-    assert "private-" not in json.dumps(reload)
+    assert steps["config.yaml"] is None
+    _assert_clean(json.dumps(reload, ensure_ascii=False))
 
     values = current["values"]
     values.update({"safe_command_patterns": [], "hooks": ["private-new"], "yolo": True})
@@ -65,8 +64,8 @@ async def test_retired_settings_survive_restart_reload_and_save(probe: Probe) ->
     )
     assert saved["ok"] and saved["reload"]["ok"]
     assert saved["changed"] == ["yolo"] and saved["restart_required"] == []
-    _assert_warnings("\n".join(saved["warnings"]))
-    assert "private-" not in json.dumps(saved)
+    assert saved["warnings"] == []
+    _assert_clean(json.dumps(saved, ensure_ascii=False))
     written = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert written == document | {"yolo": True}
     assert list(written["providers"][0]["extra_body"]["generation"]) == ["z", "a"]
@@ -98,7 +97,8 @@ async def test_each_bash_call_requires_its_own_decision(probe: Probe) -> None:
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     reload = await probe.driver_required.http.request("POST", "/api/system/reload")
     assert reload["ok"] is True
-    _assert_warnings(reload["results"][0]["detail"])
+    assert reload["results"][0]["detail"] is None
+    _assert_clean(json.dumps(reload, ensure_ascii=False))
     command = "printf A >> result;\nprintf B >> result"
     calls = ["once", "denied", "unanswered", "cancelled"]
     probe.register(

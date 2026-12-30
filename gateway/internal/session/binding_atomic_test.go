@@ -1,15 +1,16 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
-
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -30,18 +31,19 @@ func TestRestoreRecordedTools(t *testing.T) {
 	if config == nil {
 		t.Fatalf("invalid test configuration: %+v", issues)
 	}
-	service, store, root := fileService(t, ctx, Options{Tools: registry, Config: func() *settings.Config { return config }})
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	service, store, root := fileService(t, ctx, Options{Tools: registry, Logger: logger, Config: func() *settings.Config { return config }})
 	for _, test := range []struct {
 		id       string
 		metadata string
 		refs     []string
-		warning  string
 	}{
-		{"collision", `{"tools":["Write","Write"]}`, []string{}, "conflict"},
-		{"partial", `{"tools":["Write","missing"]}`, []string{"Write"}, "missing"},
-		{"missing", `{"tools":["missing"]}`, []string{}, "missing"},
-		{"empty", `{"tools":[]}`, []string{}, ""},
-		{"absent", `{}`, []string{"Read"}, ""},
+		{"collision", `{"tools":["Write","Write"]}`, []string{}},
+		{"partial", `{"tools":["Write","missing"]}`, []string{"Write"}},
+		{"missing", `{"tools":["missing"]}`, []string{}},
+		{"empty", `{"tools":[]}`, []string{}},
+		{"absent", `{}`, []string{"Read"}},
 	} {
 		t.Run(test.id, func(t *testing.T) {
 			seedHistory(t, root, test.id, test.metadata, `{"uuid":"seed","role":"user","content":"saved context"}`)
@@ -61,9 +63,6 @@ func TestRestoreRecordedTools(t *testing.T) {
 				}
 				if got := snapshot.Execution.Tools.Refs(); !slices.Equal(got, test.refs) {
 					t.Fatalf("bound tools: %v, want %v", got, test.refs)
-				}
-				if warning := snapshot.Execution.toolWarning; (warning == "") != (test.warning == "") || !strings.Contains(warning, test.warning) {
-					t.Fatalf("restore warning %q, want %q", warning, test.warning)
 				}
 				if len(snapshot.Execution.Declarations) != len(test.refs) || (len(test.refs) != 0 && snapshot.Execution.Declarations[0].Name != test.refs[0]) {
 					t.Fatalf("declarations: %+v", snapshot.Execution.Declarations)
@@ -88,9 +87,9 @@ func TestRestoreRecordedTools(t *testing.T) {
 	for _, test := range []struct {
 		kinds []string
 		want  int
-	}{{nil, 1}, {[]string{"notice"}, 1}, {[]string{"turn_result"}, 0}, {[]string{}, 0}} {
+	}{{nil, 0}, {[]string{"notice"}, 0}, {[]string{"turn_result"}, 0}, {[]string{}, 0}} {
 		var notices int
-		err := service.Subscribe(ctx, ctx, "collision", "observer", false, test.kinds, func(events ...Event) bool {
+		err := service.Subscribe(ctx, ctx, "collision", "observer", true, test.kinds, func(events ...Event) bool {
 			for _, event := range events {
 				if event.Type == "notice" {
 					notices++
@@ -99,13 +98,19 @@ func TestRestoreRecordedTools(t *testing.T) {
 			return true
 		})
 		if err != nil || notices != test.want {
-			t.Fatalf("kinds %v: notices=%d, error=%v", test.kinds, notices, err)
+			t.Fatalf("kinds %v: notices=%d error=%v", test.kinds, notices, err)
+		}
+	}
+	for _, line := range strings.Split(logs.String(), "\n") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "tool") || strings.Contains(lower, "refs") {
+			t.Fatalf("restore logged tool warning: %s", line)
 		}
 	}
 	allowed := []string{"Write"}
 	rebound, err := service.Resume(ctx, "collision", Override{Tools: &allowed})
-	if err != nil || !slices.Equal(rebound.Execution.Tools.Refs(), allowed) || rebound.Execution.toolWarning != "" {
-		t.Fatalf("rebind: tools=%v warning=%q err=%v", rebound.Execution.Tools.Refs(), rebound.Execution.toolWarning, err)
+	if err != nil || !slices.Equal(rebound.Execution.Tools.Refs(), allowed) {
+		t.Fatalf("rebind: tools=%v err=%v", rebound.Execution.Tools.Refs(), err)
 	}
 }
 
