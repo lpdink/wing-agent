@@ -450,6 +450,12 @@ func (a *apiTest) exerciseSessions() {
 	post("list/subscribe", "SessionListSubscriptionRequest", watch, "SessionListSnapshot")
 	post("list/unsubscribe", "SessionListSubscriptionRequest", watch, "OkResponse")
 	post("subscribe", "SubscribeRequest", object{"session_id": id, "replay": false, "kinds": []string{"done", "error"}}, "OkResponse")
+	nullHost := a.exchange("POST", "/api/tools/register", "RegisterToolsRequest", object{
+		"host_id": nil, "tools": []object{},
+	}, "ErrorResponse", http.StatusUnprocessableEntity)
+	if nullHost["error"] != "validation_error" || nullHost["detail"] != "host_id cannot be null. Omit host_id to use client_id." {
+		t.Fatalf("null host_id: %v", nullHost)
+	}
 	registration := a.call("POST", "/api/tools/register", "RegisterToolsRequest", object{
 		"host_id": "desk",
 		"tools": []object{

@@ -24,7 +24,7 @@ make install PREFIX="$HOME/.local"
 
 宿主用唯一的 `client_id` 连接 `/ws?client_id=...`。收到 `connected` 后，调用 `POST /api/tools/register`，在 `X-Client-Id` 中填写该连接的 `client_id`。开启鉴权时沿用网关现有角色。`tool_runtime` 可以注册工具、接收调用并回包，没有会话读取、订阅或用户消息发送权限。
 
-请求体中的 `host_id` 是逻辑宿主名。省略时使用 `client_id`。两种情况下宿主名都必须是非空字符串，不能为 `default`，不能含 `.` 或首尾空白。一个连接固定使用一个宿主名。独立来源应各用不同的 `host_id`，重连同一来源时复用原名。以下请求成功后返回 `{"ok":true,"registered":["worker.queue_status"]}`。
+请求体中的 `host_id` 是逻辑宿主名。省略该字段时使用 `client_id`，显式传入 `null` 会返回 HTTP 422。两种情况下宿主名都必须是非空字符串，不能为 `default`，不能含 `.` 或首尾空白。一个连接固定使用一个宿主名。独立来源应各用不同的 `host_id`，重连同一来源时复用原名。以下请求成功后返回 `{"ok":true,"registered":["worker.queue_status"]}`。
 
 ```json
 {
