@@ -1,6 +1,7 @@
 """Discarding an unreadable assistant must not expose its tool output."""
 
 import json
+import shutil
 
 import pytest
 
@@ -28,10 +29,7 @@ async def test_damaged_tool_pair(probe: Probe, fork: bool) -> None:
 
     source = "damaged-pair"
     directory = probe.env.session_dir(source)
-    directory.mkdir()
-    (directory / "metadata.json").write_bytes(
-        (seed.session_dir / "metadata.json").read_bytes()
-    )
+    shutil.copytree(seed.session_dir, directory)
     rows = seed.history.records
     call = next(row for row in rows if row["role"] == "assistant")
     assert call["content_blocks"][0]["id"] == "lookup"

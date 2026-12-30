@@ -280,7 +280,9 @@ func (chain *Chain) PlanPendingCompact(pending PendingCompact, next *Message, ne
 	window := chain.Window()
 	root := Message{UUID: pending.NodeID(), Role: RoleUser, Sender: SenderCompaction, Timestamp: timestamp, Content: &pending.CompactContent, UnzipLastUUID: pending.EndUUID}
 	plan := HistoryPlan{baseTip: chain.tip, nodes: []Node{{Message: &root}}, tip: root.UUID, replace: true}
-	tail := window[end+1:]
+	// The committed prefix publishes the complete current selection. A copied
+	// reminder would keep instructing the model to use a previous list.
+	tail := slices.DeleteFunc(window[end+1:], IsToolReminder)
 	ids := make(map[string]string, len(tail))
 	for _, message := range tail {
 		ids[message.UUID] = newID()

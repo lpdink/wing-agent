@@ -122,7 +122,11 @@ func executeTool(ctx context.Context, active *session.Turn, binding Binding, cal
 	if call.ArgumentsError != nil {
 		argumentsError = *call.ArgumentsError
 	}
-	result, err := binding.Tools.Execute(ctx, inv, tools.Call{Name: call.Name, Arguments: call.Arguments, ArgumentsError: argumentsError})
+	snapshot, err := active.ResolveTool(ctx, call.Name, binding.Tools)
+	if err != nil {
+		return tools.Result{}, err
+	}
+	result, err := snapshot.Execute(ctx, inv, tools.Call{Name: call.Name, Arguments: call.Arguments, ArgumentsError: argumentsError})
 	if diffWarning != "" {
 		id := call.ID
 		if !noticeCallID.MatchString(id) {

@@ -25,7 +25,7 @@ func bindingRestoreConfig(t *testing.T, yolo, withTemporary bool) *settings.Conf
 	if withTemporary {
 		agents = append(agents, map[string]any{
 			"name": "temporary", "model": "temp-model", "system_prompt": "temp prompt",
-			"tools": []any{"Read", "Write"}, "yolo": true, "max_turns": 5,
+			"tools": []any{"Write"}, "yolo": true, "max_turns": 5,
 		})
 	}
 	config, issues := settings.Validate(map[string]any{
@@ -219,7 +219,7 @@ func TestRestoreMissingTemplateUsesCreationModelAndArchiveDisplay(t *testing.T) 
 		t.Fatal(err)
 	}
 	if snap.Execution.Model.ID != "temp-model" || snap.Execution.Model.Name != "temp-model" ||
-		snap.Execution.Model.ProviderName != "probe" || len(snap.Execution.Tools.Refs()) != 0 ||
+		snap.Execution.Model.ProviderName != "probe" || !slices.Equal(snap.Execution.Tools.Refs(), []string{"Write"}) ||
 		snap.Execution.Yolo || snap.Execution.MaxTurns != nil ||
 		strings.Contains(snap.Execution.System.Compose().Text(), "default prompt") {
 		t.Fatalf("missing template binding lost creation model or widened permissions: model=%+v tools=%v yolo=%t",

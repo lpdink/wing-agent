@@ -17,9 +17,10 @@ const forkStagePrefix = ".wing-fork-"
 
 // ForkContent contains the complete initial state of a branch. Media is best effort.
 type ForkContent struct {
-	Metadata Metadata
-	Records  []json.RawMessage
-	Media    map[string][]byte
+	ToolSnapshot json.RawMessage
+	Metadata     Metadata
+	Records      []json.RawMessage
+	Media        map[string][]byte
 }
 
 // ForkStage owns an unpublished branch. The caller serializes its calls and
@@ -85,6 +86,11 @@ func (s *FileStore) writeFork(ctx context.Context, dir string, content ForkConte
 	}
 	if err := atomicWrite(pathIn(dir, metadataFile), meta); err != nil {
 		return fmt.Errorf("stage fork metadata: %w", err)
+	}
+	if content.ToolSnapshot != nil {
+		if err := atomicWrite(pathIn(dir, content.Metadata.toolSlot()+".json"), content.ToolSnapshot); err != nil {
+			return err
+		}
 	}
 	media := pathIn(dir, mediaDir)
 	for id, data := range content.Media {
@@ -219,6 +225,9 @@ func (s *MemoryStore) StageFork(ctx context.Context, content ForkContent) (ForkS
 		return nil, err
 	}
 	session := &memorySession{metadata: meta, logOpened: true, records: records, media: media}
+	if content.ToolSnapshot != nil {
+		session.aux = map[string]json.RawMessage{content.Metadata.toolSlot() + ".json": bytes.Clone(content.ToolSnapshot)}
+	}
 	return &memoryForkStage{store: s, session: session}, nil
 }
 

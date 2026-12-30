@@ -21,6 +21,7 @@ type ToolDeclaration struct {
 // first executable set, including when resumed history is already populated.
 type Declarations struct {
 	tools       []ToolDeclaration
+	selected    map[toolIdentity]bool
 	initialized bool
 }
 
@@ -33,25 +34,35 @@ func (declared Declarations) Tools() []ToolDeclaration {
 func SyncDeclarations(executable []ToolDeclaration) Declarations {
 	tools := slices.Clone(executable)
 	slices.SortStableFunc(tools, func(a, b ToolDeclaration) int { return strings.Compare(a.Name, b.Name) })
-	return Declarations{tools, true}
+	return Declarations{tools, toolIdentities(tools), true}
+}
+
+func RestoreDeclarations(published, selected []ToolDeclaration) Declarations {
+	d := SyncDeclarations(published)
+	d.selected = toolIdentities(selected)
+	return d
+}
+
+func HasToolContext(window []Message) bool {
+	return slices.ContainsFunc(window, func(m Message) bool { return m.Role == RoleUser || m.Role == RoleAssistant })
 }
 
 // PlanToolChange yields the next declaration value and an optional user
 // reminder to append before publishing a hot tool change.
-func (declared Declarations) PlanToolChange(window []Message, executable []ToolDeclaration) (Declarations, *Message, error) {
+func (declared Declarations) PlanToolChange(window []Message, executable []ToolDeclaration, removedRefs ...string) (Declarations, *Message, error) {
 	next := SyncDeclarations(executable)
-	if !declared.initialized || !slices.ContainsFunc(window, func(message Message) bool {
-		return message.Role == RoleUser || message.Role == RoleAssistant
-	}) {
+	if !declared.initialized || !HasToolContext(window) {
 		return next, nil, nil
 	}
-	previous := toolIdentities(declared.tools)
-	current := toolIdentities(executable)
+	previous := declared.selected
+	current := next.selected
 	removed, added := difference(previous, current), difference(current, previous)
+	// A ref-only record can be removed before a model name is known.
+	removed = append(removed, removedRefs...)
 	if len(removed) == 0 && len(added) == 0 {
 		return declared, nil, nil
 	}
-	lines := []string{SystemReminderPrefix + " Your available tools have changed.", ""}
+	lines := []string{ToolReminderHeader, ""}
 	if len(removed) > 0 {
 		lines = append(lines, "Removed: "+strings.Join(removed, ", "))
 	}
@@ -70,8 +81,15 @@ func (declared Declarations) PlanToolChange(window []Message, executable []ToolD
 		"The tools listed in the system prompt above may be outdated.",
 		"Use ONLY the tools listed in this reminder going forward.",
 		"If you attempt to call a removed tool, you will receive an error.")
+	declared.selected = current
 	text := strings.Join(lines, "\n")
 	return declared, &Message{Role: RoleUser, Content: &text, Sender: SenderSystem}, nil
+}
+
+const ToolReminderHeader = SystemReminderPrefix + " Your available tools have changed."
+
+func IsToolReminder(m Message) bool {
+	return m.Role == RoleUser && m.Sender == SenderSystem && strings.HasPrefix(m.Text(), ToolReminderHeader+"\n")
 }
 
 type toolIdentity struct{ namespace, name string }
@@ -102,4 +120,62 @@ func difference(left, right map[toolIdentity]bool) []string {
 		out = append(out, fmt.Sprintf("%s (namespace: %s)", tool.name, tool.namespace))
 	}
 	return out
+}
+
+// A branch drops history but keeps current permissions. Carry the last full
+// list forward if the cut discarded it and there is still context to correct.
+func (chain *Chain) cutToolReminder(target string) *Message {
+	if target == "current" {
+		return nil
+	}
+	var kept, cut bool
+	var latest *Message
+	for _, node := range chain.active {
+		m := node.Message
+		if m == nil {
+			continue
+		}
+		if m.UUID == target {
+			cut = true
+		}
+		if !cut && (m.Role == RoleUser || m.Role == RoleAssistant) {
+			kept = true
+		}
+		if kept && cut && IsToolReminder(*m) {
+			latest = &Message{UUID: m.UUID, Timestamp: m.Timestamp, Role: RoleUser, Sender: SenderSystem, Content: m.Content}
+		}
+	}
+	return latest
+}
+
+func (chain *Chain) PreserveToolReminder(plan *RewindPlan, target, id, timestamp string) error {
+	if m := chain.cutToolReminder(target); m != nil {
+		m.UUID, m.ParentUUID, m.Timestamp = id, plan.tip, timestamp
+		plan.nodes = append(plan.nodes, Node{Message: m})
+		plan.tip = id
+		return chain.validate(plan.HistoryPlan)
+	}
+	return nil
+}
+
+// Rewind can copy the first summary with a fresh UUID but preserves its
+// predecessor. A committed compact always replaces that predecessor.
+func (chain *Chain) ToolWindowRoot() string {
+	for _, node := range chain.active {
+		m := node.Message
+		if m == nil {
+			continue
+		}
+		if m.Sender == SenderCompaction {
+			if m.UnzipLastUUID != "" {
+				return m.UnzipLastUUID
+			}
+			return m.UUID
+		}
+		if m.Role == RoleSystem && m.Text() == rewindMarker {
+			return m.UUID
+		}
+		break
+	}
+	return ""
 }

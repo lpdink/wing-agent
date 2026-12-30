@@ -128,7 +128,7 @@ func TestUnconfirmedBindingFencesActiveTurnUntilResume(t *testing.T) {
 	cold, events := coverageSubscription(t, ctx, service, id, "reloaded")
 	if len(cold.Messages) != 2 || cold.Messages[1].UUID != recovered.Messages[1].UUID ||
 		!slices.Equal(cold.Metadata.Tags, []string{"approved"}) ||
-		len(cold.Execution.Declarations) != 1 || cold.Execution.Declarations[0].Name != "Write" ||
+		len(cold.Execution.Declarations) != 1 || cold.Execution.Declarations[0].Name != "Read" ||
 		cold.Metadata.Usage == nil || cold.Metadata.Usage.Turns != 1 {
 		t.Fatalf("cold binding: %+v", cold)
 	}

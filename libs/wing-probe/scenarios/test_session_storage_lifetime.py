@@ -78,6 +78,7 @@ async def test_conflicting_upload_preserves_session_files_and_binding(
     restored = await probe.resume(file_session.session_id)
     assert (await restored.chat("continue")).data["result"] == "restored"
     context = probe.context(MODEL, 2)
-    assert context.tool_names == ["Read", "Write"]
+    assert context.tool_names == ["Read"]
+    assert (await restored.info())["tool_refs"] == ["Read", "Write"]
     assert [m.content for m in context.messages[:2]] == ["save durable", "durable"]
     assert sum("Added: Write" in (m.content or "") for m in context.messages) == 1

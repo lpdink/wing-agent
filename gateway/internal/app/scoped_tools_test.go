@@ -243,26 +243,30 @@ func TestOrdinaryRemoteHostSharedAcrossSessions(t *testing.T) {
 	if !reflect.DeepEqual(infoC["tool_refs"], []any{"remote-host.Echo"}) || len(infoC["tools"].([]any)) != 0 {
 		t.Fatalf("offline stable selection: tool_refs=%v tools=%v", infoC["tool_refs"], infoC["tools"])
 	}
-	// Next round declarations reflect the available set, and neither B nor C
-	// received a full-schema reminder for the silent host change.
+	// The in-flight failure, next user turn, and explicit removal all preserve
+	// their respective provider prefixes. Only B receives a change reminder.
+	follow := coverageReceive(t, requests)
+	if !strings.Contains(follow.raw, "aborted") || !reflect.DeepEqual(follow.body["tools"], thirdRequest.body["tools"]) {
+		t.Fatalf("aborted call: %s", follow.raw)
+	}
 	observerC.send(t, coverageMessage(c, "req-e", "after disconnect"))
 	afterC := coverageReceive(t, requests)
-	if _, ok := remoteToolDeclaration(afterC, "Echo"); ok {
-		t.Fatalf("C declaration survived host disconnect: %v", remoteToolNames(afterC))
+	if !strings.Contains(afterC.raw, "after disconnect") || !reflect.DeepEqual(afterC.body["tools"], thirdRequest.body["tools"]) || !strings.Contains(afterC.raw, inputSchema) {
+		t.Fatalf("C lost frozen declarations: %s", afterC.raw)
 	}
 	waitSocketKind(t, observerC, "done")
 	observerB := h.socket(t, "observer-b2")
 	h.subscribe(t, observerB, b)
 	observerB.send(t, coverageMessage(b, "req-f", "after remove"))
 	afterB := coverageReceive(t, requests)
-	if _, ok := remoteToolDeclaration(afterB, "Echo"); ok {
-		t.Fatalf("B declaration survived removal: %v", remoteToolNames(afterB))
+	if !strings.Contains(afterB.raw, "after remove") || !reflect.DeepEqual(afterB.body["tools"], firstRequest.body["tools"]) || !strings.Contains(afterB.raw, "Removed: Echo (namespace: remote-host)") {
+		t.Fatalf("B lost frozen declarations or reminder: %s", afterB.raw)
 	}
 	waitSocketKind(t, observerB, "done")
-	for _, id := range []string{b, c} {
+	for id, want := range map[string]int{b: 1, c: 0} {
 		history := string(h.history(t, id))
-		if strings.Contains(history, "Available tools (full schema)") || strings.Contains(history, "remote-marker") {
-			t.Fatalf("host lifecycle reminder injected into %s: %s", id, history)
+		if strings.Count(history, "Available tools (full schema)") != want || strings.Contains(history, "remote-marker") {
+			t.Fatalf("unexpected tool reminders in %s: %s", id, history)
 		}
 	}
 }

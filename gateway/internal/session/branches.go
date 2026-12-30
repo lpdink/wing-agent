@@ -54,12 +54,18 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 			return nil, invalidf("%s", resolved)
 		}
 		if target != "current" {
+			if err := st.chain.PreserveToolReminder(&plan, target, messageID(), stamp(time.Now())); err != nil {
+				return nil, err
+			}
 			st.invalidateDream()
 			if err := st.record(plan.HistoryPlan); err != nil {
 				if errors.Is(err, ErrUncertainHistory) {
 					st.refreshHistory("")
 				}
 				return nil, err
+			}
+			if !conversation.HasToolContext(st.chain.Window()) {
+				st.syncDeclarations()
 			}
 			st.resetDreamProgress()
 			st.compactDecision(nil)
@@ -84,6 +90,8 @@ type forkStager interface {
 }
 
 type forkSource struct {
+	window   toolWindow
+	conflict bool
 	plan     conversation.ForkPlan
 	metadata storage.Metadata
 	backend  Backend
@@ -131,8 +139,14 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	// Fork reads durable history and publishes a new binding. Do not propagate
 	// a cached binding when its source snapshot needs repair.
 	if m.store.Durable() {
-		if _, err := m.store.LoadMetadata(m.id); err != nil {
+		meta, err := m.store.LoadMetadata(m.id)
+		if err != nil {
 			return forkSource{}, err
+		}
+		if meta != nil && meta.ToolSnapshot != "" {
+			if _, err := meta.ReadTools(m.log); err != nil {
+				return forkSource{}, err
+			}
 		}
 	}
 	plan, err := st.chain.PlanFork(func(yield func(json.RawMessage) bool) error {
@@ -159,9 +173,11 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	if err != nil {
 		return forkSource{}, err
 	}
-	st.refreshTools()
+	if err := st.refreshTools(); err != nil {
+		return forkSource{}, err
+	}
 	binding := m.binding.execution(m)
-	selected := slices.Clone(m.binding.selected)
+	selected := slices.Clone(m.binding.window.Selected)
 	if selected == nil {
 		selected = []string{}
 	}
@@ -185,7 +201,10 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 		}
 		objects[id] = data
 	}
-	return forkSource{plan: plan, metadata: meta, backend: m.store, media: objects}, nil
+	return forkSource{
+		window: m.binding.window, conflict: m.binding.restoreConflict,
+		plan: plan, metadata: meta, backend: m.store, media: objects,
+	}, nil
 }
 
 func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResult, error) {
@@ -202,9 +221,6 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	// Persist the child's stable tool selection, including temporarily offline refs.
-	// forkSnapshot already normalized the parent selection to a non-nil list.
-	source.metadata.Tools = ptr(slices.Clone(binding.selected))
 	source.metadata.Creation = &storage.SessionCreation{CreatedAt: value(source.metadata.LastInteraction),
 		Workspace: source.metadata.Workspace, TemplateName: source.metadata.TemplateName, ModelID: source.metadata.ModelID}
 	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}
@@ -233,6 +249,20 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	chain, err := source.plan.Child(nodes)
 	if err != nil {
 		return ForkResult{}, invalidf("%s", err)
+	}
+	binding.window = source.window
+	binding.window.Root = chain.ToolWindowRoot()
+	binding.declarations = source.window.declarations()
+	binding.restoreConflict = source.conflict
+	if !conversation.HasToolContext(chain.Window()) {
+		binding.resetDeclarations()
+	}
+	if !binding.restoreConflict {
+		content.ToolSnapshot, err = binding.stageTools(nil, &source.metadata)
+		if err != nil {
+			return ForkResult{}, err
+		}
+		content.Metadata = source.metadata
 	}
 	reservation, err := s.reserveKey(ctx, reservationKey(id))
 	if err != nil {
