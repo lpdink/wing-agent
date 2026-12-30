@@ -129,14 +129,20 @@ impl Process {
             .map_err(|_| CLOSED)
     }
 
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    pub async fn request<G>(
+        &self,
+        method: &str,
+        params: Value,
+        guard: impl FnOnce() -> Result<G>,
+    ) -> Result<Value> {
         let id = crate::protocol::generate_request_id();
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Outgoing::Request(id.clone(), request, tx))
-            .await
-            .map_err(|_| CLOSED)?;
+        let permit = self.tx.reserve().await.map_err(|_| CLOSED)?;
+        {
+            let _guard = guard()?;
+            permit.send(Outgoing::Request(id.clone(), request, tx));
+        }
         let mut pending = Pending {
             process: self,
             id: Some(id),

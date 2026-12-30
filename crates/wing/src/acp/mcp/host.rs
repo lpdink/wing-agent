@@ -8,11 +8,15 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use wing_api_client::GatewayClient as GatewayApiClient;
-use wing_api_client::models::{RemoteToolSpec, WsToolCallRequest, WsToolCallResult};
+use wing_api_client::models::{
+    RegisterToolsRequest, RemoteToolSpec, WsToolCallRequest, WsToolCallResult,
+};
 
 use super::transport::Endpoint;
 use super::{DISCONNECT_TIMEOUT, Peer, Result, SETUP_TIMEOUT, Server, result};
 
+const SUPERSEDED: &str = "A newer connection has taken over this MCP host.";
+const CATALOG_LIMIT: &str = "Combined MCP catalog exceeds the 16 MiB registration limit.";
 const SYNC_ERROR: &str =
     "Could not register MCP tools with Wing. Check the gateway before retrying.";
 const DISCONNECTED_ERROR: &str = "MCP connection disconnected.";
@@ -28,7 +32,7 @@ async fn backoff(delay: &mut Duration) {
 pub(crate) struct Host {
     inner: Mutex<HostState>,
     sync: tokio::sync::Mutex<()>,
-    open: tokio::sync::Mutex<()>,
+    open: Arc<tokio::sync::Mutex<()>>,
     host_id: String,
     http: GatewayApiClient,
     client_id: String,
@@ -43,6 +47,10 @@ struct HostState {
     calls: HashMap<String, PendingCall>,
     // Host-level barriers: ordinary tool calls carry no session attribution.
     ack_barriers: Vec<watch::Receiver<bool>>,
+    // WS calls carry an alias but no schema version, even after removal and rediscovery.
+    inputs: HashMap<String, [u8; 32]>,
+    tools_budget: usize,
+    superseded: bool,
     generation: u64,
     dirty: bool,
 }
@@ -52,8 +60,41 @@ struct Upstream {
     key: String,
     token: u64,
     connection: Connection,
-    specs: Arc<[RemoteToolSpec]>,
+    tools: Vec<Arc<ListedTool>>,
     server: Arc<Server>,
+}
+
+struct ListedTool {
+    spec: RemoteToolSpec,
+    original: String,
+    input: [u8; 32],
+    bytes: usize,
+}
+
+impl ListedTool {
+    fn new(spec: RemoteToolSpec, original: &str) -> Result<Arc<Self>> {
+        let bytes = 1 + serde_json::to_vec(&spec)
+            .map_err(|_| "Cannot encode MCP declaration")?
+            .len();
+        // Match the gateway's bytewise comparison, including property order.
+        let input = Sha256::digest(
+            serde_json::to_vec(&spec.input_schema).map_err(|_| "Cannot encode MCP input")?,
+        )
+        .into();
+        Ok(Arc::new(Self {
+            spec,
+            original: original.to_owned(),
+            input,
+            bytes,
+        }))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    Installed,
+    Oversized,
+    Stopped,
 }
 
 #[derive(Clone)]
@@ -89,23 +130,41 @@ pub(crate) struct AttachOutcome {
 
 struct Prepared {
     upstream: Upstream,
-    routes: HashMap<String, String>,
     changes: watch::Receiver<()>,
 }
 
 impl HostState {
     fn current(&self, key: &str, token: u64) -> bool {
-        self.upstreams.get(key).is_some_and(|u| u.token == token)
+        !self.superseded && self.upstreams.get(key).is_some_and(|u| u.token == token)
     }
 
-    fn install(&mut self, item: &mut Prepared) {
-        let upstream = &item.upstream;
-        for (alias, name) in item.routes.drain() {
+    fn filter_inputs(&self, upstream: &mut Upstream) {
+        upstream.tools.retain(|tool| {
+            if self.inputs.get(&tool.spec.name).is_some_and(|input| *input != tool.input) {
+                tracing::warn!(alias = %tool.spec.name, "acp: MCP input schema changed, withholding tool until restored or renamed");
+                return false;
+            }
+            true
+        });
+    }
+
+    fn fits<'a>(&self, candidates: impl Iterator<Item = &'a Upstream>) -> bool {
+        candidates
+            .flat_map(|u| &u.tools)
+            .map(|tool| tool.bytes)
+            .sum::<usize>()
+            <= self.tools_budget
+    }
+
+    fn install(&mut self, upstream: &Upstream) {
+        for tool in &upstream.tools {
+            let alias = &tool.spec.name;
+            self.inputs.entry(alias.clone()).or_insert(tool.input);
             self.routes.insert(
-                alias,
+                alias.clone(),
                 Route {
                     endpoint: upstream.connection.endpoint.clone(),
-                    name,
+                    name: tool.original.clone(),
                     upstream_key: upstream.key.clone(),
                     token: upstream.token,
                 },
@@ -120,6 +179,14 @@ impl HostState {
 
 impl Host {
     pub fn new(http: GatewayApiClient, client_id: String, host_id: String) -> Arc<Self> {
+        // Each cached tool size includes a comma. The first entry needs no separator.
+        let envelope = RegisterToolsRequest {
+            host_id: Some(host_id.clone()),
+            tools: Vec::new(),
+        };
+        let overhead = serde_json::to_vec(&envelope)
+            .expect("registration envelope")
+            .len();
         Arc::new(Self {
             inner: Mutex::new(HostState {
                 upstreams: HashMap::new(),
@@ -128,11 +195,14 @@ impl Host {
                 sessions: HashMap::new(),
                 calls: HashMap::new(),
                 ack_barriers: Vec::new(),
+                inputs: HashMap::new(),
+                tools_budget: (super::FRAME_LIMIT + 1).saturating_sub(overhead),
+                superseded: false,
                 generation: 0,
                 dirty: false,
             }),
             sync: tokio::sync::Mutex::new(()),
-            open: tokio::sync::Mutex::new(()),
+            open: Arc::default(),
             host_id,
             http,
             client_id,
@@ -167,7 +237,10 @@ impl Host {
         session_id: &str,
         servers: Vec<Server>,
     ) -> Result<AttachOutcome> {
-        let _open = self.open.lock().await;
+        let open = self.open.clone().lock_owned().await;
+        if !servers.is_empty() && self.inner.lock().unwrap().superseded {
+            return Err(SUPERSEDED);
+        }
         let previous_keys = self
             .inner
             .lock()
@@ -218,43 +291,69 @@ impl Host {
             previous_keys,
             created_keys,
         };
-        let conflict = {
+        let rejected = {
             let mut state = self.inner.lock().unwrap();
+            for item in &mut prepared {
+                state.filter_inputs(&mut item.upstream);
+            }
             let mut aliases = HashSet::new();
-            let conflict = prepared
+            if state.superseded && !outcome.keys.is_empty() {
+                Some(SUPERSEDED)
+            } else if prepared
                 .iter()
-                .flat_map(|item| item.routes.keys())
-                .any(|name| state.routes.contains_key(name) || !aliases.insert(name));
-            if !conflict {
-                for item in &mut prepared {
-                    state.install(item);
+                .flat_map(|item| &item.upstream.tools)
+                .any(|tool| {
+                    state.routes.contains_key(&tool.spec.name) || !aliases.insert(&tool.spec.name)
+                })
+            {
+                Some("MCP tool name conflict")
+            } else if !state.fits(
+                state
+                    .upstreams
+                    .values()
+                    .chain(prepared.iter().map(|item| &item.upstream)),
+            ) {
+                Some(CATALOG_LIMIT)
+            } else {
+                for item in &prepared {
+                    state.install(&item.upstream);
                 }
                 state
                     .sessions
                     .insert(session_id.to_owned(), outcome.keys.clone());
+                None
             }
-            conflict
         };
-        if conflict {
+        if let Some(error) = rejected {
             let endpoints = prepared
                 .into_iter()
                 .map(|item| item.upstream.connection.endpoint)
                 .collect();
-            return Err(close_endpoints(endpoints)
+            return Err(close_endpoints(endpoints).await.unwrap_or(error));
+        }
+        if prepared.is_empty() {
+            return Ok(outcome);
+        }
+        // Closing the session can drop the waiter. The host owns registration and cleanup from here.
+        let host = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        tokio::spawn(async move {
+            let _open = open;
+            if let Err(error) = timeout(SETUP_TIMEOUT, host.sync())
                 .await
-                .unwrap_or("MCP tool name conflict"));
-        }
-        if !outcome.keys.is_empty()
-            && let Err(error) = self.sync().await
-        {
-            let close_error = self.rollback(session_id, &outcome, false).await;
-            return Err(close_error.unwrap_or(error));
-        }
-        for item in prepared {
-            let host = Arc::clone(self);
-            tokio::spawn(async move { host.monitor(item).await });
-        }
-        Ok(outcome)
+                .unwrap_or(Err(SYNC_ERROR))
+            {
+                let close_error = host.rollback(&session_id, &outcome, false).await;
+                return Err(close_error.unwrap_or(error));
+            }
+            for item in prepared {
+                let host = Arc::clone(&host);
+                tokio::spawn(async move { host.monitor(item).await });
+            }
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| SYNC_ERROR)?
     }
 
     async fn prepare_upstream(
@@ -301,7 +400,7 @@ impl Host {
             name: server.name().to_owned(),
             endpoint,
         };
-        let (specs, routes) = timeout_at(deadline, async {
+        let tools = timeout_at(deadline, async {
             connection.initialize().await?;
             connection.list(&self.host_id, &key, &mut changes).await
         })
@@ -312,10 +411,9 @@ impl Host {
                 key,
                 token: self.tokens.fetch_add(1, Ordering::Relaxed),
                 connection,
-                specs: specs.into(),
+                tools,
                 server,
             },
-            routes,
             changes,
         })
     }
@@ -338,7 +436,7 @@ impl Host {
         let mut removed = false;
         {
             let mut state = self.inner.lock().unwrap();
-            if outcome.previous_keys.is_empty() {
+            if outcome.previous_keys.is_empty() || !state.sessions.contains_key(session_id) {
                 state.sessions.remove(session_id);
             } else {
                 state
@@ -379,8 +477,8 @@ impl Host {
         let mut refs = std::collections::BTreeSet::new();
         for key in keys {
             if let Some(upstream) = state.upstreams.get(key) {
-                for spec in upstream.specs.iter() {
-                    refs.insert(format!("{}.{}", self.host_id, spec.name));
+                for tool in &upstream.tools {
+                    refs.insert(format!("{}.{}", self.host_id, tool.spec.name));
                 }
             }
         }
@@ -390,25 +488,36 @@ impl Host {
     async fn sync(&self) -> Result<()> {
         let _guard = self.sync.lock().await;
         loop {
-            let (generation, specs) = {
+            let (generation, tools) = {
                 let state = self.inner.lock().unwrap();
+                if state.superseded {
+                    return Err(SUPERSEDED);
+                }
                 if !state.dirty {
                     return Ok(());
                 }
-                let mut specs = state
+                let tools = state
                     .upstreams
                     .values()
-                    .flat_map(|upstream| upstream.specs.iter().cloned())
+                    .flat_map(|u| u.tools.iter().cloned())
                     .collect::<Vec<_>>();
-                specs.sort_by(|left, right| left.name.cmp(&right.name));
-                (state.generation, specs)
+                (state.generation, tools)
             };
-            if self
+            let mut specs = tools
+                .iter()
+                .map(|tool| tool.spec.clone())
+                .collect::<Vec<_>>();
+            specs.sort_by(|left, right| left.name.cmp(&right.name));
+            if let Err(error) = self
                 .http
                 .register_tools(&self.client_id, Some(&self.host_id), specs)
                 .await
-                .is_err()
             {
+                if error.is_tool_host_superseded() {
+                    self.inner.lock().unwrap().superseded = true;
+                    tracing::info!(client_id = %self.client_id, "acp: MCP host superseded, stopping registration");
+                    return Err(SUPERSEDED);
+                }
                 tracing::warn!(client_id = %self.client_id, "acp: MCP catalog registration failed");
                 return Err(SYNC_ERROR);
             }
@@ -445,10 +554,7 @@ impl Host {
                 .await
                 .unwrap_or(Err("MCP refresh timed out"));
                 match listed {
-                    Ok((specs, routes)) => {
-                        item.upstream.specs = specs.into();
-                        item.routes = routes;
-                    }
+                    Ok(tools) => item.upstream.tools = tools,
                     Err(error) => {
                         tracing::warn!(error, "acp: MCP catalog refresh failed");
                         if item.changes.has_changed().is_ok() {
@@ -459,16 +565,25 @@ impl Host {
                     }
                 }
             }
-            if !self.replace(&mut item, token) {
+            let refresh = self.replace(&mut item.upstream, token);
+            if refresh == Refresh::Stopped {
                 return;
             }
-            while self.sync().await.is_err() {
+            while let Err(error) = self.sync().await {
+                if error == SUPERSEDED {
+                    return;
+                }
                 backoff(&mut delay).await;
                 if !matches!(item.changes.has_changed(), Ok(false)) {
                     break;
                 }
             }
-            delay = RETRY_MIN;
+            if refresh == Refresh::Oversized {
+                backoff(&mut delay).await;
+                item.changes.mark_changed();
+            } else {
+                delay = RETRY_MIN;
+            }
         }
     }
 
@@ -509,24 +624,47 @@ impl Host {
         }
     }
 
-    fn replace(&self, next: &mut Prepared, token: u64) -> bool {
+    fn replace(&self, next: &mut Upstream, token: u64) -> Refresh {
         let mut state = self.inner.lock().unwrap();
-        let key = &next.upstream.key;
-        if !state.current(key, token) {
-            return false;
+        if !state.current(&next.key, token) {
+            return Refresh::Stopped;
         }
-        if next.routes.keys().any(|name| {
+        state.filter_inputs(next);
+        if next.tools.iter().any(|tool| {
             state
                 .routes
-                .get(name)
-                .is_some_and(|route| &route.upstream_key != key)
+                .get(&tool.spec.name)
+                .is_some_and(|route| route.upstream_key != next.key)
         }) {
             tracing::warn!("acp: MCP tool name conflict");
-            return false;
+            return Refresh::Stopped;
         }
-        state.routes.retain(|_, route| &route.upstream_key != key);
+        let others = state.upstreams.values().filter(|u| u.key != next.key);
+        let oversized = !state.fits(others.chain(std::iter::once(&*next)));
+        if oversized {
+            tracing::warn!("{CATALOG_LIMIT} Keeping only unchanged MCP tools from this upstream.");
+            // Never keep an old route whose input changed, even on a rejected refresh.
+            let aliases: HashSet<_> = next.tools.iter().map(|t| &t.spec.name).collect();
+            let previous = &state.upstreams[&next.key];
+            next.tools = previous
+                .tools
+                .iter()
+                .filter(|tool| aliases.contains(&tool.spec.name))
+                .cloned()
+                .collect();
+            if next.tools.len() == previous.tools.len() && next.token == token {
+                return Refresh::Oversized;
+            }
+        }
+        state
+            .routes
+            .retain(|_, route| route.upstream_key != next.key);
         state.install(next);
-        true
+        if oversized {
+            Refresh::Oversized
+        } else {
+            Refresh::Installed
+        }
     }
 
     async fn upstream_lost(&self, key: &str, token: u64) {
@@ -536,7 +674,7 @@ impl Host {
                 return;
             }
             let upstream = state.upstreams.get_mut(key).unwrap();
-            upstream.specs = Arc::default();
+            upstream.tools.clear();
             state.routes.retain(|_, route| route.upstream_key != key);
             for call in state
                 .calls
@@ -625,16 +763,15 @@ impl Host {
             }
             let route = state.routes.get(&call.name).cloned();
             let Some(route) = route else {
-                let host = Arc::clone(self);
-                let id = call.call_id;
-                let dirty = state.dirty;
-                drop(state);
+                let message = if state.superseded {
+                    SUPERSEDED
+                } else if state.dirty {
+                    "MCP tool unavailable. Catalog registration is pending."
+                } else {
+                    "MCP tool unavailable."
+                };
+                let reply = WsToolCallResult::error(&call.call_id, message.to_owned());
                 tokio::spawn(async move {
-                    let mut message = "MCP tool unavailable.".to_owned();
-                    if dirty && host.sync().await.is_err() {
-                        message = format!("MCP tool unavailable: {SYNC_ERROR}");
-                    }
-                    let reply = WsToolCallResult::error(&id, message);
                     let _ = sender.send_tool_result(reply).await;
                 });
                 return;
@@ -674,40 +811,6 @@ impl Host {
                 host.inner.lock().unwrap().calls.remove(&id);
                 return;
             }
-            if host.inner.lock().unwrap().dirty {
-                let result = tokio::select! {
-                    biased;
-                    reason = &mut cancelled => Err((cancelled_reply(reason), false)),
-                    result = host.sync() => result.map_err(|_| (None, true)),
-                };
-                match result {
-                    Ok(()) => {}
-                    Err((reply, sync_failed)) => {
-                        let message = reply.map(str::to_owned).or_else(|| {
-                            sync_failed.then(|| format!("MCP tool unavailable: {SYNC_ERROR}"))
-                        });
-                        if let Some(message) = message {
-                            let _ = sender
-                                .send_tool_result(WsToolCallResult::error(&id, message))
-                                .await;
-                        }
-                        host.inner.lock().unwrap().calls.remove(&id);
-                        return;
-                    }
-                }
-            }
-            let live = {
-                let state = host.inner.lock().unwrap();
-                state.routes.get(&call.name).is_some_and(|current| {
-                    current.upstream_key == route.upstream_key && current.token == route.token
-                })
-            };
-            if !live {
-                let reply = WsToolCallResult::error(&id, "MCP tool unavailable.".to_owned());
-                let _ = sender.send_tool_result(reply).await;
-                host.inner.lock().unwrap().calls.remove(&id);
-                return;
-            }
             let execute = async {
                 if !arguments.is_object() {
                     return Err(
@@ -722,7 +825,14 @@ impl Host {
                 let params = json!({"name": route.name, "arguments": arguments});
                 route
                     .endpoint
-                    .request("tools/call", params)
+                    .request_guarded("tools/call", params, || {
+                        let state = host.inner.lock().unwrap();
+                        let live = state.routes.get(&call.name).is_some_and(|current| {
+                            current.upstream_key == route.upstream_key
+                                && current.token == route.token
+                        });
+                        live.then_some(state).ok_or("MCP tool unavailable.")
+                    })
                     .await
                     .and_then(|value| result(&id, value))
             };
@@ -813,7 +923,7 @@ impl Connection {
         host: &str,
         identity: &str,
         changes: &mut watch::Receiver<()>,
-    ) -> Result<(Vec<RemoteToolSpec>, HashMap<String, String>)> {
+    ) -> Result<Vec<Arc<ListedTool>>> {
         for _ in 0..3 {
             changes.borrow_and_update();
             let page = self.pages(host, identity).await;
@@ -824,15 +934,11 @@ impl Connection {
         Err(CHANGING_ERROR)
     }
 
-    async fn pages(
-        &self,
-        host: &str,
-        identity: &str,
-    ) -> Result<(Vec<RemoteToolSpec>, HashMap<String, String>)> {
+    async fn pages(&self, host: &str, identity: &str) -> Result<Vec<Arc<ListedTool>>> {
         let mut cursors = HashSet::new();
         let mut params = json!({});
-        let mut specs = Vec::new();
-        let mut routes = HashMap::new();
+        let mut tools = Vec::new();
+        let mut aliases = HashSet::new();
         let mut bytes = 0usize;
         loop {
             let page = self.endpoint.request("tools/list", params).await?;
@@ -848,7 +954,7 @@ impl Connection {
                     return Err("Expected an object MCP inputSchema");
                 }
                 let name = alias(host, identity, &self.name, original);
-                if routes.insert(name.clone(), original.to_owned()).is_some() {
+                if !aliases.insert(name.clone()) {
                     return Err("Duplicate MCP tool name");
                 }
                 let spec = RemoteToolSpec {
@@ -858,16 +964,15 @@ impl Connection {
                     params: Vec::new(),
                     input_schema: Some(item["inputSchema"].clone()),
                 };
-                bytes += 1 + serde_json::to_vec(&spec)
-                    .map_err(|_| "Cannot encode MCP declaration")?
-                    .len();
+                let tool = ListedTool::new(spec, original)?;
+                bytes += tool.bytes;
                 if bytes > super::FRAME_LIMIT {
                     return Err(super::TOO_LARGE);
                 }
-                specs.push(spec);
+                tools.push(tool);
             }
             match page.get("nextCursor") {
-                None | Some(Value::Null) => return Ok((specs, routes)),
+                None | Some(Value::Null) => return Ok(tools),
                 Some(Value::String(cursor))
                     if !cursor.is_empty() && cursors.insert(cursor.clone()) =>
                 {
@@ -947,7 +1052,7 @@ mod tests {
                 name: "peer".into(),
                 endpoint,
             },
-            specs: Arc::default(),
+            tools: Vec::new(),
             server: Arc::new(Server::Stdio(stdio_spec("/bin/true", &[]))),
         }
     }
@@ -1178,40 +1283,96 @@ mod tests {
         assert!(!host.inner.lock().unwrap().calls.contains_key("barrier"));
     }
 
-    #[tokio::test]
-    async fn dispatch_reports_dirty_sync_failure_and_stale_routes() {
-        let host = test_host();
-        let (sender, mut results) = crate::gateway::client::test_request_channel();
-        install_route(&host, "k", 7, "echo", dead_endpoint().await);
-        host.inner.lock().unwrap().dirty = true;
-        host.dispatch(sender.clone(), request("dirty", "echo", json!({})));
-        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
-            .await
-            .expect("result timeout")
-            .expect("result channel");
-        assert!(
-            reply.is_error && reply.result.contains("Could not register MCP tools"),
-            "{reply:?}"
-        );
+    fn tool(name: &str, input: u8) -> Arc<ListedTool> {
+        ListedTool::new(
+            RemoteToolSpec {
+                name: name.to_owned(),
+                description: String::new(),
+                llm_name: None,
+                params: vec![],
+                input_schema: Some(json!({"type":"object","const":input})),
+            },
+            name,
+        )
+        .unwrap()
+    }
 
+    #[tokio::test]
+    async fn catalog_budget_matches_the_full_encoded_registration() {
+        let host = test_host();
+        let mut first = upstream("one", 1, dead_endpoint().await);
+        first.tools = vec![tool("first", 1)];
+        let mut second = upstream("two", 2, dead_endpoint().await);
+        second.tools = vec![tool("second", 2)];
+        let mut request = RegisterToolsRequest {
+            host_id: Some(host.host_id.clone()),
+            tools: vec![first.tools[0].spec.clone(), second.tools[0].spec.clone()],
+        };
+        let state = host.inner.lock().unwrap();
+        let used = serde_json::to_vec(&request).unwrap().len();
+        let remaining = super::super::FRAME_LIMIT - used;
+        assert_eq!(
+            remaining,
+            state.tools_budget - first.tools[0].bytes - second.tools[0].bytes
+        );
+        request.tools[1].description = "x".into();
+        let padding = super::super::FRAME_LIMIT - serde_json::to_vec(&request).unwrap().len();
+        request.tools[1].description.push_str(&"x".repeat(padding));
+        for (suffix, fits) in [("", true), ("x", false)] {
+            let spec = &mut request.tools[1];
+            spec.description.push_str(suffix);
+            second.tools[0] = ListedTool::new(spec.clone(), "second").unwrap();
+            assert_eq!(state.fits([&first, &second].into_iter()), fits);
+        }
+    }
+
+    #[tokio::test]
+    async fn input_drift_withdraws_only_affected_alias_even_behind_ack() {
         let host = test_host();
         let (sender, mut results) = crate::gateway::client::test_request_channel();
-        install_route(&host, "k", 8, "echo", dead_endpoint().await);
-        let (barrier_tx, barrier_rx) = watch::channel(false);
-        host.register_ack_barrier(barrier_rx);
-        host.dispatch(sender, request("stale", "echo", json!({})));
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        host.inner.lock().unwrap().routes.remove("echo");
-        barrier_tx.send(true).unwrap();
-        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
-            .await
-            .expect("result timeout")
-            .expect("result channel");
-        assert!(
-            reply.is_error && reply.result.contains("MCP tool unavailable"),
-            "{reply:?}"
-        );
-        assert!(!host.inner.lock().unwrap().calls.contains_key("stale"));
+        let (tx, _rx) = watch::channel(());
+        let script = r#"count=0
+            while IFS= read -r line; do
+                id=${line#*'"id":"'}; id=${id%%\"*}; count=$((count+1))
+                printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$count"
+            done"#;
+        let process = Process::spawn(&stdio_spec("/bin/sh", &["-c", script]), tx).unwrap();
+        let mut source = upstream("k", 8, Endpoint::Stdio(process));
+        source.tools = vec![tool("echo", 1), tool("other", 1)];
+        host.inner.lock().unwrap().install(&source);
+        let (ack, barrier) = watch::channel(false);
+        host.register_ack_barrier(barrier);
+        host.dispatch(sender.clone(), request("waiting", "echo", json!({})));
+        source.tools[0] = tool("echo", 2);
+        assert_eq!(host.replace(&mut source, 8), Refresh::Installed);
+        assert_eq!(host.tool_refs_for_keys(&["k".into()]), ["unit-host.other"]);
+        ack.send(true).unwrap();
+        let receive =
+            async |results: &mut tokio::sync::mpsc::UnboundedReceiver<WsToolCallResult>| {
+                timeout(Duration::from_secs(2), results.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+        let failed = receive(&mut results).await;
+        assert_eq!(failed.call_id, "waiting");
+        assert!(failed.is_error && failed.result.contains("unavailable"));
+        host.dispatch(sender.clone(), request("late-frame", "echo", json!({})));
+        let late = receive(&mut results).await;
+        assert_eq!(late.call_id, "late-frame");
+        assert!(late.is_error);
+        host.dispatch(sender.clone(), request("healthy", "other", json!({})));
+        let healthy = receive(&mut results).await;
+        assert_eq!(healthy.call_id, "healthy");
+        assert_eq!(healthy.result, "1");
+        source.tools.push(tool("echo", 1));
+        assert_eq!(host.replace(&mut source, 8), Refresh::Installed);
+        host.dispatch(sender, request("restored", "echo", json!({})));
+        let restored = receive(&mut results).await;
+        assert_eq!(restored.call_id, "restored");
+        assert_eq!(restored.result, "2");
+        assert!(results.try_recv().is_err());
+        host.shutdown().await;
     }
 
     #[tokio::test]

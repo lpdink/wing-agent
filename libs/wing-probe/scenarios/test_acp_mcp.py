@@ -2131,3 +2131,82 @@ async def test_acp_mcp_proxy_rpc_error_is_call_local(
         await send_prompt(client, sid, request_id=4)
         assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
         await close_session(client, 5, sid, "lost")
+
+
+@pytest.mark.probe_env(model=MODEL)
+async def test_acp_combined_registration_limit_and_input_drift(probe: Probe) -> None:
+    await _configure(probe)
+    healthy = alias(SERVER_NAME, NAME, server_id="healthy")
+    original = alias(SERVER_NAME, NAME)
+    other = alias(SERVER_NAME, "other")
+    refs = [f"{HOST}.{name}" for name in (healthy, original, other)]
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall(healthy, ARGS, id="first")]),
+        Turn.of(text="healthy"),
+        Turn.of(tool_calls=[ToolCall(other, ARGS, id="second")]),
+        Turn.of(text="unchanged"),
+        Turn.of(tool_calls=[ToolCall(original, ARGS, id="third")]),
+        Turn.of(text="restored"),
+    )
+    async with acp(probe, 2) as client:
+        first = await activate_proxy(client, server_id="healthy", connection="one")
+        second = await activate_proxy(
+            client, request_id=3, pages=[{"tools": [spec(), spec("other")]}]
+        )
+        consumer = await probe.session(model=MODEL, tools=refs)
+        large = spec("extra") | {"description": "x" * (9 << 20)}
+        await changed(client, "one")
+        await answer_card(
+            client,
+            await wait_tools_list(client, "one"),
+            result={"tools": [spec(), large]},
+        )
+        await wait_tool_listed(probe, alias(SERVER_NAME, "extra", server_id="healthy"))
+
+        changed_input = spec() | {
+            "inputSchema": {"type": "object", "required": ["new"]}
+        }
+        await changed(client)
+        await answer_card(
+            client,
+            await wait_tools_list(client, CONNECTION),
+            result={"tools": [changed_input, spec("other"), large]},
+        )
+        retry = await wait_tools_list(client, CONNECTION)
+        listed = (await probe.driver_required.http.list_tools())["tools"]
+        assert {tool["name"] for tool in listed if tool["namespace"] == HOST} == {
+            healthy,
+            alias(SERVER_NAME, "extra", server_id="healthy"),
+            other,
+        }
+
+        async def invoke(connection: str, step: str, expected: str) -> None:
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(consumer.chat(step, within=15))
+                call = await wait_tool_call(client, connection, prompt_id=None)
+                assert call["params"]["params"] == {"name": expected, "arguments": ARGS}
+                await answer_card(
+                    client, call, result={"content": [{"type": "text", "text": step}]}
+                )
+            assert task.result().data["subtype"] == "success"
+            assert results_of(consumer)[step]["tool_result"] == step
+
+        await invoke("one", "first", NAME)
+        await invoke(CONNECTION, "second", "other")
+        await answer_card(
+            client, retry, result={"tools": [changed_input, spec("other"), spec("new")]}
+        )
+        await wait_tool_listed(probe, alias(SERVER_NAME, "new"))
+        await wait_tool_listed(probe, original, present=False)
+        await changed(client)
+        await answer_card(
+            client,
+            await wait_tools_list(client, CONNECTION),
+            result={"tools": [spec() | {"description": "updated"}, spec("other")]},
+        )
+        await wait_tool_listed(probe, original)
+        await invoke(CONNECTION, "third", NAME)
+        assert set((await consumer.info())["tool_refs"]) == set(refs)
+        await close_session(client, 4, first)
+        await close_session(client, 5, second)
