@@ -7131,18 +7131,6 @@
             "description": "面板可编辑（false = 灰显只读）",
             "default": true
           },
-          "deprecated": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Deprecated",
-            "description": "预留：废弃说明（本期不消费）"
-          },
           "section": {
             "anyOf": [
               {

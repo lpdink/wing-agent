@@ -801,20 +801,11 @@ impl App {
 
         match payload {
             FetchPayload::Info(info) => {
-                // The model identity group travels whole: `model_id` is the reference word, `model` the
-                // call name, `provider_name` the runtime fact. The display label falls back to the local
-                // `/api/models` snapshot only when the gateway shipped none (by id, else by call name).
-                let model_display_name = info.model_display_name.clone().or_else(|| {
-                    match info.model_id.as_deref().filter(|id| !id.trim().is_empty()) {
-                        Some(id) => self.model_display_label(id),
-                        None => self.model_display_label_by_name(&info.model),
-                    }
-                });
                 self.status.set_model(crate::ui::status_bar::ModelUpdate {
                     id: info.model_id.clone(),
                     name: info.model.clone(),
                     provider: info.provider_name.clone(),
-                    display_name: model_display_name,
+                    display_name: info.model_display_name.clone(),
                 });
                 self.status.agent = info.template_name;
                 self.status.total_tokens = info.total_tokens;

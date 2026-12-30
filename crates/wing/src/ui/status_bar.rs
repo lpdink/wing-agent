@@ -1048,7 +1048,7 @@ mod tests {
         };
         assert!(render_text(&absent).contains("plain-model"));
 
-        // Old / other producers may ship a blank label; blank = no label.
+        // A blank label means no label.
         let blank = StatusData {
             model: "plain-model".into(),
             model_display_name: Some("   ".into()),

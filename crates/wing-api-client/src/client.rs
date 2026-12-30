@@ -1674,14 +1674,14 @@ mod tests {
         );
     }
 
-    /// 端点不存在（旧网关）与会话不在内存都是 404：原样交回 `is_not_found()`。
+    /// 会话不在内存（或被逐出）都是 404：原样交回 `is_not_found()`。
     ///
     /// `wing wait` 的**初始检查**据此把那枚会话判成失败（`exit 1`，不重试）；
     /// 1 Hz 兜底轮询臂则把 `Err` 跳过继续轮询（它没有更早的收场时机——这正是
     /// 那两个 1,120 次 404 的形状），所以两个调用点读的是同一个错误。
     #[tokio::test]
     async fn get_session_status_surfaces_a_404_as_not_found() {
-        // 未声明任何路由 → 全部 404（假网关的兜底）。
+        // 未声明任何路由 → 404（模拟不在内存的会话）。
         let stub = MockGateway::start(vec![]).await;
         let client = GatewayClient::new(stub.url.clone(), None).unwrap();
         let error = client.get_session_status("ghost").await.unwrap_err();
@@ -2334,7 +2334,8 @@ mod tests {
     #[tokio::test]
     async fn get_cache_report_tolerates_an_empty_ledger() {
         const EMPTY: &str = r#"{"session_id":"sid-1",
-            "summary":{"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0},
+            "summary":{"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0,
+                       "theory_rate":null,"actual_rate":null,"provider_debt_rate":null},
             "forks":[],"calls":[]}"#;
         let server = MockGateway::start(vec![("/api/session/cache", 200, EMPTY)]).await;
         let client = GatewayClient::new(server.url.clone(), None).unwrap();
@@ -2343,13 +2344,25 @@ mod tests {
         assert_eq!(resp.summary.calls, 0);
         assert_eq!(resp.summary.theory_rate, None, "分母为 0 → null，不是 0.0");
         assert!(resp.forks.is_empty() && resp.calls.is_empty());
+    }
 
-        // 更旧的形状（整个 summary / 数组都缺席）也不炸。
-        let bare = MockGateway::start(vec![("/api/session/cache", 200, "{}")]).await;
-        let client = GatewayClient::new(bare.url.clone(), None).unwrap();
-        let resp = client.get_cache_report("sid-1", 20).await.unwrap();
-        assert!(resp.forks.is_empty() && resp.calls.is_empty());
-        assert_eq!(resp.summary.theory_rate, None);
+    /// 缺少 response 的必要结构是协议错误，不再按空账本兜底。
+    #[tokio::test]
+    async fn get_cache_report_rejects_a_missing_ledger_structure() {
+        for body in [
+            r#"{}"#,
+            r#"{"session_id":"sid-1","forks":[],"calls":[]}"#,
+            r#"{"session_id":"sid-1","summary":{},"calls":[]}"#,
+            r#"{"session_id":"sid-1","summary":{},"forks":[]}"#,
+        ] {
+            let server = MockGateway::start(vec![("/api/session/cache", 200, body)]).await;
+            let client = GatewayClient::new(server.url.clone(), None).unwrap();
+            let error = client.get_cache_report("sid-1", 20).await.unwrap_err();
+            assert!(
+                matches!(error, crate::ApiClientError::Deserialize(_)),
+                "{body}: {error}"
+            );
+        }
     }
 
     /// 后端把 `blame` 声明成 `str | None`（派生值，判定不适用时不给）：`null` 必须

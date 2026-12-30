@@ -457,17 +457,14 @@ pub struct CreateSessionResponse {
     /// always states where the session lives.
     pub backend: String,
     /// The **resulting** parent session id (read back, not echoed — mirrors
-    /// the `tags` read-back convention): `None` when the session has no parent,
-    /// so a caller that sent one can tell whether it was recorded. On the adopt
-    /// path the request's parent is ignored (resume semantics) and this
-    /// reflects the existing record.
+    /// the `tags` read-back convention): `None` when the session has no parent.
+    /// On the adopt path the request's parent is ignored (resume semantics)
+    /// and this reflects the existing record.
     #[serde(default)]
     pub parent_session_id: Option<String>,
     /// The **resulting** session title (read back, not echoed): `None` when the
-    /// session has no name yet, so a caller that sent one can tell whether it
-    /// was recorded — an older gateway ignores unknown request fields silently
-    /// and would leave this `None`. On the adopt path this reflects the
-    /// existing record.
+    /// session has no name yet. On the adopt path the request's title is
+    /// ignored and this reflects the existing record.
     #[serde(default)]
     pub title: Option<String>,
 }
@@ -876,15 +873,11 @@ pub struct CacheCall {
 /// 前端与 CLI 都按同一条路径渲染"还没数据"。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CacheReportResponse {
-    #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub summary: CacheSummary,
     /// 只含 `fork != null` 的调用，**新→旧**。
-    #[serde(default)]
     pub forks: Vec<CacheFork>,
     /// 最近 N 次调用，**新→旧**。
-    #[serde(default)]
     pub calls: Vec<CacheCall>,
 }
 
@@ -1817,9 +1810,6 @@ pub struct SettingNode {
     /// 面板可编辑（`false` = 灰显只读）。
     #[serde(default = "default_true")]
     pub editable: bool,
-    /// 预留：废弃说明。本期不消费。
-    #[serde(default)]
-    pub deprecated: Option<String>,
 
     // ── 分组 ──
     /// 顶层分组名（面板按它分组，顺序 = 声明序）；`None` = 不分组。
@@ -2881,7 +2871,6 @@ mod settings_tests {
         "secret": false,
         "apply": "restart",
         "editable": false,
-        "deprecated": "改用 gateway.port_next",
         "section": "Gateway",
         "section_doc": "网关进程的绑定与超时。",
         "children": [],
@@ -3006,7 +2995,7 @@ mod settings_tests {
                                      {"value": "ERROR", "doc": null}]},
                         {"key": "file", "path": "log.file", "title": "日志文件",
                          "doc": "由启动参数决定。", "kind": "str", "apply": "readonly",
-                         "editable": false, "deprecated": "改用 WING_LOG_DIR"}
+                         "editable": false}
                     ]
                 }
             ]
@@ -3061,7 +3050,6 @@ mod settings_tests {
         assert!(!node.secret);
         assert_eq!(node.apply, ApplyScope::Restart);
         assert!(!node.editable);
-        assert_eq!(node.deprecated.as_deref(), Some("改用 gateway.port_next"));
         assert_eq!(node.section.as_deref(), Some("Gateway"));
         assert_eq!(node.section_doc.as_deref(), Some("网关进程的绑定与超时。"));
         // 结构 / 渲染
@@ -3100,7 +3088,7 @@ mod settings_tests {
         assert!(!node.secret);
         assert_eq!(node.apply, ApplyScope::Hot, "apply 缺省 = hot");
         assert!(node.editable, "editable 缺省 = true");
-        assert!(node.deprecated.is_none() && node.section.is_none() && node.section_doc.is_none());
+        assert!(node.section.is_none() && node.section_doc.is_none());
         assert!(node.children.is_empty() && node.element.is_none() && node.variants.is_none());
         assert!(node.summary_fields.is_empty() && node.value_hint.is_none());
     }
@@ -3180,7 +3168,7 @@ mod settings_tests {
         assert_eq!(root.node_at("log.level").unwrap().apply, ApplyScope::Hot);
         let log_file = root.node_at("log.file").unwrap();
         assert_eq!(log_file.apply, ApplyScope::Readonly);
-        assert!(!log_file.editable && log_file.deprecated.is_some());
+        assert!(!log_file.editable);
 
         // 分组表（面板左列锚点的唯一来源）：顺序 / id / 成员都在 wire 上。
         assert_eq!(resp.groups.len(), 2);

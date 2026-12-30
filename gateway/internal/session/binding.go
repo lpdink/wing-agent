@@ -86,11 +86,18 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 		templateName = meta.TemplateName
 	}
 	template, err := cfg.RequireAgent(templateName)
+	missingTemplate := false
 	if err != nil {
 		if !restore {
 			return binding{}, invalidf("%s", err)
 		}
-		template = cfg.DefaultAgent()
+		// A deleted template may have capped tools or YOLO; bind only recorded
+		// metadata instead of inheriting another template's permissions.
+		if templateName == nil {
+			return binding{}, invalidf("%s", err)
+		}
+		template = settings.AgentConfig{Name: *templateName}
+		missingTemplate = true
 	}
 	if !restore && override.Tools != nil {
 		if err := s.validateTemplateTools(template); err != nil {
@@ -99,7 +106,11 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	}
 	meta.TemplateName = ptr(template.Name)
 	model, _ := cfg.LookupModel(template.Model)
-	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace)), yolo: cfg.Values().Yolo}
+	yolo := cfg.Values().Yolo
+	if missingTemplate {
+		yolo = false
+	}
+	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace)), yolo: yolo}
 	if template.Yolo != nil {
 		b.yolo = *template.Yolo
 	}

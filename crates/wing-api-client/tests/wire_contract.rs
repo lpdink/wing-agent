@@ -346,9 +346,7 @@ fn create_session_response_decodes_and_round_trips() {
     }
 }
 
-/// 老网关的响应里**没有** `title` 这个键（它对未知请求字段是 `extra='ignore'`，会把
-/// 请求里的 title 静默吞掉）→ 镜像必须回落 `None`，读回校验才判得出"没记录"。
-///
+/// 响应缺少 `title` 键时镜像回落 `None`，读回校验仍判得出"没记录"。
 /// 样本由真 fixture 删键得来，不是手写 JSON。
 #[test]
 fn a_response_without_the_title_field_still_decodes() {

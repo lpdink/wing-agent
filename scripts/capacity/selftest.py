@@ -994,9 +994,14 @@ def check_cli() -> None:
             ]
         )
     )
+    measurement = cli.measurement_args(cfg)
     command = report.render(
         {
-            "meta": {"scenario": cfg.scenario, "args": cli.measurement_args(cfg)},
+            "meta": {
+                "scenario": cfg.scenario,
+                "args": measurement,
+                "args_replayable": list(measurement),
+            },
             "levels": [],
         }
     )
@@ -1293,6 +1298,21 @@ def _level(
 
 
 def _run(*levels: dict[str, Any], scenario: str = "pure_stream") -> dict[str, Any]:
+    args = {
+        "levels": [record["sessions"] for record in levels],
+        "rate": 50.0,
+        "chunk": 1,
+        "dwell": 5.0,
+        "warmup": 1.0,
+        "shards": 1,
+        "subscribers": "per-session",
+        "backend": "file",
+        "tool": "read",
+        "cycle_s": 3.0,
+        "decode_duty": 0.7,
+        "history_tokens": 0,
+        "provider_max_connections": None,
+    }
     return {
         "meta": {
             "tool": "capacity",
@@ -1300,21 +1320,8 @@ def _run(*levels: dict[str, Any], scenario: str = "pure_stream") -> dict[str, An
             "scenario": scenario,
             "started_at": "2026-01-01T00:00:00Z",
             "duration_s": 10.0,
-            "args": {
-                "levels": [record["sessions"] for record in levels],
-                "rate": 50.0,
-                "chunk": 1,
-                "dwell": 5.0,
-                "warmup": 1.0,
-                "shards": 1,
-                "subscribers": "per-session",
-                "backend": "file",
-                "tool": "read",
-                "cycle_s": 3.0,
-                "decode_duty": 0.7,
-                "history_tokens": 0,
-                "provider_max_connections": None,
-            },
+            "args": args,
+            "args_replayable": list(args),
             "host": {"cpus": 12, "mem_gb": 16.0, "platform": "test", "ulimit_n": 4096},
             "gateway": {"pid": 1, "version": "test", "commit": "abcdef0"},
             "session_create": {"ok": 1, "failed": 0, "total_ms": 1.0},
@@ -1683,20 +1690,22 @@ def check_report_verdicts() -> None:
         line.split()[6:] == ["--scenario", "mixed", "--levels", "1,10"],
         f"only the declared keys may be replayed: {line}",
     )
-    # 没有声明字段（手写 / 旧版产物）时退回旧口径：计时校准值仍不许当旗标。
+    # 没有声明字段（手写 / 旧版产物）只报告缺少复现信息，绝不猜命令。
     undeclared = json.loads(json.dumps(run))
     undeclared["meta"].pop("args_replayable", None)
     undeclared["meta"]["args"]["frame_delay_ms"] = 17.9
-    legacy = next(
-        text
-        for text in report.render(undeclared).splitlines()
-        if text.startswith("uv run --project libs/wing-probe python")
+    undeclared_text = report.render(undeclared)
+    _check(
+        "## 复现" in undeclared_text and "缺少复现信息" in undeclared_text,
+        f"without a declaration the report must say reproduction info is missing: "
+        f"{undeclared_text}",
     )
     _check(
-        "--frame-delay-ms" not in legacy
-        and "--levels 1,10" in legacy
-        and "--rate" in legacy,
-        f"without a declaration the legacy filter still applies: {legacy}",
+        not any(
+            text.startswith("uv run --project libs/wing-probe python")
+            for text in undeclared_text.splitlines()
+        ),
+        f"without a declaration no reproduce command may be guessed: {undeclared_text}",
     )
 
 

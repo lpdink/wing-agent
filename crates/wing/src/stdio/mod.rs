@@ -471,11 +471,6 @@ fn normalize_tools(raw: Option<&str>) -> Option<Vec<String>> {
     Some(crate::cmd::args::parse_tool_list(raw))
 }
 
-/// Compatibility entry point for library callers of [`crate::cmd::common::ensure_gateway`].
-pub async fn ensure_gateway_running() -> Result<(String, u16)> {
-    crate::cmd::common::ensure_gateway().await
-}
-
 // ============================================================
 // Resident (multi-turn) mode
 // ============================================================

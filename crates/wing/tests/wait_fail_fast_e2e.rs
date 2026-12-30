@@ -73,9 +73,8 @@ enum Scenario {
     PollFindsIdle,
     /// Stays `working` forever with no WS frame: the wait must time out.
     NeverFinishes,
-    /// The status probe answers 404 — what a gateway that predates the endpoint
-    /// does, and what a session that is not in memory looks like: the wait's
-    /// unknown-session error exit.
+    /// The status probe answers 404 (a session that is not in memory): the
+    /// wait's unknown-session error exit.
     StatusNotFound,
     /// `working` on the first probe, then every later probe hangs for
     /// [`SLOW_HTTP`] before answering — the wait's own deadline has to end it.
@@ -297,8 +296,8 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 assert_session_id_query(&head);
                 let calls = gateway.status_calls.fetch_add(1, Ordering::Relaxed) + 1;
                 match gateway.scenario {
-                    // What a gateway that predates the endpoint answers, on
-                    // every probe: the initial check is what reports it.
+                    // A missing session answers 404 on every probe; the
+                    // initial check is what reports it.
                     Scenario::StatusNotFound => (
                         "404 Not Found",
                         r#"{"detail":"session not found"}"#.to_string(),
@@ -892,13 +891,12 @@ async fn timeout_row_reports_the_status_the_poll_saw() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The status probe answers 404 (a gateway that predates the endpoint, or a
-/// session that is not in memory). The initial check reports it as that
-/// session's failure — `status: unknown`, no `last_turn_end` — and the process
-/// exits: it must not fall back to `/api/session/info` and it must not spin on
-/// the 1 Hz poll.
+/// The status probe answers 404 (a session that is not in memory). The initial
+/// check reports it as that session's failure — `status: unknown`, no
+/// `last_turn_end` — and the process exits: it must not fall back to
+/// `/api/session/info` and it must not spin on the 1 Hz poll.
 #[tokio::test]
-async fn wait_fails_fast_when_the_gateway_lacks_the_status_endpoint() {
+async fn wait_fails_fast_on_a_status_404() {
     let (home, _port, gateway) = start_gateway(Scenario::StatusNotFound, "wait-no-status").await;
 
     // A 300 s timeout would mean "polled a 404 until the deadline": `run_wing`

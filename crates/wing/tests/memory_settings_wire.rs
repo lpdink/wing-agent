@@ -3,6 +3,22 @@
 use serde_json::Value;
 use wing_api_client::models::SettingNode;
 
+/// Frozen v010 samples still carry the retired `deprecated: null` channel.
+fn strip_retired_deprecated(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.get("deprecated") == Some(&Value::Null) {
+                map.remove("deprecated");
+            }
+            for child in map.values_mut() {
+                strip_retired_deprecated(child);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_retired_deprecated),
+        _ => {}
+    }
+}
+
 #[test]
 fn memory_settings_wire_round_trip() {
     for raw in [
@@ -11,6 +27,7 @@ fn memory_settings_wire_round_trip() {
     ] {
         let memory: SettingNode = serde_json::from_str(raw).unwrap();
         let mut original: Value = serde_json::from_str(raw).unwrap();
+        strip_retired_deprecated(&mut original);
         let dream = memory.node_at("memory.dream_idle_seconds").unwrap();
         assert!(dream.has_default && dream.nullable && dream.exclusive_min);
         assert_eq!(dream.default, None);
