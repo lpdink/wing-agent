@@ -34,6 +34,7 @@ struct HostState {
     connections: HashMap<String, String>,
     sessions: HashMap<String, Vec<String>>,
     calls: HashMap<String, PendingCall>,
+    // Host-level barriers: ordinary tool calls carry no session attribution.
     ack_barriers: Vec<watch::Receiver<bool>>,
     generation: u64,
     dirty: bool,
@@ -767,7 +768,6 @@ impl Host {
 
     pub fn dispatch(
         self: &Arc<Self>,
-        _peer: &Peer,
         sender: crate::gateway::RequestSender,
         call: WsToolCallRequest,
     ) {
@@ -1054,5 +1054,419 @@ fn js_numbers(value: &Value) -> bool {
         Value::Array(items) => items.iter().all(js_numbers),
         Value::Object(fields) => fields.values().all(js_numbers),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::mcp::StdioSpec;
+    use crate::acp::mcp::stdio::Process;
+    use std::path::PathBuf;
+
+    fn test_host() -> Arc<Host> {
+        Host::new(
+            GatewayApiClient::new("http://127.0.0.1:9", None).expect("client"),
+            "unit-host".into(),
+        )
+    }
+
+    fn stdio_spec(command: &str, args: &[&str]) -> StdioSpec {
+        StdioSpec {
+            name: "unit".into(),
+            command: PathBuf::from(command),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            env: Vec::new(),
+        }
+    }
+
+    async fn dead_endpoint() -> Endpoint {
+        let (notify, _) = mpsc::unbounded_channel();
+        let process = Process::spawn(
+            &stdio_spec("/bin/true", &[]),
+            Arc::new(AtomicBool::new(false)),
+            notify,
+        )
+        .expect("spawn /bin/true");
+        process.closed().await;
+        Endpoint::Stdio(process)
+    }
+
+    fn upstream(
+        key: &str,
+        token: u64,
+        endpoint: Endpoint,
+        refresh_error: Option<&'static str>,
+    ) -> Upstream {
+        Upstream {
+            key: key.into(),
+            token,
+            connection: Connection {
+                name: "peer".into(),
+                endpoint,
+                changed: Arc::new(AtomicBool::new(false)),
+            },
+            specs: Vec::new(),
+            routes: HashMap::new(),
+            refresh_requested: false,
+            refresh_error,
+        }
+    }
+
+    fn install_route(host: &Host, key: &str, token: u64, alias: &str, endpoint: Endpoint) {
+        let tool = Tool {
+            name: "echo".into(),
+            endpoint: endpoint.clone(),
+        };
+        let mut item = upstream(key, token, endpoint.clone(), None);
+        item.routes.insert(alias.into(), tool);
+        let mut state = host.inner.lock().unwrap();
+        state.upstreams.insert(key.into(), item);
+        state.routes.insert(
+            alias.into(),
+            Route {
+                endpoint,
+                name: "echo".into(),
+                upstream_key: key.into(),
+                token,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_and_trigger_refresh_ignore_unknown_targets() {
+        let host = test_host();
+        assert!(host.notify(&json!({"method": "other"})).is_none());
+        assert!(
+            host.notify(
+                &json!({"method": "notifications/tools/list_changed", "connectionId": "missing"})
+            )
+            .is_none()
+        );
+        host.trigger_refresh("missing".into());
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn ack_barriers_wait_for_all_receivers() {
+        let host = test_host();
+        let (first_tx, first_rx) = watch::channel(false);
+        let (_done_tx, done_rx) = watch::channel(true);
+        host.register_ack_barrier(first_rx);
+        host.register_ack_barrier(done_rx);
+        let barriers = host.ack_barriers();
+        assert_eq!(barriers.len(), 1);
+        let waiting = tokio::spawn(wait_barriers(barriers));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        first_tx.send(true).unwrap();
+        waiting.await.unwrap();
+        let (pending_tx, pending_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = watch::channel(false);
+        ready_tx.send(true).unwrap();
+        let waiting = tokio::spawn(wait_barriers(vec![ready_rx, pending_rx]));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        pending_tx.send(true).unwrap();
+        waiting.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_session_attach_restores_and_withdraws_only_unshared_upstreams() {
+        let host = test_host();
+        let endpoint = dead_endpoint().await;
+        let shared = upstream("shared", 1, endpoint, None);
+        {
+            let mut state = host.inner.lock().unwrap();
+            state.upstreams.insert("shared".into(), shared);
+            state
+                .connections
+                .insert("conn-shared".into(), "shared".into());
+            let endpoint = state.upstreams["shared"].connection.endpoint.clone();
+            state.routes.insert(
+                "alias".into(),
+                Route {
+                    endpoint,
+                    name: "echo".into(),
+                    upstream_key: "shared".into(),
+                    token: 1,
+                },
+            );
+            state.sessions.insert("other".into(), vec!["shared".into()]);
+        }
+        let outcome = AttachOutcome {
+            keys: vec!["shared".into()],
+            previous_keys: Vec::new(),
+            created_keys: vec!["shared".into()],
+        };
+        assert!(host.rollback_session_attach("s1", &outcome).await.is_none());
+        assert!(host.has_upstream("shared"));
+        let endpoint = dead_endpoint().await;
+        let fresh = upstream("fresh", 2, endpoint, None);
+        {
+            let mut state = host.inner.lock().unwrap();
+            state.upstreams.insert("fresh".into(), fresh);
+            state
+                .connections
+                .insert("conn-fresh".into(), "fresh".into());
+            let endpoint = state.upstreams["fresh"].connection.endpoint.clone();
+            state.routes.insert(
+                "fresh-alias".into(),
+                Route {
+                    endpoint,
+                    name: "echo".into(),
+                    upstream_key: "fresh".into(),
+                    token: 2,
+                },
+            );
+            state.sessions.insert("s2".into(), vec!["fresh".into()]);
+        }
+        let outcome = AttachOutcome {
+            keys: vec!["fresh".into()],
+            previous_keys: vec!["old".into()],
+            created_keys: vec!["fresh".into()],
+        };
+        assert!(host.rollback_session_attach("s2", &outcome).await.is_none());
+        let state = host.inner.lock().unwrap();
+        assert_eq!(state.sessions.get("s2"), Some(&vec!["old".to_owned()]));
+        assert!(!state.upstreams.contains_key("fresh"));
+        assert!(!state.connections.contains_key("conn-fresh"));
+        assert!(!state.routes.contains_key("fresh-alias"));
+        assert!(state.dirty);
+    }
+
+    #[tokio::test]
+    async fn prepare_session_and_refresh_errors_are_reported() {
+        let host = test_host();
+        assert_eq!(
+            host.prepare_session(&["missing".into()]).await,
+            Err(DISCONNECTED_ERROR)
+        );
+        let endpoint = dead_endpoint().await;
+        let stored = upstream("stored", 1, endpoint, Some("refresh failed"));
+        host.inner
+            .lock()
+            .unwrap()
+            .upstreams
+            .insert("stored".into(), stored);
+        assert_eq!(
+            host.prepare_session(&["stored".into()]).await,
+            Err("refresh failed")
+        );
+        assert_eq!(
+            host.refresh_key_on_demand("gone").await,
+            Err(DISCONNECTED_ERROR)
+        );
+        let idle = upstream("idle", 2, dead_endpoint().await, None);
+        host.inner
+            .lock()
+            .unwrap()
+            .upstreams
+            .insert("idle".into(), idle);
+        assert_eq!(host.refresh_key_on_demand("idle").await, Ok(()));
+        let lost = upstream("lost", 3, dead_endpoint().await, None);
+        lost.connection.changed.store(true, Ordering::Release);
+        host.inner
+            .lock()
+            .unwrap()
+            .upstreams
+            .insert("lost".into(), lost);
+        assert!(host.refresh_key_on_demand("lost").await.is_err());
+        assert!(!host.has_upstream("lost"));
+    }
+
+    #[tokio::test]
+    async fn background_refresh_ignores_missing_idle_and_unchanged_upstreams() {
+        let host = test_host();
+        host.background_refresh("missing").await;
+        let idle = upstream("idle", 1, dead_endpoint().await, None);
+        host.inner
+            .lock()
+            .unwrap()
+            .upstreams
+            .insert("idle".into(), idle);
+        host.background_refresh("idle").await;
+        host.inner
+            .lock()
+            .unwrap()
+            .upstreams
+            .get_mut("idle")
+            .unwrap()
+            .refresh_requested = true;
+        host.background_refresh("idle").await;
+    }
+
+    #[tokio::test]
+    async fn host_cancel_stop_and_shutdown_abort_pending_calls() {
+        let host = test_host();
+        let endpoint = dead_endpoint().await;
+        let item = upstream("k", 7, endpoint, None);
+        {
+            let mut state = host.inner.lock().unwrap();
+            state.upstreams.insert("k".into(), item);
+            let (stop, _drop) = oneshot::channel();
+            state.calls.insert(
+                "stale".into(),
+                PendingCall {
+                    stop: Some(stop),
+                    upstream_key: "k".into(),
+                },
+            );
+        }
+        host.upstream_lost("k", 6).await;
+        assert!(host.has_upstream("k"));
+        let (stop, receiver) = oneshot::channel();
+        host.inner.lock().unwrap().calls.insert(
+            "c1".into(),
+            PendingCall {
+                stop: Some(stop),
+                upstream_key: "k".into(),
+            },
+        );
+        host.cancel("c1");
+        assert_eq!(receiver.await.unwrap(), CancelReason::Gateway);
+        let (stop, receiver) = oneshot::channel();
+        host.inner.lock().unwrap().calls.insert(
+            "c2".into(),
+            PendingCall {
+                stop: Some(stop),
+                upstream_key: "k".into(),
+            },
+        );
+        host.stop();
+        assert_eq!(receiver.await.unwrap(), CancelReason::Gateway);
+        {
+            let state = host.inner.lock().unwrap();
+            assert!(
+                state.upstreams.is_empty() && state.calls.is_empty() && state.routes.is_empty()
+            );
+        }
+        let item = upstream("k", 8, dead_endpoint().await, None);
+        {
+            let mut state = host.inner.lock().unwrap();
+            state.upstreams.insert("k".into(), item);
+            let (stop, _drop) = oneshot::channel();
+            state.calls.insert(
+                "shutdown".into(),
+                PendingCall {
+                    stop: Some(stop),
+                    upstream_key: "k".into(),
+                },
+            );
+        }
+        let (stop, receiver) = oneshot::channel();
+        host.inner.lock().unwrap().calls.insert(
+            "c3".into(),
+            PendingCall {
+                stop: Some(stop),
+                upstream_key: "k".into(),
+            },
+        );
+        host.shutdown().await;
+        assert_eq!(receiver.await.unwrap(), CancelReason::UpstreamLost);
+        assert!(host.inner.lock().unwrap().upstreams.is_empty());
+    }
+
+    fn request(call_id: &str, name: &str, arguments: Value) -> WsToolCallRequest {
+        WsToolCallRequest {
+            frame_type: "tool_call_request".into(),
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_invalid_duplicate_and_cancels_behind_ack_barrier() {
+        let host = test_host();
+        let (sender, mut results) = crate::gateway::client::test_request_channel();
+        host.dispatch(sender.clone(), request("", "echo", json!({})));
+        install_route(&host, "k", 7, "echo", dead_endpoint().await);
+        let (stop, _drop) = oneshot::channel();
+        host.inner.lock().unwrap().calls.insert(
+            "duplicate".into(),
+            PendingCall {
+                stop: Some(stop),
+                upstream_key: "k".into(),
+            },
+        );
+        host.dispatch(sender.clone(), request("duplicate", "echo", json!({})));
+        let (barrier_tx, barrier_rx) = watch::channel(false);
+        host.register_ack_barrier(barrier_rx);
+        host.dispatch(sender.clone(), request("barrier", "echo", json!({})));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        host.upstream_lost("k", 7).await;
+        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
+            .await
+            .expect("result timeout")
+            .expect("result channel");
+        assert!(
+            reply.is_error && reply.result.contains("upstream disconnected"),
+            "{reply:?}"
+        );
+        drop(barrier_tx);
+        assert!(!host.inner.lock().unwrap().calls.contains_key("barrier"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_dirty_sync_failure_and_stale_routes() {
+        let host = test_host();
+        let (sender, mut results) = crate::gateway::client::test_request_channel();
+        install_route(&host, "k", 7, "echo", dead_endpoint().await);
+        host.inner.lock().unwrap().dirty = true;
+        host.dispatch(sender.clone(), request("dirty", "echo", json!({})));
+        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
+            .await
+            .expect("result timeout")
+            .expect("result channel");
+        assert!(
+            reply.is_error && reply.result.contains("Could not register MCP tools"),
+            "{reply:?}"
+        );
+
+        let host = test_host();
+        let (sender, mut results) = crate::gateway::client::test_request_channel();
+        install_route(&host, "k", 8, "echo", dead_endpoint().await);
+        let (barrier_tx, barrier_rx) = watch::channel(false);
+        host.register_ack_barrier(barrier_rx);
+        host.dispatch(sender, request("stale", "echo", json!({})));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        host.inner.lock().unwrap().routes.remove("echo");
+        barrier_tx.send(true).unwrap();
+        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
+            .await
+            .expect("result timeout")
+            .expect("result channel");
+        assert!(
+            reply.is_error && reply.result.contains("MCP tool unavailable"),
+            "{reply:?}"
+        );
+        assert!(!host.inner.lock().unwrap().calls.contains_key("stale"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_reports_send_failure_to_closed_sender() {
+        let host = test_host();
+        install_route(&host, "k", 9, "echo", dead_endpoint().await);
+        host.dispatch(
+            crate::gateway::client::closed_request_sender(),
+            request("closed", "echo", json!({})),
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while host.inner.lock().unwrap().calls.contains_key("closed") {
+            assert!(
+                Instant::now() < deadline,
+                "closed-reply call did not settle"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn js_numbers_recurses_arrays_and_accepts_non_numbers() {
+        assert!(!js_numbers(&json!({"nested": [9007199254740993_i64]})));
+        assert!(js_numbers(
+            &json!({"text": "9007199254740993", "flag": true, "none": null})
+        ));
     }
 }

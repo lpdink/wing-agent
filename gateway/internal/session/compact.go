@@ -110,16 +110,14 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
 		}
+		st.refreshTools()
 		st.cancelBackground()
 		if err := st.discardPending(); err != nil {
 			return busyf("could not confirm pending compaction discard; retry")
 		}
 		st.pauseDreamIdle()
 		st.compact = op
-		request, err := st.compactRequest("manual", "", st.chain.PlanManualCompact(), instruction)
-		if err != nil {
-			return err
-		}
+		request := st.compactRequest("manual", "", st.chain.PlanManualCompact(), instruction)
 		go owner.runManualCompact(workCtx, op, request, result)
 		return nil
 	})
@@ -130,11 +128,8 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 	return op, result, nil
 }
 
-func (st *state) compactRequest(mode, requestID string, work conversation.CompactWork, instruction string) (CompactRequest, error) {
-	if err := st.refreshTools(); err != nil {
-		return CompactRequest{}, err
-	}
-	return CompactRequest{st.managed.id, requestID, mode, st.managed.binding.execution(st.managed), work, instruction}, nil
+func (st *state) compactRequest(mode, requestID string, work conversation.CompactWork, instruction string) CompactRequest {
+	return CompactRequest{st.managed.id, requestID, mode, st.managed.binding.execution(st.managed), work, instruction}
 }
 
 func (s *Session) runManualCompact(ctx context.Context, op *compactOperation, request CompactRequest, result chan<- compactOutcome) {
@@ -231,10 +226,8 @@ func (t *Turn) PrepareContext(ctx context.Context) error {
 			st.appliedPending(t.RequestID)
 		}
 		if decision.Start != nil {
-			request, err := st.compactRequest("auto", t.RequestID, *decision.Start, "")
-			if err != nil {
-				return err
-			}
+			st.refreshTools()
+			request := st.compactRequest("auto", t.RequestID, *decision.Start, "")
 			t.preparedCompact = &request
 		}
 		return nil
@@ -485,9 +478,7 @@ func (st *state) appliedPending(requestID string) {
 }
 
 func (st *state) syncDeclarations() {
-	if err := st.refreshTools(); err != nil {
-		st.managed.service.options.Logger.Warn("Could not refresh tools after compaction", "session_id", st.managed.id, "error", err)
-	}
+	st.refreshTools()
 	b := &st.managed.binding
 	b.declarations = conversation.SyncDeclarations(b.executable)
 }

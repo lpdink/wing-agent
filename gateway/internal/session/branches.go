@@ -159,9 +159,7 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	if err != nil {
 		return forkSource{}, err
 	}
-	if err := st.refreshTools(); err != nil {
-		return forkSource{}, err
-	}
+	st.refreshTools()
 	binding := m.binding.execution(m)
 	selected := slices.Clone(m.binding.selected)
 	if selected == nil {
@@ -205,11 +203,8 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 		return ForkResult{}, err
 	}
 	// Persist the child's stable tool selection, including temporarily offline refs.
-	selected := slices.Clone(binding.selected)
-	if selected == nil {
-		selected = []string{}
-	}
-	source.metadata.Tools = ptr(selected)
+	// forkSnapshot already normalized the parent selection to a non-nil list.
+	source.metadata.Tools = ptr(slices.Clone(binding.selected))
 	source.metadata.Creation = &storage.SessionCreation{CreatedAt: value(source.metadata.LastInteraction),
 		Workspace: source.metadata.Workspace, TemplateName: source.metadata.TemplateName, ModelID: source.metadata.ModelID}
 	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}

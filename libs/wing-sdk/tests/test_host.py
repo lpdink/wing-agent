@@ -139,7 +139,6 @@ async def test_decorator_and_spec_accept_full_input_schema():
 async def test_host_cancels_only_the_target_call_and_disconnect_aborts_all():
     started = asyncio.Event()
     cancelled = asyncio.Event()
-    never = asyncio.Event()
 
     class PumpWS(_FakeWS):
         def __init__(self, calls: list[str], release: asyncio.Event):
@@ -180,7 +179,6 @@ async def test_host_cancels_only_the_target_call_and_disconnect_aborts_all():
     with pytest.raises(ConnectionClosed):
         await asyncio.wait_for(host._serve(ws), 3)
     assert cancelled.is_set() and ws.sent == []
-    assert never.is_set() is False
 
     ws = PumpWS([_tool_call("forever", "work", mode="forever")], asyncio.Event())
     with pytest.raises(ConnectionClosed):

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 )
 
 // RemoteTools connects the transport to the application-owned tool registry
@@ -104,11 +103,11 @@ func (c *Client) CancelToolCall(id string) {
 	if !c.declared || c.ctx.Err() != nil {
 		return
 	}
-	data, err := encodeJSON(ToolCallCancel{Type: "tool_call_cancel", CallID: id})
-	if err != nil || len(data) > HardFrameBytes {
+	data := mustEncode(ToolCallCancel{Type: "tool_call_cancel", CallID: id})
+	if len(data) > HardFrameBytes {
 		return
 	}
-	c.enqueue(outbound{frames: [][]byte{data}, bytes: len(data), scheduled: time.Now()})
+	c.enqueue(outbound{frames: [][]byte{data}, bytes: len(data), sent: make(chan struct{})})
 }
 
 func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {

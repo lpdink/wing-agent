@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
@@ -329,4 +331,91 @@ func TestHostLifecycleToolsReachAllExecutionConsumers(t *testing.T) {
 		t.Fatalf("fork execution: %v", branch.Session.Execution.Tools.Refs())
 	}
 	_ = root
+}
+
+func TestIncrementalToolUpdateValidationAndIdempotentAdd(t *testing.T) {
+	ctx := testContext(t)
+	registry, _, _ := selectionRegistry(t)
+	service, _, _ := fileService(t, ctx, Options{Tools: registry})
+	const id = "incremental-validation"
+	if _, err := service.Create(ctx, CreateOptions{
+		ID: ptr(id), Override: Override{Tools: ptr([]string{"Read"})},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		update UpdateOptions
+		want   string
+	}{
+		{"full and incremental", UpdateOptions{Tools: ptr([]string{"Read"}), ToolsAdd: ptr([]string{"Write"})}, "cannot be combined with tools_add"},
+		{"incremental and agent", UpdateOptions{ToolsRemove: ptr([]string{"Read"}), Agent: ptr("probe-agent")}, "cannot be combined with agent"},
+		{"empty reference", UpdateOptions{ToolsAdd: ptr([]string{""})}, "invalid tool reference"},
+	} {
+		_, err := service.Update(ctx, id, tc.update)
+		if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	unchanged, err := service.Update(ctx, id, UpdateOptions{ToolsAdd: ptr([]string{"Read"})})
+	if err != nil || !slices.Equal(unchanged.Execution.SelectedTools, []string{"Read"}) {
+		t.Fatalf("idempotent add: selected=%v err=%v", unchanged.Execution.SelectedTools, err)
+	}
+	if _, err := service.Update(ctx, id, UpdateOptions{ToolsAdd: ptr([]string{"missing"})}); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "cannot resolve tool reference") {
+		t.Fatalf("unresolved add: %v", err)
+	}
+}
+
+func TestRemoteSchemaChangeRefreshesDeclarations(t *testing.T) {
+	ctx := testContext(t)
+	registry, remote, host := selectionRegistry(t)
+	service, _, _ := fileService(t, ctx, Options{Tools: registry})
+	const id = "schema-refresh"
+	if _, err := service.Create(ctx, CreateOptions{
+		ID: ptr(id), Override: Override{Tools: ptr([]string{"host.Lookup"})},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := service.Get(ctx, id)
+	if err != nil || len(before.Execution.Declarations) != 1 {
+		t.Fatalf("before: %+v, %v", before.Execution.Declarations, err)
+	}
+	schema := json.RawMessage(`{"type":"object","properties":{"value":{"type":"integer","const":9007199254740993}}}`)
+	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", InputSchema: schema}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := service.Get(ctx, id)
+	if err != nil || len(after.Execution.Declarations) != 1 ||
+		!slices.Equal(after.Execution.Tools.Refs(), []string{"host.Lookup"}) ||
+		!strings.Contains(string(after.Execution.Declarations[0].OpenAI), "9007199254740993") {
+		t.Fatalf("after: declarations=%+v err=%v", after.Execution.Declarations, err)
+	}
+}
+
+func TestForkNormalizesNilTemplateSelection(t *testing.T) {
+	ctx := testContext(t)
+	cfg, issues := settings.Validate(map[string]any{
+		"providers": []any{map[string]any{"name": "probe", "base_url": "http://127.0.0.1:9", "api_key": "test", "models": []any{map[string]any{"name": "model"}}}},
+		"agents":    []any{map[string]any{"name": "probe-agent", "model": "model", "system_prompt": "test prompt"}},
+	})
+	if cfg == nil {
+		t.Fatalf("invalid config: %+v", issues)
+	}
+	service, store, root := fileService(t, ctx, Options{Config: func() *settings.Config { return cfg }})
+	const id = "fork-empty-selection"
+	seedHistory(t, root, id, `{"template_name":"deleted-template"}`, `{"uuid":"u1","role":"user","content":"hello"}`)
+	if _, err := service.Resume(ctx, id, Override{}); err != nil {
+		t.Fatal(err)
+	}
+	branch, err := service.Fork(ctx, id, "current")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := store.LoadMetadata(branch.Session.ID)
+	if err != nil || meta == nil || meta.Tools == nil || len(*meta.Tools) != 0 {
+		t.Fatalf("fork metadata tools: %+v, %v", meta, err)
+	}
+	if branch.Session.Execution.SelectedTools == nil || len(branch.Session.Execution.SelectedTools) != 0 {
+		t.Fatalf("fork selected tools = %#v", branch.Session.Execution.SelectedTools)
+	}
 }

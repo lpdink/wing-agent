@@ -299,3 +299,102 @@ func TestRemoteDropRecordsAbortedErrorKind(t *testing.T) {
 		t.Fatalf("drop error kind = %q", kind)
 	}
 }
+
+type holdSendSender struct{ started chan RemoteRequest }
+
+func (s *holdSendSender) SendToolCall(ctx context.Context, request RemoteRequest) error {
+	select {
+	case s.started <- request:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRemoteQueuedCallAbortsBeforeDispatch(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	sender := &holdSendSender{started: make(chan RemoteRequest, 1)}
+	host, err := remote.Attach("queued", sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("queued.Ping")
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		result Result
+		err    error
+	}
+	results := make(chan outcome, 2)
+	inv := Invocation{}
+	for range 2 {
+		go func() {
+			result, err := snapshot.Execute(t.Context(), inv, Call{Name: "Ping"})
+			results <- outcome{result, err}
+		}()
+	}
+	<-sender.started
+	deadline := time.Now().Add(time.Second)
+	for {
+		remote.registry.mu.Lock()
+		queued := len(host.pending)
+		remote.registry.mu.Unlock()
+		if queued == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("second call did not queue: pending=%d", queued)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	remote.Drop(host, "host closed")
+	for range 2 {
+		got := readChannel(t, results)
+		if got.err != nil || got.result.Success || !strings.Contains(got.result.Content, "aborted") {
+			t.Fatalf("queued call outcome: result=%+v err=%v", got.result, got.err)
+		}
+	}
+}
+
+type failingCancelSender struct {
+	request RemoteRequest
+	cancel  chan string
+}
+
+func (s *failingCancelSender) SendToolCall(_ context.Context, request RemoteRequest) error {
+	s.request = request
+	return errors.New("writer closed")
+}
+
+func (s *failingCancelSender) CancelToolCall(callID string) { s.cancel <- callID }
+
+func TestRemoteSendFailureQueuesCancellationAfterAttempt(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	sender := &failingCancelSender{cancel: make(chan string, 1)}
+	host, err := remote.Attach("failing-cancel", sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("failing-cancel.Ping")
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := snapshot.Execute(t.Context(), Invocation{}, Call{Name: "Ping"})
+	if err != nil || result.Success || !strings.Contains(result.Content, "failed to dispatch") {
+		t.Fatalf("send failure outcome: result=%+v err=%v", result, err)
+	}
+	if callID := readChannel(t, sender.cancel); callID != sender.request.CallID {
+		t.Fatalf("cancelled %q after send attempt %q", callID, sender.request.CallID)
+	}
+}

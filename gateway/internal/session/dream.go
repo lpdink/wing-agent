@@ -172,12 +172,10 @@ func (s *Session) runDream(ctx context.Context, flight *dreamFlight) {
 			return AsideRequest{}, ErrBusy
 		}
 		flight.requestID = strings.ReplaceAll(messageID(), "-", "")
+		st.refreshTools()
 		var count int64
 		through, count = st.dream.Admit()
-		prefix, err := st.asideRequest(flight.requestID, dreamPurpose, conversation.Message{})
-		if err != nil {
-			return AsideRequest{}, err
-		}
+		prefix := st.asideRequest(flight.requestID, dreamPurpose, conversation.Message{})
 		request = DreamRequest{SessionID: s.id, RequestID: flight.requestID, Workspace: prefix.Execution.WorkDir, Count: count}
 		if n := len(prefix.History); n != 0 {
 			request.MessageUUID = prefix.History[n-1].UUID

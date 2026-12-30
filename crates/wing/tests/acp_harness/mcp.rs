@@ -830,6 +830,79 @@ async fn mcp_v2_ack_precedes_tool_call_without_blocking_another_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mcp_host_ack_barrier_holds_other_session_call_until_committed_prompt_ack() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"echo","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let first = new_proxy_at(&mut agent, &home, 2, "peer", "custom-id", "route", tools).await;
+    let registered = wait_registered(&gateway, 1).await;
+    let name = registered[0]["name"].as_str().unwrap().to_owned();
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":7,"method":"session/new","params":{
+                "cwd":home.path(),"mcpServers":[]
+            }}),
+        )
+        .await;
+    let other = agent.response(7).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send_prompt(&mut agent, 3, &first, "first").await;
+    let inbound = gateway
+        .wait_ws_inbound("first prompt", |frame| frame["content"] == "first")
+        .await;
+    let first_local = commit_prompt(&gateway, &first, &inbound);
+    // Ordinary tool calls carry no session attribution. While A's commit ACK has not been
+    // observed, a call intended for B in the same host waits on the host-level barrier.
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"other-ack-call","name":name,"arguments":{}
+    }));
+    let mut ack_seen = false;
+    let call = loop {
+        let frame = agent.next_frame().await;
+        if frame["id"] == 3 {
+            assert!(frame.get("error").is_none(), "{frame}");
+            assert_eq!(
+                frame["result"]["messageId"],
+                format!("msg-{}", inbound["request_id"].as_str().unwrap())
+            );
+            ack_seen = true;
+            continue;
+        }
+        if frame.get("method") == Some(&json!("session/update")) {
+            continue;
+        }
+        if frame.get("method") == Some(&json!("mcp/message")) {
+            assert!(
+                ack_seen,
+                "host-level ACK barrier released a call before committed prompt ACK: {frame}"
+            );
+            break frame;
+        }
+        panic!("unexpected frame before tool call: {frame}");
+    };
+    assert_eq!(call["params"]["connectionId"], "route");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[
+            {"type":"text","text":"other ok"}
+        ]}}))
+        .await;
+    let other_result = gateway
+        .wait_ws_inbound("other result", |frame| frame["call_id"] == "other-ack-call")
+        .await;
+    assert_eq!(other_result["result"], "other ok");
+    gateway.push(first_local(turn_result()));
+    gateway.push(first_local(done()));
+    wait_idle(&mut agent, &first).await;
+    close_session(&mut agent, 5, &first, Some("route")).await;
+    close_session(&mut agent, 8, &other, None).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mcp_host_level_list_changed_refreshes_without_a_prompt() {
     let gateway = FakeGateway::start();
     let home = TempHome::new(gateway.port());
@@ -875,6 +948,100 @@ async fn mcp_host_level_list_changed_refreshes_without_a_prompt() {
         "refresh must not require a prompt"
     );
     close_session(&mut agent, 4, &sid, Some("route")).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_session_update_failure_rolls_back_activation_and_allows_retry() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"echo","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let (reached, fail) = gateway.hold_next("/api/session/update");
+    fail.send(Some((503, json!({"detail":"unavailable"}))))
+        .unwrap();
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+                "cwd":home.path(),
+                "mcpServers":[{"type":"acp","name":"peer","serverId":"custom-id"}]
+            }}),
+        )
+        .await;
+    loop {
+        let frame = next_non_update(&mut agent).await;
+        if frame["id"] == 2 {
+            assert!(
+                frame["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Could not update the session tool selection"),
+                "{frame}"
+            );
+            break;
+        }
+        match frame["method"].as_str() {
+            Some("mcp/connect") => {
+                let id = frame["id"].clone();
+                agent
+                    .send(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"connectionId":"rollback-conn"}}),
+                    )
+                    .await;
+            }
+            Some("mcp/disconnect") => {
+                let id = frame["id"].clone();
+                agent
+                    .send(json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                    .await;
+            }
+            Some("mcp/message") => {
+                let id = frame.get("id").cloned();
+                match frame["params"]["method"].as_str().unwrap() {
+                    "initialize" => {
+                        agent
+                            .send(json!({"jsonrpc":"2.0","id":id.unwrap(),"result":{
+                                "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                                "serverInfo":{"name":"proxy","version":"1"}
+                            }}))
+                            .await;
+                    }
+                    "notifications/initialized" => assert!(id.is_none(), "{frame}"),
+                    "tools/list" => {
+                        agent
+                            .send(
+                                json!({"jsonrpc":"2.0","id":id.unwrap(),"result":{"tools":tools}}),
+                            )
+                            .await;
+                    }
+                    other => panic!("unexpected MCP method {other}: {frame}"),
+                }
+            }
+            other => panic!("unexpected frame while rolling back activation: {other:?} {frame}"),
+        }
+    }
+    reached.await.unwrap();
+    let last = gateway
+        .requests_for("/api/tools/register")
+        .last()
+        .and_then(|request| request.body.as_ref())
+        .and_then(|body| body["tools"].as_array())
+        .cloned()
+        .unwrap_or_else(|| panic!("rollback did not withdraw the catalog"));
+    assert!(last.is_empty(), "rollback catalog = {last:?}");
+    let sid = new_proxy_at(
+        &mut agent,
+        &home,
+        3,
+        "peer",
+        "custom-id",
+        "retry-conn",
+        json!([{"name":"echo","inputSchema":{"type":"object"}}]),
+    )
+    .await;
+    wait_registered(&gateway, 1).await;
+    close_session(&mut agent, 4, &sid, Some("retry-conn")).await;
     agent.shutdown().await;
 }
 

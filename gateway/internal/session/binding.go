@@ -270,22 +270,20 @@ func displayModel(config *settings.Config, meta storage.Metadata) settings.Model
 	return settings.ModelRef{}
 }
 
-func projectToolDeclarations(snapshot tools.Snapshot, namespaces map[string]string) ([]conversation.ToolDeclaration, error) {
+func projectToolDeclarations(snapshot tools.Snapshot, namespaces map[string]string) []conversation.ToolDeclaration {
 	ordered := snapshot.Declarations()
 	declarations := make([]conversation.ToolDeclaration, 0, len(ordered))
 	for _, declaration := range ordered {
-		schema, err := json.Marshal(struct {
+		// Registry bindings carry validated JSON schemas; the wrapper has no fallible fields.
+		schema, _ := json.Marshal(struct {
 			Type     string            `json:"type"`
 			Function tools.Declaration `json:"function"`
 		}{"function", declaration})
-		if err != nil {
-			return nil, err
-		}
 		declarations = append(declarations, conversation.ToolDeclaration{
 			Namespace: namespaces[declaration.Name], Name: declaration.Name, OpenAI: schema,
 		})
 	}
-	return declarations, nil
+	return declarations
 }
 
 func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bool) error {
@@ -318,11 +316,7 @@ func (b *binding) bindToolsWith(registry *tools.Registry, refs *[]string, allowM
 		entry := tool.Entry()
 		namespaces[entry.LLMName] = entry.Namespace
 	}
-	declarations, err := projectToolDeclarations(snapshot, namespaces)
-	if err != nil {
-		return err
-	}
-	b.tools, b.executable = snapshot, declarations
+	b.tools, b.executable = snapshot, projectToolDeclarations(snapshot, namespaces)
 	b.toolConflict = ""
 	return nil
 }
@@ -341,20 +335,10 @@ func conflictWarning(conflicts []string) string {
 		". Conflicting tools were disabled; other selected tools remain available."
 }
 
-func (b binding) resolveTools(registry *tools.Registry) (toolResolution, error) {
-	if registry == nil {
-		return toolResolution{snapshot: b.tools, declarations: slices.Clone(b.executable)}, nil
-	}
+func (b binding) resolveTools(registry *tools.Registry) toolResolution {
 	if b.restoreConflict {
-		empty, err := tools.Bind(nil)
-		if err != nil {
-			return toolResolution{}, err
-		}
-		declarations, err := projectToolDeclarations(empty, map[string]string{})
-		if err != nil {
-			return toolResolution{}, err
-		}
-		return toolResolution{snapshot: empty, declarations: declarations}, nil
+		empty, _ := tools.Bind(nil)
+		return toolResolution{snapshot: empty, declarations: projectToolDeclarations(empty, map[string]string{})}
 	}
 	bindingEntries, _ := registry.ResolveRefs(b.selected)
 	kept := make([]tools.Binding, 0, len(bindingEntries))
@@ -374,32 +358,22 @@ func (b binding) resolveTools(registry *tools.Registry) (toolResolution, error) 
 		owners[entry.LLMName] = len(kept)
 		kept = append(kept, bindingEntry)
 	}
-	snapshot, err := tools.Bind(kept)
-	if err != nil {
-		return toolResolution{}, err
-	}
+	// kept has unique LLM names; Bind only rejects duplicate names.
+	snapshot, _ := tools.Bind(kept)
 	namespaces := make(map[string]string, len(kept))
 	for _, tool := range kept {
 		entry := tool.Entry()
 		namespaces[entry.LLMName] = entry.Namespace
 	}
-	declarations, err := projectToolDeclarations(snapshot, namespaces)
-	if err != nil {
-		return toolResolution{}, err
+	return toolResolution{
+		snapshot: snapshot, declarations: projectToolDeclarations(snapshot, namespaces), conflicts: conflicts,
 	}
-	return toolResolution{snapshot: snapshot, declarations: declarations, conflicts: conflicts}, nil
 }
 
 // refreshTools re-resolves stable selection against live availability and
 // refreshes the session declaration baseline without rewriting selected refs.
-func (b *binding) refreshTools(registry *tools.Registry) (string, error) {
-	if registry == nil {
-		return "", nil
-	}
-	resolved, err := b.resolveTools(registry)
-	if err != nil {
-		return "", err
-	}
+func (b *binding) refreshTools(registry *tools.Registry) string {
+	resolved := b.resolveTools(registry)
 	changed := !sameExecutable(b.executable, resolved.declarations)
 	b.tools = resolved.snapshot
 	if changed {
@@ -414,7 +388,7 @@ func (b *binding) refreshTools(registry *tools.Registry) (string, error) {
 			notice = warning
 		}
 	}
-	return notice, nil
+	return notice
 }
 
 func sameExecutable(previous, next []conversation.ToolDeclaration) bool {
@@ -495,16 +469,11 @@ func (b binding) execution(m *managedSession) Execution {
 	if value(m.metadata.Workspace) != "" {
 		workDir = b.workspace
 	}
-	resolved, err := b.resolveTools(m.service.options.Tools)
-	conflict := ""
+	resolved := b.resolveTools(m.service.options.Tools)
+	conflict := conflictWarning(resolved.conflicts)
 	declarations := b.declarations.Tools()
-	if err == nil {
-		conflict = conflictWarning(resolved.conflicts)
-		if !sameExecutable(b.executable, resolved.declarations) {
-			declarations = resolved.declarations
-		}
-	} else {
-		resolved = toolResolution{snapshot: b.tools, declarations: slices.Clone(b.executable)}
+	if !sameExecutable(b.executable, resolved.declarations) {
+		declarations = resolved.declarations
 	}
 	selected := slices.Clone(b.selected)
 	if selected == nil {
@@ -521,20 +490,13 @@ func (b binding) execution(m *managedSession) Execution {
 	}
 }
 
-func (st *state) refreshTools() error {
-	if st.managed == nil {
-		return nil
-	}
-	notice, err := st.managed.binding.refreshTools(st.managed.service.options.Tools)
-	if err != nil {
-		return invalidf("%s", err)
-	}
+func (st *state) refreshTools() {
+	notice := st.managed.binding.refreshTools(st.managed.service.options.Tools)
 	if notice != "" {
 		st.publish(Event{Type: "notice", SessionID: st.managed.id, Data: map[string]any{
 			"level": "warning", "message": notice,
 		}})
 	}
-	return nil
 }
 
 func (t *Turn) Execution(ctx context.Context) (Execution, error) {
@@ -545,9 +507,7 @@ func (t *Turn) Execution(ctx context.Context) (Execution, error) {
 		if st.managed.binding.pendingPublication != nil {
 			return Execution{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 		}
-		if err := st.refreshTools(); err != nil {
-			return Execution{}, err
-		}
+		st.refreshTools()
 		return st.managed.binding.execution(st.managed), nil
 	})
 }
@@ -574,9 +534,7 @@ func (s *Session) updateBinding(ctx context.Context, override Override, addTags 
 		if err != nil {
 			return Snapshot{}, err
 		}
-		if err := st.refreshTools(); err != nil {
-			return Snapshot{}, err
-		}
+		st.refreshTools()
 		meta, b := cloneMetadata(st.managed.metadata), st.managed.binding
 		if _, _, err := applyTags(&meta, addTags, nil, time.Now()); err != nil {
 			return Snapshot{}, err

@@ -209,9 +209,7 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if err := st.confirmToolPublication(); err != nil {
 		return Snapshot{}, err
 	}
-	if err := st.refreshTools(); err != nil {
-		return Snapshot{}, err
-	}
+	st.refreshTools()
 	m := st.managed
 	meta, b := cloneMetadata(m.metadata), m.binding
 	if update.Agent != nil {

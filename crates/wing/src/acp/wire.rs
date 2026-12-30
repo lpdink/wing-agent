@@ -206,11 +206,9 @@ fn valid_server_name(name: &str) -> bool {
 }
 
 fn check_mcp_keys(entry: &Value, allowed: &[&str]) -> Result<(), Error> {
-    let Some(object) = entry.as_object() else {
-        return Err(invalid(
-            "Unsupported or invalid MCP server in mcpServers. Only stdio and ACP (v2) are supported.",
-        ));
-    };
+    let object = entry
+        .as_object()
+        .expect("MCP entry shape was checked before key validation");
     if object
         .keys()
         .any(|key| !allowed.contains(&key.as_str()) && key != "_meta")
@@ -724,6 +722,36 @@ mod tests {
             logged.contains("turn failed") && !logged.contains("private-marker"),
             "{logged}"
         );
+    }
+
+    #[test]
+    fn mcp_servers_reject_malformed_entries() {
+        use serde_json::json;
+        for (params, v2, expected) in [
+            (
+                json!({"mcpServers": "not-an-array"}),
+                true,
+                "mcpServers must be an array",
+            ),
+            (
+                json!({"mcpServers": [{"type":"stdio","name":"bad\n","command":"/bin/echo","args":[],"env":[]}]}),
+                true,
+                "Invalid MCP server name",
+            ),
+            (
+                json!({"mcpServers": [{"type":"stdio","name":"ok","command":"/bin/echo","args":["bad\0"],"env":[]}]}),
+                true,
+                "Invalid MCP stdio argument",
+            ),
+            (
+                json!({"mcpServers": [{"type":"ws","name":"ok","command":"/bin/echo","args":[],"env":[]}]}),
+                false,
+                "Unsupported MCP server transport",
+            ),
+        ] {
+            let err = servers(&params, v2).expect_err("invalid mcpServers accepted");
+            assert!(err.to_string().contains(expected), "{err} for {params}");
+        }
     }
 
     #[test]

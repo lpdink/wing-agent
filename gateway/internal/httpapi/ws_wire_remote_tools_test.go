@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -49,7 +51,7 @@ func TestRemoteCancelFrameReachesToolRuntimeHost(t *testing.T) {
 		attached: make(chan *Client, 1), detached: make(chan *Client, 1),
 		resolved: make(chan ToolCallResult, 1),
 	}
-	_, server := testServer(t, Options{RemoteTools: port, Policy: func() Policy {
+	s, server := testServer(t, Options{RemoteTools: port, Policy: func() Policy {
 		return Policy{AuthEnabled: true, Keys: []APIKey{{"key", RoleToolRuntime}}}
 	}})
 	ws := dial(t, server.URL+"/ws?client_id=remote-host&api_key=key", nil)
@@ -64,5 +66,29 @@ func TestRemoteCancelFrameReachesToolRuntimeHost(t *testing.T) {
 	readWS(t, ws, &cancel)
 	if cancel.Type != "tool_call_cancel" || cancel.CallID != "call-1" {
 		t.Fatalf("unexpected cancel frame: %+v", cancel)
+	}
+	if stats := s.WebSocketStats(); stats.EventsChunked != 0 || stats.BacklogBytes != 0 {
+		t.Fatalf("cancel frame counted as event batch: %+v", stats)
+	}
+}
+
+func TestRemoteCancelIgnoresUndeclaredClosedAndOversized(t *testing.T) {
+	s := New(Options{})
+	defer s.Close()
+	undeclared := wsWireClient(t, s, "")
+	undeclared.CancelToolCall("ignored")
+	closed := wsWireClient(t, s, "closed")
+	closed.declared = true
+	ctx, cancel := context.WithCancel(t.Context())
+	closed.ctx, closed.cancel = ctx, cancel
+	cancel()
+	closed.CancelToolCall("closed")
+	oversized := wsWireClient(t, s, "oversized")
+	oversized.declared = true
+	oversized.CancelToolCall(strings.Repeat("x", HardFrameBytes))
+	for _, client := range []*Client{undeclared, closed, oversized} {
+		if len(client.out) != 0 {
+			t.Fatalf("ignored cancel queued frames: %s out=%d", client.id, len(client.out))
+		}
 	}
 }

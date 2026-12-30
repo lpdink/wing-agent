@@ -1340,9 +1340,8 @@ impl SessionHub {
                 name,
                 arguments,
             } => {
-                if let Some(peer) = self.client_connection() {
+                if self.client_connection().is_some() {
                     self.mcp.dispatch(
-                        &peer,
                         ws.request_sender(),
                         WsToolCallRequest {
                             frame_type: "tool_call_request".into(),
@@ -2222,6 +2221,47 @@ mod tests {
             "message_uuid": "msg", "origin_request_ids": [request],
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropping_unacknowledged_v2_prompt_releases_its_ack_barrier() {
+        let (hub, mut outbound) = test_hub();
+        hub.register("s1");
+        let turn = hub.begin_prompt("s1", Some(Vec::new())).await.unwrap();
+        assert!(turn.submit(&hub, "local".into()).await.unwrap());
+        let ClientRequest { request_id, .. } = outbound.recv().await.unwrap();
+        hub.dispatch(control("user_message_committed", &request_id));
+        drop(turn);
+    }
+
+    #[tokio::test]
+    async fn mcp_ref_sync_reports_update_failure_and_applies_removed_refs() {
+        let (hub, _outbound, lines) = recording_http_failure("/api/session/update").await;
+        let entry = hub.register("s1");
+        let error = hub
+            .sync_session_mcp_refs(&entry, vec!["host.b".into(), "host.a".into()])
+            .await
+            .expect_err("failed update must be visible");
+        assert!(
+            error.contains("Could not update the session tool selection"),
+            "{error}"
+        );
+        assert!(entry.mcp_refs.lock().unwrap().is_empty());
+        hub.sync_session_mcp_refs(&entry, vec!["host.b".into(), "host.a".into()])
+            .await
+            .expect("retry succeeds");
+        assert_eq!(*entry.mcp_refs.lock().unwrap(), vec!["host.a", "host.b"]);
+        hub.sync_session_mcp_refs(&entry, vec!["host.b".into()])
+            .await
+            .expect("removal succeeds");
+        assert_eq!(*entry.mcp_refs.lock().unwrap(), vec!["host.b"]);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("/api/session/update"))
+        );
     }
 
     #[tokio::test]

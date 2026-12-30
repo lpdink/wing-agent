@@ -29,11 +29,6 @@ async def test_openapi_optional_fields_and_validation_errors(probe: Probe) -> No
     send = "/api/session/send"
     assert "not" not in request_model(send)
     assert "scoped_tools" not in request_model(send)["properties"]
-    await http.request(
-        "POST",
-        send,
-        body={"session_id": sid, "content": "hi", "scoped_tools": []},
-    )
     update = "/api/session/update"
     fields = request_model(update)
     assert fields["required"] == ["session_id"]

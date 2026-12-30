@@ -272,14 +272,12 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	r.registry.mu.Unlock()
 	if !stillPending {
 		host.sendMu.Unlock()
+		// Only Drop or catalog removal can settle a pending call before dispatch, both with an error.
 		outcome := <-call.done
 		if outcome.kind != "" {
 			inv.recordError(outcome.kind)
 		}
-		if outcome.err != nil {
-			return Output{}, outcome.err
-		}
-		return Output{}, fail("remote tool '%s' aborted before dispatch", name)
+		return Output{}, outcome.err
 	}
 	err := sendCtx.Err()
 	attempted := err == nil

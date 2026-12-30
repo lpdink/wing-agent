@@ -591,6 +591,36 @@ impl RequestSender {
 }
 
 #[cfg(test)]
+pub(crate) fn test_request_channel() -> (RequestSender, mpsc::UnboundedReceiver<WsToolCallResult>) {
+    let (tx, mut rx) = mpsc::channel::<OutboundRequest>(64);
+    let (results, output) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(outbound) = rx.recv().await {
+            if let Frame::ToolResult(result) = outbound.request {
+                let _ = results.send(result);
+            }
+        }
+    });
+    (
+        RequestSender {
+            tx,
+            close_reason: Arc::new(OnceLock::new()),
+        },
+        output,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn closed_request_sender() -> RequestSender {
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    RequestSender {
+        tx,
+        close_reason: Arc::new(OnceLock::new()),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
