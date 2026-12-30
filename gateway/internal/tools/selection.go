@@ -10,9 +10,7 @@ import (
 	"strings"
 )
 
-type inputKey struct {
-	raw, sorted [sha256.Size]byte
-}
+type inputKey [sha256.Size]byte
 
 // Sort a copy recursively without canonicalizing numbers through float64.
 // Ambiguous objects with duplicate names retain their original member order.
@@ -21,7 +19,7 @@ func makeInputKey(raw json.RawMessage) inputKey {
 	if err := ordered.Format(jsontext.ReorderRawObjects(true)); err != nil {
 		ordered, _ = json.Marshal(raw)
 	}
-	return inputKey{raw: sha256.Sum256(raw), sorted: sha256.Sum256(ordered)}
+	return sha256.Sum256(ordered)
 }
 
 func (d *Declaration) UnmarshalJSON(data []byte) error {
@@ -38,22 +36,16 @@ func (d *Declaration) UnmarshalJSON(data []byte) error {
 func (b Binding) PublicDeclaration() Declaration {
 	d := b.declaration
 	d.Parameters, _ = json.Marshal(d.Parameters)
-	d.input.raw = sha256.Sum256(d.Parameters)
 	return d
 }
 
+// Matches compares immutable catalog declarations. Builtins validate arguments
+// with the current binary. Remote inputs need a key from registration or restore.
 func (b Binding) Matches(d Declaration) bool {
-	// Callers can supply a literal or edit the public copy's Parameters.
-	if b.entry.Namespace != DefaultNamespace && d.input.raw != sha256.Sum256(d.Parameters) {
-		d.input = makeInputKey(d.Parameters)
+	if b.entry.LLMName != d.Name {
+		return false
 	}
-	return b.matchesCatalog(d)
-}
-
-// The registry and session owner publish immutable, precomputed declarations.
-// Builtins always validate arguments with the current binary.
-func (b Binding) matchesCatalog(d Declaration) bool {
-	return b.entry.LLMName == d.Name && (b.entry.Namespace == DefaultNamespace || b.declaration.input.sorted == d.input.sorted)
+	return b.entry.Namespace == DefaultNamespace || d.input != (inputKey{}) && b.declaration.input == d.input
 }
 
 // Unavailable returns a normal failed tool result through the same validation,
@@ -106,7 +98,7 @@ func (r *Registry) AvailableNames(refs []string, catalog map[string]Declaration)
 	names := make([]string, 0, len(refs))
 	r.mu.Lock()
 	for _, ref := range refs {
-		if b, ok := r.resolve(ref); ok && b.matchesCatalog(catalog[ref]) {
+		if b, ok := r.resolve(ref); ok && b.Matches(catalog[ref]) {
 			names = append(names, b.entry.LLMName)
 		}
 	}
