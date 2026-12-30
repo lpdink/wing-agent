@@ -251,6 +251,38 @@ MemoryWrite(action="delete", id=418)
 
 Host custom tools in a separate process with the [Python SDK (中文)](libs/wing-sdk/README.md). Remote tools enforce their own permissions.
 
+## Selecting tools for a session
+
+Use `wing tools --json` to find the `ref` of an online tool. A remote tool's
+ref includes its host, for example `browser.capture`. Use `wing info` to
+check the session's `tool_refs`, including selections whose hosts are offline.
+The `tools` field lists the model names that currently resolve.
+
+```sh
+wing tools --json
+wing update "$SID" --tools-add Read,browser.capture --tools-remove Grep --json
+wing update "$SID" --tools-add Edit --tools-add Write
+wing update "$SID" --tools-remove browser.capture
+wing info "$SID" --json
+```
+
+Repeat either flag or separate refs with commas. Wing trims spaces around each
+ref and rejects empty entries. The gateway applies both lists in one update,
+removing first and adding second. If a ref appears in both lists, it stays
+selected. `Read` and `default.Read` refer to the same built-in tool. The JSON
+receipt's `applied` list shows the fields and values submitted.
+
+Other selections survive the update, including offline tools. You can remove
+an offline tool at any time. Adding a new tool requires an available declaration.
+If any addition fails, the entire update fails. Changes take effect for new calls
+immediately. During a conversation, the model receives a reminder when the
+selection changes. Its tool declarations refresh after successful compaction.
+
+Use `wing update "$SID" --tools Read,Edit` to replace the whole selection or
+`wing update "$SID" --tools ''` to clear it. Keep `--tools` and `--agent`
+separate from `--tools-add` and `--tools-remove`. Use these two flags only with
+`wing update`.
+
 ## Terminal rendering
 
 A terminal UI that renders what the model actually produces, not a log of it: streaming

@@ -462,6 +462,9 @@ func (l *fileLog) ReadAux(key string) (json.RawMessage, error) {
 		return nil, err
 	}
 	path := pathIn(dir, name)
+	if key == toolSlotA || key == toolSlotB {
+		return readMetadataFile(context.Background(), path, os.OpenFile)
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -501,7 +504,18 @@ func (l *fileLog) WriteAux(key string, data json.RawMessage) error {
 		return err
 	}
 	defer unlock()
-	return atomicWrite(pathIn(pathIn(s.root, id), name), data)
+	dir := pathIn(s.root, id)
+	if key == toolSlotA || key == toolSlotB {
+		// Fence the previous metadata rename before reusing the inactive slot.
+		if err := syncDirectory(dir); err != nil {
+			return err
+		}
+		if err := atomicWrite(pathIn(dir, name), data); err != nil {
+			return err
+		}
+		return syncDirectory(dir)
+	}
+	return atomicWrite(pathIn(dir, name), data)
 }
 
 func (l *fileLog) DeleteAux(key string) error {

@@ -222,7 +222,7 @@ fn stdio_spec(
     name: String,
     command: PathBuf,
     args: Vec<String>,
-    env: Vec<(String, String)>,
+    mut env: Vec<(String, String)>,
 ) -> Result<mcp::Server, Error> {
     if !valid_server_name(&name) {
         return Err(invalid("Invalid MCP server name in mcpServers."));
@@ -243,6 +243,7 @@ fn stdio_spec(
             return Err(invalid("Invalid MCP stdio environment in mcpServers."));
         }
     }
+    env.sort_unstable();
     Ok(mcp::Server::Stdio(mcp::StdioSpec {
         name,
         command,

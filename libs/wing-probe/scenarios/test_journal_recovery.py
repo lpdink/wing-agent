@@ -72,7 +72,7 @@ async def test_failed_tool_reminder_does_not_survive_restart(probe: Probe) -> No
     assert "Removed: Read" in reminder and "Added: Write" in reminder
     assert (await resumed.chat("continue")).data["result"] == "ready"
     context = probe.context(MODEL, 2)
-    assert context.tool_names == ["Write"]
+    assert context.tool_names == ["Read"]
     assert [m.content for m in context.messages] == [
         "original",
         "saved",
@@ -139,7 +139,11 @@ async def test_memory_compaction_keeps_binding_and_first_text_title(
                 # The third request still uses the second reply's below-threshold usage.
                 assert n > 3
                 (refresh,) = refreshes
-                expected = [compact_node_text("stored in memory"), *retained, prompt]
+                expected = [
+                    compact_node_text("stored in memory"),
+                    *[m for m in retained if m != reminder],
+                    prompt,
+                ]
                 assert refresh.index < result.index
                 assert [m["content"] for m in refresh.data["messages"]] == expected
                 assert context.tool_names == ["Write"]

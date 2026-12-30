@@ -60,6 +60,9 @@ func TestFileBindingCrashRecovery(t *testing.T) {
 			must(t, store.SaveMetadata(bindingTestID, bindingMetadata("Read")))
 			log, err := store.OpenLog(bindingTestID)
 			must(t, err)
+			original := bindingMetadata("Read")
+			must(t, original.StageTools(log, json.RawMessage(`{"selected":["Read"]}`)))
+			must(t, store.SaveMetadata(bindingTestID, original))
 			var expected []string
 			if phase != "first-history" {
 				appendRecord(t, log, oldRecord)
@@ -97,6 +100,14 @@ func TestFileBindingCrashRecovery(t *testing.T) {
 				expected = append(expected, newRecord)
 			}
 			requireBinding(t, fresh, log, refs, expected...)
+			recovered, err := fresh.LoadMetadata(bindingTestID)
+			must(t, err)
+			data, err = recovered.ReadTools(log)
+			must(t, err)
+			want, _ := json.Marshal(map[string][]string{"selected": refs})
+			if string(data) != string(want) {
+				t.Fatalf("snapshot after %s: %s, want %s", phase, data, want)
+			}
 			if pending, err := fresh.RequiresRecovery(bindingTestID); err != nil || pending == committed {
 				t.Fatalf("recovery marker after crash: %v, %v", pending, err)
 			}
@@ -110,7 +121,7 @@ func TestFileBindingCrashRecovery(t *testing.T) {
 			}
 			// A metadata-only write must settle the intent before replacing the
 			// commit witness. A subsequent append must preserve the same choice.
-			must(t, fresh.SaveMetadata(bindingTestID, bindingMetadata(refs...)))
+			must(t, fresh.SaveMetadata(bindingTestID, *recovered))
 			appendRecord(t, log, laterRecord)
 			requireBinding(t, fresh, log, refs, append(expected, laterRecord)...)
 			requireBindingFilesCleared(t, dir)
@@ -153,7 +164,13 @@ func TestFileBindingCrashWorker(t *testing.T) {
 	}
 	log, err := store.OpenLog(bindingTestID)
 	must(t, err)
-	result, err := commitTestBinding(log, bindingMetadata(refs...), newRecord)
+	meta, err := store.LoadMetadata(bindingTestID)
+	must(t, err)
+	if phase != "after-identical-publish" {
+		meta.Tools = &refs
+		must(t, meta.StageTools(log, json.RawMessage(`{"selected":["Read","Write"]}`)))
+	}
+	result, err := commitTestBinding(log, *meta, newRecord)
 	t.Fatalf("commit returned before failpoint: %v, %v", result, err)
 }
 

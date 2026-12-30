@@ -18,6 +18,7 @@ import (
 // Metadata is the session's optional metadata.json snapshot. Pointer fields
 // distinguish unset values from explicit overrides, including an empty tool set.
 type Metadata struct {
+	ToolSnapshot       string             `json:"-"`
 	SessionName        *string            `json:"session_name,omitempty"`
 	Workspace          *string            `json:"workspace,omitempty"`
 	LastInteraction    *string            `json:"last_interaction,omitempty"`
@@ -94,8 +95,9 @@ func encodeMetadata(meta Metadata) ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		fields
-		MaxTurns *json.Number `json:"max_turns,omitempty"`
-	}{fields: fields(meta), MaxTurns: maxTurns})
+		ToolSnapshot string       `json:"tool_snapshot,omitempty"`
+		MaxTurns     *json.Number `json:"max_turns,omitempty"`
+	}{fields: fields(meta), ToolSnapshot: meta.ToolSnapshot, MaxTurns: maxTurns})
 }
 
 func decodeMetadata(data []byte) (Metadata, error) {
@@ -152,6 +154,11 @@ func decodeMetadata(data []byte) (Metadata, error) {
 			return Metadata{}, fmt.Errorf("tools: %w", err)
 		}
 		meta.Tools = &tools
+	}
+	if value, ok := raw["tool_snapshot"]; ok {
+		if err := json.Unmarshal(value, &meta.ToolSnapshot); err != nil || meta.Tools == nil || !validToolSnapshot(meta.ToolSnapshot) {
+			return Metadata{}, fmt.Errorf("tool_snapshot: %w", ErrInvalidRecord)
+		}
 	}
 	if value := raw["tags"]; present(value) {
 		meta.Tags, err = diskStrings(value)

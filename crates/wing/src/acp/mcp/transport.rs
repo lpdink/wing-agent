@@ -41,13 +41,6 @@ impl Endpoint {
         })
     }
 
-    pub fn is_connection_lost(&self, error: &str) -> bool {
-        match self {
-            Self::Acp { .. } => error == "MCP client request failed",
-            Self::Stdio(process) => process.is_connection_lost_error(error),
-        }
-    }
-
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         match self {
             Self::Acp { peer, id } => {

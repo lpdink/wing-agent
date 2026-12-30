@@ -171,6 +171,7 @@ async def test_waiting_owner_survives_invalid_switch_and_lost_template(
     assert (await session.info())["yolo"] is False
     assert (await session.get())["agent"]["tools"] == []
     assert (await session.chat("try default capabilities")).data["result"] == "blocked"
-    assert probe.context(MODEL, 2).tool_names == []
+    assert probe.context(MODEL, 2).tool_names == ["AskUserQuestion"]
+    assert "Removed: AskUserQuestion" in str(probe.context(MODEL, 2).texts("user"))
     assert "unknown tool: Write" in probe.context(MODEL, 3).messages[-1].content
     probe.files.assert_missing("forbidden.txt")

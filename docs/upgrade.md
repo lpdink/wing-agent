@@ -134,8 +134,10 @@ input. Wing preserves your YAML and past tool calls.
   `wing -p "Summarize this" --agent restricted`. Omitting `--tools`, passing
   `--tools ""` and passing `--tools default` all inherit the template's tools.
   Check the template first because new stdio sessions enable YOLO.
-- For an existing session, run `wing update SESSION_ID --tools ""` to clear
-  all tools. Verify the result with `wing info SESSION_ID` before continuing.
+- For an existing session, use `wing update SESSION_ID --tools-add Read --tools-remove Bash`
+  to change individual selections or `wing update SESSION_ID --tools ""` to
+  clear all tools. Verify `tool_refs` with `wing info SESSION_ID`. See
+  [Selecting tools for a session](../README.md#selecting-tools-for-a-session).
 
 ### Other permission and extension changes
 
@@ -147,11 +149,11 @@ input. Wing preserves your YAML and past tool calls.
   dispatch. `wing run -r` keeps the session's YOLO setting. `wing resume` loads
   an existing session without sending a new prompt.
 - A session without an explicit tool list inherits its template. On resume,
-  an explicit list grants only the tools that still resolve. The session runs
-  without tools if the list is empty, all entries are unavailable, or two
-  entries have the same name in the model request. The gateway preserves the
-  saved list. Check `wing info <id>` for the active tools. To replace the
-  entire list, run `wing update <id> --tools Read,Glob`.
+  an explicit list keeps its saved references, including offline tools. Calls
+  to those tools remain unavailable until their hosts return. Check `tools`
+  in `wing info <id>` for currently resolvable names. If two saved references
+  share a model name, remove the conflicting reference with `--tools-remove`.
+  To replace the entire list, run `wing update <id> --tools Read,Glob`.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
   as extra fields. Neither key is an active setting. Replace allowlists with
   individual approvals or knowingly enable YOLO in a trusted environment.

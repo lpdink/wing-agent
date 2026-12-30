@@ -135,7 +135,7 @@ func TestConcurrentIncrementalToolUpdatesDoNotClobber(t *testing.T) {
 	}
 }
 
-func TestRuntimeNameConflictKeepsUnconflictedToolsAndVisibleNotice(t *testing.T) {
+func TestRuntimeNameConflictPreservesPublishedTools(t *testing.T) {
 	ctx := testContext(t)
 	registry, remote, host := selectionRegistry(t)
 	executions := make(chan Execution, 4)
@@ -165,18 +165,17 @@ func TestRuntimeNameConflictKeepsUnconflictedToolsAndVisibleNotice(t *testing.T)
 	}
 	if !slices.Equal(snapshot.Execution.Tools.Refs(), []string{"Read"}) ||
 		!slices.Equal(snapshot.Execution.SelectedTools, []string{"host.Lookup", "Read"}) ||
-		!strings.Contains(snapshot.Execution.toolConflict, "LLM name collision") ||
-		len(snapshot.Execution.Declarations) != 1 || snapshot.Execution.Declarations[0].Name != "Read" {
-		t.Fatalf("conflict snapshot: tools=%v selected=%v conflict=%q decls=%v",
-			snapshot.Execution.Tools.Refs(), snapshot.Execution.SelectedTools, snapshot.Execution.toolConflict, snapshot.Execution.Declarations)
+		len(snapshot.Execution.Declarations) != 2 || snapshot.Execution.Declarations[0].Name != "Lookup" {
+		t.Fatalf("conflict snapshot: tools=%v selected=%v decls=%v",
+			snapshot.Execution.Tools.Refs(), snapshot.Execution.SelectedTools, snapshot.Execution.Declarations)
 	}
 	owner, err := service.hot(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := invoke(ctx, owner, func(st *state) (bool, error) {
-		if len(st.managed.binding.executable) != 2 {
-			t.Fatalf("read-only snapshot mutated binding: %+v", st.managed.binding.executable)
+		if len(st.managed.binding.window.Catalog) != 2 {
+			t.Fatalf("read-only snapshot mutated binding: %+v", st.managed.binding.window.Catalog)
 		}
 		return true, nil
 	}); err != nil {
@@ -190,37 +189,24 @@ func TestRuntimeNameConflictKeepsUnconflictedToolsAndVisibleNotice(t *testing.T)
 	case execution := <-executions:
 		if !slices.Equal(execution.Tools.Refs(), []string{"Read"}) ||
 			!slices.Equal(execution.SelectedTools, []string{"host.Lookup", "Read"}) ||
-			!strings.Contains(execution.toolConflict, "LLM name collision") {
-			t.Fatalf("turn execution: tools=%v selected=%v conflict=%q",
-				execution.Tools.Refs(), execution.SelectedTools, execution.toolConflict)
+			len(execution.Declarations) != 2 {
+			t.Fatalf("turn execution: tools=%v selected=%v",
+				execution.Tools.Refs(), execution.SelectedTools)
 		}
 	case <-ctx.Done():
 		t.Fatal("turn execution timed out")
 	}
-	notice := awaitNotice(t, ctx, events)
-	if !strings.Contains(notice, "LLM name collision") {
-		t.Fatalf("notice = %q", notice)
-	}
-	awaitEvent(t, ctx, events, "done")
-}
-
-func awaitNotice(t *testing.T, ctx context.Context, events <-chan Event) string {
-	t.Helper()
 	for {
 		select {
-		case event := <-events:
-			if event.Type != "notice" {
-				continue
+		case e := <-events:
+			if e.Type == "notice" {
+				t.Fatalf("host event produced notice: %+v", e)
 			}
-			data, ok := event.Data.(map[string]any)
-			if !ok {
-				t.Fatalf("notice data: %#v", event.Data)
+			if e.Type == "done" {
+				return
 			}
-			message, _ := data["message"].(string)
-			return message
 		case <-ctx.Done():
-			t.Fatal("waiting for notice timed out")
-			return ""
+			t.Fatal(ctx.Err())
 		}
 	}
 }
@@ -366,7 +352,7 @@ func TestIncrementalToolUpdateValidationAndIdempotentAdd(t *testing.T) {
 	}
 }
 
-func TestRemoteSchemaChangeRefreshesDeclarations(t *testing.T) {
+func TestRemoteSchemaChangeKeepsDeclarations(t *testing.T) {
 	ctx := testContext(t)
 	registry, remote, host := selectionRegistry(t)
 	service, _, _ := fileService(t, ctx, Options{Tools: registry})
@@ -387,7 +373,7 @@ func TestRemoteSchemaChangeRefreshesDeclarations(t *testing.T) {
 	after, err := service.Get(ctx, id)
 	if err != nil || len(after.Execution.Declarations) != 1 ||
 		!slices.Equal(after.Execution.Tools.Refs(), []string{"host.Lookup"}) ||
-		!strings.Contains(string(after.Execution.Declarations[0].OpenAI), "9007199254740993") {
+		string(after.Execution.Declarations[0].OpenAI) != string(before.Execution.Declarations[0].OpenAI) {
 		t.Fatalf("after: declarations=%+v err=%v", after.Execution.Declarations, err)
 	}
 }

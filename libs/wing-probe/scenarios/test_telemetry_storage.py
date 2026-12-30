@@ -1,5 +1,6 @@
 """Compare live counters, persisted usage and cache evidence across storage faults."""
 
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -122,14 +123,22 @@ async def test_tool_fork_is_charged_only_when_the_wire_declaration_changes(
     probe: Probe,
 ) -> None:
     probe.register(MODEL, _turn(1000), _turn(1200, 1000), _turn(1500), _turn(1800))
-    session = await probe.session(model=MODEL, tools=["Read"])
+    session = await probe.session(model=MODEL, tools=["Bash", "Read"])
     sid = session.session_id
+    # Restore two real cold snapshots without rolling back the cache ledger.
+    # Eviction by itself must preserve the published prefix.
+    await evict(probe, sid)
+    expanded = shutil.copytree(session.session_dir, probe.workspace / "expanded")
+    driver = probe.driver_required
+    await driver.http.subscribe(sid, driver.client_id)
+    await session.set_tools(["Read"])
     assert (await session.chat("seed")).data["subtype"] == "success"
     await session.set_tools(["Bash", "Read"])
     assert (await session.chat("still frozen")).data["subtype"] == "success"
     assert probe.context(MODEL, 1).tool_names == ["Read"]
     await evict(probe, sid)
-    driver = probe.driver_required
+    frozen_dir = session.session_dir.rename(probe.workspace / "frozen")
+    expanded.rename(session.session_dir)
     await driver.http.subscribe(sid, driver.client_id)
     assert (await session.chat("new declarations")).data["subtype"] == "success"
     assert probe.context(MODEL, 2).tool_names == ["Bash", "Read"]
@@ -154,6 +163,8 @@ async def test_tool_fork_is_charged_only_when_the_wire_declaration_changes(
         )
     await session.set_tools(["Read"])
     await evict(probe, sid)
+    session.session_dir.rename(expanded)
+    frozen_dir.rename(session.session_dir)
     await driver.http.subscribe(sid, driver.client_id)
     assert (await session.chat("old declarations")).data["subtype"] == "success"
     assert probe.context(MODEL, 3).tool_names == ["Read"]

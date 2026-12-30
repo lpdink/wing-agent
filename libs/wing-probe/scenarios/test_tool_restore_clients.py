@@ -37,13 +37,18 @@ def _register_read_and_denied_lookup(probe: Probe) -> None:
     probe.register(
         probe.env.model,
         Turn.of(tool_calls=[ToolCall("Read", {"path": "note.txt"}, id="read-note")]),
-        Turn.of(tool_calls=[ToolCall("archive.lookup", {}, id="gone-tool")]),
+        Turn.of(
+            tool_calls=[
+                ToolCall("lookup", {}, id="gone-tool"),
+                ToolCall("archive.lookup", {}, id="not-a-model-name"),
+            ]
+        ),
         Turn.of(text="continued"),
     )
 
 
 def _assert_valid_subset_and_denied_lookup(probe: Probe, sid: str) -> None:
-    assert probe.context(probe.env.model, 0).tool_names == ["Read"]
+    assert probe.context(probe.env.model, 0).tool_names == ["Read", "lookup"]
     tool_contents = [
         str(message["content"])
         for message in probe.history(sid).messages()
@@ -58,6 +63,7 @@ def _assert_valid_subset_and_denied_lookup(probe: Probe, sid: str) -> None:
         if "unknown tool: archive.lookup" in content
     ]
     assert len(denied) == 1, tool_contents
+    assert tool_contents.count("Tool host is not available: archive") == 1
     probe.history(sid).assert_tool_pairing()
 
 

@@ -110,7 +110,9 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
 		}
-		st.refreshTools()
+		if err := st.refreshTools(); err != nil {
+			return err
+		}
 		st.cancelBackground()
 		if err := st.discardPending(); err != nil {
 			return busyf("could not confirm pending compaction discard; retry")
@@ -226,7 +228,9 @@ func (t *Turn) PrepareContext(ctx context.Context) error {
 			st.appliedPending(t.RequestID)
 		}
 		if decision.Start != nil {
-			st.refreshTools()
+			if err := st.refreshTools(); err != nil {
+				return err
+			}
 			request := st.compactRequest("auto", t.RequestID, *decision.Start, "")
 			t.preparedCompact = &request
 		}
@@ -478,9 +482,9 @@ func (st *state) appliedPending(requestID string) {
 }
 
 func (st *state) syncDeclarations() {
-	st.refreshTools()
 	b := &st.managed.binding
-	b.declarations = conversation.SyncDeclarations(b.executable)
+	b.window.Root = st.chain.ToolWindowRoot()
+	b.resetDeclarations()
 }
 
 func (st *state) refreshHistory(requestID string) {

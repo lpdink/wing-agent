@@ -79,7 +79,7 @@ async def test_cold_resume_preserves_on_disk_session_identity(
         (["archive.lookup"], [], False),
         (["Read", "archive.lookup"], ["Read"], False),
         ([], [], False),
-        (["Read", "archive.lookup"], [], True),
+        (["Read", "archive.lookup"], ["Read"], True),
     ],
     ids=["missing", "partial", "empty", "collision"],
 )
@@ -129,7 +129,10 @@ async def test_recorded_tools_that_no_longer_resolve_are_skipped(
             Turn.of(text="allowed"),
         )
         assert (await restored.chat("try both tools")).data["result"] == "denied"
-        assert probe.context(MODEL, 0).tool_names == expected
+        declared = sorted(
+            "Lookup" if ref == "archive.lookup" else ref for ref in recorded
+        )
+        assert probe.context(MODEL, 0).tool_names == declared
         results = restored.watch.events("tool_call_result")
         assert {e.data["tool_name"] for e in results} == {"Bash", "Write"}
         for event in results:
@@ -148,7 +151,8 @@ async def test_recorded_tools_that_no_longer_resolve_are_skipped(
     await probe.restart_gateway()
     rebound = await probe.resume(sid)
     assert (await rebound.chat("write now")).data["result"] == "allowed"
-    assert probe.context(MODEL, 2).tool_names == ["Write"]
+    assert probe.context(MODEL, 2).tool_names == declared
+    assert "Added: Write" in str(probe.context(MODEL, 2).texts("user"))
     assert json.loads(metadata.read_bytes())["tools"] == ["Write"]
     probe.files.assert_content("output", equals="authorized")
     rebound.watch.assert_never("notice")

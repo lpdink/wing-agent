@@ -198,6 +198,7 @@ impl ToolSpec {
 
 /// ToolHost builder。
 pub struct ToolHostBuilder {
+    host_id: Option<String>,
     client_id: String,
     ws_url: String,
     api_key: Option<String>,
@@ -205,6 +206,12 @@ pub struct ToolHostBuilder {
 }
 
 impl ToolHostBuilder {
+    /// Publish under a stable namespace across different WS client IDs.
+    pub fn host_id(mut self, host_id: impl Into<String>) -> Self {
+        self.host_id = Some(host_id.into());
+        self
+    }
+
     /// 注册一个工具及其 handler。
     pub fn tool(
         self,
@@ -312,7 +319,10 @@ impl ToolHostBuilder {
 
         let specs: Vec<RemoteToolSpec> =
             self.tools.iter().map(|(s, _)| s.to_remote_spec()).collect();
-        if let Err(e) = http_client.register_tools(&self.client_id, specs).await {
+        if let Err(e) = http_client
+            .register_tools(&self.client_id, self.host_id.as_deref(), specs)
+            .await
+        {
             // Rollback: close WS
             drop(ws_stream_rx);
             return Err(e);
@@ -359,6 +369,7 @@ impl ToolHost {
     /// 创建 builder。
     pub fn builder(client_id: impl Into<String>, ws_url: impl Into<String>) -> ToolHostBuilder {
         ToolHostBuilder {
+            host_id: None,
             client_id: client_id.into(),
             ws_url: ws_url.into(),
             api_key: None,
@@ -807,10 +818,16 @@ mod tests {
     #[test]
     fn register_tools_request_serialization() {
         let spec = ToolSpec::new("Read", "Read a file").param("path", "string", "File path");
-        let req = crate::models::RegisterToolsRequest {
+        let mut req = crate::models::RegisterToolsRequest {
+            host_id: None,
             tools: vec![spec.to_remote_spec()],
         };
         let json = serde_json::to_value(&req).unwrap();
+        assert!(json.get("host_id").is_none());
+        let builder = ToolHost::builder("connection", "ws://localhost/ws").host_id("stable");
+        req.host_id = builder.host_id;
+        assert_eq!(serde_json::to_value(&req).unwrap()["host_id"], "stable");
+        assert_eq!(builder.client_id, "connection");
         assert_eq!(json["tools"][0]["name"], "Read");
         assert_eq!(json["tools"][0]["params"][0]["name"], "path");
     }

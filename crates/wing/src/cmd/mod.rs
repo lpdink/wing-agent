@@ -465,6 +465,9 @@ pub enum Command {
 
     /// Update session state — only the fields you pass are sent.
     ///
+    /// Use `--tools-add` and `--tools-remove` together or separately. Both
+    /// conflict with `--tools` and `--agent`.
+    ///
     /// One exception to read before scripting: `--agent` switches the
     /// template, and the new template's thinking / effort / yolo values come
     /// with it (the gateway rebuilds the agent); the command reports that.
@@ -773,6 +776,17 @@ pub async fn dispatch(cli: Cli) -> ExitCode {
         eprintln!(
             "wing error: {}",
             crate::stdio::resume_session_at_error(value)
+        );
+        return ExitCode::FAILURE;
+    }
+
+    // Top-level stdio options and update flags parse separately, out of reach of clap conflicts.
+    if let Some(Command::Update(args)) = &cli.command
+        && (args.tools_add.is_some() || args.tools_remove.is_some())
+        && (cli.is_stdio_mode() || cli.tools.is_some())
+    {
+        eprintln!(
+            "wing error: --tools-add and --tools-remove require `wing update` without stdio mode or --tools"
         );
         return ExitCode::FAILURE;
     }

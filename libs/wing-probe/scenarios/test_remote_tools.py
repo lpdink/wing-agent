@@ -15,7 +15,7 @@
 - ``test_remote_host_disconnect_aborts_in_flight_and_unregisters``：宿主在**在途调用**期间
   断开 → 该调用立即以 ``aborted`` 失败（不是等 ``remote_tool_timeout``）；工具从全局
   registry 注销；**已绑定该工具的会话不受影响**——继续对话仍成功、工具集声明逐字节不变
-  （KV cache 保护不变量）、再次调用走 "client ... is not connected" 的立即失败路径。
+  （KV cache 保护不变量）、再次调用收到宿主不可用结果。
   同 ID 的新宿主首次注册即成功，原会话的新调用恰好送达一次。
   判别"立即失败 vs 超时兜底"用错误文案（`aborted` / `not connected` vs `timed out after`），
   墙钟只作宽松上界（默认 `remote_tool_timeout` = 1800s）。
@@ -238,14 +238,18 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
         registry = await probe.driver_required.http.list_tools()
         assert _remote_refs(registry) == [], registry
 
-        assert probe.context(DISCONNECT_MODEL, index=1).tool_names == []
+        assert probe.context(DISCONNECT_MODEL, index=1).tool_names == [TOOL_NAME]
         declared = await session.chat("after disconnect")
         assert declared.data["subtype"] == "success", declared.data
         third_request = probe.request(DISCONNECT_MODEL, index=2)
-        assert third_request.context().tool_names == [], (
+        assert third_request.context().tool_names == [TOOL_NAME], (
             third_request.context().describe()
         )
-        assert third_request.body.get("tools", []) == []
+        assert (
+            third_request.body["tools"]
+            == probe.request(DISCONNECT_MODEL, 0).body["tools"]
+        )
+        assert (await session.info())["tools"] == []
         assert not any(
             "EchoNote" in str(message.get("content", ""))
             for message in third_request.body["messages"]
