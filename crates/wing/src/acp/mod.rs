@@ -55,6 +55,9 @@ use self::session::SessionHub;
 /// `wing acp` 的启动参数（进程级默认值，作用于之后创建的每个 ACP 会话）。
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct AcpArgs {
+    /// Stable MCP namespace (overrides WING_ACP_HOST_ID_ENV). Use a unique name per source.
+    #[arg(long)]
+    pub host_id: Option<String>,
     /// Agent template for new sessions (default: gateway default template).
     #[arg(long)]
     pub agent: Option<String>,
@@ -87,6 +90,8 @@ pub async fn run_acp(args: AcpArgs) -> ExitCode {
 }
 
 async fn run_acp_inner(args: AcpArgs) -> Result<ExitCode> {
+    let host_id = mcp::host_id(args.host_id.as_deref(), |key| std::env::var(key).ok())
+        .map_err(anyhow::Error::msg)?;
     let (host, port) = ensure_gateway().await?;
     let HeadlessGateway {
         http,
@@ -110,7 +115,7 @@ async fn run_acp_inner(args: AcpArgs) -> Result<ExitCode> {
         .with_context(|| format!("failed to connect to gateway at {ws_url}"))?;
     let client_id = gateway.client_id().to_string();
 
-    let hub = SessionHub::start(gateway, http, client_id);
+    let hub = SessionHub::start(gateway, http, client_id, host_id);
 
     agent::serve(hub, args).await.context("ACP serve failed")?;
     Ok(ExitCode::SUCCESS)

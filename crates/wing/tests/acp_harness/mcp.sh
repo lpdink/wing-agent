@@ -25,6 +25,7 @@ while IFS= read -r line; do
             esac ;;
         *'"method":"tools/call"'*)
             case "$line" in
+                *'"exit":true'*) exit 1 ;;
                 *'"hold":true'*) printf '%s\n' "$id" >"$1.held" ;;
                 *'"n":9007199254740993'*)
                     changed

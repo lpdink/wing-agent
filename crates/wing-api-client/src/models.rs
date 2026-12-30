@@ -1424,6 +1424,9 @@ pub struct RemoteToolSpec {
 /// POST /api/tools/register 请求体。
 #[derive(Debug, Clone, Serialize)]
 pub struct RegisterToolsRequest {
+    /// Stable namespace. Omission uses the WS client ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub tools: Vec<RemoteToolSpec>,
 }
 

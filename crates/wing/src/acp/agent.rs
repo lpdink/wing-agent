@@ -116,7 +116,7 @@ pub(super) async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Err
         .on_receive_notification(
             async move |msg: UntypedMessage, _cx: ConnectionTo<Client>| {
                 if msg.method == "mcp/message" {
-                    notifications.note_mcp_change(msg.params);
+                    notifications.mcp.notify(&msg.params);
                 } else if msg.method == "session/cancel"
                     && let Some(peer) = notifications.client_connection()
                 {
@@ -213,7 +213,7 @@ async fn handle(
                 Ok(new) => new,
                 Err(error) => return responder.respond_with_error(error),
             };
-            if let Err(error) = attached.prepare_mcp(hub, peer, servers).await {
+            if let Err(error) = attached.prepare_mcp(hub, peer, servers, true).await {
                 return responder.respond_with_error(error);
             }
             let id = response.session_id.clone();
@@ -615,7 +615,7 @@ async fn restore_session(
 ) -> Result<Attached, Error> {
     let key = session_id.to_string();
     let mut attached = attach_existing(hub, &key, cwd, replay).await?;
-    attached.prepare_mcp(hub, cx, servers).await?;
+    attached.prepare_mcp(hub, cx, servers, false).await?;
     if let Err(error) = attached.start_live(cx, || Ok(())) {
         attached.rollback(hub).await;
         return Err(error);
@@ -830,7 +830,6 @@ fn hub_error(error: HubError) -> Error {
         HubError::UnknownSession(_) => {
             wire::invalid("unknown session. Open it on this connection first.")
         }
-        HubError::Mcp(detail) => wire::failure(detail),
         HubError::Disconnected => {
             wire::failure("Gateway connection lost. Reconnect and reload the session.")
         }

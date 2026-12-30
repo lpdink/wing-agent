@@ -845,12 +845,17 @@ impl GatewayClient {
     // ============================================================
 
     /// 注册远程工具。`client_id` 经 X-Client-Id header 传递，指向已持有 WS 的 tool host。
+    /// `host_id` 是工具引用的稳定命名空间，省略时沿用 `client_id`。
     pub async fn register_tools(
         &self,
         client_id: &str,
+        host_id: Option<&str>,
         tools: Vec<RemoteToolSpec>,
     ) -> Result<RegisterToolsResponse, ApiClientError> {
-        let body = RegisterToolsRequest { tools };
+        let body = RegisterToolsRequest {
+            host_id: host_id.map(str::to_owned),
+            tools,
+        };
         let request = self
             .http
             .post(format!("{}{}", self.base_url, "/api/tools/register"))
@@ -1269,6 +1274,35 @@ mod tests {
         fn recorded(&self) -> Vec<Recorded> {
             self.recorded.lock().unwrap().clone()
         }
+    }
+
+    #[tokio::test]
+    async fn register_tools_preserves_connection_identity_and_optional_namespace() {
+        let stub = MockGateway::start(vec![(
+            "/api/tools/register",
+            200,
+            r#"{"ok":true,"registered":[]}"#,
+        )])
+        .await;
+        let client = GatewayClient::new(&stub.url, None).unwrap();
+        for namespace in [None, Some("stable")] {
+            assert!(
+                client
+                    .register_tools("connection", namespace, Vec::new())
+                    .await
+                    .unwrap()
+                    .ok
+            );
+        }
+        let requests = stub.recorded();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.client_id.as_deref(), Some("connection"));
+        }
+        assert_eq!(requests[0].body, r#"{"tools":[]}"#);
+        let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(body, serde_json::json!({"host_id":"stable","tools":[]}));
     }
 
     #[tokio::test]

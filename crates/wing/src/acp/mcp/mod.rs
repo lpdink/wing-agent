@@ -6,13 +6,11 @@ mod stdio;
 mod transport;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Mutex;
-use tokio::time::timeout;
+use sha2::{Digest, Sha256};
 use wing_api_client::models::{ToolImage, WsToolCallResult};
 
 use super::wire::Peer;
@@ -24,8 +22,6 @@ pub(super) const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 pub(super) const TOO_LARGE: &str = "MCP tools exceed the 16 MiB WebSocket limit";
 pub(super) const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
-pub(super) const DISCONNECTED_ERROR: &str =
-    "MCP connection disconnected. Reactivate the session to reconnect.";
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +32,7 @@ pub(super) struct StdioSpec {
     pub env: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Server {
     Stdio(StdioSpec),
     Acp { name: String, server_id: String },
@@ -51,83 +47,36 @@ impl Server {
     }
 
     pub fn identity_key(&self) -> String {
-        let mut parts = Vec::<String>::new();
         match self {
-            Self::Acp { name, server_id } => {
-                parts.push("acp".into());
-                parts.push(name.clone());
-                parts.push(server_id.clone());
-            }
-            Self::Stdio(spec) => {
-                parts.push("stdio".into());
-                parts.push(spec.name.clone());
-                parts.push(spec.command.to_string_lossy().into_owned());
-                parts.push(spec.args.len().to_string());
-                for arg in &spec.args {
-                    parts.push(arg.len().to_string());
-                    parts.push(arg.clone());
-                }
-                let mut env = spec.env.clone();
-                env.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-                parts.push(env.len().to_string());
-                for (name, value) in env {
-                    parts.push(name.len().to_string());
-                    parts.push(name);
-                    parts.push(value.len().to_string());
-                    parts.push(value);
-                }
-            }
+            Self::Acp { name, server_id } => format!("acp\0{name}\0{server_id}"),
+            Self::Stdio(spec) => format!("stdio\0{}", spec.name),
         }
-        parts.join("\0")
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Activation {
-    server_keys: Vec<String>,
-    needs_reactivation: bool,
-}
-
-impl Activation {
-    pub async fn attach(
-        slot: &Mutex<Self>,
-        host: &Arc<Host>,
-        peer: &Peer,
-        session_id: &str,
-        servers: Vec<Server>,
-    ) -> Result<AttachOutcome> {
-        let mut activation = timeout(SETUP_TIMEOUT, slot.lock())
-            .await
-            .map_err(|_| "MCP initialization timed out")?;
-        match host.attach_servers(peer, session_id, servers).await {
-            Ok(outcome) => {
-                activation.server_keys = outcome.keys.clone();
-                activation.needs_reactivation = false;
-                Ok(outcome)
-            }
-            Err(error) => {
-                activation.needs_reactivation = true;
-                Err(error)
-            }
+pub(super) fn host_id(
+    explicit: Option<&str>,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> Result<String> {
+    if let Some(id) = explicit {
+        if id.is_empty() || id == "default" || id.contains('.') || id.trim() != id {
+            return Err(
+                "Invalid --host-id. Choose a nonempty name without dots or surrounding whitespace. The name 'default' is reserved.",
+            );
+        }
+        return Ok(id.to_owned());
+    }
+    let keys = lookup("WING_ACP_HOST_ID_ENV").unwrap_or_default();
+    for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+        if let Some(value) = lookup(key).filter(|value| !value.trim().is_empty()) {
+            let hash = Sha256::digest(format!("{key}\0{value}"));
+            return Ok(format!(
+                "acp-{:032x}",
+                u128::from_be_bytes(hash[..16].try_into().unwrap())
+            ));
         }
     }
-
-    pub fn mark_failed(&mut self) {
-        self.needs_reactivation = true;
-    }
-
-    pub async fn prepare(&mut self, host: &Arc<Host>) -> Result<Vec<String>> {
-        if self.needs_reactivation {
-            return Err("MCP activation failed. Reactivate the session before prompting.");
-        }
-        host.prepare_session(&self.server_keys).await?;
-        for key in &self.server_keys {
-            if !host.has_upstream(key) {
-                return Err(DISCONNECTED_ERROR);
-            }
-        }
-        Ok(host.tool_refs_for_keys(&self.server_keys))
-    }
+    Ok(format!("acp-{}", uuid::Uuid::new_v4().simple()))
 }
 
 pub(super) fn result(id: &str, value: Value) -> Result<WsToolCallResult> {
@@ -185,6 +134,44 @@ enum Block {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn host_name_is_resolved_once_in_priority_order() {
+        for id in ["", "default", "spaces ", " spaces", "a.b"] {
+            assert!(host_id(Some(id), |_| panic!()).is_err());
+        }
+        assert_eq!(host_id(Some("fixed"), |_| panic!()).unwrap(), "fixed");
+        let mut seen = Vec::new();
+        let first = host_id(None, |key| {
+            seen.push(key.to_owned());
+            match key {
+                "WING_ACP_HOST_ID_ENV" => Some(" ,absent, empty, first,second".into()),
+                "absent" => None,
+                "empty" => Some(" ".into()),
+                "first" => Some(" raw ".into()),
+                _ => panic!(),
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, ["WING_ACP_HOST_ID_ENV", "absent", "empty", "first"]);
+        let from = |key: &str, value: &str| {
+            host_id(None, |k| {
+                Some(
+                    if k == "WING_ACP_HOST_ID_ENV" {
+                        key
+                    } else {
+                        value
+                    }
+                    .into(),
+                )
+            })
+            .unwrap()
+        };
+        assert_eq!(first, from("first", " raw "));
+        assert_ne!(first, from("second", " raw "));
+        assert_ne!(first, from("first", "raw"));
+        assert_ne!(host_id(None, |_| None), host_id(None, |_| None));
+    }
 
     #[test]
     fn optional_metadata_is_never_forwarded_as_tool_output() {

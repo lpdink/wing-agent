@@ -36,10 +36,11 @@ Place the options after `acp`. For example, an instance can use `commandArgs` of
 
 | Option | Behavior |
 | --- | --- |
+| `--host-id NAME` | Set the MCP namespace for the process. Use distinct names for independent sources. This overrides `WING_ACP_HOST_ID_ENV`. See [stable host names](acp-mcp.md#stable-host-names). |
 | `--agent NAME` | Select a gateway template. Omission uses the gateway default. |
 | `-m ID`, `--model ID` | Initial model ID from `wing models`. |
 | `--effort LEVEL` | Initial `low`, `medium`, `high`, `xhigh` or `max` session setting. Only the OpenAI-compatible transport forwards `reasoning_effort`. Model support depends on the provider. |
-| `--tools LIST` | Replace the tool set with comma-separated names. An empty string disables tools. Restrict tools at creation if the client should only read files. Supplied MCP tool refs are still selected explicitly when a session activates servers. |
+| `--tools LIST` | Set the starting tool list. An empty string disables built-in tools. `session/new` also selects tools from its supplied MCP servers. |
 | `--max-turns N` | Positive maximum number of model calls per user turn. |
 | `--json` | Global CLI flag. ACP uses JSON-RPC regardless of this flag. |
 
@@ -67,7 +68,7 @@ The client may include `_meta`. Wing assigns it no execution semantics. Nonempty
 
 ## Permissions, usage and failures
 
-- Every activation supplies a fresh MCP list, while `wing acp` hosts upstream connections and the published catalog for the lifetime of its connection. Starting `wing acp` trusts that client's MCP servers; there is no trust file, trust flag, allowlist or secondary confirmation. Client-supplied stdio programs run with the current OS user's permissions, and MCP tool calls go directly to `tools/call` without a Wing `session/request_permission` card, including in non-YOLO sessions. The source ACP session incrementally adds its supplied tool refs so its first prompt works even with a restricted template or explicit `--tools` list; it does not overwrite offline selections or resurrect user removals. Other sessions see host tools through `wing tools` and select them with normal tool updates such as `wing update SESSION_ID --tools Read,<host>.<tool>`. Never put credentials in MCP server arguments, tool descriptions, schemas or results: declarations reach the model and actual calls and results appear in session events and history. See [MCP setup and limits](acp-mcp.md).
+- The ACP host publishes the servers supplied with `session/new`, `session/load` and `session/resume`. Only `session/new` adds their tools to the session. A resume, catalog refresh or disconnect preserves existing selections, including explicit removals. Use `wing tools` to discover online references and `wing update SESSION_ID --tools-add HOST.TOOL` to select one. Callers can share a host across sessions. Keep credentials out of descriptions, schemas, arguments and results. See [MCP setup and limits](acp-mcp.md).
 - New ACP sessions disable YOLO. A restored YOLO session can be viewed, but Wing refuses prompts while YOLO is active. If you own the session and want approval prompts, run `wing update SESSION_ID --yolo off` in Wing. Avoid changing permissions through a second controller during a turn. Bash asks for a one-time decision with `session/request_permission`. Unknown choices, cancellation and client errors do not grant permission. Other built-in tools keep their own rules; MCP tools have no Wing approval path. The T3 runtime policy does not sandbox the gateway.
 - With `elicitation.form` Wing sends ordinary questions together using `elicitation/create`. Answers are matched by question ID. Clients without forms receive one permission card per question. This fallback can select one listed answer or leave the question unanswered. Use a form-capable client for free text and multiple choices.
 - `usage_update.used` and `size` are the current context occupancy and window. Per-turn `usage` is on the v1 prompt response or v2 idle update when the gateway reports counts. Input includes cache hits. `totalTokens` sums input and output across the turn's model calls. Wing supplies no estimated cost.
@@ -86,7 +87,7 @@ Build both binaries with `make build` and prepare the [Probe environment](../AGE
 WING_BIN="$PWD/target/debug/wing" WING_GATEWAY_BIN="$PWD/target/go/wing-gateway" \
   uv run --project libs/wing-probe --locked python -m pytest -q \
   libs/wing-probe/scenarios/test_acp_protocol.py libs/wing-probe/scenarios/test_acp_live.py \
-  libs/wing-probe/scenarios/test_acp_mcp.py
+  libs/wing-probe/scenarios/test_acp_mcp.py libs/wing-probe/scenarios/test_restart_consumers.py
 ```
 
 The fixed frames exercise both generations, including the T3 initialization offer, permission outcomes, form answers, replay, tool diffs, concurrent cancellation and provider failure. The Rust `acp_e2e` suite separately covers gateway stream loss and session-specific image previews.

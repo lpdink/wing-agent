@@ -30,7 +30,6 @@
 //! 空闲语义）；[`SessionHub::close_session`] 负责回收条目与卡片记忆（幂等）。
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
@@ -108,8 +107,6 @@ pub enum HubError {
     UnknownSession(String),
     /// 网关拒绝了请求（HTTP 4xx/5xx、连接失败……）。
     Gateway(String),
-    /// Only static, locally authored diagnostics may be shown in the permission client.
-    Mcp(&'static str),
     /// WS 事件流已断（网关进程没了 / 连接被回收）。
     Disconnected,
     /// 有界等待超时（回放快照 / 关闭收口）；字段是给用户看的诊断。
@@ -121,7 +118,6 @@ impl fmt::Display for HubError {
         match self {
             Self::UnknownSession(id) => write!(f, "unknown session: {id}"),
             Self::Gateway(detail) => write!(f, "gateway request failed: {detail}"),
-            Self::Mcp(detail) => f.write_str(detail),
             Self::Disconnected => write!(f, "gateway connection lost"),
             Self::Timeout(detail) => write!(f, "timed out: {detail}"),
         }
@@ -140,8 +136,6 @@ fn gateway_error(err: wing_api_client::ApiClientError) -> HubError {
 
 /// 一个 wing 会话在 ACP 侧的运行态。
 struct SessionEntry {
-    mcp: tokio::sync::Mutex<mcp::Activation>,
-    mcp_refs: Mutex<Vec<String>>,
     cancel_setup: Notify,
     id: String,
     /// prompt 串行化闸门（同会话第二个 prompt 排队等它）。
@@ -369,8 +363,6 @@ impl SessionEntry {
     fn new(id: &str) -> Self {
         Self {
             id: id.to_string(),
-            mcp: Default::default(),
-            mcp_refs: Mutex::new(Vec::new()),
             cancel_setup: Notify::new(),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             cancel: watch::channel(false).0,
@@ -789,8 +781,13 @@ impl SessionHub {
     ///
     /// 泵持有连接本体的**弱引用**（防循环引用）：hub 被丢弃 → 出站 channel 关闭 →
     /// 泵退出。
-    pub fn start(ws: GatewayClient, http: GatewayApiClient, client_id: String) -> Arc<Self> {
-        let (hub, outbound_rx) = Self::new_unstarted(http, client_id);
+    pub fn start(
+        ws: GatewayClient,
+        http: GatewayApiClient,
+        client_id: String,
+        host_id: String,
+    ) -> Arc<Self> {
+        let (hub, outbound_rx) = Self::new_unstarted(http, client_id, host_id);
         tokio::spawn(pump(ws, Arc::downgrade(&hub), outbound_rx));
         hub
     }
@@ -803,10 +800,11 @@ impl SessionHub {
     fn new_unstarted(
         http: GatewayApiClient,
         client_id: String,
+        host_id: String,
     ) -> (Arc<Self>, mpsc::Receiver<ClientRequest>) {
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
         let (closed, closed_rx) = watch::channel(false);
-        let mcp = mcp::Host::new(http.clone(), client_id.clone());
+        let mcp = mcp::Host::new(http.clone(), client_id.clone(), host_id);
         let hub = Arc::new(Self {
             mcp,
             http,
@@ -850,51 +848,6 @@ impl SessionHub {
     /// `config_option_update`，而那里没有 handler 的 `cx`（见 [`SessionHub::client_connection`]）。
     pub(super) fn register_client_connection(&self, client: Peer) {
         *self.client.lock().expect("hub mutex poisoned") = Some(client);
-    }
-
-    pub(super) fn note_mcp_change(&self, params: serde_json::Value) {
-        if let Some(key) = self.mcp.notify(&params) {
-            self.mcp.trigger_refresh(key);
-        }
-    }
-
-    async fn sync_session_mcp_refs(
-        &self,
-        entry: &Arc<SessionEntry>,
-        mut new_refs: Vec<String>,
-    ) -> Result<(), &'static str> {
-        new_refs.sort();
-        new_refs.dedup();
-        let old = entry.mcp_refs.lock().unwrap().clone();
-        if old == new_refs {
-            return Ok(());
-        }
-        let old_set = old.iter().cloned().collect::<HashSet<_>>();
-        let new_set = new_refs.iter().cloned().collect::<HashSet<_>>();
-        let added = new_refs
-            .iter()
-            .filter(|reference| !old_set.contains(*reference))
-            .cloned()
-            .collect::<Vec<_>>();
-        let removed = old
-            .iter()
-            .filter(|reference| !new_set.contains(*reference))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !added.is_empty() || !removed.is_empty() {
-            let request = UpdateSessionRequest {
-                session_id: entry.id.clone(),
-                tools_add: (!added.is_empty()).then_some(added),
-                tools_remove: (!removed.is_empty()).then_some(removed),
-                ..Default::default()
-            };
-            self.http.update_session(&request).await.map_err(|err| {
-                super::wire::gateway_diagnostic("/api/session/update", &err);
-                "Could not update the session tool selection. Check Wing before retrying."
-            })?;
-        }
-        *entry.mcp_refs.lock().unwrap() = new_refs;
-        Ok(())
     }
 
     /// 客户端连接句柄（未注册时为 None）。
@@ -1630,6 +1583,7 @@ impl Attached {
         hub: &SessionHub,
         peer: &Peer,
         servers: Vec<mcp::Server>,
+        initialize_selection: bool,
     ) -> Result<(), Error> {
         let cancel = Arc::clone(&self.entry);
         let closing = cancel.cancel_setup.notified();
@@ -1640,9 +1594,7 @@ impl Attached {
                 biased;
                 () = closing => Err("Session closing"),
                 () = hub.stream_dead() => Err("MCP gateway disconnected"),
-                result = mcp::Activation::attach(
-                    &cancel.mcp,
-                    &hub.mcp,
+                result = hub.mcp.attach_servers(
                     peer,
                     &self.session_id,
                     servers,
@@ -1652,7 +1604,6 @@ impl Attached {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(detail) => {
-                cancel.mcp.lock().await.mark_failed();
                 if self.created {
                     hub.rollback_subscription(&self.session_id).await;
                 } else {
@@ -1661,19 +1612,27 @@ impl Attached {
                 return Err(Error::new(-32603, detail));
             }
         };
-        let refs = hub.mcp.tool_refs_for_keys(&outcome.keys);
-        if let Err(detail) = hub.sync_session_mcp_refs(&cancel, refs).await {
-            let timeout_error = hub
-                .mcp
-                .rollback_session_attach(&self.session_id, &outcome)
-                .await;
-            cancel.mcp.lock().await.mark_failed();
-            if self.created {
+        let refs = initialize_selection.then(|| hub.mcp.tool_refs_for_keys(&outcome.keys));
+        if let Some(refs) = refs.filter(|refs| !refs.is_empty()) {
+            let request = UpdateSessionRequest {
+                session_id: self.session_id.clone(),
+                tools_add: Some(refs),
+                ..Default::default()
+            };
+            if let Err(err) = hub.http.update_session(&request).await {
+                super::wire::gateway_diagnostic("/api/session/update", &err);
+                let cleanup = hub
+                    .mcp
+                    .rollback_session_attach(&self.session_id, &outcome)
+                    .await;
                 hub.rollback_subscription(&self.session_id).await;
-            } else {
-                self.start_live(peer, || Ok(()))?;
+                return Err(Error::new(
+                    -32603,
+                    cleanup.unwrap_or(
+                        "Could not update the session tool selection. Check Wing before retrying.",
+                    ),
+                ));
             }
-            return Err(Error::new(-32603, timeout_error.unwrap_or(detail)));
         }
         self.mcp_attach = Some(outcome);
         Ok(())
@@ -1722,7 +1681,6 @@ impl Attached {
                 .rollback_session_attach(&self.session_id, &outcome)
                 .await;
         }
-        self.entry.mcp.lock().await.mark_failed();
         if self.created {
             hub.rollback_subscription(&self.session_id).await;
         }
@@ -1934,21 +1892,6 @@ impl Turn {
             media: None,
             origin_session_id: None,
         };
-        let prepare = async {
-            let refs = {
-                let mut activation = self.entry.mcp.lock().await;
-                activation.prepare(&hub.mcp).await.map_err(HubError::Mcp)?
-            };
-            hub.sync_session_mcp_refs(&self.entry, refs)
-                .await
-                .map_err(HubError::Mcp)?;
-            let permit = self
-                .outbound
-                .reserve()
-                .await
-                .map_err(|_| HubError::Disconnected)?;
-            Ok::<_, HubError>(permit)
-        };
         let permit = tokio::select! {
             biased;
             () = hub.stream_dead() => return Err(HubError::Disconnected),
@@ -1957,7 +1900,7 @@ impl Turn {
                 check_stream()?;
                 return Ok(false);
             },
-            ready = prepare => ready?,
+            ready = self.outbound.reserve() => ready.map_err(|_| HubError::Disconnected)?,
         };
         let state = self.entry.inner.lock().unwrap();
         check_stream()?;
@@ -2235,36 +2178,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_ref_sync_reports_update_failure_and_applies_removed_refs() {
-        let (hub, _outbound, lines) = recording_http_failure("/api/session/update").await;
-        let entry = hub.register("s1");
-        let error = hub
-            .sync_session_mcp_refs(&entry, vec!["host.b".into(), "host.a".into()])
-            .await
-            .expect_err("failed update must be visible");
-        assert!(
-            error.contains("Could not update the session tool selection"),
-            "{error}"
-        );
-        assert!(entry.mcp_refs.lock().unwrap().is_empty());
-        hub.sync_session_mcp_refs(&entry, vec!["host.b".into(), "host.a".into()])
-            .await
-            .expect("retry succeeds");
-        assert_eq!(*entry.mcp_refs.lock().unwrap(), vec!["host.a", "host.b"]);
-        hub.sync_session_mcp_refs(&entry, vec!["host.b".into()])
-            .await
-            .expect("removal succeeds");
-        assert_eq!(*entry.mcp_refs.lock().unwrap(), vec!["host.b"]);
-        let lines = lines.lock().unwrap();
-        assert_eq!(lines.len(), 3);
-        assert!(
-            lines
-                .iter()
-                .all(|line| line.contains("/api/session/update"))
-        );
-    }
-
-    #[tokio::test]
     async fn v2_commit_must_reach_the_responder_before_an_interrupt_can_fail() {
         let (hub, mut outbound) = hub_with_dead_http().await;
         let entry = hub.register("s1");
@@ -2465,7 +2378,7 @@ mod tests {
     fn test_hub() -> (Arc<SessionHub>, mpsc::Receiver<ClientRequest>) {
         let http = GatewayApiClient::new("http://127.0.0.1:9", None)
             .expect("reqwest client builds without a server");
-        SessionHub::new_unstarted(http, "client-test".into())
+        SessionHub::new_unstarted(http, "client-test".into(), "host-test".into())
     }
 
     /// 轮询一个可观测条件，直到它成立（**零真实时间**：只让出执行权）。
@@ -2500,7 +2413,7 @@ mod tests {
         });
         let http =
             GatewayApiClient::new(format!("http://{addr}"), None).expect("reqwest client builds");
-        SessionHub::new_unstarted(http, "client-test".into())
+        SessionHub::new_unstarted(http, "client-test".into(), "host-test".into())
     }
 
     /// 测试用 hub，HTTP 指向一个「记录请求行」的极简监听：首次订阅回 500（触发回滚），
@@ -2580,7 +2493,8 @@ mod tests {
         });
         let http =
             GatewayApiClient::new(format!("http://{addr}"), None).expect("reqwest client builds");
-        let (hub, outbound_rx) = SessionHub::new_unstarted(http, "client-test".into());
+        let (hub, outbound_rx) =
+            SessionHub::new_unstarted(http, "client-test".into(), "host-test".into());
         (hub, outbound_rx, lines)
     }
 
