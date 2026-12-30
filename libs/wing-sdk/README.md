@@ -93,29 +93,11 @@ SDK 的远程 `Read` 读取文本。需要让视觉模型查看网关上的图�
 
 路径类工具（Read/Write/Edit/Glob/Grep）受 workspace 约束（realpath 校验，
 拒绝逃逸）；**这不是安全边界**——Bash 工具不受限，可访问宿主任意资源。
-远程工具没有内置 Bash 的逐次审批路径，只应连接受信任的 Gateway，并在工具宿主自行实施授权和隔离。
+远程工具没有内置 Bash 的逐次审批路径，也没有 MCP 专用授权或二次确认；应只连接受信任的 Gateway，并在工具宿主自行实施授权和隔离。
 
-### WebSocket 单轮工具
+### 完整 schema 与取消
 
-`wing_sdk.scoped` 供持有用户 WebSocket 的客户端使用。按[网关单轮工具协议](../../gateway/README.md#websocket-单轮工具)声明 `client_id`、订阅会话，并在原连接上发送用户消息。开启鉴权时需 `admin`。下例在一条已连接的 `ws` 上发送工具声明。
-
-```python
-import json
-from wing_sdk.scoped import ScopedToolSpec
-
-
-async def prompt(ws, session_id, request_id):
-    spec = ScopedToolSpec("queue_status", {"type": "object", "properties": {}})
-    body = {
-        "session_id": session_id,
-        "request_id": request_id,
-        "content": "查询队列",
-        "scoped_tools": [spec.to_dict()],
-    }
-    await ws.send(json.dumps(body))
-```
-
-对收到的 JSON 对象调用 `wing_sdk.scoped.decode_scoped_rpc(frame)`，普通事件和常驻调用返回 `None`。收到 `ScopedToolCall` 时，按本连接的 `session_id`、`request_id` 和 `name` 核对授权和参数，再用并发任务处理，原连接返回 `tool_call_result`。读循环需持续接收 `ToolCallCancel` 并按 `call_id` 取消在途任务。断开时清理全部任务和授权映射。`ToolHost` 的 HTTP 注册流程继续用于常驻工具。
+`ToolHost.tool(..., input_schema={...})` 或 `RemoteToolSpec(input_schema=...)` 可以直接提供完整 JSON Schema（与 `params` 二选一），数值和嵌套结构原样经 `/api/tools/register` 发送。收到 `tool_call_cancel` 时只取消对应 `call_id` 的在途任务；WebSocket 断开时取消该宿主全部在途任务。宿主不发送结果帧给已取消的调用，因此迟到回复不会结算新调用。`ToolHost` 只在连接存活期间注册目录：退出后 Gateway 撤销该宿主的工具。
 
 ### GatewayClient
 

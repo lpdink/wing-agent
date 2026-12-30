@@ -39,6 +39,7 @@ class RemoteToolSpec:
     description: str = ""
     llm_name: str | None = None
     params: list[ToolParam] = field(default_factory=list)
+    input_schema: dict[str, Any] | None = None
 
     def to_dict(self) -> dict:
         d: dict[str, Any] = {"name": self.name}
@@ -48,6 +49,8 @@ class RemoteToolSpec:
             d["llm_name"] = self.llm_name
         if self.params:
             d["params"] = [p.to_dict() for p in self.params]
+        if self.input_schema is not None:
+            d["input_schema"] = self.input_schema
         return d
 
 
