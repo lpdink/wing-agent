@@ -340,10 +340,22 @@ func (st *state) loadPending() {
 		if err == nil {
 			if st.chain.HasUUID(pending.NodeID()) {
 				st.clearPending()
-			} else {
-				st.pendingCompact = &pending
-				st.compactDecision(nil)
+				return
 			}
+			if st.managed != nil && st.managed.log != nil {
+				kind, scanErr := scanBranchTarget(st.managed.log, pending.NodeID())
+				if scanErr != nil {
+					st.logCompactFailure("Could not load pending compaction", "load_pending", compactStorageKind(scanErr))
+					st.clearPending()
+					return
+				}
+				if kind != branchTargetAbsent {
+					st.clearPending()
+					return
+				}
+			}
+			st.pendingCompact = &pending
+			st.compactDecision(nil)
 			return
 		}
 	}

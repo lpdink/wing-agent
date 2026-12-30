@@ -78,6 +78,12 @@ type BranchTargetNotFoundError struct {
 	event bool
 }
 
+// NewBranchTargetNotFound builds the public classification after an on-demand
+// durable lookup.
+func NewBranchTargetNotFound(uuid string, event bool) *BranchTargetNotFoundError {
+	return &BranchTargetNotFoundError{uuid: uuid, event: event}
+}
+
 func (e *BranchTargetNotFoundError) Error() string {
 	if e.event {
 		return fmt.Sprintf("UUID %q is not a message node", e.uuid)
@@ -91,14 +97,13 @@ func (chain *Chain) branchMessage(id string) (Node, error) {
 		return Node{}, fmt.Errorf("blank UUID: %w", ErrOutsideWindow)
 	}
 	node, indexed := chain.Find(id)
-	wasMessage, retired := chain.retired[id]
-	if !indexed && !retired {
+	if !indexed {
 		return Node{}, &BranchTargetNotFoundError{uuid: id}
 	}
-	if node.Message == nil && !wasMessage {
+	if node.Message == nil {
 		return Node{}, &BranchTargetNotFoundError{uuid: id, event: true}
 	}
-	if retired || !slices.Contains(chain.active, node) {
+	if !slices.Contains(chain.active, node) {
 		return Node{}, fmt.Errorf("UUID %q: %w", id, ErrOutsideWindow)
 	}
 	return node, nil
@@ -215,22 +220,59 @@ func (chain *Chain) validate(plan HistoryPlan) error {
 	return nil
 }
 
-func (chain *Chain) Apply(plan HistoryPlan) error {
+// Install applies one committed plan. Replacements return a fresh active-only
+// chain so the previous index and bodies can be collected while in-flight
+// readers still hold the old snapshot. Appends extend the same chain in place.
+func (chain *Chain) Install(plan HistoryPlan) (*Chain, error) {
 	if err := chain.validate(plan); err != nil {
+		return nil, err
+	}
+	if !plan.replace {
+		if chain.indexed == nil {
+			chain.indexed = make(map[string]Node)
+		}
+		for _, node := range plan.nodes {
+			id, _, _ := node.links()
+			chain.indexed[id] = node
+		}
+		chain.tip = plan.tip
+		chain.active = append(chain.active, plan.nodes...)
+		return chain, nil
+	}
+	overrides := make(map[string]Node, len(plan.nodes))
+	for _, node := range plan.nodes {
+		if id, _, _ := node.links(); id != "" {
+			overrides[id] = node
+		}
+	}
+	var path []Node
+	seen := make(map[string]bool, len(plan.nodes)+4)
+	for id := plan.tip; id != "" && !seen[id]; {
+		seen[id] = true
+		node, ok := overrides[id]
+		if !ok {
+			node, ok = chain.indexed[id]
+		}
+		if !ok {
+			break
+		}
+		path = append(path, node)
+		_, parent, _ := node.links()
+		id = parent
+	}
+	slices.Reverse(path)
+	return installActive(path, plan.tip, chain.shadowed), nil
+}
+
+// Apply keeps direct callers mutation-compatible; session installs the fresh
+// replacement returned by Install instead of rewriting an older chain.
+func (chain *Chain) Apply(plan HistoryPlan) error {
+	next, err := chain.Install(plan)
+	if err != nil {
 		return err
 	}
-	if chain.indexed == nil {
-		chain.indexed = make(map[string]Node)
-	}
-	for _, node := range plan.nodes {
-		id, _, _ := node.links()
-		chain.indexed[id] = node
-	}
-	chain.tip = plan.tip
-	if plan.replace {
-		chain.active = chain.walk(chain.tip, false)
-	} else {
-		chain.active = append(chain.active, plan.nodes...)
+	if next != chain {
+		*chain = *next
 	}
 	return nil
 }
@@ -477,8 +519,16 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 			skip[id]--
 		} else if cut != nil && id == target {
 			m := node.Message
-			found = m != nil && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft
-			return false
+			if m != nil && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft {
+				found = true
+				return false
+			}
+			// An earlier discarded copy with the same UUID is not the active
+			// cut. Skip it instead of stopping the scan.
+			if m != nil && m.Role != RoleTool {
+				decoder.unlinked = nil
+			}
+			return true
 		}
 		// A skipped assistant cannot rescue a tool result. A skipped tool
 		// or event can still propagate the rejection to later descendants.
@@ -576,13 +626,13 @@ func (d *HistoryDecoder) forkPrefix(records []forkRecord, window []Node, current
 // Child verifies the actual encoded records with the same leaf selection as
 // cold recovery. Do this before staging a directory or publishing a session.
 func (plan ForkPlan) Child(nodes []Node) (*Chain, error) {
-	chain := NewChain(nodes)
-	if len(nodes) != len(plan.Records) || !slices.EqualFunc(plan.window, chain.active, func(index int, node Node) bool {
+	full := NewChain(nodes)
+	if len(nodes) != len(plan.Records) || !slices.EqualFunc(plan.window, full.active, func(index int, node Node) bool {
 		return index < len(nodes) && nodes[index] == node
 	}) {
 		return nil, fmt.Errorf("fork would select another branch: %w", ErrOutsideWindow)
 	}
-	return chain, nil
+	return activeChainFrom(full), nil
 }
 
 func (plan *ForkPlan) remapFork(newID func() string) error {

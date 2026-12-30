@@ -72,14 +72,14 @@ func (l *fileLog) Scan(yield func(json.RawMessage) bool) error {
 
 // ScanWithProjection tries project on seekable history. Declining a projection
 // falls back to the ordinary scan. A read error always fails the entire load.
-func ScanWithProjection(log MessageLog, project func(*io.SectionReader) (bool, error), yield func(json.RawMessage) bool) error {
+func ScanWithProjection(log MessageLog, project func(*HistorySnapshot) (bool, error), yield func(json.RawMessage) bool) error {
 	if l, ok := log.(*fileLog); ok {
 		return l.scan(yield, project)
 	}
 	return log.Scan(yield)
 }
 
-func (l *fileLog) scan(yield func(json.RawMessage) bool, project func(*io.SectionReader) (bool, error)) error {
+func (l *fileLog) scan(yield func(json.RawMessage) bool, project func(*HistorySnapshot) (bool, error)) error {
 	l.mu.Lock()
 	s := l.store
 	id, unlock, err := s.lockSession(l.id, false, false)
@@ -97,7 +97,7 @@ func (l *fileLog) scan(yield func(json.RawMessage) bool, project func(*io.Sectio
 	}
 	defer file.Close()
 	if project != nil && size > 0 {
-		if ok, err := project(io.NewSectionReader(file, 0, size)); ok || err != nil {
+		if ok, err := project(newHistorySnapshot(file, size)); ok || err != nil {
 			return err
 		}
 	}

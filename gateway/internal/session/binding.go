@@ -396,7 +396,7 @@ func (st *state) confirmToolPublication() error {
 	if err := pending.confirm(); err != nil {
 		return errors.Join(ErrUncertainHistory, err)
 	}
-	if err := st.chain.Apply(pending.plan); err != nil {
+	if err := st.installHistory(pending.plan); err != nil {
 		return err
 	}
 	// Accounting can advance in memory while an existing turn is unwinding.
@@ -478,7 +478,7 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 	if err := historyWriteError(result, err); err != nil {
 		return err
 	}
-	if err := st.chain.Apply(plan); err != nil {
+	if err := st.installHistory(plan); err != nil {
 		return err
 	}
 	m.metadata = meta

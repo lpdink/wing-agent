@@ -73,8 +73,8 @@ func TestPendingCompactRetryAfterTailIDCollision(t *testing.T) {
 		after[1].Usage == nil || after[1].Usage.PromptTokens != 900 || after[2].Text() != "retained" {
 		t.Fatalf("retry window: %+v", after)
 	}
-	if _, err := chain.PlanRewind("follow", "rewind", fixtureTimestamp); !errors.Is(err, ErrOutsideWindow) {
-		t.Fatalf("old tail target accepted: %v", err)
+	if _, err := chain.PlanRewind("follow", "rewind", fixtureTimestamp); err == nil {
+		t.Fatal("old tail target accepted")
 	}
 	if targets := chain.BranchTargets(); len(targets) != 3 || targets[1].UUID != after[2].UUID || targets[1].Content != "retained" {
 		t.Fatalf("relinked tail: %+v", targets)

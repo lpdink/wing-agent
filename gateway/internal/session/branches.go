@@ -46,7 +46,11 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 		}
 		plan, err := st.chain.PlanRewind(target, messageID(), stamp(time.Now()))
 		if err != nil {
-			return nil, invalidf("%s", err)
+			resolved, scanErr := st.resolveAbsentBranchTarget(target, err)
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			return nil, invalidf("%s", resolved)
 		}
 		if target != "current" {
 			st.invalidateDream()
@@ -141,6 +145,13 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 		}
 		return ctx.Err()
 	}, target, messageID)
+	if err != nil {
+		resolved, scanErr := st.resolveAbsentBranchTarget(target, err)
+		if scanErr != nil {
+			return forkSource{}, scanErr
+		}
+		err = resolved
+	}
 	if errors.Is(err, conversation.ErrOutsideWindow) {
 		return forkSource{}, invalidf("%s", err)
 	}

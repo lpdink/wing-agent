@@ -6,8 +6,7 @@ import "slices"
 // nodes and their nested message and event values are read-only snapshots.
 type Chain struct {
 	indexed  map[string]Node
-	shadowed map[string]int  // Decodable occurrences before each winning UUID, including filtered results.
-	retired  map[string]bool // Before the projected window, true for a message and false for an event.
+	shadowed map[string]int // Decodable occurrences before each winning UUID, including filtered results.
 	active   []Node
 	tip      string
 }
@@ -44,6 +43,30 @@ func (chain *Chain) countEarlier(id string, n int) {
 		chain.shadowed = make(map[string]int)
 	}
 	chain.shadowed[id] += n
+}
+
+// installActive is the single active-window installation point. It only keeps
+// nodes reachable in the model window, so replaced history bodies can be
+// collected once callers drop the previous Chain.
+func installActive(nodes []Node, tip string, shadowed map[string]int) *Chain {
+	chain := &Chain{indexed: make(map[string]Node, len(nodes)), active: slices.Clone(nodes), tip: tip}
+	for _, node := range nodes {
+		if id, _, _ := node.links(); id != "" {
+			chain.indexed[id] = node
+		}
+	}
+	for id, count := range shadowed {
+		if _, ok := chain.indexed[id]; ok && count > 0 {
+			chain.countEarlier(id, count)
+		}
+	}
+	return chain
+}
+
+// activeChainFrom drops every node outside the active window, keeping only
+// duplicate counters for the installed window.
+func activeChainFrom(full *Chain) *Chain {
+	return installActive(full.Active(), full.tip, full.shadowed)
 }
 
 func (node Node) links() (uuid, parent, unzip string) {
@@ -87,11 +110,10 @@ func (chain *Chain) walk(tip string, acrossCompact bool) []Node {
 
 func (chain *Chain) Tip() string { return chain.tip }
 
-// HasUUID also covers recorded IDs outside a restored window.
+// HasUUID reports whether the installed active window contains this UUID.
 func (chain *Chain) HasUUID(uuid string) bool {
 	_, indexed := chain.indexed[uuid]
-	_, retired := chain.retired[uuid]
-	return indexed || retired
+	return indexed
 }
 
 func (chain *Chain) Find(uuid string) (Node, bool) {
@@ -101,8 +123,8 @@ func (chain *Chain) Find(uuid string) (Node, bool) {
 
 func (chain *Chain) Active() []Node { return slices.Clone(chain.active) }
 
-// RetainedHistory follows unzip links through the retained nodes. Use HistoryDecoder on
-// the durable log for the complete history of a projected session.
+// RetainedHistory follows unzip links through retained nodes. Summary links
+// outside the installed window are followed only by on-demand operations.
 func (chain *Chain) RetainedHistory() []Node { return chain.walk(chain.tip, true) }
 
 // Window projects the active chain to model messages in chain order.

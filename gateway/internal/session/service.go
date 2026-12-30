@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -438,6 +439,19 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err
+	}
+	if lastResult == nil && needsTurnResult(meta) {
+		var decoder conversation.HistoryDecoder
+		if err := log.Scan(func(line json.RawMessage) bool {
+			if err := decoder.AppendLine(line); err != nil {
+				s.options.Logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
+			}
+			return true
+		}); err != nil {
+			log.Seal()
+			return nil, storage.Metadata{}, binding{}, nil, err
+		}
+		lastResult = decoder.RetainedTurnEnd()
 	}
 	metadataChanged := reconcileTurnMetadata(meta, lastResult)
 	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&

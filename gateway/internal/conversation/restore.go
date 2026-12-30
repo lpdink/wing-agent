@@ -1,13 +1,12 @@
 package conversation
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"io"
-	"math"
 	"slices"
+	"unicode/utf8"
 )
 
 // TurnEnd holds only the facts needed to reconcile session metadata. Even a
@@ -24,126 +23,348 @@ func (node Node) turnEnd() *TurnEnd {
 	return &TurnEnd{node.Event.Timestamp, textField(node.Event.Payload, "subtype")}
 }
 
-// Restore determines the last reachable completion while the entire index is available.
-func (d *HistoryDecoder) Restore() (*Chain, *TurnEnd) {
-	chain := d.Chain()
+// TurnEnd finds the last reachable completion in the installed window.
+func (chain *Chain) TurnEnd() *TurnEnd {
 	for _, node := range slices.Backward(chain.RetainedHistory()) {
 		if end := node.turnEnd(); end != nil {
-			return chain, end
+			return end
 		}
 	}
-	return chain, nil
+	return nil
 }
 
-// TryRestoreWindow recognizes a short, linear suffix rooted at a compact
-// message. The prefix must prove that every ID is unique and every link
-// points backwards. Otherwise the caller runs HistoryDecoder on the same file.
-func TryRestoreWindow(snapshot *io.SectionReader) (*Chain, *TurnEnd, error) {
-	// Bound read-ahead and avoid a second pass over large active windows.
-	const tailSize = 256 << 10
-	if snapshot.Size() < 4*tailSize {
-		return nil, nil, nil
+// Restore builds the active-only chain after a full streaming decode.
+func (d *HistoryDecoder) Restore() (*Chain, *TurnEnd) {
+	chain := activeChainFrom(d.Chain())
+	return chain, chain.TurnEnd()
+}
+
+// RetainedTurnEnd follows summary links through every decoded node.
+func (d *HistoryDecoder) RetainedTurnEnd() *TurnEnd {
+	return d.Chain().TurnEnd()
+}
+
+// WindowSource exposes one fixed plain-JSONL snapshot for reverse locating.
+type WindowSource interface {
+	Size() int64
+	Reverse(func(line []byte, start int64) bool) error
+	ScanFrom(start int64, yield func(json.RawMessage) bool) error
+}
+
+// RestoreWindow locates the contiguous range covering the active chain from
+// the tail, then decodes only that range in original order so tool pairing and
+// orphan filtering stay identical. A nil chain declines to the streaming path.
+func RestoreWindow(source WindowSource) (*Chain, *TurnEnd, error) {
+	if source.Size() == 0 {
+		return installActive(nil, "", nil), nil, nil
 	}
-	tail := make([]byte, tailSize)
-	if _, err := snapshot.ReadAt(tail, snapshot.Size()-tailSize); err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
+	start, blocks, lines, found, err := locateWindowStart(source)
+	if err != nil || !found {
 		return nil, nil, err
 	}
-	marker := bytes.LastIndex(tail, []byte(`"unzip_last_uuid"`))
-	if marker < 0 {
-		return nil, nil, nil
+	var decoder HistoryDecoder
+	for i := len(lines) - 1; i >= 0; i-- {
+		ref := lines[i]
+		line := blocks[ref.block][ref.start:ref.end]
+		if err := decoder.AppendLine(json.RawMessage(line)); err != nil && !validStoredLine(line) {
+			// Storage normalizes legacy non-finite numbers; reread this range
+			// through the storage view only when raw bytes are not JSON.
+			var fallback HistoryDecoder
+			if err := source.ScanFrom(start, func(line json.RawMessage) bool {
+				_ = fallback.AppendLine(line)
+				return true
+			}); err != nil {
+				return nil, nil, err
+			}
+			chain, end := fallback.Restore()
+			return chain, end, nil
+		}
 	}
-	start := bytes.LastIndexByte(tail[:marker], '\n')
-	if start < 0 {
-		return nil, nil, nil
+	blocks, lines = nil, nil
+	chain, end := decoder.Restore()
+	return chain, end, nil
+}
+
+func validStoredLine(line []byte) bool {
+	return len(line) != 0 && line[0] == '{' && utf8.Valid(line) && json.Valid(line)
+}
+
+type cachedLine struct {
+	block, start, end int
+}
+
+// locateWindowStart walks physical lines backwards, taking the nearest valid
+// node and then the parent links to the active chain root. Other branches are
+// passed over; unzip links never extend the model window. Lines from the root
+// to the confirmed end are retained in fixed blocks for one-pass decoding.
+func locateWindowStart(source WindowSource) (int64, [][]byte, []cachedLine, bool, error) {
+	var (
+		started  bool
+		start    int64
+		blocks   [][]byte
+		lines    []cachedLine
+		needed   []byte
+		neededAt []byte
+	)
+	appendLine := func(data []byte) {
+		const blockSize = 64 << 10
+		last := len(blocks) - 1
+		if last < 0 || cap(blocks[last])-len(blocks[last]) < len(data) {
+			size := blockSize
+			if len(data) > size {
+				size = len(data)
+			}
+			blocks = append(blocks, make([]byte, 0, size))
+			last = len(blocks) - 1
+		}
+		begin := len(blocks[last])
+		blocks[last] = append(blocks[last], data...)
+		lines = append(lines, cachedLine{block: last, start: begin, end: len(blocks[last])})
 	}
-	suffix := tail[start+1:]
-	nodes := compactSuffix(suffix)
-	if len(nodes) == 0 {
-		return nil, nil, nil
+	err := source.Reverse(func(line []byte, lineStart int64) bool {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return true
+		}
+		appendLine(trimmed)
+		if !started {
+			node, ok := DecodeHistoryLine(trimmed)
+			if !ok {
+				return true
+			}
+			id, parent, _ := node.links()
+			if id == "" {
+				return true
+			}
+			started, start = true, lineStart
+			neededAt = append(neededAt[:0], parent...)
+			needed = neededAt
+			return len(needed) != 0
+		}
+		uuid, parent, ok := fastLinks(trimmed)
+		if !ok {
+			row, err := ParseRecord(trimmed)
+			if err != nil {
+				return true
+			}
+			var text string
+			if json.Unmarshal(row["uuid"], &text) == nil {
+				uuid = []byte(text)
+			} else {
+				uuid = nil
+			}
+			text = ""
+			if json.Unmarshal(row["parent_uuid"], &text) == nil {
+				parent = []byte(text)
+			} else {
+				parent = nil
+			}
+		}
+		if !bytes.Equal(uuid, needed) {
+			return true
+		}
+		start = lineStart
+		neededAt = append(neededAt[:0], parent...)
+		needed = neededAt
+		return len(needed) != 0
+	})
+	if err != nil {
+		return 0, nil, nil, false, err
 	}
-	results := make(turnEnds)
-	retired := make(map[string]bool)
+	// A chain whose root parent is absent in the file still starts at its
+	// earliest matched ancestor; only absence of any valid node declines.
+	return start, blocks, lines, started, nil
+}
+
+// DecodeHistoryLine reads one scan record for tail, target and pending checks.
+func DecodeHistoryLine(line json.RawMessage) (Node, bool) {
 	var decoder recordDecoder
-	prefix := &io.LimitedReader{R: snapshot, N: snapshot.Size() - int64(len(suffix))}
-	scanner := bufio.NewScanner(prefix)
-	scanner.Buffer(nil, math.MaxInt)
-	for scanner.Scan() {
-		node, ok := decoder.decode(scanner.Bytes())
-		if !ok || !results.add(node) {
-			return nil, nil, scanner.Err()
-		}
-		id, _, _ := node.links()
-		retired[id] = node.Message != nil
+	row, err := decoder.borrow(line)
+	if err != nil {
+		return Node{}, false
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
-	}
-	if prefix.N != 0 {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
-	for _, node := range nodes {
-		if !results.add(node) {
-			return nil, nil, nil
-		}
-	}
-	chain := NewChain(nodes)
-	chain.retired = retired
-	return chain, results[chain.tip], nil
+	node, err := DecodeNode(row)
+	return node, err == nil
 }
 
-// A marker inside another field or on an abandoned branch is only a hint.
-func compactSuffix(suffix []byte) []Node {
-	var nodes []Node
-	var tip string
-	for line := range bytes.SplitSeq(bytes.TrimSuffix(suffix, []byte{'\n'}), []byte{'\n'}) {
-		row, err := ParseRecord(line)
-		if err != nil {
-			return nil
-		}
-		node, err := DecodeNode(row)
-		id, parent, unzip := node.links()
-		if err != nil || id == "" || parent != tip || (tip == "" && (node.hasParentField() || unzip == "")) {
-			return nil
-		}
-		nodes = append(nodes, node)
-		tip = id
+// fastLinks extracts top-level uuid and parent_uuid without decoding values.
+// Escapes, duplicate oddities or other non-canonical JSON decline to ParseRecord.
+func fastLinks(line []byte) (uuid, parent []byte, ok bool) {
+	i := skipSpace(line, 0)
+	if i >= len(line) || line[i] != '{' {
+		return nil, nil, false
 	}
-	return nodes
+	i = skipSpace(line, i+1)
+	if i < len(line) && line[i] == '}' {
+		i = skipSpace(line, i+1)
+		return nil, nil, i == len(line)
+	}
+	for {
+		if i < 0 || i >= len(line) || line[i] != '"' {
+			return nil, nil, false
+		}
+		keyEnd, valid := scanSimpleString(line, i)
+		if !valid {
+			return nil, nil, false
+		}
+		key := line[i+1 : keyEnd]
+		i = skipSpace(line, keyEnd+1)
+		if i >= len(line) || line[i] != ':' {
+			return nil, nil, false
+		}
+		i = skipSpace(line, i+1)
+		switch {
+		case bytes.Equal(key, []byte("uuid")):
+			value, next, valid := scanLinkValue(line, i)
+			if !valid {
+				return nil, nil, false
+			}
+			uuid, i = value, next
+		case bytes.Equal(key, []byte("parent_uuid")):
+			value, next, valid := scanLinkValue(line, i)
+			if !valid {
+				return nil, nil, false
+			}
+			parent, i = value, next
+		default:
+			next, valid := skipJSONValue(line, i)
+			if !valid {
+				return nil, nil, false
+			}
+			i = next
+		}
+		i = skipSpace(line, i)
+		if i >= len(line) {
+			return nil, nil, false
+		}
+		switch line[i] {
+		case ',':
+			i = skipSpace(line, i+1)
+		case '}':
+			i = skipSpace(line, i+1)
+			return uuid, parent, i == len(line)
+		default:
+			return nil, nil, false
+		}
+	}
 }
 
-// Each unique node with a previously seen parent becomes the newest leaf.
-// Inherit the last result across an absent parent, as in a full walk.
-type turnEnds map[string]*TurnEnd
+func skipSpace(line []byte, i int) int {
+	for i < len(line) {
+		switch line[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
 
-func (results turnEnds) add(node Node) bool {
-	id, _, _ := node.links()
-	parent := node.predecessor(true)
-	result, known := results[parent]
-	_, duplicate := results[id]
-	if id == "" || duplicate || (parent != "" && !known) {
-		return false
+// scanSimpleString accepts an unescaped JSON string and returns its closing quote.
+func scanSimpleString(line []byte, i int) (int, bool) {
+	if i >= len(line) || line[i] != '"' {
+		return 0, false
 	}
-	if end := node.turnEnd(); end != nil {
-		result = end
+	for j := i + 1; j < len(line); j++ {
+		switch line[j] {
+		case '"':
+			return j, true
+		case '\\':
+			return 0, false
+		default:
+			if line[j] < 0x20 {
+				return 0, false
+			}
+		}
 	}
-	results[id] = result
-	return true
+	return 0, false
+}
+
+func scanLinkValue(line []byte, i int) ([]byte, int, bool) {
+	if i < len(line) && line[i] == '"' {
+		end, ok := scanSimpleString(line, i)
+		if !ok {
+			return nil, 0, false
+		}
+		return line[i+1 : end], end + 1, true
+	}
+	if bytes.HasPrefix(line[i:], []byte("null")) {
+		return nil, i + 4, true
+	}
+	return nil, 0, false
+}
+
+func skipJSONValue(line []byte, i int) (int, bool) {
+	if i >= len(line) {
+		return 0, false
+	}
+	switch line[i] {
+	case '"':
+		for j := i + 1; j < len(line); j++ {
+			switch line[j] {
+			case '\\':
+				j++
+				if j >= len(line) {
+					return 0, false
+				}
+			case '"':
+				return j + 1, true
+			}
+		}
+		return 0, false
+	case '{', '[':
+		depth := 0
+		for j := i; j < len(line); j++ {
+			switch line[j] {
+			case '"':
+				for j++; j < len(line); j++ {
+					if line[j] == '\\' {
+						j++
+					} else if line[j] == '"' {
+						break
+					}
+				}
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return j + 1, true
+				}
+			}
+		}
+		return 0, false
+	default:
+		j := i
+		for j < len(line) {
+			switch line[j] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				if j == i {
+					return 0, false
+				}
+				return j, true
+			}
+			j++
+		}
+		if j == i {
+			return 0, false
+		}
+		return j, true
+	}
 }
 
 // Borrow fields from the current scanner line. An invalid object, including
 // old non-finite numbers, falls back to the storage reader's normalization.
 type recordDecoder struct {
-	dec        jsontext.Decoder
-	row, block RawRecord
+	dec jsontext.Decoder
+	row RawRecord
 }
 
 // borrow returns field views valid until the next read. Stored history may
 // contain escapes that jsontext rejects but ParseRecord can still read.
 func (d *recordDecoder) borrow(line []byte) (RawRecord, error) {
-	if d.read(line, false) {
+	if d.read(line) {
 		return d.row, nil
 	}
 	return ParseRecord(line)
@@ -165,32 +386,19 @@ func (d *HistoryDecoder) AppendLine(line json.RawMessage) error {
 	return d.Append(row)
 }
 
-func (d *recordDecoder) read(line []byte, project bool) bool {
+func (d *recordDecoder) read(line []byte) bool {
 	if d.row == nil {
 		d.row = make(RawRecord)
 	}
 	d.dec.Reset(bytes.NewBuffer(line), jsontext.AllowDuplicateNames(true))
-	if !d.object(line, d.row, project) {
+	if !d.object(line, d.row) {
 		return false
 	}
 	_, err := d.dec.ReadToken()
 	return err == io.EOF
 }
 
-func (d *recordDecoder) decode(line []byte) (Node, bool) {
-	if !d.read(line, true) {
-		return Node{}, false
-	}
-	// Flat message content never affects validity. Its presence on an
-	// assistant is an error, and events may require a typed content field.
-	if role := textField(d.row, "role"); role != "event" && role != string(RoleAssistant) {
-		delete(d.row, "content")
-	}
-	node, err := DecodeNode(d.row)
-	return node, err == nil
-}
-
-func (d *recordDecoder) object(line []byte, row RawRecord, project bool) bool {
+func (d *recordDecoder) object(line []byte, row RawRecord) bool {
 	clear(row)
 	if t, err := d.dec.ReadToken(); err != nil || t.Kind() != '{' {
 		return false
@@ -201,13 +409,6 @@ func (d *recordDecoder) object(line []byte, row RawRecord, project bool) bool {
 			return false
 		}
 		name := key.String()
-		if project && name == "content_blocks" && d.dec.PeekKind() == '[' {
-			if !d.blocks(line) {
-				return false
-			}
-			row[name] = json.RawMessage(`[]`)
-			continue
-		}
 		value, err := d.dec.ReadValue()
 		if err != nil {
 			return false
@@ -215,32 +416,6 @@ func (d *recordDecoder) object(line []byte, row RawRecord, project bool) bool {
 		// ReadValue expires on the next token. Borrow from the original line.
 		end := d.dec.InputOffset()
 		row[name] = line[end-int64(len(value)) : end : end]
-	}
-	_, err := d.dec.ReadToken()
-	return err == nil
-}
-
-// Validate every block before dropping it. Only the type of text and
-// thinking strings matters here. Tool inputs still go through decodeBlock.
-func (d *recordDecoder) blocks(line []byte) bool {
-	if d.block == nil {
-		d.block = make(RawRecord)
-	}
-	if _, err := d.dec.ReadToken(); err != nil {
-		return false
-	}
-	for d.dec.PeekKind() != ']' {
-		if !d.object(line, d.block, false) {
-			return false
-		}
-		for _, key := range []string{"text", "thinking"} {
-			if jsontext.Value(d.block[key]).Kind() == '"' {
-				d.block[key] = json.RawMessage(`""`)
-			}
-		}
-		if _, err := decodeBlock(d.block); err != nil {
-			return false
-		}
 	}
 	_, err := d.dec.ReadToken()
 	return err == nil
