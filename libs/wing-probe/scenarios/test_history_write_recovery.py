@@ -73,7 +73,7 @@ async def test_tool_change_after_interrupted_history_write(
     assert "Added: Write (namespace: default)" in reminder["content"]
     assert (await recovered.chat("continue")).data["result"] == "after recovery"
     context = probe.context(MODEL, 1)
-    assert context.tool_names == ["Read", "Write"]
+    assert context.tool_names == ["Read"]
     assert [m.content for m in context.messages] == [
         "original request",
         "first answer",

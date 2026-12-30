@@ -74,6 +74,25 @@ is not guaranteed.** To go back, restore the entire pre-upgrade snapshot to its
 original paths with the matching old software. Later writes stay in the newer
 copy. Wing does not merge them into the restored data.
 
+## Session tools and backups
+
+New sessions record the template's initial tool selection or your explicit
+`tools` override. Editing or deleting the template later leaves that recorded
+selection in place. Use `wing update` to change an existing session. A session
+keeps its selected references when a host goes offline. Once a conversation
+starts, the model's tool declarations stay frozen across eviction and restart
+until compaction commits. Built-in tools always validate arguments and run
+using the installed gateway. If an upgrade changes a parameter or default,
+the next successful compaction publishes the current built-in declarations.
+Remote tools still require the selected model name and input contract.
+
+Back up and restore **the complete session directory** with the gateway stopped.
+`metadata.json` can point to a tool snapshot in `tool-window-a.json` or
+`tool-window-b.json`. Keep both files when present, together with the matching
+history and hidden files. The active slot is identified by metadata and a
+checksum. Copying individual files or mixing backups can prevent recovery.
+The same rule applies to archived sessions.
+
 ## If a session appears in the list but will not resume
 
 The list can show a session using its history alone. If an existing
@@ -84,10 +103,11 @@ restore can return `500 internal_error` naming `metadata.json`.
 **Do not delete the file or replace it with `{}`.** Older sessions that genuinely
 lack metadata can inherit current defaults, including YOLO and tool access.
 Stop writers and [back up](#stop-and-back-up) the session directory, including
-any link and its target. Check permissions. Repair a copy or restore a known-good
-`metadata.json` for that session and history as a regular file. Preserve the
-original separately. Retry the operation and verify the session's tools, YOLO
-setting and history before sending new work.
+any link and its target. Check permissions on metadata and the tool snapshot.
+A missing, unreadable or damaged referenced snapshot also blocks resume.
+Repair a copy or restore the complete session directory from one known-good
+backup. Preserve the original separately. Retry the operation and verify the
+session's tools, YOLO setting and history before sending new work.
 
 ## Numbers in session output
 
@@ -134,8 +154,10 @@ input. Wing preserves your YAML and past tool calls.
   `wing -p "Summarize this" --agent restricted`. Omitting `--tools`, passing
   `--tools ""` and passing `--tools default` all inherit the template's tools.
   Check the template first because new stdio sessions enable YOLO.
-- For an existing session, run `wing update SESSION_ID --tools ""` to clear
-  all tools. Verify the result with `wing info SESSION_ID` before continuing.
+- For an existing session, use `wing update SESSION_ID --tools-add Read --tools-remove Bash`
+  to change individual selections or `wing update SESSION_ID --tools ""` to
+  clear all tools. Verify `tool_refs` with `wing info SESSION_ID`. See
+  [Selecting tools for a session](../README.md#selecting-tools-for-a-session).
 
 ### Other permission and extension changes
 
@@ -147,11 +169,13 @@ input. Wing preserves your YAML and past tool calls.
   dispatch. `wing run -r` keeps the session's YOLO setting. `wing resume` loads
   an existing session without sending a new prompt.
 - A session without an explicit tool list inherits its template. On resume,
-  an explicit list grants only the tools that still resolve. The session runs
-  without tools if the list is empty, all entries are unavailable, or two
-  entries have the same name in the model request. The gateway preserves the
-  saved list. Check `wing info <id>` for the active tools. To replace the
-  entire list, run `wing update <id> --tools Read,Glob`.
+  an explicit list keeps its saved references, including offline tools. Calls
+  to those tools remain unavailable until their hosts return. Check `tools`
+  in `wing info <id>` for currently resolvable names. If a tool call or update
+  reports a model name collision, use
+  `wing update SESSION_ID --tools-remove HOST.TOOL` to remove one of them,
+  or replace the list with `wing update SESSION_ID --tools Read,Glob`.
+  Check `tool_refs` before continuing.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
   as extra fields. Neither key is an active setting. Replace allowlists with
   individual approvals or knowingly enable YOLO in a trusted environment.

@@ -32,11 +32,12 @@ var openAPIOut = flag.String("openapi-out", "", "export the verified gateway doc
 type object = map[string]any
 
 type apiTest struct {
-	t      *testing.T
-	base   string
-	client *http.Client
-	doc    document
-	seen   map[string]bool
+	t        *testing.T
+	base     string
+	clientID string
+	client   *http.Client
+	doc      document
+	seen     map[string]bool
 }
 
 func startAPI(t *testing.T) *apiTest {
@@ -103,7 +104,7 @@ agents: [{name: default, model: demo, tools: []}]
 
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
 	t.Cleanup(client.CloseIdleConnections)
-	return &apiTest{t: t, base: "http://" + listener.Addr().String(), client: client, seen: map[string]bool{}}
+	return &apiTest{t: t, base: "http://" + listener.Addr().String(), client: client, clientID: "contract", seen: map[string]bool{}}
 }
 
 func (a *apiTest) request(method, path string, body []byte, media string, status int) (http.Header, []byte) {
@@ -117,7 +118,7 @@ func (a *apiTest) request(method, path string, body []byte, media string, status
 		req.Header.Set("Content-Type", media)
 	}
 	if needsClient(path) {
-		req.Header.Set("X-Client-Id", "contract")
+		req.Header.Set("X-Client-Id", a.clientID)
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
@@ -449,12 +450,42 @@ func (a *apiTest) exerciseSessions() {
 	post("list/subscribe", "SessionListSubscriptionRequest", watch, "SessionListSnapshot")
 	post("list/unsubscribe", "SessionListSubscriptionRequest", watch, "OkResponse")
 	post("subscribe", "SubscribeRequest", object{"session_id": id, "replay": false, "kinds": []string{"done", "error"}}, "OkResponse")
-	a.call("POST", "/api/tools/register", "RegisterToolsRequest", object{
+	nullHost := a.exchange("POST", "/api/tools/register", "RegisterToolsRequest", object{
+		"host_id": nil, "tools": []object{},
+	}, "ErrorResponse", http.StatusUnprocessableEntity)
+	if nullHost["error"] != "validation_error" || nullHost["detail"] != "host_id cannot be null. Omit host_id to use client_id." {
+		t.Fatalf("null host_id: %v", nullHost)
+	}
+	registration := a.call("POST", "/api/tools/register", "RegisterToolsRequest", object{
+		"host_id": "desk",
 		"tools": []object{
 			{"name": "Echo", "params": []object{{"name": "text", "type": "string"}}},
 			{"name": "Shape", "input_schema": object{"type": "object", "properties": object{"limit": object{"const": 90.33333333333333}}}},
 		},
 	}, "RegisterToolsResponse")
+	if !slices.Equal(registration["registered"].([]any), []any{"desk.Echo", "desk.Shape"}) {
+		t.Fatalf("logical host registration: %v", registration)
+	}
+	replacement, _, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(a.base, "http")+"/ws?client_id=next", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	if err := replacement.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var connected httpapi.ConnectResponse
+	if err := replacement.ReadJSON(&connected); err != nil || connected.ClientID != "next" {
+		t.Fatalf("replacement connection: %+v, %v", connected, err)
+	}
+	next := *a
+	next.clientID = connected.ClientID
+	empty := object{"host_id": "desk", "tools": []object{}}
+	next.call("POST", "/api/tools/register", "RegisterToolsRequest", empty, "RegisterToolsResponse")
+	conflict := a.checkExchange("POST", "/api/tools/register", "RegisterToolsRequest", empty, "ErrorResponse", 409, true)
+	if conflict["error"] != "tool_host_superseded" {
+		t.Fatalf("stale registration: %v", conflict)
+	}
 	var imageData bytes.Buffer
 	if err := png.Encode(&imageData, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)

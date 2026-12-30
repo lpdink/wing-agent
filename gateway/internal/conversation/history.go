@@ -279,6 +279,8 @@ type RewindPlan struct {
 	Draft *string
 }
 
+const rewindMarker = "[rewind_to_root]"
+
 func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPlan, error) {
 	if targetUUID == "current" {
 		return RewindPlan{HistoryPlan: HistoryPlan{baseTip: chain.tip, tip: chain.tip}}, nil
@@ -295,7 +297,7 @@ func (chain *Chain) PlanRewind(targetUUID, newUUID, timestamp string) (RewindPla
 		}
 	}
 	draft := target.Message.Text()
-	marker := "[rewind_to_root]"
+	marker := rewindMarker
 	message := Message{Role: RoleSystem, Content: &marker}
 	visited := map[string]bool{targetUUID: true}
 	for current := target; current.hasParentField(); {
@@ -610,6 +612,16 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 				seenMedia[ref.ID] = true
 			}
 		}
+	}
+	if m := chain.cutToolReminder(target); m != nil {
+		parent := textField(plan.Records[plan.window[len(plan.window)-1]], "uuid")
+		m.ParentUUID = parent
+		row, err := EncodeNode(Node{Message: m}, m.Timestamp)
+		if err != nil {
+			return ForkPlan{}, err
+		}
+		plan.window = append(plan.window, len(plan.Records))
+		plan.Records = append(plan.Records, row)
 	}
 	if err := plan.remapFork(newID); err != nil {
 		return ForkPlan{}, err

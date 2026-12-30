@@ -79,7 +79,7 @@ async def test_cold_resume_preserves_on_disk_session_identity(
         (["archive.lookup"], [], False),
         (["Read", "archive.lookup"], ["Read"], False),
         ([], [], False),
-        (["Read", "archive.lookup"], [], True),
+        (["Read", "archive.lookup"], ["Read"], True),
     ],
     ids=["missing", "partial", "empty", "collision"],
 )
@@ -129,7 +129,10 @@ async def test_recorded_tools_that_no_longer_resolve_are_skipped(
             Turn.of(text="allowed"),
         )
         assert (await restored.chat("try both tools")).data["result"] == "denied"
-        assert probe.context(MODEL, 0).tool_names == expected
+        declared = sorted(
+            "Lookup" if ref == "archive.lookup" else ref for ref in recorded
+        )
+        assert probe.context(MODEL, 0).tool_names == declared
         results = restored.watch.events("tool_call_result")
         assert {e.data["tool_name"] for e in results} == {"Bash", "Write"}
         for event in results:
@@ -148,7 +151,8 @@ async def test_recorded_tools_that_no_longer_resolve_are_skipped(
     await probe.restart_gateway()
     rebound = await probe.resume(sid)
     assert (await rebound.chat("write now")).data["result"] == "allowed"
-    assert probe.context(MODEL, 2).tool_names == ["Write"]
+    assert probe.context(MODEL, 2).tool_names == declared
+    assert "Added: Write" in str(probe.context(MODEL, 2).texts("user"))
     assert json.loads(metadata.read_bytes())["tools"] == ["Write"]
     probe.files.assert_content("output", equals="authorized")
     rebound.watch.assert_never("notice")
@@ -279,3 +283,85 @@ async def test_sync_replay_carries_persisted_reasoning(probe: Probe) -> None:
         assert session.history.messages()[-1]["content_blocks"][0]["type"] == "thinking"
     finally:
         await second.close()
+
+
+async def test_ref_only_collision_rejects_calls_until_repaired(probe: Probe) -> None:
+    sid = "ref-only-collision"
+    refs = ["Read", "desk.lookup", "Write"]
+    _seed(
+        probe,
+        sid,
+        metadata_extra={
+            "model_id": MODEL,
+            "workspace": str(probe.workspace),
+            "tools": refs,
+        },
+    )
+    host = ToolHost("desk", probe.env.gateway_url)
+    host.add_tool("lookup", lambda: "unexpected", llm_name="Read")
+    await host.start()
+    try:
+        session = await probe.resume(sid)
+        info = await session.info()
+        assert info["tools"] == [] and info["tool_refs"] == refs
+        write = ToolCall(
+            "Write", {"path": "repair-proof", "content": "authorized"}, id="blocked"
+        )
+        probe.register(
+            MODEL,
+            Turn.of(
+                tool_calls=[ToolCall("Read", {"path": "note"}, id="conflict"), write]
+            ),
+            Turn.of(text="denied"),
+            Turn.of(
+                tool_calls=[
+                    ToolCall(
+                        "Write",
+                        {"path": "repair-proof", "content": "authorized"},
+                        id="allowed",
+                    )
+                ]
+            ),
+            Turn.of(text="done"),
+        )
+        second = await Driver.connect(probe.env)
+        try:
+            observer = await second.attach(sid)
+            assert (await session.chat("check")).data["result"] == "denied"
+            await observer.watch.expect("turn_result", within=5)
+            assert [len(s.watch.events("notice")) for s in (session, observer)] == [
+                0,
+                0,
+            ]
+        finally:
+            await second.close()
+        assert not host.calls_named("lookup")
+        assert probe.context(MODEL, 0).tool_names == []
+        assert probe.context(MODEL, 1).texts("user") == ["hello", "check"]
+        results = session.watch.events(type="tool_call_result")
+        assert {e.data["tool_call_id"] for e in results} == {"conflict", "blocked"}
+        for event in results:
+            assert not event.data["tool_success"]
+            assert "Read and desk.lookup" in event.data["tool_result"]
+        probe.files.assert_missing("repair-proof")
+        with pytest.raises(DriverHttpError, match="Read and desk.lookup") as rejected:
+            await session.set_tools(refs)
+        assert rejected.value.status == 400
+        unchanged = await session.info()
+        assert unchanged["tools"] == [] and unchanged["tool_refs"] == refs
+        await probe.driver_required.http.update_session(
+            sid, tools_remove=["desk.lookup"]
+        )
+        await evict(probe, sid)
+        await probe.driver_required.http.subscribe(sid, probe.driver_required.client_id)
+        assert (await session.info())["tools"] == ["Read", "Write"]
+        await session.chat("try again")
+        session.watch.assert_never("notice")
+        probe.files.assert_content("repair-proof", equals="authorized")
+        assert probe.context(MODEL, 2).tool_names == []
+        assert (
+            sum("Added: Read" in m for m in probe.context(MODEL, 2).texts("user")) == 1
+        )
+        session.history.assert_tool_pairing()
+    finally:
+        await host.close()

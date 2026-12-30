@@ -1,6 +1,7 @@
 """Check live session transitions against replay and the next model request."""
 
 import json
+import shutil
 
 import pytest
 from _compact_metrics import register_compaction_script
@@ -306,10 +307,7 @@ async def test_cold_fork_keeps_readable_turn_and_interrupt_after_damaged_tail(
     await original.watch.expect("interrupted")
     source = "recover-readable-prefix"
     directory = probe.env.session_dir(source)
-    directory.mkdir()
-    (directory / "metadata.json").write_bytes(
-        (original.session_dir / "metadata.json").read_bytes()
-    )
+    shutil.copytree(original.session_dir, directory)
     rows = original.history.records
     assistant = next(row for row in rows if row["role"] == "assistant")
     assistant["usage"].update(prompt_tokens=125, first_chunk_rt_ms=1.25)

@@ -226,6 +226,9 @@ func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []
 	if err != nil {
 		return Snapshot{}, nil, "", err
 	}
+	if err := cfg.bindTools(s.options.Tools, meta.Tools, false); err != nil {
+		return Snapshot{}, nil, "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, nil, "", err
 	}
@@ -247,6 +250,10 @@ func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []
 	meta.Creation = &storage.SessionCreation{
 		CreatedAt: stamp(time.Now()), Workspace: meta.Workspace, TemplateName: meta.TemplateName,
 		ModelID: nonempty(cfg.model.ID),
+	}
+	if _, err := cfg.stageTools(log, &meta); err != nil {
+		log.Seal()
+		return Snapshot{}, nil, "", err
 	}
 	if err := store.SaveMetadata(id, meta); err != nil {
 		log.Seal()
@@ -430,6 +437,11 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
+	if meta.ToolSnapshot == "" {
+		if err := cfg.bindTools(s.options.Tools, meta.Tools, true); err != nil {
+			return nil, storage.Metadata{}, binding{}, nil, err
+		}
+	}
 	log, err := store.OpenLog(id)
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
@@ -438,6 +450,20 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err
+	}
+	if err := cfg.restoreTools(log, *meta, chain); err != nil {
+		log.Seal()
+		return nil, storage.Metadata{}, binding{}, nil, err
+	}
+	if meta.ToolSnapshot != "" && !conversation.HasToolContext(chain.Window()) && cfg.window.refreshBuiltins(s.options.Tools) {
+		cfg.resetDeclarations()
+		if _, err = cfg.stageTools(log, meta); err == nil {
+			err = store.SaveMetadata(id, *meta)
+		}
+		if err != nil {
+			log.Seal()
+			return nil, storage.Metadata{}, binding{}, nil, err
+		}
 	}
 	metadataChanged := reconcileTurnMetadata(meta, lastResult)
 	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&

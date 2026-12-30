@@ -67,10 +67,9 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 		if _, exists := st.asides[requestID]; exists || st.dream.flight != nil && st.dream.flight.requestID == requestID {
 			return AsideRequest{}, invalidf("request_id already in flight for an aside")
 		}
-		if st.managed.binding.pendingPublication != nil {
-			return AsideRequest{}, ErrUncertainHistory
+		if err := st.refreshTools(); err != nil {
+			return AsideRequest{}, err
 		}
-		st.refreshTools()
 		if st.asides == nil {
 			st.asides = make(map[string]asideFlight)
 		}

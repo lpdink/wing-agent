@@ -2,8 +2,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -14,7 +12,10 @@ use super::Result;
 use super::StdioSpec;
 use super::input::{INVALID_LIST, rejected_page};
 
-pub(super) const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
+pub(super) const START_FAILED: &str = "Cannot start MCP process";
+pub(super) const MONITOR_FAILED: &str = "Cannot monitor MCP process";
+pub(super) const REQUEST_FAILED: &str = "MCP server request failed";
+pub(super) const CLOSED: &str = "MCP process disconnected.";
 const QUEUE_LIMIT: usize = 64;
 const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
 type Reply = oneshot::Sender<Result<Value>>;
@@ -49,11 +50,7 @@ impl Drop for Pending<'_> {
 }
 
 impl Process {
-    pub fn spawn(
-        program: &StdioSpec,
-        changed: Arc<AtomicBool>,
-        notify: mpsc::UnboundedSender<()>,
-    ) -> Result<Self> {
+    pub fn spawn(program: &StdioSpec, notify: watch::Sender<()>) -> Result<Self> {
         let mut command = Command::new(&program.command);
         command
             .args(&program.args)
@@ -68,9 +65,9 @@ impl Process {
         let exits = {
             command.process_group(0);
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
-                .map_err(|_| "Cannot monitor MCP process")?
+                .map_err(|_| MONITOR_FAILED)?
         };
-        let mut child = command.spawn().map_err(|_| "Cannot start MCP process")?;
+        let mut child = command.spawn().map_err(|_| START_FAILED)?;
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel(QUEUE_LIMIT);
@@ -86,7 +83,7 @@ impl Process {
             tokio::select! {
                 _ = stopped.changed() => (),
                 _ = exited => (),
-                _ = serve(input, output, rx, changed, notify) => (),
+                _ = serve(input, output, rx, notify) => (),
             }
             #[cfg(unix)]
             // SAFETY: process_group(0) made the child its own leader. WNOWAIT keeps its PID reserved until wait below.
@@ -109,10 +106,6 @@ impl Process {
         self.tx.is_closed() || *self.closed.borrow()
     }
 
-    pub fn is_connection_lost_error(&self, error: &str) -> bool {
-        self.is_closed() || error == CLOSED
-    }
-
     pub async fn closed(&self) {
         let mut closed = self.closed.clone();
         if *closed.borrow() {
@@ -121,8 +114,12 @@ impl Process {
         let _ = closed.wait_for(|closed| *closed).await;
     }
 
-    pub async fn close(&self) {
+    pub fn stop(&self) {
         self.stop.send_replace(());
+    }
+
+    pub async fn close(&self) {
+        self.stop();
         self.stop.closed().await;
     }
 
@@ -135,14 +132,20 @@ impl Process {
             .map_err(|_| CLOSED)
     }
 
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    pub async fn request<G>(
+        &self,
+        method: &str,
+        params: Value,
+        guard: impl FnOnce() -> Result<G>,
+    ) -> Result<Value> {
         let id = crate::protocol::generate_request_id();
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Outgoing::Request(id.clone(), request, tx))
-            .await
-            .map_err(|_| CLOSED)?;
+        let permit = self.tx.reserve().await.map_err(|_| CLOSED)?;
+        {
+            let _guard = guard()?;
+            permit.send(Outgoing::Request(id.clone(), request, tx));
+        }
         let mut pending = Pending {
             process: self,
             id: Some(id),
@@ -171,8 +174,7 @@ async fn serve(
     mut input: ChildStdin,
     output: ChildStdout,
     mut outgoing: mpsc::Receiver<Outgoing>,
-    changed: Arc<AtomicBool>,
-    notify: mpsc::UnboundedSender<()>,
+    notify: watch::Sender<()>,
 ) -> std::io::Result<()> {
     let mut pending = HashMap::<String, Reply>::new();
     let mut reader = BufReader::new(output);
@@ -224,7 +226,7 @@ async fn serve(
                 let frame: Value = serde_json::from_str(raw)?;
                 line.clear();
                 if frame["jsonrpc"] != "2.0" { break; }
-                let Some(response) = receive(frame, &mut pending, &changed, &notify) else {
+                let Some(response) = receive(frame, &mut pending, &notify) else {
                     continue;
                 };
                 response
@@ -243,8 +245,7 @@ async fn serve(
 fn receive(
     mut frame: Value,
     pending: &mut HashMap<String, Reply>,
-    changed: &AtomicBool,
-    notify: &mpsc::UnboundedSender<()>,
+    notify: &watch::Sender<()>,
 ) -> Option<Value> {
     if let Some(method) = frame.get("method") {
         if let Some(id) = frame.get("id") {
@@ -255,7 +256,6 @@ fn receive(
             });
         }
         if method == "notifications/tools/list_changed" {
-            changed.store(true, Ordering::Release);
             let _ = notify.send(());
         }
         return None;
@@ -264,7 +264,7 @@ fn receive(
     let result = if frame.get("result").is_some() && frame.get("error").is_none() {
         Ok(frame["result"].take())
     } else {
-        Err("MCP server request failed")
+        Err(REQUEST_FAILED)
     };
     let _ = reply.send(result);
     None

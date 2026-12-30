@@ -1,28 +1,57 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::sync::{oneshot, watch};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use wing_api_client::GatewayClient as GatewayApiClient;
-use wing_api_client::models::{RemoteToolSpec, WsToolCallRequest, WsToolCallResult};
+use wing_api_client::models::{
+    RegisterToolsRequest, RemoteToolSpec, WsToolCallRequest, WsToolCallResult,
+};
 
 use super::transport::Endpoint;
 use super::{DISCONNECT_TIMEOUT, Peer, Result, SETUP_TIMEOUT, Server, result};
 
+const SUPERSEDED: &str = "A newer connection has taken over this MCP host.";
+const CATALOG_LIMIT: &str = "Combined MCP catalog exceeds the 16 MiB registration limit.";
 const SYNC_ERROR: &str =
     "Could not register MCP tools with Wing. Check the gateway before retrying.";
-const DISCONNECTED_ERROR: &str =
-    "MCP connection disconnected. Reactivate the session to reconnect.";
+const DISCONNECTED_ERROR: &str = "MCP connection disconnected.";
 const CHANGING_ERROR: &str = "MCP tool list kept changing. Retry when the server has settled.";
+
+const RESTORE_WAIT: Duration = Duration::from_secs(1);
+const SETUP_TIMED_OUT: &str = "MCP initialization timed out";
+const RETRY_MIN: Duration = Duration::from_millis(250);
+
+fn retryable_setup_error(error: &str) -> bool {
+    matches!(
+        error,
+        SETUP_TIMED_OUT
+            | DISCONNECTED_ERROR
+            | super::stdio::CLOSED
+            | super::stdio::START_FAILED
+            | super::stdio::MONITOR_FAILED
+            | super::stdio::REQUEST_FAILED
+            | super::transport::REQUEST_FAILED
+            | super::transport::UNAVAILABLE
+            | super::transport::CONNECT_FAILED
+    )
+}
+
+async fn backoff(delay: &mut Duration) {
+    sleep(*delay).await;
+    *delay = (*delay * 2).min(Duration::from_secs(15));
+}
 
 pub(crate) struct Host {
     inner: Mutex<HostState>,
     sync: tokio::sync::Mutex<()>,
-    open: tokio::sync::Mutex<()>,
-    key_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    open: Arc<tokio::sync::Mutex<()>>,
+    host_id: String,
     http: GatewayApiClient,
     client_id: String,
     tokens: AtomicU64,
@@ -31,29 +60,63 @@ pub(crate) struct Host {
 struct HostState {
     upstreams: HashMap<String, Upstream>,
     routes: HashMap<String, Route>,
-    connections: HashMap<String, String>,
+    connections: HashMap<String, watch::Sender<()>>,
+    opening: HashMap<u64, Endpoint>,
     sessions: HashMap<String, Vec<String>>,
     calls: HashMap<String, PendingCall>,
     // Host-level barriers: ordinary tool calls carry no session attribution.
     ack_barriers: Vec<watch::Receiver<bool>>,
+    // WS calls carry an alias but no schema version, even after removal and rediscovery.
+    inputs: HashMap<String, [u8; 32]>,
+    tools_budget: usize,
+    superseded: bool,
     generation: u64,
     dirty: bool,
 }
 
+#[derive(Clone)]
 struct Upstream {
     key: String,
     token: u64,
-    connection: Connection,
-    specs: Vec<RemoteToolSpec>,
-    routes: HashMap<String, Tool>,
-    refresh_requested: bool,
-    refresh_error: Option<&'static str>,
+    connection: Option<Connection>,
+    tools: Vec<Arc<ListedTool>>,
+    server: Arc<Server>,
 }
 
-#[derive(Clone)]
-pub(crate) struct Tool {
-    pub name: String,
-    pub endpoint: Endpoint,
+struct ListedTool {
+    spec: RemoteToolSpec,
+    original: String,
+    input: [u8; 32],
+    bytes: usize,
+}
+
+impl ListedTool {
+    fn new(spec: RemoteToolSpec, original: &str) -> Result<Arc<Self>> {
+        let bytes = 1 + serde_json::to_vec(&spec)
+            .map_err(|_| "Cannot encode MCP declaration")?
+            .len();
+        // Canonicalize only the comparison copy. Registration preserves the server's order.
+        let mut schema = spec.input_schema.clone();
+        if let Some(value) = &mut schema {
+            value.sort_all_objects();
+        }
+        let input =
+            Sha256::digest(serde_json::to_vec(&schema).map_err(|_| "Cannot encode MCP input")?)
+                .into();
+        Ok(Arc::new(Self {
+            spec,
+            original: original.to_owned(),
+            input,
+            bytes,
+        }))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    Installed,
+    Oversized,
+    Stopped,
 }
 
 #[derive(Clone)]
@@ -65,10 +128,9 @@ struct Route {
 }
 
 #[derive(Clone)]
-pub(crate) struct Connection {
-    pub name: String,
-    pub endpoint: Endpoint,
-    pub changed: Arc<AtomicBool>,
+struct Connection {
+    name: String,
+    endpoint: Endpoint,
 }
 
 struct PendingCall {
@@ -88,56 +150,127 @@ pub(crate) struct AttachOutcome {
     created_keys: Vec<String>,
 }
 
+// An attach may be cancelled after connect, including while another server is still opening.
+struct Opening {
+    host: Arc<Host>,
+    token: u64,
+}
+
+impl Opening {
+    fn take(&self) -> Option<Endpoint> {
+        self.host.inner.lock().unwrap().opening.remove(&self.token)
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.take() {
+            tokio::spawn(close_endpoints(vec![endpoint]));
+        }
+    }
+}
+
 struct Prepared {
+    opening: Option<Opening>,
     upstream: Upstream,
-    notify: Option<mpsc::UnboundedReceiver<()>>,
+    changes: watch::Receiver<()>,
+}
+
+impl Upstream {
+    fn endpoint(&self) -> Option<&Endpoint> {
+        self.connection.as_ref().map(|c| &c.endpoint)
+    }
+}
+
+impl HostState {
+    fn current(&self, key: &str, token: u64) -> bool {
+        !self.superseded && self.upstreams.get(key).is_some_and(|u| u.token == token)
+    }
+
+    fn filter_inputs(&self, upstream: &mut Upstream) {
+        upstream.tools.retain(|tool| {
+            if self.inputs.get(&tool.spec.name).is_some_and(|input| *input != tool.input) {
+                tracing::warn!(alias = %tool.spec.name, "acp: MCP input schema changed, withholding tool until restored or renamed");
+                return false;
+            }
+            true
+        });
+    }
+
+    fn fits<'a>(&self, candidates: impl Iterator<Item = &'a Upstream>) -> bool {
+        candidates
+            .flat_map(|u| &u.tools)
+            .map(|tool| tool.bytes)
+            .sum::<usize>()
+            <= self.tools_budget
+    }
+
+    fn install(&mut self, upstream: &Upstream) {
+        self.opening.remove(&upstream.token);
+        self.upstreams
+            .insert(upstream.key.clone(), upstream.clone());
+        let Some(endpoint) = upstream.endpoint() else {
+            return;
+        };
+        for tool in &upstream.tools {
+            let alias = &tool.spec.name;
+            self.inputs.entry(alias.clone()).or_insert(tool.input);
+            self.routes.insert(
+                alias.clone(),
+                Route {
+                    endpoint: endpoint.clone(),
+                    name: tool.original.clone(),
+                    upstream_key: upstream.key.clone(),
+                    token: upstream.token,
+                },
+            );
+        }
+        self.generation += 1;
+        self.dirty = true;
+    }
 }
 
 impl Host {
-    pub fn new(http: GatewayApiClient, client_id: String) -> Arc<Self> {
+    pub fn new(http: GatewayApiClient, client_id: String, host_id: String) -> Arc<Self> {
+        // Each cached tool size includes a comma. The first entry needs no separator.
+        let envelope = RegisterToolsRequest {
+            host_id: Some(host_id.clone()),
+            tools: Vec::new(),
+        };
+        let overhead = serde_json::to_vec(&envelope)
+            .expect("registration envelope")
+            .len();
         Arc::new(Self {
             inner: Mutex::new(HostState {
                 upstreams: HashMap::new(),
                 routes: HashMap::new(),
                 connections: HashMap::new(),
+                opening: HashMap::new(),
                 sessions: HashMap::new(),
                 calls: HashMap::new(),
                 ack_barriers: Vec::new(),
+                inputs: HashMap::new(),
+                tools_budget: (super::FRAME_LIMIT + 1).saturating_sub(overhead),
+                superseded: false,
                 generation: 0,
                 dirty: false,
             }),
             sync: tokio::sync::Mutex::new(()),
-            open: tokio::sync::Mutex::new(()),
-            key_locks: Mutex::new(HashMap::new()),
+            open: Arc::default(),
+            host_id,
             http,
             client_id,
             tokens: AtomicU64::new(1),
         })
     }
 
-    pub fn notify(&self, params: &Value) -> Option<String> {
-        if params["method"] != "notifications/tools/list_changed" {
-            return None;
-        }
-        let id = params["connectionId"].as_str()?;
-        let state = self.inner.lock().unwrap();
-        let key = state.connections.get(id)?.clone();
-        let upstream = state.upstreams.get(&key)?;
-        upstream.connection.changed.store(true, Ordering::Release);
-        Some(key)
-    }
-
-    pub fn trigger_refresh(self: &Arc<Self>, key: String) {
+    pub fn notify(&self, params: &Value) {
+        if params["method"] == "notifications/tools/list_changed"
+            && let Some(id) = params["connectionId"].as_str()
+            && let Some(changes) = self.inner.lock().unwrap().connections.get(id)
         {
-            let mut state = self.inner.lock().unwrap();
-            let Some(upstream) = state.upstreams.get_mut(&key) else {
-                return;
-            };
-            upstream.connection.changed.store(true, Ordering::Release);
-            upstream.refresh_requested = true;
+            let _ = changes.send(());
         }
-        let host = Arc::clone(self);
-        tokio::spawn(async move { host.background_refresh(&key).await });
     }
 
     pub fn register_ack_barrier(&self, receiver: watch::Receiver<bool>) {
@@ -152,273 +285,223 @@ impl Host {
         state.ack_barriers.clone()
     }
 
-    pub fn has_upstream(&self, key: &str) -> bool {
-        self.inner.lock().unwrap().upstreams.contains_key(key)
-    }
-
     pub async fn attach_servers(
         self: &Arc<Self>,
         peer: &Peer,
         session_id: &str,
         servers: Vec<Server>,
+        restoring: bool,
     ) -> Result<AttachOutcome> {
-        let _open = self.open.lock().await;
-        let previous_keys = self
-            .inner
-            .lock()
-            .unwrap()
-            .sessions
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        let deadline = Instant::now() + SETUP_TIMEOUT;
-        let mut prepared = Vec::<Prepared>::new();
-        let mut pending_ids = HashSet::<String>::new();
-        let mut keys = Vec::<String>::new();
-        let mut seen = HashSet::<String>::new();
-        for server in servers {
-            let key = server.identity_key();
-            if !seen.insert(key.clone()) {
-                continue;
+        let open = self.open.clone().lock_owned().await;
+        let keys = servers.iter().map(Server::identity_key).collect::<Vec<_>>();
+        let mut missing = Vec::new();
+        let previous_keys = {
+            let state = self.inner.lock().unwrap();
+            if !servers.is_empty() && state.superseded {
+                return Err(SUPERSEDED);
             }
-            keys.push(key.clone());
-            if self.has_upstream(&key) {
-                continue;
-            }
-            let prepared_result = self
-                .prepare_upstream(peer, &server, &key, deadline, &mut pending_ids)
-                .await;
-            match prepared_result {
-                Ok(upstream) => prepared.push(upstream),
-                Err((error, partial)) => {
-                    let mut endpoints = prepared
-                        .iter()
-                        .map(|item| item.upstream.connection.endpoint.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(endpoint) = partial {
-                        endpoints.push(*endpoint);
+            for (key, server) in keys.iter().zip(servers) {
+                match state.upstreams.get(key) {
+                    Some(active) if *active.server != server => {
+                        return Err(
+                            "MCP server name already in use with a different launch configuration",
+                        );
                     }
-                    let timeout_error = close_endpoints(endpoints).await;
-                    return Err(timeout_error.unwrap_or(error));
+                    Some(_) => (),
+                    None => missing.push(Arc::new(server)),
                 }
             }
-        }
+            state.sessions.get(session_id).cloned().unwrap_or_default()
+        };
+        let mut prepared = self.prepare_missing(peer, missing, restoring).await?;
         let created_keys = prepared
             .iter()
             .map(|item| item.upstream.key.clone())
             .collect::<Vec<_>>();
-        if prepared.is_empty() {
-            self.inner
-                .lock()
-                .unwrap()
-                .sessions
-                .insert(session_id.to_owned(), keys.clone());
-            if let Err(error) = self.sync_if_dirty().await {
-                let mut state = self.inner.lock().unwrap();
-                if previous_keys.is_empty() {
-                    state.sessions.remove(session_id);
-                } else {
-                    state.sessions.insert(session_id.to_owned(), previous_keys);
-                }
-                return Err(error);
-            }
-            return Ok(AttachOutcome {
-                keys,
-                previous_keys,
-                created_keys,
-            });
-        }
-        let mut notify_receivers = Vec::new();
-        let conflict = {
-            let state = self.inner.lock().unwrap();
-            let mut pending_ids = HashSet::new();
-            let mut conflict = None;
-            for item in &prepared {
-                for alias in item.upstream.routes.keys() {
-                    if state.routes.contains_key(alias) {
-                        conflict = Some("MCP tool name conflict");
-                    }
-                }
-                if let Endpoint::Acp { id, .. } = &item.upstream.connection.endpoint
-                    && (state.connections.contains_key(id) || !pending_ids.insert(id.clone()))
-                {
-                    conflict = Some("Duplicate MCP connection ID");
-                }
-            }
-            conflict
-        };
-        if let Some(error) = conflict {
-            let endpoints = prepared
-                .into_iter()
-                .map(|item| item.upstream.connection.endpoint)
-                .collect::<Vec<_>>();
-            let timeout_error = close_endpoints(endpoints).await;
-            return Err(timeout_error.unwrap_or(error));
-        }
-        {
-            let mut state = self.inner.lock().unwrap();
-            for mut item in prepared {
-                let key = item.upstream.key.clone();
-                if let Endpoint::Acp { id, .. } = &item.upstream.connection.endpoint {
-                    state.connections.insert(id.clone(), key.clone());
-                }
-                for (alias, tool) in &item.upstream.routes {
-                    state.routes.insert(
-                        alias.clone(),
-                        Route {
-                            endpoint: tool.endpoint.clone(),
-                            name: tool.name.clone(),
-                            upstream_key: key.clone(),
-                            token: item.upstream.token,
-                        },
-                    );
-                }
-                state.upstreams.insert(key.clone(), item.upstream);
-                if let Some(notify) = item.notify.take() {
-                    notify_receivers.push((key, notify));
-                }
-            }
-            state.sessions.insert(session_id.to_owned(), keys.clone());
-            state.generation += 1;
-            state.dirty = true;
-        }
-        // Note: prepared items moved into state above; rebuild watcher list from state.
-        if let Err(error) = self.sync().await {
-            let timeout_error = self
-                .rollback_session_attach(
-                    session_id,
-                    &AttachOutcome {
-                        keys: keys.clone(),
-                        previous_keys: previous_keys.clone(),
-                        created_keys: created_keys.clone(),
-                    },
-                )
-                .await;
-            return Err(timeout_error.unwrap_or(error));
-        }
-        for (key, notify) in notify_receivers {
-            self.spawn_stdio_listener(key, notify);
-        }
-        let watchers = {
-            let state = self.inner.lock().unwrap();
-            created_keys
-                .iter()
-                .filter_map(|key| {
-                    let upstream = state.upstreams.get(key)?;
-                    match &upstream.connection.endpoint {
-                        Endpoint::Stdio(process) => {
-                            Some((key.clone(), upstream.token, process.clone()))
-                        }
-                        Endpoint::Acp { .. } => None,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        for (key, token, process) in watchers {
-            self.spawn_stdio_watcher(key, token, process);
-        }
-        Ok(AttachOutcome {
+        let outcome = AttachOutcome {
             keys,
             previous_keys,
             created_keys,
-        })
-    }
-
-    fn spawn_stdio_watcher(
-        self: &Arc<Self>,
-        key: String,
-        token: u64,
-        process: super::stdio::Process,
-    ) {
-        let host = Arc::downgrade(self);
-        tokio::spawn(async move {
-            process.closed().await;
-            if let Some(host) = host.upgrade() {
-                host.upstream_lost(&key, token).await;
+        };
+        let rejected = {
+            let mut state = self.inner.lock().unwrap();
+            for item in &mut prepared {
+                state.filter_inputs(&mut item.upstream);
             }
-        });
+            let mut aliases = HashSet::new();
+            if state.superseded && !outcome.keys.is_empty() {
+                Some(SUPERSEDED)
+            } else if prepared
+                .iter()
+                .flat_map(|item| &item.upstream.tools)
+                .any(|tool| {
+                    state.routes.contains_key(&tool.spec.name) || !aliases.insert(&tool.spec.name)
+                })
+            {
+                Some("MCP tool name conflict")
+            } else if !state.fits(
+                state
+                    .upstreams
+                    .values()
+                    .chain(prepared.iter().map(|item| &item.upstream)),
+            ) {
+                Some(CATALOG_LIMIT)
+            } else {
+                for item in &prepared {
+                    state.install(&item.upstream);
+                }
+                state
+                    .sessions
+                    .insert(session_id.to_owned(), outcome.keys.clone());
+                None
+            }
+        };
+        if let Some(error) = rejected {
+            return Err(close_prepared(&prepared, None).await.unwrap_or(error));
+        }
+        if prepared.is_empty() {
+            return Ok(outcome);
+        }
+        // Closing the session can drop the waiter. The host owns registration and cleanup from here.
+        let host = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let _open = open;
+            if let Err(error) = timeout(SETUP_TIMEOUT, host.sync())
+                .await
+                .unwrap_or(Err(SYNC_ERROR))
+            {
+                let close_error = host.rollback(&session_id, &outcome, false).await;
+                return Err(close_error.unwrap_or(error));
+            }
+            for item in prepared {
+                let host = Arc::clone(&host);
+                let peer = peer.clone();
+                tokio::spawn(async move { host.monitor(item, &peer).await });
+            }
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| SYNC_ERROR)?
     }
 
-    fn spawn_stdio_listener(
+    async fn prepare_missing(
         self: &Arc<Self>,
-        key: String,
-        mut notify: mpsc::UnboundedReceiver<()>,
-    ) {
-        let host = Arc::downgrade(self);
-        tokio::spawn(async move {
-            while notify.recv().await.is_some() {
-                if let Some(host) = host.upgrade() {
-                    host.trigger_refresh(key.clone());
+        peer: &Peer,
+        missing: Vec<Arc<Server>>,
+        restoring: bool,
+    ) -> Result<Vec<Prepared>> {
+        let deadline = Instant::now()
+            + if restoring {
+                RESTORE_WAIT
+            } else {
+                SETUP_TIMEOUT
+            };
+        let concurrency = if restoring { missing.len().max(1) } else { 1 };
+        let mut attempts = futures_util::stream::iter(missing)
+            .map(|server| async move {
+                let result = self.prepare_upstream(peer, server.clone(), deadline).await;
+                (server, result)
+            })
+            .buffered(concurrency);
+        let mut prepared = Vec::new();
+        while let Some((server, attempt)) = attempts.next().await {
+            match attempt {
+                Ok(item) => prepared.push(item),
+                Err((error, partial)) if restoring && retryable_setup_error(error) => {
+                    tracing::warn!(
+                        error,
+                        "acp: MCP setup failed during restore, retrying in background"
+                    );
+                    // A closed change stream takes the ordinary restart path after partial cleanup.
+                    let (tx, changes) = watch::channel(());
+                    if let Some(endpoint) = partial {
+                        tokio::spawn(async move {
+                            close_endpoints(vec![*endpoint]).await;
+                            drop(tx);
+                        });
+                    }
+                    prepared.push(Prepared {
+                        opening: None,
+                        upstream: Upstream {
+                            key: server.identity_key(),
+                            token: self.tokens.fetch_add(1, Ordering::Relaxed),
+                            connection: None,
+                            tools: Vec::new(),
+                            server,
+                        },
+                        changes,
+                    });
+                }
+                Err((error, partial)) => {
+                    drop(attempts);
+                    return Err(close_prepared(&prepared, partial).await.unwrap_or(error));
                 }
             }
-        });
+        }
+        Ok(prepared)
     }
 
     async fn prepare_upstream(
         self: &Arc<Self>,
         peer: &Peer,
-        server: &Server,
-        key: &str,
+        server: Arc<Server>,
         deadline: Instant,
-        pending_ids: &mut HashSet<String>,
     ) -> std::result::Result<Prepared, (&'static str, Option<Box<Endpoint>>)> {
-        let changed = Arc::new(AtomicBool::new(false));
-        let token = self.tokens.fetch_add(1, Ordering::Relaxed);
-        let mut notify = None;
-        let endpoint = match server {
+        let (tx, mut changes) = watch::channel(());
+        let endpoint = match server.as_ref() {
             Server::Stdio(spec) => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                notify = Some(rx);
-                match super::stdio::Process::spawn(spec, Arc::clone(&changed), tx) {
-                    Ok(process) => Endpoint::Stdio(process),
-                    Err(error) => return Err((error, None)),
-                }
+                Endpoint::Stdio(super::stdio::Process::spawn(spec, tx).map_err(|e| (e, None))?)
             }
             Server::Acp { server_id, .. } => {
-                match timeout_at(deadline, Endpoint::connect(peer, server_id)).await {
-                    Ok(Ok(endpoint)) => endpoint,
-                    Ok(Err(error)) => return Err((error, None)),
-                    Err(_) => return Err(("MCP initialization timed out", None)),
+                let endpoint = timeout_at(deadline, Endpoint::connect(peer, server_id))
+                    .await
+                    .unwrap_or(Err(SETUP_TIMED_OUT))
+                    .map_err(|e| (e, None))?;
+                if let Endpoint::Acp { id, .. } = &endpoint {
+                    let mut state = self.inner.lock().unwrap();
+                    state.connections.retain(|_, tx| !tx.is_closed());
+                    if state.connections.contains_key(id) {
+                        return Err(("Duplicate MCP connection ID", None));
+                    }
+                    state.connections.insert(id.clone(), tx);
                 }
+                endpoint
             }
         };
-        if let Endpoint::Acp { id, .. } = &endpoint {
-            let duplicate =
-                self.inner.lock().unwrap().connections.contains_key(id) || pending_ids.contains(id);
-            if duplicate {
-                return Err(("Duplicate MCP connection ID", None));
-            }
-            pending_ids.insert(id.clone());
-        }
+        let token = self.tokens.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .lock()
+            .unwrap()
+            .opening
+            .insert(token, endpoint.clone());
+        let opening = Opening {
+            host: self.clone(),
+            token,
+        };
+        let key = server.identity_key();
         let connection = Connection {
             name: server.name().to_owned(),
-            endpoint: endpoint.clone(),
-            changed,
+            endpoint,
         };
-        if let Err(error) = timeout_at(deadline, connection.initialize())
-            .await
-            .unwrap_or(Err("MCP initialization timed out"))
-        {
-            return Err((error, Some(Box::new(endpoint))));
-        }
-        let (specs, routes) = match timeout_at(deadline, connection.list(key))
-            .await
-            .unwrap_or(Err("MCP initialization timed out"))
-        {
-            Ok(value) => value,
-            Err(error) => return Err((error, Some(Box::new(endpoint)))),
-        };
+        let tools = timeout_at(deadline, async {
+            connection.initialize().await?;
+            connection.list(&self.host_id, &key, &mut changes).await
+        })
+        .await
+        .unwrap_or(Err(SETUP_TIMED_OUT))
+        .map_err(|error| (error, opening.take().map(Box::new)))?;
         Ok(Prepared {
+            opening: Some(opening),
             upstream: Upstream {
-                key: key.to_owned(),
+                key,
                 token,
-                connection,
-                specs,
-                routes,
-                refresh_requested: false,
-                refresh_error: None,
+                connection: Some(connection),
+                tools,
+                server,
             },
-            notify,
+            changes,
         })
     }
 
@@ -427,11 +510,20 @@ impl Host {
         session_id: &str,
         outcome: &AttachOutcome,
     ) -> Option<&'static str> {
+        self.rollback(session_id, outcome, true).await
+    }
+
+    async fn rollback(
+        &self,
+        session_id: &str,
+        outcome: &AttachOutcome,
+        published: bool,
+    ) -> Option<&'static str> {
         let mut endpoints = Vec::new();
         let mut removed = false;
         {
             let mut state = self.inner.lock().unwrap();
-            if outcome.previous_keys.is_empty() {
+            if outcome.previous_keys.is_empty() || !state.sessions.contains_key(session_id) {
                 state.sessions.remove(session_id);
             } else {
                 state
@@ -443,19 +535,21 @@ impl Host {
                     continue;
                 }
                 if let Some(upstream) = state.upstreams.remove(key) {
-                    state.connections.retain(|_, mapped| mapped != key);
+                    if let Some(Endpoint::Acp { id, .. }) = upstream.endpoint() {
+                        state.connections.remove(id);
+                    }
                     state.routes.retain(|_, route| route.upstream_key != *key);
-                    endpoints.push(upstream.connection.endpoint);
+                    endpoints.extend(upstream.endpoint().cloned());
                     removed = true;
                 }
             }
             if removed {
                 state.generation += 1;
-                state.dirty = true;
+                state.dirty = published || !state.upstreams.is_empty();
             }
         }
         let timeout_error = close_endpoints(endpoints).await;
-        if removed {
+        if removed && published {
             let _ = self.sync().await;
         }
         timeout_error
@@ -465,62 +559,61 @@ impl Host {
         self.inner.lock().unwrap().sessions.remove(session_id);
     }
 
-    pub fn tool_refs_for_keys(&self, keys: &[String]) -> Vec<String> {
+    pub fn initial_tool_refs(&self, keys: &[String]) -> Result<Vec<String>> {
         let state = self.inner.lock().unwrap();
         let mut refs = std::collections::BTreeSet::new();
         for key in keys {
-            if let Some(upstream) = state.upstreams.get(key) {
-                for spec in &upstream.specs {
-                    refs.insert(format!("{}.{}", self.client_id, spec.name));
-                }
+            let upstream = state.upstreams.get(key).ok_or(DISCONNECTED_ERROR)?;
+            let Some(endpoint) = upstream.endpoint() else {
+                return Err(
+                    "MCP server is reconnecting. Check the server and retry session/new when it is available.",
+                );
+            };
+            if matches!(endpoint, Endpoint::Stdio(p) if p.is_closed()) {
+                return Err(
+                    "MCP stdio server is restarting. Check the server and retry session/new when its tools appear in wing tools.",
+                );
+            }
+            for tool in &upstream.tools {
+                refs.insert(format!("{}.{}", self.host_id, tool.spec.name));
             }
         }
-        refs.into_iter().collect()
+        Ok(refs.into_iter().collect())
     }
 
-    pub async fn prepare_session(&self, keys: &[String]) -> Result<()> {
-        self.sync_if_dirty().await?;
-        for key in keys {
-            if !self.has_upstream(key) {
-                return Err(DISCONNECTED_ERROR);
-            }
-            if let Err(error) = self.refresh_key_on_demand(key).await {
-                if !self.has_upstream(key) {
-                    return Err(DISCONNECTED_ERROR);
-                }
-                return Err(error);
-            }
-        }
-        self.sync_if_dirty().await
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.inner.lock().unwrap().dirty
-    }
-
-    pub async fn sync_if_dirty(&self) -> Result<()> {
-        if !self.is_dirty() {
-            return Ok(());
-        }
-        self.sync().await
-    }
-
-    pub async fn sync(&self) -> Result<()> {
+    async fn sync(&self) -> Result<()> {
         let _guard = self.sync.lock().await;
         loop {
-            let (generation, specs) = {
+            let (generation, tools) = {
                 let state = self.inner.lock().unwrap();
-                let mut specs = state
+                if state.superseded {
+                    return Err(SUPERSEDED);
+                }
+                if !state.dirty {
+                    return Ok(());
+                }
+                let tools = state
                     .upstreams
                     .values()
-                    .flat_map(|upstream| upstream.specs.iter().cloned())
+                    .flat_map(|u| u.tools.iter().cloned())
                     .collect::<Vec<_>>();
-                specs.sort_by(|left, right| left.name.cmp(&right.name));
-                (state.generation, specs)
+                (state.generation, tools)
             };
-            if let Err(_error) = self.http.register_tools(&self.client_id, specs).await {
-                let mut state = self.inner.lock().unwrap();
-                state.dirty = true;
+            let mut specs = tools
+                .iter()
+                .map(|tool| tool.spec.clone())
+                .collect::<Vec<_>>();
+            specs.sort_by(|left, right| left.name.cmp(&right.name));
+            if let Err(error) = self
+                .http
+                .register_tools(&self.client_id, Some(&self.host_id), specs)
+                .await
+            {
+                if error.is_tool_host_superseded() {
+                    self.inner.lock().unwrap().superseded = true;
+                    tracing::info!(client_id = %self.client_id, "acp: MCP host superseded, stopping registration");
+                    return Err(SUPERSEDED);
+                }
                 tracing::warn!(client_id = %self.client_id, "acp: MCP catalog registration failed");
                 return Err(SYNC_ERROR);
             }
@@ -532,186 +625,161 @@ impl Host {
         }
     }
 
-    fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.key_locks
-            .lock()
-            .unwrap()
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    async fn background_refresh(self: &Arc<Self>, key: &str) {
-        let lock = self.key_lock(key);
-        let _guard = lock.lock().await;
-        {
-            let mut state = self.inner.lock().unwrap();
-            let Some(upstream) = state.upstreams.get_mut(key) else {
-                return;
-            };
-            if !upstream.refresh_requested {
+    // Each upstream has a single reader for changes, including during initial pagination.
+    async fn monitor(self: &Arc<Self>, mut item: Prepared, peer: &Peer) {
+        let mut delay = RETRY_MIN;
+        loop {
+            let disconnected = item.changes.changed().await.is_err();
+            let current = &item.upstream;
+            let token = current.token;
+            if !self.inner.lock().unwrap().current(&current.key, token) {
                 return;
             }
-            upstream.refresh_requested = false;
-            if !upstream.connection.changed.load(Ordering::Acquire) {
-                return;
-            }
-        }
-        if let Err(error) = self.refresh_key_locked(key).await {
-            let mut state = self.inner.lock().unwrap();
-            if let Some(upstream) = state.upstreams.get_mut(key)
-                && error != SYNC_ERROR
-            {
-                upstream.refresh_error = Some(error);
-                upstream.connection.changed.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    async fn refresh_key_on_demand(&self, key: &str) -> Result<()> {
-        let lock = self.key_lock(key);
-        let _guard = lock.lock().await;
-        let (stored, changed) = {
-            let mut state = self.inner.lock().unwrap();
-            let Some(upstream) = state.upstreams.get_mut(key) else {
-                return Err(DISCONNECTED_ERROR);
-            };
-            let stored = upstream.refresh_error.take();
-            upstream.refresh_requested = false;
-            let changed = upstream.connection.changed.load(Ordering::Acquire);
-            (stored, changed)
-        };
-        if let Some(error) = stored {
-            return Err(error);
-        }
-        if !changed {
-            return Ok(());
-        }
-        self.refresh_key_locked(key).await
-    }
-
-    async fn refresh_key_locked(&self, key: &str) -> Result<()> {
-        for _ in 0..3 {
-            let (token, connection) = {
-                let state = self.inner.lock().unwrap();
-                let Some(upstream) = state.upstreams.get(key) else {
-                    return Err(DISCONNECTED_ERROR);
-                };
-                (upstream.token, upstream.connection.clone())
-            };
-            let listed = timeout(SETUP_TIMEOUT, connection.list(key))
+            if let (false, Some(connection)) = (disconnected, &current.connection) {
+                let listed = timeout(
+                    SETUP_TIMEOUT,
+                    connection.list(&self.host_id, &current.key, &mut item.changes),
+                )
                 .await
                 .unwrap_or(Err("MCP refresh timed out"));
-            let (specs, routes) = match listed {
-                Ok(value) => value,
-                Err(error) => {
-                    if connection.endpoint.is_connection_lost(error) {
-                        self.upstream_lost(key, token).await;
-                    } else {
-                        let mut state = self.inner.lock().unwrap();
-                        if let Some(upstream) = state.upstreams.get_mut(key) {
-                            upstream.connection.changed.store(true, Ordering::Release);
+                match listed {
+                    Ok(tools) => item.upstream.tools = tools,
+                    Err(error) => {
+                        tracing::warn!(error, "acp: MCP catalog refresh failed");
+                        if item.changes.has_changed().is_ok() {
+                            backoff(&mut delay).await;
+                            item.changes.mark_changed();
                         }
-                    }
-                    return Err(error);
-                }
-            };
-            if connection.changed.load(Ordering::Acquire) {
-                continue;
-            }
-            {
-                let mut state = self.inner.lock().unwrap();
-                let Some(existing) = state.upstreams.get(key) else {
-                    return Err(DISCONNECTED_ERROR);
-                };
-                if existing.token != token {
-                    return Err(DISCONNECTED_ERROR);
-                }
-                let mut rebuilt = HashMap::new();
-                for other in state.upstreams.values() {
-                    if other.key == key {
                         continue;
                     }
-                    for (alias, tool) in &other.routes {
-                        rebuilt.insert(
-                            alias.clone(),
-                            Route {
-                                endpoint: tool.endpoint.clone(),
-                                name: tool.name.clone(),
-                                upstream_key: other.key.clone(),
-                                token: other.token,
-                            },
-                        );
-                    }
                 }
-                for (alias, tool) in &routes {
-                    if rebuilt.contains_key(alias) {
-                        return Err("MCP tool name conflict");
-                    }
-                    rebuilt.insert(
-                        alias.clone(),
-                        Route {
-                            endpoint: tool.endpoint.clone(),
-                            name: tool.name.clone(),
-                            upstream_key: key.to_owned(),
-                            token,
-                        },
-                    );
-                }
-                let upstream = state.upstreams.get_mut(key).expect("checked above");
-                upstream.specs = specs;
-                upstream.routes = routes;
-                upstream.refresh_error = None;
-                state.routes = rebuilt;
-                state.generation += 1;
-                state.dirty = true;
+            } else {
+                let Some(restarted) = self.restart(current, peer).await else {
+                    return;
+                };
+                item = restarted;
             }
-            self.sync().await?;
-            return Ok(());
+            let refresh = self.replace(&mut item.upstream, token);
+            if refresh == Refresh::Stopped {
+                return;
+            }
+            while let Err(error) = self.sync().await {
+                if error == SUPERSEDED {
+                    return;
+                }
+                backoff(&mut delay).await;
+                if !matches!(item.changes.has_changed(), Ok(false)) {
+                    break;
+                }
+            }
+            if refresh == Refresh::Oversized {
+                backoff(&mut delay).await;
+                item.changes.mark_changed();
+            } else {
+                delay = RETRY_MIN;
+            }
         }
-        let mut state = self.inner.lock().unwrap();
-        if let Some(upstream) = state.upstreams.get_mut(key) {
-            upstream.connection.changed.store(true, Ordering::Release);
-        }
-        Err(CHANGING_ERROR)
     }
 
-    pub async fn upstream_lost(&self, key: &str, token: u64) {
-        let stops = {
-            let mut state = self.inner.lock().unwrap();
-            let Some(upstream) = state.upstreams.get(key) else {
-                return;
+    async fn restart(self: &Arc<Self>, current: &Upstream, peer: &Peer) -> Option<Prepared> {
+        if let Some(endpoint) = current.endpoint() {
+            let Endpoint::Stdio(process) = endpoint else {
+                return None;
             };
-            if upstream.token != token {
+            self.upstream_lost(&current.key, current.token).await;
+            process.closed().await;
+        }
+        let mut delay = RETRY_MIN;
+        loop {
+            backoff(&mut delay).await;
+            if !self
+                .inner
+                .lock()
+                .unwrap()
+                .current(&current.key, current.token)
+            {
+                return None;
+            }
+            match self
+                .prepare_upstream(peer, current.server.clone(), Instant::now() + SETUP_TIMEOUT)
+                .await
+            {
+                Ok(next) => return Some(next),
+                Err((error, partial)) => {
+                    tracing::warn!(error, "acp: MCP restart failed");
+                    if let Some(endpoint) = partial {
+                        close_endpoints(vec![*endpoint]).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn replace(&self, next: &mut Upstream, token: u64) -> Refresh {
+        let mut state = self.inner.lock().unwrap();
+        if !state.current(&next.key, token) {
+            return Refresh::Stopped;
+        }
+        state.filter_inputs(next);
+        if next.tools.iter().any(|tool| {
+            state
+                .routes
+                .get(&tool.spec.name)
+                .is_some_and(|route| route.upstream_key != next.key)
+        }) {
+            tracing::warn!("acp: MCP tool name conflict");
+            return Refresh::Stopped;
+        }
+        let others = state.upstreams.values().filter(|u| u.key != next.key);
+        let oversized = !state.fits(others.chain(std::iter::once(&*next)));
+        if oversized {
+            tracing::warn!("{CATALOG_LIMIT} Keeping only unchanged MCP tools from this upstream.");
+            // Never keep an old route whose input changed, even on a rejected refresh.
+            let aliases: HashSet<_> = next.tools.iter().map(|t| &t.spec.name).collect();
+            let previous = &state.upstreams[&next.key];
+            next.tools = previous
+                .tools
+                .iter()
+                .filter(|tool| aliases.contains(&tool.spec.name))
+                .cloned()
+                .collect();
+            if next.tools.len() == previous.tools.len() && next.token == token {
+                return Refresh::Oversized;
+            }
+        }
+        state
+            .routes
+            .retain(|_, route| route.upstream_key != next.key);
+        state.install(next);
+        if oversized {
+            Refresh::Oversized
+        } else {
+            Refresh::Installed
+        }
+    }
+
+    async fn upstream_lost(&self, key: &str, token: u64) {
+        {
+            let mut state = self.inner.lock().unwrap();
+            if !state.current(key, token) {
                 return;
             }
-            state.upstreams.remove(key);
-            state.connections.retain(|_, mapped| mapped != key);
+            let upstream = state.upstreams.get_mut(key).unwrap();
+            upstream.tools.clear();
             state.routes.retain(|_, route| route.upstream_key != key);
-            let call_ids = state
+            for call in state
                 .calls
-                .iter()
-                .filter(|(_, call)| call.upstream_key == key)
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            let mut stops = Vec::new();
-            for id in call_ids {
-                if let Some(mut call) = state.calls.remove(&id)
-                    && let Some(stop) = call.stop.take()
-                {
-                    stops.push(stop);
+                .values_mut()
+                .filter(|call| call.upstream_key == key)
+            {
+                if let Some(stop) = call.stop.take() {
+                    let _ = stop.send(CancelReason::UpstreamLost);
                 }
             }
             state.generation += 1;
             state.dirty = true;
-            stops
-        };
-        for stop in stops {
-            let _ = stop.send(CancelReason::UpstreamLost);
         }
-        if self.sync().await.is_err() {
-            tracing::warn!(client_id = %self.client_id, "acp: lost MCP catalog sync");
-        }
+        let _ = self.sync().await;
     }
 
     pub fn cancel(&self, id: &str) {
@@ -731,6 +799,17 @@ impl Host {
                 let _ = stop.send(CancelReason::Gateway);
             }
         }
+        for endpoint in state
+            .upstreams
+            .values()
+            .filter_map(Upstream::endpoint)
+            .chain(state.opening.values())
+        {
+            if let Endpoint::Stdio(process) = endpoint {
+                process.stop();
+            }
+        }
+        state.opening.clear();
         state.upstreams.clear();
         state.routes.clear();
         state.connections.clear();
@@ -740,7 +819,7 @@ impl Host {
     }
 
     pub async fn shutdown(&self) {
-        let (upstreams, calls) = {
+        let (upstreams, opening, calls) = {
             let mut state = self.inner.lock().unwrap();
             let upstreams = std::mem::take(&mut state.upstreams);
             let calls = std::mem::take(&mut state.calls);
@@ -749,7 +828,7 @@ impl Host {
             state.sessions.clear();
             state.ack_barriers.clear();
             state.dirty = false;
-            (upstreams, calls)
+            (upstreams, std::mem::take(&mut state.opening), calls)
         };
         for (_, mut call) in calls {
             if let Some(stop) = call.stop.take() {
@@ -758,7 +837,8 @@ impl Host {
         }
         let endpoints = upstreams
             .into_values()
-            .map(|upstream| upstream.connection.endpoint)
+            .filter_map(|upstream| upstream.connection.map(|c| c.endpoint))
+            .chain(opening.into_values())
             .collect::<Vec<_>>();
         let closes = endpoints
             .into_iter()
@@ -781,16 +861,15 @@ impl Host {
             }
             let route = state.routes.get(&call.name).cloned();
             let Some(route) = route else {
-                let host = Arc::clone(self);
-                let id = call.call_id;
-                let dirty = state.dirty;
-                drop(state);
+                let message = if state.superseded {
+                    SUPERSEDED
+                } else if state.dirty {
+                    "MCP tool unavailable. Catalog registration is pending."
+                } else {
+                    "MCP tool unavailable."
+                };
+                let reply = WsToolCallResult::error(&call.call_id, message.to_owned());
                 tokio::spawn(async move {
-                    let mut message = "MCP tool unavailable.".to_owned();
-                    if dirty && host.sync_if_dirty().await.is_err() {
-                        message = format!("MCP tool unavailable: {SYNC_ERROR}");
-                    }
-                    let reply = WsToolCallResult::error(&id, message);
                     let _ = sender.send_tool_result(reply).await;
                 });
                 return;
@@ -830,40 +909,6 @@ impl Host {
                 host.inner.lock().unwrap().calls.remove(&id);
                 return;
             }
-            if host.is_dirty() {
-                let result = tokio::select! {
-                    biased;
-                    reason = &mut cancelled => Err((cancelled_reply(reason), false)),
-                    result = host.sync_if_dirty() => result.map_err(|_| (None, true)),
-                };
-                match result {
-                    Ok(()) => {}
-                    Err((reply, sync_failed)) => {
-                        let message = reply.map(str::to_owned).or_else(|| {
-                            sync_failed.then(|| format!("MCP tool unavailable: {SYNC_ERROR}"))
-                        });
-                        if let Some(message) = message {
-                            let _ = sender
-                                .send_tool_result(WsToolCallResult::error(&id, message))
-                                .await;
-                        }
-                        host.inner.lock().unwrap().calls.remove(&id);
-                        return;
-                    }
-                }
-            }
-            let live = {
-                let state = host.inner.lock().unwrap();
-                state.routes.get(&call.name).is_some_and(|current| {
-                    current.upstream_key == route.upstream_key && current.token == route.token
-                })
-            };
-            if !live {
-                let reply = WsToolCallResult::error(&id, "MCP tool unavailable.".to_owned());
-                let _ = sender.send_tool_result(reply).await;
-                host.inner.lock().unwrap().calls.remove(&id);
-                return;
-            }
             let execute = async {
                 if !arguments.is_object() {
                     return Err(
@@ -878,28 +923,29 @@ impl Host {
                 let params = json!({"name": route.name, "arguments": arguments});
                 route
                     .endpoint
-                    .request("tools/call", params)
+                    .request_guarded("tools/call", params, || {
+                        let state = host.inner.lock().unwrap();
+                        let live = state.routes.get(&call.name).is_some_and(|current| {
+                            current.upstream_key == route.upstream_key
+                                && current.token == route.token
+                        });
+                        live.then_some(state).ok_or("MCP tool unavailable.")
+                    })
                     .await
                     .and_then(|value| result(&id, value))
             };
             let execute = std::pin::pin!(execute);
-            let (outcome, executed) = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
                 reason = &mut cancelled => match cancelled_reply(reason) {
-                    Some(message) => (Err(message), false),
+                    Some(message) => Err(message),
                     None => {
                         host.inner.lock().unwrap().calls.remove(&id);
                         return;
                     }
                 },
-                reply = execute => (reply, true),
+                reply = execute => reply,
             };
-            if executed
-                && let Err(error) = &outcome
-                && route.endpoint.is_connection_lost(error)
-            {
-                host.upstream_lost(&route.upstream_key, route.token).await;
-            }
             let reply = outcome.unwrap_or_else(|err| WsToolCallResult::error(&id, err.into()));
             if sender.send_tool_result(reply).await.is_err() {
                 tracing::warn!("acp: MCP result channel closed");
@@ -916,6 +962,18 @@ async fn wait_barriers(mut barriers: Vec<watch::Receiver<bool>>) {
         }
         let _ = receiver.wait_for(|done| *done).await;
     }
+}
+
+async fn close_prepared(
+    items: &[Prepared],
+    partial: Option<Box<Endpoint>>,
+) -> Option<&'static str> {
+    let endpoints = items
+        .iter()
+        .filter_map(|item| item.opening.as_ref()?.take())
+        .chain(partial.map(|p| *p))
+        .collect();
+    close_endpoints(endpoints).await
 }
 
 async fn close_endpoints(endpoints: Vec<Endpoint>) -> Option<&'static str> {
@@ -947,7 +1005,7 @@ async fn close_endpoints(endpoints: Vec<Endpoint>) -> Option<&'static str> {
 }
 
 impl Connection {
-    pub async fn initialize(&self) -> Result<()> {
+    async fn initialize(&self) -> Result<()> {
         let hello = self
             .endpoint
             .request(
@@ -970,15 +1028,27 @@ impl Connection {
             .await
     }
 
-    pub async fn list(
+    async fn list(
         &self,
+        host: &str,
         identity: &str,
-    ) -> Result<(Vec<RemoteToolSpec>, HashMap<String, Tool>)> {
-        self.changed.store(false, Ordering::Release);
+        changes: &mut watch::Receiver<()>,
+    ) -> Result<Vec<Arc<ListedTool>>> {
+        for _ in 0..3 {
+            changes.borrow_and_update();
+            let page = self.pages(host, identity).await;
+            if !changes.has_changed().map_err(|_| DISCONNECTED_ERROR)? {
+                return page;
+            }
+        }
+        Err(CHANGING_ERROR)
+    }
+
+    async fn pages(&self, host: &str, identity: &str) -> Result<Vec<Arc<ListedTool>>> {
         let mut cursors = HashSet::new();
         let mut params = json!({});
-        let mut specs = Vec::new();
-        let mut routes = HashMap::new();
+        let mut tools = Vec::new();
+        let mut aliases = HashSet::new();
         let mut bytes = 0usize;
         loop {
             let page = self.endpoint.request("tools/list", params).await?;
@@ -993,12 +1063,8 @@ impl Connection {
                 if item["inputSchema"]["type"] != "object" {
                     return Err("Expected an object MCP inputSchema");
                 }
-                let name = alias(identity, &self.name, original);
-                let tool = Tool {
-                    name: original.to_owned(),
-                    endpoint: self.endpoint.clone(),
-                };
-                if routes.insert(name.clone(), tool).is_some() {
+                let name = alias(host, identity, &self.name, original);
+                if !aliases.insert(name.clone()) {
                     return Err("Duplicate MCP tool name");
                 }
                 let spec = RemoteToolSpec {
@@ -1008,16 +1074,15 @@ impl Connection {
                     params: Vec::new(),
                     input_schema: Some(item["inputSchema"].clone()),
                 };
-                bytes += 1 + serde_json::to_vec(&spec)
-                    .map_err(|_| "Cannot encode MCP declaration")?
-                    .len();
+                let tool = ListedTool::new(spec, original)?;
+                bytes += tool.bytes;
                 if bytes > super::FRAME_LIMIT {
                     return Err(super::TOO_LARGE);
                 }
-                specs.push(spec);
+                tools.push(tool);
             }
             match page.get("nextCursor") {
-                None | Some(Value::Null) => return Ok((specs, routes)),
+                None | Some(Value::Null) => return Ok(tools),
                 Some(Value::String(cursor))
                     if !cursor.is_empty() && cursors.insert(cursor.clone()) =>
                 {
@@ -1029,8 +1094,8 @@ impl Connection {
     }
 }
 
-fn alias(identity: &str, server: &str, name: &str) -> String {
-    let hash = Sha256::digest(format!("{server}\0{name}\0{identity}"));
+fn alias(host: &str, identity: &str, server: &str, name: &str) -> String {
+    let hash = Sha256::digest(format!("{host}\0{identity}\0{name}"));
     let stem: String = format!("{server}_{name}")
         .chars()
         .take(43)
@@ -1067,6 +1132,7 @@ mod tests {
     fn test_host() -> Arc<Host> {
         Host::new(
             GatewayApiClient::new("http://127.0.0.1:9", None).expect("client"),
+            "unit-client".into(),
             "unit-host".into(),
         )
     }
@@ -1081,45 +1147,28 @@ mod tests {
     }
 
     async fn dead_endpoint() -> Endpoint {
-        let (notify, _) = mpsc::unbounded_channel();
-        let process = Process::spawn(
-            &stdio_spec("/bin/true", &[]),
-            Arc::new(AtomicBool::new(false)),
-            notify,
-        )
-        .expect("spawn /bin/true");
+        let (notify, _) = watch::channel(());
+        let process =
+            Process::spawn(&stdio_spec("/bin/true", &[]), notify).expect("spawn /bin/true");
         process.closed().await;
         Endpoint::Stdio(process)
     }
 
-    fn upstream(
-        key: &str,
-        token: u64,
-        endpoint: Endpoint,
-        refresh_error: Option<&'static str>,
-    ) -> Upstream {
+    fn upstream(key: &str, token: u64, endpoint: Endpoint) -> Upstream {
         Upstream {
             key: key.into(),
             token,
-            connection: Connection {
+            connection: Some(Connection {
                 name: "peer".into(),
                 endpoint,
-                changed: Arc::new(AtomicBool::new(false)),
-            },
-            specs: Vec::new(),
-            routes: HashMap::new(),
-            refresh_requested: false,
-            refresh_error,
+            }),
+            tools: Vec::new(),
+            server: Arc::new(Server::Stdio(stdio_spec("/bin/true", &[]))),
         }
     }
 
     fn install_route(host: &Host, key: &str, token: u64, alias: &str, endpoint: Endpoint) {
-        let tool = Tool {
-            name: "echo".into(),
-            endpoint: endpoint.clone(),
-        };
-        let mut item = upstream(key, token, endpoint.clone(), None);
-        item.routes.insert(alias.into(), tool);
+        let item = upstream(key, token, endpoint.clone());
         let mut state = host.inner.lock().unwrap();
         state.upstreams.insert(key.into(), item);
         state.routes.insert(
@@ -1134,17 +1183,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notify_and_trigger_refresh_ignore_unknown_targets() {
+    async fn notifications_only_reach_their_own_connection() {
         let host = test_host();
-        assert!(host.notify(&json!({"method": "other"})).is_none());
-        assert!(
-            host.notify(
-                &json!({"method": "notifications/tools/list_changed", "connectionId": "missing"})
-            )
-            .is_none()
+        let (tx, rx) = watch::channel(());
+        host.inner
+            .lock()
+            .unwrap()
+            .connections
+            .insert("active".into(), tx);
+        host.notify(&json!({"method":"other", "connectionId":"active"}));
+        host.notify(
+            &json!({"method":"notifications/tools/list_changed", "connectionId":"missing"}),
         );
-        host.trigger_refresh("missing".into());
-        tokio::task::yield_now().await;
+        assert!(!rx.has_changed().unwrap());
+        host.notify(&json!({"method":"notifications/tools/list_changed", "connectionId":"active"}));
+        assert!(rx.has_changed().unwrap());
     }
 
     #[tokio::test]
@@ -1175,14 +1228,11 @@ mod tests {
     async fn rollback_session_attach_restores_and_withdraws_only_unshared_upstreams() {
         let host = test_host();
         let endpoint = dead_endpoint().await;
-        let shared = upstream("shared", 1, endpoint, None);
+        let shared = upstream("shared", 1, endpoint);
         {
             let mut state = host.inner.lock().unwrap();
             state.upstreams.insert("shared".into(), shared);
-            state
-                .connections
-                .insert("conn-shared".into(), "shared".into());
-            let endpoint = state.upstreams["shared"].connection.endpoint.clone();
+            let endpoint = state.upstreams["shared"].endpoint().unwrap().clone();
             state.routes.insert(
                 "alias".into(),
                 Route {
@@ -1200,16 +1250,13 @@ mod tests {
             created_keys: vec!["shared".into()],
         };
         assert!(host.rollback_session_attach("s1", &outcome).await.is_none());
-        assert!(host.has_upstream("shared"));
+        assert!(host.inner.lock().unwrap().current("shared", 1));
         let endpoint = dead_endpoint().await;
-        let fresh = upstream("fresh", 2, endpoint, None);
+        let fresh = upstream("fresh", 2, endpoint);
         {
             let mut state = host.inner.lock().unwrap();
             state.upstreams.insert("fresh".into(), fresh);
-            state
-                .connections
-                .insert("conn-fresh".into(), "fresh".into());
-            let endpoint = state.upstreams["fresh"].connection.endpoint.clone();
+            let endpoint = state.upstreams["fresh"].endpoint().unwrap().clone();
             state.routes.insert(
                 "fresh-alias".into(),
                 Route {
@@ -1230,77 +1277,15 @@ mod tests {
         let state = host.inner.lock().unwrap();
         assert_eq!(state.sessions.get("s2"), Some(&vec!["old".to_owned()]));
         assert!(!state.upstreams.contains_key("fresh"));
-        assert!(!state.connections.contains_key("conn-fresh"));
         assert!(!state.routes.contains_key("fresh-alias"));
         assert!(state.dirty);
-    }
-
-    #[tokio::test]
-    async fn prepare_session_and_refresh_errors_are_reported() {
-        let host = test_host();
-        assert_eq!(
-            host.prepare_session(&["missing".into()]).await,
-            Err(DISCONNECTED_ERROR)
-        );
-        let endpoint = dead_endpoint().await;
-        let stored = upstream("stored", 1, endpoint, Some("refresh failed"));
-        host.inner
-            .lock()
-            .unwrap()
-            .upstreams
-            .insert("stored".into(), stored);
-        assert_eq!(
-            host.prepare_session(&["stored".into()]).await,
-            Err("refresh failed")
-        );
-        assert_eq!(
-            host.refresh_key_on_demand("gone").await,
-            Err(DISCONNECTED_ERROR)
-        );
-        let idle = upstream("idle", 2, dead_endpoint().await, None);
-        host.inner
-            .lock()
-            .unwrap()
-            .upstreams
-            .insert("idle".into(), idle);
-        assert_eq!(host.refresh_key_on_demand("idle").await, Ok(()));
-        let lost = upstream("lost", 3, dead_endpoint().await, None);
-        lost.connection.changed.store(true, Ordering::Release);
-        host.inner
-            .lock()
-            .unwrap()
-            .upstreams
-            .insert("lost".into(), lost);
-        assert!(host.refresh_key_on_demand("lost").await.is_err());
-        assert!(!host.has_upstream("lost"));
-    }
-
-    #[tokio::test]
-    async fn background_refresh_ignores_missing_idle_and_unchanged_upstreams() {
-        let host = test_host();
-        host.background_refresh("missing").await;
-        let idle = upstream("idle", 1, dead_endpoint().await, None);
-        host.inner
-            .lock()
-            .unwrap()
-            .upstreams
-            .insert("idle".into(), idle);
-        host.background_refresh("idle").await;
-        host.inner
-            .lock()
-            .unwrap()
-            .upstreams
-            .get_mut("idle")
-            .unwrap()
-            .refresh_requested = true;
-        host.background_refresh("idle").await;
     }
 
     #[tokio::test]
     async fn host_cancel_stop_and_shutdown_abort_pending_calls() {
         let host = test_host();
         let endpoint = dead_endpoint().await;
-        let item = upstream("k", 7, endpoint, None);
+        let item = upstream("k", 7, endpoint);
         {
             let mut state = host.inner.lock().unwrap();
             state.upstreams.insert("k".into(), item);
@@ -1314,7 +1299,7 @@ mod tests {
             );
         }
         host.upstream_lost("k", 6).await;
-        assert!(host.has_upstream("k"));
+        assert!(host.inner.lock().unwrap().current("k", 7));
         let (stop, receiver) = oneshot::channel();
         host.inner.lock().unwrap().calls.insert(
             "c1".into(),
@@ -1341,7 +1326,7 @@ mod tests {
                 state.upstreams.is_empty() && state.calls.is_empty() && state.routes.is_empty()
             );
         }
-        let item = upstream("k", 8, dead_endpoint().await, None);
+        let item = upstream("k", 8, dead_endpoint().await);
         {
             let mut state = host.inner.lock().unwrap();
             state.upstreams.insert("k".into(), item);
@@ -1408,40 +1393,99 @@ mod tests {
         assert!(!host.inner.lock().unwrap().calls.contains_key("barrier"));
     }
 
-    #[tokio::test]
-    async fn dispatch_reports_dirty_sync_failure_and_stale_routes() {
-        let host = test_host();
-        let (sender, mut results) = crate::gateway::client::test_request_channel();
-        install_route(&host, "k", 7, "echo", dead_endpoint().await);
-        host.inner.lock().unwrap().dirty = true;
-        host.dispatch(sender.clone(), request("dirty", "echo", json!({})));
-        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
-            .await
-            .expect("result timeout")
-            .expect("result channel");
-        assert!(
-            reply.is_error && reply.result.contains("Could not register MCP tools"),
-            "{reply:?}"
-        );
+    fn tool(name: &str, input: u8) -> Arc<ListedTool> {
+        ListedTool::new(
+            RemoteToolSpec {
+                name: name.to_owned(),
+                description: String::new(),
+                llm_name: None,
+                params: vec![],
+                input_schema: Some(json!({"type":"object","const":input})),
+            },
+            name,
+        )
+        .unwrap()
+    }
 
+    #[tokio::test]
+    async fn catalog_budget_matches_the_full_encoded_registration() {
+        let host = test_host();
+        let mut first = upstream("one", 1, dead_endpoint().await);
+        first.tools = vec![tool("first", 1)];
+        let mut second = upstream("two", 2, dead_endpoint().await);
+        second.tools = vec![tool("second", 2)];
+        let mut request = RegisterToolsRequest {
+            host_id: Some(host.host_id.clone()),
+            tools: vec![first.tools[0].spec.clone(), second.tools[0].spec.clone()],
+        };
+        let state = host.inner.lock().unwrap();
+        let used = serde_json::to_vec(&request).unwrap().len();
+        let remaining = super::super::FRAME_LIMIT - used;
+        assert_eq!(
+            remaining,
+            state.tools_budget - first.tools[0].bytes - second.tools[0].bytes
+        );
+        request.tools[1].description = "x".into();
+        let padding = super::super::FRAME_LIMIT - serde_json::to_vec(&request).unwrap().len();
+        request.tools[1].description.push_str(&"x".repeat(padding));
+        for (suffix, fits) in [("", true), ("x", false)] {
+            let spec = &mut request.tools[1];
+            spec.description.push_str(suffix);
+            second.tools[0] = ListedTool::new(spec.clone(), "second").unwrap();
+            assert_eq!(state.fits([&first, &second].into_iter()), fits);
+        }
+    }
+
+    #[tokio::test]
+    async fn input_drift_withdraws_only_affected_alias_even_behind_ack() {
         let host = test_host();
         let (sender, mut results) = crate::gateway::client::test_request_channel();
-        install_route(&host, "k", 8, "echo", dead_endpoint().await);
-        let (barrier_tx, barrier_rx) = watch::channel(false);
-        host.register_ack_barrier(barrier_rx);
-        host.dispatch(sender, request("stale", "echo", json!({})));
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        host.inner.lock().unwrap().routes.remove("echo");
-        barrier_tx.send(true).unwrap();
-        let reply = timeout(std::time::Duration::from_secs(2), results.recv())
-            .await
-            .expect("result timeout")
-            .expect("result channel");
-        assert!(
-            reply.is_error && reply.result.contains("MCP tool unavailable"),
-            "{reply:?}"
+        let (tx, _rx) = watch::channel(());
+        let script = r#"count=0
+            while IFS= read -r line; do
+                id=${line#*'"id":"'}; id=${id%%\"*}; count=$((count+1))
+                printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$count"
+            done"#;
+        let process = Process::spawn(&stdio_spec("/bin/sh", &["-c", script]), tx).unwrap();
+        let mut source = upstream("k", 8, Endpoint::Stdio(process));
+        source.tools = vec![tool("echo", 1), tool("other", 1)];
+        host.inner.lock().unwrap().install(&source);
+        let (ack, barrier) = watch::channel(false);
+        host.register_ack_barrier(barrier);
+        host.dispatch(sender.clone(), request("waiting", "echo", json!({})));
+        source.tools[0] = tool("echo", 2);
+        assert_eq!(host.replace(&mut source, 8), Refresh::Installed);
+        assert_eq!(
+            host.initial_tool_refs(&["k".into()]).unwrap(),
+            ["unit-host.other"]
         );
-        assert!(!host.inner.lock().unwrap().calls.contains_key("stale"));
+        ack.send(true).unwrap();
+        let receive =
+            async |results: &mut tokio::sync::mpsc::UnboundedReceiver<WsToolCallResult>| {
+                timeout(Duration::from_secs(2), results.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+        let failed = receive(&mut results).await;
+        assert_eq!(failed.call_id, "waiting");
+        assert!(failed.is_error && failed.result.contains("unavailable"));
+        host.dispatch(sender.clone(), request("late-frame", "echo", json!({})));
+        let late = receive(&mut results).await;
+        assert_eq!(late.call_id, "late-frame");
+        assert!(late.is_error);
+        host.dispatch(sender.clone(), request("healthy", "other", json!({})));
+        let healthy = receive(&mut results).await;
+        assert_eq!(healthy.call_id, "healthy");
+        assert_eq!(healthy.result, "1");
+        source.tools.push(tool("echo", 1));
+        assert_eq!(host.replace(&mut source, 8), Refresh::Installed);
+        host.dispatch(sender, request("restored", "echo", json!({})));
+        let restored = receive(&mut results).await;
+        assert_eq!(restored.call_id, "restored");
+        assert_eq!(restored.result, "2");
+        assert!(results.try_recv().is_err());
+        host.shutdown().await;
     }
 
     #[tokio::test]

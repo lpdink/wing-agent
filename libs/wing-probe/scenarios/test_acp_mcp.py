@@ -9,14 +9,14 @@ import json
 import os
 import signal
 import sys
-from contextlib import suppress
+from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _probe_media_images import png
 from _sdk_helpers import results_of
-from test_acp_protocol import Acp, acp, answer_card
+from test_acp_protocol import Acp, acp as start_acp, answer_card
 from test_scoped_tools import ARGS, SCHEMA, _configure
 
 from wing_probe import Driver, Probe, ToolCall, Turn
@@ -35,44 +35,22 @@ SERVER_NAME = "peer"
 SERVER_ID = "custom-id"
 SERVER = {"name": SERVER_NAME, "type": "acp", "serverId": SERVER_ID}
 CONNECTION = "route"
+HOST = "probe-host"
 
 
-def _byte_len(value: str) -> int:
-    return len(value.encode())
-
-
-def _stdio_identity(entry: dict[str, Any]) -> str:
-    env = sorted(
-        entry.get("env", []),
-        key=lambda item: (item.get("name", ""), item.get("value", "")),
-    )
-    parts = [
-        "stdio",
-        entry["name"],
-        entry["command"],
-        str(len(entry.get("args", []))),
-    ]
-    for arg in entry.get("args", []):
-        parts.extend([str(_byte_len(arg)), arg])
-    parts.append(str(len(env)))
-    for item in env:
-        name = item.get("name", "")
-        value = item.get("value", "")
-        parts.extend([str(_byte_len(name)), name, str(_byte_len(value)), value])
-    return "\0".join(parts)
+def acp(
+    probe: Probe, version: int, *args: str, crash: bool = False
+) -> AbstractAsyncContextManager[Acp]:
+    return start_acp(probe, version, "--host-id", HOST, *args, crash=crash)
 
 
 def alias(
-    server: str,
-    name: str,
-    *,
-    server_id: str = SERVER_ID,
-    entry: dict[str, Any] | None = None,
+    server: str, name: str, *, server_id: str | None = SERVER_ID, host: str = HOST
 ) -> str:
     identity = (
-        _stdio_identity(entry) if entry is not None else f"acp\0{server}\0{server_id}"
+        f"stdio\0{server}" if server_id is None else f"acp\0{server}\0{server_id}"
     )
-    digest = hashlib.sha256(f"{server}\0{name}\0{identity}".encode()).hexdigest()[:16]
+    digest = hashlib.sha256(f"{host}\0{identity}\0{name}".encode()).hexdigest()[:16]
     return f"mcp_{server}_{name.replace('.', '_')}_{digest}"
 
 
@@ -146,31 +124,41 @@ async def activate_proxy(
             return frame["result"].get("sessionId") or session_id or ""
         assert frame["method"] == "mcp/connect", frame
         assert frame["params"] == {"serverId": server_id}, frame
-        await answer_card(client, frame, result={"connectionId": connection})
-        while True:
-            message = await next_mcp_request(client, connection)
-            method_name = message["params"]["method"]
-            if method_name == "initialize":
-                await answer_card(
-                    client,
-                    message,
-                    result={
-                        "serverInfo": {"name": "proxy", "version": "1"},
-                        "protocolVersion": message["params"]["params"][
-                            "protocolVersion"
-                        ],
-                        "capabilities": {"tools": {"listChanged": True}},
-                    },
-                )
-            elif method_name == "notifications/initialized":
-                assert "id" not in message
-            elif method_name == "tools/list":
-                assert remaining, "unexpected extra tools/list"
-                await answer_card(client, message, result=remaining.pop(0))
-                if not remaining:
-                    break
-            else:
-                raise AssertionError(f"unexpected MCP method {method_name}: {message}")
+        await connect_proxy(client, frame, connection, remaining)
+
+
+async def connect_proxy(
+    client: Acp, frame: dict[str, Any], connection: str, remaining: list[dict[str, Any]]
+) -> None:
+    await answer_card(client, frame, result={"connectionId": connection})
+    while True:
+        message = await next_mcp_request(client, connection)
+        method_name = message["params"]["method"]
+        if method_name == "initialize":
+            await answer_card(
+                client,
+                message,
+                result={
+                    "serverInfo": {"name": "proxy", "version": "1"},
+                    "protocolVersion": message["params"]["params"]["protocolVersion"],
+                    "capabilities": {"tools": {"listChanged": True}},
+                },
+            )
+        elif method_name == "notifications/initialized":
+            assert "id" not in message
+        elif method_name == "tools/list":
+            assert remaining, "unexpected extra tools/list"
+            await answer_card(client, message, result=remaining.pop(0))
+            if not remaining:
+                break
+        else:
+            raise AssertionError(f"unexpected MCP method {method_name}: {message}")
+
+
+def agent_text(client: Acp, sid: str) -> str:
+    return "".join(
+        chunk["content"]["text"] for chunk in client.events(sid, "agent_message_chunk")
+    )
 
 
 async def send_prompt(
@@ -336,13 +324,11 @@ def stdio_fixture(
     return entry, marker
 
 
-def _check_stdio_schema(
-    body: dict[str, Any], entry: dict[str, Any], server: str = "fixture"
-) -> None:
+def _check_stdio_schema(body: dict[str, Any], server: str = "fixture") -> None:
     declarations = {
         tool["function"]["name"]: tool["function"] for tool in body["tools"]
     }
-    assert declarations[alias(server, "local", entry=entry)]["parameters"] == {
+    assert declarations[alias(server, "local", server_id=None)]["parameters"] == {
         "type": "object",
         "properties": {
             "limit": {"const": 9007199254740993},
@@ -437,7 +423,7 @@ async def test_acp_mcp_proxy_call_media_and_close_without_permission(
 async def test_acp_stdio_discovery_call_and_reap(probe: Probe, version: int) -> None:
     await _configure(probe)
     entry, marker = stdio_fixture(probe, version)
-    name = alias("fixture", "local", entry=entry)
+    name = alias("fixture", "local", server_id=None)
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall(name, {"n": 9007199254740993}, id="local")]),
@@ -458,7 +444,7 @@ async def test_acp_stdio_discovery_call_and_reap(probe: Probe, version: int) -> 
             if update.get("status") in {"completed", "failed"}
         )
         assert final["status"] == "completed" and "local reply" in str(final)
-        _check_stdio_schema(probe.request(MODEL, 0).body, entry)
+        _check_stdio_schema(probe.request(MODEL, 0).body)
         calls = marker.with_suffix(".calls").read_text().splitlines()
         assert len(calls) == 1
         assert "synthetic-private-value" not in str(client.updates)
@@ -487,7 +473,7 @@ async def test_acp_stdio_spec_is_received_without_trust_file(probe: Probe) -> No
         extra_args=["extra"],
         env=[{"name": "FIXTURE_KEY", "value": "synthetic-private-value"}],
     )
-    name = alias("custom-name", "local", entry=entry)
+    name = alias("custom-name", "local", server_id=None)
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall(name, {}, id="custom")]),
@@ -501,11 +487,12 @@ async def test_acp_stdio_spec_is_received_without_trust_file(probe: Probe) -> No
         end = await finish_prompt(client, sid, 2)
         assert end["stopReason"] == "end_turn"
         assert client.permission_requests == []
-        _check_stdio_schema(probe.request(MODEL, 0).body, entry, "custom-name")
+        _check_stdio_schema(probe.request(MODEL, 0).body, "custom-name")
         assert len(marker.with_suffix(".calls").read_text().splitlines()) == 1
 
         broken_marker = marker.with_name("broken-pid")
         bad_entry = entry | {
+            "name": "broken",
             "args": [
                 entry["args"][0],
                 entry["args"][1],
@@ -538,11 +525,43 @@ async def test_acp_stdio_spec_is_received_without_trust_file(probe: Probe) -> No
     await wait_reaped(pid)
 
 
+def _assert_stdio_disconnect(
+    probe: Probe, client: Acp, sid: str, name: str, call_id: str
+) -> None:
+    history = probe.history(sid)
+    history.assert_tool_pairing()
+    messages = history.messages()
+    assert [
+        call["name"]
+        for message in messages
+        for call in message.get("tool_calls") or []
+        if call["id"] == call_id
+    ] == [name]
+    (result,) = [
+        message
+        for message in messages
+        if message["role"] == "tool" and message["tool_call_id"] == call_id
+    ]
+    assert result["tool_success"] is False
+    # The process, its monitor or gateway catalog withdrawal can settle the same call first.
+    assert result["content"] in {
+        "MCP process disconnected.",
+        "MCP tool unavailable: upstream disconnected.",
+        f"remote tool call aborted: tool '{name}' unavailable (removed or changed)",
+    }
+    assert [
+        (update["status"], update["rawOutput"])
+        for update in client.events(sid, "tool_call_update")
+        if update.get("toolCallId") == call_id
+        and update.get("status") in {"failed", "completed"}
+    ] == [("failed", result["content"])]
+
+
 @pytest.mark.probe_env(model=MODEL)
-async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
+async def test_acp_stdio_cancel_exit_and_automatic_recovery(probe: Probe) -> None:
     await _configure(probe)
     entry, marker = stdio_fixture(probe, 2)
-    name = alias("fixture", "local", entry=entry)
+    name = alias("fixture", "local", server_id=None)
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall(name, {"hold": True}, id="held")]),
@@ -571,10 +590,7 @@ async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
         await send_prompt(client, sid)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
-        assert any(
-            update.get("status") == "failed" and "disconnected" in str(update)
-            for update in client.events(sid, "tool_call_update")
-        )
+        _assert_stdio_disconnect(probe, client, sid, name, "exit")
         async with asyncio.timeout(5):
             while True:
                 try:
@@ -582,22 +598,10 @@ async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
                 except ProcessLookupError:
                     break
                 await asyncio.sleep(0.01)
-        assert all(
-            tool["name"] != name
-            for tool in (await probe.driver_required.http.list_tools())["tools"]
-        )
-        await send_prompt(client, sid, request_id=5)
-        error = (await client.reply(5))["error"]
-        assert "disconnected" in error["message"], error
-
-        await client.send(
-            "session/resume",
-            6,
-            cwd=client.cwd,
-            sessionId=sid,
-            mcpServers=[entry],
-        )
-        assert "result" in await client.reply(6)
+        async with asyncio.timeout(5):
+            while marker.read_text() in ("", str(original)):
+                await asyncio.sleep(0.01)
+        await wait_tool_listed(probe, name)
         assert int(marker.read_text()) != original
         client.updates.clear()
         await send_prompt(client, sid)
@@ -607,7 +611,7 @@ async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
             update.get("status") == "completed" and update.get("toolCallId") == "retry"
             for update in client.events(sid, "tool_call_update")
         )
-        assert name in probe.context(MODEL).tool_names
+        assert name in probe.last_request(MODEL).context().tool_names
         await close_session(client, 7, sid)
         pid = int(marker.read_text())
         os.kill(pid, 0)
@@ -615,10 +619,88 @@ async def test_acp_stdio_cancel_exit_and_reactivate(probe: Probe) -> None:
 
 
 @pytest.mark.probe_env(model=MODEL)
+@pytest.mark.parametrize(
+    ("version", "restore"),
+    [(1, "session/load"), (1, "session/resume"), (2, "session/resume")],
+)
+async def test_acp_stdio_restore_during_restart(
+    probe: Probe, version: int, restore: str
+) -> None:
+    await _configure(probe)
+    entry, marker = stdio_fixture(probe, version)
+    name = alias("fixture", "local", server_id=None)
+    ref = f"{HOST}.{name}"
+    http = probe.driver_required.http
+    probe.register(
+        MODEL,
+        Turn.of(text="chat while restarting"),
+        Turn.of(tool_calls=[ToolCall(name, {}, id="recovered")]),
+        Turn.of(text="done"),
+    )
+    async with acp(probe, version, "--tools", "") as client:
+        params = {"cwd": client.cwd, "mcpServers": [entry]}
+        sid = (await client.request(2, "session/new", **params))["sessionId"]
+        assert (await http.get_session_info(sid))["tool_refs"] == [ref]
+        await close_session(client, 3, sid)
+        original = int(marker.read_text())
+        # Keep the replacement process in initialize until the restore and prompt have finished.
+        pause = marker.with_suffix(".pause")
+        pause.touch()
+        (probe.env.root / "server.py").write_text(
+            STDIO.replace(
+                'if method=="initialize":',
+                """if method=="initialize":
+        import time
+        open(sys.argv[1]+".restarting","w").close()
+        while os.path.exists(sys.argv[1]+".pause"): time.sleep(0.01)""",
+            )
+        )
+        os.kill(original, signal.SIGTERM)
+        await wait_reaped(original)
+        await wait_file(marker.with_suffix(".restarting"))
+        replacement = int(marker.read_text())
+        await wait_tool_listed(probe, name, present=False)
+        await client.request(4, restore, sessionId=sid, **params)
+        await client.send("session/new", 5, **params)
+        error = (await client.reply(5))["error"]
+        assert (
+            error["code"] == -32603
+            and "restarting" in error["message"]
+            and "retry" in error["message"]
+        )
+        assert "synthetic-private-value" not in str(error)
+        await send_prompt(client, sid, request_id=6)
+        assert (await finish_prompt(client, sid, version, 6))[
+            "stopReason"
+        ] == "end_turn"
+        assert agent_text(client, sid) == "chat while restarting"
+        info = await http.get_session_info(sid)
+        assert info["tool_refs"] == [ref] and info["tools"] == []
+        assert probe.context(MODEL, 0).tool_names == [name]
+        pause.unlink()
+        await wait_tool_listed(probe, name)
+        assert int(marker.read_text()) == replacement
+        client.updates.clear()
+        await send_prompt(client, sid, request_id=7)
+        assert (await finish_prompt(client, sid, version, 7))[
+            "stopReason"
+        ] == "end_turn"
+        assert any(
+            update.get("toolCallId") == "recovered"
+            and update.get("status") == "completed"
+            and update["rawOutput"] == "local reply"
+            for update in client.events(sid, "tool_call_update")
+        )
+        assert (await http.get_session_info(sid))["tool_refs"] == [ref]
+        assert len(marker.with_suffix(".calls").read_text().splitlines()) == 1
+    await wait_reaped(replacement)
+
+
+@pytest.mark.probe_env(model=MODEL)
 async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
     await _configure(probe)
     model = probe.env.model
-    probe.register(model, Turn.of(text="recovered"))
+    probe.register(model, Turn.of(text="still active"), Turn.of(text="recovered"))
     async with acp(probe, 2) as client:
         for invalid in [
             [
@@ -690,15 +772,26 @@ async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
             rejected,
             error={"code": -32603, "message": "private-marker"},
         )
-        error = (await client.reply(5))["error"]
-        assert "MCP" in error["message"] and "private-marker" not in str(error)
-        # Failed activation must not remove another host-owned upstream.
+        assert "result" in await client.reply(5)
+        retry = await next_non_update(client)
+        assert retry["method"] == "mcp/connect" and retry["params"] == {
+            "serverId": "second"
+        }
+        # Reusing a pending upstream must not start another attempt or block other attachments.
+        await client.request(
+            10,
+            "session/resume",
+            cwd=client.cwd,
+            sessionId=sid,
+            mcpServers=[SERVER | {"serverId": "second"}],
+        )
         listing = await probe.driver_required.http.list_tools()
         assert any(tool["name"] == first_name for tool in listing["tools"])
         await send_prompt(client, sid, request_id=6)
-        error = (await client.reply(6))["error"]
-        assert "Reactivate" in error["message"], error
-        assert not probe.requests_for(model)
+        assert "result" in await client.reply(6)
+        assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
+        assert agent_text(client, sid) == "still active"
+        assert first_name in probe.context(model, 0).tool_names
 
         sid = await activate_proxy(
             client,
@@ -713,7 +806,18 @@ async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
         assert "result" in await client.reply(8)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
-        assert third_name in probe.context(model).tool_names
+        assert third_name not in probe.context(model, 1).tool_names
+        assert first_name in probe.context(model, 1).tool_names
+        info = await probe.driver_required.http.get_session_info(sid)
+        assert [ref for ref in info["tool_refs"] if ref.startswith(HOST + ".")] == [
+            f"{HOST}.{first_name}"
+        ]
+        await wait_tool_listed(probe, third_name)
+        await connect_proxy(client, retry, "two", [{"tools": [spec()]}])
+        await wait_tool_listed(probe, alias(SERVER_NAME, NAME, server_id="second"))
+        assert (await probe.driver_required.http.get_session_info(sid))[
+            "tool_refs"
+        ] == info["tool_refs"]
         await close_session(client, 9, sid, "three")
 
 
@@ -885,7 +989,10 @@ async def test_acp_mcp_restricted_templates_and_cross_clients(probe: Probe) -> N
                 assert (await b.chat(f"{variant}-b-removed")).data[
                     "subtype"
                 ] == "success"
-                assert name not in probe.context(MODEL, removed_base).tool_names
+                assert (
+                    probe.request(MODEL, removed_base).body["tools"]
+                    == probe.request(MODEL, b_base).body["tools"]
+                )
                 await b_driver.close()
                 c2_base = len(probe.requests_for(MODEL))
                 c2_task = asyncio.create_task(c.chat(f"{variant}-c2", within=30))
@@ -913,9 +1020,18 @@ async def test_acp_mcp_restricted_templates_and_cross_clients(probe: Probe) -> N
                 assert [
                     message["content"]
                     for message in saved.messages()
-                    if message["role"] == "user"
+                    if message["role"] == "user" and message.get("sender") != "system"
                 ] == expected_user
-                assert "Available tools (full schema)" not in saved.path.read_text()
+                reminders = [
+                    msg["content"]
+                    for msg in saved.messages()
+                    if msg.get("sender") == "system"
+                    and "Available tools (full schema)" in msg["content"]
+                ]
+                if session_id == b.session_id:
+                    assert len(reminders) == 1 and f"Removed: {name}" in reminders[0]
+                else:
+                    assert not reminders
             await close_session(client, 10, sid, connection)
             assert any(
                 tool["name"] == name
@@ -964,7 +1080,6 @@ async def test_acp_mcp_paginated_refresh_and_changed_during_pagination(
             pages=[{"tools": [spec("initial")]}],
         )
         await changed(client, "changing")
-        await send_prompt(client, sid, request_id=7)
         first = await wait_tools_list(client, "changing")
         assert first["params"]["params"] == {}
         await answer_card(
@@ -987,11 +1102,12 @@ async def test_acp_mcp_paginated_refresh_and_changed_during_pagination(
             retry,
             result={"tools": [spec("new_first"), spec("new_second")]},
         )
-        reply = await client.reply(7)
-        assert "result" in reply, reply
+        await wait_tool_listed(probe, alias(SERVER_NAME, "new_first"))
+        await send_prompt(client, sid, request_id=7)
+        assert "result" in await client.reply(7)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
-        expected = {alias(SERVER_NAME, "new_first"), alias(SERVER_NAME, "new_second")}
+        expected = {alias(SERVER_NAME, "initial")}
         assert {
             n for n in probe.context(MODEL, 0).tool_names if n.startswith("mcp_")
         } == expected
@@ -1004,30 +1120,29 @@ async def test_acp_mcp_paginated_refresh_and_changed_during_pagination(
 
 
 @pytest.mark.probe_env(model=MODEL)
-async def test_acp_mcp_unstable_catalog_retries_next_prompt(probe: Probe) -> None:
+async def test_acp_mcp_unstable_catalog_retries_in_background(probe: Probe) -> None:
     await _configure(probe)
     probe.register(MODEL, Turn.of(text="stable"))
     async with acp(probe, 2) as client:
         sid = await activate_proxy(client, connection="unstable")
         await changed(client, "unstable")
-        await send_prompt(client, sid, request_id=4)
         for n in range(3):
             page = await wait_tools_list(client, "unstable")
             assert page["params"]["params"] == {}
             await changed(client, "unstable")
             await answer_card(client, page, result={"tools": [spec(f"stale{n}")]})
-        error = (await client.reply(4))["error"]
-        assert "kept changing" in error["message"], error
-        assert not probe.requests_for(MODEL)
-        await send_prompt(client, sid, request_id=5)
         page = await wait_tools_list(client, "unstable")
+        assert page["params"]["params"] == {}
+        await wait_tool_listed(probe, alias(SERVER_NAME, NAME))
         await answer_card(client, page, result={"tools": [spec("final")]})
+        await wait_tool_listed(probe, alias(SERVER_NAME, "final"))
+        await send_prompt(client, sid, request_id=5)
         assert "result" in await client.reply(5)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
         assert {
             n for n in probe.context(MODEL, 0).tool_names if n.startswith("mcp_")
-        } == {alias(SERVER_NAME, "final")}
+        } == {alias(SERVER_NAME, NAME)}
         assert client.permission_requests == []
         await close_session(client, 6, sid, "unstable")
 
@@ -1035,21 +1150,33 @@ async def test_acp_mcp_unstable_catalog_retries_next_prompt(probe: Probe) -> Non
 @pytest.mark.probe_env(model=MODEL)
 async def test_acp_mcp_cancel_refresh(probe: Probe) -> None:
     await _configure(probe)
-    probe.register(MODEL, Turn.of(text="no tools"))
+    probe.register(
+        MODEL, Turn.of(text="cancelled", first_delay=2), Turn.of(text="no tools")
+    )
     async with acp(probe, 2) as client:
         sid = await activate_proxy(client, connection="refresh")
         await changed(client, "refresh")
-        await send_prompt(client, sid, request_id=3)
         request = await wait_tools_list(client, "refresh")
+        await send_prompt(client, sid, request_id=3)
+        assert "result" in await client.reply(3)
+        async with asyncio.timeout(5):
+            while not probe.requests_for(MODEL):
+                await asyncio.sleep(0.01)
         await client.send("session/cancel", sessionId=sid)
-        error = (await client.reply(3))["error"]
-        assert error["code"] == -32800, error
+        assert (await wait_idle(client, sid))["stopReason"] == "cancelled"
+        client.updates.clear()
         await answer_card(client, request, result={"tools": [spec("late")]})
         await send_prompt(client, sid, request_id=4)
         assert "result" in await client.reply(4)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
-        assert alias(SERVER_NAME, "late") in probe.context(MODEL, 0).tool_names
+        await wait_tool_listed(probe, alias(SERVER_NAME, "late"))
+        assert (
+            probe.request(MODEL, 0).body["tools"]
+            == probe.request(MODEL, 1).body["tools"]
+        )
+        assert alias(SERVER_NAME, "late") not in probe.context(MODEL, 1).tool_names
+        assert alias(SERVER_NAME, NAME) in probe.context(MODEL, 1).tool_names
         assert client.permission_requests == []
         await close_session(client, 5, sid, "refresh")
 
@@ -1256,7 +1383,6 @@ async def test_acp_mcp_oversized_catalog_does_not_disconnect_others(
         ]
         sid = await activate_proxy(client, connection="huge")
         await changed(client, "huge")
-        await send_prompt(client, sid)
         for n in range(5):
             frame = await wait_tools_list(client, "huge")
             tool = spec(str(n)) | {"description": "x" * 3_500_000}
@@ -1265,8 +1391,11 @@ async def test_acp_mcp_oversized_catalog_does_not_disconnect_others(
                 frame,
                 result={"tools": [tool], "nextCursor": str(n) if n < 4 else None},
             )
-        error = (await client.reply(3))["error"]
-        assert "16 MiB" in error["message"], error
+        retry = await wait_tools_list(client, "huge")
+        assert retry["params"]["params"] == {}
+        await wait_tool_listed(probe, alias(SERVER_NAME, NAME))
+        await answer_card(client, retry, result={"tools": [spec("small")]})
+        await wait_tool_listed(probe, alias(SERVER_NAME, "small"))
         assert not probe.requests_for(MODEL)
         assert client.permission_requests == []
         await close_session(client, 4, sid, "huge")
@@ -1289,13 +1418,10 @@ async def test_acp_stdio_broken_pipe_is_local(probe: Probe, version: int) -> Non
     await _configure(probe)
     entry, marker = stdio_fixture(probe, version)
     marker.with_suffix(".broken").touch()
+    name = alias("fixture", "local", server_id=None)
     probe.register(
         MODEL,
-        Turn.of(
-            tool_calls=[
-                ToolCall(alias("fixture", "local", entry=entry), {}, id="broken")
-            ]
-        ),
+        Turn.of(tool_calls=[ToolCall(name, {}, id="broken")]),
         Turn.of(text="failed locally"),
         Turn.of(text="other survived"),
     )
@@ -1310,10 +1436,7 @@ async def test_acp_stdio_broken_pipe_is_local(probe: Probe, version: int) -> Non
         await send_prompt(client, sid)
         end = await finish_prompt(client, sid, version)
         assert end["stopReason"] == "end_turn"
-        assert any(
-            update.get("status") == "failed" and "disconnected" in str(update)
-            for update in client.events(sid, "tool_call_update")
-        )
+        _assert_stdio_disconnect(probe, client, sid, name, "broken")
         await send_prompt(client, other)
         end = await finish_prompt(client, other, version)
         assert end["stopReason"] == "end_turn" and "other survived" in str(
@@ -1328,7 +1451,7 @@ async def test_acp_stdio_broken_pipe_is_local(probe: Probe, version: int) -> Non
 async def test_acp_stdio_cancel_during_partial_write(probe: Probe) -> None:
     await _configure(probe)
     entry, marker = stdio_fixture(probe, 2)
-    name = alias("fixture", "local", entry=entry)
+    name = alias("fixture", "local", server_id=None)
     huge = {"stop_reading": True, "body": "x" * 100_000}
     probe.register(
         MODEL,
@@ -1338,6 +1461,7 @@ async def test_acp_stdio_cancel_during_partial_write(probe: Probe) -> None:
                 ToolCall(name, huge, id="blocked"),
             ]
         ),
+        Turn.of(text="can still chat"),
     )
     async with acp(probe, 2) as client:
         sid = (
@@ -1352,8 +1476,9 @@ async def test_acp_stdio_cancel_during_partial_write(probe: Probe) -> None:
         assert end["stopReason"] == "cancelled"
         await wait_reaped(pid)
         await send_prompt(client, sid, request_id=7)
-        error = (await client.reply(7))["error"]
-        assert "disconnected" in error["message"], error
+        client.updates.clear()
+        assert "result" in await client.reply(7)
+        assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
         assert len(marker.with_suffix(".calls").read_text().splitlines()) == 1
         assert client.permission_requests == []
 
@@ -1441,11 +1566,12 @@ async def test_acp_stdio_reaps_helpers_after_leader_exit(probe: Probe) -> None:
 async def test_acp_mcp_refresh_gateway_loss(probe: Probe, version: int) -> None:
     await _configure(probe)
     entry, marker = stdio_fixture(probe, version)
-    stdio_name = alias("fixture", "local", entry=entry)
+    stdio_name = alias("fixture", "local", server_id=None)
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall(stdio_name, {"notify": True}, id="refresh")]),
         Turn.of(text="ready"),
+        Turn.of(text="pending", first_delay=10),
     )
     async with acp(probe, version, crash=True) as client:
         sid = (
@@ -1455,18 +1581,23 @@ async def test_acp_mcp_refresh_gateway_loss(probe: Probe, version: int) -> None:
         await send_prompt(client, sid)
         end = await finish_prompt(client, sid, version)
         assert end["stopReason"] == "end_turn"
-        await send_prompt(client, sid, request_id=7)
         await wait_file(marker.with_suffix(".refreshing"))
-        await asyncio.sleep(0.3)
+        client.updates.clear()
+        await send_prompt(client, sid, request_id=7)
+        async with asyncio.timeout(5):
+            while len(probe.requests_for(MODEL)) < 3:
+                await asyncio.sleep(0.01)
+        if version == 2:
+            assert "result" in await client.reply(7)
         await probe.env.kill_gateway()
-        response = await client.reply(7)
+        response = (
+            await wait_idle(client, sid) if version == 2 else await client.reply(7)
+        )
+        assert response["error"]["code"] == -32603
+        assert "Gateway connection lost" in response["error"]["message"]
         assert await asyncio.wait_for(client.process.wait(), 10) == 1
         await wait_reaped(pid)
-        assert len(probe.requests_for(MODEL)) == 2
-        assert (
-            response["error"]["code"] == -32603
-            and "Gateway connection lost" in response["error"]["message"]
-        )
+        assert len(probe.requests_for(MODEL)) == 3
     await probe.restart_gateway()
 
 
@@ -1544,30 +1675,30 @@ async def test_acp_mcp_parallel_sessions_duplicate_connection_and_cancel(
 
 
 @pytest.mark.probe_env(model=MODEL)
-async def test_acp_mcp_refresh_cursor_loop_retries_next_prompt(probe: Probe) -> None:
+async def test_acp_mcp_refresh_cursor_loop_retries_in_background(probe: Probe) -> None:
     await _configure(probe)
     probe.register(MODEL, Turn.of(text="stable"))
     async with acp(probe, 2) as client:
         sid = await activate_proxy(client, connection="cursors")
         await changed(client, "cursors")
-        await send_prompt(client, sid, request_id=4)
         page = await wait_tools_list(client, "cursors")
         await answer_card(
             client, page, result={"tools": [spec("partial")], "nextCursor": "loop"}
         )
         page = await wait_tools_list(client, "cursors")
         await answer_card(client, page, result={"tools": [], "nextCursor": "loop"})
-        error = (await client.reply(4))["error"]
-        assert "cursor" in error["message"], error
-        await send_prompt(client, sid, request_id=5)
         page = await wait_tools_list(client, "cursors")
+        assert page["params"]["params"] == {}
+        await wait_tool_listed(probe, alias(SERVER_NAME, NAME))
         await answer_card(client, page, result={"tools": [spec("new")]})
+        await wait_tool_listed(probe, alias(SERVER_NAME, "new"))
+        await send_prompt(client, sid, request_id=5)
         assert "result" in await client.reply(5)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
         assert {
             n for n in probe.context(MODEL, 0).tool_names if n.startswith("mcp_")
-        } == {alias(SERVER_NAME, "new")}
+        } == {alias(SERVER_NAME, NAME)}
         assert client.permission_requests == []
         await close_session(client, 6, sid, "cursors")
 
@@ -1620,15 +1751,23 @@ async def test_acp_mcp_proxy_errors_are_sanitized(probe: Probe, kind: str) -> No
         await close_session(client, 4, sid, "errors")
 
 
-@pytest.mark.parametrize("close", [True, False])
-async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> None:
+@pytest.mark.parametrize("phase", ["close", "shutdown", "retry"])
+async def test_acp_stdio_shutdown_during_setup(probe: Probe, phase: str) -> None:
     entry, marker = stdio_fixture(probe, 2)
     script = probe.env.root / "server.py"
     script.write_text(
         STDIO.replace(
-            'if method=="initialize":', 'if method=="initialize":\n        continue'
+            'if method=="initialize":',
+            """if method=="initialize":
+        if os.path.exists(sys.argv[1]+".fail"):
+            os.remove(sys.argv[1]+".fail")
+            sys.exit(1)
+        open(sys.argv[1]+".starting","w").close()
+        continue""",
         )
     )
+    if phase == "retry":
+        marker.with_suffix(".fail").touch()
     async with acp(probe, 2) as client:
         sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
             "sessionId"
@@ -1636,9 +1775,11 @@ async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> Non
         await client.send(
             "session/resume", 3, sessionId=sid, cwd=client.cwd, mcpServers=[entry]
         )
-        await wait_file(marker, timeout=10)
+        if phase == "retry":
+            assert "result" in await client.reply(3)
+        await wait_file(marker.with_suffix(".starting"), timeout=10)
         pid = int(marker.read_text())
-        if close:
+        if phase == "close":
             await client.send("session/close", 4, sessionId=sid)
             error = (await client.reply(3))["error"]
             assert "closing" in error["message"].lower(), error
@@ -1651,7 +1792,7 @@ async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> Non
 async def test_acp_stdio_duplex_and_followup(probe: Probe, size: int) -> None:
     await _configure(probe, remote_tool_timeout=3)
     entry, marker = stdio_fixture(probe, 2)
-    name = alias("fixture", "local", entry=entry)
+    name = alias("fixture", "local", server_id=None)
     probe.register(
         MODEL,
         Turn.of(
@@ -1708,7 +1849,6 @@ async def test_acp_mcp_host_owns_upstream_after_source_close_and_withdraws_on_ex
 ) -> None:
     await _configure(probe)
     name = alias(SERVER_NAME, NAME)
-    ref = f"unknown.{name}"
     probe.register(
         MODEL,
         Turn.of(tool_calls=[ToolCall(name, ARGS, id="external")]),
@@ -1745,7 +1885,6 @@ async def test_acp_mcp_host_owns_upstream_after_source_close_and_withdraws_on_ex
     assert info["tools"] == []
     base = len(probe.requests_for(MODEL))
     assert (await c.chat("offline")).data["subtype"] == "success"
-    assert name not in probe.context(MODEL, base).tool_names
     assert (await c.info())["tool_refs"] == [ref]
 
     async with acp(probe, 2) as client:
@@ -1753,21 +1892,22 @@ async def test_acp_mcp_host_owns_upstream_after_source_close_and_withdraws_on_ex
         await wait_tool_listed(probe, name, present=True)
         info = await c.info()
         assert info["tool_refs"] == [ref]
-        assert info["tools"] == []
-        listing = await probe.driver_required.http.list_tools()
-        new_ref = next(tool["ref"] for tool in listing["tools"] if tool["name"] == name)
-        d = await probe.session(model=MODEL, tools=[new_ref])
-        d_task = asyncio.create_task(d.chat("back", within=30))
+        assert info["tools"] == [name]
+        resumed = asyncio.create_task(c.chat("back", within=30))
         call = await wait_tool_call(client, "reconnected", prompt_id=None)
         await answer_card(
             client,
             call,
             result={"content": [{"type": "text", "text": "back ok"}]},
         )
-        assert (await d_task).data["subtype"] == "success"
-        assert results_of(d)["reconnected"]["tool_result"] == "back ok"
+        assert (await resumed).data["subtype"] == "success"
+        assert results_of(c)["reconnected"]["tool_result"] == "back ok"
         assert (await c.info())["tool_refs"] == [ref]
-        assert (await c.info())["tools"] == []
+        assert (await c.info())["tools"] == [name]
+        assert (
+            probe.request(MODEL, base).body["tools"]
+            == probe.request(MODEL, 0).body["tools"]
+        )
 
 
 @pytest.mark.probe_env(model=MODEL)
@@ -1878,7 +2018,7 @@ async def test_acp_mcp_same_server_name_routes_by_upstream_identity(
 
 
 @pytest.mark.probe_env(model=MODEL)
-async def test_acp_stdio_same_name_distinct_launch_specs_route_separately(
+async def test_acp_stdio_same_name_requires_distinct_hosts(
     probe: Probe,
 ) -> None:
     await _configure(probe)
@@ -1899,8 +2039,8 @@ async def test_acp_stdio_same_name_distinct_launch_specs_route_separately(
 
     first_entry, first_marker = entry_for("one", "111")
     second_entry, second_marker = entry_for("two", "222")
-    name_one = alias("dup", "local", entry=first_entry)
-    name_two = alias("dup", "local", entry=second_entry)
+    name_one = alias("dup", "local", server_id=None)
+    name_two = alias("dup", "local", server_id=None, host="other")
     assert name_one != name_two
     probe.register(
         MODEL,
@@ -1909,15 +2049,24 @@ async def test_acp_stdio_same_name_distinct_launch_specs_route_separately(
         Turn.of(tool_calls=[ToolCall(name_two, {}, id="two")]),
         Turn.of(text="two done"),
     )
-    async with acp(probe, 2) as client:
+    async with (
+        acp(probe, 2) as client,
+        start_acp(probe, 2, "--host-id", "other") as other,
+    ):
         first = (
             await client.request(
                 2, "session/new", cwd=client.cwd, mcpServers=[first_entry]
             )
         )["sessionId"]
+        await client.send("session/new", 4, cwd=client.cwd, mcpServers=[second_entry])
+        error = (await client.reply(4))["error"]
+        assert "already in use" in error["message"] and str(second_marker) not in str(
+            error
+        )
+        assert not second_marker.exists()
         second = (
-            await client.request(
-                4, "session/new", cwd=client.cwd, mcpServers=[second_entry]
+            await other.request(
+                2, "session/new", cwd=other.cwd, mcpServers=[second_entry]
             )
         )["sessionId"]
         first_pid = int(first_marker.read_text())
@@ -1944,9 +2093,8 @@ async def test_acp_stdio_same_name_distinct_launch_specs_route_separately(
         assert len(first_marker.with_suffix(".calls").read_text().splitlines()) == 1
 
         base = len(probe.requests_for(MODEL))
-        client.updates.clear()
-        await send_prompt(client, second, request_id=5)
-        assert (await wait_idle(client, second))["stopReason"] == "end_turn"
+        await send_prompt(other, second, request_id=5)
+        assert (await wait_idle(other, second))["stopReason"] == "end_turn"
         schema_two = {
             tool["function"]["name"]: tool["function"]["parameters"]
             for tool in probe.request(MODEL, base).body["tools"]
@@ -1958,7 +2106,7 @@ async def test_acp_stdio_same_name_distinct_launch_specs_route_separately(
             len(first_marker.with_suffix(".calls").read_text().splitlines()) == 1
         )
         await close_session(client, 6, first)
-        await close_session(client, 7, second)
+        await close_session(other, 7, second)
 
 
 @pytest.mark.probe_env(model=MODEL)
@@ -1993,7 +2141,6 @@ async def test_acp_mcp_list_changed_refreshes_catalog_without_source_prompt(
 
         base = len(probe.requests_for(MODEL))
         assert (await b.chat("offline")).data["subtype"] == "success"
-        assert old_name not in probe.context(MODEL, base).tool_names
         info = await b.info()
         assert info["tool_refs"] == [old_ref]
         assert info["tools"] == []
@@ -2013,11 +2160,12 @@ async def test_acp_mcp_list_changed_refreshes_catalog_without_source_prompt(
         )
         assert (await task).data["subtype"] == "success"
         assert results_of(c)["replacement"]["tool_result"] == "new ok"
+        assert old_name in probe.context(MODEL, base).tool_names
         await close_session(client, 4, sid, "live")
 
 
 @pytest.mark.probe_env(model=MODEL)
-async def test_acp_mcp_incremental_sync_does_not_resurrect_user_removal(
+async def test_acp_mcp_refresh_never_changes_selection(
     probe: Probe,
 ) -> None:
     await _configure(probe)
@@ -2058,9 +2206,10 @@ async def test_acp_mcp_incremental_sync_does_not_resurrect_user_removal(
         await send_prompt(client, sid, request_id=3)
         assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
         info = await http.get_session_info(sid)
-        assert info["tool_refs"] == ["Read", second_ref], info
+        assert info["tool_refs"] == ["Read"], info
         assert local_name not in probe.context(MODEL, 0).tool_names
-        assert second_name in probe.context(MODEL, 0).tool_names
+        assert second_name not in probe.context(MODEL, 0).tool_names
+        await http.update_session(sid, tools_add=[second_ref])
 
         await changed(client, "sync")
         page = await wait_tools_list(client, "sync")
@@ -2070,15 +2219,17 @@ async def test_acp_mcp_incremental_sync_does_not_resurrect_user_removal(
         await send_prompt(client, sid, request_id=4)
         assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
         info = await http.get_session_info(sid)
-        assert info["tool_refs"] == ["Read"], info
+        assert info["tool_refs"] == ["Read", second_ref], info
         assert local_name not in probe.context(MODEL, 1).tool_names
         assert second_name not in probe.context(MODEL, 1).tool_names
         await close_session(client, 5, sid, "sync")
 
 
 @pytest.mark.probe_env(model=MODEL)
-async def test_acp_mcp_proxy_upstream_failure_withdraws_capability(
+@pytest.mark.parametrize("code", [-32602, -32603])
+async def test_acp_mcp_proxy_rpc_error_is_call_local(
     probe: Probe,
+    code: int,
 ) -> None:
     await _configure(probe)
     name = alias(SERVER_NAME, NAME)
@@ -2091,28 +2242,168 @@ async def test_acp_mcp_proxy_upstream_failure_withdraws_capability(
             MODEL,
             Turn.of(tool_calls=[ToolCall(name, ARGS, id="fail")]),
             Turn.of(text="failed"),
+            Turn.of(tool_calls=[ToolCall(name, ARGS, id="next")]),
             Turn.of(text="after failure"),
+            Turn.of(text="source ok"),
         )
         task = asyncio.create_task(b.chat("fail", within=30))
         call = await wait_tool_call(client, "lost", prompt_id=None)
         await answer_card(
             client,
             call,
-            error={"code": -32603, "message": "private-upstream"},
+            error={"code": code, "message": "private-upstream"},
         )
         assert (await task).data["subtype"] == "success"
         assert results_of(b)["fail"]["tool_success"] is False
         assert "private-upstream" not in str(client.updates)
-        await wait_tool_listed(probe, name, present=False)
-        info = await b.info()
-        assert info["tool_refs"] == [ref]
-        assert info["tools"] == []
-        base = len(probe.requests_for(MODEL))
-        assert (await b.chat("after failure")).data["subtype"] == "success"
-        assert name not in probe.context(MODEL, base).tool_names
-        await send_prompt(client, sid, request_id=4)
-        error = (await client.reply(4))["error"]
-        assert "disconnected" in error["message"] or "Reactivate" in error["message"], (
-            error
+        assert (await b.info())["tools"] == [name]
+        task = asyncio.create_task(b.chat("next", within=30))
+        call = await wait_tool_call(client, "lost", prompt_id=None)
+        await answer_card(
+            client, call, result={"content": [{"type": "text", "text": "recovered"}]}
         )
+        assert (await task).data["subtype"] == "success"
+        assert results_of(b)["next"]["tool_result"] == "recovered"
+        assert (await b.info())["tool_refs"] == [ref]
+        await send_prompt(client, sid, request_id=4)
+        assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
         await close_session(client, 5, sid, "lost")
+
+
+@pytest.mark.probe_env(model=MODEL)
+async def test_acp_combined_registration_limit_and_input_drift(probe: Probe) -> None:
+    await _configure(probe)
+    healthy = alias(SERVER_NAME, NAME, server_id="healthy")
+    original = alias(SERVER_NAME, NAME)
+    other = alias(SERVER_NAME, "other")
+    refs = [f"{HOST}.{name}" for name in (healthy, original, other)]
+    probe.register(
+        MODEL,
+        Turn.of(tool_calls=[ToolCall(healthy, ARGS, id="first")]),
+        Turn.of(text="healthy"),
+        Turn.of(tool_calls=[ToolCall(other, ARGS, id="second")]),
+        Turn.of(text="unchanged"),
+        Turn.of(tool_calls=[ToolCall(original, ARGS, id="third")]),
+        Turn.of(text="restored"),
+    )
+    async with acp(probe, 2) as client:
+        first = await activate_proxy(client, server_id="healthy", connection="one")
+        second = await activate_proxy(
+            client, request_id=3, pages=[{"tools": [spec(), spec("other")]}]
+        )
+        consumer = await probe.session(model=MODEL, tools=refs)
+        large = spec("extra") | {"description": "x" * (9 << 20)}
+        await changed(client, "one")
+        await answer_card(
+            client,
+            await wait_tools_list(client, "one"),
+            result={"tools": [spec(), large]},
+        )
+        await wait_tool_listed(probe, alias(SERVER_NAME, "extra", server_id="healthy"))
+
+        changed_input = spec() | {
+            "inputSchema": {"type": "object", "required": ["new"]}
+        }
+        await changed(client)
+        await answer_card(
+            client,
+            await wait_tools_list(client, CONNECTION),
+            result={"tools": [changed_input, spec("other"), large]},
+        )
+        retry = await wait_tools_list(client, CONNECTION)
+        listed = (await probe.driver_required.http.list_tools())["tools"]
+        assert {tool["name"] for tool in listed if tool["namespace"] == HOST} == {
+            healthy,
+            alias(SERVER_NAME, "extra", server_id="healthy"),
+            other,
+        }
+
+        async def invoke(connection: str, step: str, expected: str) -> None:
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(consumer.chat(step, within=15))
+                call = await wait_tool_call(client, connection, prompt_id=None)
+                assert call["params"]["params"] == {"name": expected, "arguments": ARGS}
+                await answer_card(
+                    client, call, result={"content": [{"type": "text", "text": step}]}
+                )
+            assert task.result().data["subtype"] == "success"
+            assert results_of(consumer)[step]["tool_result"] == step
+
+        await invoke("one", "first", NAME)
+        await invoke(CONNECTION, "second", "other")
+        await answer_card(
+            client, retry, result={"tools": [changed_input, spec("other"), spec("new")]}
+        )
+        await wait_tool_listed(probe, alias(SERVER_NAME, "new"))
+        await wait_tool_listed(probe, original, present=False)
+        await changed(client)
+        await answer_card(
+            client,
+            await wait_tools_list(client, CONNECTION),
+            result={"tools": [spec() | {"description": "updated"}, spec("other")]},
+        )
+        await wait_tool_listed(probe, original)
+        await invoke(CONNECTION, "third", NAME)
+        assert set((await consumer.info())["tool_refs"]) == set(refs)
+        await close_session(client, 4, first)
+        await close_session(client, 5, second)
+
+
+@pytest.mark.probe_env(model=MODEL)
+async def test_acp_input_order_on_refresh(probe: Probe) -> None:
+    await _configure(probe)
+    name = alias(SERVER_NAME, NAME)
+    schema = {
+        "type": "object",
+        "properties": {
+            "x": {"type": "array", "examples": [9007199254740993, 2]},
+            "y": {"type": "string"},
+        },
+    }
+
+    def reordered(examples: list[int]) -> dict[str, Any]:
+        return {
+            "properties": {
+                "y": {"type": "string"},
+                "x": {"examples": examples, "type": "array"},
+            },
+            "type": "object",
+        }
+
+    equivalent = reordered([9007199254740993, 2])
+    probe.register(MODEL, Turn.of(text="original"), Turn.of(text="reordered"))
+    async with acp(probe, 2) as client:
+        sid = await activate_proxy(
+            client, pages=[{"tools": [spec() | {"inputSchema": schema}]}]
+        )
+        await send_prompt(client, sid)
+        assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
+        for i, (candidate, present) in enumerate(
+            [
+                (equivalent, True),
+                (reordered([2, 9007199254740993]), False),
+                (schema, True),
+                (reordered([9007199254740992, 2]), False),
+            ]
+        ):
+            await changed(client)
+            await answer_card(
+                client,
+                await wait_tools_list(client, CONNECTION),
+                result={
+                    "tools": [spec() | {"inputSchema": candidate}, spec(f"step{i}")]
+                },
+            )
+            await wait_tool_listed(probe, alias(SERVER_NAME, f"step{i}"))
+            listed = (await probe.driver_required.http.list_tools())["tools"]
+            assert any(tool["name"] == name for tool in listed) is present
+            if i == 0:
+                new = await probe.session(model=MODEL, tools=[f"{HOST}.{name}"])
+                assert (await new.chat("new")).data["subtype"] == "success"
+                for index, expected in enumerate([schema, equivalent]):
+                    actual = next(
+                        t["function"]["parameters"]
+                        for t in probe.request(MODEL, index).body["tools"]
+                        if t["function"]["name"] == name
+                    )
+                    assert json.dumps(actual) == json.dumps(expected)

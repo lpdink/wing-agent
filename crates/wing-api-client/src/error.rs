@@ -60,6 +60,11 @@ impl ApiClientError {
         )
     }
 
+    /// A newer connection owns the namespace. This WS connection cannot reclaim it.
+    pub fn is_tool_host_superseded(&self) -> bool {
+        self.api_error_is(409, "tool_host_superseded")
+    }
+
     /// The memory writer could not acquire the lock before making changes.
     pub fn is_memory_busy(&self) -> bool {
         self.api_error_is(503, "memory_busy")
@@ -188,6 +193,15 @@ mod tests {
                 uuid: None,
             }),
         }
+    }
+
+    #[test]
+    fn tool_host_superseded_requires_status_and_code() {
+        let code = "tool_host_superseded";
+        assert!(api_err_with_body(409, code).is_tool_host_superseded());
+        assert!(!api_err_with_body(503, code).is_tool_host_superseded());
+        assert!(!api_err_with_body(409, "conflict").is_tool_host_superseded());
+        assert!(!api_err(409).is_tool_host_superseded());
     }
 
     #[test]

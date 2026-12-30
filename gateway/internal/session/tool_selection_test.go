@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ func selectionRegistry(t *testing.T) (*tools.Registry, *tools.Remote, *tools.Hos
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup"}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup"}}); err != nil {
 		t.Fatal(err)
 	}
 	return registry, remote, host
@@ -52,9 +53,9 @@ func TestIncrementalToolSelectionKeepsOfflineAndUserRemovals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(snapshot.Execution.SelectedTools, []string{"Read", "host.Lookup", "Write"}) ||
-		!slices.Equal(snapshot.Execution.Tools.Refs(), []string{"Read", "Write"}) {
-		t.Fatalf("offline selection: selected=%v available=%v", snapshot.Execution.SelectedTools, snapshot.Execution.Tools.Refs())
+	if !slices.Equal(snapshot.SelectedTools, []string{"Read", "host.Lookup", "Write"}) ||
+		!slices.Equal(snapshot.ToolNames, []string{"Read", "Write"}) {
+		t.Fatalf("offline selection: selected=%v available=%v", snapshot.SelectedTools, snapshot.ToolNames)
 	}
 	if err := service.Close(ctx); err != nil {
 		t.Fatal(err)
@@ -70,9 +71,9 @@ func TestIncrementalToolSelectionKeepsOfflineAndUserRemovals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(reloaded.Execution.SelectedTools, []string{"Read", "host.Lookup", "Write"}) ||
-		!slices.Equal(reloaded.Execution.Tools.Refs(), []string{"Read", "Write"}) {
-		t.Fatalf("cold offline selection: selected=%v available=%v", reloaded.Execution.SelectedTools, reloaded.Execution.Tools.Refs())
+	if !slices.Equal(reloaded.SelectedTools, []string{"Read", "host.Lookup", "Write"}) ||
+		!slices.Equal(reloaded.ToolNames, []string{"Read", "Write"}) {
+		t.Fatalf("cold offline selection: selected=%v available=%v", reloaded.SelectedTools, reloaded.ToolNames)
 	}
 
 	registry2, _, host2 := selectionRegistry(t)
@@ -84,12 +85,12 @@ func TestIncrementalToolSelectionKeepsOfflineAndUserRemovals(t *testing.T) {
 		t.Fatal(err)
 	}
 	removed, err := service2.Update(ctx, second, UpdateOptions{ToolsRemove: ptr([]string{"host.Lookup"})})
-	if err != nil || !slices.Equal(removed.Execution.SelectedTools, []string{"Read"}) {
-		t.Fatalf("remove: selected=%v err=%v", removed.Execution.SelectedTools, err)
+	if err != nil || !slices.Equal(removed.SelectedTools, []string{"Read"}) {
+		t.Fatalf("remove: selected=%v err=%v", removed.SelectedTools, err)
 	}
 	added, err := service2.Update(ctx, second, UpdateOptions{ToolsAdd: ptr([]string{"Write"})})
-	if err != nil || !slices.Equal(added.Execution.SelectedTools, []string{"Read", "Write"}) {
-		t.Fatalf("add after removal: selected=%v err=%v", added.Execution.SelectedTools, err)
+	if err != nil || !slices.Equal(added.SelectedTools, []string{"Read", "Write"}) {
+		t.Fatalf("add after removal: selected=%v err=%v", added.SelectedTools, err)
 	}
 	_ = host2
 }
@@ -126,16 +127,16 @@ func TestConcurrentIncrementalToolUpdatesDoNotClobber(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ref := range []string{"Read", "Write", "Bash"} {
-		if !slices.Contains(snapshot.Execution.SelectedTools, ref) {
-			t.Fatalf("lost concurrent add %q: %v", ref, snapshot.Execution.SelectedTools)
+		if !slices.Contains(snapshot.SelectedTools, ref) {
+			t.Fatalf("lost concurrent add %q: %v", ref, snapshot.SelectedTools)
 		}
 	}
-	if len(snapshot.Execution.SelectedTools) != 3 {
-		t.Fatalf("selected = %v", snapshot.Execution.SelectedTools)
+	if len(snapshot.SelectedTools) != 3 {
+		t.Fatalf("selected = %v", snapshot.SelectedTools)
 	}
 }
 
-func TestRuntimeNameConflictKeepsUnconflictedToolsAndVisibleNotice(t *testing.T) {
+func TestRuntimeNameConflictPreservesPublishedTools(t *testing.T) {
 	ctx := testContext(t)
 	registry, remote, host := selectionRegistry(t)
 	executions := make(chan Execution, 4)
@@ -156,27 +157,26 @@ func TestRuntimeNameConflictKeepsUnconflictedToolsAndVisibleNotice(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := service.Get(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(snapshot.Execution.Tools.Refs(), []string{"Read"}) ||
-		!slices.Equal(snapshot.Execution.SelectedTools, []string{"host.Lookup", "Read"}) ||
-		!strings.Contains(snapshot.Execution.toolConflict, "LLM name collision") ||
-		len(snapshot.Execution.Declarations) != 1 || snapshot.Execution.Declarations[0].Name != "Read" {
-		t.Fatalf("conflict snapshot: tools=%v selected=%v conflict=%q decls=%v",
-			snapshot.Execution.Tools.Refs(), snapshot.Execution.SelectedTools, snapshot.Execution.toolConflict, snapshot.Execution.Declarations)
+	if !slices.Equal(snapshot.ToolNames, []string{"Read"}) ||
+		!slices.Equal(snapshot.SelectedTools, []string{"host.Lookup", "Read"}) ||
+		len(snapshot.Execution.Declarations) != 2 || snapshot.Execution.Declarations[0].Name != "Lookup" {
+		t.Fatalf("conflict snapshot: tools=%v selected=%v decls=%v",
+			snapshot.ToolNames, snapshot.SelectedTools, snapshot.Execution.Declarations)
 	}
 	owner, err := service.hot(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := invoke(ctx, owner, func(st *state) (bool, error) {
-		if len(st.managed.binding.executable) != 2 {
-			t.Fatalf("read-only snapshot mutated binding: %+v", st.managed.binding.executable)
+		if len(st.managed.binding.window.Catalog) != 2 {
+			t.Fatalf("read-only snapshot mutated binding: %+v", st.managed.binding.window.Catalog)
 		}
 		return true, nil
 	}); err != nil {
@@ -188,39 +188,23 @@ func TestRuntimeNameConflictKeepsUnconflictedToolsAndVisibleNotice(t *testing.T)
 	}
 	select {
 	case execution := <-executions:
-		if !slices.Equal(execution.Tools.Refs(), []string{"Read"}) ||
-			!slices.Equal(execution.SelectedTools, []string{"host.Lookup", "Read"}) ||
-			!strings.Contains(execution.toolConflict, "LLM name collision") {
-			t.Fatalf("turn execution: tools=%v selected=%v conflict=%q",
-				execution.Tools.Refs(), execution.SelectedTools, execution.toolConflict)
+		if !reflect.DeepEqual(execution.Declarations, snapshot.Execution.Declarations) {
+			t.Fatalf("turn lost frozen declarations: %v", execution.Declarations)
 		}
 	case <-ctx.Done():
 		t.Fatal("turn execution timed out")
 	}
-	notice := awaitNotice(t, ctx, events)
-	if !strings.Contains(notice, "LLM name collision") {
-		t.Fatalf("notice = %q", notice)
-	}
-	awaitEvent(t, ctx, events, "done")
-}
-
-func awaitNotice(t *testing.T, ctx context.Context, events <-chan Event) string {
-	t.Helper()
 	for {
 		select {
-		case event := <-events:
-			if event.Type != "notice" {
-				continue
+		case e := <-events:
+			if e.Type == "notice" {
+				t.Fatalf("host event produced notice: %+v", e)
 			}
-			data, ok := event.Data.(map[string]any)
-			if !ok {
-				t.Fatalf("notice data: %#v", event.Data)
+			if e.Type == "done" {
+				return
 			}
-			message, _ := data["message"].(string)
-			return message
 		case <-ctx.Done():
-			t.Fatal("waiting for notice timed out")
-			return ""
+			t.Fatal(ctx.Err())
 		}
 	}
 }
@@ -265,8 +249,8 @@ func TestHostLifecycleToolsReachAllExecutionConsumers(t *testing.T) {
 	remote.Drop(host, "offline")
 	// Read-only snapshot must expose fresh availability without mutating binding.
 	snapshot, err := service.Get(ctx, id)
-	if err != nil || !slices.Equal(snapshot.Execution.Tools.Refs(), []string{"Read"}) ||
-		!slices.Equal(snapshot.Execution.SelectedTools, []string{"Read", "host.Lookup"}) {
+	if err != nil || !slices.Equal(snapshot.ToolNames, []string{"Read"}) ||
+		!slices.Equal(snapshot.SelectedTools, []string{"Read", "host.Lookup"}) {
 		t.Fatalf("snapshot after drop: %+v %v", snapshot.Execution, err)
 	}
 	if err := service.Post(ctx, id, Input{RequestID: "turn", Content: "next"}); err != nil {
@@ -274,8 +258,8 @@ func TestHostLifecycleToolsReachAllExecutionConsumers(t *testing.T) {
 	}
 	select {
 	case execution := <-seen:
-		if !slices.Equal(execution.Tools.Refs(), []string{"Read"}) {
-			t.Fatalf("turn execution: %v", execution.Tools.Refs())
+		if !reflect.DeepEqual(execution.Declarations, snapshot.Execution.Declarations) {
+			t.Fatalf("turn execution: %v", execution.Declarations)
 		}
 	case <-ctx.Done():
 		t.Fatal("turn timed out")
@@ -285,8 +269,8 @@ func TestHostLifecycleToolsReachAllExecutionConsumers(t *testing.T) {
 	}
 	select {
 	case execution := <-summaries:
-		if !slices.Equal(execution.Tools.Refs(), []string{"Read"}) {
-			t.Fatalf("compact execution: %v", execution.Tools.Refs())
+		if !reflect.DeepEqual(execution.Declarations, snapshot.Execution.Declarations) {
+			t.Fatalf("compact execution: %v", execution.Declarations)
 		}
 	case <-ctx.Done():
 		t.Fatal("compact timed out")
@@ -300,23 +284,23 @@ func TestHostLifecycleToolsReachAllExecutionConsumers(t *testing.T) {
 	}
 	select {
 	case execution := <-asideExec:
-		if !slices.Equal(execution.Tools.Refs(), []string{"Read"}) {
-			t.Fatalf("aside execution: %v", execution.Tools.Refs())
+		if !reflect.DeepEqual(execution.Declarations, snapshot.Execution.Declarations) {
+			t.Fatalf("aside execution: %v", execution.Declarations)
 		}
 	case <-ctx.Done():
 		t.Fatal("aside timed out")
 	}
-	var attached Execution
+	var attached Snapshot
 	err = service.Subscribe(ctx, ctx, id, "attach-live", false, nil, func(batch ...Event) bool {
 		for _, event := range batch {
 			if event.Type == "session_init" {
-				attached = event.Data.(Snapshot).Execution
+				attached = event.Data.(Snapshot)
 			}
 		}
 		return true
 	})
-	if err != nil || !slices.Equal(attached.Tools.Refs(), []string{"Read"}) {
-		t.Fatalf("non-replay attach: %v %v", attached.Tools.Refs(), err)
+	if err != nil || !slices.Equal(attached.ToolNames, []string{"Read"}) {
+		t.Fatalf("non-replay attach: %v %v", attached.ToolNames, err)
 	}
 	branch, err := service.Fork(ctx, id, "current")
 	if err != nil {
@@ -327,8 +311,8 @@ func TestHostLifecycleToolsReachAllExecutionConsumers(t *testing.T) {
 		!slices.Equal(*meta.Tools, []string{"Read", "host.Lookup"}) {
 		t.Fatalf("fork stable selection: %+v %v", meta, err)
 	}
-	if !slices.Equal(branch.Session.Execution.Tools.Refs(), []string{"Read"}) {
-		t.Fatalf("fork execution: %v", branch.Session.Execution.Tools.Refs())
+	if !slices.Equal(branch.Session.ToolNames, []string{"Read"}) {
+		t.Fatalf("fork execution: %v", branch.Session.ToolNames)
 	}
 	_ = root
 }
@@ -358,15 +342,15 @@ func TestIncrementalToolUpdateValidationAndIdempotentAdd(t *testing.T) {
 		}
 	}
 	unchanged, err := service.Update(ctx, id, UpdateOptions{ToolsAdd: ptr([]string{"Read"})})
-	if err != nil || !slices.Equal(unchanged.Execution.SelectedTools, []string{"Read"}) {
-		t.Fatalf("idempotent add: selected=%v err=%v", unchanged.Execution.SelectedTools, err)
+	if err != nil || !slices.Equal(unchanged.SelectedTools, []string{"Read"}) {
+		t.Fatalf("idempotent add: selected=%v err=%v", unchanged.SelectedTools, err)
 	}
 	if _, err := service.Update(ctx, id, UpdateOptions{ToolsAdd: ptr([]string{"missing"})}); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "cannot resolve tool reference") {
 		t.Fatalf("unresolved add: %v", err)
 	}
 }
 
-func TestRemoteSchemaChangeRefreshesDeclarations(t *testing.T) {
+func TestRemoteSchemaChangeKeepsDeclarations(t *testing.T) {
 	ctx := testContext(t)
 	registry, remote, host := selectionRegistry(t)
 	service, _, _ := fileService(t, ctx, Options{Tools: registry})
@@ -381,13 +365,13 @@ func TestRemoteSchemaChangeRefreshesDeclarations(t *testing.T) {
 		t.Fatalf("before: %+v, %v", before.Execution.Declarations, err)
 	}
 	schema := json.RawMessage(`{"type":"object","properties":{"value":{"type":"integer","const":9007199254740993}}}`)
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", InputSchema: schema}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", InputSchema: schema}}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := service.Get(ctx, id)
 	if err != nil || len(after.Execution.Declarations) != 1 ||
-		!slices.Equal(after.Execution.Tools.Refs(), []string{"host.Lookup"}) ||
-		!strings.Contains(string(after.Execution.Declarations[0].OpenAI), "9007199254740993") {
+		len(after.ToolNames) != 0 || !slices.Equal(after.SelectedTools, []string{"host.Lookup"}) ||
+		string(after.Execution.Declarations[0].OpenAI) != string(before.Execution.Declarations[0].OpenAI) {
 		t.Fatalf("after: declarations=%+v err=%v", after.Execution.Declarations, err)
 	}
 }
@@ -415,7 +399,7 @@ func TestForkNormalizesNilTemplateSelection(t *testing.T) {
 	if err != nil || meta == nil || meta.Tools == nil || len(*meta.Tools) != 0 {
 		t.Fatalf("fork metadata tools: %+v, %v", meta, err)
 	}
-	if branch.Session.Execution.SelectedTools == nil || len(branch.Session.Execution.SelectedTools) != 0 {
-		t.Fatalf("fork selected tools = %#v", branch.Session.Execution.SelectedTools)
+	if branch.Session.SelectedTools == nil || len(branch.Session.SelectedTools) != 0 {
+		t.Fatalf("fork selected tools = %#v", branch.Session.SelectedTools)
 	}
 }

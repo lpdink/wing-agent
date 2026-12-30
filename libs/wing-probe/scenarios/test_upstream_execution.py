@@ -70,7 +70,10 @@ async def test_live_tool_change_takes_effect_before_the_stream_finishes(
     reminder, assistant, denied, allowed = context.messages[-4:]
     assert "Added: Read" in reminder.content and "Removed: Write" in reminder.content
     assert assistant.call_ids == ("revoked", "granted")
-    assert "unknown tool: Write" in denied.content and "original" in allowed.content
+    assert (
+        "Tool is not selected: Write" in denied.content
+        and "original" in allowed.content
+    )
     probe.history(session).assert_tool_pairing()
 
 

@@ -166,9 +166,9 @@ type testRemote struct {
 
 func (p testRemote) Attach(c *Client) { p.attached <- c }
 func (p testRemote) Detach(c *Client) { p.detached <- c }
-func (p testRemote) Register(_ context.Context, c *Client, specs []RemoteToolSpec) ([]string, error) {
+func (p testRemote) Register(_ context.Context, _ *Client, hostID string, specs []RemoteToolSpec) ([]string, error) {
 	p.registered <- specs
-	return []string{c.ID() + "." + specs[0].Name}, nil
+	return []string{hostID + "." + specs[0].Name}, nil
 }
 func (p testRemote) Resolve(_ *Client, result ToolCallResult) { p.resolved <- result }
 
@@ -205,6 +205,13 @@ func TestToolRuntimeTransport(t *testing.T) {
 		return res.StatusCode, body
 	}
 	for _, invalid := range []string{
+		`{"host_id":null,"tools":[]}`,
+		`{"host_id":42,"tools":[]}`,
+		`{"host_id":"","tools":[]}`,
+		`{"host_id":"default","tools":[]}`,
+		`{"host_id":"foo.bar","tools":[]}`,
+		`{"host_id":" padded","tools":[]}`,
+		`{"host_id":"padded\u3000","tools":[]}`,
 		`{"tools":[{"name":"echo","params":[{"type":"string"}]}]}`,
 		`{"tools":[{"name":"echo","params":null}]}`,
 		`{"tools":[{"name":"echo","description":null}]}`,

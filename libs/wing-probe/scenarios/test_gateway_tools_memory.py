@@ -59,7 +59,7 @@ async def test_frozen_tool_origin_keeps_current_permissions(probe: Probe) -> Non
         "tool_call_result", where={"tool_call_id": "removed"}
     )
     assert removed.data["tool_success"] is False
-    assert "unknown tool: MemoryWrite" in removed.data["tool_result"]
+    assert "Tool is not selected: MemoryWrite" in removed.data["tool_result"]
     assert await http.request("POST", "/api/memory/list", body={}) == {"items": []}
 
 

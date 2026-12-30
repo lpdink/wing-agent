@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -14,6 +16,8 @@ import (
 )
 
 const DefaultRemoteTimeout = 1800 * time.Second
+
+var ErrHostSuperseded = errors.New("tool host superseded by a newer connection")
 
 // RemoteRequest is the domain request a transport maps to a tool_call_request frame.
 type RemoteRequest struct {
@@ -37,6 +41,8 @@ type CancelSender interface {
 // Host identifies one attachment, even if the same client ID reconnects.
 type Host struct {
 	clientID string
+	sequence uint64
+	hostID   string // Fixed by the first valid catalog, even after another connection takes over.
 	sender   Sender
 	ctx      context.Context
 	stop     context.CancelFunc
@@ -49,6 +55,7 @@ type pendingCall struct {
 	ctx      context.Context
 	deadline time.Time
 	tool     string
+	queued   *Declaration // Cleared when the sender takes ownership.
 	done     chan remoteResult
 }
 
@@ -68,13 +75,21 @@ type remoteResult struct {
 // Remote owns connection attachments and in-flight calls. Timeout is read
 // once per dispatch from the call site so config reloads need no mutation here.
 type Remote struct {
-	registry *Registry
-	hosts    map[string]*Host
-	timeout  func() time.Duration
+	registry      *Registry
+	sequence      uint64
+	clients       map[string]*Host
+	routes        map[string]*Host
+	oldestUnnamed uint64
+	withdrawn     map[string]uint64
+	timeout       func() time.Duration
 }
 
 func NewRemote(registry *Registry, timeout func() time.Duration) *Remote {
-	return &Remote{registry: registry, hosts: make(map[string]*Host), timeout: timeout}
+	return &Remote{
+		registry: registry, timeout: timeout,
+		clients: make(map[string]*Host), routes: make(map[string]*Host),
+		withdrawn: make(map[string]uint64),
+	}
 }
 
 func (r *Remote) Attach(clientID string, sender Sender) (*Host, error) {
@@ -86,12 +101,16 @@ func (r *Remote) Attach(clientID string, sender Sender) (*Host, error) {
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[clientID] != nil {
+	if r.clients[clientID] != nil {
 		return nil, fmt.Errorf("client_id '%s' already in use", clientID)
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	host := &Host{clientID: clientID, sender: sender, ctx: ctx, stop: stop, pending: make(map[string]*pendingCall)}
-	r.hosts[clientID] = host
+	r.sequence++
+	if r.oldestUnnamed == 0 {
+		r.oldestUnnamed = r.sequence
+	}
+	host := &Host{clientID: clientID, sequence: r.sequence, sender: sender, ctx: ctx, stop: stop, pending: make(map[string]*pendingCall)}
+	r.clients[clientID] = host
 	return host, nil
 }
 
@@ -103,15 +122,44 @@ func (r *Remote) Drop(host *Host, reason string) {
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[host.clientID] != host {
+	if r.clients[host.clientID] != host {
 		return
 	}
 	for callID := range host.pending {
 		settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: %s", reason)})
 	}
-	delete(r.hosts, host.clientID)
-	delete(r.registry.namespaces, host.clientID)
+	delete(r.clients, host.clientID)
+	r.retireUnnamed(host)
+	if r.routes[host.hostID] == host {
+		if r.oldestUnnamed != 0 && r.oldestUnnamed < host.sequence {
+			r.withdrawn[host.hostID] = host.sequence
+		}
+		delete(r.routes, host.hostID)
+		delete(r.registry.namespaces, host.hostID)
+	}
 	host.stop()
+}
+
+// Called under the registry lock after a connection chooses a name or leaves.
+// Only earlier, still unnamed connections could claim a withdrawn route.
+func (r *Remote) retireUnnamed(host *Host) {
+	if host.sequence != r.oldestUnnamed {
+		return
+	}
+	r.oldestUnnamed = 0
+	for _, client := range r.clients {
+		if client.hostID == "" && (r.oldestUnnamed == 0 || client.sequence < r.oldestUnnamed) {
+			r.oldestUnnamed = client.sequence
+		}
+	}
+	if len(r.withdrawn) == 0 {
+		return
+	}
+	if r.oldestUnnamed == 0 {
+		r.withdrawn = make(map[string]uint64)
+		return
+	}
+	maps.DeleteFunc(r.withdrawn, func(_ string, sequence uint64) bool { return sequence <= r.oldestUnnamed })
 }
 
 var llmNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -145,14 +193,12 @@ func validateRemoteName(spec Spec) error {
 	return nil
 }
 
-// RegisterBatch atomically replaces the connection's full catalog. Removed
-// tools abort their in-flight calls, and an invalid batch leaves the previous
-// catalog untouched.
-func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
-	if host == nil {
-		return nil, fmt.Errorf("no active WebSocket connection")
+// RegisterHost publishes the full catalog and its route in one critical section.
+// Only a refresh on the same connection may abort calls for removed tools.
+func (r *Remote) RegisterHost(host *Host, hostID string, specs []Spec) ([]string, error) {
+	if hostID == "" || hostID == DefaultNamespace || strings.TrimSpace(hostID) != hostID || strings.Contains(hostID, ".") {
+		return nil, fmt.Errorf("invalid host_id %q", hostID)
 	}
-	clientID := host.clientID
 	bindings := make([]Binding, 0, len(specs))
 	refs := make([]string, 0, len(specs))
 	seen := make(map[string]int, len(specs))
@@ -165,42 +211,28 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 		if seen[spec.Name] == 2 {
 			duplicates = append(duplicates, spec.Name)
 		}
-		binding, err := newBinding(clientID, spec, func(ctx context.Context, inv Invocation, args json.RawMessage) (Output, error) {
-			return r.dispatch(ctx, &inv, clientID, spec.Name, args)
-		})
+		binding, err := newBinding(hostID, spec, nil)
 		if err != nil {
 			return nil, err
+		}
+		name, expected := spec.Name, binding.declaration
+		binding.handler = func(ctx context.Context, inv Invocation, args json.RawMessage) (Output, error) {
+			return r.dispatch(ctx, &inv, hostID, name, &expected, args)
 		}
 		bindings = append(bindings, binding)
 		refs = append(refs, binding.entry.Ref)
 	}
-	r.registry.mu.Lock()
-	if r.hosts[clientID] != host {
-		r.registry.mu.Unlock()
-		return nil, fmt.Errorf("client '%s' has no active WebSocket connection", clientID)
-	}
 	if len(duplicates) > 0 {
-		r.registry.mu.Unlock()
 		slices.Sort(duplicates)
 		for i, name := range duplicates {
 			duplicates[i] = "'" + name + "'"
 		}
 		return nil, fmt.Errorf("duplicate tool names in request: [%s]", strings.Join(duplicates, ", "))
 	}
-	names := make(map[string]struct{}, len(bindings))
-	for _, binding := range bindings {
-		names[binding.entry.Name] = struct{}{}
+	aborted, err := r.publish(host, hostID, bindings)
+	if err != nil {
+		return nil, err
 	}
-	var aborted []string
-	for callID, call := range host.pending {
-		if _, kept := names[call.tool]; !kept {
-			if settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: tool '%s' unavailable (MCP disconnected or removed)", call.tool)}) {
-				aborted = append(aborted, callID)
-			}
-		}
-	}
-	r.registry.replaceLocked(clientID, bindings)
-	r.registry.mu.Unlock()
 	if canceller, ok := host.sender.(CancelSender); ok && len(aborted) > 0 {
 		host.sendMu.Lock()
 		for _, callID := range aborted {
@@ -211,6 +243,45 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 	return refs, nil
 }
 
+func (r *Remote) publish(host *Host, hostID string, bindings []Binding) ([]string, error) {
+	r.registry.mu.Lock()
+	defer r.registry.mu.Unlock()
+	if host == nil || r.clients[host.clientID] != host {
+		return nil, fmt.Errorf("no active WebSocket connection")
+	}
+	if host.hostID != "" && host.hostID != hostID {
+		return nil, fmt.Errorf("cannot change host_id on an active connection")
+	}
+	current := r.routes[hostID]
+	if host.hostID == "" {
+		// Read before retiring this connection, which may release the last record.
+		newer := r.withdrawn[hostID] > host.sequence || current != nil && current.sequence > host.sequence
+		host.hostID = hostID
+		r.retireUnnamed(host)
+		if newer {
+			return nil, ErrHostSuperseded
+		}
+		delete(r.withdrawn, hostID)
+		r.routes[hostID] = host
+	} else if current != host {
+		return nil, ErrHostSuperseded
+	}
+	r.registry.replaceLocked(hostID, bindings)
+	var aborted []string
+	for callID, call := range host.pending {
+		binding, kept := r.registry.namespaces[hostID][call.tool]
+		if kept && (call.queued == nil || binding.Matches(*call.queued)) {
+			continue
+		}
+		err := fail("remote tool call aborted: tool '%s' unavailable (removed or changed)", call.tool)
+		settle(host, callID, remoteResult{kind: "remote_unavailable", err: err})
+		if call.queued == nil {
+			aborted = append(aborted, callID)
+		}
+	}
+	return aborted, nil
+}
+
 // Resolve accepts at most one result from the exact connection to which the
 // request was sent. Late, duplicate and cross-connection replies return false.
 func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
@@ -219,7 +290,7 @@ func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[host.clientID] != host {
+	if r.clients[host.clientID] != host {
 		return false
 	}
 	call := host.pending[callID]
@@ -229,7 +300,7 @@ func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
 	return settle(host, callID, remoteResult{reply: reply})
 }
 
-func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage) (Output, error) {
+func (r *Remote) dispatch(ctx context.Context, inv *Invocation, hostID, name string, expected *Declaration, args json.RawMessage) (Output, error) {
 	timeout := DefaultRemoteTimeout
 	if r.timeout != nil {
 		timeout = r.timeout()
@@ -240,11 +311,11 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	_, _ = rand.Read(idBytes[:])
 	callID := hex.EncodeToString(idBytes[:])
 	deadline, _ := budget.Deadline()
-	call := &pendingCall{ctx: ctx, deadline: deadline, tool: name, done: make(chan remoteResult, 1)}
+	call := &pendingCall{ctx: ctx, deadline: deadline, tool: name, queued: expected, done: make(chan remoteResult, 1)}
 	r.registry.mu.Lock()
-	host := r.hosts[clientID]
-	_, live := r.registry.namespaces[clientID][name]
-	unavailable := host == nil || !live
+	host := r.routes[hostID]
+	binding, live := r.registry.namespaces[hostID][name]
+	unavailable := host == nil || !live || !binding.Matches(*expected)
 	if !unavailable {
 		host.pending[callID] = call
 	}
@@ -254,9 +325,12 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 			inv.recordError("remote_unavailable")
 		}
 		if host == nil {
-			return Output{}, fail("remote tool '%s' unavailable: client '%s' is not connected", name, clientID)
+			return Output{}, fail("Tool host is not available: %s", hostID)
 		}
-		return Output{}, fail("remote tool '%s' unavailable: tool is not registered for client '%s'", name, clientID)
+		if !live {
+			return Output{}, fail("Tool is not available on host: %s.%s", hostID, name)
+		}
+		return Output{}, fail("Tool declaration changed: %s.%s", hostID, name)
 	}
 
 	sendCtx, cancelSend := context.WithCancel(budget)
@@ -269,10 +343,11 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	host.sendMu.Lock()
 	r.registry.mu.Lock()
 	stillPending := host.pending[callID] == call
+	call.queued = nil
 	r.registry.mu.Unlock()
 	if !stillPending {
 		host.sendMu.Unlock()
-		// Only Drop or catalog removal can settle a pending call before dispatch, both with an error.
+		// Drop or a catalog refresh can abort a queued call before dispatch.
 		outcome := <-call.done
 		if outcome.kind != "" {
 			inv.recordError(outcome.kind)

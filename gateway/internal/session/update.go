@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
 // UpdateOptions carries the fields supported by a live session update.
@@ -42,7 +45,7 @@ func (s *Service) Update(ctx context.Context, id string, update UpdateOptions) (
 		return Snapshot{}, err
 	}
 	if update.Agent != nil {
-		if err := owner.beginReplacement(ctx); err != nil {
+		if err := owner.beginReplacement(ctx, cfg, update); err != nil {
 			return Snapshot{}, err
 		}
 		defer owner.endReplacement()
@@ -95,14 +98,9 @@ func (s *Service) validateUpdate(cfg *settings.Config, update *UpdateOptions) er
 			continue
 		}
 		for _, reference := range *field.refs {
-			if reference == "" || !utf8.ValidString(reference) {
+			if strings.TrimSpace(reference) == "" || !utf8.ValidString(reference) {
 				return invalidf("%s contains an invalid tool reference", field.name)
 			}
-		}
-	}
-	if update.Tools != nil {
-		if err := (&binding{}).bindTools(s.options.Tools, update.Tools, false); err != nil {
-			return err
 		}
 	}
 	if update.Workspace != nil {
@@ -126,7 +124,7 @@ func (s *Service) validateUpdate(cfg *settings.Config, update *UpdateOptions) er
 	return nil
 }
 
-func (s *Session) beginReplacement(ctx context.Context) error {
+func (s *Session) beginReplacement(ctx context.Context, cfg *settings.Config, update UpdateOptions) error {
 	type admission struct {
 		previous <-chan struct{}
 		settling <-chan struct{}
@@ -138,6 +136,16 @@ func (s *Session) beginReplacement(ctx context.Context) error {
 			}
 			if st.replacing != nil {
 				return admission{previous: st.replacing}, nil
+			}
+			// Reject invalid batches before interrupting the current turn.
+			template, _ := cfg.LookupAgent(*update.Agent)
+			requested := template.Tools
+			if update.Tools != nil {
+				requested = *update.Tools
+			}
+			hot := conversation.HasToolContext(st.chain.Window())
+			if _, err := st.managed.binding.window.withSelection(s.managed.service.options.Tools, requested, update.Tools == nil, hot); err != nil {
+				return admission{}, err
 			}
 			st.replacing = make(chan struct{})
 			st.invalidateDream()
@@ -209,7 +217,6 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if err := st.confirmToolPublication(); err != nil {
 		return Snapshot{}, err
 	}
-	st.refreshTools()
 	m := st.managed
 	meta, b := cloneMetadata(m.metadata), m.binding
 	if update.Agent != nil {
@@ -220,6 +227,7 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		if err != nil {
 			return Snapshot{}, err
 		}
+		meta.Tools = ptr(b.template.Tools)
 		meta.ModelID, meta.ModelName, meta.ProviderName = nonempty(b.model.ID), ptr(b.model.Name), ptr(b.model.ProviderName)
 	}
 	if err := b.applyOverride(cfg, &meta, Override{ModelID: update.ModelID, Tools: update.Tools, Effort: update.ReasoningEffort, Yolo: update.Yolo}); err != nil {
@@ -229,27 +237,24 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		meta.Creation.TemplateName = copyPtr(meta.TemplateName)
 		meta.Creation.ModelID = copyPtr(meta.ModelID)
 	}
-	allowMissing := false
 	if update.ToolsAdd != nil || update.ToolsRemove != nil {
-		selected := slices.Clone(b.selected)
-		if update.ToolsRemove != nil {
-			for _, reference := range *update.ToolsRemove {
-				selected = slices.DeleteFunc(selected, func(value string) bool { return value == reference })
+		selected := slices.Clone(b.window.Selected)
+		additions := slices.Clone(value(update.ToolsAdd))
+		for i, ref := range additions {
+			additions[i] = tools.CanonicalRef(ref)
+		}
+		for _, ref := range value(update.ToolsRemove) {
+			ref = tools.CanonicalRef(ref)
+			if !slices.Contains(additions, ref) {
+				selected = slices.DeleteFunc(selected, func(v string) bool { return v == ref })
 			}
 		}
-		if update.ToolsAdd != nil {
-			for _, reference := range *update.ToolsAdd {
-				if slices.Contains(selected, reference) {
-					continue
-				}
-				if _, ok := m.service.options.Tools.Resolve(reference); !ok {
-					return Snapshot{}, invalidf("cannot resolve tool reference: '%s'", reference)
-				}
-				selected = append(selected, reference)
+		for _, ref := range additions {
+			if !slices.Contains(selected, ref) {
+				selected = append(selected, ref)
 			}
 		}
 		meta.Tools = ptr(selected)
-		allowMissing = true
 	}
 	if update.Title != nil {
 		meta.SessionName = copyPtr(update.Title)
@@ -260,8 +265,8 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if update.Workspace != nil {
 		meta.Workspace, b.workspace = copyPtr(update.Workspace), *update.Workspace
 	}
-	changedTools := update.Tools != nil || update.ToolsAdd != nil || update.ToolsRemove != nil
-	if err := st.commitBinding(meta, b, changedTools, allowMissing); err != nil {
+	changedTools := update.Agent != nil || update.Tools != nil || update.ToolsAdd != nil || update.ToolsRemove != nil
+	if err := st.commitBinding(meta, b, changedTools, update.Agent != nil && update.Tools == nil); err != nil {
 		return Snapshot{}, err
 	}
 	snapshot := st.snapshot(m.id)

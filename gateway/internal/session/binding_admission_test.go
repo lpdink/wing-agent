@@ -43,10 +43,18 @@ func TestUnconfirmedBindingFencesActiveTurnUntilResume(t *testing.T) {
 		}
 		execution, err := turn.Execution(run)
 		if err != nil {
+			if _, admissionErr := turn.ResolveTool(run, "Write", ToolAdmission{Yolo: true}); !errors.Is(admissionErr, storage.ErrBindingUnconfirmed) {
+				t.Errorf("unconfirmed tool admission: %v", admissionErr)
+			}
 			return Result{Err: err}
 		}
 		invocation := tools.Invocation{SessionID: turn.SessionID(), CWD: execution.WorkDir}
-		written, err := execution.Tools.Execute(run, invocation, tools.Call{
+		admitted, err := turn.ResolveTool(run, "Write", ToolAdmission{})
+		if err != nil {
+			return Result{Err: err}
+		}
+		invocation.Yolo = admitted.Yolo
+		written, err := admitted.Tools.Execute(run, invocation, tools.Call{
 			Name: "Write", Arguments: []byte(`{"path":"proof.txt","content":"confirmed"}`),
 		})
 		if err == nil && !written.Success {
@@ -96,8 +104,8 @@ func TestUnconfirmedBindingFencesActiveTurnUntilResume(t *testing.T) {
 	before := nextEvent(t, ctx, events, "session_history_refreshed").Data.(Snapshot)
 	path := filepath.Join(workspace, "proof.txt")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) ||
-		len(before.Messages) != 1 || !slices.Equal(before.Execution.Tools.Refs(), []string{"Read"}) {
-		t.Fatalf("unconfirmed write: %v, history=%v tools=%v", err, before.Messages, before.Execution.Tools.Refs())
+		len(before.Messages) != 1 || !slices.Equal(before.ToolNames, []string{"Read"}) {
+		t.Fatalf("unconfirmed write: %v, history=%v tools=%v", err, before.Messages, before.ToolNames)
 	}
 	store.allowConfirmation = true
 	recovered, err := service.Resume(ctx, id, Override{})
@@ -108,7 +116,7 @@ func TestUnconfirmedBindingFencesActiveTurnUntilResume(t *testing.T) {
 	// The hot provider schema stays frozen. The reminder carries the new executable tools.
 	for _, s := range []Snapshot{recovered, refresh} {
 		if len(s.Messages) != 2 || !strings.Contains(s.Messages[1].Text(), "Added: Write") ||
-			!slices.Equal(s.Execution.Tools.Refs(), []string{"Write"}) ||
+			!slices.Equal(s.ToolNames, []string{"Write"}) ||
 			len(s.Execution.Declarations) != 1 || s.Execution.Declarations[0].Name != "Read" {
 			t.Fatalf("recovered binding: %+v", s)
 		}
@@ -128,7 +136,7 @@ func TestUnconfirmedBindingFencesActiveTurnUntilResume(t *testing.T) {
 	cold, events := coverageSubscription(t, ctx, service, id, "reloaded")
 	if len(cold.Messages) != 2 || cold.Messages[1].UUID != recovered.Messages[1].UUID ||
 		!slices.Equal(cold.Metadata.Tags, []string{"approved"}) ||
-		len(cold.Execution.Declarations) != 1 || cold.Execution.Declarations[0].Name != "Write" ||
+		len(cold.Execution.Declarations) != 1 || cold.Execution.Declarations[0].Name != "Read" ||
 		cold.Metadata.Usage == nil || cold.Metadata.Usage.Turns != 1 {
 		t.Fatalf("cold binding: %+v", cold)
 	}

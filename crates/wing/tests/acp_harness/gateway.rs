@@ -606,6 +606,7 @@ fn route(
         }
         ("POST", "/api/session/send") => (200, json!({"ok": true, "request_id": "req-e2e"})),
         ("POST", "/api/tools/register") => {
+            let host = body.unwrap()["host_id"].as_str().unwrap();
             let names = body
                 .and_then(|body| body.get("tools"))
                 .and_then(Value::as_array)
@@ -613,7 +614,7 @@ fn route(
                     tools
                         .iter()
                         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-                        .map(str::to_string)
+                        .map(|name| format!("{host}.{name}"))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();

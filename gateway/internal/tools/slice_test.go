@@ -99,14 +99,14 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := Spec{Name: "Echo"}
-	if refs, err := remote.RegisterBatch(old, []Spec{spec}); err != nil || len(refs) != 1 || refs[0] != "org.host.Echo" {
+	if refs, err := remote.RegisterHost(old, "org-host", []Spec{spec}); err != nil || len(refs) != 1 || refs[0] != "org-host.Echo" {
 		t.Fatalf("Register = %v, %v", refs, err)
 	}
 	// An invalid replacement leaves the previous catalog intact.
-	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Extra"}, {Name: "bad.ref"}}); err == nil || len(registry.List()) != 1 {
+	if _, err := remote.RegisterHost(old, "org-host", []Spec{{Name: "Extra"}, {Name: "bad.ref"}}); err == nil || len(registry.List()) != 1 {
 		t.Fatalf("invalid replacement mutated catalog: %v, %+v", err, registry.List())
 	}
-	binding, ok := registry.Resolve("org.host.Echo")
+	binding, ok := registry.Resolve("org-host.Echo")
 	if !ok {
 		t.Fatal("registered ref unavailable")
 	}
@@ -126,20 +126,20 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 		t.Fatal("accepted cross-host result")
 	}
 	// Replacing the catalog removes Echo and aborts its pending call.
-	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Extra"}}); err != nil {
+	if _, err := remote.RegisterHost(old, "org-host", []Spec{{Name: "Extra"}}); err != nil {
 		t.Fatal(err)
 	}
 	if result := readChannel(t, results); result.Success || !strings.Contains(result.Content, "aborted: tool 'Echo' unavailable") {
 		t.Fatalf("replacement result %+v", result)
 	}
-	if entries := registry.List(); len(entries) != 1 || entries[0].Ref != "org.host.Extra" {
+	if entries := registry.List(); len(entries) != 1 || entries[0].Ref != "org-host.Extra" {
 		t.Fatalf("replacement catalog %+v", entries)
 	}
-	if result := execute(t, snapshot, Invocation{}, "Echo", ""); result.Success || !strings.Contains(result.Content, "unavailable") {
+	if result := execute(t, snapshot, Invocation{}, "Echo", ""); result.Success || result.Content != "Tool is not available on host: org-host.Echo" {
 		t.Fatalf("stale snapshot executed removed tool: %+v", result)
 	}
 	// Drop settles a second in-flight call and withdraws the namespace.
-	extra, ok := registry.Resolve("org.host.Extra")
+	extra, ok := registry.Resolve("org-host.Extra")
 	if !ok {
 		t.Fatal("replacement binding missing")
 	}
@@ -164,13 +164,13 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	remote.Drop(old, "late drop")
-	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Stale"}}); err == nil || len(registry.List()) != 0 {
+	if _, err := remote.RegisterHost(old, "org-host", []Spec{{Name: "Stale"}}); err == nil || len(registry.List()) != 0 {
 		t.Fatalf("stale registration mutated replacement: %v, %+v", err, registry.List())
 	}
-	if _, err := remote.RegisterBatch(fresh, []Spec{{Name: "Echo"}}); err != nil {
+	if _, err := remote.RegisterHost(fresh, "org-host", []Spec{{Name: "Echo"}}); err != nil {
 		t.Fatal(err)
 	}
-	binding, ok = registry.Resolve("org.host.Echo")
+	binding, ok = registry.Resolve("org-host.Echo")
 	if !ok {
 		t.Fatal("fresh binding missing")
 	}

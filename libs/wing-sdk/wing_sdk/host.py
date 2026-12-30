@@ -23,6 +23,10 @@ class ConnectionClosed(Exception):
     """WS 连接关闭。"""
 
 
+class ToolHostSuperseded(ConnectionClosed):
+    """同名宿主已由更新的连接接替，应停止当前实例的注册重试。"""
+
+
 # Remote RPC frames are unchunked in both directions.
 WS_MAX_SIZE = 16 * 1024 * 1024
 _MAX_IMAGES = 8
@@ -54,13 +58,16 @@ class ToolHost:
         client_id: str,
         gateway_url: str = "http://127.0.0.1:32523",
         api_key: str | None = None,
+        *,
+        host_id: str | None = None,
     ) -> None:
         self.client_id = client_id
+        self.host_id = host_id
         self.gateway_url = gateway_url.rstrip("/")
         self.api_key = api_key
         self._tools: dict[str, _ToolEntry] = {}
         self.ready = asyncio.Event()
-        """注册完成后 set——runner 可 await 此事件确保工具已就绪。"""
+        """当前连接注册完成后置位，服务循环退出时清除。"""
 
     def tool(
         self,
@@ -109,7 +116,7 @@ class ToolHost:
     async def run(self) -> None:
         """连接 Gateway、注册工具、进入调用服务循环。
 
-        WS 断连时抛出 ConnectionClosed。
+        WS 断连时抛出 ConnectionClosed。注册时已被新连接接替则抛出 ToolHostSuperseded。
         """
         ws_url = self.gateway_url.replace("http://", "ws://").replace(
             "https://", "wss://"
@@ -134,25 +141,39 @@ class ToolHost:
             await self._register_tools_http()
             self.ready.set()
 
-            # 3. 服务循环
-            await self._serve(ws)
+            try:
+                await self._serve(ws)
+            finally:
+                self.ready.clear()
 
     async def _register_tools_http(self) -> None:
         headers: dict[str, str] = {"X-Client-Id": self.client_id}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        body = {"tools": [spec.to_dict() for spec in self.specs]}
+        body: dict[str, Any] = {"tools": [spec.to_dict() for spec in self.specs]}
+        if self.host_id is not None:
+            body["host_id"] = self.host_id
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 f"{self.gateway_url}/api/tools/register",
                 json=body,
                 headers=headers,
             )
-            if resp.status_code != 200:
-                raise ConnectionClosed(
-                    f"tool registration failed ({resp.status_code}): {resp.text}"
-                )
+            if resp.status_code == 200:
+                return
+            message = f"tool registration failed ({resp.status_code}): {resp.text}"
+            if resp.status_code == 409:
+                try:
+                    error = resp.json()
+                except ValueError:
+                    error = None
+                if (
+                    isinstance(error, dict)
+                    and error.get("error") == "tool_host_superseded"
+                ):
+                    raise ToolHostSuperseded(message)
+            raise ConnectionClosed(message)
 
     async def _serve(self, ws: Any) -> None:
         """读循环：收 tool_call_request / tool_call_cancel 并回 tool_call_result。"""

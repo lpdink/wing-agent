@@ -67,11 +67,11 @@ func wsWireSnapshot(t *testing.T, working bool) session.Snapshot {
 		t.Fatalf("missing tools %v: %v", missing, err)
 	}
 	snap := session.Snapshot{
-		ID: wsWireSession, Status: "idle", Skills: []string{"pdf-tools"}, Rules: []string{"AGENTS.md"},
+		ID: wsWireSession, Status: "idle", ToolNames: bound.Names(), Skills: []string{"pdf-tools"}, Rules: []string{"AGENTS.md"},
 		Execution: session.Execution{
 			Model: settings.ModelRef{ID: "qmodel_latest", Name: wsWireModel, ProviderName: "qoder",
 				Spec: settings.ModelSpec{DisplayName: new("Qwen4-Max")}},
-			Tools: bound, System: conversation.SystemPrompt{Base: "You are wing."}, WorkDir: "/tmp/contract-ws",
+			System: conversation.SystemPrompt{Base: "You are wing."}, WorkDir: "/tmp/contract-ws",
 			EffectiveThinking: true, EffectiveEffort: new("high"), Limits: &conversation.CompactLimits{WindowTokens: 500000},
 		},
 		Metadata: storage.Metadata{

@@ -10,11 +10,12 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
 import websockets
 
 import wing_sdk.host as host_mod
-from wing_sdk.host import ConnectionClosed, ToolHost
+from wing_sdk.host import ConnectionClosed, ToolHost, ToolHostSuperseded
 
 pytestmark = pytest.mark.asyncio
 
@@ -66,18 +67,12 @@ class _FakeConnect:
         return False
 
 
-class _FakeHTTPResponse:
-    def __init__(self, status_code: int) -> None:
-        self.status_code = status_code
-        self.text = "boom"
-
-
 class _FakeHTTPClient:
     """httpx.AsyncClient 替身：记录 /api/tools/register 的请求体。"""
 
-    def __init__(self, captured: dict, status_code: int = 200) -> None:
+    def __init__(self, captured: dict, response: httpx.Response) -> None:
         self._captured = captured
-        self._status_code = status_code
+        self._response = response
 
     def __call__(self, *args: Any, **kwargs: Any) -> "_FakeHTTPClient":
         return self
@@ -90,14 +85,18 @@ class _FakeHTTPClient:
 
     async def post(self, url: str, json: Any = None, headers: Any = None):
         self._captured["post"] = {"url": url, "json": json, "headers": headers}
-        return _FakeHTTPResponse(self._status_code)
+        return self._response
 
 
-def _patch(monkeypatch, ws: _FakeWS, status_code: int = 200) -> dict:
+def _patch(
+    monkeypatch, ws: _FakeWS, status_code: int = 200, text: str = "boom"
+) -> dict:
     captured: dict = {}
     monkeypatch.setattr(host_mod.websockets, "connect", _FakeConnect(ws, captured))
     monkeypatch.setattr(
-        host_mod.httpx, "AsyncClient", _FakeHTTPClient(captured, status_code)
+        host_mod.httpx,
+        "AsyncClient",
+        _FakeHTTPClient(captured, httpx.Response(status_code, text=text)),
     )
     return captured
 
@@ -328,9 +327,14 @@ async def test_registration_order_and_overwrite():
 
 async def test_run_registers_tools_over_http_then_serves(monkeypatch):
     host = ToolHost(client_id="orchestrator-1", gateway_url="http://127.0.0.1:32523/")
+
+    async def echo(text: str) -> str:
+        assert host.ready.is_set()
+        return text
+
     host.register_spec(
         host_mod.RemoteToolSpec(name="Echo", description="d", llm_name="EchoLLM"),
-        lambda **_kw: "never",
+        echo,
     )
     ws = _FakeWS(first=_frame({"type": "connected"}), frames=[_tool_call()])
     captured = _patch(monkeypatch, ws)
@@ -348,7 +352,27 @@ async def test_run_registers_tools_over_http_then_serves(monkeypatch):
         },
         "headers": {"X-Client-Id": "orchestrator-1"},
     }
-    assert host.ready.is_set()
+    assert ws.sent == [
+        {
+            "type": "tool_call_result",
+            "call_id": "call-1",
+            "result": "hi",
+            "is_error": False,
+        }
+    ]
+    assert not host.ready.is_set()
+
+
+@pytest.mark.parametrize("host_id", ["design-mac", ""])
+async def test_host_id_only_changes_registration_body(monkeypatch, host_id):
+    host = ToolHost("conn.1", host_id=host_id)
+    ws = _FakeWS(first=_frame({"type": "connected"}), frames=[])
+    captured = _patch(monkeypatch, ws)
+    with pytest.raises(ConnectionClosed, match="closed by gateway"):
+        await host.run()
+    assert captured["uri"].endswith("/ws?client_id=conn.1")
+    assert captured["post"]["headers"] == {"X-Client-Id": "conn.1"}
+    assert captured["post"]["json"] == {"tools": [], "host_id": host_id}
 
 
 async def test_run_rejects_connection_without_connected_frame(monkeypatch):
@@ -374,6 +398,33 @@ async def test_run_raises_when_registration_fails(monkeypatch):
         await host.run()
 
     assert not host.ready.is_set()
+
+
+@pytest.mark.parametrize(
+    ("status", "text", "expected"),
+    [
+        (
+            409,
+            '{"error":"tool_host_superseded","detail":"replaced"}',
+            ToolHostSuperseded,
+        ),
+        (409, '{"error":"other","detail":"tool_host_superseded"}', ConnectionClosed),
+        (409, "not JSON", ConnectionClosed),
+        (409, "null", ConnectionClosed),
+        (503, '{"error":"tool_host_superseded"}', ConnectionClosed),
+    ],
+)
+async def test_registration_superseded_requires_status_and_code(
+    monkeypatch, status, text, expected
+):
+    host = ToolHost("old", host_id="desk")
+    ws = _FakeWS(first=_frame({"type": "connected"}), frames=[_tool_call()])
+    _patch(monkeypatch, ws, status, text)
+    with pytest.raises(ConnectionClosed) as failure:
+        await host.run()
+    assert type(failure.value) is expected
+    assert text in str(failure.value)
+    assert not host.ready.is_set() and not ws.sent
 
 
 async def test_run_sends_api_key_on_both_legs(monkeypatch):

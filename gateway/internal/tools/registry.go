@@ -32,12 +32,13 @@ type Spec struct {
 	StrictArgs  bool            `json:"-"`
 }
 
-// Declaration contains only the schema needed by model and context adapters.
-// Parameters encodes properties in registration order.
+// Declaration preserves the registered order in Parameters. The input key is
+// private to the registry and session catalog, never part of the wire schema.
 type Declaration struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	Parameters  json.RawMessage `json:"parameters"`
+	input       inputKey
 }
 
 func (s Spec) EffectiveName() string {
@@ -173,6 +174,7 @@ func newBinding(namespace string, spec Spec, handler Handler) (Binding, error) {
 	}
 	ref := spec.Name
 	if namespace != DefaultNamespace {
+		decl.input = makeInputKey(decl.Parameters)
 		ref = namespace + "." + spec.Name
 	}
 	var strictArgs []string

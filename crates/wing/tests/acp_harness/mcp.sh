@@ -3,6 +3,7 @@ set -eu
 [ "$MCP_TEST" = authorized ] && [ -z "${WING_HOME:-}" ] || exit 1
 reply() { printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$id" "$1"; }
 changed() { printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'; }
+printf '%s\n' "$$" >>"$1"
 page=0
 while IFS= read -r line; do
     id=${line#*'"id":"'}
@@ -15,6 +16,13 @@ while IFS= read -r line; do
         *'"id":1'*)
             case "$line" in *'"result":{}'*) : ;; *) exit 2 ;; esac ;;
         *'"method":"tools/list"'*)
+            if [ -e "$1.drift" ]; then
+                reply '{"tools":[{"name":"fresh","inputSchema":{"type":"object","required":["x"]}},{"name":"stable","inputSchema":{"properties":{"x":{"const":9007199254740993,"type":"integer"}},"type":"object"}}]}'
+                continue
+            elif [ -e "$1.refresh" ]; then
+                reply '{"tools":[{"name":"fresh","inputSchema":{"type":"object"}},{"name":"stable","inputSchema":{"type":"object","properties":{"x":{"type":"integer","const":9007199254740993}}}}]}'
+                continue
+            fi
             page=$((page+1))
             case $page in
                 1) reply '{"tools":[{"name":"stale","inputSchema":{"type":"object"}}],"nextCursor":"next"}' ;;
@@ -25,6 +33,9 @@ while IFS= read -r line; do
             esac ;;
         *'"method":"tools/call"'*)
             case "$line" in
+                *'"refresh":true'*) : >"$1.refresh"; reply '{"content":[{"type":"text","text":"refreshing"}]}'; changed ;;
+                *'"exit":true'*) if [ -e "$1.refresh" ]; then : >"$1.drift"; fi; exit 1 ;;
+                *'"name":"stable"'*) reply '{"content":[{"type":"text","text":"still online"}]}' ;;
                 *'"hold":true'*) printf '%s\n' "$id" >"$1.held" ;;
                 *'"n":9007199254740993'*)
                     changed

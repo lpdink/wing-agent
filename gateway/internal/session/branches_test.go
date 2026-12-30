@@ -122,7 +122,7 @@ func TestForkPersistsToolRefsOrderedByEffectiveModelName(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { remote.Drop(host, "test finished") })
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Zulu", LLMName: ptr("Alpha")}}); err != nil {
+	if _, err := remote.RegisterHost(host, "z-host", []tools.Spec{{Name: "Zulu", LLMName: ptr("Alpha")}}); err != nil {
 		t.Fatal(err)
 	}
 	service, store, root := fileService(t, ctx, Options{Tools: registry})

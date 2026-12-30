@@ -9,9 +9,7 @@
   reminder；
 - **compact 后同步**：压缩已打破前缀缓存，声明集随可执行集更新（reminder 也随
   被压缩区间离开上下文）；
-- **重建后跟随可执行集**（`reset_declared_tools` 的语义）：逐出 → 水合重建 CM 时
-  声明集**不是**被冻结的旧集，而是当时的可执行集——否则重启后请求前缀会凭空多
-  一条 reminder / 少一段声明。
+- **逐出和重启保留冻结声明**，只在压缩提交后更新。
 
 断言面是**假 Provider 留档的请求体**（`probe.context(model, i)`：`tool_names` 与
 消息文本）+ 落盘链 + workspace 文件——不看内部状态，重构改坏就一定变红。
@@ -298,13 +296,13 @@ async def test_hot_switch_removal_blocks_execution_and_keeps_declared(
     assert _reminder_tool_names(reminder) == list(REMAINING_TOOLS), reminder
 
     # 可执行集已经收紧：removed 的工具调用不执行，只回一条错误结果。
-    unknown = "Error: unknown tool: Bash, or you don't have permission to use it."
+    denied = "Tool is not selected: Bash"
     probe.files.assert_missing(REMOVED_FILE)
     view = probe.history(session)
     tool_messages = [
         message for message in view.messages() if message["role"] == "tool"
     ]
-    assert [message["content"] for message in tool_messages] == [unknown], (
+    assert [message["content"] for message in tool_messages] == [denied], (
         view.describe()
     )
     view.assert_tool_pairing()
@@ -316,13 +314,8 @@ async def test_hot_switch_removal_blocks_execution_and_keeps_declared(
 @pytest.mark.probe_env(models=[REBUILD_MODEL])
 @pytest.mark.timeout(120)
 @pytest.mark.asyncio
-async def test_declared_set_follows_executable_after_rehydrate(probe: Probe) -> None:
-    """重建（逐出 → 水合）：声明集跟随可执行集，不把旧冻结当成新前缀（红线）。
-
-    WHEN 热切换（声明冻结在旧集）之后逐出内存态、再水合重建 CM
-    THEN 重建后的请求声明 = 当时的**可执行集**（不是被冻结的旧集、也不重新注入
-    reminder——磁盘链上原有的那一条 reminder 照旧在上下文里，但只有一条）。
-    """
+async def test_declared_set_stays_frozen_after_rehydrate(probe: Probe) -> None:
+    """逐出重建后保留热切换前的完整声明和已提交的提醒。"""
     probe.register(REBUILD_MODEL, Turn.of(text="reply one"), Turn.of(text="reply two"))
     session = await probe.session(model=REBUILD_MODEL, tools=list(INITIAL_TOOLS))
     await session.chat("alpha")
@@ -332,7 +325,8 @@ async def test_declared_set_follows_executable_after_rehydrate(probe: Probe) -> 
 
     await session.chat("beta")
     context = probe.context(REBUILD_MODEL, 1)
-    assert context.tool_names == list(EXTENDED_TOOLS), context.describe()
+    assert context.tool_names == list(INITIAL_TOOLS), context.describe()
+    assert context.body["tools"] == probe.request(REBUILD_MODEL, 0).body["tools"]
     # 链上原有的 reminder（热切换那一刻注入的）仍在上下文里——重建不重放也不
     # 重复注入第二条。
     reminders = _reminder_texts(context)

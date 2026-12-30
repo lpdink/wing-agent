@@ -176,7 +176,10 @@ func (log failingDiffLog) AppendBatch(records []json.RawMessage) (storage.WriteR
 
 func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T) {
 	workspace := t.TempDir()
-	bound, _ := fixtureTool(t, "Write")
+	registry := tools.NewRegistry()
+	if err := tools.InstallBuiltins(registry); err != nil {
+		t.Fatal(err)
+	}
 	const callID = "unsafe\nlabel"
 	var rounds, receipts atomic.Int32
 	var creationSeen atomic.Bool
@@ -190,7 +193,7 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 	}}
 	runner := New(Dependencies{
 		Resolve: func(context.Context, *session.Turn) (Binding, error) {
-			return Binding{Tools: bound, Model: "fixture", Invocation: tools.Invocation{CWD: workspace, Yolo: true}}, nil
+			return Binding{Model: "fixture", Invocation: tools.Invocation{CWD: workspace, Yolo: true}}, nil
 		},
 		Generate: func(_ context.Context, _ string, call provider.Call, _ func(provider.Frame)) (provider.Result, error) {
 			if rounds.Add(1) == 1 {
@@ -210,7 +213,7 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 	defer cancel()
 	events := make(chan session.Event, 32)
 	svc := session.NewService(ctx, session.Options{
-		File:   store,
+		File: store, Tools: registry,
 		Config: func() *settings.Config { return &settings.Config{} },
 		Run:    runner.Run,
 		OnEvent: func(event session.Event) {
@@ -237,7 +240,7 @@ func TestDiffPersistenceFailureWarnsWithoutRetryingSuccessfulWrite(t *testing.T)
 			t.Error(err)
 		}
 	}()
-	snap, err := svc.Create(ctx, session.CreateOptions{})
+	snap, err := svc.Create(ctx, session.CreateOptions{Override: session.Override{Tools: &[]string{"Write"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

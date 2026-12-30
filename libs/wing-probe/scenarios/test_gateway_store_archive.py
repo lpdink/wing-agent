@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
 import json
 from urllib.parse import urlencode, urlsplit
 
@@ -83,11 +84,20 @@ async def test_archive_can_move_while_file_upload_waits_for_its_body(
     probe: Probe,
 ) -> None:
     driver = probe.driver_required
-    created = await driver.http.request("POST", "/api/session/create", body={})
+    created = await driver.http.request(
+        "POST",
+        "/api/session/create",
+        body={"agent": {"model_id": MODEL, "tools": ["Read"]}},
+    )
     sid = created["session_id"]
     await driver.http.request(
         "POST", "/api/session/update", body={"session_id": sid, "title": "upload race"}
     )
+    live = probe.env.session_dir(sid)
+    snapshot_name = "tool-window-a.json"
+    snapshot = (live / snapshot_name).read_bytes()
+    pointer = "a" + hashlib.sha256(snapshot).hexdigest()
+    assert json.loads((live / "metadata.json").read_bytes())["tool_snapshot"] == pointer
     endpoint = urlsplit(probe.env.gateway_url)
     reader, writer = await asyncio.open_connection(endpoint.hostname, endpoint.port)
     query = urlencode({"session_id": sid, "name": "racing.txt"})
@@ -116,4 +126,25 @@ async def test_archive_can_move_while_file_upload_waits_for_its_body(
     assert b"session_archived" in response
     assert not probe.env.session_dir(sid).exists()
     archive = probe.env.sessions_path / ".archive" / sid
-    assert sorted(path.name for path in archive.iterdir()) == ["metadata.json"]
+    assert sorted(path.name for path in archive.iterdir()) == [
+        "metadata.json",
+        snapshot_name,
+    ]
+    assert (archive / snapshot_name).read_bytes() == snapshot
+    assert (
+        json.loads((archive / "metadata.json").read_bytes())["tool_snapshot"] == pointer
+    )
+    restored = await driver.http.request(
+        "POST", "/api/session/archive", body={"session_id": sid, "archived": False}
+    )
+    assert restored["changed"] is True and not archive.exists()
+    assert sorted(path.name for path in live.iterdir()) == [
+        "metadata.json",
+        snapshot_name,
+    ]
+    assert (live / snapshot_name).read_bytes() == snapshot
+    session = await probe.resume(sid)
+    assert (await session.info())["tool_refs"] == ["Read"]
+    probe.register(MODEL, Turn.of(text="restored"))
+    await session.chat("after restore")
+    assert probe.context(MODEL, 0).tool_names == ["Read"]

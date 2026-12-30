@@ -87,9 +87,15 @@ async def test_concurrent_template_switches_are_serialized(probe: Probe) -> None
     # 切换后照常对话：链上恰好一条新回合（不重复、不丢），没有 error 事件。
     second = await session.chat("beta")
     assert second.data["subtype"] == "success", second.data
+    reminder = state["messages"][2]
+    assert reminder["sender"] == "system" and "Removed: " in reminder["content"]
+    assert (
+        probe.request(MODEL, 1).body["tools"] == probe.request(MODEL, 0).body["tools"]
+    )
     assert [message["content"] for message in (await session.get())["messages"]] == [
         "alpha",
         "reply one",
+        reminder["content"],
         "beta",
         "reply two",
     ], "并发切换后链上多出或少了消息"

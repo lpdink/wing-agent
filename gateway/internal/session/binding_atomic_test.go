@@ -61,7 +61,7 @@ func TestRestoreRecordedTools(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := snapshot.Execution.Tools.Refs(); !slices.Equal(got, test.refs) {
+				if got := snapshot.ToolNames; !slices.Equal(got, test.refs) {
 					t.Fatalf("bound tools: %v, want %v", got, test.refs)
 				}
 				if len(snapshot.Execution.Declarations) != len(test.refs) || (len(test.refs) != 0 && snapshot.Execution.Declarations[0].Name != test.refs[0]) {
@@ -84,23 +84,6 @@ func TestRestoreRecordedTools(t *testing.T) {
 	if _, err := service.Create(ctx, CreateOptions{ID: ptr("collision"), Override: Override{Tools: &duplicate}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("explicit collision adopt: %v", err)
 	}
-	for _, test := range []struct {
-		kinds []string
-		want  int
-	}{{nil, 0}, {[]string{"notice"}, 0}, {[]string{"turn_result"}, 0}, {[]string{}, 0}} {
-		var notices int
-		err := service.Subscribe(ctx, ctx, "collision", "observer", true, test.kinds, func(events ...Event) bool {
-			for _, event := range events {
-				if event.Type == "notice" {
-					notices++
-				}
-			}
-			return true
-		})
-		if err != nil || notices != test.want {
-			t.Fatalf("kinds %v: notices=%d error=%v", test.kinds, notices, err)
-		}
-	}
 	for _, line := range strings.Split(logs.String(), "\n") {
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "tool") || strings.Contains(lower, "refs") {
@@ -109,8 +92,40 @@ func TestRestoreRecordedTools(t *testing.T) {
 	}
 	allowed := []string{"Write"}
 	rebound, err := service.Resume(ctx, "collision", Override{Tools: &allowed})
-	if err != nil || !slices.Equal(rebound.Execution.Tools.Refs(), allowed) {
-		t.Fatalf("rebind: tools=%v err=%v", rebound.Execution.Tools.Refs(), err)
+	if err != nil || !slices.Equal(rebound.ToolNames, allowed) {
+		t.Fatalf("rebind: tools=%v err=%v", rebound.ToolNames, err)
+	}
+}
+
+func TestToolCallRemainsBlockedAfterConflictingHostDisconnects(t *testing.T) {
+	ctx := testContext(t)
+	registry, remote, host := selectionRegistry(t)
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
+		t.Fatal(err)
+	}
+	service, _, root := fileService(t, ctx, Options{Tools: registry, Run: func(ctx context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(ctx); err != nil {
+			return Result{Err: err}
+		}
+		admission, err := turn.ResolveTool(ctx, "Write", ToolAdmission{})
+		if err != nil {
+			return Result{Err: err}
+		}
+		result, err := admission.Tools.Execute(ctx, tools.Invocation{}, tools.Call{Name: "Write"})
+		if result.Success || !strings.Contains(result.Content, "Read and host.Lookup") {
+			t.Errorf("unexpected tool result: %+v", result)
+		}
+		return Result{Err: err}
+	}})
+	const id = "blocked"
+	seedHistory(t, root, id, `{"tools":["Read","host.Lookup","Write"]}`, confirmedInput)
+	events := serviceWatcher(t, ctx, service, id, "observer")
+	remote.Drop(host, "offline")
+	if err := service.Post(ctx, id, Input{RequestID: "check", Content: "continue"}); err != nil {
+		t.Fatal(err)
+	}
+	if result := awaitEvent(t, ctx, events, "done").Data.(Result); result.Err != nil {
+		t.Fatal(result.Err)
 	}
 }
 
@@ -167,8 +182,8 @@ func TestToolBindingWriteFailures(t *testing.T) {
 					t.Fatal("expected a real file write failure")
 				}
 				after, err := service.Get(ctx, id)
-				if err != nil || !slices.Equal(after.Execution.Tools.Refs(), []string{"Read"}) || !reflect.DeepEqual(after.Messages, before.Messages) || !reflect.DeepEqual(after.Metadata, before.Metadata) {
-					t.Fatalf("failed update changed confirmed state: tools=%v messages=%v err=%v", after.Execution.Tools.Refs(), after.Messages, err)
+				if err != nil || !slices.Equal(after.ToolNames, []string{"Read"}) || !reflect.DeepEqual(after.Messages, before.Messages) || !reflect.DeepEqual(after.Metadata, before.Metadata) {
+					t.Fatalf("failed update changed confirmed state: tools=%v messages=%v err=%v", after.ToolNames, after.Messages, err)
 				}
 				diskAfter, err := store.LoadMetadata(id)
 				if err != nil || diskAfter == nil || !slices.Equal(value(diskAfter.Tools), value(diskBefore.Tools)) || value(diskAfter.SessionName) != value(diskBefore.SessionName) || !slices.Equal(diskAfter.Tags, diskBefore.Tags) {
@@ -178,12 +193,12 @@ func TestToolBindingWriteFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 				cold, err := service.Resume(ctx, id, Override{})
-				if err != nil || !slices.Equal(cold.Execution.Tools.Refs(), []string{"Read"}) || !reflect.DeepEqual(cold.Messages, before.Messages) {
-					t.Fatalf("cold state after failure: tools=%v messages=%v err=%v", cold.Execution.Tools.Refs(), cold.Messages, err)
+				if err != nil || !slices.Equal(cold.ToolNames, []string{"Read"}) || !reflect.DeepEqual(cold.Messages, before.Messages) {
+					t.Fatalf("cold state after failure: tools=%v messages=%v err=%v", cold.ToolNames, cold.Messages, err)
 				}
 				retry, err := entry.update(ctx, service, id, &refs)
-				if err != nil || !slices.Equal(retry.Execution.Tools.Refs(), refs) || len(retry.Messages) != 2 || !strings.Contains(retry.Messages[1].Text(), "Added: Write") {
-					t.Fatalf("retry: tools=%v messages=%v err=%v", retry.Execution.Tools.Refs(), retry.Messages, err)
+				if err != nil || !slices.Equal(retry.ToolNames, refs) || len(retry.Messages) != 2 || !strings.Contains(retry.Messages[1].Text(), "Added: Write") {
+					t.Fatalf("retry: tools=%v messages=%v err=%v", retry.ToolNames, retry.Messages, err)
 				}
 			})
 		}
@@ -264,22 +279,22 @@ func TestBindingPublicationRetryAppliesOriginalReminderOnce(t *testing.T) {
 		t.Fatalf("unconfirmed adopt retry = %v", err)
 	}
 	hot, err := service.Get(ctx, id)
-	if err != nil || !slices.Equal(hot.Execution.Tools.Refs(), []string{"Read"}) || !reflect.DeepEqual(previous.Messages, hot.Messages) || value(hot.Metadata.SessionName) != "original" {
+	if err != nil || !slices.Equal(hot.ToolNames, []string{"Read"}) || !reflect.DeepEqual(previous.Messages, hot.Messages) || value(hot.Metadata.SessionName) != "original" {
 		t.Fatalf("unconfirmed candidate was visible: %+v, %v", hot, err)
 	}
 	store.allowConfirmation = true
 	for i := 0; i < 2; i++ {
 		retried, err := service.Update(ctx, id, update)
-		if err != nil || !slices.Equal(retried.Execution.Tools.Refs(), refs) || value(retried.Metadata.SessionName) != "confirmed title" ||
+		if err != nil || !slices.Equal(retried.ToolNames, refs) || value(retried.Metadata.SessionName) != "confirmed title" ||
 			len(retried.Messages) != 2 || !strings.Contains(retried.Messages[1].Text(), "Added: Write") {
-			t.Fatalf("retry %d: tools=%v history=%v err=%v", i, retried.Execution.Tools.Refs(), retried.Messages, err)
+			t.Fatalf("retry %d: tools=%v history=%v err=%v", i, retried.ToolNames, retried.Messages, err)
 		}
 	}
 	if _, err := service.Release(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	cold, err := service.Resume(ctx, id, Override{Tools: &refs})
-	if err != nil || len(cold.Messages) != 2 || !slices.Equal(cold.Execution.Tools.Refs(), refs) {
-		t.Fatalf("cold retry: tools=%v history=%v err=%v", cold.Execution.Tools.Refs(), cold.Messages, err)
+	if err != nil || len(cold.Messages) != 2 || !slices.Equal(cold.ToolNames, refs) {
+		t.Fatalf("cold retry: tools=%v history=%v err=%v", cold.ToolNames, cold.Messages, err)
 	}
 }

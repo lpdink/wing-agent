@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
@@ -38,7 +40,7 @@ func (r *remoteTools) Detach(client *httpapi.Client) {
 	delete(r.hosts, client)
 }
 
-func (r *remoteTools) Register(_ context.Context, client *httpapi.Client, specs []httpapi.RemoteToolSpec) ([]string, error) {
+func (r *remoteTools) Register(_ context.Context, client *httpapi.Client, hostID string, specs []httpapi.RemoteToolSpec) ([]string, error) {
 	converted := make([]tools.Spec, 0, len(specs))
 	for _, spec := range specs {
 		params := make([]tools.Param, 0, len(spec.Params))
@@ -48,11 +50,16 @@ func (r *remoteTools) Register(_ context.Context, client *httpapi.Client, specs 
 		converted = append(converted, tools.Spec{Name: spec.Name, LLMName: spec.LLMName, Description: spec.Description, Params: params, InputSchema: spec.InputSchema})
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.hosts[client] == nil || client.Context().Err() != nil {
+	host := r.hosts[client]
+	r.mu.Unlock()
+	if host == nil || client.Context().Err() != nil {
 		return nil, fmt.Errorf("client '%s' has no active WebSocket connection", client.ID())
 	}
-	return r.remote.RegisterBatch(r.hosts[client], converted)
+	refs, err := r.remote.RegisterHost(host, hostID, converted)
+	if errors.Is(err, tools.ErrHostSuperseded) {
+		return nil, &httpapi.Error{Status: http.StatusConflict, Code: "tool_host_superseded", Detail: err.Error()}
+	}
+	return refs, err
 }
 
 func (r *remoteTools) Resolve(client *httpapi.Client, result httpapi.ToolCallResult) {

@@ -149,6 +149,7 @@ func (t *Turn) append(
 ) error {
 	var plan conversation.HistoryPlan
 	var pending *conversation.PendingCompact
+	var installed bool
 	err := t.update(ctx, func(st *state) error {
 		if st.writeDone != nil {
 			return errCommitInFlight
@@ -156,8 +157,18 @@ func (t *Turn) append(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if input && st.managed != nil && st.managed.metadata.Workspace != nil {
-			messages[0].Workspace = nonempty(st.managed.binding.workspace)
+		if input && st.managed != nil {
+			if st.managed.metadata.Workspace != nil {
+				messages[0].Workspace = nonempty(st.managed.binding.workspace)
+			}
+			// The first input itself creates context. Capture newly available template
+			// declarations before that boundary, including after a root rewind.
+			w := st.managed.binding.window
+			if len(w.Selected) > len(w.Catalog) || st.pendingCompact != nil {
+				if err := st.refreshTools(); err != nil {
+					return err
+				}
+			}
 		}
 		nodes := make([]conversation.Node, 0, len(messages))
 		for index := range messages {
@@ -173,6 +184,17 @@ func (t *Turn) append(
 		}
 		if err != nil {
 			return err
+		}
+		if pending != nil {
+			installed, err = st.commitBuiltinUpgrade(plan)
+			if err != nil {
+				failed(st, err)
+				return err
+			}
+			if installed {
+				committed(st, plan.Tip(), true)
+				return nil
+			}
 		}
 		if t.session.managed == nil {
 			records, err := plan.Records()
@@ -190,7 +212,7 @@ func (t *Turn) append(
 		st.writeDone = make(chan struct{})
 		return nil
 	})
-	if err != nil {
+	if err != nil || installed {
 		return err
 	}
 

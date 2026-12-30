@@ -22,7 +22,7 @@ pytestmark = pytest.mark.asyncio
 MODEL = "probe/remote-tools"
 NAME = "queue_item"
 DESCRIPTION = "remote tool schema"
-SCHEMA = {
+SCHEMA: dict = {
     "type": "object",
     "properties": {
         "before": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -70,7 +70,9 @@ async def _configure(
     assert (await http.reload())["ok"]
 
 
-async def _host(probe: Probe, client_id: str = "shared-host") -> ToolHost:
+async def _host(
+    probe: Probe, client_id: str = "shared-host", *, schema: dict = SCHEMA
+) -> ToolHost:
     calls: list[dict] = []
 
     async def handler(**arguments: object) -> str:
@@ -78,7 +80,7 @@ async def _host(probe: Probe, client_id: str = "shared-host") -> ToolHost:
         return f"executed:{len(calls)}"
 
     host = ToolHost(client_id, probe.env.gateway_url, started_at=probe.env.started_at)
-    host.add_tool(NAME, handler, description=DESCRIPTION, input_schema=SCHEMA)
+    host.add_tool(NAME, handler, description=DESCRIPTION, input_schema=schema)
     await host.start()
     return host
 
@@ -147,7 +149,8 @@ async def test_remote_host_cross_session_calls_and_exit(probe: Probe) -> None:
         assert (await b.info())["tool_refs"] == ["Read"]
         b2 = await b.chat("b2")
         assert b2.data["subtype"] == "success"
-        assert NAME not in probe.context(MODEL, 4).tool_names
+        _assert_tool_schema(probe.request(MODEL, 4).body)
+        assert f"Removed: {NAME}" in str(probe.context(MODEL, 4).texts("user"))
         _assert_tool_schema(probe.request(MODEL, 2).body)
         assert len(host.calls) == 2  # type: ignore[attr-defined]
 
@@ -258,7 +261,8 @@ async def test_remote_host_disconnect_withdraws_and_reregisters(probe: Probe) ->
 
     after = await session.chat("after")
     assert after.data["subtype"] == "success"
-    assert NAME not in probe.context(MODEL, 2).tool_names
+    _assert_tool_schema(probe.request(MODEL, 2).body)
+    assert (await session.info())["tools"] == []
     assert DESCRIPTION not in json.dumps(probe.request(MODEL, 2).body["messages"])
     user_messages = [
         message["content"]
@@ -375,7 +379,7 @@ async def test_concurrent_incremental_tool_updates_do_not_overwrite(
 
 
 @pytest.mark.probe_env(models=[MODEL])
-async def test_runtime_remote_name_conflict_keeps_other_tools_and_notifies(
+async def test_runtime_remote_name_conflict_blocks_dispatch_without_changing_prefix(
     probe: Probe,
 ) -> None:
     await _configure(probe)
@@ -402,14 +406,25 @@ async def test_runtime_remote_name_conflict_keeps_other_tools_and_notifies(
         info = await session.info()
         assert info["tool_refs"] == ["Read", "Write", ref], info
         assert info["tools"] == ["Read", "Write"], info
-        probe.register(MODEL, Turn.of(text="conflict handled"))
-        notice_task = asyncio.create_task(session.watch.expect("notice", within=10))
+        probe.register(
+            MODEL,
+            Turn.of(tool_calls=[ToolCall("RemoteSafe", {}, id="old-name")]),
+            Turn.of(text="conflict handled"),
+        )
         base = len(probe.requests_for(MODEL))
         assert (await session.chat("conflict")).data["subtype"] == "success"
-        notice = await notice_task
-        assert notice.data["level"] == "warning"
-        assert "LLM name collision" in notice.data["message"], notice
-        assert set(probe.context(MODEL, base).tool_names) == {"Read", "Write"}
+        session.watch.assert_never("notice")
+        assert set(probe.context(MODEL, base).tool_names) == {
+            "Read",
+            "Write",
+            "RemoteSafe",
+        }
+        failed = results_of(session)["old-name"]
+        assert (
+            failed["tool_success"] is False
+            and "contract has changed" in failed["tool_result"]
+        )
+        assert not replacement.calls_named("lookup")
         assert "Available tools (full schema)" not in session.history.path.read_text()
         info = await session.info()
         assert info["tool_refs"] == ["Read", "Write", ref], info

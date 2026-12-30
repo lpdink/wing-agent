@@ -110,7 +110,9 @@ func (s *Service) admitManualCompact(ctx context.Context, id, instruction string
 		case s.options.Summarize == nil || st.managed.binding.limits == nil:
 			return invalidf("compactor not configured")
 		}
-		st.refreshTools()
+		if err := st.refreshTools(); err != nil {
+			return err
+		}
 		st.cancelBackground()
 		if err := st.discardPending(); err != nil {
 			return busyf("could not confirm pending compaction discard; retry")
@@ -181,7 +183,7 @@ func (st *state) settleManualCompact(ctx context.Context, op *compactOperation, 
 		}
 	}
 	if err == nil {
-		err = st.record(plan)
+		err = st.recordReplacement(plan)
 	}
 	if err != nil {
 		if errors.Is(err, ErrUncertainHistory) {
@@ -220,13 +222,15 @@ func (t *Turn) PrepareContext(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if err := st.record(plan); err != nil {
+			if err := st.recordReplacement(plan); err != nil {
 				return err
 			}
 			st.appliedPending(t.RequestID)
 		}
 		if decision.Start != nil {
-			st.refreshTools()
+			if err := st.refreshTools(); err != nil {
+				return err
+			}
 			request := st.compactRequest("auto", t.RequestID, *decision.Start, "")
 			t.preparedCompact = &request
 		}
@@ -477,10 +481,45 @@ func (st *state) appliedPending(requestID string) {
 	st.refreshHistory(requestID)
 }
 
+func (st *state) recordReplacement(plan conversation.HistoryPlan) error {
+	if handled, err := st.commitBuiltinUpgrade(plan); handled || err != nil {
+		return err
+	}
+	return st.record(plan)
+}
+
+// Only replacement plans install into a fresh chain. When builtin schemas
+// change, commit their snapshot and the new root under one publication fence.
+func (st *state) commitBuiltinUpgrade(plan conversation.HistoryPlan) (bool, error) {
+	m := st.managed
+	if m.binding.pendingPublication != nil {
+		return false, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
+	}
+	next := m.binding
+	if !next.window.refreshBuiltins(m.service.options.Tools) {
+		return false, nil
+	}
+	chain, err := st.chain.Install(plan)
+	if err != nil {
+		return false, err
+	}
+	root := chain.ToolWindowRoot()
+	if root == next.window.Root && conversation.HasToolContext(chain.Window()) {
+		return false, nil
+	}
+	next.window.Root = root
+	next.resetDeclarations()
+	meta := m.metadata
+	if _, err := next.stageTools(m.log, &meta); err != nil {
+		return false, err
+	}
+	return true, st.commitBindingHistory(meta, next, plan)
+}
+
 func (st *state) syncDeclarations() {
-	st.refreshTools()
 	b := &st.managed.binding
-	b.declarations = conversation.SyncDeclarations(b.executable)
+	b.window.Root = st.chain.ToolWindowRoot()
+	b.resetDeclarations()
 }
 
 func (st *state) refreshHistory(requestID string) {

@@ -22,6 +22,7 @@
 //! wing compact "$SID" "keep the architecture decisions"
 //! wing update "$SID" --model ds-flash --title "nightly build" --yolo
 //! wing update "$SID" --thinking off
+//! wing update "$SID" --tools-add Read,browser.capture --tools-remove Grep
 //! ```
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -199,6 +200,28 @@ pub struct UpdateArgs {
     /// or bare name; an empty value = no tools).
     #[arg(long)]
     pub tools: Option<String>,
+
+    /// Add tool refs (repeatable, comma-separated). Additions win over removals.
+    #[arg(
+        long, value_name = "REFS", value_delimiter = ',', value_parser = tool_ref,
+        conflicts_with_all = ["tools", "agent"]
+    )]
+    pub tools_add: Option<Vec<String>>,
+
+    /// Remove tool refs, including offline tools (repeatable, comma-separated).
+    #[arg(
+        long, value_name = "REFS", value_delimiter = ',', value_parser = tool_ref,
+        conflicts_with_all = ["tools", "agent"]
+    )]
+    pub tools_remove: Option<Vec<String>>,
+}
+
+fn tool_ref(raw: &str) -> Result<String, &'static str> {
+    let reference = raw.trim();
+    if reference.is_empty() {
+        return Err("expected a non-empty tool reference");
+    }
+    Ok(reference.to_owned())
 }
 
 /// One field the update actually sent, as `(wire field, value)`.
@@ -341,17 +364,23 @@ fn build_update(args: &UpdateArgs) -> Result<(UpdateSessionRequest, Vec<AppliedF
     }
     // 全量替换语义：显式给出的空值 = 空工具集（不是"不动"——不动是不传该旗标）。
     let tools = args.tools.as_deref().map(super::args::parse_tool_list);
-    if let Some(tools) = &tools {
-        applied.push(AppliedField {
-            field: "tools",
-            value: tools.join(","),
-        });
+    for (field, refs) in [
+        ("tools", &tools),
+        ("tools_add", &args.tools_add),
+        ("tools_remove", &args.tools_remove),
+    ] {
+        if let Some(refs) = refs {
+            applied.push(AppliedField {
+                field,
+                value: refs.join(","),
+            });
+        }
     }
 
     if applied.is_empty() {
         anyhow::bail!(
             "no update fields given; pass at least one of \
-             --model/--agent/--title/--thinking/--effort/--yolo/--workspace/--tools"
+             --model/--agent/--title/--thinking/--effort/--yolo/--workspace/--tools/--tools-add/--tools-remove"
         );
     }
 
@@ -366,8 +395,8 @@ fn build_update(args: &UpdateArgs) -> Result<(UpdateSessionRequest, Vec<AppliedF
             yolo: args.yolo.map(OnOff::is_on),
             workspace: args.workspace.clone(),
             tools,
-            tools_add: None,
-            tools_remove: None,
+            tools_add: args.tools_add.clone(),
+            tools_remove: args.tools_remove.clone(),
         },
         applied,
     ))
@@ -398,6 +427,8 @@ mod tests {
             yolo: None,
             workspace: None,
             tools: None,
+            tools_add: None,
+            tools_remove: None,
         }
     }
 
@@ -434,6 +465,48 @@ mod tests {
         );
         assert_eq!(applied[0].value, "false");
         assert_eq!(applied[2].value, "true");
+    }
+
+    #[test]
+    fn build_update_preserves_refs_for_gateway_resolution() {
+        let mut given = args("s1");
+        given.tools_add = Some(vec!["Read".into(), "default.Read".into()]);
+        let (request, applied) = build_update(&given).unwrap();
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({"session_id": "s1", "tools_add": ["Read", "default.Read"]})
+        );
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].field, "tools_add");
+        assert_eq!(applied[0].value, "Read,default.Read");
+    }
+
+    #[test]
+    fn update_rejects_empty_delta_entries_and_conflicting_flags() {
+        use crate::cmd::Cli;
+        use clap::{Parser, error::ErrorKind};
+
+        for flag in ["--tools-add", "--tools-remove"] {
+            for raw in ["", " \t", ",Read", "Read,", "Read,,Grep", "Read,  ,Grep"] {
+                let err = Cli::try_parse_from(["wing", "update", "sid", flag, "Edit", flag, raw])
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ValueValidation, "{flag} {raw:?}");
+                assert!(
+                    err.to_string().contains("non-empty tool reference"),
+                    "{err}"
+                );
+            }
+            for (other, value) in [
+                ("--tools", ""),
+                ("--tools", "Edit"),
+                ("--agent", "executor"),
+            ] {
+                let err =
+                    Cli::try_parse_from(["wing", "update", "sid", flag, "Read", other, value])
+                        .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{err}");
+            }
+        }
     }
 
     #[test]
