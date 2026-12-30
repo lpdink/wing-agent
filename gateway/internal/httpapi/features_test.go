@@ -208,6 +208,10 @@ func TestToolRuntimeTransport(t *testing.T) {
 		`{"tools":[{"name":"echo","params":[{"type":"string"}]}]}`,
 		`{"tools":[{"name":"echo","params":null}]}`,
 		`{"tools":[{"name":"echo","description":null}]}`,
+		`{"tools":[{"name":"echo","input_schema":{"type":"array"}}]}`,
+		`{"tools":[{"name":"echo","input_schema":null}]}`,
+		`{"tools":[{"name":"echo","input_schema":{"type":"object"},"params":[{"name":"x","type":"string"}]}]}`,
+		`{"tools":[{"name":"echo","input_schema":"object"}]}`,
 	} {
 		if status, body := register(invalid); status != 422 || len(p.registered) != 0 {
 			t.Fatalf("invalid registration reached tool port: %d %s", status, body)
@@ -218,6 +222,13 @@ func TestToolRuntimeTransport(t *testing.T) {
 	}
 	if got := <-p.registered; got[0].Params[0].Name != "message" {
 		t.Fatalf("incorrect registration: %+v", got)
+	}
+	const schema = `{"type":"object","properties":{"limit":{"const":9007199254740993}},"required":["limit"]}`
+	if status, body := register(`{"tools":[{"name":"shape","input_schema":` + schema + `}]}`); status != 200 || string(body) != `{"ok":true,"registered":["remote.shape"]}` {
+		t.Fatalf("register schema %d: %s", status, body)
+	}
+	if got := <-p.registered; string(got[0].InputSchema) != schema || len(got[0].Params) != 0 {
+		t.Fatalf("changed input_schema: %s %+v", got[0].InputSchema, got[0].Params)
 	}
 	s.Broadcast(Event{"notice", map[string]string{"type": "notice"}})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

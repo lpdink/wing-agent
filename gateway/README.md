@@ -18,41 +18,43 @@ make install PREFIX="$HOME/.local"
 - `make gateway` 直接前台运行本树的 Go 程序。`make run` 在未设置 `WING_GATEWAY_CMD` 时把它设为本树网关路径。CLI 先探活，健康服务会被复用，包括安装前启动的旧版本。仅换二进制、环境变量或数据目录都不能隔离一个仍在监听的端点。
 - 本机验证优先使用下文的 Probe。手动演练请用临时 `HOME`、`WING_HOME`、独立会话根、回环端口和假 Provider，清除继承的 `WING_SESSION_ID`、`WING_WORKSPACE`、`WING_MODEL_NAME` 和凭据，关闭 Fleet。确认配置里的地址确实隔离后再启动客户端。可用独立网络命名空间避免误连。
 
-## WebSocket 单轮工具
+## 远程工具宿主
 
-`wing acp` 使用该接口承接 T3 Code 和受信 stdio 服务器的工具。启动参数、逐次授权和限制见 [T3 与 MCP 接入说明](../docs/acp-mcp.md)。
+`wing acp` 作为普通远程工具宿主接入该接口，承接 ACP 客户端提供的 MCP 工具；启动权限边界见 [T3 与 MCP 接入说明](../docs/acp-mcp.md)。任何受信客户端都可用同一套协议注册自己的工具。
 
-客户端可以为一条用户消息提供临时工具。用显式且唯一的 `client_id` 连接 `/ws`，例如 `/ws?client_id=editor-1`。开启鉴权后需要 `admin` 权限。拿到 `connected` 后，用同一条连接发用户帧并服务工具请求。要观察轮次结束、错误和中断，先通过 `/api/session/subscribe` 订阅该会话。
+宿主用显式且唯一的 `client_id` 连接 `/ws?client_id=...`，再用同一条连接持有者身份和 `X-Client-Id` 调用 `POST /api/tools/register`。开启鉴权时沿用 Gateway 现有角色：声明了客户端身份的连接才能注册并接收调用；`tool_runtime` 只用于工具宿主，不获得会话读取、订阅或用户消息发送权限。未声明的 WS 连接和一般 HTTP/WS 调用者不能借该接口启动程序或接管会话。
 
 ```json
 {
-  "session_id": "20260102-030405-a1b2c3d4",
-  "request_id": "prompt-1",
-  "content": "查询队列",
-  "scoped_tools": [{
+  "tools": [{
     "name": "queue_status",
     "description": "查询队列状态",
-    "input_schema": {"type": "object", "properties": {"limit": {"type": "integer"}}}
+    "input_schema": {
+      "type": "object",
+      "properties": {"limit": {"const": 9007199254740993}},
+      "required": ["limit"]
+    }
   }]
 }
 ```
 
-- 使用完整会话 ID 和显式 `request_id`。带此字段的帧不能代发或回复反馈。HTTP `/api/session/send` 即使提供 `X-Client-Id` 也会拒绝该字段。自动分配 ID 的连接和 `tool_runtime` 不能注入工具。
-- 非空清单要求模板已启用全部标准内置工具，单独选配的记忆工具不计入。创建、恢复或更新时显式覆盖会话 `tools` 的会话禁用临时工具，空表同样受保护。分叉子会话保存自己的显式清单。运行中收紧授权会阻止后续派发，已派发的批次按原快照结算。
-- `name` 是模型和宿主共用的名字，须匹配 `^[A-Za-z0-9_-]{1,64}$`。同轮内重名、覆盖内置工具或冲突于会话已绑定的模型名都会整批拒绝。`description` 可省略。`input_schema` 必填，根必须声明 `"type":"object"`，嵌套字段原样交给 Provider。网关仅要求调用参数是 JSON 对象，宿主负责参数验证和实际执行授权。单帧上限 16 MiB。
-- 每次都发送当次完整清单。省略 `scoped_tools` 或发送空数组表示普通消息。非空清单独立成轮，与前后消息都不会合批或合入正在进行的工具轮。未刷新完的旧调用使用各自的清单。临时声明不会注册到全局目录、写入会话设置或随历史恢复。该轮跳过本地前缀缓存账本记录。**实际调用名、参数和结果仍按普通会话事件与历史可见**，不要传入凭据或宿主启动环境。
+- 每个规格可提供完整 `input_schema`，或沿用 `params` 简写；两者互斥。`input_schema` 的根必须是 `"type":"object"`，原始 JSON 数值和嵌套结构原样交给 Provider。单帧上限 16 MiB。`name` 是引用和上游名字，须匹配 `^[A-Za-z0-9_-]{1,64}$` 且不含 `.`；`llm_name` 可选，省略时模型看到 `name`。`description` 可省略。同批重名、无效 schema、缺少字段或类型错误使整批注册失败，旧目录保持不变。选择或运行期目录把同一有效模型名绑定到多个工具时会报告名称冲突：显式创建/更新会拒绝，宿主运行期改名则保留未冲突工具、停用冲突项并通过 warning notice 报告，不会静默清空整组工具。
+- 每次注册完整替换该连接的全部工具。空数组撤销该连接的全部工具并删除其 namespace。注册成功后，工具以 `<client_id>.<name>` 引用出现在 `GET /api/tools`（或 `wing tools`）和会话工具的引用列表中；`GET /api/session/info` 的 `tool_refs` 返回会话当前稳定选择的引用（含暂时离线或未解析的引用），`tools` 返回当前可解析的模型声明名。注册被移除的工具若有在途调用，会按正常离线语义失败并排队发送取消帧。
+- 会话只负责选择工具。创建、恢复、`wing update <sid> --tools ...` 或 `POST /api/session/update` 的显式 `tools` 列表决定稳定引用；`POST /api/session/update` 也支持 owner 锁内原子的 `tools_add` / `tools_remove` 增量，不与其他更新互相覆盖。普通会话不会自动获得其他会话选中的工具。`wing acp` 创建、加载或恢复的来源会话通过增量同步自己的 MCP 引用：首次加入全部引用，后续只加 `new-old`、只移 `old-new` 中仍被选中的引用，不删除离线选择，不复活用户删除的引用；其他会话通过正常的工具更新入口增删。`--tools` 覆盖和受限模板不阻止显式选择的工具。
+- 宿主上线、下线或目录变更不会把完整工具清单注入用户消息。每个 Execution 消费者（轮次、compact、aside、dream、非 replay 附加快照和 fork）在生产声明前刷新可用解析，使下一轮模型请求反映当时实际可用的集合；只读 `snapshot` 不修改持久绑定。宿主断开、目录移除或上游丢失后，下一轮不再声明不可用工具；同一引用重新注册且仍在稳定选择中时，下一轮自动恢复。稳定选择引用、实际调用和结果留在历史；fork 保存父会话的稳定选择；连接对象、启动环境和凭据不落历史。一个会话移除工具或退出不影响其他仍在线的消费者和共享宿主。
+- 宿主和上游断开时撤销对应目录并结束在途调用；目录同步失败保留 dirty 并在后续操作或调用时重试且可见。模型下一轮只声明仍可用的工具；旧回复不会结算新调用。宿主进程或 WS 连接退出后，复用同一 `client_id` 必须重新注册，旧连接和旧调用不会由新连接接手。
 
-排队期间断线或工具权限被撤销时，网关在首次写历史前丢弃失效输入，发送 `user_messages_dropped` 和轮次错误。此前已提交的消息保留。模型生成调用后、派发前若授权已失效，网关为已展示的调用返回失败回执。私有轮的上游重试和终态错误保留传输阶段、错误类别、适用的 HTTP 状态和处置提示，省略可能回显声明的响应正文。
+### 调用与取消帧
 
-Rust 客户端从原始 JSON 文本解码工具声明和调用。处理 MCP 清单时，在首次将每页结果转为 `Value` 前调用 `wing_api_client::models::parse_tool_json`。常驻和临时调用都从原始帧反序列化为 `WsToolCallRequest`。清单中的数值无法无损往返时应报告错误并放弃该清单。调用参数无法无损解码时，宿主立即在原连接按 `call_id` 返回 `is_error: true` 的 `tool_call_result`，跳过执行并继续处理下一帧。先解成普通 `Value` 再检查无法恢复已舍入的数值。
-
-网关只向原连接发送调用。临时调用带有两个归属字段，普通注册工具的调用没有这两个字段。宿主须按当前连接、`session_id`、`request_id` 和 `name` 查找该轮授权。仅凭工具名匹配可能把普通注册调用交给私有处理器。每次调用的 `call_id` 独立于模型的 `tool_call_id`。
+网关只向原连接发送调用。普通远程调用只有通信标识，不再携带 `session_id` 或 `request_id`；模型调用与结果的归属由 Gateway 记录，宿主不需要线程亲和或跨会话状态同步。
 
 ```json
-{"type":"tool_call_request","session_id":"20260102-030405-a1b2c3d4","request_id":"prompt-1","call_id":"rpc-1","name":"queue_status","arguments":{"limit":5}}
+{"type":"tool_call_request","call_id":"rpc-1","name":"queue_status","arguments":{"limit":5}}
 ```
 
-宿主在原连接按既有格式回复，例如 `{"type":"tool_call_result","call_id":"rpc-1","result":"队列为空","is_error":false}`。中断或 `gateway.remote_tool_timeout` 到期时，网关会在原连接排队发送 `{"type":"tool_call_cancel","call_id":"rpc-1"}`。宿主按 `call_id` 停止任务，忽略未知或已结束的 ID。迟到、重复或其他连接的回包无效。断线时宿主应清理全部在途任务，重用同一客户端 ID 也不能恢复旧工具或接手旧调用。
+宿主在原连接按既有格式回复，例如 `{"type":"tool_call_result","call_id":"rpc-1","result":"队列为空","is_error":false}`，或带 `media` 的图片结果（见下节）。`call_id` 独立于模型的 `tool_call_id`。中断、`gateway.remote_tool_timeout` 到期、调用被移除或会话取消时，网关会在原连接排队发送 `{"type":"tool_call_cancel","call_id":"rpc-1"}`；宿主按 `call_id` 停止对应任务，忽略未知或已结束的 ID。迟到、重复或其他连接的回包无效。若旧调用超时后才到达，它不得结算后续新调用。取消帧排在已尝试的请求之后；连接断开时宿主应清理全部在途任务。
+
+Rust 客户端从原始 JSON 文本解码工具声明和调用。处理 MCP 清单时，在首次将每页结果转为 `Value` 前调用 `wing_api_client::models::parse_tool_json`。常驻调用从原始帧反序列化为 `WsToolCallRequest`。清单中的数值无法无损往返时报告错误并放弃该清单；调用参数无法无损解码或不是 JSON 对象时，宿主不执行处理器，并尽快按原 `call_id` 返回 `is_error: true` 的 `tool_call_result`，继续处理下一帧。先解成普通 `Value` 再检查无法恢复已舍入的数值。
 
 ## 用 wing 管理网关
 
@@ -99,7 +101,7 @@ Rust API 客户端默认的 `settings_get` 校验整份文档。若 `extra_body`
 
 ### 远程工具的图片结果
 
-宿主先连接 `/ws?client_id=...`，再用同一个 `X-Client-Id` 调用 `POST /api/tools/register`。会话通过 `namespace.name` 选择工具。`tool_runtime` 角色可在原连接上直接返回图片，无需上传权限。宿主负责判断工具能否执行以及哪些内容可发给模型；图片结果要求宿主和网关都支持 `media` 字段。
+前述宿主先连接 `/ws?client_id=...`，再用同一个 `X-Client-Id` 注册工具。会话通过 `namespace.name` 选择工具。`tool_runtime` 角色可在原连接上直接返回图片，无需上传权限。宿主负责判断工具能否执行以及哪些内容可发给模型；`wing acp`、Rust/Python `ToolHost` 和自定义宿主共用同一套结果与媒体协议，图片结果要求宿主和网关都支持 `media` 字段。
 
 收到 `tool_call_request` 后，把其中的 `call_id` 原样放入同一连接的 `tool_call_result`。使用 [Python SDK](../libs/wing-sdk/README.md#图片结果) 或 Rust 的 `wing_api_client::tool_host::ToolHost`。手动构帧时参见 [OpenAPI](internal/httpapi/openapi.json) 的 `RemoteToolCallResult` 及 [Go 样本](../crates/wing/tests/fixtures/wire_remote_media.jsonl)。
 

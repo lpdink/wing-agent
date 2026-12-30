@@ -293,7 +293,7 @@ Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-p
 
 ## Editor integration (ACP)
 
-`wing acp` serves stable Agent Client Protocol v1 and draft v2 over stdio. In T3 Code, use the local command `wing` with `acp` as the first argument. See [T3 setup, supported options and limitations](docs/acp.md), including clients that supply MCP servers.
+`wing acp` serves stable Agent Client Protocol v1 and draft v2 over stdio. In T3 Code, use the local command `wing` with `acp` as the first argument. Starting `wing acp` trusts the MCP servers supplied by that client; client-supplied stdio programs run with the current OS user's permissions, and MCP calls need no Wing secondary confirmation. See [T3 setup, supported options and limitations](docs/acp.md) and [MCP setup](docs/acp-mcp.md).
 
 ## Developing
 

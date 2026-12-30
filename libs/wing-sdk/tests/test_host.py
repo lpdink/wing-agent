@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -114,6 +115,105 @@ def _tool_call(call_id: str = "call-1", name: str = "Echo", **arguments) -> str:
             "arguments": arguments or {"text": "hi"},
         }
     )
+
+
+async def test_decorator_and_spec_accept_full_input_schema():
+    host = ToolHost("h1")
+    schema = {"type": "object", "properties": {"n": {"const": 9007199254740993}}}
+
+    @host.tool(name="Search", input_schema=schema)
+    async def search(**kwargs: Any) -> str:
+        return "ok"
+
+    (spec,) = host.specs
+    assert spec.params == [] and spec.input_schema == schema
+    assert spec.to_dict()["input_schema"] == schema
+    from wing_sdk.schema import ToolParam
+
+    with pytest.raises(ValueError):
+        host.tool(name="Conflict", params=[ToolParam(name="x")], input_schema=schema)(
+            search
+        )
+
+
+async def test_host_cancels_only_the_target_call_and_disconnect_aborts_all():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class PumpWS(_FakeWS):
+        def __init__(self, calls: list[str], release: asyncio.Event):
+            super().__init__("", calls)
+            self.release = release
+
+        async def _iter(self):
+            for frame in self._frames:
+                yield frame
+                if "hold" in frame:
+                    await started.wait()
+                    await asyncio.sleep(0)
+                elif "forever" in frame:
+                    self.release.set()
+
+    host = ToolHost("h1")
+
+    @host.tool(name="work")
+    async def work(mode: str) -> str:
+        if mode == "hold":
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        if mode == "forever":
+            await asyncio.sleep(60)
+        return "late"
+
+    ws = PumpWS(
+        [
+            _tool_call("hold", "work", mode="hold"),
+            _frame({"type": "tool_call_cancel", "call_id": "hold"}),
+        ],
+        asyncio.Event(),
+    )
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(host._serve(ws), 3)
+    assert cancelled.is_set() and ws.sent == []
+
+    ws = PumpWS([_tool_call("forever", "work", mode="forever")], asyncio.Event())
+    with pytest.raises(ConnectionClosed):
+        await asyncio.wait_for(host._serve(ws), 3)
+    assert ws.sent == []
+
+
+async def test_host_rejects_non_object_arguments_without_running_handler():
+    host = ToolHost("h1")
+    called = False
+
+    @host.tool(name="work")
+    async def work(**kwargs: Any) -> str:
+        nonlocal called
+        called = True
+        return "ok"
+
+    ws = _FakeWS(
+        "",
+        [
+            _frame(
+                {
+                    "type": "tool_call_request",
+                    "call_id": "bad",
+                    "name": "work",
+                    "arguments": [],
+                }
+            )
+        ],
+    )
+    with pytest.raises(ConnectionClosed):
+        await host._serve(ws)
+    (reply,) = ws.sent
+    assert reply["is_error"] and "object" in reply["result"]
+    assert not called
 
 
 # ── 工具注册（装饰器 / 显式）──────────────────────────────────

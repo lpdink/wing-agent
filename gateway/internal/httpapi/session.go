@@ -42,7 +42,6 @@ type Message struct {
 	ToolCallID      *string
 	OriginSessionID *string
 	Client          *Client
-	ScopedTools     []ScopedToolSpec
 }
 
 type sendBody struct {
@@ -159,10 +158,6 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	fields, err := payload.fields()
 	if err != nil {
 		WriteError(w, err)
-		return
-	}
-	if fields["scoped_tools"] != nil {
-		WriteError(w, &Error{Status: http.StatusBadRequest, Detail: "scoped_tools requires a WebSocket prompt"})
 		return
 	}
 	body, err := decodeSendBody(fields)

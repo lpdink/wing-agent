@@ -27,12 +27,8 @@ async def test_openapi_optional_fields_and_validation_errors(probe: Probe) -> No
 
     sid = (await http.create_session())["session_id"]
     send = "/api/session/send"
-    assert request_model(send)["not"] == {"required": ["scoped_tools"]}
-    with pytest.raises(DriverHttpError) as forbidden:
-        await http.request(
-            "POST", send, body={"session_id": sid, "content": "hi", "scoped_tools": []}
-        )
-    assert forbidden.value.status == 400
+    assert "not" not in request_model(send)
+    assert "scoped_tools" not in request_model(send)["properties"]
     update = "/api/session/update"
     fields = request_model(update)
     assert fields["required"] == ["session_id"]

@@ -602,6 +602,7 @@ fn route(
                     "provider_name": "stub",
                     "api_url": "http://stub",
                     "tools": ["Bash"],
+                    "tool_refs": ["Bash"],
                     // Tags echo back like the real gateway (create stores them).
                     "tags": state.tags,
                     "total_tokens": 0,

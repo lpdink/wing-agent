@@ -88,7 +88,7 @@ func readChannel[T any](t *testing.T, ch <-chan T) T {
 func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 	registry := NewRegistry()
 	remote := NewRemote(registry, nil)
-	requests := make(chan RemoteRequest, 2)
+	requests := make(chan RemoteRequest, 4)
 	sender := senderFunc(func(_ context.Context, request RemoteRequest) error { requests <- request; return nil })
 	old, err := remote.Attach("org.host", sender)
 	if err != nil {
@@ -102,8 +102,9 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 	if refs, err := remote.RegisterBatch(old, []Spec{spec}); err != nil || len(refs) != 1 || refs[0] != "org.host.Echo" {
 		t.Fatalf("Register = %v, %v", refs, err)
 	}
-	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Extra"}, spec}); err == nil || len(registry.List()) != 1 {
-		t.Fatalf("non-atomic collision: %v, %+v", err, registry.List())
+	// An invalid replacement leaves the previous catalog intact.
+	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Extra"}, {Name: "bad.ref"}}); err == nil || len(registry.List()) != 1 {
+		t.Fatalf("invalid replacement mutated catalog: %v, %+v", err, registry.List())
 	}
 	binding, ok := registry.Resolve("org.host.Echo")
 	if !ok {
@@ -124,6 +125,33 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 	if remote.Resolve(other, first.CallID, RemoteReply{Result: "stolen"}) {
 		t.Fatal("accepted cross-host result")
 	}
+	// Replacing the catalog removes Echo and aborts its pending call.
+	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Extra"}}); err != nil {
+		t.Fatal(err)
+	}
+	if result := readChannel(t, results); result.Success || !strings.Contains(result.Content, "aborted: tool 'Echo' unavailable") {
+		t.Fatalf("replacement result %+v", result)
+	}
+	if entries := registry.List(); len(entries) != 1 || entries[0].Ref != "org.host.Extra" {
+		t.Fatalf("replacement catalog %+v", entries)
+	}
+	if result := execute(t, snapshot, Invocation{}, "Echo", ""); result.Success || !strings.Contains(result.Content, "unavailable") {
+		t.Fatalf("stale snapshot executed removed tool: %+v", result)
+	}
+	// Drop settles a second in-flight call and withdraws the namespace.
+	extra, ok := registry.Resolve("org.host.Extra")
+	if !ok {
+		t.Fatal("replacement binding missing")
+	}
+	extraSnapshot, _ := Bind([]Binding{extra})
+	go func() {
+		result, _ := extraSnapshot.Execute(t.Context(), Invocation{}, Call{Name: "Extra"})
+		results <- result
+	}()
+	second := readChannel(t, requests)
+	if second.CallID == first.CallID || remote.Resolve(other, second.CallID, RemoteReply{Result: "stolen"}) {
+		t.Fatal("incorrect connection ownership")
+	}
 	remote.Drop(old, "connection closed")
 	if result := readChannel(t, results); result.Success || !strings.Contains(result.Content, "aborted: connection closed") {
 		t.Fatalf("drop result %+v", result)
@@ -139,9 +167,20 @@ func TestRemoteAtomicBatchAndReconnect(t *testing.T) {
 	if _, err := remote.RegisterBatch(old, []Spec{{Name: "Stale"}}); err == nil || len(registry.List()) != 0 {
 		t.Fatalf("stale registration mutated replacement: %v, %+v", err, registry.List())
 	}
-	go invoke()
-	second := readChannel(t, requests)
-	if second.CallID == first.CallID || remote.Resolve(old, second.CallID, RemoteReply{Result: "stolen"}) || !remote.Resolve(fresh, second.CallID, RemoteReply{Result: "ok"}) || remote.Resolve(fresh, second.CallID, RemoteReply{Result: "twice"}) {
+	if _, err := remote.RegisterBatch(fresh, []Spec{{Name: "Echo"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, ok = registry.Resolve("org.host.Echo")
+	if !ok {
+		t.Fatal("fresh binding missing")
+	}
+	freshSnapshot, _ := Bind([]Binding{binding})
+	go func() {
+		result, _ := freshSnapshot.Execute(t.Context(), Invocation{}, call)
+		results <- result
+	}()
+	third := readChannel(t, requests)
+	if third.CallID == first.CallID || remote.Resolve(old, third.CallID, RemoteReply{Result: "stolen"}) || !remote.Resolve(fresh, third.CallID, RemoteReply{Result: "ok"}) || remote.Resolve(fresh, third.CallID, RemoteReply{Result: "twice"}) {
 		t.Fatal("incorrect connection generation or settlement")
 	}
 	if result := readChannel(t, results); !result.Success || result.Content != "ok" {

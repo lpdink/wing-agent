@@ -506,12 +506,6 @@ func (s *Server) readLoop(conn *websocket.Conn, c *Client) {
 			s.rejectMalformedFrame(c, err)
 			continue
 		}
-		if raw := fields["scoped_tools"]; raw != nil {
-			if err := message.decodeScopedTools(raw, body.RequestID != nil); err != nil {
-				c.sendFrameError(err, message.SessionID, message.RequestID)
-				continue
-			}
-		}
 		if field := unicodeField(data, ""); field != "" {
 			c.sendFrameError(messageUnicodeError(field), message.SessionID, message.RequestID)
 			continue

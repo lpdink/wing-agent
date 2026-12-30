@@ -102,6 +102,7 @@ pub struct ToolSpec {
     description: String,
     llm_name: Option<String>,
     params: Vec<ToolParam>,
+    input_schema: Option<Value>,
 }
 
 impl ToolSpec {
@@ -112,12 +113,19 @@ impl ToolSpec {
             description: description.into(),
             llm_name: None,
             params: Vec::new(),
+            input_schema: None,
         }
     }
 
     /// 设置 LLM 可见名（可选）。
     pub fn llm_name(mut self, name: impl Into<String>) -> Self {
         self.llm_name = Some(name.into());
+        self
+    }
+
+    /// Supply a full JSON Schema root object (must declare `type: object`).
+    pub fn input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = Some(schema);
         self
     }
 
@@ -183,6 +191,7 @@ impl ToolSpec {
             description: self.description.clone(),
             llm_name: self.llm_name.clone(),
             params: self.params.clone(),
+            input_schema: self.input_schema.clone(),
         }
     }
 }
@@ -368,14 +377,14 @@ impl ToolHost {
         let sink = self.ws_sink.clone();
         let handlers = Arc::new(self.handlers);
         let mut tasks = tokio::task::JoinSet::<String>::new();
-        let mut pending = HashMap::<String, (tokio::task::AbortHandle, bool)>::new();
+        let mut pending = HashMap::<String, tokio::task::AbortHandle>::new();
 
         let outcome = loop {
             let msg_result = tokio::select! {
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     match done {
                         Ok(id) => { pending.remove(&id); }
-                        Err(err) => pending.retain(|_, (task, _)| task.id() != err.id()),
+                        Err(err) => pending.retain(|_, task| task.id() != err.id()),
                     }
                     continue;
                 }
@@ -401,7 +410,7 @@ impl ToolHost {
                     };
                     let call_id = header.call_id;
                     if header.frame_type == "tool_call_cancel" {
-                        if let Some((task, _)) = pending.get(&call_id) {
+                        if let Some(task) = pending.remove(&call_id) {
                             task.abort();
                         }
                         continue;
@@ -425,7 +434,6 @@ impl ToolHost {
                         }
                         continue;
                     };
-                    let scoped = request.session_id.is_some() || request.request_id.is_some();
                     let tool_name = request.name;
                     let arguments = request.arguments;
                     let sink = sink.clone();
@@ -455,7 +463,7 @@ impl ToolHost {
                         }
                         call_id
                     });
-                    pending.insert(request.call_id, (task, scoped));
+                    pending.insert(request.call_id, task);
                 }
                 Ok(Message::Close(frame)) => {
                     tracing::info!("gateway sent close frame: {frame:?}");
@@ -469,11 +477,10 @@ impl ToolHost {
             }
         };
 
-        // Only registered handlers may drain after losing the prompt owner.
-        for (task, scoped) in pending.into_values() {
-            if scoped {
-                task.abort();
-            }
+        // A detached connection aborts every in-flight handler; the gateway
+        // already rejected their late replies.
+        for task in pending.into_values() {
+            task.abort();
         }
         while tasks.join_next().await.is_some() {}
         tracing::info!(client_id = %self.client_id, "tool host disconnected");
@@ -535,10 +542,7 @@ mod tests {
         ] {
             ws.send(Message::Text(frame.into())).await.unwrap();
         }
-        let calls = include_str!("../../wing/tests/fixtures/wire_scoped_numbers.jsonl")
-            .lines()
-            .skip(1)
-            .step_by(2);
+        let calls = include_str!("../../wing/tests/fixtures/wire_remote_numbers.jsonl").lines();
         for (index, frame) in calls.enumerate() {
             ws.send(Message::Text(frame.into())).await.unwrap();
             let reply = receive(&mut ws).await;
@@ -610,7 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_cancels_only_the_target_and_releases_scoped_calls_on_close() {
+    async fn host_cancels_only_the_target_and_aborts_remaining_calls_on_close() {
         use tokio::sync::{mpsc, oneshot};
         let (tx, mut started) = mpsc::unbounded_channel();
         let (host, mut ws) = loopback(ToolHost::builder("owner", "").tool(
@@ -630,8 +634,7 @@ mod tests {
             let mut calls = Vec::new();
             for id in ["cancel", "keep", "disconnect"] {
                 let frame = serde_json::json!({
-                    "type": "tool_call_request", "name": "hold", "session_id": "s",
-                    "request_id": "r", "call_id": id, "arguments": {},
+                    "type": "tool_call_request", "name": "hold", "call_id": id, "arguments": {},
                 });
                 ws.send(Message::Text(frame.to_string().into()))
                     .await
@@ -672,6 +675,7 @@ mod tests {
         assert!(remote.params[0].default.is_none());
         assert_eq!(remote.params[1].name, "timeout");
         assert_eq!(remote.params[1].default, Some(serde_json::json!(30)));
+        assert!(remote.input_schema.is_none());
 
         // JSON round-trip
         let json = serde_json::to_string(&remote).unwrap();
@@ -688,6 +692,24 @@ mod tests {
         assert_eq!(remote.llm_name, Some("Bash".to_owned()));
         let json = serde_json::to_string(&remote).unwrap();
         assert!(json.contains("\"llm_name\":\"Bash\""));
+    }
+
+    #[test]
+    fn tool_spec_with_full_input_schema_preserves_nested_values() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"limit": {"const": 9007199254740993_u64}},
+            "required": ["limit"]
+        });
+        let remote = ToolSpec::new("queue", "Queue")
+            .input_schema(schema.clone())
+            .to_remote_spec();
+        assert!(remote.params.is_empty());
+        assert_eq!(remote.input_schema.as_ref(), Some(&schema));
+        let json = serde_json::to_string(&remote).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded["input_schema"], schema);
+        assert!(json.contains("9007199254740993"));
     }
 
     #[test]

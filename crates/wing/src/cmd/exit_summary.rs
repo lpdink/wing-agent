@@ -446,7 +446,7 @@ mod tests {
     #[tokio::test]
     async fn read_ledger_reports_the_usage_the_gateway_sent() {
         let base = spawn_stub(
-            r#"{"model":"m","api_url":"http://x","tools":[],"total_tokens":0,
+            r#"{"model":"m","api_url":"http://x","tools":[],"tool_refs":[],"total_tokens":0,
                 "context_window_tokens":0,"thinking":false,"yolo":false,
                 "context_stats":{"message_count":0,"total_tokens":0},
                 "usage":{"prompt_tokens":7,"turns":2,"llm_time_ms":5}}"#,
@@ -467,7 +467,7 @@ mod tests {
     async fn read_ledger_names_the_reason_it_cannot_report() {
         // 接口 200 但没有 usage 字段（无账本可报）。
         let base = spawn_stub(
-            r#"{"model":"m","api_url":"http://x","tools":[],"total_tokens":0,
+            r#"{"model":"m","api_url":"http://x","tools":[],"tool_refs":[],"total_tokens":0,
                 "context_window_tokens":0,"thinking":false,"yolo":false,
                 "context_stats":{"message_count":0,"total_tokens":0}}"#,
         )

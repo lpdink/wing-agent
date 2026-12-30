@@ -70,6 +70,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 		if st.managed.binding.pendingPublication != nil {
 			return AsideRequest{}, ErrUncertainHistory
 		}
+		st.refreshTools()
 		if st.asides == nil {
 			st.asides = make(map[string]asideFlight)
 		}

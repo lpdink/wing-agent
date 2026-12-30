@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -23,11 +24,12 @@ type Param struct {
 }
 
 type Spec struct {
-	Name        string  `json:"name"`
-	LLMName     *string `json:"llm_name,omitempty"`
-	Description string  `json:"description"`
-	Params      []Param `json:"params"`
-	StrictArgs  bool    `json:"-"`
+	Name        string          `json:"name"`
+	LLMName     *string         `json:"llm_name,omitempty"`
+	Description string          `json:"description"`
+	Params      []Param         `json:"params"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	StrictArgs  bool            `json:"-"`
 }
 
 // Declaration contains only the schema needed by model and context adapters.
@@ -45,7 +47,30 @@ func (s Spec) EffectiveName() string {
 	return s.Name
 }
 
+// ValidateInputSchema requires a JSON object root declaring type object without
+// decoding its nested values, so numeric tokens and extensions survive intact.
+func ValidateInputSchema(raw json.RawMessage) error {
+	var schema map[string]json.RawMessage
+	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &schema) != nil || schema == nil {
+		return errors.New("input_schema must declare type object")
+	}
+	var kind string
+	if json.Unmarshal(schema["type"], &kind) != nil || kind != "object" {
+		return errors.New("input_schema must declare type object")
+	}
+	return nil
+}
+
 func (s Spec) declaration() (Declaration, error) {
+	if len(s.InputSchema) != 0 {
+		if len(s.Params) != 0 {
+			return Declaration{}, errors.New("specify either params or input_schema")
+		}
+		if err := ValidateInputSchema(s.InputSchema); err != nil {
+			return Declaration{}, err
+		}
+		return Declaration{Name: s.EffectiveName(), Description: s.Description, Parameters: bytes.Clone(s.InputSchema)}, nil
+	}
 	types := []string{"string", "integer", "number", "boolean", "array", "object"}
 	type property struct {
 		Type        string          `json:"type"`
@@ -162,7 +187,6 @@ func newBinding(namespace string, spec Spec, handler Handler) (Binding, error) {
 
 // Snapshot preserves binding order and remains usable after catalog changes.
 type Snapshot struct {
-	scoped  bool
 	ordered []Binding
 	byName  map[string]Binding
 }
@@ -285,4 +309,16 @@ func (r *Registry) registerLocked(namespace string, bindings []Binding) error {
 		current[b.entry.Name] = b
 	}
 	return nil
+}
+
+func (r *Registry) replaceLocked(namespace string, bindings []Binding) {
+	if len(bindings) == 0 {
+		delete(r.namespaces, namespace)
+		return
+	}
+	current := make(map[string]Binding, len(bindings))
+	for _, b := range bindings {
+		current[b.entry.Name] = b
+	}
+	r.namespaces[namespace] = current
 }

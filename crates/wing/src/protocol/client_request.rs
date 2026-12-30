@@ -4,7 +4,6 @@
 
 use serde::Deserialize;
 use serde::Serialize;
-use wing_api_client::models::ScopedToolSpec;
 
 use crate::protocol::MediaRef;
 
@@ -33,9 +32,6 @@ pub struct ClientRequest {
     /// 的最后一个参数填。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_session_id: Option<String>,
-    /// Private tools for this prompt on a socket with an explicit client ID.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scoped_tools: Vec<ScopedToolSpec>,
 }
 
 #[cfg(test)]
@@ -62,7 +58,6 @@ mod tests {
             tool_call_id: None,
             media: None,
             origin_session_id: None,
-            scoped_tools: Vec::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("\"silent\""));
@@ -77,7 +72,6 @@ mod tests {
             tool_call_id: Some("tc_1".into()),
             media: None,
             origin_session_id: None,
-            scoped_tools: Vec::new(),
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"tool_call_id\":\"tc_1\""));
@@ -95,7 +89,6 @@ mod tests {
             tool_call_id: None,
             media: None,
             origin_session_id: None,
-            scoped_tools: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
@@ -119,7 +112,6 @@ mod tests {
             tool_call_id: None,
             media: None,
             origin_session_id: None,
-            scoped_tools: Vec::new(),
         };
         assert!(
             !serde_json::to_string(&req)
@@ -147,7 +139,6 @@ mod tests {
             tool_call_id: None,
             media: Some(vec![media_ref()]),
             origin_session_id: None,
-            scoped_tools: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&req).unwrap(),

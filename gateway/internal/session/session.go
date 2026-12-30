@@ -259,11 +259,6 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 				return err
 			}
 		}
-		if in.scope != nil {
-			if err := in.scope.admit(st.managed, in); err != nil {
-				return err
-			}
-		}
 		directed := in.ToolCallID != "" || in.Directed
 		waiting := st.questions[in.ToolCallID]
 		if directed && waiting == nil {

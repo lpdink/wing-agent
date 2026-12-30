@@ -441,13 +441,19 @@ func (a *apiTest) exerciseSessions() {
 		"session_id": id, "title": "contract test", "thinking": false, "yolo": false,
 		"workspace": t.TempDir(), "agent": "default", "model_id": "demo", "tools": []string{}, "reasoning_effort": "low",
 	}, "UpdateSessionResponse")
+	post("update", "UpdateSessionRequest", object{
+		"session_id": id, "tools_add": []string{"Read"}, "tools_remove": []string{"Bash"},
+	}, "UpdateSessionResponse")
 	post("tag", "TagSessionRequest", object{"session_id": id, "add": []string{"new"}, "remove": []string{"old"}}, "TagSessionResponse")
 	watch := object{"generation": 1, "token": hello["session_list_token"]}
 	post("list/subscribe", "SessionListSubscriptionRequest", watch, "SessionListSnapshot")
 	post("list/unsubscribe", "SessionListSubscriptionRequest", watch, "OkResponse")
 	post("subscribe", "SubscribeRequest", object{"session_id": id, "replay": false, "kinds": []string{"done", "error"}}, "OkResponse")
 	a.call("POST", "/api/tools/register", "RegisterToolsRequest", object{
-		"tools": []object{{"name": "Echo", "params": []object{{"name": "text", "type": "string"}}}},
+		"tools": []object{
+			{"name": "Echo", "params": []object{{"name": "text", "type": "string"}}},
+			{"name": "Shape", "input_schema": object{"type": "object", "properties": object{"limit": object{"const": 90.33333333333333}}}},
+		},
 	}, "RegisterToolsResponse")
 	var imageData bytes.Buffer
 	if err := png.Encode(&imageData, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
@@ -459,9 +465,6 @@ func (a *apiTest) exerciseSessions() {
 		t.Fatal("media did not round trip")
 	}
 	a.call("POST", "/api/session/files?session_id="+id+"&name=hello.txt", rawMedia, []byte("hello"), "FileUploadResponse")
-	a.exchange("POST", "/api/session/send", "SendMessageRequest", object{
-		"session_id": id, "content": "socket only", "request_id": "seed", "scoped_tools": []object{},
-	}, "ErrorResponse", http.StatusBadRequest)
 	post("send", "SendMessageRequest", object{
 		"session_id": id, "request_id": "seed", "content": "remember", "media": []object{media},
 		"origin_session_id": "parent", "tool_call_id": nil,

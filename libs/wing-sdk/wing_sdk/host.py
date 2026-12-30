@@ -68,6 +68,7 @@ class ToolHost:
         description: str | None = None,
         params: list[ToolParam] | None = None,
         llm_name: str | None = None,
+        input_schema: dict[str, Any] | None = None,
     ) -> Callable:
         """装饰器——将 async 函数注册为远程工具。
 
@@ -78,13 +79,19 @@ class ToolHost:
         def decorator(fn: Callable) -> Callable:
             tool_name = name or getattr(fn, "__name__", "")
             tool_desc = description or _extract_description(fn)
-            tool_params = params or _infer_params(fn)
+            if input_schema is not None:
+                if params:
+                    raise ValueError("provide either params or input_schema")
+                tool_params: list[ToolParam] = []
+            else:
+                tool_params = params or _infer_params(fn)
 
             spec = RemoteToolSpec(
                 name=tool_name,
                 description=tool_desc,
                 llm_name=llm_name,
                 params=tool_params,
+                input_schema=input_schema,
             )
             self._tools[tool_name] = _ToolEntry(spec=spec, handler=fn)
             return fn
@@ -148,8 +155,8 @@ class ToolHost:
                 )
 
     async def _serve(self, ws: Any) -> None:
-        """读循环：收 tool_call_request → dispatch → 回 tool_call_result。"""
-        tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
+        """读循环：收 tool_call_request / tool_call_cancel 并回 tool_call_result。"""
+        tasks: dict[str, asyncio.Task[None]] = {}
         try:
             async for raw in ws:
                 try:
@@ -167,33 +174,56 @@ class ToolHost:
                         message if isinstance(message, str) else None,
                     )
                     continue
+                if payload.get("type") == "tool_call_cancel":
+                    call_id = payload.get("call_id")
+                    if isinstance(call_id, str):
+                        task = tasks.get(call_id)
+                        if task is not None:
+                            task.cancel()
+                    continue
                 if payload.get("type") != "tool_call_request":
                     continue
 
                 call_id = payload.get("call_id", "")
                 tool_name = payload.get("name", "")
                 arguments = payload.get("arguments", {})
+                if (
+                    not isinstance(call_id, str)
+                    or not isinstance(tool_name, str)
+                    or call_id in tasks
+                ):
+                    continue
 
                 task = asyncio.create_task(
                     self._dispatch(ws, call_id, tool_name, arguments)
                 )
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
+                tasks[call_id] = task
+
+                def discard(done: asyncio.Task[None], key: str = call_id) -> None:
+                    if tasks.get(key) is done:
+                        tasks.pop(key, None)
+
+                task.add_done_callback(discard)
         except websockets.exceptions.ConnectionClosed as e:
             raise ConnectionClosed(f"WebSocket closed: {e}") from e
         finally:
             if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+                done, pending = await asyncio.wait(tasks.values(), timeout=0.05)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*done, *pending, return_exceptions=True)
 
         # async for 正常结束 = 对端关闭（ConnectionClosedOK 不抛异常）
         raise ConnectionClosed("WebSocket connection closed by gateway")
 
     async def _dispatch(
-        self, ws: Any, call_id: str, tool_name: str, arguments: dict
+        self, ws: Any, call_id: str, tool_name: str, arguments: Any
     ) -> None:
         entry = self._tools.get(tool_name)
         if entry is None:
             output = ToolOutput(f"unknown tool: {tool_name}", is_error=True)
+        elif not isinstance(arguments, dict):
+            output = ToolOutput("tool arguments must be a JSON object", is_error=True)
         else:
             try:
                 result = await entry.handler(**arguments)
@@ -202,6 +232,8 @@ class ToolHost:
                     if isinstance(result, ToolOutput)
                     else ToolOutput(str(result))
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 output = ToolOutput(str(e), is_error=True)
         await ws.send(_result_text(call_id, output))

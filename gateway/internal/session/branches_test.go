@@ -139,7 +139,7 @@ func TestForkPersistsToolRefsOrderedByEffectiveModelName(t *testing.T) {
 	}
 	id := branch.Session.ID
 	meta, err := store.LoadMetadata(id)
-	want := []string{"z-host.Zulu", "Read"}
+	want := []string{"Read", "z-host.Zulu"}
 	if err != nil || meta == nil {
 		t.Fatalf("fork metadata: %+v, %v", meta, err)
 	}

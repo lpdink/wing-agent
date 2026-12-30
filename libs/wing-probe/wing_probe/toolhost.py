@@ -71,14 +71,18 @@ class RemoteTool:
     description: str = ""
     params: tuple[Mapping[str, Any], ...] = ()
     llm_name: str | None = None
+    input_schema: Mapping[str, Any] | None = None
 
     def to_wire(self) -> dict[str, Any]:
         """注册请求里的单个工具规格（字段名与 ``RemoteToolSpec`` 一致）。"""
         spec: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
-            "params": [dict(param) for param in self.params],
         }
+        if self.input_schema is not None:
+            spec["input_schema"] = dict(self.input_schema)
+        else:
+            spec["params"] = [dict(param) for param in self.params]
         if self.llm_name is not None:
             spec["llm_name"] = self.llm_name
         return spec
@@ -138,7 +142,8 @@ class ToolHost:
         self._registered: list[str] = []
         self._ws: ClientConnection | None = None
         self._serve_task: asyncio.Task[None] | None = None
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._cancelled: list[str] = []
         self._closing = False
         """``close()`` 的幂等闸门（一旦进入收尾就不再重复）。"""
         self._closed = False
@@ -155,6 +160,7 @@ class ToolHost:
         description: str = "",
         params: Sequence[Mapping[str, Any]] = (),
         llm_name: str | None = None,
+        input_schema: Mapping[str, Any] | None = None,
     ) -> RemoteTool:
         """登记一个工具（重复名 / ``start()`` 之后调用抛 ``ToolHostError``）。"""
         if not name:
@@ -163,12 +169,15 @@ class ToolHost:
             raise ToolHostError("add_tool() must be called before start()")
         if name in self._tools:
             raise ToolHostError(f"tool {name!r} is already registered on this host")
+        if input_schema is not None and params:
+            raise ToolHostError("provide either params or input_schema")
         tool = RemoteTool(
             name=name,
             handler=handler,
             description=description,
             params=tuple(dict(param) for param in params),
             llm_name=llm_name,
+            input_schema=dict(input_schema) if input_schema is not None else None,
         )
         self._tools[name] = tool
         return tool
@@ -193,6 +202,11 @@ class ToolHost:
     def calls(self) -> list[RemoteCall]:
         """收到过的全部调用（按到达顺序）。"""
         return list(self._calls)
+
+    @property
+    def cancelled_calls(self) -> list[str]:
+        """收到的 ``tool_call_cancel`` 目标 id（按到达顺序）。"""
+        return list(self._cancelled)
 
     @property
     def sent_results(self) -> list[dict[str, Any]]:
@@ -256,10 +270,10 @@ class ToolHost:
             return
         self._closing = True
         self._closed = True
-        for task in list(self._tasks):
+        for task in list(self._tasks.values()):
             task.cancel()
         if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         self._tasks.clear()
         serve_task, self._serve_task = self._serve_task, None
         if serve_task is not None:
@@ -354,7 +368,16 @@ class ToolHost:
                     payload = json.loads(text)
                 except ValueError:
                     continue
-                if not isinstance(payload, dict) or payload.get("type") != REQUEST_TYPE:
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("type") == "tool_call_cancel":
+                    call_id = str(payload.get("call_id", ""))
+                    self._cancelled.append(call_id)
+                    task = self._tasks.get(call_id)
+                    if task is not None:
+                        task.cancel()
+                    continue
+                if payload.get("type") != REQUEST_TYPE:
                     continue
                 call = RemoteCall(
                     call_id=str(payload.get("call_id", "")),
@@ -362,12 +385,19 @@ class ToolHost:
                     arguments=dict(payload.get("arguments") or {}),
                     at=self.now(),
                 )
+                if call.call_id in self._tasks:
+                    continue
                 self._calls.append(call)
                 async with self._condition:
                     self._condition.notify_all()
                 task = asyncio.create_task(self._dispatch(call))
-                self._tasks.add(task)
-                task.add_done_callback(self._tasks.discard)
+                self._tasks[call.call_id] = task
+
+                def discard(done: asyncio.Task[None], key: str = call.call_id) -> None:
+                    if self._tasks.get(key) is done:
+                        self._tasks.pop(key, None)
+
+                task.add_done_callback(discard)
         except ConnectionClosed:
             pass
         except asyncio.CancelledError:

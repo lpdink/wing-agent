@@ -817,10 +817,6 @@ pub enum WingEvent {
         call_id: String,
         name: String,
         arguments: serde_json::Value,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
     },
     #[serde(rename = "tool_call_cancel")]
     ToolCallCancel { call_id: String },
@@ -934,25 +930,18 @@ impl WingEvent {
                 call_id: call.call_id,
                 name: call.name,
                 arguments: call.arguments,
-                session_id: call.session_id,
-                request_id: call.request_id,
             });
         }
-        // Recover only the route of a rejected request. A null argument cannot reach approval.
         #[derive(Deserialize)]
         struct Route {
             call_id: String,
             name: String,
-            session_id: Option<String>,
-            request_id: Option<String>,
         }
-        let route: Route = serde_json::from_str(text).map_err(|_| "invalid tool call route")?;
+        let route: Route = serde_json::from_str(text).map_err(|_| "invalid tool call")?;
         Ok(Self::ToolCallRequest {
             call_id: route.call_id,
             name: route.name,
             arguments: serde_json::Value::Null,
-            session_id: route.session_id,
-            request_id: route.request_id,
         })
     }
 

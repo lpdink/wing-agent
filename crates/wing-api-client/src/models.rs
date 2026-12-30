@@ -629,6 +629,9 @@ pub struct SessionInfoResponse {
     pub template_name: Option<String>,
     pub api_url: String,
     pub tools: Vec<String>,
+    /// 稳定工具选择列表（ref 格式；含暂时离线/未解析的引用）。
+    /// 当前 Go 网关始终发送该字段（空列表为 `[]`）。
+    pub tool_refs: Vec<String>,
     pub total_tokens: i64,
     pub context_window_tokens: i64,
     /// Effective recent-context budget for compaction.
@@ -1041,6 +1044,12 @@ pub struct UpdateSessionRequest {
     /// 切换工具集（全量替换，ref 格式：`namespace.name` 或裸名）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    /// 增量添加稳定选择中的工具引用（不覆盖并发更新）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_add: Option<Vec<String>>,
+    /// 增量移除仍被选中的工具引用（不触碰目录或其他会话）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_remove: Option<Vec<String>>,
 }
 
 /// POST /api/session/update 响应。
@@ -1383,7 +1392,7 @@ pub struct ErrorResponse {
 // ============================================================
 
 /// 客户端注册远程工具时提交的 `httpapi.ToolParam` 字段。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolParam {
     pub name: String,
     #[serde(rename = "type")]
@@ -1399,7 +1408,7 @@ pub struct ToolParam {
 }
 
 /// 远程工具规格（镜像 `httpapi.RemoteToolSpec`）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteToolSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1408,6 +1417,8 @@ pub struct RemoteToolSpec {
     pub llm_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ToolParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
 }
 
 /// POST /api/tools/register 请求体。
@@ -1456,16 +1467,6 @@ fn deserialize_tool_object<'de, D: serde::Deserializer<'de>>(
     Ok(value)
 }
 
-/// One WebSocket prompt's model-visible tool. The schema is passed to the provider intact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScopedToolSpec {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    #[serde(deserialize_with = "deserialize_tool_object")]
-    pub input_schema: serde_json::Value,
-}
-
 /// Decode the original WebSocket text to check tool arguments before rounding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsToolCallRequest {
@@ -1475,14 +1476,9 @@ pub struct WsToolCallRequest {
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_tool_object")]
     pub arguments: serde_json::Value,
-    /// Scoped calls carry both IDs. Match them to a live prompt on this connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
 }
 
-/// Stop the task for this scoped RPC if it is still running.
+/// Stop the task for this RPC if it is still running.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsToolCallCancel {
     #[serde(rename = "type")]
@@ -2315,6 +2311,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .extend(fixture["session_info"].as_object().unwrap().clone());
+        wire_info["tool_refs"] = serde_json::json!([]);
         let info: SessionInfoResponse = serde_json::from_value(wire_info).unwrap();
         assert_eq!(info.template_name, None);
         assert_eq!(info.thinking, resolved.thinking);
@@ -2486,6 +2483,7 @@ mod tests {
             "model": "dfmodel-2026",
             "api_url": "http://x",
             "tools": [],
+            "tool_refs": [],
             "total_tokens": 0,
             "context_window_tokens": 128000,
             "thinking": false,
@@ -2522,6 +2520,7 @@ mod tests {
             "model": "gpt-4o",
             "api_url": "http://x",
             "tools": [],
+            "tool_refs": [],
             "total_tokens": 0,
             "context_window_tokens": 128000,
             "thinking": false,
@@ -2546,6 +2545,7 @@ mod tests {
             "model_display_name": "DeepSeek-Flash",
             "api_url": "http://x",
             "tools": [],
+            "tool_refs": [],
             "total_tokens": 0,
             "context_window_tokens": 128000,
             "thinking": false,
@@ -2563,6 +2563,7 @@ mod tests {
             "model": "gpt-4o",
             "api_url": "http://x",
             "tools": [],
+            "tool_refs": [],
             "total_tokens": 0,
             "context_window_tokens": 128000,
             "thinking": false,
@@ -2688,6 +2689,36 @@ mod tests {
         assert_eq!(health.commit.as_deref(), Some("3e6e472"));
     }
 
+    #[test]
+    fn session_info_requires_tool_refs_and_serializes_empty_selection() {
+        let missing = r#"{
+            "model": "gpt-4o",
+            "api_url": "http://x",
+            "tools": [],
+            "total_tokens": 0,
+            "context_window_tokens": 128000,
+            "thinking": false,
+            "yolo": false,
+            "context_stats": {"message_count": 0, "total_tokens": 0}
+        }"#;
+        let error = serde_json::from_str::<SessionInfoResponse>(missing).unwrap_err();
+        assert!(error.to_string().contains("tool_refs"), "{error}");
+        let valid = r#"{
+            "model": "gpt-4o",
+            "api_url": "http://x",
+            "tools": [],
+            "tool_refs": [],
+            "total_tokens": 0,
+            "context_window_tokens": 128000,
+            "thinking": false,
+            "yolo": false,
+            "context_stats": {"message_count": 0, "total_tokens": 0}
+        }"#;
+        let info: SessionInfoResponse = serde_json::from_str(valid).unwrap();
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert_eq!(encoded["tool_refs"], serde_json::json!([]));
+    }
+
     /// 请求体只发 `model_id`：`model` / `provider` 必须不存在（两者已删）。
     #[test]
     fn update_and_override_requests_carry_only_model_id() {
@@ -2731,6 +2762,21 @@ mod tests {
             serde_json::json!({"session_id": "s1", "tools": ["core.Bash", "Read"]})
         );
         assert!(empty.get("tools").is_none());
+        assert!(empty.get("tools_add").is_none() && empty.get("tools_remove").is_none());
+        let incremental = UpdateSessionRequest {
+            session_id: "s1".into(),
+            tools_add: Some(vec!["Read".into()]),
+            tools_remove: Some(vec!["core.Bash".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&incremental).unwrap(),
+            serde_json::json!({
+                "session_id": "s1",
+                "tools_add": ["Read"],
+                "tools_remove": ["core.Bash"]
+            })
+        );
     }
 
     // ── /api/models 目录（对象数组 + id 引用词） ──────

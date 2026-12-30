@@ -99,7 +99,7 @@ async fn draft_composer_dispatches_preview_directories_and_first_submission_then
             }
             path if path.starts_with("/api/session/info?session_id=") => json!({
                 "template_name":"draft-default", "model":"active-after-send", "api_url":"http://fixture.invalid",
-                "tools":[], "total_tokens":0, "context_window_tokens":200000, "thinking":false, "yolo":false,
+                "tools":[], "tool_refs":[], "total_tokens":0, "context_window_tokens":200000, "thinking":false, "yolo":false,
                 "context_stats":{"message_count":0,"total_tokens":0},
             }),
             "/api/commands" => json!({"commands":[{"name":"/inspect"}]}),
@@ -222,7 +222,7 @@ async fn session_actions_use_the_active_id_and_project_success_or_gateway_reject
     let gateway = FakeGateway::start_with_session_handler(move |path, request| {
         let body = match path {
             "/api/session/info?session_id=test-session" if !info_fault.load(std::sync::atomic::Ordering::SeqCst) => json!({
-                "template_name":"review", "model":"active-model", "api_url":"http://fixture.invalid", "tools":["Read"],
+                "template_name":"review", "model":"active-model", "api_url":"http://fixture.invalid", "tools":["Read"], "tool_refs":["Read"],
                 "total_tokens":14, "context_window_tokens":4000, "thinking":true, "yolo":false,
                 "context_stats":{"message_count":2,"total_tokens":14}, "system_prompt":"Session instructions",
             }),

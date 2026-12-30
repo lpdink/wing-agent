@@ -1,16 +1,14 @@
-use std::sync::{Arc, atomic::AtomicBool};
-
 use agent_client_protocol::UntypedMessage;
 use serde_json::{Value, json};
 
 use super::input::INVALID_LIST;
 use super::stdio::Process;
-use super::{Bridge, Peer, Result};
+use super::{Peer, Result};
 
 // T3 effect-acp uses connectionId and the inner result directly. The SDK's native
 // serverId/requestId draft has no connect handshake and wraps the result again.
 #[derive(Clone)]
-pub(super) enum Endpoint {
+pub(crate) enum Endpoint {
     Acp { peer: Peer, id: String },
     Stdio(Process),
 }
@@ -31,17 +29,23 @@ async fn rpc(peer: &Peer, method: &str, params: Value) -> Result<Value> {
 }
 
 impl Endpoint {
-    pub async fn connect(peer: &Peer, bridge: &Bridge, changed: &Arc<AtomicBool>) -> Result<Self> {
-        let response = rpc(peer, "mcp/connect", json!({"serverId":"t3-code"})).await?;
+    pub async fn connect(peer: &Peer, server_id: &str) -> Result<Self> {
+        let response = rpc(peer, "mcp/connect", json!({"serverId":server_id})).await?;
         let id = response["connectionId"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .ok_or("Invalid MCP connection ID")?;
-        bridge.register(id, changed)?;
         Ok(Self::Acp {
             peer: peer.clone(),
             id: id.to_owned(),
         })
+    }
+
+    pub fn is_connection_lost(&self, error: &str) -> bool {
+        match self {
+            Self::Acp { .. } => error == "MCP client request failed",
+            Self::Stdio(process) => process.is_connection_lost_error(error),
+        }
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {

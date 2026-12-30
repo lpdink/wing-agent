@@ -172,6 +172,7 @@ func (s *Session) runDream(ctx context.Context, flight *dreamFlight) {
 			return AsideRequest{}, ErrBusy
 		}
 		flight.requestID = strings.ReplaceAll(messageID(), "-", "")
+		st.refreshTools()
 		var count int64
 		through, count = st.dream.Admit()
 		prefix := st.asideRequest(flight.requestID, dreamPurpose, conversation.Message{})

@@ -355,6 +355,8 @@ pub async fn execute_intent(
                     // TUI 没有工具集编辑器：工具集切换只由 `wing update --tools`
                     // 从 CLI 驱动（同端点，键缺席 = 不动）。
                     tools: None,
+                    tools_add: None,
+                    tools_remove: None,
                 };
                 match t.http.update_session(&req).await {
                     Ok(_) => apply_update_session(app, update),
@@ -725,7 +727,6 @@ async fn prepare_user_message(
         media,
         // 人在 TUI 里打字：不声明来源（见 `protocol::client_request` 的字段文档）。
         origin_session_id: None,
-        scoped_tools: Vec::new(),
     })
 }
 

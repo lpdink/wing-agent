@@ -198,8 +198,7 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
             DISCONNECT_MODEL,
             Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "hang"})]),
             Turn.of(text="recovered"),
-            Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "again"})]),
-            Turn.of(text="after second"),
+            Turn.of(text="declarations updated"),
             Turn.of(tool_calls=[ToolCall(TOOL_NAME, {"token": "fresh"})]),
             Turn.of(text="after reconnect"),
         )
@@ -239,44 +238,19 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
         registry = await probe.driver_required.http.list_tools()
         assert _remote_refs(registry) == [], registry
 
-        # 第二轮：已绑定该工具的会话不受影响——对话仍成功，工具集声明逐字节不变
-        # （KV cache 保护：fail_client 只清全局 registry，不动 agent 的 _tools）。
-        assert probe.context(DISCONNECT_MODEL, index=1).tool_names == [TOOL_NAME]
-        before = await scrape_metrics(probe.driver_required.http)
-        again = await session.chat("again please")
-        assert again.data["subtype"] == "success", again.data
-
-        second_result = session.watch.events(type="tool_call_result")[1]
-        second_content = second_result.data["tool_result"]
-        assert "is not connected" in second_content, second_content
-        assert "unavailable" in second_content, second_content
-        assert "timed out" not in second_content, second_content
-        assert second_result.data["tool_success"] is False, second_result.data
-
-        after = await scrape_metrics(probe.driver_required.http)
-        assert (
-            delta(
-                before,
-                after,
-                "wing_errors_total",
-                component="tool",
-                kind="remote_unavailable",
-            )
-            == 1
-        )
-        assert (
-            delta(before, after, "wing_errors_total", component="tool", kind="error")
-            == 1
-        )
+        assert probe.context(DISCONNECT_MODEL, index=1).tool_names == []
+        declared = await session.chat("after disconnect")
+        assert declared.data["subtype"] == "success", declared.data
         third_request = probe.request(DISCONNECT_MODEL, index=2)
-        third_context = third_request.context()
-        assert third_context.tool_names == [TOOL_NAME], third_context.describe()
-        assert (
-            third_request.body["tools"]
-            == probe.request(DISCONNECT_MODEL, 0).body["tools"]
-        ), "断连不得改动已绑定 agent 的工具集声明（KV cache 保护）"
-
-        # host 侧只收到过第一次调用（断连后的调用在 gateway 侧就被拒了）。
+        assert third_request.context().tool_names == [], (
+            third_request.context().describe()
+        )
+        assert third_request.body.get("tools", []) == []
+        assert not any(
+            "EchoNote" in str(message.get("content", ""))
+            for message in third_request.body["messages"]
+            if message["role"] == "user"
+        )
         assert len(host.calls_named(TOOL_NAME)) == 1, host.calls
     finally:
         await host.close()
@@ -291,9 +265,11 @@ async def test_remote_host_disconnect_aborts_in_flight_and_unregisters(
             replacement.registered
         )
 
+        assert f"{CLIENT_ID}.{TOOL_NAME}" in (await session.info())["tool_refs"]
         fresh = await session.chat("echo fresh after reconnect")
         assert fresh.data["subtype"] == "success", fresh.data
-        _, _, fresh_result = session.watch.events(type="tool_call_result")
+        assert TOOL_NAME in probe.context(DISCONNECT_MODEL, index=3).tool_names
+        _, fresh_result = session.watch.events(type="tool_call_result")
         assert fresh_result.data["tool_success"] is True, fresh_result.data
         assert fresh_result.data["tool_result"] == "echo:fresh", fresh_result.data
         assert [(call.name, call.arguments) for call in replacement.calls] == [
@@ -386,16 +362,23 @@ async def test_remote_tool_timeout_reloads_on_the_same_connection(
         assert [(call.name, call.arguments) for call in calls] == [
             (TOOL_NAME, {"token": token}) for token in tokens
         ], calls
-        replies = host.sent_results
-        assert len(replies) == len(calls), replies
-        assert {reply["call_id"]: reply for reply in replies} == {
-            call.call_id: {
+        fresh_call = calls[-1]
+        assert host.sent_results == [
+            {
                 "type": "tool_call_result",
-                "call_id": call.call_id,
-                "result": f"echo:{token}",
+                "call_id": fresh_call.call_id,
+                "result": "echo:fresh",
                 "is_error": False,
             }
-            for call, token in zip(calls, tokens, strict=True)
-        }, host.sent_results
+        ], host.sent_results
+        if initial_timeout > 0:
+            assert calls[0].arguments == {"token": "expired"}
+            for _ in range(100):
+                if host.cancelled_calls:
+                    break
+                await asyncio.sleep(0.01)
+            assert host.cancelled_calls == [calls[0].call_id], host.cancelled_calls
+        else:
+            assert host.cancelled_calls == []
     finally:
         await host.close()

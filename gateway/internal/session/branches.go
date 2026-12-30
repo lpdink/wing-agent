@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"syscall"
 	"time"
 
@@ -158,11 +159,16 @@ func (st *state) forkSnapshot(ctx context.Context, target string) (forkSource, e
 	if err != nil {
 		return forkSource{}, err
 	}
+	st.refreshTools()
 	binding := m.binding.execution(m)
+	selected := slices.Clone(m.binding.selected)
+	if selected == nil {
+		selected = []string{}
+	}
 	meta := storage.Metadata{
 		Workspace: m.metadata.Workspace, ForkedFrom: ptr(m.id), TemplateName: ptr(m.binding.template.Name),
 		ModelID: nonempty(binding.Model.ID), ModelName: ptr(binding.Model.Name), ProviderName: ptr(binding.Model.ProviderName),
-		SystemPrompt: ptr(binding.System.Base), AppendSystemPrompt: nonempty(binding.System.Append), Tools: ptr(binding.Tools.Refs()),
+		SystemPrompt: ptr(binding.System.Base), AppendSystemPrompt: nonempty(binding.System.Append), Tools: ptr(selected),
 		Thinking: binding.Thinking, ReasoningEffort: binding.Effort, Yolo: ptr(binding.Yolo),
 		LastInteraction: ptr(stamp(time.Now())),
 	}
@@ -196,8 +202,9 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	// Persist the child's resolved tools by effective model name.
-	source.metadata.Tools = ptr(binding.tools.RefsByLLMName())
+	// Persist the child's stable tool selection, including temporarily offline refs.
+	// forkSnapshot already normalized the parent selection to a non-nil list.
+	source.metadata.Tools = ptr(slices.Clone(binding.selected))
 	source.metadata.Creation = &storage.SessionCreation{CreatedAt: value(source.metadata.LastInteraction),
 		Workspace: source.metadata.Workspace, TemplateName: source.metadata.TemplateName, ModelID: source.metadata.ModelID}
 	content := storage.ForkContent{Metadata: source.metadata, Media: source.media}

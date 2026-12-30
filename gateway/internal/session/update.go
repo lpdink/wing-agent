@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -21,6 +22,8 @@ type UpdateOptions struct {
 	Yolo            *bool     `json:"yolo"`
 	Workspace       *string   `json:"workspace"`
 	Tools           *[]string `json:"tools"`
+	ToolsAdd        *[]string `json:"tools_add"`
+	ToolsRemove     *[]string `json:"tools_remove"`
 }
 
 func (s *Service) Update(ctx context.Context, id string, update UpdateOptions) (Snapshot, error) {
@@ -76,6 +79,25 @@ func (s *Service) validateUpdate(cfg *settings.Config, update *UpdateOptions) er
 	if update.ModelID != nil {
 		if _, err := cfg.RequireModel(*update.ModelID); err != nil {
 			return invalidf("%s", err)
+		}
+	}
+	if update.Tools != nil && (update.ToolsAdd != nil || update.ToolsRemove != nil) {
+		return invalidf("tools cannot be combined with tools_add or tools_remove")
+	}
+	if (update.ToolsAdd != nil || update.ToolsRemove != nil) && update.Agent != nil {
+		return invalidf("tools_add and tools_remove cannot be combined with agent")
+	}
+	for _, field := range []struct {
+		name string
+		refs *[]string
+	}{{"tools_add", update.ToolsAdd}, {"tools_remove", update.ToolsRemove}} {
+		if field.refs == nil {
+			continue
+		}
+		for _, reference := range *field.refs {
+			if reference == "" || !utf8.ValidString(reference) {
+				return invalidf("%s contains an invalid tool reference", field.name)
+			}
 		}
 	}
 	if update.Tools != nil {
@@ -187,6 +209,7 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if err := st.confirmToolPublication(); err != nil {
 		return Snapshot{}, err
 	}
+	st.refreshTools()
 	m := st.managed
 	meta, b := cloneMetadata(m.metadata), m.binding
 	if update.Agent != nil {
@@ -206,6 +229,28 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		meta.Creation.TemplateName = copyPtr(meta.TemplateName)
 		meta.Creation.ModelID = copyPtr(meta.ModelID)
 	}
+	allowMissing := false
+	if update.ToolsAdd != nil || update.ToolsRemove != nil {
+		selected := slices.Clone(b.selected)
+		if update.ToolsRemove != nil {
+			for _, reference := range *update.ToolsRemove {
+				selected = slices.DeleteFunc(selected, func(value string) bool { return value == reference })
+			}
+		}
+		if update.ToolsAdd != nil {
+			for _, reference := range *update.ToolsAdd {
+				if slices.Contains(selected, reference) {
+					continue
+				}
+				if _, ok := m.service.options.Tools.Resolve(reference); !ok {
+					return Snapshot{}, invalidf("cannot resolve tool reference: '%s'", reference)
+				}
+				selected = append(selected, reference)
+			}
+		}
+		meta.Tools = ptr(selected)
+		allowMissing = true
+	}
 	if update.Title != nil {
 		meta.SessionName = copyPtr(update.Title)
 	}
@@ -215,7 +260,8 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	if update.Workspace != nil {
 		meta.Workspace, b.workspace = copyPtr(update.Workspace), *update.Workspace
 	}
-	if err := st.commitBinding(meta, b, update.Tools != nil); err != nil {
+	changedTools := update.Tools != nil || update.ToolsAdd != nil || update.ToolsRemove != nil
+	if err := st.commitBinding(meta, b, changedTools, allowMissing); err != nil {
 		return Snapshot{}, err
 	}
 	snapshot := st.snapshot(m.id)

@@ -1,0 +1,2 @@
+{"type":"tool_call_request","call_id":"c0de0000000000000000000000000011","name":"enqueue","arguments":{"cursor":null,"items":[1,2]}}
+{"type":"tool_call_cancel","call_id":"c0de0000000000000000000000000011"}

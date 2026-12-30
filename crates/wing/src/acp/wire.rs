@@ -1,5 +1,6 @@
 //! ACP generations share method names. Decode only after connection negotiation.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use agent_client_protocol::schema::{ProtocolVersion, v1, v2};
@@ -200,13 +201,144 @@ fn activation(params: &Value, new: bool, replay: bool) -> Result<(), Error> {
     }
 }
 
+fn valid_server_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.contains(char::is_control)
+}
+
+fn check_mcp_keys(entry: &Value, allowed: &[&str]) -> Result<(), Error> {
+    let object = entry
+        .as_object()
+        .expect("MCP entry shape was checked before key validation");
+    if object
+        .keys()
+        .any(|key| !allowed.contains(&key.as_str()) && key != "_meta")
+    {
+        return Err(invalid("Unsupported MCP server field in mcpServers."));
+    }
+    Ok(())
+}
+
+fn stdio_spec(
+    name: String,
+    command: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+) -> Result<mcp::Server, Error> {
+    if !valid_server_name(&name) {
+        return Err(invalid("Invalid MCP server name in mcpServers."));
+    }
+    if command.as_os_str().is_empty()
+        || !command.is_absolute()
+        || command.to_str().is_none_or(|path| path.contains('\0'))
+    {
+        return Err(invalid("MCP stdio command must be an absolute path."));
+    }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err(invalid("Invalid MCP stdio argument in mcpServers."));
+    }
+    let mut names = HashSet::new();
+    for (key, value) in &env {
+        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') || !names.insert(key)
+        {
+            return Err(invalid("Invalid MCP stdio environment in mcpServers."));
+        }
+    }
+    Ok(mcp::Server::Stdio(mcp::StdioSpec {
+        name,
+        command,
+        args,
+        env,
+    }))
+}
+
+fn servers(params: &Value, v2: bool) -> Result<Vec<mcp::Server>, Error> {
+    let Some(raw) = params.get("mcpServers") else {
+        return Ok(Vec::new());
+    };
+    let entries = raw
+        .as_array()
+        .ok_or_else(|| invalid("mcpServers must be an array of MCP servers."))?;
+    let mut names = HashSet::new();
+    let mut servers = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry["name"]
+            .as_str()
+            .ok_or_else(|| invalid("Invalid MCP server name in mcpServers."))?;
+        if !names.insert(name) {
+            return Err(invalid("Duplicate MCP server name in mcpServers."));
+        }
+        let transport = entry.get("type").and_then(Value::as_str);
+        if v2 {
+            match transport {
+                Some("stdio") => {
+                    check_mcp_keys(entry, &["type", "name", "command", "args", "env"])?;
+                    let parsed: v2::McpServerStdio = decode(entry.clone())?;
+                    let mut env = Vec::with_capacity(parsed.env.len());
+                    for variable in parsed.env {
+                        env.push((variable.name, variable.value));
+                    }
+                    servers.push(stdio_spec(parsed.name, parsed.command.0, parsed.args, env)?);
+                }
+                Some("acp") => {
+                    check_mcp_keys(entry, &["type", "name", "serverId"])?;
+                    let parsed: v2::McpServerAcp = decode(entry.clone())?;
+                    let server_id = parsed.server_id.0.to_string();
+                    if !valid_server_name(&parsed.name) || !valid_server_name(&server_id) {
+                        return Err(invalid("Invalid ACP MCP server identifier in mcpServers."));
+                    }
+                    servers.push(mcp::Server::Acp {
+                        name: parsed.name,
+                        server_id,
+                    });
+                }
+                Some("http" | "sse") => {
+                    return Err(invalid(
+                        "MCP HTTP/SSE transports are unsupported. Only stdio and ACP (v2) are available.",
+                    ));
+                }
+                _ => {
+                    return Err(invalid(
+                        "Unsupported MCP server transport in mcpServers. Only stdio and ACP (v2) are supported.",
+                    ));
+                }
+            }
+        } else {
+            match transport {
+                None | Some("stdio") => {
+                    check_mcp_keys(entry, &["type", "name", "command", "args", "env"])?;
+                    let parsed: v1::McpServerStdio = decode(entry.clone())?;
+                    let mut env = Vec::with_capacity(parsed.env.len());
+                    for variable in parsed.env {
+                        env.push((variable.name, variable.value));
+                    }
+                    servers.push(stdio_spec(parsed.name, parsed.command, parsed.args, env)?);
+                }
+                Some("http" | "sse") => {
+                    return Err(invalid(
+                        "MCP HTTP/SSE transports are unsupported. Only stdio is available.",
+                    ));
+                }
+                Some("acp") => {
+                    return Err(invalid("MCP over ACP requires protocol version 2."));
+                }
+                _ => {
+                    return Err(invalid(
+                        "Unsupported MCP server transport in mcpServers. Only stdio is supported.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(servers)
+}
+
 impl Peer {
-    pub fn decode(&self, msg: UntypedMessage, policy: &mcp::Policy) -> Result<Request, Error> {
+    pub fn decode(&self, msg: UntypedMessage) -> Result<Request, Error> {
         let (method, params) = msg.into_parts();
         match method.as_str() {
             "session/new" => {
                 activation(&params, true, false)?;
-                let servers = policy.servers(&params, self.v2)?;
+                let servers = servers(&params, self.v2)?;
                 Ok(Request::New(
                     if self.v2 {
                         decode::<v2::NewSessionRequest>(params)?.cwd.0
@@ -218,7 +350,7 @@ impl Peer {
             }
             "session/load" if !self.v2 => {
                 activation(&params, false, false)?;
-                let servers = policy.servers(&params, self.v2)?;
+                let servers = servers(&params, self.v2)?;
                 let r: v1::LoadSessionRequest = decode(params)?;
                 Ok(Request::Restore {
                     servers,
@@ -230,7 +362,7 @@ impl Peer {
             }
             "session/resume" => {
                 activation(&params, false, self.v2)?;
-                let servers = policy.servers(&params, self.v2)?;
+                let servers = servers(&params, self.v2)?;
                 let (id, cwd, replay) = if self.v2 {
                     let replay = !params["replayFrom"].is_null();
                     let r: v2::ResumeSessionRequest = decode(params)?;
@@ -590,6 +722,36 @@ mod tests {
             logged.contains("turn failed") && !logged.contains("private-marker"),
             "{logged}"
         );
+    }
+
+    #[test]
+    fn mcp_servers_reject_malformed_entries() {
+        use serde_json::json;
+        for (params, v2, expected) in [
+            (
+                json!({"mcpServers": "not-an-array"}),
+                true,
+                "mcpServers must be an array",
+            ),
+            (
+                json!({"mcpServers": [{"type":"stdio","name":"bad\n","command":"/bin/echo","args":[],"env":[]}]}),
+                true,
+                "Invalid MCP server name",
+            ),
+            (
+                json!({"mcpServers": [{"type":"stdio","name":"ok","command":"/bin/echo","args":["bad\0"],"env":[]}]}),
+                true,
+                "Invalid MCP stdio argument",
+            ),
+            (
+                json!({"mcpServers": [{"type":"ws","name":"ok","command":"/bin/echo","args":[],"env":[]}]}),
+                false,
+                "Unsupported MCP server transport",
+            ),
+        ] {
+            let err = servers(&params, v2).expect_err("invalid mcpServers accepted");
+            assert!(err.to_string().contains(expected), "{err} for {params}");
+        }
     }
 
     #[test]

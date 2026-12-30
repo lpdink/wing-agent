@@ -63,17 +63,9 @@ use list::SessionLists;
 /// 本步实现的 ACP 服务端（跑在 stdio 上，直到客户端关闭连接）。
 ///
 /// 返回 `Ok(())` = stdin EOF（客户端关连接，干净退出）；`Err` = 网关断开或内部错误。
-pub(super) async fn serve(
-    hub: Arc<SessionHub>,
-    args: AcpArgs,
-    policy: super::mcp::Policy,
-) -> Result<(), Error> {
-    let broken_stdout = args.trust_mcp_stdio.as_ref().map(|_| {
-        // A child can close its stdin independently of the ACP client's stdout reader.
-        crate::util::sigpipe::ignore();
-        Arc::new(std::sync::atomic::AtomicBool::new(false))
-    });
-    let transport = super::mcp::acp_transport(args.trust_mcp_acp.is_some(), broken_stdout.clone());
+pub(super) async fn serve(hub: Arc<SessionHub>, args: AcpArgs) -> Result<(), Error> {
+    crate::util::sigpipe::ignore();
+    let (transport, broken_stdout) = super::mcp::acp_transport();
     let defaults = Arc::new(args);
     let requests = Arc::clone(&hub);
     let notifications = Arc::clone(&hub);
@@ -97,7 +89,7 @@ pub(super) async fn serve(
                         "Initialize the ACP connection first.",
                     ));
                 };
-                let request = match peer.decode(msg, &policy) {
+                let request = match peer.decode(msg) {
                     Ok(request) => request,
                     Err(error) => return responder.respond_with_error(error),
                 };
@@ -124,7 +116,7 @@ pub(super) async fn serve(
         .on_receive_notification(
             async move |msg: UntypedMessage, _cx: ConnectionTo<Client>| {
                 if msg.method == "mcp/message" {
-                    notifications.bridge.notify(msg.params);
+                    notifications.note_mcp_change(msg.params);
                 } else if msg.method == "session/cancel"
                     && let Some(peer) = notifications.client_connection()
                 {
@@ -160,13 +152,11 @@ pub(super) async fn serve(
         .await;
     // A driver error can drop the foreground future in the middle of shutdown.
     owner.shutdown_mcp().await;
-    if let Some(broken) = broken_stdout {
-        crate::util::sigpipe::restore_default();
-        #[cfg(unix)]
-        if broken.load(std::sync::atomic::Ordering::Acquire) {
-            // SAFETY: SIGPIPE is valid and has its default disposition again.
-            unsafe { libc::raise(libc::SIGPIPE) };
-        }
+    crate::util::sigpipe::restore_default();
+    #[cfg(unix)]
+    if broken_stdout.load(std::sync::atomic::Ordering::Acquire) {
+        // SAFETY: SIGPIPE is valid and has its default disposition again.
+        unsafe { libc::raise(libc::SIGPIPE) };
     }
     result
 }

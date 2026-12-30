@@ -11,10 +11,10 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::Result;
+use super::StdioSpec;
 use super::input::{INVALID_LIST, rejected_page};
-use super::policy::Program;
 
-const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
+pub(super) const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
 const QUEUE_LIMIT: usize = 64;
 const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
 type Reply = oneshot::Sender<Result<Value>>;
@@ -26,9 +26,10 @@ enum Outgoing {
 }
 
 #[derive(Clone)]
-pub(super) struct Process {
+pub(crate) struct Process {
     tx: mpsc::Sender<Outgoing>,
     stop: watch::Sender<()>,
+    closed: watch::Receiver<bool>,
 }
 
 struct Pending<'a> {
@@ -48,13 +49,17 @@ impl Drop for Pending<'_> {
 }
 
 impl Process {
-    pub fn spawn(program: &Program, changed: Arc<AtomicBool>) -> Result<Self> {
+    pub fn spawn(
+        program: &StdioSpec,
+        changed: Arc<AtomicBool>,
+        notify: mpsc::UnboundedSender<()>,
+    ) -> Result<Self> {
         let mut command = Command::new(&program.command);
         command
             .args(&program.args)
             .current_dir("/")
             .env_clear()
-            .envs(program.env.iter().map(|v| (&v.name, &v.value)))
+            .envs(program.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -65,13 +70,12 @@ impl Process {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
                 .map_err(|_| "Cannot monitor MCP process")?
         };
-        let mut child = command
-            .spawn()
-            .map_err(|_| "Cannot start authorized MCP process")?;
+        let mut child = command.spawn().map_err(|_| "Cannot start MCP process")?;
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel(QUEUE_LIMIT);
         let (stop, mut stopped) = watch::channel(());
+        let (closed, closed_rx) = watch::channel(false);
         tokio::spawn(async move {
             #[cfg(unix)]
             let pid = child.id().expect("new child has a PID");
@@ -82,7 +86,7 @@ impl Process {
             tokio::select! {
                 _ = stopped.changed() => (),
                 _ = exited => (),
-                _ = serve(input, output, rx, changed) => (),
+                _ = serve(input, output, rx, changed, notify) => (),
             }
             #[cfg(unix)]
             // SAFETY: process_group(0) made the child its own leader. WNOWAIT keeps its PID reserved until wait below.
@@ -91,13 +95,30 @@ impl Process {
             }
             let _ = child.start_kill();
             let _ = child.wait().await;
+            closed.send_replace(true);
             drop(stopped);
         });
-        Ok(Self { tx, stop })
+        Ok(Self {
+            tx,
+            stop,
+            closed: closed_rx,
+        })
     }
 
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.is_closed() || *self.closed.borrow()
+    }
+
+    pub fn is_connection_lost_error(&self, error: &str) -> bool {
+        self.is_closed() || error == CLOSED
+    }
+
+    pub async fn closed(&self) {
+        let mut closed = self.closed.clone();
+        if *closed.borrow() {
+            return;
+        }
+        let _ = closed.wait_for(|closed| *closed).await;
     }
 
     pub async fn close(&self) {
@@ -151,6 +172,7 @@ async fn serve(
     output: ChildStdout,
     mut outgoing: mpsc::Receiver<Outgoing>,
     changed: Arc<AtomicBool>,
+    notify: mpsc::UnboundedSender<()>,
 ) -> std::io::Result<()> {
     let mut pending = HashMap::<String, Reply>::new();
     let mut reader = BufReader::new(output);
@@ -202,7 +224,9 @@ async fn serve(
                 let frame: Value = serde_json::from_str(raw)?;
                 line.clear();
                 if frame["jsonrpc"] != "2.0" { break; }
-                let Some(response) = receive(frame, &mut pending, &changed) else { continue };
+                let Some(response) = receive(frame, &mut pending, &changed, &notify) else {
+                    continue;
+                };
                 response
             }
         };
@@ -220,6 +244,7 @@ fn receive(
     mut frame: Value,
     pending: &mut HashMap<String, Reply>,
     changed: &AtomicBool,
+    notify: &mpsc::UnboundedSender<()>,
 ) -> Option<Value> {
     if let Some(method) = frame.get("method") {
         if let Some(id) = frame.get("id") {
@@ -231,6 +256,7 @@ fn receive(
         }
         if method == "notifications/tools/list_changed" {
             changed.store(true, Ordering::Release);
+            let _ = notify.send(());
         }
         return None;
     }
@@ -260,41 +286,4 @@ async fn observing_leader_exit_still_leaves_the_status_for_wait() {
     .await
     .unwrap();
     assert_eq!(child.wait().await.unwrap().code(), Some(23));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::acp::mcp::{Activation, Connection, transport::Endpoint};
-
-    #[tokio::test]
-    async fn a_stalled_reaper_cannot_block_other_disconnects() {
-        let mut activation = Activation::default();
-        let mut stops = Vec::new();
-        for name in ["one", "two"] {
-            let (tx, _) = mpsc::channel(1);
-            let (stop, stopped) = watch::channel(());
-            stops.push(stopped);
-            activation.connections.push(Connection {
-                name: name.into(),
-                endpoint: Endpoint::Stdio(Process { tx, stop }),
-                changed: Arc::default(),
-            });
-        }
-        let slot = tokio::sync::Mutex::new(activation);
-        {
-            let close = Activation::close(&slot);
-            tokio::pin!(close);
-            assert!(futures_util::poll!(&mut close).is_pending());
-            assert!(stops.iter().all(|s| s.has_changed().unwrap()));
-        }
-        // Dropping the SDK driver mid-shutdown must leave the outer cleanup able to wait for both workers.
-        assert_eq!(slot.lock().await.connections.len(), 2);
-        let result =
-            tokio::time::timeout(std::time::Duration::from_secs(4), Activation::close(&slot))
-                .await
-                .unwrap();
-        assert_eq!(result, Err("MCP disconnect timed out"));
-        assert!(slot.lock().await.connections.is_empty());
-    }
 }
