@@ -370,7 +370,7 @@ func TestRemoteSchemaChangeKeepsDeclarations(t *testing.T) {
 	}
 	after, err := service.Get(ctx, id)
 	if err != nil || len(after.Execution.Declarations) != 1 ||
-		!slices.Equal(after.ToolNames, []string{"Lookup"}) ||
+		len(after.ToolNames) != 0 || !slices.Equal(after.SelectedTools, []string{"host.Lookup"}) ||
 		string(after.Execution.Declarations[0].OpenAI) != string(before.Execution.Declarations[0].OpenAI) {
 		t.Fatalf("after: declarations=%+v err=%v", after.Execution.Declarations, err)
 	}
