@@ -18,7 +18,7 @@ tags: [cli, orchestration, reference, wake, headless]
 - **stdio 判定只看顶层 `-p`**：有它就走 stdio，子命令被忽略（`wing -p "…" ps` 不会跑 ps）。而 `-p` 出现在 argv 任意位置都会启用**未知旗标过滤器**：不认识的外部旗标被静默丢掉（不报错也不生效）；已知子命令旗标写错位置则显式拒绝。子命令的旗标写在子命令之后。
 - `wing run -r` 忽略创建期旗标（`--tools` / `-m` / `--agent` / `--effort` 等），沿用原会话的 YOLO。换模板用 `wing update <sid> --agent`。stdio 的 `wing -p … -r` 可覆盖模型、effort 与工具集。
 - `wing resume` 只是把逐出会话读回内存；带 prompt 续跑是 `wing run -r`。
-- `wing run` 和 `wing -p` **新建会话强制 YOLO**，内置 Bash 直接执行。派发前限制工具集并核对工作区。未启用 YOLO 的会话每次非空 Bash 都要批准，旧 `safe_command_patterns` 和 `hooks` 已失效。
+- `wing run` 和 `wing -p` **新建会话强制 YOLO**，内置 Bash 直接执行。派发前限制工具集并核对工作区。未启用 YOLO 的会话每次非空 Bash 都要批准。
 
 ## 网关启动
 

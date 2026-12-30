@@ -49,13 +49,13 @@ async def test_cli_settings_preserve_inactive_keys_and_reject_rounded_yolo(
         assert (result.returncode == 0) == success, result
         return result.stdout + result.stderr
 
-    def check_warnings(text: str) -> None:
-        assert "safe_command_patterns 已失效" in text and "逐次确认" in text
-        assert "hooks 已失效" in text and "外部脚本" in text
+    def assert_no_retired_warning(text: str) -> None:
+        assert "已失效" not in text
+        assert "safe_command_patterns" not in text and "hooks" not in text
 
-    check_warnings(await wing("reload"))
+    assert_no_retired_warning(await wing("reload"))
     rejected = await wing("config", "set", "yolo", "--json-value", "0.5", success=False)
-    check_warnings(rejected)
+    assert_no_retired_warning(rejected)
     assert path.read_text(encoding="utf-8") == original
     for field, number in [
         ("yolo", "1.00000000000000001"),
@@ -72,15 +72,16 @@ async def test_cli_settings_preserve_inactive_keys_and_reject_rounded_yolo(
     message = await wing("config", "set", "steer", "off", "--force", success=False)
     assert "agents[0].yolo" in message
     assert path.read_text(encoding="utf-8") == invalid
-    check_warnings(await wing("config", "set", "agents[0].yolo", "false"))
+    assert_no_retired_warning(await wing("config", "set", "agents[0].yolo", "false"))
     document["agents"][0]["yolo"] = False
     receipt = json.loads(await wing("config", "set", "steer", "off", "--json"))
     assert receipt["ok"] and receipt["response"]["changed"] == ["steer"]
-    check_warnings("\n".join(receipt["response"]["warnings"]))
+    assert receipt["response"]["warnings"] == []
+    assert_no_retired_warning(json.dumps(receipt, ensure_ascii=False))
     assert yaml.safe_load(path.read_text(encoding="utf-8")) == document | {
         "steer": False
     }
-    check_warnings(await wing("reload"))
+    assert_no_retired_warning(await wing("reload"))
     probe.register(probe.env.model, Turn.of(text="settings saved"))
     session = await probe.session()
     assert (await session.chat("check", within=15)).data["result"] == "settings saved"

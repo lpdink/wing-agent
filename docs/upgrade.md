@@ -156,10 +156,8 @@ input. Wing preserves your YAML and past tool calls.
   Check `wing info <id>` for the active tools. To replace the entire list,
   run `wing update <id> --tools Read,Glob`.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
-  as extra fields. Nonempty values trigger warnings in the startup log
-  (`$WING_HOME/core/logs/gateway.log` for `wing start`), on reload and on save.
-  Neither key is an active setting. Replace allowlists with individual approvals
-  or knowingly enable YOLO in a trusted environment.
+  as extra fields. Neither key is an active setting. Replace allowlists with
+  individual approvals or knowingly enable YOLO in a trusted environment.
 - Wing no longer imports Python hooks. Move session setup, input filtering and
   tool checks into your own scripts or [SDK client](../libs/wing-sdk/README.md).
   Re-establish any redaction or access checks **before** resuming work. Remote

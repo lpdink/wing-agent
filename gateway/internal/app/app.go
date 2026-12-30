@@ -213,7 +213,6 @@ func New(ctx context.Context, options Options) (*App, error) {
 	a := &App{Endpoint: endpoint, ctx: ctx, path: path, version: options.Version, cwd: cwd,
 		docs: settings.NewStore(path), logger: logger, logSink: logSink, storeErr: errors.Join(storeErr, logErr),
 		pool: pool, tools: registry, db: db, sessionsPath: sessionsPath, coreLock: coreLock, shutdownDone: make(chan struct{})}
-	a.warnSettings(boot.Warnings)
 	a.setSetup(boot.Problems)
 	requestContext, cancelHTTP := context.WithCancel(context.Background())
 	a.cancelHTTP = cancelHTTP

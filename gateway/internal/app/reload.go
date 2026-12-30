@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/commands"
@@ -98,19 +97,15 @@ func (a *App) enterOperational(config *settings.Config) reloadResult {
 
 func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult {
 	result := reloadResult{OK: true}
-	var detail string
 	if config == nil {
 		boot := settings.Boot(a.path)
-		a.warnSettings(boot.Warnings)
 		if !boot.OK() {
-			lines := append([]string{boot.Detail}, boot.Warnings...)
-			result.add("config.yaml", "", errors.New(strings.Join(lines, "\n")))
+			result.add("config.yaml", "", errors.New(boot.Detail))
 			return result
 		}
-		detail = strings.Join(boot.Warnings, "\n")
 		config = boot.Config
 	}
-	result.add("config.yaml", detail, nil)
+	result.add("config.yaml", "", nil)
 	a.fleet.Reconcile(fleetConfig(config.Fleet()))
 	values := config.Values()
 	registry, err := a.loadCommands(values.Commands.Paths)
@@ -134,12 +129,6 @@ func (a *App) reload(ctx context.Context, config *settings.Config) reloadResult 
 	result.add("skills & rules", "", err)
 	result.add("log level", "", a.setLogLevel(values.Log.Level))
 	return result
-}
-
-func (a *App) warnSettings(warnings []string) {
-	for _, message := range warnings {
-		a.logger.Warn(message)
-	}
 }
 
 func (a *App) loadCommands(paths []string) (*commands.Registry, error) {

@@ -8,31 +8,26 @@ import (
 	"testing"
 )
 
-func TestInactiveSettingsAreOnlyOpaqueExtras(t *testing.T) {
+func TestUnknownSettingsAreOnlyOpaqueExtras(t *testing.T) {
 	for _, test := range []struct {
 		name, extra string
-		keys        []string
 	}{
-		{"absent", "", nil},
-		{"empty", "hooks: []\nsafe_command_patterns: []\n", nil},
-		{"null", "hooks: null\nsafe_command_patterns: ''\n", nil},
-		{"nested", "gateway: {hooks: [private]}\n", nil},
-		{"merged", "base: &base {hooks: [private]}\n<<: *base\n", []string{"hooks"}},
-		{"alias", "base: &base [private]\nsafe_command_patterns: *base\n", []string{"safe_command_patterns"}},
-		{"malformed", "hooks: {private: true}\nsafe_command_patterns: private\n", []string{"safe_command_patterns", "hooks"}},
+		{"absent", ""},
+		{"empty", "hooks: []\nsafe_command_patterns: []\n"},
+		{"null", "hooks: null\nsafe_command_patterns: ''\n"},
+		{"nested", "gateway: {hooks: [private]}\n"},
+		{"merged", "base: &base {hooks: [private]}\n<<: *base\n"},
+		{"alias", "base: &base [private]\nsafe_command_patterns: *base\n"},
+		{"malformed", "hooks: {private: true}\nsafe_command_patterns: private\n"},
+		{"future", "future: {private: [on, 9223372036854775809]}\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			original := validYAML + test.extra
 			writeFixture(t, path, original)
 			boot := Boot(path)
-			if !boot.OK() || len(boot.Warnings) != len(test.keys) {
+			if !boot.OK() || len(boot.Problems) != 0 {
 				t.Fatalf("boot: %+v", boot)
-			}
-			for i, key := range test.keys {
-				if !strings.Contains(boot.Warnings[i], key+" 已失效") || strings.Contains(boot.Warnings[i], "private") {
-					t.Fatal(boot.Warnings)
-				}
 			}
 			doc := readSettings(t, path)
 			for _, v := range []any{DescribeSchema("fixture", path), boot.Config.Values(), doc} {
@@ -47,8 +42,11 @@ func TestInactiveSettingsAreOnlyOpaqueExtras(t *testing.T) {
 			}
 			doc.Values["steer"] = true
 			saved, err := NewStore(path).Save(doc.Values, &doc.Fingerprint)
-			if err != nil || !saved.OK || !slices.Equal(saved.Warnings, boot.Warnings) || !slices.Equal(saved.Changed, []string{"steer"}) || !saved.Config.Values().Steer {
+			if err != nil || !saved.OK || saved.Warnings == nil || len(saved.Warnings) != 0 || !slices.Equal(saved.Changed, []string{"steer"}) || !saved.Config.Values().Steer {
 				t.Fatalf("save: %+v, %v", saved, err)
+			}
+			if data, err := json.Marshal(saved); err != nil || !strings.Contains(string(data), `"warnings":[]`) || strings.Contains(string(data), "private") {
+				t.Fatalf("save receipt: %s, %v", data, err)
 			}
 			after, err := readDisk(path)
 			if err != nil || !slices.EqualFunc(before.extra, after.extra, func(a, b extraKey) bool {
@@ -56,8 +54,8 @@ func TestInactiveSettingsAreOnlyOpaqueExtras(t *testing.T) {
 			}) {
 				t.Fatalf("lost extras: %v", err)
 			}
-			if !slices.Equal(Boot(path).Warnings, boot.Warnings) || readFixture(t, path+".bak") != original {
-				t.Fatal("restart or backup changed")
+			if readFixture(t, path+".bak") != original || Boot(path).Config.Yolo() {
+				t.Fatal("backup or effective permissions changed")
 			}
 		})
 	}
@@ -70,10 +68,16 @@ func TestStalePolicyEditsCannotActivateOrInsertRemovedSettings(t *testing.T) {
 	doc.Values["safe_command_patterns"] = []any{".*"}
 	doc.Values["hooks"] = []any{"private-file"}
 	saved, err := NewStore(path).Save(doc.Values, &doc.Fingerprint)
-	if err != nil || !saved.OK || len(saved.Changed) != 0 || len(saved.Warnings) != 2 || strings.Contains(strings.Join(saved.Warnings, ""), "private-file") {
+	if err != nil || !saved.OK || len(saved.Changed) != 0 || saved.Warnings == nil || len(saved.Warnings) != 0 {
 		t.Fatalf("save: %+v, %v", saved, err)
 	}
-	if next := Boot(path); !next.OK() || len(next.Warnings) != 0 || next.Config.Yolo() {
+	if data, _ := json.Marshal(saved); strings.Contains(string(data), "private-file") || strings.Contains(string(data), "safe_command_patterns") {
+		t.Fatalf("save receipt echoed stale keys: %s", data)
+	}
+	if written := readFixture(t, path); strings.Contains(written, "safe_command_patterns") || strings.Contains(written, "hooks") || strings.Contains(written, "private-file") {
+		t.Fatalf("stale keys were inserted:\n%s", written)
+	}
+	if next := Boot(path); !next.OK() || next.Config.Yolo() {
 		t.Fatalf("boot: %+v", next)
 	}
 }
