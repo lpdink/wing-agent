@@ -599,13 +599,6 @@ func (s *Service) Subscribe(ctx, lifetime context.Context, id, key string, repla
 		}
 		events = append(events, Event{Type: "session_init", SessionID: owner.id, Data: snapshot},
 			Event{Type: "context_stats", SessionID: owner.id, Data: snapshot})
-		if _, requested := filter["notice"]; snapshot.toolConflict != "" && (filter == nil || requested) {
-			events = append(events, Event{Type: "notice", SessionID: owner.id, Data: map[string]any{
-				"level": "warning",
-				"message": snapshot.toolConflict + ". All tools are disabled. " +
-					"Use wing update SESSION_ID --tools REF1,REF2 to select tools with unique model names.",
-			}})
-		}
 		for i := range events {
 			events[i] = stampEvent(events[i])
 		}

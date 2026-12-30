@@ -285,15 +285,16 @@ async def test_sync_replay_carries_persisted_reasoning(probe: Probe) -> None:
         await second.close()
 
 
-async def test_ref_only_collision_warns_on_attach_until_repaired(probe: Probe) -> None:
+async def test_ref_only_collision_rejects_calls_until_repaired(probe: Probe) -> None:
     sid = "ref-only-collision"
+    refs = ["Read", "desk.lookup", "Write"]
     _seed(
         probe,
         sid,
         metadata_extra={
             "model_id": MODEL,
             "workspace": str(probe.workspace),
-            "tools": ["Read", "desk.lookup", "Write"],
+            "tools": refs,
         },
     )
     host = ToolHost("desk", probe.env.gateway_url)
@@ -301,22 +302,8 @@ async def test_ref_only_collision_warns_on_attach_until_repaired(probe: Probe) -
     await host.start()
     try:
         session = await probe.resume(sid)
-        warning = await session.watch.expect("notice", within=5)
-        assert warning.data["level"] == "warning"
-        for detail in (
-            "LLM name collision",
-            "Read and desk.lookup",
-            "All tools are disabled",
-            "wing update",
-            "--tools",
-        ):
-            assert detail in warning.data["message"]
         info = await session.info()
-        assert info["tools"] == [] and info["tool_refs"] == [
-            "Read",
-            "desk.lookup",
-            "Write",
-        ]
+        assert info["tools"] == [] and info["tool_refs"] == refs
         write = ToolCall(
             "Write", {"path": "repair-proof", "content": "authorized"}, id="blocked"
         )
@@ -337,15 +324,31 @@ async def test_ref_only_collision_warns_on_attach_until_repaired(probe: Probe) -
             ),
             Turn.of(text="done"),
         )
-        assert (await session.chat("check")).data["result"] == "denied"
-        assert len(session.watch.events(type="notice")) == 1
+        second = await Driver.connect(probe.env)
+        try:
+            observer = await second.attach(sid)
+            assert (await session.chat("check")).data["result"] == "denied"
+            await observer.watch.expect("turn_result", within=5)
+            assert [len(s.watch.events("notice")) for s in (session, observer)] == [
+                0,
+                0,
+            ]
+        finally:
+            await second.close()
         assert not host.calls_named("lookup")
         assert probe.context(MODEL, 0).tool_names == []
         assert probe.context(MODEL, 1).texts("user") == ["hello", "check"]
         results = session.watch.events(type="tool_call_result")
         assert {e.data["tool_call_id"] for e in results} == {"conflict", "blocked"}
-        assert all(not e.data["tool_success"] for e in results)
+        for event in results:
+            assert not event.data["tool_success"]
+            assert "Read and desk.lookup" in event.data["tool_result"]
         probe.files.assert_missing("repair-proof")
+        with pytest.raises(DriverHttpError, match="Read and desk.lookup") as rejected:
+            await session.set_tools(refs)
+        assert rejected.value.status == 400
+        unchanged = await session.info()
+        assert unchanged["tools"] == [] and unchanged["tool_refs"] == refs
         await probe.driver_required.http.update_session(
             sid, tools_remove=["desk.lookup"]
         )
@@ -353,7 +356,7 @@ async def test_ref_only_collision_warns_on_attach_until_repaired(probe: Probe) -
         await probe.driver_required.http.subscribe(sid, probe.driver_required.client_id)
         assert (await session.info())["tools"] == ["Read", "Write"]
         await session.chat("try again")
-        assert len(session.watch.events(type="notice")) == 1
+        session.watch.assert_never("notice")
         probe.files.assert_content("repair-proof", equals="authorized")
         assert probe.context(MODEL, 2).tool_names == []
         assert (

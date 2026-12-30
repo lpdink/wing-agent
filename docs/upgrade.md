@@ -171,9 +171,8 @@ input. Wing preserves your YAML and past tool calls.
 - A session without an explicit tool list inherits its template. On resume,
   an explicit list keeps its saved references, including offline tools. Calls
   to those tools remain unavailable until their hosts return. Check `tools`
-  in `wing info <id>` for currently resolvable names. When restoring references
-  without a tool snapshot, a model name collision disables all tools. The
-  subscription warning identifies the conflicting references. Use
+  in `wing info <id>` for currently resolvable names. If a tool call or update
+  reports a model name collision, use
   `wing update SESSION_ID --tools-remove HOST.TOOL` to remove one of them,
   or replace the list with `wing update SESSION_ID --tools Read,Glob`.
   Check `tool_refs` before continuing.

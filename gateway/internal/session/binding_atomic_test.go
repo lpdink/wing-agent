@@ -84,23 +84,6 @@ func TestRestoreRecordedTools(t *testing.T) {
 	if _, err := service.Create(ctx, CreateOptions{ID: ptr("collision"), Override: Override{Tools: &duplicate}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("explicit collision adopt: %v", err)
 	}
-	for _, test := range []struct {
-		kinds []string
-		want  int
-	}{{nil, 1}, {[]string{"notice"}, 1}, {[]string{"turn_result"}, 0}, {[]string{}, 0}} {
-		var notices int
-		err := service.Subscribe(ctx, ctx, "collision", "observer", true, test.kinds, func(events ...Event) bool {
-			for _, event := range events {
-				if event.Type == "notice" {
-					notices++
-				}
-			}
-			return true
-		})
-		if err != nil || notices != test.want {
-			t.Fatalf("kinds %v: notices=%d error=%v", test.kinds, notices, err)
-		}
-	}
 	for _, line := range strings.Split(logs.String(), "\n") {
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "tool") || strings.Contains(lower, "refs") {
@@ -111,6 +94,38 @@ func TestRestoreRecordedTools(t *testing.T) {
 	rebound, err := service.Resume(ctx, "collision", Override{Tools: &allowed})
 	if err != nil || !slices.Equal(rebound.ToolNames, allowed) {
 		t.Fatalf("rebind: tools=%v err=%v", rebound.ToolNames, err)
+	}
+}
+
+func TestToolCallRemainsBlockedAfterConflictingHostDisconnects(t *testing.T) {
+	ctx := testContext(t)
+	registry, remote, host := selectionRegistry(t)
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
+		t.Fatal(err)
+	}
+	service, _, root := fileService(t, ctx, Options{Tools: registry, Run: func(ctx context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(ctx); err != nil {
+			return Result{Err: err}
+		}
+		admission, err := turn.ResolveTool(ctx, "Write", ToolAdmission{})
+		if err != nil {
+			return Result{Err: err}
+		}
+		result, err := admission.Tools.Execute(ctx, tools.Invocation{}, tools.Call{Name: "Write"})
+		if result.Success || !strings.Contains(result.Content, "Read and host.Lookup") {
+			t.Errorf("unexpected tool result: %+v", result)
+		}
+		return Result{Err: err}
+	}})
+	const id = "blocked"
+	seedHistory(t, root, id, `{"tools":["Read","host.Lookup","Write"]}`, confirmedInput)
+	events := serviceWatcher(t, ctx, service, id, "observer")
+	remote.Drop(host, "offline")
+	if err := service.Post(ctx, id, Input{RequestID: "check", Content: "continue"}); err != nil {
+		t.Fatal(err)
+	}
+	if result := awaitEvent(t, ctx, events, "done").Data.(Result); result.Err != nil {
+		t.Fatal(result.Err)
 	}
 }
 

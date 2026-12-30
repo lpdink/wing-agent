@@ -75,7 +75,6 @@ type Snapshot struct {
 	Execution        Execution
 	ToolNames        []string
 	SelectedTools    []string
-	toolConflict     string
 	Replay           []conversation.ReplayMessage
 	Events           []conversation.RawRecord
 	Stats            conversation.ContextStats
@@ -481,7 +480,6 @@ func (st *state) fillExecution(snap *Snapshot) {
 	w := m.binding.window
 	snap.SelectedTools = append([]string{}, w.Selected...)
 	snap.ToolNames = m.service.options.Tools.AvailableNames(w.Selected, w.Catalog)
-	snap.toolConflict = m.binding.restoreConflict
 }
 
 func (st *state) snapshot(id string) Snapshot {

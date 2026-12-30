@@ -297,6 +297,9 @@ func (t *Turn) ResolveTool(ctx context.Context, name string, fallback ToolAdmiss
 		if m.binding.pendingPublication != nil {
 			return ToolAdmission{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 		}
+		if conflict := m.binding.restoreConflict; conflict != "" {
+			return ToolAdmission{Tools: tools.Unavailable(name, conflict)}, nil
+		}
 		snapshot, err := m.binding.window.resolve(m.service.options.Tools, name)
 		return ToolAdmission{Tools: snapshot, Yolo: m.binding.yolo}, err
 	})
