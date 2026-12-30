@@ -12,6 +12,7 @@ import (
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
+	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
 
 // UpdateOptions carries the fields supported by a live session update.
@@ -240,10 +241,10 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		selected := slices.Clone(b.window.Selected)
 		additions := slices.Clone(value(update.ToolsAdd))
 		for i, ref := range additions {
-			additions[i] = canonicalRef(ref)
+			additions[i] = tools.CanonicalRef(ref)
 		}
 		for _, ref := range value(update.ToolsRemove) {
-			ref = canonicalRef(ref)
+			ref = tools.CanonicalRef(ref)
 			if !slices.Contains(additions, ref) {
 				selected = slices.DeleteFunc(selected, func(v string) bool { return v == ref })
 			}

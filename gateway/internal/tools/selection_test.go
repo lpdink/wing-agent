@@ -2,6 +2,7 @@ package tools
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -29,5 +30,30 @@ func TestSelectionChecksPublicContract(t *testing.T) {
 	got, err := Unavailable(spec.Name, "offline").Execute(t.Context(), Invocation{OnToolError: func(k string) { kind = k }}, Call{Name: spec.Name})
 	if err != nil || got.Success || got.Content != "offline" || kind != "error" {
 		t.Fatalf("failed result: %+v %v %q", got, err, kind)
+	}
+}
+
+func TestSelectionNamesAndAliases(t *testing.T) {
+	r := NewRegistry()
+	if err := InstallBuiltins(r); err != nil {
+		t.Fatal(err)
+	}
+	for _, requested := range [][]string{{"Read", "default.Read", "Bash"}, {"default.Read", "Read", "default.Bash"}} {
+		refs, err := NormalizeRefs(requested)
+		if err != nil || !slices.Equal(refs, []string{"Read", "Bash"}) {
+			t.Fatalf("refs: %v %v", refs, err)
+		}
+		bindings, _ := r.ResolveRefs(refs)
+		snapshot, err := Bind(bindings)
+		if err != nil || !slices.Equal(snapshot.Names(), []string{"Bash", "Read"}) {
+			t.Fatal(snapshot.Names(), err)
+		}
+		catalog := map[string]Declaration{"Read": {Name: "Read"}, "Bash": {Name: "renamed"}}
+		if got := r.AvailableNames(append(refs, "offline.lookup"), catalog); !slices.Equal(got, []string{"Read"}) {
+			t.Fatal(got)
+		}
+	}
+	if _, err := NormalizeRefs([]string{"Read", "Read"}); err == nil {
+		t.Fatal("duplicate accepted")
 	}
 }

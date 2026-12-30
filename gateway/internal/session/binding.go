@@ -41,8 +41,6 @@ type Execution struct {
 	Model             settings.ModelRef
 	System            conversation.SystemPrompt
 	SystemCache       []conversation.SystemCachePart
-	Tools             tools.Snapshot
-	SelectedTools     []string
 	Declarations      []conversation.ToolDeclaration
 	Workspace         string
 	WorkDir           string
@@ -135,7 +133,11 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 }
 
 func (s *Service) validateTemplateTools(template settings.AgentConfig) error {
-	bindings, _ := s.options.Tools.ResolveRefs(template.Tools)
+	refs, err := tools.NormalizeRefs(template.Tools)
+	if err != nil {
+		return invalidf("%s", err)
+	}
+	bindings, _ := s.options.Tools.ResolveRefs(refs)
 	if _, err := tools.Bind(bindings); err != nil {
 		return invalidf("%s", err)
 	}
@@ -295,14 +297,10 @@ func (b binding) execution(m *managedSession) Execution {
 	if value(m.metadata.Workspace) != "" {
 		workDir = b.workspace
 	}
-	selected := slices.Clone(b.window.Selected)
-	if selected == nil {
-		selected = []string{}
-	}
 	return Execution{
 		Model: model, System: b.resources.SystemPrompt(base, appendText), SystemCache: b.resources.CacheParts(base, appendText),
-		Tools: b.availableTools(m.service.options.Tools), SelectedTools: selected, Declarations: b.declarations.Tools(),
-		Workspace: b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
+		Declarations: b.declarations.Tools(),
+		Workspace:    b.workspace, WorkDir: workDir, Thinking: copyPtr(m.metadata.Thinking),
 		Effort: copyPtr(m.metadata.ReasoningEffort), Yolo: b.yolo, MaxTurns: copyPtr(maxTurns), Steer: b.steer,
 		Media: MediaAccess{store: m.store, id: m.id}, Limits: copyPtr(b.limits),
 		EffectiveThinking: effectiveThinking, EffectiveEffort: effort, ProviderURL: providerURL,
@@ -440,7 +438,7 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding, allowMis
 	}
 	next.declarations = declarations
 	if !hot {
-		next.window.Published = selection.Selected
+		next.window.Published = selection.knownRefs(selection.Selected)
 	}
 	if _, err := next.stageTools(m.log, &meta); err != nil {
 		return err

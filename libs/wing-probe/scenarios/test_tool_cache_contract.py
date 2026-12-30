@@ -1,5 +1,6 @@
 """Tool selection and cache behavior against a real Gateway and captured provider requests."""
 
+import asyncio
 import json
 
 import pytest
@@ -265,3 +266,94 @@ async def test_replacement_contract_and_window_name_reservation(probe: Probe) ->
     finally:
         await replacement.close()
         await other.close()
+
+
+async def test_first_template_host_appearance_waits_for_compact(probe: Probe) -> None:
+    template = {"name": "delayed", "model": MODEL, "tools": ["Read", REF]}
+    await _configure(probe, templates=[template])
+    session = await probe.session(template="delayed")
+    assert (await session.info())["tool_refs"] == ["Read", REF]
+    probe.register(
+        MODEL,
+        Turn.of(text="first"),
+        Turn.of(tool_calls=[ToolCall(NAME, ARGS, id="late")]),
+        Turn.of(text="online"),
+        Turn.of(text="cold"),
+        Turn.of(text="<summary>ready</summary>"),
+        Turn.of(text="after"),
+    )
+    await session.chat("before registration")
+    assert probe.context(MODEL, 0).tool_names == ["Read"]
+    await probe.driver_required.http.update_session(
+        session.session_id, tools_add=["Write"]
+    )
+    host = await _host(probe)
+    try:
+        await session.chat("now online")
+        assert results_of(session)["late"]["tool_result"] == "executed:1"
+        assert len(host.calls_named(NAME)) == 1
+        assert (await session.info())["tools"] == ["Read", "Write", NAME]
+        await _rehydrate(probe, session)
+        await session.chat("after eviction")
+        await session.compact()
+        await session.watch.expect("compact_done", within=15)
+        await session.chat("after compact")
+        for i in range(1, 5):
+            assert declarations(probe, i) == declarations(probe, 0)
+            (reminder,) = _reminder_texts(probe.context(MODEL, i))
+            assert "Added: Write" in reminder and _reminder_tool_names(reminder) == [
+                "Read",
+                "Write",
+            ]
+        assert probe.context(MODEL, 5).tool_names == ["Read", "Write", NAME]
+        assert _reminder_texts(probe.context(MODEL, 5)) == []
+    finally:
+        await host.close()
+
+
+async def test_template_host_online_before_first_turn_is_declared(probe: Probe) -> None:
+    template = {"name": "delayed", "model": MODEL, "tools": ["Read", REF]}
+    await _configure(probe, templates=[template])
+    session = await probe.session(template="delayed")
+    host = await _host(probe)
+    try:
+        probe.register(MODEL, Turn.of(text="ready"))
+        await session.chat("first turn")
+        assert probe.context(MODEL, 0).tool_names == ["Read", NAME]
+        assert _reminder_texts(probe.context(MODEL, 0)) == []
+    finally:
+        await host.close()
+
+
+async def test_adding_bash_with_confirmation_during_generation(probe: Probe) -> None:
+    probe.register(
+        MODEL,
+        Turn.of(text="seed"),
+        Turn.of(
+            text="checking",
+            tool_calls=[ToolCall("Bash", {"command": "touch forbidden"}, id="confirm")],
+        ),
+        Turn.of(text="rejected"),
+    )
+    session = await probe.session(model=MODEL, tools=["Bash"], yolo=False)
+    await session.chat("seed")
+    http = probe.driver_required.http
+    await http.update_session(session.session_id, tools_remove=["Bash"], yolo=True)
+    with probe.provider.hold_first_content(MODEL) as reached:
+        await session.send("run")
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        await http.update_session(
+            session.session_id, tools_add=["default.Bash"], yolo=False
+        )
+    ask = await session.watch.expect("ask", within=10)
+    assert ask.data["tool_call_id"] == "confirm"
+    await session.answer(ask, "n")
+    assert (await session.watch.expect("turn_result")).data["result"] == "rejected"
+    rejected = results_of(session)["confirm"]
+    assert (
+        rejected["tool_success"] is False
+        and "rejected by user" in rejected["tool_result"]
+    )
+    probe.files.assert_missing("forbidden")
+    probe.history(session).assert_tool_pairing()
+    assert declarations(probe, 0) == declarations(probe, 1) == declarations(probe, 2)

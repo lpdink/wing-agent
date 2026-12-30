@@ -133,11 +133,19 @@ func (a *App) previewAgent(cfg *settings.Config, req resolveAgentRequest) (resol
 func previewTools(registry *tools.Registry, refs []string, override *[]string) ([]string, error) {
 	var selected []tools.Binding
 	if override != nil {
+		requested, err := tools.NormalizeRefs(*override)
+		if err != nil {
+			return nil, err
+		}
 		var missing []string
-		selected, missing = registry.ResolveRefs(*override)
+		selected, missing = registry.ResolveRefs(requested)
 		if len(missing) != 0 {
 			return nil, fmt.Errorf("cannot resolve tool reference: '%s'", missing[0])
 		}
+	}
+	refs, err := tools.NormalizeRefs(refs)
+	if err != nil {
+		return nil, err
 	}
 	baseline, _ := registry.ResolveRefs(refs)
 	bound, err := tools.Bind(baseline)
@@ -150,10 +158,5 @@ func previewTools(registry *tools.Registry, refs []string, override *[]string) (
 			return nil, err
 		}
 	}
-	declarations := bound.Declarations()
-	names := make([]string, 0, len(declarations))
-	for _, tool := range declarations {
-		names = append(names, tool.Name)
-	}
-	return names, nil
+	return bound.Names(), nil
 }

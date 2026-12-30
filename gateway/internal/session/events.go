@@ -154,9 +154,9 @@ func turnUsage(usage conversation.Usage) map[string]json.Number {
 // AgentInfo is the configuration display used by get, info and sync.
 func (snapshot Snapshot) AgentInfo() map[string]any {
 	exec := snapshot.Execution
-	tools := make([]string, 0)
-	for _, tool := range exec.Tools.Declarations() {
-		tools = append(tools, tool.Name)
+	tools := snapshot.ToolNames
+	if tools == nil {
+		tools = []string{}
 	}
 	return map[string]any{
 		"model_name": exec.Model.Name, "model_id": nonempty(exec.Model.ID), "provider_name": exec.Model.ProviderName,

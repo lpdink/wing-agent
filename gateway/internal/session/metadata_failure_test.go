@@ -60,7 +60,7 @@ func TestMetadataFailureBlocksColdAdmission(t *testing.T) {
 				t.Errorf("workspace %v, %v", workspace, err)
 			}
 			if snap, err := service.Resume(ctx, id, Override{}); !errors.Is(err, storage.ErrMetadataUnavailable) {
-				t.Errorf("resumed with yolo=%t tools=%v title=%q error=%v", snap.Execution.Yolo, snap.Execution.Tools.Refs(), value(snap.Metadata.SessionName), err)
+				t.Errorf("resumed with yolo=%t tools=%v title=%q error=%v", snap.Execution.Yolo, snap.ToolNames, value(snap.Metadata.SessionName), err)
 			}
 			if _, err := service.Update(ctx, id, UpdateOptions{Title: ptr("edit")}); !errors.Is(err, ErrNotFound) {
 				t.Errorf("update: %v", err)
@@ -99,7 +99,7 @@ func TestMetadataFailureBlocksColdAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			snap, err := service.Resume(ctx, id, Override{})
-			if err != nil || snap.Execution.Yolo || len(snap.Execution.Tools.Refs()) != 0 || value(snap.Metadata.SessionName) != "keep" || len(snap.Messages) != 1 {
+			if err != nil || snap.Execution.Yolo || len(snap.ToolNames) != 0 || value(snap.Metadata.SessionName) != "keep" || len(snap.Messages) != 1 {
 				t.Fatalf("retry %+v %v", snap, err)
 			}
 			if _, err := service.Update(ctx, id, UpdateOptions{Title: ptr("edited")}); err != nil {

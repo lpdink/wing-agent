@@ -64,8 +64,8 @@ func TestRestoreMissingTemplateKeepsOnlyRecordedPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Execution.Tools.Refs()) != 0 {
-		t.Fatalf("missing template inherited default tools: %v", snap.Execution.Tools.Refs())
+	if len(snap.ToolNames) != 0 {
+		t.Fatalf("missing template inherited default tools: %v", snap.ToolNames)
 	}
 	if snap.Execution.Yolo {
 		t.Fatal("missing template inherited default YOLO")
@@ -92,7 +92,7 @@ func TestRestoreMissingTemplateKeepsOnlyRecordedPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated, err := service.Update(ctx, id, UpdateOptions{Agent: ptr("other")})
-	if err != nil || !slices.Equal(updated.Execution.Tools.Refs(), []string{"Read"}) ||
+	if err != nil || !slices.Equal(updated.ToolNames, []string{"Read"}) ||
 		value(updated.Metadata.TemplateName) != "other" || !strings.Contains(updated.Execution.System.Compose().Text(), "other prompt") ||
 		updated.Execution.Model.Name != "temp-model" || value(updated.Metadata.ModelID) != "temp-model" {
 		t.Fatalf("explicit agent update: %+v model=%+v, %v", updated.Metadata, updated.Execution.Model, err)
@@ -109,10 +109,10 @@ func TestRestoreMissingTemplateKeepsExplicitOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(snap.Execution.Tools.Refs(), []string{"Read"}) || !snap.Execution.Yolo ||
+	if !slices.Equal(snap.ToolNames, []string{"Read"}) || !snap.Execution.Yolo ||
 		value(snap.Execution.MaxTurns) != 4 || !strings.Contains(snap.Execution.System.Compose().Text(), "recorded prompt") {
 		t.Fatalf("recorded overrides lost: tools=%v yolo=%t max_turns=%v prompt=%q",
-			snap.Execution.Tools.Refs(), snap.Execution.Yolo, snap.Execution.MaxTurns, snap.Execution.System.Compose().Text())
+			snap.ToolNames, snap.Execution.Yolo, snap.Execution.MaxTurns, snap.Execution.System.Compose().Text())
 	}
 }
 
@@ -125,10 +125,10 @@ func TestRestoreAbsentTemplateNameUsesDefaultTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if value(snap.Metadata.TemplateName) != "default" || !slices.Equal(snap.Execution.Tools.Refs(), []string{"Read", "Write"}) ||
+	if value(snap.Metadata.TemplateName) != "default" || !slices.Equal(snap.ToolNames, []string{"Read", "Write"}) ||
 		!snap.Execution.Yolo || value(snap.Execution.MaxTurns) != 7 {
 		t.Fatalf("absent template name lost default binding: meta=%+v tools=%v yolo=%t max_turns=%v",
-			snap.Metadata, snap.Execution.Tools.Refs(), snap.Execution.Yolo, snap.Execution.MaxTurns)
+			snap.Metadata, snap.ToolNames, snap.Execution.Yolo, snap.Execution.MaxTurns)
 	}
 }
 
@@ -171,9 +171,9 @@ func TestRestoreMissingTemplateDoesNotSubstituteDefaultModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Execution.Model.Name != "" || snap.Execution.Model.ProviderName != "" || len(snap.Execution.Tools.Refs()) != 0 || snap.Execution.Yolo {
+	if snap.Execution.Model.Name != "" || snap.Execution.Model.ProviderName != "" || len(snap.ToolNames) != 0 || snap.Execution.Yolo {
 		t.Fatalf("missing template used display fallback for execution: model=%+v tools=%v yolo=%t",
-			snap.Execution.Model, snap.Execution.Tools.Refs(), snap.Execution.Yolo)
+			snap.Execution.Model, snap.ToolNames, snap.Execution.Yolo)
 	}
 }
 
@@ -219,11 +219,11 @@ func TestRestoreMissingTemplateUsesCreationModelAndArchiveDisplay(t *testing.T) 
 		t.Fatal(err)
 	}
 	if snap.Execution.Model.ID != "temp-model" || snap.Execution.Model.Name != "temp-model" ||
-		snap.Execution.Model.ProviderName != "probe" || !slices.Equal(snap.Execution.Tools.Refs(), []string{"Write"}) ||
+		snap.Execution.Model.ProviderName != "probe" || !slices.Equal(snap.ToolNames, []string{"Write"}) ||
 		snap.Execution.Yolo || snap.Execution.MaxTurns != nil ||
 		strings.Contains(snap.Execution.System.Compose().Text(), "default prompt") {
 		t.Fatalf("missing template binding lost creation model or widened permissions: model=%+v tools=%v yolo=%t",
-			snap.Execution.Model, snap.Execution.Tools.Refs(), snap.Execution.Yolo)
+			snap.Execution.Model, snap.ToolNames, snap.Execution.Yolo)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {

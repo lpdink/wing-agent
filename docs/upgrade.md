@@ -74,6 +74,22 @@ is not guaranteed.** To go back, restore the entire pre-upgrade snapshot to its
 original paths with the matching old software. Later writes stay in the newer
 copy. Wing does not merge them into the restored data.
 
+## Session tools and backups
+
+New sessions record the template's initial tool selection or your explicit
+`tools` override. Editing or deleting the template later leaves that recorded
+selection in place. Use `wing update` to change an existing session. A session
+keeps its selected references when a host goes offline. Once a conversation
+starts, the model's tool declarations stay frozen across eviction and restart
+until compaction commits.
+
+Back up and restore **the complete session directory** with the gateway stopped.
+`metadata.json` can point to a tool snapshot in `tool-window-a.json` or
+`tool-window-b.json`. Keep both files when present, together with the matching
+history and hidden files. The active slot is identified by metadata and a
+checksum. Copying individual files or mixing backups can prevent recovery.
+The same rule applies to archived sessions.
+
 ## If a session appears in the list but will not resume
 
 The list can show a session using its history alone. If an existing
@@ -84,10 +100,11 @@ restore can return `500 internal_error` naming `metadata.json`.
 **Do not delete the file or replace it with `{}`.** Older sessions that genuinely
 lack metadata can inherit current defaults, including YOLO and tool access.
 Stop writers and [back up](#stop-and-back-up) the session directory, including
-any link and its target. Check permissions. Repair a copy or restore a known-good
-`metadata.json` for that session and history as a regular file. Preserve the
-original separately. Retry the operation and verify the session's tools, YOLO
-setting and history before sending new work.
+any link and its target. Check permissions on metadata and the tool snapshot.
+A missing, unreadable or damaged referenced snapshot also blocks resume.
+Repair a copy or restore the complete session directory from one known-good
+backup. Preserve the original separately. Retry the operation and verify the
+session's tools, YOLO setting and history before sending new work.
 
 ## Numbers in session output
 

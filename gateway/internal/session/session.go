@@ -73,6 +73,8 @@ type Snapshot struct {
 	TurnStartedAt    *time.Time
 	Metadata         storage.Metadata
 	Execution        Execution
+	ToolNames        []string
+	SelectedTools    []string
 	Replay           []conversation.ReplayMessage
 	Events           []conversation.RawRecord
 	Stats            conversation.ContextStats
@@ -334,7 +336,7 @@ func (s *Session) attach(ctx, lifetime context.Context, key string, replay bool,
 		} else {
 			snap.Stats = st.chain.ContextStats()
 			if st.managed != nil {
-				snap.Execution = st.managed.binding.execution(st.managed)
+				st.fillExecution(&snap)
 			}
 		}
 		if !prepare(snap) || lifetime.Err() != nil {
@@ -472,6 +474,14 @@ func (s *Session) Snapshot(ctx context.Context) (Snapshot, error) {
 	})
 }
 
+func (st *state) fillExecution(snap *Snapshot) {
+	m := st.managed
+	snap.Execution = m.binding.execution(m)
+	w := m.binding.window
+	snap.SelectedTools = append([]string{}, w.Selected...)
+	snap.ToolNames = m.service.options.Tools.AvailableNames(w.Selected, w.Catalog)
+}
+
 func (st *state) snapshot(id string) Snapshot {
 	questions := make([]Question, 0, len(st.questions))
 	for _, waiting := range st.questions {
@@ -496,7 +506,7 @@ func (st *state) snapshot(id string) Snapshot {
 		if snapshot.Metadata.Usage == nil {
 			snapshot.Metadata.Usage = &storage.SessionUsage{}
 		}
-		snapshot.Execution = st.managed.binding.execution(st.managed)
+		st.fillExecution(&snapshot)
 		snapshot.Stats = st.chain.ContextStats()
 		snapshot.Backend = st.managed.store.Name()
 		snapshot.SkillsInfo = st.managed.binding.skillsInfo()
