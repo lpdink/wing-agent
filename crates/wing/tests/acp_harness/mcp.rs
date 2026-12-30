@@ -1407,3 +1407,212 @@ async fn mcp_close_during_registration_keeps_one_monitored_stdio_upstream() {
     assert_eq!(gateway.count("/api/session/update"), 0);
     agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_restore_bounds_setup_and_recovers_one_connection_without_another_prompt() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let mut agent = RawAgent::initialized(&home, 2).await;
+    let server = json!({"type":"acp","name":"source","serverId":"private-server"});
+    agent.send(json!({"jsonrpc":"2.0","method":"session/new","id":2,"params":{"cwd":home.path(),"mcpServers":[]}})).await;
+    let sid = agent.response(2).await["result"]["sessionId"].clone();
+    let params = json!({"cwd":home.path(),"sessionId":sid,"mcpServers":[server]});
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/resume","id":3,"params":params}))
+        .await;
+    let connect = next_non_update(&mut agent).await;
+    assert_eq!(connect["method"], "mcp/connect");
+    let (reply, frames) =
+        tokio::time::timeout(Duration::from_secs(4), wait_response(&mut agent, 3))
+            .await
+            .unwrap();
+    assert!(reply.get("result").is_some(), "{reply}");
+    let warning = frames
+        .iter()
+        .find(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("timed out"))
+        })
+        .unwrap();
+    assert!(!warning.to_string().contains("private-server"));
+    assert_eq!(gateway.count("/api/tools/register"), 0);
+    let retry = next_non_update(&mut agent).await;
+    assert_eq!(retry["method"], "mcp/connect", "{retry}");
+    assert_ne!(retry["id"], connect["id"]);
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/resume","id":4,"params":params}))
+        .await;
+    assert!(agent.response(4).await.get("result").is_some());
+    agent.send(json!({"jsonrpc":"2.0","method":"session/new","id":5,"params":{"cwd":home.path(),"mcpServers":[server]}})).await;
+    assert!(
+        agent.response(5).await["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("retry session/new")
+    );
+    agent
+        .send(json!({"jsonrpc":"2.0","id":retry["id"],"result":{"connectionId":"partial"}}))
+        .await;
+    let init = next_non_update(&mut agent).await;
+    assert_eq!(init["params"]["method"], "initialize");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":init["id"],"error":{"code":-32603,"message":"private"}}))
+        .await;
+    let close = next_non_update(&mut agent).await;
+    assert_eq!(close["method"], "mcp/disconnect");
+    assert_eq!(close["params"]["connectionId"], "partial");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":close["id"],"result":{}}))
+        .await;
+    let retry = next_non_update(&mut agent).await;
+    assert_eq!(retry["method"], "mcp/connect");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":retry["id"],"result":{"connectionId":"back"}}))
+        .await;
+    let init = next_non_update(&mut agent).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","id":init["id"],"result":{
+            "protocolVersion":"2025-06-18","capabilities":{"tools":{}}
+        }}))
+        .await;
+    assert_eq!(
+        next_non_update(&mut agent).await["params"]["method"],
+        "notifications/initialized"
+    );
+    let list = next_non_update(&mut agent).await;
+    assert_eq!(list["params"]["method"], "tools/list");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":list["id"],"result":{
+            "tools":[{"name":"echo","inputSchema":{"type":"object"}}]
+        }}))
+        .await;
+    let name = wait_registered(&gateway, 1).await[0]["name"].clone();
+    assert_eq!(gateway.count("/api/session/update"), 0);
+    gateway.push(json!({"type":"tool_call_request","call_id":"borrow","name":name,"arguments":{}}));
+    let call = next_non_update(&mut agent).await;
+    assert_eq!(call["params"]["connectionId"], "back");
+    agent.send(json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[{"type":"text","text":"online"}]}})).await;
+    let result = gateway
+        .wait_ws_inbound("borrow", |f| f["call_id"] == "borrow")
+        .await;
+    assert_eq!(result["result"], "online");
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_restore_closes_partial_connections_on_cancel_and_rejects_invalid_ids() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let mut agent = RawAgent::initialized(&home, 2).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/new","id":2,
+        "params":{"cwd":home.path(),"mcpServers":[]}}))
+        .await;
+    let sid = agent.response(2).await["result"]["sessionId"].clone();
+    let params = json!({"cwd":home.path(),"sessionId":sid,"mcpServers":[
+        {"type":"acp","name":"source","serverId":"private-id"}
+    ]});
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/resume","id":3,"params":params}))
+        .await;
+    let connect = next_non_update(&mut agent).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","id":connect["id"],"result":{"connectionId":""}}))
+        .await;
+    assert_eq!(
+        agent.response(3).await["error"]["message"],
+        "Invalid MCP connection ID"
+    );
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/resume","id":4,"params":params}))
+        .await;
+    let connect = next_non_update(&mut agent).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","id":connect["id"],"result":{"connectionId":"unfinished"}}))
+        .await;
+    let init = next_non_update(&mut agent).await;
+    assert_eq!(init["params"]["method"], "initialize");
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/close","id":5,"params":{"sessionId":sid}}))
+        .await;
+    let (mut cancelled, mut closed, mut disconnected) = (false, false, false);
+    while !(cancelled && closed && disconnected) {
+        let frame = next_non_update(&mut agent).await;
+        if frame["id"] == 4 {
+            assert_eq!(frame["error"]["message"], "Session closing");
+            cancelled = true;
+        } else if frame["id"] == 5 {
+            assert!(frame.get("result").is_some());
+            closed = true;
+        } else if frame["method"] == "mcp/disconnect" {
+            assert_eq!(frame["params"]["connectionId"], "unfinished");
+            agent
+                .send(json!({"jsonrpc":"2.0","id":frame["id"],"result":{}}))
+                .await;
+            disconnected = true;
+        } else {
+            assert_eq!(frame["method"], "$/cancel_request", "{frame}");
+        }
+    }
+    assert_eq!(gateway.count("/api/tools/register"), 0);
+    agent.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_resume_retries_failed_initialization_but_rejects_conflicting_settings() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let mut agent = RawAgent::initialized(&home, 1).await;
+    let script = home.path().join("mcp.sh");
+    let marker = home.path().join("attempts");
+    std::fs::write(
+        &script,
+        format!(
+            "if [ ! -e \"$1\" ]; then touch \"$1\"; exit 1; fi\n{}",
+            include_str!("mcp.sh")
+        ),
+    )
+    .unwrap();
+    let server = json!({"name":"child","command":"/bin/sh","args":[script,marker],
+        "env":[{"name":"MCP_TEST","value":"authorized"}]});
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/new","id":2,
+        "params":{"cwd":home.path(),"mcpServers":[]}}))
+        .await;
+    let sid = agent.response(2).await["result"]["sessionId"].clone();
+    let mut params = json!({"cwd":home.path(),"sessionId":sid,"mcpServers":[server]});
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/load","id":3,"params":params}))
+        .await;
+    let (reply, frames) = wait_response(&mut agent, 3).await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert!(frames.iter().any(|frame| {
+        frame["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("disconnected") && text.contains("retry"))
+    }));
+    params["mcpServers"][0]["env"][0]["value"] = json!("private-replacement");
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/resume","id":4,"params":params}))
+        .await;
+    let error = agent.response(4).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different launch configuration")
+    );
+    assert!(!error.to_string().contains("private-replacement"));
+    let registered = wait_registered(&gateway, 1).await;
+    assert!(
+        registered[0]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("mcp_child_fresh_")
+    );
+    assert_eq!(gateway.count("/api/session/update"), 0);
+    assert_eq!(gateway.count("/api/tools/register"), 1);
+    agent.shutdown().await;
+}

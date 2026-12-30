@@ -17,10 +17,10 @@ while IFS= read -r line; do
             case "$line" in *'"result":{}'*) : ;; *) exit 2 ;; esac ;;
         *'"method":"tools/list"'*)
             if [ -e "$1.drift" ]; then
-                reply '{"tools":[{"name":"fresh","inputSchema":{"type":"object","required":["x"]}},{"name":"stable","inputSchema":{"type":"object"}}]}'
+                reply '{"tools":[{"name":"fresh","inputSchema":{"type":"object","required":["x"]}},{"name":"stable","inputSchema":{"properties":{"x":{"const":9007199254740993,"type":"integer"}},"type":"object"}}]}'
                 continue
             elif [ -e "$1.refresh" ]; then
-                reply '{"tools":[{"name":"fresh","inputSchema":{"type":"object"}},{"name":"stable","inputSchema":{"type":"object"}}]}'
+                reply '{"tools":[{"name":"fresh","inputSchema":{"type":"object"}},{"name":"stable","inputSchema":{"type":"object","properties":{"x":{"type":"integer","const":9007199254740993}}}}]}'
                 continue
             fi
             page=$((page+1))

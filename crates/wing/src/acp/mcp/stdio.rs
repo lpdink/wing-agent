@@ -12,6 +12,9 @@ use super::Result;
 use super::StdioSpec;
 use super::input::{INVALID_LIST, rejected_page};
 
+pub(super) const START_FAILED: &str = "Cannot start MCP process";
+pub(super) const MONITOR_FAILED: &str = "Cannot monitor MCP process";
+pub(super) const REQUEST_FAILED: &str = "MCP server request failed";
 pub(super) const CLOSED: &str = "MCP process disconnected.";
 const QUEUE_LIMIT: usize = 64;
 const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
@@ -62,9 +65,9 @@ impl Process {
         let exits = {
             command.process_group(0);
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
-                .map_err(|_| "Cannot monitor MCP process")?
+                .map_err(|_| MONITOR_FAILED)?
         };
-        let mut child = command.spawn().map_err(|_| "Cannot start MCP process")?;
+        let mut child = command.spawn().map_err(|_| START_FAILED)?;
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel(QUEUE_LIMIT);
@@ -261,7 +264,7 @@ fn receive(
     let result = if frame.get("result").is_some() && frame.get("error").is_none() {
         Ok(frame["result"].take())
     } else {
-        Err("MCP server request failed")
+        Err(REQUEST_FAILED)
     };
     let _ = reply.send(result);
     None
