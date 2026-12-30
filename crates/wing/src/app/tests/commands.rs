@@ -598,6 +598,7 @@ fn feed_info_full(
             template_name: None,
             api_url: "http://x".into(),
             tools: vec![],
+            tool_refs: vec![],
             total_tokens: 0,
             context_window_tokens: 0,
             keep_recent_tokens: 0,

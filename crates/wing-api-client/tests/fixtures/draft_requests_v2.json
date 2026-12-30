@@ -91,6 +91,9 @@
     "tags": [],
     "template_name": "draft-default",
     "thinking": false,
+    "tool_refs": [
+      "Read"
+    ],
     "tools": [
       "Read"
     ],

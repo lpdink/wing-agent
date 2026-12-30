@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // RemoteTools connects the transport to the application-owned tool registry
@@ -21,10 +22,11 @@ type RemoteTools interface {
 }
 
 type RemoteToolSpec struct {
-	Name        string      `json:"name"`
-	LLMName     *string     `json:"llm_name"`
-	Description string      `json:"description"`
-	Params      []ToolParam `json:"params"`
+	Name        string          `json:"name"`
+	LLMName     *string         `json:"llm_name"`
+	Description string          `json:"description"`
+	Params      []ToolParam     `json:"params"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
 type ToolParam struct {
@@ -41,8 +43,6 @@ type ToolCallRequest struct {
 	CallID    string          `json:"call_id"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
-	SessionID string          `json:"session_id,omitempty"`
-	RequestID string          `json:"request_id,omitempty"`
 }
 
 type ToolCallResult struct {
@@ -89,6 +89,26 @@ func (c *Client) SendToolCall(ctx context.Context, call ToolCallRequest) error {
 	case <-c.ctx.Done():
 		return errDisconnected
 	}
+}
+
+// ToolCallCancel asks a still-running remote handler to stop. Cancellation is
+// sent as an ordinary ordered frame on every declared host connection, including
+// tool_runtime sockets that do not receive session events.
+type ToolCallCancel struct {
+	Type   string `json:"type"`
+	CallID string `json:"call_id"`
+}
+
+// CancelToolCall queues behind the request even if its send budget expired.
+func (c *Client) CancelToolCall(id string) {
+	if !c.declared || c.ctx.Err() != nil {
+		return
+	}
+	data, err := encodeJSON(ToolCallCancel{Type: "tool_call_cancel", CallID: id})
+	if err != nil || len(data) > HardFrameBytes {
+		return
+	}
+	c.enqueue(outbound{frames: [][]byte{data}, bytes: len(data), scheduled: time.Now()})
 }
 
 func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
@@ -147,11 +167,15 @@ func decodeRemoteTool(raw json.RawMessage) (RemoteToolSpec, error) {
 		LLMName     *string         `json:"llm_name"`
 		Description *string         `json:"description"`
 		Params      json.RawMessage `json:"params"`
+		InputSchema json.RawMessage `json:"input_schema"`
 	}{Description: &description}
 	if err := json.Unmarshal(raw, &body); err != nil || body.Name == nil || body.Description == nil {
 		return RemoteToolSpec{}, errors.New("invalid remote tool: name and non-null description required")
 	}
 	spec := RemoteToolSpec{Name: *body.Name, LLMName: body.LLMName, Description: *body.Description, Params: []ToolParam{}}
+	if body.InputSchema != nil {
+		spec.InputSchema = bytes.Clone(body.InputSchema)
+	}
 	if body.Params != nil {
 		var params []json.RawMessage
 		if err := json.Unmarshal(body.Params, &params); err != nil || params == nil {
@@ -199,6 +223,16 @@ func (spec *RemoteToolSpec) validate() error {
 		return errors.New("llm_name must match ^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)")
 	case spec.LLMName == nil && !requestIDPattern.MatchString(spec.Name):
 		return errors.New("effective LLM-visible name (llm_name or name) must match ^[a-zA-Z0-9_-]{1,64}$ (provider function-name grammar)")
+	}
+	if len(spec.InputSchema) != 0 {
+		var schema map[string]json.RawMessage
+		var kind string
+		if json.Unmarshal(spec.InputSchema, &schema) != nil || schema == nil || json.Unmarshal(schema["type"], &kind) != nil || kind != "object" {
+			return errors.New("tool input_schema must declare type object")
+		}
+		if len(spec.Params) != 0 {
+			return errors.New("tool must provide either params or input_schema")
+		}
 	}
 	for _, param := range spec.Params {
 		if !paramType(param.Type) {

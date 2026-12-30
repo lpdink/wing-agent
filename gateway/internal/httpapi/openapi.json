@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Wing Gateway API",
-    "description": "Wing Agent Gateway API.\n\n## 协议\n\nGateway 同时提供两种协议：\n\n- **HTTP**（RPC 风格）：session 管理、订阅管理、消息发送\n- **WebSocket** (`/ws`)：实时事件流（ReAct 事件、状态变更事件）\n\n## 订阅模型\n\n1. 客户端建立 WS 连接，获取 `client_id`\n2. 通过 HTTP `POST /api/session/create` 创建 session\n3. 通过 HTTP `POST /api/session/subscribe`（携带 `X-Client-Id` header）订阅 session 事件：请求体的 `replay` 决定要不要订阅那一刻的会话快照，`kinds` 是这之后实时事件的 type 白名单（缺省 = 全部，`[]` = 一条都不收）\n4. 一个 WS 连接可以订阅多个 session\n\n## 单轮工具\n\n仅显式声明 `client_id` 且有用户消息权限的 `/ws` 连接可在直接用户帧携带 `scoped_tools`。指定完整 `session_id` 和 `request_id`，清单元素含模型名 `name`、可选 `description` 和 `type` 为 `object` 的 `input_schema`。仅本次输入可用，私有 `tool_call_request` 携带该会话和请求 ID。原连接按 `call_id` 回 `tool_call_result` 或接收 `tool_call_cancel`。\n",
+    "description": "Wing Agent Gateway API.\n\n## 协议\n\nGateway 同时提供两种协议：\n\n- **HTTP**（RPC 风格）：session 管理、订阅管理、消息发送\n- **WebSocket** (`/ws`)：实时事件流（ReAct 事件、状态变更事件）\n\n## 订阅模型\n\n1. 客户端建立 WS 连接，获取 `client_id`\n2. 通过 HTTP `POST /api/session/create` 创建 session\n3. 通过 HTTP `POST /api/session/subscribe`（携带 `X-Client-Id` header）订阅 session 事件：请求体的 `replay` 决定要不要订阅那一刻的会话快照，`kinds` 是这之后实时事件的 type 白名单（缺省 = 全部，`[]` = 一条都不收）\n4. 一个 WS 连接可以订阅多个 session\n",
     "version": "0.1.0"
   },
   "servers": [
@@ -332,7 +332,7 @@
             }
           },
           "400": {
-            "description": "请求标识无效、找不到指定的待回复工具调用或携带了仅限 WebSocket 的 scoped_tools",
+            "description": "请求标识无效或找不到指定的待回复工具调用",
             "content": {
               "application/json": {
                 "schema": {
@@ -1667,7 +1667,7 @@
           "tools"
         ],
         "summary": "注册远程工具",
-        "description": "先连接 /ws?client_id=…，用同一 client_id 注册。网关在该连接发送 tool_call_request，宿主按 RemoteToolCallResult 通过原连接应答。每个调用只接受一次结果。",
+        "description": "先连接 /ws?client_id=…，用同一 client_id 注册；每次提交完整替换该连接的工具目录（空列表撤销）。网关在该连接发送 tool_call_request 或 tool_call_cancel，宿主按 RemoteToolCallResult 通过原连接应答。每个调用只接受一次结果。",
         "x-websocket-result": {
           "$ref": "#/components/schemas/RemoteToolCallResult"
         },
@@ -5571,7 +5571,13 @@
             },
             "type": "array",
             "title": "Params",
-            "description": "工具参数列表（复用核心 ToolParam）"
+            "description": "工具参数列表（复用核心 ToolParam；与 input_schema 二选一）"
+          },
+          "input_schema": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Input Schema",
+            "description": "完整工具 JSON Schema 根对象（须声明 type object）；与 params 二选一，嵌套数字与字段原样保留"
           }
         },
         "type": "object",
@@ -5579,7 +5585,7 @@
           "name"
         ],
         "title": "RemoteToolSpec",
-        "description": "远程工具规格——tool host 注册单个工具的 schema。\n\n复用核心 ToolParam，与内置工具 schema 同构。注册后以 client_id 为\nnamespace 落入核心 registry，配置引用形如 ``<client_id>.<name>``。\n\nllm_name 由端上自选（LLM 实际看到的名字）；null 时退化为裸 name。\n运行时**不**自动以 client_id 限定 llm_name——当前模型尚不适合同时持有\n两个同名工具（如两个 Read），两个 effective_llm_name 相同的工具绑定到\n同一 agent 会在 create session 时失败，这是预期行为。"
+        "description": "远程工具规格——tool host 注册单个工具的 schema。\n\n复用核心 ToolParam 或直接提供完整 input_schema（根须为 type object）。注册后以\nclient_id 为 namespace 落入核心 registry，配置引用形如 ``<client_id>.<name>``。\n每次注册完整替换该连接的工具目录；空列表撤销全部工具。\n\nllm_name 由端上自选（LLM 实际看到的名字）；null 时退化为裸 name。\n运行时**不**自动以 client_id 限定 llm_name——当前模型尚不适合同时持有\n两个同名工具（如两个 Read），两个 effective_llm_name 相同的工具绑定到\n同一 agent 会在 create session 时失败，这是预期行为。"
       },
       "ResolveAgentRequest": {
         "properties": {
@@ -5985,9 +5991,8 @@
           "session_id",
           "content"
         ],
-        "not": {"required": ["scoped_tools"]},
         "title": "SendMessageRequest",
-        "description": "HTTP 消息不接受 scoped_tools，即使提供了 X-Client-Id 也会返回 400。"
+        "description": "普通消息请求体。"
       },
       "SendMessageResponse": {
         "properties": {
@@ -6352,6 +6357,14 @@
             "type": "array",
             "title": "Tools",
             "description": "已启用的工具名称列表"
+          },
+          "tool_refs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tool Refs",
+            "description": "当前可用工具引用（静态选中且当前可解析；含远程 namespace）"
           },
           "context_window_tokens": {
             "type": "integer",

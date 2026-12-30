@@ -259,11 +259,6 @@ func (s *Session) Post(ctx context.Context, in Input) error {
 				return err
 			}
 		}
-		if in.scope != nil {
-			if err := in.scope.admit(st.managed, in); err != nil {
-				return err
-			}
-		}
 		directed := in.ToolCallID != "" || in.Directed
 		waiting := st.questions[in.ToolCallID]
 		if directed && waiting == nil {
@@ -490,6 +485,9 @@ func (st *state) snapshot(id string) Snapshot {
 		TurnStartedAt: st.startedAt,
 	}
 	if st.managed != nil {
+		if st.managed.binding.pendingPublication == nil {
+			_ = st.managed.binding.refreshTools(st.managed.service.options.Tools)
+		}
 		pending := make(map[string]bool, len(st.questions))
 		for id := range st.questions {
 			pending[id] = true

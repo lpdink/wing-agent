@@ -629,6 +629,10 @@ pub struct SessionInfoResponse {
     pub template_name: Option<String>,
     pub api_url: String,
     pub tools: Vec<String>,
+    /// 当前可用工具引用（静态选中且当前可解析；含远程 namespace）。
+    /// 旧网关缺字段时为空；空列表不出现在序列化结果中以保持历史 body 往返。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_refs: Vec<String>,
     pub total_tokens: i64,
     pub context_window_tokens: i64,
     /// Effective recent-context budget for compaction.
@@ -1383,7 +1387,7 @@ pub struct ErrorResponse {
 // ============================================================
 
 /// 客户端注册远程工具时提交的 `httpapi.ToolParam` 字段。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolParam {
     pub name: String,
     #[serde(rename = "type")]
@@ -1399,7 +1403,7 @@ pub struct ToolParam {
 }
 
 /// 远程工具规格（镜像 `httpapi.RemoteToolSpec`）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteToolSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1408,6 +1412,8 @@ pub struct RemoteToolSpec {
     pub llm_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<ToolParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
 }
 
 /// POST /api/tools/register 请求体。
@@ -1456,16 +1462,6 @@ fn deserialize_tool_object<'de, D: serde::Deserializer<'de>>(
     Ok(value)
 }
 
-/// One WebSocket prompt's model-visible tool. The schema is passed to the provider intact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScopedToolSpec {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    #[serde(deserialize_with = "deserialize_tool_object")]
-    pub input_schema: serde_json::Value,
-}
-
 /// Decode the original WebSocket text to check tool arguments before rounding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsToolCallRequest {
@@ -1475,14 +1471,9 @@ pub struct WsToolCallRequest {
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_tool_object")]
     pub arguments: serde_json::Value,
-    /// Scoped calls carry both IDs. Match them to a live prompt on this connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
 }
 
-/// Stop the task for this scoped RPC if it is still running.
+/// Stop the task for this RPC if it is still running.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsToolCallCancel {
     #[serde(rename = "type")]

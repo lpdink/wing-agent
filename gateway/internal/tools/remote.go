@@ -19,14 +19,18 @@ type RemoteRequest struct {
 	CallID    string          `json:"call_id"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
-	SessionID string          `json:"session_id,omitempty"`
-	RequestID string          `json:"request_id,omitempty"`
 }
 
 // Sender queues or sends via the connection's single writer. It must be safe
 // for concurrent calls and return promptly when ctx is cancelled.
 type Sender interface {
 	SendToolCall(ctx context.Context, request RemoteRequest) error
+}
+
+// CancelSender is implemented by transports that can queue a cancellation
+// frame behind an already attempted call.
+type CancelSender interface {
+	CancelToolCall(callID string)
 }
 
 // Host identifies one attachment, even if the same client ID reconnects.
@@ -41,6 +45,7 @@ type Host struct {
 type pendingCall struct {
 	ctx      context.Context
 	deadline time.Time
+	tool     string
 	done     chan remoteResult
 }
 
@@ -137,8 +142,9 @@ func validateRemoteName(spec Spec) error {
 	return nil
 }
 
-// RegisterBatch atomically installs specs for the connection selected by the
-// HTTP adapter.
+// RegisterBatch atomically replaces the connection's full catalog. Removed
+// tools abort their in-flight calls, and an invalid batch leaves the previous
+// catalog untouched.
 func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 	if host == nil {
 		return nil, fmt.Errorf("no active WebSocket connection")
@@ -166,19 +172,36 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 		refs = append(refs, binding.entry.Ref)
 	}
 	r.registry.mu.Lock()
-	defer r.registry.mu.Unlock()
 	if r.hosts[clientID] != host {
+		r.registry.mu.Unlock()
 		return nil, fmt.Errorf("client '%s' has no active WebSocket connection", clientID)
 	}
 	if len(duplicates) > 0 {
+		r.registry.mu.Unlock()
 		slices.Sort(duplicates)
 		for i, name := range duplicates {
 			duplicates[i] = "'" + name + "'"
 		}
 		return nil, fmt.Errorf("duplicate tool names in request: [%s]", strings.Join(duplicates, ", "))
 	}
-	if err := r.registry.registerLocked(clientID, bindings); err != nil {
-		return nil, err
+	names := make(map[string]struct{}, len(bindings))
+	for _, binding := range bindings {
+		names[binding.entry.Name] = struct{}{}
+	}
+	var aborted []string
+	for callID, call := range host.pending {
+		if _, kept := names[call.tool]; !kept {
+			if settle(host, callID, remoteResult{err: fail("remote tool call aborted: tool '%s' unavailable", call.tool)}) {
+				aborted = append(aborted, callID)
+			}
+		}
+	}
+	r.registry.replaceLocked(clientID, bindings)
+	r.registry.mu.Unlock()
+	if canceller, ok := host.sender.(CancelSender); ok {
+		for _, callID := range aborted {
+			canceller.CancelToolCall(callID)
+		}
 	}
 	return refs, nil
 }
@@ -202,10 +225,6 @@ func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
 }
 
 func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage) (Output, error) {
-	return r.dispatchWithScope(ctx, inv, clientID, name, args, nil)
-}
-
-func (r *Remote) dispatchWithScope(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage, scope *promptHost) (Output, error) {
 	timeout := DefaultRemoteTimeout
 	if r.timeout != nil {
 		timeout = r.timeout()
@@ -216,18 +235,24 @@ func (r *Remote) dispatchWithScope(ctx context.Context, inv *Invocation, clientI
 	_, _ = rand.Read(idBytes[:])
 	callID := hex.EncodeToString(idBytes[:])
 	deadline, _ := budget.Deadline()
-	call := &pendingCall{ctx: ctx, deadline: deadline, done: make(chan remoteResult, 1)}
+	call := &pendingCall{ctx: ctx, deadline: deadline, tool: name, done: make(chan remoteResult, 1)}
 	r.registry.mu.Lock()
 	host := r.hosts[clientID]
-	if host == nil || (scope != nil && host != scope.host) {
-		r.registry.mu.Unlock()
+	_, live := r.registry.namespaces[clientID][name]
+	unavailable := host == nil || !live
+	if !unavailable {
+		host.pending[callID] = call
+	}
+	r.registry.mu.Unlock()
+	if unavailable {
 		if ctx.Err() == nil {
 			inv.recordError("remote_unavailable")
 		}
-		return Output{}, fail("remote tool '%s' unavailable: client '%s' is not connected", name, clientID)
+		if host == nil {
+			return Output{}, fail("remote tool '%s' unavailable: client '%s' is not connected", name, clientID)
+		}
+		return Output{}, fail("remote tool '%s' unavailable: tool is not registered for client '%s'", name, clientID)
 	}
-	host.pending[callID] = call
-	r.registry.mu.Unlock()
 
 	sendCtx, cancelSend := context.WithCancel(budget)
 	defer cancelSend()
@@ -239,16 +264,13 @@ func (r *Remote) dispatchWithScope(ctx context.Context, inv *Invocation, clientI
 	err := sendCtx.Err()
 	attempted := err == nil
 	if attempted {
-		request := RemoteRequest{CallID: callID, Name: name, Arguments: args}
-		if scope != nil {
-			request.SessionID, request.RequestID = inv.SessionID, scope.requestID
-		}
-		err = host.sender.SendToolCall(sendCtx, request)
+		err = host.sender.SendToolCall(sendCtx, RemoteRequest{CallID: callID, Name: name, Arguments: args})
 	}
+	canceller, canCancel := host.sender.(CancelSender)
 	finish := func(err error) {
 		outcome := remoteFailure(ctx, deadline, timeout, name, err)
-		if r.finish(host, callID, outcome) && scope != nil && attempted {
-			scope.cancel(callID)
+		if r.finish(host, callID, outcome) && attempted && canCancel && host.ctx.Err() == nil {
+			canceller.CancelToolCall(callID)
 		}
 	}
 	if err != nil || budget.Err() != nil {

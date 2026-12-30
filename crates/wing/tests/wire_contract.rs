@@ -645,22 +645,15 @@ fn both_gateways_drive_tui_replay_and_stdio_rendering() {
 }
 
 #[test]
-fn scoped_tool_rpc_preserves_the_prompt_route() {
-    use wing::protocol::ClientRequest;
+fn remote_tool_rpc_is_scoped_only_by_host_ref_and_call_id() {
     use wing_api_client::models::{WsToolCallCancel, WsToolCallRequest};
 
-    let mut frames = include_str!("fixtures/wire_scoped_tools.jsonl").lines();
-    let prompt = frames.next().unwrap();
+    let mut frames = include_str!("fixtures/wire_remote_tools.jsonl").lines();
     let call = frames.next().unwrap();
     let cancel = frames.next().unwrap();
     assert!(frames.next().is_none());
-    let message: ClientRequest = serde_json::from_str(prompt).unwrap();
     let request: WsToolCallRequest = serde_json::from_str(call).unwrap();
     let stop: WsToolCallCancel = serde_json::from_str(cancel).unwrap();
-    assert_eq!(
-        wire(&message),
-        serde_json::from_str::<serde_json::Value>(prompt).unwrap()
-    );
     assert_eq!(
         wire(&request),
         serde_json::from_str::<serde_json::Value>(call).unwrap()
@@ -669,6 +662,8 @@ fn scoped_tool_rpc_preserves_the_prompt_route() {
         wire(&stop),
         serde_json::from_str::<serde_json::Value>(cancel).unwrap()
     );
+    let frame: serde_json::Value = serde_json::from_str(call).unwrap();
+    assert!(frame.get("session_id").is_none() && frame.get("request_id").is_none());
     for frame in [call, cancel] {
         let event: WingEvent = serde_json::from_str(frame).unwrap();
         assert_eq!(
@@ -677,17 +672,13 @@ fn scoped_tool_rpc_preserves_the_prompt_route() {
         );
         assert!(event.meta().is_none());
     }
-    assert_eq!(message.scoped_tools[0].name, request.name);
-    assert_eq!(request.session_id.as_ref(), Some(&message.session_id));
-    assert_eq!(request.request_id.as_ref(), Some(&message.request_id));
     assert_eq!(request.frame_type, "tool_call_request");
     assert_eq!(request.call_id, stop.call_id);
     assert_eq!(stop.frame_type, "tool_call_cancel");
 }
 
 #[test]
-fn scoped_tool_numbers_are_never_silently_rounded() {
-    use wing::protocol::ClientRequest;
+fn remote_tool_numbers_are_never_silently_rounded() {
     use wing_api_client::models::WsToolCallRequest;
 
     fn check_event(raw: &str, expected: &serde_json::Value) {
@@ -702,33 +693,23 @@ fn scoped_tool_numbers_are_never_silently_rounded() {
             },
         ] = events.as_slice()
         else {
-            panic!("lost the private route")
+            panic!("lost the remote call")
         };
         let frame: serde_json::Value = serde_json::from_str(raw).unwrap();
         assert_eq!(frame["call_id"], call_id.as_str());
         assert_eq!(arguments, expected);
     }
 
-    let mut frames = include_str!("fixtures/wire_scoped_numbers.jsonl").lines();
+    let mut frames = include_str!("fixtures/wire_remote_numbers.jsonl").lines();
     for number in ["18446744073709551617", "0.123456789012345678901"] {
-        let prompt = frames.next().unwrap();
         let call = frames.next().unwrap();
-        assert!(prompt.contains(number) && call.contains(number));
-        let errors = [
-            serde_json::from_str::<ClientRequest>(prompt).unwrap_err(),
-            serde_json::from_str::<WsToolCallRequest>(call).unwrap_err(),
-        ];
-        for err in errors {
-            assert!(err.to_string().contains("lossless"), "{err}");
-        }
+        assert!(call.contains(number));
+        let error = serde_json::from_str::<WsToolCallRequest>(call).unwrap_err();
+        assert!(error.to_string().contains("lossless"), "{error}");
         check_event(call, &serde_json::Value::Null);
     }
-    // The shortest decimal for this f64 is identical to the Go token.
-    let prompt: ClientRequest = serde_json::from_str(frames.next().unwrap()).unwrap();
     let raw = frames.next().unwrap();
     let call: WsToolCallRequest = serde_json::from_str(raw).unwrap();
-    let limit = &prompt.scoped_tools[0].input_schema["properties"]["limit"]["const"];
-    assert_eq!(limit.to_string(), "90.33333333333333");
     assert_eq!(call.arguments["bounds"][0].to_string(), "90.33333333333333");
     check_event(raw, &call.arguments);
     assert!(frames.next().is_none());

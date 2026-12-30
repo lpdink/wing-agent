@@ -134,6 +134,10 @@ func TestRemoteImageWriteCancellationAndDeadline(t *testing.T) {
 			cancel()
 			t.Fatal(err)
 		}
+		if _, err := remote.RegisterBatch(host, []Spec{{Name: "Capture"}}); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
 		writes := 0
 		inv := Invocation{Media: mediaFunc(func(writeCtx context.Context, _ string, _ []byte) error {
 			writes++

@@ -66,6 +66,7 @@ type binding struct {
 	limits               *conversation.CompactLimits
 	resources            conversation.Resources
 	tools                tools.Snapshot
+	selected             []string
 	executable           []conversation.ToolDeclaration
 	declarations         conversation.Declarations
 	workspace            string
@@ -265,7 +266,6 @@ func displayModel(config *settings.Config, meta storage.Metadata) settings.Model
 	return settings.ModelRef{}
 }
 
-// Scoped tools have no registry namespace and never enter the session binding.
 func projectToolDeclarations(snapshot tools.Snapshot, namespaces map[string]string) ([]conversation.ToolDeclaration, error) {
 	ordered := snapshot.Declarations()
 	declarations := make([]conversation.ToolDeclaration, 0, len(ordered))
@@ -289,6 +289,7 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bo
 	if refs != nil {
 		requested = *refs
 	}
+	b.selected = slices.Clone(requested)
 	bindings, missing := registry.ResolveRefs(requested)
 	if !restore && refs != nil && len(missing) != 0 {
 		return invalidf("cannot resolve tool reference: '%s'", missing[0])
@@ -313,6 +314,80 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bo
 	}
 	b.tools, b.executable = snapshot, declarations
 	return nil
+}
+
+// refreshTools silently re-resolves selected stable refs against live catalog
+// availability. Host lifecycle never writes a user reminder or rewrites refs.
+func (b *binding) refreshTools(registry *tools.Registry) error {
+	if registry == nil {
+		return nil
+	}
+	bindings, _ := registry.ResolveRefs(b.selected)
+	snapshot, err := tools.Bind(bindings)
+	if err != nil {
+		// A live name conflict leaves no usable tool set until selection changes.
+		bindings = nil
+		snapshot, _ = tools.Bind(nil)
+	}
+	namespaces := make(map[string]string, len(bindings))
+	for _, tool := range bindings {
+		entry := tool.Entry()
+		namespaces[entry.LLMName] = entry.Namespace
+	}
+	declarations, err := projectToolDeclarations(snapshot, namespaces)
+	if err != nil {
+		return err
+	}
+	changed := !sameExecutable(b.executable, declarations)
+	b.tools = snapshot
+	if changed {
+		b.executable = declarations
+		b.declarations = conversation.SyncDeclarations(declarations)
+	}
+	return nil
+}
+
+func sameExecutable(previous, next []conversation.ToolDeclaration) bool {
+	if len(previous) != len(next) {
+		return false
+	}
+	for i := range previous {
+		if previous[i].Namespace != next[i].Namespace || previous[i].Name != next[i].Name ||
+			!bytes.Equal(previous[i].OpenAI, next[i].OpenAI) {
+			return false
+		}
+	}
+	return true
+}
+
+// remoteOnlyToolChange reports a semantic declaration change that only touches
+// non-default (remote) namespaces. Schema changes count even with the same name.
+func remoteOnlyToolChange(previous, next []conversation.ToolDeclaration) (changed, remoteOnly bool) {
+	type identity struct{ namespace, name string }
+	old := make(map[identity]json.RawMessage, len(previous))
+	current := make(map[identity]json.RawMessage, len(next))
+	for _, tool := range previous {
+		old[identity{tool.Namespace, tool.Name}] = tool.OpenAI
+	}
+	for _, tool := range next {
+		current[identity{tool.Namespace, tool.Name}] = tool.OpenAI
+	}
+	check := func(entries map[identity]json.RawMessage, other map[identity]json.RawMessage) {
+		for key, schema := range entries {
+			otherSchema, ok := other[key]
+			if ok && bytes.Equal(schema, otherSchema) {
+				continue
+			}
+			changed = true
+			if key.namespace == tools.DefaultNamespace {
+				remoteOnly = false
+			}
+		}
+	}
+	remoteOnly = true
+	check(old, current)
+	check(current, old)
+	return changed, remoteOnly
 }
 
 func (b binding) execution(m *managedSession) Execution {
@@ -368,13 +443,10 @@ func (t *Turn) Execution(ctx context.Context) (Execution, error) {
 		if st.managed.binding.pendingPublication != nil {
 			return Execution{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 		}
-		execution := st.managed.binding.execution(st.managed)
-		if scope := t.scopedTools(); scope != nil {
-			if err := scope.apply(st.managed, &execution); err != nil {
-				return Execution{}, err
-			}
+		if err := st.managed.binding.refreshTools(st.managed.service.options.Tools); err != nil {
+			return Execution{}, invalidf("%s", err)
 		}
-		return execution, nil
+		return st.managed.binding.execution(st.managed), nil
 	})
 }
 
@@ -481,6 +553,10 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding) error {
 		return st.saveMetadata(meta)
 	}
 	next.recoveredPublication = false
+	if changed, remoteOnly := remoteOnlyToolChange(m.binding.executable, next.executable); changed && remoteOnly {
+		next.declarations = conversation.SyncDeclarations(next.executable)
+		return st.saveMetadata(meta)
+	}
 	declarations, reminder, err := next.declarations.PlanToolChange(st.chain.Window(), next.executable)
 	if err != nil {
 		return err

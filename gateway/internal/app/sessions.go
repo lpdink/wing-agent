@@ -36,11 +36,6 @@ func (s *sessionTransport) Post(ctx context.Context, message httpapi.Message) er
 	if message.ToolCallID != nil {
 		input.ToolCallID = *message.ToolCallID
 	}
-	if len(message.ScopedTools) > 0 {
-		if err := s.remote.scope(message, &input); err != nil {
-			return &httpapi.Error{Status: http.StatusBadRequest, Detail: err.Error()}
-		}
-	}
 	err := s.service.Post(ctx, message.SessionID, input)
 	if errors.Is(err, session.ErrInactiveAsk) {
 		return feedbackError(message.Client)
@@ -230,6 +225,7 @@ func (s *sessionTransport) info(w http.ResponseWriter, r *http.Request) {
 	httpapi.WriteJSON(w, 200, map[string]any{
 		"model": exec.Model.Name, "model_id": nonemptyString(exec.Model.ID), "provider_name": nonemptyString(exec.Model.ProviderName),
 		"model_display_name": exec.Model.Spec.DisplayName, "api_url": exec.ProviderURL, "tools": snap.AgentInfo()["tools"],
+		"tool_refs":    exec.Tools.Refs(),
 		"total_tokens": snap.Stats.Tokens, "context_window_tokens": window,
 		"thinking": exec.EffectiveThinking, "reasoning_effort": exec.EffectiveEffort, "yolo": exec.Yolo,
 		"session_name": meta.SessionName, "workdir": meta.Workspace, "parent_session_id": meta.ParentSessionID,

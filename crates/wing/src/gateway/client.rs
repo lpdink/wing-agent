@@ -551,7 +551,6 @@ impl RequestSender {
             tool_call_id,
             media,
             origin_session_id,
-            scoped_tools: Vec::new(),
         };
         self.enqueue(Frame::Message(request)).await
     }

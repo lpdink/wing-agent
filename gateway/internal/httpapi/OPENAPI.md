@@ -43,6 +43,10 @@ git diff -- crates/wing-api-client/tests/fixtures crates/wing/tests/fixtures
 
 [wire_remote_media.jsonl](../../../crates/wing/tests/fixtures/wire_remote_media.jsonl) 也由 `TestWSWireFixtures` 生成。[Go 生产器](ws_wire_remote_test.go) 经实际宿主连接捕获工具请求和解码过的失败回包，再用同一张合成 PNG 生成会话结果事件和历史消息。第二行对照 `RemoteToolCallResult`，第四行对照 `HistoryMessage`。[Rust 回环测试](../../../crates/wing/tests/ws_remote_media.rs) 检查宿主实际收发、即时事件及回放，真实网关的完整调用链见 [Probe](../../../libs/wing-probe/scenarios/test_remote_media.py)。
 
+### 远程工具宿主样本
+
+[wire_remote_tools.jsonl](../../../crates/wing/tests/fixtures/wire_remote_tools.jsonl) 和 [wire_remote_numbers.jsonl](../../../crates/wing/tests/fixtures/wire_remote_numbers.jsonl) 由 `TestWSWireFixtures` 经 [Go 生产器](ws_wire_remote_tools_test.go) 生成：使用只具 `tool_runtime` 角色的声明 WS 宿主，通过真实发送队列记录普通 `tool_call_request` 与随后排队的 `tool_call_cancel`，并覆盖 JSON 数字保真。Rust [wire_contract](../../../crates/wing/tests/wire_contract.rs) 核对无 `session_id`/`request_id` 的普通帧形状、取消帧和数字解码；完整跨会话行为见 [Probe](../../../libs/wing-probe/scenarios/test_scoped_tools.py)。
+
 ### 会话数字样本
 
 上述命令也更新两份当前样本。`gateway/internal/app/http_wire_numbers_test.go` 通过冷恢复、真实 HTTP 路由和 SQLite 生成 `crates/wing-api-client/tests/fixtures/session_numbers_wire.json`。`gateway/internal/httpapi/ws_wire_numbers_test.go` 通过实际发送队列与分片器生成 `crates/wing/tests/fixtures/wire_numbers.jsonl`。这两份都不写入 `v010/`。
