@@ -13,10 +13,14 @@ git 生成提交时调用本钩子，参数 = 提交信息文件（.git/COMMIT_E
 `.github/workflows/pr-title.yml` 把 PR 标题写进一个临时文件后原样调用本脚本——判据只有
 这一份实现，别在别处再写一遍（否则两处会分叉）。
 merge / revert / fixup / squash / amend 前缀免首行格式检查，也不自动署名。
-Wing 仅在校验通过后为本工作树的普通提交补模型共同作者。逃生舱：git commit --no-verify。
+Wing 仅在校验通过后为本工作树的普通提交补模型共同作者：用 `wing info --json` 读取
+当前会话模型的 `model_display_name`，只接受本文件 `MODEL_DISPLAY_NAMES` 中的规范展示名
+（大小写、空格以白名单为准）。缺失、查询失败或不在白名单时阻止提交并给出配置提示。
+逃生舱：git commit --no-verify。
 """
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -98,28 +102,69 @@ def problems(lines, subject):
     return found
 
 
-# 调用名可能包含私有路由或别名。只公开可识别的末段，不猜测未知模型。
-MODEL_RE = re.compile(
-    r"(?:[a-z0-9][a-z0-9._-]*/)*"
-    r"(gpt-6\.[23](?:-(?:astra|sol))?"
-    r"|gpt-5(?:\.\d)?(?:-(?:codex|mini|nano|pro))?"
-    r"|gpt-4(?:o(?:-mini)?|\.1(?:-(?:mini|nano))?|-turbo)?"
-    r"|claude-(?:opus|sonnet|haiku)-\d(?:[.-]\d{1,2})?(?:-\d{8})?"
-    r"|gemini-\d(?:\.\d)?-(?:pro|flash)"
-    r"|deepseek-(?:flash|[rv]\d(?:\.\d)?))",
-    re.ASCII | re.IGNORECASE,
+def normalize_display_key(value):
+    """大小写、`-` / `_` 与空格归一；数字间的单段版本连字符按点等价。"""
+    text = value.strip().lower()
+    text = re.sub(r"(?<=\d)-(?=\d{1,2}(?!\d))", ".", text)
+    return re.sub(r"[-_\s]+", " ", text).strip()
+
+
+#: 规范展示名白名单；Wing 配置的 `display_name` 归一化后命中才生成 Co-authored-by。
+#: 只收录已经遇到并确认的身份，不做预先枚举（遇见一个加一个）。
+MODEL_DISPLAY_NAMES = (
+    "DeepSeek Flash",
+    "GPT 6.2 Sol",
+    "GPT 6.3 Astra",
 )
+DISPLAY_WHITELIST = {normalize_display_key(name): name for name in MODEL_DISPLAY_NAMES}
 
 
-def model_identity(model):
-    match = MODEL_RE.fullmatch(model) if len(model) <= 256 else None
-    if not match:
+def model_identity(display_name):
+    if not isinstance(display_name, str) or len(display_name) > 128:
         return None
-    slug = re.sub(r"(\d)-(\d{1,2})(?=-|$)", r"\1.\2", match[1].lower())
-    family, version = slug.split("-", 1)
-    brand = {"gpt": "GPT", "deepseek": "DeepSeek"}.get(family, family.capitalize())
-    name = " ".join(part.capitalize() for part in re.split(r"-(?!\d{8}$)", version))
-    return f"{brand} {name}", f"{slug}@users.noreply.github.com"
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in display_name):
+        return None
+    canonical = DISPLAY_WHITELIST.get(normalize_display_key(display_name))
+    if canonical is None:
+        return None
+    slug = re.sub(r"[^a-z0-9.]+", "-", canonical.lower()).strip("-")
+    return canonical, f"{slug}@users.noreply.github.com"
+
+
+def wing_display_name(session_id):
+    """查询当前会话模型的展示名；CLI / 响应不可用时返回 None。"""
+    try:
+        result = subprocess.run(
+            ["wing", "info", "--json", "--", session_id],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        info = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return info.get("model_display_name") if isinstance(info, dict) else None
+
+
+def model_blocked_message():
+    print("", file=sys.stderr)
+    print("❌ Wing: 无法确认本批次模型的规范展示名，已阻止提交。", file=sys.stderr)
+    print(
+        "   请模型/agent 先识别自己是谁：查看 `wing info <会话 ID> --json` 的 "
+        "model_display_name；在 Wing 配置中把当前模型的 display_name 设为规范名字"
+        "（保持大小写、空格分隔，如 `DeepSeek Flash`），并把它的正规化名字加入 "
+        ".githooks/commit-msg 的 MODEL_DISPLAY_NAMES 白名单。",
+        file=sys.stderr,
+    )
+    print(
+        "   配置完成后重新提交；确需原样提交：git commit --no-verify",
+        file=sys.stderr,
+    )
 
 
 def git(*args, data=b""):
@@ -193,27 +238,29 @@ def valid_session_id(value):
 def add_coauthor(path, message, end, subject, comment):
     session_id = os.environ.get("WING_SESSION_ID")
     if session_id is None or not subject or subject.startswith(GENERATED_PREFIXES):
-        return
+        return 0
+    if not os.environ.get("WING_MODEL_NAME", ""):
+        return 0
     if not valid_session_id(session_id):
         print("Wing: WING_SESSION_ID 无效，跳过 Co-authored-by。", file=sys.stderr)
-        return
+        return 0
     if "Co-authored-by: ".startswith(comment):
         print("Wing: Git 注释前缀会隐藏署名，跳过 Co-authored-by。", file=sys.stderr)
-        return
+        return 0
     if any(
         (path.parent / head).exists()
         for head in ("MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD")
     ):
-        return
+        return 0
 
-    model = os.environ.get("WING_MODEL_NAME", "")
-    identity = model_identity(model)
+    identity = model_identity(wing_display_name(session_id))
     if not identity:
-        print("Wing: 无法确认本批次模型，跳过 Co-authored-by。", file=sys.stderr)
-        return
+        model_blocked_message()
+        return 1
     name, email = identity
     if email != os.environ.get("GIT_AUTHOR_EMAIL", "").lower():
         write_trailer(path, message, end, name, email)
+    return 0
 
 
 def write_trailer(path, message, end, name, email):
@@ -279,11 +326,16 @@ def main():
             unchanged = True
         if source is None and not found and not unchanged and lines:
             try:
-                add_coauthor(path, message, lines[-1][0], subject, comment)
+                blocked = add_coauthor(
+                    path, message, lines[-1][0], subject, comment
+                )
             except (OSError, subprocess.SubprocessError):
                 print(
                     "Wing: 无法添加 Co-authored-by，保留原提交信息。", file=sys.stderr
                 )
+            else:
+                if blocked:
+                    return 1
     if not found:
         return 0
 
