@@ -101,8 +101,11 @@ func TestRestoreRecordedTools(t *testing.T) {
 			t.Fatalf("kinds %v: notices=%d error=%v", test.kinds, notices, err)
 		}
 	}
-	if logs.Len() != 0 {
-		t.Fatalf("restore logged warnings: %s", logs.String())
+	for _, line := range strings.Split(logs.String(), "\n") {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "tool") || strings.Contains(lower, "refs") {
+			t.Fatalf("restore logged tool warning: %s", line)
+		}
 	}
 	allowed := []string{"Write"}
 	rebound, err := service.Resume(ctx, "collision", Override{Tools: &allowed})

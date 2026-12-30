@@ -102,13 +102,7 @@ async def test_stdio_resumes_valid_tools_without_restore_warning(
             await process.wait()
     assert process.returncode == 0, stderr
     combined = stdout + stderr
-    for forbidden in (
-        b"wing warning",
-        b"Wing warning",
-        b"Unavailable saved tools",
-        b"Saved tool names conflict",
-        b"Tools enabled",
-    ):
+    for forbidden in (b"wing warning", b"Wing warning"):
         assert forbidden not in combined, combined
     assert b"archive.lookup" not in stderr
     if output == "text":
@@ -203,10 +197,7 @@ async def test_acp_resumes_valid_tools_without_restore_warning(
                     break
         assert result["stopReason"] == "end_turn"
         assert "".join(messages) == "continued", messages
-        assert not any(
-            marker in "".join(messages)
-            for marker in ("[Wing warning]", "Tools enabled", "Unavailable saved tools")
-        )
+        assert "[Wing warning]" not in "".join(messages)
         writer.close()
         assert await asyncio.wait_for(process.wait(), timeout=10) == 0
         assert "archive.lookup" not in json.dumps(

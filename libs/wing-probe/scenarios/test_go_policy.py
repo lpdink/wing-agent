@@ -1,4 +1,4 @@
-"""Bash decisions and unknown legacy settings observed from a running gateway."""
+"""Bash decisions and unknown settings observed from a running gateway."""
 
 from __future__ import annotations
 
