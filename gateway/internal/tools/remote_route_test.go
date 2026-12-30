@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+// RegisterBatch mirrors the HTTP default for fixtures without a separate host ID.
+func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
+	return r.RegisterHost(host, host.clientID, specs)
+}
+
 func TestRemoteHostHandoffKeepsConnectionOwnership(t *testing.T) {
 	registry := NewRegistry()
 	remote := NewRemote(registry, nil)

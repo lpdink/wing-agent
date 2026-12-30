@@ -194,14 +194,6 @@ func validateRemoteName(spec Spec) error {
 	return nil
 }
 
-// RegisterBatch uses the connection ID as the logical host name.
-func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
-	if host == nil {
-		return nil, fmt.Errorf("no active WebSocket connection")
-	}
-	return r.RegisterHost(host, host.clientID, specs)
-}
-
 // RegisterHost publishes the full catalog and its route in one critical section.
 // Only a refresh on the same connection may abort calls for removed tools.
 func (r *Remote) RegisterHost(host *Host, hostID string, specs []Spec) ([]string, error) {
