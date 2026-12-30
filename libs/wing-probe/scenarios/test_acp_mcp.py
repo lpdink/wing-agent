@@ -515,6 +515,38 @@ async def test_acp_stdio_spec_is_received_without_trust_file(probe: Probe) -> No
     await wait_reaped(pid)
 
 
+def _assert_stdio_disconnect(
+    probe: Probe, client: Acp, sid: str, name: str, call_id: str
+) -> None:
+    history = probe.history(sid)
+    history.assert_tool_pairing()
+    messages = history.messages()
+    assert [
+        call["name"]
+        for message in messages
+        for call in message.get("tool_calls") or []
+        if call["id"] == call_id
+    ] == [name]
+    (result,) = [
+        message
+        for message in messages
+        if message["role"] == "tool" and message["tool_call_id"] == call_id
+    ]
+    assert result["tool_success"] is False
+    # The process, its monitor or gateway catalog withdrawal can settle the same call first.
+    assert result["content"] in {
+        "MCP process disconnected.",
+        "MCP tool unavailable: upstream disconnected.",
+        f"remote tool call aborted: tool '{name}' unavailable (removed or changed)",
+    }
+    assert [
+        (update["status"], update["rawOutput"])
+        for update in client.events(sid, "tool_call_update")
+        if update.get("toolCallId") == call_id
+        and update.get("status") in {"failed", "completed"}
+    ] == [("failed", result["content"])]
+
+
 @pytest.mark.probe_env(model=MODEL)
 async def test_acp_stdio_cancel_exit_and_automatic_recovery(probe: Probe) -> None:
     await _configure(probe)
@@ -548,10 +580,7 @@ async def test_acp_stdio_cancel_exit_and_automatic_recovery(probe: Probe) -> Non
         await send_prompt(client, sid)
         end = await wait_idle(client, sid)
         assert end["stopReason"] == "end_turn"
-        assert any(
-            update.get("status") == "failed" and "disconnected" in str(update)
-            for update in client.events(sid, "tool_call_update")
-        )
+        _assert_stdio_disconnect(probe, client, sid, name, "exit")
         async with asyncio.timeout(5):
             while True:
                 try:
@@ -1285,13 +1314,10 @@ async def test_acp_stdio_broken_pipe_is_local(probe: Probe, version: int) -> Non
     await _configure(probe)
     entry, marker = stdio_fixture(probe, version)
     marker.with_suffix(".broken").touch()
+    name = alias("fixture", "local", server_id=None)
     probe.register(
         MODEL,
-        Turn.of(
-            tool_calls=[
-                ToolCall(alias("fixture", "local", server_id=None), {}, id="broken")
-            ]
-        ),
+        Turn.of(tool_calls=[ToolCall(name, {}, id="broken")]),
         Turn.of(text="failed locally"),
         Turn.of(text="other survived"),
     )
@@ -1306,10 +1332,7 @@ async def test_acp_stdio_broken_pipe_is_local(probe: Probe, version: int) -> Non
         await send_prompt(client, sid)
         end = await finish_prompt(client, sid, version)
         assert end["stopReason"] == "end_turn"
-        assert any(
-            update.get("status") == "failed" and "disconnected" in str(update)
-            for update in client.events(sid, "tool_call_update")
-        )
+        _assert_stdio_disconnect(probe, client, sid, name, "broken")
         await send_prompt(client, other)
         end = await finish_prompt(client, other, version)
         assert end["stopReason"] == "end_turn" and "other survived" in str(
