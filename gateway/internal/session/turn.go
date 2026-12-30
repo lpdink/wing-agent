@@ -156,8 +156,18 @@ func (t *Turn) append(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if input && st.managed != nil && st.managed.metadata.Workspace != nil {
-			messages[0].Workspace = nonempty(st.managed.binding.workspace)
+		if input && st.managed != nil {
+			if st.managed.metadata.Workspace != nil {
+				messages[0].Workspace = nonempty(st.managed.binding.workspace)
+			}
+			// The first input itself creates context. Capture newly available template
+			// declarations before that boundary, including after a root rewind.
+			w := st.managed.binding.window
+			if len(w.Selected) > len(w.Catalog) || st.pendingCompact != nil {
+				if err := st.refreshTools(); err != nil {
+					return err
+				}
+			}
 		}
 		nodes := make([]conversation.Node, 0, len(messages))
 		for index := range messages {

@@ -23,13 +23,6 @@ type toolWindow struct {
 	Root      string                       `json:"root,omitempty"`
 }
 
-func canonicalRef(ref string) string {
-	if name, ok := strings.CutPrefix(ref, tools.DefaultNamespace+"."); ok && !strings.Contains(name, ".") {
-		return name
-	}
-	return ref
-}
-
 func toolNamespace(ref string) string {
 	if namespace, _, ok := strings.Cut(ref, "."); ok {
 		return namespace
@@ -71,25 +64,19 @@ func (w toolWindow) owner(name string) string {
 }
 
 func (w toolWindow) withSelection(registry *tools.Registry, requested []string, allowMissing, hot bool) (toolWindow, error) {
-	refs := make([]string, 0, len(requested))
-	seen := make(map[string]string, len(requested))
-	for _, raw := range requested {
-		ref := canonicalRef(raw)
-		if first, ok := seen[ref]; ok {
-			if first != raw {
-				continue
+	refs, err := tools.NormalizeRefs(requested)
+	if err != nil {
+		return toolWindow{}, invalidf("%s", err)
+	}
+	catalog := make(map[string]tools.Declaration, len(refs))
+	if hot {
+		maps.Copy(catalog, w.Catalog)
+	} else {
+		for _, ref := range refs {
+			if d, ok := w.Catalog[ref]; ok {
+				catalog[ref] = d
 			}
-			return toolWindow{}, invalidf("LLM name collision: '%s' is claimed by both %s and %s", ref, ref, ref)
 		}
-		seen[ref] = raw
-		refs = append(refs, ref)
-	}
-	catalog := maps.Clone(w.Catalog)
-	if !hot {
-		maps.DeleteFunc(catalog, func(ref string, _ tools.Declaration) bool { _, keep := seen[ref]; return !keep })
-	}
-	if catalog == nil {
-		catalog = make(map[string]tools.Declaration)
 	}
 	next := toolWindow{Selected: refs, Published: w.Published, Catalog: catalog, Root: w.Root}
 	var needed []string
@@ -139,6 +126,16 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bo
 	return nil
 }
 
+func (w toolWindow) knownRefs(refs []string) []string {
+	published := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if _, ok := w.Catalog[ref]; ok {
+			published = append(published, ref)
+		}
+	}
+	return published
+}
+
 func (b *binding) resetDeclarations() {
 	w := &b.window
 	catalog := make(map[string]tools.Declaration, len(w.Selected))
@@ -148,7 +145,7 @@ func (b *binding) resetDeclarations() {
 		}
 	}
 	w.Catalog = catalog
-	w.Published = w.Selected
+	w.Published = w.knownRefs(w.Selected)
 	b.declarations = conversation.SyncDeclarations(w.project(w.Selected))
 }
 
@@ -179,6 +176,7 @@ func (b *binding) restoreTools(log storage.MessageLog, meta storage.Metadata, ch
 	if err := json.Unmarshal(data, &w); err != nil || w.Catalog == nil || !slices.Equal(w.Selected, value(meta.Tools)) {
 		return fmt.Errorf("%w: tool selection mismatch", storage.ErrMetadataUnavailable)
 	}
+	w.Published = w.knownRefs(w.Published)
 	b.window = w
 	if root := chain.ToolWindowRoot(); w.Root != root {
 		b.window.Root = root
@@ -225,6 +223,10 @@ func (st *state) refreshTools() error {
 			save = true
 		}
 		if save {
+			// Learning a selected tool's schema does not publish it into an active prefix.
+			if m.metadata.ToolSnapshot == "" || !conversation.HasToolContext(st.chain.Window()) {
+				next.window.Published = next.window.knownRefs(next.window.Selected)
+			}
 			next.declarations = next.window.declarations()
 		}
 	}
@@ -242,45 +244,44 @@ func (st *state) refreshTools() error {
 	return nil
 }
 
-func (b binding) availableTools(registry *tools.Registry) tools.Snapshot {
-	live, _ := registry.ResolveRefs(b.window.Selected)
-	live = slices.DeleteFunc(live, func(entry tools.Binding) bool {
-		e := entry.Entry()
-		return b.window.Catalog[e.Ref].Name != e.LLMName
-	})
-	snapshot, _ := tools.Bind(live)
-	return snapshot
+// ToolAdmission captures the handler and its permission mode together. An
+// unmanaged turn uses the caller's binding for both.
+type ToolAdmission struct {
+	Tools tools.Snapshot
+	Yolo  bool
 }
 
-// ResolveTool admits one call against the latest committed selection. The
-// registry owns dispatch and settlement after admission.
-func (t *Turn) ResolveTool(ctx context.Context, name string, fallback tools.Snapshot) (tools.Snapshot, error) {
+func (t *Turn) ResolveTool(ctx context.Context, name string, fallback ToolAdmission) (ToolAdmission, error) {
 	if t.session.managed == nil {
 		return fallback, nil
 	}
-	return invoke(ctx, t.session, func(st *state) (tools.Snapshot, error) {
+	return invoke(ctx, t.session, func(st *state) (ToolAdmission, error) {
 		if st.active != t {
-			return tools.Snapshot{}, ErrStaleTurn
+			return ToolAdmission{}, ErrStaleTurn
 		}
 		m := st.managed
 		if m.binding.pendingPublication != nil {
-			return tools.Snapshot{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
+			return ToolAdmission{}, errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 		}
-		w := m.binding.window
-		ref := w.owner(name)
-		if ref == "" {
-			return tools.Snapshot{}, nil
-		}
-		if !slices.Contains(w.Selected, ref) {
-			return tools.Unavailable(name, "Tool is not selected: "+ref), nil
-		}
-		entry, ok := m.service.options.Tools.Resolve(ref)
-		if !ok {
-			return tools.Unavailable(name, "Tool host is not available: "+toolNamespace(ref)), nil
-		}
-		if !entry.Matches(w.Catalog[ref]) {
-			return tools.Unavailable(name, "Tool contract has changed: "+ref), nil
-		}
-		return tools.Bind([]tools.Binding{entry})
+		snapshot, err := m.binding.window.resolve(m.service.options.Tools, name)
+		return ToolAdmission{Tools: snapshot, Yolo: m.binding.yolo}, err
 	})
+}
+
+func (w toolWindow) resolve(registry *tools.Registry, name string) (tools.Snapshot, error) {
+	ref := w.owner(name)
+	if ref == "" {
+		return tools.Snapshot{}, nil
+	}
+	if !slices.Contains(w.Selected, ref) {
+		return tools.Unavailable(name, "Tool is not selected: "+ref), nil
+	}
+	entry, ok := registry.Resolve(ref)
+	if !ok {
+		return tools.Unavailable(name, "Tool host is not available: "+toolNamespace(ref)), nil
+	}
+	if !entry.Matches(w.Catalog[ref]) {
+		return tools.Unavailable(name, "Tool contract has changed: "+ref), nil
+	}
+	return tools.Bind([]tools.Binding{entry})
 }

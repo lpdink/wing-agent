@@ -506,11 +506,19 @@ func (l *fileLog) WriteAux(key string, data json.RawMessage) error {
 	defer unlock()
 	dir := pathIn(s.root, id)
 	if key == toolSlotA || key == toolSlotB {
+		path := pathIn(dir, name)
+		if err := checkToolSlot(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
 		// Fence the previous metadata rename before reusing the inactive slot.
 		if err := syncDirectory(dir); err != nil {
 			return err
 		}
-		if err := atomicWrite(pathIn(dir, name), data); err != nil {
+		if err := atomicWrite(path, data); err != nil {
+			return err
+		}
+		// The write descriptor predates chmod. Reopen with the final permissions.
+		if err := checkToolSlot(path); err != nil {
 			return err
 		}
 		return syncDirectory(dir)

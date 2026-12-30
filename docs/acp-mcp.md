@@ -37,6 +37,14 @@ Each `wing acp` process connects to the gateway with its own `client_id`. Its lo
 
 Give independent sources different names, including concurrent threads. When processes share a name, a successful full registration from a newer connection takes over new calls. Calls already sent stay with the original connection. Launching an ACP process alone does not take over a catalog. A stable name allows recovery once the same tools are registered again. The client must restart `wing acp` if it exits.
 
+For a T3 deployment that supplies a stable `T3CODE_THREAD_ID` per thread, configure the environment of the launcher that starts `wing acp`.
+
+```sh
+export WING_ACP_HOST_ID_ENV=T3CODE_THREAD_ID
+```
+
+This is a deployment example. Wing reads only the keys you configure. Check that the process inherits the variable and that separate threads have distinct values. If a session still selects a random reference from an earlier process, find the new reference with `wing tools`, then run `wing update SESSION_ID --tools-remove OLD_HOST.OLD_ALIAS --tools-add NEW_HOST.NEW_ALIAS`. Wing cannot infer which source owned the previous reference.
+
 ## Supported servers
 
 | Client or operation | Behavior |
@@ -57,6 +65,8 @@ Within one process, sessions can reuse the same ACP server name and `serverId`, 
 `session/new` adds the tools supplied by that request to the new session, including when a template or `--tools` restricts the starting list. Loading or resuming an existing session can publish servers but preserves the session's tool references, even with an empty `mcpServers` list. Prompts and catalog changes never edit selections. Use `wing tools` to find the online `HOST.TOOL` reference. Select it with `wing update SESSION_ID --tools-add HOST.TOOL` or remove it with `wing update SESSION_ID --tools-remove HOST.TOOL`. An explicit removal persists across resume and reconnect.
 
 `notifications/tools/list_changed` triggers a background refresh. A change during initial discovery or refresh discards the candidate and restarts pagination. Up to three attempts share the setup budget. A failed initial discovery fails that activation. Background failures are logged and retried with backoff while the host is active. A refresh does not block chat or require another prompt.
+
+Within an ACP process, Wing remembers each published alias's input schema across refreshes, removals and stdio restarts. If the schema changes, that tool is withheld until the server restores the original schema or uses a new name. Description changes and other tools can still refresh. The full registration, including all upstreams, must fit in 16 MiB. If an update exceeds that limit, Wing logs the combined catalog error, keeps compatible tools from the previous catalog and retries with backoff. After the gateway reports that a newer process has taken over, the old process stops publishing and can still finish calls already sent.
 
 Each original JSON listing page and call is checked before conversion. A number that cannot round-trip without losing precision rejects that page or fails that call before dispatch. Arguments sent to an ACP proxy server also reject negative zero and integers outside the JavaScript safe range (−9,007,199,254,740,991 to 9,007,199,254,740,991), including nested values. Direct stdio servers can receive larger exact integers. Use strings for identifiers when the schema permits. Wing cannot recover precision already lost before a page or call reaches it.
 

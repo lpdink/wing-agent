@@ -312,7 +312,7 @@ func loadMetadata(dir string) (*Metadata, error) {
 
 // Only a missing directory entry permits a session to inherit its defaults.
 func readMetadataFile(ctx context.Context, path string, open func(string, int, fs.FileMode) (*os.File, error)) ([]byte, error) {
-	file, err := open(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	file, err := openMetadataFile(path, open)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -320,14 +320,23 @@ func readMetadataFile(ctx context.Context, path string, open func(string, int, f
 		return nil, err
 	}
 	defer file.Close()
-	info, err := file.Stat()
+	return io.ReadAll(summaryReader{ctx, file})
+}
+
+func openMetadataFile(path string, open func(string, int, fs.FileMode) (*os.File, error)) (*os.File, error) {
+	file, err := open(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fs.ErrInvalid
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fs.ErrInvalid
 	}
-	return io.ReadAll(summaryReader{ctx, file})
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
 }
 
 func (s *FileStore) LoadMetadata(id string) (*Metadata, error) {

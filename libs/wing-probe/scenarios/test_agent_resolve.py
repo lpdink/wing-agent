@@ -4,7 +4,7 @@ import pytest
 import yaml
 from _metrics_helpers import scrape_metrics
 
-from wing_probe import DriverHttpError, Probe
+from wing_probe import DriverHttpError, Probe, ToolHost
 from wing_probe.disk_snapshot import snapshot_probe_state
 
 RESOLVE = "/api/agent/resolve"
@@ -291,3 +291,36 @@ async def test_resolve_matches_creation_resources_by_workspace(probe: Probe) -> 
         assert {field: info[field] for field in preview} == preview
     assert len(set(created_ids)) == 3
     assert (await scrape_metrics(http)).value("wing_sessions_live", status="idle") == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refs", [["Read", "default.Read"], ["default.Read", "Read"]])
+async def test_preview_and_create_share_builtin_aliases(
+    probe: Probe, refs: list[str]
+) -> None:
+    http = probe.driver_required.http
+    preview = await http.request("POST", RESOLVE, body={"agent": {"tools": refs}})
+    session = await probe.session(tools=refs)
+    info = await session.info()
+    assert preview["tools"] == info["tools"] == info["tool_refs"] == ["Read"]
+
+
+@pytest.mark.asyncio
+async def test_alias_normalization_keeps_remote_name_conflicts(probe: Probe) -> None:
+    host = ToolHost("preview", probe.env.gateway_url, started_at=probe.env.started_at)
+    host.add_tool("lookup", lambda: "unused", llm_name="Read")
+    await host.start()
+    try:
+        agent = {"tools": ["default.Read", "Read", "preview.lookup"]}
+        for endpoint in (RESOLVE, "/api/session/create"):
+            with pytest.raises(DriverHttpError) as rejected:
+                await probe.driver_required.http.request(
+                    "POST", endpoint, body={"agent": agent}
+                )
+            assert rejected.value.status == 400
+            assert (
+                rejected.value.call.response["detail"]
+                == "LLM name collision: 'Read' is claimed by both Read and preview.lookup"
+            )
+    finally:
+        await host.close()

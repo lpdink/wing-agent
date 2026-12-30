@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
+	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 	"github.com/lpdink/wing-agent/gateway/internal/tools"
 )
@@ -42,17 +43,17 @@ func TestTurnUsesLatestSelectionAndExactContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	turn := coverageReceive(t, ctx, running)
-	before, err := turn.Execution(ctx)
+	before, err := service.Get(ctx, id)
 	if err != nil || !slices.Equal(before.SelectedTools, []string{"Read", ref}) {
 		t.Fatal(before.SelectedTools, err)
 	}
 	check := func(name, want string) {
 		t.Helper()
-		resolved, err := turn.ResolveTool(ctx, name, before.Tools)
+		resolved, err := turn.ResolveTool(ctx, name, ToolAdmission{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := resolved.Execute(ctx, tools.Invocation{}, tools.Call{Name: name})
+		got, err := resolved.Tools.Execute(ctx, tools.Invocation{}, tools.Call{Name: name})
 		if err != nil || got.Success || !strings.Contains(got.Content, want) {
 			t.Fatalf("%q: %+v %v", want, got, err)
 		}
@@ -70,7 +71,7 @@ func TestTurnUsesLatestSelectionAndExactContract(t *testing.T) {
 	remote.Drop(host, "offline")
 	check("Lookup", "Tool host is not available: host")
 	noop, err := service.Update(ctx, id, UpdateOptions{ToolsRemove: ptr([]string{ref, "Read"}), ToolsAdd: ptr([]string{"default.Read", ref, ref})})
-	if err != nil || !slices.Equal(noop.Execution.SelectedTools, before.SelectedTools) || len(noop.Messages) != 1 {
+	if err != nil || !slices.Equal(noop.SelectedTools, before.SelectedTools) || len(noop.Messages) != 1 {
 		t.Fatalf("noop: %+v %v", noop.Messages, err)
 	}
 	other, err := remote.Attach("other", remoteFixtureSender{})
@@ -94,7 +95,7 @@ func TestTurnUsesLatestSelectionAndExactContract(t *testing.T) {
 		}
 	}
 	removed, err := service.Update(ctx, id, UpdateOptions{ToolsRemove: ptr([]string{"default.Read", ref})})
-	if err != nil || len(removed.Execution.SelectedTools) != 0 || len(removed.Messages) != 2 {
+	if err != nil || len(removed.SelectedTools) != 0 || len(removed.Messages) != 2 {
 		t.Fatal(removed.Messages, err)
 	}
 	check("Lookup", "Tool is not selected: "+ref)
@@ -105,13 +106,13 @@ func TestTurnUsesLatestSelectionAndExactContract(t *testing.T) {
 	if _, err := service.Update(ctx, id, UpdateOptions{ToolsAdd: ptr([]string{"Write"})}); err != nil {
 		t.Fatal(err)
 	}
-	admitted, err := turn.ResolveTool(ctx, "Write", before.Tools)
-	if err != nil || !slices.Equal(admitted.Refs(), []string{"Write"}) {
-		t.Fatal(admitted.Refs(), err)
+	admitted, err := turn.ResolveTool(ctx, "Write", ToolAdmission{})
+	if err != nil || !slices.Equal(admitted.Tools.Refs(), []string{"Write"}) {
+		t.Fatal(admitted.Tools.Refs(), err)
 	}
 	close(finish)
 	awaitEvent(t, ctx, events, "done")
-	if _, err := turn.ResolveTool(ctx, "Write", before.Tools); !errors.Is(err, ErrStaleTurn) {
+	if _, err := turn.ResolveTool(ctx, "Write", ToolAdmission{}); !errors.Is(err, ErrStaleTurn) {
 		t.Fatal(err)
 	}
 }
@@ -137,7 +138,7 @@ func TestRefOnlySessionEstablishesBaselineWithoutGuessing(t *testing.T) {
 	check := func(count int) {
 		t.Helper()
 		snap, err := service.Get(ctx, id)
-		if err != nil || len(snap.Execution.Declarations) != count || len(snap.Messages) != 1 || !slices.Equal(snap.Execution.SelectedTools, []string{"Read", "host.Lookup"}) {
+		if err != nil || len(snap.Execution.Declarations) != count || len(snap.Messages) != 1 || !slices.Equal(snap.SelectedTools, []string{"Read", "host.Lookup"}) {
 			t.Fatalf("declared=%v messages=%v err=%v", snap.Execution.Declarations, snap.Messages, err)
 		}
 	}
@@ -162,7 +163,7 @@ func TestRefOnlySessionEstablishesBaselineWithoutGuessing(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap, err := service.Resume(ctx, id, Override{})
-	if err != nil || snap.Execution.Declarations[0].Name != "Exact" || !slices.Equal(snap.Execution.Tools.Refs(), []string{"Read"}) {
+	if err != nil || snap.Execution.Declarations[0].Name != "Exact" || !slices.Equal(snap.ToolNames, []string{"Read"}) {
 		t.Fatal(snap.Execution, err)
 	}
 	check(2)
@@ -247,7 +248,7 @@ func TestToolWindowSurvivesBranchAndCommittedCompact(t *testing.T) {
 	}
 	check := func(snap Snapshot) {
 		t.Helper()
-		if !reflect.DeepEqual(snap.Execution.Declarations, initial.Execution.Declarations) || !slices.Equal(snap.Execution.Tools.Refs(), []string{"Write"}) || !slices.Equal(snap.Execution.SelectedTools, updated.Execution.SelectedTools) || snap.Messages[len(snap.Messages)-1].Text() != updated.Messages[2].Text() {
+		if !reflect.DeepEqual(snap.Execution.Declarations, initial.Execution.Declarations) || !slices.Equal(snap.ToolNames, []string{"Write"}) || !slices.Equal(snap.SelectedTools, updated.SelectedTools) || snap.Messages[len(snap.Messages)-1].Text() != updated.Messages[2].Text() {
 			t.Fatal("branch restored stale state", snap.Execution, snap.Messages)
 		}
 	}
@@ -344,8 +345,136 @@ func TestRemoveUnresolvedRecordedRef(t *testing.T) {
 	}
 	for range 2 {
 		snap, err := service.Update(ctx, id, UpdateOptions{ToolsRemove: ptr([]string{"offline.fetch"})})
-		if err != nil || len(snap.Messages) != 2 || !strings.Contains(snap.Messages[1].Text(), "Removed: offline.fetch") || !slices.Equal(snap.Execution.SelectedTools, []string{"Read"}) {
+		if err != nil || len(snap.Messages) != 2 || !strings.Contains(snap.Messages[1].Text(), "Removed: offline.fetch") || !slices.Equal(snap.SelectedTools, []string{"Read"}) {
 			t.Fatal(snap.Messages, err)
+		}
+	}
+}
+
+func TestUnreadableInactiveToolSlotBlocksPublication(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires enforced file permissions")
+	}
+	ctx := testContext(t)
+	service, store, root := fileService(t, ctx, Options{Tools: admissionTools(t)})
+	const id = "inactive-slot"
+	if _, err := service.Create(ctx, CreateOptions{ID: ptr(id), Override: Override{Tools: ptr([]string{"Read"})}}); err != nil {
+		t.Fatal(err)
+	}
+	watcher := serviceWatcher(t, ctx, service, id, "watcher")
+	if err := service.Post(ctx, id, Input{RequestID: "seed", Content: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, ctx, watcher, "done")
+	service.Unsubscribe(ctx, id, "watcher")
+	before, err := service.Update(ctx, id, UpdateOptions{ToolsAdd: ptr([]string{"Write"})})
+	if err != nil || !strings.HasPrefix(before.Metadata.ToolSnapshot, "b") || len(before.Messages) != 2 {
+		t.Fatal(before.Messages, err)
+	}
+	path := filepath.Join(root, id, "tool-window-a.json")
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Update(ctx, id, UpdateOptions{ToolsRemove: ptr([]string{"Write"}), Yolo: ptr(true)}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected permission failure: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || after.Mode().Perm() != 0 || !os.SameFile(original, after) {
+		t.Fatalf("unreadable snapshot was changed: %v %v", after, err)
+	}
+	saved, err := store.LoadMetadata(id)
+	if err != nil || saved.ToolSnapshot != before.Metadata.ToolSnapshot {
+		t.Fatalf("changed pointer: %+v %v", saved, err)
+	}
+	check := func(snap Snapshot, err error) {
+		t.Helper()
+		if err != nil || !reflect.DeepEqual(snap.Messages, before.Messages) || snap.Execution.Yolo || !slices.Equal(snap.SelectedTools, []string{"Read", "Write"}) || !reflect.DeepEqual(snap.Execution.Declarations, before.Execution.Declarations) {
+			t.Fatalf("published failed update: %+v %v", snap, err)
+		}
+	}
+	check(service.Get(ctx, id))
+	if release, err := service.Release(ctx, id); err != nil || !release.Released {
+		t.Fatal(release, err)
+	}
+	check(service.Resume(ctx, id, Override{}))
+}
+
+func TestTemplateHostDoesNotExpandPublishedRefs(t *testing.T) {
+	ctx := testContext(t)
+	registry, remote, host := selectionRegistry(t)
+	remote.Drop(host, "offline")
+	config, issues := settings.Validate(map[string]any{
+		"providers": []any{map[string]any{"name": "probe", "base_url": "http://127.0.0.1:9", "api_key": "test", "models": []any{map[string]any{"name": "model"}}}},
+		"agents":    []any{map[string]any{"name": "delayed", "model": "model", "tools": []any{"default.Read", "Read", "host.Lookup"}}},
+	})
+	if config == nil {
+		t.Fatal(issues)
+	}
+	service, store, _ := fileService(t, ctx, Options{Tools: registry, Config: func() *settings.Config { return config }, Run: func(ctx context.Context, turn *Turn) Result {
+		if err := turn.CommitInput(ctx); err != nil {
+			return Result{Err: err}
+		}
+		_, err := turn.Execution(ctx)
+		return Result{Err: err}
+	}})
+	for _, id := range []string{"hot", "empty"} {
+		snap, err := service.Create(ctx, CreateOptions{ID: &id})
+		if err != nil || !slices.Equal(snap.SelectedTools, []string{"Read", "host.Lookup"}) || !slices.Equal(snap.ToolNames, []string{"Read"}) {
+			t.Fatalf("initial selection: %+v %v", snap, err)
+		}
+	}
+	post := func(id, request string) {
+		t.Helper()
+		events := serviceWatcher(t, ctx, service, id, "observer")
+		if err := service.Post(ctx, id, Input{RequestID: request, Content: request}); err != nil {
+			t.Fatal(err)
+		}
+		if result := awaitEvent(t, ctx, events, "done").Data.(Result); result.Err != nil {
+			t.Fatal(result.Err)
+		}
+		service.Unsubscribe(ctx, id, "observer")
+	}
+	post("hot", "before")
+	host, err := remote.Attach("host", remoteFixtureSender{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"hot", "empty"} {
+		post(id, "after")
+		log, err := store.OpenLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := store.LoadMetadata(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := meta.ReadTools(log)
+		log.Seal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"Read"}
+		if id == "empty" {
+			want = append(want, "host.Lookup")
+		}
+		var w toolWindow
+		if err := json.Unmarshal(data, &w); err != nil || !slices.Equal(w.Published, want) || w.Catalog["host.Lookup"].Name != "Lookup" {
+			t.Fatalf("%s: published=%v %v", id, w.Published, err)
+		}
+		if _, err := service.Release(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := service.Resume(ctx, id, Override{})
+		if err != nil || !slices.Equal(restored.ToolNames, []string{"Lookup", "Read"}) || len(restored.Execution.Declarations) != len(want) {
+			t.Fatalf("%s after eviction: %+v %v", id, restored, err)
 		}
 	}
 }

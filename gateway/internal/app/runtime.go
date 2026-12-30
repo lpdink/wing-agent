@@ -183,7 +183,7 @@ func (d Dependencies) turnBinding(id string, execution session.Execution) turn.B
 	binding := turn.Binding{
 		Model: model.Name, Provider: model.ProviderName, Logger: d.Logger,
 		Thinking: execution.Thinking, Effort: execution.Effort, System: execution.System, SystemCache: execution.SystemCache,
-		Declarations: execution.Declarations, Tools: execution.Tools, Invocation: invocation,
+		Declarations: execution.Declarations, Invocation: invocation,
 		Media: provider.MediaAccess{Read: execution.Media.Read, Path: execution.Media.Path},
 		MediaPolicy: &media.Policy{MaxImages: values.Images.MaxImages, CountQuantum: values.Images.CountQuantum,
 			RequestBudgetBytes: int64(values.Images.RequestBudgetBytes), EvictQuantumBytes: int64(values.Images.EvictQuantumBytes)},

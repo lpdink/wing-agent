@@ -67,7 +67,7 @@ func TestShutdownDuringCreateKeepsOnlyCommittedBinding(t *testing.T) {
 		}
 		reopened := coverageService(t, ctx, opts)
 		cold, err := reopened.Resume(ctx, id, Override{})
-		if err != nil || value(cold.Metadata.SessionName) != "first" || !slices.Equal(cold.Execution.Tools.Refs(), []string{"Read"}) {
+		if err != nil || value(cold.Metadata.SessionName) != "first" || !slices.Equal(cold.ToolNames, []string{"Read"}) {
 			t.Fatalf("binding after shutdown: %+v, %v", cold.Metadata, err)
 		}
 	})
@@ -133,7 +133,7 @@ func TestLateAliasAdoptionPreservesOwnerAndRejectsPartialOverrides(t *testing.T)
 	}
 	unchanged, err := service.Get(ctx, store.alias)
 	if err != nil || unchanged.ID != store.canonical ||
-		!slices.Equal(unchanged.Execution.Tools.Refs(), []string{"Read"}) || unchanged.Execution.Effort != nil ||
+		!slices.Equal(unchanged.ToolNames, []string{"Read"}) || unchanged.Execution.Effort != nil ||
 		!slices.Equal(unchanged.Metadata.Tags, tags) {
 		t.Fatalf("partially adopted: %+v, %v", unchanged.Metadata, err)
 	}
@@ -146,7 +146,7 @@ func TestLateAliasAdoptionPreservesOwnerAndRejectsPartialOverrides(t *testing.T)
 		t.Fatalf("owner after retry: %+v, creations=%v err=%v", adopted.Metadata, creations, err)
 	}
 	if value(adopted.Execution.MaxTurns) != 3 || value(adopted.Execution.Effort) != "low" ||
-		!slices.Equal(adopted.Execution.Tools.Refs(), []string{"Write"}) {
+		!slices.Equal(adopted.ToolNames, []string{"Write"}) {
 		t.Fatalf("retry binding: %+v", adopted.Metadata)
 	}
 	if !slices.Equal(adopted.Metadata.Tags, slices.Concat(tags[1:], adopt.Tags)) ||
@@ -178,7 +178,7 @@ func TestLateAliasAdoptionPreservesOwnerAndRejectsPartialOverrides(t *testing.T)
 		t.Fatalf("upload hydrated session: %v", err)
 	}
 	cold, err := service.Resume(ctx, store.canonical, Override{})
-	if err != nil || !slices.Equal(cold.Execution.Tools.Refs(), []string{"Write"}) ||
+	if err != nil || !slices.Equal(cold.ToolNames, []string{"Write"}) ||
 		!slices.Equal(cold.Metadata.Tags, adopted.Metadata.Tags) {
 		t.Fatalf("cold retry: %+v, %v", cold.Metadata, err)
 	}

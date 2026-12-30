@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -50,4 +51,12 @@ func (m Metadata) ReadTools(log MessageLog) (json.RawMessage, error) {
 		return nil, fmt.Errorf("%w: missing or corrupt tool snapshot", ErrMetadataUnavailable)
 	}
 	return data, nil
+}
+
+func checkToolSlot(path string) error {
+	file, err := openMetadataFile(path, os.OpenFile)
+	if err != nil {
+		return err
+	}
+	return file.Close()
 }

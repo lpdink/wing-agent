@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/memory"
+	"github.com/lpdink/wing-agent/gateway/internal/observability/metrics"
 	"github.com/lpdink/wing-agent/gateway/internal/provider"
 	"github.com/lpdink/wing-agent/gateway/internal/session"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
@@ -125,8 +127,8 @@ func BenchmarkResolveTurnMemory(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	if binding.Model != "fixture-model" || len(binding.Tools.Refs()) != 7 {
-		b.Fatalf("unexpected benchmark binding: model %q, tools %v", binding.Model, binding.Tools.Refs())
+	if binding.Model != "fixture-model" || len(binding.Declarations) != 7 || len(binding.Tools.Refs()) != 0 {
+		b.Fatalf("unexpected benchmark binding: model %q, declarations %d, handlers %v", binding.Model, len(binding.Declarations), binding.Tools.Refs())
 	}
 }
 
@@ -216,5 +218,81 @@ func TestResolveTurnMemoryNoticesStayWithActiveSession(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestBashAdmissionUsesYoloFromTheSameSelection(t *testing.T) {
+	deps, _ := memoryRuntimeFixture(t)
+	deps.Metrics = &gatewayMetrics{registry: metrics.New(metrics.Options{})}
+	ctx := t.Context()
+	const id = "bash-admission"
+	bound := make(chan turn.Binding, 1)
+	resume := make(chan struct{})
+	events := make(chan session.Event, 8)
+	var service *session.Service
+	var batch bool
+	runner := turn.New(turn.Dependencies{
+		Resolve: func(ctx context.Context, active *session.Turn) (turn.Binding, error) {
+			binding, err := deps.resolveTurn(ctx, active)
+			if err == nil && batch {
+				batch = false
+				bound <- binding
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return turn.Binding{}, ctx.Err()
+				}
+			}
+			return binding, err
+		},
+		Generate: func(ctx context.Context, _ string, call provider.Call, _ func(provider.Frame)) (provider.Result, error) {
+			if call.Messages[len(call.Messages)-1].Role == conversation.RoleTool {
+				return provider.Result{Final: true, Blocks: []conversation.Block{{Type: conversation.BlockText, Text: "done"}}}, nil
+			}
+			// Remove Bash while its declaration is still in the model request.
+			if _, err := service.Update(ctx, id, session.UpdateOptions{ToolsRemove: &[]string{"Bash"}, Yolo: new(true)}); err != nil {
+				return provider.Result{}, err
+			}
+			batch = true
+			return provider.Result{Final: true, Blocks: []conversation.Block{{Type: conversation.BlockToolUse, ID: "cmd", Name: "Bash", Input: json.RawMessage(`{"command":"touch forbidden"}`)}}}, nil
+		},
+	})
+	service = memoryRuntimeService(t, deps, runner.Run, func(event session.Event) {
+		switch event.Type {
+		case "ask", "tool_call_result", "done":
+			events <- event
+		}
+	})
+	if _, err := service.Create(ctx, session.CreateOptions{ID: new(id), Workspace: &deps.CorePath, Override: session.Override{Tools: &[]string{"Bash"}, Yolo: new(false)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Post(ctx, id, session.Input{RequestID: "test", Content: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	stale := coverageReceive(t, bound)
+	if !stale.Invocation.Yolo || len(stale.Tools.Refs()) != 0 || len(stale.Declarations) != 1 || stale.Declarations[0].Name != "Bash" {
+		t.Fatalf("unexpected batch: %+v", stale)
+	}
+	next, err := service.Update(ctx, id, session.UpdateOptions{ToolsAdd: &[]string{"Bash"}, Yolo: new(false)})
+	if err != nil || next.Execution.Yolo || !reflect.DeepEqual(next.SelectedTools, []string{"Bash"}) {
+		t.Fatalf("grant: %+v %v", next, err)
+	}
+	close(resume)
+	ask := coverageReceive(t, events)
+	if ask.Type != "ask" || ask.Data.(session.Question).ToolCallID != "cmd" {
+		t.Fatalf("expected confirmation: %+v", ask)
+	}
+	if err := service.Post(ctx, id, session.Input{RequestID: "reject", ToolCallID: "cmd", Content: "Dangerous command: n"}); err != nil {
+		t.Fatal(err)
+	}
+	result := coverageReceive(t, events)
+	if result.Type != "tool_call_result" || string(result.Wire()["tool_success"]) != "false" || !strings.Contains(string(result.Wire()["tool_result"]), "rejected by user") {
+		t.Fatalf("expected rejection: %+v", result)
+	}
+	if done := coverageReceive(t, events); done.Type != "done" || done.Data.(session.Result).Err != nil {
+		t.Fatal(done)
+	}
+	if _, err := os.Stat(filepath.Join(deps.CorePath, "forbidden")); !os.IsNotExist(err) {
+		t.Fatalf("unconfirmed command ran: %v", err)
 	}
 }

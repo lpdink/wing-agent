@@ -18,8 +18,8 @@ import (
 )
 
 // Binding is an immutable view of the current session execution options.
-// Declarations come from the session's declared tool set, while Tools are
-// the executable bindings at the time of resolution.
+// Managed turns carry only frozen declarations. Standalone turns supply Tools
+// directly because they have no session registry.
 type Binding struct {
 	Model           string
 	Provider        string

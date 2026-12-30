@@ -13,24 +13,35 @@ pub(crate) enum Endpoint {
     Stdio(Process),
 }
 
-async fn rpc(peer: &Peer, method: &str, params: Value) -> Result<Value> {
+async fn rpc<G>(
+    peer: &Peer,
+    method: &str,
+    params: Value,
+    guard: impl FnOnce() -> Result<G>,
+) -> Result<Value> {
     let request = UntypedMessage::new(method, params).map_err(|_| "Invalid MCP request")?;
-    peer.cx
-        .send_request(request)
-        .block_task()
-        .await
-        .map_err(|error| {
-            if error.message == INVALID_LIST {
-                INVALID_LIST
-            } else {
-                "MCP client request failed"
-            }
-        })
+    let sent = {
+        let _guard = guard()?;
+        peer.cx.send_request(request)
+    };
+    sent.block_task().await.map_err(|error| {
+        if error.message == INVALID_LIST {
+            INVALID_LIST
+        } else {
+            "MCP client request failed"
+        }
+    })
 }
 
 impl Endpoint {
     pub async fn connect(peer: &Peer, server_id: &str) -> Result<Self> {
-        let response = rpc(peer, "mcp/connect", json!({"serverId":server_id})).await?;
+        let response = rpc(
+            peer,
+            "mcp/connect",
+            json!({"serverId":server_id}),
+            || Ok(()),
+        )
+        .await?;
         let id = response["connectionId"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -42,16 +53,27 @@ impl Endpoint {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_guarded(method, params, || Ok(())).await
+    }
+
+    // Hold the route check through enqueue only. Waiting for a reply must not block catalog changes.
+    pub async fn request_guarded<G>(
+        &self,
+        method: &str,
+        params: Value,
+        guard: impl FnOnce() -> Result<G>,
+    ) -> Result<Value> {
         match self {
             Self::Acp { peer, id } => {
                 rpc(
                     peer,
                     "mcp/message",
                     json!({"connectionId":id,"method":method,"params":params}),
+                    guard,
                 )
                 .await
             }
-            Self::Stdio(child) => child.request(method, params).await,
+            Self::Stdio(child) => child.request(method, params, guard).await,
         }
     }
 
@@ -74,9 +96,14 @@ impl Endpoint {
     pub async fn close(&self) -> Result<()> {
         match self {
             Self::Acp { peer, id } => {
-                rpc(peer, "mcp/disconnect", json!({"connectionId":id}))
-                    .await
-                    .map_err(|_| "MCP disconnect failed")?;
+                rpc(
+                    peer,
+                    "mcp/disconnect",
+                    json!({"connectionId":id}),
+                    || Ok(()),
+                )
+                .await
+                .map_err(|_| "MCP disconnect failed")?;
             }
             Self::Stdio(child) => child.close().await,
         }
