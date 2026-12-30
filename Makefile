@@ -20,11 +20,13 @@ run: build
 gateway: build-go
 	"$(GO_GATEWAY)" $(GATEWAY_ARGS)
 
-# 两个命令共用 Cargo 安装前缀，可用 PREFIX 覆盖。
+# CLI 装进 Cargo 前缀；网关装到 CLI 冷启动优先查找的 $WING_HOME/bin。
 PREFIX ?= $(or $(CARGO_INSTALL_ROOT),$(CARGO_HOME),$(HOME)/.cargo)
+WING_HOME ?= $(HOME)/.wing
 install: build-go
 	cargo install --path crates/wing --locked --root "$(PREFIX)"
-	install -m 755 "$(GO_GATEWAY)" "$(PREFIX)/bin/wing-gateway"
+	install -d "$(WING_HOME)/bin"
+	install -m 755 "$(GO_GATEWAY)" "$(WING_HOME)/bin/wing-gateway"
 
 # ── 开发与测量 ──────────────────────────────────────────────────
 

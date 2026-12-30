@@ -13,7 +13,7 @@ make gateway GATEWAY_ARGS=--help
 make install PREFIX="$HOME/.local"
 ```
 
-`make build-probe-wing` 和 `make build-go` 可单独构建。后者使用 `CGO_ENABLED=0`、`-mod=readonly`、`-trimpath`，可用 `GO_OUT` 改输出目录。`make install` 用 Cargo 安装 CLI，把网关放到同一个 `PREFIX/bin`，请将该目录加入 `PATH`。未给 `PREFIX` 时依次取 `CARGO_INSTALL_ROOT`、`CARGO_HOME`、`$HOME/.cargo`。
+`make build-probe-wing` 和 `make build-go` 可单独构建。后者使用 `CGO_ENABLED=0`、`-mod=readonly`、`-trimpath`，可用 `GO_OUT` 改输出目录。`make install` 用 Cargo 把 CLI 装到 `PREFIX/bin`（请将该目录加入 `PATH`），把网关装到 `$WING_HOME/bin`（`WING_HOME` 默认 `~/.wing`），即 CLI 冷启动优先查找的位置；可用 `WING_HOME=/path` 覆盖。未给 `PREFIX` 时依次取 `CARGO_INSTALL_ROOT`、`CARGO_HOME`、`$HOME/.cargo`。
 
 - `make gateway` 直接前台运行本树的 Go 程序。`make run` 在未设置 `WING_GATEWAY_CMD` 时把它设为本树网关路径。CLI 先探活，健康服务会被复用，包括安装前启动的旧版本。仅换二进制、环境变量或数据目录都不能隔离一个仍在监听的端点。
 - 本机验证优先使用下文的 Probe。手动演练请用临时 `HOME`、`WING_HOME`、独立会话根、回环端口和假 Provider，清除继承的 `WING_SESSION_ID`、`WING_WORKSPACE`、`WING_MODEL_NAME` 和凭据，关闭 Fleet。确认配置里的地址确实隔离后再启动客户端。可用独立网络命名空间避免误连。
