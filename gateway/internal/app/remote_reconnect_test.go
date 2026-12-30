@@ -110,7 +110,7 @@ func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
 	if err == nil || response == nil || response.StatusCode != http.StatusForbidden {
 		t.Fatalf("same ID during tool detachment: response=%v error=%v, want HTTP 403", response, err)
 	}
-	h.socket(t, "other")
+	delayed := h.socket(t, "other")
 	if _, ok := registry.Resolve("reused.Echo"); !ok {
 		t.Fatal("old host was withdrawn before the detach gate opened")
 	}
@@ -135,5 +135,18 @@ func TestRemoteToolsReconnectAfterDetach(t *testing.T) {
 	next.send(t, coverageFields{"type": "tool_call_result", "call_id": newCall, "result": "fresh"})
 	if got := coverageReceive(t, completed); got.err != nil || !got.Success || got.Content != "fresh" {
 		t.Fatalf("replacement call outcome: %+v", got)
+	}
+
+	// The delayed connection never registered while the replacement was online.
+	nextClient := transport.Client(next.id)
+	if err := next.conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	coverageReceive(t, nextClient.Detached())
+	stale := h.json(t, http.MethodPost, "/api/tools/register", coverageFields{
+		"host_id": "reused", "tools": []coverageFields{{"name": "Echo"}},
+	}, delayed.id, http.StatusConflict)
+	if stale["error"] != "tool_host_superseded" || len(registry.List()) != 0 {
+		t.Fatalf("late first registration: %v, catalog: %v", stale, registry.List())
 	}
 }

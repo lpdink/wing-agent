@@ -1705,7 +1705,17 @@
             }
           },
           "400": {
-            "description": "缺少连接 ID、连接不可用、宿主已被接替、同一连接更换 host_id 或目录冲突",
+            "description": "缺少连接 ID、连接不可用、同一连接更换 host_id 或目录冲突",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "error 为 tool_host_superseded。较新的连接已成功注册该 host_id，即使它已退出，旧连接也无法首次注册或刷新目录。请停止在旧连接上注册，已发出的调用仍可在原连接结算。",
             "content": {
               "application/json": {
                 "schema": {

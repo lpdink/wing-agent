@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 
 	"github.com/lpdink/wing-agent/gateway/internal/httpapi"
@@ -53,7 +55,11 @@ func (r *remoteTools) Register(_ context.Context, client *httpapi.Client, hostID
 	if host == nil || client.Context().Err() != nil {
 		return nil, fmt.Errorf("client '%s' has no active WebSocket connection", client.ID())
 	}
-	return r.remote.RegisterHost(host, hostID, converted)
+	refs, err := r.remote.RegisterHost(host, hostID, converted)
+	if errors.Is(err, tools.ErrHostSuperseded) {
+		return nil, &httpapi.Error{Status: http.StatusConflict, Code: "tool_host_superseded", Detail: err.Error()}
+	}
+	return refs, err
 }
 
 func (r *remoteTools) Resolve(client *httpapi.Client, result httpapi.ToolCallResult) {

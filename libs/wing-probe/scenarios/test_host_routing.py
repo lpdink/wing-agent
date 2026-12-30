@@ -1,13 +1,15 @@
 """SDK 工具宿主重连及同名连接交叠时的公开路由契约。"""
 
 import asyncio
+import json
 
 import pytest
 from _sdk_helpers import host_running, remote_refs, results_of
+from websockets.asyncio.client import connect
 from wing_sdk import ToolHost
 from wing_sdk.host import ConnectionClosed
 
-from wing_probe import DriverHttpError, Probe, ToolCall, Turn
+from wing_probe import DriverHttpError, Probe, ToolCall, Turn, ws_url
 
 MODEL = "probe/host-routing"
 OTHER = "probe/host-overlap"
@@ -24,6 +26,47 @@ async def _wait_offline(probe: Probe, namespace: str = HOST) -> None:
     async with asyncio.timeout(10):
         while await remote_refs(probe, namespace):
             await asyncio.sleep(0.01)
+
+
+async def _reject_stale(probe: Probe, host: ToolHost) -> None:
+    with pytest.raises(DriverHttpError) as failure:
+        await probe.driver_required.http.request(
+            "POST",
+            "/api/tools/register",
+            headers={"X-Client-Id": host.client_id},
+            body={"host_id": HOST, "tools": [s.to_dict() for s in host.specs]},
+        )
+    assert failure.value.status == 409
+    assert failure.value.call.response["error"] == "tool_host_superseded"
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_first_registration_after_newer_host_exits(probe: Probe) -> None:
+    old = ToolHost("delayed", probe.env.gateway_url, host_id=HOST)
+    current = ToolHost("current", probe.env.gateway_url, host_id=HOST)
+    fresh = ToolHost("fresh", probe.env.gateway_url, host_id=HOST)
+
+    async def capture(token: str) -> str:
+        return token
+
+    for host in (old, current, fresh):
+        host.tool(name="Capture")(capture)
+    probe.register(MODEL, _capture("restored"), Turn.of(text="done"))
+    url = f"{ws_url(probe.env.gateway_url)}?client_id={old.client_id}"
+    async with connect(url, proxy=None) as ws:
+        assert json.loads(await ws.recv())["client_id"] == old.client_id
+        async with host_running(current):
+            session = await probe.session(model=MODEL, tools=[REF], yolo=True)
+        await _wait_offline(probe)
+        await _reject_stale(probe, old)
+        assert await remote_refs(probe, HOST) == []
+        async with host_running(fresh):
+            await _reject_stale(probe, old)
+            assert (await session.chat("capture")).data["subtype"] == "success"
+            result = results_of(session)["restored"]
+            assert (
+                result["tool_success"] is True and result["tool_result"] == "restored"
+            )
 
 
 @pytest.mark.probe_env(models=[MODEL])
@@ -97,16 +140,6 @@ async def test_sdk_overlap_keeps_old_call_on_original_socket(probe: Probe) -> No
         calls.append((new.client_id, token))
         return f"new/{token}"
 
-    async def reject_stale_refresh() -> None:
-        with pytest.raises(DriverHttpError) as failure:
-            await probe.driver_required.http.request(
-                "POST",
-                "/api/tools/register",
-                headers={"X-Client-Id": old.client_id},
-                body={"host_id": HOST, "tools": [s.to_dict() for s in old.specs]},
-            )
-        assert failure.value.status == 400 and "superseded" in str(failure.value)
-
     old.tool(name="Capture")(hold)
     new.tool(name="Capture")(immediate)
     probe.register(MODEL, _capture("held"), Turn.of(text="first done"))
@@ -117,7 +150,7 @@ async def test_sdk_overlap_keeps_old_call_on_original_socket(probe: Probe) -> No
         await first.send("hold")
         await entered.wait()
         async with host_running(new):
-            await reject_stale_refresh()
+            await _reject_stale(probe, old)
             assert await remote_refs(probe, HOST) == [REF]
             assert (await second.chat("fresh")).data["subtype"] == "success"
             result = results_of(second)["fresh"]
@@ -126,7 +159,7 @@ async def test_sdk_overlap_keeps_old_call_on_original_socket(probe: Probe) -> No
             )
             assert not results_of(first)
         await _wait_offline(probe)
-        await reject_stale_refresh()
+        await _reject_stale(probe, old)
         assert await remote_refs(probe, HOST) == []
         release.set()
         assert (await first.watch.expect("turn_result")).data["subtype"] == "success"

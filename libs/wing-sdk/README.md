@@ -49,7 +49,9 @@ asyncio.run(host.run())
 
 上例省略 `host_id`，工具引用是 `my-host.Greet`。要让不同连接提供同一组稳定引用，可以使用 `ToolHost(client_id="socket-2", host_id="my-host")`。`client_id` 标识 WebSocket 连接，SDK 也用它填写注册请求的 `X-Client-Id`。逻辑宿主名只出现在注册请求体中，必须非空、无点、无首尾空白且不能为 `default`。省略时 `client_id` 也要符合这些约束。
 
-重叠运行的实例要用不同的 `client_id`。独立来源还应各用不同的 `host_id`。同一来源的新实例注册成功后接收新调用，原实例只能完成自己的在途调用。新实例退出时，网关不会自动切回旧实例。
+重叠运行的实例要用不同的 `client_id`。独立来源还应各用不同的 `host_id`。同一来源的新实例注册成功后接收新调用，原实例只能完成自己的在途调用。即使新实例已退出，网关也会拒绝旧连接迟到的首次注册或刷新。
+
+当注册响应同时包含 HTTP 409 和 `error=tool_host_superseded` 时，`run()` 抛出 `wing_sdk.host.ToolHostSuperseded`。它是 `ConnectionClosed` 的子类。应用若有重连循环，应先捕获这个异常，停止旧实例的注册重试。网络故障和其他注册失败可按各自原因处理。
 
 `await host.ready.wait()` 等待本次连接注册完成。服务循环退出时 `ready` 清除。应用可以在前一次 `run()` 退出后重新运行宿主，SDK 每次重连都提交完整目录。网关不会重放断线时未完成的调用。
 

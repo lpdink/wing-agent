@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +17,8 @@ import (
 )
 
 const DefaultRemoteTimeout = 1800 * time.Second
+
+var ErrHostSuperseded = errors.New("tool host superseded by a newer connection")
 
 // RemoteRequest is the domain request a transport maps to a tool_call_request frame.
 type RemoteRequest struct {
@@ -72,17 +76,20 @@ type remoteResult struct {
 // Remote owns connection attachments and in-flight calls. Timeout is read
 // once per dispatch from the call site so config reloads need no mutation here.
 type Remote struct {
-	registry *Registry
-	sequence uint64
-	clients  map[string]*Host
-	routes   map[string]*Host
-	timeout  func() time.Duration
+	registry      *Registry
+	sequence      uint64
+	clients       map[string]*Host
+	routes        map[string]*Host
+	oldestUnnamed uint64
+	withdrawn     map[string]uint64
+	timeout       func() time.Duration
 }
 
 func NewRemote(registry *Registry, timeout func() time.Duration) *Remote {
 	return &Remote{
 		registry: registry, timeout: timeout,
 		clients: make(map[string]*Host), routes: make(map[string]*Host),
+		withdrawn: make(map[string]uint64),
 	}
 }
 
@@ -100,6 +107,9 @@ func (r *Remote) Attach(clientID string, sender Sender) (*Host, error) {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	r.sequence++
+	if r.oldestUnnamed == 0 {
+		r.oldestUnnamed = r.sequence
+	}
 	host := &Host{clientID: clientID, sequence: r.sequence, sender: sender, ctx: ctx, stop: stop, pending: make(map[string]*pendingCall)}
 	r.clients[clientID] = host
 	return host, nil
@@ -120,11 +130,37 @@ func (r *Remote) Drop(host *Host, reason string) {
 		settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: %s", reason)})
 	}
 	delete(r.clients, host.clientID)
+	r.retireUnnamed(host)
 	if r.routes[host.hostID] == host {
+		if r.oldestUnnamed != 0 && r.oldestUnnamed < host.sequence {
+			r.withdrawn[host.hostID] = host.sequence
+		}
 		delete(r.routes, host.hostID)
 		delete(r.registry.namespaces, host.hostID)
 	}
 	host.stop()
+}
+
+// Called under the registry lock after a connection chooses a name or leaves.
+// Only earlier, still unnamed connections could claim a withdrawn route.
+func (r *Remote) retireUnnamed(host *Host) {
+	if host.sequence != r.oldestUnnamed {
+		return
+	}
+	r.oldestUnnamed = 0
+	for _, client := range r.clients {
+		if client.hostID == "" && (r.oldestUnnamed == 0 || client.sequence < r.oldestUnnamed) {
+			r.oldestUnnamed = client.sequence
+		}
+	}
+	if len(r.withdrawn) == 0 {
+		return
+	}
+	if r.oldestUnnamed == 0 {
+		r.withdrawn = make(map[string]uint64)
+		return
+	}
+	maps.DeleteFunc(r.withdrawn, func(_ string, sequence uint64) bool { return sequence <= r.oldestUnnamed })
 }
 
 var llmNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -225,15 +261,20 @@ func (r *Remote) publish(host *Host, hostID string, bindings []Binding) ([]strin
 	if host.hostID != "" && host.hostID != hostID {
 		return nil, fmt.Errorf("cannot change host_id on an active connection")
 	}
-	// A displaced connection retains its identity until Drop, so withdrawing
-	// its successor never makes it eligible again. No offline routes survive.
 	current := r.routes[hostID]
-	displaced := host.hostID != "" && current != host
-	host.hostID = hostID
-	if displaced || current != nil && current.sequence > host.sequence {
-		return nil, fmt.Errorf("host '%s' superseded by a newer connection", hostID)
+	if host.hostID == "" {
+		// Read before retiring this connection, which may release the last record.
+		newer := r.withdrawn[hostID] > host.sequence || current != nil && current.sequence > host.sequence
+		host.hostID = hostID
+		r.retireUnnamed(host)
+		if newer {
+			return nil, ErrHostSuperseded
+		}
+		delete(r.withdrawn, hostID)
+		r.routes[hostID] = host
+	} else if current != host {
+		return nil, ErrHostSuperseded
 	}
-	r.routes[hostID] = host
 	r.registry.replaceLocked(hostID, bindings)
 	var aborted []string
 	for callID, call := range host.pending {

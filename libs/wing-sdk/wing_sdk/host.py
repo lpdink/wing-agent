@@ -23,6 +23,10 @@ class ConnectionClosed(Exception):
     """WS 连接关闭。"""
 
 
+class ToolHostSuperseded(ConnectionClosed):
+    """同名宿主已由更新的连接接替，应停止当前实例的注册重试。"""
+
+
 # Remote RPC frames are unchunked in both directions.
 WS_MAX_SIZE = 16 * 1024 * 1024
 _MAX_IMAGES = 8
@@ -112,7 +116,7 @@ class ToolHost:
     async def run(self) -> None:
         """连接 Gateway、注册工具、进入调用服务循环。
 
-        WS 断连时抛出 ConnectionClosed。
+        WS 断连时抛出 ConnectionClosed。注册时已被新连接接替则抛出 ToolHostSuperseded。
         """
         ws_url = self.gateway_url.replace("http://", "ws://").replace(
             "https://", "wss://"
@@ -156,10 +160,20 @@ class ToolHost:
                 json=body,
                 headers=headers,
             )
-            if resp.status_code != 200:
-                raise ConnectionClosed(
-                    f"tool registration failed ({resp.status_code}): {resp.text}"
-                )
+            if resp.status_code == 200:
+                return
+            message = f"tool registration failed ({resp.status_code}): {resp.text}"
+            if resp.status_code == 409:
+                try:
+                    error = resp.json()
+                except ValueError:
+                    error = None
+                if (
+                    isinstance(error, dict)
+                    and error.get("error") == "tool_host_superseded"
+                ):
+                    raise ToolHostSuperseded(message)
+            raise ConnectionClosed(message)
 
     async def _serve(self, ws: Any) -> None:
         """读循环：收 tool_call_request / tool_call_cancel 并回 tool_call_result。"""
