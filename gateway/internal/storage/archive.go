@@ -481,10 +481,14 @@ func (s *FileStore) archiveEntry(root, id string, meta Metadata) ArchiveEntry {
 			slog.Warn("Could not read archived history", "session_id", id, "error", err)
 		}
 	}
+	modelID := meta.ModelID
+	if modelID == nil && meta.Creation != nil {
+		modelID = meta.Creation.ModelID
+	}
 	return ArchiveEntry{
 		ID: id, Name: name, Workspace: meta.Workspace, TemplateName: meta.TemplateName,
 		LastInteraction: meta.LastInteraction, Tags: append([]string{}, meta.Tags...),
-		ModelID: meta.ModelID, ModelName: meta.ModelName, ProviderName: meta.ProviderName,
+		ModelID: modelID, ModelName: meta.ModelName, ProviderName: meta.ProviderName,
 	}
 }
 

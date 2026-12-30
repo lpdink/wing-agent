@@ -240,11 +240,7 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 	}
 	model, ok := recordedModel(config, meta)
 	if !ok {
-		template, found := config.LookupAgent(value(meta.TemplateName))
-		if !found {
-			template = config.DefaultAgent()
-		}
-		model, _ = config.LookupModel(template.Model)
+		model = templateModel(config, meta.TemplateName)
 	}
 	status := "inactive"
 	if owner != nil {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -85,19 +86,23 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	if restore {
 		templateName = meta.TemplateName
 	}
-	template, err := cfg.RequireAgent(templateName)
+	var template settings.AgentConfig
+	var err error
 	missingTemplate := false
-	if err != nil {
-		if !restore {
+	if restore && templateName != nil {
+		template, err = cfg.RequireAgent(templateName)
+		if err != nil {
+			// An explicit recorded template name missing from config binds only
+			// recorded metadata; an absent name keeps the default-template path.
+			// Deleted prompt, resources and max_turns are not reconstructed.
+			template = settings.AgentConfig{Name: *templateName}
+			missingTemplate = true
+		}
+	} else {
+		template, err = cfg.RequireAgent(templateName)
+		if err != nil {
 			return binding{}, invalidf("%s", err)
 		}
-		// A deleted template may have capped tools or YOLO; bind only recorded
-		// metadata instead of inheriting another template's permissions.
-		if templateName == nil {
-			return binding{}, invalidf("%s", err)
-		}
-		template = settings.AgentConfig{Name: *templateName}
-		missingTemplate = true
 	}
 	if !restore && override.Tools != nil {
 		if err := s.validateTemplateTools(template); err != nil {
@@ -213,20 +218,65 @@ func modelLimits(ref settings.ModelRef) *conversation.CompactLimits {
 }
 
 func recordedModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelRef, bool) {
-	if ref, ok := cfg.LookupModel(value(meta.ModelID)); ok {
+	if ref, ok := recordedTopLevelModel(cfg, meta); ok {
 		return ref, true
 	}
-	if meta.ModelName != nil && meta.ProviderName != nil {
-		if provider, ok := cfg.LookupProvider(*meta.ProviderName); ok {
-			spec, declared := provider.LookupModel(*meta.ModelName)
-			id := ""
-			if declared {
-				id = spec.EffectiveID()
-			}
-			return settings.ModelRef{ID: id, Name: *meta.ModelName, ProviderName: *meta.ProviderName, Spec: spec}, true
+	if meta.Creation == nil {
+		return settings.ModelRef{}, false
+	}
+	id := strings.TrimSpace(value(meta.Creation.ModelID))
+	if id == "" {
+		return settings.ModelRef{}, false
+	}
+	if ref, ok := cfg.LookupModel(id); ok {
+		return ref, true
+	}
+	// Keep the recorded id visible instead of falling back to another template's model.
+	return settings.ModelRef{Name: id}, true
+}
+
+// recordedTopLevelModel resolves explicit updates without consulting creation.
+func recordedTopLevelModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelRef, bool) {
+	id := strings.TrimSpace(value(meta.ModelID))
+	name := value(meta.ModelName)
+	providerName := value(meta.ProviderName)
+	if id == "" && name == "" {
+		return settings.ModelRef{}, false
+	}
+	if id != "" {
+		if ref, ok := cfg.LookupModel(id); ok {
+			return ref, true
+		}
+		if name == "" {
+			name = id
 		}
 	}
-	return settings.ModelRef{}, false
+	if name != "" && providerName != "" {
+		if provider, ok := cfg.LookupProvider(providerName); ok {
+			spec, declared := provider.LookupModel(name)
+			modelID := ""
+			if declared {
+				modelID = spec.EffectiveID()
+			}
+			return settings.ModelRef{ID: modelID, Name: name, ProviderName: providerName, Spec: spec}, true
+		}
+	}
+	// Preserve recorded model facts when their declaration was removed.
+	return settings.ModelRef{Name: name, ProviderName: providerName}, true
+}
+
+// templateModel is the display-only fallback for metadata without recorded model facts.
+func templateModel(config *settings.Config, templateName *string) settings.ModelRef {
+	if templateName == nil {
+		model, _ := config.LookupModel(config.DefaultAgent().Model)
+		return model
+	}
+	template, ok := config.LookupAgent(*templateName)
+	if !ok {
+		return settings.ModelRef{}
+	}
+	model, _ := config.LookupModel(template.Model)
+	return model
 }
 
 // Scoped tools have no registry namespace and never enter the session binding.

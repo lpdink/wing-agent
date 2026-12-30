@@ -2,9 +2,9 @@
 //! result.
 //!
 //! A debugging tool for rendering anomalies (wrong code-block detection, wrapping, thinking colors,
-//! streaming drift): feed it the exact text that rendered wrong — typically the `content` /
-//! `reasoning_content` of a record in `$WING_HOME/core/sessions/<id>/history.jsonl` — and see what
-//! the renderer makes of it, through the same code paths the TUI uses.
+//! streaming drift): extract text with `--jsonl` from `$WING_HOME/core/sessions/<id>/history.jsonl`
+//! or feed a text file directly, and see what the renderer makes of it through the same code paths
+//! the TUI uses.
 //!
 //! `--jsonl` extracts that text from a record: assistant records keep `content_blocks` only
 //! (`content` / `reasoning_content` are derived and never written), while user and tool records

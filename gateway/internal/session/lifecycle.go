@@ -253,12 +253,7 @@ func ArchivedModel(config *settings.Config, entry storage.ArchiveEntry) settings
 	}); ok {
 		return model
 	}
-	template, err := config.RequireAgent(entry.TemplateName)
-	if err != nil {
-		template = config.DefaultAgent()
-	}
-	model, _ := config.LookupModel(template.Model)
-	return model
+	return templateModel(config, entry.TemplateName)
 }
 
 // EvictIdle applies the reaper's cutoff to the currently loaded sessions.

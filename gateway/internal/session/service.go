@@ -440,7 +440,7 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
 	metadataChanged := reconcileTurnMetadata(meta, lastResult)
-	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&
+	if ref, ok := recordedTopLevelModel(config, *meta); ok && ref.ID != "" &&
 		(ref.ID != value(meta.ModelID) || ref.Name != value(meta.ModelName) || ref.ProviderName != value(meta.ProviderName)) {
 		meta.ModelID, meta.ModelName, meta.ProviderName = ptr(ref.ID), ptr(ref.Name), ptr(ref.ProviderName)
 		metadataChanged = true

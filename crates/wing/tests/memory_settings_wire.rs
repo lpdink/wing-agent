@@ -21,13 +21,23 @@ fn strip_retired_deprecated(value: &mut Value) {
 
 #[test]
 fn memory_settings_wire_round_trip() {
-    for raw in [
-        include_str!("fixtures/memory_settings_wire.json"),
-        include_str!("fixtures/v010/memory_settings_wire.json"),
+    for (raw, frozen) in [
+        (include_str!("fixtures/memory_settings_wire.json"), false),
+        (
+            include_str!("fixtures/v010/memory_settings_wire.json"),
+            true,
+        ),
     ] {
         let memory: SettingNode = serde_json::from_str(raw).unwrap();
         let mut original: Value = serde_json::from_str(raw).unwrap();
-        strip_retired_deprecated(&mut original);
+        if frozen {
+            strip_retired_deprecated(&mut original);
+        } else {
+            assert!(
+                !raw.contains("\"deprecated\""),
+                "current sample carries retired field"
+            );
+        }
         let dream = memory.node_at("memory.dream_idle_seconds").unwrap();
         assert!(dream.has_default && dream.nullable && dream.exclusive_min);
         assert_eq!(dream.default, None);

@@ -3,7 +3,7 @@
 import pytest
 
 from _session_helpers import evict
-from wing_probe import DriverHttpError, Probe, ToolCall, Turn
+from wing_probe import DriverHttpError, Probe, ToolCall, Turn, read_metadata
 
 MODEL = "probe/binding-admission"
 NEXT = "probe/binding-retry"
@@ -94,6 +94,7 @@ async def test_rejected_adoption_keeps_tool_permissions_until_retry(
 async def test_waiting_owner_survives_invalid_switch_and_lost_template(
     probe: Probe,
 ) -> None:
+    """A deleted template keeps its recorded name and never widens default powers."""
     http = probe.driver_required.http
     settings = await http.request("GET", "/api/settings/get")
     document = settings["values"]
@@ -151,6 +152,9 @@ async def test_waiting_owner_survives_invalid_switch_and_lost_template(
     await session.watch.expect("done")
     await session.set_tools([])
     await evict(probe, sid)
+    metadata_before = read_metadata(probe.env.session_dir(sid))
+    assert metadata_before is not None
+    assert metadata_before["template_name"] == "temporary"
 
     current = await http.request("GET", "/api/settings/get")
     document["agents"].pop()
@@ -161,7 +165,8 @@ async def test_waiting_owner_survives_invalid_switch_and_lost_template(
     )
     assert restored["ok"] is True
     resumed = await http.resume_session(sid)
-    assert resumed["template_name"] == "default"
+    assert resumed["template_name"] == "temporary"
+    assert read_metadata(probe.env.session_dir(sid)) == metadata_before
     await http.subscribe(sid, probe.driver_required.client_id)
     assert (await session.info())["yolo"] is False
     assert (await session.get())["agent"]["tools"] == []
