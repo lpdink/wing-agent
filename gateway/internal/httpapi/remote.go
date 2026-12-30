@@ -140,10 +140,11 @@ func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, idErr)
 		return
 	}
-	var hostID string
-	if body.HostID != nil {
-		hostID = *body.HostID
+	if body.HostID == nil {
+		WriteError(w, &Error{Status: 422, Detail: "host_id cannot be null. Omit host_id to use client_id."})
+		return
 	}
+	hostID := *body.HostID
 	if hostID == "" || hostID == "default" || hostID != strings.TrimSpace(hostID) || strings.Contains(hostID, ".") {
 		WriteError(w, &Error{Status: 422, Detail: "host_id must be nonempty, without dots or surrounding whitespace, and cannot be 'default'"})
 		return

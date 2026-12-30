@@ -5369,7 +5369,7 @@
             "not": {
               "const": "default"
             },
-            "description": "逻辑宿主名，省略时使用 client_id。同一连接固定使用一个名字，不能为 default、空串、含点或首尾有空白。"
+            "description": "逻辑宿主名。省略该字段时使用 client_id，显式传入 null 会返回 HTTP 422。同一连接固定使用一个名字，不能为 default、空串、含点或首尾有空白。"
           },
           "tools": {
             "items": {
