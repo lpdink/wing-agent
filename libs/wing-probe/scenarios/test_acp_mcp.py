@@ -155,6 +155,12 @@ async def connect_proxy(
             raise AssertionError(f"unexpected MCP method {method_name}: {message}")
 
 
+def agent_text(client: Acp, sid: str) -> str:
+    return "".join(
+        chunk["content"]["text"] for chunk in client.events(sid, "agent_message_chunk")
+    )
+
+
 async def send_prompt(
     client: Acp, sid: str, text: str = "run", request_id: int = 3
 ) -> None:
@@ -663,12 +669,11 @@ async def test_acp_stdio_restore_during_restart(
             and "retry" in error["message"]
         )
         assert "synthetic-private-value" not in str(error)
-        client.updates.clear()
         await send_prompt(client, sid, request_id=6)
         assert (await finish_prompt(client, sid, version, 6))[
             "stopReason"
         ] == "end_turn"
-        assert "chat while restarting" in str(client.events(sid, "agent_message_chunk"))
+        assert agent_text(client, sid) == "chat while restarting"
         info = await http.get_session_info(sid)
         assert info["tool_refs"] == [ref] and info["tools"] == []
         assert probe.context(MODEL, 0).tool_names == [name]
@@ -768,8 +773,6 @@ async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
             error={"code": -32603, "message": "private-marker"},
         )
         assert "result" in await client.reply(5)
-        warning = str(client.events(sid, "agent_message_chunk"))
-        assert "mcp/connect failed" in warning and "private-marker" not in warning
         retry = await next_non_update(client)
         assert retry["method"] == "mcp/connect" and retry["params"] == {
             "serverId": "second"
@@ -787,6 +790,7 @@ async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
         await send_prompt(client, sid, request_id=6)
         assert "result" in await client.reply(6)
         assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
+        assert agent_text(client, sid) == "still active"
         assert first_name in probe.context(model, 0).tool_names
 
         sid = await activate_proxy(

@@ -1427,15 +1427,12 @@ async fn mcp_restore_bounds_setup_and_recovers_one_connection_without_another_pr
             .await
             .unwrap();
     assert!(reply.get("result").is_some(), "{reply}");
-    let warning = frames
-        .iter()
-        .find(|frame| {
-            frame["params"]["update"]["content"]["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("timed out"))
-        })
-        .unwrap();
-    assert!(!warning.to_string().contains("private-server"));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["params"]["update"]["sessionUpdate"] != "agent_message_chunk"),
+        "{frames:?}"
+    );
     assert_eq!(gateway.count("/api/tools/register"), 0);
     let retry = next_non_update(&mut agent).await;
     assert_eq!(retry["method"], "mcp/connect", "{retry}");
@@ -1588,11 +1585,12 @@ async fn mcp_stdio_resume_retries_failed_initialization_but_rejects_conflicting_
         .await;
     let (reply, frames) = wait_response(&mut agent, 3).await;
     assert!(reply.get("result").is_some(), "{reply}");
-    assert!(frames.iter().any(|frame| {
-        frame["params"]["update"]["content"]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("disconnected") && text.contains("retry"))
-    }));
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["params"]["update"]["sessionUpdate"] != "agent_message_chunk"),
+        "{frames:?}"
+    );
     params["mcpServers"][0]["env"][0]["value"] = json!("private-replacement");
     agent
         .send(json!({"jsonrpc":"2.0","method":"session/resume","id":4,"params":params}))

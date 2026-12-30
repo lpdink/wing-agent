@@ -313,6 +313,7 @@ async def test_fresh_host_restores_while_upstream_is_unavailable(
         offline_calls.append(ToolCall(name, m.ARGS, id="offline"))
     turns = [
         Turn.of(text="before"),
+        Turn.of(text="ordinary reply", chunk=3),
         Turn.of(tool_calls=offline_calls),
         Turn.of(text="chat while offline"),
     ]
@@ -356,13 +357,12 @@ async def test_fresh_host_restores_while_upstream_is_unavailable(
             )
         )
     async with m.acp(probe, version) as client:
-        await client.send(
-            "session/resume" if proxy else "session/load",
-            2,
-            cwd=client.cwd,
-            sessionId=sid,
-            mcpServers=[entry, m.SERVER] if proxy else [entry],
-        )
+        params = {
+            "cwd": client.cwd,
+            "sessionId": sid,
+            "mcpServers": [entry, m.SERVER] if proxy else [entry],
+        }
+        await client.send("session/resume" if proxy else "session/load", 2, **params)
         if proxy:
             connect = await m.next_non_update(client)
             assert connect["method"] == "mcp/connect"
@@ -371,23 +371,25 @@ async def test_fresh_host_restores_while_upstream_is_unavailable(
             )
         reply = await client.reply(2)
         assert "result" in reply, reply
-        warning = str(client.events(sid, "agent_message_chunk"))
-        assert "[Wing warning]" in warning and "retry" in warning.lower()
-        assert ("mcp/connect" if proxy else "disconnected") in warning
-        assert (
-            "private-credential" not in warning
-            and "synthetic-private-value" not in warning
-        )
         if proxy:
             await m.wait_tool_listed(probe, local)
             retry = await m.next_non_update(client)
             assert retry["method"] == "mcp/connect" and retry["params"] == {
                 "serverId": m.SERVER_ID
             }
+            await client.request(3, "session/resume", **params)
+        # Include all restore frames. Only load replays the real previous assistant turn.
+        await m.send_prompt(client, sid, text="hello", request_id=4)
+        end = await m.finish_prompt(client, sid, version, request_id=4)
+        assert end["stopReason"] == "end_turn"
+        assert (
+            m.agent_text(client, sid) == ("" if proxy else "before") + "ordinary reply"
+        )
+        assert not client.events(sid, "tool_call_update")
         client.updates.clear()
         await m.send_prompt(client, sid)
         assert (await m.finish_prompt(client, sid, version))["stopReason"] == "end_turn"
-        assert "chat while offline" in str(client.events(sid, "agent_message_chunk"))
+        assert m.agent_text(client, sid) == "chat while offline"
         results = {
             event["toolCallId"]: event
             for event in client.events(sid, "tool_call_update")
@@ -403,7 +405,7 @@ async def test_fresh_host_restores_while_upstream_is_unavailable(
                 results["offline"]["rawOutput"]
                 == f"Tool host is not available: {m.HOST}"
             )
-        for index in (1, 2):
+        for index in (1, 2, 3):
             body = probe.request(m.MODEL, index).body
             assert body["tools"] == probe.request(m.MODEL, 0).body["tools"]
             assert "Available tools (full schema)" not in str(body["messages"])

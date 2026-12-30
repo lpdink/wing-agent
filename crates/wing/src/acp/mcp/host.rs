@@ -78,7 +78,7 @@ struct HostState {
 struct Upstream {
     key: String,
     token: u64,
-    connection: Result<Connection>,
+    connection: Option<Connection>,
     tools: Vec<Arc<ListedTool>>,
     server: Arc<Server>,
 }
@@ -178,7 +178,7 @@ struct Prepared {
 
 impl Upstream {
     fn endpoint(&self) -> Option<&Endpoint> {
-        self.connection.as_ref().ok().map(|c| &c.endpoint)
+        self.connection.as_ref().map(|c| &c.endpoint)
     }
 }
 
@@ -410,6 +410,10 @@ impl Host {
             match attempt {
                 Ok(item) => prepared.push(item),
                 Err((error, partial)) if restoring && retryable_setup_error(error) => {
+                    tracing::warn!(
+                        error,
+                        "acp: MCP setup failed during restore, retrying in background"
+                    );
                     // A closed change stream takes the ordinary restart path after partial cleanup.
                     let (tx, changes) = watch::channel(());
                     if let Some(endpoint) = partial {
@@ -423,7 +427,7 @@ impl Host {
                         upstream: Upstream {
                             key: server.identity_key(),
                             token: self.tokens.fetch_add(1, Ordering::Relaxed),
-                            connection: Err(error),
+                            connection: None,
                             tools: Vec::new(),
                             server,
                         },
@@ -493,7 +497,7 @@ impl Host {
             upstream: Upstream {
                 key,
                 token,
-                connection: Ok(connection),
+                connection: Some(connection),
                 tools,
                 server,
             },
@@ -553,17 +557,6 @@ impl Host {
 
     pub fn release_session(&self, session_id: &str) {
         self.inner.lock().unwrap().sessions.remove(session_id);
-    }
-
-    pub fn restore_failures(&self, keys: &[String]) -> Vec<(usize, &'static str)> {
-        let state = self.inner.lock().unwrap();
-        keys.iter()
-            .enumerate()
-            .filter_map(|(i, key)| {
-                let reason = state.upstreams.get(key)?.connection.as_ref().err()?;
-                Some((i + 1, *reason))
-            })
-            .collect()
     }
 
     pub fn initial_tool_refs(&self, keys: &[String]) -> Result<Vec<String>> {
@@ -642,7 +635,7 @@ impl Host {
             if !self.inner.lock().unwrap().current(&current.key, token) {
                 return;
             }
-            if let (false, Ok(connection)) = (disconnected, &current.connection) {
+            if let (false, Some(connection)) = (disconnected, &current.connection) {
                 let listed = timeout(
                     SETUP_TIMEOUT,
                     connection.list(&self.host_id, &current.key, &mut item.changes),
@@ -844,7 +837,7 @@ impl Host {
         }
         let endpoints = upstreams
             .into_values()
-            .filter_map(|upstream| upstream.connection.ok().map(|c| c.endpoint))
+            .filter_map(|upstream| upstream.connection.map(|c| c.endpoint))
             .chain(opening.into_values())
             .collect::<Vec<_>>();
         let closes = endpoints
@@ -1165,7 +1158,7 @@ mod tests {
         Upstream {
             key: key.into(),
             token,
-            connection: Ok(Connection {
+            connection: Some(Connection {
                 name: "peer".into(),
                 endpoint,
             }),

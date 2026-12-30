@@ -76,7 +76,7 @@ MCP tools execute directly through `tools/call`, including in non-YOLO sessions.
 
 ## Recover an upstream connection
 
-**Loading or resuming a session.** Even in a new `wing acp` process, Wing can open an existing session while a supplied MCP server is temporarily unavailable. Wing tries missing upstreams in parallel with a shared one-second discovery budget. It registers the ready tools before completing the restore. If a connection fails or times out, the ACP client receives a warning with the server's position in `mcpServers` and the failure stage. The warning stays out of the model conversation. Invalid declarations, gateway failures and cancellation still surface as errors.
+**Loading or resuming a session.** Even in a new `wing acp` process, Wing can open an existing session while a supplied MCP server is temporarily unavailable. Wing tries missing upstreams in parallel with a shared one-second discovery budget. It registers the ready tools before completing the restore. Wing logs temporary connection failures and retries in the background. They add no text or notifications to the ACP session. Use `wing tools` to check availability. If the agent calls a selected tool while it is offline, the call returns a failed tool result. Invalid declarations, gateway failures and cancellation still surface as errors.
 
 The host retries each unavailable upstream independently, starting after 250 ms and backing off to at most 15 seconds between attempts. Repeated resumes share the same retry. Once registration succeeds, existing consumers can call the matching tools again without a prompt, another resume or a selection change. Explicit removals stay in effect. `session/new` requires successful initial discovery of its supplied servers.
 

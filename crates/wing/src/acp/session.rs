@@ -1623,15 +1623,6 @@ impl Attached {
             hub.rollback_subscription(&self.session_id).await;
             return Err(Error::new(-32603, cleanup.unwrap_or(detail)));
         }
-        if !initialize_selection {
-            for (index, reason) in hub.mcp.restore_failures(&outcome.keys) {
-                let message = format!(
-                    "[Wing warning] MCP server #{index} unavailable ({reason}). Wing will retry in the background.\n\n"
-                );
-                self.history
-                    .extend(super::translate::text_update(&message, false));
-            }
-        }
         self.mcp_attach = Some(outcome);
         Ok(())
     }
