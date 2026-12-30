@@ -28,10 +28,10 @@ _CHECKLIST_FIRST = re.compile(r"^\s*1\. 分层与归属")
 _CHECKLIST_ITEM = re.compile(r"^\s*(\d+)\.\s+(.*)$")
 _CHECKLIST_LENGTH = 7
 
-_CRITERION_START = "Wing 0.x 要求自有组件同步升级。"
-_CRITERION_END = "不得仅凭理论可能性把这些机制加回实现或测试。"
+_AGENTS_REVIEW_HEADING = "## 审查标准"
+_WORKFLOW_REVIEW_HEADING = "## 退役行为与产品边界（强约束）"
 _REQUIRED_CRITERION = (
-    _CRITERION_START,
+    "Wing 0.x 要求自有组件同步升级。",
     "新增仅为已退役行为服务的识别、别名、双形态、启动或恢复提醒、重复推送、UI 或测试契约，按 `[B]` 指出具体调用链。",
     "审查先问，在当前配套版本、全新数据、现有外部协议和正常宿主上下线下，这段代码还有谁需要。",
     "若唯一理由是告知用户某旧能力已消失，把说明放进一次性升级文档。",
@@ -39,19 +39,31 @@ _REQUIRED_CRITERION = (
     "若当前运行也触发，分开审查是否需要保存状态、是否需要逐次播报、删除后是否会扩大权限或隐藏实际失败。",
     "真实写入器存量读回、数据无损保全、故障恢复及仍在用的外部协议要分别举证。",
     "不要因 `legacy` 等词是否出现就下结论。",
+    "评审同时核对产品边界。",
     "MCP 默认信任和跨 Session 主动选择 ACP 宿主工具是本次明确的产品契约。",
     "缺少 Wing 二次授权、未为 T3 建状态管理、普通恢复不做全史碰撞审计均不构成缺陷。",
     "要求额外机制时给出正常写入器、真实数据或公开协议可达的具体例子和测量成本。",
-    _CRITERION_END,
+    "不得仅凭理论可能性把这些机制加回实现或测试。",
 )
 
 
-def normalized_review_criterion(text: str) -> str:
-    """截取判据正文并去掉 Markdown 引用前缀与排版空白。"""
-    start = text.index(_CRITERION_START)
-    end = text.index(_CRITERION_END, start) + len(_CRITERION_END)
-    block = re.sub(r"(?m)^\s*>\s?", "", text[start:end])
-    return re.sub(r"\s+", "", block)
+def normalized_review_section(text: str, heading: str, source: str) -> str:
+    """按二级标题截取整节，去掉 Markdown 引用前缀与排版空白。"""
+    lines = text.splitlines()
+    heading_index = next(
+        (index for index, line in enumerate(lines) if line.strip() == heading), None
+    )
+    assert heading_index is not None, f"{source} 缺少审查判据章节：{heading}"
+    end = next(
+        (
+            index
+            for index in range(heading_index + 1, len(lines))
+            if lines[index].strip().startswith("## ")
+        ),
+        len(lines),
+    )
+    body = re.sub(r"(?m)^\s*>\s?", "", "\n".join(lines[heading_index + 1 : end]))
+    return re.sub(r"\s+", "", body)
 
 
 def review_workflow_prompt() -> str:
@@ -136,16 +148,22 @@ def test_architecture_checklist_has_a_single_source() -> None:
 def test_review_criterion_matches_between_agents_and_workflow() -> None:
     agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     prompt = review_workflow_prompt()
-    agents_criterion = normalized_review_criterion(agents)
-    prompt_criterion = normalized_review_criterion(prompt)
-    assert agents_criterion == prompt_criterion, (
+    agents_section = normalized_review_section(
+        agents, _AGENTS_REVIEW_HEADING, "AGENTS.md"
+    )
+    prompt_section = normalized_review_section(
+        prompt,
+        _WORKFLOW_REVIEW_HEADING,
+        ".github/workflows/wing-review.yml",
+    )
+    assert agents_section == prompt_section, (
         "AGENTS.md 与 wing-review.yml 的退役行为/产品边界审查判据不一致："
         "两处必须保持同一份判据"
     )
     for clause in _REQUIRED_CRITERION:
         needle = re.sub(r"\s+", "", clause)
-        assert needle in agents_criterion, f"AGENTS.md 的审查判据缺少：{clause}"
-        assert needle in prompt_criterion, f"wing-review.yml 的审查判据缺少：{clause}"
+        assert needle in agents_section, f"AGENTS.md 的审查判据缺少：{clause}"
+        assert needle in prompt_section, f"wing-review.yml 的审查判据缺少：{clause}"
 
 
 def test_metadata_round_trips_a_skill_header(tmp_path: Path) -> None:
