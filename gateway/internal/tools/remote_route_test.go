@@ -34,7 +34,7 @@ func TestRemoteHostHandoffKeepsConnectionOwnership(t *testing.T) {
 		return host, requests
 	}
 	old, first := attach("desk")
-	tools := []Spec{{Name: "Echo"}}
+	tools := []Spec{{Name: "Echo", InputSchema: json.RawMessage(`{"type":"object","properties":{"z":{},"a":{}}}`)}}
 	if _, err := remote.RegisterBatch(old, tools); err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +71,8 @@ func TestRemoteHostHandoffKeepsConnectionOwnership(t *testing.T) {
 			t.Fatalf("stale publication: %v", err)
 		}
 	}
+	// The previously resolved handler must follow an equivalent replacement.
+	tools[0].InputSchema = json.RawMessage(`{ "properties": {"a":{}, "z":{}}, "type":"object" }`)
 	if refs, err := remote.RegisterHost(fresh, "desk", tools); err != nil || !slices.Equal(refs, []string{"desk.Echo"}) {
 		t.Fatalf("fresh publication: %v, %v", refs, err)
 	}
@@ -250,6 +252,11 @@ func TestRemoteQueuedCallRejectsChangedInput(t *testing.T) {
 			t.Fatal("call did not queue")
 		}
 		time.Sleep(time.Millisecond)
+	}
+	// Keep the call queued across an equivalent refresh before changing its input.
+	equivalent := Spec{Name: "Echo", InputSchema: json.RawMessage(`{ "required": [], "properties": {}, "type": "object" }`)}
+	if _, err := remote.RegisterBatch(host, []Spec{equivalent}); err != nil || len(host.pending) != 1 {
+		t.Fatalf("equivalent input removed a queued call: %v", err)
 	}
 	changed := Spec{Name: "Echo", Params: []Param{{Name: "message", Type: "string"}}}
 	if _, err := remote.RegisterBatch(host, []Spec{changed}); err != nil {

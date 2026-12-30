@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -271,7 +270,7 @@ func (r *Remote) publish(host *Host, hostID string, bindings []Binding) ([]strin
 	var aborted []string
 	for callID, call := range host.pending {
 		binding, kept := r.registry.namespaces[hostID][call.tool]
-		if kept && (call.queued == nil || matchesRemoteContract(binding, call.queued)) {
+		if kept && (call.queued == nil || binding.matchesCatalog(*call.queued)) {
 			continue
 		}
 		err := fail("remote tool call aborted: tool '%s' unavailable (removed or changed)", call.tool)
@@ -281,13 +280,6 @@ func (r *Remote) publish(host *Host, hostID string, bindings []Binding) ([]strin
 		}
 	}
 	return aborted, nil
-}
-
-// Resolution and dispatch can straddle a registration. Only an unchanged
-// model name and input contract can use the new route.
-func matchesRemoteContract(binding Binding, expected *Declaration) bool {
-	actual := binding.declaration
-	return actual.Name == expected.Name && bytes.Equal(actual.Parameters, expected.Parameters)
 }
 
 // Resolve accepts at most one result from the exact connection to which the
@@ -323,7 +315,7 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, hostID, name str
 	r.registry.mu.Lock()
 	host := r.routes[hostID]
 	binding, live := r.registry.namespaces[hostID][name]
-	unavailable := host == nil || !live || !matchesRemoteContract(binding, expected)
+	unavailable := host == nil || !live || !binding.matchesCatalog(*expected)
 	if !unavailable {
 		host.pending[callID] = call
 	}
