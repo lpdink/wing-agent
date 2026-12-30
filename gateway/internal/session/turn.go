@@ -149,6 +149,7 @@ func (t *Turn) append(
 ) error {
 	var plan conversation.HistoryPlan
 	var pending *conversation.PendingCompact
+	var installed bool
 	err := t.update(ctx, func(st *state) error {
 		if st.writeDone != nil {
 			return errCommitInFlight
@@ -184,6 +185,17 @@ func (t *Turn) append(
 		if err != nil {
 			return err
 		}
+		if pending != nil {
+			installed, err = st.commitBuiltinUpgrade(plan)
+			if err != nil {
+				failed(st, err)
+				return err
+			}
+			if installed {
+				committed(st, plan.Tip(), true)
+				return nil
+			}
+		}
 		if t.session.managed == nil {
 			records, err := plan.Records()
 			if err != nil {
@@ -200,7 +212,7 @@ func (t *Turn) append(
 		st.writeDone = make(chan struct{})
 		return nil
 	})
-	if err != nil {
+	if err != nil || installed {
 		return err
 	}
 

@@ -455,6 +455,16 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
+	if meta.ToolSnapshot != "" && !conversation.HasToolContext(chain.Window()) && cfg.window.refreshBuiltins(s.options.Tools) {
+		cfg.resetDeclarations()
+		if _, err = cfg.stageTools(log, meta); err == nil {
+			err = store.SaveMetadata(id, *meta)
+		}
+		if err != nil {
+			log.Seal()
+			return nil, storage.Metadata{}, binding{}, nil, err
+		}
+	}
 	metadataChanged := reconcileTurnMetadata(meta, lastResult)
 	if ref, ok := recordedModel(config, *meta); ok && ref.ID != "" &&
 		(ref.ID != value(meta.ModelID) || ref.Name != value(meta.ModelName) || ref.ProviderName != value(meta.ProviderName)) {
@@ -589,6 +599,13 @@ func (s *Service) Subscribe(ctx, lifetime context.Context, id, key string, repla
 		}
 		events = append(events, Event{Type: "session_init", SessionID: owner.id, Data: snapshot},
 			Event{Type: "context_stats", SessionID: owner.id, Data: snapshot})
+		if _, requested := filter["notice"]; snapshot.toolConflict != "" && (filter == nil || requested) {
+			events = append(events, Event{Type: "notice", SessionID: owner.id, Data: map[string]any{
+				"level": "warning",
+				"message": snapshot.toolConflict + ". All tools are disabled. " +
+					"Use wing update SESSION_ID --tools REF1,REF2 to select tools with unique model names.",
+			}})
+		}
 		for i := range events {
 			events[i] = stampEvent(events[i])
 		}

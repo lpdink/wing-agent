@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,7 +119,7 @@ func (b *binding) bindTools(registry *tools.Registry, refs *[]string, restore bo
 			return err
 		}
 		// Recorded collisions grant nothing until the selection is repaired.
-		b.restoreConflict = true
+		b.restoreConflict = err.Error()
 		window = toolWindow{Selected: slices.Clone(requested), Catalog: map[string]tools.Declaration{}}
 	}
 	b.window = window
@@ -134,6 +135,32 @@ func (w toolWindow) knownRefs(refs []string) []string {
 		}
 	}
 	return published
+}
+
+// Only a fresh window adopts the current binary's builtin schemas. Keep the
+// previous catalog immutable for in-flight requests and failed commits.
+func (w *toolWindow) refreshBuiltins(registry *tools.Registry) bool {
+	changed := false
+	for _, ref := range w.Selected {
+		old, known := w.Catalog[ref]
+		if !known || toolNamespace(ref) != tools.DefaultNamespace {
+			continue
+		}
+		entry, ok := registry.Resolve(ref)
+		if !ok || entry.Entry().LLMName != old.Name {
+			continue
+		}
+		current := entry.PublicDeclaration()
+		if current.Description == old.Description && bytes.Equal(current.Parameters, old.Parameters) {
+			continue
+		}
+		if !changed {
+			w.Catalog = maps.Clone(w.Catalog)
+			changed = true
+		}
+		w.Catalog[ref] = current
+	}
+	return changed
 }
 
 func (b *binding) resetDeclarations() {
@@ -178,6 +205,8 @@ func (b *binding) restoreTools(log storage.MessageLog, meta storage.Metadata, ch
 	}
 	w.Published = w.knownRefs(w.Published)
 	b.window = w
+	// A later binary must replay the catalog in effect at the last compact.
+	// Changed builtin schemas are committed atomically with that history.
 	if root := chain.ToolWindowRoot(); w.Root != root {
 		b.window.Root = root
 		b.resetDeclarations()
@@ -195,7 +224,7 @@ func (st *state) refreshTools() error {
 	if b.pendingPublication != nil {
 		return errors.Join(ErrUncertainHistory, storage.ErrBindingUnconfirmed)
 	}
-	if b.restoreConflict {
+	if b.restoreConflict != "" {
 		return nil
 	}
 	var missing []string
@@ -206,6 +235,11 @@ func (st *state) refreshTools() error {
 		} else if m.metadata.ToolSnapshot == "" && toolNamespace(ref) != tools.DefaultNamespace {
 			save = true
 		}
+	}
+	// A resolved ref-only session also needs to pin its first builtin prefix
+	// before a later binary can pick it up.
+	if m.metadata.ToolSnapshot == "" && len(missing) == 0 && len(b.window.Selected) > 0 {
+		save = true
 	}
 	next := *b
 	if len(missing) > 0 {
@@ -280,7 +314,9 @@ func (w toolWindow) resolve(registry *tools.Registry, name string) (tools.Snapsh
 	if !ok {
 		return tools.Unavailable(name, "Tool host is not available: "+toolNamespace(ref)), nil
 	}
-	if !entry.Matches(w.Catalog[ref]) {
+	// Builtins validate arguments with the current binary. Only a remote route
+	// can substitute a different input contract behind the selected reference.
+	if entry.Entry().LLMName != name || (entry.Entry().Namespace != tools.DefaultNamespace && !entry.Matches(w.Catalog[ref])) {
 		return tools.Unavailable(name, "Tool contract has changed: "+ref), nil
 	}
 	return tools.Bind([]tools.Binding{entry})

@@ -81,7 +81,10 @@ New sessions record the template's initial tool selection or your explicit
 selection in place. Use `wing update` to change an existing session. A session
 keeps its selected references when a host goes offline. Once a conversation
 starts, the model's tool declarations stay frozen across eviction and restart
-until compaction commits.
+until compaction commits. Built-in tools always validate arguments and run
+using the installed gateway. If an upgrade changes a parameter or default,
+the next successful compaction publishes the current built-in declarations.
+Remote tools still require the selected model name and input contract.
 
 Back up and restore **the complete session directory** with the gateway stopped.
 `metadata.json` can point to a tool snapshot in `tool-window-a.json` or
@@ -168,9 +171,12 @@ input. Wing preserves your YAML and past tool calls.
 - A session without an explicit tool list inherits its template. On resume,
   an explicit list keeps its saved references, including offline tools. Calls
   to those tools remain unavailable until their hosts return. Check `tools`
-  in `wing info <id>` for currently resolvable names. If two saved references
-  share a model name, remove the conflicting reference with `--tools-remove`.
-  To replace the entire list, run `wing update <id> --tools Read,Glob`.
+  in `wing info <id>` for currently resolvable names. When restoring references
+  without a tool snapshot, a model name collision disables all tools. The
+  subscription warning identifies the conflicting references. Use
+  `wing update SESSION_ID --tools-remove HOST.TOOL` to remove one of them,
+  or replace the list with `wing update SESSION_ID --tools Read,Glob`.
+  Check `tool_refs` before continuing.
 - The old YAML keys `safe_command_patterns` and `hooks` survive unrelated saves
   as extra fields. Neither key is an active setting. Replace allowlists with
   individual approvals or knowingly enable YOLO in a trusted environment.

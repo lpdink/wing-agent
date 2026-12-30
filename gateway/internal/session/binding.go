@@ -63,7 +63,7 @@ type binding struct {
 	limits             *conversation.CompactLimits
 	resources          conversation.Resources
 	window             toolWindow
-	restoreConflict    bool
+	restoreConflict    string
 	declarations       conversation.Declarations
 	workspace          string
 	yolo               bool
@@ -407,8 +407,8 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding, allowMis
 	m := st.managed
 	requested := value(meta.Tools)
 	prev := m.binding
-	if prev.restoreConflict {
-		prev.window = toolWindow{}
+	if prev.restoreConflict != "" {
+		prev.window = toolWindow{Root: prev.window.Root}
 	}
 	window := st.chain.Window()
 	hot := conversation.HasToolContext(window)
@@ -417,10 +417,10 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding, allowMis
 		return err
 	}
 	meta.Tools = ptr(selection.Selected)
-	next.restoreConflict = false
+	next.restoreConflict = ""
 	next.window = selection
 	next.declarations = prev.declarations
-	if slices.Equal(selection.Selected, prev.window.Selected) && !m.binding.restoreConflict {
+	if slices.Equal(selection.Selected, prev.window.Selected) && m.binding.restoreConflict == "" {
 		if reflect.DeepEqual(meta, m.metadata) {
 			return nil
 		}
@@ -450,6 +450,11 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding, allowMis
 	if err != nil {
 		return err
 	}
+	return st.commitBindingHistory(meta, *next, plan)
+}
+
+func (st *state) commitBindingHistory(meta storage.Metadata, next binding, plan conversation.HistoryPlan) error {
+	m := st.managed
 	committer, ok := m.log.(interface {
 		CommitBinding(storage.Metadata, []json.RawMessage) (storage.WriteResult, error)
 	})
@@ -467,7 +472,7 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding, allowMis
 	result, err := committer.CommitBinding(meta, lines)
 	if result == storage.Indeterminate && errors.Is(err, storage.ErrBindingUnconfirmed) {
 		if confirmer, ok := m.log.(interface{ ConfirmBinding() error }); ok {
-			m.binding.pendingPublication = &pendingToolPublication{confirm: confirmer.ConfirmBinding, plan: plan, meta: meta, next: *next}
+			m.binding.pendingPublication = &pendingToolPublication{confirm: confirmer.ConfirmBinding, plan: plan, meta: meta, next: next}
 		}
 	}
 	if err := historyWriteError(result, err); err != nil {
@@ -476,7 +481,7 @@ func (st *state) commitToolChange(meta storage.Metadata, next *binding, allowMis
 	if err := st.installHistory(plan); err != nil {
 		return err
 	}
-	m.metadata = meta
+	m.metadata, m.binding = meta, next
 	return nil
 }
 

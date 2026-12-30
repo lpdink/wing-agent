@@ -58,7 +58,7 @@ func (s *Service) Rewind(ctx context.Context, id, target string) (*string, error
 				return nil, err
 			}
 			st.invalidateDream()
-			if err := st.record(plan.HistoryPlan); err != nil {
+			if err := st.recordReplacement(plan.HistoryPlan); err != nil {
 				if errors.Is(err, ErrUncertainHistory) {
 					st.refreshHistory("")
 				}
@@ -91,7 +91,7 @@ type forkStager interface {
 
 type forkSource struct {
 	window   toolWindow
-	conflict bool
+	conflict string
 	plan     conversation.ForkPlan
 	metadata storage.Metadata
 	backend  Backend
@@ -255,9 +255,10 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	binding.declarations = source.window.declarations()
 	binding.restoreConflict = source.conflict
 	if !conversation.HasToolContext(chain.Window()) {
+		binding.window.refreshBuiltins(s.options.Tools)
 		binding.resetDeclarations()
 	}
-	if !binding.restoreConflict {
+	if binding.restoreConflict == "" {
 		content.ToolSnapshot, err = binding.stageTools(nil, &source.metadata)
 		if err != nil {
 			return ForkResult{}, err

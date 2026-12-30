@@ -59,11 +59,11 @@ func TestTurnUsesLatestSelectionAndExactContract(t *testing.T) {
 		}
 	}
 	check("never", "unknown tool")
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", InputSchema: json.RawMessage(`{"type":"object","required":["changed"]}`)}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", InputSchema: json.RawMessage(`{"type":"object","required":["changed"]}`)}}); err != nil {
 		t.Fatal(err)
 	}
 	check("Lookup", "contract has changed")
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", LLMName: ptr("Other")}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Other")}}); err != nil {
 		t.Fatal(err)
 	}
 	check("Lookup", "contract has changed")
@@ -78,7 +78,7 @@ func TestTurnUsesLatestSelectionAndExactContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = remote.RegisterBatch(other, []tools.Spec{{Name: "Lookup"}}); err != nil {
+	if _, err = remote.RegisterHost(other, "other", []tools.Spec{{Name: "Lookup"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, update := range []UpdateOptions{
@@ -148,12 +148,12 @@ func TestRefOnlySessionEstablishesBaselineWithoutGuessing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
+	if _, err = remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
 		t.Fatal(err)
 	}
 	aside()
 	check(1)
-	if _, err = remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", LLMName: ptr("Exact")}}); err != nil {
+	if _, err = remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Exact")}}); err != nil {
 		t.Fatal(err)
 	}
 	aside()
@@ -443,7 +443,7 @@ func TestTemplateHostDoesNotExpandPublishedRefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup"}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"hot", "empty"} {

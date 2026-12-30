@@ -32,7 +32,7 @@ func selectionRegistry(t *testing.T) (*tools.Registry, *tools.Remote, *tools.Hos
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup"}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup"}}); err != nil {
 		t.Fatal(err)
 	}
 	return registry, remote, host
@@ -157,7 +157,7 @@ func TestRuntimeNameConflictPreservesPublishedTools(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", LLMName: ptr("Read")}}); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := service.Get(ctx, id)
@@ -365,7 +365,7 @@ func TestRemoteSchemaChangeKeepsDeclarations(t *testing.T) {
 		t.Fatalf("before: %+v, %v", before.Execution.Declarations, err)
 	}
 	schema := json.RawMessage(`{"type":"object","properties":{"value":{"type":"integer","const":9007199254740993}}}`)
-	if _, err := remote.RegisterBatch(host, []tools.Spec{{Name: "Lookup", InputSchema: schema}}); err != nil {
+	if _, err := remote.RegisterHost(host, "host", []tools.Spec{{Name: "Lookup", InputSchema: schema}}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := service.Get(ctx, id)

@@ -87,7 +87,7 @@ func TestRestoreRecordedTools(t *testing.T) {
 	for _, test := range []struct {
 		kinds []string
 		want  int
-	}{{nil, 0}, {[]string{"notice"}, 0}, {[]string{"turn_result"}, 0}, {[]string{}, 0}} {
+	}{{nil, 1}, {[]string{"notice"}, 1}, {[]string{"turn_result"}, 0}, {[]string{}, 0}} {
 		var notices int
 		err := service.Subscribe(ctx, ctx, "collision", "observer", true, test.kinds, func(events ...Event) bool {
 			for _, event := range events {
