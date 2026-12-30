@@ -328,9 +328,14 @@ async def test_registration_order_and_overwrite():
 
 async def test_run_registers_tools_over_http_then_serves(monkeypatch):
     host = ToolHost(client_id="orchestrator-1", gateway_url="http://127.0.0.1:32523/")
+
+    async def echo(text: str) -> str:
+        assert host.ready.is_set()
+        return text
+
     host.register_spec(
         host_mod.RemoteToolSpec(name="Echo", description="d", llm_name="EchoLLM"),
-        lambda **_kw: "never",
+        echo,
     )
     ws = _FakeWS(first=_frame({"type": "connected"}), frames=[_tool_call()])
     captured = _patch(monkeypatch, ws)
@@ -348,7 +353,27 @@ async def test_run_registers_tools_over_http_then_serves(monkeypatch):
         },
         "headers": {"X-Client-Id": "orchestrator-1"},
     }
-    assert host.ready.is_set()
+    assert ws.sent == [
+        {
+            "type": "tool_call_result",
+            "call_id": "call-1",
+            "result": "hi",
+            "is_error": False,
+        }
+    ]
+    assert not host.ready.is_set()
+
+
+@pytest.mark.parametrize("host_id", ["design-mac", ""])
+async def test_host_id_only_changes_registration_body(monkeypatch, host_id):
+    host = ToolHost("conn.1", host_id=host_id)
+    ws = _FakeWS(first=_frame({"type": "connected"}), frames=[])
+    captured = _patch(monkeypatch, ws)
+    with pytest.raises(ConnectionClosed, match="closed by gateway"):
+        await host.run()
+    assert captured["uri"].endswith("/ws?client_id=conn.1")
+    assert captured["post"]["headers"] == {"X-Client-Id": "conn.1"}
+    assert captured["post"]["json"] == {"tools": [], "host_id": host_id}
 
 
 async def test_run_rejects_connection_without_connected_frame(monkeypatch):

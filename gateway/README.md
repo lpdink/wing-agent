@@ -22,10 +22,13 @@ make install PREFIX="$HOME/.local"
 
 `wing acp` 作为普通远程工具宿主接入该接口，承接 ACP 客户端提供的 MCP 工具；启动权限边界见 [T3 与 MCP 接入说明](../docs/acp-mcp.md)。任何受信客户端都可用同一套协议注册自己的工具。
 
-宿主用显式且唯一的 `client_id` 连接 `/ws?client_id=...`，再用同一条连接持有者身份和 `X-Client-Id` 调用 `POST /api/tools/register`。开启鉴权时沿用 Gateway 现有角色：声明了客户端身份的连接才能注册并接收调用；`tool_runtime` 只用于工具宿主，不获得会话读取、订阅或用户消息发送权限。未声明的 WS 连接和一般 HTTP/WS 调用者不能借该接口启动程序或接管会话。
+宿主用唯一的 `client_id` 连接 `/ws?client_id=...`。收到 `connected` 后，调用 `POST /api/tools/register`，在 `X-Client-Id` 中填写该连接的 `client_id`。开启鉴权时沿用网关现有角色。`tool_runtime` 可以注册工具、接收调用并回包，没有会话读取、订阅或用户消息发送权限。
+
+请求体中的 `host_id` 是逻辑宿主名。省略时使用 `client_id`。两种情况下宿主名都必须是非空字符串，不能为 `default`，不能含 `.` 或首尾空白。一个连接固定使用一个宿主名。独立来源应各用不同的 `host_id`，重连同一来源时复用原名。以下请求成功后返回 `{"ok":true,"registered":["worker.queue_status"]}`。
 
 ```json
 {
+  "host_id": "worker",
   "tools": [{
     "name": "queue_status",
     "description": "查询队列状态",
@@ -38,11 +41,10 @@ make install PREFIX="$HOME/.local"
 }
 ```
 
-- 每个规格可提供完整 `input_schema`，或沿用 `params` 简写；两者互斥。`input_schema` 的根必须是 `"type":"object"`，原始 JSON 数值和嵌套结构原样交给 Provider。单帧上限 16 MiB。`name` 是引用和上游名字，须匹配 `^[A-Za-z0-9_-]{1,64}$` 且不含 `.`；`llm_name` 可选，省略时模型看到 `name`。`description` 可省略。同批重名、无效 schema、缺少字段或类型错误使整批注册失败，旧目录保持不变。选择或运行期目录把同一有效模型名绑定到多个工具时会报告名称冲突：显式创建/更新会拒绝，宿主运行期改名则保留未冲突工具、停用冲突项并通过 warning notice 报告，不会静默清空整组工具。
-- 每次注册完整替换该连接的全部工具。空数组撤销该连接的全部工具并删除其 namespace。注册成功后，工具以 `<client_id>.<name>` 引用出现在 `GET /api/tools`（或 `wing tools`）和会话工具的引用列表中；`GET /api/session/info` 的 `tool_refs` 返回会话当前稳定选择的引用（含暂时离线或未解析的引用），`tools` 返回当前可解析的模型声明名。注册被移除的工具若有在途调用，会按正常离线语义失败并排队发送取消帧。
-- 会话只负责选择工具。创建、恢复、`wing update <sid> --tools ...` 或 `POST /api/session/update` 的显式 `tools` 列表决定稳定引用；`POST /api/session/update` 也支持 owner 锁内原子的 `tools_add` / `tools_remove` 增量，不与其他更新互相覆盖。普通会话不会自动获得其他会话选中的工具。`wing acp` 创建、加载或恢复的来源会话通过增量同步自己的 MCP 引用：首次加入全部引用，后续只加 `new-old`、只移 `old-new` 中仍被选中的引用，不删除离线选择，不复活用户删除的引用；其他会话通过正常的工具更新入口增删。`--tools` 覆盖和受限模板不阻止显式选择的工具。
-- 宿主上线、下线或目录变更不会把完整工具清单注入用户消息。每个 Execution 消费者（轮次、compact、aside、dream、非 replay 附加快照和 fork）在生产声明前刷新可用解析，使下一轮模型请求反映当时实际可用的集合；只读 `snapshot` 不修改持久绑定。宿主断开、目录移除或上游丢失后，下一轮不再声明不可用工具；同一引用重新注册且仍在稳定选择中时，下一轮自动恢复。稳定选择引用、实际调用和结果留在历史；fork 保存父会话的稳定选择；连接对象、启动环境和凭据不落历史。一个会话移除工具或退出不影响其他仍在线的消费者和共享宿主。
-- 宿主和上游断开时撤销对应目录并结束在途调用；目录同步失败保留 dirty 并在后续操作或调用时重试且可见。模型下一轮只声明仍可用的工具；旧回复不会结算新调用。宿主进程或 WS 连接退出后，复用同一 `client_id` 必须重新注册，旧连接和旧调用不会由新连接接手。
+- 每个规格可提供完整 `input_schema` 或 `params` 简写。`input_schema` 根必须声明 `"type":"object"`，原始 JSON 数值和嵌套结构原样交给 Provider。单帧上限 16 MiB。`name` 用于引用和上游调用，不得含点或首尾空白。模型名取 `llm_name`，省略时取 `name`，须匹配 `^[A-Za-z0-9_-]{1,64}$`。`description` 可省略。同批重名、无效 schema 或缺少必填字段会使整批注册失败，保留原目录。
+- 注册完整替换 `<host_id>` 下的在线目录。`GET /api/tools` 和 `wing tools` 按 `<host_id>.<name>` 展示工具。`tools: []` 撤销全部工具。同一连接刷新时，移除的工具若有在途调用，网关会结束调用并对已发送的请求排队发送取消帧。
+- 同一来源的新旧实例可以使用不同的 `client_id` 同时连接。网关按连接建立顺序识别新旧。新连接首次成功注册完整目录（包括空目录）时才接管新调用。旧连接不能重新发布目录，即使新连接已退出。已分配给旧连接的调用在原连接结算，断线后失败，不重发。旧连接退出不影响新目录。
+- 会话通过创建时的工具列表和 `POST /api/session/update` 显式选择稳定引用。更新时使用全量 `tools`，或用 `tools_add` 和 `tools_remove` 一次增删。同一会话同时选择的工具必须有不同的模型名。`GET /api/session/info` 的 `tool_refs` 返回已选引用，含暂时离线的工具，`tools` 返回当前可解析的模型名。宿主上下线或目录变化不会自动增删选择。原工具恢复后，新调用可直接送达。更换模型名或输入契约时应使用新的工具引用，避免旧调用被拒绝。
 
 ### 调用与取消帧
 

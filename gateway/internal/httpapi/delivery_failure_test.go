@@ -154,14 +154,14 @@ func TestMediaRetryOnlyCachesSuccessfulRead(t *testing.T) {
 
 type retryToolHost struct{ testRemote }
 
-func (h retryToolHost) Register(ctx context.Context, c *Client, specs []RemoteToolSpec) ([]string, error) {
+func (h retryToolHost) Register(ctx context.Context, c *Client, hostID string, specs []RemoteToolSpec) ([]string, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
 	if specs[0].Name == "busy" {
 		return nil, errors.New("tool already registered")
 	}
-	return h.testRemote.Register(ctx, c, specs)
+	return h.testRemote.Register(ctx, c, hostID, specs)
 }
 
 func TestToolRegistrationRequiresLiveDeclaredConnectionAndAllowsRetry(t *testing.T) {
@@ -274,5 +274,46 @@ func TestHTTPSendReceiptMatchesOnlyAdmittedMessage(t *testing.T) {
 	if got.RequestID != receipt.RequestID || got.Client != nil || got.SessionID != "here" || got.Content != "look" ||
 		len(got.Media) != 1 || got.Media[0].Height != 1 {
 		t.Fatalf("admitted %+v, receipt %s", got, data)
+	}
+}
+
+func TestToolRegistrationUploadCannotFollowReusedClientID(t *testing.T) {
+	remote := testRemote{
+		attached: make(chan *Client, 2), detached: make(chan *Client, 2),
+		registered: make(chan []RemoteToolSpec, 1),
+	}
+	s, server := testServer(t, Options{RemoteTools: remote})
+	url := server.URL + "/ws?client_id=desk"
+	old := dial(t, url, nil)
+	var hello ConnectResponse
+	readWS(t, old, &hello)
+	client := s.Client(hello.ClientID)
+	body, upload := io.Pipe()
+	defer upload.Close()
+	r := httptest.NewRequest("POST", "/api/tools/register", body)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Client-Id", hello.ClientID)
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer body.Close()
+		s.ServeHTTP(response, r)
+	}()
+	if _, err := io.WriteString(upload, `{"tools":[{"name":"stale"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+	select {
+	case <-client.Detached():
+	case <-time.After(5 * time.Second):
+		t.Fatal("old socket still attached")
+	}
+	fresh := dial(t, url, nil)
+	readWS(t, fresh, &hello)
+	upload.Close()
+	<-done
+	if response.Code != 400 || len(remote.registered) != 0 {
+		t.Fatalf("registration inherited by new socket: %d %s", response.Code, response.Body)
 	}
 }

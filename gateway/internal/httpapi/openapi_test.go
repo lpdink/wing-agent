@@ -449,12 +449,16 @@ func (a *apiTest) exerciseSessions() {
 	post("list/subscribe", "SessionListSubscriptionRequest", watch, "SessionListSnapshot")
 	post("list/unsubscribe", "SessionListSubscriptionRequest", watch, "OkResponse")
 	post("subscribe", "SubscribeRequest", object{"session_id": id, "replay": false, "kinds": []string{"done", "error"}}, "OkResponse")
-	a.call("POST", "/api/tools/register", "RegisterToolsRequest", object{
+	registration := a.call("POST", "/api/tools/register", "RegisterToolsRequest", object{
+		"host_id": "desk",
 		"tools": []object{
 			{"name": "Echo", "params": []object{{"name": "text", "type": "string"}}},
 			{"name": "Shape", "input_schema": object{"type": "object", "properties": object{"limit": object{"const": 90.33333333333333}}}},
 		},
 	}, "RegisterToolsResponse")
+	if !slices.Equal(registration["registered"].([]any), []any{"desk.Echo", "desk.Shape"}) {
+		t.Fatalf("logical host registration: %v", registration)
+	}
 	var imageData bytes.Buffer
 	if err := png.Encode(&imageData, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 		t.Fatal(err)

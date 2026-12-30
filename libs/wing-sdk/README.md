@@ -45,6 +45,14 @@ asyncio.run(host.run())
 参数 schema 从函数签名（名称、类型、默认值）与 Google-style docstring
 的 Args section 推断；显式 `params=[ToolParam(...)]` 可覆盖。
 
+### 宿主名与重连
+
+上例省略 `host_id`，工具引用是 `my-host.Greet`。要让不同连接提供同一组稳定引用，可以使用 `ToolHost(client_id="socket-2", host_id="my-host")`。`client_id` 标识 WebSocket 连接，SDK 也用它填写注册请求的 `X-Client-Id`。逻辑宿主名只出现在注册请求体中，必须非空、无点、无首尾空白且不能为 `default`。省略时 `client_id` 也要符合这些约束。
+
+重叠运行的实例要用不同的 `client_id`。独立来源还应各用不同的 `host_id`。同一来源的新实例注册成功后接收新调用，原实例只能完成自己的在途调用。新实例退出时，网关不会自动切回旧实例。
+
+`await host.ready.wait()` 等待本次连接注册完成。服务循环退出时 `ready` 清除。应用可以在前一次 `run()` 退出后重新运行宿主，SDK 每次重连都提交完整目录。网关不会重放断线时未完成的调用。
+
 ### 图片结果
 
 普通工具继续返回字符串。需要图像或显式报告失败时，返回 `ToolOutput`。示例在宿主工作目录预先放好允许分享的 `screen.png`，会话选用 `camera.Capture`。
@@ -97,7 +105,7 @@ SDK 的远程 `Read` 读取文本。需要让视觉模型查看网关上的图�
 
 ### 完整 schema 与取消
 
-`ToolHost.tool(..., input_schema={...})` 或 `RemoteToolSpec(input_schema=...)` 可以直接提供完整 JSON Schema（与 `params` 二选一），数值和嵌套结构原样经 `/api/tools/register` 发送。收到 `tool_call_cancel` 时只取消对应 `call_id` 的在途任务；WebSocket 断开时取消该宿主全部在途任务。宿主不发送结果帧给已取消的调用，因此迟到回复不会结算新调用。`ToolHost` 只在连接存活期间注册目录：退出后 Gateway 撤销该宿主的工具。
+`ToolHost.tool(..., input_schema={...})` 或 `RemoteToolSpec(input_schema=...)` 可以直接提供完整 JSON Schema（与 `params` 二选一），数值和嵌套结构原样经 `/api/tools/register` 发送。收到 `tool_call_cancel` 时只取消对应 `call_id` 的在途任务；WebSocket 断开时取消该宿主全部在途任务。宿主不发送结果帧给已取消的调用，因此迟到回复不会结算新调用。当前提供目录的连接退出后，网关撤销该目录。
 
 ### GatewayClient
 

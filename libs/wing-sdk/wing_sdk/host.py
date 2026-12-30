@@ -54,13 +54,16 @@ class ToolHost:
         client_id: str,
         gateway_url: str = "http://127.0.0.1:32523",
         api_key: str | None = None,
+        *,
+        host_id: str | None = None,
     ) -> None:
         self.client_id = client_id
+        self.host_id = host_id
         self.gateway_url = gateway_url.rstrip("/")
         self.api_key = api_key
         self._tools: dict[str, _ToolEntry] = {}
         self.ready = asyncio.Event()
-        """注册完成后 set——runner 可 await 此事件确保工具已就绪。"""
+        """当前连接注册完成后置位，服务循环退出时清除。"""
 
     def tool(
         self,
@@ -134,15 +137,19 @@ class ToolHost:
             await self._register_tools_http()
             self.ready.set()
 
-            # 3. 服务循环
-            await self._serve(ws)
+            try:
+                await self._serve(ws)
+            finally:
+                self.ready.clear()
 
     async def _register_tools_http(self) -> None:
         headers: dict[str, str] = {"X-Client-Id": self.client_id}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        body = {"tools": [spec.to_dict() for spec in self.specs]}
+        body: dict[str, Any] = {"tools": [spec.to_dict() for spec in self.specs]}
+        if self.host_id is not None:
+            body["host_id"] = self.host_id
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 f"{self.gateway_url}/api/tools/register",

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -37,6 +38,8 @@ type CancelSender interface {
 // Host identifies one attachment, even if the same client ID reconnects.
 type Host struct {
 	clientID string
+	sequence uint64
+	hostID   string // Fixed by the first valid catalog, even after another connection takes over.
 	sender   Sender
 	ctx      context.Context
 	stop     context.CancelFunc
@@ -49,6 +52,7 @@ type pendingCall struct {
 	ctx      context.Context
 	deadline time.Time
 	tool     string
+	queued   *Declaration // Cleared when the sender takes ownership.
 	done     chan remoteResult
 }
 
@@ -69,12 +73,17 @@ type remoteResult struct {
 // once per dispatch from the call site so config reloads need no mutation here.
 type Remote struct {
 	registry *Registry
-	hosts    map[string]*Host
+	sequence uint64
+	clients  map[string]*Host
+	routes   map[string]*Host
 	timeout  func() time.Duration
 }
 
 func NewRemote(registry *Registry, timeout func() time.Duration) *Remote {
-	return &Remote{registry: registry, hosts: make(map[string]*Host), timeout: timeout}
+	return &Remote{
+		registry: registry, timeout: timeout,
+		clients: make(map[string]*Host), routes: make(map[string]*Host),
+	}
 }
 
 func (r *Remote) Attach(clientID string, sender Sender) (*Host, error) {
@@ -86,12 +95,13 @@ func (r *Remote) Attach(clientID string, sender Sender) (*Host, error) {
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[clientID] != nil {
+	if r.clients[clientID] != nil {
 		return nil, fmt.Errorf("client_id '%s' already in use", clientID)
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	host := &Host{clientID: clientID, sender: sender, ctx: ctx, stop: stop, pending: make(map[string]*pendingCall)}
-	r.hosts[clientID] = host
+	r.sequence++
+	host := &Host{clientID: clientID, sequence: r.sequence, sender: sender, ctx: ctx, stop: stop, pending: make(map[string]*pendingCall)}
+	r.clients[clientID] = host
 	return host, nil
 }
 
@@ -103,14 +113,17 @@ func (r *Remote) Drop(host *Host, reason string) {
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[host.clientID] != host {
+	if r.clients[host.clientID] != host {
 		return
 	}
 	for callID := range host.pending {
 		settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: %s", reason)})
 	}
-	delete(r.hosts, host.clientID)
-	delete(r.registry.namespaces, host.clientID)
+	delete(r.clients, host.clientID)
+	if r.routes[host.hostID] == host {
+		delete(r.routes, host.hostID)
+		delete(r.registry.namespaces, host.hostID)
+	}
 	host.stop()
 }
 
@@ -145,14 +158,20 @@ func validateRemoteName(spec Spec) error {
 	return nil
 }
 
-// RegisterBatch atomically replaces the connection's full catalog. Removed
-// tools abort their in-flight calls, and an invalid batch leaves the previous
-// catalog untouched.
+// RegisterBatch uses the connection ID as the logical host name.
 func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 	if host == nil {
 		return nil, fmt.Errorf("no active WebSocket connection")
 	}
-	clientID := host.clientID
+	return r.RegisterHost(host, host.clientID, specs)
+}
+
+// RegisterHost publishes the full catalog and its route in one critical section.
+// Only a refresh on the same connection may abort calls for removed tools.
+func (r *Remote) RegisterHost(host *Host, hostID string, specs []Spec) ([]string, error) {
+	if hostID == "" || hostID == DefaultNamespace || strings.TrimSpace(hostID) != hostID || strings.Contains(hostID, ".") {
+		return nil, fmt.Errorf("invalid host_id %q", hostID)
+	}
 	bindings := make([]Binding, 0, len(specs))
 	refs := make([]string, 0, len(specs))
 	seen := make(map[string]int, len(specs))
@@ -165,42 +184,28 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 		if seen[spec.Name] == 2 {
 			duplicates = append(duplicates, spec.Name)
 		}
-		binding, err := newBinding(clientID, spec, func(ctx context.Context, inv Invocation, args json.RawMessage) (Output, error) {
-			return r.dispatch(ctx, &inv, clientID, spec.Name, args)
-		})
+		binding, err := newBinding(hostID, spec, nil)
 		if err != nil {
 			return nil, err
+		}
+		name, expected := spec.Name, binding.declaration
+		binding.handler = func(ctx context.Context, inv Invocation, args json.RawMessage) (Output, error) {
+			return r.dispatch(ctx, &inv, hostID, name, &expected, args)
 		}
 		bindings = append(bindings, binding)
 		refs = append(refs, binding.entry.Ref)
 	}
-	r.registry.mu.Lock()
-	if r.hosts[clientID] != host {
-		r.registry.mu.Unlock()
-		return nil, fmt.Errorf("client '%s' has no active WebSocket connection", clientID)
-	}
 	if len(duplicates) > 0 {
-		r.registry.mu.Unlock()
 		slices.Sort(duplicates)
 		for i, name := range duplicates {
 			duplicates[i] = "'" + name + "'"
 		}
 		return nil, fmt.Errorf("duplicate tool names in request: [%s]", strings.Join(duplicates, ", "))
 	}
-	names := make(map[string]struct{}, len(bindings))
-	for _, binding := range bindings {
-		names[binding.entry.Name] = struct{}{}
+	aborted, err := r.publish(host, hostID, bindings)
+	if err != nil {
+		return nil, err
 	}
-	var aborted []string
-	for callID, call := range host.pending {
-		if _, kept := names[call.tool]; !kept {
-			if settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: tool '%s' unavailable (MCP disconnected or removed)", call.tool)}) {
-				aborted = append(aborted, callID)
-			}
-		}
-	}
-	r.registry.replaceLocked(clientID, bindings)
-	r.registry.mu.Unlock()
 	if canceller, ok := host.sender.(CancelSender); ok && len(aborted) > 0 {
 		host.sendMu.Lock()
 		for _, callID := range aborted {
@@ -211,6 +216,47 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 	return refs, nil
 }
 
+func (r *Remote) publish(host *Host, hostID string, bindings []Binding) ([]string, error) {
+	r.registry.mu.Lock()
+	defer r.registry.mu.Unlock()
+	if host == nil || r.clients[host.clientID] != host {
+		return nil, fmt.Errorf("no active WebSocket connection")
+	}
+	if host.hostID != "" && host.hostID != hostID {
+		return nil, fmt.Errorf("cannot change host_id on an active connection")
+	}
+	// A displaced connection retains its identity until Drop, so withdrawing
+	// its successor never makes it eligible again. No offline routes survive.
+	current := r.routes[hostID]
+	displaced := host.hostID != "" && current != host
+	host.hostID = hostID
+	if displaced || current != nil && current.sequence > host.sequence {
+		return nil, fmt.Errorf("host '%s' superseded by a newer connection", hostID)
+	}
+	r.routes[hostID] = host
+	r.registry.replaceLocked(hostID, bindings)
+	var aborted []string
+	for callID, call := range host.pending {
+		binding, kept := r.registry.namespaces[hostID][call.tool]
+		if kept && (call.queued == nil || matchesRemoteContract(binding, call.queued)) {
+			continue
+		}
+		err := fail("remote tool call aborted: tool '%s' unavailable (removed or changed)", call.tool)
+		settle(host, callID, remoteResult{kind: "remote_unavailable", err: err})
+		if call.queued == nil {
+			aborted = append(aborted, callID)
+		}
+	}
+	return aborted, nil
+}
+
+// Resolution and dispatch can straddle a registration. Only an unchanged
+// model name and input contract can use the new route.
+func matchesRemoteContract(binding Binding, expected *Declaration) bool {
+	actual := binding.declaration
+	return actual.Name == expected.Name && bytes.Equal(actual.Parameters, expected.Parameters)
+}
+
 // Resolve accepts at most one result from the exact connection to which the
 // request was sent. Late, duplicate and cross-connection replies return false.
 func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
@@ -219,7 +265,7 @@ func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
 	}
 	r.registry.mu.Lock()
 	defer r.registry.mu.Unlock()
-	if r.hosts[host.clientID] != host {
+	if r.clients[host.clientID] != host {
 		return false
 	}
 	call := host.pending[callID]
@@ -229,7 +275,7 @@ func (r *Remote) Resolve(host *Host, callID string, reply RemoteReply) bool {
 	return settle(host, callID, remoteResult{reply: reply})
 }
 
-func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name string, args json.RawMessage) (Output, error) {
+func (r *Remote) dispatch(ctx context.Context, inv *Invocation, hostID, name string, expected *Declaration, args json.RawMessage) (Output, error) {
 	timeout := DefaultRemoteTimeout
 	if r.timeout != nil {
 		timeout = r.timeout()
@@ -240,11 +286,11 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	_, _ = rand.Read(idBytes[:])
 	callID := hex.EncodeToString(idBytes[:])
 	deadline, _ := budget.Deadline()
-	call := &pendingCall{ctx: ctx, deadline: deadline, tool: name, done: make(chan remoteResult, 1)}
+	call := &pendingCall{ctx: ctx, deadline: deadline, tool: name, queued: expected, done: make(chan remoteResult, 1)}
 	r.registry.mu.Lock()
-	host := r.hosts[clientID]
-	_, live := r.registry.namespaces[clientID][name]
-	unavailable := host == nil || !live
+	host := r.routes[hostID]
+	binding, live := r.registry.namespaces[hostID][name]
+	unavailable := host == nil || !live || !matchesRemoteContract(binding, expected)
 	if !unavailable {
 		host.pending[callID] = call
 	}
@@ -254,9 +300,12 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 			inv.recordError("remote_unavailable")
 		}
 		if host == nil {
-			return Output{}, fail("remote tool '%s' unavailable: client '%s' is not connected", name, clientID)
+			return Output{}, fail("Tool host is not available: %s", hostID)
 		}
-		return Output{}, fail("remote tool '%s' unavailable: tool is not registered for client '%s'", name, clientID)
+		if !live {
+			return Output{}, fail("Tool is not available on host: %s.%s", hostID, name)
+		}
+		return Output{}, fail("Tool declaration changed: %s.%s", hostID, name)
 	}
 
 	sendCtx, cancelSend := context.WithCancel(budget)
@@ -269,10 +318,11 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	host.sendMu.Lock()
 	r.registry.mu.Lock()
 	stillPending := host.pending[callID] == call
+	call.queued = nil
 	r.registry.mu.Unlock()
 	if !stillPending {
 		host.sendMu.Unlock()
-		// Only Drop or catalog removal can settle a pending call before dispatch, both with an error.
+		// Drop or a catalog refresh can abort a queued call before dispatch.
 		outcome := <-call.done
 		if outcome.kind != "" {
 			inv.recordError(outcome.kind)

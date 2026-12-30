@@ -1667,7 +1667,7 @@
           "tools"
         ],
         "summary": "注册远程工具",
-        "description": "先连接 /ws?client_id=…，用同一 client_id 注册；每次提交完整替换该连接的工具目录（空列表撤销）。网关在该连接发送 tool_call_request 或 tool_call_cancel，宿主按 RemoteToolCallResult 通过原连接应答。每个调用只接受一次结果。",
+        "description": "先连接 /ws?client_id=…，X-Client-Id 使用同一连接 ID。每次注册完整替换 host_id 下的目录（空列表撤销全部工具）。同一宿主的新连接注册成功后接收新调用，旧连接不能再注册。网关通过原连接发送 tool_call_request 或 tool_call_cancel，宿主按 RemoteToolCallResult 在原连接应答。每个调用只接受一次结果。",
         "x-websocket-result": {
           "$ref": "#/components/schemas/RemoteToolCallResult"
         },
@@ -1700,6 +1700,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RegisterToolsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "缺少连接 ID、连接不可用、宿主已被接替、同一连接更换 host_id 或目录冲突",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -5342,6 +5352,15 @@
       },
       "RegisterToolsRequest": {
         "properties": {
+          "host_id": {
+            "type": "string",
+            "title": "Host ID",
+            "pattern": "^[^.\\s]([^.]*[^.\\s])?$",
+            "not": {
+              "const": "default"
+            },
+            "description": "逻辑宿主名，省略时使用 client_id。同一连接固定使用一个名字，不能为 default、空串、含点或首尾有空白。"
+          },
           "tools": {
             "items": {
               "$ref": "#/components/schemas/RemoteToolSpec"
@@ -5356,7 +5375,7 @@
           "tools"
         ],
         "title": "RegisterToolsRequest",
-        "description": "注册远程工具的请求体。需要 X-Client-Id header 标识 tool host。"
+        "description": "注册远程工具的请求体。X-Client-Id 标识已连接的 WebSocket。"
       },
       "RegisterToolsResponse": {
         "properties": {
@@ -5372,7 +5391,7 @@
             },
             "type": "array",
             "title": "Registered",
-            "description": "已注册工具的完整引用列表（形如 <client_id>.<name>）"
+            "description": "已注册工具的完整引用列表（形如 <host_id>.<name>）"
           }
         },
         "type": "object",
@@ -5585,7 +5604,7 @@
           "name"
         ],
         "title": "RemoteToolSpec",
-        "description": "远程工具规格——tool host 注册单个工具的 schema。\n\n复用核心 ToolParam 或直接提供完整 input_schema（根须为 type object）。注册后以\nclient_id 为 namespace 落入核心 registry，配置引用形如 ``<client_id>.<name>``。\n每次注册完整替换该连接的工具目录；空列表撤销全部工具。\n\nllm_name 由端上自选（LLM 实际看到的名字）；null 时退化为裸 name。\n运行时**不**自动以 client_id 限定 llm_name——当前模型尚不适合同时持有\n两个同名工具（如两个 Read）；会话创建/更新选择冲突会返回明确错误，宿主运行时改名\n造成冲突会禁用冲突项、保留未冲突工具并通过 notice 报告，不静默清空整组工具。"
+        "description": "注册时可使用 ToolParam 或直接提供完整 input_schema（根须为 type object）。引用形如 <host_id>.<name>。模型名取 llm_name，省略或为 null 时使用 name。网关不会自动添加宿主名前缀。同一会话同时选择的工具必须有不同的模型名。更换模型名或输入契约应使用新的工具引用。"
       },
       "ResolveAgentRequest": {
         "properties": {

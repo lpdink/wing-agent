@@ -16,7 +16,7 @@ import (
 type RemoteTools interface {
 	Attach(*Client)
 	Detach(*Client)
-	Register(context.Context, *Client, []RemoteToolSpec) ([]string, error)
+	Register(context.Context, *Client, string, []RemoteToolSpec) ([]string, error)
 	Resolve(*Client, ToolCallResult)
 }
 
@@ -111,9 +111,14 @@ func (c *Client) CancelToolCall(id string) {
 }
 
 func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
+	// Pin the connection before reading the body. A reconnect reusing the
+	// client ID must not inherit an older, still uploading registration.
+	id, idErr := RequireClientID(r)
+	c := s.Client(id)
+	body := struct {
+		HostID *string           `json:"host_id"`
+		Tools  []json.RawMessage `json:"tools"`
+	}{HostID: new(id)}
 	if err := DecodeJSON(w, r, &body); err != nil {
 		WriteError(w, err)
 		return
@@ -131,17 +136,23 @@ func (s *Server) registerTools(w http.ResponseWriter, r *http.Request) {
 		}
 		specs = append(specs, spec)
 	}
-	id, err := RequireClientID(r)
-	if err != nil {
-		WriteError(w, err)
+	if idErr != nil {
+		WriteError(w, idErr)
 		return
 	}
-	c := s.Client(id)
-	if c == nil || !c.declared {
+	var hostID string
+	if body.HostID != nil {
+		hostID = *body.HostID
+	}
+	if hostID == "" || hostID == "default" || hostID != strings.TrimSpace(hostID) || strings.Contains(hostID, ".") {
+		WriteError(w, &Error{Status: 422, Detail: "host_id must be nonempty, without dots or surrounding whitespace, and cannot be 'default'"})
+		return
+	}
+	if c == nil || !c.declared || !c.isReady() {
 		WriteError(w, &Error{Status: 400, Detail: "client '" + id + "' has no active WebSocket connection"})
 		return
 	}
-	refs, err := s.options.RemoteTools.Register(r.Context(), c, specs)
+	refs, err := s.options.RemoteTools.Register(r.Context(), c, hostID, specs)
 	if err != nil {
 		var coded *Error
 		if !errors.As(err, &coded) {

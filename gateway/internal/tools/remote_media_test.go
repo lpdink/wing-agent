@@ -147,7 +147,8 @@ func TestRemoteImageWriteCancellationAndDeadline(t *testing.T) {
 			<-writeCtx.Done()
 			return nil
 		})}
-		out, err := remote.dispatch(ctx, &inv, "camera", "Capture", json.RawMessage(`{}`))
+		binding, _ := registry.Resolve("camera.Capture")
+		out, err := binding.handler(ctx, inv, json.RawMessage(`{}`))
 		cancel()
 		remote.Drop(host, "closed")
 		if err == nil || out.Media != nil || writes != 1 || timeout && !strings.Contains(err.Error(), "timed out") || !timeout && !errors.Is(err, context.Canceled) {

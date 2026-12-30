@@ -115,7 +115,7 @@ func TestRemoteSendFailureAndEarlyRepliesSettleOnlyOnce(t *testing.T) {
 		}
 	}
 	remote.Drop(host, "done")
-	if result := execute(t, snapshot, inv, "Ping", ""); result.Success || !strings.Contains(result.Content, "is not connected") || len(calls) != 3 {
+	if result := execute(t, snapshot, inv, "Ping", ""); result.Success || result.Content != "Tool host is not available: notes" || len(calls) != 3 {
 		t.Fatalf("disconnect: %+v, ids=%v", result, calls)
 	}
 	if !slices.Equal(kinds, []string{"remote_send_failed", "error", "error", "remote_unavailable", "error"}) {
