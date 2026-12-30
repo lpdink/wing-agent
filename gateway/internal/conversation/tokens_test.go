@@ -77,7 +77,8 @@ func TestContextStatsAfterPendingCompactAndRewind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := chain.Apply(plan); err != nil {
+	chain, err = chain.Install(plan)
+	if err != nil {
 		t.Fatal(err)
 	}
 	assertContextStats(t, chain, ContextStats{MessageCount: 3, Tokens: estimatedWindowTokens(chain.Window())})
@@ -86,7 +87,8 @@ func TestContextStatsAfterPendingCompactAndRewind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := chain.Apply(rewind.HistoryPlan); err != nil {
+	chain, err = chain.Install(rewind.HistoryPlan)
+	if err != nil {
 		t.Fatal(err)
 	}
 	assertContextStats(t, chain, ContextStats{MessageCount: 2, Tokens: estimatedWindowTokens(chain.Window())})

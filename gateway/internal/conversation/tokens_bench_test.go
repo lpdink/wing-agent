@@ -66,7 +66,8 @@ func BenchmarkHistorySnapshot(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if err := chain.Apply(plan); err != nil {
+			chain, err = chain.Install(plan)
+			if err != nil {
 				b.Fatal(err)
 			}
 			if state == "rewound" {
@@ -74,7 +75,8 @@ func BenchmarkHistorySnapshot(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if err := chain.Apply(rewind.HistoryPlan); err != nil {
+				chain, err = chain.Install(rewind.HistoryPlan)
+				if err != nil {
 					b.Fatal(err)
 				}
 			}

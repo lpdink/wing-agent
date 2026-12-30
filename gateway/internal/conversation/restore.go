@@ -1,13 +1,13 @@
 package conversation
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"io"
-	"math"
 	"slices"
+
+	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
 
 // TurnEnd holds only the facts needed to reconcile session metadata. Even a
@@ -24,126 +24,305 @@ func (node Node) turnEnd() *TurnEnd {
 	return &TurnEnd{node.Event.Timestamp, textField(node.Event.Payload, "subtype")}
 }
 
-// Restore determines the last reachable completion while the entire index is available.
-func (d *HistoryDecoder) Restore() (*Chain, *TurnEnd) {
-	chain := d.Chain()
+// TurnEnd finds the last reachable completion in the installed window.
+func (chain *Chain) TurnEnd() *TurnEnd {
 	for _, node := range slices.Backward(chain.RetainedHistory()) {
 		if end := node.turnEnd(); end != nil {
-			return chain, end
+			return end
 		}
 	}
-	return chain, nil
+	return nil
 }
 
-// TryRestoreWindow recognizes a short, linear suffix rooted at a compact
-// message. The prefix must prove that every ID is unique and every link
-// points backwards. Otherwise the caller runs HistoryDecoder on the same file.
-func TryRestoreWindow(snapshot *io.SectionReader) (*Chain, *TurnEnd, error) {
-	// Bound read-ahead and avoid a second pass over large active windows.
-	const tailSize = 256 << 10
-	if snapshot.Size() < 4*tailSize {
-		return nil, nil, nil
-	}
-	tail := make([]byte, tailSize)
-	if _, err := snapshot.ReadAt(tail, snapshot.Size()-tailSize); err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, nil, err
-	}
-	marker := bytes.LastIndex(tail, []byte(`"unzip_last_uuid"`))
-	if marker < 0 {
-		return nil, nil, nil
-	}
-	start := bytes.LastIndexByte(tail[:marker], '\n')
-	if start < 0 {
-		return nil, nil, nil
-	}
-	suffix := tail[start+1:]
-	nodes := compactSuffix(suffix)
-	if len(nodes) == 0 {
-		return nil, nil, nil
-	}
-	results := make(turnEnds)
-	retired := make(map[string]bool)
-	var decoder recordDecoder
-	prefix := &io.LimitedReader{R: snapshot, N: snapshot.Size() - int64(len(suffix))}
-	scanner := bufio.NewScanner(prefix)
-	scanner.Buffer(nil, math.MaxInt)
-	for scanner.Scan() {
-		node, ok := decoder.decode(scanner.Bytes())
-		if !ok || !results.add(node) {
-			return nil, nil, scanner.Err()
-		}
-		id, _, _ := node.links()
-		retired[id] = node.Message != nil
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
-	}
-	if prefix.N != 0 {
-		return nil, nil, io.ErrUnexpectedEOF
-	}
-	for _, node := range nodes {
-		if !results.add(node) {
-			return nil, nil, nil
-		}
-	}
-	chain := NewChain(nodes)
-	chain.retired = retired
-	return chain, results[chain.tip], nil
+// Restore builds the active-only chain after a full streaming decode. The
+// reachable completion is computed before trimming summary links so callers
+// do not decode the same stream a second time.
+func (d *HistoryDecoder) Restore() (*Chain, *TurnEnd) {
+	full := d.Chain()
+	end := full.TurnEnd()
+	return activeChainFrom(full), end
 }
 
-// A marker inside another field or on an abandoned branch is only a hint.
-func compactSuffix(suffix []byte) []Node {
-	var nodes []Node
-	var tip string
-	for line := range bytes.SplitSeq(bytes.TrimSuffix(suffix, []byte{'\n'}), []byte{'\n'}) {
-		row, err := ParseRecord(line)
+// RetainedTurnEndWindow follows summary links from the installed active chain
+// through the fixed snapshot in one backward Reverse pass until the first
+// reachable completion. It never scans past a missing parent.
+func RetainedTurnEndWindow(source WindowSource, chain *Chain) (*TurnEnd, error) {
+	if source.Size() == 0 || chain == nil || len(chain.active) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(chain.active))
+	for _, node := range chain.active {
+		if id, _, _ := node.links(); id != "" {
+			seen[id] = true
+		}
+	}
+	needed := chain.active[0].predecessor(true)
+	if needed == "" || seen[needed] {
+		return nil, nil
+	}
+	var validator recordDecoder
+	var result *TurnEnd
+	err := source.Reverse(func(line []byte, _ int64) bool {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return true
+		}
+		row, err := borrowHistoryRow(&validator, trimmed)
 		if err != nil {
-			return nil
+			return true
+		}
+		if textField(row, "uuid") != needed {
+			return true
 		}
 		node, err := DecodeNode(row)
-		id, parent, unzip := node.links()
-		if err != nil || id == "" || parent != tip || (tip == "" && (node.hasParentField() || unzip == "")) {
-			return nil
+		if err != nil {
+			return false
 		}
-		nodes = append(nodes, node)
-		tip = id
+		id, _, _ := node.links()
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+		if end := node.turnEnd(); end != nil {
+			result = end
+			return false
+		}
+		next := node.predecessor(true)
+		if next == "" || seen[next] {
+			return false
+		}
+		needed = next
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nodes
+	return result, nil
 }
 
-// Each unique node with a previously seen parent becomes the newest leaf.
-// Inherit the last result across an absent parent, as in a full walk.
-type turnEnds map[string]*TurnEnd
+// WindowSource exposes one fixed plain-JSONL snapshot for reverse locating.
+type WindowSource interface {
+	Size() int64
+	Reverse(func(line []byte, start int64) bool) error
+}
 
-func (results turnEnds) add(node Node) bool {
-	id, _, _ := node.links()
-	parent := node.predecessor(true)
-	result, known := results[parent]
-	_, duplicate := results[id]
-	if id == "" || duplicate || (parent != "" && !known) {
+// RestoreWindow locates the contiguous range covering the active chain from
+// the tail, then decodes only that range in original order so tool pairing and
+// orphan filtering stay identical. A nil chain declines to the streaming path.
+func RestoreWindow(source WindowSource) (*Chain, *TurnEnd, error) {
+	return RestoreWindowLogged(source, nil)
+}
+
+// RestoreWindowLogged is RestoreWindow with a callback for records skipped by
+// the decoder, preserving the debug visibility of the old forward scan.
+func RestoreWindowLogged(source WindowSource, onSkip func(error)) (*Chain, *TurnEnd, error) {
+	if source.Size() == 0 {
+		return installActive(nil, "", nil), nil, nil
+	}
+	located, err := locateWindowStart(source, onSkip)
+	if err != nil || !located.found {
+		return nil, nil, err
+	}
+	return decodeWindowRange(located, onSkip)
+}
+
+func decodeWindowRange(located locateResult, onSkip func(error)) (*Chain, *TurnEnd, error) {
+	var decoder HistoryDecoder
+	for i := len(located.lines) - 1; i >= 0; i-- {
+		ref := located.lines[i]
+		line := located.blocks[ref.block][ref.start:ref.end]
+		if ref.validated {
+			decoder.appendNode(ref.node)
+			continue
+		}
+		if err := decoder.AppendLine(json.RawMessage(line)); err != nil && onSkip != nil {
+			onSkip(err)
+		}
+	}
+	chain, end := decoder.Restore()
+	return chain, end, nil
+}
+
+type cachedLine struct {
+	block, start, end int
+	node              Node
+	validated         bool
+}
+
+type locateResult struct {
+	start  int64
+	blocks [][]byte
+	lines  []cachedLine
+	found  bool
+}
+
+// locateWindowStart walks physical lines backwards, taking the nearest valid
+// node and then the parent links to the active chain root. Other branches are
+// passed over; unzip links never extend the model window. Matched nodes are
+// decoded once and reused by the forward pass; a rejected candidate keeps its
+// raw parent link so forward decoding applies the normal orphan rules.
+func locateWindowStart(source WindowSource, onSkip func(error)) (locateResult, error) {
+	var (
+		located   locateResult
+		started   bool
+		needed    string
+		neededRaw []byte
+		decoder   recordDecoder
+	)
+	appendLine := func(data []byte) {
+		const blockSize = 64 << 10
+		last := len(located.blocks) - 1
+		if last < 0 || cap(located.blocks[last])-len(located.blocks[last]) < len(data) {
+			size := blockSize
+			if len(data) > size {
+				size = len(data)
+			}
+			located.blocks = append(located.blocks, make([]byte, 0, size))
+			last = len(located.blocks) - 1
+		}
+		begin := len(located.blocks[last])
+		located.blocks[last] = append(located.blocks[last], data...)
+		located.lines = append(located.lines, cachedLine{block: last, start: begin, end: len(located.blocks[last])})
+	}
+	err := source.Reverse(func(line []byte, lineStart int64) bool {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return true
+		}
+		appendLine(trimmed)
+		index := len(located.lines) - 1
+		ref := located.lines[index]
+		line = located.blocks[ref.block][ref.start:ref.end]
+		row, err := borrowHistoryRow(&decoder, line)
+		if err != nil {
+			if !started && onSkip != nil {
+				onSkip(err)
+			}
+			return true
+		}
+		if !started {
+			node, err := DecodeNode(row)
+			if err != nil {
+				if onSkip != nil {
+					onSkip(err)
+				}
+				return true
+			}
+			id, parent, _ := node.links()
+			if id == "" {
+				return true
+			}
+			located.lines[index].node, located.lines[index].validated = node, true
+			started, located.start, located.found = true, lineStart, true
+			needed = parent
+			neededRaw = appendRawLink(neededRaw, row["parent_uuid"])
+			if needed == "" {
+				neededRaw = neededRaw[:0]
+			}
+			return needed != ""
+		}
+		if !rawLinkMatches(row["uuid"], neededRaw, needed) {
+			return true
+		}
+		node, err := DecodeNode(row)
+		if err != nil {
+			parent := textField(row, "parent_uuid")
+			located.start, needed = lineStart, parent
+			neededRaw = appendRawLink(neededRaw, row["parent_uuid"])
+			if needed == "" {
+				neededRaw = neededRaw[:0]
+			}
+			return needed != ""
+		}
+		id, actualParent, _ := node.links()
+		if id == "" || id != needed {
+			parent := textField(row, "parent_uuid")
+			located.start, needed = lineStart, parent
+		} else {
+			located.lines[index].node, located.lines[index].validated = node, true
+			located.start, needed = lineStart, actualParent
+		}
+		neededRaw = appendRawLink(neededRaw, row["parent_uuid"])
+		if needed == "" {
+			neededRaw = neededRaw[:0]
+		}
+		return needed != ""
+	})
+	if err != nil {
+		return locateResult{}, err
+	}
+	// A chain whose root parent is absent in the file still starts at its
+	// earliest matched ancestor; only absence of any valid node declines.
+	return located, nil
+}
+
+func appendRawLink(dst, raw []byte) []byte {
+	return append(dst[:0], bytes.TrimSpace(raw)...)
+}
+
+// rawLinkMatches compares JSON link fields directly in the common canonical
+// case and decodes only escaped or empty raw views.
+func rawLinkMatches(raw, neededRaw []byte, needed string) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) != 0 && bytes.Equal(raw, neededRaw) {
+		return true
+	}
+	if len(neededRaw) != 0 && bytes.IndexByte(raw, '\\') < 0 && bytes.IndexByte(neededRaw, '\\') < 0 {
 		return false
 	}
-	if end := node.turnEnd(); end != nil {
-		result = end
-	}
-	results[id] = result
-	return true
+	var text string
+	return json.Unmarshal(raw, &text) == nil && text == needed
 }
 
-// Borrow fields from the current scanner line. An invalid object, including
-// old non-finite numbers, falls back to the storage reader's normalization.
+// borrowHistoryRow parses a row with the reusable decoder. Bare non-finite
+// tokens are reread through storage.ReadObject's normalized view; original
+// file bytes are never changed.
+func borrowHistoryRow(decoder *recordDecoder, line []byte) (RawRecord, error) {
+	row, err := decoder.borrow(line)
+	if err == nil {
+		return row, nil
+	}
+	if normalized := storage.ReadObject(line); normalized != nil && !bytes.Equal(normalized, line) {
+		return decoder.borrow(normalized)
+	}
+	return nil, err
+}
+
+// HistoryLineDecoder reuses one borrowed JSON decoder across scan records.
+type HistoryLineDecoder struct {
+	decoder recordDecoder
+}
+
+// Identity extracts UUID and event classification without decoding payloads.
+func (d *HistoryLineDecoder) Identity(line []byte) (uuid string, event bool, ok bool) {
+	row, err := borrowHistoryRow(&d.decoder, line)
+	if err != nil {
+		return "", false, false
+	}
+	return textField(row, "uuid"), textField(row, "role") == "event", true
+}
+
+// Node decodes one record, reusing the same decoder on matched scans.
+func (d *HistoryLineDecoder) Node(line []byte) (Node, error) {
+	row, err := borrowHistoryRow(&d.decoder, line)
+	if err != nil {
+		return Node{}, err
+	}
+	return DecodeNode(row)
+}
+
+// Borrow fields from the current scanner line. A non-canonical object falls
+// back to ParseRecord, and storage.ReadObject owns the non-finite read view
+// described in history_json.go while keeping original file bytes intact.
 type recordDecoder struct {
-	dec        jsontext.Decoder
-	row, block RawRecord
+	dec jsontext.Decoder
+	row RawRecord
 }
 
 // borrow returns field views valid until the next read. Stored history may
 // contain escapes that jsontext rejects but ParseRecord can still read.
 func (d *recordDecoder) borrow(line []byte) (RawRecord, error) {
-	if d.read(line, false) {
+	if d.read(line) {
 		return d.row, nil
 	}
 	return ParseRecord(line)
@@ -151,46 +330,26 @@ func (d *recordDecoder) borrow(line []byte) (RawRecord, error) {
 
 // AppendLine consumes an owned Scan record.
 func (d *HistoryDecoder) AppendLine(line json.RawMessage) error {
-	row, err := d.lines.borrow(line)
+	row, err := borrowHistoryRow(&d.lines, line)
 	if err != nil {
 		return err
-	}
-	// Event payloads can outlive the record. Keep small fields from
-	// pinning a whole line with large, ignored extensions.
-	if textField(row, "role") == "event" {
-		for key, raw := range row {
-			row[key] = bytes.Clone(raw)
-		}
 	}
 	return d.Append(row)
 }
 
-func (d *recordDecoder) read(line []byte, project bool) bool {
+func (d *recordDecoder) read(line []byte) bool {
 	if d.row == nil {
 		d.row = make(RawRecord)
 	}
 	d.dec.Reset(bytes.NewBuffer(line), jsontext.AllowDuplicateNames(true))
-	if !d.object(line, d.row, project) {
+	if !d.object(line, d.row) {
 		return false
 	}
 	_, err := d.dec.ReadToken()
 	return err == io.EOF
 }
 
-func (d *recordDecoder) decode(line []byte) (Node, bool) {
-	if !d.read(line, true) {
-		return Node{}, false
-	}
-	// Flat message content never affects validity. Its presence on an
-	// assistant is an error, and events may require a typed content field.
-	if role := textField(d.row, "role"); role != "event" && role != string(RoleAssistant) {
-		delete(d.row, "content")
-	}
-	node, err := DecodeNode(d.row)
-	return node, err == nil
-}
-
-func (d *recordDecoder) object(line []byte, row RawRecord, project bool) bool {
+func (d *recordDecoder) object(line []byte, row RawRecord) bool {
 	clear(row)
 	if t, err := d.dec.ReadToken(); err != nil || t.Kind() != '{' {
 		return false
@@ -201,13 +360,6 @@ func (d *recordDecoder) object(line []byte, row RawRecord, project bool) bool {
 			return false
 		}
 		name := key.String()
-		if project && name == "content_blocks" && d.dec.PeekKind() == '[' {
-			if !d.blocks(line) {
-				return false
-			}
-			row[name] = json.RawMessage(`[]`)
-			continue
-		}
 		value, err := d.dec.ReadValue()
 		if err != nil {
 			return false
@@ -215,32 +367,6 @@ func (d *recordDecoder) object(line []byte, row RawRecord, project bool) bool {
 		// ReadValue expires on the next token. Borrow from the original line.
 		end := d.dec.InputOffset()
 		row[name] = line[end-int64(len(value)) : end : end]
-	}
-	_, err := d.dec.ReadToken()
-	return err == nil
-}
-
-// Validate every block before dropping it. Only the type of text and
-// thinking strings matters here. Tool inputs still go through decodeBlock.
-func (d *recordDecoder) blocks(line []byte) bool {
-	if d.block == nil {
-		d.block = make(RawRecord)
-	}
-	if _, err := d.dec.ReadToken(); err != nil {
-		return false
-	}
-	for d.dec.PeekKind() != ']' {
-		if !d.object(line, d.block, false) {
-			return false
-		}
-		for _, key := range []string{"text", "thinking"} {
-			if jsontext.Value(d.block[key]).Kind() == '"' {
-				d.block[key] = json.RawMessage(`""`)
-			}
-		}
-		if _, err := decodeBlock(d.block); err != nil {
-			return false
-		}
 	}
 	_, err := d.dec.ReadToken()
 	return err == nil

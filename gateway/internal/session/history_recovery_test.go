@@ -1,6 +1,7 @@
 package session
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"os"
@@ -183,5 +184,141 @@ func TestFailedHistoryScanPublishesNeitherForkNorColdOwner(t *testing.T) {
 	retry, err := service.Fork(ctx, id, "current")
 	if err != nil || len(retry.Session.Messages) != 1 || retry.Session.Messages[0].Text() != "confirmed" {
 		t.Fatalf("fork retry: %+v, %v", retry.Session.Messages, err)
+	}
+}
+
+func TestColdPendingAppliedOutsideWindowIsDiscarded(t *testing.T) {
+	ctx := testContext(t)
+	service, store, root := fileService(t, ctx, Options{})
+	const id = "pending-outside-window"
+	pending := conversation.PendingCompact{StartUUID: "old", EndUUID: "old", CompactContent: "[Compact] already", Timestamp: "old"}
+	seedHistory(t, root, id, `{}`,
+		`{"role":"user","uuid":"old","content":"old"}`,
+		`{"role":"event","uuid":"result","parent_uuid":"old","type":"turn_result","subtype":"interrupted","ts":"2026-01-01T12:00:00"}`,
+		`{"role":"user","uuid":"`+pending.NodeID()+`","sender":"compaction","unzip_last_uuid":"result","content":"first"}`,
+		`{"role":"user","uuid":"summary","sender":"compaction","unzip_last_uuid":"`+pending.NodeID()+`","content":"second"}`,
+		`{"role":"user","uuid":"question","parent_uuid":"summary","content":"next"}`)
+	log, err := store.OpenLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := conversation.EncodePendingCompact(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.WriteAux(conversation.PendingCompactKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	log.Seal()
+	snap, err := service.Resume(ctx, id, Override{})
+	if err != nil || len(snap.Messages) != 2 || snap.Messages[0].UUID != "summary" || snap.Messages[1].UUID != "question" {
+		t.Fatalf("cold window: %+v, %v", snap.Messages, err)
+	}
+	if value(snap.Metadata.LastTurnSubtype) != "interrupted" {
+		t.Fatalf("cold turn metadata: %+v", snap.Metadata)
+	}
+	if _, err := service.Release(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.OpenLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Seal()
+	if aux, err := reader.ReadAux(conversation.PendingCompactKey); err != nil || len(aux) != 0 {
+		t.Fatalf("applied pending candidate survived: %s, %v", aux, err)
+	}
+}
+
+func TestGzipColdRestoreMatchesPlainActiveWindow(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	rows := []string{
+		`{"role":"user","uuid":"old","content":"` + strings.Repeat("old-body-", 1<<14) + `"}`,
+		`{"role":"event","uuid":"result","parent_uuid":"old","type":"turn_result","subtype":"interrupted","ts":"2026-01-01T12:00:00"}`,
+		`{"role":"user","uuid":"summary","sender":"compaction","unzip_last_uuid":"result","content":"[Compact] summary"}`,
+		`{"role":"user","uuid":"active","parent_uuid":"summary","content":"next"}`,
+	}
+	data := []byte(strings.Join(rows, "\n") + "\n")
+	seed := func(id string, packed bool) {
+		dir := filepath.Join(root, id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !packed {
+			if err := os.WriteFile(filepath.Join(dir, "history.jsonl"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		file, err := os.Create(filepath.Join(dir, "history.jsonl.gz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer := gzip.NewWriter(file)
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("plain-window", false)
+	seed("gzip-window", true)
+	plain, err := service.Resume(ctx, "plain-window", Override{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed, err := service.Resume(ctx, "gzip-window", Override{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(plain.Messages, packed.Messages) || len(packed.Messages) != 2 ||
+		packed.Messages[0].UUID != "summary" || packed.Messages[1].UUID != "active" {
+		t.Fatalf("gzip window %+v differs from plain %+v", packed.Messages, plain.Messages)
+	}
+	for _, snap := range []Snapshot{plain, packed} {
+		if value(snap.Metadata.LastTurnSubtype) != "interrupted" || value(snap.Metadata.LastTurnEnd) != "2026-01-01T12:00:00" {
+			t.Fatalf("cold metadata: %+v", snap.Metadata)
+		}
+	}
+	owner, err := service.hot("gzip-window")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := change(ctx, owner, func(st *state) error {
+		if _, ok := st.chain.Find("old"); ok {
+			t.Fatal("gzip restore retained pre-compaction body")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestColdTurnMetadataSkipsUnreachableTrailingResult(t *testing.T) {
+	ctx := testContext(t)
+	service, _, root := fileService(t, ctx, Options{})
+	const id = "summary-reachability"
+	seedHistory(t, root, id, `{}`,
+		`{"role":"user","uuid":"u1","content":"first"}`,
+		`{"role":"event","uuid":"r1","parent_uuid":"u1","type":"turn_result","subtype":"error_during_execution","ts":"2026-01-01T12:00:00"}`,
+		`{"role":"event","uuid":"done1","parent_uuid":"r1","type":"done"}`,
+		`{"role":"user","uuid":"u2","parent_uuid":"done1","content":"second"}`,
+		`{"role":"assistant","uuid":"a2","parent_uuid":"u2","content_blocks":[{"type":"text","text":"reply"}]}`,
+		`{"role":"event","uuid":"r2","parent_uuid":"a2","type":"turn_result","subtype":"success","ts":"2026-01-02T12:00:00"}`,
+		`{"role":"user","uuid":"summary","sender":"compaction","unzip_last_uuid":"a2","content":"[Compact] summary"}`)
+	snap, err := service.Resume(ctx, id, Override{})
+	if err != nil || len(snap.Messages) != 1 || snap.Messages[0].UUID != "summary" {
+		t.Fatalf("active window: %+v, %v", snap.Messages, err)
+	}
+	if value(snap.Metadata.LastTurnSubtype) != "error_during_execution" || value(snap.Metadata.LastTurnEnd) != "2026-01-01T12:00:00" {
+		t.Fatalf("used unreachable physical result: %+v", snap.Metadata)
 	}
 }

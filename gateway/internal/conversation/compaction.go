@@ -138,6 +138,12 @@ func (chain *Chain) DecideCompaction(limits *CompactLimits, pending *PendingComp
 	return decision
 }
 
+// CanApplyPending reports whether both pending endpoints remain selectable in
+// the active window.
+func (chain *Chain) CanApplyPending(pending PendingCompact) bool {
+	return chain.pendingEnd(pending) >= 0
+}
+
 // pendingEnd returns the end position in the message window.
 func (chain *Chain) pendingEnd(pending PendingCompact) int {
 	start, end, index := -1, -1, 0

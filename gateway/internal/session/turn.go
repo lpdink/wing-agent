@@ -216,7 +216,7 @@ func (t *Turn) append(
 		close(st.writeDone)
 		st.writeDone = nil
 		if appendErr == nil {
-			appendErr = st.chain.Apply(plan)
+			appendErr = st.installHistory(plan)
 		}
 		deferred := st.deferred
 		st.deferred = nil

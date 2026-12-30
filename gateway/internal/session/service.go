@@ -434,7 +434,7 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	chain, lastResult, err := loadChain(log, s.options.Logger, id)
+	chain, lastResult, err := loadChainRecovered(log, s.options.Logger, id, meta)
 	if err != nil {
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err

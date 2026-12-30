@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"time"
@@ -14,16 +13,40 @@ import (
 )
 
 func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, *conversation.TurnEnd, error) {
+	return loadChainRecovered(log, logger, id, nil)
+}
+
+// loadChainRecovered restores the active window and, when metadata needs
+// reconciliation, follows summary links from the same fixed snapshot instead
+// of rescanning or re-decompressing the whole log.
+func loadChainRecovered(log storage.MessageLog, logger *slog.Logger, id string, meta *storage.Metadata) (*conversation.Chain, *conversation.TurnEnd, error) {
 	var decoder conversation.HistoryDecoder
 	var chain *conversation.Chain
 	var result *conversation.TurnEnd
-	err := storage.ScanWithProjection(log, func(snapshot *io.SectionReader) (bool, error) {
+	skip := func(err error) {
+		if logger != nil {
+			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
+		}
+	}
+	err := storage.ScanWithProjection(log, func(snapshot *storage.HistorySnapshot) (bool, error) {
 		var err error
-		chain, result, err = conversation.TryRestoreWindow(snapshot)
-		return chain != nil, err
+		chain, result, err = conversation.RestoreWindowLogged(snapshot, skip)
+		if err != nil {
+			return false, err
+		}
+		if chain == nil {
+			return false, nil
+		}
+		if result == nil && meta != nil && needsTurnResult(meta) {
+			result, err = conversation.RetainedTurnEndWindow(snapshot, chain)
+			if err != nil {
+				return false, err
+			}
+		}
+		return true, nil
 	}, func(line json.RawMessage) bool {
 		if err := decoder.AppendLine(line); err != nil {
-			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
+			skip(err)
 		}
 		return true
 	})
@@ -84,13 +107,24 @@ func historyWriteError(outcome storage.WriteResult, err error) error {
 
 func stamp(now time.Time) string { return now.Local().Format("2006-01-02T15:04:05.000000") }
 
+// installHistory is the single active-state installation point for committed
+// plans. Replacements swap in a fresh active chain after confirmation.
+func (st *state) installHistory(plan conversation.HistoryPlan) error {
+	next, err := st.chain.Install(plan)
+	if err != nil {
+		return err
+	}
+	st.chain = next
+	return nil
+}
+
 // record appends an already validated service operation at the actor's commit
 // point. Turn message appends use the split authorization/settlement path.
 func (st *state) record(plan conversation.HistoryPlan) error {
 	if err := appendPlan(st.managed.log, plan); err != nil {
 		return err
 	}
-	return st.chain.Apply(plan)
+	return st.installHistory(plan)
 }
 
 // persistEvents confirms the durable records in publication order. It only
@@ -151,4 +185,60 @@ func (st *state) publishRequired(event Event) error {
 	st.lastActive = time.Now()
 	st.publishPrepared(events...)
 	return nil
+}
+
+type branchTargetKind uint8
+
+const (
+	branchTargetAbsent branchTargetKind = iota
+	branchTargetMessage
+	branchTargetEvent
+)
+
+// scanBranchTarget resolves an active-window miss against the durable log on
+// demand. Unreadable rows are skipped like normal decoding.
+func scanBranchTarget(log storage.MessageLog, uuid string) (branchTargetKind, error) {
+	kind := branchTargetAbsent
+	var decoder conversation.HistoryLineDecoder
+	err := log.Scan(func(line json.RawMessage) bool {
+		id, _, ok := decoder.Identity(line)
+		if !ok || id != uuid {
+			return true
+		}
+		node, err := decoder.Node(line)
+		if err != nil {
+			return true
+		}
+		if node.Message != nil {
+			kind = branchTargetMessage
+		} else if node.Event != nil {
+			kind = branchTargetEvent
+		}
+		return true
+	})
+	return kind, err
+}
+
+// resolveAbsentBranchTarget only reads further when the active window did not
+// contain the target. A real read failure stays explicit.
+func (st *state) resolveAbsentBranchTarget(target string, err error) (error, error) {
+	missing, ok := errors.AsType[*conversation.BranchTargetNotFoundError](err)
+	if !ok || missing.IsEvent() {
+		return err, nil
+	}
+	if st.managed == nil || st.managed.log == nil {
+		return err, nil
+	}
+	kind, scanErr := scanBranchTarget(st.managed.log, target)
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	switch kind {
+	case branchTargetMessage:
+		return fmt.Errorf("UUID %q: %w", target, conversation.ErrOutsideWindow), nil
+	case branchTargetEvent:
+		return conversation.NewBranchTargetNotFound(target, true), nil
+	default:
+		return err, nil
+	}
 }

@@ -124,7 +124,7 @@ func TestColdBindingRollsBackTornHistory(t *testing.T) {
 			log, err := fresh.OpenLog(bindingTestID)
 			must(t, err)
 			var projected string
-			must(t, ScanWithProjection(log, func(snapshot *io.SectionReader) (bool, error) {
+			must(t, ScanWithProjection(log, func(snapshot *HistorySnapshot) (bool, error) {
 				data, err := io.ReadAll(snapshot)
 				projected = string(data)
 				return true, err
@@ -295,7 +295,7 @@ func TestProjectionFallbackUsesSameConfirmedSnapshot(t *testing.T) {
 	must(t, err)
 	appendRecord(t, log, oldRecord)
 	var rows []string
-	must(t, ScanWithProjection(log, func(snapshot *io.SectionReader) (bool, error) {
+	must(t, ScanWithProjection(log, func(snapshot *HistorySnapshot) (bool, error) {
 		_, err := io.Copy(io.Discard, snapshot)
 		must(t, err)
 		appendRecord(t, log, newRecord)
@@ -307,7 +307,7 @@ func TestProjectionFallbackUsesSameConfirmedSnapshot(t *testing.T) {
 	if !slices.Equal(rows, []string{oldRecord}) || !slices.Equal(readRecords(t, log), []string{oldRecord, newRecord}) {
 		t.Fatalf("fallback crossed append boundary: %v", rows)
 	}
-	err = ScanWithProjection(log, func(*io.SectionReader) (bool, error) {
+	err = ScanWithProjection(log, func(*HistorySnapshot) (bool, error) {
 		return false, syscall.EIO
 	}, func(json.RawMessage) bool { t.Fatal("retried after read failure"); return false })
 	if !errors.Is(err, syscall.EIO) {
@@ -321,7 +321,7 @@ func TestProjectionRequiresReadablePlainHistory(t *testing.T) {
 	must(t, err)
 	dir := pathIn(store.root, bindingTestID)
 	scan := func() error {
-		return ScanWithProjection(log, func(*io.SectionReader) (bool, error) {
+		return ScanWithProjection(log, func(*HistorySnapshot) (bool, error) {
 			t.Fatal("unexpected access to raw history")
 			return false, nil
 		}, func(json.RawMessage) bool { return true })

@@ -63,7 +63,8 @@ func TestConfirmedBatchMatchesColdReplay(t *testing.T) {
 		}
 		loaded = append(loaded, readNode(t, string(data)))
 	}
-	if err := chain.Apply(plan); err != nil {
+	chain, err = chain.Install(plan)
+	if err != nil {
 		t.Fatal(err)
 	}
 	waiters := map[string]bool{"call-1": true}

@@ -145,13 +145,17 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 	for _, message := range history {
 		nodes = append(nodes, conversation.Node{Message: &message})
 	}
-	return startOwner(ctx, id, journal, conversation.NewChain(nodes), run, nil)
+	return startOwner(ctx, id, journal, conversation.NewChain(nodes), run, nil, pendingPlan{})
 }
 
-func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
+func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession, pending pendingPlan) *Session {
 	root, stop := context.WithCancel(ctx)
 	s := &Session{id: id, root: root, stop: stop, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
-	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]*watcher), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
+	initial := state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]*watcher), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()}
+	if managed != nil {
+		initial.applyPendingPlan(pending)
+	}
+	go s.loop(initial)
 	return s
 }
 
@@ -163,9 +167,6 @@ func (s *Session) loop(st state) {
 			st.removeWatcher(key)
 		}
 	}()
-	if st.managed != nil {
-		st.loadPending()
-	}
 	canceled := s.root.Done()
 	for {
 		select {

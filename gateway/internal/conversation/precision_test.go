@@ -24,7 +24,8 @@ func TestAppendKeepsAssistantTimestampAcrossColdReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	cold := reloadRows(t, rows)
-	if err := chain.Apply(plan); err != nil {
+	chain, err = chain.Install(plan)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, recovered := range []*Chain{chain, cold} {

@@ -165,6 +165,12 @@ func (s *Service) removeOwner(owner *Session) {
 // owner. A failed publication leaves log cleanup with the caller.
 func (r *sessionReservation) publish(id string, store Backend, log storage.MessageLog, meta storage.Metadata, cfg binding, chain *conversation.Chain) (*Session, error) {
 	s := r.service
+	// Pending validation can scan the durable log; it runs before the
+	// service-wide registry lock is acquired.
+	pending, err := s.preparePending(id, log, chain)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.isClosing() {
@@ -177,7 +183,7 @@ func (r *sessionReservation) publish(id string, store Backend, log storage.Messa
 		return nil, busyf("session %q already has an owner", id)
 	}
 	entry := &managedSession{s, store, log, id, meta, cfg}
-	owner := startOwner(s.root, id, nil, chain, s.options.Run, entry)
+	owner := startOwner(s.root, id, nil, chain, s.options.Run, entry, pending)
 	s.loaded[id] = owner
 	return owner, nil
 }

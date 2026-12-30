@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/lpdink/wing-agent/gateway/internal/conversation"
@@ -90,4 +91,26 @@ func reconcileTurnMetadata(meta *storage.Metadata, result *conversation.TurnEnd)
 	}
 	meta.LastTurnEnd, meta.LastTurnSubtype = ptr(result.Timestamp), ptr(result.Subtype)
 	return true
+}
+
+// needsTurnResult reports whether older summary links may hold a completion
+// metadata has not recorded. Confirmed fields at or after LastInteraction are
+// trusted; metadata missing fields or an accepted input newer than the last
+// recorded turn stays eligible for one targeted lookup.
+func needsTurnResult(meta *storage.Metadata) bool {
+	if meta == nil {
+		return false
+	}
+	if meta.LastTurnSubtype == nil || strings.TrimSpace(*meta.LastTurnSubtype) == "" {
+		return true
+	}
+	lastTurn, ok := sessionEpoch("", meta.LastTurnEnd, time.Local)
+	if !ok {
+		return true
+	}
+	if meta.LastInteraction == nil {
+		return false
+	}
+	interaction, ok := sessionEpoch("", meta.LastInteraction, time.Local)
+	return !ok || interaction.After(lastTurn)
 }
