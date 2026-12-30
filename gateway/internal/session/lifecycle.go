@@ -248,12 +248,10 @@ func (s *Service) ListArchived(_ context.Context) ([]storage.ArchiveEntry, error
 
 // ArchivedModel resolves a frozen index entry against the current configuration.
 func ArchivedModel(config *settings.Config, entry storage.ArchiveEntry) settings.ModelRef {
-	if model, ok := recordedModel(config, storage.Metadata{
+	return displayModel(config, storage.Metadata{
 		ModelID: entry.ModelID, ModelName: entry.ModelName, ProviderName: entry.ProviderName,
-	}); ok {
-		return model
-	}
-	return templateModel(config, entry.TemplateName)
+		TemplateName: entry.TemplateName,
+	})
 }
 
 // EvictIdle applies the reaper's cutoff to the currently loaded sessions.

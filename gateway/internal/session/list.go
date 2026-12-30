@@ -238,10 +238,7 @@ func listRow(ctx context.Context, config *settings.Config, summary storage.Summa
 	if value(name) == "" && len(tags) == 0 {
 		return nil, nil
 	}
-	model, ok := recordedModel(config, meta)
-	if !ok {
-		model = templateModel(config, meta.TemplateName)
-	}
+	model := displayModel(config, meta)
 	status := "inactive"
 	if owner != nil {
 		type runtimeRow struct {

@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"os"
@@ -196,6 +197,7 @@ func checkDocument(t *testing.T, doc document) {
 		}
 	}
 	checkModels(t, doc.Components.Schemas)
+	checkCacheContracts(t, doc.Components.Schemas)
 	checkRemoteReply(t, doc.Components.Schemas)
 	ids := map[string]string{}
 	for path, methods := range doc.Paths {
@@ -212,6 +214,75 @@ func checkDocument(t *testing.T, doc document) {
 				if s := body.Content[jsonMedia].Schema; s == nil || s.Ref != schemaPrefix+"ErrorResponse" {
 					t.Errorf("%s %s: want ErrorResponse", key, status)
 				}
+			}
+		}
+	}
+}
+
+// Every cache ledger key is always written; nullable fields still require the key.
+func checkCacheContracts(t *testing.T, m models) {
+	t.Helper()
+	required := map[string][]string{
+		"SessionCacheResponse": {"session_id", "summary", "forks", "calls"},
+		"CacheSummary":         {"calls", "prompt_tokens", "cached_tokens", "expected_tokens", "theory_rate", "actual_rate", "provider_debt_rate"},
+		"CacheForkDetail":      {"path", "mtime", "size", "ref_ts", "sha_before", "sha_after"},
+		"CacheForkRow": {
+			"ts", "index", "label", "kind", "blame", "avoidable",
+			"tokens_lost", "segments_affected", "verdict", "detail",
+		},
+		"CacheCallRow": {"ts", "model", "purpose", "prompt", "cached", "expected", "verdict", "fp"},
+	}
+	detail := map[string]any{
+		"path": nil, "mtime": nil, "size": nil, "ref_ts": nil, "sha_before": nil, "sha_after": nil,
+	}
+	fork := map[string]any{
+		"ts": "2026-10-18T15:41:02.123", "index": float64(3), "label": "rules:/etc/r.md",
+		"kind": "remove", "blame": nil, "avoidable": nil, "tokens_lost": nil,
+		"segments_affected": float64(2), "verdict": "prefix_broken", "detail": detail,
+	}
+	call := map[string]any{
+		"ts": "2026-10-18T15:41:02.123", "model": "probe/default", "purpose": "main",
+		"prompt": float64(10), "cached": float64(0), "expected": nil, "verdict": "cold", "fp": "abc",
+	}
+	samples := map[string]map[string]any{
+		"SessionCacheResponse": {
+			"session_id": "sid-1",
+			"summary": map[string]any{
+				"calls": float64(1), "prompt_tokens": float64(10), "cached_tokens": float64(0),
+				"expected_tokens": float64(0), "theory_rate": nil, "actual_rate": nil, "provider_debt_rate": nil,
+			},
+			"forks": []any{fork},
+			"calls": []any{call},
+		},
+		"CacheSummary": {
+			"calls": float64(1), "prompt_tokens": float64(10), "cached_tokens": float64(0),
+			"expected_tokens": float64(0), "theory_rate": 0.0, "actual_rate": 0.0, "provider_debt_rate": nil,
+		},
+		"CacheForkDetail": detail,
+		"CacheForkRow":    fork,
+		"CacheCallRow":    call,
+	}
+	for name, want := range required {
+		s := m[name]
+		if s == nil {
+			t.Fatalf("missing schema %s", name)
+		}
+		got := slices.Clone(s.Required)
+		wantSorted := slices.Clone(want)
+		slices.Sort(got)
+		slices.Sort(wantSorted)
+		if !slices.Equal(got, wantSorted) {
+			t.Fatalf("%s required = %v, want %v", name, got, wantSorted)
+		}
+		sample := samples[name]
+		if err := m.validate(s, sample); err != nil {
+			t.Fatalf("%s sample: %v", name, err)
+		}
+		for _, key := range want {
+			partial := maps.Clone(sample)
+			delete(partial, key)
+			if err := m.validate(s, partial); err == nil {
+				t.Fatalf("%s accepted missing %s", name, key)
 			}
 		}
 	}

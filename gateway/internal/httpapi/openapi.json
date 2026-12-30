@@ -3559,26 +3559,22 @@
           "model": {
             "type": "string",
             "title": "Model",
-            "description": "模型名",
-            "default": ""
+            "description": "模型名"
           },
           "purpose": {
             "type": "string",
             "title": "Purpose",
-            "description": "调用种类：main | compact | aside:<purpose>（旁路调用是请求链的叶子，记一行诊断账但不推进 cache_head）",
-            "default": ""
+            "description": "调用种类：main | compact | aside:<purpose>（旁路调用是请求链的叶子，记一行诊断账但不推进 cache_head）"
           },
           "prompt": {
             "type": "integer",
             "title": "Prompt",
-            "description": "prompt_tokens（provider 报告）",
-            "default": 0
+            "description": "prompt_tokens（provider 报告）"
           },
           "cached": {
             "type": "integer",
             "title": "Cached",
-            "description": "cached_tokens（provider 报告）",
-            "default": 0
+            "description": "cached_tokens（provider 报告）"
           },
           "expected": {
             "anyOf": [
@@ -3595,19 +3591,24 @@
           "verdict": {
             "type": "string",
             "title": "Verdict",
-            "description": "缓存判定",
-            "default": ""
+            "description": "缓存判定"
           },
           "fp": {
             "type": "string",
             "title": "Fp",
-            "description": "本次调用的前缀指纹",
-            "default": ""
+            "description": "本次调用的前缀指纹"
           }
         },
         "type": "object",
         "required": [
-          "ts"
+          "ts",
+          "model",
+          "purpose",
+          "prompt",
+          "cached",
+          "expected",
+          "verdict",
+          "fp"
         ],
         "title": "CacheCallRow",
         "description": "一次调用的账本行（最近 limit 条，新→旧）。"
@@ -3688,6 +3689,14 @@
           }
         },
         "type": "object",
+        "required": [
+          "path",
+          "mtime",
+          "size",
+          "ref_ts",
+          "sha_before",
+          "sha_after"
+        ],
         "title": "CacheForkDetail",
         "description": "分叉点的证据：来源文件事实 + 对照侧时刻 + 两侧 sha。\n\n文件事实取自分叉处段落的 `src`（新侧优先，缺则对照侧）；非文件段落\n（`tools:` / `history:` / `system:*`）的 path/mtime/size 为 null。"
       },
@@ -3770,8 +3779,12 @@
           "index",
           "label",
           "kind",
+          "blame",
+          "avoidable",
+          "tokens_lost",
           "segments_affected",
-          "verdict"
+          "verdict",
+          "detail"
         ],
         "title": "CacheForkRow",
         "description": "一条分叉（只含 `fork != null` 的调用，新→旧）。"
@@ -3781,26 +3794,22 @@
           "calls": {
             "type": "integer",
             "title": "Calls",
-            "description": "账本里的调用数（环形上界 200）",
-            "default": 0
+            "description": "账本里的调用数（环形上界 200）"
           },
           "prompt_tokens": {
             "type": "integer",
             "title": "Prompt Tokens",
-            "description": "Σ prompt_tokens",
-            "default": 0
+            "description": "Σ prompt_tokens"
           },
           "cached_tokens": {
             "type": "integer",
             "title": "Cached Tokens",
-            "description": "Σ cached_tokens（provider 报告）",
-            "default": 0
+            "description": "Σ cached_tokens（provider 报告）"
           },
           "expected_tokens": {
             "type": "integer",
             "title": "Expected Tokens",
-            "description": "Σ expected（只累计有参照的调用）",
-            "default": 0
+            "description": "Σ expected（只累计有参照的调用）"
           },
           "theory_rate": {
             "anyOf": [
@@ -3840,6 +3849,15 @@
           }
         },
         "type": "object",
+        "required": [
+          "calls",
+          "prompt_tokens",
+          "cached_tokens",
+          "expected_tokens",
+          "theory_rate",
+          "actual_rate",
+          "provider_debt_rate"
+        ],
         "title": "CacheSummary",
         "description": "账本汇总：三个 rate 的分母都是 Σ prompt；分母为 0 时全为 null。"
       },
@@ -4131,7 +4149,7 @@
               }
             ],
             "title": "Title",
-            "description": "**读回的**会话标题（不是请求值的回声）：创建后 ``session_name`` 的实际值，null = 该会话此刻没有名字（等首条用户消息自动命名）。调用方据此对账请求是否被记录——老网关对未知请求字段是 ``extra='ignore'``，会把 title 静默吞掉，读回就成了那只眼。收养路径这里是**既有记录**的名字。"
+            "description": "**读回的**会话标题（不是请求值的回声）：创建后 ``session_name`` 的实际值，null = 该会话此刻没有名字（等首条用户消息自动命名）。调用方据此对账请求是否被记录。收养路径这里是**既有记录**的名字。"
           }
         },
         "type": "object",
@@ -6022,7 +6040,10 @@
         },
         "type": "object",
         "required": [
-          "session_id"
+          "session_id",
+          "summary",
+          "forks",
+          "calls"
         ],
         "title": "SessionCacheResponse",
         "description": "GET /api/session/cache 响应。\n\n会话不存在 / 无账本同样是 200 + 空 `forks` / `calls` + 全 0 summary\n（**不 404**）：前端与 CLI 都按同一条路径渲染\"还没数据\"。"

@@ -193,7 +193,7 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 		meta.SystemPrompt, meta.Tools, meta.Thinking, meta.ReasoningEffort, meta.Yolo, meta.MaxTurns = nil, nil, nil, nil, nil, nil
 		meta.ModelID, meta.ModelName, meta.ProviderName = nil, nil, nil
 		var err error
-		b, err = m.service.initialBinding(cfg, &meta, update.Agent, Override{}, false)
+		b, err = m.service.initialBinding(cfg, &meta, update.Agent, Override{}, false, m.id)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -201,6 +201,10 @@ func (st *state) applyUpdate(cfg *settings.Config, update UpdateOptions) (Snapsh
 	}
 	if err := b.applyOverride(cfg, &meta, Override{ModelID: update.ModelID, Tools: update.Tools, Effort: update.ReasoningEffort, Yolo: update.Yolo}); err != nil {
 		return Snapshot{}, err
+	}
+	if update.Agent != nil && meta.Creation != nil {
+		meta.Creation.TemplateName = copyPtr(meta.TemplateName)
+		meta.Creation.ModelID = copyPtr(meta.ModelID)
 	}
 	if update.Title != nil {
 		meta.SessionName = copyPtr(update.Title)

@@ -99,7 +99,7 @@ Rust API 客户端默认的 `settings_get` 校验整份文档。若 `extra_body`
 
 ### 远程工具的图片结果
 
-宿主先连接 `/ws?client_id=...`，再用同一个 `X-Client-Id` 调用 `POST /api/tools/register`。会话通过 `namespace.name` 选择工具。`tool_runtime` 角色可在原连接上直接返回图片，无需上传权限。宿主负责判断工具能否执行以及哪些内容可发给模型。使用支持图片的宿主和配套网关，旧网关可能忽略额外字段。
+宿主先连接 `/ws?client_id=...`，再用同一个 `X-Client-Id` 调用 `POST /api/tools/register`。会话通过 `namespace.name` 选择工具。`tool_runtime` 角色可在原连接上直接返回图片，无需上传权限。宿主负责判断工具能否执行以及哪些内容可发给模型；图片结果要求宿主和网关都支持 `media` 字段。
 
 收到 `tool_call_request` 后，把其中的 `call_id` 原样放入同一连接的 `tool_call_result`。使用 [Python SDK](../libs/wing-sdk/README.md#图片结果) 或 Rust 的 `wing_api_client::tool_host::ToolHost`。手动构帧时参见 [OpenAPI](internal/httpapi/openapi.json) 的 `RemoteToolCallResult` 及 [Go 样本](../crates/wing/tests/fixtures/wire_remote_media.jsonl)。
 

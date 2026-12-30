@@ -589,7 +589,6 @@ fn field_text(value: &serde_json::Value, key: &str) -> Option<String> {
             .map(str::to_string);
     }
     let block_kind = if key == "content" { "text" } else { "thinking" };
-    let text_key = block_kind;
     let mut joined = String::new();
     for block in value.get("content_blocks")?.as_array()? {
         if block.get("type").and_then(|v| v.as_str()) != Some(block_kind) {
@@ -599,7 +598,7 @@ fn field_text(value: &serde_json::Value, key: &str) -> Option<String> {
         {
             continue;
         }
-        if let Some(text) = block.get(text_key).and_then(|v| v.as_str()) {
+        if let Some(text) = block.get(block_kind).and_then(|v| v.as_str()) {
             joined.push_str(text);
         }
     }
