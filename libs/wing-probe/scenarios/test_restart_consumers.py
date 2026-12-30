@@ -290,3 +290,141 @@ async def test_overlap_keeps_in_flight_call_on_old_connection(probe: Probe) -> N
             await borrow(consumer, new, "replacement", "new")
             assert (await consumer.info())["tool_refs"] == [ref]
         await m.wait_tool_listed(probe, name, present=False)
+
+
+@pytest.mark.probe_env(model=m.MODEL)
+@pytest.mark.parametrize(
+    "source, removed", [("proxy", False), ("proxy", True), ("stdio", True)]
+)
+async def test_fresh_host_restores_while_upstream_is_unavailable(
+    probe: Probe, source: str, removed: bool
+) -> None:
+    await m._configure(probe)
+    http = probe.driver_required.http
+    (probe.workspace / "note.txt").write_text("read while offline")
+    proxy = source == "proxy"
+    version = 2 if proxy else 1
+    entry, marker = m.stdio_fixture(probe, version)
+    local = m.alias("fixture", "local", server_id=None)
+    name = m.alias(m.SERVER_NAME, m.NAME) if proxy else local
+    ref = f"{m.HOST}.{name}"
+    offline_calls = [ToolCall("Read", {"path": "note.txt"}, id="read")]
+    if not removed:
+        offline_calls.append(ToolCall(name, m.ARGS, id="offline"))
+    turns = [
+        Turn.of(text="before"),
+        Turn.of(tool_calls=offline_calls),
+        Turn.of(text="chat while offline"),
+    ]
+    if proxy:
+        turns.extend(
+            [
+                Turn.of(tool_calls=[ToolCall(local, {}, id="healthy")]),
+                Turn.of(text="other server ok"),
+            ]
+        )
+    probe.register(
+        m.MODEL,
+        *turns,
+        Turn.of(tool_calls=[ToolCall(name, m.ARGS if proxy else {}, id="borrow")]),
+        Turn.of(text="done"),
+    )
+    async with m.acp(probe, version, "--tools", "Read") as first:
+        if proxy:
+            sid = await m.activate_proxy(first)
+        else:
+            sid = (
+                await first.request(2, "session/new", cwd=first.cwd, mcpServers=[entry])
+            )["sessionId"]
+        consumer = await probe.session(model=m.MODEL, tools=[ref])
+        assert ref in (await http.get_session_info(sid))["tool_refs"]
+        if removed:
+            await http.update_session(sid, tools=["Read"])
+        refs = (await http.get_session_info(sid))["tool_refs"]
+        assert set(refs) == ({"Read"} if removed else {"Read", ref})
+        await m.send_prompt(first, sid)
+        assert (await m.finish_prompt(first, sid, version))["stopReason"] == "end_turn"
+        await m.close_session(first, 4, sid)
+    await m.wait_tool_listed(probe, name, present=False)
+    blocked = marker.with_suffix(".blocked")
+    if not proxy:
+        blocked.touch()
+        (probe.env.root / "server.py").write_text(
+            m.STDIO.replace(
+                'if method=="initialize":',
+                'if method=="initialize":\n        if os.path.exists(sys.argv[1]+".blocked"): sys.exit(1)',
+            )
+        )
+    async with m.acp(probe, version) as client:
+        await client.send(
+            "session/resume" if proxy else "session/load",
+            2,
+            cwd=client.cwd,
+            sessionId=sid,
+            mcpServers=[entry, m.SERVER] if proxy else [entry],
+        )
+        if proxy:
+            connect = await m.next_non_update(client)
+            assert connect["method"] == "mcp/connect"
+            await answer_card(
+                client, connect, error={"code": -32603, "message": "private-credential"}
+            )
+        reply = await client.reply(2)
+        assert "result" in reply, reply
+        warning = str(client.events(sid, "agent_message_chunk"))
+        assert "[Wing warning]" in warning and "retry" in warning.lower()
+        assert ("mcp/connect" if proxy else "disconnected") in warning
+        assert (
+            "private-credential" not in warning
+            and "synthetic-private-value" not in warning
+        )
+        if proxy:
+            await m.wait_tool_listed(probe, local)
+            retry = await m.next_non_update(client)
+            assert retry["method"] == "mcp/connect" and retry["params"] == {
+                "serverId": m.SERVER_ID
+            }
+        client.updates.clear()
+        await m.send_prompt(client, sid)
+        assert (await m.finish_prompt(client, sid, version))["stopReason"] == "end_turn"
+        assert "chat while offline" in str(client.events(sid, "agent_message_chunk"))
+        results = {
+            event["toolCallId"]: event
+            for event in client.events(sid, "tool_call_update")
+            if "rawOutput" in event
+        }
+        assert (
+            results["read"]["status"] == "completed"
+            and "read while offline" in results["read"]["rawOutput"]
+        )
+        if not removed:
+            assert results["offline"]["status"] == "failed"
+            assert (
+                results["offline"]["rawOutput"]
+                == f"Tool host is not available: {m.HOST}"
+            )
+        for index in (1, 2):
+            body = probe.request(m.MODEL, index).body
+            assert body["tools"] == probe.request(m.MODEL, 0).body["tools"]
+            assert "Available tools (full schema)" not in str(body["messages"])
+            assert "[Wing warning]" not in str(body["messages"])
+        assert (await http.get_session_info(sid))["tool_refs"] == refs
+        if proxy:
+            other = await probe.session(model=m.MODEL, tools=[f"{m.HOST}.{local}"])
+            assert (await other.chat("healthy")).data["subtype"] == "success"
+            assert results_of(other)["healthy"]["tool_result"] == "local reply"
+            await m.connect_proxy(client, retry, "recovered", [{"tools": [m.spec()]}])
+        else:
+            blocked.unlink()
+        await m.wait_tool_listed(probe, name)
+        if proxy:
+            await borrow(consumer, client, "recovered", "borrow")
+        else:
+            assert (await consumer.chat("borrow")).data["subtype"] == "success"
+            assert results_of(consumer)["borrow"]["tool_result"] == "local reply"
+        assert (await http.get_session_info(sid))["tool_refs"] == refs
+        assert (
+            "Available tools (full schema)" not in probe.history(sid).path.read_text()
+        )
+        pid = int(marker.read_text())
+    await m.wait_reaped(pid)

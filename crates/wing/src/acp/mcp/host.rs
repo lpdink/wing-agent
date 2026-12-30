@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
@@ -22,7 +23,24 @@ const SYNC_ERROR: &str =
 const DISCONNECTED_ERROR: &str = "MCP connection disconnected.";
 const CHANGING_ERROR: &str = "MCP tool list kept changing. Retry when the server has settled.";
 
+const RESTORE_WAIT: Duration = Duration::from_secs(1);
+const SETUP_TIMED_OUT: &str = "MCP initialization timed out";
 const RETRY_MIN: Duration = Duration::from_millis(250);
+
+fn retryable_setup_error(error: &str) -> bool {
+    matches!(
+        error,
+        SETUP_TIMED_OUT
+            | DISCONNECTED_ERROR
+            | super::stdio::CLOSED
+            | super::stdio::START_FAILED
+            | super::stdio::MONITOR_FAILED
+            | super::stdio::REQUEST_FAILED
+            | super::transport::REQUEST_FAILED
+            | super::transport::UNAVAILABLE
+            | super::transport::CONNECT_FAILED
+    )
+}
 
 async fn backoff(delay: &mut Duration) {
     sleep(*delay).await;
@@ -43,6 +61,7 @@ struct HostState {
     upstreams: HashMap<String, Upstream>,
     routes: HashMap<String, Route>,
     connections: HashMap<String, watch::Sender<()>>,
+    opening: HashMap<u64, Endpoint>,
     sessions: HashMap<String, Vec<String>>,
     calls: HashMap<String, PendingCall>,
     // Host-level barriers: ordinary tool calls carry no session attribution.
@@ -59,7 +78,7 @@ struct HostState {
 struct Upstream {
     key: String,
     token: u64,
-    connection: Connection,
+    connection: Result<Connection>,
     tools: Vec<Arc<ListedTool>>,
     server: Arc<Server>,
 }
@@ -76,11 +95,14 @@ impl ListedTool {
         let bytes = 1 + serde_json::to_vec(&spec)
             .map_err(|_| "Cannot encode MCP declaration")?
             .len();
-        // Match the gateway's bytewise comparison, including property order.
-        let input = Sha256::digest(
-            serde_json::to_vec(&spec.input_schema).map_err(|_| "Cannot encode MCP input")?,
-        )
-        .into();
+        // Canonicalize only the comparison copy. Registration preserves the server's order.
+        let mut schema = spec.input_schema.clone();
+        if let Some(value) = &mut schema {
+            value.sort_all_objects();
+        }
+        let input =
+            Sha256::digest(serde_json::to_vec(&schema).map_err(|_| "Cannot encode MCP input")?)
+                .into();
         Ok(Arc::new(Self {
             spec,
             original: original.to_owned(),
@@ -128,9 +150,36 @@ pub(crate) struct AttachOutcome {
     created_keys: Vec<String>,
 }
 
+// An attach may be cancelled after connect, including while another server is still opening.
+struct Opening {
+    host: Arc<Host>,
+    token: u64,
+}
+
+impl Opening {
+    fn take(&self) -> Option<Endpoint> {
+        self.host.inner.lock().unwrap().opening.remove(&self.token)
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.take() {
+            tokio::spawn(close_endpoints(vec![endpoint]));
+        }
+    }
+}
+
 struct Prepared {
+    opening: Option<Opening>,
     upstream: Upstream,
     changes: watch::Receiver<()>,
+}
+
+impl Upstream {
+    fn endpoint(&self) -> Option<&Endpoint> {
+        self.connection.as_ref().ok().map(|c| &c.endpoint)
+    }
 }
 
 impl HostState {
@@ -157,21 +206,25 @@ impl HostState {
     }
 
     fn install(&mut self, upstream: &Upstream) {
+        self.opening.remove(&upstream.token);
+        self.upstreams
+            .insert(upstream.key.clone(), upstream.clone());
+        let Some(endpoint) = upstream.endpoint() else {
+            return;
+        };
         for tool in &upstream.tools {
             let alias = &tool.spec.name;
             self.inputs.entry(alias.clone()).or_insert(tool.input);
             self.routes.insert(
                 alias.clone(),
                 Route {
-                    endpoint: upstream.connection.endpoint.clone(),
+                    endpoint: endpoint.clone(),
                     name: tool.original.clone(),
                     upstream_key: upstream.key.clone(),
                     token: upstream.token,
                 },
             );
         }
-        self.upstreams
-            .insert(upstream.key.clone(), upstream.clone());
         self.generation += 1;
         self.dirty = true;
     }
@@ -192,6 +245,7 @@ impl Host {
                 upstreams: HashMap::new(),
                 routes: HashMap::new(),
                 connections: HashMap::new(),
+                opening: HashMap::new(),
                 sessions: HashMap::new(),
                 calls: HashMap::new(),
                 ack_barriers: Vec::new(),
@@ -236,49 +290,30 @@ impl Host {
         peer: &Peer,
         session_id: &str,
         servers: Vec<Server>,
+        restoring: bool,
     ) -> Result<AttachOutcome> {
         let open = self.open.clone().lock_owned().await;
-        if !servers.is_empty() && self.inner.lock().unwrap().superseded {
-            return Err(SUPERSEDED);
-        }
-        let previous_keys = self
-            .inner
-            .lock()
-            .unwrap()
-            .sessions
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        let deadline = Instant::now() + SETUP_TIMEOUT;
-        let mut prepared = Vec::<Prepared>::new();
-        let mut keys = Vec::<String>::new();
-        for server in servers {
-            let key = server.identity_key();
-            keys.push(key.clone());
-            let existing = self.inner.lock().unwrap().upstreams.get(&key).cloned();
-            let prepared_result = match existing {
-                Some(active) if *active.server != server => Err((
-                    "MCP server name already in use with a different launch configuration",
-                    None,
-                )),
-                Some(_) => continue,
-                None => self.prepare_upstream(peer, server, deadline).await,
-            };
-            match prepared_result {
-                Ok(upstream) => prepared.push(upstream),
-                Err((error, partial)) => {
-                    let mut endpoints = prepared
-                        .iter()
-                        .map(|item| item.upstream.connection.endpoint.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(endpoint) = partial {
-                        endpoints.push(*endpoint);
+        let keys = servers.iter().map(Server::identity_key).collect::<Vec<_>>();
+        let mut missing = Vec::new();
+        let previous_keys = {
+            let state = self.inner.lock().unwrap();
+            if !servers.is_empty() && state.superseded {
+                return Err(SUPERSEDED);
+            }
+            for (key, server) in keys.iter().zip(servers) {
+                match state.upstreams.get(key) {
+                    Some(active) if *active.server != server => {
+                        return Err(
+                            "MCP server name already in use with a different launch configuration",
+                        );
                     }
-                    let timeout_error = close_endpoints(endpoints).await;
-                    return Err(timeout_error.unwrap_or(error));
+                    Some(_) => (),
+                    None => missing.push(Arc::new(server)),
                 }
             }
-        }
+            state.sessions.get(session_id).cloned().unwrap_or_default()
+        };
+        let mut prepared = self.prepare_missing(peer, missing, restoring).await?;
         let created_keys = prepared
             .iter()
             .map(|item| item.upstream.key.clone())
@@ -322,11 +357,7 @@ impl Host {
             }
         };
         if let Some(error) = rejected {
-            let endpoints = prepared
-                .into_iter()
-                .map(|item| item.upstream.connection.endpoint)
-                .collect();
-            return Err(close_endpoints(endpoints).await.unwrap_or(error));
+            return Err(close_prepared(&prepared, None).await.unwrap_or(error));
         }
         if prepared.is_empty() {
             return Ok(outcome);
@@ -334,6 +365,7 @@ impl Host {
         // Closing the session can drop the waiter. The host owns registration and cleanup from here.
         let host = Arc::clone(self);
         let session_id = session_id.to_owned();
+        let peer = peer.clone();
         tokio::spawn(async move {
             let _open = open;
             if let Err(error) = timeout(SETUP_TIMEOUT, host.sync())
@@ -345,7 +377,8 @@ impl Host {
             }
             for item in prepared {
                 let host = Arc::clone(&host);
-                tokio::spawn(async move { host.monitor(item).await });
+                let peer = peer.clone();
+                tokio::spawn(async move { host.monitor(item, &peer).await });
             }
             Ok(outcome)
         })
@@ -353,21 +386,74 @@ impl Host {
         .map_err(|_| SYNC_ERROR)?
     }
 
-    async fn prepare_upstream(
-        &self,
+    async fn prepare_missing(
+        self: &Arc<Self>,
         peer: &Peer,
-        server: Server,
+        missing: Vec<Arc<Server>>,
+        restoring: bool,
+    ) -> Result<Vec<Prepared>> {
+        let deadline = Instant::now()
+            + if restoring {
+                RESTORE_WAIT
+            } else {
+                SETUP_TIMEOUT
+            };
+        let concurrency = if restoring { missing.len().max(1) } else { 1 };
+        let mut attempts = futures_util::stream::iter(missing)
+            .map(|server| async move {
+                let result = self.prepare_upstream(peer, server.clone(), deadline).await;
+                (server, result)
+            })
+            .buffered(concurrency);
+        let mut prepared = Vec::new();
+        while let Some((server, attempt)) = attempts.next().await {
+            match attempt {
+                Ok(item) => prepared.push(item),
+                Err((error, partial)) if restoring && retryable_setup_error(error) => {
+                    // A closed change stream takes the ordinary restart path after partial cleanup.
+                    let (tx, changes) = watch::channel(());
+                    if let Some(endpoint) = partial {
+                        tokio::spawn(async move {
+                            close_endpoints(vec![*endpoint]).await;
+                            drop(tx);
+                        });
+                    }
+                    prepared.push(Prepared {
+                        opening: None,
+                        upstream: Upstream {
+                            key: server.identity_key(),
+                            token: self.tokens.fetch_add(1, Ordering::Relaxed),
+                            connection: Err(error),
+                            tools: Vec::new(),
+                            server,
+                        },
+                        changes,
+                    });
+                }
+                Err((error, partial)) => {
+                    drop(attempts);
+                    return Err(close_prepared(&prepared, partial).await.unwrap_or(error));
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    async fn prepare_upstream(
+        self: &Arc<Self>,
+        peer: &Peer,
+        server: Arc<Server>,
         deadline: Instant,
     ) -> std::result::Result<Prepared, (&'static str, Option<Box<Endpoint>>)> {
-        let (tx, changes) = watch::channel(());
-        let endpoint = match &server {
+        let (tx, mut changes) = watch::channel(());
+        let endpoint = match server.as_ref() {
             Server::Stdio(spec) => {
                 Endpoint::Stdio(super::stdio::Process::spawn(spec, tx).map_err(|e| (e, None))?)
             }
             Server::Acp { server_id, .. } => {
                 let endpoint = timeout_at(deadline, Endpoint::connect(peer, server_id))
                     .await
-                    .unwrap_or(Err("MCP initialization timed out"))
+                    .unwrap_or(Err(SETUP_TIMED_OUT))
                     .map_err(|e| (e, None))?;
                 if let Endpoint::Acp { id, .. } = &endpoint {
                     let mut state = self.inner.lock().unwrap();
@@ -380,18 +466,16 @@ impl Host {
                 endpoint
             }
         };
-        self.discover(Arc::new(server), endpoint.clone(), changes, deadline)
-            .await
-            .map_err(|e| (e, Some(Box::new(endpoint))))
-    }
-
-    async fn discover(
-        &self,
-        server: Arc<Server>,
-        endpoint: Endpoint,
-        mut changes: watch::Receiver<()>,
-        deadline: Instant,
-    ) -> Result<Prepared> {
+        let token = self.tokens.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .lock()
+            .unwrap()
+            .opening
+            .insert(token, endpoint.clone());
+        let opening = Opening {
+            host: self.clone(),
+            token,
+        };
         let key = server.identity_key();
         let connection = Connection {
             name: server.name().to_owned(),
@@ -402,12 +486,14 @@ impl Host {
             connection.list(&self.host_id, &key, &mut changes).await
         })
         .await
-        .unwrap_or(Err("MCP initialization timed out"))?;
+        .unwrap_or(Err(SETUP_TIMED_OUT))
+        .map_err(|error| (error, opening.take().map(Box::new)))?;
         Ok(Prepared {
+            opening: Some(opening),
             upstream: Upstream {
                 key,
-                token: self.tokens.fetch_add(1, Ordering::Relaxed),
-                connection,
+                token,
+                connection: Ok(connection),
                 tools,
                 server,
             },
@@ -445,11 +531,11 @@ impl Host {
                     continue;
                 }
                 if let Some(upstream) = state.upstreams.remove(key) {
-                    if let Endpoint::Acp { id, .. } = &upstream.connection.endpoint {
+                    if let Some(Endpoint::Acp { id, .. }) = upstream.endpoint() {
                         state.connections.remove(id);
                     }
                     state.routes.retain(|_, route| route.upstream_key != *key);
-                    endpoints.push(upstream.connection.endpoint);
+                    endpoints.extend(upstream.endpoint().cloned());
                     removed = true;
                 }
             }
@@ -469,12 +555,28 @@ impl Host {
         self.inner.lock().unwrap().sessions.remove(session_id);
     }
 
+    pub fn restore_failures(&self, keys: &[String]) -> Vec<(usize, &'static str)> {
+        let state = self.inner.lock().unwrap();
+        keys.iter()
+            .enumerate()
+            .filter_map(|(i, key)| {
+                let reason = state.upstreams.get(key)?.connection.as_ref().err()?;
+                Some((i + 1, *reason))
+            })
+            .collect()
+    }
+
     pub fn initial_tool_refs(&self, keys: &[String]) -> Result<Vec<String>> {
         let state = self.inner.lock().unwrap();
         let mut refs = std::collections::BTreeSet::new();
         for key in keys {
             let upstream = state.upstreams.get(key).ok_or(DISCONNECTED_ERROR)?;
-            if matches!(&upstream.connection.endpoint, Endpoint::Stdio(p) if p.is_closed()) {
+            let Some(endpoint) = upstream.endpoint() else {
+                return Err(
+                    "MCP server is reconnecting. Check the server and retry session/new when it is available.",
+                );
+            };
+            if matches!(endpoint, Endpoint::Stdio(p) if p.is_closed()) {
                 return Err(
                     "MCP stdio server is restarting. Check the server and retry session/new when its tools appear in wing tools.",
                 );
@@ -531,7 +633,7 @@ impl Host {
     }
 
     // Each upstream has a single reader for changes, including during initial pagination.
-    async fn monitor(&self, mut item: Prepared) {
+    async fn monitor(self: &Arc<Self>, mut item: Prepared, peer: &Peer) {
         let mut delay = RETRY_MIN;
         loop {
             let disconnected = item.changes.changed().await.is_err();
@@ -540,17 +642,10 @@ impl Host {
             if !self.inner.lock().unwrap().current(&current.key, token) {
                 return;
             }
-            if disconnected {
-                let Some(restarted) = self.restart(current).await else {
-                    return;
-                };
-                item = restarted;
-            } else {
+            if let (false, Ok(connection)) = (disconnected, &current.connection) {
                 let listed = timeout(
                     SETUP_TIMEOUT,
-                    current
-                        .connection
-                        .list(&self.host_id, &current.key, &mut item.changes),
+                    connection.list(&self.host_id, &current.key, &mut item.changes),
                 )
                 .await
                 .unwrap_or(Err("MCP refresh timed out"));
@@ -565,6 +660,11 @@ impl Host {
                         continue;
                     }
                 }
+            } else {
+                let Some(restarted) = self.restart(current, peer).await else {
+                    return;
+                };
+                item = restarted;
             }
             let refresh = self.replace(&mut item.upstream, token);
             if refresh == Refresh::Stopped {
@@ -588,12 +688,12 @@ impl Host {
         }
     }
 
-    async fn restart(&self, current: &Upstream) -> Option<Prepared> {
-        let Server::Stdio(spec) = current.server.as_ref() else {
-            return None;
-        };
-        self.upstream_lost(&current.key, current.token).await;
-        if let Endpoint::Stdio(process) = &current.connection.endpoint {
+    async fn restart(self: &Arc<Self>, current: &Upstream, peer: &Peer) -> Option<Prepared> {
+        if let Some(endpoint) = current.endpoint() {
+            let Endpoint::Stdio(process) = endpoint else {
+                return None;
+            };
+            self.upstream_lost(&current.key, current.token).await;
             process.closed().await;
         }
         let mut delay = RETRY_MIN;
@@ -607,20 +707,17 @@ impl Host {
             {
                 return None;
             }
-            let (tx, changes) = watch::channel(());
-            let restart = async {
-                let process = super::stdio::Process::spawn(spec, tx)?;
-                self.discover(
-                    current.server.clone(),
-                    Endpoint::Stdio(process),
-                    changes,
-                    Instant::now() + SETUP_TIMEOUT,
-                )
+            match self
+                .prepare_upstream(peer, current.server.clone(), Instant::now() + SETUP_TIMEOUT)
                 .await
-            };
-            match restart.await {
+            {
                 Ok(next) => return Some(next),
-                Err(error) => tracing::warn!(error, "acp: MCP restart failed"),
+                Err((error, partial)) => {
+                    tracing::warn!(error, "acp: MCP restart failed");
+                    if let Some(endpoint) = partial {
+                        close_endpoints(vec![*endpoint]).await;
+                    }
+                }
             }
         }
     }
@@ -709,11 +806,17 @@ impl Host {
                 let _ = stop.send(CancelReason::Gateway);
             }
         }
-        for upstream in state.upstreams.values() {
-            if let Endpoint::Stdio(process) = &upstream.connection.endpoint {
+        for endpoint in state
+            .upstreams
+            .values()
+            .filter_map(Upstream::endpoint)
+            .chain(state.opening.values())
+        {
+            if let Endpoint::Stdio(process) = endpoint {
                 process.stop();
             }
         }
+        state.opening.clear();
         state.upstreams.clear();
         state.routes.clear();
         state.connections.clear();
@@ -723,7 +826,7 @@ impl Host {
     }
 
     pub async fn shutdown(&self) {
-        let (upstreams, calls) = {
+        let (upstreams, opening, calls) = {
             let mut state = self.inner.lock().unwrap();
             let upstreams = std::mem::take(&mut state.upstreams);
             let calls = std::mem::take(&mut state.calls);
@@ -732,7 +835,7 @@ impl Host {
             state.sessions.clear();
             state.ack_barriers.clear();
             state.dirty = false;
-            (upstreams, calls)
+            (upstreams, std::mem::take(&mut state.opening), calls)
         };
         for (_, mut call) in calls {
             if let Some(stop) = call.stop.take() {
@@ -741,7 +844,8 @@ impl Host {
         }
         let endpoints = upstreams
             .into_values()
-            .map(|upstream| upstream.connection.endpoint)
+            .filter_map(|upstream| upstream.connection.ok().map(|c| c.endpoint))
+            .chain(opening.into_values())
             .collect::<Vec<_>>();
         let closes = endpoints
             .into_iter()
@@ -865,6 +969,18 @@ async fn wait_barriers(mut barriers: Vec<watch::Receiver<bool>>) {
         }
         let _ = receiver.wait_for(|done| *done).await;
     }
+}
+
+async fn close_prepared(
+    items: &[Prepared],
+    partial: Option<Box<Endpoint>>,
+) -> Option<&'static str> {
+    let endpoints = items
+        .iter()
+        .filter_map(|item| item.opening.as_ref()?.take())
+        .chain(partial.map(|p| *p))
+        .collect();
+    close_endpoints(endpoints).await
 }
 
 async fn close_endpoints(endpoints: Vec<Endpoint>) -> Option<&'static str> {
@@ -1049,10 +1165,10 @@ mod tests {
         Upstream {
             key: key.into(),
             token,
-            connection: Connection {
+            connection: Ok(Connection {
                 name: "peer".into(),
                 endpoint,
-            },
+            }),
             tools: Vec::new(),
             server: Arc::new(Server::Stdio(stdio_spec("/bin/true", &[]))),
         }
@@ -1123,7 +1239,7 @@ mod tests {
         {
             let mut state = host.inner.lock().unwrap();
             state.upstreams.insert("shared".into(), shared);
-            let endpoint = state.upstreams["shared"].connection.endpoint.clone();
+            let endpoint = state.upstreams["shared"].endpoint().unwrap().clone();
             state.routes.insert(
                 "alias".into(),
                 Route {
@@ -1147,7 +1263,7 @@ mod tests {
         {
             let mut state = host.inner.lock().unwrap();
             state.upstreams.insert("fresh".into(), fresh);
-            let endpoint = state.upstreams["fresh"].connection.endpoint.clone();
+            let endpoint = state.upstreams["fresh"].endpoint().unwrap().clone();
             state.routes.insert(
                 "fresh-alias".into(),
                 Route {

@@ -124,31 +124,35 @@ async def activate_proxy(
             return frame["result"].get("sessionId") or session_id or ""
         assert frame["method"] == "mcp/connect", frame
         assert frame["params"] == {"serverId": server_id}, frame
-        await answer_card(client, frame, result={"connectionId": connection})
-        while True:
-            message = await next_mcp_request(client, connection)
-            method_name = message["params"]["method"]
-            if method_name == "initialize":
-                await answer_card(
-                    client,
-                    message,
-                    result={
-                        "serverInfo": {"name": "proxy", "version": "1"},
-                        "protocolVersion": message["params"]["params"][
-                            "protocolVersion"
-                        ],
-                        "capabilities": {"tools": {"listChanged": True}},
-                    },
-                )
-            elif method_name == "notifications/initialized":
-                assert "id" not in message
-            elif method_name == "tools/list":
-                assert remaining, "unexpected extra tools/list"
-                await answer_card(client, message, result=remaining.pop(0))
-                if not remaining:
-                    break
-            else:
-                raise AssertionError(f"unexpected MCP method {method_name}: {message}")
+        await connect_proxy(client, frame, connection, remaining)
+
+
+async def connect_proxy(
+    client: Acp, frame: dict[str, Any], connection: str, remaining: list[dict[str, Any]]
+) -> None:
+    await answer_card(client, frame, result={"connectionId": connection})
+    while True:
+        message = await next_mcp_request(client, connection)
+        method_name = message["params"]["method"]
+        if method_name == "initialize":
+            await answer_card(
+                client,
+                message,
+                result={
+                    "serverInfo": {"name": "proxy", "version": "1"},
+                    "protocolVersion": message["params"]["params"]["protocolVersion"],
+                    "capabilities": {"tools": {"listChanged": True}},
+                },
+            )
+        elif method_name == "notifications/initialized":
+            assert "id" not in message
+        elif method_name == "tools/list":
+            assert remaining, "unexpected extra tools/list"
+            await answer_card(client, message, result=remaining.pop(0))
+            if not remaining:
+                break
+        else:
+            raise AssertionError(f"unexpected MCP method {method_name}: {message}")
 
 
 async def send_prompt(
@@ -763,9 +767,21 @@ async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
             rejected,
             error={"code": -32603, "message": "private-marker"},
         )
-        error = (await client.reply(5))["error"]
-        assert "MCP" in error["message"] and "private-marker" not in str(error)
-        # Failed activation must not remove another host-owned upstream.
+        assert "result" in await client.reply(5)
+        warning = str(client.events(sid, "agent_message_chunk"))
+        assert "mcp/connect failed" in warning and "private-marker" not in warning
+        retry = await next_non_update(client)
+        assert retry["method"] == "mcp/connect" and retry["params"] == {
+            "serverId": "second"
+        }
+        # Reusing a pending upstream must not start another attempt or block other attachments.
+        await client.request(
+            10,
+            "session/resume",
+            cwd=client.cwd,
+            sessionId=sid,
+            mcpServers=[SERVER | {"serverId": "second"}],
+        )
         listing = await probe.driver_required.http.list_tools()
         assert any(tool["name"] == first_name for tool in listing["tools"])
         await send_prompt(client, sid, request_id=6)
@@ -793,6 +809,11 @@ async def test_acp_mcp_proxy_failed_activation_and_resume(probe: Probe) -> None:
             f"{HOST}.{first_name}"
         ]
         await wait_tool_listed(probe, third_name)
+        await connect_proxy(client, retry, "two", [{"tools": [spec()]}])
+        await wait_tool_listed(probe, alias(SERVER_NAME, NAME, server_id="second"))
+        assert (await probe.driver_required.http.get_session_info(sid))[
+            "tool_refs"
+        ] == info["tool_refs"]
         await close_session(client, 9, sid, "three")
 
 
@@ -1726,15 +1747,23 @@ async def test_acp_mcp_proxy_errors_are_sanitized(probe: Probe, kind: str) -> No
         await close_session(client, 4, sid, "errors")
 
 
-@pytest.mark.parametrize("close", [True, False])
-async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> None:
+@pytest.mark.parametrize("phase", ["close", "shutdown", "retry"])
+async def test_acp_stdio_shutdown_during_setup(probe: Probe, phase: str) -> None:
     entry, marker = stdio_fixture(probe, 2)
     script = probe.env.root / "server.py"
     script.write_text(
         STDIO.replace(
-            'if method=="initialize":', 'if method=="initialize":\n        continue'
+            'if method=="initialize":',
+            """if method=="initialize":
+        if os.path.exists(sys.argv[1]+".fail"):
+            os.remove(sys.argv[1]+".fail")
+            sys.exit(1)
+        open(sys.argv[1]+".starting","w").close()
+        continue""",
         )
     )
+    if phase == "retry":
+        marker.with_suffix(".fail").touch()
     async with acp(probe, 2) as client:
         sid = (await client.request(2, "session/new", cwd=client.cwd, mcpServers=[]))[
             "sessionId"
@@ -1742,9 +1771,11 @@ async def test_acp_stdio_shutdown_during_setup(probe: Probe, close: bool) -> Non
         await client.send(
             "session/resume", 3, sessionId=sid, cwd=client.cwd, mcpServers=[entry]
         )
-        await wait_file(marker, timeout=10)
+        if phase == "retry":
+            assert "result" in await client.reply(3)
+        await wait_file(marker.with_suffix(".starting"), timeout=10)
         pid = int(marker.read_text())
-        if close:
+        if phase == "close":
             await client.send("session/close", 4, sessionId=sid)
             error = (await client.reply(3))["error"]
             assert "closing" in error["message"].lower(), error
@@ -2312,3 +2343,63 @@ async def test_acp_combined_registration_limit_and_input_drift(probe: Probe) -> 
         assert set((await consumer.info())["tool_refs"]) == set(refs)
         await close_session(client, 4, first)
         await close_session(client, 5, second)
+
+
+@pytest.mark.probe_env(model=MODEL)
+async def test_acp_input_order_on_refresh(probe: Probe) -> None:
+    await _configure(probe)
+    name = alias(SERVER_NAME, NAME)
+    schema = {
+        "type": "object",
+        "properties": {
+            "x": {"type": "array", "examples": [9007199254740993, 2]},
+            "y": {"type": "string"},
+        },
+    }
+
+    def reordered(examples: list[int]) -> dict[str, Any]:
+        return {
+            "properties": {
+                "y": {"type": "string"},
+                "x": {"examples": examples, "type": "array"},
+            },
+            "type": "object",
+        }
+
+    equivalent = reordered([9007199254740993, 2])
+    probe.register(MODEL, Turn.of(text="original"), Turn.of(text="reordered"))
+    async with acp(probe, 2) as client:
+        sid = await activate_proxy(
+            client, pages=[{"tools": [spec() | {"inputSchema": schema}]}]
+        )
+        await send_prompt(client, sid)
+        assert (await wait_idle(client, sid))["stopReason"] == "end_turn"
+        for i, (candidate, present) in enumerate(
+            [
+                (equivalent, True),
+                (reordered([2, 9007199254740993]), False),
+                (schema, True),
+                (reordered([9007199254740992, 2]), False),
+            ]
+        ):
+            await changed(client)
+            await answer_card(
+                client,
+                await wait_tools_list(client, CONNECTION),
+                result={
+                    "tools": [spec() | {"inputSchema": candidate}, spec(f"step{i}")]
+                },
+            )
+            await wait_tool_listed(probe, alias(SERVER_NAME, f"step{i}"))
+            listed = (await probe.driver_required.http.list_tools())["tools"]
+            assert any(tool["name"] == name for tool in listed) is present
+            if i == 0:
+                new = await probe.session(model=MODEL, tools=[f"{HOST}.{name}"])
+                assert (await new.chat("new")).data["subtype"] == "success"
+                for index, expected in enumerate([schema, equivalent]):
+                    actual = next(
+                        t["function"]["parameters"]
+                        for t in probe.request(MODEL, index).body["tools"]
+                        if t["function"]["name"] == name
+                    )
+                    assert json.dumps(actual) == json.dumps(expected)

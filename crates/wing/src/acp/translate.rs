@@ -444,7 +444,7 @@ fn user_chunk_with_media(content: &str, media: &[MediaRef]) -> Vec<SessionUpdate
 }
 
 /// 文本 / 思考分片 → `agent_message_chunk` / `agent_thought_chunk`。
-fn text_update(content: &str, thinking: bool) -> Vec<SessionUpdate> {
+pub(super) fn text_update(content: &str, thinking: bool) -> Vec<SessionUpdate> {
     if content.is_empty() {
         return Vec::new();
     }

@@ -5,6 +5,10 @@ use super::input::INVALID_LIST;
 use super::stdio::Process;
 use super::{Peer, Result};
 
+pub(super) const REQUEST_FAILED: &str = "MCP client request failed";
+pub(super) const CONNECT_FAILED: &str = "MCP proxy mcp/connect failed";
+pub(super) const UNAVAILABLE: &str = "MCP client unavailable";
+
 // T3 effect-acp uses connectionId and the inner result directly. The SDK's native
 // serverId/requestId draft has no connect handshake and wraps the result again.
 #[derive(Clone)]
@@ -28,7 +32,7 @@ async fn rpc<G>(
         if error.message == INVALID_LIST {
             INVALID_LIST
         } else {
-            "MCP client request failed"
+            REQUEST_FAILED
         }
     })
 }
@@ -41,7 +45,8 @@ impl Endpoint {
             json!({"serverId":server_id}),
             || Ok(()),
         )
-        .await?;
+        .await
+        .map_err(|_| CONNECT_FAILED)?;
         let id = response["connectionId"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -85,9 +90,7 @@ impl Endpoint {
                     json!({"connectionId":id,"method":method,"params":params}),
                 )
                 .map_err(|_| "Invalid MCP notification")?;
-                peer.cx
-                    .send_notification(message)
-                    .map_err(|_| "MCP client unavailable")
+                peer.cx.send_notification(message).map_err(|_| UNAVAILABLE)
             }
             Self::Stdio(child) => child.notify(method, params).await,
         }
