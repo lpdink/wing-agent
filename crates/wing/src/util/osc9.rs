@@ -13,15 +13,21 @@ use anyhow::{Context, Result};
 
 /// Send a desktop notification via OSC 9 escape sequence.
 ///
-/// The `message` is sanitized to prevent OSC sequence injection:
-/// C0 control characters (except newline) and DEL are stripped.
-/// The terminal window title (set via OSC 0) is typically used as
-/// the notification subtitle.
+/// The `message` is sanitized to remove C0 (except newline), DEL, and C1 controls.
+/// Longer bodies are shortened on a UTF-8 boundary to the OSC 9 byte budget.
+/// The terminal window title (set via OSC 0) is typically used as the subtitle.
 pub fn send_notification(writer: &mut impl Write, message: &str) -> Result<()> {
-    let safe: String = message
+    let printable = message
         .chars()
-        .filter(|&c| c == '\n' || (c >= ' ' && c != '\x7f' && !('\u{80}'..='\u{9f}').contains(&c)))
-        .collect();
+        .filter(|&c| c == '\n' || (c >= ' ' && c != '\x7f' && !('\u{80}'..='\u{9f}').contains(&c)));
+    let mut safe = String::new();
+    for c in printable {
+        safe.push(c);
+        if safe.len() > MAX_NOTIFICATION_BYTES {
+            safe = truncate_bytes(&safe, MAX_NOTIFICATION_BYTES);
+            break;
+        }
+    }
     // OSC 9 format: ESC ] 9 ; <message> BEL
     write!(writer, "\x1b]9;{safe}\x07").context("failed to send OSC 9 notification")?;
     writer.flush().context("failed to flush OSC 9 notification")
@@ -39,11 +45,13 @@ pub fn fmt_duration(ms: i64) -> String {
     }
 }
 
-/// Maximum notification body size in bytes.
+/// Wing's maximum notification body size in bytes.
 ///
-/// Ghostty's OSC parser uses a fixed 2048-byte buffer — exceeding it causes
-/// silent discard. The notification body field is 255 bytes. We target 250
-/// to stay safely within both limits with room for the OSC 9 framing.
+/// The [original OSC 9 implementation][history] records Ghostty's 2,048-byte
+/// parser buffer for the whole sequence and a separate 255-byte body field.
+/// Wing caps the body at 250 bytes, leaving room for the five framing bytes.
+///
+/// [history]: https://github.com/lpdink/wing-agent/commit/64d3f6b51cd851be0a1428fe8db6ab389a04e894
 const MAX_NOTIFICATION_BYTES: usize = 250;
 
 /// Format a TurnResult notification message.
@@ -161,6 +169,72 @@ mod tests {
         send_notification(&mut buf, "line1\nline2").unwrap();
         let output = String::from_utf8(buf).unwrap();
         assert_eq!(output, "\x1b]9;line1\nline2\x07");
+    }
+
+    #[test]
+    fn send_notification_keeps_the_full_budget_after_filtering_controls() {
+        let prefix = "a".repeat(248);
+        let message = format!("{prefix}\t\nZ{}", "\x7f\u{9f}".repeat(250));
+        let mut buf = Vec::new();
+        send_notification(&mut buf, &message).unwrap();
+        assert_eq!(buf, format!("\x1b]9;{prefix}\nZ\x07").as_bytes());
+    }
+
+    #[test]
+    fn send_notification_writes_an_empty_body_when_all_characters_are_filtered() {
+        let mut buf = Vec::new();
+        send_notification(&mut buf, "\x00\x07\x1b\x7f\u{80}\u{9f}").unwrap();
+        assert_eq!(buf, b"\x1b]9;\x07");
+    }
+
+    #[test]
+    fn send_notification_truncates_overlong_bodies_at_complete_characters() {
+        let prefix = "a".repeat(246);
+        for (tail, preview) in [("aaaaa", "a…"), ("éaaa", "…"), ("问aa", "…"), ("😀a", "…")]
+        {
+            let mut buf = Vec::new();
+            send_notification(&mut buf, &format!("{prefix}{tail}")).unwrap();
+            assert_eq!(buf, format!("\x1b]9;{prefix}{preview}\x07").as_bytes());
+        }
+    }
+
+    #[test]
+    fn send_notification_propagates_write_and_flush_failures() {
+        #[derive(Default)]
+        struct FailingWriter {
+            bytes: Vec<u8>,
+            fail_write: bool,
+            flush_attempted: bool,
+        }
+
+        impl Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    return Err(std::io::Error::other("write error"));
+                }
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flush_attempted = true;
+                Err(std::io::Error::other("flush error"))
+            }
+        }
+
+        let mut writer = FailingWriter {
+            fail_write: true,
+            ..Default::default()
+        };
+        let err = send_notification(&mut writer, "hello").unwrap_err();
+        assert_eq!(err.to_string(), "failed to send OSC 9 notification");
+        assert_eq!(err.root_cause().to_string(), "write error");
+        assert!(!writer.flush_attempted);
+
+        let mut writer = FailingWriter::default();
+        let err = send_notification(&mut writer, "hello").unwrap_err();
+        assert_eq!(err.to_string(), "failed to flush OSC 9 notification");
+        assert_eq!(err.root_cause().to_string(), "flush error");
+        assert_eq!(writer.bytes, b"\x1b]9;hello\x07");
     }
 
     #[test]
