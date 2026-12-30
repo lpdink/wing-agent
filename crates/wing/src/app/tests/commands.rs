@@ -644,7 +644,7 @@ fn test_info_carries_the_pin_state_of_the_current_session() {
 }
 
 #[test]
-fn test_info_display_name_prefers_the_gateway_and_falls_back_locally() {
+fn test_info_uses_the_gateway_display_name_without_local_guessing() {
     let mut app = test_app();
     app.status.provider = Some("qoder".into());
     app.status.model = "dfmodel".into();
@@ -654,16 +654,20 @@ fn test_info_display_name_prefers_the_gateway_and_falls_back_locally() {
         &[("dfmodel", "DeepSeek-Flash")],
     )];
 
-    // No label field: the local snapshot keeps the label on
-    // reconnect — resolved by the reference word when one is present.
-    feed_info_full(&mut app, "dfmodel", Some("dfmodel"), None, None, vec![]);
-    assert_eq!(
-        app.status.model_display_name.as_deref(),
-        Some("DeepSeek-Flash")
+    // Gateway omits the label (undeclared or reload cleared): do not resurrect
+    // the local snapshot label.
+    feed_info_full(
+        &mut app,
+        "dfmodel",
+        Some("dfmodel"),
+        Some("qoder"),
+        None,
+        vec![],
     );
+    assert_eq!(app.status.model_display_name, None);
+    assert_eq!(app.status.model_label(), "dfmodel");
 
-    // Current gateway: the shipped value wins over the local snapshot, and the
-    // provider fact comes straight from the response (no clearing hack).
+    // The shipped value wins, and the provider fact comes straight from the response.
     feed_info_full(
         &mut app,
         "dfmodel",
@@ -677,6 +681,15 @@ fn test_info_display_name_prefers_the_gateway_and_falls_back_locally() {
         Some("Gateway Label")
     );
     assert_eq!(app.status.provider.as_deref(), Some("qoder"));
+
+    // Same call name across providers: an omitted label stays omitted.
+    app.model_sources = vec![
+        model_group_with_labels("qoder", &["shared"], &[("shared", "First Label")]),
+        model_group_with_labels("other", &["shared"], &[("shared", "Second Label")]),
+    ];
+    feed_info_full(&mut app, "shared", None, Some("other"), None, vec![]);
+    assert_eq!(app.status.model_display_name, None);
+    assert_eq!(app.status.model_label(), "shared");
 
     // Undeclared model: no label is invented, the raw name is the fallback.
     feed_info(&mut app, "mystery", None);

@@ -42,11 +42,9 @@
 //! prompt, skills, context stats, ~8 KB) per call — at 1 Hz per pending
 //! session that was ~94% of the gateway's HTTP requests. Both endpoints share
 //! `findLoaded` in `gateway/internal/session/service.go` and report the same
-//! lookup failures (404 / `session_archived`). A gateway that predates
-//! `/api/session/status` answers 404 to the
-//! initial check below, which reports it as that session's failure (no retry
-//! loop) — there is no fallback to `/api/session/info`; 0.x does not carry
-//! compatibility branches for mismatched versions.
+//! lookup failures (404 / `session_archived`). The initial check below reports
+//! a 404 as that session's failure (no retry loop) — there is no fallback to
+//! `/api/session/info`.
 //!
 //! `--timeout N` is a **budget for the waiting**, not a number of polls: the
 //! deadline is taken right after the subscriptions are in place and before the
@@ -309,8 +307,6 @@ async fn wait_inner(session_ids: &[String], timeout_secs: u64) -> Result<WaitOut
                 }
                 Err(e) => {
                     // Session not found or error — treat as done with error.
-                    // (A gateway without `/api/session/status` lands here too: 404 →
-                    // one failed result per session, never a poll loop.)
                     tracing::warn!("Failed to get status for {sid}: {e}");
                     results.push(SessionResult {
                         session_id: sid.clone(),

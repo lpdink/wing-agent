@@ -13,8 +13,7 @@
 //! wing cache "$SID" --json        # 端点响应 + resolved_session_id
 //! ```
 //!
-//! 会话不存在 / 无账本时网关回 200 + 空账本（契约），所以这里的 404 只有一个含义：
-//! 运行中的网关还没有这个路由（见 [`cache_error`]）。
+//! 会话不存在 / 无账本时网关回 200 + 空账本（契约）；其他错误原样返回。
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -24,7 +23,6 @@ use anyhow::Result;
 use chrono::NaiveDateTime;
 use ratatui::style::Style;
 use serde::Serialize;
-use wing_api_client::ApiClientError;
 use wing_api_client::models::{CacheFork, CacheReportResponse, SessionInfo};
 
 use crate::config::AppConfig;
@@ -87,7 +85,7 @@ async fn run_inner(
     let report = http
         .get_cache_report(&resolved, limit)
         .await
-        .map_err(|e| cache_error(&resolved, &e))?;
+        .map_err(|e| common::session_failed(&resolved, &e))?;
 
     let palette = ThemePalette::from_config(&AppConfig::load().colors);
     let out = TableOutput::detect();
@@ -152,19 +150,6 @@ fn pick_latest_session(sessions: &[SessionInfo]) -> Option<&SessionInfo> {
 
 fn parse_ts(raw: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(raw, TS_FORMAT).ok()
-}
-
-/// `session <id>: <gateway error>`；404/405 额外点名"这个路由不存在"（会话不存在与
-/// 空账本都是 200，所以 404 只剩"路由/端点对不上"这一个含义）。
-fn cache_error(session_id: &str, error: &ApiClientError) -> anyhow::Error {
-    match error {
-        ApiClientError::Api {
-            status: 404 | 405, ..
-        } => anyhow::anyhow!(
-            "session {session_id}: {error} — the gateway does not serve /api/session/cache"
-        ),
-        _ => common::session_failed(session_id, error),
-    }
 }
 
 // ============================================================

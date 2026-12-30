@@ -228,9 +228,7 @@ pub(crate) fn collect_asks(events: Vec<serde_json::Value>) -> Result<Vec<Pending
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("<no type>");
                 anyhow::bail!(
-                    "the gateway sent a `{event_type}` event this build cannot decode: {e} \
-                     (the CLI and the gateway ship as one version — is the running gateway \
-                     older or newer than this `wing`?)"
+                    "the gateway sent a `{event_type}` event this build cannot decode: {e}"
                 );
             }
         }

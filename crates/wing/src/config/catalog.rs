@@ -471,7 +471,6 @@ fn node(
         secret: false,
         apply: ApplyScope::Hot,
         editable: true,
-        deprecated: None,
         section: Some(section.to_owned()),
         section_doc: Some(section_doc.to_owned()),
         children: Vec::new(),

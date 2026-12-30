@@ -217,10 +217,10 @@ async fn default_tui_reports_the_gateway_start_failure() {
 }
 
 #[tokio::test]
-async fn public_stdio_gateway_entry_discovers_running_gateway() {
+async fn public_gateway_entry_discovers_running_gateway() {
     const PORT_ENV: &str = "WING_SETUP_PREFLIGHT_WRAPPER_PORT";
     if let Ok(port) = std::env::var(PORT_ENV) {
-        let endpoint = wing::stdio::ensure_gateway_running().await.unwrap();
+        let endpoint = wing::cmd::common::ensure_gateway().await.unwrap();
         assert_eq!(endpoint, ("127.0.0.1".into(), port.parse::<u16>().unwrap()));
         return;
     }
@@ -229,10 +229,7 @@ async fn public_stdio_gateway_entry_discovers_running_gateway() {
     let stub = Stub::start(Mode::Usable, "stdio-public-entry").await;
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            "public_stdio_gateway_entry_discovers_running_gateway",
-        ])
+        .args(["--exact", "public_gateway_entry_discovers_running_gateway"])
         .env("WING_HOME", &stub.home)
         .env(PORT_ENV, stub.port.to_string())
         .kill_on_drop(true);

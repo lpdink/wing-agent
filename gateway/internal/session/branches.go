@@ -180,7 +180,8 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, err
 	}
-	binding, err := s.initialBinding(cfg, &source.metadata, nil, Override{}, true)
+	id := generatedID()
+	binding, err := s.initialBinding(cfg, &source.metadata, nil, Override{}, true, id)
 	if err != nil {
 		return ForkResult{}, err
 	}
@@ -215,7 +216,6 @@ func (s *Service) installFork(ctx context.Context, source forkSource) (ForkResul
 	if err != nil {
 		return ForkResult{}, invalidf("%s", err)
 	}
-	id := generatedID()
 	reservation, err := s.reserveKey(ctx, reservationKey(id))
 	if err != nil {
 		return ForkResult{}, err

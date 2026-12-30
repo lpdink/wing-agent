@@ -222,7 +222,7 @@ func (s *Service) createReserved(ctx context.Context, req CreateOptions, tags []
 	if _, _, err := applyTags(&meta, tags, nil, time.Now()); err != nil {
 		return Snapshot{}, nil, "", err
 	}
-	cfg, err := s.initialBinding(config, &meta, req.Template, req.Override, false)
+	cfg, err := s.initialBinding(config, &meta, req.Template, req.Override, false, id)
 	if err != nil {
 		return Snapshot{}, nil, "", err
 	}
@@ -426,7 +426,7 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if meta == nil {
 		meta = &storage.Metadata{}
 	}
-	cfg, err := s.initialBinding(config, meta, nil, Override{}, true)
+	cfg, err := s.initialBinding(config, meta, nil, Override{}, true, id)
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}

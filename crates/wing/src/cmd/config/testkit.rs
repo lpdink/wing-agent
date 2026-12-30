@@ -46,7 +46,6 @@ pub(super) fn node(key: &str, path: &str, kind: SettingKind) -> SettingNode {
         secret: false,
         apply: ApplyScope::Hot,
         editable: true,
-        deprecated: None,
         section: None,
         section_doc: None,
         children: Vec::new(),

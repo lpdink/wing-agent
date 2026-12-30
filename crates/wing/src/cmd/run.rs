@@ -76,12 +76,10 @@ use super::wake;
 #[derive(Serialize)]
 struct RunOutput {
     session_id: String,
-    /// The **recorded** creator of this session (read back; `null` for a root
-    /// — a requested parent the gateway dropped is logged, never fatal).
+    /// The **recorded** creator of this session (read back; `null` for a root).
     parent_session_id: Option<String>,
     /// The **recorded** session title (read back: the create response on the
-    /// create path, session info on `-r`; `null` = the session has no name yet
-    /// — a requested `--title` the gateway dropped is logged, never fatal).
+    /// create path, session info on `-r`; `null` = the session has no name yet).
     title: Option<String>,
     template_name: String,
     /// 当前模型的调用名（发给上游的值）。
@@ -291,13 +289,6 @@ async fn run_inner(args: RunArgs) -> Result<RunOutput> {
             // 创建即带标；读回校验——丢标在这里响亮失败，而不是静默继续把
             // prompt 发出去。
             common::ensure_tags_applied(&http, &resp.session_id, &args.tag).await?;
-            // 血缘是软机制：请求了但读回没带只记日志，不吵。
-            common::warn_if_parent_dropped(
-                requested_parent.as_deref(),
-                resp.parent_session_id.as_deref(),
-            );
-            // 标题同样读回：请求了却没带回来就是"失败可见"的那只眼。
-            common::warn_if_title_dropped(args.title.as_deref(), resp.title.as_deref());
             (
                 resp.session_id,
                 resp.template_name,

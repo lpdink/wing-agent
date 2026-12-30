@@ -290,36 +290,6 @@ fn checked_session_id(raw: Option<String>) -> Option<String> {
     None
 }
 
-/// Log-only reconciliation for the create read-back: the caller requested a
-/// parent (the env had one) but the gateway did not record it. Soft mechanism:
-/// the session was still created, so this is a warning, never an error.
-pub fn warn_if_parent_dropped(requested: Option<&str>, read_back: Option<&str>) {
-    if requested.is_some() && read_back.is_none() {
-        tracing::warn!(
-            parent = ?requested,
-            "gateway did not record the session's parent"
-        );
-    }
-}
-
-/// 请求了创建期标题却读回**缺席** → 网关没有记录它。
-///
-/// 与 `warn_if_parent_dropped` 一样只判缺席，避免把标题变更误报为丢失。
-pub fn title_was_dropped(requested: Option<&str>, read_back: Option<&str>) -> bool {
-    requested.is_some() && read_back.is_none()
-}
-
-/// `warn_if_parent_dropped` 的同形兄弟：读回缺席就留一条 warning。
-pub fn warn_if_title_dropped(requested: Option<&str>, read_back: Option<&str>) {
-    if title_was_dropped(requested, read_back) {
-        tracing::warn!(
-            title = ?requested,
-            read_back = ?read_back,
-            "gateway did not record the session title"
-        );
-    }
-}
-
 pub(crate) async fn add_resume_tags(
     http: &GatewayApiClient,
     session_id: &str,
@@ -554,23 +524,6 @@ mod tests {
             counts(Some(OsStr::new("  sched  "))),
             "非空就够，好坏归身份闸门"
         );
-    }
-
-    /// 读回校验只在**确实请求了标题**且读回**缺席**时判"丢"。
-    #[test]
-    fn a_title_only_counts_as_dropped_when_it_was_requested_and_absent() {
-        assert!(title_was_dropped(Some("p-46"), None));
-        assert!(!title_was_dropped(Some("p-46"), Some("p-46")));
-        assert!(!title_was_dropped(Some("p-46"), Some("已更新的标题")));
-        // 没请求标题：读回什么都正常（自动标题 / 既有名字 / 空）。
-        assert!(!title_was_dropped(None, None));
-        assert!(!title_was_dropped(None, Some("auto title")));
-
-        // 两条 warn 路径都要真的走一遍（读回缺席 / 没丢）。装一个默认 subscriber：
-        // 没有 subscriber 时 tracing 的 callsite 不启用，宏体一行都不会执行。
-        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry());
-        warn_if_title_dropped(Some("p-46"), None);
-        warn_if_title_dropped(Some("p-46"), Some("p-46"));
     }
 
     #[test]

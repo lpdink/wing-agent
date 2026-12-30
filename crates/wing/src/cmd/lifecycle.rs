@@ -67,12 +67,10 @@ pub struct NewArgs {
 #[derive(Serialize)]
 struct NewOutput {
     session_id: String,
-    /// The **recorded** creator of this session (read back; `null` for a root
-    /// — a requested parent the gateway dropped is logged, never fatal).
+    /// The **recorded** creator of this session (read back; `null` for a root).
     parent_session_id: Option<String>,
     /// The **recorded** session title (read back; `null` = the session has no
-    /// name yet — a requested `--title` the gateway dropped is logged, never
-    /// fatal).
+    /// name yet).
     title: Option<String>,
     template_name: String,
     workspace: Option<String>,
@@ -130,13 +128,6 @@ async fn new_inner(args: &NewArgs) -> Result<NewOutput> {
     // 创建即带标；读回校验——丢标在这里响亮失败，而不是静默让调用方以为
     // 会话已按标签登记。
     let tags = common::ensure_tags_applied(&http, &resp.session_id, &args.tag).await?;
-    // 血缘是软机制：请求了但读回没带只记日志，不吵。
-    common::warn_if_parent_dropped(
-        requested_parent.as_deref(),
-        resp.parent_session_id.as_deref(),
-    );
-    // 标题同理（老网关对未知请求字段是 extra='ignore'：会被静默吞掉）。
-    common::warn_if_title_dropped(args.title.as_deref(), resp.title.as_deref());
 
     Ok(NewOutput {
         session_id: resp.session_id,

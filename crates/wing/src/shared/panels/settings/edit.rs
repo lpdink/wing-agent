@@ -719,7 +719,6 @@ mod tests {
             secret: false,
             apply: Default::default(),
             editable: true,
-            deprecated: None,
             section: None,
             section_doc: None,
             children: vec![],

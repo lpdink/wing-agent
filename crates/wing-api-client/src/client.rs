@@ -504,8 +504,8 @@ impl GatewayClient {
 
     /// 读取会话的 KV 前缀缓存账本报告（`forks` / `calls` 各最多 `limit` 条，新→旧）。
     ///
-    /// 会话不存在 / 无账本同样是 200 + 空账本（契约）——所以这条路径上的 404
-    /// 只有一个解释：网关还没有这个路由。
+    /// 会话不存在 / 无账本同样是 200 + 空账本（契约）；其他错误原样作为
+    /// [`ApiClientError`] 返回。
     pub async fn get_cache_report(
         &self,
         session_id: &str,
@@ -1674,14 +1674,14 @@ mod tests {
         );
     }
 
-    /// 端点不存在（旧网关）与会话不在内存都是 404：原样交回 `is_not_found()`。
+    /// 会话不在内存（或被逐出）都是 404：原样交回 `is_not_found()`。
     ///
     /// `wing wait` 的**初始检查**据此把那枚会话判成失败（`exit 1`，不重试）；
     /// 1 Hz 兜底轮询臂则把 `Err` 跳过继续轮询（它没有更早的收场时机——这正是
     /// 那两个 1,120 次 404 的形状），所以两个调用点读的是同一个错误。
     #[tokio::test]
     async fn get_session_status_surfaces_a_404_as_not_found() {
-        // 未声明任何路由 → 全部 404（假网关的兜底）。
+        // 未声明任何路由 → 404（模拟不在内存的会话）。
         let stub = MockGateway::start(vec![]).await;
         let client = GatewayClient::new(stub.url.clone(), None).unwrap();
         let error = client.get_session_status("ghost").await.unwrap_err();
@@ -2334,7 +2334,8 @@ mod tests {
     #[tokio::test]
     async fn get_cache_report_tolerates_an_empty_ledger() {
         const EMPTY: &str = r#"{"session_id":"sid-1",
-            "summary":{"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0},
+            "summary":{"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0,
+                       "theory_rate":null,"actual_rate":null,"provider_debt_rate":null},
             "forks":[],"calls":[]}"#;
         let server = MockGateway::start(vec![("/api/session/cache", 200, EMPTY)]).await;
         let client = GatewayClient::new(server.url.clone(), None).unwrap();
@@ -2343,24 +2344,96 @@ mod tests {
         assert_eq!(resp.summary.calls, 0);
         assert_eq!(resp.summary.theory_rate, None, "分母为 0 → null，不是 0.0");
         assert!(resp.forks.is_empty() && resp.calls.is_empty());
-
-        // 更旧的形状（整个 summary / 数组都缺席）也不炸。
-        let bare = MockGateway::start(vec![("/api/session/cache", 200, "{}")]).await;
-        let client = GatewayClient::new(bare.url.clone(), None).unwrap();
-        let resp = client.get_cache_report("sid-1", 20).await.unwrap();
-        assert!(resp.forks.is_empty() && resp.calls.is_empty());
-        assert_eq!(resp.summary.theory_rate, None);
     }
 
-    /// 后端把 `blame` 声明成 `str | None`（派生值，判定不适用时不给）：`null` 必须
-    /// 与缺席同义——`#[serde(default)]` 只兜得住键缺席。
+    /// 缺少 response 的任一结构字段都是协议错误，不再按空账本兜底。
+    #[tokio::test]
+    async fn get_cache_report_rejects_a_missing_ledger_structure() {
+        const EMPTY: &str = r#"{"session_id":"sid-1",
+            "summary":{"calls":0,"prompt_tokens":0,"cached_tokens":0,"expected_tokens":0,
+                       "theory_rate":null,"actual_rate":null,"provider_debt_rate":null},
+            "forks":[],"calls":[]}"#;
+        let mut invalid = vec!["{}".to_string()];
+        for key in ["session_id", "summary", "forks", "calls"] {
+            let mut body: serde_json::Value = serde_json::from_str(EMPTY).unwrap();
+            body.as_object_mut().unwrap().remove(key);
+            invalid.push(body.to_string());
+        }
+        for key in [
+            "calls",
+            "prompt_tokens",
+            "cached_tokens",
+            "expected_tokens",
+            "theory_rate",
+            "actual_rate",
+            "provider_debt_rate",
+        ] {
+            let mut body: serde_json::Value = serde_json::from_str(EMPTY).unwrap();
+            body["summary"].as_object_mut().unwrap().remove(key);
+            invalid.push(body.to_string());
+        }
+        for (pointer, keys) in [
+            (
+                "/forks/0",
+                vec![
+                    "ts",
+                    "index",
+                    "label",
+                    "kind",
+                    "blame",
+                    "avoidable",
+                    "tokens_lost",
+                    "segments_affected",
+                    "verdict",
+                    "detail",
+                ],
+            ),
+            (
+                "/forks/0/detail",
+                vec!["path", "mtime", "size", "ref_ts", "sha_before", "sha_after"],
+            ),
+            (
+                "/calls/0",
+                vec![
+                    "ts", "model", "purpose", "prompt", "cached", "expected", "verdict", "fp",
+                ],
+            ),
+        ] {
+            for key in keys {
+                let mut body: serde_json::Value = serde_json::from_str(CACHE_REPORT_BODY).unwrap();
+                body.pointer_mut(pointer)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                invalid.push(body.to_string());
+            }
+        }
+        for body in invalid {
+            let server = MockGateway::start(vec![("/api/session/cache", 200, &body)]).await;
+            let client = GatewayClient::new(server.url.clone(), None).unwrap();
+            let error = match client.get_cache_report("sid-1", 20).await {
+                Ok(value) => panic!("accepted invalid body {body}: {value:?}"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, crate::ApiClientError::Deserialize(_)),
+                "{body}: {error}"
+            );
+        }
+    }
+
+    /// 后端把 `blame` 声明成 `str | None`（派生值，判定不适用时给 `null`）。
     #[tokio::test]
     async fn get_cache_report_tolerates_a_null_blame() {
         const NULL_BLAME: &str = r#"{"session_id":"sid-1",
-            "summary":{"calls":1},
+            "summary":{"calls":1,"prompt_tokens":10,"cached_tokens":0,"expected_tokens":0,
+                       "theory_rate":0.0,"actual_rate":0.0,"provider_debt_rate":null},
             "forks":[{"ts":"2026-10-18T15:41:02.123","index":3,"label":"rules:/etc/r.md",
                       "kind":"remove","blame":null,"avoidable":null,
-                      "segments_affected":2,"verdict":"prefix_broken","detail":{}}],
+                      "tokens_lost":null,"segments_affected":2,"verdict":"prefix_broken",
+                      "detail":{"path":null,"mtime":null,"size":null,"ref_ts":null,
+                                "sha_before":null,"sha_after":null}}],
             "calls":[]}"#;
         let server = MockGateway::start(vec![("/api/session/cache", 200, NULL_BLAME)]).await;
         let client = GatewayClient::new(server.url.clone(), None).unwrap();
@@ -2369,7 +2442,7 @@ mod tests {
         assert_eq!(resp.forks.len(), 1);
         assert_eq!(resp.forks[0].blame, None);
         assert_eq!(resp.forks[0].avoidable, None);
-        assert_eq!(resp.forks[0].tokens_lost, None, "缺键 → None");
+        assert_eq!(resp.forks[0].tokens_lost, None, "显式 null → None");
         assert_eq!(resp.forks[0].detail.sha_before, None);
     }
 

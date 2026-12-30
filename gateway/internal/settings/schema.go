@@ -59,7 +59,6 @@ type SettingNode struct {
 	Secret         bool            `json:"secret"`
 	Apply          string          `json:"apply"`
 	Editable       bool            `json:"editable"`
-	Deprecated     *string         `json:"deprecated"`
 	Section        *string         `json:"section"`
 	SectionDoc     *string         `json:"section_doc"`
 	SummaryFields  []string        `json:"summary_fields"`

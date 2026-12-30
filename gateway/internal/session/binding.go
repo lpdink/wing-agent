@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -72,7 +73,7 @@ type binding struct {
 	steer                bool
 }
 
-func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, templateName *string, override Override, restore bool) (binding, error) {
+func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, templateName *string, override Override, restore bool, sessionID string) (binding, error) {
 	if err := validateOverride(override); err != nil {
 		return binding{}, err
 	}
@@ -82,12 +83,25 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	if restore {
 		templateName = meta.TemplateName
 	}
-	template, err := cfg.RequireAgent(templateName)
-	if err != nil {
-		if !restore {
+	var template settings.AgentConfig
+	var err error
+	missingTemplate := false
+	if restore && templateName != nil {
+		template, err = cfg.RequireAgent(templateName)
+		if err != nil {
+			// An explicit recorded template name missing from config binds only
+			// recorded metadata; an absent name keeps the default-template path.
+			// Deleted prompt, resources and max_turns are not reconstructed.
+			template = settings.AgentConfig{Name: *templateName}
+			missingTemplate = true
+			s.options.Logger.Warn("Recorded session template is missing; keeping recorded binding",
+				"session_id", sessionID, "template", *templateName)
+		}
+	} else {
+		template, err = cfg.RequireAgent(templateName)
+		if err != nil {
 			return binding{}, invalidf("%s", err)
 		}
-		template = cfg.DefaultAgent()
 	}
 	if !restore && override.Tools != nil {
 		if err := s.validateTemplateTools(template); err != nil {
@@ -96,7 +110,11 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	}
 	meta.TemplateName = ptr(template.Name)
 	model, _ := cfg.LookupModel(template.Model)
-	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace)), yolo: cfg.Values().Yolo}
+	yolo := cfg.Values().Yolo
+	if missingTemplate {
+		yolo = false
+	}
+	b := binding{template: template, model: model, limits: modelLimits(model), workspace: runtimeWorkspace(value(meta.Workspace)), yolo: yolo}
 	if template.Yolo != nil {
 		b.yolo = *template.Yolo
 	}
@@ -105,6 +123,10 @@ func (s *Service) initialBinding(cfg *settings.Config, meta *storage.Metadata, t
 	}
 	if ref, ok := recordedModel(cfg, *meta); ok {
 		b.setModel(ref)
+	} else if missingTemplate {
+		if ref, ok := creationModel(cfg, *meta); ok {
+			b.setModel(ref)
+		}
 	}
 	if err := b.applyOverride(cfg, meta, override); err != nil {
 		return binding{}, err
@@ -209,6 +231,38 @@ func recordedModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelR
 		}
 	}
 	return settings.ModelRef{}, false
+}
+
+// creationModel is the fallback only when the recorded template is gone.
+func creationModel(cfg *settings.Config, meta storage.Metadata) (settings.ModelRef, bool) {
+	if meta.Creation == nil {
+		return settings.ModelRef{}, false
+	}
+	id := strings.TrimSpace(value(meta.Creation.ModelID))
+	if id == "" {
+		return settings.ModelRef{}, false
+	}
+	ref, ok := cfg.LookupModel(id)
+	return ref, ok
+}
+
+// displayModel mirrors binding resolution for cold list and archive rows.
+func displayModel(config *settings.Config, meta storage.Metadata) settings.ModelRef {
+	if model, ok := recordedModel(config, meta); ok {
+		return model
+	}
+	if meta.TemplateName == nil {
+		model, _ := config.LookupModel(config.DefaultAgent().Model)
+		return model
+	}
+	if template, ok := config.LookupAgent(*meta.TemplateName); ok {
+		model, _ := config.LookupModel(template.Model)
+		return model
+	}
+	if model, ok := creationModel(config, meta); ok {
+		return model
+	}
+	return settings.ModelRef{}
 }
 
 // Scoped tools have no registry namespace and never enter the session binding.

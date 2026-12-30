@@ -1166,18 +1166,6 @@ impl App {
         (label != model_id).then(|| label.to_string())
     }
 
-    /// Declared display label for a **call name** — the id-less fallback
-    /// (`identify` misses). Ambiguous across providers by nature: the first
-    /// group carrying the call name wins. Display only.
-    pub(super) fn model_display_label_by_name(&self, model: &str) -> Option<String> {
-        let detail = self
-            .model_sources
-            .iter()
-            .find_map(|group| group.models.iter().find(|detail| detail.name == model))?;
-        let label = detail.display_label();
-        (label != model).then(|| label.to_string())
-    }
-
     /// Toast text for a model switch: the display label takes the first line,
     /// the raw reference word (model id) follows on its own line — **only**
     /// when a declared label exists (otherwise there is nothing to add: the

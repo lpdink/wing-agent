@@ -2,13 +2,13 @@
 //! result.
 //!
 //! A debugging tool for rendering anomalies (wrong code-block detection, wrapping, thinking colors,
-//! streaming drift): feed it the exact text that rendered wrong — typically the `content` /
-//! `reasoning_content` of a record in `$WING_HOME/core/sessions/<id>/history.jsonl` — and see what
-//! the renderer makes of it, through the same code paths the TUI uses.
+//! streaming drift): extract text with `--jsonl` from `$WING_HOME/core/sessions/<id>/history.jsonl`
+//! or feed a text file directly, and see what the renderer makes of it through the same code paths
+//! the TUI uses.
 //!
 //! `--jsonl` extracts that text from a record: assistant records keep `content_blocks` only
-//! (`content` / `reasoning_content` are derived and never written), so the stored key is tried
-//! first and the blocks are joined when it is absent — both shapes resolve.
+//! (`content` / `reasoning_content` are derived and never written), while user and tool records
+//! keep flat `content`.
 //!
 //! Two views: **composed** (default) — `full_lines` / `StreamingRender` output, exactly what the chat
 //! cell shows (prefix, thinking recolor, hard wrap); **`--kinds`** — the markdown IR before
@@ -578,19 +578,17 @@ fn chunks_of(text: &str, size: usize) -> Vec<&str> {
     chunks
 }
 
-/// One text field out of a history record: the stored key, else derived from `content_blocks`.
-///
-/// Assistant records keep `content_blocks` only — `content` / `reasoning_content` are derived
-/// there (text blocks joined / non-redacted thinking blocks joined) and never written to disk.
-/// Older records still carry the flat keys, so both shapes resolve here.
+/// One text field out of a history record: assistant records join `content_blocks`;
+/// user and tool records read their stored flat `content`.
 fn field_text(value: &serde_json::Value, key: &str) -> Option<String> {
-    if let Some(text) = value.get(key).and_then(|v| v.as_str())
-        && !text.is_empty()
-    {
-        return Some(text.to_string());
+    if value.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        return (key == "content")
+            .then(|| value.get("content").and_then(|v| v.as_str()))
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
     }
     let block_kind = if key == "content" { "text" } else { "thinking" };
-    let text_key = if key == "content" { "text" } else { "thinking" };
     let mut joined = String::new();
     for block in value.get("content_blocks")?.as_array()? {
         if block.get("type").and_then(|v| v.as_str()) != Some(block_kind) {
@@ -600,7 +598,7 @@ fn field_text(value: &serde_json::Value, key: &str) -> Option<String> {
         {
             continue;
         }
-        if let Some(text) = block.get(text_key).and_then(|v| v.as_str()) {
+        if let Some(text) = block.get(block_kind).and_then(|v| v.as_str()) {
             joined.push_str(text);
         }
     }

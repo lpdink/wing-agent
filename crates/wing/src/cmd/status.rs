@@ -47,10 +47,10 @@ pub async fn show_status() {
 /// The one-line warning for a CLI / gateway build mismatch, or `None` when the
 /// two are not comparable.
 ///
-/// Silence is the right answer for every way a side can be hash-less: an older
-/// gateway sends no `commit` at all, a source build without git carries
-/// [`NO_HASH`], and an empty value means nothing. None of them says the two
-/// builds disagree — "no hash vs a hash" is not a mismatch.
+/// Silence is the right answer for every way a side can be hash-less: a
+/// gateway without a build hash sends no `commit`, a source build without git
+/// carries [`NO_HASH`], and an empty value means nothing. None of them says the
+/// two builds disagree — "no hash vs a hash" is not a mismatch.
 fn commit_skew_warning(gateway: Option<&str>, cli: &str) -> Option<String> {
     let gateway = build_hash(gateway?)?;
     let cli = build_hash(cli)?;

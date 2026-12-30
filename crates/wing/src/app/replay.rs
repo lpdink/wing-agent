@@ -1021,10 +1021,9 @@ mod tests {
         assert!(text.contains("   13  13 │   line 13"), "{text}");
     }
 
-    /// A windowed payload without start lines (pre-windowing session) still
-    /// renders — as a window starting at line 1.
+    /// A windowed payload renders at the start lines the protocol carries.
     #[test]
-    fn test_replay_events_payload_without_start_lines_defaults_to_one() {
+    fn test_replay_events_payload_uses_declared_start_lines() {
         let mut chat = ChatView::new();
         let messages = vec![json!({
             "role": "assistant",
@@ -1032,7 +1031,7 @@ mod tests {
             "tool_calls": [{"id": "tc-edit", "name": "Edit", "arguments": {"path": "main.rs"}}]
         })];
         let events = vec![json!({
-            "type": "diff_content", "old_start_line": 1, "new_start_line": 1,
+            "type": "diff_content", "old_start_line": 3, "new_start_line": 5,
             "created_at": "2026-01-01T00:00:00", "request_id": "req-fixture",
             "path": "main.rs",
             "old_text": "fn old() {}",
@@ -1045,15 +1044,15 @@ mod tests {
         let ChatCell::Diff(diff) = chat.cells[1].cell() else {
             panic!("expected a Diff cell");
         };
-        assert_eq!(diff.old_start_line, 1);
-        assert_eq!(diff.new_start_line, 1);
+        assert_eq!(diff.old_start_line, 3);
+        assert_eq!(diff.new_start_line, 5);
         let text: String = diff
             .to_lines(&crate::config::ThemePalette::default(), 80)
             .iter()
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("@@ -1,1 +1,1 @@"), "{text}");
+        assert!(text.contains("@@ -3,1 +5,1 @@"), "{text}");
     }
 
     /// `replace_all` produces several events with the SAME tool_call_id; the

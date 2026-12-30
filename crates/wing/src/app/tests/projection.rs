@@ -784,56 +784,68 @@ fn test_session_state_changed_prefers_display_name_and_tolerates_absent() {
 }
 
 #[test]
-fn test_session_state_changed_falls_back_to_the_local_label_when_omitted() {
-    // `/api/models` already ships the declared label, but an event may arrive without it. The label the
-    // user has already seen must not be dropped to the raw call name just because this frame cannot carry
-    // it — and no label may be invented for models the snapshot does not know.
+fn test_session_state_changed_never_guesses_a_missing_display_label() {
     let mut app = test_app();
-    app.status.provider = Some("qoder".into());
-    app.model_sources = vec![model_group_with_labels(
-        "qoder",
-        &["dfmodel"],
-        &[("dfmodel", "DeepSeek-Flash")],
-    )];
-    let meta = crate::protocol::EventMeta {
+    app.model_sources = vec![
+        model_group_with_labels("qoder", &["shared"], &[("shared", "First Label")]),
+        model_group_with_labels("other", &["shared"], &[("shared", "Second Label")]),
+    ];
+    let meta = || crate::protocol::EventMeta {
         created_at: "2026-01-01T00:00:00+00:00".into(),
         session_id: Some("test-session".into()),
         request_id: "r".into(),
     };
+    let update = |app: &mut App,
+                  model: &str,
+                  id: Option<&str>,
+                  provider: Option<&str>,
+                  label: Option<&str>| {
+        app.handle_event(WingEvent::SessionStateChanged {
+            model: Some(model.into()),
+            model_id: id.map(str::to_string),
+            provider_name: provider.map(str::to_string),
+            model_display_name: label.map(str::to_string),
+            thinking: None,
+            reasoning_effort: None,
+            yolo: None,
+            title: None,
+            agent: None,
+            meta: meta(),
+        });
+    };
 
-    app.handle_event(WingEvent::SessionStateChanged {
-        model: Some("dfmodel".into()),
-        model_id: Some("dfmodel".into()),
-        provider_name: Some("qoder".into()),
-        model_display_name: None,
-        thinking: None,
-        reasoning_effort: None,
-        yolo: None,
-        title: None,
-        agent: None,
-        meta: meta.clone(),
-    });
-    assert_eq!(app.status.model, "dfmodel");
-    assert_eq!(
-        app.status.model_display_name.as_deref(),
-        Some("DeepSeek-Flash"),
-        "a known label must survive a gateway that cannot ship it"
-    );
-
-    // The local snapshot has nothing for this model → no invented label.
-    app.handle_event(WingEvent::SessionStateChanged {
-        model: Some("mystery".into()),
-        model_id: Some("mystery-id".into()),
-        provider_name: None,
-        model_display_name: None,
-        thinking: None,
-        reasoning_effort: None,
-        yolo: None,
-        title: None,
-        agent: None,
-        meta,
-    });
+    // Current gateway may legitimately ship no label; the raw call name wins.
+    update(&mut app, "shared", Some("shared"), Some("other"), None);
+    assert_eq!(app.status.model, "shared");
     assert_eq!(app.status.model_display_name, None);
+    assert_eq!(app.status.model_label(), "shared");
+
+    // Same call name across providers: never pick another provider's label.
+    update(&mut app, "shared", None, Some("other"), None);
+    assert_eq!(app.status.model_display_name, None);
+
+    // A blank label is blank, not a cue to fall back to the local snapshot.
+    update(
+        &mut app,
+        "shared",
+        Some("shared"),
+        Some("qoder"),
+        Some("  "),
+    );
+    assert_eq!(app.status.model_label(), "shared");
+
+    // Reload clearing a declared label clears the shown label too.
+    update(
+        &mut app,
+        "shared",
+        Some("shared"),
+        Some("qoder"),
+        Some("First Label"),
+    );
+    assert_eq!(app.status.model_label(), "First Label");
+    update(&mut app, "shared", Some("shared"), Some("qoder"), None);
+    assert_eq!(app.status.model_display_name, None);
+    assert_eq!(app.status.model_label(), "shared");
 }
 
 #[test]

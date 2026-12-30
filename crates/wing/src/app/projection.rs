@@ -559,18 +559,6 @@ impl App {
                 agent,
                 ..
             } => {
-                // A model value without a declared label can mean an **old gateway** (the field postdates the label
-                // `/api/models` ships). Fall back to the local snapshot so a label the user has seen is not dropped
-                // to the raw call name; lookup by id, else by call name (display only, never a resolution).
-                let model_display_name = match model.as_deref() {
-                    Some(m) if model_display_name.is_none() => {
-                        match model_id.as_deref().filter(|id| !id.trim().is_empty()) {
-                            Some(id) => self.model_display_label(id),
-                            None => self.model_display_label_by_name(m),
-                        }
-                    }
-                    _ => model_display_name,
-                };
                 let model = model.map(|name| crate::ui::status_bar::ModelUpdate {
                     id: model_id,
                     name,

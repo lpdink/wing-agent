@@ -36,7 +36,7 @@ const GATEWAY_COMMIT: &str = "0badc0de";
 enum Build {
     /// A gateway that reports this commit.
     Commit(&'static str),
-    /// A gateway old enough to send no `commit` field at all.
+    /// A gateway that sends no `commit` field (for example a source build without git).
     Silent,
 }
 
