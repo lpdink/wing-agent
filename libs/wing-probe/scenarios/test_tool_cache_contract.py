@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from copy import deepcopy
 
 import pytest
 from _sdk_helpers import results_of
@@ -20,6 +21,60 @@ def declarations(probe: Probe, index: int) -> str:
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+@pytest.mark.parametrize("change", ["top", "nested", "integer", "array"])
+async def test_remote_contract_after_reconnect(probe: Probe, change: str) -> None:
+    await _configure(probe)
+    probe.register(
+        MODEL,
+        Turn.of(text="seed"),
+        Turn.of(tool_calls=[ToolCall(NAME, ARGS, id="again")]),
+        Turn.of(text="done"),
+    )
+    first = await _host(probe)
+    try:
+        session = await probe.session(model=MODEL, tools=[REF])
+        await session.chat("seed")
+        published = probe.request(MODEL, 0).body["tools"][0]["function"]["parameters"]
+        assert json.dumps(published) == json.dumps(SCHEMA)
+    finally:
+        await first.close()
+
+    schema = deepcopy(SCHEMA)
+    props = schema["properties"]
+    if change == "top":
+        schema = dict(reversed(list(SCHEMA.items())))
+    elif change == "nested":
+        props["target"] = dict(reversed(list(props["target"].items())))
+        schema["properties"] = dict(reversed(list(props.items())))
+    elif change == "integer":
+        props["limit"]["const"] -= 1
+    else:
+        props["target"]["properties"]["kind"]["enum"].reverse()
+    replacement = await _host(probe, schema=schema)
+    try:
+        if change != "top":
+            await _rehydrate(probe, session)
+        compatible = change in ("top", "nested")
+        info = await session.info()
+        assert info["tool_refs"] == [REF]
+        assert info["tools"] == ([NAME] if compatible else [])
+        assert (await session.chat("again")).data["subtype"] == "success"
+        result = results_of(session)["again"]
+        assert result["tool_success"] is compatible, result
+        if compatible:
+            assert result["tool_result"] == "executed:1"
+            assert [call.arguments for call in replacement.calls_named(NAME)] == [ARGS]
+        else:
+            assert result["tool_result"] == f"Tool contract has changed: {REF}"
+            assert not replacement.calls
+        for i in range(3):
+            assert declarations(probe, i) == declarations(probe, 0)
+            assert not _reminder_texts(probe.context(MODEL, i))
+        probe.history(session).assert_tool_pairing()
+    finally:
+        await replacement.close()
 
 
 async def test_offline_compact_and_reconnect(probe: Probe) -> None:

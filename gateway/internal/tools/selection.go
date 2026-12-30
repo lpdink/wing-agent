@@ -1,13 +1,35 @@
 package tools
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"slices"
 	"strings"
 )
+
+type inputKey [sha256.Size]byte
+
+// Sort a copy recursively without canonicalizing numbers through float64.
+// Ambiguous objects with duplicate names retain their original member order.
+func makeInputKey(raw json.RawMessage) inputKey {
+	ordered := jsontext.Value(raw).Clone()
+	if err := ordered.Format(jsontext.ReorderRawObjects(true)); err != nil {
+		ordered, _ = json.Marshal(raw)
+	}
+	return sha256.Sum256(ordered)
+}
+
+func (d *Declaration) UnmarshalJSON(data []byte) error {
+	type wire Declaration
+	if err := json.Unmarshal(data, (*wire)(d)); err != nil {
+		return err
+	}
+	d.input = makeInputKey(d.Parameters)
+	return nil
+}
 
 // PublicDeclaration normalizes JSON escaping and whitespace exactly as the
 // provider wrapper does, preserving key order and numeric tokens.
@@ -17,8 +39,13 @@ func (b Binding) PublicDeclaration() Declaration {
 	return d
 }
 
+// Matches compares immutable catalog declarations. Builtins validate arguments
+// with the current binary. Remote inputs need a key from registration or restore.
 func (b Binding) Matches(d Declaration) bool {
-	return b.entry.LLMName == d.Name && (bytes.Equal(b.declaration.Parameters, d.Parameters) || bytes.Equal(b.PublicDeclaration().Parameters, d.Parameters))
+	if b.entry.LLMName != d.Name {
+		return false
+	}
+	return b.entry.Namespace == DefaultNamespace || d.input != (inputKey{}) && b.declaration.input == d.input
 }
 
 // Unavailable returns a normal failed tool result through the same validation,
@@ -66,13 +93,12 @@ func (s Snapshot) Names() []string {
 	return names
 }
 
-// AvailableNames projects the selected model names without retaining handlers
-// or copying the parameter schemas. Input checks belong to call admission.
+// AvailableNames projects callable names without re-encoding schemas under the registry lock.
 func (r *Registry) AvailableNames(refs []string, catalog map[string]Declaration) []string {
 	names := make([]string, 0, len(refs))
 	r.mu.Lock()
 	for _, ref := range refs {
-		if b, ok := r.resolve(ref); ok && catalog[ref].Name == b.entry.LLMName {
+		if b, ok := r.resolve(ref); ok && b.Matches(catalog[ref]) {
 			names = append(names, b.entry.LLMName)
 		}
 	}

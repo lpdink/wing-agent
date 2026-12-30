@@ -317,9 +317,7 @@ func (w toolWindow) resolve(registry *tools.Registry, name string) (tools.Snapsh
 	if !ok {
 		return tools.Unavailable(name, "Tool host is not available: "+toolNamespace(ref)), nil
 	}
-	// Builtins validate arguments with the current binary. Only a remote route
-	// can substitute a different input contract behind the selected reference.
-	if entry.Entry().LLMName != name || (entry.Entry().Namespace != tools.DefaultNamespace && !entry.Matches(w.Catalog[ref])) {
+	if !entry.Matches(w.Catalog[ref]) {
 		return tools.Unavailable(name, "Tool contract has changed: "+ref), nil
 	}
 	return tools.Bind([]tools.Binding{entry})

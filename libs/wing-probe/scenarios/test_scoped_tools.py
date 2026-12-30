@@ -22,7 +22,7 @@ pytestmark = pytest.mark.asyncio
 MODEL = "probe/remote-tools"
 NAME = "queue_item"
 DESCRIPTION = "remote tool schema"
-SCHEMA = {
+SCHEMA: dict = {
     "type": "object",
     "properties": {
         "before": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -70,7 +70,9 @@ async def _configure(
     assert (await http.reload())["ok"]
 
 
-async def _host(probe: Probe, client_id: str = "shared-host") -> ToolHost:
+async def _host(
+    probe: Probe, client_id: str = "shared-host", *, schema: dict = SCHEMA
+) -> ToolHost:
     calls: list[dict] = []
 
     async def handler(**arguments: object) -> str:
@@ -78,7 +80,7 @@ async def _host(probe: Probe, client_id: str = "shared-host") -> ToolHost:
         return f"executed:{len(calls)}"
 
     host = ToolHost(client_id, probe.env.gateway_url, started_at=probe.env.started_at)
-    host.add_tool(NAME, handler, description=DESCRIPTION, input_schema=SCHEMA)
+    host.add_tool(NAME, handler, description=DESCRIPTION, input_schema=schema)
     await host.start()
     return host
 
