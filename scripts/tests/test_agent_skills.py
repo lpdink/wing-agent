@@ -1,12 +1,14 @@
-"""`.agents/skills` 的形态门禁。
+"""`.agents/skills` 与审查标准的形态门禁。
 
-两条一致性问题：
+三条一致性问题：
 
 1. `SKILL.md` 的 frontmatter：`name` 必须等于所在目录名（目录名是发现单位，
    `name` 是展示 / 去重键——两者脱钩后同一个 skill 会在不同入口显示成两个名字），
    `description` 必须非空（它是 skill 被检索 / 选择时唯一的摘要）。
 2. 七条架构审查清单**只有一份**，住在 `wing-review`；`wing-scheduler` 派发 review
    时链接过去，不复制第二份——单一事实来源，改清单只改一处。
+3. `AGENTS.md` 与 `.github/workflows/wing-review.yml` 的评审提示词必须共享同一份
+   退役行为与产品边界判据，任一处漂移即失败。
 
 `.agents/skills` 不在时跳过；`wing-review` 缺席时清单检查跳过。
 """
@@ -25,6 +27,45 @@ SKILLS_DIR = REPO_ROOT / ".agents" / "skills"
 _CHECKLIST_FIRST = re.compile(r"^\s*1\. 分层与归属")
 _CHECKLIST_ITEM = re.compile(r"^\s*(\d+)\.\s+(.*)$")
 _CHECKLIST_LENGTH = 7
+
+_CRITERION_START = "Wing 0.x 要求自有组件同步升级。"
+_CRITERION_END = "不得仅凭理论可能性把这些机制加回实现或测试。"
+_REQUIRED_CRITERION = (
+    _CRITERION_START,
+    "新增仅为已退役行为服务的识别、别名、双形态、启动或恢复提醒、重复推送、UI 或测试契约，按 `[B]` 指出具体调用链。",
+    "审查先问，在当前配套版本、全新数据、现有外部协议和正常宿主上下线下，这段代码还有谁需要。",
+    "若唯一理由是告知用户某旧能力已消失，把说明放进一次性升级文档。",
+    "禁止把保全原文件解释为复活旧功能。",
+    "若当前运行也触发，分开审查是否需要保存状态、是否需要逐次播报、删除后是否会扩大权限或隐藏实际失败。",
+    "真实写入器存量读回、数据无损保全、故障恢复及仍在用的外部协议要分别举证。",
+    "不要因 `legacy` 等词是否出现就下结论。",
+    "MCP 默认信任和跨 Session 主动选择 ACP 宿主工具是本次明确的产品契约。",
+    "缺少 Wing 二次授权、未为 T3 建状态管理、普通恢复不做全史碰撞审计均不构成缺陷。",
+    "要求额外机制时给出正常写入器、真实数据或公开协议可达的具体例子和测量成本。",
+    _CRITERION_END,
+)
+
+
+def normalized_review_criterion(text: str) -> str:
+    """截取判据正文并去掉 Markdown 引用前缀与排版空白。"""
+    start = text.index(_CRITERION_START)
+    end = text.index(_CRITERION_END, start) + len(_CRITERION_END)
+    block = re.sub(r"(?m)^\s*>\s?", "", text[start:end])
+    return re.sub(r"\s+", "", block)
+
+
+def review_workflow_prompt() -> str:
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/wing-review.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["wing-review"]["steps"]
+    prompts = [
+        step["with"]["append_system_prompt"]
+        for step in steps
+        if isinstance(step.get("with"), dict) and "append_system_prompt" in step["with"]
+    ]
+    assert len(prompts) == 1, "wing-review 工作流应只有一个评审提示词"
+    return prompts[0]
 
 
 def skill_files() -> list[Path]:
@@ -90,6 +131,21 @@ def test_architecture_checklist_has_a_single_source() -> None:
             "wing-scheduler 复制了第二份架构清单——清单只住 wing-review，链接过去"
         )
         assert "wing-review" in text, "wing-scheduler 必须链接 wing-review 的审查契约"
+
+
+def test_review_criterion_matches_between_agents_and_workflow() -> None:
+    agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    prompt = review_workflow_prompt()
+    agents_criterion = normalized_review_criterion(agents)
+    prompt_criterion = normalized_review_criterion(prompt)
+    assert agents_criterion == prompt_criterion, (
+        "AGENTS.md 与 wing-review.yml 的退役行为/产品边界审查判据不一致："
+        "两处必须保持同一份判据"
+    )
+    for clause in _REQUIRED_CRITERION:
+        needle = re.sub(r"\s+", "", clause)
+        assert needle in agents_criterion, f"AGENTS.md 的审查判据缺少：{clause}"
+        assert needle in prompt_criterion, f"wing-review.yml 的审查判据缺少：{clause}"
 
 
 def test_metadata_round_trips_a_skill_header(tmp_path: Path) -> None:
