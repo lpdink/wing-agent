@@ -1154,6 +1154,105 @@ async fn update_sends_only_the_fields_given() {
     let _ = std::fs::remove_dir_all(&stub.home);
 }
 
+#[tokio::test]
+async fn update_sends_one_tool_delta_and_reports_the_submitted_refs() {
+    let stub = Stub::start("update-tool-deltas").await;
+    let (code, stdout, stderr) = run_wing(
+        &[
+            "update",
+            SESSION_ID,
+            "--tools-add",
+            " Read, browser.capture ",
+            "--tools-remove=Grep, Edit",
+            "--tools-add=Write",
+            "--tools-remove",
+            "old.hosted",
+            "--json",
+        ],
+        &stub.home,
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stub.requests().len(), 1, "{:?}", stub.trace());
+    assert_eq!(
+        body_of(&stub, "/api/session/update"),
+        json!({
+            "session_id": SESSION_ID,
+            "tools_add": ["Read", "browser.capture", "Write"],
+            "tools_remove": ["Grep", "Edit", "old.hosted"],
+        })
+    );
+    assert_eq!(
+        json_of(&stdout),
+        json!({
+            "ok": true, "session_id": SESSION_ID,
+            "applied": [
+                {"field": "tools_add", "value": "Read,browser.capture,Write"},
+                {"field": "tools_remove", "value": "Grep,Edit,old.hosted"},
+            ],
+        })
+    );
+
+    let (code, stdout, stderr) = run_wing(
+        &["update", SESSION_ID, "--tools-remove", " browser.capture "],
+        &stub.home,
+    )
+    .await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        body_of(&stub, "/api/session/update"),
+        json!({"session_id": SESSION_ID, "tools_remove": ["browser.capture"]})
+    );
+    assert!(stdout.contains("tools_remove: browser.capture"), "{stdout}");
+
+    let (code, stdout, stderr) =
+        run_wing(&["update", SESSION_ID, "--tools", "", "--json"], &stub.home).await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        body_of(&stub, "/api/session/update"),
+        json!({"session_id": SESSION_ID, "tools": []})
+    );
+    assert_eq!(
+        json_of(&stdout)["applied"],
+        json!([{"field": "tools", "value": ""}])
+    );
+    let _ = std::fs::remove_dir_all(&stub.home);
+}
+
+#[tokio::test]
+async fn invalid_tool_deltas_never_reach_the_gateway() {
+    let stub = Stub::start("invalid-tool-deltas").await;
+    for args in [
+        &["update", SESSION_ID, "--tools-add=Read,", "--json"][..],
+        &[
+            "update",
+            SESSION_ID,
+            "--tools-remove",
+            "Read",
+            "--tools",
+            "",
+        ],
+        &[
+            "update",
+            SESSION_ID,
+            "--agent",
+            "executor",
+            "--tools-add=Read",
+        ],
+        &["-p", "hello", "--tools-add", "Read"],
+        &["run", "-p", "hello", "--tools-remove=Read"],
+        &["-p", "hello", "update", SESSION_ID, "--tools-add=Read"],
+        &["--tools", "", "update", SESSION_ID, "--tools-remove=Read"],
+    ] {
+        let (code, stdout, stderr) = run_wing(args, &stub.home).await;
+        assert_ne!(code, 0, "{args:?}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(stderr.contains("--tools-"), "{args:?}: {stderr}");
+    }
+    assert!(stub.requests().is_empty(), "{:?}", stub.trace());
+    let _ = std::fs::remove_dir_all(&stub.home);
+}
+
 /// `compact` without an instruction sends no `instruction` key at all (the
 /// default strategy is the gateway's), with one it passes it through.
 #[tokio::test]

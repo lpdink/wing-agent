@@ -890,6 +890,10 @@ fn print_session_info(info: &SessionInfoResponse, usage: Option<&InfoUsage>) {
     if let Some(ref wd) = info.workdir {
         println!("workdir:             {wd}");
     }
+    println!(
+        "tool_refs:           {}",
+        common::single_line(&info.tool_refs.join(", "))
+    );
     println!("tools:               {}", info.tools.join(", "));
     println!();
     println!("context:");
