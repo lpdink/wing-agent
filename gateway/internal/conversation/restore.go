@@ -33,15 +33,84 @@ func (chain *Chain) TurnEnd() *TurnEnd {
 	return nil
 }
 
-// Restore builds the active-only chain after a full streaming decode.
+// Restore builds the active-only chain after a full streaming decode. The
+// reachable completion is computed before trimming summary links so callers
+// do not decode the same stream a second time.
 func (d *HistoryDecoder) Restore() (*Chain, *TurnEnd) {
-	chain := activeChainFrom(d.Chain())
-	return chain, chain.TurnEnd()
+	full := d.Chain()
+	end := full.TurnEnd()
+	return activeChainFrom(full), end
 }
 
 // RetainedTurnEnd follows summary links through every decoded node.
 func (d *HistoryDecoder) RetainedTurnEnd() *TurnEnd {
 	return d.Chain().TurnEnd()
+}
+
+// RetainedTurnEndWindow follows summary links from the installed active chain
+// through the fixed snapshot until the first reachable completion. It stops
+// as soon as that result is found and never scans past a missing parent.
+func RetainedTurnEndWindow(source WindowSource, chain *Chain) (*TurnEnd, error) {
+	if source.Size() == 0 || chain == nil || len(chain.active) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(chain.active))
+	for _, node := range chain.active {
+		if id, _, _ := node.links(); id != "" {
+			seen[id] = true
+		}
+	}
+	needed := chain.active[0].predecessor(true)
+	if needed == "" || seen[needed] {
+		return nil, nil
+	}
+	var validator recordDecoder
+	var result *TurnEnd
+	err := source.Reverse(func(line []byte, _ int64) bool {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return true
+		}
+		uuid, _, ok := fastLinks(trimmed)
+		if !ok {
+			row, err := ParseRecord(trimmed)
+			if err != nil {
+				return true
+			}
+			var text string
+			if json.Unmarshal(row["uuid"], &text) == nil {
+				uuid = []byte(text)
+			} else {
+				uuid = nil
+			}
+		}
+		if !bytes.Equal(uuid, []byte(needed)) {
+			return true
+		}
+		node, err := decodeValidatedLine(&validator, trimmed)
+		if err != nil {
+			return false
+		}
+		id, _, _ := node.links()
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+		if end := node.turnEnd(); end != nil {
+			result = end
+			return false
+		}
+		next := node.predecessor(true)
+		if next == "" || seen[next] {
+			return false
+		}
+		needed = next
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // WindowSource exposes one fixed plain-JSONL snapshot for reverse locating.
@@ -55,32 +124,68 @@ type WindowSource interface {
 // the tail, then decodes only that range in original order so tool pairing and
 // orphan filtering stay identical. A nil chain declines to the streaming path.
 func RestoreWindow(source WindowSource) (*Chain, *TurnEnd, error) {
+	return RestoreWindowLogged(source, nil)
+}
+
+// RestoreWindowLogged is RestoreWindow with a callback for records skipped by
+// the decoder, preserving the debug visibility of the old forward scan.
+func RestoreWindowLogged(source WindowSource, onSkip func(error)) (*Chain, *TurnEnd, error) {
 	if source.Size() == 0 {
 		return installActive(nil, "", nil), nil, nil
 	}
-	start, blocks, lines, found, err := locateWindowStart(source)
-	if err != nil || !found {
-		return nil, nil, err
-	}
-	var decoder HistoryDecoder
-	for i := len(lines) - 1; i >= 0; i-- {
-		ref := lines[i]
-		line := blocks[ref.block][ref.start:ref.end]
-		if err := decoder.AppendLine(json.RawMessage(line)); err != nil && !validStoredLine(line) {
-			// Storage normalizes legacy non-finite numbers; reread this range
-			// through the storage view only when raw bytes are not JSON.
-			var fallback HistoryDecoder
-			if err := source.ScanFrom(start, func(line json.RawMessage) bool {
-				_ = fallback.AppendLine(line)
-				return true
-			}); err != nil {
-				return nil, nil, err
+	var ignored map[int64]bool
+	for {
+		located, err := locateWindowStart(source, ignored, onSkip)
+		if err != nil || !located.found {
+			return nil, nil, err
+		}
+		chain, end, err := decodeWindowRange(source, located, onSkip)
+		if err != nil {
+			return nil, nil, err
+		}
+		// A rejected matched parent can disconnect an otherwise valid suffix.
+		// If forward decoding drops the suffix too, retry past that boundary.
+		if located.rejected && len(chain.Active()) == 0 {
+			if ignored == nil {
+				ignored = make(map[int64]bool)
 			}
-			chain, end := fallback.Restore()
-			return chain, end, nil
+			ignored[located.rejectedAt] = true
+			continue
+		}
+		return chain, end, nil
+	}
+}
+
+func decodeWindowRange(source WindowSource, located locateResult, onSkip func(error)) (*Chain, *TurnEnd, error) {
+	var decoder HistoryDecoder
+	for i := len(located.lines) - 1; i >= 0; i-- {
+		ref := located.lines[i]
+		line := located.blocks[ref.block][ref.start:ref.end]
+		if ref.validated {
+			decoder.appendValidated(ref.node)
+			continue
+		}
+		if err := decoder.AppendLine(json.RawMessage(line)); err != nil {
+			if onSkip != nil {
+				onSkip(err)
+			}
+			if !validStoredLine(line) {
+				// Storage normalizes legacy non-finite numbers; reread this range
+				// through the storage view only when raw bytes are not JSON.
+				var fallback HistoryDecoder
+				if err := source.ScanFrom(located.start, func(line json.RawMessage) bool {
+					if err := fallback.AppendLine(line); err != nil && onSkip != nil {
+						onSkip(err)
+					}
+					return true
+				}); err != nil {
+					return nil, nil, err
+				}
+				chain, end := fallback.Restore()
+				return chain, end, nil
+			}
 		}
 	}
-	blocks, lines = nil, nil
 	chain, end := decoder.Restore()
 	return chain, end, nil
 }
@@ -91,35 +196,46 @@ func validStoredLine(line []byte) bool {
 
 type cachedLine struct {
 	block, start, end int
+	node              Node
+	validated         bool
+}
+
+type locateResult struct {
+	start      int64
+	blocks     [][]byte
+	lines      []cachedLine
+	found      bool
+	rejected   bool
+	rejectedAt int64
 }
 
 // locateWindowStart walks physical lines backwards, taking the nearest valid
 // node and then the parent links to the active chain root. Other branches are
-// passed over; unzip links never extend the model window. Lines from the root
-// to the confirmed end are retained in fixed blocks for one-pass decoding.
-func locateWindowStart(source WindowSource) (int64, [][]byte, []cachedLine, bool, error) {
+// passed over; unzip links never extend the model window. Matched candidates
+// are validated while cached so a decoder-rejected row becomes a boundary
+// rather than forcing the whole old prefix into the range.
+func locateWindowStart(source WindowSource, ignored map[int64]bool, onSkip func(error)) (locateResult, error) {
 	var (
-		started  bool
-		start    int64
-		blocks   [][]byte
-		lines    []cachedLine
-		needed   []byte
-		neededAt []byte
+		located   locateResult
+		started   bool
+		needed    []byte
+		neededAt  []byte
+		validator recordDecoder
 	)
 	appendLine := func(data []byte) {
 		const blockSize = 64 << 10
-		last := len(blocks) - 1
-		if last < 0 || cap(blocks[last])-len(blocks[last]) < len(data) {
+		last := len(located.blocks) - 1
+		if last < 0 || cap(located.blocks[last])-len(located.blocks[last]) < len(data) {
 			size := blockSize
 			if len(data) > size {
 				size = len(data)
 			}
-			blocks = append(blocks, make([]byte, 0, size))
-			last = len(blocks) - 1
+			located.blocks = append(located.blocks, make([]byte, 0, size))
+			last = len(located.blocks) - 1
 		}
-		begin := len(blocks[last])
-		blocks[last] = append(blocks[last], data...)
-		lines = append(lines, cachedLine{block: last, start: begin, end: len(blocks[last])})
+		begin := len(located.blocks[last])
+		located.blocks[last] = append(located.blocks[last], data...)
+		located.lines = append(located.lines, cachedLine{block: last, start: begin, end: len(located.blocks[last])})
 	}
 	err := source.Reverse(func(line []byte, lineStart int64) bool {
 		trimmed := bytes.TrimSpace(line)
@@ -127,16 +243,23 @@ func locateWindowStart(source WindowSource) (int64, [][]byte, []cachedLine, bool
 			return true
 		}
 		appendLine(trimmed)
+		index := len(located.lines) - 1
+		ref := located.lines[index]
+		line = located.blocks[ref.block][ref.start:ref.end]
 		if !started {
-			node, ok := DecodeHistoryLine(trimmed)
-			if !ok {
+			node, err := decodeValidatedLine(&validator, line)
+			if err != nil {
+				if onSkip != nil {
+					onSkip(err)
+				}
 				return true
 			}
 			id, parent, _ := node.links()
 			if id == "" {
 				return true
 			}
-			started, start = true, lineStart
+			located.lines[index].node, located.lines[index].validated = node, true
+			started, located.start, located.found = true, lineStart, true
 			neededAt = append(neededAt[:0], parent...)
 			needed = neededAt
 			return len(needed) != 0
@@ -163,27 +286,102 @@ func locateWindowStart(source WindowSource) (int64, [][]byte, []cachedLine, bool
 		if !bytes.Equal(uuid, needed) {
 			return true
 		}
-		start = lineStart
-		neededAt = append(neededAt[:0], parent...)
+		node, err := decodeValidatedLine(&validator, line)
+		if err != nil {
+			if onSkip != nil {
+				onSkip(err)
+			}
+			// Non-canonical rows belong to storage normalization; keep the raw
+			// parent so the fallback forward scan can decide their readability.
+			if !validStoredLine(trimmed) || ignored[lineStart] {
+				located.start = lineStart
+				neededAt = append(neededAt[:0], parent...)
+				needed = neededAt
+				return len(needed) != 0
+			}
+			// A later readable occurrence with the same UUID wins in the
+			// forward chain. Skip this rejected duplicate and follow the
+			// winning node's parent instead of treating the rejection as a
+			// boundary.
+			if found, dupNode, ok := findLaterValidDuplicate(located.lines[:index], located.blocks, string(needed), &validator); ok {
+				located.lines[found].node, located.lines[found].validated = dupNode, true
+				_, dupParent, _ := dupNode.links()
+				located.start = lineStart
+				neededAt = append(neededAt[:0], dupParent...)
+				needed = neededAt
+				return len(needed) != 0
+			}
+			located.start, located.rejected, located.rejectedAt = lineStart, true, lineStart
+			return false
+		}
+		id, actualParent, _ := node.links()
+		if id == "" || !bytes.Equal([]byte(id), needed) {
+			located.start = lineStart
+			neededAt = append(neededAt[:0], parent...)
+			needed = neededAt
+			return len(needed) != 0
+		}
+		located.lines[index].node, located.lines[index].validated = node, true
+		located.start = lineStart
+		neededAt = append(neededAt[:0], actualParent...)
 		needed = neededAt
 		return len(needed) != 0
 	})
 	if err != nil {
-		return 0, nil, nil, false, err
+		return locateResult{}, err
 	}
 	// A chain whose root parent is absent in the file still starts at its
 	// earliest matched ancestor; only absence of any valid node declines.
-	return start, blocks, lines, started, nil
+	return located, nil
+}
+
+func findLaterValidDuplicate(lines []cachedLine, blocks [][]byte, uuid string, validator *recordDecoder) (int, Node, bool) {
+	for i, ref := range lines {
+		line := blocks[ref.block][ref.start:ref.end]
+		rawUUID, _, ok := fastLinks(line)
+		if !ok {
+			row, err := ParseRecord(line)
+			if err != nil {
+				continue
+			}
+			var text string
+			if json.Unmarshal(row["uuid"], &text) != nil {
+				continue
+			}
+			rawUUID = []byte(text)
+		}
+		if string(rawUUID) != uuid {
+			continue
+		}
+		if ref.validated {
+			if id, _, _ := ref.node.links(); id == uuid {
+				return i, ref.node, true
+			}
+			continue
+		}
+		node, err := decodeValidatedLine(validator, line)
+		if err != nil {
+			continue
+		}
+		if id, _, _ := node.links(); id == uuid {
+			return i, node, true
+		}
+	}
+	return 0, Node{}, false
+}
+
+func decodeValidatedLine(decoder *recordDecoder, line []byte) (Node, error) {
+	row, err := decoder.borrow(line)
+	if err != nil {
+		return Node{}, err
+	}
+	return DecodeNode(row)
 }
 
 // DecodeHistoryLine reads one scan record for tail, target and pending checks.
 func DecodeHistoryLine(line json.RawMessage) (Node, bool) {
 	var decoder recordDecoder
-	row, err := decoder.borrow(line)
-	if err != nil {
-		return Node{}, false
-	}
-	node, err := DecodeNode(row)
+	node, err := decodeValidatedLine(&decoder, line)
 	return node, err == nil
 }
 
@@ -301,16 +499,20 @@ func skipJSONValue(line []byte, i int) (int, bool) {
 	}
 	switch line[i] {
 	case '"':
-		for j := i + 1; j < len(line); j++ {
-			switch line[j] {
-			case '\\':
-				j++
-				if j >= len(line) {
-					return 0, false
-				}
-			case '"':
-				return j + 1, true
+		for j := i + 1; j < len(line); {
+			offset := bytes.IndexByte(line[j:], '"')
+			if offset < 0 {
+				return 0, false
 			}
+			quote := j + offset
+			slashes := 0
+			for k := quote - 1; k > i && line[k] == '\\'; k-- {
+				slashes++
+			}
+			if slashes%2 == 0 {
+				return quote + 1, true
+			}
+			j = quote + 1
 		}
 		return 0, false
 	case '{', '[':

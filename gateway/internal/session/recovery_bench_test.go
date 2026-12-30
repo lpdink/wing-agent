@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lpdink/wing-agent/gateway/internal/conversation"
 	"github.com/lpdink/wing-agent/gateway/internal/settings"
 	"github.com/lpdink/wing-agent/gateway/internal/storage"
 )
@@ -161,16 +162,41 @@ func BenchmarkColdResumeAndSyncSession(b *testing.B) {
 		oldRows    int
 		oldTarget  int64
 		tailTarget int64
+		pending    bool
 	}{
-		{"manager/tail0.1MiB", 30000, 52 << 20, 100 << 10},
-		{"manager/tail1.36MiB", 30000, 52 << 20, 1360 << 10},
-		{"manager/tail3MiB", 30000, 52 << 20, 3 << 20},
+		{"manager/tail0.1MiB", 30000, 52 << 20, 100 << 10, false},
+		{"manager/tail1.36MiB", 30000, 52 << 20, 1360 << 10, false},
+		{"manager/tail3MiB", 30000, 52 << 20, 3 << 20, false},
+		{"manager/tail1.36MiB/pending-waiting", 30000, 52 << 20, 1360 << 10, true},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			root := b.TempDir()
 			const id = "recovery-bench"
 			info := writeSessionRecoveryFixture(b, root, id, tc.oldRows, tc.oldTarget, tc.tailTarget)
+			if tc.pending {
+				pending := conversation.PendingCompact{
+					StartUUID: "summary", EndUUID: "tail-000000",
+					CompactContent: "[Compact] waiting", Timestamp: "2026-06-01T12:00:00",
+				}
+				raw, err := conversation.EncodePendingCompact(pending)
+				if err != nil {
+					b.Fatal(err)
+				}
+				store, err := storage.NewFile(root)
+				if err != nil {
+					b.Fatal(err)
+				}
+				log, err := store.OpenLog(id)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := log.WriteAux(conversation.PendingCompactKey, raw); err != nil {
+					log.Seal()
+					b.Fatal(err)
+				}
+				log.Seal()
+			}
 			b.Run("resume", func(b *testing.B) {
 				store, err := storage.NewFile(root)
 				if err != nil {
@@ -243,6 +269,42 @@ func BenchmarkColdResumeAndSyncSession(b *testing.B) {
 					}
 					b.StopTimer()
 					service.Unsubscribe(ctx, id, "bench")
+					b.StartTimer()
+				}
+			})
+			b.Run("resume_sync_session", func(b *testing.B) {
+				store, err := storage.NewFile(root)
+				if err != nil {
+					b.Fatal(err)
+				}
+				config := serviceConfig(b)
+				ctx := b.Context()
+				service := NewService(ctx, Options{File: store, Config: func() *settings.Config { return config }})
+				b.Cleanup(func() { _ = service.Close(context.Background()) })
+				b.ReportAllocs()
+				b.ResetTimer()
+				for b.Loop() {
+					snap, err := service.Resume(ctx, id, Override{})
+					if err != nil || len(snap.Messages) != info.activeMessages {
+						b.Fatalf("cold resume: %d messages, %v; want %d", len(snap.Messages), err, info.activeMessages)
+					}
+					syncs := 0
+					err = service.Subscribe(ctx, ctx, id, "bench", true, nil, func(events ...Event) bool {
+						for _, event := range events {
+							if event.Type == "sync_session" {
+								syncs++
+							}
+						}
+						return true
+					})
+					if err != nil || syncs != 1 {
+						b.Fatalf("cold subscribe replay: syncs=%d err=%v", syncs, err)
+					}
+					b.StopTimer()
+					service.Unsubscribe(ctx, id, "bench")
+					if _, err := service.Release(ctx, id); err != nil {
+						b.Fatal(err)
+					}
 					b.StartTimer()
 				}
 			})

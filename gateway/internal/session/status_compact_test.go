@@ -49,7 +49,7 @@ func TestDiscardedCompactionCannotReturnAfterReload(t *testing.T) {
 	if err := json.Unmarshal(log.raw, &saved); err != nil || saved["discarded"] != pending.NodeID() {
 		t.Fatalf("discard marker %s: %v", log.raw, err)
 	}
-	st.loadPending()
+	_ = st.loadPending()
 	if st.pendingCompact != nil {
 		t.Fatalf("recovered a discarded candidate: %+v", st.pendingCompact)
 	}

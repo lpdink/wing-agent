@@ -191,7 +191,7 @@ func TestColdPendingAppliedOutsideWindowIsDiscarded(t *testing.T) {
 	ctx := testContext(t)
 	service, store, root := fileService(t, ctx, Options{})
 	const id = "pending-outside-window"
-	pending := conversation.PendingCompact{StartUUID: "summary", EndUUID: "question", CompactContent: "[Compact] already", Timestamp: "old"}
+	pending := conversation.PendingCompact{StartUUID: "old", EndUUID: "old", CompactContent: "[Compact] already", Timestamp: "old"}
 	seedHistory(t, root, id, `{}`,
 		`{"role":"user","uuid":"old","content":"old"}`,
 		`{"role":"event","uuid":"result","parent_uuid":"old","type":"turn_result","subtype":"interrupted","ts":"2026-01-01T12:00:00"}`,

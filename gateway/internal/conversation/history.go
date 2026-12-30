@@ -1,10 +1,12 @@
 package conversation
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -83,6 +85,9 @@ type BranchTargetNotFoundError struct {
 func NewBranchTargetNotFound(uuid string, event bool) *BranchTargetNotFoundError {
 	return &BranchTargetNotFoundError{uuid: uuid, event: event}
 }
+
+// IsEvent reports a target that resolved to a non-message node.
+func (e *BranchTargetNotFoundError) IsEvent() bool { return e != nil && e.event }
 
 func (e *BranchTargetNotFoundError) Error() string {
 	if e.event {
@@ -445,6 +450,73 @@ func (d *HistoryDecoder) Append(row RawRecord) error {
 	return nil
 }
 
+// appendValidated appends a node decoded while locating the window, avoiding
+// a second DecodeNode pass. It mirrors Append's tool rejection observation.
+func (d *HistoryDecoder) appendValidated(node Node) {
+	if node.Event != nil {
+		event := *node.Event
+		payload := make(RawRecord, len(event.Payload))
+		for key, raw := range event.Payload {
+			payload[key] = bytes.Clone(raw)
+		}
+		event.Payload = payload
+		group := d.byParent[event.ParentUUID]
+		if !node.hasParentField() {
+			group = d.unlinked
+		}
+		if group != nil && len(group.ids) > 0 {
+			if event.UUID != "" {
+				d.byParent[event.UUID] = group
+			}
+		}
+		node.Event = &event
+		d.nodes = append(d.nodes, node)
+		return
+	}
+	message := node.Message
+	if message.Role != RoleTool {
+		d.unlinked = nil
+		if message.Role == RoleAssistant {
+			if d.readable == nil {
+				d.readable = make(map[string]bool)
+			}
+			if message.UUID != "" {
+				d.readable[message.UUID] = true
+			}
+		}
+		d.nodes = append(d.nodes, node)
+		return
+	}
+	group := d.byParent[message.ParentUUID]
+	if !node.hasParentField() {
+		group = d.unlinked
+	}
+	if group != nil && len(group.ids) > 0 {
+		if message.UUID != "" {
+			d.byParent[message.UUID] = group
+		}
+		if group.ids[message.ToolCallID] {
+			if d.candidates == nil {
+				d.candidates = make(map[*Message]*rejectedCalls)
+			}
+			d.candidates[message] = group
+		}
+	}
+	d.nodes = append(d.nodes, node)
+}
+
+func sameNodeIdentity(a, b Node) bool {
+	left, err := EncodeNode(a, "")
+	if err != nil {
+		return false
+	}
+	right, err := EncodeNode(b, "")
+	if err != nil {
+		return false
+	}
+	return reflect.DeepEqual(canonicalRecord(left), canonicalRecord(right))
+}
+
 func (d *HistoryDecoder) Chain() *Chain {
 	if len(d.candidates) == 0 {
 		return NewChain(d.nodes)
@@ -483,21 +555,34 @@ type forkRecord struct {
 func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
 	var plan ForkPlan
 	var cut *Message
+	var cutNode Node
 	window := chain.active
 	if target != "current" {
 		node, err := chain.branchMessage(target)
 		if err != nil {
 			return ForkPlan{}, err
 		}
+		cutNode = node
 		cut = node.Message
 		window = window[:slices.Index(window, node)]
 		plan.Draft = cut.Text()
+	}
+	expected := make(map[string]Node, len(window)+1)
+	for _, node := range window {
+		if id, _, _ := node.links(); id != "" {
+			expected[id] = node
+		}
+	}
+	if cut != nil {
+		expected[target] = cutNode
 	}
 	found := cut == nil
 	root := cut != nil && len(window) == 0
 	skip := maps.Clone(chain.shadowed)
 	decoder := HistoryDecoder{fork: true}
 	var pending []forkRecord
+	matched := make(map[string]bool, len(expected))
+	seenID := make(map[string]bool, len(expected))
 	parse := ParseRecord
 	if root {
 		parse = decoder.lines.borrow
@@ -517,14 +602,28 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 		shadowed := skip[id] > 0
 		if shadowed {
 			skip[id]--
+		}
+		if want, ok := expected[id]; ok {
+			seenID[id] = true
+			if err != nil || !sameNodeIdentity(node, want) {
+				shadowed = true
+			} else if !shadowed {
+				matched[id] = true
+			}
+		}
+		if shadowed {
+			// The winning occurrence is still ahead; earlier copies are not
+			// the active node or cut.
 		} else if cut != nil && id == target {
+			parentReady := true
+			if _, ok := expected[cut.ParentUUID]; ok && cut.ParentUUID != "" {
+				parentReady = matched[cut.ParentUUID] || !seenID[cut.ParentUUID]
+			}
 			m := node.Message
-			if m != nil && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft {
+			if m != nil && parentReady && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft {
 				found = true
 				return false
 			}
-			// An earlier discarded copy with the same UUID is not the active
-			// cut. Skip it instead of stopping the scan.
 			if m != nil && m.Role != RoleTool {
 				decoder.unlinked = nil
 			}
@@ -588,7 +687,7 @@ func (d *HistoryDecoder) forkPrefix(records []forkRecord, window []Node, current
 		positions[i] = -1
 	}
 	for i, row := range records {
-		if at, ok := wanted[row.id]; ok && !row.shadowed && positions[at] < 0 {
+		if at, ok := wanted[row.id]; ok && !row.shadowed {
 			positions[at] = i
 		}
 	}
@@ -613,8 +712,12 @@ func (d *HistoryDecoder) forkPrefix(records []forkRecord, window []Node, current
 		}
 		// An ancestor can occur physically after the desired tip. A detached
 		// child referencing that tip would prevent it from being a leaf.
-		if at, ok := wanted[row.id]; ok && at < len(positions) && positions[at] == i {
-			positions[at] = len(kept)
+		if at, ok := wanted[row.id]; ok && at < len(positions) {
+			if positions[at] == i {
+				positions[at] = len(kept)
+			} else if !current {
+				continue
+			}
 		} else if !current && (i > last || row.parent == tip) {
 			continue
 		}

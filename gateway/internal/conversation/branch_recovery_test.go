@@ -75,6 +75,8 @@ func TestPendingCompactRetryAfterTailIDCollision(t *testing.T) {
 	}
 	if _, err := chain.PlanRewind("follow", "rewind", fixtureTimestamp); err == nil {
 		t.Fatal("old tail target accepted")
+	} else if _, missing := errors.AsType[*BranchTargetNotFoundError](err); !missing {
+		t.Fatalf("old tail target classification = %v", err)
 	}
 	if targets := chain.BranchTargets(); len(targets) != 3 || targets[1].UUID != after[2].UUID || targets[1].Content != "retained" {
 		t.Fatalf("relinked tail: %+v", targets)

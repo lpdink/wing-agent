@@ -62,15 +62,10 @@ func BenchmarkManagedSnapshot(b *testing.B) {
 				b.Fatalf("active window has %d messages, stats=%+v, err=%v", len(snapshot.Messages), snapshot.Stats, err)
 			}
 			history, err := invoke(ctx, service.owner(id), func(st *state) ([]conversation.Node, error) {
-				return st.chain.RetainedHistory(), nil
+				return st.chain.Active(), nil
 			})
-			if err != nil || len(history) != ancestors+active {
-				b.Fatalf("retained history has %d nodes, want %d, err=%v", len(history), ancestors+active, err)
-			}
-			for i, node := range history[:ancestors] {
-				if node.Message == nil || node.Message.UUID != "older-"+strconv.Itoa(i) {
-					b.Fatalf("missing or misplaced ancestor older-%d", i)
-				}
+			if err != nil || len(history) != active {
+				b.Fatalf("active window has %d nodes, want %d, err=%v", len(history), active, err)
 			}
 			var want []conversation.BranchTarget
 			for i, message := range snapshot.Messages {
@@ -78,8 +73,8 @@ func BenchmarkManagedSnapshot(b *testing.B) {
 				if i > 0 {
 					uuid = "active-" + strconv.Itoa(i-1)
 				}
-				retained := history[ancestors+i].Message
-				if message.UUID != uuid || retained == nil || retained.UUID != uuid {
+				installed := history[i].Message
+				if message.UUID != uuid || installed == nil || installed.UUID != uuid {
 					b.Fatalf("expected %q at active position %d in snapshot and history", uuid, i)
 				}
 				if i%2 == 0 {

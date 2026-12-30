@@ -127,7 +127,7 @@ func writeRecoveryFixture(w io.Writer, oldRows int, oldTarget, tailTarget int64)
 		tailRows = 6
 	}
 	tailRows = ((tailRows + 5) / 6) * 6
-	old, oldContents, oldSize := buildFixtureSegment("old", oldRows, oldTarget, "", true)
+	old, oldContents, _ := buildFixtureSegment("old", oldRows, oldTarget, "", true)
 	oldLastMessage := ""
 	for _, row := range old {
 		if row.kind != rowEventDone && row.kind != rowEventResult {
@@ -167,6 +167,5 @@ func writeRecoveryFixture(w io.Writer, oldRows int, oldTarget, tailTarget int64)
 			return info, err
 		}
 	}
-	_ = oldSize
 	return info, nil
 }

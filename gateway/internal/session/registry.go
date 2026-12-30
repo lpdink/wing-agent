@@ -177,7 +177,10 @@ func (r *sessionReservation) publish(id string, store Backend, log storage.Messa
 		return nil, busyf("session %q already has an owner", id)
 	}
 	entry := &managedSession{s, store, log, id, meta, cfg}
-	owner := startOwner(s.root, id, nil, chain, s.options.Run, entry)
+	owner, err := startOwner(s.root, id, nil, chain, s.options.Run, entry)
+	if err != nil {
+		return nil, err
+	}
 	s.loaded[id] = owner
 	return owner, nil
 }

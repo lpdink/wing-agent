@@ -12,8 +12,16 @@ import (
 
 type observedWindow struct {
 	*storage.HistorySnapshot
+	file         *os.File
 	forwardRows  int
 	reverseLines int
+}
+
+func (w *observedWindow) Close() {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
 }
 
 func (w *observedWindow) Reverse(yield func(line []byte, start int64) bool) error {
@@ -81,15 +89,13 @@ func writeFixtureFile(tb testing.TB, name string, oldRows int, oldTarget, tailTa
 	return path, info, stat.Size()
 }
 
-func openObserved(tb testing.TB, path string, size int64) (*os.File, *observedWindow) {
+func openObserved(tb testing.TB, path string, size int64) *observedWindow {
 	tb.Helper()
 	file, err := os.Open(path)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tb.Cleanup(func() { _ = file.Close() })
-	snapshot := storage.NewHistorySnapshot(file, size)
-	return file, &observedWindow{HistorySnapshot: snapshot}
+	return &observedWindow{HistorySnapshot: storage.NewHistorySnapshot(file, size), file: file}
 }
 
 func TestRestoreWindowManagerReadsOnlyActiveTail(t *testing.T) {
@@ -97,7 +103,8 @@ func TestRestoreWindowManagerReadsOnlyActiveTail(t *testing.T) {
 	if info.oldRows != 30000 || info.tailRows < 800 || info.totalBytes < 50<<20 {
 		t.Fatalf("manager fixture rows=%d tail=%d bytes=%d", info.oldRows, info.tailRows, info.totalBytes)
 	}
-	_, source := openObserved(t, path, info.totalBytes)
+	source := openObserved(t, path, info.totalBytes)
+	defer source.Close()
 	chain, end, err := RestoreWindow(source)
 	if err != nil || chain == nil {
 		t.Fatalf("restore: %v, %v", chain, err)
@@ -136,7 +143,8 @@ func TestRestoreWindowTailSizes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, info, _ := writeFixtureFile(t, tc.name+".jsonl", 1200, 4<<20, tc.tailTarget, false)
-			_, source := openObserved(t, path, info.totalBytes)
+			source := openObserved(t, path, info.totalBytes)
+			defer source.Close()
 			chain, _, err := RestoreWindow(source)
 			if err != nil || chain == nil {
 				t.Fatalf("restore: %v, %v", chain, err)
@@ -155,12 +163,14 @@ func TestRestoreWindowTailSizes(t *testing.T) {
 func TestRestoreWindowReadCostIndependentOfOldPrefix(t *testing.T) {
 	smallPath, smallInfo, _ := writeFixtureFile(t, "small-old.jsonl", 1200, 2<<20, 1360<<10, false)
 	largePath, largeInfo, _ := writeFixtureFile(t, "large-old.jsonl", 1200*8, 16<<20, 1360<<10, false)
-	_, smallSource := openObserved(t, smallPath, smallInfo.totalBytes)
+	smallSource := openObserved(t, smallPath, smallInfo.totalBytes)
+	defer smallSource.Close()
 	smallChain, _, err := RestoreWindow(smallSource)
 	if err != nil || smallChain == nil {
 		t.Fatalf("small restore: %v", err)
 	}
-	_, largeSource := openObserved(t, largePath, largeInfo.totalBytes)
+	largeSource := openObserved(t, largePath, largeInfo.totalBytes)
+	defer largeSource.Close()
 	largeChain, _, err := RestoreWindow(largeSource)
 	if err != nil || largeChain == nil {
 		t.Fatalf("large restore: %v", err)
@@ -180,9 +190,10 @@ func TestRestoreWindowCompleteWindowReadProportional(t *testing.T) {
 	var reads []int64
 	for _, size := range []int64{100 << 10, 1 << 20} {
 		path, info, fileSize := writeFixtureFile(t, "complete.jsonl", 0, 0, size, true)
-		_, source := openObserved(t, path, info.totalBytes)
+		source := openObserved(t, path, info.totalBytes)
 		chain, _, err := RestoreWindow(source)
 		if err != nil || chain == nil {
+			source.Close()
 			t.Fatalf("complete restore %d: %v", size, err)
 		}
 		if source.reverseLines != info.tailRows || len(chain.Window()) != info.activeMessages {
@@ -192,6 +203,7 @@ func TestRestoreWindowCompleteWindowReadProportional(t *testing.T) {
 			t.Fatalf("complete window read %d bytes for %d file", source.ReadBytes(), fileSize)
 		}
 		reads = append(reads, source.ReadBytes())
+		source.Close()
 	}
 	if reads[1] <= reads[0]*5 {
 		t.Fatalf("complete-window reads are not proportional: %v", reads)
@@ -219,9 +231,10 @@ func BenchmarkRestoreWindow(b *testing.B) {
 			var lastRead int64
 			var lastRows, lastReverse int
 			for b.Loop() {
-				_, source := openObserved(b, path, info.totalBytes)
+				source := openObserved(b, path, info.totalBytes)
 				chain, _, err := RestoreWindow(source)
 				if err != nil || chain == nil {
+					source.Close()
 					b.Fatal(err)
 				}
 				lastRead, lastReverse = source.ReadBytes(), source.reverseLines
@@ -229,7 +242,9 @@ func BenchmarkRestoreWindow(b *testing.B) {
 				if lastRows == 0 {
 					lastRows = lastReverse
 				}
+				source.Close()
 			}
+			b.ReportAllocs()
 			b.ReportMetric(float64(lastRead), "read-bytes/op")
 			b.ReportMetric(float64(lastRows), "decoded-rows/op")
 			b.ReportMetric(float64(lastReverse), "reverse-lines/op")
@@ -256,22 +271,48 @@ func BenchmarkRestoreFullDecode(b *testing.B) {
 			var lastRead int64
 			var lastRows int
 			for b.Loop() {
-				_, source := openObserved(b, path, info.totalBytes)
+				source := openObserved(b, path, info.totalBytes)
 				var decoder HistoryDecoder
 				if err := source.ScanFrom(0, func(line json.RawMessage) bool {
 					_ = decoder.AppendLine(line)
 					return true
 				}); err != nil {
+					source.Close()
 					b.Fatal(err)
 				}
 				chain, _ := decoder.Restore()
 				if chain == nil || len(chain.Window()) == 0 && info.activeMessages != 0 {
+					source.Close()
 					b.Fatal("full decode returned no window")
 				}
 				lastRead, lastRows = source.ReadBytes(), source.forwardRows
+				source.Close()
 			}
+			b.ReportAllocs()
 			b.ReportMetric(float64(lastRead), "read-bytes/op")
 			b.ReportMetric(float64(lastRows), "decoded-rows/op")
 		})
+	}
+}
+
+func TestRetainedTurnEndWindowReadsOnlyTailOfSummaryLink(t *testing.T) {
+	path, info, _ := writeFixtureFile(t, "retained.jsonl", 1200*8, 16<<20, 100<<10, false)
+	source := openObserved(t, path, info.totalBytes)
+	defer source.Close()
+	chain, _, err := RestoreWindow(source)
+	if err != nil || chain == nil {
+		t.Fatalf("restore: %v, %v", chain, err)
+	}
+	before := source.ReadBytes()
+	end, err := RetainedTurnEndWindow(source, chain)
+	if err != nil || end == nil || end.Subtype != "success" {
+		t.Fatalf("retained turn end = %+v, %v", end, err)
+	}
+	added := source.ReadBytes() - before
+	if limit := info.tailBytes + info.summaryBytes + 3*64<<10; added > limit {
+		t.Fatalf("retained lookup read %d bytes, limit %d (tail %d, old %d)", added, limit, info.tailBytes, info.oldRows)
+	}
+	if added >= info.totalBytes/10 {
+		t.Fatalf("retained lookup read %d of %d bytes", added, info.totalBytes)
 	}
 }

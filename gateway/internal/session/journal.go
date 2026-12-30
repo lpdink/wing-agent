@@ -13,29 +13,54 @@ import (
 )
 
 func loadChain(log storage.MessageLog, logger *slog.Logger, id string) (*conversation.Chain, *conversation.TurnEnd, error) {
+	chain, result, _, err := loadChainRecovered(log, logger, id, nil)
+	return chain, result, err
+}
+
+// loadChainRecovered restores the active window and, when metadata needs
+// reconciliation, follows summary links from the same fixed snapshot instead
+// of rescanning or re-decompressing the whole log.
+func loadChainRecovered(log storage.MessageLog, logger *slog.Logger, id string, meta *storage.Metadata) (*conversation.Chain, *conversation.TurnEnd, bool, error) {
 	var decoder conversation.HistoryDecoder
 	var chain *conversation.Chain
 	var result *conversation.TurnEnd
+	var retainedChecked bool
+	skip := func(err error) {
+		if logger != nil {
+			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
+		}
+	}
 	err := storage.ScanWithProjection(log, func(snapshot *storage.HistorySnapshot) (bool, error) {
 		var err error
-		chain, result, err = conversation.RestoreWindow(snapshot)
+		chain, result, err = conversation.RestoreWindowLogged(snapshot, skip)
 		if err != nil {
 			return false, err
 		}
-		return chain != nil, nil
+		if chain == nil {
+			return false, nil
+		}
+		if result == nil && meta != nil && needsTurnResult(meta) {
+			result, err = conversation.RetainedTurnEndWindow(snapshot, chain)
+			if err != nil {
+				return false, err
+			}
+			retainedChecked = true
+		}
+		return true, nil
 	}, func(line json.RawMessage) bool {
 		if err := decoder.AppendLine(line); err != nil {
-			logger.Debug("Skipping unreadable session history record", "session_id", id, "error", err)
+			skip(err)
 		}
 		return true
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if chain == nil {
 		chain, result = decoder.Restore()
+		retainedChecked = true
 	}
-	return chain, result, nil
+	return chain, result, retainedChecked, nil
 }
 
 func appendPlan(log storage.MessageLog, plan conversation.HistoryPlan) error {
@@ -205,7 +230,8 @@ func scanBranchTarget(log storage.MessageLog, uuid string) (branchTargetKind, er
 // resolveAbsentBranchTarget only reads further when the active window did not
 // contain the target. A real read failure stays explicit.
 func (st *state) resolveAbsentBranchTarget(target string, err error) (error, error) {
-	if _, missing := errors.AsType[*conversation.BranchTargetNotFoundError](err); !missing {
+	missing, ok := errors.AsType[*conversation.BranchTargetNotFoundError](err)
+	if !ok || missing.IsEvent() {
 		return err, nil
 	}
 	if st.managed == nil || st.managed.log == nil {

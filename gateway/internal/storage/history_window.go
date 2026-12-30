@@ -28,7 +28,11 @@ func NewHistorySnapshot(file io.ReaderAt, size int64) *HistorySnapshot {
 func (s *HistorySnapshot) Size() int64      { return s.size }
 func (s *HistorySnapshot) ReadBytes() int64 { return s.readBytes }
 
-func (s *HistorySnapshot) Read(p []byte) (int, error) { return s.head.Read(p) }
+func (s *HistorySnapshot) Read(p []byte) (int, error) {
+	n, err := s.head.Read(p)
+	s.readBytes += int64(n)
+	return n, err
+}
 
 func (s *HistorySnapshot) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
@@ -69,9 +73,6 @@ func (s *HistorySnapshot) ScanFrom(start int64, yield func(json.RawMessage) bool
 	return scanHistory(reader, length, yield)
 }
 
-// Reverse yields complete physical lines from the end of the confirmed prefix.
-// The line slice is only valid during the callback. A chunk is pure I/O: lines
-// may span any number of chunks.
 type countingReader struct {
 	reader io.Reader
 	count  *int64
@@ -83,6 +84,9 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Reverse yields complete physical lines from the end of the confirmed prefix.
+// The line slice is only valid during the callback. A chunk is pure I/O: lines
+// may span any number of chunks.
 func (s *HistorySnapshot) Reverse(yield func(line []byte, start int64) bool) error {
 	const chunkSize = 64 << 10
 	chunk := make([]byte, chunkSize)

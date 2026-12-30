@@ -435,12 +435,12 @@ func (s *Service) readSession(id string, store Backend) (storage.MessageLog, sto
 	if err != nil {
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	chain, lastResult, err := loadChain(log, s.options.Logger, id)
+	chain, lastResult, retainedChecked, err := loadChainRecovered(log, s.options.Logger, id, meta)
 	if err != nil {
 		log.Seal()
 		return nil, storage.Metadata{}, binding{}, nil, err
 	}
-	if lastResult == nil && needsTurnResult(meta) {
+	if lastResult == nil && !retainedChecked && needsTurnResult(meta) {
 		var decoder conversation.HistoryDecoder
 		if err := log.Scan(func(line json.RawMessage) bool {
 			if err := decoder.AppendLine(line); err != nil {

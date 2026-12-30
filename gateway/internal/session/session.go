@@ -145,14 +145,25 @@ func New(ctx context.Context, id string, journal Journal, history []conversation
 	for _, message := range history {
 		nodes = append(nodes, conversation.Node{Message: &message})
 	}
-	return startOwner(ctx, id, journal, conversation.NewChain(nodes), run, nil)
+	owner, err := startOwner(ctx, id, journal, conversation.NewChain(nodes), run, nil)
+	if err != nil {
+		panic(err)
+	}
+	return owner
 }
 
-func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) *Session {
+func startOwner(ctx context.Context, id string, journal Journal, chain *conversation.Chain, run RunTurn, managed *managedSession) (*Session, error) {
 	root, stop := context.WithCancel(ctx)
 	s := &Session{id: id, root: root, stop: stop, journal: journal, managed: managed, run: run, operations: make(chan operation), done: make(chan struct{})}
-	go s.loop(state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]*watcher), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()})
-	return s
+	initial := state{inbox: newInbox(), chain: chain, managed: managed, watchers: make(map[string]*watcher), questions: make(map[string]*pendingQuestion), lastUsageFlush: time.Now(), lastActive: time.Now()}
+	if managed != nil {
+		if err := initial.loadPending(); err != nil {
+			stop()
+			return nil, err
+		}
+	}
+	go s.loop(initial)
+	return s, nil
 }
 
 func (s *Session) loop(st state) {
@@ -163,9 +174,6 @@ func (s *Session) loop(st state) {
 			st.removeWatcher(key)
 		}
 	}()
-	if st.managed != nil {
-		st.loadPending()
-	}
 	canceled := s.root.Done()
 	for {
 		select {

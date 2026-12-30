@@ -143,6 +143,11 @@ func TestHistorySnapshotScanFromReadsNormalizedRange(t *testing.T) {
 	if snapshot.ReadBytes() != int64(len(data))-start {
 		t.Fatalf("read bytes = %d, want %d", snapshot.ReadBytes(), int64(len(data))-start)
 	}
+	read := NewHistorySnapshot(bytes.NewReader(data), int64(len(data)))
+	buf := make([]byte, 5)
+	if n, err := read.Read(buf); err != nil || n != 5 || string(buf) != first[:5] || read.ReadBytes() != 5 {
+		t.Fatalf("Read = %d, %q, %v, count=%d", n, buf, err, read.ReadBytes())
+	}
 	empty := NewHistorySnapshot(bytes.NewReader(data), int64(len(data)))
 	if err := empty.ScanFrom(int64(len(data)), func(json.RawMessage) bool {
 		t.Fatal("unexpected row at end")
