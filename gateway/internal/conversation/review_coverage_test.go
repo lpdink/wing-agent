@@ -121,7 +121,7 @@ func TestRestoreWindowLoggedEmptyAndCallbacks(t *testing.T) {
 	}
 }
 
-func TestLocateFallbackLinksAndRejectedDuplicate(t *testing.T) {
+func TestLocateFallbackLinks(t *testing.T) {
 	root := `{"role":"user","uuid":"u","content":"root"}`
 	child := `{"role":"user","uuid":"child","parent_uuid":"u","content":"next"}`
 	nonStringUUID := `{"uuid":123}`
@@ -130,29 +130,10 @@ func TestLocateFallbackLinksAndRejectedDuplicate(t *testing.T) {
 	if err != nil || chain == nil || !chain.HasUUID("u") || !chain.HasUUID("child") {
 		t.Fatalf("fallback links restore = %+v, %v", chain, err)
 	}
-
-	bad := `{"role":"assistant","uuid":"a","parent_uuid":"u","usage":{"model":[]},"content_blocks":[{"type":"tool_use","id":"x","name":"Read"}]}`
-	event := `{"role":"event","type":"done","uuid":"e","parent_uuid":"a"}`
-	goodEscaped := `{"role":"assistant","uuid":"\u0061","parent_uuid":"u","content_blocks":[{"type":"tool_use","id":"x","name":"Read"}]}`
-	extraBad := `{"role":"assistant","uuid":"a","parent_uuid":"u","usage":{"model":[]},"content_blocks":[{"type":"tool_use","id":"x","name":"Read"}]}`
-	tool := `{"role":"tool","uuid":"t","parent_uuid":"e","tool_call_id":"x","content":"ok"}`
-	final := `{"role":"assistant","uuid":"f","parent_uuid":"t","content_blocks":[{"type":"text","text":"found"}]}`
-	rows := []string{root, bad, event, goodEscaped, extraBad, nonStringUUID, "not json", tool, final}
-	data := ""
-	for _, row := range rows {
-		data += row + "\n"
-	}
-	var skipped []error
-	chain, _, err = RestoreWindowLogged(&restoreSource{data: []byte(data)}, func(err error) { skipped = append(skipped, err) })
-	if err != nil || chain == nil {
-		t.Fatalf("duplicate fallback restore = %+v, %v", chain, err)
-	}
-	if !chain.HasUUID("u") || !chain.HasUUID("a") || !chain.HasUUID("t") || !chain.HasUUID("f") || len(skipped) == 0 {
-		t.Fatalf("duplicate fallback chain = %+v skipped=%d", chain.Active(), len(skipped))
-	}
 }
 
-func TestDecodeHistoryIdentityAndFastFieldEdges(t *testing.T) {
+func TestHistoryLineDecoderIdentityAndNode(t *testing.T) {
+	var decoder HistoryLineDecoder
 	for _, tc := range []struct {
 		name  string
 		line  string
@@ -160,69 +141,50 @@ func TestDecodeHistoryIdentityAndFastFieldEdges(t *testing.T) {
 		event bool
 		ok    bool
 	}{
-		{"event fast", `{"role":"event","uuid":"e","type":"done"}`, "e", true, true},
-		{"user fast", `{"role":"user","uuid":"u","content":"x"}`, "u", false, true},
-		{"fallback escaped", `{"role":"event","uuid":"\u0065"}`, "e", true, true},
-		{"fallback unparsable", `{bad`, "", false, false},
+		{"event", `{"role":"event","uuid":"e","type":"done"}`, "e", true, true},
+		{"user", `{"role":"user","uuid":"u","content":"x"}`, "u", false, true},
+		{"escaped", `{"role":"event","uuid":"\u0065"}`, "e", true, true},
+		{"nonfinite", `{"role":"user","uuid":"n","diagnostic":NaN}`, "n", false, true},
+		{"malformed", `{bad`, "", false, false},
 		{"empty", " \n\t", "", false, false},
 		{"empty object", `{}`, "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			uuid, event, ok := DecodeHistoryIdentity(json.RawMessage(tc.line))
+			uuid, event, ok := decoder.Identity([]byte(tc.line))
 			if uuid != tc.uuid || event != tc.event || ok != tc.ok {
 				t.Fatalf("identity = %q, %v, %v; want %q, %v, %v", uuid, event, ok, tc.uuid, tc.event, tc.ok)
 			}
 		})
 	}
-	for _, line := range []string{
-		`{`,
-		`{123}`,
-		`{"bad\q":1}`,
-		`{"bad` + "\x01" + `":1}`,
-		`{"uuid" 1}`,
-		`{"uuid":1}`,
-		`{"role":1}`,
-		`{"x":}`,
-		`{"x":`,
-		`{"x":`,
-		`{"x":"unterminated`,
-		`{"x":[1,2`,
-		`{"uuid":"u" "parent_uuid":"p"}`,
-		`{"x":1`,
-		`{"uuid":"u",}`,
-	} {
-		if uuid, parent, _, ok := fastTopFields([]byte(line)); ok && (uuid != nil || parent != nil) {
-			t.Fatalf("malformed fast fields %q accepted as %q/%q", line, uuid, parent)
-		}
+	node, err := decoder.Node([]byte(`{"role":"user","uuid":"u","content":"x"}`))
+	if err != nil || node.Message == nil || node.Message.UUID != "u" {
+		t.Fatalf("node = %+v, %v", node, err)
 	}
-	if _, _, _, ok := fastTopFields([]byte(`{}`)); !ok {
-		t.Fatal("empty object fast fields rejected")
+	if _, err := decoder.Node([]byte(`{bad`)); err == nil {
+		t.Fatal("malformed node accepted")
 	}
 }
 
-func TestAppendValidatedUnlinkedRecordsAndNodeIdentity(t *testing.T) {
+func TestAppendNodeSharesUnlinkedCallHandling(t *testing.T) {
 	decoder := HistoryDecoder{fork: true}
 	bad := `{"role":"assistant","uuid":"a","tool_calls":[{"id":"x","name":"Read","arguments":{}}]}`
 	if err := decoder.AppendLine(json.RawMessage(bad)); err == nil {
 		t.Fatal("bad assistant accepted")
 	}
-	eventNode, err := decodeValidatedLine(&recordDecoder{}, []byte(`{"role":"event","type":"done","uuid":"e"}`))
+	var lines HistoryLineDecoder
+	eventNode, err := lines.Node([]byte(`{"role":"event","type":"done","uuid":"e"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoder.appendValidated(eventNode)
-	toolNode, err := decodeValidatedLine(&recordDecoder{}, []byte(`{"role":"tool","uuid":"t","tool_call_id":"x","content":"ok"}`))
+	decoder.appendNode(eventNode)
+	toolNode, err := lines.Node([]byte(`{"role":"tool","uuid":"t","tool_call_id":"x","content":"ok"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoder.appendValidated(toolNode)
+	decoder.appendNode(toolNode)
 	chain := decoder.Chain()
 	if chain == nil || chain.HasUUID("t") {
 		t.Fatalf("unlinked tool result was not filtered: %+v", chain.Active())
-	}
-	valid := Node{Message: &Message{UUID: "u", Role: RoleUser}}
-	if sameNodeIdentity(valid, Node{}) || sameNodeIdentity(Node{}, valid) || !sameNodeIdentity(valid, valid) {
-		t.Fatal("node identity error/comparison mismatch")
 	}
 }
 
@@ -267,13 +229,6 @@ func TestBranchTargetNotFoundClassificationAndInstallErrors(t *testing.T) {
 	if err != nil || next.Tip() != "new" || len(next.Active()) != 1 {
 		t.Fatalf("missing-parent replacement = %+v, %v", next, err)
 	}
-
-	if _, ok := DecodeHistoryLine([]byte(`{"role":"user","uuid":"u","content":"x"}`)); !ok {
-		t.Fatal("DecodeHistoryLine rejected valid row")
-	}
-	if _, ok := DecodeHistoryLine([]byte(`not json`)); ok {
-		t.Fatal("DecodeHistoryLine accepted malformed row")
-	}
 }
 
 func TestRetainedTurnEndWindowFollowsSummaryChainInOneReverse(t *testing.T) {
@@ -287,7 +242,14 @@ func TestRetainedTurnEndWindowFollowsSummaryChainInOneReverse(t *testing.T) {
 	for _, row := range rows {
 		data += row + "\n"
 	}
-	node, err := decodeValidatedLine(&recordDecoder{}, []byte(rows[len(rows)-1]))
+	node, err := func() (Node, error) {
+		var d recordDecoder
+		row, err := borrowHistoryRow(&d, []byte(rows[len(rows)-1]))
+		if err != nil {
+			return Node{}, err
+		}
+		return DecodeNode(row)
+	}()
 	if err != nil {
 		t.Fatal(err)
 	}

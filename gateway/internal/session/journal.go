@@ -199,13 +199,14 @@ const (
 // demand. Unreadable rows are skipped like normal decoding.
 func scanBranchTarget(log storage.MessageLog, uuid string) (branchTargetKind, error) {
 	kind := branchTargetAbsent
+	var decoder conversation.HistoryLineDecoder
 	err := log.Scan(func(line json.RawMessage) bool {
-		id, _, ok := conversation.DecodeHistoryIdentity(line)
+		id, _, ok := decoder.Identity(line)
 		if !ok || id != uuid {
 			return true
 		}
-		node, ok := conversation.DecodeHistoryLine(line)
-		if !ok {
+		node, err := decoder.Node(line)
+		if err != nil {
 			return true
 		}
 		if node.Message != nil {

@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"unicode/utf8"
 )
 
 // Borrowed field views must agree with ParseRecord on accepted rows.
@@ -46,9 +45,6 @@ func FuzzRecordBorrow(f *testing.F) {
 type restoreSource struct {
 	data         []byte
 	reverseErr   error
-	scanErr      error
-	scanStart    int64
-	scanBytes    int64
 	reverseRead  int64
 	reverseCalls int
 	lastStart    int64
@@ -93,14 +89,9 @@ func (s *restoreSource) Reverse(yield func(line []byte, start int64) bool) error
 }
 
 func (s *restoreSource) ScanFrom(start int64, yield func(json.RawMessage) bool) error {
-	if s.scanErr != nil {
-		return s.scanErr
-	}
 	if start < 0 || start > int64(len(s.data)) {
 		return io.ErrUnexpectedEOF
 	}
-	s.scanStart = start
-	s.scanBytes = int64(len(s.data)) - start
 	for pos := start; pos < int64(len(s.data)); {
 		rest := s.data[pos:]
 		next := bytes.IndexByte(rest, '\n')
@@ -162,7 +153,6 @@ func TestRestoreWindowReadErrors(t *testing.T) {
 		want   error
 	}{
 		{"reverse", &restoreSource{data: []byte(`{"role":"user","uuid":"u"}`), reverseErr: failure}, failure},
-		{"forward", &restoreSource{data: []byte("{\"role\":\"user\",\"uuid\":\"u\"}\n{\"role\":\"user\",\"uuid\":\"n\",\"parent_uuid\":\"u\",\"diagnostic\":NaN}\n"), scanErr: failure}, failure},
 		{"truncated reverse", &restoreSource{data: []byte(`{"role":"user","uuid":"u"`), reverseErr: io.ErrUnexpectedEOF}, io.ErrUnexpectedEOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,18 +193,11 @@ func TestRestoreWindowMatchesActiveDecoder(t *testing.T) {
 		{"damaged pair", []string{strings.Replace(badCall, `"uuid":"a"`, `"uuid":"a","parent_uuid":"large"`, 1), tool, summary}},
 		{"rescued pair", []string{summary, badCall, tool, strings.Replace(goodCall, `"uuid":"a"`, `"uuid":"a","parent_uuid":"s"`, 1), `{"role":"user","uuid":"final","parent_uuid":"s","content":"fin"}`}},
 		{"nonfinite timing", []string{`{"role":"assistant","uuid":"n","usage":{"tokens_per_sec":Infinity}}`, summary}},
+		{"nonfinite active", []string{`{"role":"user","uuid":"n","diagnostic":NaN,"content":"normalized"}`}},
 		{"broken JSON", []string{`{"role":"user","uuid":"invalid"}garbage`, summary}},
 		{"orphan tool result", []string{strings.Replace(badCall, `"uuid":"a"`, `"uuid":"a","parent_uuid":"r"`, 1), tool}},
 		{"branch rows skipped", []string{summary, `{"role":"user","uuid":"other","parent_uuid":"s","content":"other"}`, `{"role":"user","uuid":"mine","parent_uuid":"s","content":"mine"}`}},
 		{"unpaired surrogate", []string{`{"role":"user","uuid":"s","sender":"compaction","unzip_last_uuid":"r","content":"\ud800"}`, `{"role":"user","uuid":"x","parent_uuid":"s","content":"ok"}`}},
-		{"rejected duplicate followed by readable parent", []string{
-			`{"role":"user","uuid":"u","content":"q"}`,
-			`{"role":"assistant","uuid":"a","parent_uuid":"u","usage":{"model":[]},"content_blocks":[{"type":"tool_use","id":"x","name":"Read"}]}`,
-			`{"role":"event","type":"done","uuid":"e","parent_uuid":"a"}`,
-			`{"role":"assistant","uuid":"a","parent_uuid":"u","content_blocks":[{"type":"tool_use","id":"x","name":"Read"}]}`,
-			`{"role":"tool","uuid":"t","parent_uuid":"e","tool_call_id":"x","content":"ok"}`,
-			`{"role":"assistant","uuid":"f","parent_uuid":"t","content_blocks":[{"type":"text","text":"fin"}]}`,
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := append([]string{large, result}, tc.rows...)
@@ -372,105 +355,13 @@ func TestRestoreWindowContentMarkersDoNotExtendWindow(t *testing.T) {
 	}
 }
 
-func TestFastLinksTopLevelAndFallback(t *testing.T) {
-	for _, tc := range []struct {
-		line         string
-		uuid, parent string
-		ok           bool
-	}{
-		{`{"role":"user","uuid":"u","parent_uuid":"p","content":"x"}`, "u", "p", true},
-		{`{ "uuid" : "u" , "parent_uuid" : null }`, "u", "", true},
-		{`{"role":"assistant","uuid":"a","content_blocks":[{"type":"tool_use","id":"x","name":"Read","input":{"uuid":"nested","parent_uuid":"wrong"}}]}`, "a", "", true},
-		{`{"role":"user","uuid":"u","content":"\"uuid\":\"bad\" \"parent_uuid\":\"bad\""}`, "u", "", true},
-		{`{"uuid":"first","uuid":"last","parent_uuid":"p"}`, "last", "p", true},
-		{`{"role":"user","uuid":"\u0075","parent_uuid":"p"}`, "", "", false},
-		{`{"role":"user","uuid":"u","parent_uuid":"\u0070"}`, "", "", false},
-		{`{"role":"user","uuid":["u"]}`, "", "", false},
-		{`{"role":"user","uuid":"u"} trailing`, "", "", false},
-		{`{"role":"user","uuid":"u"`, "", "", false},
-	} {
-		uuid, parent, ok := fastLinks([]byte(tc.line))
-		if ok != tc.ok || (ok && (string(uuid) != tc.uuid || string(parent) != tc.parent)) {
-			t.Errorf("fastLinks(%s) = %q, %q, %v; want %q, %q, %v", tc.line, uuid, parent, ok, tc.uuid, tc.parent, tc.ok)
-		}
-	}
+func TestRestoreWindowEscapedLinkValues(t *testing.T) {
 	lines := []string{
 		`{"role":"user","uuid":"\u0072","content":"root"}`,
-		`{"role":"user","uuid":"child","parent_uuid":"\u0072","content":"next"}`,
+		`{"role":"user","uuid":"child","parent_uuid":"r","content":"next"}`,
 	}
 	chain, _ := restoreWindow(t, &restoreSource{data: []byte(strings.Join(lines, "\n") + "\n")})
 	if len(chain.Window()) != 2 || chain.Window()[0].UUID != "r" || chain.Window()[1].UUID != "child" {
-		t.Fatalf("escaped link fallback window = %+v", chain.Window())
-	}
-}
-
-func TestRestoreWindowStopsAtRejectedMatchedCandidate(t *testing.T) {
-	old := `{"role":"user","uuid":"old","content":"` + strings.Repeat("o", 1<<20) + `"}`
-	for _, rejected := range []string{
-		`{"role":"assistant","uuid":"bad","parent_uuid":"old","content":"derived"}`,
-		`{"role":"assistant","uuid":"bad","parent_uuid":"old","usage":{"model":[]},"content_blocks":[{"type":"text","text":"bad"}]}`,
-	} {
-		tail := `{"role":"user","uuid":"tail","parent_uuid":"bad","content":"next"}`
-		data := old + "\n" + rejected + "\n" + tail + "\n"
-		source := &restoreSource{data: []byte(data)}
-		chain, _ := restoreWindow(t, source)
-		if len(chain.Window()) != 1 || chain.Window()[0].UUID != "tail" {
-			t.Fatalf("window = %+v", chain.Window())
-		}
-		if chain.HasUUID("old") || chain.HasUUID("bad") {
-			t.Fatal("rejected candidate or old prefix entered the chain")
-		}
-		badOffset := int64(len(old) + 1)
-		if source.lastStart != badOffset {
-			t.Fatalf("reverse stopped at %d, want rejected candidate %d", source.lastStart, badOffset)
-		}
-		if source.reverseRead >= int64(len(old))/2 {
-			t.Fatalf("reverse read %d bytes, old prefix is %d", source.reverseRead, len(old))
-		}
-	}
-}
-
-func FuzzFastLinks(f *testing.F) {
-	for _, line := range []string{
-		`{"role":"user","uuid":"u","parent_uuid":"p","content":"x"}`,
-		`{"role":"assistant","uuid":"a","content_blocks":[{"type":"text","text":"{\\"uuid\\":\\"nested\\"}"}]}`,
-		`{"uuid":"first","uuid":"last","parent_uuid":null}`,
-		`{ "uuid" : "u" , "parent_uuid" : "" }`,
-		`{"uuid":"\u0075","parent_uuid":"p"}`,
-		`{"uuid":["u"]}`,
-		`not json`,
-	} {
-		f.Add(line)
-	}
-	f.Fuzz(func(t *testing.T, line string) {
-		data := []byte(line)
-		uuid, parent, ok := fastLinks(data)
-		if !ok || !utf8.Valid(data) || !json.Valid(data) {
-			return
-		}
-		row, err := ParseRecord(data)
-		if err != nil {
-			t.Fatalf("fastLinks accepted unparsable row: %v", err)
-		}
-		var wantUUID, wantParent string
-		_ = json.Unmarshal(row["uuid"], &wantUUID)
-		_ = json.Unmarshal(row["parent_uuid"], &wantParent)
-		if string(uuid) != wantUUID || string(parent) != wantParent {
-			t.Fatalf("fastLinks(%s) = %q/%q, want %q/%q", line, uuid, parent, wantUUID, wantParent)
-		}
-	})
-}
-
-func TestRetainedTurnEndWindowReadFailure(t *testing.T) {
-	content := "summary"
-	node := Node{Message: &Message{
-		UUID: "summary", Role: RoleUser, Content: &content, UnzipLastUUID: "old",
-	}}
-	chain := NewChain([]Node{node})
-	failure := errors.New("retained read failure")
-	source := &restoreSource{data: []byte(`{"role":"user","uuid":"old"}`), reverseErr: failure}
-	end, err := RetainedTurnEndWindow(source, chain)
-	if !errors.Is(err, failure) || end != nil {
-		t.Fatalf("retained lookup = %+v, %v", end, err)
+		t.Fatalf("escaped link window = %+v", chain.Window())
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -367,17 +366,17 @@ func rejectedCallIDs(row RawRecord, field string) map[string]bool {
 	return ids
 }
 
-func (d *HistoryDecoder) observeAssistant(row RawRecord, readable bool) {
-	uuid := textField(row, "uuid")
-	if readable {
-		if d.readable == nil {
-			d.readable = make(map[string]bool)
-		}
-		if uuid != "" {
-			d.readable[uuid] = true
-		}
-		return
+func (d *HistoryDecoder) markReadable(uuid string) {
+	if d.readable == nil {
+		d.readable = make(map[string]bool)
 	}
+	if uuid != "" {
+		d.readable[uuid] = true
+	}
+}
+
+func (d *HistoryDecoder) observeRejectedAssistant(row RawRecord) {
+	uuid := textField(row, "uuid")
 	if d.byParent == nil {
 		d.byParent = make(map[string]*rejectedCalls)
 	}
@@ -394,30 +393,59 @@ func (d *HistoryDecoder) observeAssistant(row RawRecord, readable bool) {
 	}
 }
 
-// Observe only rows inside the selected prefix. Unreadable rows still
-// propagate rejected call IDs through the parent links of tools and events.
-func (d *HistoryDecoder) observeCalls(row RawRecord, node Node) *rejectedCalls {
-	role := textField(row, "role")
-	if role != string(RoleTool) && role != "event" {
-		d.unlinked = nil
-		if role == string(RoleAssistant) {
-			d.observeAssistant(row, node.Message != nil)
-		}
-		return nil
-	}
-	group := d.byParent[textField(row, "parent_uuid")]
-	if absent(row["parent_uuid"]) {
+// observeLinked propagates rejected assistant calls through tool and event
+// rows. It is the single pairing rule for raw and already-decoded rows.
+func (d *HistoryDecoder) observeLinked(role, uuid, parent string, hasParent bool, toolCallID string, candidate bool) *rejectedCalls {
+	group := d.byParent[parent]
+	if !hasParent {
 		group = d.unlinked
 	}
 	if group != nil && len(group.ids) > 0 {
-		if uuid := textField(row, "uuid"); uuid != "" {
+		if uuid != "" {
 			d.byParent[uuid] = group
 		}
-		if node.Message != nil && role == string(RoleTool) && group.ids[node.Message.ToolCallID] {
+		if candidate && role == string(RoleTool) && group.ids[toolCallID] {
 			return group
 		}
 	}
 	return nil
+}
+
+// observeNode is the shared call-pairing entry for decoded nodes.
+func (d *HistoryDecoder) observeNode(node Node) *rejectedCalls {
+	if node.Event != nil {
+		return d.observeLinked("event", node.Event.UUID, node.Event.ParentUUID, node.hasParentField(), "", false)
+	}
+	message := node.Message
+	if message == nil {
+		return nil
+	}
+	role := string(message.Role)
+	if role != string(RoleTool) && role != "event" {
+		d.unlinked = nil
+		if role == string(RoleAssistant) {
+			d.markReadable(message.UUID)
+		}
+		return nil
+	}
+	return d.observeLinked(role, message.UUID, message.ParentUUID, node.hasParentField(), message.ToolCallID, role == string(RoleTool))
+}
+
+// observeCalls handles unreadable rows during fork scans, where no decoded
+// node exists but rejected call IDs still propagate through parent links.
+func (d *HistoryDecoder) observeCalls(row RawRecord, node Node) *rejectedCalls {
+	if node.Message != nil || node.Event != nil {
+		return d.observeNode(node)
+	}
+	role := textField(row, "role")
+	if role != string(RoleTool) && role != "event" {
+		d.unlinked = nil
+		if role == string(RoleAssistant) {
+			d.observeRejectedAssistant(row)
+		}
+		return nil
+	}
+	return d.observeLinked(role, textField(row, "uuid"), textField(row, "parent_uuid"), !absent(row["parent_uuid"]), "", false)
 }
 
 // A readable copy may follow the result. Decide only at the end of the selected prefix.
@@ -427,23 +455,17 @@ func (d *HistoryDecoder) orphan(group *rejectedCalls) bool {
 
 func (d *HistoryDecoder) Append(row RawRecord) error {
 	node, err := DecodeNode(row)
-	group := d.observeCalls(row, node)
 	if err != nil {
+		d.observeCalls(row, Node{})
 		return err
 	}
-	if group != nil {
-		if d.candidates == nil {
-			d.candidates = make(map[*Message]*rejectedCalls)
-		}
-		d.candidates[node.Message] = group
-	}
-	d.nodes = append(d.nodes, node)
+	d.appendNode(node)
 	return nil
 }
 
-// appendValidated appends a node decoded while locating the window, avoiding
-// a second DecodeNode pass. It mirrors Append's tool rejection observation.
-func (d *HistoryDecoder) appendValidated(node Node) {
+// appendNode is the shared business handling point for decoded nodes from
+// normal appends, fork scans and the pre-decoded active-window path.
+func (d *HistoryDecoder) appendNode(node Node) {
 	if node.Event != nil {
 		event := *node.Event
 		payload := make(RawRecord, len(event.Payload))
@@ -451,61 +473,18 @@ func (d *HistoryDecoder) appendValidated(node Node) {
 			payload[key] = bytes.Clone(raw)
 		}
 		event.Payload = payload
-		group := d.byParent[event.ParentUUID]
-		if !node.hasParentField() {
-			group = d.unlinked
-		}
-		if group != nil && len(group.ids) > 0 {
-			if event.UUID != "" {
-				d.byParent[event.UUID] = group
-			}
-		}
 		node.Event = &event
+	}
+	group := d.observeNode(node)
+	if group != nil && node.Message != nil {
+		if d.candidates == nil {
+			d.candidates = make(map[*Message]*rejectedCalls)
+		}
+		d.candidates[node.Message] = group
+	}
+	if node.Message != nil || node.Event != nil {
 		d.nodes = append(d.nodes, node)
-		return
 	}
-	message := node.Message
-	if message.Role != RoleTool {
-		d.unlinked = nil
-		if message.Role == RoleAssistant {
-			if d.readable == nil {
-				d.readable = make(map[string]bool)
-			}
-			if message.UUID != "" {
-				d.readable[message.UUID] = true
-			}
-		}
-		d.nodes = append(d.nodes, node)
-		return
-	}
-	group := d.byParent[message.ParentUUID]
-	if !node.hasParentField() {
-		group = d.unlinked
-	}
-	if group != nil && len(group.ids) > 0 {
-		if message.UUID != "" {
-			d.byParent[message.UUID] = group
-		}
-		if group.ids[message.ToolCallID] {
-			if d.candidates == nil {
-				d.candidates = make(map[*Message]*rejectedCalls)
-			}
-			d.candidates[message] = group
-		}
-	}
-	d.nodes = append(d.nodes, node)
-}
-
-func sameNodeIdentity(a, b Node) bool {
-	left, err := EncodeNode(a, "")
-	if err != nil {
-		return false
-	}
-	right, err := EncodeNode(b, "")
-	if err != nil {
-		return false
-	}
-	return reflect.DeepEqual(canonicalRecord(left), canonicalRecord(right))
 }
 
 func (d *HistoryDecoder) Chain() *Chain {
@@ -546,34 +525,21 @@ type forkRecord struct {
 func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target string, newID func() string) (ForkPlan, error) {
 	var plan ForkPlan
 	var cut *Message
-	var cutNode Node
 	window := chain.active
 	if target != "current" {
 		node, err := chain.branchMessage(target)
 		if err != nil {
 			return ForkPlan{}, err
 		}
-		cutNode = node
 		cut = node.Message
 		window = window[:slices.Index(window, node)]
 		plan.Draft = cut.Text()
-	}
-	expected := make(map[string]Node, len(window)+1)
-	for _, node := range window {
-		if id, _, _ := node.links(); id != "" {
-			expected[id] = node
-		}
-	}
-	if cut != nil {
-		expected[target] = cutNode
 	}
 	found := cut == nil
 	root := cut != nil && len(window) == 0
 	skip := maps.Clone(chain.shadowed)
 	decoder := HistoryDecoder{fork: true}
 	var pending []forkRecord
-	matched := make(map[string]bool, len(expected))
-	seenID := make(map[string]bool, len(expected))
 	parse := ParseRecord
 	if root {
 		parse = decoder.lines.borrow
@@ -593,28 +559,14 @@ func (chain *Chain) PlanFork(scan func(func(json.RawMessage) bool) error, target
 		shadowed := skip[id] > 0
 		if shadowed {
 			skip[id]--
-		}
-		if want, ok := expected[id]; ok {
-			seenID[id] = true
-			if err != nil || !sameNodeIdentity(node, want) {
-				shadowed = true
-			} else if !shadowed {
-				matched[id] = true
-			}
-		}
-		if shadowed {
-			// The winning occurrence is still ahead; earlier copies are not
-			// the active node or cut.
 		} else if cut != nil && id == target {
-			parentReady := true
-			if _, ok := expected[cut.ParentUUID]; ok && cut.ParentUUID != "" {
-				parentReady = matched[cut.ParentUUID] || !seenID[cut.ParentUUID]
-			}
 			m := node.Message
-			if m != nil && parentReady && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft {
+			if m != nil && parent == cut.ParentUUID && m.Role == cut.Role && m.Text() == plan.Draft {
 				found = true
 				return false
 			}
+			// An earlier discarded copy with the same UUID is not the active
+			// cut. Skip it instead of stopping the scan.
 			if m != nil && m.Role != RoleTool {
 				decoder.unlinked = nil
 			}
@@ -678,7 +630,7 @@ func (d *HistoryDecoder) forkPrefix(records []forkRecord, window []Node, current
 		positions[i] = -1
 	}
 	for i, row := range records {
-		if at, ok := wanted[row.id]; ok && !row.shadowed {
+		if at, ok := wanted[row.id]; ok && !row.shadowed && positions[at] < 0 {
 			positions[at] = i
 		}
 	}
@@ -703,12 +655,8 @@ func (d *HistoryDecoder) forkPrefix(records []forkRecord, window []Node, current
 		}
 		// An ancestor can occur physically after the desired tip. A detached
 		// child referencing that tip would prevent it from being a leaf.
-		if at, ok := wanted[row.id]; ok && at < len(positions) {
-			if positions[at] == i {
-				positions[at] = len(kept)
-			} else if !current {
-				continue
-			}
+		if at, ok := wanted[row.id]; ok && at < len(positions) && positions[at] == i {
+			positions[at] = len(kept)
 		} else if !current && (i > last || row.parent == tip) {
 			continue
 		}
