@@ -242,6 +242,9 @@ async def test_update_session_sends_sparse_and_full_model_updates(
         reasoning_effort="high",
         yolo=False,
         workspace="/ws",
+        tools=["Read"],
+        tools_add=["Write"],
+        tools_remove=["Bash"],
     )
     assert _calls(client) == [
         {
@@ -263,6 +266,9 @@ async def test_update_session_sends_sparse_and_full_model_updates(
                 "reasoning_effort": "high",
                 "yolo": False,
                 "workspace": "/ws",
+                "tools": ["Read"],
+                "tools_add": ["Write"],
+                "tools_remove": ["Bash"],
             },
         },
     ]

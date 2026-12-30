@@ -354,3 +354,65 @@ async def test_remote_timeout_cancel_and_late_reply(probe: Probe) -> None:
         )
         assert (await second).data["subtype"] == "success"
         assert results_of(session)["new"]["tool_result"] == "fresh result"
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_concurrent_incremental_tool_updates_do_not_overwrite(
+    probe: Probe,
+) -> None:
+    await _configure(probe)
+    session = await probe.session(model=MODEL, tools=["Read"])
+    http = probe.driver_required.http
+    await asyncio.gather(
+        http.update_session(session.session_id, title="concurrent-title"),
+        http.update_session(session.session_id, tools_add=["Write"]),
+        http.update_session(session.session_id, tools_add=["Bash"]),
+    )
+    info = await session.info()
+    assert info["session_name"] == "concurrent-title"
+    assert set(info["tool_refs"]) == {"Read", "Write", "Bash"}, info
+    assert set(info["tools"]) == {"Read", "Write", "Bash"}, info
+
+
+@pytest.mark.probe_env(models=[MODEL])
+async def test_runtime_remote_name_conflict_keeps_other_tools_and_notifies(
+    probe: Probe,
+) -> None:
+    await _configure(probe)
+    ref = "rename-host.lookup"
+    first = ToolHost(
+        "rename-host", probe.env.gateway_url, started_at=probe.env.started_at
+    )
+    first.add_tool("lookup", lambda: "safe", llm_name="RemoteSafe")
+    await first.start()
+    try:
+        session = await probe.session(model=MODEL, tools=["Read", "Write", ref])
+        info = await session.info()
+        assert info["tool_refs"] == ["Read", "Write", ref], info
+        assert set(info["tools"]) == {"Read", "Write", "RemoteSafe"}, info
+    finally:
+        await first.close()
+
+    replacement = ToolHost(
+        "rename-host", probe.env.gateway_url, started_at=probe.env.started_at
+    )
+    replacement.add_tool("lookup", lambda: "collide", llm_name="Read")
+    await replacement.start()
+    try:
+        info = await session.info()
+        assert info["tool_refs"] == ["Read", "Write", ref], info
+        assert info["tools"] == ["Read", "Write"], info
+        probe.register(MODEL, Turn.of(text="conflict handled"))
+        notice_task = asyncio.create_task(session.watch.expect("notice", within=10))
+        base = len(probe.requests_for(MODEL))
+        assert (await session.chat("conflict")).data["subtype"] == "success"
+        notice = await notice_task
+        assert notice.data["level"] == "warning"
+        assert "LLM name collision" in notice.data["message"], notice
+        assert set(probe.context(MODEL, base).tool_names) == {"Read", "Write"}
+        assert "Available tools (full schema)" not in session.history.path.read_text()
+        info = await session.info()
+        assert info["tool_refs"] == ["Read", "Write", ref], info
+        assert info["tools"] == ["Read", "Write"], info
+    finally:
+        await replacement.close()

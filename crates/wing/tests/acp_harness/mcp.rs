@@ -33,18 +33,41 @@ async fn new_proxy(
     connection: &str,
     tools: Value,
 ) -> String {
+    new_proxy_named(agent, home, "peer", server_id, connection, tools).await
+}
+
+async fn new_proxy_named(
+    agent: &mut RawAgent,
+    home: &TempHome,
+    server_name: &str,
+    server_id: &str,
+    connection: &str,
+    tools: Value,
+) -> String {
+    new_proxy_at(agent, home, 2, server_name, server_id, connection, tools).await
+}
+
+async fn new_proxy_at(
+    agent: &mut RawAgent,
+    home: &TempHome,
+    request_id: u64,
+    server_name: &str,
+    server_id: &str,
+    connection: &str,
+    tools: Value,
+) -> String {
     agent
         .send(
-            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+            json!({"jsonrpc":"2.0","id":request_id,"method":"session/new","params":{
                 "cwd":home.path(),
-                "mcpServers":[{"type":"acp","name":"peer","serverId":server_id}]
+                "mcpServers":[{"type":"acp","name":server_name,"serverId":server_id}]
             }}),
         )
         .await;
     loop {
         let frame = agent.next_frame().await;
         assert_ne!(frame["method"], "session/request_permission", "{frame}");
-        if frame["id"] == 2 {
+        if frame["id"] == request_id {
             assert!(frame.get("error").is_none(), "{frame}");
             return frame["result"]["sessionId"].as_str().unwrap().to_owned();
         }
@@ -87,7 +110,7 @@ async fn new_proxy(
     }
 }
 
-async fn close_session(agent: &mut RawAgent, id: u64, sid: &str, connection: Option<&str>) {
+async fn close_session(agent: &mut RawAgent, id: u64, sid: &str, _connection: Option<&str>) {
     agent
         .send(json!({"jsonrpc":"2.0","id":id,"method":"session/close","params":{"sessionId":sid}}))
         .await;
@@ -97,19 +120,7 @@ async fn close_session(agent: &mut RawAgent, id: u64, sid: &str, connection: Opt
             assert!(frame.get("result").is_some(), "{frame}");
             return;
         }
-        if frame["method"] == "mcp/disconnect" {
-            assert_eq!(
-                frame["params"],
-                json!({"connectionId":connection}),
-                "{frame}"
-            );
-            let request_id = frame["id"].clone();
-            agent
-                .send(json!({"jsonrpc":"2.0","id":request_id,"result":{}}))
-                .await;
-        } else {
-            assert_eq!(frame["method"], "session/update", "{frame}");
-        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
     }
 }
 
@@ -146,14 +157,15 @@ async fn mcp_proxy_registers_full_schema_and_calls_without_permission_or_trust()
         .wait_request("session tool selection", |request| {
             request.path == "/api/session/update"
                 && request.body.as_ref().is_some_and(|body| {
-                    body["tools"]
+                    body["tools_add"]
                         .as_array()
                         .is_some_and(|tools| tools.iter().any(|tool| tool == expected_ref.as_str()))
                 })
         })
         .await;
-    assert_eq!(update.body.unwrap()["tools"], json!([expected_ref]));
-    assert!(gateway.count("/api/session/info") >= 1);
+    let body = update.body.unwrap();
+    assert_eq!(body["tools_add"], json!([expected_ref]));
+    assert!(body.get("tools").is_none() && body.get("tools_remove").is_none());
     gateway.push(json!({
         "type":"tool_call_request","call_id":"call-1","name":name,
         "arguments":{"n":9007199254740991_i64}
@@ -198,8 +210,46 @@ async fn mcp_proxy_registers_full_schema_and_calls_without_permission_or_trust()
     assert_eq!(gateway.ws_inbound().len(), 2);
 
     close_session(&mut agent, 4, &sid, Some("route")).await;
-    let cleared = wait_registered(&gateway, 0).await;
-    assert!(cleared.is_empty());
+    // The host owns the upstream: closing the source session keeps the catalog
+    // and route available while `wing acp` stays connected.
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"after-close","name":name,
+        "arguments":{"n":9007199254740991_i64}
+    }));
+    let frame = loop {
+        let frame = agent.next_frame().await;
+        if frame["method"] != "session/update" {
+            break frame;
+        }
+    };
+    assert_eq!(frame["method"], "mcp/message", "{frame}");
+    assert_eq!(frame["params"]["connectionId"], "route");
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":frame["id"],"result":{"content":[
+                {"type":"text","text":"still here"}
+            ]}}),
+        )
+        .await;
+    let reply = gateway
+        .wait_ws_inbound("post-close result", |frame| {
+            frame["call_id"] == "after-close"
+        })
+        .await;
+    assert_eq!(reply["is_error"], false, "{reply}");
+    assert_eq!(reply["result"], "still here");
+    let registered = gateway
+        .requests_for("/api/tools/register")
+        .last()
+        .and_then(|request| request.body.as_ref())
+        .and_then(|body| body["tools"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        registered.len(),
+        1,
+        "source close must not withdraw host catalog"
+    );
     agent.shutdown().await;
 }
 
@@ -335,7 +385,7 @@ async fn mcp_stdio_paginates_cancels_and_returns_media_without_trust() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_shared_host_stays_registered_until_the_last_session_closes() {
+async fn mcp_host_reuses_identical_upstream_and_survives_session_close() {
     let gateway = FakeGateway::start();
     let home = TempHome::new(gateway.port());
     let tools = json!([{"name":"ping","description":"ping","inputSchema":{"type":"object"}}]);
@@ -343,25 +393,567 @@ async fn mcp_shared_host_stays_registered_until_the_last_session_closes() {
     initialize(&mut agent, 2).await;
     let first = new_proxy(&mut agent, &home, "first-id", "one", tools.clone()).await;
     wait_registered(&gateway, 1).await;
-    let second = new_proxy(&mut agent, &home, "second-id", "two", tools).await;
-    wait_until("two session contributions", || {
-        (gateway.count("/api/tools/register") >= 2).then_some(())
-    })
-    .await;
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":{
+                "cwd":home.path(),
+                "mcpServers":[{"type":"acp","name":"peer","serverId":"first-id"}]
+            }}),
+        )
+        .await;
+    let reply = agent.response(3).await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    let second = reply["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        gateway.count("/api/tools/register"),
+        1,
+        "reused upstream must not re-register"
+    );
+    let registered = wait_registered(&gateway, 1).await;
+    let name = registered[0]["name"].as_str().unwrap().to_owned();
     close_session(&mut agent, 4, &first, Some("one")).await;
-    wait_until("catalog retained for second session", || {
-        gateway
-            .requests_for("/api/tools/register")
-            .last()
-            .and_then(|request| request.body.as_ref())
-            .and_then(|body| body["tools"].as_array())
-            .filter(|tools| tools.len() == 1)
-            .map(|_| ())
-    })
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"shared-call","name":name,"arguments":{}
+    }));
+    let frame = loop {
+        let frame = agent.next_frame().await;
+        if frame["method"] != "session/update" {
+            break frame;
+        }
+    };
+    assert_eq!(frame["method"], "mcp/message", "{frame}");
+    assert_eq!(frame["params"]["connectionId"], "one");
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":frame["id"],"result":{"content":[
+                {"type":"text","text":"ok"}
+            ]}}),
+        )
+        .await;
+    let reply = gateway
+        .wait_ws_inbound("shared result", |frame| frame["call_id"] == "shared-call")
+        .await;
+    assert_eq!(reply["result"], "ok", "{reply}");
+    close_session(&mut agent, 5, &second, Some("one")).await;
+    assert_eq!(gateway.count("/api/tools/register"), 1);
+    agent.shutdown().await;
+}
+
+async fn next_non_update(agent: &mut RawAgent) -> Value {
+    loop {
+        let frame = agent.next_frame().await;
+        if frame["method"] == "session/update" {
+            continue;
+        }
+        return frame;
+    }
+}
+
+async fn send_prompt(agent: &mut RawAgent, id: u64, sid: &str, text: &str) {
+    agent
+        .send(json!({
+            "jsonrpc":"2.0","id":id,"method":"session/prompt",
+            "params":{"sessionId":sid,"prompt":[{"type":"text","text":text}]}
+        }))
+        .await;
+}
+
+async fn wait_ack(agent: &mut RawAgent, sid: &str, id: u64, prompt: &Value) {
+    let message = format!("msg-{}", prompt["request_id"].as_str().unwrap());
+    let mut echoed = false;
+    loop {
+        let frame = agent.next_frame().await;
+        if frame["id"] == id {
+            assert!(echoed, "ACK missing its user echo: {frame}");
+            assert_eq!(frame["result"]["messageId"], message);
+            return;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+        let update = &frame["params"]["update"];
+        if frame["params"]["sessionId"] == sid && update["sessionUpdate"] == "user_message" {
+            assert!(!echoed);
+            assert_eq!(update["messageId"], message);
+            echoed = true;
+        }
+    }
+}
+
+async fn wait_idle(agent: &mut RawAgent, sid: &str) -> Value {
+    loop {
+        let frame = agent.next_frame().await;
+        if frame["method"] != "session/update" {
+            if frame["method"] == "mcp/message" {
+                panic!("unexpected MCP request before idle: {frame}");
+            }
+            continue;
+        }
+        let update = &frame["params"]["update"];
+        if frame["params"]["sessionId"] == sid
+            && update["sessionUpdate"] == "state_update"
+            && update["state"] == "idle"
+        {
+            return update.clone();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_same_server_name_routes_by_upstream_and_schema() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools_a = json!([{
+        "name":"echo","description":"from a",
+        "inputSchema":{"type":"object","properties":{"which":{"const":"a"}}}
+    }]);
+    let tools_b = json!([{
+        "name":"echo","description":"from b",
+        "inputSchema":{"type":"object","properties":{"which":{"const":"b"}}}
+    }]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let first = new_proxy_at(&mut agent, &home, 2, "peer", "one", "a", tools_a).await;
+    wait_registered(&gateway, 1).await;
+    let second = new_proxy_at(&mut agent, &home, 3, "peer", "two", "b", tools_b).await;
+    let registered = wait_registered(&gateway, 2).await;
+    assert_eq!(registered.len(), 2, "{registered:?}");
+    let by_description = |description: &str| {
+        registered
+            .iter()
+            .find(|tool| tool["description"] == description)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {description}: {registered:?}"))
+    };
+    let tool_a = by_description("from a");
+    let tool_b = by_description("from b");
+    let name_a = tool_a["name"].as_str().unwrap().to_owned();
+    let name_b = tool_b["name"].as_str().unwrap().to_owned();
+    assert_ne!(name_a, name_b);
+    assert_eq!(tool_a["input_schema"]["properties"]["which"]["const"], "a");
+    assert_eq!(tool_b["input_schema"]["properties"]["which"]["const"], "b");
+
+    for (call_id, name, connection, schema_marker) in [
+        ("call-a", name_a.as_str(), "a", "a"),
+        ("call-b", name_b.as_str(), "b", "b"),
+    ] {
+        gateway.push(json!({
+            "type":"tool_call_request","call_id":call_id,"name":name,"arguments":{}
+        }));
+        let frame = next_non_update(&mut agent).await;
+        assert_eq!(frame["method"], "mcp/message", "{frame}");
+        assert_eq!(frame["params"]["connectionId"], connection, "{frame}");
+        assert_eq!(frame["params"]["method"], "tools/call");
+        assert_eq!(frame["params"]["params"]["name"], "echo");
+        assert_eq!(schema_marker, if connection == "a" { "a" } else { "b" });
+        agent
+            .send(
+                json!({"jsonrpc":"2.0","id":frame["id"],"result":{"content":[
+                    {"type":"text","text":format!("routed-{connection}")}
+                ]}}),
+            )
+            .await;
+        let reply = gateway
+            .wait_ws_inbound("routed result", |frame| frame["call_id"] == call_id)
+            .await;
+        assert_eq!(reply["result"], format!("routed-{connection}"), "{reply}");
+    }
+    close_session(&mut agent, 4, &first, Some("a")).await;
+    close_session(&mut agent, 5, &second, Some("b")).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_duplicate_connection_id_does_not_disconnect_existing_upstream() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"ping","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let first = new_proxy_at(&mut agent, &home, 2, "peer", "one", "a", tools).await;
+    let registered = wait_registered(&gateway, 1).await;
+    let name = registered[0]["name"].as_str().unwrap().to_owned();
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":{
+                "cwd":home.path(),
+                "mcpServers":[{"type":"acp","name":"peer","serverId":"two"}]
+            }}),
+        )
+        .await;
+    let connect = next_non_update(&mut agent).await;
+    assert_eq!(connect["method"], "mcp/connect", "{connect}");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":connect["id"],"result":{"connectionId":"a"}}))
+        .await;
+    let response = loop {
+        let frame = agent.next_frame().await;
+        if frame["id"] == 3 {
+            break frame;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+    };
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Duplicate"),
+        "{response}"
+    );
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"existing","name":name,"arguments":{}
+    }));
+    let frame = next_non_update(&mut agent).await;
+    assert_eq!(frame["method"], "mcp/message", "{frame}");
+    assert_eq!(frame["params"]["connectionId"], "a");
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":frame["id"],"result":{"content":[
+                {"type":"text","text":"alive"}
+            ]}}),
+        )
+        .await;
+    let reply = gateway
+        .wait_ws_inbound("existing upstream", |frame| frame["call_id"] == "existing")
+        .await;
+    assert_eq!(reply["result"], "alive");
+    close_session(&mut agent, 4, &first, Some("a")).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_failed_unsubscribe_keeps_catalog_connection_and_tool_calls() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"echo","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let sid = new_proxy_at(&mut agent, &home, 2, "peer", "custom-id", "route", tools).await;
+    let registered = wait_registered(&gateway, 1).await;
+    let name = registered[0]["name"].as_str().unwrap().to_owned();
+    let (reached, fail) = gateway.hold_next("/api/session/unsubscribe");
+    fail.send(Some((503, json!({"detail":"unavailable"}))))
+        .unwrap();
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"session/close","id":5,"params":{"sessionId":sid}}))
+        .await;
+    reached.await.unwrap();
+    let response = agent.response(5).await;
+    assert_eq!(response["error"]["code"], -32603, "{response}");
+    assert!(gateway.count("/api/session/subscribe") >= 2);
+    send_prompt(&mut agent, 6, &sid, "recover").await;
+    let prompt = gateway
+        .wait_ws_inbound("restored prompt", |frame| frame["content"] == "recover")
+        .await;
+    let local = commit_prompt(&gateway, &sid, &prompt);
+    wait_ack(&mut agent, &sid, 6, &prompt).await;
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"recovered","name":name,"arguments":{}
+    }));
+    let request = next_non_update(&mut agent).await;
+    assert_eq!(request["method"], "mcp/message", "{request}");
+    assert_eq!(request["params"]["connectionId"], "route");
+    assert_eq!(request["params"]["method"], "tools/call");
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[
+                {"type":"text","text":"ok"}
+            ]}}),
+        )
+        .await;
+    let reply = gateway
+        .wait_ws_inbound("recovered result", |frame| frame["call_id"] == "recovered")
+        .await;
+    assert_eq!(reply["result"], "ok");
+    gateway.push(local(turn_result()));
+    gateway.push(local(done()));
+    wait_idle(&mut agent, &sid).await;
+    close_session(&mut agent, 7, &sid, Some("route")).await;
+    assert_eq!(gateway.count("/api/tools/register"), 1);
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_failed_activation_disconnect_timeout_is_visible_and_released() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+                "cwd":home.path(),
+                "mcpServers":[{"type":"acp","name":"peer","serverId":"timeout-id"}]
+            }}),
+        )
+        .await;
+    let connect = next_non_update(&mut agent).await;
+    assert_eq!(connect["method"], "mcp/connect", "{connect}");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":connect["id"],"result":{"connectionId":"slow"}}))
+        .await;
+    let hello = next_non_update(&mut agent).await;
+    assert_eq!(hello["params"]["method"], "initialize", "{hello}");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":hello["id"],"error":{
+            "code":-32603,"message":"private-marker"
+        }}))
+        .await;
+    let disconnect = next_non_update(&mut agent).await;
+    assert_eq!(disconnect["method"], "mcp/disconnect", "{disconnect}");
+    assert_eq!(disconnect["params"], json!({"connectionId":"slow"}));
+    let response = loop {
+        let frame = agent.next_frame().await;
+        if frame["id"] == 2 {
+            break frame;
+        }
+        assert_ne!(
+            frame.get("method"),
+            Some(&json!("mcp/disconnect")),
+            "{frame}"
+        );
+    };
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MCP disconnect timed out"),
+        "{response}"
+    );
+    assert!(gateway.requests_for("/api/tools/register").is_empty());
+    assert!(gateway.count("/api/session/unsubscribe") >= 1);
+
+    let sid = new_proxy_at(
+        &mut agent,
+        &home,
+        3,
+        "peer",
+        "timeout-id",
+        "fast",
+        json!([{"name":"ping","inputSchema":{"type":"object"}}]),
+    )
     .await;
-    assert!(gateway.count("/api/tools/register") >= 3);
-    close_session(&mut agent, 5, &second, Some("two")).await;
-    let cleared = wait_registered(&gateway, 0).await;
-    assert!(cleared.is_empty());
+    wait_registered(&gateway, 1).await;
+    close_session(&mut agent, 4, &sid, Some("fast")).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_v2_ack_precedes_tool_call_without_blocking_another_session() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"echo","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let sid = new_proxy_at(&mut agent, &home, 2, "peer", "custom-id", "route", tools).await;
+    let registered = wait_registered(&gateway, 1).await;
+    let name = registered[0]["name"].as_str().unwrap().to_owned();
+    agent
+        .send(
+            json!({"jsonrpc":"2.0","id":7,"method":"session/new","params":{
+                "cwd":home.path(),"mcpServers":[]
+            }}),
+        )
+        .await;
+    let other = agent.response(7).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send_prompt(&mut agent, 3, &sid, "first").await;
+    let first = gateway
+        .wait_ws_inbound("first prompt", |frame| frame["content"] == "first")
+        .await;
+    send_prompt(&mut agent, 4, &other, "second").await;
+    let second = gateway
+        .wait_ws_inbound("second prompt", |frame| frame["content"] == "second")
+        .await;
+    let other_local = commit_prompt(&gateway, &other, &second);
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"other-call","name":name,"arguments":{}
+    }));
+    let mut ack_seen = false;
+    let call = loop {
+        let frame = agent.next_frame().await;
+        if frame["id"] == 4 {
+            assert!(frame.get("error").is_none(), "{frame}");
+            assert_eq!(
+                frame["result"]["messageId"],
+                format!("msg-{}", second["request_id"].as_str().unwrap())
+            );
+            ack_seen = true;
+            continue;
+        }
+        if frame.get("method") == Some(&json!("session/update")) {
+            continue;
+        }
+        if frame.get("method") == Some(&json!("mcp/message")) {
+            assert!(ack_seen, "tool call raced ahead of its prompt ACK: {frame}");
+            break frame;
+        }
+        panic!("unexpected frame before tool call: {frame}");
+    };
+    assert_eq!(call["params"]["connectionId"], "route");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[
+            {"type":"text","text":"other ok"}
+        ]}}))
+        .await;
+    let other_result = gateway
+        .wait_ws_inbound("other result", |frame| frame["call_id"] == "other-call")
+        .await;
+    assert_eq!(other_result["result"], "other ok");
+    gateway.push(other_local(turn_result()));
+    gateway.push(other_local(done()));
+    wait_idle(&mut agent, &other).await;
+
+    let first_local = commit_prompt(&gateway, &sid, &first);
+    wait_ack(&mut agent, &sid, 3, &first).await;
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"first-call","name":name,"arguments":{}
+    }));
+    let call = next_non_update(&mut agent).await;
+    assert_eq!(call["method"], "mcp/message", "{call}");
+    assert_eq!(call["params"]["connectionId"], "route");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[
+            {"type":"text","text":"first ok"}
+        ]}}))
+        .await;
+    let first_result = gateway
+        .wait_ws_inbound("first result", |frame| frame["call_id"] == "first-call")
+        .await;
+    assert_eq!(first_result["result"], "first ok");
+    gateway.push(first_local(turn_result()));
+    gateway.push(first_local(done()));
+    wait_idle(&mut agent, &sid).await;
+    close_session(&mut agent, 5, &sid, Some("route")).await;
+    close_session(&mut agent, 8, &other, None).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_host_level_list_changed_refreshes_without_a_prompt() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"old","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let sid = new_proxy_at(&mut agent, &home, 2, "peer", "custom-id", "route", tools).await;
+    wait_registered(&gateway, 1).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","method":"mcp/message","params":{
+            "connectionId":"route","method":"notifications/tools/list_changed","params":{}
+        }}))
+        .await;
+    let list = next_non_update(&mut agent).await;
+    assert_eq!(list["method"], "mcp/message", "{list}");
+    assert_eq!(list["params"]["connectionId"], "route");
+    assert_eq!(list["params"]["method"], "tools/list");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":list["id"],"result":{"tools":[{
+            "name":"fresh","inputSchema":{"type":"object","properties":{"fresh":{"type":"string"}}}
+        }]}}))
+        .await;
+    let refreshed = gateway
+        .wait_request("host-level refresh", |request| {
+            request.path == "/api/tools/register"
+                && request.body.as_ref().is_some_and(|body| {
+                    body["tools"].as_array().is_some_and(|tools| {
+                        tools.len() == 1
+                            && tools[0]["name"]
+                                .as_str()
+                                .is_some_and(|name| name.contains("fresh"))
+                    })
+                })
+        })
+        .await;
+    let name = refreshed.body.unwrap()["tools"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(name.starts_with("mcp_peer_fresh_"), "{name}");
+    assert!(
+        gateway.ws_inbound().is_empty(),
+        "refresh must not require a prompt"
+    );
+    close_session(&mut agent, 4, &sid, Some("route")).await;
+    agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_catalog_sync_failure_keeps_dirty_and_retries_visibly() {
+    let gateway = FakeGateway::start();
+    let home = TempHome::new(gateway.port());
+    let tools = json!([{"name":"echo","inputSchema":{"type":"object"}}]);
+    let mut agent = RawAgent::spawn(&home);
+    initialize(&mut agent, 2).await;
+    let sid = new_proxy_at(&mut agent, &home, 2, "peer", "custom-id", "route", tools).await;
+    let registered = wait_registered(&gateway, 1).await;
+    let name = registered[0]["name"].as_str().unwrap().to_owned();
+    let (reached, fail) = gateway.hold_next("/api/tools/register");
+    fail.send(Some((503, json!({"detail":"unavailable"}))))
+        .unwrap();
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"lost","name":name,"arguments":{}
+    }));
+    let request = next_non_update(&mut agent).await;
+    assert_eq!(request["params"]["method"], "tools/call");
+    agent
+        .send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+            "code":-32603,"message":"synthetic-private"
+        }}))
+        .await;
+    reached.await.unwrap();
+    let lost = gateway
+        .wait_ws_inbound("lost tool result", |frame| frame["call_id"] == "lost")
+        .await;
+    assert_eq!(lost["is_error"], true, "{lost}");
+    assert!(!lost.to_string().contains("synthetic-private"));
+
+    let (reached, fail) = gateway.hold_next("/api/tools/register");
+    fail.send(Some((503, json!({"detail":"unavailable"}))))
+        .unwrap();
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"retry","name":name,"arguments":{}
+    }));
+    reached.await.unwrap();
+    let retry = gateway
+        .wait_ws_inbound("sync failure visible", |frame| frame["call_id"] == "retry")
+        .await;
+    assert_eq!(retry["is_error"], true, "{retry}");
+    assert!(
+        retry["result"]
+            .as_str()
+            .unwrap()
+            .contains("Could not register MCP tools"),
+        "{retry}"
+    );
+
+    gateway.push(json!({
+        "type":"tool_call_request","call_id":"recovered","name":name,"arguments":{}
+    }));
+    let recovered = gateway
+        .wait_ws_inbound("recovered unavailable", |frame| {
+            frame["call_id"] == "recovered"
+        })
+        .await;
+    assert_eq!(recovered["is_error"], true, "{recovered}");
+    assert!(
+        recovered["result"]
+            .as_str()
+            .unwrap()
+            .contains("MCP tool unavailable"),
+        "{recovered}"
+    );
+    let last = gateway
+        .requests_for("/api/tools/register")
+        .last()
+        .and_then(|request| request.body.as_ref())
+        .and_then(|body| body["tools"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        last.is_empty(),
+        "recovered sync must withdraw catalog: {last:?}"
+    );
+    close_session(&mut agent, 4, &sid, Some("route")).await;
     agent.shutdown().await;
 }

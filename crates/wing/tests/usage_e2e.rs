@@ -284,6 +284,7 @@ fn session_info_body() -> String {
         "model": "deepseek-flash",
         "api_url": "http://127.0.0.1:39998",
         "tools": ["Bash", "Read"],
+        "tool_refs": ["Bash", "Read"],
         "total_tokens": 1234,
         "context_window_tokens": 128000,
         "thinking": false,

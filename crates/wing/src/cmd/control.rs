@@ -366,6 +366,8 @@ fn build_update(args: &UpdateArgs) -> Result<(UpdateSessionRequest, Vec<AppliedF
             yolo: args.yolo.map(OnOff::is_on),
             workspace: args.workspace.clone(),
             tools,
+            tools_add: None,
+            tools_remove: None,
         },
         applied,
     ))

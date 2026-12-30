@@ -683,15 +683,30 @@ fn route(
                     .get("session_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let mut infos = state.infos.lock().expect("gateway state");
+                let info = infos.entry(session_id.to_string()).or_default();
                 if let Some(tools) = body.get("tools").and_then(Value::as_array) {
-                    let tool_refs = tools
+                    info.tool_refs = tools
                         .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_string)
                         .collect::<Vec<_>>();
-                    let mut infos = state.infos.lock().expect("gateway state");
-                    infos.entry(session_id.to_string()).or_default().tool_refs = tool_refs;
                 }
+                if let Some(add) = body.get("tools_add").and_then(Value::as_array) {
+                    for reference in add.iter().filter_map(Value::as_str) {
+                        if !info.tool_refs.iter().any(|item| item == reference) {
+                            info.tool_refs.push(reference.to_owned());
+                        }
+                    }
+                }
+                if let Some(remove) = body.get("tools_remove").and_then(Value::as_array) {
+                    info.tool_refs.retain(|reference| {
+                        !remove
+                            .iter()
+                            .any(|item| item.as_str() == Some(reference.as_str()))
+                    });
+                }
+                drop(infos);
                 if let Some(model_id) = body.get("model_id").and_then(Value::as_str) {
                     let catalog = state.models.lock().expect("gateway state").clone();
                     match resolve_catalog_entry(&catalog, model_id) {

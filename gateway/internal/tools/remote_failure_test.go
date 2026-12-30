@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -153,5 +154,148 @@ func TestRemoteCancelledBeforeHostLookup(t *testing.T) {
 	inv := Invocation{OnToolError: func(kind string) { t.Errorf("cancelled call recorded %s", kind) }}
 	if _, err := snapshot.Execute(ctx, inv, Call{Name: "Ping"}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+type orderedRemoteSender struct {
+	started  chan RemoteRequest
+	release  chan struct{}
+	finished chan struct{}
+	mu       sync.Mutex
+	events   []string
+}
+
+func (sender *orderedRemoteSender) SendToolCall(ctx context.Context, request RemoteRequest) error {
+	sender.mu.Lock()
+	sender.events = append(sender.events, "send:"+request.CallID)
+	sender.mu.Unlock()
+	sender.started <- request
+	select {
+	case <-sender.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	sender.finished <- struct{}{}
+	return nil
+}
+
+func (sender *orderedRemoteSender) CancelToolCall(callID string) {
+	sender.mu.Lock()
+	sender.events = append(sender.events, "cancel:"+callID)
+	sender.mu.Unlock()
+}
+
+func (sender *orderedRemoteSender) recorded() []string {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	return slices.Clone(sender.events)
+}
+
+func TestRemoteRegisterBatchOrdersCancelAfterRequestAndRecordsAbortKind(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	sender := &orderedRemoteSender{
+		started: make(chan RemoteRequest, 1), release: make(chan struct{}),
+		finished: make(chan struct{}, 1),
+	}
+	host, err := remote.Attach("ordered", sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Drop(host, "done")
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, ok := registry.Resolve("ordered.Ping")
+	if !ok {
+		t.Fatal("missing binding")
+	}
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make(chan string, 4)
+	done := make(chan Result, 1)
+	go func() {
+		result, err := snapshot.Execute(t.Context(), Invocation{OnToolError: func(kind string) { kinds <- kind }}, Call{Name: "Ping"})
+		if err != nil {
+			t.Errorf("Execute: %v", err)
+		}
+		done <- result
+	}()
+	request := <-sender.started
+	removed := make(chan error, 1)
+	go func() {
+		_, err := remote.RegisterBatch(host, nil)
+		removed <- err
+	}()
+	select {
+	case <-sender.finished:
+		t.Fatal("sender finished before test released it")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if events := sender.recorded(); len(events) != 1 {
+		t.Fatalf("cancel raced ahead of in-flight request: %v", events)
+	}
+	close(sender.release)
+	<-sender.finished
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	if result := <-done; result.Success || !strings.Contains(result.Content, "aborted") {
+		t.Fatalf("aborted call result = %+v", result)
+	}
+	select {
+	case kind := <-kinds:
+		if kind != "remote_unavailable" {
+			t.Fatalf("abort error kind = %q", kind)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("aborted call did not record an error kind")
+	}
+	events := sender.recorded()
+	if len(events) != 2 || events[0] != "send:"+request.CallID || events[1] != "cancel:"+request.CallID {
+		t.Fatalf("send/cancel order = %v", events)
+	}
+}
+
+func TestRemoteDropRecordsAbortedErrorKind(t *testing.T) {
+	registry := NewRegistry()
+	remote := NewRemote(registry, nil)
+	var host *Host
+	started := make(chan RemoteRequest, 1)
+	sender := senderFunc(func(_ context.Context, request RemoteRequest) error {
+		started <- request
+		return nil
+	})
+	var err error
+	host, err = remote.Attach("drop-kind", sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.RegisterBatch(host, []Spec{{Name: "Ping"}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, _ := registry.Resolve("drop-kind.Ping")
+	snapshot, err := Bind([]Binding{binding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make(chan string, 2)
+	done := make(chan Result, 1)
+	go func() {
+		result, err := snapshot.Execute(t.Context(), Invocation{OnToolError: func(kind string) { kinds <- kind }}, Call{Name: "Ping"})
+		if err != nil {
+			t.Errorf("Execute: %v", err)
+		}
+		done <- result
+	}()
+	<-started
+	remote.Drop(host, "host closed")
+	if result := <-done; result.Success || !strings.Contains(result.Content, "aborted") {
+		t.Fatalf("drop result = %+v", result)
+	}
+	if kind := <-kinds; kind != "remote_unavailable" {
+		t.Fatalf("drop error kind = %q", kind)
 	}
 }

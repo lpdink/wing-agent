@@ -76,7 +76,11 @@ func TestBackgroundCompactFailureDiagnostics(t *testing.T) {
 	}
 	if err := change(ctx, owner, func(st *state) error {
 		turn := Turn{session: owner}
-		turn.startBackground(st, st.compactRequest("auto", "request", st.chain.PlanManualCompact(), ""))
+		request, err := st.compactRequest("auto", "request", st.chain.PlanManualCompact(), "")
+		if err != nil {
+			return err
+		}
+		turn.startBackground(st, request)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

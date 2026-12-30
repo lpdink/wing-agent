@@ -333,7 +333,7 @@ async fn handle_conn(mut stream: TcpStream, gateway: Arc<WaitGateway>) {
                 gateway.info_calls.fetch_add(1, Ordering::Relaxed);
                 (
                     "200 OK",
-                    r#"{"model":"test","api_url":"http://x","tools":[],"total_tokens":0,"context_window_tokens":1,"thinking":false,"reasoning_effort":null,"yolo":false,"session_name":null,"status":"working","context_stats":{"message_count":0,"total_tokens":0}}"#.to_string(),
+                    r#"{"model":"test","api_url":"http://x","tools":[],"tool_refs":[],"total_tokens":0,"context_window_tokens":1,"thinking":false,"reasoning_effort":null,"yolo":false,"session_name":null,"status":"working","context_stats":{"message_count":0,"total_tokens":0}}"#.to_string(),
                 )
             }
             "/api/session/get" => {

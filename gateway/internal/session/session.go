@@ -485,9 +485,6 @@ func (st *state) snapshot(id string) Snapshot {
 		TurnStartedAt: st.startedAt,
 	}
 	if st.managed != nil {
-		if st.managed.binding.pendingPublication == nil {
-			_ = st.managed.binding.refreshTools(st.managed.service.options.Tools)
-		}
 		pending := make(map[string]bool, len(st.questions))
 		for id := range st.questions {
 			pending[id] = true

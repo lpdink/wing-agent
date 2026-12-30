@@ -441,6 +441,9 @@ func (a *apiTest) exerciseSessions() {
 		"session_id": id, "title": "contract test", "thinking": false, "yolo": false,
 		"workspace": t.TempDir(), "agent": "default", "model_id": "demo", "tools": []string{}, "reasoning_effort": "low",
 	}, "UpdateSessionResponse")
+	post("update", "UpdateSessionRequest", object{
+		"session_id": id, "tools_add": []string{"Read"}, "tools_remove": []string{"Bash"},
+	}, "UpdateSessionResponse")
 	post("tag", "TagSessionRequest", object{"session_id": id, "add": []string{"new"}, "remove": []string{"old"}}, "TagSessionResponse")
 	watch := object{"generation": 1, "token": hello["session_list_token"]}
 	post("list/subscribe", "SessionListSubscriptionRequest", watch, "SessionListSnapshot")

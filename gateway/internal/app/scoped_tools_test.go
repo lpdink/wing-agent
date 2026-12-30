@@ -239,6 +239,10 @@ func TestOrdinaryRemoteHostSharedAcrossSessions(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	infoC := h.json(t, http.MethodGet, "/api/session/info?session_id="+c, nil, "", http.StatusOK)
+	if !reflect.DeepEqual(infoC["tool_refs"], []any{"remote-host.Echo"}) || len(infoC["tools"].([]any)) != 0 {
+		t.Fatalf("offline stable selection: tool_refs=%v tools=%v", infoC["tool_refs"], infoC["tools"])
+	}
 	// Next round declarations reflect the available set, and neither B nor C
 	// received a full-schema reminder for the silent host change.
 	observerC.send(t, coverageMessage(c, "req-e", "after disconnect"))

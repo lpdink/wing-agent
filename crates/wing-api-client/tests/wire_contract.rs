@@ -267,14 +267,13 @@ const TURN_END_NAIVE: &str = "2026-01-02T05:06:07.123456";
 /// 把 error 会话报成 `success` + exit 0）。少一个字段、改一个名、换一个类型都会红。
 #[test]
 fn session_info_response_round_trips_real_gateway_bodies() {
-    for source in sources!("session_info_wire") {
-        for key in ["info_response", "info_response_legacy"] {
-            let raw = payload(source, key);
-            let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            let info: SessionInfoResponse = serde_json::from_str(&raw)
-                .unwrap_or_else(|e| panic!("{key}: the mirror must decode the gateway body: {e}"));
-            assert_row_round_trips(&info, &original);
-        }
+    let source = include_str!("fixtures/session_info_wire.json");
+    for key in ["info_response", "info_response_legacy"] {
+        let raw = payload(source, key);
+        let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let info: SessionInfoResponse = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{key}: the mirror must decode the gateway body: {e}"));
+        assert_row_round_trips(&info, &original);
     }
 }
 
@@ -283,42 +282,41 @@ fn session_info_response_round_trips_real_gateway_bodies() {
 /// legacy row that never closed a turn.
 #[test]
 fn session_info_response_carries_the_last_turn_fields() {
-    for source in sources!("session_info_wire") {
-        let active: SessionInfoResponse =
-            serde_json::from_str(&payload(source, "info_response")).unwrap();
-        assert_eq!(active.last_turn_end.as_deref(), Some(TURN_END_NAIVE));
-        assert_eq!(
-            active.last_turn_subtype.as_deref(),
-            Some("error_during_execution"),
-            "the gateway's verdict is what `wing wait` reports off the idle exit"
-        );
-        // The rest of the optional surface is non-null in the fixture too — a renamed /
-        // retyped field would otherwise fall back to a default and stay green.
-        assert_eq!(active.status, "idle");
-        assert_eq!(active.model_id.as_deref(), Some("qmodel_latest"));
-        assert!(!active.skills.is_empty());
-        assert!(!active.system_prompt.is_empty());
-        assert!(!active.tags.is_empty());
-        assert!(active.usage.as_ref().unwrap().prompt_tokens > 0);
-        assert!(!active.skills_info.is_empty());
-        assert_eq!(
-            active.tag_meta["pin"].added_at.as_deref(),
-            Some("2026-01-02T04:00:00.000001")
-        );
-        assert_eq!(active.context_stats.message_count, 7);
-        assert_eq!(active.context_stats.total_tokens, 4321);
-        assert!(
-            active
-                .workdir
-                .as_deref()
-                .is_some_and(|path| !path.is_empty())
-        );
+    let source = include_str!("fixtures/session_info_wire.json");
+    let active: SessionInfoResponse =
+        serde_json::from_str(&payload(source, "info_response")).unwrap();
+    assert_eq!(active.last_turn_end.as_deref(), Some(TURN_END_NAIVE));
+    assert_eq!(
+        active.last_turn_subtype.as_deref(),
+        Some("error_during_execution"),
+        "the gateway's verdict is what `wing wait` reports off the idle exit"
+    );
+    // The rest of the optional surface is non-null in the fixture too — a renamed /
+    // retyped field would otherwise fall back to a default and stay green.
+    assert_eq!(active.status, "idle");
+    assert_eq!(active.model_id.as_deref(), Some("qmodel_latest"));
+    assert!(!active.skills.is_empty());
+    assert!(!active.system_prompt.is_empty());
+    assert!(!active.tags.is_empty());
+    assert!(active.usage.as_ref().unwrap().prompt_tokens > 0);
+    assert!(!active.skills_info.is_empty());
+    assert_eq!(
+        active.tag_meta["pin"].added_at.as_deref(),
+        Some("2026-01-02T04:00:00.000001")
+    );
+    assert_eq!(active.context_stats.message_count, 7);
+    assert_eq!(active.context_stats.total_tokens, 4321);
+    assert!(
+        active
+            .workdir
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+    );
 
-        let legacy: SessionInfoResponse =
-            serde_json::from_str(&payload(source, "info_response_legacy")).unwrap();
-        assert_eq!(legacy.last_turn_end, None);
-        assert_eq!(legacy.last_turn_subtype, None);
-    }
+    let legacy: SessionInfoResponse =
+        serde_json::from_str(&payload(source, "info_response_legacy")).unwrap();
+    assert_eq!(legacy.last_turn_end, None);
+    assert_eq!(legacy.last_turn_subtype, None);
 }
 
 // ── `POST /api/session/create` ────────────────────────────────────────────

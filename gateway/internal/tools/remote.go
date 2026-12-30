@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,6 +41,8 @@ type Host struct {
 	ctx      context.Context
 	stop     context.CancelFunc
 	pending  map[string]*pendingCall
+	// sendMu orders Request enqueue against cancellation frames from removal/timeout.
+	sendMu sync.Mutex
 }
 
 type pendingCall struct {
@@ -104,7 +107,7 @@ func (r *Remote) Drop(host *Host, reason string) {
 		return
 	}
 	for callID := range host.pending {
-		settle(host, callID, remoteResult{err: fail("remote tool call aborted: %s", reason)})
+		settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: %s", reason)})
 	}
 	delete(r.hosts, host.clientID)
 	delete(r.registry.namespaces, host.clientID)
@@ -191,17 +194,19 @@ func (r *Remote) RegisterBatch(host *Host, specs []Spec) ([]string, error) {
 	var aborted []string
 	for callID, call := range host.pending {
 		if _, kept := names[call.tool]; !kept {
-			if settle(host, callID, remoteResult{err: fail("remote tool call aborted: tool '%s' unavailable", call.tool)}) {
+			if settle(host, callID, remoteResult{kind: "remote_unavailable", err: fail("remote tool call aborted: tool '%s' unavailable (MCP disconnected or removed)", call.tool)}) {
 				aborted = append(aborted, callID)
 			}
 		}
 	}
 	r.registry.replaceLocked(clientID, bindings)
 	r.registry.mu.Unlock()
-	if canceller, ok := host.sender.(CancelSender); ok {
+	if canceller, ok := host.sender.(CancelSender); ok && len(aborted) > 0 {
+		host.sendMu.Lock()
 		for _, callID := range aborted {
 			canceller.CancelToolCall(callID)
 		}
+		host.sendMu.Unlock()
 	}
 	return refs, nil
 }
@@ -261,16 +266,34 @@ func (r *Remote) dispatch(ctx context.Context, inv *Invocation, clientID, name s
 	if host.ctx.Err() != nil {
 		cancelSend()
 	}
+	host.sendMu.Lock()
+	r.registry.mu.Lock()
+	stillPending := host.pending[callID] == call
+	r.registry.mu.Unlock()
+	if !stillPending {
+		host.sendMu.Unlock()
+		outcome := <-call.done
+		if outcome.kind != "" {
+			inv.recordError(outcome.kind)
+		}
+		if outcome.err != nil {
+			return Output{}, outcome.err
+		}
+		return Output{}, fail("remote tool '%s' aborted before dispatch", name)
+	}
 	err := sendCtx.Err()
 	attempted := err == nil
 	if attempted {
 		err = host.sender.SendToolCall(sendCtx, RemoteRequest{CallID: callID, Name: name, Arguments: args})
 	}
+	host.sendMu.Unlock()
 	canceller, canCancel := host.sender.(CancelSender)
 	finish := func(err error) {
 		outcome := remoteFailure(ctx, deadline, timeout, name, err)
 		if r.finish(host, callID, outcome) && attempted && canCancel && host.ctx.Err() == nil {
+			host.sendMu.Lock()
 			canceller.CancelToolCall(callID)
+			host.sendMu.Unlock()
 		}
 	}
 	if err != nil || budget.Err() != nil {

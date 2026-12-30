@@ -14,7 +14,7 @@ use super::Result;
 use super::StdioSpec;
 use super::input::{INVALID_LIST, rejected_page};
 
-const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
+pub(super) const CLOSED: &str = "MCP process disconnected. Reactivate the session to reconnect.";
 const QUEUE_LIMIT: usize = 64;
 const FRAME_LIMIT: u64 = 16 * 1024 * 1024;
 type Reply = oneshot::Sender<Result<Value>>;
@@ -49,7 +49,11 @@ impl Drop for Pending<'_> {
 }
 
 impl Process {
-    pub fn spawn(program: &StdioSpec, changed: Arc<AtomicBool>) -> Result<Self> {
+    pub fn spawn(
+        program: &StdioSpec,
+        changed: Arc<AtomicBool>,
+        notify: mpsc::UnboundedSender<()>,
+    ) -> Result<Self> {
         let mut command = Command::new(&program.command);
         command
             .args(&program.args)
@@ -82,7 +86,7 @@ impl Process {
             tokio::select! {
                 _ = stopped.changed() => (),
                 _ = exited => (),
-                _ = serve(input, output, rx, changed) => (),
+                _ = serve(input, output, rx, changed, notify) => (),
             }
             #[cfg(unix)]
             // SAFETY: process_group(0) made the child its own leader. WNOWAIT keeps its PID reserved until wait below.
@@ -102,7 +106,11 @@ impl Process {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.is_closed() || *self.closed.borrow()
+    }
+
+    pub fn is_connection_lost_error(&self, error: &str) -> bool {
+        self.is_closed() || error == CLOSED
     }
 
     pub async fn closed(&self) {
@@ -164,6 +172,7 @@ async fn serve(
     output: ChildStdout,
     mut outgoing: mpsc::Receiver<Outgoing>,
     changed: Arc<AtomicBool>,
+    notify: mpsc::UnboundedSender<()>,
 ) -> std::io::Result<()> {
     let mut pending = HashMap::<String, Reply>::new();
     let mut reader = BufReader::new(output);
@@ -215,7 +224,9 @@ async fn serve(
                 let frame: Value = serde_json::from_str(raw)?;
                 line.clear();
                 if frame["jsonrpc"] != "2.0" { break; }
-                let Some(response) = receive(frame, &mut pending, &changed) else { continue };
+                let Some(response) = receive(frame, &mut pending, &changed, &notify) else {
+                    continue;
+                };
                 response
             }
         };
@@ -233,6 +244,7 @@ fn receive(
     mut frame: Value,
     pending: &mut HashMap<String, Reply>,
     changed: &AtomicBool,
+    notify: &mpsc::UnboundedSender<()>,
 ) -> Option<Value> {
     if let Some(method) = frame.get("method") {
         if let Some(id) = frame.get("id") {
@@ -244,6 +256,7 @@ fn receive(
         }
         if method == "notifications/tools/list_changed" {
             changed.store(true, Ordering::Release);
+            let _ = notify.send(());
         }
         return None;
     }
@@ -273,48 +286,4 @@ async fn observing_leader_exit_still_leaves_the_status_for_wait() {
     .await
     .unwrap();
     assert_eq!(child.wait().await.unwrap().code(), Some(23));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::acp::mcp::{Activation, Connection, transport::Endpoint};
-
-    #[tokio::test]
-    async fn a_stalled_reaper_cannot_block_other_disconnects() {
-        let mut activation = Activation::default();
-        let mut stops = Vec::new();
-        for name in ["one", "two"] {
-            let (tx, _) = mpsc::channel(1);
-            let (stop, stopped) = watch::channel(());
-            let (_closed, stop_closed) = watch::channel(false);
-            stops.push(stopped);
-            activation.connections.push(Connection {
-                name: name.into(),
-                endpoint: Endpoint::Stdio(Process {
-                    tx,
-                    stop,
-                    closed: stop_closed,
-                }),
-                changed: Arc::default(),
-            });
-        }
-        let slot = tokio::sync::Mutex::new(activation);
-        {
-            let close = Activation::close(&slot, None, "");
-            tokio::pin!(close);
-            assert!(futures_util::poll!(&mut close).is_pending());
-            assert!(stops.iter().all(|s| s.has_changed().unwrap()));
-        }
-        // Dropping the SDK driver mid-shutdown must leave the outer cleanup able to wait for both workers.
-        assert_eq!(slot.lock().await.connections.len(), 2);
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            Activation::close(&slot, None, ""),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, Err("MCP disconnect timed out"));
-        assert!(slot.lock().await.connections.is_empty());
-    }
 }

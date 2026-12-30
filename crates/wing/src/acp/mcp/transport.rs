@@ -1,9 +1,6 @@
-use std::sync::{Arc, atomic::AtomicBool};
-
 use agent_client_protocol::UntypedMessage;
 use serde_json::{Value, json};
 
-use super::host::Host;
 use super::input::INVALID_LIST;
 use super::stdio::Process;
 use super::{Peer, Result};
@@ -32,23 +29,23 @@ async fn rpc(peer: &Peer, method: &str, params: Value) -> Result<Value> {
 }
 
 impl Endpoint {
-    pub async fn connect(
-        peer: &Peer,
-        host: &Arc<Host>,
-        changed: &Arc<AtomicBool>,
-        server_id: &str,
-        session_id: &str,
-    ) -> Result<Self> {
+    pub async fn connect(peer: &Peer, server_id: &str) -> Result<Self> {
         let response = rpc(peer, "mcp/connect", json!({"serverId":server_id})).await?;
         let id = response["connectionId"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
             .ok_or("Invalid MCP connection ID")?;
-        host.register_connection(id, changed, session_id)?;
         Ok(Self::Acp {
             peer: peer.clone(),
             id: id.to_owned(),
         })
+    }
+
+    pub fn is_connection_lost(&self, error: &str) -> bool {
+        match self {
+            Self::Acp { .. } => error == "MCP client request failed",
+            Self::Stdio(process) => process.is_connection_lost_error(error),
+        }
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {

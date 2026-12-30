@@ -75,7 +75,7 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 		}
 		st.asides[requestID] = flight
 		st.publish(events.wire().Started())
-		return st.asideRequest(requestID, purpose, tail), nil
+		return st.asideRequest(requestID, purpose, tail)
 	})
 	if err != nil {
 		return AsideResult{}, err
@@ -90,9 +90,12 @@ func (s *Service) Aside(ctx context.Context, id, requestID, purpose string, tail
 	return result, errors.Join(runErr, settleErr)
 }
 
-func (st *state) asideRequest(requestID, purpose string, tail conversation.Message) AsideRequest {
+func (st *state) asideRequest(requestID, purpose string, tail conversation.Message) (AsideRequest, error) {
+	if err := st.refreshTools(); err != nil {
+		return AsideRequest{}, err
+	}
 	return AsideRequest{SessionID: st.managed.id, RequestID: requestID, Purpose: purpose, Tail: tail,
-		Execution: st.managed.binding.execution(st.managed), History: st.chain.Window()}
+		Execution: st.managed.binding.execution(st.managed), History: st.chain.Window()}, nil
 }
 
 type asideEvents struct {
