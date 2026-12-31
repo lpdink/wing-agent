@@ -9,10 +9,11 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: tool-schema-${{ github.event.pull_request.number }}
+  group: tool-schema-${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || github.event.pull_request.number }}
 
 jobs:
   notify:
+    if: github.event.action != 'edited' || github.event.changes.base.ref.from
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -29,11 +30,11 @@ jobs:
             const files = await github.paginate(pulls.listFiles, { ...target, per_page: 100 });
             const path = 'gateway/internal/tools/testdata/builtin-declarations.json';
             const changed = files.some(f => f.filename === path || f.previous_filename === path);
-            if (!changed && files.length !== pr.changed_files) throw new Error('Incomplete PR file list');
             const label = 'tool-schema';
-            const labeled = pr.labels.some(l => l.name === label);
             const { data: current } = await pulls.get(target);
             if (current.state !== 'open' || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref) return;
+            if (!changed && files.length !== current.changed_files) throw new Error('Incomplete PR file list');
+            const labeled = current.labels.some(l => l.name === label);
             if (!changed) {
               if (labeled) await issues.removeLabel({ ...issue, name: label });
               return;

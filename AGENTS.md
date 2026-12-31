@@ -62,4 +62,4 @@ Wing 0.x 要求自有组件同步升级。新增仅为已退役行为服务的�
 
 保持模型熟悉的工具名和参数。描述只保留调用所需的语义与限制，避免重复参数表、实现细节和防御性指令。新增回执文字须考虑每次调用的开销。
 
-`TestBuiltinDeclarations` 将真实注册的全部内置工具与 `gateway/internal/tools/testdata/builtin-declarations.json` 对比。若有意修改，在 `gateway/` 运行 `go test ./internal/tools -run '^TestBuiltinDeclarations$' -update-tool-declarations`，逐项审阅快照差异，在 PR 中说明动机和开销。快照改动会触发 `tool-schema` 标签和一条维护者提醒。
+新增内置工具应通过 `InstallBuiltins` 或 `InstallMemory` 注册。`TestBuiltinDeclarations` 将真实注册的全部内置工具与 `gateway/internal/tools/testdata/builtin-declarations.json` 对比。若有意修改，在 `gateway/` 运行 `go test ./internal/tools -run '^TestBuiltinDeclarations$' -update-tool-declarations`，逐项审阅快照差异，在 PR 中说明动机和开销。快照改动会触发 `tool-schema` 标签和一条维护者提醒。

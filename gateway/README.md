@@ -173,6 +173,7 @@ make patch-cov-rust
 - Go 默认输出 `target/go/coverage-go.out` 和 `target/go/patch-go.json`，CI 归档 `go-coverage`、`go-patch` 和 `coverage-go-unit`。Rust 使用 `coverage-rust.lcov` 和 `patch-rust.json`，CI 归档 `coverage-rust`。基线没有 `gateway/go.mod` 时，Go 总量差值和增量不可比，保留当前实测，后续具备同口径基线时照常判定。
 - [Probe Coverage](../.github/workflows/probe-coverage.yml) 对非草稿 PR 独立比较 head 与 merge-base。两侧各用自己的依赖、场景和产物。基线缺 Go 模块或 `libs/wing-probe/uv.lock` 时只测 head 并注明原因。`probe-coverage-ab` 包含 JSON、profile、严格报告和日志。报告按 Git diff 对齐改名和移动，列新增未覆盖、掉落、新增覆盖及未测改动文件。单测与集成总量变化不足 0.2 个百分点、集成逐行变化仅 1 至 15 行时，留意报告的噪声提示。集成覆盖率和性能报告没有新增阈值门禁，测量失败仍须排查。
 - [性能工作流](../.github/workflows/perf.yml) 自动覆盖目标为 `develop` 的 PR。Probe 与性能报告另可手动指定 PR。只读测量和评论发布分离，仅同仓且受信的目标允许更新评论，发布前再次核对 PR。Fork 查看运行摘要和归档。
+- [工具声明提醒](../.github/workflows/tool-schema.yml) 根据内置工具快照变更添加 `tool-schema` 标签并评论一次，撤销变更后移除标签。Go 测试会拦截漏更快照的改动。
 - [自动审查](../.github/workflows/wing-review.yml) 对受信目标的同仓 OWNER PR 在打开或重新打开时触发。手动入口要求默认分支。`pull_request_target` 使用受信版本，超大 diff 通过本地 Git 对象读取。若目标仍使用旧工作流，本次 PR 的 head 无法替换该版本，旧 API 仍可能受 diff 上限影响。
 
 ## 本地测量
