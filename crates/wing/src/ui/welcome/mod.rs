@@ -2,7 +2,7 @@
 //!
 //! 拼成它的五样东西：
 //!
-//! * **海鸥**（[`art`] 的字母网格 + [`sprite`] 的半格渲染）：待机是站姿 chibi，
+//! * **幼燕**（[`art`] 的字母网格 + [`sprite`] 的半格渲染）：待机是站姿 chibi，
 //!   agent 干活时切成飞行扇翅 —— "它在飞" = "它在干活"；
 //! * **wordmark**（[`wordmark`]）：命令行字标 `❯ wing_`，逐字出现后光标闪两次。
 //!   大字按信息列宽度使用紧凑或宽版字形；
@@ -29,7 +29,7 @@
 //!
 //! ## 重绘成本
 //!
-//! 海鸥是常驻 idle 循环（与 dsh 的像素鲸鱼同语义），但**只在欢迎屏真的在视口里
+//! 幼燕是常驻 idle 循环（与 dsh 的像素鲸鱼同语义），但**只在欢迎屏真的在视口里
 //! 时才走时钟**：会话一旦长出消息、header 被滚出视口，`needs_rebuild` /
 //! `next_frame` 全部短路，run loop 的那个 select 臂停摆 —— 看不见的东西不花钱。
 //! 用户滚回顶部看历史时，动作自然续上。
@@ -70,7 +70,7 @@ use motion::Motion;
 use motion::PerchedFrame;
 use motion::Pose;
 
-/// 海鸥在 header 里占的终端行数（两个姿态对齐到同一高度，切换不跳版）。
+/// 幼燕在 header 里占的终端行数（两个姿态对齐到同一高度，切换不跳版）。
 ///
 /// `pub(crate)`：首次运行向导的背板（`cmd::setup`）按同一份几何排版。
 pub(crate) const ART_TERM_ROWS: usize = 13;
@@ -79,19 +79,19 @@ pub(crate) const ART_TERM_ROWS: usize = 13;
 /// 没有余量就会裁掉头冠的像素行，读起来像被压扁而不是跳起来。
 pub(crate) const PERCHED_TOP_PAD: usize = 2;
 
-/// 海鸥与右侧文字列之间的空列数。
+/// 幼燕与右侧文字列之间的空列数。
 pub(crate) const ART_GAP: usize = 3;
 
-/// 海鸥的最宽列数（两个姿态取大）。
+/// 幼燕的最宽列数（两个姿态取大）。
 const ART_COLS: usize = if PERCHED_IDLE_COLS > FLY_0_COLS {
     PERCHED_IDLE_COLS
 } else {
     FLY_0_COLS
 };
 
-/// 整块布局需要的最小列数：海鸥 + 间隔 + 文字预算。
+/// 整块布局需要的最小列数：幼燕 + 间隔 + 文字预算。
 ///
-/// 文字预算刻意压得比"最长一行"窄 —— 键位 / tip / 入口行允许省略，海鸥不能让
+/// 文字预算刻意压得比"最长一行"窄 —— 键位 / tip / 入口行允许省略，幼燕不能让
 /// 出去：`App::draw` 传进来的是**内容宽**（终端宽减滚动条 gutter 2），这条线要
 /// 让 80 列（多数终端的默认宽）也落在整块档里。
 const FULL_MIN: u16 = (ART_COLS + ART_GAP + TEXT_MIN) as u16;
@@ -198,9 +198,9 @@ fn plural(n: usize) -> &'static str {
 /// header 的宽度档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
-    /// 海鸥 + 文字列。
+    /// 幼燕 + 文字列。
     Full,
-    /// 只有文字列（窄屏先撤海鸥：海鸥被截只是一块色块，文字被截才是读不出来的句子）。
+    /// 只有文字列（窄屏先撤幼燕：幼燕被截只是一块色块，文字被截才是读不出来的句子）。
     Compact,
     /// 只有一行 wordmark。
     Minimal,
@@ -385,9 +385,9 @@ impl Welcome {
                     self.tip.text,
                     facts,
                 );
-                let art = gull_lines(pose, accent, palette.appearance);
+                let art = swallow_lines(pose, accent, palette.appearance);
                 // 右列竖直居中：2x 大字（5 + 7 行 = 12）比盒子矮 1 行，1x（3 + 7 = 10）矮 3 行。余数行给**上方**（向上
-                // 取整）：两档的大字首行因此留在原位，品牌锁合不动；向下取整会把整列上移一行。代价是名牌末行与海鸥的脚
+                // 取整）：两档的大字首行因此留在原位，品牌锁合不动；向下取整会把整列上移一行。代价是名牌末行与幼燕的脚
                 // 共用盒底那一行。
                 let offset = ART_TERM_ROWS.saturating_sub(column.len()).div_ceil(2);
                 let mut lines = Vec::with_capacity(ART_TERM_ROWS);
@@ -463,8 +463,8 @@ impl Welcome {
     }
 }
 
-/// 这一帧的海鸥：姿态 → 字母网格 + 竖直偏移，统一补到 [`ART_TERM_ROWS`] 行。
-fn gull_lines(
+/// 这一帧的幼燕：姿态 → 字母网格 + 竖直偏移，统一补到 [`ART_TERM_ROWS`] 行。
+fn swallow_lines(
     pose: Pose,
     accent: sprite::Rgb,
     appearance: crate::config::Appearance,
@@ -809,7 +809,7 @@ pub(crate) fn identity_text(lines: &[Line<'_>]) -> String {
         .find(|line| line.spans.iter().any(|s| s.content.contains("wing · ")))
         .expect("身份行在名牌右列");
     let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
-    // 身份行左边还有海鸥的字形（半格 `▀` 一个 3 字节），从品牌起切到行尾。
+    // 身份行左边还有幼燕的字形（半格 `▀` 一个 3 字节），从品牌起切到行尾。
     text[text.find("wing · ").expect("身份行带 brand")..]
         .trim_end()
         .to_string()
@@ -1062,7 +1062,7 @@ mod tests {
     #[test]
     fn nothing_loaded_keeps_the_header_height() {
         // 事实缺席（0/0 / 无快照）时身份行退成 `wing · dev · <commit>`：**行数不变**，
-        // header 的高度因此在任何宽度档里都不随 sync 变化（Full 档由海鸥的画盒定，
+        // header 的高度因此在任何宽度档里都不随 sync 变化（Full 档由幼燕的画盒定，
         // Compact 档由文字列定），sync 到达时下方内容不会跳一行。
         let mut w = welcome();
         let now = Instant::now();
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn full_layout_has_the_gull_and_the_wordmark() {
+    fn full_layout_has_the_swallow_and_the_wordmark() {
         let mut w = welcome();
         let lines = w.build(
             &palette(),
@@ -1142,15 +1142,15 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        // 用品牌色指纹判海鸥在场：wordmark 也画 `▀`/`▄`，只数半格字符的话
-        // 把海鸥整个删掉断言照样绿。
-        let amber = ratatui::style::Color::Rgb(245, 169, 60); // 喙 / 脚：只有海鸥用
+        // 用品牌色指纹判幼燕在场：wordmark 也画 `▀`/`▄`，只数半格字符的话
+        // 把幼燕整个删掉断言照样绿。
+        let amber = ratatui::style::Color::Rgb(245, 169, 60); // 喙 / 脚：只有幼燕用
         assert!(
             lines.iter().any(|l| l
                 .spans
                 .iter()
                 .any(|s| s.style.fg == Some(amber) || s.style.bg == Some(amber))),
-            "海鸥得画出来"
+            "幼燕得画出来"
         );
         assert!(
             joined.contains("dev ·") || joined.contains("v0."),
@@ -1227,7 +1227,7 @@ mod tests {
     #[test]
     fn keys_fit_an_80_column_terminal() {
         // 80 列（多数终端的默认宽）是最常见的档位：内容宽 = 80 - 滚动条 gutter(2)，
-        // 减去海鸥与间隔就是文字预算。键位行差 1 列就会在最多人看到的宽度上省略。
+        // 减去幼燕与间隔就是文字预算。键位行差 1 列就会在最多人看到的宽度上省略。
         let budget = 80 - 2 - (ART_COLS + ART_GAP);
         let keys = plain_keys_line(&palette());
         assert!(
@@ -1247,7 +1247,7 @@ mod tests {
 
     #[test]
     fn the_info_column_never_overflows_the_art_box() {
-        // Full 档右列骑在海鸥的 13 行盒子里：列比盒子高时多出来的行会被静默丢掉
+        // Full 档右列骑在幼燕的 13 行盒子里：列比盒子高时多出来的行会被静默丢掉
         // （不是截断，是整行消失）。2x 大字 5 行 + 名牌 7 行 = 12 是当前天花板 ——
         // 名牌加行、大字加档都会撞到它，所以钉在每一个宽度上。
         let palette = palette();
@@ -1649,7 +1649,7 @@ mod tests {
             "整块居中：左 {left} 右 {right}（差 ≤ 1 列）"
         );
         // 块宽本身不受居中位移影响（App 用它定输入卡的宽度）。
-        assert_eq!(w.block_width(), 86, "2x 大字 + 40 列海鸥");
+        assert_eq!(w.block_width(), 86, "2x 大字 + 40 列幼燕");
     }
 
     #[test]
@@ -1747,9 +1747,9 @@ mod tests {
 
     #[test]
     fn the_width_ladder_is_the_recorded_one() {
-        // 档位表（**内容宽** → 形态）。Full 档一出现，海鸥就吃掉 40 列，比它窄的
+        // 档位表（**内容宽** → 形态）。Full 档一出现，幼燕就吃掉 40 列，比它窄的
         // Compact 档反而更宽 —— 这条"变宽反而变小"是 FULL_MIN 既定优先级的代价
-        // （80 列必须落在整块档、海鸥不能让出去），表就是它的契约。
+        // （80 列必须落在整块档、幼燕不能让出去），表就是它的契约。
         let palette = palette();
         let column_of = |content: u16| -> usize {
             match layout_for(content) {
@@ -1779,7 +1779,7 @@ mod tests {
         };
         let height = |content: u16| column(content).0.len();
 
-        // Compact 档（无海鸥）：信息列 = 内容宽 − 1。
+        // Compact 档（无幼燕）：信息列 = 内容宽 − 1。
         assert_eq!(shape(COMPACT_MIN - 1), (false, false), "最窄档没列");
         assert_eq!(shape(COMPACT_MIN), (false, true), "内容 40：1x + 分节线");
         assert_eq!(shape(45), (false, true), "内容 45：1x（信息列 44 < 46）");
@@ -1787,7 +1787,7 @@ mod tests {
         assert_eq!(shape(47), (true, true), "内容 47：2x 起（信息列 46）");
         assert_eq!(shape(FULL_MIN - 1), (true, true), "内容 73：2x");
 
-        // Full 档（海鸥 + 间隔 40 列）：信息列从 34 列起步。
+        // Full 档（幼燕 + 间隔 40 列）：信息列从 34 列起步。
         assert_eq!(shape(FULL_MIN), (false, true), "内容 74：1x + 分节线");
         assert_eq!(shape(FULL_MIN + 11), (false, true), "内容 85：1x");
         assert_eq!(shape(FULL_MIN + 12), (true, true), "内容 86：2x");
@@ -1924,7 +1924,7 @@ mod tests {
 
     #[test]
     fn art_letters_are_in_palette() {
-        let accent = (34, 211, 238);
+        let accent = (1, 2, 3);
         let grids: &[&[&str]] = &[
             PERCHED_IDLE,
             PERCHED_BLINK,
@@ -1937,13 +1937,27 @@ mod tests {
             FLY_4,
             FLY_5,
         ];
-        for grid in grids {
-            for row in *grid {
-                for ch in row.chars() {
+        for (index, grid) in grids.iter().enumerate() {
+            for appearance in [
+                crate::config::Appearance::Dark,
+                crate::config::Appearance::Light,
+            ] {
+                for ch in grid.iter().flat_map(|row| row.chars()) {
                     assert!(
-                        ch == '.'
-                            || sprite::brand(ch, accent, crate::config::Appearance::Dark).is_some(),
-                        "帧数据里有调色板不认识的字母 {ch:?}"
+                        ch == '.' || sprite::brand(ch, accent, appearance).is_some(),
+                        "第 {index} 帧有调色板不认识的字母 {ch:?}"
+                    );
+                }
+                let lines = sprite::lines(grid, accent, 0, appearance);
+                for ink in [
+                    Color::Rgb(255, 81, 38),
+                    Color::Rgb(accent.0, accent.1, accent.2),
+                ] {
+                    assert!(
+                        lines.iter().flat_map(|line| &line.spans).any(|span| {
+                            span.style.fg == Some(ink) || span.style.bg == Some(ink)
+                        }),
+                        "第 {index} 帧缺少红喉或主题色翼斑 {ink:?}"
                     );
                 }
             }
@@ -1954,7 +1968,7 @@ mod tests {
     fn both_poses_share_one_height() {
         let accent = (34, 211, 238);
         assert_eq!(
-            gull_lines(
+            swallow_lines(
                 Pose::Perched {
                     frame: PerchedFrame::Idle,
                     lift: 0
@@ -1966,7 +1980,7 @@ mod tests {
             ART_TERM_ROWS
         );
         assert_eq!(
-            gull_lines(
+            swallow_lines(
                 Pose::Flying { frame: 0 },
                 accent,
                 crate::config::Appearance::Dark
@@ -1975,7 +1989,7 @@ mod tests {
             ART_TERM_ROWS
         );
         assert_eq!(
-            gull_lines(
+            swallow_lines(
                 Pose::Perched {
                     frame: PerchedFrame::Idle,
                     lift: 2
@@ -2022,7 +2036,7 @@ mod tests {
             (PerchedFrame::Flutter2, PERCHED_FLUTTER2),
         ];
         for (frame, grid) in perched {
-            let lines = gull_lines(
+            let lines = swallow_lines(
                 Pose::Perched { frame, lift: 0 },
                 accent,
                 crate::config::Appearance::Dark,
@@ -2037,7 +2051,7 @@ mod tests {
             .iter()
             .enumerate()
         {
-            let lines = gull_lines(
+            let lines = swallow_lines(
                 Pose::Flying { frame },
                 accent,
                 crate::config::Appearance::Dark,
@@ -2057,7 +2071,7 @@ mod tests {
         // 抬升只该改变像素落在哪一格，不该让任何像素消失。
         let accent = (34, 211, 238);
         let pixels = |lift: u8| -> usize {
-            gull_lines(
+            swallow_lines(
                 Pose::Perched {
                     frame: PerchedFrame::Idle,
                     lift,
@@ -2078,7 +2092,7 @@ mod tests {
             .sum()
         };
         let stand = pixels(0);
-        assert!(stand > 200, "站姿该有一整只海鸥的墨迹，实际 {stand}");
+        assert!(stand > 200, "站姿该有一整只幼燕的墨迹，实际 {stand}");
         assert_eq!(pixels(1), stand, "呼吸抬半格丢像素了");
         assert_eq!(pixels(2), stand, "跳起抬一格丢像素了");
     }
