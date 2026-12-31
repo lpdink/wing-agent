@@ -5,7 +5,7 @@
 //! （上下各拿一个颜色，格子内部的色彩过渡因此是半格粒度）。只画半格的格子
 //! **只设前景** —— 给 `▄` 配背景会把本该透明的上半整格填成对面那半的颜色。
 //!
-//! 深底提亮描边和尾羽，浅底用墨色勾边。翼斑 `A` 跟随主题 accent。
+//! 深浅两套海鸥配色。自定义 accent 只改变护目镜高光 `C`。
 
 use ratatui::style::Color;
 use ratatui::style::Style;
@@ -16,31 +16,32 @@ use crate::config::Appearance;
 
 pub use crate::ui::shimmer::Rgb;
 
-/// 字母 → 品牌色。`None` = 透明（`.`）。`A` = 主题 accent，渲染期填入。
+/// 字母 → 海鸥像素。`accent` 只传自定义值，`None` 保留原画的镜片高光。
 ///
 /// 未知字母返回 `None`：帧数据写错时画成透明，比 panic 或画成黑块体面；
 /// 帧数据的字母表由单测钉死（见 `mod.rs` 的 `art_letters_are_in_palette`）。
-pub fn brand(letter: char, accent: Rgb, appearance: Appearance) -> Option<Rgb> {
-    let light = appearance == Appearance::Light;
-    Some(match letter {
-        '.' => return None,
-        'O' if light => (20, 23, 25),
-        'O' => (129, 151, 174),
-        'D' if light => (34, 42, 54),
-        'D' => (39, 53, 77),
-        'S' if light => (56, 75, 102),
-        'S' => (71, 95, 124),
-        'G' if light => (138, 165, 195),
-        'G' => (173, 200, 224),
-        'W' if light => (201, 211, 226),
-        'W' => (247, 249, 252),
-        'E' => (20, 23, 25),
-        'H' => (255, 240, 205),
-        'B' => (245, 169, 60),
-        'R' => (255, 81, 38),
-        'M' => (186, 53, 36),
-        'A' => accent,
+pub fn brand(letter: char, accent: Option<Rgb>, appearance: Appearance) -> Option<Rgb> {
+    let (dark, light) = match letter {
+        'O' => ((78, 121, 173), (21, 37, 74)),
+        'K' => ((16, 30, 66), (16, 29, 59)),
+        'W' => ((255, 254, 244), (241, 250, 255)),
+        'I' => ((189, 227, 255), (176, 217, 255)),
+        'B' => ((72, 139, 223), (52, 121, 210)),
+        'C' => ((72, 231, 255), (35, 213, 250)),
+        'R' => ((255, 81, 66), (252, 68, 60)),
+        'M' => ((191, 36, 65), (179, 28, 55)),
+        'Y' => ((255, 191, 56), (255, 179, 38)),
+        'P' => ((255, 159, 145), (255, 153, 140)),
         _ => return None,
+    };
+    let rgb = match appearance {
+        Appearance::Dark => dark,
+        Appearance::Light => light,
+    };
+    Some(if letter == 'C' {
+        accent.unwrap_or(rgb)
+    } else {
+        rgb
     })
 }
 
@@ -51,7 +52,7 @@ pub fn brand(letter: char, accent: Rgb, appearance: Appearance) -> Option<Rgb> {
 ///   姿态切换时 header 不跳版。
 pub fn lines_padded(
     grid: &[&str],
-    accent: Rgb,
+    accent: Option<Rgb>,
     row_shift: i32,
     pad_top: usize,
     term_rows: usize,
@@ -71,7 +72,7 @@ pub fn lines_padded(
 /// 行尾透明格截掉、相邻同色格合并成一个 span：与旧版像素 W 同样的两条瘦身。
 pub fn lines(
     grid: &[&str],
-    accent: Rgb,
+    accent: Option<Rgb>,
     row_shift: i32,
     appearance: Appearance,
 ) -> Vec<Line<'static>> {
@@ -126,7 +127,7 @@ fn pixel(grid: &[&str], col: usize, row: i32) -> Option<char> {
     (ch != '.').then_some(ch)
 }
 
-fn color(letter: char, accent: Rgb, appearance: Appearance) -> Color {
+fn color(letter: char, accent: Option<Rgb>, appearance: Appearance) -> Color {
     match brand(letter, accent, appearance) {
         Some((r, g, b)) => Color::Rgb(r, g, b),
         None => Color::Reset,
@@ -141,7 +142,7 @@ mod tests {
 
     #[test]
     fn full_cell_uses_fg_and_bg() {
-        let lines = lines(TINY, (0, 0, 0), 0, Appearance::Dark);
+        let lines = lines(TINY, None, 0, Appearance::Dark);
         assert_eq!(lines.len(), 2, "3 像素行 -> 2 终端行");
         let span = lines[0]
             .spans
@@ -149,22 +150,22 @@ mod tests {
             .find(|s| s.content.contains('▀'))
             .expect("有墨迹");
         assert_eq!(span.content.as_ref(), "▀▀", "同色合并成一个 span");
-        assert!(matches!(span.style.fg, Some(Color::Rgb(247, 249, 252))));
-        assert!(matches!(span.style.bg, Some(Color::Rgb(247, 249, 252))));
+        assert!(matches!(span.style.fg, Some(Color::Rgb(255, 254, 244))));
+        assert!(matches!(span.style.bg, Some(Color::Rgb(255, 254, 244))));
     }
 
     #[test]
     fn half_cell_has_no_background() {
         // 第 2 终端行：上像素 = 描边、下像素透明 -> 只有前景。
-        let span = &lines(TINY, (0, 0, 0), 0, Appearance::Dark)[1].spans[0];
+        let span = &lines(TINY, None, 0, Appearance::Dark)[1].spans[0];
         assert_eq!(span.content.as_ref(), "▀▀▀▀");
         assert!(span.style.bg.is_none(), "半格不能带背景");
     }
 
     #[test]
     fn row_shift_lifts_the_sprite() {
-        let idle = lines(TINY, (0, 0, 0), 0, Appearance::Dark);
-        let hop = lines(TINY, (0, 0, 0), -2, Appearance::Dark);
+        let idle = lines(TINY, None, 0, Appearance::Dark);
+        let hop = lines(TINY, None, -2, Appearance::Dark);
         assert_eq!(idle.len(), hop.len());
         // 上移两像素行：描边行顶到第 0 终端行的下半，末行全空。
         assert!(hop[1].spans.is_empty() || hop[1].spans.iter().all(|s| s.content.is_empty()));
@@ -174,7 +175,7 @@ mod tests {
 
     #[test]
     fn trailing_transparent_is_trimmed() {
-        let lines = lines(&[".W..", "...."], (0, 0, 0), 0, Appearance::Dark);
+        let lines = lines(&[".W..", "...."], None, 0, Appearance::Dark);
         let width: usize = lines[0]
             .spans
             .iter()
@@ -185,13 +186,12 @@ mod tests {
 
     #[test]
     fn unknown_letters_are_transparent() {
-        assert!(brand('?', (1, 2, 3), Appearance::Dark).is_none());
-        assert!(brand('.', (1, 2, 3), Appearance::Dark).is_none());
-        assert!(brand('W', (1, 2, 3), Appearance::Dark).is_some());
-        assert_eq!(brand('A', (9, 8, 7), Appearance::Dark), Some((9, 8, 7)));
+        assert!(brand('?', None, Appearance::Dark).is_none());
+        assert!(brand('.', None, Appearance::Dark).is_none());
+        assert!(brand('W', None, Appearance::Dark).is_some());
         assert_ne!(
-            brand('W', (1, 2, 3), Appearance::Dark),
-            brand('W', (1, 2, 3), Appearance::Light),
+            brand('W', None, Appearance::Dark),
+            brand('W', None, Appearance::Light),
             "the body must switch palettes with the background"
         );
     }

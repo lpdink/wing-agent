@@ -75,7 +75,7 @@ pub struct Spec {
     pub preset: Option<ColorPreset>,
     /// 输入卡里的草稿（`None` = 空草稿，显示占位文案）。
     pub draft: Option<String>,
-    /// agent 在干活：活动栏 + 飞行姿态的幼燕。
+    /// agent 在干活：活动栏 + 飞行姿态的海鸥。
     pub working: bool,
     /// 这个会话被置顶：状态栏 pin 那一块画成"已置顶"（`✦` + `warning`）。
     /// 置顶是标签面的事实，与"谁在说话"正交 —— 默认不置顶。
@@ -161,7 +161,7 @@ impl Frame {
     /// 与 [`Frame::rows`] 的两点差别就是"文本"与"格子"的差别：宽字形的续格收掉
     /// （CJK 不会每字之间夹一个空格），带背景色的 `▀` / `▄` 还原成 `█` —— 半格
     /// 像素的「实心」来自前景画上半、背景画下半，没有颜色时那一格会瘦一半（像素
-    /// 大字与幼燕会整片看着缺一半）。只替换半格字形，不碰空格 —— 输入卡与状态栏
+    /// 大字与海鸥会整片看着缺一半）。只替换半格字形，不碰空格 —— 输入卡与状态栏
     /// 的底色不会被涂成实心块。
     pub fn plain(&self) -> String {
         let area = self.buffer.area;
@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn plain_turns_a_backed_half_block_into_a_solid_one() {
-        // 没有颜色时 `▀`（前景上半 + 背景下半）只画出上半：像素大字与幼燕会瘦一半。
+        // 没有颜色时 `▀`（前景上半 + 背景下半）只画出上半：像素大字与海鸥会瘦一半。
         let mut cell = ratatui::buffer::Cell::default();
         cell.set_symbol("▀");
         cell.set_bg(Color::Rgb(1, 2, 3));

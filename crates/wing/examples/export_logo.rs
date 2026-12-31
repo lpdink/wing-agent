@@ -1,4 +1,4 @@
-//! 导出 Wing TUI 欢迎屏的像素预览，复用 [`wing::ui::welcome::art`] 的幼燕 Ember
+//! 导出 Wing TUI 欢迎屏的像素预览，复用 [`wing::ui::welcome::art`] 的飞行员海鸥
 //! 和 [`wing::ui::welcome::wordmark::Size::settled_pixels`] 的定格字标。
 //!
 //! ```text
@@ -6,7 +6,7 @@
 //! cargo run -p wing --example export_logo -- /tmp/x  # 指定输出目录
 //! ```
 //!
-//! `tui-dark.svg` 和 `tui-light.svg` 展示飞行姿态与 `❯ wing_`，`ember.svg` 展示待机姿态。
+//! `tui-dark.svg` 和 `tui-light.svg` 展示飞行姿态与 `❯ wing_`，`pilot-gull.svg` 展示待机姿态。
 //! 预览文件与 `assets/` 下的正式横幅分开命名，避免覆盖发布素材。
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -20,14 +20,11 @@ use wing::ui::welcome::sprite;
 use wing::ui::welcome::sprite::Rgb;
 use wing::ui::welcome::wordmark;
 
-/// 预览统一用青色绘制翼斑。
-const ACCENT: Rgb = (34, 211, 238);
-
-/// 幼燕与字标之间的间隔像素。
+/// 海鸥与字标之间的间隔像素。
 const GAP: usize = 5;
 /// 组合图四周留白。
 const PAD: usize = 4;
-/// 每个幼燕像素的显示尺寸。
+/// 每个海鸥像素的显示尺寸。
 const SCALE: usize = 6;
 
 /// 一条矩形：`(x, y, w, h, color)`。
@@ -37,7 +34,7 @@ fn hex(rgb: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
 }
 
-/// 字母网格 → rect：行内合并同名同色的连续段。`appearance` 决定幼燕的描边与羽色。
+/// 字母网格 → rect：行内合并同名同色的连续段。`appearance` 决定海鸥的描边与羽色。
 fn sprite_rects(
     grid: &[&str],
     x0: usize,
@@ -49,14 +46,14 @@ fn sprite_rects(
         let chars: Vec<char> = row.chars().collect();
         let mut x = 0;
         while x < chars.len() {
-            let Some(rgb) = sprite::brand(chars[x], ACCENT, appearance) else {
+            let Some(rgb) = sprite::brand(chars[x], None, appearance) else {
                 x += 1;
                 continue;
             };
             let color = hex(rgb);
             let start = x;
             while x < chars.len()
-                && sprite::brand(chars[x], ACCENT, appearance)
+                && sprite::brand(chars[x], None, appearance)
                     .map(hex)
                     .as_deref()
                     == Some(color.as_str())
@@ -102,20 +99,20 @@ fn svg(rects: &[Rect], width: usize, height: usize, scale: usize, title: &str) -
     out
 }
 
-/// 飞行中的幼燕与定格字标垂直居中。viewBox 的单位是半个幼燕像素。
+/// 飞行中的海鸥与定格字标垂直居中。viewBox 的单位是半个海鸥像素。
 fn banner(appearance: wing::config::Appearance) -> String {
-    let swallow = art::FLY_3;
-    let swallow_w = art::FLY_3_COLS;
-    let swallow_h = swallow.len();
+    let gull = art::FLY_3;
+    let gull_w = art::FLY_3_COLS;
+    let gull_h = gull.len();
     let wordmark = wordmark::Size::Wide;
     let wordmark_h = wordmark.rows() * 2;
-    let height = swallow_h.max(wordmark_h) + PAD * 2;
-    let mut rects = sprite_rects(swallow, PAD, (height - swallow_h) / 2, appearance);
+    let height = gull_h.max(wordmark_h) + PAD * 2;
+    let mut rects = sprite_rects(gull, PAD, (height - gull_h) / 2, appearance);
     for (x, y, w, h, _) in &mut rects {
         (*x, *y, *w, *h) = (*x * 2, *y * 2, *w * 2, *h * 2);
     }
 
-    let wordmark_x = PAD + swallow_w + GAP;
+    let wordmark_x = PAD + gull_w + GAP;
     let wordmark_y = height - wordmark_h;
     let mut wordmark_rects: Vec<Rect> = Vec::new();
     for (x, y, rgb) in wordmark.settled_pixels(appearance) {
@@ -138,7 +135,7 @@ fn banner(appearance: wing::config::Appearance) -> String {
         width * 2,
         height * 2,
         SCALE / 2,
-        "Wing TUI — Ember in flight",
+        "Wing TUI — Pilot Gull in flight",
     )
 }
 
@@ -165,13 +162,13 @@ fn main() {
     let perched = art::PERCHED_IDLE;
     let w = perched.iter().map(|r| r.chars().count()).max().unwrap_or(0);
     write(
-        "ember.svg",
+        "pilot-gull.svg",
         svg(
             &sprite_rects(perched, 0, 0, wing::config::Appearance::Dark),
             w,
             perched.len(),
             SCALE,
-            "Wing TUI — Ember at rest",
+            "Wing TUI — Pilot Gull at rest",
         ),
     );
 }

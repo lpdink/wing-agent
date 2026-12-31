@@ -50,7 +50,7 @@ use preview_lines::{Preview, render_line};
 
 /// 画一块：宽度 `width`，字标开场进度 `phase`（`None` = 已定格）。
 ///
-/// `working` = agent 在干活（幼燕切飞行扇翅）；`ms` = 开屏后多久（落在哪个
+/// `working` = agent 在干活（海鸥切飞行扇翅）；`ms` = 开屏后多久（落在哪个
 /// 动作帧上，方便把眨眼 / 抖翅 / 跳单独打出来看）；`facts` = 名牌右列会话事实
 /// 行（`None` = 这个会话什么都没加载 / 还没同步到）。
 #[allow(clippy::too_many_arguments)] // 预览的参数就是真 `build` 的参数 + 打印开关
