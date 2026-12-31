@@ -65,6 +65,9 @@ func TestBashCancellationAtExitDiscardsSpillsButNonzeroExitKeepsThem(t *testing.
 	if r.Success || !strings.HasPrefix(r.Content, "[exit code: 7 |") || !strings.Contains(r.Content, "\n後\n[stderr] e\n") || strings.Count(r.Content, "original length: 5 chars") != 2 {
 		t.Fatalf("failed command: %+v", r)
 	}
+	if r.ModelText(inv.TempDir, 4, 1) != r.Content {
+		t.Fatal("failure preview truncated twice")
+	}
 	files, err := os.ReadDir(inv.TempDir)
 	if err != nil || len(files) != 2 {
 		t.Fatalf("retained output: %v %v", files, err)
@@ -81,12 +84,15 @@ func TestBashCancellationAtExitDiscardsSpillsButNonzeroExitKeepsThem(t *testing.
 }
 
 func TestBashTimeoutPreservesBothPartialStreams(t *testing.T) {
-	inv := Invocation{CWD: t.TempDir(), Yolo: true}
+	inv := Invocation{CWD: t.TempDir(), Yolo: true, BashCapture: &BashCaptureLimits{MaxLength: 20, KeepChars: 5}}
 	if err := syscall.Mkfifo(filepath.Join(inv.CWD, "blocked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := builtinsForTest(t, "Bash")
 	r := execute(t, s, inv, "Bash", `{"command":"printf started; printf warning >&2; read line <blocked", "timeout":1}`)
+	if r.ModelText(inv.TempDir, 20, 5) != r.Content {
+		t.Fatal("timeout diagnostic truncated twice")
+	}
 	if r.Success || !strings.Contains(r.Content, "Command timed out") || !strings.Contains(r.Content, "(budget 1s)") ||
 		!strings.HasSuffix(r.Content, "--- partial stdout ---\nstarted\n\n--- partial stderr ---\nwarning") {
 		t.Fatalf("timeout: %+v", r)

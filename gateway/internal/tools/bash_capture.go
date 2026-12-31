@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -40,6 +41,7 @@ type bashCapture struct {
 	buffer  strings.Builder
 	head    string
 	tail    []rune
+	next    int
 	spill   *spillFile
 	chars   int
 	partial []byte
@@ -82,23 +84,23 @@ func (c *bashCapture) startSpill() {
 	text := c.buffer.String()
 	c.buffer.Reset()
 	c.spill = openSpill(c.dir)
-	head, _ := truncateEdges(text, min(c.chars, c.limits.KeepChars))
+	// One extra character on each side distinguishes a complete line from a partial one.
+	width := min(c.chars, c.limits.KeepChars+1)
+	c.tail = make([]rune, width)
+	head, _ := truncateEdges(text, width)
 	c.head = strings.Clone(head)
 	c.appendSpill(text)
 }
 
 func (c *bashCapture) appendSpill(text string) {
 	c.spill.write(text)
-	keep := c.limits.KeepChars
-	if keep == 0 {
-		return
-	}
-	// Retain a sliding suffix without copying the whole preview on small writes.
+	// A ring keeps memory bounded even for millions of single-character writes.
 	for _, r := range text {
-		c.tail = append(c.tail, r)
-	}
-	if len(c.tail) > keep {
-		c.tail = c.tail[len(c.tail)-keep:]
+		c.tail[c.next] = r
+		c.next++
+		if c.next == len(c.tail) {
+			c.next = 0
+		}
 	}
 }
 
@@ -130,13 +132,19 @@ func (c *bashCapture) text(budget int, cutShort bool) string {
 	}
 	keep := min(c.limits.KeepChars, budget/2)
 	head, _ := truncateEdges(c.head, keep)
-	tail := string(c.tail[len(c.tail)-keep:])
+	suffix := slices.Concat(c.tail[c.next:], c.tail[:c.next])
+	start := len(suffix) - keep
+	tail := string(suffix[start:])
 	// Avoid cutting lines unless that would discard more than half the preview.
-	if i := strings.LastIndexByte(head, '\n'); i >= 0 && utf8.RuneCountInString(head[:i]) >= keep/2 {
-		head = head[:i]
+	if c.head[len(head)] != '\n' {
+		if i := strings.LastIndexByte(head, '\n'); i >= 0 && utf8.RuneCountInString(head[:i]) >= keep/2 {
+			head = head[:i]
+		}
 	}
-	if i := strings.IndexByte(tail, '\n'); i >= 0 && utf8.RuneCountInString(tail[i+1:]) >= keep/2 {
-		tail = tail[i+1:]
+	if suffix[start-1] != '\n' {
+		if i := strings.IndexByte(tail, '\n'); i >= 0 && utf8.RuneCountInString(tail[i+1:]) >= keep/2 {
+			tail = tail[i+1:]
+		}
 	}
 	return truncatedText(head, tail, c.chars, note)
 }

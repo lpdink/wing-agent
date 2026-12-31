@@ -151,8 +151,33 @@ func TestBashPreviewLinesAndLimits(t *testing.T) {
 
 func TestRawOutputCannotOptOutOfTruncation(t *testing.T) {
 	out := Output{Content: markerPrefix + strings.Repeat("a", 200)}
-	preview := out.ModelText(t.TempDir(), 10, 100)
+	preview := out.ModelText(t.TempDir(), 10, 5)
 	if preview == out.Content || !strings.HasPrefix(preview, "... [\n") || !strings.HasSuffix(preview, "]\naaaaa") {
 		t.Fatal(preview)
+	}
+}
+
+func TestOrdinaryPreviewRespectsConfiguredEdges(t *testing.T) {
+	out := Output{Content: strings.Repeat("甲", 1000)}
+	preview := out.ModelText(t.TempDir(), 120, 200)
+	if strings.Count(preview, "甲") != 400 {
+		t.Fatal(preview)
+	}
+}
+
+func TestBashWholeLineCut(t *testing.T) {
+	for _, tc := range []struct{ input, head, tail string }{
+		{"aaaaa\nbbbb\nM\ncccc\nddddd", "aaaaa\nbbbb", "cccc\nddddd"},
+		{"aaaaa\nbbbbx\nM\nycccc\nddddd", "aaaaa", "ddddd"},
+		{"甲乙丙丁戊\n己庚辛壬\n中间部分\n末行保持原样甲乙丙丁", "甲乙丙丁戊\n己庚辛壬", "末行保持原样甲乙丙丁"},
+	} {
+		out := bashCapture{limits: BashCaptureLimits{MaxLength: 20, KeepChars: 10}}
+		for _, r := range tc.input {
+			out.accept(string(r))
+		}
+		a, _ := bashStreams(&out, &bashCapture{}, false, false)
+		if !strings.HasPrefix(a, tc.head+"\n...") || !strings.HasSuffix(a, "]\n"+tc.tail) {
+			t.Fatalf("unexpected preview %q", a)
+		}
 	}
 }

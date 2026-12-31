@@ -25,7 +25,7 @@ func (out Output) ModelText(tempDir string, maxLength, keepChars int) string {
 	if count <= maxLength {
 		return text
 	}
-	keep := min(max(keepChars, 0), maxLength/2)
+	keep := min(max(keepChars, 0), count/2)
 	head, tail := truncateEdges(text, keep)
 	spill := openSpill(tempDir)
 	spill.write(text)
