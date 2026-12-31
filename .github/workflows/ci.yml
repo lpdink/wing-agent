@@ -43,12 +43,18 @@ jobs:
 
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id }}
+          save-cache: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
           cache-dependency-glob: libs/wing-probe/uv.lock
 
       - name: Install SDK and test dependencies
         run: |
-          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+          # Refresh the runner's package lists only if the preloaded index fails.
+          if ! command -v rg && ! sudo apt-get install -y ripgrep; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
           uv sync --project libs/wing-probe --locked
 
       - name: Static checks and script selftests
@@ -296,6 +302,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UV_NO_SYNC: "1"
+      PROBE_WORKERS: "8"
+      CARGO_INCREMENTAL: "0"
+      READ_DEP_CACHE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.event.repository.id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -303,20 +312,42 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-go@v6
+        id: go
         with:
           go-version-file: gateway/go.mod
-          cache-dependency-path: gateway/go.sum
+          cache: false
+
+      # The -trimpath build needs its own cache. Separate restore and save so PR misses stay read-only.
+      - uses: actions/cache/restore@v5
+        id: probe-go
+        if: env.READ_DEP_CACHE == 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: probe-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('gateway/go.mod', 'gateway/go.sum') }}
 
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: env.READ_DEP_CACHE == 'true'
+        with:
+          shared-key: probe-cli
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: ${{ env.READ_DEP_CACHE }}
+          save-cache: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
           cache-dependency-glob: libs/wing-probe/uv.lock
 
       - name: Install dependencies
         run: |
+          if ! command -v rg && ! sudo apt-get install -y ripgrep; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
           uv sync --project libs/wing-probe --locked
-          command -v rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
 
       - name: Go probe scenarios with execution verification
         run: make test-probe GO_PROBE_STRICT=1
@@ -330,6 +361,20 @@ jobs:
           path: target/go/probe-go-execution.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Keep the gateway and execution report outside the Rust cache
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        run: mv target/go "$RUNNER_TEMP/probe-go"
+
+      - uses: actions/cache/save@v5
+        if: >-
+          github.event_name == 'push' && github.ref_name == github.event.repository.default_branch &&
+          steps.probe-go.outputs.cache-primary-key && steps.probe-go.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.probe-go.outputs.cache-primary-key }}
 
   # The target commit may predate Go reporting. Execute the tested renderer only in this read-only job.
   coverage-report:
