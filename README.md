@@ -243,18 +243,27 @@ provider's `max_tokens` and use its Messages API base URL.
 
 ### OpenAI and DeepSeek options
 
-For `protocol: openai` on `api.openai.com` and `api.deepseek.com`, Wing skips
-automatic `enable_thinking`, `preserve_thinking` and `cache_control` fields.
+With `protocol: openai`, Wing never adds `enable_thinking`, `preserve_thinking`
+or `cache_control` automatically on `api.openai.com` or `api.deepseek.com`.
+Wing passes through extensions you set in `extra_body`. The service may reject
+unsupported fields. `/think` shows your session preference, which can differ
+from the model’s actual behavior.
+
+- **OpenAI** has no universal on/off switch in Chat Completions. `/think on`
+  and `/think off` only update the session preference. `/think high` sends
+  `reasoning_effort: high`. Supported values depend on the model. Switching
+  to `/think off` leaves the effort setting in place.
+- **DeepSeek** uses the [native thinking mode](https://api-docs.deepseek.com/guides/thinking_mode).
+  Wing maps `/think on` and `/think off` to `thinking.type` values `enabled`
+  and `disabled`. `/think high` requests `enabled` with `reasoning_effort: high`.
+  DeepSeek gives the mode priority over effort. If you set `extra_body.thinking`,
+  Wing keeps your value even when you change the session switch. For example,
+  `extra_body: {thinking: {type: disabled}}` keeps thinking off. An explicit
+  `null` lets DeepSeek choose the mode based on effort or its own defaults.
+
 With `explicit_cache_mode` enabled, Wing uses the session ID as OpenAI’s
 `prompt_cache_key` if the ID exists and you haven’t supplied a key.
 It never adds that key automatically for DeepSeek.
-
-**Even `/think off` sends `enable_thinking`.** `/think high` also sets
-`reasoning_effort`. Use `/think` without arguments to check the current setting.
-Strict endpoints may reject these overrides or unsupported fields supplied via
-`extra_body`. To turn off [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode),
-leave the session override unset and add `extra_body: {thinking: {type: disabled}}`
-to the provider in YAML. Use `enabled` to turn it on.
 
 ### Bash approvals
 

@@ -136,12 +136,20 @@ type Retry struct {
 	Err        error
 }
 
+type chatAPI uint8
+
+const (
+	compatibleChat chatAPI = iota
+	openAIChat
+	deepSeekChat
+)
+
 // Min executes model calls against one immutable upstream configuration.
 type Min struct {
 	config            Config
 	addCacheControl   bool
 	addPromptCacheKey bool
-	replayReasoning   bool
+	chatAPI           chatAPI
 	extra             map[string]json.RawMessage
 	endpoint          string
 	headers           http.Header
@@ -222,7 +230,7 @@ func New(config Config) (*Min, error) {
 	}
 	explicitCache := config.ExplicitCacheMode == nil || *config.ExplicitCacheMode
 	addCacheControl, addPromptCacheKey := explicitCache, explicitCache
-	replayReasoning := true
+	api := compatibleChat
 	config.ExtraBody = nil
 	config.ExplicitCacheMode = nil
 	headers := make(http.Header)
@@ -241,11 +249,12 @@ func New(config Config) (*Min, error) {
 		// reasoning fields. Leave explicit extra_body entries intact.
 		switch strings.ToLower(endpoint.Hostname()) {
 		case "api.openai.com":
+			api = openAIChat
 			_, hasKey := extra["prompt_cache_key"]
 			addPromptCacheKey = explicitCache && !hasKey
 			addCacheControl = false
-			replayReasoning = false
 		case "api.deepseek.com":
+			api = deepSeekChat
 			addCacheControl = false
 			addPromptCacheKey = false
 		default:
@@ -278,7 +287,7 @@ func New(config Config) (*Min, error) {
 	lifetime, closeClient := context.WithCancelCause(context.Background())
 	return &Min{
 		config: config, extra: extra, endpoint: endpoint.String(), headers: headers,
-		addCacheControl: addCacheControl, addPromptCacheKey: addPromptCacheKey, replayReasoning: replayReasoning,
+		addCacheControl: addCacheControl, addPromptCacheKey: addPromptCacheKey, chatAPI: api,
 		client: client, lifetime: lifetime, close: closeClient,
 	}, nil
 }

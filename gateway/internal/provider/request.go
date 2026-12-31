@@ -159,6 +159,25 @@ func overrideThinking(raw json.RawMessage, override *bool, hasBudget bool) json.
 	return append(out, '}')
 }
 
+func (api chatAPI) applyThinking(body object, enabled bool) {
+	switch api {
+	case openAIChat:
+		// Chat Completions exposes model-specific effort only.
+		return
+	case deepSeekChat:
+		if _, explicit := body["thinking"]; explicit {
+			return
+		}
+		mode := "disabled"
+		if enabled {
+			mode = "enabled"
+		}
+		body["thinking"] = object{"type": mode}
+	case compatibleChat:
+		body["enable_thinking"] = enabled
+	}
+}
+
 func textPart(text string) object { return object{"type": "text", "text": text} }
 func cacheControl() object        { return object{"type": "ephemeral"} }
 
@@ -224,7 +243,7 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 		}
 	} else {
 		if call.Thinking != nil {
-			body["enable_thinking"] = *call.Thinking
+			m.chatAPI.applyThinking(body, *call.Thinking)
 		}
 		effort := m.config.ReasoningEffort
 		if call.ReasoningEffort != nil {
@@ -477,7 +496,7 @@ func (m *Min) openAIMessage(msg conversation.Message, extra []object) (object, e
 			case conversation.BlockText:
 				body.WriteString(block.Text)
 			case conversation.BlockThinking:
-				if m.replayReasoning && !block.Redacted {
+				if m.chatAPI != openAIChat && !block.Redacted {
 					thought.WriteString(block.Thinking)
 				}
 			case conversation.BlockToolUse:

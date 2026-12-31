@@ -71,9 +71,12 @@ export PATH="$HOME/.wing/bin:$PATH"
 
 ### OpenAI 和 DeepSeek 选项
 
-使用 `protocol: openai` 连接 `api.openai.com` 或 `api.deepseek.com` 时，Wing 不会自动添加 `enable_thinking`、`preserve_thinking` 或 `cache_control`。开启 `explicit_cache_mode` 后，若有会话 ID 且未指定 `prompt_cache_key`，Wing 会用会话 ID 为 OpenAI 填入该字段。连接 DeepSeek 时，Wing 不会自动添加缓存键。
+使用 `protocol: openai` 连接 `api.openai.com` 或 `api.deepseek.com` 时，Wing 不会自动添加 `enable_thinking`、`preserve_thinking` 或 `cache_control`。手填在 `extra_body` 中的扩展字段仍会透传，服务商可能拒绝不支持的字段。`/think` 显示会话偏好，模型的实际行为可能不同。
 
-**即使 `/think off` 也会发送 `enable_thinking`。** `/think high` 还会设置 `reasoning_effort`。只想查看当前设置时，输入不带参数的 `/think`。严格校验的服务可能拒绝这些显式选项或 `extra_body` 中不支持的字段。要关闭 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode)，请保持会话开关未设置，在 YAML 对应的服务商下添加 `extra_body: {thinking: {type: disabled}}`，改成 `enabled` 即可开启。
+- **OpenAI** 的 Chat Completions 没有通用思考开关。`/think on` 和 `/think off` 只更新会话偏好。`/think high` 会发送 `reasoning_effort: high`，支持的值取决于模型。随后执行 `/think off` 仍会保留已设置的强度。
+- **DeepSeek** 支持[原生思考开关](https://api-docs.deepseek.com/guides/thinking_mode)。Wing 将 `/think on` 和 `/think off` 分别映射为 `thinking.type` 的 `enabled` 和 `disabled`。`/think high` 会请求 `enabled` 和 `reasoning_effort: high`。DeepSeek 优先按 `thinking.type` 决定是否思考。若手填了 `extra_body.thinking`，切换会话开关也会保留手填值。例如，`extra_body: {thinking: {type: disabled}}` 可固定关闭思考模式。显式填入 `null` 时，DeepSeek 会根据强度或自身默认值决定是否思考。
+
+开启 `explicit_cache_mode` 后，若有会话 ID 且未指定 `prompt_cache_key`，Wing 会用会话 ID 为 OpenAI 填入该字段。连接 DeepSeek 时，Wing 不会自动添加缓存键。
 
 ## 最后一个座位
 
