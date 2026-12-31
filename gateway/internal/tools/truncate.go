@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -14,36 +13,29 @@ const (
 	markerPrefix  = "... [truncated, original length: "
 )
 
-// Truncate prepares model-facing text after full results have been emitted.
-// A negative character limit disables result truncation.
-func Truncate(text, tempDir string, maxLength, keepChars int) string {
-	if maxLength < 0 || len(text) <= maxLength {
+// Truncation is the shared result policy for one invocation. A negative
+// MaxLength disables normal truncation but not Bash's per-stream safety cap.
+type Truncation struct {
+	TempDir              string
+	MaxLength, KeepChars int
+}
+
+// ModelText preserves diagnostics when a tool already budgeted its streams.
+func (out Output) ModelText(limits *Truncation) string {
+	text := out.Content
+	if out.budgeted || limits == nil || limits.MaxLength < 0 || len(text) <= limits.MaxLength {
 		return text
 	}
 	count := utf8.RuneCountInString(text)
-	if count <= maxLength || alreadyTruncated(text, count, keepChars) {
+	if count <= limits.MaxLength {
 		return text
 	}
-	keep := min(max(keepChars, 0), count/2)
+	keep := min(max(limits.KeepChars, 0), count/2)
 	head, tail := truncateEdges(text, keep)
-	spill := openSpill(tempDir)
+	spill := openSpill(limits.TempDir)
 	spill.write(text)
 	spill.close()
 	return truncatedText(head, tail, count, spill.note())
-}
-
-func alreadyTruncated(text string, length, keep int) bool {
-	const envelope = 64
-	budget := 0
-	for line := range strings.SplitSeq(text, "\n") {
-		if strings.HasPrefix(line, markerPrefix) {
-			budget += utf8.RuneCountInString(line) + 2*min(length, max(keep, 0)) + envelope
-			if length <= budget+envelope {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func truncatedText(head, tail string, count int, note string) string {

@@ -363,6 +363,16 @@ selected gateway. When a remote gateway uses its own key, set
 
 ## Built-in Tools
 
+With truncation enabled, Bash shares up to 24,000 characters between stdout and stderr.
+Short streams release unused space to the other stream. Long streams keep their start and end,
+preferably on line boundaries. Exit status, timeout details and spill notices are separate.
+Each shortened stream reports its own temporary file (up to 64 MiB) or a storage failure.
+
+`tool_result_truncate.max_length` defaults to 100,000 for general tool results, including `Read`.
+Below 24,000 it also lowers the Bash budget and `keep_chars` limits each retained edge.
+A null or negative limit disables truncation except for an 8,388,608-character safety limit
+per Bash stream.
+
 Install ripgrep (`rg`) on the gateway host for `Glob` and `Grep`.
 
 | Tool | Description |

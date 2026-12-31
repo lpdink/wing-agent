@@ -63,7 +63,7 @@ func executeTools(ctx context.Context, active *session.Turn, model string, bindi
 		}
 		call := calls[completion.index]
 		emitToolResult(settlement, active, model, call, completion.result, false)
-		messages[completion.index] = toolMessage(call, completion.result, binding.Truncation)
+		messages[completion.index] = toolMessage(call, completion.result, binding.Invocation.Truncation)
 	}
 	var interruptedAt time.Time
 	if len(hints) != 0 {
@@ -166,11 +166,8 @@ func (a askAdapter) Ask(ctx context.Context, callID string, questions []tools.Qu
 	return a.active.Ask(ctx, callID, raw, timeout)
 }
 
-func toolMessage(call conversation.ToolCall, out tools.Result, truncate *Truncation) conversation.Message {
-	text := out.Content
-	if truncate != nil {
-		text = tools.Truncate(text, truncate.TempDir, truncate.MaxLength, truncate.KeepChars)
-	}
+func toolMessage(call conversation.ToolCall, out tools.Result, truncate *tools.Truncation) conversation.Message {
+	text := out.ModelText(truncate)
 	return conversation.Message{Role: conversation.RoleTool, ToolCallID: call.ID, Content: &text, Media: out.Media, ToolSuccess: &out.Success}
 }
 

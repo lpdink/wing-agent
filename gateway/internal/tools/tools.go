@@ -20,12 +20,11 @@ const DefaultNamespace = "default"
 // Invocation grants the handler the capabilities of one session tool call.
 type Invocation struct {
 	SessionID, CallID, CWD string
-	TempDir                string
+	Truncation             *Truncation
 	Yolo                   bool
 	SetYolo                func(bool)
 	Ask                    AskPort
 	MeasureBash            func(time.Duration) func()
-	BashCapture            *BashCaptureLimits
 	EmitDiff               func(Diff)
 	EmitMemoryNotice       func(string)
 	SetInterruptionHint    func(string)
@@ -95,8 +94,9 @@ type Diff struct {
 }
 
 type Output struct {
-	Content string
-	Media   []conversation.MediaRef
+	Content  string
+	Media    []conversation.MediaRef
+	budgeted bool
 }
 
 type ToolError string

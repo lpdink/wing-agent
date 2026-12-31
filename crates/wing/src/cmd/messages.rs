@@ -47,9 +47,9 @@
 //! `[rewind_to_root]` sentinel a rewind to the root leaves as the chain's only node.
 //!
 //! Tool results print as a **500-char peek** in text mode — the tool-result element's single text
-//! rendering; `--json` carries the stored content in full. The backend caps results over
-//! `tool_result_truncate.max_length` (100k) *before* storing them, so beyond that cap even the
-//! payload is the head/marker/tail form (the full text lives in the temp file its marker names).
+//! rendering; `--json` carries the stored content in full. The gateway stores previews for long tool results.
+//! Bash shares a 24,000-character budget across stdout and stderr by default. Each truncated
+//! stream reports its spill path or a storage failure.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 

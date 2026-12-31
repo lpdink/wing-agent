@@ -37,7 +37,6 @@ type Binding struct {
 	MaxTurns        *int
 	Steer           bool
 	GenerationRetry *RetryPolicy
-	Truncation      *Truncation
 }
 
 // RetryPolicy is the semantic generation retry budget. A nil policy uses
@@ -45,13 +44,6 @@ type Binding struct {
 type RetryPolicy struct {
 	MaxRetries int
 	MaxDelay   time.Duration
-}
-
-// Truncation controls the model-facing copy of full live tool results.
-type Truncation struct {
-	TempDir   string
-	MaxLength int
-	KeepChars int
 }
 
 // Dependencies provides live execution binding and the leased provider call.
