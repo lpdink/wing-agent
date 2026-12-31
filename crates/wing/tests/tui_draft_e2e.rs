@@ -74,7 +74,7 @@ async fn handle_connection(mut stream: TcpStream, gateway: DraftGateway) {
                 r#"{"version":"test","root":{"key":"","path":"","title":"Gateway","doc":"","kind":"object"},"config_path":"fixture","groups":[]}"#
             }
             "/api/settings/get" => {
-                r#"{"values":{},"fingerprint":"fixture","config_path":"fixture","setup_mode":true}"#
+                r#"{"values":{},"fingerprint":"fixture","initial_template":false,"config_path":"fixture","setup_mode":true}"#
             }
             "/api/commands" => r#"{"commands":[]}"#,
             "/api/settings/status" => {

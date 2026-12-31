@@ -1,0 +1,52 @@
+{
+  "edited": {
+    "initial_template": false,
+    "values": {
+      "agents": [],
+      "providers": []
+    },
+    "secrets": {},
+    "fingerprint": "afbee9ee09bddda7823452f7549804064eeb670bd42066006b1b0ea3576cdffb",
+    "problems": [
+      {
+        "path": "agents",
+        "kind": "empty_list",
+        "message": "agents list cannot be empty",
+        "hint": "至少声明一个 agent，并让它引用某个 model id"
+      },
+      {
+        "path": "providers",
+        "kind": "empty_list",
+        "message": "providers list cannot be empty",
+        "hint": "至少声明一个 provider（模型目录的唯一来源）"
+      }
+    ],
+    "config_path": "initial.yaml",
+    "setup_mode": true
+  },
+  "initial": {
+    "initial_template": true,
+    "values": {
+      "agents": [],
+      "providers": []
+    },
+    "secrets": {},
+    "fingerprint": "363d5825e5233ae8c6936cd36d852bf3c9a5d105ef6584f412c3de2318dd45c9",
+    "problems": [
+      {
+        "path": "agents",
+        "kind": "empty_list",
+        "message": "agents list cannot be empty",
+        "hint": "至少声明一个 agent，并让它引用某个 model id"
+      },
+      {
+        "path": "providers",
+        "kind": "empty_list",
+        "message": "providers list cannot be empty",
+        "hint": "至少声明一个 provider（模型目录的唯一来源）"
+      }
+    ],
+    "config_path": "initial.yaml",
+    "setup_mode": true
+  }
+}

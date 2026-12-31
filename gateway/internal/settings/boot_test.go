@@ -35,6 +35,37 @@ func writeFixture(t *testing.T, path, config string) {
 	}
 }
 
+func TestDocumentRecognizesOnlyUneditedBootTemplate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	check := func(want bool) {
+		t.Helper()
+		doc, err := ReadDocument(path)
+		if err != nil || doc.InitialTemplate != want {
+			t.Fatalf("initial_template = %v, want %v, err = %v", doc.InitialTemplate, want, err)
+		}
+	}
+	check(false)
+	if Boot(path).Reason != TemplateCreated {
+		t.Fatal("missing first-run template")
+	}
+	check(true)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if Boot(path).Reason != InvalidConfig {
+		t.Fatal("unchanged empty template should still require setup")
+	}
+	check(true)
+	for _, text := range []string{
+		string(raw) + "# team profile\n", string(raw) + "team: sandbox\n",
+		"providers: []\nagents: []\n", "providers: [broken", "", validYAML,
+	} {
+		writeFixture(t, path, text)
+		check(false)
+	}
+}
+
 func TestBootAndLookup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "core", "config.yaml")
 	boot := Boot(path)

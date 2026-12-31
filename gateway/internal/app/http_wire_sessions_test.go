@@ -22,14 +22,15 @@ import (
 )
 
 const (
-	httpWireForkFile   = "session_fork_errors_wire.json"
-	httpWireActive     = "20260102-030405-a1b2c3d4"
-	httpWireLegacy     = "20251231-235959-ffffffff"
-	httpWireParent     = "20260101-000000-00000000"
-	httpWireCreated    = "2026-01-02T03:04:05.123456"
-	httpWireInteracted = "2026-01-02T04:05:06.789012"
-	httpWireTagged     = "2026-01-02T04:00:00.000001"
-	httpWireEnd        = "2026-01-02T05:06:07.123456"
+	httpWireTemplateFile = "settings_get_wire.json"
+	httpWireForkFile     = "session_fork_errors_wire.json"
+	httpWireActive       = "20260102-030405-a1b2c3d4"
+	httpWireLegacy       = "20251231-235959-ffffffff"
+	httpWireParent       = "20260101-000000-00000000"
+	httpWireCreated      = "2026-01-02T03:04:05.123456"
+	httpWireInteracted   = "2026-01-02T04:05:06.789012"
+	httpWireTagged       = "2026-01-02T04:00:00.000001"
+	httpWireEnd          = "2026-01-02T05:06:07.123456"
 )
 
 func httpWireSessions(t *testing.T) map[string]any {
@@ -202,7 +203,29 @@ agents:
 		"draft_requests_v2.json":    drafts,
 		"resolved_agent_v2.json":    resolved,
 		"memory_settings_wire.json": httpWireSettings(t, h),
+		httpWireTemplateFile:        httpWireTemplate(t),
 	}
+}
+
+func httpWireTemplate(t *testing.T) map[string]json.RawMessage {
+	const path = "initial.yaml"
+	boot := settings.Boot(path)
+	if boot.Reason != settings.TemplateCreated {
+		t.Fatal(boot.Detail)
+	}
+	a := &App{docs: settings.NewStore(path)}
+	a.setSetup(boot.Problems)
+	wire := httpapi.New(httpapi.Options{Register: a.register})
+	defer wire.Close()
+	server := httptest.NewServer(wire)
+	defer server.Close()
+	h := coverageGateway{base: server.URL, client: server.Client()}
+	get := func() json.RawMessage { return h.request(t, "GET", "/api/settings/get", nil, "", "", 200) }
+	initial := get()
+	if err := os.WriteFile(path, []byte("# team profile\nproviders: []\nagents: []\nteam: sandbox\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]json.RawMessage{"initial": initial, "edited": get()}
 }
 
 func httpWireForkErrors(t *testing.T, h coverageGateway, files *storage.FileStore) map[string]json.RawMessage {

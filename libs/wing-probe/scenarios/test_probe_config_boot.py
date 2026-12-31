@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 
 import pytest
@@ -83,6 +84,86 @@ agents:
 commands:
   paths: ["{UNEXPANDABLE_COMMAND_GLOB}"]
 """
+
+
+_INITIAL_CONFIG = f"""\
+fleet: {{enabled: false}}
+providers:
+  - name: probe
+    base_url: http://127.0.0.1:1/v1
+    api_key: probe-key
+    models: [{{name: {BOOT_MODEL}}}]
+agents: [{{name: default, model: {BOOT_MODEL}}}]
+"""
+
+
+@pytest.mark.probe_env(connect=False, config_text=_INITIAL_CONFIG)
+@pytest.mark.timeout(120)
+@pytest.mark.asyncio
+async def test_initial_template_tracks_original_bytes_across_restart(
+    probe: Probe,
+) -> None:
+    """Only an untouched gateway template may enter first-run setup."""
+    path = probe.env.config_path
+    http = _setup_http(probe)
+    try:
+        configured = await http.request("GET", "/api/settings/get")
+        assert configured["initial_template"] is False
+        path.unlink()
+        assert not (await http.request("POST", "/api/system/reload"))["ok"]
+        template = path.read_bytes()
+        generated = await http.request("GET", "/api/settings/get")
+        assert generated["initial_template"] is True
+        assert generated["fingerprint"] == hashlib.sha256(template).hexdigest()
+    finally:
+        await http.close()
+
+    # Probe rewrites config_text on restart. Use the exact output of the real generator.
+    probe.env.config_text = template.decode()
+    await probe.env.restart_gateway()
+    http = _setup_http(probe)
+    try:
+        before = await http.request("GET", "/api/settings/get")
+        assert before["initial_template"] is True and before["setup_mode"] is True
+        assert before["fingerprint"] == generated["fingerprint"]
+        for raw in (
+            template + b"# profile\n",
+            template + b"team: sandbox\n",
+            b"providers: []\nagents: []\n",
+        ):
+            path.write_bytes(raw)
+            view = await http.request("GET", "/api/settings/get")
+            assert view["initial_template"] is False
+            assert view["fingerprint"] == hashlib.sha256(raw).hexdigest()
+            assert view["values"] == before["values"]
+            assert view["problems"] == before["problems"]
+            assert path.read_bytes() == raw
+
+        path.unlink()
+        path.mkdir()
+        unreadable = await http.request("GET", "/api/settings/get")
+        assert unreadable["initial_template"] is False and unreadable["problems"]
+        path.rmdir()
+        path.write_bytes(template)
+        document = _document(
+            probe,
+            commands={"paths": [UNEXPANDABLE_COMMAND_GLOB]},
+            fleet={"enabled": False},
+        )
+        receipt = await http.request(
+            "POST",
+            "/api/settings/set",
+            body={"document": document, "base": before["fingerprint"]},
+        )
+        assert receipt["ok"] is True and receipt["setup_mode_exited"] is False
+        assert receipt["reload"]["results"][-1]["name"] == "prompt commands"
+        assert receipt["reload"]["ok"] is False
+        saved = await http.request("GET", "/api/settings/get")
+        assert saved["initial_template"] is False and saved["setup_mode"] is True
+        assert saved["fingerprint"] == receipt["fingerprint"]
+        assert path.with_suffix(".yaml.bak").read_bytes() == template
+    finally:
+        await http.close()
 
 
 @pytest.mark.probe_env(models=[BOOT_MODEL])

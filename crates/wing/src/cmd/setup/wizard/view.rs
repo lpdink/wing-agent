@@ -2,6 +2,49 @@ use unicode_width::UnicodeWidthChar;
 
 use super::*;
 
+pub(super) fn draw_pending<B: Backend>(
+    terminal: &mut Terminal<B>,
+    palette: &ThemePalette,
+    failure: Option<&str>,
+    readiness: Readiness,
+    quit_hint: bool,
+) -> Result<()> {
+    let warning = Style::default().fg(palette.warning);
+    let mut lines = vec![Line::styled(
+        "配置已保存",
+        Style::default().fg(palette.success).bold(),
+    )];
+    if let Some(step) = failure {
+        lines.push(Line::styled(format!("失败 · {step}"), warning));
+    }
+    if readiness == Readiness::QueryFailed {
+        lines.push(Line::styled("网关状态查询失败", warning));
+    } else if failure.is_none() {
+        lines.push(Line::styled("网关未就绪", warning));
+    }
+    lines.push(Line::styled(
+        "wing config doctor",
+        Style::default().fg(palette.accent),
+    ));
+    let keys = if quit_hint {
+        "再按一次 Ctrl+C 退出"
+    } else {
+        "Enter 复查  Esc 退出"
+    };
+    lines.push(Line::styled(keys, Style::default().fg(palette.text)));
+    crate::tui::draw_frame(terminal, |frame| {
+        let area = frame.area();
+        let width = area.width.min(36);
+        let x = area.x + (area.width - width) / 2;
+        let y = area.y + area.height.saturating_sub(lines.len() as u16) / 2;
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(x, y, width, area.bottom() - y),
+        );
+    })
+    .map_err(|e| anyhow!("terminal draw failed: {e}"))
+}
+
 impl Wizard {
     pub(super) fn draw<B: Backend>(
         &self,

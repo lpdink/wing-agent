@@ -57,6 +57,7 @@ fn schema() -> SettingsSchemaResponse {
 
 fn state_with(values: Value, problems: Vec<SettingProblem>) -> SettingsGetResponse {
     SettingsGetResponse {
+        initial_template: false,
         values,
         secrets: HashMap::new(),
         fingerprint: "fp-1".into(),

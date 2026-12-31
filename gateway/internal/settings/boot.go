@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/lpdink/wing-agent/gateway/internal/settings/resourcepath"
 	"github.com/lpdink/wing-agent/gateway/internal/settings/yamlvalue"
@@ -42,6 +43,16 @@ func DefaultEndpoint() Endpoint {
 	return Endpoint{Host: gateway.child("host").Default.(string), Port: port}
 }
 
+func initialValues() map[string]any {
+	return map[string]any{"providers": []any{}, "agents": []any{}}
+}
+
+// Compare against the same bytes Boot writes, including comments and whitespace.
+var initialTemplate = sync.OnceValue(func() string {
+	text, _, _ := emitConfig(initialValues(), nil)
+	return text
+})
+
 // Boot reads a config from path and creates the setup template on first launch.
 // Its endpoint is the best listener candidate from the raw file, even in setup mode.
 func Boot(path string) BootResult {
@@ -52,12 +63,10 @@ func boot(path string, create func(string, []byte) error) BootResult {
 	result := BootResult{Path: path, Problems: []Problem{}}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		initial := map[string]any{"providers": []any{}, "agents": []any{}}
-		template, _, _ := emitConfig(initial, nil)
-		createErr := create(path, []byte(template))
+		createErr := create(path, []byte(initialTemplate()))
 		switch {
 		case createErr == nil:
-			_, result.Problems = Validate(initial)
+			_, result.Problems = Validate(initialValues())
 			result.Reason = TemplateCreated
 			result.Detail = "Config file not found, created template: " + path
 			return result
