@@ -1787,3 +1787,61 @@ fn agent_tools_load_on_open_and_only_the_live_picker_can_receive_results() {
     assert_eq!(gateway["tools"], json!(["Bash"]));
     assert!(app.input.is_empty());
 }
+
+#[tokio::test]
+async fn remote_settings_paste_warns_without_editing_and_allows_retry() {
+    // 读取闸门是进程级的。子进程用 SSH 标记走真实失败回执，不访问宿主剪贴板。
+    const REMOTE: &str = "settings-paste-test";
+    if std::env::var("SSH_CONNECTION").as_deref() != Ok(REMOTE) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("SSH_CONNECTION", REMOTE)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "api_key");
+    press(&mut app, KeyCode::Enter);
+    app.handle_paste("key");
+    let target = panel(&app).paste_target().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut endpoint = crate::app::GatewayEndpoint {
+        ws_url: String::new(),
+        http_base: String::new(),
+        api_key: None,
+    };
+    for _ in 0..2 {
+        press_event(&mut app, ctrl(KeyCode::Char('v')));
+        press_event(&mut app, ctrl(KeyCode::Char('v')));
+        let intents = app.drain_intents();
+        assert!(
+            matches!(intents.as_slice(), [AppIntent::ReadSettingsClipboard(id)] if *id == target)
+        );
+        crate::app::runner::execute_intent(
+            &mut app,
+            &mut None,
+            &mut endpoint,
+            &mut Vec::new(),
+            intents.into_iter().next().unwrap(),
+            &tx,
+            &mut None,
+        )
+        .await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_fetch_result(result);
+        let toast = app.toast.take().unwrap();
+        assert_eq!(toast.kind, ToastKind::Warning);
+        assert!(toast.message.contains("SSH"));
+        assert_eq!(panel(&app).edit_state().unwrap().visible_buffer(), "•••");
+        assert!(app.input.is_empty());
+    }
+}
