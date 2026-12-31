@@ -3188,3 +3188,91 @@ fn an_invisible_left_column_takes_focus_esc_and_tab_with_it() {
     assert_eq!(press_code(&mut panel, KeyCode::Esc), SettingsAction::None);
     assert_eq!(panel.focus(), Focus::Groups, "左栏可见时 Esc 先退一栏");
 }
+
+#[test]
+fn paste_is_literal_at_the_character_cursor_and_rejects_partial_secrets() {
+    let mut panel = panel();
+    goto(&mut panel, "providers[0]");
+    press_code(&mut panel, KeyCode::Right);
+    goto(&mut panel, "providers[0].api_key");
+    press_code(&mut panel, KeyCode::Enter);
+    panel.insert_paste("甲乙\r\n");
+    press_code(&mut panel, KeyCode::Left);
+    panel.insert_paste("abc\ns");
+    let edit = panel.edit_state().unwrap();
+    assert_eq!(edit.visible_buffer(), "••");
+    assert_eq!(edit.cursor(), 1);
+    assert!(!edit.error().unwrap().contains("abc"));
+    panel.insert_paste("s?/中");
+    let edit = panel.edit_state().unwrap();
+    assert_eq!(edit.cursor(), 5);
+    assert!(edit.error().is_none());
+    assert_eq!(panel.dirty_count(), 0);
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        panel
+            .doc
+            .value(super::Root::Gateway, "providers[0].api_key"),
+        Some(&json!("甲s?/中乙"))
+    );
+}
+
+#[test]
+fn tools_noop_preserves_missing_value_and_manual_edit_stays_available() {
+    let mut schema = schema();
+    let agent = fx::object(
+        "agent",
+        vec![
+            fx::list("tools", fx::element(fx::str_field("tool"))),
+            fx::str_field("system_prompt"),
+        ],
+    );
+    schema.root = fx::root(vec![fx::list("agents", fx::element(agent))]);
+    schema.groups = vec![fx::group("agents", "Agents", &["agents"])];
+    let mut panel = SettingsPanel::new(
+        &schema,
+        state_with(json!({"agents":[{}]}), vec![]),
+        None,
+        View::Tree,
+    )
+    .with_tool_picker();
+    goto(&mut panel, "agents[0]");
+    press_code(&mut panel, KeyCode::Right);
+    goto(&mut panel, "agents[0].tools");
+    press_code(&mut panel, KeyCode::Enter);
+    let id = panel.tool_picker().unwrap().id;
+    panel.receive_tools(id, Some(fx::tool_catalog()));
+    press_code(&mut panel, KeyCode::End);
+    press(&mut panel, ch(' '));
+    press(&mut panel, ch(' '));
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(panel.dirty_count(), 0);
+    assert_eq!(
+        panel.doc.value(super::Root::Gateway, "agents[0].tools"),
+        None
+    );
+    press(&mut panel, ch('a'));
+    panel.insert_paste("custom.Private");
+    press_code(&mut panel, KeyCode::Enter);
+    goto(&mut panel, "agents[0].tools");
+    press_code(&mut panel, KeyCode::Enter);
+    let id = panel.tool_picker().unwrap().id;
+    panel.receive_tools(id, None);
+    assert!(panel.tool_picker().unwrap().choice(0).selected);
+    press(&mut panel, ch(' '));
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        panel.doc.value(super::Root::Gateway, "agents[0].tools"),
+        Some(&json!([]))
+    );
+    goto(&mut panel, "agents[0].system_prompt");
+    press_code(&mut panel, KeyCode::Enter);
+    panel.insert_paste("第一行\r\n第二行");
+    press_code(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        panel
+            .doc
+            .value(super::Root::Gateway, "agents[0].system_prompt"),
+        Some(&json!("第一行\n第二行"))
+    );
+}

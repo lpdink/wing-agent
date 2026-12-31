@@ -38,7 +38,7 @@
 //! | `/` | 进入搜索（问题清单视图里按 `/` 先切回树） |
 //! | `p` | 问题清单视图 / 返回树 |
 //! | `?` | 帮助浮层（`?` 或 `Esc` 关闭） |
-//! | `Tab` | 切栏（左栏 ↔ 右栏） |
+//! | `Tab` | 切栏（左栏 ↔ 右栏），无左栏时 `[` `]` 切换分组 |
 //! | `R` | 重新载入（丢弃本地改动；有脏改动先二次确认） |
 //! | `Ctrl+R` | 立即重启网关：**仅当有待重启的变更时**（上次保存回执的 `restart_required` 非空，键位栏也只在那时显示它）；有脏改动先二次确认；轮次中是否允许由 App 判定 |
 //! | `Esc` | 见下面的阶梯 |
@@ -61,6 +61,8 @@
 //!
 //! ## 模态性
 //!
+//! - 日常设置 `agents[].tools` 上 `Enter` 多选，输入筛选，空格切换，`Enter` 应用，`Esc` 取消。
+//!   `→` 展开列表，`a` 手填自定义引用。选择器、编辑器、搜索均支持文本粘贴。
 //! - **编辑器激活时**只有 `字符 / Backspace / Delete / ← → / Home End / Ctrl+U / Enter / Esc`
 //!   有效；`↑`/`↓`/`Tab` 与其余一切**忽略**——值有类型与约束，
 //!   不允许「半截编辑」的中间态。
@@ -71,7 +73,7 @@
 //!
 //! ## Esc 阶梯（从上到下，命中即停）
 //!
-//! 1. 编辑器激活 → 取消编辑（丢失缓冲，不改文档）；
+//! 1. 编辑器或多选激活 → 取消编辑（丢失缓冲，不改文档）；
 //! 2. 模态提示开着 → 取消提示；
 //! 3. 搜索激活 → 退出搜索 + 清空 query + **恢复搜索前的展开快照与分组**；
 //! 4. 帮助浮层 → 关闭帮助；
@@ -111,6 +113,7 @@ mod groups;
 mod list;
 mod problems;
 mod search;
+mod tools;
 mod tree;
 
 #[cfg(test)]
@@ -145,6 +148,7 @@ pub use groups::AnchorView;
 pub use groups::GroupAnchor;
 pub use problems::Problem;
 pub use search::SearchFilter;
+pub(crate) use tools::ToolPicker;
 pub use tree::Row;
 pub use tree::RowAction;
 pub use tree::RowMarkers;
@@ -310,6 +314,8 @@ pub struct SettingsPanel {
     search: Option<SearchState>,
     filter: Option<SearchFilter>,
     edit: Option<EditState>,
+    tool_picker_enabled: bool,
+    tools: Option<ToolPicker>,
     pending: Option<Pending>,
     rows: Vec<Row>,
     cursor: usize,
@@ -379,6 +385,8 @@ impl SettingsPanel {
             search: None,
             filter: None,
             edit: None,
+            tool_picker_enabled: false,
+            tools: None,
             pending: None,
             rows: Vec::new(),
             cursor: 0,
@@ -598,6 +606,7 @@ impl SettingsPanel {
         self.stale = false;
         self.restart_required.clear();
         self.edit = None;
+        self.tools = None;
         self.pending = None;
         self.choices = None;
         self.rebuild_anchors();
@@ -642,8 +651,40 @@ impl SettingsPanel {
         self.stale = fingerprint != self.doc.fingerprint();
     }
 
+    /// 粘贴是一次文本插入，控制键和面板快捷键均不参与分派。
+    pub(crate) fn insert_paste(&mut self, text: &str) {
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(edit) = self.edit.as_mut() {
+            edit.insert_paste(text);
+        } else if !text.chars().any(char::is_control) {
+            if let Some(picker) = self.tools.as_mut() {
+                picker.paste(text);
+            } else if let Some(search) = self.search.as_mut() {
+                for c in text.chars() {
+                    search.push(c);
+                }
+                self.rebuild_search();
+            }
+        }
+    }
+
+    /// 本地剪贴板异步回执只交给原输入实例，即便重开同一个字段也不复用。
+    pub(crate) fn paste_target(&self) -> Option<uuid::Uuid> {
+        self.edit
+            .as_ref()
+            .map(|edit| edit.id)
+            .or_else(|| self.tools.as_ref().map(|picker| picker.id))
+            .or_else(|| self.search.as_ref().map(|search| search.id))
+    }
+
     /// 一个按键 → 一个对外意图。
     pub fn handle_key(&mut self, key: KeyEvent) -> SettingsAction {
+        if self.tools.is_some() {
+            return self.handle_tool_key(key);
+        }
         if self.edit.is_some() {
             return self.handle_edit_key(key);
         }
@@ -783,6 +824,9 @@ impl SettingsPanel {
 
     /// 上下文相关的键位提示（08 可直接渲染；也可按自己的排版重写）。
     pub fn footer_hint(&self) -> String {
+        if self.tools.is_some() {
+            return "↑↓ 移动 · Space 勾选 · Enter 应用 · Esc 取消".into();
+        }
         if self.edit.is_some() {
             return "Enter 提交 · Esc 取消 · Ctrl+U 清空".into();
         }
@@ -817,6 +861,10 @@ impl SettingsPanel {
             && let Some(row) = self.rows.get(self.cursor)
         {
             let verb = match &row.action {
+                RowAction::Expand if self.is_tool_list(row) => {
+                    parts.clear();
+                    "多选 · a 手填 · → 展开"
+                }
                 RowAction::Expand => "展开/折叠",
                 RowAction::Toggle => "切换",
                 RowAction::OpenChoices => "选择",
@@ -830,10 +878,12 @@ impl SettingsPanel {
                 parts.push("J/K 排序 · d 删除".into());
             }
         }
+        parts.push("s 保存".into());
         if self.anchors_visible {
             parts.push("Tab/←→ 切栏".into());
+        } else if self.anchors.len() > 1 {
+            parts.push("[ ] 换组".into());
         }
-        parts.push("s 保存".into());
         parts.push(if self.problems.is_empty() {
             "p 问题".into()
         } else {
@@ -1339,6 +1389,8 @@ impl SettingsPanel {
                 let last = self.rows.len().saturating_sub(1);
                 self.set_cursor_at(0, last);
             }
+            KeyCode::Char('[') if !self.anchors_visible => self.move_group(-1),
+            KeyCode::Char(']') if !self.anchors_visible => self.move_group(1),
             KeyCode::Left => return self.left_action(),
             KeyCode::Right => return self.right_action(),
             KeyCode::Enter => return self.enter_action(),
@@ -1490,6 +1542,10 @@ impl SettingsPanel {
             return SettingsAction::None;
         };
         match row.action.clone() {
+            RowAction::Expand if self.is_tool_list(&row) => {
+                self.open_tools(&row);
+                SettingsAction::None
+            }
             RowAction::Expand => {
                 let key = (row.root, row.path.clone());
                 if !self.expanded.remove(&key) {

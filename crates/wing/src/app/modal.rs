@@ -631,12 +631,7 @@ impl App {
     /// —— 全部分派逻辑（预览 / 保存 / 重启 / 重载 / 关闭）在 `app::settings`。
     /// `Ctrl+C` 永远到不了这里（[`App::route_key`] 先放行给应用）。
     fn handle_settings_key(&mut self, key: crossterm::event::KeyEvent) {
-        let action = self
-            .settings_panel
-            .as_mut()
-            .map(|panel| panel.handle_key(key))
-            .unwrap_or(crate::shared::panels::settings::SettingsAction::None);
-        self.handle_settings_action(action);
+        self.dispatch_settings_key(key, is_paste_clipboard_key(&key));
     }
 
     /// Escape ladder: popup → `/btw` card → clear the draft → interrupt.
@@ -922,17 +917,14 @@ impl App {
         }
     }
 
-    /// Handle a bracketed paste event: routed to the active ask panel's inline
-    /// editor when one is up (panel is modal); the modal model panel and the
-    /// settings overlay drop it; otherwise it goes to the composer.
+    /// Paste belongs to the topmost modal input, or the composer outside a modal.
     ///
     /// **顺序**：设置面板的挡板排在最前 —— 面板是模态浮层、拿走全部按键的层，
     /// 而队列里可能正躺着一条**看不见**的 ask（面板开着时到达的 ask 入队不弹）。
     /// 先问 ask 的话，`Ctrl+V` 会写进那条 ask 的内联编辑器（用户看不见自己改了什么）。
     pub(super) fn handle_paste(&mut self, text: &str) {
-        // 设置面板：内联编辑器只吃按键事件，草稿在面板底下不可见 —— 粘贴进
-        // composer 只会改掉用户关面板之后要发的内容。
-        if self.settings_panel.is_some() {
+        if let Some(panel) = self.settings_panel.as_mut() {
+            panel.insert_paste(text);
             return;
         }
         if !self.ask_panels.is_empty() {

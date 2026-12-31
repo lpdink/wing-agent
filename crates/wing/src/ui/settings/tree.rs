@@ -46,7 +46,7 @@ const VALUE_COLUMN_RATIO: usize = 6;
 
 /// 整棵树的行列表（窗口已经按 `visible_range` 选好）。
 ///
-/// `height` 是主体可用行数；编辑器带错误时少要一行给 `↳ <error>`。
+/// 编辑器的续行和错误占用额外行数，先算好再开树窗口。
 pub(crate) fn tree_lines(
     panel: &SettingsPanel,
     catalogs: &SettingsCatalogs<'_>,
@@ -67,46 +67,55 @@ pub(crate) fn tree_lines(
     }
 
     let value_col = value_column(rows, catalogs, width);
-    let edit = panel.edit_state();
-    // 错误行要占一行：窗口少要一行，于是「树行 + 错误行」正好填满主体。
-    let reserve = usize::from(edit.is_some_and(|state| state.error().is_some()));
-    let visible = height.saturating_sub(reserve).max(1);
-    let range = panel.visible_range(visible);
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut editor_drawn = false;
-    for index in range {
-        let Some(row) = rows.get(index) else {
-            continue;
+    let mut editing = panel.edit_state().map(|state| {
+        let row = rows
+            .get(panel.cursor())
+            .filter(|r| r.root == state.root() && r.path == state.path());
+        let errors = editor::errors(state, value_col, width, height.saturating_sub(1), palette);
+        let available = height - errors.len();
+        let mut lines = if let Some(row) = row
+            && editor::fits(
+                state,
+                width
+                    .saturating_sub(value_col.max(prefix_width(row, false) + label_width(row) + 1)),
+            ) {
+            vec![row_line(
+                row,
+                true,
+                false,
+                catalogs,
+                Some(state),
+                value_col,
+                width,
+                palette,
+            )]
+        } else {
+            editor::wrapped(state, width, available, palette)
         };
+        lines.extend(errors);
+        lines
+    });
+    let reserve = editing
+        .as_ref()
+        .map_or(0, |lines| lines.len().saturating_sub(1));
+    let mut lines = Vec::new();
+    for index in panel.visible_range(height.saturating_sub(reserve).max(1)) {
         let is_cursor = index == panel.cursor();
-        let editing = edit.filter(|state| state.root() == row.root && state.path() == row.path);
-        if editing.is_some() {
-            editor_drawn = true;
+        if is_cursor && let Some(edit) = editing.take() {
+            lines.extend(edit);
+            continue;
         }
         lines.push(row_line(
-            row,
-            is_cursor,
+            &rows[index],
+            is_cursor && panel.focus() == crate::shared::panels::settings::Focus::Items,
             is_expanded(rows, index),
             catalogs,
-            editing,
+            None,
             value_col,
             width,
             palette,
         ));
-        if let Some(state) = editing
-            && let Some(error) = state.error()
-        {
-            lines.push(editor::error_line(error, value_col, width, palette));
-        }
     }
-    // 防御：编辑器开着但它的行不在窗口里（07 保证不会，但渲染层不能因此丢掉编辑器）。
-    if let Some(state) = edit
-        && !editor_drawn
-    {
-        lines.push(orphan_editor_line(state, width, palette));
-    }
-    lines.truncate(height);
     lines
 }
 
@@ -393,17 +402,6 @@ fn pad_to(spans: &mut Vec<Span<'static>>, used: usize, target: usize) {
         return;
     }
     spans.push(Span::raw(" ".repeat(target - used)));
-}
-
-/// 编辑器行不在窗口里时的兜底行（路径当 label，后跟 `[缓冲▏]`）。
-fn orphan_editor_line(state: &EditState, width: usize, palette: &ThemePalette) -> Line<'static> {
-    let mut spans = vec![
-        cursor_span(false, palette),
-        Span::styled(state.path().to_string(), Style::default().fg(palette.text)),
-        Span::raw("  "),
-    ];
-    spans.extend(editor::value_spans(state, palette));
-    clamp_line(Line::from(spans), width)
 }
 
 #[cfg(test)]

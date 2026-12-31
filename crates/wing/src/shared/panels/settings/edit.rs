@@ -1,4 +1,4 @@
-//! 内联编辑器：单行缓冲 + 本地校验（**模态**）。
+//! 内联编辑器：文本缓冲 + 本地校验（**模态**）。
 //!
 //! 编辑器激活时只有字符 / `Backspace` / `Delete` / `←` `→` / `Home` `End` / `Ctrl+U` /
 //! `Enter` / `Esc` 有效，`↑`/`↓`/`Tab` 与其余一切**忽略** —— 值有类型与约束，不允许
@@ -30,7 +30,7 @@ pub enum ScalarKind {
     Int,
     Float,
     Secret,
-    /// freeform map（`extra_body`，单行 JSON 编辑器）。
+    /// freeform map（`extra_body`，JSON 编辑器）。
     Json,
 }
 
@@ -75,6 +75,7 @@ pub(crate) enum EditEvent {
 /// 内联编辑器状态。
 #[derive(Debug, Clone)]
 pub struct EditState {
+    pub(super) id: uuid::Uuid,
     root: Root,
     path: String,
     kind: ScalarKind,
@@ -108,6 +109,7 @@ impl EditState {
         // 于是「打开 → 不改 → Enter」不会把声明默认值物化成显式覆盖。
         let initial_value = validate_buffer(kind, &buffer, required, &constraints).ok();
         Self {
+            id: uuid::Uuid::new_v4(),
             root,
             path,
             kind,
@@ -226,6 +228,23 @@ impl EditState {
     /// 记录一次提交失败的本地原因（渲染层画在行下方）。
     pub(crate) fn set_error(&mut self, message: String) {
         self.error = Some(message);
+    }
+
+    pub(super) fn insert_paste(&mut self, text: &str) {
+        let multiline = self.kind == ScalarKind::Json
+            || (self.kind == ScalarKind::Str && self.path.ends_with(".system_prompt"));
+        if text
+            .chars()
+            .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
+        {
+            self.set_error("粘贴失败，请使用单行纯文本".into());
+            return;
+        }
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let byte = text_edit::char_to_byte(&self.buffer, self.cursor);
+        self.buffer.insert_str(byte, &text);
+        self.cursor += text.chars().count();
+        self.error = None;
     }
 
     fn insert(&mut self, c: char) {
