@@ -318,3 +318,28 @@ pub(crate) fn problem(root: Root, path: Option<&str>, kind: &str, message: &str)
         hint: None,
     }
 }
+
+pub(crate) fn tool_catalog() -> wing_api_client::models::ToolsListResponse {
+    use wing_api_client::models::{ToolInfo, ToolsListResponse};
+    let tools = [
+        ("Bash", "Bash", "运行 Shell 命令"),
+        ("Read", "Read", "读取文件"),
+        ("Glob", "Glob", "按文件名匹配路径"),
+        ("Grep", "Grep", "在文件中搜索文本"),
+        ("lab.Lookup", "LookupDocs", "查询文档\n返回匹配片段"),
+        ("desk.Lookup", "DeskLookup", "搜索本地笔记"),
+    ]
+    .into_iter()
+    .map(|(reference, alias, description)| {
+        let (namespace, name) = reference.split_once('.').unwrap_or(("", reference));
+        ToolInfo {
+            ref_field: reference.into(),
+            name: name.into(),
+            namespace: namespace.into(),
+            llm_name: alias.into(),
+            description: description.into(),
+        }
+    })
+    .collect();
+    ToolsListResponse { tools }
+}

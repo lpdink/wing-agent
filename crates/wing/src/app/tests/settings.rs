@@ -239,6 +239,7 @@ fn gateway_state(values: Value, fingerprint: &str) -> SettingsGetResponse {
         },
     );
     SettingsGetResponse {
+        initial_template: false,
         values,
         secrets,
         fingerprint: fingerprint.into(),
@@ -396,8 +397,7 @@ fn settings_owns_the_app_reserved_keys_and_ctrl_o() {
     }
     // Ctrl+C 永远归应用（双击退出）。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('c'))), KeyRoute::Quit);
-    // Ctrl+V（粘贴手势，同样是应用保留键）也不例外：面板开着时它不出声 ——
-    // 文本粘贴本就不进面板（`handle_paste` 的第一道挡板），与 bracketed paste 同款。
+    // Ctrl+V 也归面板，只有输入态才读剪贴板。
     assert_eq!(app.route_key(&ctrl(KeyCode::Char('v'))), KeyRoute::Settings);
 }
 
@@ -1676,4 +1676,300 @@ fn a_picture_under_the_card_is_skipped_whole() {
     );
     let buf = super::images::frame(&mut app, &mut terminal);
     assert!(!has_placeholder(&buf), "被卡片盖住的那张整张不画");
+}
+
+#[test]
+fn settings_paste_targets_the_same_editor_even_across_background_refresh() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    let mut app = app_with_settings_panel();
+    press(&mut app, KeyCode::Char('/'));
+    app.handle_paste("api_key\r\n");
+    assert_eq!(panel(&app).search_query(), Some("api_key"));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    let id = panel(&app).paste_target().unwrap();
+    app.handle_fetch_result(FetchResult {
+        session_id: "test-session".into(),
+        payload: FetchPayload::ClipboardPaste(Ok(
+            crate::util::clipboard_paste::PasteOutcome::Text("old draft".into()),
+        )),
+    });
+    assert_eq!(panel(&app).edit_state().unwrap().buffer_len(), 0);
+    let deliver = |app: &mut App| {
+        app.handle_fetch_result(FetchResult {
+            session_id: String::new(),
+            payload: FetchPayload::SettingsPaste(id, Ok("mock-key\n".into())),
+        })
+    };
+    app.handle_settings_fetch(gateway_schema(), gateway_state(sample_values(), "fp-2"));
+    assert!(panel(&app).is_stale());
+    deliver(&mut app);
+    let edit = panel(&app).edit_state().unwrap();
+    assert_eq!(edit.visible_buffer(), "••••••••");
+    assert_eq!(panel(&app).dirty_count(), 0);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    deliver(&mut app);
+    assert_eq!(panel(&app).edit_state().unwrap().buffer_len(), 0);
+    app.handle_paste("test-密钥\r\n");
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "•••••••"
+    );
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.drain_intents().into_iter().any(|intent| matches!(intent,
+        AppIntent::SaveSettings { gateway, .. } if gateway["providers"][0]["api_key"] == "test-密钥")));
+    app.close_settings_panel(true);
+    deliver(&mut app);
+    assert!(app.input.is_empty());
+}
+
+#[test]
+fn agent_tools_load_on_open_and_only_the_live_picker_can_receive_results() {
+    use crate::app::intent::{FetchPayload, FetchResult};
+    use crate::shared::panels::settings::test_support as fx;
+    let mut schema = gateway_schema();
+    let agent = object("[]", vec![list("tools", element(str_field("tool")))]);
+    schema
+        .root
+        .children
+        .push(with_paths(list("agents", agent), ""));
+    let mut values = sample_values();
+    values["agents"] =
+        json!([{"tools": ["Bash", "offline.Custom", "Read", "Read"]}, {"tools": ["Bash"]}]);
+    let mut app = test_app();
+    app.inject_settings_panel(&schema, gateway_state(values.clone(), "fp"), None);
+    goto(&mut app, "agents[].tools");
+    assert!(panel(&app).footer_hint().contains("多选"));
+    let open = |app: &mut App| {
+        press(app, KeyCode::Enter);
+        let intents = app.drain_intents();
+        let [AppIntent::FetchSettingsTools(id)] = intents.as_slice() else {
+            panic!("expected a single fetch")
+        };
+        *id
+    };
+    let deliver = |app: &mut App, id| {
+        app.handle_fetch_result(FetchResult {
+            session_id: String::new(),
+            payload: FetchPayload::SettingsTools(id, Some(fx::tool_catalog())),
+        })
+    };
+    let first = open(&mut app);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(panel(&app).dirty_count(), 0);
+    let second = open(&mut app);
+    deliver(&mut app, first);
+    assert!(panel(&app).tool_picker().unwrap().status.is_some());
+    app.handle_settings_fetch(schema, gateway_state(values, "fp"));
+    app.handle_paste("LOOKUPdocs");
+    deliver(&mut app, second);
+    let picker = panel(&app).tool_picker().unwrap();
+    assert_eq!(picker.len(), 1);
+    assert_eq!(picker.choice(0).reference, "lab.Lookup");
+    press(&mut app, KeyCode::Char(' '));
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+    type_text(&mut app, "bas");
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(panel(&app).dirty_count(), 0);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(panel(&app).dirty_count(), 1);
+    press(&mut app, KeyCode::Char('s'));
+    let intents = app.drain_intents();
+    let [AppIntent::SaveSettings { gateway, .. }] = intents.as_slice() else {
+        panic!("expected one save")
+    };
+    assert_eq!(
+        gateway["agents"],
+        json!([{"tools":["offline.Custom", "Read", "Read", "lab.Lookup"]}, {"tools":["Bash"]}])
+    );
+    assert_eq!(gateway["tools"], json!(["Bash"]));
+    assert!(app.input.is_empty());
+}
+
+#[tokio::test]
+async fn remote_settings_paste_warns_without_editing_and_allows_retry() {
+    // 读取闸门是进程级的。子进程用 SSH 标记走真实失败回执，不访问宿主剪贴板。
+    const REMOTE: &str = "settings-paste-test";
+    if std::env::var("SSH_CONNECTION").as_deref() != Ok(REMOTE) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("SSH_CONNECTION", REMOTE)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let mut app = app_with_settings_panel();
+    goto(&mut app, "api_key");
+    press(&mut app, KeyCode::Enter);
+    app.handle_paste("key");
+    let target = panel(&app).paste_target().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut endpoint = crate::app::GatewayEndpoint {
+        ws_url: String::new(),
+        http_base: String::new(),
+        api_key: None,
+    };
+    for _ in 0..2 {
+        press_event(&mut app, ctrl(KeyCode::Char('v')));
+        press_event(&mut app, ctrl(KeyCode::Char('v')));
+        let intents = app.drain_intents();
+        assert!(
+            matches!(intents.as_slice(), [AppIntent::ReadSettingsClipboard(id)] if *id == target)
+        );
+        crate::app::runner::execute_intent(
+            &mut app,
+            &mut None,
+            &mut endpoint,
+            &mut Vec::new(),
+            intents.into_iter().next().unwrap(),
+            &tx,
+            &mut None,
+        )
+        .await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_fetch_result(result);
+        let toast = app.toast.take().unwrap();
+        assert_eq!(toast.kind, ToastKind::Warning);
+        assert!(toast.message.contains("SSH"));
+        assert_eq!(panel(&app).edit_state().unwrap().visible_buffer(), "•••");
+        assert!(app.input.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn osc_paste_keeps_the_original_settings_target_through_queue_and_close() {
+    use crate::tui::{ClipboardEvent, TermEvent, clipboard_protocol};
+    use crate::util::base64::encode;
+    use tokio::sync::mpsc;
+
+    async fn dispatch(app: &mut App, rx: &mut mpsc::Receiver<TermEvent>, started: bool) {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        let Some(TermEvent::Clipboard(event)) = event else {
+            panic!("expected clipboard event")
+        };
+        assert_eq!(matches!(event, ClipboardEvent::PasteStarted(_)), started);
+        app.handle_clipboard(event);
+    }
+
+    let (tx, seq) = mpsc::channel(32);
+    let (events, mut rx) = mpsc::channel(8);
+    clipboard_protocol::spawn_with(seq, events, |_| Ok(()));
+    let start = |n: u8| {
+        let pw = encode(&[n]);
+        for packet in [
+            format!("type=read:status=OK:pw={pw}"),
+            format!(
+                "type=read:status=DATA:mime=Lg==:pw={pw};{}",
+                encode(b"text/plain\n")
+            ),
+            format!("type=read:status=DONE:pw={pw}"),
+        ] {
+            tx.try_send(packet.into_bytes()).unwrap();
+        }
+    };
+    let finish = |n: u8, text: &str| {
+        let id = format!("wing-paste-{n}");
+        for packet in [
+            format!("type=read:status=OK:id={id}"),
+            format!(
+                "type=read:status=DATA:id={id}:mime=dGV4dC9wbGFpbg==;{}",
+                encode(text.as_bytes())
+            ),
+            format!("type=read:status=DONE:id={id}"),
+        ] {
+            tx.try_send(packet.into_bytes()).unwrap();
+        }
+    };
+    let mut app = app_with_settings_panel();
+    let mut terminal = test_terminal(100, 32);
+    goto(&mut app, "api_key");
+    press(&mut app, KeyCode::Enter);
+    start(1);
+    dispatch(&mut app, &mut rx, true).await;
+    finish(1, "mock-only");
+    dispatch(&mut app, &mut rx, false).await;
+    assert_eq!(
+        panel(&app).edit_state().unwrap().visible_buffer(),
+        "•••••••••"
+    );
+    draw(&mut app, &mut terminal);
+    assert!(!frame_text(terminal.backend().buffer()).contains("mock-only"));
+    press_event(&mut app, ctrl(KeyCode::Char('u')));
+
+    // 第二次读在途时第三、四次已排队。后续起读的时机不能决定目标。
+    for n in 2..=4 {
+        start(n);
+        dispatch(&mut app, &mut rx, true).await;
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Char('/'));
+    start(5);
+    dispatch(&mut app, &mut rx, true).await;
+    for n in 2..=3 {
+        finish(n, "late-example");
+        dispatch(&mut app, &mut rx, false).await;
+        assert_eq!(panel(&app).search_query(), Some(""));
+        draw(&mut app, &mut terminal);
+        assert!(!frame_text(terminal.backend().buffer()).contains("late-example"));
+    }
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    finish(4, "late-example");
+    dispatch(&mut app, &mut rx, false).await;
+    assert_eq!(panel(&app).edit_state().unwrap().buffer_len(), 0);
+    start(6);
+    dispatch(&mut app, &mut rx, true).await;
+    app.close_settings_panel(false);
+    start(7);
+    dispatch(&mut app, &mut rx, true).await;
+    for n in 5..=6 {
+        finish(n, "late-example");
+        dispatch(&mut app, &mut rx, false).await;
+        assert!(app.input.is_empty());
+    }
+    draw(&mut app, &mut terminal);
+    assert!(!frame_text(terminal.backend().buffer()).contains("late-example"));
+    finish(7, "draft");
+    dispatch(&mut app, &mut rx, false).await;
+    assert_eq!(app.input.text(), "draft");
+}
+
+#[test]
+fn osc_paste_cannot_cross_into_settings_or_escape_an_idle_panel() {
+    use crate::tui::{ClipboardEvent, ClipboardPayload, clipboard_protocol::PasteTarget};
+    let mut app = test_app();
+    let outside = PasteTarget::default();
+    app.handle_clipboard(ClipboardEvent::PasteStarted(outside.clone()));
+    app.inject_settings_panel(
+        &gateway_schema(),
+        gateway_state(sample_values(), "fp"),
+        None,
+    );
+    let idle = PasteTarget::default();
+    app.handle_clipboard(ClipboardEvent::PasteStarted(idle.clone()));
+    press(&mut app, KeyCode::Char('/'));
+    let deliver = |app: &mut App, target| {
+        app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+            "stale".into(),
+            target,
+        )))
+    };
+    deliver(&mut app, outside);
+    assert_eq!(panel(&app).search_query(), Some(""));
+    app.close_settings_panel(false);
+    deliver(&mut app, idle);
+    assert!(app.input.is_empty());
 }

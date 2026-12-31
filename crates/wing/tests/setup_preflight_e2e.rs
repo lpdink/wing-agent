@@ -78,7 +78,7 @@ async fn handle_conn(mut stream: TcpStream, (mode, requests): (Mode, Requests)) 
                 }
             },
             "/api/settings/get" => r#"{"values":{},"secrets":{},"fingerprint":"fp-1",
-                 "problems":[],"setup_mode":true,"config_path":"/tmp/wing-e2e/core/config.yaml"}"#
+                 "problems":[],"setup_mode":true,"initial_template":false,"config_path":"/tmp/wing-e2e/core/config.yaml"}"#
                 .replace('\n', ""),
             _ => "{}".to_string(),
         };

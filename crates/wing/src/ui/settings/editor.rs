@@ -1,22 +1,147 @@
 //! 内联编辑器渲染。
 //!
-//! 编辑器是**行内**的：`label  [ buffer▏ ]`。缓冲文本的唯一来源是
-//! [`EditState::visible_buffer`]（密文形态返回 `•` × 长度）——渲染层没有任何第二条
-//! 路径能拿到明文，密文红线因此是**类型系统**的，不是纪律的。
-//!
-//! 光标是一个**反显空格**（`Modifier::REVERSED`），不是 `▏` 之类的字形：反显块覆盖
-//! 一个格子（CJK / 密文点这类双宽字符也一样），到缓冲末尾时光标仍然可见。
+//! 短值行内展示，长值按终端列折行。缓冲文本只从 [`EditState::visible_buffer`] 取得。
+//! 反显当前字符，末尾补空格，空缓冲也能显示光标。
 
 use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use unicode_width::UnicodeWidthChar;
 
 use crate::config::ThemePalette;
 use crate::shared::panels::settings::EditState;
+use crate::shared::panels::window_range;
+use crate::ui::panel::label_style;
 
 use super::text::clamp_line;
 use super::text::single_row;
+use super::text::wrap_rows;
+
+const SECRET_HINT: &str = "输入新密钥（Enter 保留原值不变）";
+
+/// 短值保留原有行内编辑，长值独占多行，避免标签把光标挤出窗口。
+pub(super) fn fits(state: &EditState, width: usize) -> bool {
+    if state.is_secret() && state.buffer_len() == 0 {
+        return width >= super::text::display_width(SECRET_HINT) + 3;
+    }
+    if state.buffer_len() > width {
+        return false;
+    }
+    let visible = state.visible_buffer();
+    !visible.chars().any(|c| c.width().unwrap_or(0) == 0)
+        && visible
+            .chars()
+            .map(|c| c.width().unwrap_or(0))
+            .sum::<usize>()
+            + 3
+            <= width
+}
+
+pub(super) fn wrapped(
+    state: &EditState,
+    width: usize,
+    height: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if height > 1 {
+        let title = format!("❯ {}", state.path());
+        lines.push(Line::styled(
+            crate::render::markdown::truncate_left_to_display_width(&title, width),
+            label_style(true, palette),
+        ));
+    }
+    let limit = height.saturating_sub(lines.len()).min(5);
+    let prefix = if width >= 6 { "  " } else { "" };
+    let columns = width.saturating_sub(prefix.len()).max(2);
+    let dim = Style::default().fg(palette.dim);
+    let normal = Style::default().fg(palette.text);
+    let mut visible = state.visible_buffer();
+    if state.is_secret() && visible.is_empty() {
+        visible.push(' ');
+        visible.push_str(SECRET_HINT);
+    }
+    // 用字节边界保存折行位置，按字符索引找光标。只为窗口内的行构造 span。
+    let mut starts = vec![0];
+    let mut used = 0;
+    let mut cursor_row = 0;
+    let mut cursor_byte = 0;
+    visible.push(' ');
+    for (i, (byte, ch)) in visible.char_indices().enumerate() {
+        let cells = ch.width().unwrap_or(1);
+        if used + cells > columns {
+            starts.push(byte);
+            used = 0;
+        }
+        if i == state.cursor() {
+            cursor_row = starts.len() - 1;
+            cursor_byte = byte;
+        }
+        used = if ch == '\n' { columns } else { used + cells };
+        if i > state.cursor() && starts.len() > cursor_row + limit {
+            break;
+        }
+    }
+    let range = window_range(cursor_row, starts.len(), limit);
+    for i in range {
+        let from = starts[i];
+        let to = starts.get(i + 1).copied().unwrap_or(visible.len());
+        let clean = |s: &str| s.replace('\n', "↵").replace(char::is_control, " ");
+        let mut spans = vec![Span::styled(prefix, dim)];
+        if i == cursor_row {
+            let ch = visible[cursor_byte..]
+                .chars()
+                .next()
+                .expect("trailing space");
+            spans.push(Span::styled(clean(&visible[from..cursor_byte]), normal));
+            let block = if ch.width() == Some(0) {
+                " ".into()
+            } else {
+                clean(&ch.to_string())
+            };
+            spans.push(Span::styled(block, normal.add_modifier(Modifier::REVERSED)));
+            spans.push(Span::styled(
+                clean(&visible[cursor_byte + ch.len_utf8()..to]),
+                normal,
+            ));
+        } else {
+            spans.push(Span::styled(clean(&visible[from..to]), normal));
+        }
+        lines.push(clamp_line(Line::from(spans), width));
+    }
+    lines
+}
+
+pub(super) fn errors(
+    state: &EditState,
+    column: usize,
+    width: usize,
+    available: usize,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let Some(message) = state.error() else {
+        return Vec::new();
+    };
+    if available == 0 {
+        return Vec::new();
+    }
+    let pad = column.min(width / 2);
+    if super::text::display_width(message) + pad <= width {
+        return vec![error_line(message, column, width, palette)];
+    }
+    wrap_rows(message, width.saturating_sub(2), available.min(3))
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let prefix = if i == 0 { "↳ " } else { "  " };
+            Line::styled(
+                format!("{prefix}{row}"),
+                Style::default().fg(palette.danger),
+            )
+        })
+        .collect()
+}
 
 /// 值列的编辑器片段：`[<buffer><cursor>]`（密文空缓冲时是占位提示）。
 pub(crate) fn value_spans(state: &EditState, palette: &ThemePalette) -> Vec<Span<'static>> {
@@ -27,10 +152,7 @@ pub(crate) fn value_spans(state: &EditState, palette: &ThemePalette) -> Vec<Span
     if state.is_secret() && state.buffer_len() == 0 {
         // 占位提示：Enter 保留原值不变。
         spans.push(cursor_block(palette));
-        spans.push(Span::styled(
-            "输入新密钥（Enter 保留原值不变）".to_string(),
-            dim,
-        ));
+        spans.push(Span::styled(SECRET_HINT, dim));
     } else {
         // 光标是**字符索引**（状态机的约定），密文缓冲与可见缓冲的字符数一致。
         let visible = state.visible_buffer();

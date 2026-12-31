@@ -1067,3 +1067,154 @@ fn a_very_short_card_keeps_the_search_echo_but_drops_the_placeholder() {
     );
     assert_frame_intact(&render_buffer(&panel, catalogs, 40, 6), area, "40x6 搜索态");
 }
+
+#[test]
+fn tool_picker_shows_selection_filter_failure_and_registered_references() {
+    use crate::shared::panels::settings::test_support::tool_catalog;
+    use crossterm::event::KeyCode;
+    let mut get = fx::product_state();
+    get.values["agents"][0]["tools"] = serde_json::json!(["Bash", "Read", "offline.Custom"]);
+    let mut panel =
+        SettingsPanel::new(&fx::product_schema(), get, None, View::Tree).with_tool_picker();
+    let gateway = fx::product_catalog();
+    let catalogs = SettingsCatalogs::new(&gateway, None);
+    panel.set_anchors_visible(false);
+    fx::press(&mut panel, KeyCode::Char(']'));
+    assert_eq!(panel.group().unwrap().title, "Agents");
+    fx::goto(&mut panel, "agents[].tools");
+    let before = render(&panel, catalogs, 40, 14);
+    for text in ["Enter 多选", "a 手填", "s 保存"] {
+        assert!(before.contains(text), "{before}");
+    }
+    fx::press(&mut panel, KeyCode::Enter);
+    let id = panel.tool_picker().unwrap().id;
+    panel.receive_tools(id, None);
+    let failed = render(&panel, catalogs, 40, 12);
+    assert!(failed.contains("目录加载失败"), "{failed}");
+    assert!(failed.contains("offline.Custom"), "{failed}");
+    fx::press(&mut panel, KeyCode::Esc);
+    fx::press(&mut panel, KeyCode::Enter);
+    let id = panel.tool_picker().unwrap().id;
+    panel.receive_tools(id, Some(tool_catalog()));
+    fx::press(&mut panel, KeyCode::End);
+    fx::press(&mut panel, KeyCode::Up);
+    fx::press(&mut panel, KeyCode::Char(' '));
+    let wide = render(&panel, catalogs, 76, 16);
+    assert!(wide.contains("❯ [✓] lab.Lookup"), "{wide}");
+    assert!(wide.contains("未注册"), "{wide}");
+    panel.insert_paste("lookup");
+    let narrow = render(&panel, catalogs, 40, 12);
+    for text in [
+        "已选 4",
+        "lookup▏",
+        "[✓] lab.Lookup",
+        "[ ] desk.Lookup",
+        "Space 勾选",
+        "Esc 取消",
+    ] {
+        assert!(narrow.contains(text), "{text}\n{narrow}");
+    }
+    for (w, h) in [(25, 8), (40, 10), (70, 15), (95, 24)] {
+        let (buf, area) = render_inset(&panel, catalogs, w, h);
+        assert_frame_intact(&buf, area, "tool picker");
+    }
+}
+
+#[test]
+fn wrapped_editor_keeps_one_visible_cursor_and_never_exposes_a_pasted_secret() {
+    use crossterm::event::KeyCode;
+    use ratatui::style::Modifier;
+    let mut h = Harness::new();
+    h.panel.set_anchors_visible(false);
+    fx::open_editor(&mut h.panel, "base_url");
+    h.panel
+        .insert_paste(&format!("/{}尾", "中文/v1/".repeat(34)));
+    let cursor = |buf: Buffer| {
+        let cells: Vec<_> = buf
+            .content
+            .iter()
+            .filter(|c| c.modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(cells.len(), 1);
+        cells[0].symbol().to_owned()
+    };
+    for width in [28, 40, 42, 60, 100] {
+        fx::press(&mut h.panel, KeyCode::End);
+        assert_eq!(cursor(h.buffer(width, 12)), " ");
+        fx::press(&mut h.panel, KeyCode::Left);
+        assert_eq!(cursor(h.buffer(width, 12)), "尾");
+        fx::press(&mut h.panel, KeyCode::Home);
+        assert_eq!(cursor(h.buffer(width, 12)), "h");
+    }
+    let long = h.frame(40, 14);
+    assert!(long.contains("base_url"));
+    fx::press(&mut h.panel, KeyCode::End);
+    let tail = h.frame(40, 14);
+    assert!(tail.contains("尾"));
+    fx::press(&mut h.panel, KeyCode::Esc);
+    fx::open_editor(&mut h.panel, "api_key");
+    h.panel.insert_paste(&"mock-token-".repeat(6));
+    h.panel.insert_paste("invalid\nsecret");
+    let narrow = h.frame(40, 12);
+    assert_eq!(cursor(h.buffer(40, 12)), " ");
+    assert!(
+        narrow.contains("粘贴失败") && narrow.contains("••••"),
+        "{narrow}"
+    );
+    assert!(!narrow.contains("mock") && !narrow.contains("secret"));
+}
+
+#[test]
+fn tool_conflict_stays_visible_until_resolved_and_does_not_modify_the_document() {
+    use crate::shared::panels::settings::test_support::tool_catalog;
+    use crossterm::event::KeyCode;
+    let mut state = fx::product_state();
+    state.values["agents"][0]["tools"] = serde_json::json!(["default.Read", "Read"]);
+    let mut panel =
+        SettingsPanel::new(&fx::product_schema(), state, None, View::Tree).with_tool_picker();
+    let gateway = fx::product_catalog();
+    let catalogs = SettingsCatalogs::new(&gateway, None);
+    fx::open_editor(&mut panel, "agents[].tools");
+    let id = panel.tool_picker().unwrap().id;
+    let mut catalog = tool_catalog();
+    catalog
+        .tools
+        .iter_mut()
+        .find(|tool| tool.ref_field == "lab.Lookup")
+        .unwrap()
+        .llm_name = "Read".into();
+    panel.receive_tools(id, Some(catalog));
+    panel.insert_paste("lab");
+    fx::press(&mut panel, KeyCode::Char(' '));
+    fx::press(&mut panel, KeyCode::Enter);
+    assert_eq!(panel.dirty_count(), 0);
+    assert_eq!(panel.tool_picker().unwrap().selected_count(), 2);
+    let conflict = render(&panel, catalogs, 40, 10);
+    for part in [
+        "模型名冲突",
+        "Read ↔ lab.Lookup",
+        "❯ [✓] lab.Lookup",
+        "Esc 取消",
+    ] {
+        assert!(conflict.contains(part), "{conflict}");
+    }
+    let tiny = render(&panel, catalogs, 19, 12);
+    assert!(
+        tiny.contains("模型名冲突") && tiny.contains("la…"),
+        "{tiny}"
+    );
+    assert_eq!(tree_viewport_rows(&panel, Rect::new(0, 0, 40, 10)), 1);
+    fx::press_with(&mut panel, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    fx::press(&mut panel, KeyCode::Char(' '));
+    assert!(!render(&panel, catalogs, 40, 10).contains("模型名冲突"));
+    fx::press(&mut panel, KeyCode::Enter);
+    let SettingsAction::Save { gateway, .. } =
+        panel.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+    else {
+        panic!("expected save")
+    };
+    assert_eq!(
+        gateway["agents"][0]["tools"],
+        serde_json::json!(["lab.Lookup"])
+    );
+}

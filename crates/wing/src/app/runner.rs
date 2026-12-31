@@ -139,10 +139,8 @@ pub async fn execute_intent(
                 }
             }
         }
-        AppIntent::ReadClipboard => {
-            // 本地剪贴板读取（L1）：子进程都在模块里的阻塞池上调起，这里只把"读取 → 回执"放进后台任务（同
-            // `CompressClipboardImage`）。结果属于 composer 而不是会话，`session_id` 只是 `FetchResult` 的形状要求；
-            // 在飞闸门已在分派点认领（`claim_clipboard_read`）。
+        AppIntent::ReadClipboard | AppIntent::ReadSettingsClipboard(_) => {
+            // 本地读取的回执归原输入层。设置编辑器用实例 id 拦截迟到的文本。
             let tx = fetch_tx.clone();
             let session_id = app.session_id().unwrap_or_default().to_owned();
             tokio::spawn(async move {
@@ -150,10 +148,22 @@ pub async fn execute_intent(
                 // 先开闸、再把回执送回去（成功或失败都开）：App 处理回执时闸门必须已经
                 // 打开，否则紧接着的那次 Ctrl+V 会被误合并成「还在飞」。
                 release_clipboard_read();
+                let payload = match intent {
+                    AppIntent::ReadSettingsClipboard(id) => {
+                        use crate::util::clipboard_paste::PasteOutcome;
+                        let text = match result {
+                            Ok(PasteOutcome::Text(text)) => Ok(text),
+                            Ok(_) => Err("剪贴板没有文本".into()),
+                            Err(error) => Err(error.message()),
+                        };
+                        FetchPayload::SettingsPaste(id, text)
+                    }
+                    _ => FetchPayload::ClipboardPaste(result),
+                };
                 let _ = tx
                     .send(FetchResult {
                         session_id,
-                        payload: FetchPayload::ClipboardPaste(result),
+                        payload,
                     })
                     .await;
             });
@@ -591,6 +601,22 @@ pub async fn execute_intent(
             }
         }
         // ---- 设置面板 ----
+        AppIntent::FetchSettingsTools(id) => {
+            let http = transport.as_ref().map(|t| t.http.clone());
+            let tx = fetch_tx.clone();
+            tokio::spawn(async move {
+                let tools = match http {
+                    Some(http) => http.list_tools().await.ok(),
+                    None => None,
+                };
+                let _ = tx
+                    .send(FetchResult {
+                        session_id: String::new(),
+                        payload: FetchPayload::SettingsTools(id, tools),
+                    })
+                    .await;
+            });
+        }
         AppIntent::FetchSettings | AppIntent::ReloadSettings => {
             if let Some(t) = transport {
                 let http = t.http.clone();

@@ -5,25 +5,13 @@
 //! （`init_terminal` / `restore_terminal` / panic hook）归**调用方**（[`crate::cmd::run_tui`]），这里
 //! 只借 `&mut Terminal<B>` 画帧；于是 setup 阶段的 panic 也走同一套恢复序列，不会把终端留在 raw mode。
 //!
-//! 画面 = 背板 + 前景：
-//!
-//! ```text
-//!            (海鸥站姿)              WING（像素大字）
-//!         首次运行 · 需要配置一个模型 provider
-//! ┌─ ⚙ Settings ─── ~/.wing/core/config.yaml ─────────────────┐
-//! │ 待修复                                                    │
-//! │   ❯ 1  providers list cannot be empty                     │
-//! │   2    agents list cannot be empty                        │
-//! └───────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! 背板复用 [`crate::ui::welcome`] 的**帧数据与绘制原语**（`art` 的字母网格、`sprite` 的半格渲染、
-//! `wordmark` 的紧凑字形），**不复用** `Welcome` 结构体——它绑定 chat header 的宽度阶梯与可见性门控。
-//! 前景就是同一个 [`SettingsPanel`] + [`SettingsOverlay`]，首屏 = 问题清单。
+//! 网关创建的空模板走精简向导，已有配置走 SettingsPanel 问题清单。两者共用终端事件、背板和保存判据。
 //!
 //! 三个前端共用这里的预检（[`preflight_config`] / [`preflight_or_report`]）。**stdout 一个字节都不
 //! 写**（stdio / ACP 的协议帧通道就是这条 stdout 的语义）：本模块唯一的打印点是降级报告的 `eprint!`。
 #![allow(clippy::print_stderr)]
+
+mod wizard;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -88,7 +76,7 @@ const READY_DWELL: Duration = Duration::from_millis(800);
 /// 双击 `Ctrl+C` 的窗口（与 `App::handle_quit_key` 同口径）。
 const QUIT_DOUBLE_PRESS: Duration = Duration::from_millis(500);
 
-/// 背板高度：海鸥 13 行 + 说明行 1 行。
+/// 背板高度：幼燕 13 行 + 说明行 1 行。
 const BACKPLATE_ROWS: u16 = ART_TERM_ROWS as u16 + 1;
 
 /// 背板 + 面板都放得下的最小高度（14 + 面板 ≥14）；再矮背板让位（小终端里功能优先）。
@@ -260,6 +248,10 @@ where
         )
     })?;
 
+    if state.setup_mode && state.initial_template {
+        return wizard::run(terminal, http, config, events, state.fingerprint).await;
+    }
+
     // 2. Interface 根（本地读写；读失败 = 树里没有这个根，不拿默认值冒充）。
     let interface = http.read_interface();
     let mut interface_catalog: Option<SettingNode> =
@@ -283,23 +275,20 @@ where
             true,
         )?;
 
-        let key = match next_setup_input(terminal, events).await? {
+        let key = match next_setup_input(terminal, events, &mut ctrl_c_at).await? {
             SetupInput::Key(key) => key,
-            SetupInput::StreamClosed => return Ok(SetupOutcome::Quit),
+            SetupInput::Paste(text) => {
+                panel.insert_paste(&text);
+                note = baseline_note(panel.problems());
+                continue;
+            }
+            SetupInput::Quit => return Ok(SetupOutcome::Quit),
+            SetupInput::QuitHint => {
+                note = Note::hint("再按一次 Ctrl+C 退出");
+                continue;
+            }
             SetupInput::Handled => continue,
         };
-
-        // Ctrl+C 永远归循环：双击退出（第一击只提示）。照 `App::handle_quit_key` 的口径。
-        if crate::tui::is_quit_key(&key) {
-            let now = Instant::now();
-            if ctrl_c_at.is_some_and(|last| now.duration_since(last) < QUIT_DOUBLE_PRESS) {
-                return Ok(SetupOutcome::Quit);
-            }
-            ctrl_c_at = Some(now);
-            note = Note::hint("再按一次 Ctrl+C 退出");
-            continue;
-        }
-        ctrl_c_at = None;
 
         if q_is_quit(&panel, &key) {
             return Ok(SetupOutcome::Quit);
@@ -373,12 +362,13 @@ where
     }
 }
 
-/// 循环关心的三种输入（[`next_setup_input`] 的产物）。
+/// 循环关心的输入（[`next_setup_input`] 的产物）。
 enum SetupInput {
     /// 该转给面板的按键。
     Key(KeyEvent),
-    /// 事件源断了（真实环境只在 fatal 时）——循环当退出，不空转。
-    StreamClosed,
+    Paste(String),
+    QuitHint,
+    Quit,
     /// 已经在归一里处理掉了（Resize 已重画；鼠标 / tick 不消费）——继续循环。
     Handled,
 }
@@ -392,10 +382,25 @@ enum SetupInput {
 async fn next_setup_input<B: Backend, E: SetupEvents>(
     terminal: &mut Terminal<B>,
     events: &mut E,
+    ctrl_c_at: &mut Option<Instant>,
 ) -> Result<SetupInput> {
     match events.next_event().await {
-        Some(TermEvent::Key(key)) if key.kind == KeyEventKind::Press => Ok(SetupInput::Key(key)),
-        // 其余的 `Key`（Release / Repeat）、鼠标、粘贴、focus、tick：setup 不消费。
+        Some(TermEvent::Key(key)) if key.kind == KeyEventKind::Press => {
+            let last = ctrl_c_at.take();
+            if !crate::tui::is_quit_key(&key) {
+                return Ok(SetupInput::Key(key));
+            }
+            let now = Instant::now();
+            if last.is_some_and(|at| now.duration_since(at) < QUIT_DOUBLE_PRESS) {
+                return Ok(SetupInput::Quit);
+            }
+            *ctrl_c_at = Some(now);
+            Ok(SetupInput::QuitHint)
+        }
+        Some(TermEvent::Paste(text)) => {
+            *ctrl_c_at = None;
+            Ok(SetupInput::Paste(text))
+        }
         Some(TermEvent::Resize(_, _)) => {
             let size = terminal
                 .size()
@@ -406,7 +411,7 @@ async fn next_setup_input<B: Backend, E: SetupEvents>(
             Ok(SetupInput::Handled)
         }
         Some(_) => Ok(SetupInput::Handled),
-        None => Ok(SetupInput::StreamClosed),
+        None => Ok(SetupInput::Quit),
     }
 }
 
@@ -424,6 +429,37 @@ fn q_is_quit(panel: &SettingsPanel, key: &KeyEvent) -> bool {
         || panel.choices().is_some()
         || panel.view() == View::Help;
     !panel_busy
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    NotReady,
+    QueryFailed,
+}
+
+async fn check_readiness(http: &impl SettingsApi) -> Readiness {
+    match http.status().await {
+        Ok(status) if status.valid => Readiness::Ready,
+        Ok(_) => Readiness::NotReady,
+        Err(_) => Readiness::QueryFailed,
+    }
+}
+
+/// 只有写盘成功且网关已就绪，才可以交给正常的会话启动链。
+async fn save_gateway(
+    http: &impl SettingsApi,
+    request: &SettingsSetRequest,
+) -> Result<(SettingsSetResponse, Readiness), Box<ApiClientError>> {
+    let response = http.set(request).await?;
+    let readiness = if !response.ok {
+        Readiness::NotReady
+    } else if response.setup_mode_exited {
+        Readiness::Ready
+    } else {
+        check_readiness(http).await
+    };
+    Ok((response, readiness))
 }
 
 /// 一次 `s`：两半各自执行 + 合并回执；返回 `(状态行, 是否就绪)`。
@@ -463,18 +499,16 @@ async fn save_once<H: SetupBackend>(
             base: Some(base),
             document: gateway,
         };
-        match http.set(&request).await {
-            Ok(response) => {
-                // 就绪判定：回执的 `setup_mode_exited` 是规范路径，`status.valid` 是兜底
-                // （保存成功 ⇒ 网关就地转入正常模式）。
-                ready = response.ok
-                    && (response.setup_mode_exited
-                        || matches!(http.status().await, Ok(status) if status.valid));
+        match save_gateway(http, &request).await {
+            Ok((response, readiness)) => {
+                ready = readiness == Readiness::Ready;
                 if !response.ok {
                     parts.push(format!(
                         "设置未保存：{} 个问题，见问题清单",
                         response.problems.len()
                     ));
+                } else if readiness == Readiness::QueryFailed {
+                    parts.push("配置已保存，状态查询失败 · wing config doctor".into());
                 } else if !ready {
                     // 文件写了但网关没就绪（A12）：绝不放行到"没有会话能力"的启动链。
                     parts.push("保存成功，但网关仍未就绪 — 修完问题再按 s".into());
@@ -582,6 +616,7 @@ impl TerminalEvents {
                         {
                             TermEvent::Key(key)
                         }
+                        Ok(crossterm::event::Event::Paste(text)) => TermEvent::Paste(text),
                         Ok(crossterm::event::Event::Resize(w, h)) => TermEvent::Resize(w, h),
                         Ok(_) => continue,
                         Err(e) => {
@@ -610,7 +645,7 @@ impl SetupEvents for TerminalEvents {
 // 画面
 // ===========================================================================
 
-/// 一帧：背板（海鸥 + wordmark + 状态行）+ 面板（`panel_open = false` 时只有背板）。
+/// 一帧：背板（幼燕 + wordmark + 状态行）+ 面板（`panel_open = false` 时只有背板）。
 fn draw_setup_frame<B: Backend>(
     terminal: &mut Terminal<B>,
     panel: &mut SettingsPanel,
@@ -656,7 +691,7 @@ fn draw_setup_frame<B: Backend>(
 /// 背板（上 14 行）、面板（其余）与状态行（恒有）的切分。
 ///
 /// 状态行是**唯一**会说话的地方：保存回执、就绪、Ctrl+C 提示都在那里 —— 放得下时它是
-/// 背板的最后一行，放不下时（窄 / 矮）就从面板手里拿一行，绝不被整条丢掉。背板（海鸥 +
+/// 背板的最后一行，放不下时（窄 / 矮）就从面板手里拿一行，绝不被整条丢掉。背板（幼燕 +
 /// wordmark）纯粹是门面，空间不够时先让它退场。
 fn split_setup_areas(area: Rect) -> (Option<Rect>, Rect, Rect) {
     // 一行的状态行（高度 0 的终端里退化为 0 行）。
@@ -675,7 +710,7 @@ fn split_setup_areas(area: Rect) -> (Option<Rect>, Rect, Rect) {
             height: area.height - BACKPLATE_ROWS,
             ..area
         };
-        // 背板里状态行是它的最后一行（`draw_backplate` 画海鸥与 wordmark，状态行照旧）。
+        // 背板里状态行是它的最后一行（`draw_backplate` 画幼燕与 wordmark，状态行照旧）。
         let note = Rect {
             y: area.y + BACKPLATE_ROWS - 1,
             height: 1,
@@ -701,7 +736,7 @@ fn draw_note(frame: &mut Frame, area: Rect, palette: &ThemePalette, note: &Note)
     frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), area);
 }
 
-/// 背板：海鸥 + wordmark 居中（状态行由 `draw_note` 单独画）。
+/// 背板：幼燕 + wordmark 居中（状态行由 `draw_note` 单独画）。
 fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
     frame.render_widget(Clear, area);
     let accent = to_rgb(palette.accent);
@@ -710,7 +745,7 @@ fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
 
     if area.width as usize >= art_width {
         let x = area.x + (area.width - art_width as u16) / 2;
-        draw_gull(
+        draw_swallow(
             frame,
             Rect::new(
                 x,
@@ -733,8 +768,8 @@ fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
     }
 }
 
-/// 海鸥（站姿，定格）：与 `ui::welcome` 的待机帧同一份网格与留白，逐帧重画。
-fn draw_gull(
+/// 幼燕（站姿，定格）：与 `ui::welcome` 的待机帧同一份网格与留白，逐帧重画。
+fn draw_swallow(
     frame: &mut Frame,
     area: Rect,
     accent: sprite::Rgb,
@@ -765,8 +800,6 @@ struct Note {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoteKind {
-    /// 常态说明（首屏主句）。
-    Info,
     /// 低强度提示（Ctrl+C 第一击）。
     Hint,
     /// 成功（保存 / 就绪）。
@@ -776,13 +809,6 @@ enum NoteKind {
 }
 
 impl Note {
-    fn info(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            kind: NoteKind::Info,
-        }
-    }
-
     fn hint(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
@@ -806,7 +832,6 @@ impl Note {
 
     fn style(&self, palette: &ThemePalette) -> Style {
         match self.kind {
-            NoteKind::Info => Style::default().fg(palette.text),
             NoteKind::Hint => Style::default().fg(palette.dim),
             NoteKind::Ok => Style::default()
                 .fg(palette.success)
@@ -816,18 +841,9 @@ impl Note {
     }
 }
 
-/// 首屏状态行（纯函数）：`reason` 不在 wire 上，用 problems 的形状分辨"首次运行"
-/// 与"配置损坏"（两者只差一行措辞）。
 fn baseline_note(problems: &[Problem]) -> Note {
     if problems.is_empty() {
-        return Note::ok("配置就绪");
-    }
-    let first_run = problems.iter().all(|problem| {
-        problem.kind == "empty_list"
-            && matches!(problem.path.as_deref(), Some("providers") | Some("agents"))
-    });
-    if first_run {
-        Note::info("首次运行 · 需要配置一个模型 provider")
+        Note::ok("配置就绪")
     } else {
         Note::error(format!("配置不可用 · 需要修复 {} 个问题", problems.len()))
     }
@@ -872,6 +888,8 @@ mod tests {
 
     use super::*;
     use crate::config::ColorPreset;
+
+    mod first_run;
 
     // ── 目录 / 文档夹具 ─────────────────────────────────────────
 
@@ -1000,9 +1018,10 @@ mod tests {
         }
     }
 
-    /// setup mode 的第一次读：模板刚落地，两个 `empty_list`（`providers` / `agents`）。
-    fn first_run_state() -> SettingsGetResponse {
+    /// 已有空文档的修复夹具。
+    fn repair_state() -> SettingsGetResponse {
         SettingsGetResponse {
+            initial_template: false,
             values: json!({}),
             secrets: HashMap::<String, SecretState>::new(),
             fingerprint: "fp-1".into(),
@@ -1010,7 +1029,6 @@ mod tests {
                 problem("providers", "empty_list", "providers list cannot be empty"),
                 problem("agents", "empty_list", "agents list cannot be empty"),
             ],
-            // 与真后端一致：get/status 里这个字段本期恒 false。
             setup_mode: false,
             config_path: "/home/u/.wing/core/config.yaml".into(),
         }
@@ -1044,6 +1062,7 @@ mod tests {
     enum FakeSet {
         Saved(SettingsSetResponse),
         Failed,
+        Conflict,
     }
 
     /// 假后端的脚本化响应 + 调用记录。
@@ -1051,6 +1070,8 @@ mod tests {
         schema: SettingsSchemaResponse,
         state: SettingsGetResponse,
         status: SettingsStatusResponse,
+        status_failures: usize,
+        status_calls: Cell<usize>,
         set: FakeSet,
         interface: Option<InterfaceSource>,
         /// 让 Interface 半边的原子写失败（两半独立性测试）。
@@ -1060,16 +1081,18 @@ mod tests {
     }
 
     impl FakeBackend {
-        fn first_run() -> Self {
+        fn repair() -> Self {
             Self {
                 schema: schema(),
-                state: first_run_state(),
+                state: repair_state(),
                 status: SettingsStatusResponse {
                     valid: false,
                     setup_mode: false,
-                    problems: first_run_state().problems,
+                    problems: repair_state().problems,
                     fingerprint: Some("fp-1".into()),
                 },
+                status_failures: 0,
+                status_calls: Cell::new(0),
                 set: FakeSet::Saved(saved_response(true, "fp-2", true, vec![])),
                 interface: None,
                 interface_write_fails: false,
@@ -1097,6 +1120,10 @@ mod tests {
         }
 
         async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {
+            self.status_calls.set(self.status_calls.get() + 1);
+            if self.status_calls.get() <= self.status_failures {
+                return Err(ApiClientError::Connection("sample-key".into()));
+            }
             Ok(self.status.clone())
         }
 
@@ -1107,6 +1134,11 @@ mod tests {
             self.sets.borrow_mut().push(req.clone());
             match &self.set {
                 FakeSet::Saved(response) => Ok(response.clone()),
+                FakeSet::Conflict => Err(ApiClientError::Api {
+                    status: 409,
+                    detail: "changed on disk".into(),
+                    body: None,
+                }),
                 FakeSet::Failed => Err(ApiClientError::Api {
                     status: 500,
                     detail: "保存服务炸了".into(),
@@ -1337,8 +1369,8 @@ mod tests {
     // ── ① 首屏 = 问题清单 ───────────────────────────────────────
 
     #[tokio::test]
-    async fn first_screen_is_the_problem_list() {
-        let backend = FakeBackend::first_run();
+    async fn repair_opens_the_problem_list() {
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         // 空脚本：画完首帧后事件流关闭 ⇒ 循环当退出处理，首帧因此就是终帧。
         let (outcome, terminal) = run(&backend, &mut config, vec![]).await;
@@ -1357,14 +1389,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_backplate_is_drawn() {
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (_, terminal) = run(&backend, &mut config, vec![]).await;
 
         let screen = screen(&terminal);
-        // 说明行（首屏措辞：problems 全是 empty_list ⇒ "首次运行"）。
         assert!(
-            screen.contains("首次运行 · 需要配置一个模型 provider"),
+            screen.contains("配置不可用 · 需要修复 2 个问题"),
             "{screen}"
         );
 
@@ -1376,22 +1407,22 @@ mod tests {
             .count();
         assert!(
             half_blocks > 100,
-            "海鸥 + wordmark 的半格像素太少：{half_blocks}"
+            "幼燕 + wordmark 的半格像素太少：{half_blocks}"
         );
-        // 海鸥品牌色（羽白）只可能来自帧数据。
+        // 幼燕品牌色（羽白）只可能来自帧数据。
         assert!(
             buffer
                 .content
                 .iter()
                 .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
-            "背板上没有海鸥的羽白像素"
+            "背板上没有幼燕的羽白像素"
         );
     }
 
     #[test]
-    fn backplate_centres_the_wordmark_and_adds_the_gull_at_sixty_three_columns() {
+    fn backplate_centres_the_wordmark_and_adds_the_swallow_at_sixty_three_columns() {
         let palette = ThemePalette::default();
-        for (width, cursor_x, gull) in [(62, 43, false), (63, 60, true)] {
+        for (width, cursor_x, swallow) in [(62, 43, false), (63, 60, true)] {
             let mut terminal = Terminal::new(TestBackend::new(width, BACKPLATE_ROWS)).unwrap();
             terminal
                 .draw(|frame| draw_backplate(frame, frame.area(), &palette))
@@ -1402,7 +1433,7 @@ mod tests {
                     .content
                     .iter()
                     .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
-                gull
+                swallow
             );
             for x in cursor_x..cursor_x + 3 {
                 let cell = &buffer[(x, 7)];
@@ -1416,7 +1447,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_save_returns_ready() {
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, edit_and_save("enabled")).await;
 
@@ -1439,7 +1470,7 @@ mod tests {
     #[tokio::test]
     async fn ready_falls_back_to_status_when_the_receipt_does_not_say_exited() {
         // `setup_mode_exited=false` + `status.valid=true` ⇒ 同样就绪（兜底路径）。
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.set = FakeSet::Saved(saved_response(true, "fp-2", false, vec![]));
         backend.status = SettingsStatusResponse {
             valid: true,
@@ -1456,7 +1487,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rejected_save_stays_in_the_loop_with_fresh_problems() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.set = FakeSet::Saved(saved_response(
             false,
             "fp-1",
@@ -1482,7 +1513,7 @@ mod tests {
     #[tokio::test]
     async fn a_save_that_cannot_ready_the_gateway_does_not_leave_the_loop() {
         // `ok=true` 但既不 exited 且 status 仍 invalid：绝不放行走正常启动链（A12）。
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.set = FakeSet::Saved(saved_response(true, "fp-2", false, vec![]));
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, edit_and_save("enabled")).await;
@@ -1495,7 +1526,7 @@ mod tests {
 
     #[tokio::test]
     async fn ctrl_c_double_press_quits_with_a_hint_on_the_first_press() {
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, vec![ctrl_c(), ctrl_c()]).await;
 
@@ -1506,7 +1537,7 @@ mod tests {
     #[tokio::test]
     async fn esc_through_the_ladder_quits() {
         // 问题清单上 Esc = 回树，树上的第二击 = 面板的 Close ⇒ setup 里等价于退出。
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (outcome, _) = run(
             &backend,
@@ -1519,10 +1550,31 @@ mod tests {
 
     #[tokio::test]
     async fn q_quits() {
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (outcome, _) = run(&backend, &mut config, vec![key(KeyCode::Char('q'))]).await;
         assert!(matches!(outcome, SetupOutcome::Quit));
+    }
+
+    #[tokio::test]
+    async fn repair_paste_inserts_text_without_triggering_shortcuts() {
+        let mut backend = FakeBackend::repair();
+        backend.interface = Some(interface_source("dark"));
+        let mut events = vec![key(KeyCode::Char('/'))];
+        events.extend(text("accent"));
+        events.extend([
+            key(KeyCode::Enter),
+            key(KeyCode::Enter),
+            TermEvent::Paste("q?s/中文".into()),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('s')),
+        ]);
+        let _ = run(&backend, &mut AppConfig::default(), events).await;
+        assert_eq!(
+            backend.written_interface()[0]["colors"]["accent"],
+            "q?s/中文"
+        );
+        assert!(backend.sets().is_empty());
     }
 
     /// 编辑中的 `q` 必须是**输入字符**，不是退出。
@@ -1531,7 +1583,7 @@ mod tests {
     /// 后面的事件一个都消费不了、接口半边也永远不会写盘。
     #[tokio::test]
     async fn q_in_an_open_editor_is_typed_not_quit() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("dark"));
         let mut events = vec![key(KeyCode::Char('/'))];
         events.extend(text("accent"));
@@ -1558,7 +1610,7 @@ mod tests {
     /// 枚举选择项视图开着时 `q` 也不该关向导（它属"面板开着的东西"）。
     #[tokio::test]
     async fn q_with_choices_open_is_not_quit() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("auto"));
         let mut events = vec![key(KeyCode::Char('/'))];
         events.extend(text("preset"));
@@ -1584,7 +1636,7 @@ mod tests {
     /// 帮助页开着时 `q` 也不该关向导（`?` 打开 → `q` → Esc 返回 → 照常编辑保存）。
     #[tokio::test]
     async fn q_with_help_open_is_not_quit() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("auto"));
         let mut events = vec![key(KeyCode::Char('?'))];
         events.push(key(KeyCode::Char('q')));
@@ -1615,7 +1667,7 @@ mod tests {
     /// 就绪的那次保存带着"TUI 配置没写进去"的交代 —— 不能被就绪句吞掉。
     #[tokio::test]
     async fn a_ready_save_keeps_the_interface_failure_in_the_receipt() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("auto"));
         backend.interface_write_fails = true;
         // 两边都弄脏：Interface 半边写盘会失败，Gateway 半边成功且就绪 —— 就绪句
@@ -1642,7 +1694,7 @@ mod tests {
     /// 后端的 warnings 与"需重启才生效"都进回执（一行里拼得下）。
     #[tokio::test]
     async fn a_save_receipt_carries_the_backend_warnings() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         let mut response = saved_response(true, "fp-2", true, vec![]);
         response.warnings = vec!["原配置文件无法解析，其中的密钥无法保留，请重新填写".into()];
         response.restart_required = vec!["gateway.port".into()];
@@ -1662,7 +1714,7 @@ mod tests {
     /// 两半**同时**失败时，两句话都不许被对方盖掉（一行里拼起来）。
     #[tokio::test]
     async fn a_double_failure_keeps_both_halves_in_the_receipt() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("auto"));
         backend.interface_write_fails = true;
         backend.set = FakeSet::Failed;
@@ -1685,7 +1737,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_transport_failure_reports_and_stays_in_the_loop() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.set = FakeSet::Failed;
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(&backend, &mut config, edit_and_save("enabled")).await;
@@ -1702,7 +1754,7 @@ mod tests {
 
     #[tokio::test]
     async fn interface_preview_applies_during_setup() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("auto"));
         let mut events = vec![key(KeyCode::Char('/'))];
         events.extend(text("preset"));
@@ -1717,7 +1769,7 @@ mod tests {
 
     #[tokio::test]
     async fn interface_only_save_writes_the_local_file_and_stays() {
-        let mut backend = FakeBackend::first_run();
+        let mut backend = FakeBackend::repair();
         backend.interface = Some(interface_source("auto"));
         let mut events = vec![key(KeyCode::Char('/'))];
         events.extend(text("preset"));
@@ -1901,7 +1953,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_note_speaks_first_run_and_broken_config() {
+    fn repair_note_reports_the_problem_count() {
         assert_eq!(
             baseline_note(&[
                 super::Problem {
@@ -1920,7 +1972,7 @@ mod tests {
                 },
             ])
             .text,
-            "首次运行 · 需要配置一个模型 provider"
+            "配置不可用 · 需要修复 2 个问题"
         );
 
         let broken = baseline_note(&[super::Problem {
@@ -1973,7 +2025,7 @@ mod tests {
     /// (c) 未保存的编辑还在（保存请求里带着 resize 之前敲进去的 `gateway.enabled = true`）。
     #[tokio::test]
     async fn a_resize_event_repaints_at_the_new_size_and_keeps_the_edit() {
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (mut terminal, size) = {
             let (backend, size) = ResizableBackend::new(120, 40);
@@ -2010,7 +2062,7 @@ mod tests {
             json!({"gateway": {"enabled": true}})
         );
 
-        // (b) 下一帧按新尺寸画：80×24 ⇒ 背板（海鸥 / wordmark）让位，状态行还在。
+        // (b) 下一帧按新尺寸画：80×24 ⇒ 背板（幼燕 / wordmark）让位，状态行还在。
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer.area, Rect::new(0, 0, 80, 24), "缓冲跟着新尺寸");
         let screen = buffer_text(&buffer);
@@ -2025,7 +2077,7 @@ mod tests {
     /// 所以第一击 Ctrl+C 的提示必须出现在终帧上。
     #[tokio::test]
     async fn a_resize_event_does_not_swallow_the_next_key() {
-        let backend = FakeBackend::first_run();
+        let backend = FakeBackend::repair();
         let mut config = AppConfig::default();
         let (outcome, terminal) = run(
             &backend,

@@ -1,105 +1,231 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
-    <img src="assets/banner-dark.svg" alt="wing — pixel seagull mascot and command-line wordmark" width="620">
-  </picture>
+  <a href="https://lpdink.github.io/wing-agent/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+      <img src="assets/banner-light.svg" alt="Wing — One shell. Many agents. Visit the Wing website." width="100%">
+    </picture>
+  </a>
 </p>
 
-# wing-agent
+<a name="wing-agent"></a>
+<h1 align="center">One shell. Many&nbsp;agents.</h1>
 
 <p align="center">
-  <strong>Towards general agent runtime.</strong>
+  Run an AI team from your shell.<br>
+  Close the terminal. Work continues.<br>
+  Rejoin the same session in your <a href="#editor-integration-acp">editor</a>.
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/wing-agent/"><img src="https://img.shields.io/pypi/v/wing-agent" alt="PyPI"></a>
-  <a href="https://github.com/lpdink/wing-agent/blob/develop/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
+  <a href="#quick-start"><strong>Quick&nbsp;Start</strong></a> ·
+  <a href="#the-last-seat">Run&nbsp;two&nbsp;agents</a> ·
+  <a href="https://lpdink.github.io/wing-agent/replay/">Replay&nbsp;the&nbsp;handoff</a> ·
+  <a href="https://github.com/lpdink/wing-agent">★&nbsp;Star</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-> **⚠️ Experimental** — Expect breaking changes until v1.0.
+<p align="center">
+  <a href="https://lpdink.github.io/wing-agent/replay/"><img src="assets/one-sky.gif" alt="Two clients share a Wing session. Both disconnect before Wing edits sky.json. Both reconnect to the same diff." width="100%"></a>
+</p>
 
-Wing pairs a Rust terminal client (`wing`) with a native Go service (`wing-gateway`).
-Both run without a Python interpreter. [Install Wing](#quick-start) or
-[upgrade from 0.10.0](docs/upgrade.md).
+**Close both clients. The edit still lands.** A asks how many gulls are in
+`sky.json`. B says “Add one.” With both clients offline, Wing changes `"gulls":0`
+to `"gulls":1`. When they reconnect, both see the same eight messages and the same diff.
 
-## Why wing?
-
-**Your context is yours.** No hidden system prompts, no scaffolding injected behind your back. What the model sees is what you wrote — your prompt, your tools, your history. When a run goes sideways, you can read exactly what happened.
-
-**Cache-first by construction.** We never rewrite the prefix a provider can cache: apart from compaction, the conversation only grows. Long sessions stay fast and cheap instead of being re-processed from scratch every turn.
-
-**Lean tool schemas.** The built-in tools use the smallest schemas that still do the job — under 2K tokens of tool overhead in your window, not 10K. Fewer tokens spent describing tools is more room for your code.
-
-## Built for machine speed
-
-The TUI never re-renders the whole answer: markdown blocks are promoted once when they
-close, and every frame re-renders only the live tail. A frame costs what is *on screen*,
-not what the answer has grown to.
-
-Same text, same terminal, four feed rates — scripted feeds, real rendering:
-
-**30 tok/s** — a top-tier reasoning model.
-<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-30.gif" alt="wing streaming at 30 tokens per second" width="900"></p>
-
-**60 tok/s** — a current flagship.
-<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-60.gif" alt="wing streaming at 60 tokens per second" width="900"></p>
-
-**240 tok/s** — a fast "flash" tier.
-<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-240.gif" alt="wing streaming at 240 tokens per second" width="900"></p>
-
-**3,000 tok/s** — about 10× the fastest models shipping today. The UI does not care.
-<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-3000.gif" alt="wing streaming at 3000 tokens per second" width="900"></p>
-
-End-to-end display latency — provider → gateway → WebSocket → TUI → terminal, one token
-per frame (historical M6 Mac mini measurements, predating the Go gateway):
-
-| Feed rate | p50 | p99 |
-|---|---|---|
-| 3,000 tok/s | 17 ms | 28 ms |
-| 30,000 tok/s | 13 ms | 22 ms |
-| 45,000 tok/s | 10 ms | 30 ms |
-
-For a fresh measurement, see [local benchmarks (中文)](gateway/README.md#本地测量).
+[Replay the events](https://lpdink.github.io/wing-agent/replay/) · Real gateway,
+scripted provider, two local WebSocket clients. Illustrated views.
 
 ## Quick Start
 
-Upgrading from 0.10.0? **[Stop the gateway and make a cold backup first](docs/upgrade.md).**
-The 0.11.0 wheel targets are Linux x86-64 (glibc 2.28+) and macOS arm64.
-The cross-built macOS pair requires macOS 13 or later. Check both release
-wheel tags for the final minimum. Use an activated Python 3.12+ environment
-for installation and choose one installer once the wheels are available.
+Wing is [open source](LICENSE) and experimental. Expect breaking changes before 1.0.
+
+**Already use Wing?** Finish active work, stop the old gateway, verify lock release
+and [make a cold backup](docs/upgrade.md#stop-and-back-up) before replacing either
+command. Follow [Changing an installation](docs/install.md#changing-an-installation)
+to upgrade both together.
+
+**Fresh install** · Linux x86-64 (glibc 2.28+) or Apple silicon (macOS 13+, native arm64 shell).
+You'll need `curl`, `unzip` and Perl 5. No Python or sudo required.
+[Requirements](docs/install.md#requirements) · [Inspect the installer](site/install.sh) · [Build from source](#developing)
+
+The installer verifies both downloads from the [latest stable release](https://github.com/lpdink/wing-agent/releases/latest)
+against GitHub’s SHA-256 hashes. The default directory is `~/.wing`. For a custom
+location, export an absolute `WING_HOME` **before installing** and keep it set
+in every terminal.
 
 ```sh
-python -m pip install wing-agent==0.11.0
-# Or use uv in the same kind of environment
-uv pip install wing-agent==0.11.0
+curl -fsSL https://lpdink.github.io/wing-agent/install.sh | sh
 ```
 
-`wing-agent` contains only metadata and pins `wing-cli` and `wing-gateway` to the
-same version. Both commands are installed. There is no `wing_agent` module or
-built-in updater. On Linux with uv 0.13.13, `uv tool install wing-agent` exited
-with code 2 because the package itself exposes no executable. To put both
-commands on the uv tool path, install them together.
+The wizard turns Fleet and YOLO off in its new template. In existing or manual
+configurations, **[Fleet](#fleet-gateways) defaults to trying SSH aliases** if
+`fleet.enabled` is omitted.
+
+**In the same terminal**, run the installer’s `export PATH` line before starting
+Wing in a trusted directory. The gateway inherits this `PATH` so agents can run
+`wing` from Bash. For the default installation, run both lines together.
 
 ```sh
-uv tool install wing-cli==0.11.0 --with-executables-from wing-gateway==0.11.0
+export PATH="$HOME/.wing/bin:$PATH"
+~/.wing/bin/wing
 ```
 
-Review [Fleet](#fleet-gateways) before starting Wing on a machine with SSH aliases.
-Run `wing` to open setup and enter your provider, key and model. To configure it
-manually, edit `$WING_HOME/core/config.yaml` (`WING_HOME` defaults to `~/.wing`).
-Replace the example credentials and model name with your own.
+For a custom install, use `export PATH="$WING_HOME/bin:$PATH"` followed by
+`"$WING_HOME/bin/wing"`.
+
+The wizard labels are in Chinese.
+
+1. Under **选择服务**, use ↑ / ↓ to choose **OpenAI**, **Anthropic** or **DeepSeek** and press Enter.
+2. Press Enter to accept the official **Base URL** or paste a trusted compatible base URL and press Enter.
+3. Paste your **API key** and press Enter. Wing masks it on screen and saves it in `core/config.yaml` under your Wing home.
+4. Under **模型名**, enter the API name of a tool-capable model available to your account, such as [`deepseek-flash`](https://api-docs.deepseek.com/api/create-chat-completion/) for DeepSeek. Press Enter to save.
+
+| Provider | Official base URL | Wing appends |
+| --- | --- | --- |
+| OpenAI | `https://api.openai.com/v1` | `/chat/completions` |
+| Anthropic | `https://api.anthropic.com` | `/v1/messages` |
+| DeepSeek | `https://api.deepseek.com` | `/chat/completions` |
+
+Setup saves locally. Send `Reply with one word for flight.` to check
+that the key and model work. Your provider may receive file contents and charge
+for usage. Keep the gateway on loopback. Authentication is off by default.
+See [OpenAI and DeepSeek options](#openai-and-deepseek-options) before using `/think`.
+
+In each new terminal, repeat the installer’s `export PATH` line or add it to your
+shell profile. Check the running gateway with `wing status` and the configured
+models with `wing models`.
+
+<details>
+<summary>Alternative fresh installs with pip or uv, including uv tool</summary>
+
+Choose one installer. In an activated Python 3.12+ environment, run
+`python -m pip install wing-agent` or `uv pip install wing-agent`.
+[wing-agent on PyPI](https://pypi.org/project/wing-agent/) is a metapackage that
+pins `wing-cli` and `wing-gateway` to the same version. It has no executable,
+`wing_agent` module or built-in updater.
+
+For `uv tool`, install both executable packages directly. Replace `X.Y.Z` with
+a version published for both packages.
+
+```sh
+uv tool install wing-cli==X.Y.Z --with-executables-from wing-gateway==X.Y.Z
+```
+
+Check both paths with `command -v wing wing-gateway`, then run `wing --version`
+and check [Fleet](#fleet-gateways) before starting `wing`.
+
+</details>
+
+## The last seat
+
+A flight has one seat left. **Can you sell it?** Give the policy to one agent
+and the booking function to another. Open a second terminal with `wing` on `PATH`.
+
+**New `wing run` and `wing -p` sessions skip Bash approvals (YOLO).** This
+example gives each agent only `Read`. It can still read outside the temporary
+directory. Use an account with access only to files you can share with your provider.
+
+```sh
+(
+  demo=$(mktemp -d) && cd "$demo" || exit 1
+  printf 'Demo directory: %s\n' "$PWD"
+  printf '%s\n' 'Sell a ticket if at least one seat is left.' > policy.md
+  printf '%s\n' 'def can_sell(left):' '    return left > 1' > booking.py
+
+  wing run --tag last-seat --title policy --tools Read \
+    -p 'Read policy.md. One seat left. Can we sell it? Quote the rule.'
+  wing run --tag last-seat --title code --tools Read \
+    -p 'Read booking.py. What does can_sell(1) return? Quote the line.'
+  wing ps --tag last-seat
+)
+```
+
+Each `wing run` returns a `session_id` as soon as the job is dispatched. The
+second agent can start while the first is reading. **Got both IDs? Close that
+terminal.** Leave the host and background gateway running. Restarting the gateway
+interrupts active turns.
+
+In a fresh window, find both jobs again, even if they've finished.
+
+```sh
+wing ps --tag last-seat
+```
+
+Use the full IDs from this run. In the terminal UI you left open, type
+`/session <id>` with the `code` ID. Join mid-turn and you'll get the current
+state followed by live updates. Back in the shell, check the rule with
+`wing tail POLICY_ID --filter content` once the `policy` agent finishes.
+
+When both finish, ask the `code` agent this in the terminal UI. The function
+is already in the conversation.
+
+> Policy says we can sell the last seat. Give me one failing assertion for the function you just read.
+
+<details>
+<summary>What happened to the last seat?</summary>
+
+The policy allows the sale. The function returns `False` because `1 > 1` is
+false. The assertion `assert can_sell(1) is True` catches the bug. Neither
+agent can edit the file or execute the test with the selected tool. When done,
+remove the two files and the printed demo directory. Wing stores history separately.
+
+</details>
+
+## Why Wing?
+
+**Your AI team has a `ps` command.** A tag groups independent sessions.
+An agent with Bash can also use `wing run` to delegate work. `wing ps --tree`
+shows the parent and children. By default a child requests a notification to
+its parent when it asks a question or settles. Check `notify` on the receipt.
+
+If the gateway started before you set `PATH`, changing it in another terminal
+won’t update the running gateway. In the agent’s Bash commands, use
+`~/.wing/bin/wing run` or the full path to your custom installation.
+
+| In a shell, replace the uppercase IDs | What you get |
+| --- | --- |
+| `wing wait POLICY_ID CODE_ID` | Wait for both sessions. Check each result for questions, errors or timeouts. |
+| `wing tail CODE_ID --filter content` | Read recorded assistant replies. |
+| `wing asks CODE_ID` | Find a pending question and its tool call ID. |
+| `wing run -r CODE_ID -p 'Suggest a fix.'` | Continue the conversation with the same tools and YOLO setting. |
+| `wing cache CODE_ID` | Inspect where the model request stopped sharing a cacheable prefix. |
+
+For scripts, add `--json` to a `wing run` command and read `.session_id` from
+the receipt. `wing info CODE_ID --json` shows the model, tools and session state.
+You can [select tools per session](#selecting-tools-for-a-session) and
+[connect an editor](#editor-integration-acp) to the same gateway.
+
+**Wing helps build Wing.** Its author remembers using it on this codebase as
+soon as the first tool loop worked. Even the [commit hook](.githooks/commit-msg) can
+ask `wing info` which model to credit. [The fix for that lookup](https://github.com/lpdink/wing-agent/commit/bb9343cec76b7349ed9f81f57f7e697a80e52dc6)
+has a model co-author credit of its own.
+
+In one private research run, **20 agents on two machines** worked through
+**3,348 historical logs in about 32 minutes**. Timing is specific to that job.
+
+## Configuration
+
+The Rust client (`wing`) connects to a Go service (`wing-gateway`) that owns
+the sessions, runs built-in tools and calls your model. Keep the client and
+gateway versions matched.
+
+For manual setup, edit `$WING_HOME/core/config.yaml`. Replace the example URL,
+key and model name, and only enable vision if your model supports it.
 
 ```yaml
+fleet:
+  enabled: false
+yolo: false
 providers:
   - name: default
     protocol: openai
     base_url: "https://your-api-endpoint/v1"
     api_key: "sk-xxx"
+    explicit_cache_mode: false
     models:
       - id: main
-        name: gpt-4o
+        name: your-model-name
         capabilities: {vision: true}
 
 agents:
@@ -109,13 +235,35 @@ agents:
     tools: [Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion]
 ```
 
-## Configuration
-
 The agent references a declared model ID (defaults to the model name). Use
 `/reload` in the TUI after editing the gateway YAML. Check the result for
 settings that apply to new sessions or need `wing restart`. TUI preferences
 live in `$WING_HOME/tui/config.yaml`. For the `anthropic` protocol, set the
 provider's `max_tokens` and use its Messages API base URL.
+
+### OpenAI and DeepSeek options
+
+With `protocol: openai`, Wing never adds `enable_thinking`, `preserve_thinking`
+or `cache_control` automatically on `api.openai.com` or `api.deepseek.com`.
+Wing passes through extensions you set in `extra_body`. The service may reject
+unsupported fields. `/think` shows your session preference, which can differ
+from the model’s actual behavior.
+
+- **OpenAI** has no universal on/off switch in Chat Completions. `/think on`
+  and `/think off` only update the session preference. `/think high` sends
+  `reasoning_effort: high`. Supported values depend on the model. Switching
+  to `/think off` leaves the effort setting in place.
+- **DeepSeek** uses the [native thinking mode](https://api-docs.deepseek.com/guides/thinking_mode).
+  Wing maps `/think on` and `/think off` to `thinking.type` values `enabled`
+  and `disabled`. `/think high` requests `enabled` with `reasoning_effort: high`.
+  DeepSeek gives the mode priority over effort. If you set `extra_body.thinking`,
+  Wing keeps your value even when you change the session switch. For example,
+  `extra_body: {thinking: {type: disabled}}` keeps thinking off. An explicit
+  `null` lets DeepSeek choose the mode based on effort or its own defaults.
+
+With `explicit_cache_mode` enabled, Wing uses the session ID as OpenAI’s
+`prompt_cache_key` if the ID exists and you haven’t supplied a key.
+It never adds that key automatically for DeepSeek.
 
 ### Bash approvals
 
@@ -185,9 +333,14 @@ See the detailed reference and local benchmark instructions in the [memory guide
 
 ### Fleet gateways
 
-At startup, Fleet discovers explicit aliases in `~/.ssh/config` and its included
-files. Fleet is enabled by default and attempts a BatchMode SSH connection to
-every discovered alias selected by `fleet.include`. An empty include list
+The first-run wizard writes `fleet.enabled: false` in its new template.
+**Omitting the setting enables Fleet.** Check existing or hand-written YAML
+before starting the gateway. To stay local, set `enabled: false` under `fleet`
+as in the [configuration example](#configuration).
+
+When enabled, Fleet discovers explicit aliases in `~/.ssh/config` and its included
+files at startup. It attempts a BatchMode SSH connection to every discovered
+alias selected by `fleet.include`. An empty include list
 selects all discovered aliases. OpenSSH can execute `ProxyCommand` and
 `Match exec` from the user's SSH configuration during these attempts. Use
 `fleet.exclude` to skip aliases, or set `fleet.enabled: false` to disable Fleet
@@ -285,16 +438,52 @@ separate from `--tools-add` and `--tools-remove`. Use these two flags only with
 
 ## Terminal rendering
 
-A terminal UI that renders what the model actually produces, not a log of it: streaming
-markdown with syntax highlighting, LaTeX (`$…$`, `$$…$$`, AMS environments) composed into
-the character grid, and local images drawn inline where the terminal speaks a graphics
-protocol (kitty / iTerm2) or clickable where it doesn't. The same goes the other way:
+The terminal UI streams Markdown with syntax highlighting and renders LaTeX
+(`$…$`, `$$…$$`, AMS environments) in the character grid. Local images appear
+inline in terminals that support kitty or iTerm2 graphics and as links elsewhere.
 `Read` hands a screenshot or chart to a vision model without ever putting image bytes
 in the transcript.
 
 An `Edit` shows a syntax-highlighted diff against the real file. A `Bash` call
 shows the command and its output. The [local demo](scripts/demo/serve.py) uses
 both to fix a failing test suite and verify the change.
+
+## Built for machine speed
+
+The TUI promotes completed Markdown blocks and re-renders the live tail while
+text streams in. See [local benchmarks (中文)](gateway/README.md#本地测量) to measure it yourself.
+
+<details>
+<summary>Historical rendering demos and latency measurements</summary>
+
+These scripted feeds show the same text in the same terminal at four rates.
+
+**30 tok/s**
+
+<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-30.gif" alt="wing streaming at 30 tokens per second" width="900"></p>
+
+**60 tok/s**
+
+<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-60.gif" alt="wing streaming at 60 tokens per second" width="900"></p>
+
+**240 tok/s**
+
+<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-240.gif" alt="wing streaming at 240 tokens per second" width="900"></p>
+
+**3,000 tok/s**
+
+<p align="center"><img src="https://github.com/lpdink/wing-agent/releases/download/readme-assets/speed-3000.gif" alt="wing streaming at 3000 tokens per second" width="900"></p>
+
+The following end-to-end display latencies were measured on an M6 Mac mini
+before the Go gateway, with one token per frame from provider to terminal.
+
+| Feed rate | p50 | p99 |
+|---|---|---|
+| 3,000 tok/s | 17 ms | 28 ms |
+| 30,000 tok/s | 13 ms | 22 ms |
+| 45,000 tok/s | 10 ms | 30 ms |
+
+</details>
 
 ## Magic Commands
 
@@ -313,26 +502,47 @@ history when forking and leaves the session unchanged when rewinding.
 
 ## Headless mode (stdio)
 
-`wing` also runs headless with a Claude Code compatible stdio protocol — alias `wing` as `claude` to plug into external orchestrators, or drive it from scripts:
+`wing -p` uses a Claude Code compatible stdio protocol and blocks until the turn
+ends. New sessions enable YOLO. Select tools explicitly. An empty `--tools ''`
+in this mode keeps the template defaults.
 
-```bash
-wing -p "list the files in this directory"                    # text (default): final result only
-wing -p "list files" --output-format json                     # single result JSON object
-wing -p "list files" --output-format stream-json              # real-time NDJSON stream
+```sh
+wing -p 'Read README.md and summarize it.' --tools Read
+wing -p 'Read README.md and summarize it.' --tools Read --output-format json
+wing -p 'Read README.md and summarize it.' --tools Read --output-format stream-json
 ```
 
-Useful flags: `-m/--model`, `-r/--resume`, `--system-prompt`, `--append-system-prompt`, `--max-turns`, `--effort`, `--input-format`. Unknown `--xxx` flags are ignored for Claude compatibility.
+The default prints the final text. `json` gives one result object and
+`stream-json` emits NDJSON. See `wing --help` for `-m/--model`, `-r/--resume`,
+`--system-prompt`, `--append-system-prompt`, `--max-turns`, `--effort` and
+`--input-format`. Unknown flags may be silently ignored for Claude compatibility.
 
 ## Editor integration (ACP)
 
-`wing acp` serves stable Agent Client Protocol v1 and draft v2 over stdio. In T3 Code, use the local command `wing` with `acp` as the first argument. Starting `wing acp` trusts the MCP servers supplied by that client; client-supplied stdio programs run with the current OS user's permissions, and MCP calls need no Wing secondary confirmation. See [T3 setup, supported options and limitations](docs/acp.md) and [MCP setup](docs/acp-mcp.md).
+`wing acp` serves stable Agent Client Protocol v1 and draft v2 over stdio.
+**Starting it trusts the client's MCP servers.** Client-supplied stdio programs
+can run with your OS permissions. MCP calls need no further Wing confirmation.
+See [MCP setup and limits](docs/acp-mcp.md).
+
+Use a trusted client that supports reopening sessions on the same machine,
+gateway and workspace path. In T3 Code, set the command to `wing` and its first
+argument to `acp`. Choose the existing session in that project. To see history,
+the client must request replay via v1 `session/load` or v2 `session/resume`
+with replay from the start.
+
+ACP can view a YOLO session. To send a prompt to one you created with `wing run`,
+wait for it to go idle and run `wing update SESSION_ID --yolo off` first.
+An ACP `session/close` cancels an active local turn. Tools hosted by a client
+can become unavailable when it disconnects. See the [T3 setup and protocol guide](docs/acp.md).
 
 ## Developing
 
-From a checkout, `make build` builds both native binaries and `make run` starts
-the client. See [AGENTS.md](AGENTS.md) and the [gateway guide](gateway/README.md)
-for prerequisites, testing and release checks (中文).
+With Git, Make, stable Rust and the Go toolchain in [go.mod](gateway/go.mod),
+run `make build` from a checkout to build both native binaries. `make run`
+starts the client. `make install` installs both commands. See [AGENTS.md](AGENTS.md)
+and the [gateway guide](gateway/README.md) for prerequisites, testing and
+release checks (中文).
 
 ## License
 
-[Apache-2.0](https://github.com/lpdink/wing-agent/blob/develop/LICENSE)
+[Apache License 2.0](LICENSE)

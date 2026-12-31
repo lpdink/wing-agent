@@ -177,6 +177,7 @@ pub(super) fn document() -> Value {
 
 pub(super) fn get_response(values: Value) -> SettingsGetResponse {
     SettingsGetResponse {
+        initial_template: false,
         values,
         secrets: HashMap::new(),
         fingerprint: "fp-1".to_string(),

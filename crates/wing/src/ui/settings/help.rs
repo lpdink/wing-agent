@@ -33,7 +33,7 @@ enum HelpRow {
 /// 键位表（顺序 = 使用频率）。
 const TABLE: &[HelpRow] = &[
     HelpRow::Section("两栏"),
-    HelpRow::Key("Tab", "切栏（左栏分组 ↔ 右栏设置项）"),
+    HelpRow::Key("Tab", "切栏（窄屏隐藏分组时按 [ ] 换组）"),
     HelpRow::Key("← →", "回左栏 / 进右栏（右栏里仍是折叠、展开）"),
     HelpRow::Key("Esc", "右栏 → 左栏 → 关闭面板（脏则二次确认）"),
     HelpRow::Section("通用"),
@@ -56,7 +56,7 @@ const TABLE: &[HelpRow] = &[
     HelpRow::Key("J K", "列表项下移 / 上移"),
     HelpRow::Key("r", "复位为默认（移除这一项）"),
     HelpRow::Section("编辑器"),
-    HelpRow::Key("Enter", "提交（空缓冲 = 取消）"),
+    HelpRow::Key("Enter", "提交（密钥留空保留原值）"),
     HelpRow::Key("Esc", "取消编辑，缓冲丢弃"),
     HelpRow::Key("← →", "移动光标；Home End 行首行尾"),
     HelpRow::Key("Bksp Del", "删除字符；Ctrl+U 清空缓冲"),

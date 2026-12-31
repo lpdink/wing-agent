@@ -159,6 +159,25 @@ func overrideThinking(raw json.RawMessage, override *bool, hasBudget bool) json.
 	return append(out, '}')
 }
 
+func (api chatAPI) applyThinking(body object, enabled bool) {
+	switch api {
+	case openAIChat:
+		// Chat Completions exposes model-specific effort only.
+		return
+	case deepSeekChat:
+		if _, explicit := body["thinking"]; explicit {
+			return
+		}
+		mode := "disabled"
+		if enabled {
+			mode = "enabled"
+		}
+		body["thinking"] = object{"type": mode}
+	case compatibleChat:
+		body["enable_thinking"] = enabled
+	}
+}
+
 func textPart(text string) object { return object{"type": "text", "text": text} }
 func cacheControl() object        { return object{"type": "ephemeral"} }
 
@@ -177,7 +196,7 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 	if anthropic {
 		body["max_tokens"] = m.config.MaxTokens
 		if system != "" {
-			if m.explicitCache {
+			if m.addCacheControl {
 				body["system"] = []object{{"type": "text", "text": system, "cache_control": cacheControl()}}
 			} else {
 				body["system"] = system
@@ -224,7 +243,7 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 		}
 	} else {
 		if call.Thinking != nil {
-			body["enable_thinking"] = *call.Thinking
+			m.chatAPI.applyThinking(body, *call.Thinking)
 		}
 		effort := m.config.ReasoningEffort
 		if call.ReasoningEffort != nil {
@@ -233,11 +252,11 @@ func (m *Min) BuildRequest(ctx context.Context, call Call) (PreparedRequest, err
 		if effort != "" {
 			body["reasoning_effort"] = effort
 		}
-		if m.explicitCache && call.SessionID != "" {
+		if m.addPromptCacheKey && call.SessionID != "" {
 			body["prompt_cache_key"] = call.SessionID
 		}
 	}
-	if m.explicitCache {
+	if m.addCacheControl {
 		markLastCacheControl(messages)
 	}
 	if call.ProbeCache {
@@ -400,7 +419,7 @@ func (m *Min) projectMessages(ctx context.Context, call Call) (messages []object
 		if anthropic {
 			wire, err = anthropicMessage(msg, extra)
 		} else {
-			wire, err = openAIMessage(msg, extra)
+			wire, err = m.openAIMessage(msg, extra)
 		}
 		if err != nil {
 			return nil, "", nil, fmt.Errorf("message %d: %w", index, err)
@@ -458,7 +477,7 @@ func appendText(text string, tail []object) []object {
 	return append([]object{textPart(text)}, tail...)
 }
 
-func openAIMessage(msg conversation.Message, extra []object) (object, error) {
+func (m *Min) openAIMessage(msg conversation.Message, extra []object) (object, error) {
 	wire := object{"role": msg.Role}
 	text := value(msg.Content)
 	if msg.Role == conversation.RoleUser {
@@ -477,7 +496,7 @@ func openAIMessage(msg conversation.Message, extra []object) (object, error) {
 			case conversation.BlockText:
 				body.WriteString(block.Text)
 			case conversation.BlockThinking:
-				if !block.Redacted {
+				if m.chatAPI != openAIChat && !block.Redacted {
 					thought.WriteString(block.Thinking)
 				}
 			case conversation.BlockToolUse:

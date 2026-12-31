@@ -103,12 +103,19 @@ fn paste_image(app: &mut App, bytes: Vec<u8>) {
     }));
 }
 
+fn osc_text(app: &mut App, text: &str) {
+    let target = crate::tui::clipboard_protocol::PasteTarget::default();
+    app.handle_clipboard(ClipboardEvent::PasteStarted(target.clone()));
+    app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
+        text.into(),
+        target,
+    )));
+}
+
 #[test]
 fn text_payload_lands_in_the_composer() {
     let mut app = test_app();
-    app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-        "hello 图片".into(),
-    )));
+    osc_text(&mut app, "hello 图片");
     assert_eq!(app.input.text(), "hello 图片");
 }
 
@@ -129,9 +136,7 @@ fn text_paste_sources_preserve_line_breaks_through_submit() {
         app.input.move_left();
         match source {
             Source::Terminal => app.handle_paste(raw),
-            Source::Osc => app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-                raw.into(),
-            ))),
+            Source::Osc => osc_text(&mut app, raw),
             Source::Local => app.handle_fetch_result(FetchResult {
                 session_id: "test-session".into(),
                 payload: FetchPayload::ClipboardPaste(Ok(PasteOutcome::Text(raw.into()))),
@@ -167,9 +172,7 @@ fn text_payload_respects_the_composer_gate() {
         Vec::new(),
         None,
     ));
-    app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-        "hidden".into(),
-    )));
+    osc_text(&mut app, "hidden");
     assert_eq!(app.input.text(), "", "面板开着时通道文本也不进草稿");
 }
 
@@ -198,9 +201,7 @@ fn failure_does_not_break_later_pastes() {
         mime: "text/plain".into(),
         failure: ClipboardFailure::Timeout,
     });
-    app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-        "still works".into(),
-    )));
+    osc_text(&mut app, "still works");
     assert_eq!(app.input.text(), "still works");
 }
 
@@ -599,15 +600,11 @@ fn the_queue_is_capped_by_bytes() {
 #[test]
 fn pictures_and_text_share_the_draft() {
     let mut app = test_app();
-    app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-        "see this ".into(),
-    )));
+    osc_text(&mut app, "see this ");
     paste_image(&mut app, png(8, 8, [1, 1, 1]));
     let (target, bytes, options) = take_compression(&mut app);
     let image = settle(&mut app, target, &bytes, &options);
-    app.handle_clipboard(ClipboardEvent::Delivered(ClipboardPayload::Text(
-        "and this".into(),
-    )));
+    osc_text(&mut app, "and this");
 
     assert_eq!(
         app.input.text(),

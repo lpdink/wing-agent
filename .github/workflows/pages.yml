@@ -1,0 +1,62 @@
+name: Publish Wing Pages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: ['site/**']
+
+permissions: {}
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/develop' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate static site
+        shell: bash
+        run: |
+          # upload-pages-artifact dereferences symlinks when creating the archive.
+          link=$(find site -type l -print -quit)
+          if [[ -n "$link" ]]; then
+            echo "::error::Remove the symbolic link at $link before publishing"
+            exit 1
+          fi
+          for file in site/index.html site/install.sh; do
+            if [[ ! -f "$file" ]] || ! grep -q '[^[:space:]]' "$file"; then
+              echo "::error file=$file::Missing or empty file"
+              exit 1
+            fi
+          done
+          sh -n site/install.sh
+      - name: Test installer offline
+        run: sh scripts/tests/test_install.sh
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: package
+    # Merge before enabling Pages, then dispatch the first deployment on develop.
+    if: >-
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'workflow_dispatch' || github.event.repository.has_pages)
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

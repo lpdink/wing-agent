@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="canonical" href="https://lpdink.github.io/wing-agent/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://lpdink.github.io/wing-agent/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/lpdink/wing-agent/develop/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta property="og:title" content="Wing — One shell. Many agents.">
+  <meta property="og:description" content="From the first tool loop to a team of 20 AI agents. Replay the story, then run Wing from your shell.">
+  <meta name="theme-color" content="#0a0a0d">
+  <meta name="description" content="Wing is an open-source AI agent runtime. Dispatch a team from your shell, close the terminal and pick up the same session in an ACP editor.">
+  <title>Wing — One shell. Many agents.</title>
+  <link rel="icon" href="art/icon-16.png" sizes="16x16">
+  <link rel="icon" href="art/icon-32.png" sizes="32x32">
+  <link rel="stylesheet" href="wing.css">
+  <script src="wing.js" defer></script>
+</head>
+<body id="top">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16H3a1 1 0 0 1-1-1V4a2 2 0 0 1 2-2h11a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="star" viewBox="0 0 24 24"><path d="m12 2 3.1 6.5 7.1 1-5.1 5 1.2 7-6.3-3.3-6.3 3.3 1.2-7-5.1-5 7.1-1z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" stroke-linecap="butt" d="M8 4v16M16 4v16"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="m6 4 13 8-13 8z"/></symbol>
+    <symbol id="tick" viewBox="0 0 24 24"><path d="m3 12 6 6L21 6"/></symbol>
+  </svg>
+  <a class="skip" href="#story">Skip to story</a>
+  <header>
+    <div class="wrap masthead">
+      <a class="brand" href="#top">
+        <img src="art/mark-light.svg" width="42" height="42" alt="">
+        <img src="art/wordmark-light.svg" width="96" height="38" alt="Wing">
+      </a>
+      <span class="version">v0.12</span>
+      <nav aria-label="Main">
+        <a href="#story">Story</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/lpdink/wing-agent#readme">Docs <svg><use href="#external"/></svg></a>
+      </nav>
+      <button class="motion" hidden type="button" aria-label="Pause motion" title="Pause motion"><svg><use href="#pause"/></svg></button>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div class="panorama" aria-hidden="true">
+        <img class="sky" src="art/dusk.png" width="960" height="540" fetchpriority="high" alt="">
+        <canvas id="embers" width="960" height="540"></canvas>
+        <img class="swift" src="art/swift.png" width="960" height="540" alt="">
+      </div>
+      <div class="wrap intro">
+        <p class="kicker"><span class="prompt" aria-hidden="true">&gt;_</span> Open-source agent runtime</p>
+        <h1 id="title">One shell.<br>Many agents<span>.</span></h1>
+        <p class="lead">Run an AI team from your shell. Close the terminal. Pick up the same session in your <a href="#handoff">editor</a>.</p>
+        <div class="actions">
+          <button class="button primary copy" hidden type="button"><svg><use href="#copy"/></svg><span>Copy install</span></button>
+          <a class="button" href="https://github.com/lpdink/wing-agent"><svg><use href="#star"/></svg> Star on GitHub</a>
+        </div>
+        <div class="command"><code>curl -fsSL https://lpdink.github.io/wing-agent/install.sh | sh</code></div>
+      </div>
+      <div class="wrap timeline">
+        <a class="scroll" href="#handoff">Try the handoff <svg><use href="#arrow"/></svg></a>
+        <nav aria-label="Story chapters">
+          <a href="#story"><span>01</span> First loop</a>
+          <a href="#handoff"><span>02</span> Handoff</a>
+          <a href="#dispatch"><span>03</span> Dispatch</a>
+          <a href="#flight"><span>04</span> 20 agents</a>
+        </nav>
+      </div>
+    </section>
+
+    <div class="story wrap" id="story">
+      <p class="story-label">Interactive story <span>Illustrated examples. Nothing runs in your shell.</span></p>
+      <section class="scene" id="loop" aria-labelledby="first-title">
+        <div class="caption">
+          <p class="kicker">01 / <time datetime="2026-02-15">Feb 15, 2026</time></p>
+          <h2 id="first-title">Wing helped<br>build Wing.</h2>
+          <p>Wing’s creator put it to work on its own code the day the first tool loop ran.</p>
+          <p>Try a README edit with today’s tools. In the default terminal setup, Bash asks before it runs a command.</p>
+        </div>
+        <div class="terminal" data-demo>
+          <div class="bar"><span>~/wing-agent</span>Tool loop</div>
+          <div class="flow" aria-hidden="true">
+            <span>Read</span><i></i><span>Edit</span><i></i><span>Bash</span>
+          </div>
+          <div class="screen" aria-live="polite" aria-atomic="true">
+            <div class="step">
+              <p><b>Read</b> <span>README.md</span></p>
+              <pre>Quick start
+───────────
+Build Wing from source.</pre>
+            </div>
+            <div class="step">
+              <p><b>Edit</b> <span>README.md</span></p>
+              <pre><s>- Build Wing from source.</s>
+<ins>+ Run `make build` to build Wing.</ins></pre>
+            </div>
+            <div class="step">
+              <p><b>Bash</b> <span>make build</span></p>
+              <pre>Run this command?
+
+<b>❯ Approve once</b>    Reject</pre>
+            </div>
+          </div>
+          <div class="controls" hidden><span></span><button type="button" data-labels="Show edit|Show command|Replay loop"></button></div>
+        </div>
+      </section>
+
+      <section class="scene" id="handoff" aria-labelledby="handoff-title">
+        <div class="caption">
+          <p class="kicker">02 / Handoff</p>
+          <h2 id="handoff-title">Close the shell.<br>Keep the session.</h2>
+          <p>The gateway keeps working. If a command needs approval, it waits.</p>
+        </div>
+        <div class="terminal" data-demo>
+          <div class="bar"><span>~/wing-agent</span>ACP example</div>
+          <div class="flow" aria-hidden="true">
+            <span>Terminal</span><i></i><span>Gateway</span><i></i><span>Editor</span>
+          </div>
+          <div class="screen" aria-live="polite" aria-atomic="true">
+            <div class="step">
+              <p><b>Terminal</b> <span>connected</span></p>
+              <pre>$ wing
+
+› Trace how the CLI starts.</pre>
+            </div>
+            <div class="step">
+              <p><b>Terminal</b> <span>disconnected</span></p>
+              <pre>× Window closed
+
+  The gateway keeps working.</pre>
+            </div>
+            <div class="step">
+              <p><b>Editor</b> <span>ACP v1 · session/load</span></p>
+              <pre>› Trace how the CLI starts.
+
+<b>Read</b>  crates/wing/src/main.rs</pre>
+            </div>
+            <p class="gateway"><i></i>wing-gateway <span>session dusk-01</span></p>
+          </div>
+          <div class="controls" hidden><span></span><button type="button" data-labels="Close terminal|Load in editor|Replay handoff"></button></div>
+        </div>
+        <a class="replay" href="replay/">
+          <span>Replay a real gateway run <svg><use href="#arrow"/></svg></span>
+          Two WebSocket clients · Scripted provider
+        </a>
+        <div class="caption protocol">
+          <p>In a <a href="https://github.com/lpdink/wing-agent/blob/develop/docs/acp.md">trusted ACP editor</a>, use <code>wing acp</code> with the same local gateway and workspace. Load the same session ID to see its history.</p>
+          <p class="note">This example uses ACP v1 <code>session/load</code>. To prompt again, keep YOLO off and resolve any pending questions.</p>
+        </div>
+      </section>
+
+      <section class="scene" id="dispatch" aria-labelledby="dispatch-title">
+        <div class="caption">
+          <p class="kicker">03 / Dispatch</p>
+          <h2 id="dispatch-title">Put two agents<br>on the job.</h2>
+          <p><code>wing run</code> returns a session ID straight away. Launch another task, inspect both with <code>wing ps</code>, then wait for them together.</p>
+          <p class="note">New <code>wing run</code> sessions skip Bash approval (YOLO). Here, only <code>Read</code> is enabled. It can read outside the workspace.</p>
+        </div>
+        <div class="terminal" data-demo>
+          <div class="bar"><span>~/wing-agent</span>Shell + jq</div>
+          <div class="flow" aria-hidden="true">
+            <span>Agent A</span><i></i><span>Agent B</span><i></i><span>Wait</span>
+          </div>
+          <div class="screen" aria-live="polite" aria-atomic="true">
+            <div class="step">
+              <p><b>01</b> <span>Start a background task</span></p>
+              <pre>a=$(wing run --json --tools Read \
+  -p <em>'Summarize README.md'</em> \
+  | jq -r .session_id)</pre>
+            </div>
+            <div class="step">
+              <p><b>02</b> <span>Start a second task</span></p>
+              <pre>b=$(wing run --json --tools Read \
+  -p <em>'Review docs/acp.md'</em> \
+  | jq -r .session_id)</pre>
+            </div>
+            <div class="step">
+              <p><b>03</b> <span>Check both sessions</span></p>
+              <pre>wing ps
+wing wait <em>"$a" "$b"</em></pre>
+            </div>
+          </div>
+          <div class="controls" hidden><span></span><button type="button" data-labels="Add second agent|Show wait|Replay dispatch"></button></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="flight" id="flight" aria-labelledby="flight-title">
+      <div class="wrap">
+        <div class="caption">
+          <p class="kicker">04 / Field notes</p>
+          <h2 id="flight-title">20 agents.<br>One research run.</h2>
+          <p>A Wing team worked through 3,348 historical logs in a private study. Each bird represents one agent.</p>
+        </div>
+        <div class="flock" aria-hidden="true">
+          <canvas id="team" width="480" height="300"></canvas>
+          <noscript><img src="art/formation.png" width="480" height="300" alt=""></noscript>
+        </div>
+        <dl>
+          <div><dt>Agents</dt><dd>20</dd></div>
+          <div><dt>Machines</dt><dd>2</dd></div>
+          <div><dt>Logs</dt><dd>3,348</dd></div>
+          <div><dt>Minutes</dt><dd>~32</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="install" class="wrap setup" aria-labelledby="install-title">
+      <div>
+        <p class="kicker">Fresh install</p>
+        <h2 id="install-title">Your turn.</h2>
+        <p>Linux x86_64 with glibc 2.28+<br>macOS 13+ on Apple silicon (arm64)</p>
+        <p class="note">Requires sh, curl, unzip and Perl 5.<br><a href="install.sh">Read the installer</a> · <a href="https://github.com/lpdink/wing-agent/blob/develop/docs/install.md">Requirements &amp; upgrades</a></p>
+      </div>
+      <div>
+        <div class="command"><code>curl -fsSL https://lpdink.github.io/wing-agent/install.sh | sh</code></div>
+        <div class="actions">
+          <button class="button primary copy" type="button" hidden><svg><use href="#copy"/></svg><span>Copy install</span></button>
+          <a class="button" href="https://github.com/lpdink/wing-agent"><svg><use href="#star"/></svg> Star on GitHub</a>
+        </div>
+        <p id="first-run">In the same terminal, run the <code>export PATH</code> line the installer prints. Check <code>wing --version</code> for 0.12, then run <code>wing</code>.</p>
+        <p>The default path is <code>~/.wing/bin/wing</code>. If you set <code>WING_HOME</code>, keep it set.</p>
+        <p>Choose a provider, confirm the endpoint, then enter your API key and model name. The first-run wizard saves a configuration with <a href="https://github.com/lpdink/wing-agent#fleet-gateways">Fleet</a> and YOLO off.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top">
+      <img src="art/mark-light.svg" width="42" height="42" alt="">
+      <img src="art/wordmark-light.svg" width="96" height="38" alt="Wing">
+    </a>
+    <span>Experimental · Apache 2.0</span>
+    <a href="#top">Back to top <svg><use href="#arrow"/></svg></a>
+  </footer>
+  <div role="status" class="message"></div>
+</body>
+</html>

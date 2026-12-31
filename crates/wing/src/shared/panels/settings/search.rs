@@ -147,6 +147,7 @@ fn find_spans(haystack: &str, needle: &str) -> Vec<Range<usize>> {
 /// 面板侧的搜索会话：query + 进入搜索时的展开 / 光标 / 分组快照（Esc 恢复用）。
 #[derive(Debug, Clone)]
 pub(crate) struct SearchState {
+    pub(super) id: uuid::Uuid,
     query: String,
     snapshot: HashSet<(Root, String)>,
     cursor_snapshot: Option<(Root, String)>,
@@ -160,6 +161,7 @@ impl SearchState {
         group: usize,
     ) -> Self {
         Self {
+            id: uuid::Uuid::new_v4(),
             query: String::new(),
             snapshot: expanded.clone(),
             cursor_snapshot: cursor,

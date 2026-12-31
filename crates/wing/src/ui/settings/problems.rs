@@ -11,7 +11,7 @@
 //! 改完按 s 保存；保存失败会自动回到这里。
 //! ```
 //!
-//! 条目是**变高**的（1 行标题 + ≤3 行细节），所以窗口数学不用 kernel 的定长 `window_range`：
+//! 条目是**变高**的（≤3 行标题 + ≤3 行细节），所以窗口数学不用 kernel 的定长 `window_range`：
 //! 先把光标条目放进去，再向下填满、最后向上补 —— 光标永远可见（这是翻页唯一的意义）。
 //! 单条超过可用高度时按行截断（极矮终端下依然不溢出）。
 
@@ -26,7 +26,6 @@ use crate::shared::panels::settings::SettingsPanel;
 use crate::ui::panel::cursor_span;
 
 use super::text::clamp_line;
-use super::text::single_row;
 use super::text::wrap_rows;
 
 /// 条目细节行的最大行数（超过按 `…` 收尾）。
@@ -78,7 +77,8 @@ pub(crate) fn problem_lines(
                     ordinal_width,
                     problem,
                     panel.config_path(),
-                    index == panel.problem_cursor(),
+                    index == panel.problem_cursor()
+                        && panel.focus() == crate::shared::panels::settings::Focus::Items,
                     palette,
                     width,
                 )
@@ -127,14 +127,24 @@ fn entry_lines(
     let indent = 2 + number.len();
     let message_width = width.saturating_sub(indent);
 
+    let mut message = wrap_rows(&problem.message, message_width, 3).into_iter();
     let mut lines = vec![clamp_line(
         Line::from(vec![
             cursor_span(cursor, palette),
             Span::styled(number, message_style),
-            Span::styled(single_row(&problem.message, message_width), message_style),
+            Span::styled(message.next().unwrap_or_default(), message_style),
         ]),
         width,
     )];
+    for row in message {
+        lines.push(clamp_line(
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(row, message_style),
+            ]),
+            width,
+        ));
+    }
 
     let detail = match problem.path.as_deref() {
         Some(path) => match problem
@@ -147,16 +157,8 @@ fn entry_lines(
         },
         None => format!("这个问题无法定位到单个字段，请检查文件：{config_path}"),
     };
-    let detail_width = width.saturating_sub(indent);
-    for (row_index, row) in wrap_rows(&detail, detail_width, MAX_DETAIL_ROWS)
-        .into_iter()
-        .enumerate()
-    {
-        let pad = if row_index == 0 {
-            " ".repeat(indent)
-        } else {
-            " ".repeat(indent + 2)
-        };
+    for row in wrap_rows(&detail, message_width, MAX_DETAIL_ROWS) {
+        let pad = " ".repeat(indent);
         lines.push(clamp_line(
             Line::from(vec![Span::raw(pad), Span::styled(row, dim)]),
             width,
@@ -269,6 +271,21 @@ mod tests {
         assert!(!first.contains('❯'), "{first:?}");
         assert!(second.contains('❯'), "{second:?}");
         let _ = catalog;
+    }
+
+    #[test]
+    fn narrow_problem_keeps_the_reason_and_the_whole_path() {
+        let (_, panel) = fx::panel_from_problems(vec![problem(
+            Some("providers[0].timeout_first_chunk"),
+            "invalid",
+            "数值超出允许范围，请减小后重试",
+            None,
+        )]);
+        let text = texts(&problem_lines(&panel, &palette(), 24, 9))
+            .join("")
+            .replace(' ', "");
+        assert!(text.contains("请减小后重试"), "{text}");
+        assert!(text.contains("providers[0].timeout_first_chunk"), "{text}");
     }
 
     #[test]

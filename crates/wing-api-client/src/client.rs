@@ -1831,7 +1831,7 @@ mod tests {
         "root":{"key":"config","path":"config","title":"Wing","doc":"d","kind":"object"}}"#;
     const GET_BODY: &str = r#"{"values":{"gateway":{"port":32523}},"secrets":{},
         "fingerprint":"sha256:abc","problems":[],"setup_mode":false,
-        "config_path":"/tmp/config.yaml"}"#;
+        "initial_template":false,"config_path":"/tmp/config.yaml"}"#;
     const STATUS_BODY: &str = r#"{"valid":false,"setup_mode":true,
         "problems":[{"path":"providers","kind":"empty_list","message":"providers 不得为空"}],
         "fingerprint":null}"#;

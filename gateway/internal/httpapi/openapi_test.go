@@ -676,6 +676,14 @@ func (a *apiTest) exerciseSystem() {
 	}, "ResolvedAgent")
 	a.call("POST", "/api/fleet/refresh", "", nil, "FleetHostsResponse")
 	cfg := a.call("GET", "/api/settings/get", "", nil, "SettingsGetResponse")
+	if cfg["initial_template"] != false {
+		a.t.Fatal("configured gateway must report initial_template=false")
+	}
+	delete(cfg, "initial_template")
+	models := a.doc.Components.Schemas
+	if models.validate(models["SettingsGetResponse"], cfg) == nil {
+		a.t.Fatal("settings/get must require initial_template")
+	}
 	saved := a.call("POST", "/api/settings/set", "SettingsSetRequest", object{
 		"base": cfg["fingerprint"], "document": cfg["values"],
 	}, "SettingsSetResponse")

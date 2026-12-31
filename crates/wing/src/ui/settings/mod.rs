@@ -52,6 +52,7 @@ mod help;
 mod problems;
 mod prompt;
 mod text;
+mod tools;
 mod tree;
 
 #[cfg(test)]
@@ -227,17 +228,12 @@ impl<'a> SettingsOverlay<'a> {
             ));
         }
 
-        // 放不下就从右往左丢片段（`⚙ Settings` 是最后留下的那个）。
+        // 窄屏优先显示未保存数和错误，路径先让出空间。
+        if compose_width(&segments) > budget {
+            segments.remove(1);
+        }
         while segments.len() > 1 && compose_width(&segments) > budget {
             segments.pop();
-        }
-        // 只剩片段 + 路径时，路径左截断（路径的区分度在尾段）。
-        if segments.len() == 2 {
-            let fixed = 2 + display_width(&segments[0].0) + 5;
-            let path_budget = budget.saturating_sub(fixed);
-            if path_budget < display_width(&segments[1].0) {
-                segments[1].0 = truncate_left_to_display_width(&segments[1].0, path_budget.max(4));
-            }
         }
         clamp_line(compose(&segments, palette), budget)
     }
@@ -252,11 +248,14 @@ impl<'a> SettingsOverlay<'a> {
     /// 退出搜索后它整条回来）。
     fn subheader_line(&self, width: usize) -> Line<'static> {
         let palette = self.palette;
+        if let Some(picker) = self.panel.tool_picker() {
+            return tools::header(picker, width, palette);
+        }
         if let Some(query) = self.panel.search_query() {
             // 长 query 左截断：光标在末尾，头部截断会连 `▏` 一起丢掉。
             let text = format!("搜索: {query}");
             let mut tail = format!("  {} 命中", self.panel.search_hits());
-            if self.panel.is_stale() {
+            if self.panel.is_stale() && width >= display_width(&tail) + 38 {
                 tail.push_str("  ⚠ 已被其它客户端修改");
             }
             let available = width.saturating_sub(2 + display_width(&tail) + 1);
@@ -284,6 +283,20 @@ impl<'a> SettingsOverlay<'a> {
                     " ⚠ 配置已被其它客户端修改，按 R 重新载入".to_string(),
                     Style::default().fg(palette.warning),
                 )),
+                width,
+            );
+        }
+        if let Some(edit) = self.panel.edit_state() {
+            let hint = if edit.is_secret() {
+                "密钥仅显示掩码"
+            } else {
+                "← → 移动光标"
+            };
+            return clamp_line(
+                Line::styled(
+                    format!(" 编辑 · {} 字符 · {hint}", edit.buffer_len()),
+                    Style::default().fg(palette.accent),
+                ),
                 width,
             );
         }
@@ -344,6 +357,19 @@ impl<'a> SettingsOverlay<'a> {
     fn draw_body(&self, regions: &Regions, buf: &mut Buffer) {
         let body = regions.body;
         if body.height == 0 || body.width == 0 {
+            return;
+        }
+        if let Some(picker) = self.panel.tool_picker() {
+            draw_lines(
+                buf,
+                body,
+                &tools::lines(
+                    picker,
+                    body.width as usize,
+                    body.height as usize,
+                    self.palette,
+                ),
+            );
             return;
         }
         // 左栏锚点（问题清单视图里也在：它是导航，不是树的一部分）。
@@ -428,6 +454,13 @@ impl<'a> SettingsOverlay<'a> {
             };
             draw_lines(buf, detail, &lines);
         } else if let Some(hint) = regions.doc_hint {
+            if let Some(error) = self.panel.edit_state().and_then(|edit| edit.error())
+                && regions.items.is_some_and(|items| items.height == 1)
+            {
+                let line = editor::error_line(error, 0, hint.width as usize, palette);
+                buf.set_line(hint.x, hint.y, &line, hint.width);
+                return;
+            }
             let line = match cursor_row {
                 Some(row) => detail::doc_hint_line(
                     self.catalogs.node_for(row.root, &row.path),
@@ -497,7 +530,7 @@ impl Widget for SettingsOverlay<'_> {
         // `regions_for`（翻页步长等查询）各自装自己那一次 —— 它们不经过 render。
         let hints = packed_hints(self.panel, area.width as usize);
         let hint_rows = hint_row_count(&hints);
-        let columns = !self.panel.anchors().is_empty();
+        let columns = !self.panel.anchors().is_empty() && self.panel.tool_picker().is_none();
         let Some(regions) = Regions::new(
             area,
             self.panel.view(),
@@ -554,7 +587,13 @@ impl Widget for SettingsOverlay<'_> {
 ///
 /// `area` 是**卡片**矩形（[`card_area`] 的产物），不是整个终端。
 pub fn tree_viewport_rows(panel: &SettingsPanel, area: Rect) -> u16 {
-    regions_for(panel, area).map_or(0, |regions| regions.items.map_or(0, |items| items.height))
+    regions_for(panel, area).map_or(0, |regions| {
+        if let Some(picker) = panel.tool_picker() {
+            tools::viewport(picker, regions.body.height as usize) as u16
+        } else {
+            regions.items.map_or(0, |items| items.height)
+        }
+    })
 }
 
 /// 左栏的可见行数（锚点的翻页步长）。
@@ -567,7 +606,7 @@ pub fn anchors_viewport_rows(panel: &SettingsPanel, area: Rect) -> u16 {
 /// 副标题行这一帧有没有非说不可的内容（搜索回显 / 过期横幅）——决定它在极矮卡片里
 /// 是否还值得占一行（见 [`Regions::new`]）。
 fn subheader_urgent(panel: &SettingsPanel) -> bool {
-    panel.search_query().is_some() || panel.is_stale()
+    panel.search_query().is_some() || panel.is_stale() || panel.tool_picker().is_some()
 }
 
 /// 这一帧**有没有左栏**（窄卡片放不下时右栏独占）。
@@ -603,7 +642,7 @@ fn regions_for(panel: &SettingsPanel, area: Rect) -> Option<Regions> {
         area,
         panel.view(),
         hint_rows,
-        !panel.anchors().is_empty(),
+        !panel.anchors().is_empty() && panel.tool_picker().is_none(),
         subheader_urgent(panel),
     )
 }
