@@ -49,15 +49,15 @@ func TestBashCancellationAtExitDiscardsSpillsButNonzeroExitKeepsThem(t *testing.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	inv := Invocation{
-		Yolo: true, CWD: t.TempDir(), TempDir: t.TempDir(),
-		BashCapture: &BashCaptureLimits{MaxLength: 4, KeepChars: 1},
+		Yolo: true, CWD: t.TempDir(),
+		Truncation:  &Truncation{TempDir: t.TempDir(), MaxLength: 4, KeepChars: 1},
 		MeasureBash: func(time.Duration) func() { return cancel },
 	}
 	const command = `{"command":"printf '前abc後'; printf 'error' >&2; exit 7"}`
 	if _, err := s.Execute(ctx, inv, Call{Name: "Bash", Arguments: json.RawMessage(command)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted: %v", err)
 	}
-	if files, err := os.ReadDir(inv.TempDir); err != nil || len(files) != 0 {
+	if files, err := os.ReadDir(inv.Truncation.TempDir); err != nil || len(files) != 0 {
 		t.Fatalf("abandoned output: %v %v", files, err)
 	}
 	inv.MeasureBash = nil
@@ -65,13 +65,16 @@ func TestBashCancellationAtExitDiscardsSpillsButNonzeroExitKeepsThem(t *testing.
 	if r.Success || !strings.HasPrefix(r.Content, "[exit code: 7 |") || !strings.Contains(r.Content, "\n後\n[stderr] e\n") || strings.Count(r.Content, "original length: 5 chars") != 2 {
 		t.Fatalf("failed command: %+v", r)
 	}
-	files, err := os.ReadDir(inv.TempDir)
+	if r.ModelText(inv.Truncation) != r.Content {
+		t.Fatal("failure preview truncated twice")
+	}
+	files, err := os.ReadDir(inv.Truncation.TempDir)
 	if err != nil || len(files) != 2 {
 		t.Fatalf("retained output: %v %v", files, err)
 	}
 	want := map[string]bool{"前abc後": true, "error": true}
 	for _, file := range files {
-		path := filepath.Join(inv.TempDir, file.Name())
+		path := filepath.Join(inv.Truncation.TempDir, file.Name())
 		data, err := os.ReadFile(path)
 		if err != nil || !strings.Contains(r.Content, path) || !want[string(data)] {
 			t.Fatalf("saved stream: %q %v, preview: %s", data, err, r.Content)
@@ -81,12 +84,15 @@ func TestBashCancellationAtExitDiscardsSpillsButNonzeroExitKeepsThem(t *testing.
 }
 
 func TestBashTimeoutPreservesBothPartialStreams(t *testing.T) {
-	inv := Invocation{CWD: t.TempDir(), Yolo: true}
+	inv := Invocation{CWD: t.TempDir(), Yolo: true, Truncation: &Truncation{MaxLength: 20, KeepChars: 5}}
 	if err := syscall.Mkfifo(filepath.Join(inv.CWD, "blocked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := builtinsForTest(t, "Bash")
 	r := execute(t, s, inv, "Bash", `{"command":"printf started; printf warning >&2; read line <blocked", "timeout":1}`)
+	if r.ModelText(inv.Truncation) != r.Content {
+		t.Fatal("timeout diagnostic truncated twice")
+	}
 	if r.Success || !strings.Contains(r.Content, "Command timed out") || !strings.Contains(r.Content, "(budget 1s)") ||
 		!strings.HasSuffix(r.Content, "--- partial stdout ---\nstarted\n\n--- partial stderr ---\nwarning") {
 		t.Fatalf("timeout: %+v", r)

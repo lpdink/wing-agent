@@ -1,17 +1,4 @@
-"""Bash 读得住自己的大输出：>128 KiB 不再死锁成「假超时」，输出有界且可读回。
-
-被守的语义（``tools/builtin/bash.py`` 的并发排空 + 有界收集）：
-
-- **不再假超时**：``process.wait()`` 期间就有人在读两条管道。破坏态（``wait()`` 之后
-  才读）下 >128 KiB 的输出把管道写满、子进程卡在 ``write(2)`` 上，工具死等满整个
-  timeout（默认 30 s）再报 ``Error: Command timed out after 30s``——命令其实早就跑完了；
-- **有界**：内存里只留头尾，超出 ``tool_result_truncate.max_length`` 的部分边读边落盘
-  （``$WING_HOME/core/tmp/wing_truncated_*.txt``），模型看到的是「头 + 标记 + 尾」；
-- **落盘是真的**：文件里是这条流的完整原文（标记里的原长与之一致），模型照着标记里
-  的路径用 Read 就能读回来。
-
-断言面：``turn_result`` 的墙钟（破坏态 = 30 s）、tool 消息正文、落盘文件。
-"""
+"""Bash 并发排空双流，按命令共享字符预算，完整输出按流落盘。"""
 
 from __future__ import annotations
 
@@ -26,15 +13,9 @@ from wing_probe import Probe, Session, ToolCall, Turn
 #: 场景私有 model 名（剧本按 model 名路由，场景之间零共享）。
 BASH_MODEL = "probe/bash-large-output"
 
-#: 一次输出的体量。128 KiB 是破坏态的阈值（64 KiB 的 StreamReader 上限 + 64 KiB
-#: 的管道缓冲），512 KiB 离它 4 倍远，也远大于默认的 ``max_length``（100 000 字符）。
 OUTPUT_CHARS = 512 * 1024
-
-#: 破坏态要死等满 timeout（默认 30 s）；修复态实测 0.05 s 上下。上限给到 5 s：
-#: 够 CI 慢机器，又离 30 s 的破坏态远远的。
 DEADLINE_SECONDS = 5.0
 
-#: 截断标记里的落盘提示（``wing.spill.SpillWriter.note()``）。
 MARKER_RE = re.compile(
     r"\.\.\. \[truncated, original length: (?P<length>\d+) chars, "
     r"full result saved to: (?P<path>\S+?\.txt)\. Use Read tool to view it\.\]"
@@ -56,12 +37,7 @@ def _tool_texts(session: Session) -> list[str]:
 async def test_bash_512k_output_returns_fast_with_marker_and_spill_file(
     probe: Probe,
 ) -> None:
-    """512 KiB 的 stdout：3 秒内收尾、上下文里只有头尾、落盘文件是全文。
-
-    WHEN yolo 会话里跑一条打 512 KiB 到 stdout 的命令（timeout 用默认 30 s）
-    THEN 这一轮在 5 s 内拿到 ``turn_result``（破坏态要等到 30 s 超时）、tool 消息是
-    「头 + 标记 + 尾」且原长可解析、标记里的落盘文件在盘上且内容逐字等于真实输出。
-    """
+    """512 KiB 输出应在超时前收尾，保留两端，临时文件与原文一致。"""
     payload = "a" * OUTPUT_CHARS
     big_path: Path = probe.workspace / "big.txt"
     big_path.write_text(payload, encoding="utf-8")
@@ -87,7 +63,7 @@ async def test_bash_512k_output_returns_fast_with_marker_and_spill_file(
     )
 
     content = _tool_texts(session)[-1]
-    assert len(content) < 2000, len(content)
+    assert content.splitlines()[1] == content.splitlines()[-1] == "a" * 12_000
     match = MARKER_RE.search(content)
     assert match is not None, content
     assert int(match.group("length")) == OUTPUT_CHARS, match.group("length")
@@ -97,3 +73,37 @@ async def test_bash_512k_output_returns_fast_with_marker_and_spill_file(
     assert saved.parent == tmp_dir, saved
     assert saved.exists(), saved
     assert saved.read_text(encoding="utf-8") == payload
+
+
+@pytest.mark.probe_env(models=[BASH_MODEL])
+@pytest.mark.asyncio
+async def test_command_budget_preserves_diagnostics_and_read_window(
+    probe: Probe,
+) -> None:
+    stdout = "甲" * 15_000
+    stderr = "乙" * 16_000
+    (probe.workspace / "out").write_text(stdout)
+    (probe.workspace / "err").write_text(stderr)
+    (probe.workspace / "source").write_text(stdout + stderr)
+    probe.register(
+        BASH_MODEL,
+        Turn.of(
+            tool_calls=[
+                ToolCall(
+                    "Bash", {"command": "cat out; cat err >&2; exit 7"}, id="both"
+                ),
+                ToolCall("Read", {"path": "source"}, id="read"),
+            ]
+        ),
+        Turn.of(text="checked"),
+    )
+    session = await probe.session(model=BASH_MODEL, tools=["Bash", "Read"], yolo=True)
+    await session.chat("inspect both streams and the file")
+    command, read = probe.last_request(BASH_MODEL).context().texts("tool")
+    assert command.startswith("[exit code: 7 |")
+    assert "\n[stderr] " in command
+    assert command.count("甲") == command.count("乙") == 12_000
+    paths = [Path(m["path"]) for m in MARKER_RE.finditer(command)]
+    assert [p.read_text() for p in paths] == [stdout, stderr]
+    assert read.endswith(stdout + stderr)
+    assert _tool_texts(session) == [command, read]

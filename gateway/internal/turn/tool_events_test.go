@@ -19,13 +19,16 @@ func TestBuiltinDiffTimingAndResultTruncation(t *testing.T) {
 	if err := tools.InstallBuiltins(registry); err != nil {
 		t.Fatal(err)
 	}
-	bindings, _ := registry.ResolveRefs([]string{"Write", "Bash"})
+	bindings, _ := registry.ResolveRefs([]string{"Write", "Bash", "Read"})
 	bound, err := tools.Bind(bindings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	workspace, tempDir := t.TempDir(), t.TempDir()
 	full := strings.Repeat("x", 540)
+	if err := os.WriteFile(filepath.Join(workspace, "large"), []byte(full), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	arguments, err := json.Marshal(map[string]any{"command": "printf '%s' '" + full + "'"})
 	if err != nil {
 		t.Fatal(err)
@@ -33,12 +36,13 @@ func TestBuiltinDiffTimingAndResultTruncation(t *testing.T) {
 	responses := [][]conversation.Block{
 		{{Type: conversation.BlockToolUse, ID: "write", Name: "Write", Input: json.RawMessage(`{"path":"marker.txt","content":"hello"}`)}},
 		{{Type: conversation.BlockToolUse, ID: "bash", Name: "Bash", Input: arguments}},
+		{{Type: conversation.BlockToolUse, ID: "read", Name: "Read", Input: json.RawMessage(`{"path":"large"}`)}},
 		{{Type: conversation.BlockText, Text: "done"}},
 	}
 	runner := New(Dependencies{
 		Resolve: func(context.Context, *session.Turn) (Binding, error) {
-			return Binding{Model: "fixture", Tools: bound, Invocation: tools.Invocation{CWD: workspace, Yolo: true},
-				Truncation: &Truncation{TempDir: tempDir, MaxLength: 420, KeepChars: 12}}, nil
+			return Binding{Model: "fixture", Tools: bound, Invocation: tools.Invocation{CWD: workspace, Yolo: true,
+				Truncation: &tools.Truncation{TempDir: tempDir, MaxLength: 120, KeepChars: 12}}}, nil
 		},
 		Generate: func(context.Context, string, provider.Call, func(provider.Frame)) (provider.Result, error) {
 			blocks := responses[0]
@@ -60,26 +64,40 @@ func TestBuiltinDiffTimingAndResultTruncation(t *testing.T) {
 			t.Fatalf("wrong tool timing: %+v", data)
 		}
 	}
+	bash := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
 	live := awaitEvent(t, ctx, events, "tool_call_result").Data.(fields)
-	if live["tool_call_id"] != "bash" || live["duration_ms"] == nil || !strings.Contains(live["tool_result"].(string), full) {
-		t.Fatalf("live result lost full tool response or duration: %+v", live)
+	if bash["tool_call_id"] != "bash" || bash["duration_ms"] == nil || strings.Count(bash["tool_result"].(string), "[truncated") != 1 {
+		t.Fatalf("expected one Bash preview: %+v", bash)
+	}
+	if live["tool_call_id"] != "read" || !strings.Contains(live["tool_result"].(string), full) {
+		t.Fatalf("live Read lost its full response: %+v", live)
 	}
 	result := awaitEvent(t, ctx, events, "done").Data.(session.Result)
 	state, err := s.Snapshot(ctx)
-	if err != nil || result.Err != nil || result.Rounds != 3 || len(state.Messages) != 6 {
+	if err != nil || result.Err != nil || result.Rounds != 4 || len(state.Messages) != 8 {
 		t.Fatalf("unexpected tool history: %+v / %+v (%v)", result, state, err)
 	}
-	persisted := state.Messages[4].Text()
-	if strings.Contains(persisted, full) || !strings.Contains(persisted, "[truncated") {
-		t.Fatalf("history kept the full oversized result: %s", persisted)
+	if state.Messages[4].Text() != bash["tool_result"] {
+		t.Fatal("Bash preview truncated twice")
 	}
 	files, err := filepath.Glob(filepath.Join(tempDir, "wing_truncated_*.txt"))
-	if err != nil || len(files) != 1 || !strings.Contains(persisted, files[0]) {
-		t.Fatalf("missing persisted full result file: %v (%v)", files, err)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("expected one spill per call: %v (%v)", files, err)
 	}
-	saved, err := os.ReadFile(files[0])
-	if err != nil || string(saved) != live["tool_result"] {
-		t.Fatalf("saved full result differs from live output (%v)", err)
+	for index, want := range map[int]string{4: full, 6: live["tool_result"].(string)} {
+		persisted := state.Messages[index].Text()
+		if strings.Contains(persisted, full) || !strings.Contains(persisted, "[truncated") {
+			t.Fatalf("wrong preview: %s", persisted)
+		}
+		var saved []byte
+		for _, path := range files {
+			if strings.Contains(persisted, path) {
+				saved, err = os.ReadFile(path)
+			}
+		}
+		if err != nil || string(saved) != want {
+			t.Fatalf("wrong spill at index %d: %v", index, err)
+		}
 	}
 }
 
