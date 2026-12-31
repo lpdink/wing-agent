@@ -1,0 +1,46 @@
+name: Tool Schema
+
+on:
+  pull_request_target:
+    branches: [develop, develop-v2]
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: tool-schema-${{ github.event.pull_request.number }}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only inspect GitHub metadata. Never check out the PR in this write-enabled job.
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { pulls, issues } = github.rest;
+            const number = context.payload.pull_request.number;
+            const target = { ...context.repo, pull_number: number };
+            const issue = { ...context.repo, issue_number: number };
+            const { data: pr } = await pulls.get(target);
+            if (pr.state !== 'open' || !['develop', 'develop-v2'].includes(pr.base.ref)) return;
+            const files = await github.paginate(pulls.listFiles, { ...target, per_page: 100 });
+            const path = 'gateway/internal/tools/testdata/builtin-declarations.json';
+            const changed = files.some(f => f.filename === path || f.previous_filename === path);
+            if (!changed && files.length !== pr.changed_files) throw new Error('Incomplete PR file list');
+            const label = 'tool-schema';
+            const labeled = pr.labels.some(l => l.name === label);
+            const { data: current } = await pulls.get(target);
+            if (current.state !== 'open' || current.head.sha !== pr.head.sha || current.base.ref !== pr.base.ref) return;
+            if (!changed) {
+              if (labeled) await issues.removeLabel({ ...issue, name: label });
+              return;
+            }
+            if (!labeled) await issues.addLabels({ ...issue, labels: [label] });
+            const marker = '<!-- wing-tool-schema -->';
+            const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 });
+            if (!comments.some(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker))) {
+              await issues.createComment({ ...issue, body: `${marker}\n⚠️ 这个 PR 曾修改模型可见的内置工具声明。请核对快照差异，确认参数符合模型的使用习惯、说明准确且精简，并检查每次调用的上下文开销。` });
+            }

@@ -8,12 +8,12 @@ import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 
 // 直接执行工作流中的 github-script，仅模拟 PR、评审和 Actions 上下文。
-const [workflow, ci, title] = JSON.parse(execFileSync('uv', [
+const [workflow, ci, title, schema] = JSON.parse(execFileSync('uv', [
   'run', '--project', 'libs/wing-probe', '--no-sync', 'python', '-I', '-c', `
 import json, yaml
 from pathlib import Path
 print(json.dumps([yaml.load(Path(f'.github/workflows/{name}.yml').read_text(), Loader=yaml.BaseLoader)
-                  for name in ('wing-review', 'ci', 'pr-title')]))
+                  for name in ('wing-review', 'ci', 'pr-title', 'tool-schema')]))
 `]));
 const job = workflow.jobs['wing-review'];
 const [resolve, checkout, snapshot, wing, verify] = job.steps;
@@ -240,4 +240,43 @@ test('publish coverage from the trusted base client only for the same open PR re
     });
     assert.equal(output, String(Object.keys(change).length === 0), JSON.stringify(change));
   }
+});
+
+const schemaPath = 'gateway/internal/tools/testdata/builtin-declarations.json';
+async function toolNotice({ files = [{filename: schemaPath}], labeled = false, comments = [],
+  changed = files.length, stale = false } = {}) {
+  const calls = [];
+  const [step] = schema.jobs.notify.steps;
+  const current = { ...pr, changed_files: changed, labels: labeled ? [{name: 'tool-schema'}] : [] };
+  let reads = 0;
+  const pulls = { listFiles() {}, get() {
+    return { data: reads++ && stale ? {...current, head: {sha: 'new'}} : current };
+  } };
+  const issues = { listComments() {},
+    addLabels(args) { calls.push(args.labels); }, removeLabel(args) { calls.push(args.name); },
+    createComment(args) { calls.push(args.body); },
+  };
+  const github = { rest: { pulls, issues }, paginate(method) {
+    if (method === pulls.listFiles) return files;
+    assert.equal(method, issues.listComments);
+    return comments;
+  } };
+  const AsyncFunction = (async () => {}).constructor;
+  await new AsyncFunction('context', 'github', step.with.script)({repo, payload: {pull_request: pr}}, github);
+  return calls;
+}
+
+test('tool schema changes get a label and one trusted reminder, even on rename', async () => {
+  assert.deepEqual(schema.permissions, {'pull-requests': 'write'});
+  assert.deepEqual(schema.jobs.notify.steps.map(s => s.uses), ['actions/github-script@v8']);
+  const [labels, body] = await toolNotice({files: [{filename: 'moved', previous_filename: schemaPath}]});
+  assert.deepEqual(labels, ['tool-schema']);
+  assert.match(body, /内置工具声明/);
+  const comments = [{user: {login: 'github-actions[bot]'}, body}];
+  assert.deepEqual(await toolNotice({labeled: true, comments}), []);
+  assert.deepEqual(await toolNotice({labeled: true, comments: [{user: {login: 'alice'}, body}]}), [body]);
+  assert.deepEqual(await toolNotice({files: [{filename: 'unrelated'}]}), []);
+  assert.deepEqual(await toolNotice({files: [], labeled: true}), ['tool-schema']);
+  assert.deepEqual(await toolNotice({stale: true}), []);
+  await assert.rejects(toolNotice({files: [], changed: 3001}), /Incomplete/);
 });
