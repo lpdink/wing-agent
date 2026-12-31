@@ -3,26 +3,11 @@
 use crossterm::event::KeyModifiers;
 use serde_json::json;
 use url::Url;
-use wing_api_client::models::SettingsGetResponse;
 
 use super::*;
 use crate::shared::text_edit::{self, EditOp};
 
 mod view;
-
-pub(super) fn is_initial_template(state: &SettingsGetResponse) -> bool {
-    // settings.Boot 在第一次 GET 之前已创建 YAML。仅凭 empty_list 无法排除存量配置。
-    state.setup_mode
-        && state.values == json!({"agents": [], "providers": []})
-        && state.secrets.is_empty()
-        && state.problems.len() == 2
-        && ["agents", "providers"].into_iter().all(|path| {
-            state
-                .problems
-                .iter()
-                .any(|p| p.kind == "empty_list" && p.path.as_deref() == Some(path))
-        })
-}
 
 struct Preset {
     label: &'static str,
@@ -96,6 +81,15 @@ impl Field {
         self.cursor += text.chars().count();
         Ok(())
     }
+}
+
+enum Save {
+    Retry(Note),
+    Ready(Note),
+    Pending {
+        failure: Option<String>,
+        readiness: Readiness,
+    },
 }
 
 #[derive(Default)]
@@ -217,22 +211,17 @@ impl Wizard {
         })
     }
 
-    async fn save(
-        &self,
-        http: &impl SettingsApi,
-        document: Value,
-        fingerprint: &mut String,
-    ) -> (Note, bool) {
+    async fn save(&self, http: &impl SettingsApi, document: Value, fingerprint: &str) -> Save {
         let request = SettingsSetRequest {
-            base: Some(fingerprint.clone()),
+            base: Some(fingerprint.to_owned()),
             document,
         };
-        let (response, ready) = match save_gateway(http, &request).await {
+        let (response, readiness) = match save_gateway(http, &request).await {
             Ok(saved) => saved,
             Err(error) if error.is_conflict() => {
-                return (Note::error("配置已变更，请重开 Wing"), false);
+                return Save::Retry(Note::error("配置已变更，请重开 Wing"));
             }
-            Err(_) => return (Note::error("保存失败，按 Enter 重试"), false),
+            Err(_) => return Save::Retry(Note::error("保存失败，按 Enter 重试")),
         };
         let redact = |text: &str| text.replace(&self.key.value, "•••");
         if !response.ok {
@@ -240,20 +229,22 @@ impl Wizard {
                 .problems
                 .first()
                 .map_or("请检查输入", |p| &p.message);
-            return (
-                Note::error(format!("校验失败 · {}", redact(message))),
-                false,
-            );
+            return Save::Retry(Note::error(format!("校验失败 · {}", redact(message))));
         }
-        if !ready {
-            *fingerprint = response.fingerprint;
-            return (Note::error("网关未就绪 · Enter 重试"), false);
+        if readiness != Readiness::Ready {
+            // 只展示失败步骤，detail 可能含凭据和路径。
+            let failure = response
+                .reload
+                .as_ref()
+                .and_then(|reload| reload.results.iter().find(|item| !item.ok))
+                .map(|item| redact(&item.name));
+            return Save::Pending { failure, readiness };
         }
         let mut message = "✓ 配置就绪，正在启动…".to_owned();
         for warning in response.warnings {
             message.push_str(&format!(" · {}", redact(&warning)));
         }
-        (Note::ok(message), true)
+        Save::Ready(Note::ok(message))
     }
 }
 
@@ -262,7 +253,7 @@ pub(super) async fn run<B: Backend>(
     http: &impl SettingsApi,
     config: &AppConfig,
     events: &mut impl SetupEvents,
-    mut fingerprint: String,
+    fingerprint: String,
 ) -> Result<SetupOutcome> {
     let palette = ThemePalette::from_config_with_appearance(
         &config.colors,
@@ -295,13 +286,25 @@ pub(super) async fn run<B: Backend>(
                     Err(message) => Some(Note::error(message)),
                     Ok(Some(document)) => {
                         wizard.draw(terminal, &palette, Some(&Note::hint("正在保存…")))?;
-                        let (receipt, ready) = wizard.save(http, document, &mut fingerprint).await;
-                        if ready {
-                            wizard.draw(terminal, &palette, Some(&receipt))?;
-                            tokio::time::sleep(READY_DWELL).await;
-                            return Ok(SetupOutcome::Ready);
+                        match wizard.save(http, document, &fingerprint).await {
+                            Save::Retry(note) => Some(note),
+                            Save::Ready(note) => {
+                                wizard.draw(terminal, &palette, Some(&note))?;
+                                tokio::time::sleep(READY_DWELL).await;
+                                return Ok(SetupOutcome::Ready);
+                            }
+                            Save::Pending { failure, readiness } => {
+                                return wait_for_gateway(
+                                    terminal,
+                                    http,
+                                    events,
+                                    &palette,
+                                    failure.as_deref(),
+                                    readiness,
+                                )
+                                .await;
+                            }
                         }
-                        Some(receipt)
                     }
                 },
                 _ => {
@@ -310,5 +313,34 @@ pub(super) async fn run<B: Backend>(
                 }
             },
         };
+    }
+}
+
+/// 保存已确认，后续 Enter 只读状态，避免再次写盘替换原始备份。
+async fn wait_for_gateway<B: Backend>(
+    terminal: &mut Terminal<B>,
+    http: &impl SettingsApi,
+    events: &mut impl SetupEvents,
+    palette: &ThemePalette,
+    failure: Option<&str>,
+    mut readiness: Readiness,
+) -> Result<SetupOutcome> {
+    let mut ctrl_c_at = None;
+    loop {
+        view::draw_pending(terminal, palette, failure, readiness, ctrl_c_at.is_some())?;
+        match next_setup_input(terminal, events, &mut ctrl_c_at).await? {
+            SetupInput::Quit => return Ok(SetupOutcome::Quit),
+            SetupInput::Key(key) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return Ok(SetupOutcome::Quit),
+                KeyCode::Enter => {
+                    readiness = check_readiness(http).await;
+                    if readiness == Readiness::Ready {
+                        return Ok(SetupOutcome::Ready);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
     }
 }

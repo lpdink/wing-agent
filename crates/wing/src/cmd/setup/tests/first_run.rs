@@ -1,14 +1,20 @@
 use super::*;
-use wing_api_client::models::SecretPresence;
+use wing_api_client::models::{ReloadResponse, ReloadResultItem};
+
+fn gateway_snapshot(case: &str) -> FakeBackend {
+    let mut backend = FakeBackend::repair();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../wing-api-client/tests/fixtures/settings_get_wire.json"
+    ))
+    .unwrap();
+    backend.state = serde_json::from_value(fixture[case].clone()).unwrap();
+    backend.status.setup_mode = backend.state.setup_mode;
+    backend.status.fingerprint = Some(backend.state.fingerprint.clone());
+    backend
+}
 
 fn fresh() -> FakeBackend {
-    let mut backend = FakeBackend::repair();
-    // 实测 settings.Boot 的首次 GET 已经有模板和写盘指纹，问题顺序不参与判定。
-    backend.state.values = json!({"agents": [], "providers": []});
-    backend.state.problems.reverse();
-    backend.state.setup_mode = true;
-    backend.status.setup_mode = true;
-    backend
+    gateway_snapshot("initial")
 }
 
 fn enter() -> TermEvent {
@@ -48,7 +54,7 @@ async fn a_new_gateway_opens_setup_and_saves_a_usable_default() {
     assert!(screen(&terminal).contains("配置就绪"));
     let sets = backend.sets();
     assert_eq!(sets.len(), 1);
-    assert_eq!(sets[0].base.as_deref(), Some("fp-1"));
+    assert_eq!(sets[0].base.as_ref(), Some(&backend.state.fingerprint));
     let doc = &sets[0].document;
     let provider = &doc["providers"][0];
     assert_eq!(provider["protocol"], "openai");
@@ -78,34 +84,25 @@ async fn a_new_gateway_opens_setup_and_saves_a_usable_default() {
 
 #[tokio::test]
 async fn existing_config_and_broken_documents_open_repair_instead() {
-    for values in [
-        json!({}),
-        json!({"providers": [], "agents": [], "yolo": true}),
-        json!({"providers": [{"name": "existing"}], "agents": []}),
+    let mut running = fresh();
+    running.state.setup_mode = false;
+    let mut policy = FakeBackend::repair();
+    policy.state.values = json!({"providers": [], "agents": [], "yolo": true});
+    policy.state.setup_mode = true;
+    let mut partial = FakeBackend::repair();
+    partial.state.values = json!({"providers": [{"name": "existing"}], "agents": []});
+    partial.state.setup_mode = true;
+    for backend in [
+        gateway_snapshot("edited"),
+        running,
+        policy,
+        partial,
+        FakeBackend::repair(),
     ] {
-        let mut backend = fresh();
-        backend.state.values = values;
         let (_, terminal) = run(&backend, &mut AppConfig::default(), vec![]).await;
         assert!(screen(&terminal).contains("待修复"));
         assert!(backend.sets().is_empty());
     }
-    let mut state = fresh().state;
-    state.setup_mode = false;
-    assert!(!wizard::is_initial_template(&state));
-    state.setup_mode = true;
-    state.secrets.insert(
-        "gateway.auth.keys[0]".into(),
-        SecretState {
-            state: SecretPresence::Set,
-            hint: None,
-        },
-    );
-    assert!(!wizard::is_initial_template(&state));
-    state.secrets.clear();
-    state
-        .problems
-        .push(problem("", "parse_error", "invalid yaml"));
-    assert!(!wizard::is_initial_template(&state));
 }
 
 #[tokio::test]
@@ -211,15 +208,10 @@ async fn a_rejected_save_is_redacted_and_can_be_edited_and_retried() {
 }
 
 #[tokio::test]
-async fn retry_only_adopts_a_fingerprint_after_a_confirmed_write() {
-    for (reply, base, message) in [
-        (FakeSet::Conflict, "fp-1", "配置已变更"),
-        (FakeSet::Failed, "fp-1", "保存失败"),
-        (
-            FakeSet::Saved(saved_response(true, "fp-2", false, vec![])),
-            "fp-2",
-            "网关未就绪",
-        ),
+async fn retry_keeps_the_original_fingerprint_after_an_unconfirmed_write() {
+    for (reply, message) in [
+        (FakeSet::Conflict, "配置已变更"),
+        (FakeSet::Failed, "保存失败"),
     ] {
         let mut backend = fresh();
         backend.set = reply;
@@ -228,8 +220,80 @@ async fn retry_only_adopts_a_fingerprint_after_a_confirmed_write() {
         let (outcome, terminal) = run(&backend, &mut AppConfig::default(), events).await;
         assert_eq!(outcome, SetupOutcome::Quit);
         assert!(screen(&terminal).contains(message));
-        assert_eq!(backend.sets()[1].base.as_deref(), Some(base));
+        assert_eq!(
+            backend.sets()[1].base.as_ref(),
+            Some(&backend.state.fingerprint)
+        );
     }
+}
+
+#[tokio::test]
+async fn confirmed_save_explains_activation_or_status_failure_without_rewriting() {
+    for (step, query_failed, expected) in [
+        (Some("runtime sample-key"), false, "runtime •••"),
+        (Some("background jobs"), false, "background jobs"),
+        (None, true, "状态查询失败"),
+        (None, false, "网关未就绪"),
+    ] {
+        let mut backend = fresh();
+        backend.status_failures = if query_failed { 2 } else { 0 };
+        let mut reply = saved_response(true, "fp-2", false, vec![]);
+        reply.reload = step.map(|name| ReloadResponse {
+            ok: false,
+            results: vec![
+                ReloadResultItem {
+                    name: "config.yaml".into(),
+                    ok: true,
+                    detail: None,
+                },
+                ReloadResultItem {
+                    name: name.into(),
+                    ok: false,
+                    detail: Some("private sample-key".into()),
+                },
+            ],
+        });
+        backend.set = FakeSet::Saved(reply);
+        let mut terminal = Terminal::new(TestBackend::new(24, 7)).unwrap();
+        let mut events = script(fill().into_iter().chain([enter(), key(KeyCode::Esc)]));
+        let outcome = run_setup_tui_with(
+            &mut terminal,
+            &backend,
+            &mut AppConfig::default(),
+            &endpoint(),
+            &mut events,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, SetupOutcome::Quit);
+        let text = screen(&terminal);
+        for message in ["配置已保存", expected, "wing config doctor", "Enter 复查"] {
+            assert!(text.contains(message), "{text}");
+        }
+        assert!(
+            !text.contains("sample-key") && !text.contains("private"),
+            "{text}"
+        );
+        assert_eq!(backend.sets().len(), 1);
+        assert_eq!(backend.status_calls.get(), 2);
+    }
+}
+
+#[tokio::test]
+async fn status_recovery_after_save_can_continue_without_a_second_write() {
+    let mut backend = fresh();
+    backend.set = FakeSet::Saved(saved_response(true, "fp-2", false, vec![]));
+    backend.status_failures = 1;
+    backend.status.valid = true;
+    backend.status.setup_mode = false;
+    backend.status.problems.clear();
+    backend.status.fingerprint = Some("fp-2".into());
+    let mut events = fill();
+    events.push(enter());
+    let (outcome, _) = run(&backend, &mut AppConfig::default(), events).await;
+    assert_eq!(outcome, SetupOutcome::Ready);
+    assert_eq!(backend.sets().len(), 1);
+    assert_eq!(backend.status_calls.get(), 2);
 }
 
 #[tokio::test]

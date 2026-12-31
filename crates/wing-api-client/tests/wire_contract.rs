@@ -8,7 +8,7 @@ use wing_api_client::models::{
     MemoryCreateRequest, MemoryDeleteResponse, MemoryDetail, MemoryListRequest, MemoryPage,
     MemoryReceipt, MemorySearchRequest, MemoryUpdateRequest, ResolveAgentRequest, ResolvedAgent,
     SendMessageRequest, SendMessageResponse, SessionInfoResponse, SessionListResponse,
-    SessionListSnapshot, SessionStatusResponse,
+    SessionListSnapshot, SessionStatusResponse, SettingsGetResponse,
 };
 
 macro_rules! sources {
@@ -46,6 +46,26 @@ fn assert_row_round_trips(row: &impl serde::Serialize, original: &serde_json::Va
         wire(row),
         *original,
         "Rust mirror must round-trip every gateway key verbatim"
+    );
+}
+
+#[test]
+fn settings_get_distinguishes_identical_projections_by_original_template_bytes() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/settings_get_wire.json")).unwrap();
+    for (case, initial) in [("initial", true), ("edited", false)] {
+        let mut body = fixture[case].clone();
+        let response: SettingsGetResponse = serde_json::from_value(body.clone()).unwrap();
+        assert_row_round_trips(&response, &body);
+        assert_eq!(response.initial_template, initial);
+        assert!(response.setup_mode);
+        body.as_object_mut().unwrap().remove("initial_template");
+        assert!(serde_json::from_value::<SettingsGetResponse>(body).is_err());
+    }
+    assert_eq!(fixture["initial"]["values"], fixture["edited"]["values"]);
+    assert_eq!(
+        fixture["initial"]["problems"],
+        fixture["edited"]["problems"]
     );
 }
 

@@ -2116,6 +2116,8 @@ pub struct SecretState {
 /// 丢键 = 清空密钥 = 用户下次调用 401）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsGetResponse {
+    /// 与指纹同次读取的原始文件是否逐字节等于网关初始模板。
+    pub initial_template: bool,
     /// 稀疏文档（只有用户显式写下的键；密文叶子 = `null`）。
     pub values: serde_json::Value,
     /// 密文状态表，键 = 规范路径（`providers[0].api_key`）。
@@ -3314,6 +3316,7 @@ mod settings_tests {
         let resp: SettingsGetResponse = serde_json::from_str(
             r#"{
                 "values": {"gateway": {"port": 1}},
+                "initial_template": false,
                 "fingerprint": "sha256:0",
                 "config_path": "/tmp/c.yaml",
                 "future_top_level": true,
@@ -3640,6 +3643,7 @@ mod settings_tests {
                 "providers[1].api_key": {"state": "empty", "hint": null},
                 "providers[2].api_key": {"state": "absent"}
             },
+            "initial_template": false,
             "fingerprint": "sha256:1111",
             "problems": [{"path": "providers[0].models", "kind": "empty_list",
                           "message": "providers[0].models 不得为空",

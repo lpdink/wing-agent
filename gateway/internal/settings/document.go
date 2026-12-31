@@ -17,11 +17,12 @@ func Fingerprint(raw []byte) string {
 
 // Document is the masked, sparse projection of the current config file.
 type Document struct {
-	Values      map[string]any         `json:"values"`
-	Secrets     map[string]SecretState `json:"secrets"`
-	Fingerprint string                 `json:"fingerprint"`
-	Problems    []Problem              `json:"problems"`
-	ConfigPath  string                 `json:"config_path"`
+	InitialTemplate bool                   `json:"initial_template"`
+	Values          map[string]any         `json:"values"`
+	Secrets         map[string]SecretState `json:"secrets"`
+	Fingerprint     string                 `json:"fingerprint"`
+	Problems        []Problem              `json:"problems"`
+	ConfigPath      string                 `json:"config_path"`
 }
 
 type diskDocument struct {
@@ -57,7 +58,8 @@ func ReadDocument(path string) (Document, error) {
 		return Document{}, err
 	}
 	view := Document{
-		Values: map[string]any{}, Secrets: map[string]SecretState{},
+		InitialTemplate: string(disk.raw) == initialTemplate(),
+		Values:          map[string]any{}, Secrets: map[string]SecretState{},
 		Fingerprint: disk.fingerprint, ConfigPath: path,
 	}
 	view.Problems = disk.problems()

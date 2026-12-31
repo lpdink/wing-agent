@@ -76,7 +76,7 @@ const READY_DWELL: Duration = Duration::from_millis(800);
 /// 双击 `Ctrl+C` 的窗口（与 `App::handle_quit_key` 同口径）。
 const QUIT_DOUBLE_PRESS: Duration = Duration::from_millis(500);
 
-/// 背板高度：海鸥 13 行 + 说明行 1 行。
+/// 背板高度：幼燕 13 行 + 说明行 1 行。
 const BACKPLATE_ROWS: u16 = ART_TERM_ROWS as u16 + 1;
 
 /// 背板 + 面板都放得下的最小高度（14 + 面板 ≥14）；再矮背板让位（小终端里功能优先）。
@@ -248,7 +248,7 @@ where
         )
     })?;
 
-    if wizard::is_initial_template(&state) {
+    if state.setup_mode && state.initial_template {
         return wizard::run(terminal, http, config, events, state.fingerprint).await;
     }
 
@@ -431,16 +431,35 @@ fn q_is_quit(panel: &SettingsPanel, key: &KeyEvent) -> bool {
     !panel_busy
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    NotReady,
+    QueryFailed,
+}
+
+async fn check_readiness(http: &impl SettingsApi) -> Readiness {
+    match http.status().await {
+        Ok(status) if status.valid => Readiness::Ready,
+        Ok(_) => Readiness::NotReady,
+        Err(_) => Readiness::QueryFailed,
+    }
+}
+
 /// 只有写盘成功且网关已就绪，才可以交给正常的会话启动链。
 async fn save_gateway(
     http: &impl SettingsApi,
     request: &SettingsSetRequest,
-) -> Result<(SettingsSetResponse, bool), Box<ApiClientError>> {
+) -> Result<(SettingsSetResponse, Readiness), Box<ApiClientError>> {
     let response = http.set(request).await?;
-    let ready = response.ok
-        && (response.setup_mode_exited
-            || matches!(http.status().await, Ok(status) if status.valid));
-    Ok((response, ready))
+    let readiness = if !response.ok {
+        Readiness::NotReady
+    } else if response.setup_mode_exited {
+        Readiness::Ready
+    } else {
+        check_readiness(http).await
+    };
+    Ok((response, readiness))
 }
 
 /// 一次 `s`：两半各自执行 + 合并回执；返回 `(状态行, 是否就绪)`。
@@ -481,13 +500,15 @@ async fn save_once<H: SetupBackend>(
             document: gateway,
         };
         match save_gateway(http, &request).await {
-            Ok((response, is_ready)) => {
-                ready = is_ready;
+            Ok((response, readiness)) => {
+                ready = readiness == Readiness::Ready;
                 if !response.ok {
                     parts.push(format!(
                         "设置未保存：{} 个问题，见问题清单",
                         response.problems.len()
                     ));
+                } else if readiness == Readiness::QueryFailed {
+                    parts.push("配置已保存，状态查询失败 · wing config doctor".into());
                 } else if !ready {
                     // 文件写了但网关没就绪（A12）：绝不放行到"没有会话能力"的启动链。
                     parts.push("保存成功，但网关仍未就绪 — 修完问题再按 s".into());
@@ -624,7 +645,7 @@ impl SetupEvents for TerminalEvents {
 // 画面
 // ===========================================================================
 
-/// 一帧：背板（海鸥 + wordmark + 状态行）+ 面板（`panel_open = false` 时只有背板）。
+/// 一帧：背板（幼燕 + wordmark + 状态行）+ 面板（`panel_open = false` 时只有背板）。
 fn draw_setup_frame<B: Backend>(
     terminal: &mut Terminal<B>,
     panel: &mut SettingsPanel,
@@ -670,7 +691,7 @@ fn draw_setup_frame<B: Backend>(
 /// 背板（上 14 行）、面板（其余）与状态行（恒有）的切分。
 ///
 /// 状态行是**唯一**会说话的地方：保存回执、就绪、Ctrl+C 提示都在那里 —— 放得下时它是
-/// 背板的最后一行，放不下时（窄 / 矮）就从面板手里拿一行，绝不被整条丢掉。背板（海鸥 +
+/// 背板的最后一行，放不下时（窄 / 矮）就从面板手里拿一行，绝不被整条丢掉。背板（幼燕 +
 /// wordmark）纯粹是门面，空间不够时先让它退场。
 fn split_setup_areas(area: Rect) -> (Option<Rect>, Rect, Rect) {
     // 一行的状态行（高度 0 的终端里退化为 0 行）。
@@ -689,7 +710,7 @@ fn split_setup_areas(area: Rect) -> (Option<Rect>, Rect, Rect) {
             height: area.height - BACKPLATE_ROWS,
             ..area
         };
-        // 背板里状态行是它的最后一行（`draw_backplate` 画海鸥与 wordmark，状态行照旧）。
+        // 背板里状态行是它的最后一行（`draw_backplate` 画幼燕与 wordmark，状态行照旧）。
         let note = Rect {
             y: area.y + BACKPLATE_ROWS - 1,
             height: 1,
@@ -715,7 +736,7 @@ fn draw_note(frame: &mut Frame, area: Rect, palette: &ThemePalette, note: &Note)
     frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), area);
 }
 
-/// 背板：海鸥 + wordmark 居中（状态行由 `draw_note` 单独画）。
+/// 背板：幼燕 + wordmark 居中（状态行由 `draw_note` 单独画）。
 fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
     frame.render_widget(Clear, area);
     let accent = to_rgb(palette.accent);
@@ -724,7 +745,7 @@ fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
 
     if area.width as usize >= art_width {
         let x = area.x + (area.width - art_width as u16) / 2;
-        draw_gull(
+        draw_swallow(
             frame,
             Rect::new(
                 x,
@@ -747,8 +768,8 @@ fn draw_backplate(frame: &mut Frame, area: Rect, palette: &ThemePalette) {
     }
 }
 
-/// 海鸥（站姿，定格）：与 `ui::welcome` 的待机帧同一份网格与留白，逐帧重画。
-fn draw_gull(
+/// 幼燕（站姿，定格）：与 `ui::welcome` 的待机帧同一份网格与留白，逐帧重画。
+fn draw_swallow(
     frame: &mut Frame,
     area: Rect,
     accent: sprite::Rgb,
@@ -1000,6 +1021,7 @@ mod tests {
     /// 已有空文档的修复夹具。
     fn repair_state() -> SettingsGetResponse {
         SettingsGetResponse {
+            initial_template: false,
             values: json!({}),
             secrets: HashMap::<String, SecretState>::new(),
             fingerprint: "fp-1".into(),
@@ -1048,6 +1070,8 @@ mod tests {
         schema: SettingsSchemaResponse,
         state: SettingsGetResponse,
         status: SettingsStatusResponse,
+        status_failures: usize,
+        status_calls: Cell<usize>,
         set: FakeSet,
         interface: Option<InterfaceSource>,
         /// 让 Interface 半边的原子写失败（两半独立性测试）。
@@ -1067,6 +1091,8 @@ mod tests {
                     problems: repair_state().problems,
                     fingerprint: Some("fp-1".into()),
                 },
+                status_failures: 0,
+                status_calls: Cell::new(0),
                 set: FakeSet::Saved(saved_response(true, "fp-2", true, vec![])),
                 interface: None,
                 interface_write_fails: false,
@@ -1094,6 +1120,10 @@ mod tests {
         }
 
         async fn status(&self) -> Result<SettingsStatusResponse, ApiClientError> {
+            self.status_calls.set(self.status_calls.get() + 1);
+            if self.status_calls.get() <= self.status_failures {
+                return Err(ApiClientError::Connection("sample-key".into()));
+            }
             Ok(self.status.clone())
         }
 
@@ -1377,22 +1407,22 @@ mod tests {
             .count();
         assert!(
             half_blocks > 100,
-            "海鸥 + wordmark 的半格像素太少：{half_blocks}"
+            "幼燕 + wordmark 的半格像素太少：{half_blocks}"
         );
-        // 海鸥品牌色（羽白）只可能来自帧数据。
+        // 幼燕品牌色（羽白）只可能来自帧数据。
         assert!(
             buffer
                 .content
                 .iter()
                 .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
-            "背板上没有海鸥的羽白像素"
+            "背板上没有幼燕的羽白像素"
         );
     }
 
     #[test]
-    fn backplate_centres_the_wordmark_and_adds_the_gull_at_sixty_three_columns() {
+    fn backplate_centres_the_wordmark_and_adds_the_swallow_at_sixty_three_columns() {
         let palette = ThemePalette::default();
-        for (width, cursor_x, gull) in [(62, 43, false), (63, 60, true)] {
+        for (width, cursor_x, swallow) in [(62, 43, false), (63, 60, true)] {
             let mut terminal = Terminal::new(TestBackend::new(width, BACKPLATE_ROWS)).unwrap();
             terminal
                 .draw(|frame| draw_backplate(frame, frame.area(), &palette))
@@ -1403,7 +1433,7 @@ mod tests {
                     .content
                     .iter()
                     .any(|cell| cell.fg == Color::Rgb(247, 249, 252)),
-                gull
+                swallow
             );
             for x in cursor_x..cursor_x + 3 {
                 let cell = &buffer[(x, 7)];
@@ -2032,7 +2062,7 @@ mod tests {
             json!({"gateway": {"enabled": true}})
         );
 
-        // (b) 下一帧按新尺寸画：80×24 ⇒ 背板（海鸥 / wordmark）让位，状态行还在。
+        // (b) 下一帧按新尺寸画：80×24 ⇒ 背板（幼燕 / wordmark）让位，状态行还在。
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer.area, Rect::new(0, 0, 80, 24), "缓冲跟着新尺寸");
         let screen = buffer_text(&buffer);

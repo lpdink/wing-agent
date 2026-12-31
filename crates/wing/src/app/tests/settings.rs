@@ -239,6 +239,7 @@ fn gateway_state(values: Value, fingerprint: &str) -> SettingsGetResponse {
         },
     );
     SettingsGetResponse {
+        initial_template: false,
         values,
         secrets,
         fingerprint: fingerprint.into(),
